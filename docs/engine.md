@@ -197,8 +197,10 @@ checkpoint.
   time, where one core sums the same bytes a word at a time at 9.8-10.2
   (`cargo run --release --example verify_rate -- 3000000 9`, over the
   engine at `b3a043d` and with the change, two rounds each alternated).
-  `Options::verify_at_open` off skips it, and its doc says what is then
-  unchecked. The sparse reader rounds its
+  `Options::key_check` says when (`KeyCheck`): at the open, the default;
+  at a piece's first read, where the open then reads a section's header
+  alone and a read that meets a piece that fails its word answers the
+  damage; or never, and its doc says what each leaves unchecked. The sparse reader rounds its
   plans to the same pages and verifies each on first use. A store's
   in-place-editable index carries no row. `tests/segwriter.rs` flips every
   seventh byte of a segment's key section and requires the open to fail.

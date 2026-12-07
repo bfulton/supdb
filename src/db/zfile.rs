@@ -7397,6 +7397,12 @@ pub(super) struct BuildPlan {
     /// Whether the raw records and directory are dropped from the cache
     /// behind the walk (`Options::zpages_drop_behind`).
     pub drop_behind: bool,
+    /// Whether the build verifies the segment's key section against its
+    /// checksum row as it opens it: where the store's own open did not
+    /// (`Options::key_check` at `AtFirstRead`), since the build copies the
+    /// records it reads into a file a read trusts. Off where the store's
+    /// open verified the section, which a build need not read twice.
+    pub verify_index: bool,
     /// The bytes of a write.
     pub piece: usize,
     /// The bytes of the raw record region passed between drops.
@@ -7513,6 +7519,7 @@ impl BuildPlan {
         BuildPlan {
             floor,
             drop_behind,
+            verify_index: false,
             piece: ZWRITE_PIECE,
             window: ZDROP_WINDOW,
             ahead: 0,
@@ -7689,7 +7696,7 @@ fn build_file_seen(
     };
     let opts = BlobOptions {
         verify_checksums: false,
-        verify_index: false,
+        verify_index: plan.verify_index,
         ..Default::default()
     };
     let made = match src {

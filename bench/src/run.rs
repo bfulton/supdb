@@ -2229,11 +2229,15 @@ pub struct Recovered {
     /// it.
     #[serde(default)]
     cold: Option<ColdOpen>,
-    /// The same for a supdb arm with the open's check of the key sections
-    /// off (`Options::verify_at_open`), the arm's other options as they
-    /// are; none for a comparator, which has no such check.
+    /// The same for a supdb arm with the check of the key sections off
+    /// (`Options::key_check` at `KeyCheck::Never`), the arm's other options
+    /// as they are; none for a comparator, which has no such check.
     #[serde(default)]
     cold_noverify: Option<ColdOpen>,
+    /// The same for a supdb arm with the key sections checked at a piece's
+    /// first read (`KeyCheck::AtFirstRead`); none for a comparator.
+    #[serde(default)]
+    cold_firstread: Option<ColdOpen>,
     /// A supdb arm's alone, what its open replayed (`engines::Replayed`):
     /// the log's bytes, the live table's, and the seal threshold the
     /// reopened store holds its table to. Absent from a ledger written
@@ -2265,22 +2269,29 @@ impl Recovered {
             .flat_map(|r| REPLAYED.into_iter().zip(r))
     }
 
-    /// The cold opens this recovery took, each with whether the open's
-    /// check was the arm's own (`false`) or turned off (`true`).
-    fn colds(&self) -> impl Iterator<Item = (bool, &ColdOpen)> {
-        [(false, &self.cold), (true, &self.cold_noverify)]
-            .into_iter()
-            .filter_map(|(q, c)| c.as_ref().map(|c| (q, c)))
+    /// The cold opens this recovery took, each with the check of the key
+    /// sections it was taken under: the arm's own (`None`) or the one named.
+    fn colds(&self) -> impl Iterator<Item = (Option<supdb::KeyCheck>, &ColdOpen)> {
+        [
+            (None, &self.cold),
+            (Some(supdb::KeyCheck::Never), &self.cold_noverify),
+            (Some(supdb::KeyCheck::AtFirstRead), &self.cold_firstread),
+        ]
+        .into_iter()
+        .filter_map(|(q, c)| c.as_ref().map(|c| (q, c)))
     }
 }
 
-/// The quantities of a cold open, its time and its bytes: the arm's own
-/// options, or with the open's check off (`noverify`).
-fn cold_quantities(noverify: bool) -> (&'static str, &'static str) {
-    if noverify {
-        ("cold_open_noverify_ms", "cold_open_noverify_read_bytes")
-    } else {
-        ("cold_open_ms", "cold_open_read_bytes")
+/// The quantities of a cold open, its time and its bytes: under the arm's
+/// own options, with the check of the key sections off, or with it made
+/// at a piece's first read.
+fn cold_quantities(check: Option<supdb::KeyCheck>) -> (&'static str, &'static str) {
+    match check {
+        None | Some(supdb::KeyCheck::AtOpen) => ("cold_open_ms", "cold_open_read_bytes"),
+        Some(supdb::KeyCheck::Never) => ("cold_open_noverify_ms", "cold_open_noverify_read_bytes"),
+        Some(supdb::KeyCheck::AtFirstRead) => {
+            ("cold_open_firstread_ms", "cold_open_firstread_read_bytes")
+        }
     }
 }
 
@@ -4054,21 +4065,28 @@ fn recover_store(
     drop(e);
     release_freed_memory();
     // The recovered store opened again cold, under the arm's own options
-    // and, for a supdb arm, with the open's check off, in an order that
-    // alternates from one recovery to the next; each reads back the key
-    // the timed read read, the same answer or the open is refused.
-    let flip = COLD_ORDER.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % 2 == 1;
-    let both = arm.starts_with("supdb");
-    let (mut cold, mut cold_noverify) = (None, None);
-    for noverify in [flip, !flip] {
-        if noverify && !both {
+    // and, for a supdb arm, with the check of the key sections off and
+    // with it made at a piece's first read, in an order that turns from
+    // one recovery to the next; each reads back the key the timed read
+    // read, the same answer or the open is refused.
+    let turn = COLD_ORDER.fetch_add(1, std::sync::atomic::Ordering::Relaxed) as usize;
+    let supdb_arm = arm.starts_with("supdb");
+    let checks = [
+        None,
+        Some(supdb::KeyCheck::Never),
+        Some(supdb::KeyCheck::AtFirstRead),
+    ];
+    let (mut cold, mut cold_noverify, mut cold_firstread) = (None, None, None);
+    for i in 0..checks.len() {
+        let check = checks[(turn + i) % checks.len()];
+        if check.is_some() && !supdb_arm {
             continue;
         }
-        let c = cold_open(arm, dir, map_gb, noverify, &kb, got)?;
-        if noverify {
-            cold_noverify = c;
-        } else {
-            cold = c;
+        let c = cold_open(arm, dir, map_gb, check, &kb, got)?;
+        match check {
+            None => cold = c,
+            Some(supdb::KeyCheck::Never) => cold_noverify = c,
+            Some(_) => cold_firstread = c,
         }
     }
     let _ = std::fs::remove_dir_all(dir);
@@ -4078,12 +4096,13 @@ fn recover_store(
         unrecovered_batches: (!durable).then_some(lost),
         cold,
         cold_noverify,
+        cold_firstread,
         replayed,
     })
 }
 
-/// Which of a recovery's two cold opens goes first: the next recovery's
-/// order is the other.
+/// Which of a recovery's cold opens goes first: the next recovery's order
+/// starts one on.
 static COLD_ORDER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// The store at `dir` opened cold (`ColdOpen`): every file under it synced
@@ -4091,14 +4110,14 @@ static COLD_ORDER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::
 /// what stayed and asked again where it fell short, then the open timed
 /// with the process's device reads around it, and the store dropped. The
 /// open is the arm's own (`engines::reopen_with`), with the check of the
-/// key sections off where `noverify` says so. Its read of `key` answers
+/// key sections `check` where one is named. Its read of `key` answers
 /// `want` bytes, as the recovered store's did, or the pass fails. None off
 /// Linux, where nothing is dropped.
 fn cold_open(
     arm: &str,
     dir: &Path,
     map_gb: usize,
-    noverify: bool,
+    check: Option<supdb::KeyCheck>,
     key: &[u8],
     want: usize,
 ) -> Result<Option<ColdOpen>, String> {
@@ -4108,16 +4127,15 @@ fn cold_open(
     drop_from_cache(dir)?;
     let io0 = IoCounters::read_now();
     let t = Instant::now();
-    let mut e = engines::reopen_with(arm, dir, map_gb, noverify.then_some(false))?;
+    let mut e = engines::reopen_with(arm, dir, map_gb, check)?;
     let ms = t.elapsed().as_secs_f64() * 1e3;
     let read_bytes = IoCounters::read_now().since(&io0).read_bytes;
     let got = e.get(key)?;
     if got != want {
         return Err(format!(
-            "{arm} at {}: the cold open{} read {got} bytes for the last key committed, \
-             where the recovered store read {want}",
+            "{arm} at {}: the cold open (check {check:?}) read {got} bytes for the last key \
+             committed, where the recovered store read {want}",
             dir.display(),
-            if noverify { " with no check" } else { "" }
         ));
     }
     drop(e);

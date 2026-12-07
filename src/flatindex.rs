@@ -833,6 +833,239 @@ impl<'a> Sect<'a> for &'a [u8] {
     }
 }
 
+/// The pieces of a section held whole that a reader verifies as it first
+/// touches them (`Checked`), where the open verified none
+/// (`blob::BlobOptions::verify_index_lazily`): the row's place and the
+/// pieces' arithmetic, a bit a piece already verified through this reader,
+/// and the first piece that failed. Atomic words, since a reader is shared
+/// between threads; a piece verified twice by two of them is a race nobody
+/// loses, and a piece that failed stays failed: its bit is never set, and
+/// every touch of it fails again.
+/// Failures of pieces read lazily, in this process (`blob::key_damage_seen`).
+pub static KEY_DAMAGE_SEEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+pub struct PieceChecks {
+    /// Where the row begins in the section: the bytes the pieces cover.
+    crc_off: usize,
+    shift: u32,
+    /// The section's offset into its first object page (`base % piece`):
+    /// piece `p` covers the section's bytes from `(p << shift) - lead`.
+    lead: usize,
+    bits: Box<[std::sync::atomic::AtomicU64]>,
+    /// The first piece that failed, plus one; zero while none has.
+    failed: std::sync::atomic::AtomicU64,
+    /// Whether every piece is verified: set by whoever verified the last
+    /// one, after which a reader may read the section as a plain slice.
+    all: std::sync::atomic::AtomicBool,
+    /// Pieces verified through this reader, for the counts a test and a
+    /// row read (`Blob::key_pieces_checked`).
+    done: std::sync::atomic::AtomicU64,
+}
+
+impl PieceChecks {
+    /// The checks of a section of `crc_off` covered bytes, pieces of
+    /// `1 << shift`, at object offset `base`. None verified yet.
+    pub fn new(crc_off: usize, shift: u32, base: u64) -> PieceChecks {
+        let n = piece_count(crc_off, shift, base);
+        PieceChecks {
+            crc_off,
+            shift,
+            lead: (base % (1u64 << shift)) as usize,
+            bits: (0..n.div_ceil(64))
+                .map(|_| std::sync::atomic::AtomicU64::new(0))
+                .collect(),
+            failed: std::sync::atomic::AtomicU64::new(0),
+            all: std::sync::atomic::AtomicBool::new(n == 0),
+            done: std::sync::atomic::AtomicU64::new(0),
+        }
+    }
+
+    /// How many pieces the section has.
+    pub fn pieces(&self) -> usize {
+        piece_count(self.crc_off, self.shift, self.lead as u64)
+    }
+
+    /// Whether every piece has been verified.
+    #[inline(always)]
+    pub fn all(&self) -> bool {
+        self.all.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// The first piece that failed its word, if one has.
+    pub fn failed(&self) -> Option<usize> {
+        match self.failed.load(std::sync::atomic::Ordering::Acquire) {
+            0 => None,
+            p => Some(p as usize - 1),
+        }
+    }
+
+    /// Pieces verified so far.
+    pub fn verified(&self) -> u64 {
+        self.done.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Whether the section's bytes `a..b` lie in pieces that hold their
+    /// words, verifying each piece not yet verified against the row in
+    /// `whole`, the section as it lies. Bytes at or past the row's start
+    /// are no piece's and are passed: the row is read only here.
+    #[inline(always)]
+    pub fn ensure(&self, whole: &[u8], a: usize, b: usize) -> bool {
+        let b = b.min(self.crc_off);
+        if a >= b {
+            return true;
+        }
+        let p0 = (self.lead + a) >> self.shift;
+        let p1 = (self.lead + b - 1) >> self.shift;
+        let mut p = p0;
+        loop {
+            let w = self.bits[p / 64].load(std::sync::atomic::Ordering::Acquire);
+            if w & (1u64 << (p % 64)) == 0 && !self.verify(whole, p) {
+                return false;
+            }
+            if p == p1 {
+                return true;
+            }
+            p += 1;
+        }
+    }
+
+    /// Every piece not yet verified, verified: what a reader that is to
+    /// lend the section whole asks first (a merge's inputs, a build's
+    /// source). `Err(piece)` names the first that fails.
+    pub fn ensure_all(&self, whole: &[u8]) -> std::result::Result<(), usize> {
+        if self.all() {
+            return Ok(());
+        }
+        for p in 0..self.pieces() {
+            let w = self.bits[p / 64].load(std::sync::atomic::Ordering::Acquire);
+            if w & (1u64 << (p % 64)) == 0 && !self.verify(whole, p) {
+                return Err(p);
+            }
+        }
+        Ok(())
+    }
+
+    /// Piece `p` held to its word in the row; its bit set where it holds,
+    /// and the first failure kept where it does not.
+    #[cold]
+    #[inline(never)]
+    fn verify(&self, whole: &[u8], p: usize) -> bool {
+        use std::sync::atomic::Ordering;
+        let piece = 1usize << self.shift;
+        let start = (p * piece).saturating_sub(self.lead);
+        let end = ((p + 1) * piece - self.lead).min(self.crc_off);
+        let ok = start < end
+            && whole
+                .get(start..end)
+                .zip(whole.get(self.crc_off..))
+                .is_some_and(|(bytes, row)| piece_crc(row, p) == Some(crate::block::crc32(bytes)));
+        if !ok {
+            KEY_DAMAGE_SEEN.fetch_add(1, Ordering::Relaxed);
+            let _ =
+                self.failed
+                    .compare_exchange(0, p as u64 + 1, Ordering::AcqRel, Ordering::Acquire);
+            return false;
+        }
+        let prev = self.bits[p / 64].fetch_or(1u64 << (p % 64), Ordering::AcqRel);
+        if prev & (1u64 << (p % 64)) == 0
+            && self.done.fetch_add(1, Ordering::AcqRel) + 1 == self.pieces() as u64
+        {
+            self.all.store(true, Ordering::Release);
+        }
+        true
+    }
+}
+
+/// A section held whole, read through its pieces' checks (`PieceChecks`):
+/// each read verifies the pieces its bytes lie in before it lends them, and
+/// a piece that fails its word reads as bytes the section does not hold.
+/// A part of it (`part`) is a window `lo..hi` of the whole, which the
+/// checks are taken against.
+#[derive(Clone, Copy)]
+pub struct Checked<'a> {
+    whole: &'a [u8],
+    lo: usize,
+    hi: usize,
+    chk: &'a PieceChecks,
+}
+
+impl<'a> Checked<'a> {
+    /// The whole section `whole`, read through `chk`.
+    pub fn new(whole: &'a [u8], chk: &'a PieceChecks) -> Checked<'a> {
+        Checked {
+            whole,
+            lo: 0,
+            hi: whole.len(),
+            chk,
+        }
+    }
+
+    /// This window's bytes, unverified: for a parse whose span is known
+    /// only once it is parsed, which then verifies that span.
+    #[inline(always)]
+    fn window(self) -> &'a [u8] {
+        &self.whole[self.lo..self.hi]
+    }
+
+    #[inline(always)]
+    fn ensure(self, a: usize, b: usize) -> bool {
+        self.chk.ensure(self.whole, self.lo + a, self.lo + b)
+    }
+}
+
+impl<'a> Sect<'a> for Checked<'a> {
+    #[inline(always)]
+    fn part(self, a: usize, b: usize) -> Option<Self> {
+        (a <= b && b <= self.hi - self.lo).then_some(Checked {
+            lo: self.lo + a,
+            hi: self.lo + b,
+            ..self
+        })
+    }
+    #[inline(always)]
+    fn range(self, a: usize, b: usize) -> Option<&'a [u8]> {
+        let r = self.window().get(a..b)?;
+        self.ensure(a, b).then_some(r)
+    }
+    #[inline(always)]
+    fn u32_at(self, at: usize) -> Option<u32> {
+        let v = rd_u32(self.window(), at)?;
+        self.ensure(at, at + 4).then_some(v)
+    }
+    #[inline(always)]
+    fn u64_at(self, at: usize) -> Option<u64> {
+        let v = rd_u64(self.window(), at)?;
+        self.ensure(at, at + 8).then_some(v)
+    }
+    #[inline(always)]
+    fn record(self, off: usize) -> Option<ParsedRecord<'a>> {
+        // The first piece before the parse reads anything, so that a parse
+        // over a damaged piece is not led by its lengths; then the span the
+        // parse says the record has.
+        if !self.ensure(off, off + 1) {
+            return None;
+        }
+        let r = parse_record(self.window(), off)?;
+        self.ensure(off, off + r.3).then_some(r)
+    }
+    #[inline(always)]
+    fn key(self, off: usize) -> Option<&'a [u8]> {
+        if !self.ensure(off, off + 4) {
+            return None;
+        }
+        let k = record_key(self.window(), off)?;
+        self.ensure(off, off + 4 + k.len()).then_some(k)
+    }
+    #[inline(always)]
+    fn size(self) -> usize {
+        self.hi - self.lo
+    }
+    #[inline(always)]
+    fn start_in(self, outer: Self) -> usize {
+        self.lo - outer.lo
+    }
+}
+
 /// A section of a source that lends by the piece: where it lies in the
 /// source, and nothing of its bytes. Each read asks the source for the
 /// range it wants (`Bytes::slice_at`), which is where such a source makes
@@ -2527,11 +2760,33 @@ impl FlatIndex {
         key: &[u8],
         h: u64,
     ) -> Option<Option<CompactFixed<'a>>> {
+        self.find_fixed_hashed_with(sec, key, h, |_, _| true)
+    }
+
+    /// `find_fixed_hashed` with every span of the section it reads held to
+    /// `ok` first, by its section-relative bounds: a slot before its word
+    /// is read, a record's header before it is parsed and the record whole
+    /// before it is lent. A span `ok` refuses ends the search with `None`,
+    /// as a record of another shape does, and the caller reads the key the
+    /// general way, where the refusal is answered (`PieceChecks`). The
+    /// unchecked search passes a test that is always true, compiled away.
+    #[inline(always)]
+    pub(crate) fn find_fixed_hashed_with<'a>(
+        &self,
+        sec: &'a [u8],
+        key: &[u8],
+        h: u64,
+        ok: impl Fn(usize, usize) -> bool,
+    ) -> Option<Option<CompactFixed<'a>>> {
         let hash = sec.get(self.hash.0..self.hash.1)?;
         let recs = sec.get(self.recs.0..self.recs.1)?;
         let tag = ((h >> 56) | 1) & 0xff;
         let mut s = (h as usize) & self.mask;
         for _ in 0..self.hash_cap {
+            let at = self.hash.0 + s * SLOT;
+            if !ok(at, at + 8) {
+                return None;
+            }
             let packed = rd_u64(hash, s * SLOT)?;
             if packed == 0 {
                 return Some(None);
@@ -2539,7 +2794,14 @@ impl FlatIndex {
             if packed >> 56 == tag {
                 let off = (packed & 0x00ff_ffff_ffff_ffff) as usize;
                 self.ask_record(recs, off);
+                let r = self.recs.0.checked_add(off)?;
+                if !ok(r, r.checked_add(4)?) {
+                    return None;
+                }
                 let c = compact_fixed_tomb_at(recs, off)?;
+                if !ok(r, self.recs.0.checked_add(c.next)?) {
+                    return None;
+                }
                 if key_eq(c.key, key) {
                     return Some(Some(c));
                 }
@@ -2565,7 +2827,21 @@ impl FlatIndex {
         h: u64,
         f: &mut impl FnMut(&[u8]),
     ) -> Option<u64> {
-        Some(match self.find_fixed_hashed(sec, key, h)? {
+        self.read_fixed_hashed_with(sec, key, h, f, |_, _| true)
+    }
+
+    /// `read_fixed_hashed` with its spans held to `ok`
+    /// (`find_fixed_hashed_with`).
+    #[inline]
+    pub fn read_fixed_hashed_with(
+        &self,
+        sec: &[u8],
+        key: &[u8],
+        h: u64,
+        f: &mut impl FnMut(&[u8]),
+        ok: impl Fn(usize, usize) -> bool,
+    ) -> Option<u64> {
+        Some(match self.find_fixed_hashed_with(sec, key, h, ok)? {
             Some(c) => each_fixed(c.run, c.records, f),
             None => 0,
         })

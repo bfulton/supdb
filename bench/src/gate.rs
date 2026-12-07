@@ -59,6 +59,7 @@ pub fn higher_is_better(quantity: &str) -> Option<bool> {
         // and their device reads, with the check and without.
         "cold_open_ms" | "cold_open_read_bytes" => false,
         "cold_open_noverify_ms" | "cold_open_noverify_read_bytes" => false,
+        "cold_open_firstread_ms" | "cold_open_firstread_read_bytes" => false,
         // What a supdb recovery replayed, and the threshold its live table
         // is held to: bytes an open pays for, so fewer is better.
         "replayed_log_bytes" | "replayed_table_bytes" | "seal_threshold_bytes" => false,

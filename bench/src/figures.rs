@@ -634,6 +634,10 @@ fn message(
         "cold_open_read_bytes" => "bytes read by a cold open".to_string(),
         "cold_open_noverify_ms" => "time to open cold, unchecked".to_string(),
         "cold_open_noverify_read_bytes" => "bytes read by a cold open, unchecked".to_string(),
+        "cold_open_firstread_ms" => "time to open cold, checked at first read".to_string(),
+        "cold_open_firstread_read_bytes" => {
+            "bytes read by a cold open, checked at first read".to_string()
+        }
         "replayed_log_bytes" => "log bytes replayed".to_string(),
         "replayed_table_bytes" => "live table bytes replayed".to_string(),
         "seal_threshold_bytes" => "seal threshold".to_string(),

@@ -434,6 +434,141 @@ fn a_source_that_lends_by_the_piece_answers_the_same() {
     }
 }
 
+/// A reader that verifies its key section a piece at the first read that
+/// touches it (`BlobOptions::verify_index_lazily`) answers as one that
+/// verified the section at its open, in each shape a record takes, having
+/// verified at the open only the pieces its own parse read, and every piece
+/// once the reads have touched every record, slot and fence word; with
+/// nothing found damaged.
+#[test]
+fn a_section_verified_at_first_read_answers_the_same() {
+    let lazy_opts = BlobOptions {
+        verify_index_lazily: true,
+        ..BlobOptions::default()
+    };
+    for (name, compress, compact) in [
+        ("plain", false, false),
+        ("compact", false, true),
+        ("compressed", true, false),
+    ] {
+        let path = scratch(&format!("lazy-{name}"));
+        let want = build_opts(&path, 1200, compress, 256, compact);
+        let mapped = Blob::open(MmapBytes::open(&path).unwrap()).expect("blob open");
+        assert_eq!(
+            mapped.key_pieces_checked(),
+            (0, 0),
+            "{name}: a section verified at the open has nothing left to verify"
+        );
+        let lazy = Blob::open_with(MmapBytes::open(&path).unwrap(), lazy_opts).expect("lazy open");
+        assert!(
+            lazy.zero_copy(),
+            "{name}: a section read through its checks is lent"
+        );
+        let (at_open, all) = lazy.key_pieces_checked();
+        assert!(
+            all > 4,
+            "{name}: the fixture's section spans several pieces: {all}"
+        );
+        assert!(
+            at_open <= 2,
+            "{name}: the open verified {at_open} pieces of {all}"
+        );
+        reads_what_was_written(&lazy, &want);
+        agree(&mapped, &lazy);
+        assert_eq!(
+            lazy.key_pieces_checked(),
+            (all, all),
+            "{name}: every piece the reads touched is verified"
+        );
+        assert_eq!(lazy.key_damage(), None, "{name}: nothing damaged");
+        // Read again with every piece verified, through the reader's plain
+        // paths: the same answers.
+        agree(&mapped, &lazy);
+    }
+}
+
+/// A byte flipped anywhere in the bytes a section's row covers is found by
+/// a reader that verifies at first read (`BlobOptions::verify_index_lazily`):
+/// the open refuses it where the flip lies in a piece the open's parse
+/// reads, and otherwise opens, and a walk of every rank, every key's lookup
+/// and a scan from the start answer without a panic, the reader naming the
+/// flipped piece as its damage (`Blob::key_damage`); no value a read hands
+/// over comes from the flipped piece, since every record of it reads as
+/// bytes the section does not hold.
+#[test]
+fn a_flip_is_found_by_the_first_read_that_touches_it() {
+    let path = scratch("lazy-flip");
+    let want = build_opts(&path, 3000, false, 256, false);
+    let clean = std::fs::read(&path).unwrap();
+    let (key_off, key_len) = {
+        let b = Blob::open(MmapBytes::open(&path).unwrap()).expect("blob open");
+        (b.index_offset() as usize, b.index_bytes())
+    };
+    let hdr = supdb::flatindex::Header::parse(&clean[key_off..key_off + key_len])
+        .expect("the section's header");
+    let (crc_off, shift) = (hdr.crc_off, hdr.piece_shift);
+    let lead = key_off % (1usize << shift);
+    let lazy_opts = BlobOptions {
+        verify_index_lazily: true,
+        ..BlobOptions::default()
+    };
+    let (mut opened, mut refused, mut handed_any) = (0, 0, 0u64);
+    for i in 0..26 {
+        let rel = i * crc_off / 26 + crc_off / 52;
+        let at = key_off + rel;
+        let piece = (lead + rel) >> shift;
+        let mut bytes = clean.clone();
+        bytes[at] ^= 0x40;
+        let blob = match Blob::open_with(VecBytes(bytes), lazy_opts) {
+            Ok(b) => b,
+            Err(e) => {
+                assert!(
+                    e.to_string().contains("checksum mismatch"),
+                    "a flip at section offset {rel} refused for another reason: {e}"
+                );
+                refused += 1;
+                continue;
+            }
+        };
+        opened += 1;
+        let mut handed = 0u64;
+        for rank in 0..blob.keys() {
+            let _ = blob.key_at(rank);
+            let _ = blob.exts_at_full(rank);
+            let _ = blob.values_at(rank, |_| handed += 1);
+        }
+        for (key, vals) in &want {
+            let mut got = Vec::new();
+            if let Ok(n) = blob.read_all(key, |v| got.push(v.to_vec())) {
+                // A value handed over is the one written: the flipped
+                // piece's records read as absent, never as other bytes.
+                assert!(
+                    n == 0 || &got == vals,
+                    "a read answered from the flip at {rel}"
+                );
+            }
+            let _ = blob.seek(key);
+        }
+        let _ = blob.scan(b"", usize::MAX, |_, _| {});
+        assert_eq!(
+            blob.key_damage(),
+            Some(piece),
+            "the flip at section offset {rel}, in piece {piece}, found by the reads"
+        );
+        handed_any += u64::from(handed > 0);
+    }
+    assert!(
+        opened > 20,
+        "most flips lie past the open's pieces: {opened} opened, {refused} refused"
+    );
+    // A flip in the directory's piece leaves no rank's record reachable by
+    // its word; one in the records leaves every other piece's values read.
+    assert!(
+        handed_any > opened / 2,
+        "the sound pieces' values read: {handed_any} of {opened}"
+    );
+}
+
 /// A segment of sixty-four keys in which every third is a delete with no
 /// value after it (`SegmentWriter::end_with`) and every fifth that holds one
 /// carries the tombstone flag too, and the keys that hold a value, each with

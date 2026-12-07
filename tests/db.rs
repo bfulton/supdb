@@ -6080,16 +6080,12 @@ fn a_slot_an_older_release_writes_has_the_partitions_walked() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
-/// The open verifies each segment's key section against its checksum row
-/// (`Options::verify_at_open`): a byte of a value held inline in a
-/// partition's record changed on the device is refused at the default's
-/// open, in the checksum's words and with the directory left as found;
-/// with the option off the same store opens, the section unchecked, and
-/// the key answers the value its damaged record holds. Through the raw
-/// form, a store of files whose segment is changed by its path.
-#[test]
-fn an_open_verifies_the_key_sections_unless_told_not_to() {
-    let d = dir("verify-at-open");
+/// A store of one partition of two thousand keys whose record of
+/// `key-01000` has a byte of its inline value changed on the device, made
+/// in a store of files with the compact form off, so that the raw record
+/// is what the key reads; and the options it was made with.
+fn damaged_partition_store(name: &str) -> (std::path::PathBuf, Options) {
+    let d = dir(name);
     let o = common::files(Options {
         zpages: supdb::ZPages::Off,
         ..common::options()
@@ -6117,6 +6113,24 @@ fn an_open_verifies_the_key_sections_unless_told_not_to() {
         .expect("the value inline in its record");
     bytes[at] = b'w';
     std::fs::write(&path, &bytes).unwrap();
+    (d, o)
+}
+
+/// The open verifies each segment's key section against its checksum row
+/// at the default (`KeyCheck::AtOpen`): a byte of a value held inline in a
+/// partition's record changed on the device is refused at the open, in the
+/// checksum's words and with the directory left as found; with the check
+/// off (`KeyCheck::Never`) the same store opens, the section unchecked,
+/// and the key answers the value its damaged record holds. Through the raw
+/// form, a store of files whose segment is changed by its path.
+#[test]
+fn an_open_verifies_the_key_sections_unless_told_not_to() {
+    let (d, o) = damaged_partition_store("verify-at-open");
+    assert_eq!(
+        o.key_check,
+        supdb::KeyCheck::AtOpen,
+        "the default checks at the open"
+    );
     let before = common::store_names(&d);
     let e = Db::open(&d, o.clone()).err().expect("the damage refused");
     assert!(
@@ -6131,7 +6145,7 @@ fn an_open_verifies_the_key_sections_unless_told_not_to() {
     let db = Db::open(
         &d,
         Options {
-            verify_at_open: false,
+            key_check: supdb::KeyCheck::Never,
             ..o
         },
     )
@@ -6143,6 +6157,50 @@ fn an_open_verifies_the_key_sections_unless_told_not_to() {
     );
     assert_eq!(read_vec(&db, b"key-01001"), vec![b"value-01001".to_vec()]);
     db.close().unwrap();
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// Checked at a piece's first read (`KeyCheck::AtFirstRead`), the store
+/// with a damaged record opens, the open having read the section's header
+/// alone; a key whose record lies in a sound piece answers its value; the
+/// read of the damaged key is refused in the checksum's words, neither
+/// answered from the damaged bytes nor taken for an absent key; and every
+/// read after it is refused the same way, the sound key's and a scan's
+/// included, until the store is opened again, every file it held kept.
+#[test]
+fn a_store_checked_at_first_read_refuses_the_read_that_meets_damage() {
+    let (d, o) = damaged_partition_store("check-at-first-read");
+    let before = common::store_names(&d);
+    let lazy = Options {
+        key_check: supdb::KeyCheck::AtFirstRead,
+        ..o
+    };
+    let db = Db::open(&d, lazy.clone()).expect("the open reads no damaged piece");
+    assert_eq!(
+        read_vec(&db, b"key-00010"),
+        vec![b"value-00010".to_vec()],
+        "a record in a sound piece reads"
+    );
+    let refused = |what: &str, r: std::io::Result<u64>| {
+        let e = r
+            .err()
+            .unwrap_or_else(|| panic!("{what}: the damage was answered"));
+        assert!(
+            e.to_string().contains("key index checksum mismatch"),
+            "{what}: the refusal names the checksum: {e}"
+        );
+    };
+    refused("the damaged key", db.read_all(b"key-01000", |_| {}));
+    refused("the sound key after it", db.read_all(b"key-00010", |_| {}));
+    refused("a count", db.count(b"key-00010"));
+    let scanned = db.scan(b"key-00000", 10, |_, _| {});
+    assert!(scanned.is_err(), "a scan after the damage is refused");
+    drop(db);
+    let after = common::store_names(&d);
+    assert!(
+        before.iter().all(|n| after.contains(n)),
+        "nothing the store held went with the damage: {before:?} against {after:?}"
+    );
     let _ = std::fs::remove_dir_all(&d);
 }
 

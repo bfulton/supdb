@@ -1451,6 +1451,66 @@ pub enum Encryption {
     Cipher(vault::StoreCipher),
 }
 
+/// When a segment's key section is held to its checksum row
+/// (`Options::key_check`): the CRC-32C of every 16 KiB piece of the
+/// section, four pieces hashed at a time (`block::crc32_x4`).
+///
+/// What stays checked under each: a value in a block against its block's
+/// checksum at every read (`SegmentOptions::checksums`), the superblock,
+/// the manifest and the log; and a store under a cipher, whose envelopes
+/// are checked as they are read, verifies no key section under any of the
+/// three (`Bytes::authenticated`). A merge verifies its inputs' sections
+/// whatever this says: damage a read passed over is refused where a merge
+/// next takes the segment, that merge is not made, and nothing unverified
+/// is written again under a new checksum. A form file's build verifies
+/// the section it reads where the open did not.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum KeyCheck {
+    /// Every piece at the open, which so reads every segment whole: the
+    /// open's time and its reads follow the store's size.
+    #[default]
+    AtOpen,
+    /// Each piece at the first read that touches it, through the segment's
+    /// reader (`blob::BlobOptions::verify_index_lazily`), and the pieces
+    /// the open's own parse reads at the open: a segment's header. A read
+    /// that meets a piece that fails its word is answered with the damage,
+    /// and so is every read of the store after it until the store is
+    /// opened again, since a piece that failed stays failed; the read does
+    /// not answer from the damaged bytes, nor take them for an absent key.
+    AtFirstRead,
+    /// Never: what the section holds is read unchecked by the open and by
+    /// every read after it -- its keys, each record's extents and every
+    /// value held inline in a record -- so damage there is answered as the
+    /// store's, a key or a value that was not written, a scan that ends
+    /// short of a piece's keys, or refused only where a read's bounds check
+    /// meets it.
+    Never,
+}
+
+impl KeyCheck {
+    /// How a merge's output is opened at its landing: verified, at the open
+    /// or as it is read where the store reads so, whatever the store does
+    /// at its own open, since the output is a file no open of this store's
+    /// has read.
+    fn landed(self) -> KeyCheck {
+        match self {
+            KeyCheck::AtFirstRead => KeyCheck::AtFirstRead,
+            KeyCheck::AtOpen | KeyCheck::Never => KeyCheck::AtOpen,
+        }
+    }
+
+    /// How a segment promoted by a link is opened under its new name: the
+    /// same file, whose open under the old name verified it where the store
+    /// verifies at its open, so not again; and as it is read where that
+    /// open left its pieces to its reads.
+    fn linked(self) -> KeyCheck {
+        match self {
+            KeyCheck::AtFirstRead => KeyCheck::AtFirstRead,
+            KeyCheck::AtOpen | KeyCheck::Never => KeyCheck::Never,
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct Options {
     /// When a commit is made durable (`SyncPolicy`): `Always`, the default,
@@ -1513,26 +1573,14 @@ pub struct Options {
     /// How the store writes its segments (`SegmentOptions`): the block size,
     /// the checksums and the write piece a seal's and a merge's writers use.
     pub segment: SegmentOptions,
-    /// Whether the open verifies each segment's key section against its
-    /// checksum row (`BlobOptions::verify_index`): the CRC-32C of every 16
-    /// KiB piece of the section, four pieces hashed at a time
-    /// (`block::crc32_x4`), which with inline values is the whole segment
-    /// and most of an open's work. On by default. Off, what the section
-    /// holds is read unchecked by the open and by every read after it: its
-    /// keys, each record's extents and every value held inline in a
-    /// record, so damage there is answered as the store's -- a key or a
-    /// value that was not written, a scan that ends short of a piece's
-    /// keys -- or refused only where a read's bounds check meets it. A
-    /// merge verifies its inputs' sections whatever this says: damage the
-    /// open passed over is refused where a merge next takes the segment,
-    /// that merge is not made, and nothing unverified is written again
-    /// under a new checksum.
-    /// What stays checked: a value in a block against its block's checksum
-    /// at every read (`SegmentOptions::checksums`), the superblock, the
-    /// manifest and the log; and a store under a cipher, whose envelopes
-    /// are checked as they are read, verifies no key section either way
-    /// (`Bytes::authenticated`).
-    pub verify_at_open: bool,
+    /// When each segment's key section is held to its checksum row
+    /// (`KeyCheck`): the CRC-32C of every 16 KiB piece of the section,
+    /// which with inline values is the whole segment. `AtOpen`, the
+    /// default, verifies every piece at the open; `AtFirstRead` verifies a
+    /// piece at the first read that touches it, so that an open reads the
+    /// sections' headers and nothing else of them; `Never` reads them
+    /// unchecked. See `KeyCheck` for what each leaves checked.
+    pub key_check: KeyCheck,
     /// How many overlapping level-0 segments a range takes before a
     /// partitioning merge, 4 by default.
     pub l0_trigger: usize,
@@ -4589,7 +4637,7 @@ impl Default for Options {
             direct_ingest: true,
             segment: SegmentOptions::default(),
             l0_trigger: 4,
-            verify_at_open: true,
+            key_check: KeyCheck::AtOpen,
             compact: true,
             partition_on_flush: true,
             cursor_merge: true,
@@ -14039,12 +14087,13 @@ impl Seg {
     /// the store's cache and is dropped and asked for through its source.
     fn records_by_descriptor(&self) -> Option<(u64, u64)> {
         let raw = self.blob.for_zfile();
-        match raw.records()? {
-            crate::blob::Records::Whole(..) => {
-                raw.record_region_place().map(|(at, len)| (at, len as u64))
-            }
-            crate::blob::Records::Pieces(..) => None,
+        // Where the region lies, and not its bytes: asked of a reader that
+        // lends it whole without the region lent, which would verify every
+        // piece of it first where its pieces are left to its reads.
+        if !raw.lends_whole() {
+            return None;
         }
+        raw.record_region_place().map(|(at, len)| (at, len as u64))
     }
 
     /// The raw form, for a read of the records on purpose (`SegBlob`):
@@ -14088,9 +14137,9 @@ impl Seg {
         random: bool,
         advise_ord: bool,
         verify: bool,
-        verify_index: bool,
+        key_check: KeyCheck,
     ) -> Result<Seg> {
-        Seg::open_full(dir, name, random, advise_ord, verify, verify_index, None)
+        Seg::open_full(dir, name, random, advise_ord, verify, key_check, None)
     }
 
     /// `open` for a segment this process has just written and synced:
@@ -14105,7 +14154,15 @@ impl Seg {
         verify: bool,
         facts: Option<(BlockedBloom, Tombs)>,
     ) -> Result<Seg> {
-        Seg::open_full(dir, name, random, advise_ord, verify, false, facts)
+        Seg::open_full(
+            dir,
+            name,
+            random,
+            advise_ord,
+            verify,
+            KeyCheck::Never,
+            facts,
+        )
     }
 
     /// What an open of segment `name` that failed with `e` answers. Under
@@ -14135,7 +14192,7 @@ impl Seg {
         random: bool,
         advise_ord: bool,
         verify: bool,
-        verify_index: bool,
+        key_check: KeyCheck,
         facts: Option<(BlockedBloom, Tombs)>,
     ) -> Result<Seg> {
         let src = vault::map(dir.join(name)).map_err(|e| {
@@ -14152,7 +14209,8 @@ impl Seg {
             src,
             crate::blob::BlobOptions {
                 verify_checksums: verify,
-                verify_index,
+                verify_index: key_check != KeyCheck::Never,
+                verify_index_lazily: key_check == KeyCheck::AtFirstRead,
                 ..Default::default()
             },
         )
@@ -28732,6 +28790,11 @@ impl Entered<'_> {
         } else {
             r
         };
+        let r = if crate::blob::key_damage_seen() != 0 {
+            rd.key_damage_answer(r)
+        } else {
+            r
+        };
         rd.leave_looked();
         r
     }
@@ -33934,7 +33997,36 @@ impl Reader {
     /// holds none, absent or deleted.
     pub fn read_all<F: FnMut(&[u8])>(&self, key: &[u8], f: F) -> Result<u64> {
         let _entered = self.enter();
-        self.read_all_in::<F, false>(key, f)
+        let r = self.read_all_in::<F, false>(key, f);
+        // A piece of a key section a read verified as it touched it, failed
+        // somewhere in the process: this read's answer is the damage where
+        // it is this store's (`KeyCheck::AtFirstRead`).
+        if crate::blob::key_damage_seen() != 0 {
+            return self.key_damage_answer(r);
+        }
+        r
+    }
+
+    /// A read's answer where a piece of a key section has failed its word
+    /// at a read's first touch in this process (`blob::key_damage_seen`):
+    /// the damage, where a segment of the state this read holds is the one
+    /// that failed, and the answer as it was where none of them is. A failed
+    /// piece reads as bytes its section does not hold, so a read that met
+    /// it answered from the sources around it; and a piece that failed
+    /// stays failed, so every read of the store after it answers the damage
+    /// too, until the store is opened again.
+    #[cold]
+    #[inline(never)]
+    fn key_damage_answer<T>(&self, r: Result<T>) -> Result<T> {
+        for seg in self.state().segs.iter() {
+            if let Some(p) = seg.blob.0.key_damage() {
+                return Err(err(&format!(
+                    "segment {}: key index checksum mismatch in piece {p}",
+                    seg.name
+                )));
+            }
+        }
+        r
     }
 
     /// `read_all` for a store under a cipher, from the census's test at the
@@ -44976,7 +45068,7 @@ impl Db {
                     starts_random,
                     advise_ord,
                     opts.segment.checksums,
-                    opts.verify_at_open,
+                    opts.key_check,
                 )?,
             });
             // A partition the slot says nothing of may be one an older
@@ -45995,7 +46087,7 @@ impl Db {
     fn pending_whole(dir: &Path, opts: &Options, names: &[String]) -> Result<bool> {
         let mut whole = true;
         for name in names {
-            let seg = match Seg::open(dir, name, false, false, true, true) {
+            let seg = match Seg::open(dir, name, false, false, true, KeyCheck::AtOpen) {
                 Ok(seg) => seg,
                 // A segment a newer writer made, of flags this reader does
                 // not know: not a torn seal, and not this release's to
@@ -53075,6 +53167,7 @@ impl Db {
                 let mut plan =
                     zfile::BuildPlan::new(self.opts.zpages_min_bytes, self.opts.zpages_drop_behind);
                 plan.ahead = ZBUILD_AHEAD;
+                plan.verify_index = self.opts.key_check == KeyCheck::AtFirstRead;
                 plan.group_bytes = zpages::ZGROUP_BYTES;
                 plan.coding = self.opts.z_coding();
                 plan.raw_tails = self.opts.zpages_raw_tails;
@@ -62141,7 +62234,9 @@ impl Maint {
                 self.advice_random(),
                 self.opts.read_advice != ReadAdvice::Normal,
                 self.opts.segment.checksums,
-                false,
+                // Read as the old name's reader read it: checked as it is
+                // read where that reader's pieces were (`AtFirstRead`).
+                self.opts.key_check.linked(),
             )?;
             // What the old name's open found of its records goes with the
             // file: a partition the open found holding a record with no
@@ -66181,6 +66276,7 @@ impl Maint {
             self.opts.zpages_drop_behind && past,
         );
         plan.drop_output = !past;
+        plan.verify_index = self.opts.key_check == KeyCheck::AtFirstRead;
         plan.sync = plan.drop_output;
         (plan.stride_sparse, plan.stride_sparse_later) = self.z_sparse_now();
         plan.ahead = ZBUILD_AHEAD;
@@ -67141,6 +67237,7 @@ impl Maint {
             self.opts.zpages_min_bytes,
             self.opts.zpages_drop_behind && (!dormant || past),
         );
+        plan.verify_index = self.opts.key_check == KeyCheck::AtFirstRead;
         // A conversion's file goes the same way where the option says
         // (`Options::zpages_convert_drops_output`), and is asked back
         // where it is taken in: the pages a write leaves in the cache
@@ -68117,7 +68214,7 @@ impl Maint {
                 self.advice_random(),
                 self.opts.read_advice != ReadAdvice::Normal,
                 self.opts.segment.checksums,
-                true,
+                self.opts.key_check.landed(),
             )?;
             // The key sequence of the partition this output rewrote, where
             // the merge wrote it no key that partition did not hold and it
@@ -68663,7 +68760,7 @@ mod landing_facts {
         drop(seg);
         write_ord_unsynced(&dir, &name, &ord).unwrap();
         std::fs::rename(&tmp, dir.join(&name)).unwrap();
-        let walked = Seg::open(&dir, &name, false, false, true, true).unwrap();
+        let walked = Seg::open(&dir, &name, false, false, true, KeyCheck::AtOpen).unwrap();
         let handed = Seg::open_landed(&dir, &name, false, false, true, Some(facts)).unwrap();
         // The slot a read asks for by the table the open took is the one
         // the blob finds, for keys it holds and keys it does not: a hint

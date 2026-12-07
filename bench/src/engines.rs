@@ -1076,6 +1076,11 @@ pub struct Supdb {
     /// off): `supdb-indexzeropage`, and `supdb-heldindexzeropage` under
     /// the held log with no frames.
     indexzeropage: bool,
+    /// Each segment's key section verified at a piece's first read and not
+    /// at the open (`Options::key_check` at `KeyCheck::AtFirstRead`):
+    /// `supdb-keyfirstread`, the pair against `supdb` that prices the
+    /// open's check moved to the reads.
+    key_firstread: bool,
     /// A put of a value of the length it replaces overwritten in place
     /// (`Options::put_in_place`), under the held log with no frames, the
     /// block cache off and the upkeep the writer's: `supdb-heldinplace`,
@@ -1607,6 +1612,10 @@ struct Policy {
     /// (`Options::index_populated` off): `supdb-indexzeropage`,
     /// `supdb-heldindexzeropage`.
     indexzeropage: bool,
+    /// The key sections verified at a piece's first read
+    /// (`Options::key_check` at `KeyCheck::AtFirstRead`):
+    /// `supdb-keyfirstread`.
+    key_firstread: bool,
     /// Puts overwritten in place (`Options::put_in_place`):
     /// `supdb-heldinplace`.
     inplace: bool,
@@ -1760,6 +1769,7 @@ impl Default for Policy {
             holdcap: None,
             noframes: false,
             indexzeropage: false,
+            key_firstread: false,
             inplace: false,
             shared: false,
             sharedbig: false,
@@ -4434,6 +4444,7 @@ impl Supdb {
             holdcap,
             noframes,
             indexzeropage,
+            key_firstread,
             inplace,
             shared,
             sharedbig,
@@ -4738,6 +4749,11 @@ impl Supdb {
             wal_hold_bytes: holdcap.unwrap_or(supdb::Options::default().wal_hold_bytes),
             held_frames: !noframes,
             index_populated: !indexzeropage,
+            key_check: if key_firstread {
+                supdb::KeyCheck::AtFirstRead
+            } else {
+                supdb::Options::default().key_check
+            },
             put_in_place: inplace,
             shared_writers: shared,
             share_on_write: !noshare,
@@ -4797,7 +4813,7 @@ impl Supdb {
         );
         let db = if REOPEN.with(|r| r.get()) {
             if let Some(v) = REOPEN_VERIFY.with(|r| r.get()) {
-                opts.verify_at_open = v;
+                opts.key_check = v;
             }
             supdb::Db::open(path, opts)
         } else {
@@ -4928,6 +4944,7 @@ impl Supdb {
             holdcap,
             noframes,
             indexzeropage,
+            key_firstread,
             inplace,
             shared,
             sharedbig,
@@ -5594,6 +5611,9 @@ impl Engine for Supdb {
         }
         if self.indexzeropage {
             return "supdb-indexzeropage";
+        }
+        if self.key_firstread {
+            return "supdb-keyfirstread";
         }
         // Before the budget branch, which would name the policy the cache
         // arm whatever else it carries.
@@ -8456,6 +8476,7 @@ pub fn guarantee(arm: &str) -> Option<Guarantee> {
         | "supdb-noadvice"
         | "supdb-advicerandom"
         | "supdb-indexzeropage"
+        | "supdb-keyfirstread"
         | "supdb-nocache"
         | "supdb-dirkey"
         | "supdb-cipher"
@@ -8726,7 +8747,7 @@ thread_local! {
     static REOPEN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// Set by `reopen_with` beside `REOPEN`: the open's check of the key
     /// sections, where the reopen names one.
-    static REOPEN_VERIFY: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    static REOPEN_VERIFY: std::cell::Cell<Option<supdb::KeyCheck>> = const { std::cell::Cell::new(None) };
 }
 
 /// Open the store an arm left at `dir`, under the arm's own options: what
@@ -8739,15 +8760,15 @@ pub fn reopen(arm: &str, dir: &Path, map_gb: usize) -> Res<Box<dyn Engine>> {
     reopen_with(arm, dir, map_gb, None)
 }
 
-/// `reopen` with a supdb arm's check of its key sections at the open
-/// (`Options::verify_at_open`) set to `verify` where it is given, the
+/// `reopen` with a supdb arm's check of its key sections
+/// (`Options::key_check`) set to `verify` where it is given, the
 /// arm's other options as they are: the cold opens' pair (`run::cold_open`).
 /// A comparator has no such check, and is handed none.
 pub fn reopen_with(
     arm: &str,
     dir: &Path,
     map_gb: usize,
-    verify: Option<bool>,
+    verify: Option<supdb::KeyCheck>,
 ) -> Res<Box<dyn Engine>> {
     struct Reset;
     impl Drop for Reset {
@@ -8917,6 +8938,18 @@ pub fn open(arm: &str, dir: &Path, map_gb: usize) -> Res<Box<dyn Engine>> {
                     d,
                     Policy {
                         indexzeropage: true,
+                        ..Policy::default()
+                    },
+                )
+            },
+            dir,
+        )?,
+        "supdb-keyfirstread" => supdb_arm(
+            |d| {
+                Supdb::with_policy(
+                    d,
+                    Policy {
+                        key_firstread: true,
                         ..Policy::default()
                     },
                 )
