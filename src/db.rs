@@ -21705,6 +21705,7 @@ mod manifest_names {
         out.push("seg-00000001-0000000000000005.sup".to_string());
         out.push("par-00000001-0000000000000005-AB-.sup".to_string());
         out.push("par-00000001-0000000000000005-abc-.sup".to_string());
+        out.push("par-1-0000000000000005-ab-.sup".to_string());
         out.push("par-012345678-0000000000000005-ab-.sup".to_string());
         out.push("par-00000001-0000000000000005-ab-cd-ef.sup".to_string());
         out.push("pcs-1-2-3.sup".to_string());
@@ -22311,6 +22312,22 @@ mod store_format {
                 .map(|m| (m.version, m.format))
                 .collect::<Vec<_>>()
         );
+        assert_eq!(db.count(b"k00999").unwrap(), 1);
+        drop(db);
+        // The wide tables the open wrote, read back: the files they name
+        // are the files the narrow ones named, and the store reopens.
+        let rows = |ms: &[Manifest]| {
+            let mut v: Vec<String> = ms
+                .iter()
+                .flat_map(|m| m.extents.iter().map(|r| r.0.clone()))
+                .collect();
+            v.sort();
+            v.dedup();
+            v
+        };
+        let after = manifest_read_all(&d).unwrap().0;
+        assert_eq!(rows(&after), rows(&before), "the files the tables name");
+        let db = Db::open(&d, opts.clone()).expect("the store reopens");
         assert_eq!(db.count(b"k00999").unwrap(), 1);
         drop(db);
         let _ = std::fs::remove_dir_all(&d);
