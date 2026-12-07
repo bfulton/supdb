@@ -17423,7 +17423,7 @@ impl Readers {
         pager::debug_pinned(false);
         self.slots[slot]
             .epoch
-            .store(u64::MAX, AtomicOrdering::SeqCst);
+            .store(u64::MAX, AtomicOrdering::Release);
     }
 
     /// Whether a pin older than `below` stands that is no snapshot's,
@@ -27382,7 +27382,7 @@ impl<T> RetireList<T> {
     /// (`Readers::unpin_snapshot`), each the second access of its half of
     /// a store-buffering pair whose other half begins with the push.
     fn len_quiet(&self) -> usize {
-        self.len.load(AtomicOrdering::SeqCst)
+        self.len.load(AtomicOrdering::Relaxed)
     }
 
     /// `f` on every item, for `Reader::memory_census`: the list is taken
