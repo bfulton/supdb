@@ -7449,6 +7449,18 @@ pub(super) struct BuildPlan {
     /// name, which a store of files makes durable at the directory's next
     /// sync (`name_built`).
     pub rides: bool,
+    /// Where the file rides (`rides`), it is synced (`fdatasync`) once it
+    /// has its name all the same, on the build's own thread: its pages
+    /// reach the device by `sync_file_range`, which asks for no flush of
+    /// the device's write-back cache, and the next fsync anyone issues pays
+    /// that flush. The sync asks for that flush alone, and its error is the
+    /// file's: a build that drops its output read every writeback error as
+    /// it dropped each piece (`drop_written_range`), so a flush that fails
+    /// is one a crash may tear the file over, and a file a crash tore is a
+    /// file found on disk, checked page by page as its reads first touch it
+    /// and built again where a page is refused. A file that does not ride
+    /// is synced before its name whatever this says.
+    pub sync: bool,
     /// The store's test seams (`Options::zpages_inject`), of which a build
     /// reads the drops it is not to ask (`ZInject::skip_drops`).
     pub inject: Option<std::sync::Arc<ZInject>>,
@@ -7522,6 +7534,7 @@ impl BuildPlan {
             life: None,
             drop_output: false,
             rides: false,
+            sync: false,
             inject: None,
             stride: StrideAsk::No,
             stride_spans: None,
@@ -7966,14 +7979,25 @@ fn name_built(
     ) {
         let skip = || plan.drop_skipped();
         let cold: Option<&dyn Fn() -> bool> = plan.drop_output.then_some(&skip);
-        let d = super::vault::persist_form(dir, seg, form, !rides, cold).inspect_err(|_| {
-            let _ = super::vault::remove_file(out);
-        })?;
+        let d = super::vault::persist_form(dir, seg, form, !rides || plan.sync, cold).inspect_err(
+            |_| {
+                let _ = super::vault::remove_file(out);
+            },
+        )?;
         b.drops.add(d.asks, d.left);
     }
     // In a store kept in one file a manifest lists the form file only once
-    // a sync has covered it (`vault::ride`).
-    super::vault::ride(out);
+    // a sync has covered it: the build's own, where the plan asks for one,
+    // and otherwise the store's next (`vault::ride`).
+    if rides && plan.sync {
+        let t = std::time::Instant::now();
+        if let Ok(f) = super::vault::open(out) {
+            let _ = f.sync_data();
+        }
+        b.sync_us = (t.elapsed().as_micros() as u64).max(1);
+    } else {
+        super::vault::ride(out);
+    }
     Ok(Outcome::Built(b))
 }
 

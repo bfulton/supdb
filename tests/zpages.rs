@@ -10475,8 +10475,19 @@ fn builds_ahead_at_landing_start_past_the_percent_and_only_from_resident_records
                 c.ahead_cold,
                 c.build_synced
             ),
-            (0, 0, 0, 0, c.builds),
-            "{what}: dormant, none cold, and each file synced before its name: {c:?}"
+            (
+                0,
+                0,
+                0,
+                0,
+                if common::one_file_switch() {
+                    0
+                } else {
+                    c.builds
+                }
+            ),
+            "{what}: dormant, none cold, and each file synced before its name, or kept \
+             dirty where it rides the data file's sync: {c:?}"
         );
         let page = 4096usize;
         let (mut cached, mut pages) = (0usize, 0usize);
@@ -18434,9 +18445,15 @@ fn the_controller_converts_a_partition_between_the_block_and_the_stride_forms() 
             "{what}: {c:?}"
         );
         // Every file synced by its build before its name, the
-        // conversion's among them.
+        // conversion's among them; where the files ride the data file's
+        // sync, the conversion's alone.
         assert_eq!(
-            c.build_synced, c.builds,
+            c.build_synced,
+            if common::one_file_switch() {
+                1
+            } else {
+                c.builds
+            },
             "{what}: every build's file synced: {c:?}"
         );
         let before = c.stride_reads;
@@ -18495,7 +18512,14 @@ fn the_controller_converts_a_partition_between_the_block_and_the_stride_forms() 
         let c = db.zpage_counts();
         assert_eq!(
             (c.build_starts, c.build_synced),
-            (asked + 1, c.builds),
+            (
+                asked + 1,
+                if common::one_file_switch() {
+                    2
+                } else {
+                    c.builds
+                }
+            ),
             "{what}: the way back a build: {c:?}"
         );
         check(&r, &model, &keys, &format!("{what}: after"));

@@ -870,10 +870,18 @@ fn a_failed_sync_of_a_run_is_kept_and_the_store_reopens_to_what_returned() {
 /// device"): of its segment or of the directory after its landing.
 #[test]
 fn a_failed_sync_of_a_seal_is_kept_and_the_store_reopens_to_what_returned() {
-    every_failed("fail-seal", base(), 24, Kept::Flushes, |w, p| {
-        w == "fsync"
-            && (named(p, "seal-") || named(p, "pcs-") || named(p, "seg-") || named(p, "par-"))
-    });
+    // A store of files: kept in one file, a seal's segment is no file of
+    // its own to fail the sync of.
+    every_failed(
+        "fail-seal",
+        common::files(base()),
+        24,
+        Kept::Flushes,
+        |w, p| {
+            w == "fsync"
+                && (named(p, "seal-") || named(p, "pcs-") || named(p, "seg-") || named(p, "par-"))
+        },
+    );
 }
 
 /// The syncs an open makes, by the layer's count at the libc call: the
@@ -1084,10 +1092,11 @@ fn every_step_past_a_kill_reopens_to_what_was_acknowledged() {
 /// the cut finds the names it adopted lost.
 #[test]
 fn the_opens_directory_sync_holds_what_it_adopted() {
-    let pending = Options {
+    // A store of files: one kept in one file refuses the pending names.
+    let pending = common::files(Options {
         manifest_pending: true,
         ..every(u32::MAX)
-    };
+    });
     let fails = every_step_past_a_kill("kill-pending", pending.clone(), 12, false);
     assert!(fails.is_empty(), "{}", fails.join("\n"));
     let fails = every_step_past_a_kill("kill-pending-nodir", pending, 12, true);

@@ -3366,11 +3366,12 @@ fn damage_a_header_names_is_refused_before_a_run_standing_is_taken() {
 /// every file as found. Its copy with the log whole opens and sweeps it.
 #[test]
 fn a_refusal_of_the_log_leaves_an_orphan_where_it_lay() {
-    let opts = Options {
+    // A store of files, whose orphan is a file of the directory's own.
+    let opts = common::files(Options {
         sync: SyncPolicy::Always,
         seal_bytes: 1 << 20,
         ..common::options()
-    };
+    });
     let d = dir("refused-orphan");
     let mut db = Db::create(&d, opts.clone()).unwrap();
     logged_batch(&mut db, 0);
