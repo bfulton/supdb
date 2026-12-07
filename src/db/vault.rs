@@ -7740,4 +7740,37 @@ pub(crate) mod tests {
         assert!(vmclock_page(&d.join("none")).is_none(), "no page");
         let _ = std::fs::remove_dir_all(&d);
     }
+
+    /// A wrap under the store's key draws a salt of its own and is sealed
+    /// under the key derived from it, not under the store's key itself:
+    /// two wraps of one key share no salt, neither opens under the store's
+    /// own key as v0.1.0 sealed its wraps, and each opens as itself. So
+    /// does a slot.
+    #[test]
+    fn a_wrap_draws_a_salt_of_its_own_and_is_sealed_under_its_derived_key() {
+        let real = dir("salted");
+        let held = Vault::create(&real, &cipher(1)).unwrap();
+        let v = held.vault();
+        let key = Key::draw().unwrap();
+        let (a, b) = (v.wrap(b"of", &key).unwrap(), v.wrap(b"of", &key).unwrap());
+        assert_eq!(a.bytes().len(), WRAPPED);
+        assert_ne!(a.bytes()[..SALT], b.bytes()[..SALT], "two wraps, one salt");
+        for w in [a, b] {
+            let back = v.unwrap(b"of", w.bytes()).unwrap().expect("a wrap opens");
+            assert_eq!(back.bytes(), key.bytes());
+            assert!(
+                unseal_key(v.store_v2().unwrap(), b"of", &w.bytes()[SALT..]).is_none(),
+                "a wrap sealed under the store's key itself"
+            );
+            assert!(v.unwrap(b"another", w.bytes()).unwrap().is_none());
+        }
+        let slot = v.seal_store(b"slot", b"a slot's bytes").unwrap();
+        assert!(unseal(v.store_v2().unwrap(), b"slot", &slot[SALT..]).is_none());
+        assert_eq!(
+            v.unseal_store(b"slot", &slot).unwrap().unwrap().0,
+            b"a slot's bytes"
+        );
+        drop(held);
+        let _ = std::fs::remove_dir_all(&real);
+    }
 }

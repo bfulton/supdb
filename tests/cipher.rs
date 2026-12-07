@@ -4544,7 +4544,12 @@ fn a_store_behind_the_mark_or_another_store_is_refused() {
         drop(Db::open(&dir, opts(cipher(51).expect(mark))).unwrap());
         restore(&dir, &early);
         marker_as_v2(&dir, &Gcm::new(&[51; 32]));
+        let before = snapshot(&dir);
         assert!(Db::open(&dir, opts(cipher(51).expect(mark))).is_err());
+        assert!(
+            snapshot(&dir) == before,
+            "{policy:?}: a refused open of v0.1.0's marker wrote it anew"
+        );
         let _ = std::fs::remove_dir_all(&other);
         let _ = std::fs::remove_dir_all(&dir);
     }
