@@ -3949,13 +3949,27 @@ impl Blob<crate::bytes::MmapBytes> {
         // Opened unverified, then the pieces its parse read verified and
         // the source swapped for the checked one: `open_with` stays the one
         // open, whose callers are what they were.
-        let blob = Blob::open_with(
+        Blob::open_with(
             src,
             BlobOptions {
                 verify_index: false,
                 ..opts
             },
-        )?;
+        )?
+        .checked_as_read(opts)
+    }
+
+    /// `open_checked_as_read` after the open: a reader opened with its key
+    /// section unverified, its source swapped for the checked one and the
+    /// pieces its open's parse read verified, where `opts` asks for the
+    /// section verified; handed back as it came where it does not, or the
+    /// section has no row.
+    #[doc(hidden)]
+    pub fn checked_as_read(
+        self,
+        opts: BlobOptions,
+    ) -> Result<(Self, Option<std::sync::Arc<flatindex::PieceChecks>>)> {
+        let blob = self;
         let (off, len, idx) = match &blob.index {
             Index::Flat { key, idx } if idx.crc_off != 0 && opts.verify_index => {
                 (key.off(), key.len(), idx)

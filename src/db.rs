@@ -14282,20 +14282,19 @@ impl Seg {
         let file_len = crate::bytes::Bytes::len(&src);
         // What the open leaves to the segment's reads, where it leaves
         // anything (`KeyCheck::AtFirstRead`, `SegLazy`).
+        let mut blob = Blob::open_with(
+            src,
+            crate::blob::BlobOptions {
+                verify_checksums: verify,
+                verify_index: key_check == KeyCheck::AtOpen,
+                ..Default::default()
+            },
+        )
+        .map_err(|e| Seg::refused(dir, name, e))?;
         let mut lazy: Option<Box<SegLazy>> = None;
-        let blob = if key_check == KeyCheck::AtFirstRead {
-            Seg::open_lazily(dir, name, src, verify, &mut lazy)?
-        } else {
-            Blob::open_with(
-                src,
-                crate::blob::BlobOptions {
-                    verify_checksums: verify,
-                    verify_index: key_check == KeyCheck::AtOpen,
-                    ..Default::default()
-                },
-            )
-            .map_err(|e| Seg::refused(dir, name, e))?
-        };
+        if key_check == KeyCheck::AtFirstRead {
+            blob = Seg::open_lazily(dir, name, blob, verify, &mut lazy)?;
+        }
         if random {
             blob.advise_random();
         } else {
@@ -14530,8 +14529,8 @@ impl Seg {
         // it whole for both, and a store's indexes are a byte in nine of its
         // segments. A store under a cipher reads its index by the piece and
         // takes no checksum of it, so its open reads none of it already.
-        if let Some(l) = lazy.as_deref_mut() {
-            if let Some(ord) = Seg::open_ord_deferred(dir, name, oname, blob, l) {
+        if lazy.is_some() {
+            if let Some(ord) = Seg::open_ord_deferred(dir, name, oname, blob, lazy) {
                 return Ok((ord, false));
             }
         }
@@ -14591,26 +14590,24 @@ impl Seg {
         }
     }
 
-    /// The segment's reader where its open leaves its key section's pieces
-    /// to their first reads (`KeyCheck::AtFirstRead`,
-    /// `Blob::open_checked_as_read`), and `lazy` made to keep the checks.
-    /// Out of line of an open that checks at the open.
+    /// The segment's reader, opened unverified, made one that leaves its key
+    /// section's pieces to their first reads (`KeyCheck::AtFirstRead`,
+    /// `Blob::checked_as_read`), and `lazy` made to keep the checks. Out of
+    /// line of an open that checks at the open.
     #[inline(never)]
     fn open_lazily(
         dir: &Path,
         name: &str,
-        src: MmapBytes,
+        blob: Blob<MmapBytes>,
         verify: bool,
         lazy: &mut Option<Box<SegLazy>>,
     ) -> Result<Blob<MmapBytes>> {
-        let (blob, keys) = Blob::open_checked_as_read(
-            src,
-            crate::blob::BlobOptions {
+        let (blob, keys) = blob
+            .checked_as_read(crate::blob::BlobOptions {
                 verify_checksums: verify,
                 ..Default::default()
-            },
-        )
-        .map_err(|e| Seg::refused(dir, name, e))?;
+            })
+            .map_err(|e| Seg::refused(dir, name, e))?;
         *lazy = Some(Box::new(SegLazy {
             keys,
             ord: None,
@@ -14633,8 +14630,9 @@ impl Seg {
         name: &str,
         oname: &str,
         blob: &Blob<MmapBytes>,
-        lazy: &mut SegLazy,
+        lazy: &mut Option<Box<SegLazy>>,
     ) -> Option<crate::ordindex::OrdIndex> {
+        let lazy = lazy.as_deref_mut()?;
         lazy.keys.as_ref()?;
         let (ord, check) = crate::ordindex::OrdIndex::open_deferred(
             &dir.join(oname),
