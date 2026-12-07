@@ -631,10 +631,10 @@ fn write_marker(dir: &Path, cipher: &StoreCipher, store_id: &[u8; 16], key: &Key
     {
         let mut f = OsFile::create(&tmp)?;
         f.write_all(&bytes)?;
-        f.sync_all().map_err(sync_failed)?;
+        f.sync_all()?;
     }
     std::fs::rename(&tmp, dir.join(MARKER))?;
-    OsFile::open(dir)?.sync_all().map_err(sync_failed)
+    OsFile::open(dir)?.sync_all()
 }
 
 /// A store opened with no cipher: refused where the directory is under
@@ -6917,5 +6917,60 @@ pub(crate) mod tests {
             "the child drew no prefix of its own"
         );
         assert_eq!(theirs[8..], 0u32.to_le_bytes());
+    }
+}
+
+/// Every sync and barrier this module makes answers its failure marked
+/// (`SyncFailed`), of the failure's kind, so that whoever hears it keeps it
+/// (`Db::lost`): held to a file whose fsync fails at each, `/dev/null`,
+/// whose fsync and fdatasync answer `EINVAL` as a device's error would
+/// answer `EIO`. And a rewording keeps the mark, and gives none to an
+/// error that had none (`context`).
+#[cfg(all(test, target_os = "linux"))]
+mod sync_marks {
+    use super::*;
+
+    fn marked(r: Result<()>, what: &str) {
+        let e = r.expect_err(what);
+        assert!(is_sync_failure(&e), "{what}: answered unmarked: {e}");
+        assert_eq!(
+            e.kind(),
+            ErrorKind::InvalidInput,
+            "{what}: of its kind: {e}"
+        );
+    }
+
+    #[test]
+    fn every_sync_answers_its_failure_marked() {
+        let null = Path::new("/dev/null");
+        let f = open(null).unwrap();
+        marked(f.sync_data(), "File::sync_data");
+        marked(f.sync_data_at(null), "File::sync_data_at");
+        marked(f.sync_all(), "File::sync_all");
+        marked(f.plain().sync_data(), "Plain::sync_data");
+        marked(f.plain().sync_data_at(null, 0), "Plain::sync_data_at");
+        marked(sync_slot(&f, null, None), "sync_slot");
+        marked(sync_file(null), "sync_file");
+        marked(sync_dir(null), "sync_dir");
+        marked(watch(null).unwrap().sync_data(), "Watch::sync_data");
+        marked(hold_dir(null).unwrap().sync(), "HeldDir::sync");
+    }
+
+    #[test]
+    fn a_reworded_failed_sync_keeps_its_mark_and_kind() {
+        let e = context(
+            sync_failed(Error::from(ErrorKind::StorageFull)),
+            "compact finish",
+        );
+        assert!(is_sync_failure(&e), "{e}");
+        assert_eq!(e.kind(), ErrorKind::StorageFull);
+        assert!(e.to_string().starts_with("compact finish: "), "{e}");
+        let again = sync_failed(e);
+        assert!(is_sync_failure(&again), "marked once, and still");
+        let plain = context(Error::from(ErrorKind::StorageFull), "compact finish");
+        assert!(
+            !is_sync_failure(&plain),
+            "a write's failure is not a sync's: {plain}"
+        );
     }
 }

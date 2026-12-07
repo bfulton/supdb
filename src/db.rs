@@ -27408,12 +27408,10 @@ impl Shared {
     }
 
     /// `e` kept for the writer's next commit, unless an error is waiting.
+    /// A failed sync or barrier is kept before it comes here, never left
+    /// to be answered once: the segment work's (`Maint::post`) and the
+    /// writer's (`Db::owe`, through `Db::heard`).
     fn put_maint_err(&self, e: std::io::Error) {
-        // A failed sync or barrier, whoever met it, is kept, never
-        // answered once (`Db::lost`).
-        if vault::is_sync_failure(&e) {
-            return self.wedge(KEPT_SYNC, &e);
-        }
         let p = Box::into_raw(Box::new(e));
         if self
             .maint_err
@@ -43271,15 +43269,13 @@ impl Db {
     }
 
     /// An error the writer met on its way to the segment work's answer, or
-    /// in it: a failed sync or barrier is kept by the segment work, which
-    /// stops its queue (`Shared::put_maint_err`), and once the queue has
-    /// stopped every error is the kept failure (`Db::keep_wedged`).
+    /// in it: once the queue has stopped, the kept failure
+    /// (`Db::keep_wedged`), whatever the error. A failed sync or barrier
+    /// the work met stopped the queue where it was met, before the work
+    /// answered (`Maint::post`, `Db::with_maint`).
     #[cold]
     #[inline(never)]
     fn heard(&mut self, e: std::io::Error) -> std::io::Error {
-        if vault::is_sync_failure(&e) && !self.shared.seal_wedged.load(AtomicOrdering::Acquire) {
-            self.shared.wedge(KEPT_SYNC, &e);
-        }
         if self.shared.seal_wedged.load(AtomicOrdering::Acquire) {
             return self.keep_wedged();
         }
@@ -47141,10 +47137,7 @@ impl Db {
     #[inline(never)]
     fn owe(&mut self, e: std::io::Error) {
         if self.lost.is_none() {
-            let e = self.heard(e);
-            if self.lost.is_none() {
-                self.shared.put_maint_err(e);
-            }
+            self.shared.put_maint_err(e);
         }
     }
 
@@ -49357,13 +49350,12 @@ impl Db {
     /// store is reopened, which waits for nothing.
     pub fn settle(&mut self) -> Result<()> {
         let _op = self.op();
-        // The kept failure first (`Db::lost`): the writer's own, or the
-        // segment work's that it has not yet looked at.
+        // The writer's kept failure first (`Db::lost`); the segment
+        // work's, which the writer may not yet have looked at, is the
+        // first answer of its join below (`Maint::join_seal`), kept as it
+        // comes back (`Db::heard`).
         if let Some(l) = &self.lost {
             return Err(kept_copy(l));
-        }
-        if self.shared.seal_wedged.load(AtomicOrdering::Acquire) {
-            return Err(self.keep_wedged());
         }
         // The upkeep first: every join after it touches the writer's
         // upkeep, and a touch takes it back from the thread untouched.
@@ -51615,12 +51607,20 @@ impl Db {
     /// `f` run on the store's segment work, inline: the state the writer's
     /// operation holds moved to whatever `f` published, as the writer's
     /// own publishes move it.
-    fn with_maint<T>(&mut self, f: impl FnOnce(&mut Maint) -> T) -> T {
+    ///
+    /// A failed sync or barrier `f` met is kept there, before the writer
+    /// drives the work again (`Maint::post`, on its own thread).
+    fn with_maint<T>(&mut self, f: impl FnOnce(&mut Maint) -> Result<T>) -> Result<T> {
         let MaintHome::Here(m) = &mut self.maint else {
             unreachable!("the segment work is inline where the writer drives it")
         };
         let op = m.op();
         let out = f(m);
+        if let Err(e) = &out {
+            if vault::is_sync_failure(e) {
+                m.stop_seals_as(KEPT_SYNC, e);
+            }
+        }
         drop(op);
         if !self.r.held.load(AtomicOrdering::Relaxed).is_null() {
             let p = self.shared.state.load(AtomicOrdering::Acquire);
@@ -59971,7 +59971,8 @@ impl Maint {
             MaintJob::Ask(ask, reply) => {
                 let out = self.answer(ask);
                 // A failed sync or barrier kept here, before this thread
-                // writes anything more (`post`).
+                // writes anything more or the writer reads the answer
+                // (`post`).
                 if let Err(e) = &out {
                     if vault::is_sync_failure(e) {
                         self.stop_seals_as(KEPT_SYNC, e);
@@ -60354,9 +60355,7 @@ impl Maint {
     /// for the writer's word (`SealJob::awaits_writer`), its segments live
     /// only once its readable landing has held this window shut.
     fn seal_between_phases(&self) -> bool {
-        self.sealing.front().is_some_and(|s| s.landed)
-            || self.seals_stopped
-            || self.shared.seal_wedged.load(AtomicOrdering::Acquire)
+        self.sealing.front().is_some_and(|s| s.landed) || self.seals_stopped
     }
 
     /// Partition a store that has pieces and no partition; see
@@ -61071,9 +61070,7 @@ impl Maint {
                 self.slot_sync_due.is_none(),
                 "a pending landing over a slot owed its fdatasync"
             );
-            let (slot, _) = self
-                .write_slot(to, covered, &live, names)
-                .map_err(|e| self.slot_failed(e))?;
+            let (slot, _) = self.write_slot(to, covered, &live, names)?;
             let dir = self.dir_held.try_clone()?;
             if self.sync_helper.is_none() {
                 self.sync_helper = Some(SyncHelper::spawn()?);
@@ -61084,9 +61081,9 @@ impl Maint {
                     .shared
                     .fail_slot_sync
                     .swap(false, AtomicOrdering::AcqRel);
-            if let Err(e) = helper.start(slot, dir, fail) {
-                return Err(self.slot_failed(e));
-            }
+            // A helper that cannot take the job has written nothing: the
+            // seal's step fails, which its caller keeps (`stop_seals`).
+            helper.start(slot, dir, fail)?;
             Some(to)
         } else {
             None
@@ -62279,9 +62276,7 @@ impl Maint {
         let to = self.slot.next();
         self.watch_slot(to, self.manifest_seq, true);
         let live = self.live_names();
-        let (f, _) = self
-            .write_slot(to, self.covered_seq, &live, &[])
-            .map_err(|e| self.slot_failed(e))?;
+        let (f, _) = self.write_slot(to, self.covered_seq, &live, &[])?;
         if self.shared.seal_hold.load(AtomicOrdering::Relaxed) & SEAL_HOLD_OWED_SLOT != 0 {
             self.shared
                 .owed_slots_held
@@ -62355,7 +62350,7 @@ impl Maint {
                     |n| n.checked_sub(1),
                 );
             }
-            self.sync_slot(&f).map_err(|e| self.slot_failed(e))?;
+            self.sync_slot(&f)?;
             // The owed slot is the one the last durable publish did not
             // write, of the sequence last written (`slot_sync_due`).
             let slot = self.slot.next();
@@ -62407,7 +62402,8 @@ impl Maint {
             names,
             pending,
             tear,
-        )?;
+        )
+        .map_err(|e| self.slot_failed(e))?;
         Ok((f, owed))
     }
 
@@ -62438,17 +62434,16 @@ impl Maint {
 
     /// A slot's file fdatasynced: what a publish's own sync and a drain's
     /// owed one call, so a test can fail either (`Db::fail_next_slot_sync`).
-    fn sync_slot(&self, f: &vault::File) -> Result<()> {
+    fn sync_slot(&mut self, f: &vault::File) -> Result<()> {
         if self.shared.fail_slot_sync.load(AtomicOrdering::Relaxed)
             && self
                 .shared
                 .fail_slot_sync
                 .swap(false, AtomicOrdering::AcqRel)
         {
-            return Err(err("a test failed this manifest slot's fdatasync"));
+            return Err(self.slot_failed(err("a test failed this manifest slot's fdatasync")));
         }
-        f.plain().sync_data()?;
-        Ok(())
+        f.plain().sync_data().map_err(|e| self.slot_failed(e))
     }
 
     /// A test's: the slot watch told of the write of `seq` into `slot`.
@@ -62601,10 +62596,8 @@ impl Maint {
         let live = self.live_names();
         // A slot owed its sync is superseded by this one, and what
         // waited behind it retires once this one is durable.
-        let (f, owed) = self
-            .write_slot(to, self.covered_seq, &live, &[])
-            .map_err(|e| self.slot_failed(e))?;
-        self.sync_slot(&f).map_err(|e| self.slot_failed(e))?;
+        let (f, owed) = self.write_slot(to, self.covered_seq, &live, &[])?;
+        self.sync_slot(&f)?;
         self.slot.landed(to);
         self.slot_unsynced = false;
         self.slot_synced(to, self.manifest_seq);
@@ -73850,7 +73843,11 @@ mod one_file_marks {
         let one = vault::one_under(&d).expect("the store's table");
         let heard = p.one.heard();
         one.fail_next_sync(false);
-        one.sync().expect_err("premise: the table's sync failed");
+        let failed = one.sync().expect_err("premise: the table's sync failed");
+        assert!(
+            vault::is_sync_failure(&failed),
+            "the table's failed sync answers marked: {failed}"
+        );
         assert_eq!(
             p.one.heard(),
             heard,
@@ -73881,8 +73878,8 @@ mod one_file_marks {
             let e = r.expect_err(what);
             assert!(
                 e.to_string().contains(KEPT_PREFIX)
-                    && e.to_string().contains("compact finish")
-                    && e.to_string().contains("fdatasync failed"),
+                    && e.to_string().contains(KEPT_SYNC)
+                    && e.to_string().contains("compact finish"),
                 "{what} answers the merge's kept failure: {e}"
             );
         }

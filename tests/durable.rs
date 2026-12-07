@@ -7647,8 +7647,18 @@ fn sy_barrier_then_seal(pending: bool) {
     }
     // A seal's step either way: its directory fsync, or under the pending
     // shape the sync of the slot that names its segments pending, whose
-    // directory the sync helper fsyncs.
-    kept_for(flushed, "through another description", "the flush");
+    // directory the sync helper fsyncs, which a slot's words say.
+    kept_for(
+        flushed,
+        if pending {
+            "a manifest slot failed to be written and synced: a sync of this directory \
+             failed through another description"
+        } else {
+            "a seal failed to make its segments durable: a sync of this directory failed \
+             through another description"
+        },
+        "the flush",
+    );
     let db = Db::open(&d, opts).expect("the store opens after the power cut");
     ss_check(&db, &model, "reopened after the power cut");
     drop(db);
@@ -8519,6 +8529,41 @@ fn a_store_keeps_the_first_of_two_failures() {
         );
     }
     ss_check(&db, &model, "after both failures");
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// The log's failed fdatasync is kept (`Db::lost`) where nothing of the
+/// segment work failed: the seal queue goes on, and every commit, `sync`,
+/// `flush` and `settle` answers the log's failure all the same, of its
+/// kind, until the store is reopened -- a settle among them, which once
+/// waited for what was in flight and answered `Ok`.
+#[test]
+fn a_settle_after_the_logs_failed_sync_answers_it() {
+    let d = dir("dur-ss-settle-lost");
+    let mut model = SsModel::new();
+    let mut db = Db::create(&d, base()).unwrap();
+    for k in (0..3000u32).rev() {
+        ss_put(&mut db, &mut model, &ss_key(k), "v");
+    }
+    db.commit().unwrap();
+    db.fail_next_wal_sync();
+    ss_put(&mut db, &mut model.clone(), &ss_between(1500, 1), "lost");
+    let first = "injected: the log's fdatasync failed";
+    kept_for(db.commit(), first, "the commit whose sync failed");
+    assert!(!db.seals_wedged(), "premise: no seal failed");
+    for (what, r) in [
+        ("a settle", db.settle()),
+        ("a commit", db.commit()),
+        ("a sync", db.sync()),
+        ("a flush", db.flush()),
+        ("a settle after", db.settle()),
+    ] {
+        let e = r.expect_err(what);
+        assert_eq!(e.kind(), std::io::ErrorKind::StorageFull, "{what}: {e}");
+        kept_for(Err(e), first, what);
+    }
+    ss_check(&db, &model, "after the failure");
     drop(db);
     let _ = std::fs::remove_dir_all(&d);
 }
