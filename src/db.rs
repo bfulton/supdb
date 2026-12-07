@@ -25797,12 +25797,6 @@ struct State {
     /// the segment set: what the seal is sized against, so the cadence
     /// does not move when the record format changes the file's density.
     data_bytes: u64,
-    /// The seal's threshold as the partitions stand, before the share of
-    /// the store a live table may take (`Db::seal_base_of`): made at the
-    /// first commit that asks over this set of partitions and read by the
-    /// rest, where every commit computed it; zero until then, which no
-    /// threshold is (`SEAL_CAP_FLOOR` at least).
-    seal_base: AtomicUsize,
     /// Whether every level-0 piece is aligned to a partition -- its fence
     /// one partition's -- so a read finds the pieces over its key by
     /// binary search instead of a walk over all of them; see
@@ -26680,6 +26674,14 @@ struct Shared {
     /// tables may take before a freeze waits for a landing, more than any
     /// tables hold where nothing bounds them but the count.
     frozen_bytes: u64,
+    /// The seal's divisor and top as the open made them
+    /// (`Reader::seal_threshold`): `DATA_PER_FILE.0` times `4 *
+    /// l0_trigger`, which the data's bytes times `DATA_PER_FILE.1` is
+    /// divided by for the growth, and a sixth of the frozen tables' bytes
+    /// (`TABLES_AT_THE_FLOORS` at twice their capacity), never under
+    /// `SEAL_CAP_FLOOR`. Made once, so a commit's threshold divides once.
+    seal_div: u64,
+    seal_top: usize,
     /// The block cache's automatic budget as resolved at open
     /// (`Options::scan_cache_auto`), zero for none.
     auto_cache_bytes: usize,
@@ -32353,14 +32355,25 @@ impl Reader {
     fn threshold_for(&self, idle: bool) -> usize {
         let _e = self.enter();
         let st = self.state();
-        let base = match st.seal_base.load(AtomicOrdering::Relaxed) {
-            0 => {
-                let b = Db::seal_base_of(&self.opts, self.shared.frozen_bytes, st.data_bytes);
-                st.seal_base.store(b, AtomicOrdering::Relaxed);
-                b
-            }
-            b => b,
-        };
+        // The store's size over `4 * l0_trigger`, through the divisor the
+        // open made of the two (`Shared::seal_div`).
+        let grown = st.data_bytes.saturating_mul(DATA_PER_FILE.1) / self.shared.seal_div;
+        let base = self
+            .opts
+            .seal_bytes
+            .max(usize::try_from(grown).unwrap_or(usize::MAX));
+        // The seal, its floor among it, is held to the frozen tables'
+        // bytes (`Options::frozen_bytes`), an eighth of the budget by
+        // default: the tables that stand whatever the bound -- the live
+        // one, the one frozen and the one kept for the upkeep's look, each
+        // counted at twice its capacity as the frozen tables are -- fit
+        // them, down to `SEAL_CAP_FLOOR`. At thirty million keys under
+        // 332 MiB the grown seal was 304 MB and the shuffled load went
+        // over the bound; with the growth alone held to an eighth of the
+        // budget, 43.5 MB there, those three tables stood at 98 MB of
+        // arena blocks in the lag sweep's bursts, beside the form files'
+        // resident parts, and the bound killed the process there.
+        let base = base.min(self.shared.seal_top);
         if idle {
             return base;
         }
@@ -43860,7 +43873,6 @@ impl Db {
         let mean_key_bytes = 0;
         let store_bytes = 0;
         let data_bytes = 0;
-        let seal_base = AtomicUsize::new(0);
         let l0_aligned = false;
         let segs_tombs = false;
         let segs_bare = false;
@@ -43889,7 +43901,6 @@ impl Db {
             mean_key_bytes,
             store_bytes,
             data_bytes,
-            seal_base,
             l0_aligned,
             parts,
             piece_runs,
@@ -43899,6 +43910,7 @@ impl Db {
             parts_scan,
             layout,
         };
+        let frozen_bytes = Db::resolve_frozen_bytes(&opts);
         let shared = std::sync::Arc::new(Shared {
             state: AtomicPtr::new(Box::into_raw(Box::new(state))),
             pager: held.as_ref().map(|h| h.vault().pager().clone()),
@@ -44056,7 +44068,9 @@ impl Db {
             upkeep: Lend::default(),
             upkeep_lives: AtomicU64::new(u64::MAX),
             keep_bytes: Db::resolve_keep_bytes(&opts),
-            frozen_bytes: Db::resolve_frozen_bytes(&opts),
+            frozen_bytes,
+            seal_div: Db::seal_div_of(&opts),
+            seal_top: Db::seal_top_of(frozen_bytes),
             auto_cache_bytes: Db::resolve_auto_cache(&opts),
             tables_bytes: Default::default(),
             tables_refusals: AtomicU64::new(0),
@@ -45321,7 +45335,6 @@ impl Db {
         let mean_key_bytes = Db::mean_key_bytes_of(&segs);
         let store_bytes = Db::store_bytes_of(dir, &segs);
         let data_bytes = Db::data_bytes_of(&segs);
-        let seal_base = AtomicUsize::new(0);
         let segs_tombs = segs.iter().any(|s| s.tombs);
         let segs_bare = segs.iter().any(|s| s.level > 0 && s.bare);
         let parts_scan = !segs_bare && segs.first().is_some_and(|s| s.level > 0);
@@ -45355,7 +45368,6 @@ impl Db {
             mean_key_bytes,
             store_bytes,
             data_bytes,
-            seal_base,
             l0_aligned,
             parts,
             piece_runs,
@@ -45365,6 +45377,7 @@ impl Db {
             parts_scan,
             layout,
         };
+        let frozen_bytes = Db::resolve_frozen_bytes(&opts);
         let shared = std::sync::Arc::new(Shared {
             state: AtomicPtr::new(Box::into_raw(Box::new(state))),
             pager: held.as_ref().map(|h| h.vault().pager().clone()),
@@ -45522,7 +45535,9 @@ impl Db {
             upkeep: Lend::default(),
             upkeep_lives: AtomicU64::new(u64::MAX),
             keep_bytes: Db::resolve_keep_bytes(&opts),
-            frozen_bytes: Db::resolve_frozen_bytes(&opts),
+            frozen_bytes,
+            seal_div: Db::seal_div_of(&opts),
+            seal_top: Db::seal_top_of(frozen_bytes),
             auto_cache_bytes: Db::resolve_auto_cache(&opts),
             tables_bytes: Default::default(),
             tables_refusals: AtomicU64::new(0),
@@ -48839,7 +48854,6 @@ impl Db {
             mean_key_bytes: cur.mean_key_bytes,
             store_bytes: cur.store_bytes,
             data_bytes: cur.data_bytes,
-            seal_base: AtomicUsize::new(cur.seal_base.load(AtomicOrdering::Relaxed)),
             l0_aligned: cur.l0_aligned,
             parts: cur.parts,
             piece_runs: cur.piece_runs.clone(),
@@ -50262,7 +50276,6 @@ impl Db {
             mean_key_bytes: cur.mean_key_bytes,
             store_bytes: cur.store_bytes,
             data_bytes: cur.data_bytes,
-            seal_base: AtomicUsize::new(cur.seal_base.load(AtomicOrdering::Relaxed)),
             l0_aligned: cur.l0_aligned,
             parts: cur.parts,
             piece_runs: cur.piece_runs.clone(),
@@ -50367,32 +50380,16 @@ impl Db {
         Db::frozen_bytes_of(opts.frozen_bytes, zfile::read_budget().map(|b| b.limit))
     }
 
-    /// The seal's threshold over partitions of `data_bytes` keys and
-    /// values, before the share of the store a live table may take
-    /// (`Reader::seal_threshold`): `seal_bytes` and the growth with the
-    /// store, its size over `4 * l0_trigger`, the larger, and held so that
-    /// the tables that stand whatever the frozen tables' bytes say -- the
-    /// live one, the one frozen and the one kept for the upkeep's look,
-    /// each counted at twice its capacity as the frozen tables are -- fit
-    /// `frozen_bytes`, down to `SEAL_CAP_FLOOR`. At thirty million keys
-    /// under 332 MiB the grown seal was 304 MB and the shuffled load went
-    /// over the bound; with the growth alone held to an eighth of the
-    /// budget, 43.5 MB there, those three tables stood at 98 MB of arena
-    /// blocks in the lag sweep's bursts, beside the form files' resident
-    /// parts, and the bound killed the process there. Made once a set of
-    /// partitions (`State::seal_base`).
-    fn seal_base_of(opts: &Options, frozen_bytes: u64, data_bytes: u64) -> usize {
-        let sized = data_bytes.saturating_mul(DATA_PER_FILE.1) / DATA_PER_FILE.0;
-        let grown = sized / opts.l0_trigger.max(1).saturating_mul(4) as u64;
-        let base = opts
-            .seal_bytes
-            .max(usize::try_from(grown).unwrap_or(usize::MAX));
-        let cap = frozen_bytes / (2 * TABLES_AT_THE_FLOORS);
-        base.min(
-            usize::try_from(cap)
-                .unwrap_or(usize::MAX)
-                .max(SEAL_CAP_FLOOR),
-        )
+    /// `Shared::seal_div` for these options.
+    fn seal_div_of(opts: &Options) -> u64 {
+        (opts.l0_trigger.max(1).saturating_mul(4) as u64).saturating_mul(DATA_PER_FILE.0)
+    }
+
+    /// `Shared::seal_top` for frozen tables' bytes of `frozen_bytes`.
+    fn seal_top_of(frozen_bytes: u64) -> usize {
+        usize::try_from(frozen_bytes / (2 * TABLES_AT_THE_FLOORS))
+            .unwrap_or(usize::MAX)
+            .max(SEAL_CAP_FLOOR)
     }
 
     /// `Options::frozen_bytes` as `given`, with `limit` the memory
@@ -50575,7 +50572,6 @@ impl Db {
                 mean_key_bytes: cur.mean_key_bytes,
                 store_bytes: cur.store_bytes,
                 data_bytes: cur.data_bytes,
-                seal_base: AtomicUsize::new(cur.seal_base.load(AtomicOrdering::Relaxed)),
                 l0_aligned: cur.l0_aligned,
                 parts: cur.parts,
                 piece_runs: cur.piece_runs.clone(),
@@ -62123,7 +62119,6 @@ impl Maint {
                 mean_key_bytes,
                 store_bytes,
                 data_bytes,
-                seal_base: AtomicUsize::new(0),
                 l0_aligned,
                 parts,
                 piece_runs: piece_runs.clone(),
