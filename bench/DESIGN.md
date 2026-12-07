@@ -441,6 +441,24 @@ ordered index, the landing -- which is what the read passes are paid
 in. At a hundred thousand keys both loads read ahead in every order of
 the same sittings.
 
+A state whose fences are past a word is searched by its fences' bytes,
+two pointers and a compare from the first byte a step, and that is a price
+the long keys pay for the short keys' read. A search that compared the
+bytes every fence shares once and then words, with the bytes past a word
+only where two tied, read 50.7 instructions fewer a read and a count over
+twenty partitions of keys behind a namespace of 48 bytes (`sh
+scripts/cost.sh a54478a work_long` at `fc6ab68`, which has the search); paired
+against the byte search over the suite's long keys at three million (`sh
+bench/scripts/pair.sh supdb supdb-fencebytes 3000000 --keys long --passes
+load,read,read-threaded,scan,scan-threaded --reps 4`, at `8cac4d3`), its
+point read read 1.04x and 1.07x in the two sittings, with the ordered
+load, which no search reaches, leaning the same way by as much, and the
+threaded reads and the scans with no direction. And every form of it --
+the search inline in the read, out of its line, cold or not -- moved the
+sixteen-byte keys' read, whose fences are words and never take it, by an
+instruction an operation (`Reader::read_sources` in `cost`'s `work`), by
+how the compiler gave the read its registers.
+
 A name past what a directory takes is a price every store of a process
 pays at the door once one is met. A partition's name carries its fences
 in hex, so a store whose neighbouring keys agree past forty bytes or so

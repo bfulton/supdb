@@ -571,22 +571,6 @@ a tenth behind its comparator or behind a shape the engine already reaches.
   in one file (`mod store_format`), not under a cipher. Done when one
   matrix cuts a run with a log beside it and loses the run's name, and a
   store under a cipher of the format before opens as this one's.
-- [ ] **A state with a fence past sixteen bytes is searched by bytes.**
-  `State::part_of` takes the fences' words only where every upper fence
-  fits one (`fence_words_of`), so a store whose keys agree past sixteen
-  bytes is routed by a binary search of its partitions' fences, a pointer
-  and a compare a step, where a store of short fences compares two
-  integers a step. It is held correct (`cargo test --profile checked
-  --test fences`, and the fuzz's long-prefix shapes) and its rate was never
-  measured: no key of the suite reaches it. A search by the words and then
-  the bytes past them was built and taken out, since wherever it stood it
-  moved an instruction among the read's functions (`Reader::read_sources`
-  one an operation in `work`: `sh scripts/cost.sh 80ca119 work read read_z
-  read_s shared_read` at `403eeef`). Done when the suite has a row of keys
-  that agree past sixteen bytes, the point read and the scan of such a
-  store are paired against the byte search, and a search that wins stands
-  where `sh scripts/check.sh cost` reads every read probe at the base's
-  count.
 - [ ] **A partition past the flat index's limit, and a failed merge's temp
   file.** Read from the source and not run, since no test builds a key
   section of 4 GiB. The segment writer refuses a key section past

@@ -2369,12 +2369,6 @@ pub struct Options {
     /// cuts, and how many keys one holds before a merge splits it. 64 MiB by
     /// default; `None` takes `seal_bytes`.
     pub partition_bytes: Option<usize>,
-    /// Whether a state whose fences are longer than a word lays them out
-    /// for a search past the bytes they share (`FenceTails`), on by
-    /// default; off, the point read's search compares the fences' bytes
-    /// from the first, the shape before it, kept for the suite to price.
-    #[doc(hidden)]
-    pub fence_tails: bool,
     /// How reads advise the kernel about the segment mappings (`ReadAdvice`);
     /// `Adaptive` by default.
     pub read_advice: ReadAdvice,
@@ -4661,7 +4655,6 @@ impl Default for Options {
             seal_idle: false,
             recycle_wal: true,
             wal_ahead_bytes: 1 << 20,
-            fence_tails: true,
             read_advice: ReadAdvice::default(),
             scan_readahead_bytes: 256 << 10,
             scan_block_cache: true,
@@ -7813,92 +7806,6 @@ fn fence_word(b: &[u8]) -> (u128, u8) {
     }
 }
 
-/// The upper fences of a state's partitions but the last where one is
-/// longer than a word (`fence_words_of`), laid out for the point read's
-/// search (`State::part_of`): the bytes every one of them begins with,
-/// taken once, and of each the word of the sixteen bytes after those
-/// (`fence_word`), with whatever lies past the word kept beside it. A
-/// search compares a key's own bytes against the shared ones once, then
-/// words as a state of short fences does, and reads a fence's bytes past
-/// its word only where the two words tie; a search of the fences' bytes
-/// reads two pointers and compares from the first byte at every step.
-pub(crate) struct FenceTails {
-    /// What every fence begins with: the bytes the first and the last
-    /// share, as they are sorted.
-    shared: Box<[u8]>,
-    /// Each fence's word past `shared` (`fence_word`).
-    words: Box<[(u128, u8)]>,
-    /// Where each fence's bytes past its word begin in `rest`, one more
-    /// than the fences: a fence of a word or fewer past `shared` has none.
-    ends: Box<[u32]>,
-    rest: Box<[u8]>,
-}
-
-impl FenceTails {
-    /// The tails of `his`, the upper fences of every partition but the
-    /// last; nothing where one is missing, which a name decoded from a file
-    /// can make, or where there are none.
-    fn of<'a>(his: impl Iterator<Item = Option<&'a [u8]>> + Clone) -> Option<FenceTails> {
-        let first = his.clone().next()??;
-        let last = his.clone().last()??;
-        let n = first.iter().zip(last).take_while(|(a, b)| a == b).count();
-        let (mut words, mut ends, mut rest) = (Vec::new(), vec![0u32], Vec::new());
-        for h in his {
-            let t = &h?[n..];
-            words.push(fence_word(t));
-            rest.extend_from_slice(t.get(16..).unwrap_or_default());
-            ends.push(u32::try_from(rest.len()).ok()?);
-        }
-        Some(FenceTails {
-            shared: first[..n].into(),
-            words: words.into(),
-            ends: ends.into(),
-            rest: rest.into(),
-        })
-    }
-
-    /// The first fence above `key`: where the fences' bytes would place it.
-    /// A key that differs from the shared bytes is below every fence or at
-    /// or above every one; one that begins with them is placed by the
-    /// words of what follows, and by the bytes past a word where a fence's
-    /// word and the key's tie at a full word.
-    #[inline(never)]
-    fn place(&self, key: &[u8]) -> usize {
-        let n = self.shared.len();
-        let head = &key[..key.len().min(n)];
-        match head.cmp(&self.shared[..head.len()]) {
-            std::cmp::Ordering::Less => return 0,
-            std::cmp::Ordering::Greater => return self.words.len(),
-            // A key that is a prefix of the shared bytes sorts below them.
-            std::cmp::Ordering::Equal if head.len() < n => return 0,
-            std::cmp::Ordering::Equal => {}
-        }
-        let tail = &key[n..];
-        let k = fence_word(tail);
-        let past = tail.get(16..).unwrap_or_default();
-        let below = |i: usize| {
-            let w = self.words[i];
-            if w != k {
-                return w < k;
-            }
-            // Tied words: the fence ends at the key's first word, or both
-            // run on past it and the bytes past it decide.
-            let r = &self.rest[self.ends[i] as usize..self.ends[i + 1] as usize];
-            r.is_empty() || r <= past
-        };
-        let (mut lo, mut hi) = (0usize, self.words.len());
-        while lo < hi {
-            let mid = lo + (hi - lo) / 2;
-            if below(mid) {
-                lo = mid + 1;
-            } else {
-                hi = mid;
-            }
-        }
-        lo
-    }
-}
-
 /// A segment open for ordered ingest: its writer, the temp file it streams
 /// to, its id, and how many of the ordered memtable's entries it holds --
 /// the rest are the batch in progress.
@@ -9148,123 +9055,6 @@ mod fence_words {
             }
         }
         assert!(placed > 0, "every key placed below every fence");
-    }
-
-    /// The search past the shared bytes (`FenceTails`) places every key
-    /// where the search by the fences' bytes does: sorted fences behind a
-    /// shared prefix of none to forty bytes, with tails of up to forty, over
-    /// an alphabet of zeros, ones and the bytes at the ends so that ties of
-    /// a whole word and the bytes past it are common; keys of every length
-    /// to past the fences, the fences themselves, each fence with a byte
-    /// more and a byte less, the shared prefix cut short, and keys that
-    /// leave it below and above.
-    #[test]
-    fn the_search_past_the_shared_bytes_places_a_key_where_the_bytes_do() {
-        let mut x: u64 = 0x2545_F491_4F6C_DD1D;
-        let mut next = || {
-            x ^= x << 13;
-            x ^= x >> 7;
-            x ^= x << 17;
-            x
-        };
-        let alphabet = [0u8, 0, 1, 0x7f, 0x80, 0xfe, 0xff];
-        let word = |n: u64, next: &mut dyn FnMut() -> u64| -> Vec<u8> {
-            (0..n)
-                .map(|_| alphabet[(next() % alphabet.len() as u64) as usize])
-                .collect()
-        };
-        let (mut placed, mut tied_past) = (0usize, 0usize);
-        for _ in 0..600 {
-            let shared = word(next() % 41, &mut next);
-            // Tails that share their first word often, so the bytes past
-            // it decide.
-            let common = word(16, &mut next);
-            let nf = 1 + (next() % 9) as usize;
-            let mut fences: Vec<Vec<u8>> = (0..nf)
-                .map(|_| {
-                    let mut f = shared.clone();
-                    if next() % 2 == 0 {
-                        f.extend_from_slice(&common);
-                        let n = next() % 25;
-                        f.extend(word(n, &mut next));
-                    } else {
-                        let n = 1 + next() % 40;
-                        f.extend(word(n, &mut next));
-                    }
-                    f
-                })
-                .collect();
-            fences.sort();
-            fences.dedup();
-            let Some(t) = FenceTails::of(fences.iter().map(|f| Some(f.as_slice()))) else {
-                panic!("fences with none missing: {fences:?}");
-            };
-            let mut keys: Vec<Vec<u8>> = (0..40)
-                .map(|_| {
-                    let mut k = shared.clone();
-                    let n = next() % 45;
-                    k.extend(word(n, &mut next));
-                    k
-                })
-                .collect();
-            keys.push(Vec::new());
-            keys.push(shared[..shared.len() / 2].to_vec());
-            for f in &fences {
-                keys.push(f.clone());
-                let mut z = f.clone();
-                z.push(0);
-                keys.push(z);
-                keys.push(f[..f.len() - 1].to_vec());
-                let mut up = f[..shared.len()].to_vec();
-                up.push(0xff);
-                up.push(0xff);
-                keys.push(up);
-                if let Some((i, _)) = shared.iter().enumerate().find(|(_, &b)| b > 0 && b < 0xff) {
-                    let mut lo = shared.clone();
-                    lo[i] -= 1;
-                    keys.push(lo);
-                    let mut hi = shared.clone();
-                    hi[i] += 1;
-                    keys.push(hi);
-                }
-            }
-            for k in &keys {
-                let by_bytes = fences.partition_point(|h| h.as_slice() <= k.as_slice());
-                assert_eq!(t.place(k), by_bytes, "key {k:?} over fences {fences:?}");
-                placed += by_bytes;
-                tied_past += usize::from(fences.iter().any(|f| {
-                    f.len() > shared.len() + 16
-                        && k.len() > shared.len() + 16
-                        && f[..shared.len() + 16] == k[..shared.len() + 16]
-                }));
-            }
-        }
-        assert!(placed > 0, "every key placed below every fence");
-        assert!(
-            tied_past > 100,
-            "keys tied with a fence at a whole word: {tied_past}"
-        );
-    }
-
-    /// A state's tails are made only where its words are none and no fence
-    /// is missing, and where the store asks for them.
-    #[test]
-    fn the_tails_are_made_where_the_words_are_not() {
-        let long = [7u8; 17];
-        let longer = [7u8, 7, 8];
-        assert!(FenceTails::of([Some(&long[..]), None].into_iter()).is_none());
-        assert!(FenceTails::of(std::iter::empty()).is_none());
-        let t =
-            FenceTails::of([Some(&longer[..2]), Some(&long[..]), Some(&longer[..])].into_iter())
-                .expect("fences with none missing");
-        assert_eq!(&*t.shared, &[7u8, 7][..]);
-        assert_eq!(t.place(&[7]), 0);
-        assert_eq!(t.place(&[7, 7]), 1);
-        assert_eq!(t.place(&[7, 7, 7]), 1);
-        assert_eq!(t.place(&long), 2);
-        assert_eq!(t.place(&[7, 8]), 3);
-        assert_eq!(t.place(&[8]), 3);
-        assert_eq!(t.place(&[6, 9]), 0);
     }
 
     /// A fence longer than a word leaves the state no words, and a state
@@ -26342,11 +26132,6 @@ struct State {
     /// fence is longer than a word, and then the search compares bytes.
     /// Taken once where the segments are published (`State::placing`).
     fence_words: std::sync::Arc<[(u128, u8)]>,
-    /// The same fences laid out for a search past the bytes they share
-    /// (`FenceTails`), where `fence_words` is empty and the store asks for
-    /// it (`Options::fence_tails`); `None` and the search compares the
-    /// fences' bytes.
-    fence_tails: Option<std::sync::Arc<FenceTails>>,
     /// Whether any live segment holds a tombstone, found once here: a
     /// read asked it of every segment, forty-one pointer chases a read
     /// at thirty million keys.
@@ -32763,30 +32548,18 @@ impl State {
         (from, from + l0[from..].partition_point(same))
     }
 
-    /// `parts`, `piece_runs`, `fence_words` and, where `tails` asks and
-    /// the words are none, `fence_tails` for sorted segments and their
-    /// `l0_aligned`.
+    /// `parts`, `piece_runs` and `fence_words` for sorted segments and
+    /// their `l0_aligned`.
     #[allow(clippy::type_complexity)]
     fn placing(
         segs: &[std::sync::Arc<Seg>],
         l0_aligned: bool,
-        tails: bool,
-    ) -> (
-        usize,
-        Vec<(u32, u32)>,
-        std::sync::Arc<[(u128, u8)]>,
-        Option<std::sync::Arc<FenceTails>>,
-    ) {
+    ) -> (usize, Vec<(u32, u32)>, std::sync::Arc<[(u128, u8)]>) {
         let np = segs.partition_point(|s| s.level > 0);
-        let his = segs[..np.saturating_sub(1)].iter().map(|p| p.hi.as_deref());
-        let words = fence_words_of(his.clone());
-        let tails = (tails && words.is_empty())
-            .then(|| FenceTails::of(his))
-            .flatten()
-            .map(std::sync::Arc::new);
+        let words = fence_words_of(segs[..np.saturating_sub(1)].iter().map(|p| p.hi.as_deref()));
         let l0 = &segs[np..];
         if l0.is_empty() || !l0_aligned {
-            return (np, Vec::new(), words, tails);
+            return (np, Vec::new(), words);
         }
         let runs = segs[..np]
             .iter()
@@ -32795,7 +32568,7 @@ impl State {
                 (from as u32, to as u32)
             })
             .collect();
-        (np, runs, words, tails)
+        (np, runs, words)
     }
 
     /// The partition whose range holds `key`: the first whose upper fence
@@ -32809,24 +32582,8 @@ impl State {
             return 0;
         }
         part_by(Some(&*self.fence_words), np, key, || {
-            self.part_past_words(key)
+            self.segs[..np].partition_point(|s| s.hi.as_ref().is_some_and(|h| h.as_slice() <= key))
         })
-    }
-
-    /// `part_of` for a state whose fences are not all words: past the
-    /// bytes they share where the state has them laid out so
-    /// (`fence_tails`), else by their bytes. Out of the read's line, so
-    /// that a state of words reads the instructions it read before the
-    /// tails were a search.
-    #[inline(never)]
-    #[cold]
-    fn part_past_words(&self, key: &[u8]) -> usize {
-        let np = self.parts;
-        match &self.fence_tails {
-            Some(t) => t.place(key),
-            None => self.segs[..np]
-                .partition_point(|s| s.hi.as_ref().is_some_and(|h| h.as_slice() <= key)),
-        }
     }
 
     /// `pieces_over(self.parts, at)` by the runs the publish took
@@ -44386,8 +44143,7 @@ impl Db {
         let segs_tombs = false;
         let segs_bare = false;
         let parts_scan = false;
-        let (parts, piece_runs, fence_words, fence_tails) =
-            State::placing(&segs, l0_aligned, opts.fence_tails);
+        let (parts, piece_runs, fence_words) = State::placing(&segs, l0_aligned);
         let layout = segs
             .iter()
             .take_while(|s| s.level > 0)
@@ -44415,7 +44171,6 @@ impl Db {
             parts,
             piece_runs,
             fence_words,
-            fence_tails,
             segs_tombs,
             segs_bare,
             parts_scan,
@@ -45743,8 +45498,7 @@ impl Db {
         let mut segs: Vec<std::sync::Arc<Seg>> =
             segs.into_iter().map(std::sync::Arc::new).collect();
         let l0_aligned = sort_segs(&mut segs);
-        let (parts, piece_runs, fence_words, fence_tails) =
-            State::placing(&segs, l0_aligned, opts.fence_tails);
+        let (parts, piece_runs, fence_words) = State::placing(&segs, l0_aligned);
         // A store reopened under `Always` attaches the form files it finds
         // for its partitions. One that does not check out is counted and
         // the partition is read from the raw form until a settle builds it
@@ -45879,7 +45633,6 @@ impl Db {
             parts,
             piece_runs,
             fence_words,
-            fence_tails,
             segs_tombs,
             segs_bare,
             parts_scan,
@@ -49361,7 +49114,6 @@ impl Db {
             parts: cur.parts,
             piece_runs: cur.piece_runs.clone(),
             fence_words: cur.fence_words.clone(),
-            fence_tails: cur.fence_tails.clone(),
             segs_tombs: cur.segs_tombs,
             segs_bare: cur.segs_bare,
             parts_scan: cur.parts_scan,
@@ -50784,7 +50536,6 @@ impl Db {
             parts: cur.parts,
             piece_runs: cur.piece_runs.clone(),
             fence_words: cur.fence_words.clone(),
-            fence_tails: cur.fence_tails.clone(),
             segs_tombs: cur.segs_tombs,
             segs_bare: cur.segs_bare,
             parts_scan: cur.parts_scan,
@@ -51069,7 +50820,6 @@ impl Db {
                 parts: cur.parts,
                 piece_runs: cur.piece_runs.clone(),
                 fence_words: cur.fence_words.clone(),
-                fence_tails: cur.fence_tails.clone(),
                 segs_tombs: cur.segs_tombs,
                 segs_bare: cur.segs_bare,
                 parts_scan: cur.parts_scan,
@@ -52566,26 +52316,6 @@ impl Db {
                 keys: s.blob.keys(),
             })
             .collect()
-    }
-
-    /// How the point read's search places a key among the partitions of
-    /// the state standing now (`State::part_of`): `one` where there is no
-    /// search, `words` by the fences' words, `tails` past the bytes they
-    /// share (`FenceTails`), `bytes` by their bytes. For the suite, which
-    /// reads an arm's search before its rate.
-    #[doc(hidden)]
-    pub fn fence_search(&self) -> &'static str {
-        let _op = self.op();
-        let st = self.state();
-        if st.parts <= 1 {
-            "one"
-        } else if st.fence_words.len() + 1 == st.parts {
-            "words"
-        } else if st.fence_tails.is_some() {
-            "tails"
-        } else {
-            "bytes"
-        }
     }
 
     pub fn segments(&self) -> usize {
@@ -62274,8 +62004,7 @@ impl Maint {
         landed: Option<&std::sync::Arc<MemTable>>,
     ) {
         let l0_aligned = sort_segs(&mut segs);
-        let (parts, piece_runs, fence_words, fence_tails) =
-            State::placing(&segs, l0_aligned, self.opts.fence_tails);
+        let (parts, piece_runs, fence_words) = State::placing(&segs, l0_aligned);
         // One fresh table for every attempt: a landing that lost the swap
         // installs the same empty table on its retry. Made where an attempt
         // finds the table it retires still live, the one branch that
@@ -62378,7 +62107,6 @@ impl Maint {
                 parts,
                 piece_runs: piece_runs.clone(),
                 fence_words: fence_words.clone(),
-                fence_tails: fence_tails.clone(),
                 segs_tombs,
                 segs_bare,
                 parts_scan,
