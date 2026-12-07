@@ -587,23 +587,6 @@ a tenth behind its comparator or behind a shape the engine already reaches.
   store are paired against the byte search, and a search that wins stands
   where `sh scripts/check.sh cost` reads every read probe at the base's
   count.
-- [ ] **Keys that agree for 1,024 bytes stay in one partition.**
-  `FENCE_CAP` is 1,024: no fence is made past it (`fence_len_above`), the
-  slicer holds such a key in the run of the key before it, and the run is
-  one partition whatever its size, as keys that agreed in sixteen bytes
-  were. The cap is there because a name carries its fences in hex and a
-  manifest holds a name under a sixteen-bit length. No store of such keys
-  was loaded to a size, so what one partition of them costs a merge is not
-  measured. Done when a fence of any length a key can have (`MAX_KEY_LEN`)
-  has a home, or the cap is stated in `bench/DESIGN.md` as an acceptable
-  loss with the key shapes it gives up.
-- [ ] **A slot grows with its fences.** A manifest names each partition by
-  a name that carries both fences in hex, four bytes of slot a byte of
-  fence, written at every publish. Neither the slot's bytes nor a
-  publish's time was measured for a store of long fences at any size. Done
-  when both are read for a store of long-prefix keys at a few thousand
-  partitions (the two slots' lengths, the landing's phases) and the names
-  are either kept or given a denser form.
 - [ ] **A partition past the flat index's limit, and a failed merge's temp
   file.** Read from the source and not run, since no test builds a key
   section of 4 GiB. The segment writer refuses a key section past
@@ -614,8 +597,7 @@ a tenth behind its comparator or behind a shape the engine already reaches.
   removes are the segments no slot names (`Db::open`), and no `compact-`
   or `seal-` temp name. A seal that meets the limit stops the seal queue
   until reopen. Nothing keeps a partition under the limit by its bytes.
-  Keys that agree past `FENCE_CAP`, and a `partition_bytes` of 4 GiB or
-  more, can reach it. Done when a test reaches the limit through a seam (a
+  A `partition_bytes` of 4 GiB or more can reach it. Done when a test reaches the limit through a seam (a
   `MAX_RECS` a test lowers), holds a merge that meets it to being refused
   once and not planned again until its inputs change, holds its temp file
   to being removed, and the open sweeps `compact-*.tmp` and `seal-*.tmp`.

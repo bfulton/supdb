@@ -1231,7 +1231,7 @@ pub(crate) fn kill_one(dir: &Path) {
 }
 
 /// The longest name of the engine's that a directory is given as it is.
-/// A partition's name carries its fences in hex (`db::FENCE_CAP`), and a
+/// A partition's name carries its fences in hex, each as long as a key, and a
 /// directory holds a name of 255 bytes at most; a guard's suffix and a
 /// temp name's ride on it.
 const NAME_FITS: usize = 200;
