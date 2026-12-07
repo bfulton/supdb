@@ -261,6 +261,7 @@ fn cmd_machine() -> i32 {
         scale: Scale::Quick,
         machine: m,
         killed: vec![],
+        cold_refused: vec![],
         resumptions: vec![],
         keys: Default::default(),
         build: String::new(),
