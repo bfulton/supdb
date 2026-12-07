@@ -17419,6 +17419,9 @@ impl Readers {
     /// the pins after it (`Readers::read_in_flight`). The release then reads
     /// the lists' lengths (`RetireList::len_quiet`), so that either it sees
     /// what was retired and sweeps it, or the quiet sweep sees its pin gone.
+    /// The pair is held by `quiet_litmus`'s release case, its two halves
+    /// and nothing between; the sequentially consistent clear of the
+    /// snapshot's flag before this unpin is not relied on.
     fn unpin_snapshot(&self, slot: usize) {
         pager::debug_pinned(false);
         self.slots[slot]
@@ -72990,8 +72993,8 @@ mod put_index {
 mod quiet_litmus {
     use super::{Readers, RetireList};
     use std::sync::atomic::{
-        AtomicBool, AtomicU64,
-        Ordering::{Acquire, Relaxed, Release, SeqCst},
+        AtomicU64,
+        Ordering::{Acquire, Relaxed, Release},
     };
     use std::sync::Arc;
 
@@ -73004,13 +73007,14 @@ mod quiet_litmus {
         retire_done: AtomicU64,
         /// The leave's read of the length, this round.
         saw_len: AtomicU64,
-        /// The reader's snapshot flag (`WriteCount`'s), for the release.
-        flag: AtomicBool,
     }
 
-    /// Which pair a round runs: a handle's leave against a retirement's
-    /// push and read of the pins, or a snapshot's release against a
-    /// retirement's push and the quiet sweep's look at the pins.
+    /// Which pair a round runs, each side its publish and then its read at
+    /// the code's own orderings and nothing between: a handle's leave (a
+    /// release, then a relaxed read) against a retirement's push and its
+    /// sweep's read of the pins, or a snapshot's release
+    /// (`Readers::unpin_snapshot`, then `RetireList::len_quiet`) against the
+    /// push and the quiet sweep's look (`Readers::read_in_flight`).
     #[derive(Clone, Copy, PartialEq)]
     enum Pair {
         Leave,
@@ -73047,9 +73051,7 @@ mod quiet_litmus {
     }
 
     /// The rounds of `n` whose leave read the list empty while the
-    /// retirement read the pin: under `Pair::Release`, the pin and the
-    /// snapshot's flag, which a quiet sweep reads as a snapshot that will
-    /// sweep at its release (`sweep_quiet_lists`).
+    /// retirement read the pin.
     fn rounds(n: u64, pair: Pair) -> u64 {
         let w = Arc::new(Round {
             rd: Readers::new(false),
@@ -73058,16 +73060,12 @@ mod quiet_litmus {
             read_done: AtomicU64::new(0),
             retire_done: AtomicU64::new(0),
             saw_len: AtomicU64::new(0),
-            flag: AtomicBool::new(false),
         });
         let slot = w.rd.claim().expect("a slot");
         let r = w.clone();
         let reader = std::thread::spawn(move || {
             for i in 1..=n {
                 r.rd.pin(slot);
-                if pair == Pair::Release {
-                    r.flag.store(true, SeqCst);
-                }
                 r.read_done.store(i, Release);
                 wait(&r.go, i);
                 delay(jitter(i, 1));
@@ -73076,9 +73074,8 @@ mod quiet_litmus {
                     r.rd.unpin(slot);
                     r.list.len()
                 } else {
-                    // The release (`Reader::release`, `release_and_sweep`):
-                    // the flag down, the unpin, and the lengths read.
-                    r.flag.store(false, SeqCst);
+                    // The release (`release_and_sweep`): the unpin, and the
+                    // lengths read.
                     r.rd.unpin_snapshot(slot);
                     r.list.len_quiet()
                 };
@@ -73096,12 +73093,14 @@ mod quiet_litmus {
                 let item = Box::new(i);
                 wait(&t.go, i);
                 delay(jitter(i, 2));
-                // The retirement: the push, then the read of the pins --
-                // and of the flag, the quiet sweep's look
-                // (`Readers::read_in_flight`).
+                // The retirement: the push, then the read of the pins, the
+                // sweep's or the quiet sweep's look's.
                 t.list.push(i, *item);
-                let pinned =
-                    t.rd.walk_pins() != u64::MAX && (pair == Pair::Leave || t.flag.load(SeqCst));
+                let pinned = if pair == Pair::Leave {
+                    t.rd.walk_pins() != u64::MAX
+                } else {
+                    t.rd.read_in_flight(u64::MAX, |_| false)
+                };
                 wait(&t.read_done, i + n);
                 if pinned && t.saw_len.load(Relaxed) == 0 {
                     missed += 1;
@@ -73144,11 +73143,10 @@ mod quiet_litmus {
     /// A snapshot's release against the quiet sweep's look, each side
     /// sequentially consistent (`Readers::unpin_snapshot`,
     /// `Readers::read_in_flight`): the processors never show a release
-    /// that read the list empty beside a look that read its pin standing
-    /// and its flag up, the outcome that would leave the state to a release
-    /// that does not sweep it. On x86-64 the flag's store fences the
-    /// release whatever the unpin's ordering; on ARM, which the test
-    /// group's native legs run, the unpin and the read are what hold it.
+    /// that read the list empty beside a look that read its pin standing,
+    /// the outcome that would leave the state to a release that does not
+    /// sweep it. The test group's native ARM legs run it, where a release
+    /// store and a relaxed load are not ordered.
     #[test]
     fn a_snapshots_release_and_the_quiet_sweeps_look_never_miss_each_other() {
         let missed = rounds(2_000_000, Pair::Release);
