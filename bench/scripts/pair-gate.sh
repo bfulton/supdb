@@ -39,16 +39,20 @@ if [ "${1:-}" = "--red" ]; then
   # The red input: a build that reports its engine arms a tenth slower
   # (feature `liar`, `run::LIAR_SCALE`) against the head fails, worse or
   # unresolved, with not one of its engine cells within a tenth, and the
-  # head against itself passes, at a hundred thousand keys and the load
-  # and the reads. A cell slowed by exactly a tenth sits on the line, so
-  # its verdict is worse where the rounds' median falls at or under it and
+  # head against itself passes, at a hundred thousand keys over the point
+  # reads. A cell slowed by exactly a tenth sits on the line, so its
+  # verdict is worse where the rounds' median falls at or under it and
   # unresolved where they cannot tell; either fails, and within never.
+  # Not over the loads: the p99 of a load's hundred commits there is its
+  # second slowest, and the head against itself read it at [0.85, 1.04]
+  # after a hundred rounds, a cell no count here resolves; a pairing that
+  # times it names it unresolved with its count.
   cargo build --release --bin bench >/dev/null 2>&1 || { echo "pair-gate red: the head would not build" >&2; exit 2; }
   CARGO_TARGET_DIR="$here/target-liar" cargo build --release --bin bench --features liar >/dev/null 2>&1 \
     || { echo "pair-gate red: the liar would not build" >&2; exit 2; }
   head="$here/target/release/bench"
   liar="$here/target-liar/release/bench"
-  ab=${PAIR_RED_AB:---arms supdb,lmdb --passes load,read --reps 1}
+  ab=${PAIR_RED_AB:---arms supdb,lmdb --passes read --reps 1}
   PAIR_AB="$ab" PAIR_SIZES=100000 PAIR_OUT="${PAIR_OUT:-pair-gate}/red-liar" \
     PAIR_BASE_BIN="$head" PAIR_HEAD_BIN="$liar" sh "$self" red-liar
   st=$?

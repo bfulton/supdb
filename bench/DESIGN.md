@@ -1668,9 +1668,13 @@ Its red input runs first: a build that reports its engine arms a tenth
 slower and its comparators as measured (feature `liar`, `run::LIAR_SCALE`,
 in the harness, so the engine reads nothing of it) has to fail with not
 one engine cell within a tenth, and the head against itself has to pass,
-at a hundred thousand keys over the load and the reads. A cell slowed by
-exactly a tenth sits on the line, so its verdict is worse or unresolved
-by where the rounds fall, and within never. Every cell of the
+at a hundred thousand keys over the point reads. A cell slowed by exactly
+a tenth sits on the line, so its verdict is worse or unresolved by where
+the rounds fall, and within never. Not every cell resolves at any count:
+the p99 of a load's hundred commits at a hundred thousand keys is its
+second slowest, and the head against itself read supdb's at [0.85, 1.04]
+after a hundred rounds; a pairing that times it names it unresolved, with
+its interval and its rounds, and fails. Every cell of the
 pairing is of the change, the comparators' included: the cells a change
 cannot reach are its control. It is a timing run and is outside the
 default set; CI runs it by hand (`pair.yml`), and a shared runner may
