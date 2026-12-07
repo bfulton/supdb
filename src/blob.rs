@@ -2453,7 +2453,7 @@ impl<B: Bytes> Blob<B> {
     /// (`FlatIndex::slot_table`), for a reader that asks for slots' lines
     /// at every read and would otherwise find the section each time.
     #[cfg(not(target_family = "wasm"))]
-    #[inline]
+    #[inline(always)]
     pub fn slot_table(&self) -> Option<(usize, usize)> {
         let (sec, idx) = self.flat()?;
         idx.slot_table(sec)
