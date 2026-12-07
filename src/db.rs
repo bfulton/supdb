@@ -19267,7 +19267,16 @@ impl MemTable {
     /// the probe: issued at the top of a write or a read, the store's
     /// bookkeeping before the probe -- the WAL frame, the fences -- runs
     /// while the line comes in. At thirty million keys the slot and the
-    /// entry behind it are both misses, and this hides the first.
+    /// entry behind it are both misses, and this is to hide the first.
+    /// Until `hint_slot` it asked for a line of the hash's low bits, which
+    /// no probe reads, so the gain it was written for was never the
+    /// hint's. Asked for the probe's own line, it moved no cell of the
+    /// suite's rungs past what the comparator beside it moved, in two
+    /// sittings of three alternated runs a rung (`a54478a` against
+    /// `a54478a` with the hint's slot alone made the probe's, by `bench ab
+    /// --arms supdb,lmdb-nosync --reps 1` at 10,000 to 300,000 keys): the
+    /// reads at 300,000 keys 1.17x and 1.21x, the comparator's 1.30x and
+    /// 0.76x.
     fn prefetch(&self, key: &[u8]) -> u64 {
         self.prefetch_hashed(self.hash(key))
     }
