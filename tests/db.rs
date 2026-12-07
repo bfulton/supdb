@@ -17360,6 +17360,14 @@ fn a_handle_whose_tables_pass_the_cache_budget_scans_without_them() {
         m.check(&db, &format!("{name}: the writer"));
         let (writer_tables, r0) = db.tables_held();
         assert!(writer_tables > 0, "{name}: the writer's scans made tables");
+        // Each block at its vectors' bytes: two pointers, three words of
+        // four bytes, a flag and a list's header.
+        let census: BTreeMap<String, u64> = db.memory_census().into_iter().collect();
+        assert_eq!(
+            writer_tables,
+            census["tab_blocks"] * (2 * 8 + 3 * 4 + 1 + 24),
+            "{name}: the writer's tables at their blocks' bytes"
+        );
         let off0 = db.forms_off_counts()[2];
         let r = db.reader().unwrap();
         m.check(&r, &format!("{name}: the handle"));
@@ -17394,7 +17402,7 @@ fn a_handle_whose_tables_pass_the_cache_budget_scans_without_them() {
 #[test]
 fn the_seal_fits_its_tables_to_the_frozen_tables_bytes() {
     let floor = 2usize << 20;
-    let threshold = |name: &str, bound: usize| -> usize {
+    let threshold = |name: &str, bound: usize| -> (usize, u64) {
         let d = dir(name);
         let mut db = Db::create(
             &d,
@@ -17414,13 +17422,24 @@ fn the_seal_fits_its_tables_to_the_frozen_tables_bytes() {
         }
         db.commit().unwrap();
         db.flush().unwrap();
-        let t = db.reader().unwrap().seal_threshold();
+        let r = db.reader().unwrap();
+        let t = r.seal_threshold();
+        let (_, data) = r.sized_bytes();
+        drop(r);
         drop(db);
         let _ = std::fs::remove_dir_all(&d);
-        t
+        (t, data)
     };
-    let grown = threshold("seal-fit-count", usize::MAX);
+    let (grown, data) = threshold("seal-fit-count", usize::MAX);
+    // The store's size over `4 * l0_trigger`, the size the data's bytes
+    // at seven fifths (`DATA_PER_FILE`).
+    assert_eq!(
+        grown as u64,
+        data * 7 / 5 / 16,
+        "the growth over {data} bytes"
+    );
     assert!(grown > 3 << 20, "the grown seal {grown} past the floor");
+    let threshold = |name: &str, bound: usize| threshold(name, bound).0;
     let mb = |x: usize| x << 19;
     assert_eq!(
         threshold("seal-fit-grown", 6 * mb(5)),

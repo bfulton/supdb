@@ -22841,16 +22841,19 @@ fn merge_ranks<R: MergeRest>(
         cur.push(key(i, 0)?);
     }
     let mut joins = MergeJoins::new(cur.len(), |a, b| cur[a].cmp(&cur[b]), |i| cur[i].is_some());
-    // The rests an input waiting to join has its first key from: one read
-    // before a rest is read again at the input's first look after it.
-    let mut rests = 0usize;
-    let mut read_at = vec![0usize; blobs.len()];
+    // The first keys of the inputs waiting to join, held as the walk's
+    // own: what a rest lets the cache give back is the joined inputs'
+    // keys, asked for again below, and a waiting input's key is read from
+    // its input again when it joins.
+    let first: Vec<Vec<u8>> = cur
+        .iter()
+        .map(|k| k.map_or(Vec::new(), <[u8]>::to_vec))
+        .collect();
     let mut tied: Vec<(usize, usize)> = Vec::with_capacity(blobs.len());
     let mut steps = 0usize;
     loop {
         steps += 1;
         if rest.step(steps) {
-            rests += 1;
             for &i in &joins.live {
                 cur[i] = key(i, rank[i])?;
             }
@@ -22879,16 +22882,13 @@ fn merge_ranks<R: MergeRest>(
         }
         // The inputs whose first key the walk has reached join it.
         while let Some(w) = joins.next() {
-            if read_at[w] != rests {
-                cur[w] = key(w, 0)?;
-                read_at[w] = rests;
-            }
-            let k = cur[w].ok_or_else(|| err("segment key walk: a waiting input with no key"))?;
-            let ord = min.map_or(std::cmp::Ordering::Less, |m| k.cmp(m));
+            let ord = min.map_or(std::cmp::Ordering::Less, |m| first[w].as_slice().cmp(m));
             if ord == std::cmp::Ordering::Greater {
                 break;
             }
             joins.join(w);
+            cur[w] = key(w, 0)?;
+            let k = cur[w].ok_or_else(|| err("segment key walk: a waiting input with no key"))?;
             if ord == std::cmp::Ordering::Less {
                 min = Some(k);
                 tied.clear();
@@ -23044,10 +23044,10 @@ fn merge_keys<R: MergeRest>(
                 break;
             }
             joins.join(w);
-            if ord == std::cmp::Ordering::Less || min.is_some_and(|m| w < m) {
-                min = Some(w);
-            }
+            // An input tied with the minimum holds the same key, so the
+            // minimum's input stays the one its key is read from.
             if ord == std::cmp::Ordering::Less {
+                min = Some(w);
                 tied.clear();
             }
             let at = tied.partition_point(|&(j, _)| j < w);
@@ -54917,7 +54917,9 @@ mod merge_join_tests {
             window / 2,
             "half, beside the other one in"
         );
+        assert_eq!(a.live_total, 2 * len, "both in, past their first look");
         a.share(0, 1024 - 64);
+        assert_eq!(a.live_total, len, "the first left at its last look");
         a.share(1, 1024 - 64);
         assert_eq!(a.live_total, 0, "both left at their last look");
         a.share(2, 0);
