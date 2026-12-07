@@ -1952,6 +1952,131 @@ fn ord_names(d: &std::path::Path) -> Vec<String> {
     common::ord_names(d)
 }
 
+/// Checked as it is read (`KeyCheck::AtFirstRead`), an open leaves each
+/// segment's ordered index to the segment's first use of it, and takes a
+/// level-0 piece's Bloom and tombstone flags from the facts its index
+/// carries rather than walking the piece (`Db::level0_facts_walked`). An
+/// index damaged on the device -- a flipped byte, in its heads or in its
+/// facts -- is no refusal: the facts that do not check out are walked for,
+/// the index is rebuilt in memory from the segment's keys at its first use
+/// and counted (`Db::ord_rebuilt`), every key and every deletion reads as
+/// written, and nothing is written over the damaged files, which an open
+/// that checks at the open then rebuilds as the writer wrote them.
+#[test]
+fn a_store_checked_at_first_read_opens_its_indexes_at_their_first_use() {
+    let opts = |check: supdb::KeyCheck| Options {
+        compact: false,
+        key_check: check,
+        ..common::files(common::options())
+    };
+    let d = dir("ord-first-use");
+    let mut db = Db::create(&d, opts(supdb::KeyCheck::AtOpen)).unwrap();
+    for k in 0u32..2_000 {
+        db.append(
+            format!("key-{k:05}").as_bytes(),
+            format!("v-{k}").as_bytes(),
+        );
+    }
+    db.commit().unwrap();
+    for k in (0u32..2_000).step_by(7) {
+        db.delete(format!("key-{k:05}").as_bytes());
+    }
+    db.commit().unwrap();
+    db.flush().unwrap();
+    let pieces = db.levels().1;
+    assert!(pieces >= 2, "pieces in the fan: {:?}", db.levels());
+    db.close().unwrap();
+    let ords = ord_names(&d);
+    let written: Vec<Vec<u8>> = ords
+        .iter()
+        .map(|n| std::fs::read(d.join(n)).unwrap())
+        .collect();
+    let reads_whole = |db: &Db| {
+        let mut n = 0usize;
+        db.scan(
+            b"",
+            usize::MAX,
+            kv(&mut |k, val| {
+                n += 1;
+                let i: u32 = std::str::from_utf8(&k[4..]).unwrap().parse().unwrap();
+                assert!(
+                    !i.is_multiple_of(7),
+                    "deleted key {} read back",
+                    String::from_utf8_lossy(k)
+                );
+                assert_eq!(val, format!("v-{i}").as_bytes());
+            }),
+        )
+        .unwrap();
+        assert_eq!(n, 2_000 - 2_000usize.div_ceil(7));
+        assert_eq!(read_vec(db, b"key-00500"), vec![b"v-500".to_vec()]);
+        assert!(read_vec(db, b"key-00497").is_empty());
+    };
+
+    // Whole: every piece's facts from its index, and nothing rebuilt.
+    let db = Db::open(&d, opts(supdb::KeyCheck::AtFirstRead)).unwrap();
+    assert_eq!(
+        db.level0_facts_walked(),
+        (0, pieces as u64),
+        "the facts from the indexes"
+    );
+    reads_whole(&db);
+    assert_eq!(db.ord_rebuilt(), 0);
+    drop(db);
+
+    // Damaged, in the heads and in the facts: opened, read right, rebuilt
+    // in memory at the first use and counted, and the files left as found.
+    let mut facts_hit = 0;
+    for (n, bytes) in ords.iter().zip(&written) {
+        let mut damaged = bytes.clone();
+        // A byte of the heads, and the last byte before the checksum,
+        // which in a piece's index is its facts' own checksum.
+        let heads = 64 + 8 * 3;
+        damaged[heads] ^= 0x40;
+        let last = damaged.len() - 5;
+        damaged[last] ^= 0x40;
+        facts_hit += 1;
+        std::fs::write(d.join(n), &damaged).unwrap();
+    }
+    let damaged_files: Vec<Vec<u8>> = ords
+        .iter()
+        .map(|n| std::fs::read(d.join(n)).unwrap())
+        .collect();
+    let db = Db::open(&d, opts(supdb::KeyCheck::AtFirstRead)).unwrap();
+    assert_eq!(
+        db.level0_facts_walked(),
+        (pieces as u64, pieces as u64),
+        "facts that do not check out are walked for ({facts_hit} damaged)"
+    );
+    assert_eq!(db.ord_rebuilt(), 0, "nothing rebuilt before a first use");
+    reads_whole(&db);
+    assert_eq!(
+        db.ord_rebuilt(),
+        ords.len() as u64,
+        "every damaged index rebuilt at its first use"
+    );
+    drop(db);
+    for (n, bytes) in ords.iter().zip(&damaged_files) {
+        assert_eq!(
+            &std::fs::read(d.join(n)).unwrap(),
+            bytes,
+            "{n} written over by a read"
+        );
+    }
+
+    // Checked at the open, the indexes are rebuilt as the writer wrote
+    // them, facts included.
+    let db = Db::open(&d, opts(supdb::KeyCheck::AtOpen)).unwrap();
+    assert_eq!(db.ord_rebuilt(), ords.len() as u64);
+    reads_whole(&db);
+    db.close().unwrap();
+    let db = Db::open(&d, opts(supdb::KeyCheck::AtFirstRead)).unwrap();
+    reads_whole(&db);
+    assert_eq!(db.ord_rebuilt(), 0, "the rebuilt files read whole");
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// A frozen table is probed by its own hash, whatever table is live over
 /// it. A hashed table folds a sixteen-byte key's two words where every
 /// other key takes its FNV word, and an ordered

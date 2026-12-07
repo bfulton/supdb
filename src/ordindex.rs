@@ -215,6 +215,15 @@ const TOP_RUN: usize = crate::bytes::WILLNEED_PIECE / HEAD;
 /// a seek needs no record; 0 otherwise, and in every file from before the
 /// word existed.
 const UNIFORM_AT: usize = 32;
+/// Header words: where the facts a segment's open takes from its index lie
+/// and how long they are (`Composer::finish_with`), both 0 where the file
+/// carries none, as in every file from before the words. A file that
+/// carries them has its facts between its heads and its checksum, so a
+/// reader from before them finds heads that do not fill the file and
+/// refuses it, and a store's open rebuilds what it refuses
+/// (`db::Seg::open_ord`): the magic stays.
+const FACTS_AT: usize = 40;
+const FACTS_LEN_AT: usize = 48;
 
 fn bad(msg: &str) -> Error {
     Error::new(ErrorKind::InvalidData, format!("ordered index: {msg}"))
@@ -316,12 +325,26 @@ impl Builder {
     }
 
     /// The file's bytes: a header, one head a key, a checksum.
-    pub fn finish(mut self) -> Vec<u8> {
+    pub fn finish(self) -> Vec<u8> {
+        self.finish_with(None)
+    }
+
+    /// `finish` with the facts a segment's open takes from its index
+    /// (`Composer::finish_with`).
+    pub fn finish_with(mut self, facts: Option<&[u8]>) -> Vec<u8> {
         self.starts.push(self.bytes.len() as u32);
         let (starts, bytes) = (&self.starts, &self.bytes);
-        Builder::finish_from(self.n, &|i| {
-            &bytes[starts[i] as usize..starts[i + 1] as usize]
-        })
+        let n = self.n;
+        let key_at = |i: usize| &bytes[starts[i] as usize..starts[i + 1] as usize];
+        let mut c = if n == 0 {
+            Composer::new(0, &[], &[])
+        } else {
+            Composer::new(n, key_at(0), key_at(n - 1))
+        };
+        for i in 0..n {
+            c.push(key_at(i));
+        }
+        c.finish_with(facts)
     }
 
     /// `finish` for keys a caller holds elsewhere -- `n` of them, in key
@@ -394,11 +417,27 @@ impl Composer {
     }
 
     /// The file's bytes: a header, one head a key, a checksum.
-    pub fn finish(mut self) -> Vec<u8> {
+    pub fn finish(self) -> Vec<u8> {
+        self.finish_with(None)
+    }
+
+    /// `finish` with `facts` between the heads and the checksum, named in
+    /// the header (`FACTS_AT`): what a segment's open takes from its index
+    /// rather than walking the segment for it (`db::Seg::open_full`, a
+    /// level-0 piece's Bloom and tombstone flags), covered by the file's
+    /// checksum and by a checksum of their own its reader takes.
+    pub fn finish_with(mut self, facts: Option<&[u8]>) -> Vec<u8> {
         assert_eq!(
             self.pushed, self.n,
             "an ordered index of every key it was told of"
         );
+        if let Some(f) = facts {
+            let at = self.out.len() as u64;
+            self.out.extend_from_slice(f);
+            self.out[FACTS_AT..FACTS_AT + 8].copy_from_slice(&at.to_le_bytes());
+            self.out[FACTS_LEN_AT..FACTS_LEN_AT + 8]
+                .copy_from_slice(&(f.len() as u64).to_le_bytes());
+        }
         let w = |out: &mut Vec<u8>, at: usize, v: u64| {
             out[at..at + 8].copy_from_slice(&v.to_le_bytes());
         };
@@ -424,6 +463,50 @@ impl Composer {
         self.out.extend_from_slice(&crc.to_le_bytes());
         self.out
     }
+}
+
+/// Where a file's facts lie (`FACTS_AT`): none where both words are zero;
+/// otherwise from the heads' end, `heads_at + want`, to the checksum at
+/// `body`, or the file is refused as damaged.
+fn facts_span(
+    at: u64,
+    len: u64,
+    heads_at: u64,
+    want: usize,
+    body: usize,
+) -> Result<Option<(usize, usize)>> {
+    if at == 0 && len == 0 {
+        return Ok(None);
+    }
+    let end = (heads_at as usize).checked_add(want);
+    match (usize::try_from(at), usize::try_from(len)) {
+        (Ok(a), Ok(l)) if Some(a) == end && a.checked_add(l) == Some(body) && l > 0 => {
+            Ok(Some((a, l)))
+        }
+        _ => Err(bad("facts do not lie between the heads and the checksum")),
+    }
+}
+
+/// The facts of the index at `path` (`OrdIndex::facts`), read without the
+/// file's own checksum or its heads: its header, held to `keys` and its
+/// magic, and the facts' bytes, which the caller holds to their own
+/// checksum. For a segment's open that leaves the index to its first use
+/// (`db::Seg::ord`). `None` for a file that carries none, does not open or
+/// does not describe the segment.
+pub(crate) fn read_facts(path: &Path, keys: usize) -> Option<Vec<u8>> {
+    let map = crate::db::vault::map(path).ok()?;
+    let len = map.len() as usize;
+    if len < HEADER + 4 {
+        return None;
+    }
+    let head = map.slice_at(0, HEADER)?;
+    let rd = |at: usize| u64::from_le_bytes(head[at..at + 8].try_into().expect("eight bytes"));
+    if rd(0) != MAGIC || rd(8) as usize != keys {
+        return None;
+    }
+    let want = keys.checked_mul(HEAD)?;
+    let (at, flen) = facts_span(rd(FACTS_AT), rd(FACTS_LEN_AT), rd(24), want, len - 4).ok()??;
+    map.slice_at(at as u64, flen).map(<[u8]>::to_vec)
 }
 
 /// The bytes every key shares, from the first and the last: the keys are
@@ -486,6 +569,9 @@ pub struct OrdIndex {
     /// seeks of them, and a seek that finds one gone waits on the device;
     /// a copy in the process's own memory is not the cache's to take.
     heads: std::sync::atomic::AtomicPtr<u8>,
+    /// Where the facts lie in the file, and their length
+    /// (`Composer::finish_with`).
+    facts: Option<(usize, usize)>,
     /// The heads a read may take through `heads`: `n` for a mapped file,
     /// whose heads are in memory, and none for a mapping read by the
     /// piece, whose every head is asked for out of line (`head_absent`).
@@ -503,8 +589,9 @@ impl OrdIndex {
         Self::over(crate::db::vault::map(path)?, keys)
     }
 
-    /// `open` over a mapping already made.
-    fn over(map: MmapBytes, keys: usize) -> Result<OrdIndex> {
+    /// `open` over a mapping already made: a file's, or a copy in memory of
+    /// bytes a `Builder` composed (`bytes::MmapBytes::anon_copy`).
+    pub(crate) fn over(map: MmapBytes, keys: usize) -> Result<OrdIndex> {
         // A mapping that lends by the piece (`Bytes::piecewise`: a store
         // under a cipher's, whose bytes are decrypted as they are asked
         // for) is read by the piece: its header here, and its heads as a
@@ -559,7 +646,11 @@ impl OrdIndex {
         let want = n
             .checked_mul(HEAD)
             .ok_or_else(|| bad("key count overflows"))?;
-        if heads_at != HEADER || heads_at.checked_add(want) != Some(body) {
+        // The facts, where the file carries them, lie between the heads and
+        // the checksum, and the heads fill what is before them.
+        let facts = facts_span(rd(FACTS_AT), rd(FACTS_LEN_AT), heads_at as u64, want, body)?;
+        let heads_end = facts.map_or(body, |(at, _)| at);
+        if heads_at != HEADER || heads_at.checked_add(want) != Some(heads_end) {
             return Err(bad("heads do not fill the file"));
         }
         let top = if paged {
@@ -592,7 +683,17 @@ impl OrdIndex {
             advised: std::sync::atomic::AtomicBool::new(false),
             top_eager: top,
             top_late: std::sync::OnceLock::new(),
+            facts,
         })
+    }
+
+    /// The facts the file carries for its segment's open
+    /// (`Composer::finish_with`), as they lie; none for a file that carries
+    /// none. Checked by the file's checksum where its open took it, and by
+    /// their own where the caller takes it.
+    pub(crate) fn facts(&self) -> Option<&[u8]> {
+        let (at, len) = self.facts?;
+        self.map.slice_at(at as u64, len)
     }
 
     /// The top level: every `TOP_STRIDE`th head, in memory. Read at the

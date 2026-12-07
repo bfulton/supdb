@@ -8812,6 +8812,45 @@ impl SegBlob {
 #[derive(Default, Clone, Copy, PartialEq, Eq, Debug)]
 struct KeySeq(u64);
 
+/// A segment's ordered index (`Seg::ord`): opened at the segment's open,
+/// or where it is left to the first use (`OrdLate`), opened then.
+struct SegOrd {
+    cell: std::sync::OnceLock<crate::ordindex::OrdIndex>,
+    late: Option<Box<OrdLate>>,
+    /// Whether the first use found the file damaged or missing and rebuilt
+    /// the index in memory from the segment's keys, for `Db::ord_rebuilt`.
+    rebuilt_late: std::sync::atomic::AtomicBool,
+}
+
+/// What a segment's first use of its ordered index opens it by: the file,
+/// the segment's key count it must describe, and whether the policy has it
+/// advised for reads far apart (`Seg::open_full`'s `advise_ord`).
+struct OrdLate {
+    path: PathBuf,
+    keys: usize,
+    advise: bool,
+}
+
+impl SegOrd {
+    /// An index opened at the segment's open.
+    fn now(ord: crate::ordindex::OrdIndex) -> SegOrd {
+        SegOrd {
+            cell: std::sync::OnceLock::from(ord),
+            late: None,
+            rebuilt_late: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+
+    /// An index left to the segment's first use of it.
+    fn late(path: PathBuf, keys: usize, advise: bool) -> SegOrd {
+        SegOrd {
+            cell: std::sync::OnceLock::new(),
+            late: Some(Box::new(OrdLate { path, keys, advise })),
+            rebuilt_late: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+}
+
 struct Seg {
     blob: SegBlob,
     /// The identity of this partition's key sequence: its own blob's id,
@@ -8876,9 +8915,18 @@ struct Seg {
     /// path taken silently, which is the shape of every gate this
     /// repository has broken; the rebuild is the fast path restored, and
     /// `ord_rebuilt` says it happened.
-    ord: crate::ordindex::OrdIndex,
+    ///
+    /// Where the store checks its key sections as they are read
+    /// (`KeyCheck::AtFirstRead`), the index is opened, its checksum taken and
+    /// its top level read at the segment's first use of it, and not at the
+    /// open (`SegOrd`); read through `Seg::ord`, never the field.
+    ord: SegOrd,
     /// Whether `open` rebuilt the index, for `Db::ord_rebuilt`.
     ord_rebuilt: bool,
+    /// Whether a level-0 piece's open walked its records for its Bloom and
+    /// tombstone flags, its ordered index carrying none that checked out
+    /// (`Seg::facts_or_walk`), for `Db::level0_facts_walked`.
+    facts_walked: bool,
     /// Whether any extent here carries the tombstone flag. A read consults
     /// it before paying the newest-first pass that tombstones require.
     ///
@@ -13615,6 +13663,63 @@ struct Tombs {
     bare: bool,
 }
 
+/// A level-0 piece's facts as its ordered index carries them
+/// (`ordindex::Composer::finish_with`): the Bloom's signature, its block
+/// count and the tombstone flags as three little-endian words, the blocks,
+/// and a CRC-32C of all of it. What its open takes rather than walking the
+/// piece's records (`Seg::bloom_and_tombs`), and refuses where they do not
+/// check out (`stored_facts`).
+fn piece_facts(bloom: &BlockedBloom, tombs: Tombs) -> Vec<u8> {
+    let mut v = Vec::with_capacity(24 + bloom.blocks.len() * 64 + 4);
+    v.extend_from_slice(&BLOOM_SIG.to_le_bytes());
+    v.extend_from_slice(&(bloom.blocks.len() as u64).to_le_bytes());
+    v.extend_from_slice(&(u64::from(tombs.any) | u64::from(tombs.bare) << 1).to_le_bytes());
+    for b in &bloom.blocks {
+        for w in b {
+            v.extend_from_slice(&w.to_le_bytes());
+        }
+    }
+    let crc = crate::block::crc32(&v);
+    v.extend_from_slice(&crc.to_le_bytes());
+    v
+}
+
+/// The facts `piece_facts` wrote, for a piece of `keys` keys: none where
+/// their checksum does not hold, the Bloom's signature is not the running
+/// engine's (`BLOOM_SIG`), its block count is not the one the engine builds
+/// for the key count, or the flags hold a bit no writer sets -- a filter is
+/// a function of engine code no checksum can see, and a stale one would
+/// answer present keys absent with nothing raised.
+fn stored_facts(bytes: &[u8], keys: usize) -> Option<(BlockedBloom, Tombs)> {
+    let (body, crc) = bytes.split_last_chunk::<4>()?;
+    if crate::block::crc32(body) != u32::from_le_bytes(*crc) {
+        return None;
+    }
+    let (words, blocks) = body.split_first_chunk::<24>()?;
+    let w = |i: usize| u64::from_le_bytes(words[i * 8..i * 8 + 8].try_into().expect("a word"));
+    let n = BlockedBloom::blocks_for(keys);
+    if w(0) != BLOOM_SIG || w(1) != n as u64 || w(2) > 3 || blocks.len() != n * 64 {
+        return None;
+    }
+    let blocks = blocks
+        .as_chunks::<64>()
+        .0
+        .iter()
+        .map(|b| {
+            std::array::from_fn(|i| {
+                u64::from_le_bytes(b[i * 8..i * 8 + 8].try_into().expect("a word"))
+            })
+        })
+        .collect();
+    Some((
+        BlockedBloom::of_blocks(blocks),
+        Tombs {
+            any: w(2) & 1 != 0,
+            bare: w(2) & 2 != 0,
+        },
+    ))
+}
+
 impl PieceWriter {
     fn create(
         path: &Path,
@@ -13852,8 +13957,20 @@ impl PieceWriter {
     /// `finish` with the segment's fsync left to the caller: the segment's
     /// file, complete and unsynced, and the ordered index's bytes.
     fn finish_unsynced(self) -> Result<(vault::File, Vec<u8>)> {
+        self.finish_unsynced_with(None)
+    }
+
+    /// `finish_unsynced` with the landing's facts carried in the ordered
+    /// index (`piece_facts`), where the caller took them from the writer
+    /// (`landing_facts`), so that an open of the piece takes them from
+    /// there rather than walking it.
+    fn finish_unsynced_with(
+        self,
+        facts: Option<&(BlockedBloom, Tombs)>,
+    ) -> Result<(vault::File, Vec<u8>)> {
         let file = (*self.0).finish_unsynced(1)?;
-        Ok((file, self.1.finish()))
+        let facts = facts.map(|(b, t)| piece_facts(b, *t));
+        Ok((file, self.1.finish_with(facts.as_deref())))
     }
 
     /// `finish_unsynced` for deferred keys (`set_deferred_keys`): the
@@ -13877,7 +13994,14 @@ impl PieceWriter {
             crate::ordindex::Composer::new(n, src.key_at(0), src.key_at(n - 1))
         };
         let (file, made) = (*self.0).finish_unsynced_from(1, src, &mut |k| ord.push(k), bloom)?;
-        Ok((file, ord.finish(), made.map(|b| (b, tombs))))
+        // The facts carried in the index too, so that an open of the piece
+        // takes them from there rather than walking it (`Seg::open_full`).
+        let facts = made.as_ref().map(|b| piece_facts(b, tombs));
+        Ok((
+            file,
+            ord.finish_with(facts.as_deref()),
+            made.map(|b| (b, tombs)),
+        ))
     }
 
     /// `SegmentWriter::finished_len_bound`, the fence's keys from `src`
@@ -13897,7 +14021,7 @@ impl Seg {
     /// of one width (`Maint::z_stride_fits`); for any other an estimate.
     fn stride_bytes(&self) -> u64 {
         self.data
-            .saturating_sub(self.ord.len() as u64 * u64::from(self.key0_len))
+            .saturating_sub(self.ord().len() as u64 * u64::from(self.key0_len))
     }
 
     /// The ordered index's heads copied into anonymous memory and read
@@ -13905,17 +14029,17 @@ impl Seg {
     /// made the copy. The mapping's pages are asked for whole first, since
     /// the copy reads every one and the mapping is advised for seeks.
     fn own_heads(&self) -> bool {
-        if self.ord.is_empty() {
+        if self.ord().is_empty() {
             return false;
         }
         let mut held = self.heads.lock().unwrap_or_else(|e| e.into_inner());
         if held.is_some() {
             return false;
         }
-        self.ord.willneed_heads_all();
+        self.ord().willneed_heads_all();
         // A mapping read by the piece has no heads to copy: its reads go
         // through the store's cache (`OrdIndex::mapped_heads`).
-        let Some(src) = self.ord.mapped_heads() else {
+        let Some(src) = self.ord().mapped_heads() else {
             return false;
         };
         let p = blocks::alloc(src.len(), false, true);
@@ -13924,7 +14048,7 @@ impl Seg {
         unsafe { std::ptr::copy_nonoverlapping(src.as_ptr(), p, src.len()) };
         // SAFETY: the copy is whole, and it is freed with the segment or
         // through the epoch by whoever takes it out (`disown_heads`).
-        unsafe { self.ord.set_heads(p) };
+        unsafe { self.ord().set_heads(p) };
         *held = Some(HeadsBuf { p, len: src.len() });
         true
     }
@@ -13935,7 +14059,7 @@ impl Seg {
     fn disown_heads(&self) -> Option<HeadsBuf> {
         let mut held = self.heads.lock().unwrap_or_else(|e| e.into_inner());
         let buf = held.take()?;
-        self.ord.reset_heads();
+        self.ord().reset_heads();
         Some(buf)
     }
 
@@ -13957,7 +14081,7 @@ impl Seg {
     /// reclaim.
     fn drop_raw_pages(&self, dir: &Path, ev: &zfile::ZEvents) {
         self.blob.advise_dontneed();
-        self.ord.advise_dontneed();
+        self.ord().advise_dontneed();
         let names = [Some(self.name.clone()), Db::ord_name_for(&self.name)];
         for name in names.into_iter().flatten() {
             if let Ok(f) = vault::open(dir.join(&name)) {
@@ -13977,7 +14101,7 @@ impl Seg {
     /// Answers the index's bytes the page cache held before the advice and
     /// after it.
     fn redrop_ord_pages(&self, dir: &Path) -> (u64, u64) {
-        let held = |s: &Seg| (s.ord.resident_share() * s.ord.file_bytes() as f64) as u64;
+        let held = |s: &Seg| (s.ord().resident_share() * s.ord().file_bytes() as f64) as u64;
         let before = held(self);
         if let Some(name) = Db::ord_name_for(&self.name) {
             if let Ok(f) = vault::open(dir.join(&name)) {
@@ -14040,7 +14164,7 @@ impl Seg {
     /// what a release under the hot-raw policy charges the budget with.
     fn raw_bytes(&self) -> u64 {
         let (h, r) = self.foot();
-        h.saturating_add(r).saturating_add(self.ord.file_bytes())
+        h.saturating_add(r).saturating_add(self.ord().file_bytes())
     }
 
     /// The two populations a raw point read of this partition touches one
@@ -14113,6 +14237,76 @@ impl Seg {
     /// of it -- an ordered index, a merge's slicing -- is built of the
     /// segment's records (`Blob::for_each_record_key`); a scan's count
     /// passes such a record over.
+    /// The segment's ordered index: opened at the segment's open, or at
+    /// this, its first use, where the open left it (`SegOrd`).
+    #[inline(always)]
+    fn ord(&self) -> &crate::ordindex::OrdIndex {
+        match self.ord.cell.get() {
+            Some(o) => o,
+            None => self.ord_first_use(),
+        }
+    }
+
+    /// The ordered index opened at its first use: its checksum taken over
+    /// the file whole and its top level read, as an open at the segment's
+    /// open does. A file that does not open -- damaged, missing, of a
+    /// release this one cannot read -- is rebuilt from the segment's keys,
+    /// as the segment's open rebuilds it (`Seg::open_ord`), but in memory
+    /// and not written: a read is no place for a file's write, and the next
+    /// open that checks at the open writes it (`Db::ord_rebuilt` counts
+    /// either). Two first uses at once each open it, and the first to set
+    /// it is the one both read.
+    #[cold]
+    #[inline(never)]
+    fn ord_first_use(&self) -> &crate::ordindex::OrdIndex {
+        let late = self
+            .ord
+            .late
+            .as_deref()
+            .expect("an ordered index not opened at the open is left to its first use");
+        let blob = &self.blob.0;
+        let mut ord = match crate::ordindex::OrdIndex::open(&late.path, late.keys) {
+            Ok(ord) => ord,
+            Err(_) => {
+                self.ord.rebuilt_late.store(true, AtomicOrdering::Relaxed);
+                Seg::ord_rebuilt_in_memory(blob, late.keys)
+            }
+        };
+        if let Some(first) = blob.key_at(0) {
+            ord.learn_prefix(first);
+        }
+        if late.advise {
+            ord.advise_random();
+        }
+        let _ = self.ord.cell.set(ord);
+        self.ord
+            .cell
+            .get()
+            .expect("set above, or by the first use beside it")
+    }
+
+    /// An ordered index of `keys` heads composed from the segment's keys
+    /// in memory (`bytes::MmapBytes::anon_copy`): for a first use whose
+    /// file did not open. A key the reader does not read -- a piece that
+    /// failed its word, which the reader keeps and every read answers --
+    /// stands as the key before it, so the heads stay in order and as many
+    /// as the segment's ranks whatever was damaged.
+    fn ord_rebuilt_in_memory(blob: &Blob<MmapBytes>, keys: usize) -> crate::ordindex::OrdIndex {
+        let mut b = crate::ordindex::Builder::new();
+        b.reserve(keys, keys * blob.key_at(0).map_or(0, <[u8]>::len));
+        let mut last: Vec<u8> = Vec::new();
+        for r in 0..keys {
+            if let Some(k) = blob.key_at(r) {
+                last.clear();
+                last.extend_from_slice(k);
+            }
+            b.push(&last);
+        }
+        crate::bytes::MmapBytes::anon_copy(&b.finish())
+            .and_then(|m| crate::ordindex::OrdIndex::over(m, keys))
+            .expect("an ordered index composed of a segment's own ranks opens")
+    }
+
     fn for_each_key(blob: &Blob<MmapBytes>, f: impl FnMut(&[u8])) -> Result<()> {
         blob.for_each_record_key(f)
             .map_err(|e| err(&format!("segment key walk: {e}")))?;
@@ -14235,25 +14429,42 @@ impl Seg {
             .payload_bytes()
             .unwrap_or(file_len / DATA_PER_FILE.1 * DATA_PER_FILE.0);
         let oname = Db::ord_name_for(name).ok_or_else(|| err("segment name is malformed"))?;
-        let (mut ord, ord_rebuilt) =
-            Seg::open_ord(dir, name, &oname, &blob).map_err(|e| Seg::refused(dir, name, e))?;
         // The common prefix, once, off the first key, so a seek's prefix
         // check reads no record.
-        let mut key0_len = 0u32;
-        if let Some(first) = blob.key_at(0) {
-            ord.learn_prefix(first);
-            key0_len = first.len() as u32;
-        }
-        // Taken from the POLICY, not from the phase the store is in. The
-        // segment's advice follows the workload and `Db::advise` flips it;
-        // the companion is binary-searched in either phase, so a segment
-        // opened mid-scan -- by a seal or a merge, which pass
-        // `advice_random.get()` -- would otherwise get an unadvised index
-        // for the life of the store.
-        if advise_ord {
-            ord.advise_random();
-        }
+        let key0_len = blob.key_at(0).map_or(0, |k| k.len() as u32);
+        // Checked as it is read, the index too is left to its first use
+        // (`Seg::ord`): its open reads it whole for its checksum and its top
+        // level, and a store's indexes are a byte in nine of its segments.
+        // A store under a cipher reads its index by the piece and takes no
+        // checksum of it, so its open reads none of it and is left as it is.
+        let (ord, ord_rebuilt) = if key_check == KeyCheck::AtFirstRead
+            && !crate::bytes::Bytes::piecewise(blob.source())
+        {
+            (
+                SegOrd::late(dir.join(&oname), blob.keys(), advise_ord),
+                false,
+            )
+        } else {
+            let (mut ord, ord_rebuilt) =
+                Seg::open_ord(dir, name, &oname, &blob).map_err(|e| Seg::refused(dir, name, e))?;
+            if let Some(first) = blob.key_at(0) {
+                ord.learn_prefix(first);
+            }
+            // Taken from the POLICY, not from the phase the store is in. The
+            // segment's advice follows the workload and `Db::advise` flips
+            // it; the companion is binary-searched in either phase, so a
+            // segment opened mid-scan -- by a seal or a merge, which pass
+            // `advice_random.get()` -- would otherwise get an unadvised index
+            // for the life of the store.
+            if advise_ord {
+                ord.advise_random();
+            }
+            (SegOrd::now(ord), ord_rebuilt)
+        };
         let slot_ask = blob.slot_table().map_or([0, 0], |(a, m)| [a, m]);
+        // Whether a level-0 piece's open walked its records for its facts
+        // (`Seg::facts_or_walk`), for `Db::level0_facts_walked`.
+        let mut facts_walked = false;
         // `pcs-` is a range-ALIGNED L0 piece: a seal split at the live
         // partition boundaries, so it carries a fence like a partition and
         // overlaps only the pieces of its own range. That alignment is what
@@ -14274,7 +14485,7 @@ impl Seg {
             };
             let (bloom, tombs) = match facts {
                 Some(f) => f,
-                None => Seg::bloom_and_tombs(&blob)?,
+                None => Seg::facts_or_walk(&blob, &ord, &mut facts_walked)?,
             };
             let Tombs { any: tombs, bare } = tombs;
             return Ok(Seg {
@@ -14291,6 +14502,7 @@ impl Seg {
                 bloom: Some(bloom),
                 ord,
                 ord_rebuilt,
+                facts_walked,
                 tombs,
                 bare,
                 data,
@@ -14341,6 +14553,7 @@ impl Seg {
                 bloom: None,
                 ord,
                 ord_rebuilt,
+                facts_walked,
                 tombs: false,
                 bare: false,
                 data,
@@ -14367,7 +14580,7 @@ impl Seg {
         // is bounded where the level below it is not.
         let (bloom, tombs) = match facts {
             Some(f) => f,
-            None => Seg::bloom_and_tombs(&blob)?,
+            None => Seg::facts_or_walk(&blob, &ord, &mut facts_walked)?,
         };
         let Tombs { any: tombs, bare } = tombs;
         Ok(Seg {
@@ -14384,6 +14597,7 @@ impl Seg {
             bloom: Some(bloom),
             ord,
             ord_rebuilt,
+            facts_walked,
             tombs,
             bare,
             data,
@@ -14451,7 +14665,15 @@ impl Seg {
             blob.keys() * blob.key_at(0).map_or(0, |k| k.len()),
         );
         Seg::for_each_key(blob, |k| b.push(k))?;
-        write_ord(dir, name, &b.finish(), true)?;
+        // A level-0 piece's index carries its facts, as its writer wrote them
+        // (`piece_facts`), so that the open after this one walks nothing.
+        let facts = if name.starts_with("par-") {
+            None
+        } else {
+            let (bloom, tombs) = Seg::bloom_and_tombs(blob)?;
+            Some(piece_facts(&bloom, tombs))
+        };
+        write_ord(dir, name, &b.finish_with(facts.as_deref()), true)?;
         let ord = crate::ordindex::OrdIndex::open(&path, blob.keys()).map_err(|e| {
             err(&format!(
                 "ordered index rebuilt after `{first}` and refused again: {e}"
@@ -14464,6 +14686,34 @@ impl Seg {
     /// the tombstone flag and whether any of its records holds no value:
     /// one walk of the key section for all three, which a piece pays for
     /// the Bloom anyway.
+    /// A level-0 piece's Bloom and tombstone flags at its open, where its
+    /// writer did not hand them over: those its ordered index carries
+    /// (`stored_facts`), from the index the open took, or from the file's
+    /// facts alone where the index is left to its first use
+    /// (`ordindex::read_facts`); and where it carries none that check out,
+    /// the walk of its records (`bloom_and_tombs`), which sets `walked`.
+    fn facts_or_walk(
+        blob: &Blob<MmapBytes>,
+        ord: &SegOrd,
+        walked: &mut bool,
+    ) -> Result<(BlockedBloom, Tombs)> {
+        let keys = blob.keys();
+        let stored = match (ord.cell.get(), ord.late.as_deref()) {
+            (Some(o), _) => o.facts().and_then(|f| stored_facts(f, keys)),
+            (None, Some(l)) => {
+                crate::ordindex::read_facts(&l.path, l.keys).and_then(|f| stored_facts(&f, keys))
+            }
+            (None, None) => None,
+        };
+        match stored {
+            Some(f) => Ok(f),
+            None => {
+                *walked = true;
+                Seg::bloom_and_tombs(blob)
+            }
+        }
+    }
+
     fn bloom_and_tombs(blob: &Blob<MmapBytes>) -> Result<(BlockedBloom, Tombs)> {
         let mut bloom = BlockedBloom::with_capacity(blob.keys());
         let mut tombs = Tombs::default();
@@ -25436,9 +25686,9 @@ fn block_bounds_of(
             // the caller's `key_at`, the form file's or the raw form's:
             // the record is a cold line per block for every source the
             // table maps, the top level is in memory.
-            if seg.ord.whole_key_at(rank, &mut kbuf).is_some() {
+            if seg.ord().whole_key_at(rank, &mut kbuf).is_some() {
                 i = advance(i, &kbuf).min(len);
-            } else if by_heads && seg.ord.head_bracket(rank, &mut kbuf, &mut above) {
+            } else if by_heads && seg.ord().head_bracket(rank, &mut kbuf, &mut above) {
                 // Below `lo`, below the key; from `hi` on, above it.
                 let lo = advance(i, &kbuf).min(len);
                 let hi = if lo < len {
@@ -32590,7 +32840,7 @@ impl Reader {
     pub fn ords_advised(&self) -> (usize, usize) {
         let _entered = self.enter();
         (
-            self.segs().iter().filter(|s| s.ord.advised()).count(),
+            self.segs().iter().filter(|s| s.ord().advised()).count(),
             self.segs().len(),
         )
     }
@@ -33086,10 +33336,10 @@ impl Reader {
         key: &[u8],
         f: &mut F,
     ) -> Result<Option<u64>> {
-        if !seg.ord.uniform() {
+        if !seg.ord().uniform() {
             return Ok(None);
         }
-        let (rank, exact) = seg.ord.seek_exact(key, |r| seg.raw().key_at(r));
+        let (rank, exact) = seg.ord().seek_exact(key, |r| seg.raw().key_at(r));
         let served = match exact {
             Some(false) => Some(0),
             Some(true) if seg.raw().key_at(rank) == Some(key) => Some(
@@ -33212,7 +33462,7 @@ impl Reader {
     /// them (`OrdIndex::willneed_heads`), counted on this handle's line.
     fn ask_heads(&self, seg: &Seg, lo: usize, hi: usize) {
         self.zbump(|s| &s.zheadasks);
-        if seg.ord.willneed_heads(lo, hi) > 0 {
+        if seg.ord().willneed_heads(lo, hi) > 0 {
             self.zbump(|s| &s.zheadsubmitted);
         }
     }
@@ -33405,7 +33655,7 @@ impl Reader {
     /// this handle's line), and through the ordered index over the raw
     /// form where it holds none or the form file cannot say.
     fn part_seek_z(&self, seg: &Seg, key: &[u8]) -> usize {
-        let raw = || seg.ord.seek(key, |r| seg.raw().key_at(r));
+        let raw = || seg.ord().seek(key, |r| seg.raw().key_at(r));
         if !self.z_on() {
             return raw();
         }
@@ -33628,7 +33878,9 @@ impl Reader {
                 zfile::ZSeek::Out | zfile::ZSeek::NoPage => {}
             }
         }
-        let (rank, exact) = seg.ord.seek_exact_from(floor, key, |r| seg.raw().key_at(r));
+        let (rank, exact) = seg
+            .ord()
+            .seek_exact_from(floor, key, |r| seg.raw().key_at(r));
         let same = rank < keys && exact.unwrap_or_else(|| seg.raw().key_at(rank) == Some(key));
         (rank, same)
     }
@@ -33647,7 +33899,7 @@ impl Reader {
             return self.cache_seek_exact(seg, cursor, 0);
         }
         let keys = seg.blob.keys();
-        let (rank, exact) = seg.ord.seek_exact_hint(
+        let (rank, exact) = seg.ord().seek_exact_hint(
             cursor,
             |r| seg.raw().key_at(r),
             |lo, hi| {
@@ -33681,7 +33933,13 @@ impl Reader {
     fn lazy_block(&self, at: usize, seg: &Seg, key: &[u8], hint: &mut usize) -> Option<usize> {
         // The block the ordered index's samples name, one a block, where
         // the option for the partition's kind asks for them.
-        let sampled = |on: bool| if on { seg.ord.floor_stride(key) } else { None };
+        let sampled = |on: bool| {
+            if on {
+                seg.ord().floor_stride(key)
+            } else {
+                None
+            }
+        };
         let b = match self.zc(seg) {
             // A covered partition's from the samples first, and from the
             // form's span where a sample ties the key's head.
@@ -33770,7 +34028,7 @@ impl Reader {
     ) -> (usize, u32) {
         let keys = seg.blob.keys();
         let (rank, exact) = seg
-            .ord
+            .ord()
             .seek_exact_planned(plan, key, |r| seg.raw().key_at(r));
         let same = rank < keys && exact.unwrap_or_else(|| seg.raw().key_at(rank) == Some(key));
         let owner = if same { rank } else { rank.saturating_sub(1) };
@@ -33863,7 +34121,7 @@ impl Reader {
                 Err(_) => {}
             }
         }
-        let rank = seg.ord.seek(key, |r| seg.raw().key_at(r));
+        let rank = seg.ord().seek(key, |r| seg.raw().key_at(r));
         PWalk::Raw {
             seg,
             rank,
@@ -36868,7 +37126,7 @@ impl Reader {
         let np = self.segs().partition_point(|s| s.level > 0);
         let pi = self.first_reaching(np, from).min(np - 1);
         let seg = &self.segs()[pi];
-        let Some(b) = seg.ord.floor_stride(from) else {
+        let Some(b) = seg.ord().floor_stride(from) else {
             return off;
         };
         let bits = self.opts.scan_forms_off_ghost_bits.clamp(1, 20);
@@ -38200,7 +38458,7 @@ impl Reader {
                 need += z.file_bytes();
             }
             if z.is_none() || !self.opts.zpages_drop_raw {
-                need += s.blob.index_bytes() as u64 + s.ord.file_bytes();
+                need += s.blob.index_bytes() as u64 + s.ord().file_bytes();
             }
         }
         budget as i64 - need as i64
@@ -38684,11 +38942,11 @@ impl Reader {
                 Some(z) => {
                     need += z.file_bytes();
                     if !self.opts.zpages_drop_raw {
-                        need += s.blob.index_bytes() as u64 + s.ord.file_bytes();
+                        need += s.blob.index_bytes() as u64 + s.ord().file_bytes();
                     }
                 }
                 None => {
-                    need += s.ord.file_bytes();
+                    need += s.ord().file_bytes();
                     copies += s.foot().1 + COPY_ENTRY_BYTES * s.blob.keys() as u64;
                 }
             }
@@ -39138,7 +39396,7 @@ impl Reader {
                             top_pre = usize::MAX;
                         }
                         let plan = match self.segs()[..np].get(at_pre) {
-                            Some(s) if self.zc(s).is_none() => s.ord.plan_seek(k, &mut top_pre),
+                            Some(s) if self.zc(s).is_none() => s.ord().plan_seek(k, &mut top_pre),
                             _ => None,
                         };
                         plans[pre % SETTLE_PLANS] = (pre, at_pre, plan);
@@ -39195,10 +39453,10 @@ impl Reader {
                     if dense[at_ahead] || self.zc(s).is_some() {
                         continue;
                     }
-                    if let Some((lo, hi)) = s.ord.stride_window(k) {
+                    if let Some((lo, hi)) = s.ord().stride_window(k) {
                         if lo >= frontier[at_ahead] {
                             self.ask_heads(s, lo, hi);
-                            frontier[at_ahead] = s.ord.page_end(hi.max(lo + 1) - 1, page);
+                            frontier[at_ahead] = s.ord().page_end(hi.max(lo + 1) - 1, page);
                         }
                     }
                 }
@@ -39232,19 +39490,19 @@ impl Reader {
             // nothing -- until the frontier stands the lead past the rank.
             if asking && cut != LAZY_CUT && self.zc(seg).is_none() {
                 let rank = (cut >> 1) as usize;
-                let pg = seg.ord.head_page(rank, page);
+                let pg = seg.ord().head_page(rank, page);
                 dense[at] = last_page[at] != usize::MAX && pg.saturating_sub(last_page[at]) <= 1;
                 last_page[at] = pg;
                 if dense[at] {
-                    let n = seg.ord.len();
+                    let n = seg.ord().len();
                     while frontier[at] < (rank + SETTLE_LEAD).min(n) {
-                        let from = frontier[at].max(seg.ord.page_end(rank, page));
+                        let from = frontier[at].max(seg.ord().page_end(rank, page));
                         if from >= n {
                             break;
                         }
                         let to = (from + SETTLE_RUN).min(n);
                         self.ask_heads(seg, from, to);
-                        frontier[at] = seg.ord.page_end(to - 1, page);
+                        frontier[at] = seg.ord().page_end(to - 1, page);
                     }
                 }
             }
@@ -39894,7 +40152,7 @@ impl Reader {
             let mut held: Vec<(&[u8], usize, usize, u32)> = Vec::new();
             for &(j, _) in &table.pieces {
                 let p = &l0[j];
-                let r = p.ord.seek(key, |i| p.raw().key_at(i));
+                let r = p.ord().seek(key, |i| p.raw().key_at(i));
                 if r < p.blob.keys() && p.raw().key_at(r) == Some(key) {
                     held.push((key, j, r, u32::MAX));
                 }
@@ -41062,7 +41320,7 @@ impl Reader {
                 .any(|f| f.slot_of(key, usize::MAX).is_some());
         let mut held = [unsealed, false, false];
         for s in self.segs() {
-            let r = s.ord.seek(key, |i| s.raw().key_at(i));
+            let r = s.ord().seek(key, |i| s.raw().key_at(i));
             if r < s.blob.keys() && s.raw().key_at(r) == Some(key) {
                 held[if s.level > 0 { 2 } else { 1 }] = true;
             }
@@ -41454,8 +41712,8 @@ impl Reader {
                 recs_at += share * len as f64;
                 recs_of += len as f64;
             }
-            let ord = s.ord.file_bytes() as f64;
-            ord_at += s.ord.mapped_share()? * ord;
+            let ord = s.ord().file_bytes() as f64;
+            ord_at += s.ord().mapped_share()? * ord;
             ord_of += ord;
         }
         (recs_of > 0.0 && ord_of > 0.0).then(|| (recs_at / recs_of, ord_at / ord_of))
@@ -41592,7 +41850,7 @@ impl Reader {
         let mut out = Vec::new();
         for (i, s) in segs[..np].iter().enumerate() {
             let id = Db::name_id(&s.name).unwrap_or(0);
-            let ord = s.ord.resident_share();
+            let ord = s.ord().resident_share();
             let rec = s.records_resident();
             let Some(cell) = tables.get(i) else {
                 out.push(format!("p{i} id {id} notable rec {rec:.2} ord {ord:.2}"));
@@ -42249,7 +42507,7 @@ impl Reader {
                 .iter()
                 .filter(|s| s.may_reach(from))
                 .map(|s| {
-                    let rank = s.ord.seek(s.cursor_from(from), |r| s.raw().key_at(r));
+                    let rank = s.ord().seek(s.cursor_from(from), |r| s.raw().key_at(r));
                     Cur {
                         seg: s,
                         rank,
@@ -48272,7 +48530,7 @@ impl Db {
                 } else {
                     let fact = if ahead { None } else { w.landing_facts() };
                     let (seg, ord) = w
-                        .finish_unsynced()
+                        .finish_unsynced_with(fact.as_ref())
                         .map_err(|e| err(&format!("direct finish: {e}")))?;
                     (seg, ord, fact)
                 };
@@ -49342,7 +49600,7 @@ impl Db {
                         None => {
                             fact = if ahead { None } else { w.landing_facts() };
                             (seg, ord) = w
-                                .finish_unsynced()
+                                .finish_unsynced_with(fact.as_ref())
                                 .map_err(|e| err(&format!("seal finish: {e}")))?;
                         }
                     }
@@ -51091,11 +51349,14 @@ impl Db {
             return false;
         }
         let ranks = || (0..n).step_by(CACHE_BLOCK).chain(n.checked_sub(1));
-        if a.ord.uniform() && b.ord.uniform() {
+        if a.ord().uniform() && b.ord().uniform() {
             let (mut x, mut y) = (Vec::new(), Vec::new());
             let mut whole = true;
             let same = ranks().all(|r| {
-                match (a.ord.whole_key_at(r, &mut x), b.ord.whole_key_at(r, &mut y)) {
+                match (
+                    a.ord().whole_key_at(r, &mut x),
+                    b.ord().whole_key_at(r, &mut y),
+                ) {
                     (Some(p), Some(q)) => p == q,
                     _ => {
                         whole = false;
@@ -53855,9 +54116,9 @@ impl SnapBounds {
                 r = c;
                 r < keys && at == Ordering::Equal
             } else {
-                r = seg.ord.advance_below(r, k, |j| seg.raw().key_at(j));
+                r = seg.ord().advance_below(r, k, |j| seg.raw().key_at(j));
                 r < keys
-                    && match seg.ord.whole_key_at(r, &mut kbuf) {
+                    && match seg.ord().whole_key_at(r, &mut kbuf) {
                         Some(w) => w == k,
                         None => seg.raw().key_at(r) == Some(k),
                     }
@@ -55939,10 +56200,33 @@ impl Db {
         )
     }
 
+    /// The level-0 pieces of the state whose open walked their records for
+    /// their Bloom and tombstone flags (`Seg::facts_or_walk`), and how many
+    /// level-0 pieces it holds: a piece a seal wrote carries its facts in
+    /// its ordered index, and one a writer handed its facts to at its
+    /// landing walked nothing either.
+    #[doc(hidden)]
+    pub fn level0_facts_walked(&self) -> (u64, u64) {
+        let _entered = self.enter();
+        let l0 = self.segs().iter().filter(|s| s.level == 0);
+        let (walked, all) = l0.fold((0u64, 0u64), |(w, a), s| {
+            (w + u64::from(s.facts_walked), a + 1)
+        });
+        (walked, all)
+    }
+
     /// Ordered indexes this open found missing, torn or describing another
-    /// segment and rebuilt from their segments' keys (`Options::ord_durable`).
+    /// segment and rebuilt from their segments' keys (`Options::ord_durable`),
+    /// and those a segment's first use of its index rebuilt in memory
+    /// (`Seg::ord`).
     pub fn ord_rebuilt(&self) -> u64 {
-        self.shared.ord_rebuilt.load(AtomicOrdering::Relaxed)
+        let _entered = self.enter();
+        let late = self
+            .segs()
+            .iter()
+            .filter(|s| s.ord.rebuilt_late.load(AtomicOrdering::Relaxed))
+            .count() as u64;
+        self.shared.ord_rebuilt.load(AtomicOrdering::Relaxed) + late
     }
 
     /// The partitions the open walked for a record with no value, the slot
@@ -56547,14 +56831,14 @@ const BOUNDS_ASK_HEADS: usize = 1 << 20;
 /// `BOUNDS_ASK_HEADS`. The walk reads them in order and the heads are
 /// advised random, so it took a fault a page. Counted on the store.
 fn ask_bounds_heads(shared: &Shared, seg: &Seg, p: &Seg) {
-    let n = p.ord.len();
+    let n = p.ord().len();
     let lo = if seg.lo.is_empty() {
         0
     } else {
-        p.ord.stride_window(&seg.lo).map_or(0, |w| w.0)
+        p.ord().stride_window(&seg.lo).map_or(0, |w| w.0)
     };
     let hi = match &seg.hi {
-        Some(h) => p.ord.stride_window(h).map_or(n, |w| w.1),
+        Some(h) => p.ord().stride_window(h).map_or(n, |w| w.1),
         None => n,
     };
     let hi = hi.min(lo.saturating_add(BOUNDS_ASK_HEADS));
@@ -56562,7 +56846,7 @@ fn ask_bounds_heads(shared: &Shared, seg: &Seg, p: &Seg) {
         .asks
         .bounds_heads
         .fetch_add(1, AtomicOrdering::Relaxed);
-    if p.ord.willneed_heads(lo, hi) > 0 {
+    if p.ord().willneed_heads(lo, hi) > 0 {
         shared
             .asks
             .bounds_submitted
@@ -56612,8 +56896,8 @@ fn bound_pieces_of(
                 nblocks,
                 p.blob.keys(),
                 by_heads,
-                |k| p.ord.seek(p.cursor_from(k), |i| p.raw().key_at(i)),
-                |i, bound| p.ord.advance_below(i, bound, |r| p.raw().key_at(r)),
+                |k| p.ord().seek(p.cursor_from(k), |i| p.raw().key_at(i)),
+                |i, bound| p.ord().advance_below(i, bound, |r| p.raw().key_at(r)),
                 |r, out| raw_key_into(seg, r, out),
             )?;
             p.bounds.put(against, std::sync::Arc::new(at));
@@ -56720,8 +57004,8 @@ impl<'s> BuildCtx<'s> {
                         nblocks,
                         p.blob.keys(),
                         self.rd.bounds_by_heads(),
-                        |k| p.ord.seek(p.cursor_from(k), |i| p.raw().key_at(i)),
-                        |i, bound| p.ord.advance_below(i, bound, |r| p.raw().key_at(r)),
+                        |k| p.ord().seek(p.cursor_from(k), |i| p.raw().key_at(i)),
+                        |i, bound| p.ord().advance_below(i, bound, |r| p.raw().key_at(r)),
                         |r, out| self.rd.cache_key_at(seg, r, out),
                     )?);
                     p.bounds.put(against, at.clone());
@@ -57516,7 +57800,7 @@ impl<'s> BuildCtx<'s> {
                 let p = &src.l0[*j];
                 let (r0, r1) = (at[b] as usize, at[b + 1] as usize);
                 let r = p
-                    .ord
+                    .ord()
                     .seek(p.cursor_from(cursor), |i| p.raw().key_at(i))
                     .clamp(r0, r1);
                 let end = r1.min(r.saturating_add(limit));
@@ -58312,7 +58596,7 @@ impl<'s> BuildCtx<'s> {
     /// read a record.
     fn cut_at(seg: &Seg, rank: usize, end: usize, uk: &[u8]) -> ((usize, Ordering), bool) {
         let (r, exact) = seg
-            .ord
+            .ord()
             .seek_in_exact(rank, end, uk, |i| seg.raw().key_at(i));
         if r >= end {
             return ((end, Ordering::Greater), false);
@@ -61329,7 +61613,7 @@ impl Maint {
     #[inline(never)]
     fn tops_before_publish(&self, segs: &[std::sync::Arc<Seg>]) {
         for seg in segs {
-            seg.ord.top_now();
+            seg.ord().top_now();
         }
     }
 
@@ -62741,7 +63025,7 @@ impl Maint {
             } else {
                 (census_raw, !model_raw)
             };
-            let owned = seg.ord.heads_owned();
+            let owned = seg.ord().heads_owned();
             if covered && owned {
                 if let Some(buf) = seg.disown_heads() {
                     let tag = self.shared.readers.bump();
@@ -62760,7 +63044,7 @@ impl Maint {
                 // The mapping's pages are no seek's now: out of this
                 // process's tables, and out of the cache where it lets
                 // them go.
-                seg.ord.advise_dontneed();
+                seg.ord().advise_dontneed();
                 if let Some(name) = Db::ord_name_for(&seg.name) {
                     if let Ok(f) = vault::open(self.dir.join(&name)) {
                         f.drop_all();
@@ -62992,7 +63276,7 @@ impl Maint {
                             file: z.file_bytes(),
                             records: s.foot().1,
                             values: self.z_stride_bytes(s),
-                            heads: s.ord.file_bytes(),
+                            heads: s.ord().file_bytes(),
                             ns: 16 * z.decode_ns16.load(AtomicOrdering::Relaxed),
                             decodes: 16 * z.decodes16.load(AtomicOrdering::Relaxed),
                             opens: 16 * z.opens16.load(AtomicOrdering::Relaxed),
@@ -64124,7 +64408,7 @@ impl Maint {
         if let Some((off, len)) = raw.raw_read_span() {
             raw.willneed_span(off, len as usize);
         }
-        seg.ord.willneed_heads_all();
+        seg.ord().willneed_heads_all();
     }
 
     /// `seg` released to the raw form under the hot-raw policy, its raw pages
@@ -64432,7 +64716,7 @@ impl Maint {
                 any |= Bytes::resident_share(src, off, len).unwrap_or(0.0) >= HOT_RAW_RESIDENT
                     && Bytes::populate_read(src, off, len);
             }
-            any |= s.ord.resident_share() >= HOT_RAW_RESIDENT && s.ord.populate_read();
+            any |= s.ord().resident_share() >= HOT_RAW_RESIDENT && s.ord().populate_read();
             n += u64::from(any);
         }
         let ms = t.elapsed().as_millis() as u64;
@@ -66129,7 +66413,7 @@ impl Maint {
                     .load(AtomicOrdering::Relaxed)
                 > 0;
         if sparse {
-            8 * s.ord.len() as u64
+            8 * s.ord().len() as u64
         } else {
             0
         }
@@ -66219,7 +66503,7 @@ impl Maint {
                         if z.is_stride() {
                             spans.push(span());
                         } else {
-                            held = held.saturating_add(s.ord.file_bytes());
+                            held = held.saturating_add(s.ord().file_bytes());
                         }
                     }
                     // No form file serves it yet. An output of a merge that
@@ -66235,7 +66519,7 @@ impl Maint {
                     None => {
                         let on_disk = zfile::zpg_name_for(&s.name)
                             .and_then(|n| vault::len(dir.join(n)).ok())
-                            .map(|len| len.saturating_add(s.ord.file_bytes()));
+                            .map(|len| len.saturating_add(s.ord().file_bytes()));
                         held = held.saturating_add(on_disk.unwrap_or_else(|| s.raw_bytes()));
                     }
                 }
@@ -69142,7 +69426,7 @@ mod cipher_looks {
                 let segs = db.r.segs();
                 let unread = segs
                     .iter()
-                    .filter(|s| !s.ord.top_is_read())
+                    .filter(|s| !s.ord().top_is_read())
                     .map(|s| s.name.clone())
                     .collect();
                 (segs.len(), unread)
