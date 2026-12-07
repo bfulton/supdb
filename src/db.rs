@@ -14555,17 +14555,6 @@ impl Seg {
         self.key_hash.hash(key)
     }
 
-    /// The key's word in this partition where its fences hold the key,
-    /// for the lookup after to take. A partition carries no filter to ask.
-    #[inline(always)]
-    fn word_if_may_hold(&self, key: &[u8]) -> Option<u64> {
-        debug_assert!(self.bloom.is_none(), "a partition carries no filter: each of Seg's three constructors gives a level-1 (`par-`) segment `bloom: None`");
-        if self.below_lo(key) || self.hi.as_ref().is_some_and(|h| key >= h.as_slice()) {
-            return None;
-        }
-        Some(self.word(key))
-    }
-
     /// `may_hold` for the reads, over the key's word in this segment.
     #[inline(always)]
     fn may_hold_kw(&self, key: &[u8]) -> bool {
@@ -34500,11 +34489,12 @@ impl Reader {
         let mut n = 0u64;
         if !cut {
             if let Some(seg) = segs[..np].get(at) {
-                if let Some(w) = seg.word_if_may_hold(key) {
-                    match seg.raw().read_all_fixed_hashed(key, w, f) {
-                        Ok(k) => n += k,
-                        Err(e) => return Some(Err(err(&format!("segment read: {e}")))),
-                    }
+                match seg
+                    .raw()
+                    .read_all_fixed_hashed(key, self.placed_word(seg, key), f)
+                {
+                    Ok(k) => n += k,
+                    Err(e) => return Some(Err(err(&format!("segment read: {e}")))),
                 }
             }
         }
