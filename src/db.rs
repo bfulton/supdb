@@ -4414,6 +4414,19 @@ impl Options {
     /// the builds at a merge's output finish -- so that no site restates
     /// the option. A conversion's plan asks for the form its partition is
     /// not served in (`Maint::z_start`).
+    /// Whether a build whose file rides the data file's sync
+    /// (`BuildPlan::rides`) syncs it once named all the same
+    /// (`BuildPlan::sync`): a build that drops its output, whose pages are
+    /// written back as it goes, and every build where the partition's raw
+    /// pages are dropped behind the form (`zpages_drop_raw`). A page of the
+    /// data file still dirty at a drop is left in the cache by the advice,
+    /// and at the drop a second on too where nothing has synced the file
+    /// between (`zpages_drop_again`): the build's sync, before the attach
+    /// whose drop it is, is the one the drops stand on.
+    fn z_build_syncs(&self, drop_output: bool) -> bool {
+        drop_output || self.zpages_drop_raw
+    }
+
     fn z_stride_ask(&self) -> zfile::StrideAsk {
         match self.zpages_stride {
             ZStride::Off | ZStride::Chosen => zfile::StrideAsk::No,
@@ -54209,6 +54222,7 @@ impl Db {
                 let mut plan =
                     zfile::BuildPlan::new(self.opts.zpages_min_bytes, self.opts.zpages_drop_behind);
                 plan.rides = self.opts.one_file;
+                plan.sync = self.opts.z_build_syncs(plan.drop_output);
                 plan.ahead = ZBUILD_AHEAD;
                 plan.group_bytes = zpages::ZGROUP_BYTES;
                 plan.coding = self.opts.z_coding();
@@ -67340,7 +67354,7 @@ impl Maint {
         );
         plan.rides = self.opts.one_file;
         plan.drop_output = !past;
-        plan.sync = plan.drop_output;
+        plan.sync = self.opts.z_build_syncs(plan.drop_output);
         (plan.stride_sparse, plan.stride_sparse_later) = self.z_sparse_now();
         plan.ahead = ZBUILD_AHEAD;
         plan.group_bytes = zpages::ZGROUP_BYTES;
@@ -68319,8 +68333,9 @@ impl Maint {
         // back as it was built: its pages are on the device and its sync
         // asks for the flush alone; one kept dirty for the install wrote
         // its pages in its sync, 50-160 ms each at five million keys on the
-        // thread racing the eviction front.
-        plan.sync = plan.drop_output;
+        // thread racing the eviction front. And every build where the raw
+        // pages are dropped behind the form (`Options::z_build_syncs`).
+        plan.sync = self.opts.z_build_syncs(plan.drop_output);
         plan.ahead = ZBUILD_AHEAD;
         plan.group_bytes = zpages::ZGROUP_BYTES;
         // The coding: the selector's pick where it chooses one, taken

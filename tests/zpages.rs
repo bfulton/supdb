@@ -7656,6 +7656,34 @@ fn compact_store_with(
     (dir, db, model, inject, r, keys, at)
 }
 
+/// In a store kept in one file, whose form files ride the data file's sync,
+/// a build syncs the data file once its file is named wherever the
+/// partition's raw pages are dropped behind the form
+/// (`Options::zpages_drop_raw`): a page still dirty at a drop stays in the
+/// cache through the drop and through the one a second on, unless a sync
+/// came between. The sync comes before the drop it stands under: a
+/// partition is dropped only after its build, so at every reading of the
+/// counts every partition dropped is one whose build synced.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_build_in_one_file_syncs_the_data_file_before_its_raw_pages_are_dropped() {
+    let (dir, db, _model, _inject, r, _keys, _) =
+        compact_store_with("one-file-drop-sync", 1 << 20, |o| {
+            o.one_file = true;
+            o.zpages_drop_raw = true;
+            o.zpages_drop_again = true;
+        });
+    let c = db.zpage_counts();
+    assert!(c.raw_dropped >= 1, "premise: raw pages dropped: {c:?}");
+    assert!(
+        c.build_synced >= c.raw_dropped,
+        "a partition's raw pages dropped with no sync of its build behind them: {c:?}"
+    );
+    drop(r);
+    db.close().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A served partition's ordered index is dropped from the page cache a
 /// second time, a second after its drop (`Options::zpages_drop_again`): the
 /// index is written unsynced, so a page of it still dirty at the first drop
@@ -10475,19 +10503,10 @@ fn builds_ahead_at_landing_start_past_the_percent_and_only_from_resident_records
                 c.ahead_cold,
                 c.build_synced
             ),
-            (
-                0,
-                0,
-                0,
-                0,
-                if common::one_file_switch() {
-                    0
-                } else {
-                    c.builds
-                }
-            ),
-            "{what}: dormant, none cold, and each file synced before its name, or kept \
-             dirty where it rides the data file's sync: {c:?}"
+            (0, 0, 0, 0, c.builds),
+            "{what}: dormant, none cold, and each file synced, before its name or, where it \
+             rides the data file's sync, once named, the raw pages dropped behind the form: \
+             {c:?}"
         );
         let page = 4096usize;
         let (mut cached, mut pages) = (0usize, 0usize);
@@ -18444,16 +18463,12 @@ fn the_controller_converts_a_partition_between_the_block_and_the_stride_forms() 
             (1, 0, 0),
             "{what}: {c:?}"
         );
-        // Every file synced by its build before its name, the
-        // conversion's among them; where the files ride the data file's
-        // sync, the conversion's alone.
+        // Every file synced by its build, the conversion's among them:
+        // before its name, or where the files ride the data file's sync
+        // once named, the raw pages dropped behind the form
+        // (`Options::zpages_drop_raw`).
         assert_eq!(
-            c.build_synced,
-            if common::one_file_switch() {
-                1
-            } else {
-                c.builds
-            },
+            c.build_synced, c.builds,
             "{what}: every build's file synced: {c:?}"
         );
         let before = c.stride_reads;
@@ -18512,14 +18527,7 @@ fn the_controller_converts_a_partition_between_the_block_and_the_stride_forms() 
         let c = db.zpage_counts();
         assert_eq!(
             (c.build_starts, c.build_synced),
-            (
-                asked + 1,
-                if common::one_file_switch() {
-                    2
-                } else {
-                    c.builds
-                }
-            ),
+            (asked + 1, c.builds),
             "{what}: the way back a build: {c:?}"
         );
         check(&r, &model, &keys, &format!("{what}: after"));
