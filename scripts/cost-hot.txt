@@ -306,3 +306,69 @@ supdb_bench::engines::supdb_get
 supdb_bench::engines::supdb_range
 seal_probe::seal
 scan_at_probe::scans
+# Keyed hashes: every hash of a key is under a seed (`flatindex::Seed`), the
+# key's word taken where FNV-1a's was a call of its own (`flatindex::key_hash`,
+# `BlockedBloom::hash`, `mem_hash`), so the callers that inline it gain what
+# the calls lose. Each bound is the move as counted against 80ca119 at
+# 4a61938, the probe's total down: a key's FNV word -55.0 an op in `read`
+# (total -29.3); in `read_z` and `read_s` `read_sources` -38.0 and
+# `BlockedBloom::hash` -37.0 (totals -74.3, -38.0), the compact form's walk
+# inlined a call deeper in `read_z`; in the loads the trailer's hash
+# closure -41.0 (totals -40.5, -39.6).
+~read: supdb_bench::engines::supdb_get 21
+~read: core::option::Option::filter 5
+~read_z,read_s: supdb::db::Reader::part_read_z 2.6
+~read_z,read_s: supdb::db::Reader::read_placed 2
+~read_z: supdb::db::zfile::ZFile::locate 0.1
+~read_z: supdb::db::zpages::group_seek 0.45
+~read_z: supdb::db::zpages::ZFence::entry_of 0.15
+~read_z: supdb::db::zfile::ZFile::open_group_with 0.12
+~read_z: supdb::db::zpages::view_with 0.11
+~read_z: supdb::db::zpages::PageView::group_of_key 0.07
+~read_z: supdb::db::zfile::ZMemo::holds 0.04
+~read_z: supdb::db::zfile::ZMemo::key_put 0.03
+~read_z: supdb::db::zfile::Opened::bytes 0.01
+~load_durable,load_buffered: supdb::db::Db::append_pinned 2
+# In `merge` (total -122.8) the filter's fill takes the segment's word
+# (`add_word`, +84.0) where it took the key by `BlockedBloom::hash`,
+# `insert` and `add_fnv` (-148.0), the writer's `end_with` -37.8 and
+# `flatindex::key_hash` -27.5; the open's filter, the run's compaction and
+# the table's hint inline the key's hash (`bloom_and_tombs` +16.0,
+# `compact_run` +13.0, `MemTable::prefetch` +13.0, `put_one` +4.5).
+~merge: supdb::db::BlockedBloom::add_word 84.1
+~merge: supdb::db::Seg::bloom_and_tombs 16.1
+~merge: supdb::db::compact_run 13.1
+~merge: supdb::db::MemTable::prefetch 13.1
+~merge: supdb::db::SegmentWriter::put_one 4.6
+~merge: supdb::db::MemTable::probe_entry 0.25
+~merge,land: supdb::flatindex::verify_pieces_with 0.12
+# In `land` (total -1.6) and `seal` (total -43.6, `seal_probe::seal`
+# -42.0): a table's or a file's seed drawn, under the count's pin read
+# once from the environment (`Seed::draw`), and the header's seed parsed
+# (`key_hash_of`, `Header::parse`, `FlatIndex::parse`); the landing's
+# settle inlines the table's hash (`settle_each` +0.875, `put_pinned`
+# -1.547).
+~land: supdb::db::Reader::settle_each 0.9
+~land: supdb::db::MemTable::index_insert 0.06
+~land,seal: supdb::flatindex::Seed::draw 0.015
+~land: supdb::db::BuildCtx::materialize 0.01
+~land: supdb::db::Reader::build_settled 0.01
+~land: supdb::db::SnapBounds::cuts_of 0.01
+~land: supdb::db::Db::segment_opts 0.01
+~land: supdb::flatindex::key_hash_of 0.01
+~land: supdb::db::Seg::open_full 0.005
+~land,seal: supdb::flatindex::FlatIndex::parse 0.005
+~land: supdb::db::Options::block_shape 0.005
+~land: supdb::db::Options::clone 0.005
+~land: supdb::blob::Super::decode 0.005
+~seal: std::sync::once::Once::call_once_force 0.005
+~seal: std::sys::env::unix::getenv 0.005
+~seal: str::trim_matches 0.005
+~seal: supdb::db::SegmentWriter::create 0.005
+~seal: supdb::flatindex::Header::parse 0.005
+# The shared table's mixed reads and updates (totals -63.6, -68.2): the
+# table's hash of every length inlined where `mem_hash` took FNV-1a's word
+# (-90.9 in each).
+~shared_read_mixed: supdb::db::Reader::read_shared_records 25.3
+~shared_read_mixed: shared_copy::reads 2
+~shared_update_mixed: supdb::db::Reader::write_shared 22.7
