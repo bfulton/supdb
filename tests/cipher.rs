@@ -4636,3 +4636,78 @@ fn holds_rounds(db: &Db, r: u32) {
         assert_eq!(got.last(), Some(&v(i, r)), "key {i}");
     }
 }
+
+/// A log file of v0.1.0's form at or past the first file of this layout
+/// the marker names is refused: every file a store begins once its marker
+/// is this layout's has a link, and an old one there is a file of another
+/// history, which holds no link to be held to. The store v0.1.0 made
+/// (`tests/data/v0.1.0/files-cipher`) is opened, which writes its marker
+/// anew with the bound past its files; its old files still stand, and the
+/// marker is then written with the bound at one of them, as a file of that
+/// form put back past the bound would stand. Refused, as found; under the
+/// bound the store had, it opens.
+#[test]
+fn a_log_of_the_old_form_past_the_bound_is_refused() {
+    let fixture =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/v0.1.0/files-cipher/store");
+    let dir = scratch("old-form-bound");
+    std::fs::create_dir_all(&dir).unwrap();
+    for e in std::fs::read_dir(&fixture).unwrap() {
+        let e = e.unwrap();
+        if e.file_type().unwrap().is_file() && e.file_name() != "expected.txt" {
+            std::fs::copy(e.path(), dir.join(e.file_name())).unwrap();
+        }
+    }
+    let opts = || Options {
+        encryption: Encryption::Cipher(StoreCipher::new(Gcm::new(&[7; 32]), Gcm::new).key_id(7)),
+        ..Options::default()
+    };
+    let m = std::fs::read(dir.join("supdb.cipher")).unwrap();
+    assert_eq!(
+        u32::from_le_bytes(m[8..12].try_into().unwrap()),
+        2,
+        "the premise: v0.1.0's marker"
+    );
+    drop(Db::open(&dir, opts()).unwrap());
+    let m = std::fs::read(dir.join("supdb.cipher")).unwrap();
+    assert_eq!(
+        u32::from_le_bytes(m[8..12].try_into().unwrap()),
+        3,
+        "the marker written anew"
+    );
+    let bound = u64::from_le_bytes(m[40..48].try_into().unwrap());
+    let old: Vec<u64> = dir_names(&dir)
+        .iter()
+        .filter(|n| n.starts_with("wal-"))
+        .filter(|n| std::fs::read(dir.join(n)).unwrap().starts_with(b"SUPDBWE"))
+        .map(|n| n[4..].parse().unwrap())
+        .collect();
+    let at = *old
+        .iter()
+        .max()
+        .expect("the premise: a log file of v0.1.0's form stands");
+    assert!(at < bound, "the premise: the old files are below the bound");
+    // The marker with its bound at the old file, wrapped again under the
+    // caller's key.
+    let master = Gcm::new(&[7; 32]);
+    let key = store_key_of(&dir, &master);
+    let mut head = m[..48].to_vec();
+    head[40..48].copy_from_slice(&at.to_le_bytes());
+    let wrap = supdb::crypt::KeyWrap::wrap(&master, &key, &head).unwrap();
+    let good = m.clone();
+    std::fs::write(
+        dir.join("supdb.cipher"),
+        [head, (wrap.len() as u32).to_le_bytes().to_vec(), wrap].concat(),
+    )
+    .unwrap();
+    let before = snapshot(&dir);
+    let e = Db::open(&dir, opts())
+        .err()
+        .expect("an old file past the bound opened")
+        .to_string();
+    assert!(e.contains("is a log file of v0.1.0's form"), "{e}");
+    assert!(snapshot(&dir) == before, "the directory was changed");
+    std::fs::write(dir.join("supdb.cipher"), good).unwrap();
+    drop(Db::open(&dir, opts()).unwrap());
+    let _ = std::fs::remove_dir_all(&dir);
+}
