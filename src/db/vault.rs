@@ -3847,14 +3847,15 @@ impl<'a> LogStream<'a> {
         }
     }
 
-    /// The stream from `a` to `b`, which it holds, appended to `out`.
-    fn extend(&self, a: usize, b: usize, out: &mut impl Grow) {
+    /// The stream from `a` to `b`, which it holds, handed to `out` a
+    /// stretch at a time.
+    fn extend(&self, a: usize, b: usize, out: &mut dyn FnMut(&[u8])) {
         let skip = self.paged.map_or(0, |(_, _, skip)| skip);
         let (mut f, mut n) = (self.spot(a), b - a);
         while n > 0 {
             let e = self.stretch(f);
             let take = n.min(e - f);
-            out.extend_from_slice(&self.file[f..f + take]);
+            out(&self.file[f..f + take]);
             n -= take;
             f = e + skip;
         }
@@ -3867,7 +3868,7 @@ impl<'a> LogStream<'a> {
             return self.file[f..f + N].try_into().unwrap();
         }
         let mut v = Vec::with_capacity(N);
-        self.extend(s, s + N, &mut v);
+        self.extend(s, s + N, &mut |b| v.extend_from_slice(b));
         v.try_into().unwrap()
     }
 
@@ -3884,26 +3885,8 @@ impl<'a> LogStream<'a> {
             return std::borrow::Cow::Borrowed(self.file);
         }
         let mut v = Vec::with_capacity(self.len);
-        self.extend(0, self.len, &mut v);
+        self.extend(0, self.len, &mut |b| v.extend_from_slice(b));
         std::borrow::Cow::Owned(v)
-    }
-}
-
-/// What a log's stream is copied into: a buffer of the stream's bytes, or
-/// of a record's plaintext on its way to being opened in place.
-pub(crate) trait Grow {
-    fn extend_from_slice(&mut self, bytes: &[u8]);
-}
-
-impl Grow for Vec<u8> {
-    fn extend_from_slice(&mut self, bytes: &[u8]) {
-        Vec::extend_from_slice(self, bytes);
-    }
-}
-
-impl Grow for PlainBuf {
-    fn extend_from_slice(&mut self, bytes: &[u8]) {
-        PlainBuf::extend_from_slice(self, bytes);
     }
 }
 
@@ -4099,7 +4082,7 @@ impl LogCipher {
         let nonce: [u8; NONCE] = file.get(p + 4);
         let tag: [u8; TAG] = file.get(end - TAG);
         let at = plain.len();
-        file.extend(body, end - TAG, plain);
+        file.extend(body, end - TAG, &mut |b| plain.extend_from_slice(b));
         if !self
             .aead
             .decrypt(&nonce, &self.aad(p as u64, len), &mut plain[at..], &tag)
@@ -7585,7 +7568,7 @@ pub(crate) mod tests {
             for n in [1usize, 4, 12, 16, 150] {
                 let b = (a + n).min(stream.len());
                 let mut got = Vec::new();
-                laid.extend(a, b, &mut got);
+                laid.extend(a, b, &mut |x| got.extend_from_slice(x));
                 assert_eq!(got, stream[a..b], "the stream from {a} to {b}");
             }
             if a + 16 <= stream.len() {

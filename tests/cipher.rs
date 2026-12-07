@@ -4711,3 +4711,73 @@ fn a_log_of_the_old_form_past_the_bound_is_refused() {
     drop(Db::open(&dir, opts()).unwrap());
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A log file with nothing in it but its header, after a power cut took the
+/// unsynced frames of the file before it, holds a link to a history the cut
+/// shortened. A store under a policy that holds its commits, synced never,
+/// rotates its log with its frames written and unsynced; the cut takes every
+/// frame of every file, which no sync covered. The newest file applies
+/// nothing and is not held to its link, and the store goes on in it: begun
+/// again after the history the walk ends at, so that the commit the store
+/// makes there opens at the next open.
+#[test]
+fn a_bare_log_file_after_a_cut_is_begun_again_where_the_store_goes_on() {
+    let dir = scratch("bare-after-cut");
+    let opts = || Options {
+        sync: supdb::SyncPolicy::Explicit,
+        seal_rotates_wal: false,
+        seal_bytes: 64 << 10,
+        wal_hold_bytes: 4 << 10,
+        recycle_wal: false,
+        direct_ingest: false,
+        ..under(16)
+    };
+    let mut db = Db::create(&dir, opts()).unwrap();
+    let logs = |dir: &Path| -> Vec<String> {
+        dir_names(dir)
+            .into_iter()
+            .filter(|n| n.starts_with("wal-"))
+            .collect()
+    };
+    let mut r = 1;
+    while logs(&dir).len() < 2 && r < 1000 {
+        for i in 0..20 {
+            db.put(&k(i), &v(i, r));
+        }
+        db.commit().unwrap();
+        r += 1;
+    }
+    let state = snapshot(&dir);
+    let wals = logs(&dir);
+    drop(db);
+    assert!(wals.len() >= 2, "the premise: a rotation, {wals:?}");
+    restore(&dir, &state);
+    // The power cut: no sync covered a frame of any log file, and each is
+    // left its header and its first page's. The newest's link names the
+    // last record of the one before it, which the cut took.
+    const BARE: u64 = 108 + 16;
+    for w in &wals {
+        assert!(
+            std::fs::metadata(dir.join(w)).unwrap().len() >= BARE,
+            "the premise: {w} is a sealed log"
+        );
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(dir.join(w))
+            .unwrap()
+            .set_len(BARE)
+            .unwrap();
+    }
+    let mut db = Db::open(&dir, opts()).unwrap_or_else(|e| panic!("the cut: {e}"));
+    db.put(&k(0), &v(0, 9999));
+    db.commit().unwrap();
+    db.sync().unwrap();
+    drop(db);
+    let db = Db::open(&dir, opts()).unwrap_or_else(|e| panic!("after the commit there: {e}"));
+    let mut got = Vec::new();
+    db.read_all(&k(0), vf(&mut |x| got.push(x.to_vec())))
+        .unwrap();
+    assert_eq!(got.last(), Some(&v(0, 9999)));
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}

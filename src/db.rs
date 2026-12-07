@@ -6175,6 +6175,28 @@ impl Wal {
         // whatever the cursor says.
         let mut file = vault::open_append(path)?;
         let mut written = file.len()?;
+        // A sealed file that holds no record and whose link is not the
+        // history the walk ends at -- its header over nothing, after a power
+        // loss took the unsynced tail of the file before it -- is begun again
+        // after that history, so that what this open writes in it is held to
+        // the history it follows (`Wal::replay_view`).
+        if let (true, Some(v), Some(want)) =
+            (written > 0, path.parent().and_then(vault::under), after)
+        {
+            let mut h = [0u8; WAL_SEALED_LEN];
+            let h = &mut h[..(written as usize).min(WAL_SEALED_LEN)];
+            file.seek(SeekFrom::Start(0))?;
+            file.read_exact(h)?;
+            if let Sealed::Open(e, k) = Wal::sealed(&v, id, h)? {
+                let page = if k & WAL_PAGED != 0 { WAL_PAGE_HEAD } else { 0 };
+                let bare = written <= (wal_sealed_len(&e) + page) as u64;
+                if bare && e.link().is_some_and(|l| l != want) {
+                    file.set_len(0)?;
+                    file.seek(SeekFrom::Start(0))?;
+                    written = 0;
+                }
+            }
+        }
         let loose;
         let after_run;
         let mut head = WAL_MAGIC.len() as u64;
@@ -7343,14 +7365,19 @@ impl Wal {
         // own, and whose sequences may line up with the files around it,
         // does not splice its commits into this one. A file the log ended
         // at applies nothing, and is not held to it: the loose tail before
-        // it a power loss took is the reason its link differs.
-        if let (Some(want), Some(has), false) = (follows, enc.link(), ended) {
-            if want != has {
-                return Err(err(&format!(
-                    "refused: wal-{id:08} was not written after the history the log holds \
-                     before it: a log file of another history of the store; nothing was removed"
-                )));
-            }
+        // it a power loss took is the reason its link differs. Nor is a
+        // file that applies nothing past where the walk stands: a header
+        // over no record, after a power loss took the unsynced tail of the
+        // file before it, which a rotation under a policy that held its
+        // frames left. Such a file says nothing of the state, and an open
+        // that goes on in it begins it again after the history it follows
+        // (`Wal::open_append`).
+        let mismatched = matches!((follows, enc.link()), (Some(w), Some(h)) if w != h);
+        if mismatched && next != from && !ended {
+            return Err(err(&format!(
+                "refused: wal-{id:08} was not written after the history the log holds \
+                 before it: a log file of another history of the store; nothing was removed"
+            )));
         }
         // What follows the file is the last record the walk kept, which
         // the open cuts the file back to and the writer appends after: the
@@ -7362,7 +7389,9 @@ impl Wal {
             .rev()
             .find(|&&(plain_end, _)| plain_end as u64 <= valid)
             .map(|&(_, end)| end);
-        *link = kept.map(|end| buf.tag_before(end as usize)).or(enc.link());
+        *link = kept
+            .map(|end| buf.tag_before(end as usize))
+            .or(if mismatched { follows } else { enc.link() });
         let valid = kept.unwrap_or(head as u64);
         Ok((next, file_end(valid), ended))
     }

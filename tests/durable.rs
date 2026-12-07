@@ -8587,7 +8587,8 @@ const OS_SLOTS: [&str; 2] = ["manifest", "manifest.alt"];
 /// unrecognised one.
 fn os_seq_of(bytes: &[u8]) -> Option<u64> {
     let plain = bytes.len() >= 25 && &bytes[..8] == b"SUPDBMAN" && matches!(bytes[8], 2 | 3);
-    let sealed = bytes.len() >= 21 && &bytes[..9] == b"SUPDBMAE\x01";
+    let sealed =
+        bytes.len() >= 21 && (&bytes[..9] == b"SUPDBMAE\x02" || &bytes[..9] == b"SUPDBMAE\x01");
     if !(plain || sealed) {
         return None;
     }
@@ -16354,7 +16355,7 @@ fn a_sealed_log_with_a_covered_record_changed_reads_past_it() {
     let pristine = std::fs::read(&log).unwrap();
     // The sealed header, then forty records of one batch each, in the
     // log's stream (`log_stream`: the page headers taken out).
-    let (head, record) = (76, 4 + 12 + 167 + 16);
+    let (head, record) = (log_head(&pristine), 4 + 12 + 167 + 16);
     let (mut stream, _) = common::log_stream(&pristine);
     assert_eq!(
         stream.len(),
@@ -16785,16 +16786,7 @@ impl LogCut<'_> {
                     } else if k == TEAR_HEADER_NOISE {
                         // The header's sixteen bytes neither the old nor the
                         // new: a sector the cut tore inside the rewrite.
-                        let sealed = base.starts_with(b"SUPDBWE");
-                        let at = if p == 0 {
-                            if sealed {
-                                76
-                            } else {
-                                8
-                            }
-                        } else {
-                            0
-                        };
+                        let at = if p == 0 { log_head(&base) } else { 0 };
                         for (n, b) in page.iter_mut().skip(at).take(16).enumerate() {
                             *b ^= 0xa5 ^ n as u8;
                         }
@@ -16832,7 +16824,9 @@ impl LogCut<'_> {
         // wrapped as of it, which follows it to the sealed header's end.
         if let Some(k) = &self.kind_before {
             if file.len() >= 7 + k.len()
-                && (file.starts_with(b"SUPDBWL") || file.starts_with(b"SUPDBWE"))
+                && (file.starts_with(b"SUPDBWL")
+                    || file.starts_with(b"SUPDBWE")
+                    || file.starts_with(b"SUPDBWF"))
             {
                 file[7..7 + k.len()].copy_from_slice(k);
             }
@@ -17463,7 +17457,7 @@ fn cut_matrix(tag: &str, base: Options, policy: CutPolicy, landing: CutLanding, 
             let kind_before = rewritten_here
                 .then(|| {
                     snaps[c - 1].get(name).and_then(|b| {
-                        let end = if b.starts_with(b"SUPDBWE") { 76 } else { 8 };
+                        let end = log_head(b);
                         b.get(7..end).map(<[u8]>::to_vec)
                     })
                 })
@@ -17834,7 +17828,7 @@ fn damage_matrix(tag: &str, base: Options) {
     }
     // The greatest sequence a header of the pristine file names, read off
     // its pages by their magic.
-    let head = if file.starts_with(b"SUPDBWE") { 76 } else { 8 };
+    let head = log_head(&file);
     let named = std::iter::once(head)
         .chain((1..file.len().div_ceil(CUT_PAGE)).map(|k| k * CUT_PAGE))
         .filter(|&at| file.get(at..at + 4) == Some(b"SUPG".as_slice()))
@@ -19120,5 +19114,17 @@ fn a_due_commits_batch_is_read_by_no_handle_when_a_step_of_its_barrier_fails() {
         drop(rd);
         drop(db);
         let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
+/// A log file's own header's length, by its name: a sealed log's of this
+/// layout, with its link (108), v0.1.0's (76), or a plain log's (8).
+fn log_head(file: &[u8]) -> usize {
+    if file.starts_with(b"SUPDBWF") {
+        108
+    } else if file.starts_with(b"SUPDBWE") {
+        76
+    } else {
+        8
     }
 }

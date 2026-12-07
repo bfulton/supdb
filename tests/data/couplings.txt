@@ -84,8 +84,8 @@ src/db.rs	Db::land_seal	unlent/unlend	code	1	S1	a wait under no pin: pin::idle (
 src/db.rs	Db::log_run	run logged	code	2	S4 (conditional; else stays)	
 src/db.rs	Db::maint_request	unlent/unlend	code	1	S1	a wait under no pin: pin::idle (R6)
 src/db.rs	Db::next_wal_file	vault::real	code	1	S6	the log's pass-by-name surfaced in the engine (check 2.3)
-src/db.rs	Db::open	cipher	code	4	stays	the open names the mode; S5 takes one cipher token (cipher_controller call)
-src/db.rs	Db::open	crypt	code	4	stays	the open names the mode; S5 takes one cipher token (cipher_controller call)
+src/db.rs	Db::open	cipher	code	5	stays	the open names the mode; S5 takes one cipher token (cipher_controller call)
+src/db.rs	Db::open	crypt	code	6	stays	the open names the mode; S5 takes one cipher token (cipher_controller call)
 src/db.rs	Db::open	dirkey	code	3	stays	the open names the mode; S5 takes one cipher token (cipher_controller call)
 src/db.rs	Db::open	paged	code	1	stays	the open names the mode; S5 takes one cipher token (cipher_controller call)
 src/db.rs	Db::open	pager	code	6	stays	the open names the mode; S5 takes one cipher token (cipher_controller call)
@@ -212,11 +212,11 @@ src/db.rs	Wal::chain	vault::real	code	1	S6	the log's pass-by-name surfaced in th
 src/db.rs	Wal::named_in	sealed log/manifest	code	1	S6	the page headers of a sealed log begin past its sealed header
 src/db.rs	Wal::open_append	sealed log/manifest	code	2	S6	sealed header read
 src/db.rs	Wal::open_append	vault::under	code	1	S6	sealed header read
-src/db.rs	Wal::replay_view	sealed log/manifest	code	5	S6	open_records; a paged sealed file's records read where they lie behind its sealed header (vault::LogStream, wal_file_end)
+src/db.rs	Wal::replay_view	sealed log/manifest	code	1	S6	open_records; a paged sealed file's records read where they lie behind its sealed header (vault::LogStream, wal_file_end)
 src/db.rs	Wal::replay_view	vault::under	code	1	S6	open_records
 src/db.rs	Wal::replay_view	vault::LogStream	code	2	S6	the sealed log's records read through the vault's stream of the file, laid in pages or whole
 src/db.rs	Wal::sealed	cipher	code	1	S6	log_resume
-src/db.rs	Wal::sealed	sealed log/manifest	code	3	S6	log_resume
+src/db.rs	Wal::sealed	sealed log/manifest	code	2	S6	log_resume
 src/db.rs	Wal::sealed	vault::LogCipher	code	1	S6	log_resume
 src/db.rs	Wal::sealed	vault::Vault	code	1	S6	log_resume
 src/db.rs	Wal::write_sealed	sealed log/manifest	code	1	S6	enc.seal_into, split out of Wal::write
@@ -302,7 +302,7 @@ src/db/pager.rs	Paged::make	kind of form file	code	1	S1	regenerable by the form 
 src/db/vault.rs	Kind::suffix	kind of form file	code	5	S6	envelope naming by kind, the persist and companion cascade, the sweep rule
 src/db/vault.rs	LogCipher::<item>	log record	code	2	S6	
 src/db/vault.rs	LogCipher::new	log record	code	2	S6	
-src/db/vault.rs	LogCipher::by_nonce	log record	code	3	S6	the record behind the one that failed, found by a nonce of this open's past the last's, where what the failed one held was covered
+src/db/vault.rs	LogCipher::by_nonce	log record	code	2	S6	the record behind the one that failed, found by a nonce of this open's past the last's, where what the failed one held was covered
 src/db/vault.rs	LogCipher::open_past	log record	code	1	S6	the walk gone on past a record that failed, where what it held was covered
 src/db/vault.rs	LogCipher::open_record	log record	code	1	S6	one record, split out of open_records
 src/db/vault.rs	record_end	log record	code	2	S6	a record's end by its length, for open_record and the records behind a covered one
@@ -326,7 +326,7 @@ src/db/vault.rs	Vault::holds_segments	kind of form file	code	1	S6	envelope namin
 src/db/vault.rs	Vault::log_begin	log record	code	3	S6	
 src/db/vault.rs	Vault::log_resume	log record	code	3	S6	
 src/db/vault.rs	Vault::names	passes(	code	1	S6	the log, the spare and the manifest pass to the directory by name
-src/db/vault.rs	Vault::open_manifest	manifest	code	8	S6	a newer sealed layout refused (F3)
+src/db/vault.rs	Vault::open_manifest	manifest	code	9	S6	a newer sealed layout refused (F3)
 src/db/vault.rs	Vault::ord_envelope	kind of form file	code	1	S6	envelope naming by kind, the persist and companion cascade, the sweep rule; the index's envelope written ahead of its segment's in a store kept in one file, and behind it in a store of files
 src/db/vault.rs	Vault::ord_envelope	seg/ord/form ident	code	2	S6	envelope naming by kind, the persist and companion cascade, the sweep rule; the index's envelope written ahead of its segment's in a store kept in one file, and behind it in a store of files
 src/db/vault.rs	Vault::ord_settled	seg/ord/form ident	code	3	S6	envelope naming by kind, the persist and companion cascade, the sweep rule; the index's envelope named and handed to the cache, out of persist_with where it is called twice
@@ -428,11 +428,11 @@ src/db/zfile.rs	open_seg	vault::kept	code	1	R4	vault::kept picks the held build 
 src/db/zfile.rs	write_pages	held build	code	1	R4	W: Walked
 src/db/zfile.rs	write_pages	vault::expect	code	1	stays	a form file's build says what its file is to hold where it makes it, the partition's records: under a cipher a memory file the store's cache gives way to ahead of its writes (vault::Coming)
 src/db/zfile.rs	write_stride	vault::expect	code	1	stays	the same for a stride file, its length to the byte
-src/lib.rs	<item>	cipher	code	4	stays	the crate root re-exports the encryption side's API; a re-export is an alias, so the root is counted
+src/lib.rs	<item>	cipher	code	6	stays	the crate root re-exports the encryption side's API; a re-export is an alias, so the root is counted
 src/lib.rs	<item>	crate-root alias of an encryption item	code	1	stays	the crate root re-exports the encryption side's API; a re-export is an alias, so the root is counted
 src/lib.rs	<item>	crypt	code	1	stays	the crate root re-exports the encryption side's API; a re-export is an alias, so the root is counted
 src/lib.rs	<item>	dirkey	code	2	stays	the crate root re-exports the encryption side's API; a re-export is an alias, so the root is counted
-src/lib.rs	<item>	item used from an encryption module	code	8	stays	the crate root re-exports the encryption side's API; a re-export is an alias, so the root is counted
+src/lib.rs	<item>	item used from an encryption module	code	10	stays	the crate root re-exports the encryption side's API; a re-export is an alias, so the root is counted
 src/lib.rs	<item>	pager	code	1	stays	the crate root re-exports the encryption side's API; a re-export is an alias, so the root is counted
 src/lib.rs	<item>	use of an encryption module	code	2	stays	the crate root re-exports the encryption side's API; a re-export is an alias, so the root is counted
 src/lib.rs	mod crypt	crypt	code	1	stays	the crate root re-exports the encryption side's API; a re-export is an alias, so the root is counted
@@ -443,3 +443,34 @@ src/ordindex.rs	OrdIndex::over	piecewise/ASK_PIECES	code	1	stays	the CRC skip an
 src/ordindex.rs	a_top_level_read_late_is_asked_for_a_run_at_a_time	paged	test	1	stays	a test of the reader over the seam's Paging: a source that counts its asks
 src/ordindex.rs	an_index_read_by_the_piece_seeks_as_the_mapped_one	piecewise/ASK_PIECES	test	1	stays	a test of the reader over the seam's Paging
 src/ordindex.rs	in_memory	paged	test	1	stays	a test of the reader over the seam's Paging
+
+src/db.rs	Db::cipher_mark	cipher	code	3	stays	the mark a caller holds of a store under a cipher (CipherMark): the store id the vault holds, beside the durable sequence
+src/db.rs	Db::cipher_mark	vault (field or module word)	code	1	stays	the mark a caller holds of a store under a cipher (CipherMark): the store id the vault holds, beside the durable sequence
+src/db.rs	Db::cipher_mark	vault/pager method	code	1	stays	the mark a caller holds of a store under a cipher (CipherMark): the store id the vault holds, beside the durable sequence
+src/db.rs	Db::cipher_mark	vault::CipherMark	code	2	stays	the mark a caller holds of a store under a cipher (CipherMark): the store id the vault holds, beside the durable sequence
+src/db.rs	Db::create	vault::TAG_LEN	code	2	S6	the log bound to its history: a sealed log file's header holds its link (vault::Link) after its id, and v0.1.0's header, with none, is read where it stands; the replay holds a file to the link the walk ends at and reads its plaintext into the vault's buffer (pager::PlainBuf)
+src/db.rs	Db::open	vault::Link	code	2	S6	the log bound to its history: a sealed log file's header holds its link (vault::Link) after its id, and v0.1.0's header, with none, is read where it stands; the replay holds a file to the link the walk ends at and reads its plaintext into the vault's buffer (pager::PlainBuf)
+src/db.rs	Db::open	vault::under	code	1	stays	the open writes a marker of v0.1.0's layout anew once it has decided (vault::Vault::finish_open)
+src/db.rs	Manifest::<item>	vault::Link	code	1	S6	the log bound to its history: a sealed log file's header holds its link (vault::Link) after its id, and v0.1.0's header, with none, is read where it stands; the replay holds a file to the link the walk ends at and reads its plaintext into the vault's buffer (pager::PlainBuf)
+src/db.rs	Wal::begin	vault::Link	code	1	S6	the log bound to its history: a sealed log file's header holds its link (vault::Link) after its id, and v0.1.0's header, with none, is read where it stands; the replay holds a file to the link the walk ends at and reads its plaintext into the vault's buffer (pager::PlainBuf)
+src/db.rs	Wal::create	vault::Link	code	1	S6	the log bound to its history: a sealed log file's header holds its link (vault::Link) after its id, and v0.1.0's header, with none, is read where it stands; the replay holds a file to the link the walk ends at and reads its plaintext into the vault's buffer (pager::PlainBuf)
+src/db.rs	Wal::next_link	vault::Link	code	1	S6	the log bound to its history: a sealed log file's header holds its link (vault::Link) after its id, and v0.1.0's header, with none, is read where it stands; the replay holds a file to the link the walk ends at and reads its plaintext into the vault's buffer (pager::PlainBuf)
+src/db.rs	Wal::next_link	vault::TAG_LEN	code	1	S6	the log bound to its history: a sealed log file's header holds its link (vault::Link) after its id, and v0.1.0's header, with none, is read where it stands; the replay holds a file to the link the walk ends at and reads its plaintext into the vault's buffer (pager::PlainBuf)
+src/db.rs	Wal::open_append	vault::Link	code	1	S6	the log bound to its history: a sealed log file's header holds its link (vault::Link) after its id, and v0.1.0's header, with none, is read where it stands; the replay holds a file to the link the walk ends at and reads its plaintext into the vault's buffer (pager::PlainBuf)
+src/db.rs	Wal::recycle	vault::Link	code	1	S6	the log bound to its history: a sealed log file's header holds its link (vault::Link) after its id, and v0.1.0's header, with none, is read where it stands; the replay holds a file to the link the walk ends at and reads its plaintext into the vault's buffer (pager::PlainBuf)
+src/db.rs	Wal::replay	vault::Link	code	1	S6	the log bound to its history: a sealed log file's header holds its link (vault::Link) after its id, and v0.1.0's header, with none, is read where it stands; the replay holds a file to the link the walk ends at and reads its plaintext into the vault's buffer (pager::PlainBuf)
+src/db.rs	Wal::replay_view	pager	code	1	S6	the log bound to its history: a sealed log file's header holds its link (vault::Link) after its id, and v0.1.0's header, with none, is read where it stands; the replay holds a file to the link the walk ends at and reads its plaintext into the vault's buffer (pager::PlainBuf)
+src/db.rs	Wal::replay_view	vault::Link	code	1	S6	the log bound to its history: a sealed log file's header holds its link (vault::Link) after its id, and v0.1.0's header, with none, is read where it stands; the replay holds a file to the link the walk ends at and reads its plaintext into the vault's buffer (pager::PlainBuf)
+src/db.rs	Wal::sealed	vault::Link	code	1	S6	the log bound to its history: a sealed log file's header holds its link (vault::Link) after its id, and v0.1.0's header, with none, is read where it stands; the replay holds a file to the link the walk ends at and reads its plaintext into the vault's buffer (pager::PlainBuf)
+src/db.rs	Wal::sealed	vault::TAG_LEN	code	2	S6	the log bound to its history: a sealed log file's header holds its link (vault::Link) after its id, and v0.1.0's header, with none, is read where it stands; the replay holds a file to the link the walk ends at and reads its plaintext into the vault's buffer (pager::PlainBuf)
+src/db.rs	const WAL_SEALED_LEN	vault::TAG_LEN	code	1	S6	the log bound to its history: a sealed log file's header holds its link (vault::Link) after its id, and v0.1.0's header, with none, is read where it stands; the replay holds a file to the link the walk ends at and reads its plaintext into the vault's buffer (pager::PlainBuf)
+src/db.rs	const WAL_SEALED_LEN_V2	vault::WRAPPED_V2	code	1	S6	the log bound to its history: a sealed log file's header holds its link (vault::Link) after its id, and v0.1.0's header, with none, is read where it stands; the replay holds a file to the link the walk ends at and reads its plaintext into the vault's buffer (pager::PlainBuf)
+src/db.rs	held_log	vault::TAG_LEN	test	1	S6	the log bound to its history: a sealed log file's header holds its link (vault::Link) after its id, and v0.1.0's header, with none, is read where it stands; the replay holds a file to the link the walk ends at and reads its plaintext into the vault's buffer (pager::PlainBuf)
+src/db.rs	wal_sealed_len	cipher	code	1	S6	the log bound to its history: a sealed log file's header holds its link (vault::Link) after its id, and v0.1.0's header, with none, is read where it stands; the replay holds a file to the link the walk ends at and reads its plaintext into the vault's buffer (pager::PlainBuf)
+src/db.rs	wal_sealed_len	sealed log/manifest	code	1	S6	the log bound to its history: a sealed log file's header holds its link (vault::Link) after its id, and v0.1.0's header, with none, is read where it stands; the replay holds a file to the link the walk ends at and reads its plaintext into the vault's buffer (pager::PlainBuf)
+src/db.rs	wal_sealed_len	vault::LogCipher	code	1	S6	the log bound to its history: a sealed log file's header holds its link (vault::Link) after its id, and v0.1.0's header, with none, is read where it stands; the replay holds a file to the link the walk ends at and reads its plaintext into the vault's buffer (pager::PlainBuf)
+src/db/vault.rs	Opened::room_past	log record	code	1	stays	the vault's own sealed log and slot, and the plaintext buffer it reads a log into
+src/db/vault.rs	Vault::open_manifest	log record	code	1	stays	the vault's own sealed log and slot, and the plaintext buffer it reads a log into
+src/db/vault.rs	a_log_record_draws_its_nonce_from_the_vdso_where_the_kernel_gives_one	log record	test	2	stays	the vault's own sealed log and slot, and the plaintext buffer it reads a log into
+src/db/vault.rs	a_state_resumed_twice_seals_under_nonces_of_its_own	log record	test	3	stays	the vault's own sealed log and slot, and the plaintext buffer it reads a log into
+src/db/vault.rs	first_bound	file name prefix/suffix	code	1	stays	the vault's own sealed log and slot, and the plaintext buffer it reads a log into
