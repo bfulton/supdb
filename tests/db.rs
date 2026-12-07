@@ -4505,7 +4505,7 @@ fn low_io_priority_and_sync_spreading_change_nothing_observable() {
     // must be identical either way. Under `SUPDB_TEST_ONEFILE` the seal and
     // merge threads take the store's table across their I/O, which a
     // thread of the idle I/O class is refused under debug assertions
-    // (`pager::idle_class_refused`).
+    // (`onefile::idle_class_refused`).
     use supdb::BackgroundIo;
     let d = dir("ioprio");
     let opts = Options {

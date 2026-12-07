@@ -1128,9 +1128,9 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 /// `lock` of a lock every store's file operations take, by a thread of the
-/// normal scheduling class (`pager::idle_class_refused`): `what` names it.
+/// normal scheduling class (`onefile::idle_class_refused`): `what` names it.
 fn door_lock<'a, T>(m: &'a Mutex<T>, what: &str) -> MutexGuard<'a, T> {
-    pager::idle_class_refused(what);
+    onefile::idle_class_refused(what);
     lock(m)
 }
 
@@ -1568,7 +1568,7 @@ impl Write for Ahead {
 
 impl Vault {
     /// The table of the store's files, taken by a thread of the normal
-    /// scheduling class (`pager::idle_class_refused`): every open, persist
+    /// scheduling class (`onefile::idle_class_refused`): every open, persist
     /// and read of the store's files waits on it.
     fn files(&self) -> MutexGuard<'_, HashMap<String, Entry>> {
         door_lock(&self.files, "a vault's table of files")
@@ -5840,7 +5840,7 @@ pub(crate) mod tests {
 
     /// A thread of the idle scheduling class, or of the idle I/O class,
     /// takes none of the locks a
-    /// store's file operations take (`pager::idle_class_refused`): the
+    /// store's file operations take (`onefile::idle_class_refused`): the
     /// door's registry of stores in one file and of stores under a cipher,
     /// a vault's table of files and a data file's table, each refused at
     /// its taking by a path that takes it first, and each taken as before

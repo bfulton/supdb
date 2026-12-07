@@ -105,6 +105,45 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Under debug assertions, that the calling thread, about to take `what`,
+/// is not in the idle scheduling class (`SCHED_IDLE`), nor in the idle
+/// I/O class, whose requests a block layer serves behind everyone else's,
+/// under BFQ with no bound: a lock a thread of
+/// the normal class waits on, held by a thread the kernel runs only when
+/// nothing else wants its core, is a wait as long as the busiest core's
+/// work, and a thread cannot leave the class again without a privilege the
+/// store does not ask for. The cache's hold (`pager::idle_class_holds_nothing`),
+/// a store's table of files in one data file (`One::s`), the door's
+/// registries and a vault's table of files (`vault`) each ask at their
+/// taking: here, in a module of the door that the forms' side and the
+/// cipher's side may both name.
+#[inline]
+pub(crate) fn idle_class_refused(what: &str) {
+    #[cfg(all(debug_assertions, target_os = "linux"))]
+    {
+        // SAFETY: a call that takes no pointer and reads the calling
+        // thread's policy.
+        let policy = unsafe { libc::sched_getscheduler(0) };
+        assert_ne!(
+            policy,
+            libc::SCHED_IDLE,
+            "a thread of the idle scheduling class holds {what}"
+        );
+        // SAFETY: as above, a read of the calling thread's own I/O
+        // priority (IOPRIO_WHO_PROCESS = 1, who = 0 is this thread): the
+        // class in bits 13 and up, 3 the idle one.
+        let io = unsafe { libc::syscall(libc::SYS_ioprio_get, 1 as libc::c_int, 0 as libc::c_int) };
+        assert_ne!(
+            io >> 13,
+            3,
+            "a thread of the idle I/O class holds {what}: the block layer serves its requests \
+             behind everything else, and whoever waits on the lock waits for them too"
+        );
+    }
+    #[cfg(not(all(debug_assertions, target_os = "linux")))]
+    let _ = what;
+}
+
 fn bad(msg: impl Into<String>) -> Error {
     Error::new(ErrorKind::InvalidData, msg.into())
 }
@@ -474,11 +513,11 @@ pub(crate) fn takes(name: &str) -> bool {
 
 impl One {
     /// The table, taken by a thread of the normal scheduling class
-    /// (`pager::idle_class_refused`): the writer, the segment work and every
+    /// (`idle_class_refused`): the writer, the segment work and every
     /// file operation of the store wait on it, and a growth holds it across
     /// an `fallocate` and a copy of the data file (`ExtFile::grow`).
     fn s(&self) -> MutexGuard<'_, Inner> {
-        super::pager::idle_class_refused("a store's table of files in one data file");
+        idle_class_refused("a store's table of files in one data file");
         lock(&self.s)
     }
 

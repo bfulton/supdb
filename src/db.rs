@@ -606,7 +606,7 @@ const ZBUILD_AHEAD: usize = 4 << 20;
 /// `Normal`. No thread of the store asks for the idle class: these
 /// threads take locks every file operation of the process can wait on,
 /// whenever a store kept in one file or under a cipher is open in it, and
-/// an idle-class request waits behind everyone's (`pager::idle_class_refused`).
+/// an idle-class request waits behind everyone's (`onefile::idle_class_refused`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BackgroundIo {
     Normal,
@@ -4344,7 +4344,7 @@ pub struct Options {
     /// store's other I/O. Neither thread leaves the store's scheduling
     /// class: each takes locks the store's other threads wait on, and a
     /// thread of the idle class holding one is a wait as long as the
-    /// busiest core's work (`pager::idle_class_refused`). A test's seam:
+    /// busiest core's work (`onefile::idle_class_refused`). A test's seam:
     /// false keeps both in the store's I/O class. The class and level the
     /// kernel reports are counted (`ZCounts::build_io_class`,
     /// `ZCounts::build_io_level`).
@@ -67839,7 +67839,7 @@ impl Maint {
                 // core: a builder off its core beside four busy threads
                 // held the cipher's evictor 120 to 400 ms. Under debug
                 // assertions the locks refuse a thread of that class
-                // (`pager::idle_class_refused`). The class and level the
+                // (`onefile::idle_class_refused`). The class and level the
                 // kernel reports are counted.
                 low_background(low_io, &io_ev.z.build_io_class, &io_ev.z.build_io_level);
                 io_ev
