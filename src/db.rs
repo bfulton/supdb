@@ -1471,12 +1471,16 @@ pub enum KeyCheck {
     #[default]
     AtOpen,
     /// Each piece at the first read that touches it, through the segment's
-    /// reader (`blob::Blob::open_checked_as_read`), and the pieces
-    /// the open's own parse reads at the open: a segment's header. A read
-    /// that meets a piece that fails its word is answered with the damage,
-    /// and so is every read of the store after it until the store is
-    /// opened again, since a piece that failed stays failed; the read does
-    /// not answer from the damaged bytes, nor take them for an absent key.
+    /// reader (`blob::Blob::check_as_read`), and the pieces the open
+    /// itself reads at the open: a segment's header and its first key. A
+    /// read that meets a piece that fails its word is answered with the
+    /// damage, and so is every read of the store after it until the store
+    /// is opened again, since a piece that failed stays failed; the read
+    /// does not answer from the damaged bytes, nor take them for an absent
+    /// key. A level-0 piece's Bloom is taken from its ordered index, where
+    /// a store that checks so writes it; one whose index carries none that
+    /// checks out is opened verified, as `AtOpen` opens it. The ordered
+    /// indexes are checked at the open under every setting.
     AtFirstRead,
     /// Never: what the section holds is read unchecked by the open and by
     /// every read after it -- its keys, each record's extents and every
@@ -8862,11 +8866,6 @@ struct Seg {
     /// path taken silently, which is the shape of every gate this
     /// repository has broken; the rebuild is the fast path restored, and
     /// `ord_rebuilt` says it happened.
-    ///
-    /// Where the store checks its key sections as they are read
-    /// (`KeyCheck::AtFirstRead`), the index's checksum and its top level
-    /// are taken at its first use, not at the open
-    /// (`OrdIndex::open_deferred`).
     ord: crate::ordindex::OrdIndex,
     /// Whether `open` rebuilt the index, for `Db::ord_rebuilt`.
     ord_rebuilt: bool,
@@ -56164,7 +56163,7 @@ impl Db {
     }
 
     /// The level-0 pieces of the state whose open walked their records for
-    /// their Bloom and tombstone flags (`Seg::facts_or_walk`), and how many
+    /// their Bloom and tombstone flags (`Seg::open_first_read`), and how many
     /// level-0 pieces it holds: a piece a seal wrote carries its facts in
     /// its ordered index, and one a writer handed its facts to at its
     /// landing walked nothing either.

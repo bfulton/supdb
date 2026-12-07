@@ -202,41 +202,38 @@ checkpoint.
   alone and a read that meets a piece that fails its word answers the
   damage; or never, and its doc says what each leaves unchecked. The sparse reader rounds its
   plans to the same pages and verifies each on first use. Checked at
-  first read, a segment's mapping is lent as a paged mapping lends, each
-  range held first to the pieces under it (`MmapBytes::checked`,
-  `Blob::open_checked_as_read`, `PieceChecks`), so its reader reads by the
-  piece as a reader under a cipher does, out of line of the reader that
+  first read, a segment is opened with its section unverified and its
+  mapping is then lent as a paged mapping lends, each range held first to
+  the pieces under it (`MmapBytes::checked`, `Blob::check_as_read`,
+  `PieceChecks`, `Seg::open_first_read`), so its reader reads by the piece
+  as a reader under a cipher does, out of line of the reader that
   verified at its open, testing a bit a piece and hashing a piece the
-  first time it is touched; a piece that fails stays failed and is lent to
-  nothing, so it reads as bytes the section does not hold, and a store
-  whose open left pieces to its reads ends every read where a store under
-  a cipher ends its own (`ATTN_LAZY`, `Reader::end_slow`), which answers a
-  failed piece with its segment's damage, so a damaged piece is never an
-  absent key. A store that verified at its open, or was created, pays no
-  instruction for it. A lender of whole regions verifies them first, a
+  first time it is touched; what the open had read of the section, its
+  header and its first key, is verified as the checks are made. A piece
+  that fails stays failed and is lent to nothing, so it reads as bytes the
+  section does not hold, and a store whose open left pieces to its reads
+  ends every read where a store under a cipher ends its own (`ATTN_LAZY`,
+  `Reader::end_slow`), which answers a failed piece with its segment's
+  damage, so a damaged piece is never an absent key. A store that
+  verified at its open, or was created, pays no instruction for it: the
+  open at the open is the one it was, and the first-read open wraps it. A
   merge's outputs are verified at their landing as before, and a form
   file's build verifies its source where the open did not.
-- **An open reads a segment's header and nothing else of it, checked at
-  first read.** A segment's ordered index is opened, its checksum taken
-  and its top level read at the segment's first use of it (`Seg::ord`),
-  where an open that checks at the open reads every index whole; an index
-  that does not open is rebuilt in memory from the segment's keys at that
-  use and counted, as the open rebuilds one, and nothing is written from a
-  read. A level-0 piece's ordered index carries the Bloom and the
-  tombstone flags its writer composed (`piece_facts`: the Bloom's
+- **Checked at first read, an open takes a level-0 piece's facts from its
+  ordered index.** A level-0 piece's ordered index carries the Bloom and
+  the tombstone flags its writer composed (`piece_facts`: the Bloom's
   signature and block count, the flags, the blocks, under a CRC of their
-  own, between the heads and the file's checksum), and an open takes them
-  from there instead of walking the piece's records for them, walking
-  only where they do not check out (`Db::level0_facts_walked`). An older
-  release finds such a file's heads short of its length, refuses it and
-  rebuilds it, so the index's magic stays. Measured on the recovered
-  store's cold open, the files dropped from the page cache, at three
-  million keys: checked at the open 225 ms and 459 MB read after the
-  ordered load, 317 ms and 474 MB after the shuffled one; checked at first
-  read 12 ms and 5.3 MB, and 57 ms and 43 MB, all but a few megabytes of
-  it the log the open replays (`bench ab --arms supdb,supdb-keyfirstread
-  --size 3000000 --passes recover --reps 1`, at `7f08d09`). A store's
-  in-place-editable index carries no row. `tests/segwriter.rs` flips every
+  own, between the heads and the file's checksum), written where the
+  store checks at first read, and its open takes them from there
+  (`ordindex::read_facts`) instead of walking the piece's records for
+  them, a walk that would read every key unverified. A piece whose index
+  carries none that check out is opened verifying its keys, walked, and
+  its index written again with its facts (`Db::level0_facts_walked`). The
+  ordered indexes themselves are opened and checked at the open, as every
+  open checks them. An older release finds such a file's heads short of
+  its length, refuses it and rebuilds it, so the index's magic stays. A
+  store's in-place-editable index carries no row. `tests/segwriter.rs`
+  flips every
   seventh byte of a segment's key section and requires the open to fail.
 - **Write scaling** = one active memtable+WAL per shard or per writer;
   segments make the shared-appender mutex unnecessary rather than cheaper.
