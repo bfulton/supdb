@@ -106,8 +106,9 @@
 //!   generator of its own, a step of the segment work fails on both
 //!   stores -- a seal's fsync, its directory's, its landing, a manifest
 //!   slot's fdatasync -- and is answered as its kind is, the stores synced
-//!   and reopened, and read against the model (`seal_step`); not in a seed
-//!   whose held log builds no frames. A range of the gate's length in
+//!   and reopened, and read against the model (`seal_step`), where the
+//!   held log builds no frames the model taken back to the flush ahead of
+//!   the failure. A range of the gate's length in
 //!   which a kind never failed and was answered fails.
 //! - `ZFUZZ_SHAPES`: the key shapes a seed may draw from, as indexes from 0
 //!   to 9 separated by commas.
@@ -1842,6 +1843,9 @@ struct StepAnswers {
     settle_after: Answer,
     /// A sync after them all.
     sync_after: Answer,
+    /// A sync after them all, where the held log builds no frames: a
+    /// flush, which a stopped queue answers.
+    sync_after_frameless: Answer,
 }
 
 /// The kinds a test can fail (`Db::fail_next_seal_sync`,
@@ -1863,6 +1867,7 @@ const SEAL_STEPS: [StepAnswers; 4] = [
         flush_after: Answer::It,
         settle_after: Answer::It,
         sync_after: Answer::Ok,
+        sync_after_frameless: Answer::It,
     },
     StepAnswers {
         step: "seal's directory fsync",
@@ -1872,6 +1877,7 @@ const SEAL_STEPS: [StepAnswers; 4] = [
         flush_after: Answer::It,
         settle_after: Answer::It,
         sync_after: Answer::Ok,
+        sync_after_frameless: Answer::It,
     },
     StepAnswers {
         step: "landing",
@@ -1881,6 +1887,7 @@ const SEAL_STEPS: [StepAnswers; 4] = [
         flush_after: Answer::It,
         settle_after: Answer::It,
         sync_after: Answer::Ok,
+        sync_after_frameless: Answer::It,
     },
     StepAnswers {
         step: "manifest slot's fdatasync",
@@ -1890,27 +1897,39 @@ const SEAL_STEPS: [StepAnswers; 4] = [
         flush_after: Answer::Ok,
         settle_after: Answer::Ok,
         sync_after: Answer::Ok,
+        sync_after_frameless: Answer::Ok,
     },
 ];
 
 /// One step of the segment work failed on `z` and on `r`, of a kind drawn,
-/// over a batch of its own committed first, and answered as `SEAL_STEPS`
-/// says that kind is. Then a sync, so that what a policy left unsynced is
-/// the log's before the stores are dropped: not in a seed whose held log
-/// builds no frames, whose sync is a flush and whose drop keeps nothing a
-/// drain has not covered. Which of the two stores came to the step: one
-/// that never did is reopened with the failure armed, which the reopen
-/// drops. The model holds every commit; nothing is staged when it returns.
+/// over a batch of its own committed after a flush, and answered as
+/// `SEAL_STEPS` says that kind is. Then a sync, so that what a policy left
+/// unsynced is the log's before the stores are dropped. Where the held log
+/// builds no frames (`frames` false) a sync is a flush and a drop keeps
+/// what a drain covered alone: a store whose seal's step failed holds what
+/// the flush ahead of the batch covered, and nothing after it is owed, so
+/// the model is taken back there. Which of the two stores came to the
+/// step: one that never did is reopened with the failure armed, which the
+/// reopen drops. Nothing is staged when it returns.
 fn seal_step(
     rng: &mut Rng,
     (z, r): (&mut Db, &mut Db),
     model: &mut Model,
     staged: &mut Vec<Op>,
     pool: &[Vec<u8>],
+    frames: bool,
 ) -> Result<(usize, [bool; 2]), String> {
     let kind = rng.below(SEAL_STEPS.len());
     let row = &SEAL_STEPS[kind];
     let words = format!("a test failed this {}", row.step);
+    // What is staged committed, and a flush: the point every store holds
+    // whatever its policy, the one a store with no frames is taken back to.
+    commit_both(z, r, model, staged)?;
+    z.flush()
+        .map_err(|e| format!("flush z ahead of a seal step: {e}"))?;
+    r.flush()
+        .map_err(|e| format!("flush r ahead of a seal step: {e}"))?;
+    let durable = model.clone();
     // A put, which a seal takes from the table and no run holds.
     let k = pool[rng.below(pool.len())].clone();
     write(
@@ -2014,18 +2033,28 @@ fn seal_step(
             ));
         };
         // One that never came to the step answers its sync as any store.
-        if got
-            != if reached[i] {
-                row.sync_after
-            } else {
-                Answer::Ok
-            }
-        {
+        let want = match (reached[i], frames) {
+            (false, _) => Answer::Ok,
+            (true, true) => row.sync_after,
+            (true, false) => row.sync_after_frameless,
+        };
+        if got != want {
             return Err(format!(
-                "{name}: a sync after a failed {} answered {got:?}, where SEAL_STEPS says {:?}",
-                row.step, row.sync_after
+                "{name}: a sync after a failed {} answered {got:?}, where SEAL_STEPS says {want:?}",
+                row.step
             ));
         }
+    }
+    // With no frames, a store whose seal's step failed holds the flush's
+    // point after its reopen; both stores came to the step, or neither.
+    if !frames && row.by_seal && reached.contains(&true) {
+        if reached != [true, true] {
+            return Err(format!(
+                "a failed {} came to one store of the two in a seed with no frames: {reached:?}",
+                row.step
+            ));
+        }
+        *model = durable;
     }
     Ok((kind, reached))
 }
@@ -2874,6 +2903,9 @@ struct Stats {
     /// step the store never came to before its reopen.
     seal_steps: [u64; 4],
     seal_steps_unreached: [u64; 4],
+    /// Of those, a seal's step failed on both stores of a seed whose held
+    /// log builds no frames, and the model taken back to the flush ahead.
+    seal_steps_frameless: u64,
 }
 
 /// What the stride form did in a seed (`ZCounts`' stride counts), summed
@@ -3224,6 +3256,7 @@ fn run_seed_inner(seed: u64, want_cache: bool, verbose: bool) -> Result<Stats, S
         rolled: [0; 5],
         seal_steps: [0; 4],
         seal_steps_unreached: [0; 4],
+        seal_steps_frameless: 0,
     };
     let mut fails: Vec<String> = Vec::new();
     let mut absent = absent_around(&pool, &mut rng);
@@ -3449,14 +3482,18 @@ fn run_seed_inner(seed: u64, want_cache: bool, verbose: bool) -> Result<Stats, S
         // A step of the segment work failed on both stores, answered as
         // its kind is (`seal_step`), and the stores reopened: every
         // commit the model holds is there, a power cut aside.
-        if rolling && cfg.held_frames && seal_rng.below(1000) < 2 {
+        if rolling && seal_rng.below(1000) < 2 {
             let (kind, reached) = seal_step(
                 &mut seal_rng,
                 (&mut z, &mut r),
                 &mut model,
                 &mut staged,
                 &pool,
+                cfg.held_frames,
             )?;
+            if !cfg.held_frames && SEAL_STEPS[kind].by_seal && reached == [true, true] {
+                st.seal_steps_frameless += 1;
+            }
             for hit in reached {
                 if hit {
                     st.seal_steps[kind] += 1;
@@ -3988,7 +4025,7 @@ fn run_range() {
     let mut stride = StrideStats::default();
     let mut paged = [0u64; 4];
     let mut rolled = [0u64; 5];
-    let (mut seal_steps, mut seal_unreached) = ([0u64; 4], [0u64; 4]);
+    let (mut seal_steps, mut seal_unreached, mut frameless_steps) = ([0u64; 4], [0u64; 4], 0u64);
     let ran = seeds.len();
     let (mut evicted, mut fills, mut zreads) = (0u64, 0u64, 0u64);
     let mut one = 0u64;
@@ -4053,6 +4090,7 @@ fn run_range() {
                 for (a, b) in seal_unreached.iter_mut().zip(s.seal_steps_unreached) {
                     *a += b;
                 }
+                frameless_steps += s.seal_steps_frameless;
             }
             Err(e) => bad.push(format!("seed {seed}: {e}")),
         }
@@ -4119,13 +4157,16 @@ fn run_range() {
             .map(|(k, (n, u))| format!("{} {n} (unreached {u})", k.step))
             .collect();
         eprintln!(
-            "seeds {from}..{to}: steps of the segment work failed and answered: {}",
+            "seeds {from}..{to}: steps of the segment work failed and answered: {}; a seal's in a seed with no frames, taken back to the flush ahead: {frameless_steps}",
             steps.join(", ")
         );
         // Each kind failed and answered, in a range of the gate's length.
-        if bad.is_empty() && ran >= 24 && seal_steps.contains(&0) {
+        // And a seal's, in a seed whose held log builds no frames, where
+        // the options vary to draw one.
+        let frameless_due = env_flag("ZFUZZ_OPTVARY") && frameless_steps == 0;
+        if bad.is_empty() && ran >= 24 && (seal_steps.contains(&0) || frameless_due) {
             bad.push(format!(
-                "ZFUZZ_ROLLBACK failed no step of the segment work of a kind in {ran} seeds: {}",
+                "ZFUZZ_ROLLBACK failed no step of the segment work of a kind in {ran} seeds, or none of a seal in a seed with no frames ({frameless_steps}): {}",
                 steps.join(", ")
             ));
         }
