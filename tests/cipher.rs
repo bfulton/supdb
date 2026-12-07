@@ -3656,7 +3656,11 @@ fn a_retired_log_put_back_from_another_history_is_refused() {
         .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
         .find(|n| n.starts_with("x-") && n.len() == 34)
         .expect("premise: an envelope");
-    std::fs::copy(dir.join(&envelope), dir.join(format!("x-{}", "e".repeat(32)))).unwrap();
+    std::fs::copy(
+        dir.join(&envelope),
+        dir.join(format!("x-{}", "e".repeat(32))),
+    )
+    .unwrap();
     let before = snapshot(&dir);
     let e = match Db::open(&dir, opts()) {
         Ok(db) => {

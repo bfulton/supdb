@@ -2805,7 +2805,13 @@ impl Vault {
 
     /// `sweep`, or with `dry` the count of what it would remove.
     fn sweep_as(&self, dry: bool) -> Result<usize> {
-        let gone = |p: &Path| if dry { p.exists() } else { std::fs::remove_file(p).is_ok() };
+        let gone = |p: &Path| {
+            if dry {
+                p.exists()
+            } else {
+                std::fs::remove_file(p).is_ok()
+            }
+        };
         // The marker's temp name and a stray data file are counted only
         // as due: `swept` counts the envelopes.
         let mut due = usize::from(gone(&self.real.join(format!("{MARKER}.tmp"))));

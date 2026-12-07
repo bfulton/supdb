@@ -35,7 +35,10 @@ fn env_dir(name: &str) -> PathBuf {
 fn wait_for(ctl: &Path, name: &str) {
     let t = Instant::now();
     while !ctl.join(name).exists() {
-        assert!(t.elapsed() < Duration::from_secs(300), "the driver never made {name}");
+        assert!(
+            t.elapsed() < Duration::from_secs(300),
+            "the driver never made {name}"
+        );
         std::thread::sleep(Duration::from_millis(20));
     }
 }
@@ -102,7 +105,12 @@ fn hits(case: &str, w: &str, p: &Path) -> bool {
         .unwrap_or_default();
     match case {
         "wal" => w == "fdatasync" && name.starts_with("wal-"),
-        _ => w == "fsync" && ["seal-", "pcs-", "seg-", "par-"].iter().any(|p| name.starts_with(p)),
+        _ => {
+            w == "fsync"
+                && ["seal-", "pcs-", "seg-", "par-"]
+                    .iter()
+                    .any(|p| name.starts_with(p))
+        }
     }
 }
 
@@ -111,7 +119,10 @@ fn the_log(d: &Path) -> PathBuf {
         .unwrap()
         .flatten()
         .map(|e| e.path())
-        .filter(|p| p.file_name().is_some_and(|n| n.to_string_lossy().starts_with("wal-")))
+        .filter(|p| {
+            p.file_name()
+                .is_some_and(|n| n.to_string_lossy().starts_with("wal-"))
+        })
         .collect();
     wals.sort();
     wals.pop().expect("the store has a log")
@@ -125,7 +136,10 @@ fn layer(ctl: &Path) {
         let s = cutfs::watch(&[&d]);
         let mut db = Db::create(&d, opts()).unwrap();
         let mut answers = batches(&mut db, 0, 5);
-        let other = std::fs::OpenOptions::new().write(true).open(the_log(&d)).unwrap();
+        let other = std::fs::OpenOptions::new()
+            .write(true)
+            .open(the_log(&d))
+            .unwrap();
         let mut once = true;
         s.fault(Box::new(move |w, p| {
             if once && hits(case, w, p) {
@@ -157,7 +171,10 @@ fn write(ctl: &Path, dev: &Path, case: &str) {
     std::fs::create_dir_all(&k).unwrap();
     let mut db = Db::create(&k, opts()).unwrap();
     let mut answers = batches(&mut db, 0, 5);
-    let other = std::fs::OpenOptions::new().write(true).open(the_log(&k)).unwrap();
+    let other = std::fs::OpenOptions::new()
+        .write(true)
+        .open(the_log(&k))
+        .unwrap();
     mark(ctl, &format!("{case}-fail"));
     wait_for(ctl, &format!("{case}-failing"));
     answers.extend(failing(case, &mut db));
@@ -189,7 +206,10 @@ fn read(ctl: &Path, dev: &Path, case: &str) {
     let layer = std::fs::read_to_string(ctl.join(format!("layer-{case}"))).unwrap();
     println!("case {case}: the layer:  {layer}");
     println!("case {case}: the kernel: {kernel}");
-    assert_eq!(layer, kernel, "case {case}: the layer and the kernel differ");
+    assert_eq!(
+        layer, kernel,
+        "case {case}: the layer and the kernel differ"
+    );
     println!("case {case}: the layer agrees");
 }
 

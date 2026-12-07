@@ -4917,23 +4917,36 @@ fn seeded_note_at(head: &[u8], at: usize) -> Option<(u64, bool, u64)> {
     (w(3) == crc32(&n[..24]) as u64).then(|| (w(1), chained, w(2)))
 }
 
-/// The CRC a seeded run's every batch starts from: its seed's.
+/// The word a seeded run's every marker's CRC is xored with: its seed's
+/// CRC. Xored at the marker and not taken as the batch's starting CRC, so
+/// the batch's CRC is built from zero as before, which `crc32_combine`
+/// passes through, where a seeded start had it shift the CRC past every
+/// part's length: 1.8 instructions a key of the ordered load (`cost`).
 fn seed_crc(seed: u64) -> u32 {
     crc32(&seed.to_le_bytes())
 }
 
 /// A seed for a run: a word no writer of a value can know, from the
-/// process's random hash keys over the run's start and the clock.
+/// clock's nanoseconds, the run's start and where this process's stack
+/// and code were placed (ASLR), mixed twice by SplitMix64. Not a
+/// cryptographic draw, which the seed does not need: it is to make a
+/// value's bytes that look like a marker read as no marker of the run's.
+/// The process's random hash keys were the draw first, and their SipHash
+/// was 130 instructions a run of the ordered load (`cost`).
 fn draw_run_seed(start: u64) -> u64 {
-    use std::hash::{BuildHasher, Hasher};
-    let mut h = std::collections::hash_map::RandomState::new().build_hasher();
-    h.write_u64(start);
-    h.write_u128(
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.as_nanos()),
-    );
-    h.finish()
+    fn mix(mut z: u64) -> u64 {
+        z = z.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^ (z >> 31)
+    }
+    let here = 0u8;
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos() as u64);
+    let place = (&here as *const u8 as u64)
+        ^ (draw_run_seed as fn(u64) -> u64 as usize as u64).rotate_left(32);
+    mix(mix(nanos ^ start.rotate_left(17)) ^ place)
 }
 
 /// The kind and number of the note in the first bytes of a file; none for
@@ -10988,7 +11001,8 @@ pub(crate) struct RunWalk {
     /// read (`RunWalk::whole`).
     named: u64,
     /// The seed the run's note carries (`RUN_NOTE_SEEDED`), whose CRC its
-    /// markers' start from; none for a run whose note is of a kind before.
+    /// markers' CRCs are xored with; none for a run whose note is of a
+    /// kind before.
     seed: Option<u64>,
 }
 
@@ -11050,10 +11064,8 @@ impl RunWalk {
             let len = word(12) as usize;
             if len <= q - base
                 && word(8)
-                    == block::crc32_resume(
-                        block::crc32_resume(start_crc, &buf[q - len..q]),
-                        &buf[q + 12..q + 24],
-                    )
+                    == block::crc32_resume(crc32(&buf[q - len..q]), &buf[q + 12..q + 24])
+                        ^ start_crc
             {
                 named = named.max(base as u64 + word(20) as u64);
                 q += DIRECT_MARK_LEN;
@@ -11283,11 +11295,12 @@ pub struct SegmentWriter {
     marks: bool,
     /// The CRC of the records since the last marker, and where they start.
     mark_crc: u32,
-    /// A seeded run's seed (`RUN_NOTE_SEEDED`), whose CRC every batch's
-    /// starts from; none for any other writer.
+    /// A seeded run's seed (`RUN_NOTE_SEEDED`), written back with its note;
+    /// none for any other writer.
     mark_seed: Option<u64>,
-    /// The CRC a batch's starts from: the seed's (`seed_crc`), taken once
-    /// where the seed is set, and zero for a writer with none.
+    /// The word every marker's CRC is xored with: the seed's CRC
+    /// (`seed_crc`), taken once where the seed is set, and zero for a
+    /// writer with none.
     mark_base: u32,
     mark_start: usize,
     /// Where the last marker a returned sync covered ends, in the record
@@ -11708,7 +11721,7 @@ impl SegmentWriter {
         m[12..16].copy_from_slice(&((self.recs_len - self.mark_start) as u32).to_le_bytes());
         m[16..20].copy_from_slice(&(self.key_count() as u32).to_le_bytes());
         m[20..24].copy_from_slice(&self.mark_synced.to_le_bytes());
-        let crc = block::crc32_resume(self.mark_crc, &m[12..24]);
+        let crc = block::crc32_resume(self.mark_crc, &m[12..24]) ^ self.mark_base;
         m[8..12].copy_from_slice(&crc.to_le_bytes());
         m
     }
@@ -11718,7 +11731,7 @@ impl SegmentWriter {
     fn marked(&mut self) {
         self.pos += DIRECT_MARK_LEN as u64;
         self.recs_len += DIRECT_MARK_LEN;
-        self.mark_crc = self.mark_base;
+        self.mark_crc = 0;
         self.mark_start = self.recs_len;
     }
 
@@ -12136,11 +12149,7 @@ impl SegmentWriter {
                 };
                 if len as usize != p - batch
                     || count != offs.len() as u64
-                    || crc
-                        != block::crc32_resume(
-                            block::crc32_resume(start_crc, &buf[batch..p]),
-                            words,
-                        )
+                    || crc != block::crc32_resume(crc32(&buf[batch..p]), words) ^ start_crc
                 {
                     break;
                 }
@@ -12310,7 +12319,6 @@ impl SegmentWriter {
         // CRC the next batch starts from where the run goes on.
         w.mark_seed = run.seed;
         w.mark_base = run.seed.map_or(0, seed_crc);
-        w.mark_crc = w.mark_base;
         Ok(w)
     }
 
@@ -12344,7 +12352,6 @@ impl SegmentWriter {
         self.run_start = Some((seq, chained));
         self.mark_seed = Some(seed);
         self.mark_base = seed_crc(seed);
-        self.mark_crc = self.mark_base;
         Ok(())
     }
 
@@ -14883,13 +14890,32 @@ struct BlockShape {
 /// `Options::put_in_place` with a log that builds no frames, which has no
 /// log to make the table again from: each value's chunk and where its old
 /// bytes begin in `bytes`, for a drop to put back (`MemTable::put_back`).
-/// Kept as of the commit count `at` names (`Db::in_place_at`): an
-/// overwrite under another finds a committed batch's, and clears it.
+/// Kept as of the commit count `at` names (`Db::in_place_at`): the first
+/// overwrite under another finds a committed batch's, and clears it
+/// (`Undo::begin`). Every put hands it to the table, which reads `on`
+/// only where it overwrites: a put that appends pays nothing for it.
 #[derive(Default)]
 struct Undo {
+    /// Whether the store keeps it: `Options::put_in_place` with no frames.
+    on: bool,
     at: (u64, u64),
     heads: Vec<(u64, usize)>,
     bytes: Vec<u8>,
+}
+
+impl Undo {
+    /// The overwrite just kept is the first of the batch `at` names: the
+    /// ones before it were a committed batch's, and go.
+    #[cold]
+    fn begin(&mut self, at: (u64, u64)) {
+        self.at = at;
+        let Some(&(head, from)) = self.heads.last() else {
+            return;
+        };
+        self.bytes.drain(..from);
+        self.heads.clear();
+        self.heads.push((head, 0));
+    }
 }
 
 struct MemTable {
@@ -15019,6 +15045,17 @@ struct MemTable {
     /// committed writes replays the log from (`Db::remake_live`).
     /// Set by the writer before the table is published.
     from: AtomicU64,
+    /// The table is full, and its owner freezes it at the next commit:
+    /// set once, by whoever filled it -- a shared table's writer that met
+    /// its cap (read by every put after it), and the one writer's append
+    /// that took its records to `recs_bound` (`MemTable::note_records`).
+    full: std::sync::atomic::AtomicBool,
+    /// The most this table's records may come to before it is full: a
+    /// quarter of the key section's limit (`SegmentOptions::max_recs`),
+    /// read at each new block of the table's log, so the seal lands
+    /// within a block's writes of it and below the limit. Unbounded until
+    /// the writer sets it, before the table is published.
+    recs_bound: AtomicUsize,
 }
 
 /// `Reader::merge_asks`: a scan the cache did not serve asks for the
@@ -15097,10 +15134,6 @@ struct SharedTable {
     uid: u64,
     /// Entry numbers claimed, at or past the slab's length.
     claimed: AtomicUsize,
-    /// A put found the table full: set once, by whichever writer met the
-    /// cap, and read by every put after it and by the owner, which freezes
-    /// the table.
-    full: std::sync::atomic::AtomicBool,
     /// Odd while a writer changes the chain of a key in the stripe.
     vers: Box<[AtomicU32]>,
     /// A put or a delete drops the chain it replaces, whose bytes its
@@ -16951,7 +16984,15 @@ impl<T> Slab<T> {
 
     /// Writer: `v` at the next number, published. The proof says no other
     /// thread pushes: the number is a plain load and store of the length.
-    fn push(&self, _: Writing<'_>, v: T) -> usize {
+    fn push(&self, w: Writing<'_>, v: T) -> usize {
+        self.push_then(w, v, || {})
+    }
+
+    /// `push`, with `grew` run where the push begins a block the slab had
+    /// not allocated: the branch every push already takes, at one push in
+    /// a block's.
+    #[inline(always)]
+    fn push_then(&self, _: Writing<'_>, v: T, grew: impl FnOnce()) -> usize {
         let id = self.len.load(AtomicOrdering::Relaxed);
         let (b, w) = (id >> SLAB_SHIFT, id & (SLAB_BLOCK - 1));
         assert!(
@@ -16960,11 +17001,7 @@ impl<T> Slab<T> {
         );
         let mut p = self.blocks[b].load(AtomicOrdering::Acquire);
         if p.is_null() {
-            // Not zeroed: an entry is read only below `len`, and each is
-            // written whole before `len` covers it. See the arena. Freed
-            // by `Drop`.
-            p = self.src.alloc(Self::block_bytes(), false) as *mut T;
-            self.blocks[b].store(p, AtomicOrdering::Release);
+            p = self.grow(b, grew);
         }
         // SAFETY: inside the block, at a number no reader has been given.
         unsafe { std::ptr::write(p.add(w), v) };
@@ -16979,6 +17016,21 @@ impl<T> Slab<T> {
         }
         self.len.store(id + 1, AtomicOrdering::Release);
         id
+    }
+
+    /// Writer: block `b` allocated and published, and `grew` run: out of
+    /// the push's line, which a hook run there took two registers more of
+    /// at every push (`MemTable::log_write`).
+    #[cold]
+    #[inline(never)]
+    fn grow(&self, b: usize, grew: impl FnOnce()) -> *mut T {
+        // Not zeroed: an entry is read only below `len`, and each is
+        // written whole before `len` covers it. See the arena. Freed by
+        // `Drop`.
+        let p = self.src.alloc(Self::block_bytes(), false) as *mut T;
+        self.blocks[b].store(p, AtomicOrdering::Release);
+        grew();
+        p
     }
 
     /// A published entry: below the length, or below the length a
@@ -17775,6 +17827,8 @@ impl MemTable {
             marks: Default::default(),
             mark: AtomicU64::new(0),
             from: AtomicU64::new(0),
+            full: std::sync::atomic::AtomicBool::new(false),
+            recs_bound: AtomicUsize::new(usize::MAX),
             retired: WriterOnly::new(Vec::new()),
             log: Slab::new(src()),
             snaps: FrozenSnaps::new(),
@@ -17783,7 +17837,6 @@ impl MemTable {
                     cap_bytes,
                     uid: SHARED_UID.fetch_add(1, AtomicOrdering::Relaxed),
                     claimed: AtomicUsize::new(0),
-                    full: std::sync::atomic::AtomicBool::new(false),
                     vers: (0..SHARED_STRIPES).map(|_| AtomicU32::new(0)).collect(),
                     recycles: false,
                     head_ahead: false,
@@ -18007,6 +18060,8 @@ impl MemTable {
             marks: Default::default(),
             mark: AtomicU64::new(0),
             from: AtomicU64::new(0),
+            full: std::sync::atomic::AtomicBool::new(false),
+            recs_bound: AtomicUsize::new(usize::MAX),
             retired: WriterOnly::new(Vec::new()),
             log: Slab::new(src()),
             snaps: FrozenSnaps::new(),
@@ -18054,7 +18109,8 @@ impl MemTable {
             );
             return;
         }
-        self.log.push(w, id as u32 | ((new as u32) << 31));
+        self.log
+            .push_then(w, id as u32 | ((new as u32) << 31), || self.note_records());
     }
 
     fn index(&self) -> Option<&Index> {
@@ -18423,11 +18479,11 @@ impl MemTable {
         rd: &Readers,
         overwrite: bool,
     ) -> bool {
-        self.put_with(w, hash, key, value, rd, overwrite, None)
+        self.put_with(w, hash, key, value, rd, overwrite, &mut Undo::default())
     }
 
     /// `put`, with the bytes an overwrite writes over kept in `undo` where
-    /// one is given (`Undo`).
+    /// it is on (`Undo`).
     #[allow(clippy::too_many_arguments)]
     #[inline(always)]
     fn put_with(
@@ -18438,7 +18494,7 @@ impl MemTable {
         value: &[u8],
         rd: &Readers,
         overwrite: bool,
-        undo: Option<&mut Undo>,
+        undo: &mut Undo,
     ) -> bool {
         assert!(!self.ordered, "a put never reaches an ordered memtable");
         let vacant = match self.probe_or_vacant(hash, key) {
@@ -18472,7 +18528,7 @@ impl MemTable {
     /// over a tombstone. Sound only while no other thread reads the table's
     /// values: no handle live (`Db::put_pinned`), and none of the engine's
     /// threads that read a live table's values (`check_options`).
-    fn overwrite(&self, _: Writing<'_>, head: u64, value: &[u8], undo: Option<&mut Undo>) -> bool {
+    fn overwrite(&self, _: Writing<'_>, head: u64, value: &[u8], undo: &mut Undo) -> bool {
         if head == NO_CHUNK || head < CHUNK_HDR as u64 {
             return false;
         }
@@ -18486,9 +18542,9 @@ impl MemTable {
         if self.vals.chunk(c.prev as usize).len != TOMB_LEN {
             return false;
         }
-        if let Some(u) = undo {
-            u.heads.push((head, u.bytes.len()));
-            u.bytes.extend_from_slice(self.value_at(head as usize));
+        if undo.on {
+            undo.heads.push((head, undo.bytes.len()));
+            undo.bytes.extend_from_slice(self.value_at(head as usize));
         }
         self.vals.write(head as usize + CHUNK_HDR, value);
         true
@@ -18501,7 +18557,8 @@ impl MemTable {
     fn put_back(&self, _: Writing<'_>, undo: &Undo) {
         let mut end = undo.bytes.len();
         for &(head, at) in undo.heads.iter().rev() {
-            self.vals.write(head as usize + CHUNK_HDR, &undo.bytes[at..end]);
+            self.vals
+                .write(head as usize + CHUNK_HDR, &undo.bytes[at..end]);
             end = at;
         }
     }
@@ -18648,7 +18705,7 @@ impl MemTable {
             // A word where the record holds the key in place, the value
             // in place and short enough, and the record's offset fits.
             if let Some(word) = self.slim_pack(off, key_off, key.len()) {
-                return self.slim.push(w, word);
+                return self.slim.push_then(w, word, || self.note_entries());
             }
             let fat = self.entries.push(
                 w.by_ref(),
@@ -18660,9 +18717,11 @@ impl MemTable {
                     count: AtomicU32::new(count),
                 },
             );
-            return self.slim.push(w, SLIM_FAT | fat as u64);
+            return self
+                .slim
+                .push_then(w, SLIM_FAT | fat as u64, || self.note_entries());
         }
-        self.entries.push(
+        self.entries.push_then(
             w,
             MemEntry {
                 hash: (hash() >> 32) as u32,
@@ -18671,6 +18730,7 @@ impl MemTable {
                 head: AtomicU64::new(off + 1),
                 count: AtomicU32::new(count),
             },
+            || self.note_entries(),
         )
     }
 
@@ -19600,10 +19660,32 @@ impl MemTable {
 impl MemTable {
     /// Whether the table is shared (`SharedTable`) and a put found it full:
     /// the owner's cue to freeze it.
-    fn shared_full(&self) -> bool {
-        self.shared
-            .as_deref()
-            .is_some_and(|st| st.full.load(AtomicOrdering::Relaxed))
+    fn full(&self) -> bool {
+        self.full.load(AtomicOrdering::Relaxed)
+    }
+
+    /// Writer: at a new block of a table's entries, where they are its log
+    /// (`log_range`: an ordered table), what `note_records` does at a new
+    /// block of a hashed table's log.
+    #[cold]
+    #[inline(never)]
+    fn note_entries(&self) {
+        if self.log_range {
+            self.note_records();
+        }
+    }
+
+    /// Writer: at a new block of the table's log, the table marked full
+    /// where its records -- each write's key and value, as the table holds
+    /// them, and `RECORD_OVERHEAD` -- reach `recs_bound`. Never inline:
+    /// every write's push reaches it at one write in a block's.
+    #[cold]
+    #[inline(never)]
+    fn note_records(&self) {
+        let recs = self.key_bytes() + self.value_bytes() + RECORD_OVERHEAD * self.log_len();
+        if recs >= self.recs_bound.load(AtomicOrdering::Relaxed) {
+            self.full.store(true, AtomicOrdering::Relaxed);
+        }
     }
 
     /// Shared: `w` to `key` from the writer whose strides `l` holds, beside
@@ -20375,7 +20457,7 @@ impl MemTable {
         };
         let Some(off) = reused.or_else(|| self.vals.reserve_shared(&mut l.vals, len, st.cap_bytes))
         else {
-            st.full.store(true, AtomicOrdering::Relaxed);
+            self.full.store(true, AtomicOrdering::Relaxed);
             return None;
         };
         Some(self.fill_chunks(off, prev, w))
@@ -20432,7 +20514,7 @@ impl MemTable {
         key: &[u8],
         w: SharedWrite<'_>,
     ) -> SharedInsert {
-        if st.full.load(AtomicOrdering::Relaxed) {
+        if self.full.load(AtomicOrdering::Relaxed) {
             return SharedInsert::Full;
         }
         // Half load, as the one writer's index keeps, checked before the
@@ -20440,7 +20522,7 @@ impl MemTable {
         // the slab's length waits at a number nobody writes. Writers that
         // pass together take the load a few entries past half.
         if (st.claimed.load(AtomicOrdering::Relaxed) + 1) * 2 > idx.slots.len() {
-            st.full.store(true, AtomicOrdering::Relaxed);
+            self.full.store(true, AtomicOrdering::Relaxed);
             return SharedInsert::Full;
         }
         let tentative = (hash & !0xffff_ffff) | SLOT_TENTATIVE;
@@ -20465,7 +20547,7 @@ impl MemTable {
         let Some((key_off, chunk)) = reserved else {
             // No number claimed yet, so the slot goes back: a writer that
             // met the word reads it vacant, and a reader read past it.
-            st.full.store(true, AtomicOrdering::Relaxed);
+            self.full.store(true, AtomicOrdering::Relaxed);
             idx.slots[i].store(0, AtomicOrdering::Release);
             return SharedInsert::Full;
         };
@@ -20519,7 +20601,7 @@ impl MemTable {
                 .reserve_shared_aligned(&mut l.vals, at + shared_chunk_len(w), st.cap_bytes)
         else {
             // No number claimed yet, so the slot goes back.
-            st.full.store(true, AtomicOrdering::Relaxed);
+            self.full.store(true, AtomicOrdering::Relaxed);
             idx.slots[i].store(0, AtomicOrdering::Release);
             return SharedInsert::Full;
         };
@@ -20917,14 +20999,21 @@ fn cipher_controller(opts: &mut Options) {
 /// value's length.
 const RECORD_OVERHEAD: usize = 32;
 
-/// The seal's threshold held to half the key section's limit
-/// (`SegmentOptions::max_recs`), and a commit seals as well where its
-/// table's records would pass that half (`RECORD_OVERHEAD`), so a seal
-/// writes no key section past the limit and the seal queue never meets
-/// the writer's refusal of one. A batch larger than the limit in one
-/// commit is one table, and the refusal stands behind it.
+/// The seal's threshold held to a quarter of the key section's limit
+/// (`SegmentOptions::max_recs`), and a table full where its records reach
+/// another quarter (`MemTable::recs_bound`, `RECORD_OVERHEAD`), read at
+/// each new block of its log: past it by at most a block's writes, with
+/// their bytes under the threshold, a seal writes no key section past the
+/// limit and the seal queue never meets the writer's refusal of one. A
+/// batch larger than the limit in one commit is one table, and the
+/// refusal stands behind it.
 fn hold_seal_under_recs(opts: &mut Options) {
-    opts.seal_bytes = opts.seal_bytes.min(opts.segment.max_recs / 2);
+    opts.seal_bytes = opts.seal_bytes.min(opts.segment.max_recs / 4);
+}
+
+/// The records a table may hold before it is full (`MemTable::recs_bound`).
+fn recs_bound(opts: &Options) -> usize {
+    opts.segment.max_recs / 4
 }
 
 fn check_options(opts: &Options) -> Result<()> {
@@ -21053,7 +21142,7 @@ const MANIFEST_CLEAN: u32 = 1;
 ///
 /// Version 6 has a run's note carry a seed drawn as the run begins, the
 /// note standing twice in the superblock page, and every marker's CRC
-/// start from the seed's (`RUN_NOTE_SEEDED`): a marker's bytes inside a
+/// xored with the seed's (`RUN_NOTE_SEEDED`): a marker's bytes inside a
 /// value, whatever CRC they carry, are no marker of the run's, so the
 /// open's search past a walk's end, which refuses where a marker names
 /// more than the walk read, finds the run's own alone. A release from
@@ -21885,7 +21974,7 @@ mod store_format {
     /// its two kinds. Version 4 moves the tag of a run's commit marker,
     /// which names what a sync had covered; version 3 is a version-2 store
     /// kept in one file, and 5 a version-4 one. Version 6 adds the note's
-    /// two seeded kinds, whose seed every marker's CRC starts from, and 7
+    /// two seeded kinds, whose seed's CRC every marker's is xored with, and 7
     /// is a version-6 store kept in one file.
     ///
     /// The form file's two magics are a pair because a form file holds one
@@ -44521,6 +44610,7 @@ impl Db {
         shared.writer_pin.store(writer_pin, AtomicOrdering::Release);
         let pin_slot = Some(writer_pin);
         let merge_asks = shared.merge_asks;
+        let undo_on = opts.put_in_place && !opts.held_frames;
         let r = Reader {
             shared,
             counted: false,
@@ -44599,7 +44689,10 @@ impl Db {
             mem_bytes: 0,
             puts_in_place: 0,
             in_place_at: (u64::MAX, u64::MAX),
-            undo: Undo::default(),
+            undo: Undo {
+                on: undo_on,
+                ..Undo::default()
+            },
             direct: None,
             mem_handed: None,
             read_mode: (0, 0, true),
@@ -45068,7 +45161,9 @@ impl Db {
         let acts = !had_manifest
             || had_pending
             || upgrade
-            || MANIFEST_SLOTS.iter().any(|n| listed.binary_search_by(|l| l.as_str().cmp(n)).is_err())
+            || MANIFEST_SLOTS
+                .iter()
+                .any(|n| listed.binary_search_by(|l| l.as_str().cmp(n)).is_err())
             || (held.is_none() && listed.iter().any(|n| n == DIR_LOST_MARK))
             || on_disk.iter().any(|n| !live.contains(n))
             || listed.iter().any(|n| {
@@ -45505,6 +45600,8 @@ impl Db {
         // the shared table from the start (below).
         let mem = opts.table_of(false, &block_pool, opts.seal_bytes);
         mem.from.store(sealed, AtomicOrdering::Relaxed);
+        mem.recs_bound
+            .store(recs_bound(&opts), AtomicOrdering::Relaxed);
         // Replay's own table, for the index resizes a replayed delete
         // frees through; nothing reads beside it.
         let readers = Readers::new(false);
@@ -46073,6 +46170,7 @@ impl Db {
         shared.writer_pin.store(writer_pin, AtomicOrdering::Release);
         let pin_slot = Some(writer_pin);
         let merge_asks = shared.merge_asks;
+        let undo_on = opts.put_in_place && !opts.held_frames;
         let r = Reader {
             shared,
             counted: false,
@@ -46148,7 +46246,10 @@ impl Db {
             mem_bytes,
             puts_in_place: 0,
             in_place_at: (u64::MAX, u64::MAX),
-            undo: Undo::default(),
+            undo: Undo {
+                on: undo_on,
+                ..Undo::default()
+            },
             direct: None,
             mem_handed: None,
             read_mode: (0, 0, true),
@@ -46307,6 +46408,9 @@ impl Db {
                         self.opts.block_shape(&self.shared.block_pool),
                         self.opts.segment.compact_records,
                     );
+                    table
+                        .recs_bound
+                        .store(recs_bound(&self.opts), AtomicOrdering::Relaxed);
                     // Under a cipher the run's file is a memory file, and
                     // what makes a commit of it durable is the log.
                     let table = if self.vault.is_some() {
@@ -47445,20 +47549,6 @@ impl Db {
             self.opts.put_in_place && self.shared.live_handles.load(AtomicOrdering::Acquire) == 0;
         // With no log to make the table again from, what an overwrite
         // writes over is kept for a drop to put back (`Undo`).
-        let undo = if overwrite && self.wal.frameless {
-            let at = (
-                self.state().lives,
-                self.r.mem().mark.load(AtomicOrdering::Relaxed),
-            );
-            if self.undo.at != at {
-                self.undo.at = at;
-                self.undo.heads.clear();
-                self.undo.bytes.clear();
-            }
-            Some(&mut self.undo)
-        } else {
-            None
-        };
         if self.r.mem().put_with(
             self.wkey.writing(),
             hash,
@@ -47466,7 +47556,7 @@ impl Db {
             value,
             &self.r.shared.readers,
             overwrite,
-            undo,
+            &mut self.undo,
         ) {
             self.mem_bytes += std::mem::size_of::<u32>();
             self.puts_in_place += 1;
@@ -47474,6 +47564,9 @@ impl Db {
                 self.state().lives,
                 self.r.mem().mark.load(AtomicOrdering::Relaxed),
             );
+            if self.undo.on && self.undo.at != self.in_place_at {
+                self.undo.begin(self.in_place_at);
+            }
         } else {
             self.mem_bytes += key.len() + 16 + key.len() + value.len();
         }
@@ -47894,15 +47987,9 @@ impl Db {
             // A shared table counts nothing toward the threshold, which is its
             // cap: it seals where a write found it full.
             //
-            // And where its records would pass half the key section's limit
-            // (`SegmentOptions::max_recs`): a table counts a write at its
-            // key's and value's bytes, which the smallest records outrun
-            // by a record's header, its extent and its value's length, at
-            // most `RECORD_OVERHEAD` a write.
-            let recs = self.mem_bytes + RECORD_OVERHEAD * self.mem().log_len();
-            let due = self.mem_bytes >= threshold
-                || recs >= self.opts.segment.max_recs / 2
-                || self.mem().shared_full();
+            // And a table full by its records (`MemTable::note_records`),
+            // which the smallest outrun its count of bytes by.
+            let due = self.mem_bytes >= threshold || self.mem().full();
             // For a store that shares on demand as for one that always does:
             // a shared table made after this commit takes the threshold this
             // commit found. No test tells the two apart where the threshold is
@@ -47979,7 +48066,7 @@ impl Db {
             return false;
         }
         let threshold = self.threshold_for(self.opts.seal_idle && self.read_mode.2);
-        if self.mem_bytes < threshold && !self.mem().shared_full() {
+        if self.mem_bytes < threshold && !self.mem().full() {
             return false;
         }
         matches!(self.maint, MaintHome::Here(_)) || !self.frozen_room().1
@@ -48242,23 +48329,31 @@ impl Db {
             return Ok(());
         }
         let fresh = MemTable::new(self.opts.block_shape(&self.shared.block_pool));
-        fresh.from.store(mem.from.load(AtomicOrdering::Relaxed), AtomicOrdering::Relaxed);
-        let bytes = if self.in_place_at
-            == (self.state().lives, mem.mark.load(AtomicOrdering::Relaxed))
-        {
-            if self.wal.frameless {
-                debug_assert_eq!(self.undo.at, self.in_place_at, "the batch's overwrites kept");
-                mem.put_back(self.wkey.writing(), &self.undo);
-                mem.copy_committed(self.wkey.writing(), &fresh, &self.r.shared.readers)
-            } else {
-                match self.remake_live(&fresh) {
-                    Ok(bytes) => bytes,
-                    Err(e) => return Err(self.keep_lost(e)),
+        fresh.from.store(
+            mem.from.load(AtomicOrdering::Relaxed),
+            AtomicOrdering::Relaxed,
+        );
+        fresh
+            .recs_bound
+            .store(recs_bound(&self.opts), AtomicOrdering::Relaxed);
+        let bytes =
+            if self.in_place_at == (self.state().lives, mem.mark.load(AtomicOrdering::Relaxed)) {
+                if self.wal.frameless {
+                    debug_assert_eq!(
+                        self.undo.at, self.in_place_at,
+                        "the batch's overwrites kept"
+                    );
+                    mem.put_back(self.wkey.writing(), &self.undo);
+                    mem.copy_committed(self.wkey.writing(), &fresh, &self.r.shared.readers)
+                } else {
+                    match self.remake_live(&fresh) {
+                        Ok(bytes) => bytes,
+                        Err(e) => return Err(self.keep_lost(e)),
+                    }
                 }
-            }
-        } else {
-            mem.copy_committed(self.wkey.writing(), &fresh, &self.r.shared.readers)
-        };
+            } else {
+                mem.copy_committed(self.wkey.writing(), &fresh, &self.r.shared.readers)
+            };
         // The writer's own tables and snapshot name the table that goes,
         // and its scans may have filed the staged writes into them.
         *self.fs().scan_keys.borrow_mut() = None;
@@ -49588,6 +49683,8 @@ impl Db {
         // Where it begins in the log: nothing is staged when a table is
         // made, so every record past this number is the new table's.
         t.from.store(self.wal.seq, AtomicOrdering::Relaxed);
+        t.recs_bound
+            .store(recs_bound(&self.opts), AtomicOrdering::Relaxed);
         // The table the writer installs for its handles, made whole here,
         // before anyone else has it.
         if shared && self.share_flip.take() {
@@ -68925,24 +69022,29 @@ impl Maint {
         // smaller at every merge. The same count the slicer cuts by.
         // The partitions among the inputs are disjoint, so their keys
         // together are distinct keys of the output too.
-        let (most_keys, part_keys, recs_bytes) = self
-            .segs()
-            .iter()
-            .filter(|s| inputs.contains(&s.name))
-            .fold((0usize, 0usize, 0usize), |(k, p, r), s| {
-                let part = if s.level > 0 { s.blob.keys() } else { 0 };
-                (
-                    k.max(s.blob.keys()),
-                    p + part,
-                    r + s.blob.record_region_bytes(),
-                )
-            });
-        let distinct = most_keys.max(part_keys).max(1);
-        let per_out_key = (recs_bytes as f64 / distinct as f64).max(1.0);
-        let recs_keys = if self.opts.merge_past_recs {
+        // Nothing to cut where the inputs' files together, which hold
+        // their records, are under the cut: every merge at the suite's
+        // sizes, for which the walk over the segments below was 758
+        // instructions a landing's merge (`cost`, land).
+        let recs_cut = self.opts.segment.max_recs / 4 * 3;
+        let recs_keys = if self.opts.merge_past_recs || bytes < recs_cut as u64 {
             usize::MAX
         } else {
-            (self.opts.segment.max_recs as f64 * 0.75 / per_out_key) as usize
+            let (most_keys, part_keys, recs_bytes) = self
+                .segs()
+                .iter()
+                .filter(|s| inputs.contains(&s.name))
+                .fold((0usize, 0usize, 0usize), |(k, p, r), s| {
+                    let part = if s.level > 0 { s.blob.keys() } else { 0 };
+                    (
+                        k.max(s.blob.keys()),
+                        p + part,
+                        r + s.blob.record_region_bytes(),
+                    )
+                });
+            let distinct = most_keys.max(part_keys).max(1);
+            let per_out_key = (recs_bytes as f64 / distinct as f64).max(1.0);
+            (recs_cut as f64 / per_out_key) as usize
         };
         let max_keys = ((pb as f64 / per_key) as usize)
             .max(1_000)
@@ -71404,7 +71506,7 @@ mod shared_table {
                 assert!(uniform(&v) && v.len() == 100, "key {i}");
             }
         }
-        assert!(!m.shared_full());
+        assert!(!m.full());
     }
 
     /// A shared table's index has the slots it was asked for, rounded up
@@ -71446,7 +71548,7 @@ mod shared_table {
             assert!(made <= 8192, "the index took more entries than its slots");
         }
         assert_eq!(made, 4096, "the entries the index held before it was full");
-        assert!(asked.shared_full());
+        assert!(asked.full());
     }
 
     /// Two writers released together, round after round, each making one
@@ -71566,7 +71668,7 @@ mod shared_table {
             made += 1;
             assert!(made < 1 << 20, "the table never filled");
         }
-        assert!(m.shared_full());
+        assert!(m.full());
         assert_eq!(
             head_value(&m, &key(made)),
             None,

@@ -19008,9 +19008,12 @@ fn a_batch_that_overwrote_in_place_is_dropped_and_the_table_made_from_the_log() 
         // closes a file with the live table's frames in it.
         let mut i = 0u32;
         while db.seal_waits().wal_rotations == rotations || i < 200 {
-            db.put(format!("k{:03}", i % 97).as_bytes(), format!("v{i:07}").as_bytes());
+            db.put(
+                format!("k{:03}", i % 97).as_bytes(),
+                format!("v{i:07}").as_bytes(),
+            );
             db.append(b"multi", format!("m{i:07}").as_bytes());
-            if i % 13 == 0 {
+            if i.is_multiple_of(13) {
                 db.delete(format!("k{:03}", (i + 5) % 97).as_bytes());
             }
             db.commit().unwrap();
@@ -19368,7 +19371,7 @@ fn merge_refused(opts: Options, name: &str) {
     let _ = std::fs::remove_dir_all(&d);
 }
 
-/// The smallest records -- the empty key, empty values, keys of a byte --
+/// The smallest records -- the empty key, empty values, keys of one and three bytes --
 /// under a key section's limit a test lowered: a load, flushes, merges and
 /// the splits of partitions grown past it, in the clear, with the segment
 /// work on a thread, in one file and under a cipher, with no refusal:
@@ -19377,16 +19380,18 @@ fn merge_refused(opts: Options, name: &str) {
 /// the merge's cut by the limit taken out, meets the writer's refusal.
 #[test]
 fn the_smallest_records_are_cut_below_the_limit_and_never_refused() {
-    let mut forms = vec![
-        ("clear", capped(256 << 10, false)),
-        ("bg", capped(256 << 10, true)),
-    ];
-    let mut one = capped(256 << 10, false);
+    // A cap the table's own bound is read against a block of its log at a
+    // time (`MemTable::note_records`): a block's sixty-five thousand
+    // writes, at `RECORD_OVERHEAD` each, past a quarter of it stays under
+    // it from eight mebibytes on.
+    const CAP: usize = 8 << 20;
+    let mut forms = vec![("clear", capped(CAP, false)), ("bg", capped(CAP, true))];
+    let mut one = capped(CAP, false);
     one.one_file = true;
     forms.push(("one", one));
     #[cfg(target_os = "linux")]
     {
-        let mut c = capped(256 << 10, false);
+        let mut c = capped(CAP, false);
         c.encryption =
             supdb::Encryption::Cipher(supdb::StoreCipher::new(Gcm::new(&[0x5a; 32]), Gcm::new));
         forms.push(("cipher", c));
@@ -19398,9 +19403,9 @@ fn the_smallest_records_are_cut_below_the_limit_and_never_refused() {
         let mut db = Db::create(&d, opts.clone()).unwrap();
         let mut keys: Vec<Vec<u8>> = vec![Vec::new()];
         keys.extend((0u8..=255).map(|b| vec![b]));
-        keys.extend((0u16..10_000).map(|i| i.to_be_bytes().to_vec()));
+        keys.extend((0u32..600_000).map(|i| i.to_be_bytes()[1..].to_vec()));
         let mut n = 0u64;
-        for round in 0..40 {
+        for round in 0..3 {
             for (i, k) in keys.iter().enumerate() {
                 db.append(k, b"");
                 n += 1;
@@ -19411,7 +19416,7 @@ fn the_smallest_records_are_cut_below_the_limit_and_never_refused() {
             }
             db.commit()
                 .unwrap_or_else(|e| panic!("{name}: commit {round}: {e}"));
-            if round % 8 == 7 {
+            if round < 2 {
                 db.flush()
                     .unwrap_or_else(|e| panic!("{name}: flush {round}: {e}"));
                 db.settle()

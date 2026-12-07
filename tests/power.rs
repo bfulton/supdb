@@ -479,8 +479,7 @@ fn every_step_of_a_held_log_reopens_to_what_a_sync_promised() {
 /// place cannot be dropped"): the drop writes nothing, and a cut at every
 /// step, in the clear and under a cipher, reopens to what a sync promised.
 #[test]
-fn every_step_of_a_held_log_dropping_what_it_overwrote_in_place_reopens_to_what_a_sync_promised()
-{
+fn every_step_of_a_held_log_dropping_what_it_overwrote_in_place_reopens_to_what_a_sync_promised() {
     let in_place = |o: Options| Options {
         put_in_place: true,
         scan_block_cache: false,
@@ -821,7 +820,8 @@ fn a_full_device_fails_a_write_and_the_store_commits_once_space_is_freed() {
         assert_eq!(e.kind(), std::io::ErrorKind::StorageFull, "{tag}: {e}");
         assert_eq!(db.count(&k(20, 0)).unwrap(), 0, "{tag}: the failed batch");
         for b in 21..30 {
-            batch(&mut db, b).unwrap_or_else(|e| panic!("{tag}: batch {b} once space is back: {e}"));
+            batch(&mut db, b)
+                .unwrap_or_else(|e| panic!("{tag}: batch {b} once space is back: {e}"));
         }
         s.cut_now();
         drop(db);
@@ -836,7 +836,11 @@ fn a_full_device_fails_a_write_and_the_store_commits_once_space_is_freed() {
                 );
             }
         }
-        assert_eq!(db.count(&k(20, 0)).unwrap(), 0, "{tag}: the failed batch reopened");
+        assert_eq!(
+            db.count(&k(20, 0)).unwrap(),
+            0,
+            "{tag}: the failed batch reopened"
+        );
         drop(db);
         drop(s);
         let _ = std::fs::remove_dir_all(&d);

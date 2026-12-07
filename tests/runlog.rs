@@ -3402,7 +3402,10 @@ fn a_refusal_of_the_log_leaves_an_orphan_where_it_lay() {
         .map(|(n, _)| n)
         .filter(|n| !kept.contains(n) && !n.starts_with("wal-") && !n.starts_with("direct-"))
         .collect();
-    assert!(!swept.is_empty(), "premise: the open sweeps an orphan: {kept:?}");
+    assert!(
+        !swept.is_empty(),
+        "premise: the open sweeps an orphan: {kept:?}"
+    );
     let _ = std::fs::remove_dir_all(&copy);
     let file = std::fs::read(d.join(&live)).unwrap();
     assert!(file.len() > 3 * 4096, "premise: the log past three pages");
@@ -3421,7 +3424,10 @@ fn a_refusal_of_the_log_leaves_an_orphan_where_it_lay() {
     assert!(
         files_of(&d) == found,
         "the refused open changed the directory: {:?}",
-        files_of(&d).iter().map(|(n, _)| n.clone()).collect::<Vec<_>>()
+        files_of(&d)
+            .iter()
+            .map(|(n, _)| n.clone())
+            .collect::<Vec<_>>()
     );
     let _ = std::fs::remove_dir_all(&d);
 }
