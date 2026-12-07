@@ -22,8 +22,8 @@
 //! memory.
 
 use super::{
-    asleep_seen, publish_over, raise_asleep, retire_in, seq_begin, seq_kept, seq_write_begin, shared_lock, shared_release,
-    sweep_quiet_in, Quiet, Readers, RetireList,
+    asleep_seen, publish_over, raise_asleep, retire_in, seq_begin, seq_kept, seq_write_begin,
+    shared_lock, shared_release, sweep_quiet_in, Quiet, Readers, RetireList,
 };
 use crate::sync::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64};
 use loom::cell::UnsafeCell;

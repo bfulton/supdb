@@ -23512,6 +23512,98 @@ fn an_idle_store_sleeps_until_woken() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// A state a publish retires while a snapshot's pin holds it, in a store
+/// whose threads are asleep: the writer's publish, and the handle that
+/// holds it, which reads it at its release.
+fn retire_under_a_snapshot(db: &mut Db, h: &Reader) -> Reader {
+    let held = db.reader().unwrap();
+    held.snapshot();
+    let before = db.retired_states();
+    db.put(&7u32.to_be_bytes(), b"later");
+    db.commit().unwrap();
+    db.flush().unwrap();
+    assert!(
+        db.retired_states() > before,
+        "premise: a state retired and held by the snapshot"
+    );
+    let _ = h;
+    held
+}
+
+/// The thread going quiet with a retired state waiting sweeps it past a
+/// barrier on every thread (`Shared::sweep_quiet`), and sleeps with no poll
+/// though the snapshot's pin still holds the state: the snapshot's release
+/// and its next read, whose leave reads the list waiting, free it.
+#[test]
+fn a_store_asleep_with_a_state_held_frees_it_at_the_holders_leave() {
+    let (d, mut db, h) = store_at_rest("idle-held", common::options());
+    let held = retire_under_a_snapshot(&mut db, &h);
+    let a = idle(&h);
+    wait_for("a quiet sweep, and a sleep after it", || {
+        let c = idle(&h);
+        c.quiet_sweeps > a.quiet_sweeps && c.sleeps + c.clock_sleeps > a.sleeps + a.clock_sleeps
+    });
+    assert!(
+        db.retired_states() > 0,
+        "premise: the snapshot holds the state"
+    );
+    held.set_isolation(Isolation::Latest);
+    let mut got = Vec::new();
+    held.read_all(&7u32.to_be_bytes(), vf(&mut |v| got.push(v.to_vec())))
+        .unwrap();
+    assert_eq!(got, vec![b"later".to_vec()]);
+    assert_eq!(
+        db.retired_states(),
+        0,
+        "the holder's leave swept what it held"
+    );
+    drop(held);
+    drop(h);
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// Where the barrier is refused (a kernel without `membarrier`, by the
+/// seam `Reader::refuse_quiet_barrier`), the loop polls at its look while a
+/// retired state waits, as it did before the barrier, and sleeps once the
+/// state is freed.
+#[test]
+fn without_the_barrier_the_loop_polls_while_a_state_waits_and_sleeps_after() {
+    let (d, mut db, h) = store_at_rest("idle-poll", common::options());
+    h.refuse_quiet_barrier();
+    let held = retire_under_a_snapshot(&mut db, &h);
+    let a = idle(&h);
+    wait_for("two looks of the loop's that polled", || {
+        idle(&h).wakes >= a.wakes + 2
+    });
+    let b = idle(&h);
+    assert_eq!(
+        b.sleeps + b.clock_sleeps,
+        a.sleeps + a.clock_sleeps,
+        "a sleep with a state waiting and no barrier: {a:?} then {b:?}"
+    );
+    assert!(
+        b.quiet_sweeps > a.quiet_sweeps,
+        "the looks found the state waiting: {a:?} then {b:?}"
+    );
+    held.set_isolation(Isolation::Latest);
+    held.read_all(&7u32.to_be_bytes(), vf(&mut |_| {})).unwrap();
+    assert_eq!(
+        db.retired_states(),
+        0,
+        "the holder's leave swept what it held"
+    );
+    let c = idle(&h);
+    wait_for("a sleep once nothing waits", || {
+        let e = idle(&h);
+        e.sleeps + e.clock_sleeps > c.sleeps + c.clock_sleeps
+    });
+    drop(held);
+    drop(h);
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// The idle plan's clock (`Maint::clock_due`): a scan asks nothing of the
 /// segment work asleep, so where the store holds what a plan would merge
 /// -- a piece over its partitions -- the work sleeps with a deadline of

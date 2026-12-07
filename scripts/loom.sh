@@ -33,6 +33,16 @@
 #                     (`seq_kept`), and the writer's test for a hold taken
 #                     gone (`shared_lock`): a torn copy kept, two holds at
 #                     once.
+# Two mutants of the wake's pair survive and are not red inputs: the
+# push's count weakened to relaxed (`RetireList::push`) and the
+# retirement's read of the flag weakened (`asleep_seen`). The sweep that
+# follows every push makes sequentially consistent read-modify-writes,
+# each followed by a fence under the mapping below, and the quiet side's
+# store of the flag fences, so the pair is fenced whatever those two
+# accesses' own orderings; so it is on x86-64 (locked instructions) and
+# on ARM (a store-release no later load-acquire passes). The language
+# model needs both, and both stay sequentially consistent; the wake taken
+# away is the mutant that holds the pair.
 # The copies stand under target/loom-red, so cargo reads the configuration
 # the tree's builds read, and are removed at the end.
 #

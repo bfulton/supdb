@@ -16832,6 +16832,9 @@ pub(crate) struct Readers {
     /// about to go quiet issues before its last sweep (`quiet_barrier`),
     /// whatever `asym` says.
     barrier: bool,
+    /// A test's refusal of that barrier (`Reader::refuse_quiet_barrier`), as
+    /// a kernel without `membarrier` refuses it.
+    refused: std::sync::atomic::AtomicBool,
     /// Where that barrier lands on a thread: nothing here, a meeting with
     /// each of a model's threads under the model checker (`crate::sync`).
     landing: crate::sync::Landing,
@@ -17179,6 +17182,7 @@ impl Readers {
             slots: (0..slots).map(|_| Slot::new()).collect(),
             asym: asym && barrier,
             barrier,
+            refused: std::sync::atomic::AtomicBool::new(false),
             landing: crate::sync::Landing::new(slots),
             barriers: AtomicU64::new(0),
             block_slot: crate::sync::AtomicUsize::new(usize::MAX),
@@ -17456,11 +17460,12 @@ impl Readers {
             self.landing.rendezvous();
             return true;
         }
-        if self.barrier {
+        let have = self.barrier && !self.refused.load(AtomicOrdering::Relaxed);
+        if have {
             self.barriers.fetch_add(1, AtomicOrdering::Relaxed);
             membarrier_all_threads();
         }
-        self.barrier
+        have
     }
 }
 
@@ -27437,7 +27442,13 @@ impl<T> RetireList<T> {
             next: std::ptr::null_mut(),
         }));
         // Sequentially consistent: the quiet side's flag and length are
-        // read against it (`Shared::owe`).
+        // read against it (`Shared::owe`). The language model needs it so;
+        // a mutant that weakens it to relaxed survives the loom group and
+        // could not be shown on the processors: the sweep that follows
+        // every push makes sequentially consistent read-modify-writes
+        // (`asks`, the head's swap), a fence under loom's mapping
+        // (`crate::sync`), a full barrier on x86-64, and on ARM a
+        // store-release no later load-acquire passes.
         self.len.fetch_add(1, AtomicOrdering::SeqCst);
         self.splice(node, node);
     }
@@ -42890,6 +42901,18 @@ impl Reader {
             .seal_hold
             .fetch_and(!SEAL_HOLD_LANDING, AtomicOrdering::AcqRel);
         Db::set_hold(&self.shared.merge_hold, MERGE_HOLD_LANDING, false);
+    }
+
+    /// A test's seam: the barrier on every thread a thread going quiet
+    /// issues (`Shared::sweep_quiet`) refused from here on, as a kernel
+    /// without `membarrier` refuses it, so that the loop's poll in its
+    /// place is what a test reads.
+    #[doc(hidden)]
+    pub fn refuse_quiet_barrier(&self) {
+        self.shared
+            .readers
+            .refused
+            .store(true, AtomicOrdering::Relaxed);
     }
 
     /// The store's threads at rest, counted, from any handle of the store
@@ -60374,6 +60397,10 @@ fn raise_asleep(flag: &crate::sync::AtomicBool) {
     flag.store(true, AtomicOrdering::SeqCst);
 }
 
+/// Both sequentially consistent, as the language model needs; a read
+/// weakened to relaxed is a mutant the loom group cannot fail, nor the
+/// processors show, for the push's reason (`RetireList::push`): the
+/// retirement's own sweep before it fences.
 #[inline]
 fn asleep_seen(flag: &crate::sync::AtomicBool) -> bool {
     flag.load(AtomicOrdering::SeqCst)
