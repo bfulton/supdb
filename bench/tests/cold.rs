@@ -20,8 +20,9 @@ use std::process::{Command, Output};
 
 use supdb_bench::engines::{self, Batch};
 use supdb_bench::run::{
-    churn_before_cold, churn_buffer_bytes, churn_caches, cold_cache_bytes, cold_premise_holds,
-    cold_reads, flush_own_caches, ColdStep, Plan, COLD_ROUND, COLD_ROUNDS,
+    churn_before_cold, churn_buffer_bytes, churn_caches, churn_contrast, cold_cache_bytes,
+    cold_premise_holds, cold_reads, flush_own_caches, sign_test_holds, ColdCell, ColdReads,
+    ColdStep, Plan, COLD_ROUND, COLD_ROUNDS,
 };
 use supdb_bench::workload::{Payload, Rng};
 use supdb_bench::Scale;
@@ -70,14 +71,14 @@ fn cold_reads_whose_churn_did_not_take_are_refused() {
     }
     batch.flush(e.as_mut()).unwrap();
     e.sync().unwrap();
-    let got = cold_reads(
+    let got = read(cold_reads(
         e.as_mut(),
         "lmdb-nosync",
         size,
         &km,
         &plan,
         &mut churn_before_cold,
-    )
+    ))
     .unwrap_or_else(|err| panic!("the machine's churn: {err}"));
     assert_eq!((got.round, got.rounds), (COLD_ROUND, COLD_ROUNDS));
     assert_eq!(got.reads, COLD_ROUND * COLD_ROUNDS as u64);
@@ -98,8 +99,15 @@ fn cold_reads_whose_churn_did_not_take_are_refused() {
         }
     };
     let rescued = (0..5).find_map(|_| {
-        let got = cold_reads(e.as_mut(), "lmdb-nosync", size, &km, &plan, &mut disturb)
-            .unwrap_or_else(|err| panic!("a disturbed first attempt: {err}"));
+        let got = read(cold_reads(
+            e.as_mut(),
+            "lmdb-nosync",
+            size,
+            &km,
+            &plan,
+            &mut disturb,
+        ))
+        .unwrap_or_else(|err| panic!("a disturbed first attempt: {err}"));
         got.first
             .as_ref()
             .map(|f| f.slower)
@@ -108,7 +116,8 @@ fn cold_reads_whose_churn_did_not_take_are_refused() {
     let (first, got) = rescued.expect("a disturbed first attempt that failed the test");
     assert!(!cold_premise_holds(first));
     assert!(got.slower * 2 > got.rounds);
-    // No churn at all: both attempts fail, by their words.
+    // No churn at all: both attempts fail, and the cell is refused by its
+    // words, never read.
     // The liar walks the core's own caches before the control, as the
     // machine's does, and nothing before a cold round.
     let mut liar = |step: ColdStep| {
@@ -120,7 +129,16 @@ fn cold_reads_whose_churn_did_not_take_are_refused() {
     // hundred, so a cell passes it about one time in fifty: of two cells,
     // one is refused.
     let tries: Vec<_> = (0..2)
-        .map(|_| cold_reads(e.as_mut(), "lmdb-nosync", size, &km, &plan, &mut liar))
+        .map(|_| {
+            read(cold_reads(
+                e.as_mut(),
+                "lmdb-nosync",
+                size,
+                &km,
+                &plan,
+                &mut liar,
+            ))
+        })
         .collect();
     let err = match tries.into_iter().find_map(Result::err) {
         Some(err) => err,
@@ -135,8 +153,33 @@ fn cold_reads_whose_churn_did_not_take_are_refused() {
     );
     let err = cold_reads(e.as_mut(), "lmdb-nosync", 63, &km, &plan, &mut |_| {}).err();
     assert!(err.is_some_and(|e| e.contains("need 64 keys")));
+    assert!(
+        !err_is_refusal(&cold_reads(
+            e.as_mut(),
+            "lmdb-nosync",
+            63,
+            &km,
+            &plan,
+            &mut |_| {}
+        )),
+        "a store too small is an error of the pass, not a refusal"
+    );
     drop(e);
     let _ = std::fs::remove_dir_all(&root);
+}
+
+/// A cell read, or its refusal's words as the error: what a caller that
+/// keeps a refused cell out of its samples is handed either way.
+fn read(cell: Result<ColdCell, String>) -> Result<ColdReads, String> {
+    match cell? {
+        ColdCell::Read(got) => Ok(got),
+        ColdCell::Refused(r) => Err(r.words),
+    }
+}
+
+/// Whether `cold_reads` refused the cell, as against reading it or failing.
+fn err_is_refusal(cell: &Result<ColdCell, String>) -> bool {
+    matches!(cell, Ok(ColdCell::Refused(_)))
 }
 
 fn bench() -> Command {
@@ -158,6 +201,11 @@ fn only_in(dir: &Path) -> PathBuf {
         .collect();
     assert_eq!(v.len(), 1, "one entry under {}: {v:?}", dir.display());
     v.remove(0)
+}
+
+/// The one row under `dir`.
+fn only_row(dir: &Path) -> supdb_bench::row::Row {
+    serde_json::from_str(&std::fs::read_to_string(only_in(dir)).unwrap()).unwrap()
 }
 
 /// The cold reads' samples in the one row under `dir`, by arm.
@@ -192,7 +240,10 @@ fn cold_samples(dir: &Path) -> std::collections::BTreeMap<String, Vec<f64>> {
 fn cold_lines(err: &str, arm: &str, size: u64) -> (bool, bool) {
     let head = format!("coldread {arm} {size}:");
     let of = |what: &str| err.lines().any(|l| l.contains(&head) && l.contains(what));
-    (of("ns a get cold"), of("left out"))
+    (
+        of("ns a get cold") || of("refused, no sample"),
+        of("left out"),
+    )
 }
 
 /// The two lines a run prints for the cell, as `run` formats them, each
@@ -201,7 +252,9 @@ fn cold_lines(err: &str, arm: &str, size: u64) -> (bool, bool) {
 fn a_cold_cell_left_out_is_not_read_as_one_that_ran() {
     let ran = "coldread supdb 10000: 412 ns a get cold, 301 unchurned, cold slower in 31 of 32 rounds of 256 gets";
     let left = "coldread supdb 10000: left out, the machine read no last-level cache";
+    let refused = "coldread supdb 10000: refused, no sample: supdb at 10000: the cold reads ...";
     assert_eq!(cold_lines(ran, "supdb", 10000), (true, false));
+    assert_eq!(cold_lines(refused, "supdb", 10000), (true, false));
     assert_eq!(cold_lines(left, "supdb", 10000), (false, true));
     assert_eq!(cold_lines("", "supdb", 10000), (false, false));
     // Another arm's line, and another rung's, are not this cell's.
@@ -249,17 +302,33 @@ fn a_runs_cold_reads_enter_its_row_and_a_pairing_carries_them() {
         "the cold reads ran where the machine has the cell, and said they were left out where \
          it has not: {err}"
     );
+    // Each arm's cell, each rep: a sample, or refused by the premise and
+    // named in the row with its counts, which the host's placement can
+    // earn (`run::cold_reads`); what the two let through is held by the
+    // seam's run, the churn's own test and the gate's every-rep rule.
+    let row = only_row(&out.join("passes").join("quick"));
     let cold = cold_samples(&out.join("passes").join("quick"));
     if has {
         for arm in &arms {
-            let s = cold
-                .get(*arm)
-                .unwrap_or_else(|| panic!("{arm}: no cold reads in the row: {cold:?}"));
-            assert_eq!(s.len(), 2, "{arm}: a sample a rep: {s:?}");
+            let s = cold.get(*arm).cloned().unwrap_or_default();
             assert!(s.iter().all(|v| v.is_finite() && *v > 0.0), "{arm}: {s:?}");
+            let refused: Vec<_> = row.cold_refused.iter().filter(|r| r.arm == *arm).collect();
+            for r in &refused {
+                assert!(r.words.contains("cannot say its reads were cold"), "{r:?}");
+                assert!(
+                    r.slower * 2 <= r.rounds || !cold_premise_holds(r.slower),
+                    "{r:?}"
+                );
+            }
+            assert_eq!(
+                s.len() + refused.len(),
+                2,
+                "{arm}: a sample or a refusal a rep: {s:?}, {refused:?}"
+            );
         }
+    } else {
+        assert!(cold.is_empty() && row.cold_refused.is_empty(), "{cold:?}");
     }
-    assert_eq!(cold.len(), if has { arms.len() } else { 0 }, "{cold:?}");
 
     // A pairing carries them, under the row's workload and quantity.
     let ab = bench()
@@ -280,10 +349,14 @@ fn a_runs_cold_reads_enter_its_row_and_a_pairing_carries_them() {
     let (stdout, err) = text(&ab);
     assert!(ab.status.success(), "the pairing: {err}");
     assert!(stdout.contains("load ops_per_s"), "the table: {stdout}");
-    assert_eq!(
-        stdout.contains("read-cold reads_per_s"),
-        has,
-        "the table's cold reads: {stdout}"
+    // A pair is a rep both arms read; a rep with a refusal pairs nothing.
+    let refused = err
+        .lines()
+        .filter(|l| l.contains("refused, no sample"))
+        .count();
+    assert!(
+        stdout.contains("read-cold reads_per_s") == has || (has && refused >= 2),
+        "the table's cold reads: {stdout}\n{err}"
     );
 
     // A run that leaves them out.
@@ -291,5 +364,116 @@ fn a_runs_cold_reads_enter_its_row_and_a_pairing_carries_them() {
     let o = run(&none, "load");
     assert!(o.status.success(), "{}", text(&o).1);
     assert!(cold_samples(&none.join("passes").join("quick")).is_empty());
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// The churn evicts memory of no store's: a ring of the harness's own
+/// memory chased warm and chased again after the churn, round by round,
+/// reads the slower after it by the sign test (`run::churn_contrast`). A
+/// churn broken outright would read every cold cell refused, which leaves
+/// a run green; this is what says the churn is the one at fault.
+#[test]
+fn the_churn_makes_memory_of_no_stores_cold() {
+    let _alone = alone();
+    if cold_cache_bytes().is_none() {
+        eprintln!("the machine read no last-level cache: no churn to test");
+        return;
+    }
+    let got = churn_contrast(CHURN_TEST_ROUNDS);
+    eprintln!(
+        "churn contrast: slower in {} of {}, {:.0} ns a step warm, {:.0} after the churn",
+        got.slower, got.rounds, got.warm_ns, got.cold_ns
+    );
+    assert!(
+        sign_test_holds(got.slower, got.rounds),
+        "the churn made the harness's own memory slower in {} of {} rounds, {:.0} ns a step \
+         against {:.0} warm: it does not evict",
+        got.slower,
+        got.rounds,
+        got.cold_ns,
+        got.warm_ns
+    );
+    assert_eq!(churn_buffer_bytes(), 0, "the churn's buffers given back");
+}
+
+/// The churn test's rounds (`the_churn_makes_memory_of_no_stores_cold`).
+const CHURN_TEST_ROUNDS: usize = COLD_ROUNDS;
+
+/// What a row does with a refused cold cell, on any host: the pass is
+/// handed its cell (`SUPDB_BENCH_COLD_CELL`), and a refused one leaves no
+/// sample, is named in the row with its counts, and ends nothing; a read
+/// one is a sample. Refused in some reps, the gate reads the host's;
+/// refused in every rep, the store's (`gate::every_rep_refused`).
+#[test]
+fn a_refused_cold_cell_is_named_and_left_out_and_the_run_goes_on() {
+    let _alone = alone();
+    if cold_cache_bytes().is_none() {
+        eprintln!("the machine read no last-level cache: no cold cell to hand a pass");
+        return;
+    }
+    let base = std::env::temp_dir().join(format!("supdb-next-coldseam-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let tmp = base.join("tmp");
+    std::fs::create_dir_all(&tmp).unwrap();
+    let arms = "supdb,lmdb-nosync";
+    let run = |out: &Path, mode: &str| -> Output {
+        bench()
+            .args([
+                "run", "--scale", "quick", "--top", "10000", "--reps", "2", "--arms",
+            ])
+            .arg(arms)
+            .args(["--passes", "load,read-cold", "--out"])
+            .arg(out)
+            .env("TMPDIR", &tmp)
+            .env("SUPDB_BENCH_COLD_CELL", mode)
+            .output()
+            .unwrap()
+    };
+    // By turns: each arm's warmup refused, its first rep read, its second
+    // refused.
+    let out = base.join("alternate");
+    let o = run(&out, "alternate");
+    let (_, err) = text(&o);
+    assert!(o.status.success(), "a refusal ends no run: {err}");
+    let dir = out.join("passes").join("quick");
+    let row = only_row(&dir);
+    let cold = cold_samples(&dir);
+    for arm in arms.split(',') {
+        assert_eq!(
+            cold.get(arm).map(Vec::len),
+            Some(1),
+            "{arm}: the read rep alone: {cold:?}"
+        );
+        let named: Vec<_> = row.cold_refused.iter().filter(|r| r.arm == arm).collect();
+        assert_eq!(named.len(), 1, "{arm}: {named:?}");
+        let r = named[0];
+        assert_eq!((r.size, r.rep, r.rounds), (10_000, 2, COLD_ROUNDS), "{r:?}");
+        assert_eq!((r.first_slower, r.slower), (0, 0), "{r:?}");
+        assert!(r.words.contains("SUPDB_BENCH_COLD_CELL"), "{r:?}");
+        assert!(
+            err.contains(&format!("coldread {arm} 10000: refused, no sample")),
+            "{err}"
+        );
+    }
+    assert!(supdb_bench::gate::every_rep_refused(&row).is_empty());
+
+    // Every cell refused: no sample, both reps named, and the gate's rule.
+    let out = base.join("refuse");
+    let o = run(&out, "refuse");
+    let (_, err) = text(&o);
+    assert!(o.status.success(), "{err}");
+    let dir = out.join("passes").join("quick");
+    let row = only_row(&dir);
+    assert!(cold_samples(&dir).is_empty());
+    assert_eq!(row.cold_refused.len(), 4, "{:?}", row.cold_refused);
+    let mut every = supdb_bench::gate::every_rep_refused(&row);
+    every.sort();
+    assert_eq!(
+        every,
+        vec![
+            ("lmdb-nosync".to_string(), 10_000),
+            ("supdb".to_string(), 10_000)
+        ]
+    );
     let _ = std::fs::remove_dir_all(&base);
 }

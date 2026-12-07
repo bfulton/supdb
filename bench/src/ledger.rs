@@ -29,7 +29,7 @@
 //! and the machine's class, the bound in it. The plan is the ledger's
 //! own, since a plan that changed is another run.
 
-use crate::row::{Kill, MachineInfo, Measurement, Resumption};
+use crate::row::{ColdRefused, Kill, MachineInfo, Measurement, Resumption};
 use crate::run::Plan;
 use serde::{Deserialize, Serialize};
 use std::io;
@@ -187,6 +187,9 @@ impl Ledger {
     fn pass_path(&self, size: u64, rep: usize, arm: &str) -> PathBuf {
         self.dir.join(format!("pass-{size}-{rep}-{arm}.json"))
     }
+    fn refused_path(&self, size: u64, rep: usize, arm: &str) -> PathBuf {
+        self.dir.join(format!("refused-{size}-{rep}-{arm}.json"))
+    }
     fn kill_path(&self, size: u64, rep: usize, arm: &str) -> PathBuf {
         self.dir.join(format!("kill-{size}-{rep}-{arm}.json"))
     }
@@ -236,6 +239,37 @@ impl Ledger {
         arm: &str,
     ) -> io::Result<Option<Vec<Measurement>>> {
         read_json(&self.pass_path(size, rep, arm))
+    }
+
+    /// The pass's refused cold cell, or none, written before its pass
+    /// (`write_pass`), which is the mark that the arm's pass is recorded:
+    /// a refusal read back is always its own pass's, and a pass with none
+    /// leaves no file a later read could take for its own.
+    pub fn write_refused(
+        &self,
+        size: u64,
+        rep: usize,
+        arm: &str,
+        r: Option<&ColdRefused>,
+    ) -> io::Result<()> {
+        let p = self.refused_path(size, rep, arm);
+        match r {
+            Some(r) => write_json(&p, r),
+            None => match std::fs::remove_file(&p) {
+                Ok(()) => Ok(()),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+                Err(e) => Err(io_at(&p, e)),
+            },
+        }
+    }
+
+    pub fn read_refused(
+        &self,
+        size: u64,
+        rep: usize,
+        arm: &str,
+    ) -> io::Result<Option<ColdRefused>> {
+        read_json(&self.refused_path(size, rep, arm))
     }
 
     pub fn write_kill(&self, k: &Kill) -> io::Result<()> {
@@ -291,7 +325,10 @@ impl Ledger {
                 Err(e) => return Err(io_at(&from, e)),
             }
         }
+        // A refusal goes before its pass, which is what says it is the
+        // pass's (`write_refused`).
         for arm in arms {
+            self.write_refused(size, rep, arm, None)?;
             let p = self.pass_path(size, rep, arm);
             match std::fs::remove_file(&p) {
                 Ok(()) => {}
@@ -552,6 +589,45 @@ mod tests {
             l.read_kill(3_000_000, 1, "supdb").unwrap(),
             Some(kill("supdb", 1, "another rep"))
         );
+        let _ = std::fs::remove_dir_all(&out);
+    }
+
+    /// A pass's refused cold cell reads back as its own, a pass with none
+    /// leaves none behind it, and a rep taken again drops it with the pass
+    /// it was of, since the retake reads the cell again.
+    #[test]
+    fn a_refused_cold_cell_is_its_pass_and_goes_with_it() {
+        let out = scratch("refused");
+        let l = Ledger::create(&out, &head()).unwrap();
+        let arms = vec!["faster".to_string()];
+        let r = ColdRefused {
+            arm: "faster".into(),
+            size: 10_000,
+            rep: 2,
+            rounds: 32,
+            first_slower: 19,
+            first_cold_ns: 599.0,
+            first_unchurned_ns: 544.0,
+            slower: 22,
+            cold_ns: 657.0,
+            unchurned_ns: 866.0,
+            words: "cannot say".into(),
+        };
+        l.write_refused(10_000, 2, "faster", Some(&r)).unwrap();
+        l.write_pass(10_000, 2, "faster", &[]).unwrap();
+        assert_eq!(
+            l.read_refused(10_000, 2, "faster").unwrap(),
+            Some(r.clone())
+        );
+        assert_eq!(l.read_refused(10_000, 1, "faster").unwrap(), None);
+        l.forget_rep(10_000, 2, &arms).unwrap();
+        assert_eq!(l.read_refused(10_000, 2, "faster").unwrap(), None);
+        // A refusal left by a take cut between its two writes is gone
+        // once the pass of the next take is written with none.
+        l.write_refused(10_000, 2, "faster", Some(&r)).unwrap();
+        l.write_refused(10_000, 2, "faster", None).unwrap();
+        l.write_pass(10_000, 2, "faster", &[]).unwrap();
+        assert_eq!(l.read_refused(10_000, 2, "faster").unwrap(), None);
         let _ = std::fs::remove_dir_all(&out);
     }
 
