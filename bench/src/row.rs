@@ -292,7 +292,21 @@ impl Row {
     /// (`/c0`, in hundredths) is a series of its own the same way, and the
     /// suite's own values add nothing.
     pub fn class(&self) -> String {
-        let mut class = self.machine.class();
+        self.shape_of(self.machine.class())
+    }
+
+    /// The class without the bound: the rows of one machine and one shape
+    /// of keys and values under several bounds, which the figure of a
+    /// bounded read against the store's ratio to its bound reads together
+    /// (`figures::render_ratios`).
+    pub fn class_unbounded(&self) -> String {
+        let mut m = self.machine.clone();
+        m.mem_limit_bytes = None;
+        self.shape_of(m.class())
+    }
+
+    fn shape_of(&self, machine: String) -> String {
+        let mut class = machine;
         if let k @ KeyShape::Ids = self.keys {
             class = format!("{class}/k{}", k.name());
         }

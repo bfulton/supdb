@@ -241,7 +241,345 @@ pub fn render_all(runs: &Path, out: &Path, scale: Scale) -> io::Result<Vec<Rende
             }
         }
     }
+    if scale == Scale::Ooc {
+        written.extend(render_ratios(&latest, out)?);
+    }
     Ok(written)
+}
+
+/// The name of the figure of a bounded read against the store's ratio to
+/// its bound, and of its copy under `LATEST` (`render_ratios`).
+pub const RATIO_FIGURE: &str = "ooc-read-reads_per_s-by-ratio";
+
+/// The figures of a bounded point read against the store's ratio to its
+/// bound: for each machine and shape of keys and values whose rows at the
+/// newest row's commit reach two ratios or more, the newest row of each
+/// bound, every rung of each a
+/// point at its records' bytes over the bound, one curve per arm, into
+/// `out/<class without the bound>/`. The newest suite-shaped set's figure
+/// takes a copy under `LATEST`, and the same machine's rows of values that
+/// do not compress (`/c0`) theirs beside it, suffixed `-c0`, so the README
+/// embeds both by a path that survives a change of host.
+fn render_ratios(latest: &BTreeMap<String, Row>, out: &Path) -> io::Result<Vec<Rendered>> {
+    let mut groups: BTreeMap<String, Vec<&Row>> = BTreeMap::new();
+    for r in latest.values() {
+        if r.machine.mem_limit_bytes.is_some() {
+            groups.entry(r.class_unbounded()).or_default().push(r);
+        }
+    }
+    // A figure is of one tree: the rows at the newest row's commit alone.
+    for rows in groups.values_mut() {
+        let newest = rows
+            .iter()
+            .max_by_key(|r| r.utc.clone())
+            .map(|r| r.sha.clone())
+            .expect("a group has a row");
+        rows.retain(|r| r.sha == newest);
+    }
+    let mut written = Vec::new();
+    let mut drawn: BTreeMap<String, (String, Rendered)> = BTreeMap::new();
+    for (group, rows) in &groups {
+        let mut arms: BTreeMap<String, Vec<(f64, Point)>> = BTreeMap::new();
+        for r in rows {
+            let bound = r.machine.mem_limit_bytes.expect("filtered above") as f64;
+            for m in r.measurements.iter().filter(|m| {
+                m.workload == "read"
+                    && m.quantity == "reads_per_s"
+                    && m.guarantee == Guarantee::Durable
+            }) {
+                let Some(size) = m.size else { continue };
+                let s = Samples::new(m.samples.clone());
+                let (lo, hi) = s.median_ci(CI_CONF, CI_RESAMPLES);
+                let ratio = size as f64 * (KEY_SIZE + r.value_size) as f64 / bound;
+                arms.entry(m.arm.clone()).or_default().push((
+                    ratio,
+                    Point {
+                        size,
+                        median: s.median(),
+                        lo,
+                        hi,
+                    },
+                ));
+            }
+        }
+        let ratios: Vec<f64> = arms.values().flatten().map(|(x, _)| *x).collect();
+        let distinct = ratios
+            .iter()
+            .map(|x| (x * 100.0).round() as u64)
+            .collect::<std::collections::BTreeSet<_>>();
+        if distinct.len() < 2 {
+            continue;
+        }
+        let newest = rows
+            .iter()
+            .max_by_key(|r| r.utc.clone())
+            .expect("a group has a row");
+        let order = arm_order(arms.keys());
+        let mut curves: Vec<(String, Vec<(f64, Point)>)> = order
+            .iter()
+            .filter_map(|a| {
+                arms.remove(a).map(|mut pts| {
+                    pts.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+                    (a.clone(), pts)
+                })
+            })
+            .collect();
+        curves.reverse();
+        let (svg, title) = ratio_figure(newest, group, rows.len(), &curves);
+        let sub = out.join(group.replace('/', "_"));
+        std::fs::create_dir_all(&sub)?;
+        let path = sub.join(format!("{RATIO_FIGURE}.svg"));
+        std::fs::write(&path, &svg)?;
+        let r = Rendered { path, title };
+        drawn.insert(group.clone(), (newest.utc.clone(), r.clone()));
+        written.push(r);
+    }
+    // The copies: the newest suite-shaped group's, and the same machine's
+    // group of values that do not compress.
+    let newest_suite = groups
+        .iter()
+        .filter(|(g, rows)| drawn.contains_key(*g) && rows[0].suite_shape())
+        .max_by_key(|(g, _)| drawn[*g].0.clone())
+        .map(|(g, rows)| (g.clone(), rows[0]));
+    if let Some((g, row)) = newest_suite {
+        let to = out.join(LATEST);
+        std::fs::create_dir_all(&to)?;
+        let mut c0 = row.clone();
+        c0.compress = 0.0;
+        for (group, suffix) in [(g, ""), (c0.class_unbounded(), "-c0")] {
+            if let Some((_, r)) = drawn.get(&group) {
+                let copy = to.join(format!("{RATIO_FIGURE}{suffix}.svg"));
+                std::fs::copy(&r.path, &copy)?;
+                written.push(Rendered {
+                    path: copy,
+                    title: r.title.clone(),
+                });
+            }
+        }
+    }
+    Ok(written)
+}
+
+/// One figure of a bounded read against the store's ratio to its bound:
+/// the ratio on a log axis ticked at one, two, five and ten and their
+/// decades, the rate linear from zero, a curve per arm labelled at its
+/// right end, the CI as a band; the title supdb's factor against each
+/// comparator at the largest ratio.
+fn ratio_figure(
+    newest: &Row,
+    group: &str,
+    rows: usize,
+    curves: &[(String, Vec<(f64, Point)>)],
+) -> (String, String) {
+    let xs: Vec<f64> = curves
+        .iter()
+        .flat_map(|(_, p)| p.iter().map(|(x, _)| *x))
+        .collect();
+    let xmin = xs.iter().copied().fold(f64::INFINITY, f64::min);
+    let xmax = xs.iter().copied().fold(0.0, f64::max);
+    let ymax = curves
+        .iter()
+        .flat_map(|(_, p)| p.iter().map(|(_, p)| p.hi))
+        .fold(0.0f64, f64::max)
+        .max(1e-9);
+    let (ytop, yticks) = nice_axis(ymax);
+    let plot_w = W - LEFT - RIGHT;
+    let plot_h = H - TOP - BOTTOM;
+    let (lx0, lx1) = (xmin.log10() - 0.08, xmax.log10() + 0.08);
+    let x = |r: f64| LEFT + (r.log10() - lx0) / (lx1 - lx0) * plot_w;
+    let y = |v: f64| TOP + plot_h - (v / ytop) * plot_h;
+    // The message: supdb against each comparator at the largest ratio.
+    let at = |arm: &str| {
+        curves
+            .iter()
+            .find(|(a, _)| a == arm)
+            .and_then(|(_, p)| p.iter().find(|(r, _)| (r - xmax).abs() < 1e-9))
+            .map(|(_, p)| p.median)
+    };
+    let mut parts = Vec::new();
+    if let Some(m) = at("supdb") {
+        for comp in ["lmdb-nordahead", "rocksdb-tuned", "faster"] {
+            if let Some(c) = at(comp).filter(|c| *c > 0.0) {
+                let adv = m / c;
+                parts.push(if (adv - 1.0).abs() < 0.05 {
+                    format!("level with {}", pretty(comp))
+                } else if adv >= 1.0 {
+                    format!("{adv:.1}× ahead of {}", pretty(comp))
+                } else {
+                    format!("{:.1}× behind {}", 1.0 / adv, pretty(comp))
+                });
+            }
+        }
+    }
+    let title = if parts.is_empty() {
+        format!("Point reads at {xmax:.1}× the bound")
+    } else {
+        format!("At {xmax:.1}× its bound supdb reads {}", parts.join(", "))
+    };
+    let context = "Point reads under a memory bound, throughput against the store's records over the bound, durable per batch";
+    let provenance = format!(
+        "{group} · {} · {} · {}-{}-{} · median with {:.0}% CI",
+        if rows == 1 {
+            "1 row".to_string()
+        } else {
+            format!("{rows} rows")
+        },
+        &newest.sha[..newest.sha.len().min(7)],
+        &newest.utc[..4],
+        &newest.utc[4..6],
+        &newest.utc[6..8],
+        CI_CONF * 100.0,
+    );
+    let mut s = String::new();
+    let _ = writeln!(
+        s,
+        r#"<svg xmlns="http://www.w3.org/2000/svg" width="{W}" height="{H}" viewBox="0 0 {W} {H}" font-family="{FONT}" fill="{INK}">
+<rect width="{W}" height="{H}" fill="white"/>
+<text x="{LEFT}" y="28" font-size="15" font-weight="600">{}</text>
+<text x="{LEFT}" y="47" font-size="12">{}</text>
+<text x="{LEFT}" y="64" font-size="11" fill="{MUTED}">{}</text>"#,
+        esc(&title),
+        esc(context),
+        esc(&provenance)
+    );
+    let _ = writeln!(
+        s,
+        r#"<line x1="{LEFT}" y1="{}" x2="{}" y2="{}" stroke="{RULE}" stroke-width="1"/>
+<line x1="{LEFT}" y1="{TOP}" x2="{LEFT}" y2="{}" stroke="{RULE}" stroke-width="1"/>"#,
+        TOP + plot_h,
+        LEFT + plot_w,
+        TOP + plot_h,
+        TOP + plot_h
+    );
+    let mut decade = 10f64.powf(xmin.log10().floor());
+    while decade <= xmax * 1.0001 {
+        for m in [1.0, 2.0, 5.0] {
+            let t = decade * m;
+            if t < xmin * 0.999 || t > xmax * 1.001 {
+                continue;
+            }
+            let xx = x(t);
+            let _ = writeln!(
+                s,
+                r#"<line x1="{xx:.1}" y1="{}" x2="{xx:.1}" y2="{}" stroke="{RULE}" stroke-width="1"/>
+<text x="{xx:.1}" y="{}" font-size="11" text-anchor="middle" fill="{MUTED}">{}×</text>"#,
+                TOP + plot_h,
+                TOP + plot_h + 6.0,
+                TOP + plot_h + 20.0,
+                if t >= 1.0 {
+                    format!("{t:.0}")
+                } else {
+                    format!("{t:.1}")
+                }
+            );
+        }
+        decade *= 10.0;
+    }
+    let _ = writeln!(
+        s,
+        r#"<text x="{}" y="{}" font-size="11" text-anchor="end" fill="{MUTED}">store / bound</text>"#,
+        LEFT + plot_w,
+        TOP + plot_h + 36.0
+    );
+    for t in &yticks {
+        let yy = y(*t);
+        let _ = writeln!(
+            s,
+            r#"<line x1="{}" y1="{yy:.1}" x2="{LEFT}" y2="{yy:.1}" stroke="{RULE}" stroke-width="1"/>
+<text x="{}" y="{:.1}" font-size="11" text-anchor="end" fill="{MUTED}">{}</text>"#,
+            LEFT - 5.0,
+            LEFT - 9.0,
+            yy + 4.0,
+            si(*t)
+        );
+    }
+    let _ = writeln!(
+        s,
+        r#"<text x="{}" y="{}" font-size="11" text-anchor="start" fill="{MUTED}">reads/s</text>"#,
+        LEFT - 62.0,
+        TOP - 8.0
+    );
+    for (arm, pts) in curves {
+        let (col, _) = style(arm);
+        if pts.len() < 2 {
+            continue;
+        }
+        let mut d = String::new();
+        for (i, (r, p)) in pts.iter().enumerate() {
+            let _ = write!(
+                d,
+                "{}{:.1},{:.1} ",
+                if i == 0 { "M" } else { "L" },
+                x(*r),
+                y(p.hi)
+            );
+        }
+        for (r, p) in pts.iter().rev() {
+            let _ = write!(d, "L{:.1},{:.1} ", x(*r), y(p.lo));
+        }
+        d.push('Z');
+        let _ = writeln!(s, r#"<path d="{d}" fill="{col}" fill-opacity="0.10"/>"#);
+    }
+    let mut labels: Vec<(f64, String, &str)> = Vec::new();
+    for (arm, pts) in curves {
+        let (col, dash) = style(arm);
+        let mut d = String::new();
+        for (i, (r, p)) in pts.iter().enumerate() {
+            let _ = write!(
+                d,
+                "{}{:.1},{:.1} ",
+                if i == 0 { "M" } else { "L" },
+                x(*r),
+                y(p.median)
+            );
+        }
+        let dash_attr = if dash.is_empty() {
+            String::new()
+        } else {
+            format!(r#" stroke-dasharray="{dash}""#)
+        };
+        let width = if arm.starts_with("supdb") { 2.0 } else { 1.6 };
+        let _ = writeln!(
+            s,
+            r#"<path d="{d}" fill="none" stroke="{col}" stroke-width="{width}" stroke-linejoin="round" stroke-linecap="round"{dash_attr}/>"#
+        );
+        if let Some((_, last)) = pts.last() {
+            labels.push((y(last.median), pretty(arm).to_string(), col));
+        }
+    }
+    labels.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+    const GAP: f64 = 13.0;
+    let (ymin, ymax_) = (TOP + 4.0, TOP + plot_h - 2.0);
+    let mut placed: Vec<f64> = labels.iter().map(|l| l.0.clamp(ymin, ymax_)).collect();
+    for i in 1..placed.len() {
+        if placed[i] - placed[i - 1] < GAP {
+            placed[i] = placed[i - 1] + GAP;
+        }
+    }
+    if let Some(last) = placed.last().copied() {
+        if last > ymax_ {
+            let shift = last - ymax_;
+            for p in placed.iter_mut() {
+                *p -= shift;
+            }
+        }
+    }
+    for i in (0..placed.len().saturating_sub(1)).rev() {
+        if placed[i + 1] - placed[i] < GAP {
+            placed[i] = placed[i + 1] - GAP;
+        }
+    }
+    let lx = LEFT + plot_w + 8.0;
+    for ((_, text, col), py) in labels.iter().zip(&placed) {
+        let _ = writeln!(
+            s,
+            r#"<text x="{lx:.1}" y="{:.1}" font-size="11" fill="{col}">{}</text>"#,
+            py + 4.0,
+            esc(text)
+        );
+    }
+    s.push_str("</svg>\n");
+    (s, title)
 }
 
 /// The directory under a scale's figures that holds a copy of the newest
@@ -1041,6 +1379,78 @@ mod tests {
             );
         }
         assert!(!names(&only_out.join(LATEST)).is_empty());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The figure of a bounded read against the store's ratio to its bound
+    /// is drawn from the rows of one machine and one shape under several
+    /// bounds at the newest row's commit, a point at each rung's records
+    /// over its row's bound, and takes a copy under `LATEST`, and one
+    /// suffixed `-c0` from the same machine's rows of values that do not
+    /// compress; a row of another commit is in neither.
+    #[test]
+    fn the_ratio_figure_is_drawn_from_one_commits_rows_under_several_bounds() {
+        let root = std::env::temp_dir().join(format!("supdb-next-figratio-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let runs = root.join("runs");
+        let row = |utc: &str, sha: &str, bound_mib: u64, compress: f64, reads: f64| {
+            let mut machine = crate::env::capture();
+            machine.cpu_model = "Ratio Host".to_string();
+            machine.mem_limit_bytes = Some(bound_mib << 20);
+            let m = |arm: &str, v: f64| crate::row::Measurement {
+                workload: "read".to_string(),
+                arm: arm.to_string(),
+                guarantee: Guarantee::Durable,
+                size: Some(10_000_000),
+                quantity: "reads_per_s".to_string(),
+                unit: "reads/s".to_string(),
+                samples: vec![v, v * 1.1, v * 0.9],
+            };
+            Row {
+                utc: utc.to_string(),
+                sha: sha.to_string(),
+                rustc: "test".to_string(),
+                scale: Scale::Ooc,
+                machine,
+                killed: vec![],
+                resumptions: vec![],
+                keys: Default::default(),
+                value_size: crate::run::VALUE_SIZE,
+                compress,
+                build: String::new(),
+                measurements: vec![m("supdb", reads), m("lmdb-nordahead", reads / 2.0)],
+            }
+        };
+        // Two bounds at one commit, each compressibility; a third bound at
+        // an older commit, which the figure leaves out.
+        for (utc, sha, mib, c, v) in [
+            ("20260101T000000Z", "aaaaaaa", 256, 0.5, 9.0e5),
+            ("20260102T000000Z", "bbbbbbb", 553, 0.5, 3.0e5),
+            ("20260102T010000Z", "bbbbbbb", 1106, 0.5, 6.0e5),
+            ("20260102T020000Z", "bbbbbbb", 553, 0.0, 2.0e5),
+            ("20260102T030000Z", "bbbbbbb", 1106, 0.0, 4.0e5),
+        ] {
+            row(utc, sha, mib, c, v).write(&runs).unwrap();
+        }
+        let out = root.join("figs");
+        render_all(&runs, &out, Scale::Ooc).unwrap();
+        let latest = out.join(LATEST).join(format!("{RATIO_FIGURE}.svg"));
+        let c0 = out.join(LATEST).join(format!("{RATIO_FIGURE}-c0.svg"));
+        let text = std::fs::read_to_string(&latest).unwrap();
+        assert!(text.contains("2 rows · bbbbbbb"), "{text}");
+        assert!(
+            text.contains("At 2.0× its bound supdb reads 2.0× ahead of LMDB (no readahead)"),
+            "{text}"
+        );
+        assert!(text.contains(">1×<") && text.contains(">2×<"), "{text}");
+        assert!(std::fs::read_to_string(&c0).unwrap().contains("/c0"));
+        // Drawn again from the same rows, the same bytes.
+        let again = root.join("again");
+        render_all(&runs, &again, Scale::Ooc).unwrap();
+        assert_eq!(
+            std::fs::read(&latest).unwrap(),
+            std::fs::read(again.join(LATEST).join(format!("{RATIO_FIGURE}.svg"))).unwrap()
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 

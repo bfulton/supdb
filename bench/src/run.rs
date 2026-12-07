@@ -369,6 +369,14 @@ pub struct Plan {
     /// lag bursts are never divided, since a store is built whole or not
     /// at all.
     pub ops_div: u64,
+    /// Whether `ops_div` is the base of a divisor each rung takes from its
+    /// store's ratio to the bound (`at_rung`): a bounded row's, so that a
+    /// store several times its bound, every read of which waits on the
+    /// device, reads as many operations a pass as one at the bound reads
+    /// in the same time. Absent from a plan written before it, where it
+    /// reads as off and `ops_div` is every rung's.
+    #[serde(default)]
+    pub ratio_div: bool,
     /// The fraction of each value that is a repeated phrase and so compresses
     /// (`Payload`'s compressibility): the suite's half by default. A control at
     /// 0.0 stores the same number of bytes that nothing can shrink, which is
@@ -418,6 +426,7 @@ impl Plan {
             },
             compress: COMPRESS,
             keys: KeyShape::Numbered,
+            ratio_div: false,
             bound: None,
             // The recovery workloads are the in-core scales' until a
             // bounded row is taken with them on purpose: each loads two
@@ -452,14 +461,49 @@ impl Plan {
     pub fn bound_bytes(&self) -> Option<u64> {
         self.bound.as_ref().map(Bound::limit)
     }
+
+    /// The ratio of a store of `size` keys' records to the bound, or none
+    /// unbounded.
+    pub fn store_to_bound(&self, size: u64) -> Option<f64> {
+        let bound = self.bound_bytes()?;
+        Some(size as f64 * (KEY_SIZE + self.value_size) as f64 / bound as f64)
+    }
+
+    /// The plan a pass at `size` keys runs under: this one, but where the
+    /// divisor follows the ratio (`ratio_div`), with `ops_div` the base
+    /// times the store's ratio to the bound, rounded up and never below
+    /// the base: ten at a store the bound holds or nearly, a hundred at
+    /// ten times it. Every arm of a rung takes the same divisor, which the
+    /// row's audit records beside the ratio (`OnePass::ops_div`).
+    pub fn at_rung(&self, size: u64) -> Plan {
+        let mut p = self.clone();
+        if let (true, Some(ratio)) = (self.ratio_div, self.store_to_bound(size)) {
+            p.ops_div = rung_div(self.ops_div, ratio);
+            p.ratio_div = false;
+        }
+        p
+    }
 }
+
+/// A rung's divisor from the base and its store's ratio to the bound:
+/// `ceil(base × ratio)`, and the base itself for a store the bound holds.
+pub fn rung_div(base: u64, ratio: f64) -> u64 {
+    ((base as f64 * ratio.max(1.0)).ceil() as u64).max(base)
+}
+
+/// The commits the rewrite beside the reads makes at least, where the
+/// store holds that many batches (`beside_rewrite`): its p99.9 is then of a
+/// thousand commits and not the slowest of a few, and a divided count of
+/// updates (`Plan::divided`) binds only above it.
+pub const BESIDE_COMMITS: u64 = 1_000;
 
 /// The mixes in YCSB's core proportions, not its key distributions:
 /// (letter, read %, update %, insert %, scan %, read-modify-write %, key
 /// distribution). Theta 0.99 for the Zipfian, as in YCSB. This family's
 /// Zipfian is over the key space itself, so its hot keys are the lowest
 /// keys, contiguous, and D's reads are uniform over the loaded keys; it is
-/// the family every row so far carries, and it does not change. `YCSBS` is the family with YCSB's own distributions.
+/// the family every row so far carries, and it does not change. `YCSBS`
+/// is the family with YCSB's own distributions.
 const YCSB: [(char, u32, u32, u32, u32, u32, KeyDist); 6] = [
     ('A', 50, 50, 0, 0, 0, KeyDist::Zipfian),
     ('B', 95, 5, 0, 0, 0, KeyDist::Zipfian),
@@ -1536,6 +1580,12 @@ fn pass_measurements(size: u64, arm: &str, g: Guarantee, one: &OnePass) -> Vec<M
     if let Some(a) = one.appended_per_record {
         s.push(AUDIT_WORKLOAD, sz, arm, g, ("appended_per_record", "1"), a);
     }
+    if let Some(r) = one.store_to_bound {
+        s.push(AUDIT_WORKLOAD, sz, arm, g, ("store_to_bound", "B/B"), r);
+    }
+    if let Some(d) = one.ops_div {
+        s.push(AUDIT_WORKLOAD, sz, arm, g, ("ops_div", "1"), d as f64);
+    }
     s.push(
         "load",
         sz,
@@ -2324,6 +2374,12 @@ pub struct OnePass {
     multi: Option<Multi>,
     #[serde(default)]
     heldout: Option<Multi>,
+    /// Under a bound, the store's ratio to it and the divisor its read
+    /// passes took (`Plan::at_rung`), recorded in the row's audit.
+    #[serde(default)]
+    store_to_bound: Option<f64>,
+    #[serde(default)]
+    ops_div: Option<u64>,
 }
 
 /// What a read and a commit cost while the store rewrites itself
@@ -2413,6 +2469,12 @@ impl OnePass {
         }
         if let Some(a) = self.appended_per_record {
             v.push((format!("{AUDIT_WORKLOAD} appended_per_record"), a));
+        }
+        if let Some(r) = self.store_to_bound {
+            v.push((format!("{AUDIT_WORKLOAD} store_to_bound"), r));
+        }
+        if let Some(d) = self.ops_div {
+            v.push((format!("{AUDIT_WORKLOAD} ops_div"), d as f64));
         }
         if let Some((l, b)) = self.sst_levels {
             v.push((format!("{AUDIT_WORKLOAD} sst_levels"), l as f64));
@@ -3161,7 +3223,9 @@ fn beside_rewrite(
             })
             .map_err(|e| e.to_string())?
     };
-    let updates = plan.divided(size);
+    let updates = plan
+        .divided(size)
+        .max((BESIDE_COMMITS * plan.batch as u64).min(size));
     let mut g = KeyGen::new(KeyDist::Uniform, size, BESIDE_WRITE_SEED);
     let mut vrng = Rng::new(BESIDE_VALUE_SEED);
     let mut buf = Batch::with_capacity(plan.batch, payload.value_size());
@@ -3481,6 +3545,8 @@ fn one_pass(
     payload: &Payload,
     trace: Option<PhaseTrace>,
 ) -> Result<OnePass, String> {
+    // The rung's own plan: its divisor where the ratio sets it.
+    let plan = &plan.at_rung(size);
     // Ordered load, then reads, scans and the YCSB mixes over it. The
     // store opens into a primed pool (`prime_fresh_pool`), as every store
     // a pass opens does. Under a bound every timed phase has its counts
@@ -4036,6 +4102,8 @@ fn one_pass(
         beside,
         multi: multi_got,
         heldout: heldout_got,
+        store_to_bound: plan.store_to_bound(size),
+        ops_div: plan.bound.is_some().then_some(plan.ops_div),
         prime_us_per_page: prime_a.max(prime_b),
         rewarms,
         load_ops_s: if passes.load {
@@ -8902,6 +8970,28 @@ mod tests {
     /// on the floor of a thousand, or at the rung where the rung is
     /// smaller; and at the two unbounded scales nothing is divided at
     /// all.
+    /// A rung's divisor is the base times its store's ratio to the bound,
+    /// rounded up, and the base for a store the bound holds: ten at three
+    /// million keys under a gibibyte, eleven at ten million, a hundred
+    /// and one at thirty million under 332 MiB; and a plan that does not
+    /// follow the ratio, or has no bound, keeps its own.
+    #[test]
+    fn a_rungs_divisor_follows_its_stores_ratio_to_the_bound() {
+        let ratio =
+            |keys: u64, bound: u64| keys as f64 * (KEY_SIZE + VALUE_SIZE) as f64 / bound as f64;
+        assert_eq!(rung_div(10, ratio(3_000_000, 1 << 30)), 10);
+        assert_eq!(rung_div(10, ratio(10_000_000, 1 << 30)), 11);
+        assert_eq!(rung_div(10, ratio(10_000_000, 640 << 20)), 18);
+        assert_eq!(rung_div(10, ratio(30_000_000, 332 << 20)), 100);
+        assert_eq!(rung_div(10, 0.0), 10);
+        assert_eq!(rung_div(1, 2.5), 3);
+        let mut p = Plan::new(Scale::Ooc, vec![], 30_000_000, 4);
+        p.ratio_div = true;
+        // No bound: nothing to take a ratio of.
+        assert_eq!(p.store_to_bound(30_000_000), None);
+        assert_eq!(p.at_rung(30_000_000).ops_div, OOC_OPS_DIV);
+    }
+
     #[test]
     fn the_divisor_floors_at_a_thousand_and_divides_nothing_at_quick_and_full() {
         let ooc = Plan::new(Scale::Ooc, vec![], 30_000_000, 4);

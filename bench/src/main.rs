@@ -931,6 +931,9 @@ fn cmd_run(a: Args) -> i32 {
     let mut plan = run::Plan::new(scale, arms, top, machine.cpus);
     plan.bound = bound;
     plan.ops_div = if bounded { ops_div } else { 1 };
+    // Bounded, and no divisor named: each rung's follows its store's ratio
+    // to the bound, from the default as the base (`Plan::at_rung`).
+    plan.ratio_div = bounded && a.get("--ops-div").is_none();
     if let Some(b) = bottom {
         plan.bottom = b;
     }

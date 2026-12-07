@@ -343,12 +343,25 @@ counts beside the word. A pread engine fails the second leg by
 construction, since its refaults are `read()`s and not faults, so `odd`
 on a comparator's phase is the engine's read path and not a broken
 count. Every count is a cost and moves with the machine. A bounded
-row's read passes run a divided count of operations (`--ops-div`, ten
-by default, never below a thousand operations); its loads and bursts are
-whole. Ten and not thirty because a divided pass has to outlast the
-engine's own adaptation: at ten million keys a pass divided by thirty was
-some two seconds, and the arm whose controller reads its faults to choose
-a form reached SUSPECT as the pass ended.
+row's read passes run a divided count of operations, never below a
+thousand operations; its loads and bursts are whole. The divisor is the
+rung's: a base of ten times the store's records over the bound, rounded
+up, and the base itself for a store the bound holds (`Plan::at_rung`), the
+same for every arm of the rung, and the row's audit records it beside the
+ratio (`ops_div`, `store_to_bound`). A store ten times its bound waits on
+the device at nearly every read, so its passes divide by a hundred and
+run as long as a store at the bound's do by ten: thirty million keys
+under 332 MiB scanned seventy times a second, and its threaded scans,
+three million a thread at ten, were days. `--ops-div` names a divisor
+for every rung instead, as a pairing does. The rewrite beside the reads
+(`beside`) makes a thousand commits at the least where the store holds
+that many batches (`run::BESIDE_COMMITS`), so its p99.9 is of a
+thousand; below that floor, at the quick rungs and a divided store of
+under a million keys, the divided count binds. Ten and not thirty
+because a divided pass has to outlast the engine's own adaptation: at
+ten million keys a pass divided by thirty was some two seconds, and the
+arm whose controller reads its faults to choose a form reached SUSPECT
+as the pass ended.
 A divided pass is a different pass where its first operation builds
 what the rest reuse: at a tenth of the scans three of the four lag
 points at three million keys read supdb at a quarter to two fifths of
@@ -767,7 +780,12 @@ RocksDB as it ships (`rocksdb-nosync`: its 32 MB default block cache and
 no Bloom filter) beside the tuned durable arm until the rows banked at
 `b1bd544` on 31 October 2026, so every buffered cell against RocksDB in the
 rows before is against a configuration no deployment would choose; that
-series stops there and the tuned one starts.
+series stops there and the tuned one starts. Every engine's own wait
+for its background work is in one phase, the load's: `load` times the
+arm's `sync` inside the load's window, and that `sync` is where supdb's
+drain joins the merges its seals handed on and where RocksDB waits for
+the flushes and compactions its writes queued; LMDB has no background
+work to wait for.
 
 RocksDB stores its blocks uncompressed in every arm but `rocksdb-tuned-lz4`,
 the tuned durable arm with LZ4 over its SSTs, which the bounded roster
@@ -1663,6 +1681,18 @@ differs, so a committed figure is never older than its rows and never
 edited by hand. A row's banking commit redraws them
 (`sh bench/scripts/figures.sh`), and a change to the renderer redraws
 every one, which is the diff that shows what the change did.
+
+One figure is drawn across rows rather than from one: a bounded point
+read against the store's records over its bound
+(`ooc-read-reads_per_s-by-ratio.svg`), x the ratio on a log axis and a
+curve per arm, from the rows of one machine and one shape of keys and
+values at the newest row's commit, a point at every rung of each row's
+bound (`figures::render_ratios`). A row's bound is its class, so the
+rungs of one row reach a ratio or two and the bounds of a set of rows
+reach the rest: the set the README's bounded figure is drawn from is
+rows at twice, five and ten times their bounds, at values half
+compressible and at values that do not compress (`--compress 0`), the
+second copied under `latest/` with the suffix `-c0`.
 
 ## Machines
 
