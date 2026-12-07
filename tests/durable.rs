@@ -19025,6 +19025,28 @@ fn a_batch_that_overwrote_in_place_is_dropped_and_the_table_made_from_the_log() 
             rotations + 1,
             "premise: one rotation inside the live table, no seal"
         );
+        // Commits the held log keeps unwritten, which the table made
+        // again takes from the log's memory and not its files.
+        let logs = |d: &Path| -> u64 {
+            std::fs::read_dir(d)
+                .unwrap()
+                .map(|e| e.unwrap())
+                .filter(|e| e.file_name().to_string_lossy().starts_with("wal-"))
+                .map(|e| e.metadata().unwrap().len())
+                .sum()
+        };
+        let spilled = logs(&d);
+        for j in 0..5u32 {
+            db.put(format!("h{j}").as_bytes(), b"held");
+            db.commit().unwrap();
+        }
+        if !cipher {
+            assert_eq!(
+                logs(&d),
+                spilled,
+                "premise: the last commits held unwritten"
+            );
+        }
         let before = whole(&db);
         // Dropped by a rollback.
         let at = db.puts_in_place();
@@ -19056,6 +19078,108 @@ fn a_batch_that_overwrote_in_place_is_dropped_and_the_table_made_from_the_log() 
         assert_eq!(db.puts_in_place(), at + 1, "premise: overwritten in place");
         db.rollback().unwrap();
         assert_eq!(whole(&db), after, "{tag}: the rollback after the open");
+        drop(db);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
+/// A table made again from a log that does not reach the last commit --
+/// here the live log file gone from under the store -- is no table: the
+/// drop fails, the failure is kept, and nothing commits until a reopen.
+#[test]
+fn a_drop_whose_log_does_not_reach_the_last_commit_is_kept_as_a_failure() {
+    let d = dir("dur-in-place-short-log");
+    let opts = Options {
+        sync: SyncPolicy::Explicit,
+        put_in_place: true,
+        scan_block_cache: false,
+        upkeep: supdb::Upkeep::Inline,
+        wal_hold_bytes: 0,
+        ..common::files(logged())
+    };
+    let mut db = Db::create(&d, opts).unwrap();
+    for i in 0..20u32 {
+        db.put(format!("k{i:03}").as_bytes(), format!("v{i:07}").as_bytes());
+        db.commit().unwrap();
+    }
+    db.sync().unwrap();
+    let live: Vec<std::path::PathBuf> = std::fs::read_dir(&d)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| p.file_name().unwrap().to_string_lossy().starts_with("wal-"))
+        .collect();
+    assert_eq!(live.len(), 1, "premise: one log file: {live:?}");
+    std::fs::remove_file(&live[0]).unwrap();
+    let at = db.puts_in_place();
+    db.put(b"k001", b"vXXXXXXX");
+    assert_eq!(db.puts_in_place(), at + 1, "premise: overwritten in place");
+    let e = db
+        .rollback()
+        .expect_err("a table made from a log short of the last commit");
+    assert!(e.to_string().contains("not the last commit's"), "{e}");
+    db.put(b"k002", b"vYYYYYYY");
+    assert!(db.commit().is_err(), "a commit after the kept failure");
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// The same where the live table is the open's and the log file it
+/// replayed from also holds frames a seal took before it: the table made
+/// again begins where the manifest left off, and nothing the segments
+/// hold is made again in it.
+#[test]
+fn a_batch_that_overwrote_in_place_after_an_open_is_dropped_from_where_the_open_began() {
+    for (tag, cipher) in [("clear", false), ("cipher", cfg!(target_os = "linux"))] {
+        let d = dir(&format!("dur-in-place-open-{tag}"));
+        let o = Options {
+            sync: SyncPolicy::Explicit,
+            put_in_place: true,
+            scan_block_cache: false,
+            upkeep: supdb::Upkeep::Inline,
+            wal_hold_bytes: 2 << 10,
+            seal_bytes: 16 << 10,
+            ..logged()
+        };
+        let opts = if cipher { ciphered(o) } else { o };
+        let mut db = Db::create(&d, opts.clone()).unwrap();
+        for i in 0..40u32 {
+            db.append(format!("s{i:03}").as_bytes(), &[b's'; 600]);
+            db.commit().unwrap();
+        }
+        db.seal().unwrap();
+        for i in 0..20u32 {
+            db.put(format!("k{i:03}").as_bytes(), format!("v{i:07}").as_bytes());
+            db.commit().unwrap();
+        }
+        db.sync().unwrap();
+        drop(db);
+        let mut db = Db::open(&d, opts.clone()).unwrap();
+        let names: Vec<String> = std::fs::read_dir(&d)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            names.iter().any(|n| n.starts_with("wal-")),
+            "premise: a log file the open replayed: {names:?}"
+        );
+        let before = whole(&db);
+        let at = db.puts_in_place();
+        db.put(b"k001", b"vXXXXXXX");
+        assert_eq!(db.puts_in_place(), at + 1, "premise: overwritten in place");
+        db.rollback().unwrap();
+        assert_eq!(
+            db.seal_waits().wal_rotations,
+            0,
+            "premise: the live table is the open's"
+        );
+        assert_eq!(whole(&db), before, "{tag}: the rollback after the open");
+        db.put(b"k002", b"vYYYYYYY");
+        db.commit().unwrap();
+        db.sync().unwrap();
+        let after = whole(&db);
+        drop(db);
+        let db = Db::open(&d, opts).unwrap();
+        assert_eq!(whole(&db), after, "{tag}: the reopened store");
         drop(db);
         let _ = std::fs::remove_dir_all(&d);
     }
