@@ -17426,7 +17426,7 @@ impl Readers {
         pager::debug_pinned(false);
         self.slots[slot]
             .epoch
-            .store(u64::MAX, AtomicOrdering::SeqCst);
+            .store(u64::MAX, AtomicOrdering::Release);
     }
 
     /// Whether a pin older than `below` stands that is no snapshot's,
