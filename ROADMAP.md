@@ -631,16 +631,6 @@ a tenth behind its comparator or behind a shape the engine already reaches.
   `MAX_RECS` a test lowers), holds a merge that meets it to being refused
   once and not planned again until its inputs change, holds its temp file
   to being removed, and the open sweeps `compact-*.tmp` and `seal-*.tmp`.
-- [ ] **A fence past sixteen bytes, and what came with it, paired under a
-  bound.** The base was paired against the tree with it at 300,000 and
-  3,000,000 keys in core, the suite's keys, two binaries alternated over two
-  sittings, and no cell leaned one way past a tenth in both. The bounded
-  rung was not run. For the suite's sixteen-byte keys the fences, the names
-  and `cost`'s counts are the base's; what a bound could show that the runs
-  in core do not is the door's and the slicer's memory, which nothing has
-  read. Done when `bench ab --arms supdb,supdb --size 10000000 --bound
-  1342177280 --ops-div 10 --passes load,read,scan,mixes,lag` has been run
-  with the two binaries alternated, two sittings, and its cells read.
 - [ ] **The range cache across a machine crash.** The browser's cache
   (`web/cache.mjs`) keeps its map true across a worker killed between any
   two of its writes, by their order (`web/cache.test.mjs`): the pages a
