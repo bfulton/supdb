@@ -550,6 +550,108 @@ fn the_directory_without_its_sync_fails_the_cut() {
     );
 }
 
+/// A creation's order, read off the layer's trail and held at every cut
+/// inside it: the temp name is the store's first after the lock and the
+/// marker, a barrier stands behind it before any other name of the
+/// directory changes, and the first slot is named only by the temp name's
+/// rename, so no cut leaves a slot the creation had not finished. Every
+/// cut, dropped and torn, opens as no store or as a store holding nothing.
+#[test]
+fn a_creation_names_its_temp_behind_a_barrier_and_its_first_slot_whole_at_every_cut() {
+    for (name, opts) in [
+        ("create-order-files", base()),
+        ("create-order-one", one(base())),
+        ("create-order-cipher", cipher(base())),
+    ] {
+        let d = dir(name);
+        let s = cutfs::watch(&[&d]);
+        let db = Db::create(&d, opts.clone()).unwrap();
+        s.cut_now();
+        drop(db);
+        let total = s.steps();
+        let root = std::fs::canonicalize(&d).unwrap();
+        let steps: Vec<(String, PathBuf)> = s
+            .trail()
+            .iter()
+            .filter(|l| l.starts_with('s'))
+            .map(|l| {
+                let mut w = l.splitn(4, ' ');
+                let (_, _, what, p) = (w.next(), w.next(), w.next().unwrap(), w.next().unwrap());
+                (what.to_string(), PathBuf::from(p))
+            })
+            .collect();
+        assert_eq!(
+            steps.len() as u64,
+            total,
+            "{name}: the trail holds every step"
+        );
+        let in_root = |p: &Path| p.parent() == Some(root.as_path());
+        let base_name = |p: &Path| p.file_name().unwrap().to_string_lossy().into_owned();
+        let changes = |w: &str| matches!(w, "create" | "rename" | "unlink" | "mkdir");
+        let temp = steps
+            .iter()
+            .position(|(w, p)| w == "create" && in_root(p) && base_name(p) == "manifest.tmp")
+            .unwrap_or_else(|| panic!("{name}: no temp name made"));
+        for (w, p) in &steps[..temp] {
+            let n = base_name(p);
+            assert!(
+                !changes(w) || n == "LOCK" || n.starts_with("supdb.cipher"),
+                "{name}: {w} {n} before the temp name"
+            );
+        }
+        let next = steps[temp + 1..]
+            .iter()
+            .position(|(w, p)| (changes(w) && in_root(p)) || (w == "fsync" && *p == root))
+            .map(|i| &steps[temp + 1 + i])
+            .unwrap_or_else(|| panic!("{name}: nothing after the temp name"));
+        assert_eq!(
+            (next.0.as_str(), next.1.as_path()),
+            ("fsync", root.as_path()),
+            "{name}: the temp name behind no barrier"
+        );
+        let slot = root.join("manifest");
+        for (i, (w, p)) in steps.iter().enumerate() {
+            if *p == slot {
+                assert!(
+                    w == "rename"
+                        && i > 0
+                        && steps[i - 1] == ("rename".into(), root.join("manifest.tmp")),
+                    "{name}: the first slot named by {w}, not the temp name's rename"
+                );
+            }
+        }
+        // Every cut inside the creation, dropped and torn.
+        for at in 1..=total {
+            for mode in std::iter::once(Mode::Drop).chain((0..24).map(|t| Mode::Tear(at * 131 + t)))
+            {
+                for e in std::fs::read_dir(&d).unwrap().flatten() {
+                    let _ = std::fs::remove_file(e.path());
+                }
+                sync_dir(&d);
+                s.restore(Mode::Drop);
+                s.cut_at(at);
+                let made = Db::create(&d, opts.clone());
+                s.cut_now();
+                drop(made);
+                s.restore(mode);
+                match Db::open(&d, opts.clone()) {
+                    Ok(db) => {
+                        let held: usize = (0..37).map(|k| read_vec(&db, &key(k)).len()).sum();
+                        assert_eq!(held, 0, "{name}: cut before step {at}, {mode:?}");
+                    }
+                    Err(e) => assert!(
+                        e.kind() == std::io::ErrorKind::NotFound
+                            && e.to_string().contains("no store at"),
+                        "{name}: cut before step {at}, {mode:?}: {e}"
+                    ),
+                }
+            }
+        }
+        drop(s);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
 /// What a creation a crash ended before its first slot landed leaves --
 /// the lock, the temp name, the first log file, the data file of a store
 /// in one file -- is no store: the open says so and changes nothing, and
