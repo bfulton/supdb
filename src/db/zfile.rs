@@ -12958,12 +12958,19 @@ mod tests {
         let cell = memo_cell_bytes(ZGROUP_BYTES).expect("a cell for the shipped cut");
         let mut m = Memo::new(4, 3 * 2000);
         m.slab_cell = cell;
-        m.slab_refusal
-            .arm(super::super::blocks::FOR_SLAB, super::super::blocks::BY_MAP, 0, 1);
+        m.slab_refusal.arm(
+            super::super::blocks::FOR_SLAB,
+            super::super::blocks::BY_MAP,
+            0,
+            1,
+        );
         let b = m.take_free();
         assert!(!b.is_cell(), "the allocator's buffer");
         assert_eq!(m.slab_refusal.refused(), 1, "the slab was asked for");
-        assert!(m.slab.is_none() && m.slab_cell == 0, "and is asked for no more");
+        assert!(
+            m.slab.is_none() && m.slab_cell == 0,
+            "and is asked for no more"
+        );
         m.put(1, 0, 0, false, Arc::new(b), 2000, 0, 1);
         assert!(m.get(1, 0, 0, false).is_some(), "the group kept");
         assert!(!m.take_free().is_cell());

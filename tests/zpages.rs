@@ -3585,7 +3585,10 @@ fn a_heads_copy_refused_leaves_the_partition_on_its_mapping() {
         std::thread::sleep(std::time::Duration::from_millis(2));
     }
     let (made, _, bytes) = db.heads_owned_counts();
-    assert_eq!(made, c.partitions, "every partition's heads copied once given");
+    assert_eq!(
+        made, c.partitions,
+        "every partition's heads copied once given"
+    );
     assert_eq!(bytes, 8 * model.len() as u64, "eight bytes a key");
     check(&db, "the copies made");
     db.close().unwrap();
