@@ -19624,7 +19624,11 @@ impl MemTable {
         w: SharedWrite<'_>,
     ) -> bool {
         let c = self.key_cells(st, id, e);
-        let v = shared_lock(c.lock);
+        // Refused under this thread's own hold, answered as a full table
+        // is and the refusal kept (`stripe_refusal`).
+        let Some(v) = shared_lock(c.lock) else {
+            return false;
+        };
         self.chain_write_locked(st, l, rd, &c, v, w)
     }
 
@@ -19645,7 +19649,10 @@ impl MemTable {
         expect: Option<&[u8]>,
     ) -> CondWrite {
         let c = self.key_cells(st, id, e);
-        let v = shared_lock(c.lock);
+        // As `chain_shared` answers its own hold.
+        let Some(v) = shared_lock(c.lock) else {
+            return CondWrite::Full;
+        };
         let head = match c.head.load(AtomicOrdering::Acquire) {
             0 => NO_CHUNK,
             h => h - 1,
@@ -19762,7 +19769,10 @@ impl MemTable {
             return SharedRmw::Spread;
         };
         let c = self.key_cells(st, id, e);
-        let v = shared_lock(c.lock);
+        // As `chain_shared` answers its own hold.
+        let Some(v) = shared_lock(c.lock) else {
+            return SharedRmw::Whole(false);
+        };
         // Read again under the lock: the probe's view of the chain may be a
         // writer's older one.
         let e = if self.records {
@@ -19783,6 +19793,7 @@ impl MemTable {
             // this key can take, then overwritten where it lies.
             // SAFETY: the first `n` are written.
             unsafe { give_held(c.lock, v, &live[..n], f) };
+            stripe_writes(c.lock);
             if self.rewrite_in_place(head, value) {
                 c.lock.store(v + 2, AtomicOrdering::Release);
                 l.rewrites += 1;
@@ -19804,6 +19815,7 @@ impl MemTable {
         // unwind here leaves the chunk laid and no head on it.
         // SAFETY: the first `n` are written.
         unsafe { give_held(c.lock, v, &live[..n], f) };
+        stripe_writes(c.lock);
         c.head.store(chunk + 1, AtomicOrdering::Release);
         c.count.store(1, AtomicOrdering::Relaxed);
         c.lock.store(v + 2, AtomicOrdering::Release);
@@ -20026,7 +20038,11 @@ impl MemTable {
         let mut buf = [std::mem::MaybeUninit::<u8>::uninit(); LEAN_COPY];
         loop {
             let v = lock.load(AtomicOrdering::Acquire);
-            if v & 1 == 1 {
+            // A word this thread holds across a read-modify-write's closure
+            // is read as it lies: nothing is written under it until the
+            // closure returns (`STRIPE_MARK`), and the wait would be for
+            // good.
+            if v & 1 == 1 && !stripe_marked(lock) {
                 std::hint::spin_loop();
                 continue;
             }
@@ -20083,7 +20099,9 @@ impl MemTable {
             Err(()) => return LeanWrite::Other,
         };
         let (lock, head) = self.lean_words(r, p);
-        let v = shared_lock(lock);
+        let Some(v) = shared_lock(lock) else {
+            return LeanWrite::Other;
+        };
         // Read after the lock is taken, as `rewrite_in_place` reads it.
         if self.closed.load(AtomicOrdering::SeqCst) {
             lock.store(v, AtomicOrdering::Release);
@@ -20103,11 +20121,14 @@ impl MemTable {
         }
         if let Some(f) = f {
             let back = Unwound(lock, v);
+            stripe_mark(lock);
             // SAFETY: the value's bytes, which no writer of the key can
             // change while this one holds its lock.
             f(unsafe { std::slice::from_raw_parts(old, len) });
+            stripe_unmark();
             std::mem::forget(back);
         }
+        stripe_writes(lock);
         std::sync::atomic::fence(AtomicOrdering::Release);
         if self.rewrite_hold.load(AtomicOrdering::Acquire) & 1 != 0 {
             self.hold_rewrite();
@@ -20138,7 +20159,11 @@ impl MemTable {
         let head = self.rec_word64(r + REC_HEAD);
         loop {
             let v = lock.load(AtomicOrdering::Acquire);
-            if v & 1 == 1 {
+            // A word this thread holds across a read-modify-write's closure
+            // is read as it lies: nothing is written under it until the
+            // closure returns (`STRIPE_MARK`), and the wait would be for
+            // good.
+            if v & 1 == 1 && !stripe_marked(lock) {
                 std::hint::spin_loop();
                 continue;
             }
@@ -20494,8 +20519,87 @@ struct Unwound<'a>(&'a AtomicU32, u32);
 impl Drop for Unwound<'_> {
     #[cold]
     fn drop(&mut self) {
+        stripe_unmark();
         self.0.store(self.1, AtomicOrdering::Release);
     }
+}
+
+thread_local! {
+    /// The stripe word this thread holds across a caller's closure
+    /// (`give_held`, `MemTable::lean_overwrite`), by its address; zero
+    /// outside one. Set just before the closure is called and cleared
+    /// just after it returns or unwinds, before anything is written under
+    /// the hold, so that while it names a word the chain under it is the
+    /// one the closure is given, whole.
+    static STRIPE_MARK: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// A write this thread asked under its own hold, refused by
+    /// `shared_lock` and not yet answered (`stripe_refusal`).
+    static STRIPE_REFUSED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// The words a write a read-modify-write's closure makes under the hold
+/// the closure runs inside is refused by: a write of the key, or of
+/// another key on its stripe, would wait for that hold for good.
+pub(crate) const STRIPE_HELD: &str = "the closure wrote a key whose stripe it holds";
+
+/// The words a write through the handle a read-modify-write's closure
+/// runs inside is refused by, whatever its key: the handle's table-local
+/// state is the rmw's for as long as the closure runs.
+pub(crate) const RMW_HANDLE_HELD: &str =
+    "the closure wrote through the handle whose read-modify-write it runs in";
+
+/// This thread holds `lock` across a closure from here (`STRIPE_MARK`).
+#[inline(always)]
+fn stripe_mark(lock: &AtomicU32) {
+    STRIPE_MARK.with(|m| m.set(lock as *const AtomicU32 as usize));
+}
+
+/// The closure has returned: nothing is marked held.
+#[inline(always)]
+fn stripe_unmark() {
+    #[cfg(test)]
+    if shared_table::clear_late() {
+        return;
+    }
+    STRIPE_MARK.with(|m| m.set(0));
+}
+
+/// Whether `lock` is the word this thread holds across a closure: asked
+/// only where the word reads odd, which nothing but a held word does, so
+/// that no read or write that finds its word free pays for the question.
+#[cold]
+#[inline(never)]
+fn stripe_marked(lock: &AtomicU32) -> bool {
+    STRIPE_MARK.with(|m| m.get() == lock as *const AtomicU32 as usize)
+}
+
+/// Before a write under the hold of `lock`: the mark no longer names it,
+/// so a read the closure made was of the chain as it stood.
+#[inline(always)]
+fn stripe_writes(lock: &AtomicU32) {
+    debug_assert!(
+        STRIPE_MARK.with(|m| m.get()) != lock as *const AtomicU32 as usize,
+        "a write under a stripe while a closure's mark still names it"
+    );
+}
+
+/// The refusal of a write through the handle a read-modify-write's
+/// closure runs inside (`RMW_HANDLE_HELD`).
+#[cold]
+#[inline(never)]
+fn rmw_handle_refusal() -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::Deadlock, RMW_HANDLE_HELD)
+}
+
+/// The refusal a write under this thread's own hold left
+/// (`STRIPE_REFUSED`), taken: asked only where a write answered as a full
+/// table answers.
+#[cold]
+#[inline(never)]
+fn stripe_refusal() -> Option<std::io::Error> {
+    STRIPE_REFUSED
+        .with(|r| r.replace(false))
+        .then(|| std::io::Error::new(std::io::ErrorKind::Deadlock, STRIPE_HELD))
 }
 
 /// A key's values `live`, newest first, given to `f` oldest first inside
@@ -20519,6 +20623,7 @@ unsafe fn give_held(
 ) {
     const EACH: usize = std::mem::size_of::<std::mem::MaybeUninit<&[u8]>>();
     let back = Unwound(lock, v);
+    stripe_mark(lock);
     let first = live.as_ptr();
     let mut left = std::mem::size_of_val(live);
     if left != 0 {
@@ -20532,21 +20637,29 @@ unsafe fn give_held(
             }
         }
     }
+    stripe_unmark();
     std::mem::forget(back);
 }
 
 /// A shared table's stripe taken from even to odd, waiting while another
-/// writer holds it; the even word it held, for the release.
+/// writer holds it; the even word it held, for the release. None, and the
+/// refusal kept for the caller's answer (`stripe_refusal`), where this
+/// thread holds the stripe itself across a closure (`STRIPE_MARK`): the
+/// wait would be for good.
 #[inline]
-fn shared_lock(lock: &AtomicU32) -> u32 {
+fn shared_lock(lock: &AtomicU32) -> Option<u32> {
     loop {
         let v = lock.load(AtomicOrdering::Relaxed);
-        if v & 1 == 0
-            && lock
+        if v & 1 == 0 {
+            if lock
                 .compare_exchange_weak(v, v + 1, AtomicOrdering::Acquire, AtomicOrdering::Relaxed)
                 .is_ok()
-        {
-            return v;
+            {
+                return Some(v);
+            }
+        } else if stripe_marked(lock) {
+            STRIPE_REFUSED.with(|r| r.set(true));
+            return None;
         }
         std::hint::spin_loop();
     }
@@ -29092,7 +29205,7 @@ impl Reader {
         }
         // The handle's table-local state taken out of its cell for the
         // write, since the read below the table reads through this handle.
-        let mut l = std::mem::take(&mut *self.shared_local.borrow_mut());
+        let mut l = std::mem::take(&mut *self.held_local()?);
         let r = self.cond_shared(&mut l, st, key, expect, w);
         *self.shared_local.borrow_mut() = l;
         r
@@ -29122,6 +29235,13 @@ impl Reader {
         let (mut vals, mut ends) = (Vec::new(), Vec::new());
         loop {
             let i = match mem.write_shared_if(l, rd, hash, key, w, expect) {
+                // Full, or refused under this thread's own hold.
+                SharedIf::Done(CondWrite::Full) => {
+                    return match stripe_refusal() {
+                        Some(e) => Err(e),
+                        None => Ok(CondWrite::Full),
+                    };
+                }
                 SharedIf::Done(done) => return Ok(done),
                 SharedIf::Vacant(i) => i,
             };
@@ -29465,7 +29585,7 @@ impl Reader {
                 .fetch_add(1, AtomicOrdering::AcqRel);
             std::thread::sleep(std::time::Duration::from_micros(hold));
         }
-        let mut l = self.shared_local.borrow_mut();
+        let mut l = self.held_local()?;
         let hash = mem.hash(key);
         if let SharedWrite::Put(value) = w {
             if mem.records && mem.lean_overwrite(&mut l, hash, key, value, None) == LeanWrite::Done
@@ -29474,7 +29594,24 @@ impl Reader {
                 return Ok(true);
             }
         }
-        Ok(mem.write_shared(&mut l, Some(&self.shared.readers), hash, key, w))
+        let done = mem.write_shared(&mut l, Some(&self.shared.readers), hash, key, w);
+        if !done {
+            if let Some(e) = stripe_refusal() {
+                return Err(e);
+            }
+        }
+        Ok(done)
+    }
+
+    /// This handle's table-local state for a write, or the refusal of a
+    /// write a read-modify-write's closure makes through the handle the
+    /// read-modify-write holds it for (`RMW_HANDLE_HELD`): the borrow the
+    /// write takes anyway, its failure answered rather than a panic.
+    #[inline(always)]
+    fn held_local(&self) -> Result<std::cell::RefMut<'_, TableLocal>> {
+        self.shared_local
+            .try_borrow_mut()
+            .map_err(|_| rmw_handle_refusal())
     }
 
     /// EXPERIMENT (`Options::shared_writers`): `key`'s values given to `f`,
@@ -29483,10 +29620,15 @@ impl Reader {
     /// live table holds the whole of what the key reads -- an entry whose
     /// chain a tombstone ends, which every put leaves -- the two are one
     /// probe and one hold of the key's stripe (`MemTable::rmw_shared`), as
-    /// FASTER's `Rmw` is one operation; `f` runs inside the hold and must
-    /// not read or write the store, through this handle or another: a read
-    /// or a write of a key under the same hold waits for the hold `f` is
-    /// inside. Otherwise the read is made and then the put on
+    /// FASTER's `Rmw` is one operation; `f` runs inside the hold. A read
+    /// `f` makes of the store is served, the key's own included, which
+    /// reads the values `f` is given; a write `f` makes of a key under the
+    /// hold -- the key, or in a table that does not rewrite another key on
+    /// its stripe -- is refused with `ErrorKind::Deadlock`, through any
+    /// handle, and the writer's own is answered by its next commit; and any
+    /// write through this handle is refused the same way while `f` runs.
+    /// Another thread's read or write of the key waits for the hold.
+    /// Otherwise the read is made and then the put on
     /// condition that the key's newest value is still the one read, as
     /// `put_if` puts, both again where another writer's write of the key
     /// came between, and `f` is given the values of the read the put was
@@ -29516,7 +29658,7 @@ impl Reader {
             return Ok(false);
         }
         let hash = mem.hash(key);
-        let mut l = self.shared_local.borrow_mut();
+        let mut l = self.held_local()?;
         // The read past the table's: the general one, unless the lean
         // probe found no record of the key.
         let mut hint = (false, None);
@@ -29544,7 +29686,14 @@ impl Reader {
         if !hint.0 {
             let rd = Some(&self.shared.readers);
             match mem.rmw_shared(&mut l, rd, hash, key, value, &mut f) {
-                SharedRmw::Whole(done) => return Ok(done),
+                SharedRmw::Whole(true) => return Ok(true),
+                // Full, or refused under this thread's own hold.
+                SharedRmw::Whole(false) => {
+                    return match stripe_refusal() {
+                        Some(e) => Err(e),
+                        None => Ok(false),
+                    };
+                }
                 SharedRmw::Spread => {}
             }
             if lean {
@@ -47012,6 +47161,13 @@ impl Db {
             if done {
                 self.shared_local = l;
                 return;
+            }
+            // Refused under this thread's own hold: answered by the next
+            // commit, as a write past its limit is, and not asked again of
+            // a fresh table, which the hold would refuse for good.
+            if let Some(e) = stripe_refusal() {
+                self.shared_local = l;
+                return self.refuse_write(e);
             }
             if let Err(e) = self.seal() {
                 self.shared_local = l;
@@ -70223,6 +70379,19 @@ mod shared_table {
         }
     }
 
+    thread_local! {
+        /// A test's: this thread's closures leave their stripe's mark
+        /// standing past their return (`stripe_unmark`), as a change that
+        /// moved a write ahead of the clear would, for the guard at each
+        /// write under the hold (`stripe_writes`) to refuse.
+        static CLEAR_LATE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    /// A test's seam in `stripe_unmark`; see `CLEAR_LATE`.
+    pub(super) fn clear_late() -> bool {
+        CLEAR_LATE.with(|c| c.get())
+    }
+
     /// A test's seam in `insert_shared`; see `HOLD_AFTER_CLAIM`.
     pub(super) fn hold_after_claim() {
         let us = HOLD_AFTER_CLAIM.with(|h| h.get());
@@ -70309,6 +70478,173 @@ mod shared_table {
             at = m.chunk_prev(at);
         }
         n
+    }
+
+    /// `f` run on a thread of its own, its answer awaited for a minute: a
+    /// test of a wait that must not happen ends as a failure where the wait
+    /// is for good, not as the test binary's hang.
+    fn ends<T: Send + 'static>(what: &str, f: impl FnOnce() -> T + Send + 'static) -> T {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)));
+        });
+        match rx.recv_timeout(std::time::Duration::from_secs(60)) {
+            Ok(Ok(v)) => v,
+            Ok(Err(p)) => std::panic::resume_unwind(p),
+            Err(_) => panic!("{what}: still waiting a minute on"),
+        }
+    }
+
+    /// A write a read-modify-write's closure makes under the hold it runs
+    /// inside is refused, and a read there is served the chain as it lies.
+    /// In a table that does not rewrite, the stripe a key's entry number
+    /// names (`SHARED_STRIPES`) is shared: the key the closure is given and
+    /// a key whose number is a stripe's count on are both written under it,
+    /// and both writes are refused, kept for the caller's answer with the
+    /// words a test holds (`stripe_refusal`); neither key is written; the
+    /// reads of both, which take no stripe there, read what they held. In a
+    /// table of records each key has its record's lock: the closure's key's
+    /// write is refused, and its reads, the lean one and the layered copy,
+    /// which wait on the lock, are served the values the closure is given,
+    /// on the lean path and on the layered. With the match taken out of the
+    /// odd word's branches, each waits for good, and `ends` fails it.
+    #[test]
+    fn a_closures_write_under_its_own_hold_is_refused_and_its_read_served() {
+        use std::io::ErrorKind;
+        ends("a non-record table's closure", || {
+            let m: &'static MemTable = Box::leak(Box::new(table(16 << 20)));
+            assert!(!m.records && !m.rewrites, "the table this case is for");
+            let mut l = TableLocal::default();
+            let (a, b) = (key(0), key(super::SHARED_STRIPES as u64));
+            for i in 0..=super::SHARED_STRIPES as u64 {
+                let k = key(i);
+                assert!(m.write_shared(&mut l, None, m.hash(&k), &k, SharedWrite::Put(&k)));
+            }
+            let st = m.shared.as_deref().unwrap();
+            let lock = |k: &[u8]| {
+                let (id, e) = m.probe_entry(m.hash(k), k).unwrap();
+                m.key_cells(st, id, e).lock as *const _
+            };
+            assert_eq!(lock(&a), lock(&b), "premise: one stripe for both keys");
+            assert_ne!(lock(&a), lock(&key(1)), "and another for the next");
+            let mut seen = Vec::new();
+            let done = m.rmw_shared(&mut l, None, m.hash(&a), &a, b"second", &mut |old| {
+                let mut wl = TableLocal::default();
+                for k in [a, b] {
+                    let w = SharedWrite::Put(b"inside");
+                    assert!(!m.write_shared(&mut wl, None, m.hash(&k), &k, w));
+                    let e = super::stripe_refusal().expect("the refusal kept");
+                    assert_eq!(e.kind(), ErrorKind::Deadlock);
+                    assert_eq!(e.to_string(), super::STRIPE_HELD);
+                    assert!(super::stripe_refusal().is_none(), "answered once");
+                }
+                // Another stripe's key is written beside the hold.
+                let c = key(1);
+                assert!(m.write_shared(&mut wl, None, m.hash(&c), &c, SharedWrite::Put(b"c")));
+                seen.push((old.to_vec(), head_value(m, &a), head_value(m, &b)));
+            });
+            assert!(matches!(done, SharedRmw::Whole(true)));
+            assert_eq!(
+                seen,
+                vec![(a.to_vec(), Some(Some(a.to_vec())), Some(Some(b.to_vec())))]
+            );
+            assert_eq!(head_value(m, &a), Some(Some(b"second".to_vec())));
+            assert_eq!(head_value(m, &b), Some(Some(b.to_vec())), "not written");
+            assert_eq!(head_value(m, &key(1)), Some(Some(b"c".to_vec())));
+        });
+        for layered in [false, true] {
+            ends("a table of records' closure", move || {
+                let m: &'static MemTable = Box::leak(Box::new(rewriting(1 << 20)));
+                assert!(m.records && m.rewrites, "the table this case is for");
+                let mut l = TableLocal::default();
+                let (a, c) = (key(0), key(1));
+                for k in [a, c] {
+                    let w = SharedWrite::Put(&[1u8; 100]);
+                    assert!(m.write_shared(&mut l, None, m.hash(&k), &k, w));
+                }
+                let mut seen = Vec::new();
+                let mut give = |old: &[u8]| {
+                    assert_eq!(lock_of(m, &a) & 1, 1, "premise: inside the hold");
+                    let mut wl = TableLocal::default();
+                    let w = SharedWrite::Put(&[3u8; 100]);
+                    assert!(!m.write_shared(&mut wl, None, m.hash(&a), &a, w));
+                    assert_eq!(
+                        super::stripe_refusal().map(|e| e.kind()),
+                        Some(ErrorKind::Deadlock)
+                    );
+                    assert_eq!(
+                        m.lean_overwrite(&mut wl, m.hash(&a), &a, &[3u8; 100], None),
+                        LeanWrite::Other
+                    );
+                    assert!(super::stripe_refusal().is_some(), "the lean put's too");
+                    let w = SharedWrite::Put(&[4u8; 100]);
+                    assert!(m.write_shared(&mut wl, None, m.hash(&c), &c, w));
+                    seen.push((old.to_vec(), lean(m, &a), copied(m, &a)));
+                };
+                let h = m.hash(&a);
+                let done = if layered {
+                    matches!(
+                        m.rmw_shared(&mut l, None, h, &a, &[2u8; 100], &mut give),
+                        SharedRmw::Whole(true)
+                    )
+                } else {
+                    m.lean_overwrite(&mut l, h, &a, &[2u8; 100], Some(&mut give)) == LeanWrite::Done
+                };
+                assert!(done, "layered {layered}");
+                let given = vec![vec![1u8; 100]];
+                assert_eq!(
+                    seen,
+                    vec![(
+                        given[0].clone(),
+                        ("done", given.clone()),
+                        Some((given, true))
+                    )],
+                    "layered {layered}"
+                );
+                assert_eq!(lean(m, &a), ("done", vec![vec![2u8; 100]]));
+                assert_eq!(lean(m, &c), ("done", vec![vec![4u8; 100]]));
+            });
+        }
+    }
+
+    /// The guard at every write under a hold (`stripe_writes`): with the
+    /// closure's mark left standing past its return, as a change that moved
+    /// a write ahead of the clear would leave it (`CLEAR_LATE`), the write
+    /// is refused before a byte of it, on the layered path of both tables
+    /// and on the lean one.
+    #[test]
+    fn a_write_under_a_mark_left_standing_is_refused_by_its_guard() {
+        for (records, lean_path) in [(false, false), (true, false), (true, true)] {
+            let m = if records {
+                rewriting(1 << 20)
+            } else {
+                table(1 << 20)
+            };
+            let mut l = TableLocal::default();
+            let k = key(9);
+            assert!(m.write_shared(&mut l, None, m.hash(&k), &k, SharedWrite::Put(&[1u8; 100])));
+            CLEAR_LATE.with(|c| c.set(true));
+            let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let h = m.hash(&k);
+                if lean_path {
+                    m.lean_overwrite(&mut l, h, &k, &[2u8; 100], Some(&mut |_| ()));
+                } else {
+                    m.rmw_shared(&mut l, None, h, &k, &[2u8; 100], &mut |_| ());
+                }
+            }));
+            CLEAR_LATE.with(|c| c.set(false));
+            super::stripe_unmark();
+            let p = caught.expect_err("the guard fired");
+            let said = p
+                .downcast_ref::<String>()
+                .cloned()
+                .or_else(|| p.downcast_ref::<&str>().map(|s| s.to_string()))
+                .unwrap_or_default();
+            assert!(
+                said.contains("a write under a stripe while a closure's mark still names it"),
+                "records {records} lean {lean_path}: {said}"
+            );
+        }
     }
 
     /// A closure that panics inside the layered read-modify-write of a

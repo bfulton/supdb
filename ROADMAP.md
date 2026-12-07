@@ -1462,13 +1462,6 @@ a tenth behind its comparator or behind a shape the engine already reaches.
   `tests/common` has the one helper, a coverage run names the engine's
   lines no test reaches, and a scheduled job runs the fuzz for hours under
   each switch and banks what it finds.
-- [ ] **A read-modify-write's closure that reads the store.** `Reader::rmw`
-  runs its closure inside the hold of the key's stripe where the live table
-  holds the key whole, and a read or a write of that key from the closure
-  waits for that hold for good: the doc says the closure must not, and
-  nothing refuses it, since a check on the read path is an instruction
-  every read pays. Done when a build with debug assertions refuses it by
-  words a test holds and `cost` reads the release build no dearer.
 - [ ] **A batch that overwrote in place cannot be dropped.** Under
   `Options::put_in_place` (the prototype `supdb-heldinplace`) a put writes
   over the value the table holds, so a failed commit or a `rollback` of a
