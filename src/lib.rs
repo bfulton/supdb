@@ -52,17 +52,20 @@
 //!
 //! ```compile_fail
 //! fn whole(p: &std::path::Path) -> std::io::Result<usize> {
-//!     Ok(supdb::MmapBytes::open(p)?.as_slice().len())
+//!     // SAFETY: nothing changes the file while it is mapped.
+//!     Ok(unsafe { supdb::MmapBytes::open(p) }?.as_slice().len())
 //! }
 //! ```
 //! ```compile_fail
 //! fn whole(p: &std::path::Path) -> std::io::Result<usize> {
-//!     Ok(supdb::MmapBytes::open(p)?.lend_whole_map().len())
+//!     // SAFETY: nothing changes the file while it is mapped.
+//!     Ok(unsafe { supdb::MmapBytes::open(p) }?.lend_whole_map().len())
 //! }
 //! ```
 //! ```no_run
 //! fn whole(p: &std::path::Path) -> std::io::Result<usize> {
-//!     Ok(supdb::Bytes::len(&supdb::MmapBytes::open(p)?) as usize)
+//!     // SAFETY: nothing changes the file while it is mapped.
+//!     Ok(supdb::Bytes::len(&unsafe { supdb::MmapBytes::open(p) }?) as usize)
 //! }
 //! ```
 //!

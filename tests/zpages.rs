@@ -80,8 +80,8 @@ struct Segment {
 /// the pages `fill_group` builds over them, each decoded and held to its
 /// images and to the check a reader's first decode makes.
 fn check_segment(path: &Path) -> Segment {
-    let src = MmapBytes::open(path).unwrap();
-    let blob = Blob::open(MmapBytes::open(path).unwrap()).unwrap();
+    let src = unsafe { MmapBytes::open(path) }.unwrap();
+    let blob = Blob::open(unsafe { MmapBytes::open(path) }.unwrap()).unwrap();
     let off = blob.index_offset();
     let sec = src.slice_at(off, (src.len() - off) as usize).unwrap();
     let idx = FlatIndex::parse(sec).expect("a flat index");
@@ -1898,9 +1898,9 @@ struct Regions {
 /// as it left it.
 #[cfg(target_os = "linux")]
 fn regions_of(seg: &Path) -> Regions {
-    let src = MmapBytes::open(seg).unwrap();
+    let src = unsafe { MmapBytes::open(seg) }.unwrap();
     let blob = Blob::open_with(
-        MmapBytes::open(seg).unwrap(),
+        unsafe { MmapBytes::open(seg) }.unwrap(),
         supdb::BlobOptions {
             verify_checksums: false,
             verify_index: false,
@@ -6191,7 +6191,7 @@ fn an_attached_form_file_is_warmed_once_per_process_unless_the_warm_is_off() {
     };
     let page = supdb::bytes::os_page_size();
     let resident = |p: &Path| -> (usize, usize) {
-        let m = MmapBytes::open(p).unwrap();
+        let m = unsafe { MmapBytes::open(p) }.unwrap();
         let len = m.len() as usize;
         let all = len.div_ceil(page);
         let share = m.resident_share(0, len).expect("the kernel says");
@@ -6857,7 +6857,7 @@ fn populations_of(dir: &Path) -> (u64, u64, u64) {
         let r = regions_of(&p);
         hash += r.hash.1 as u64;
         records += r.rec.1 as u64;
-        let blob = Blob::open(MmapBytes::open(&p).unwrap()).unwrap();
+        let blob = Blob::open(unsafe { MmapBytes::open(&p) }.unwrap()).unwrap();
         sections += blob.index_bytes() as u64;
     }
     (hash, records, sections)

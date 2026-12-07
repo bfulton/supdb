@@ -3563,7 +3563,7 @@ mod tests {
         }
         use crate::bytes::Bytes;
         let paged = crate::bytes::MmapBytes::paged(p.clone());
-        let mapped = crate::bytes::MmapBytes::open(&flat).unwrap();
+        let mapped = crate::bytes::MmapBytes::open_store(&flat).unwrap();
         let page = crate::bytes::os_page_size();
         for (off, n) in [(0, len), (page, 2 * page), (len / 2 + 7, 100), (len - 1, 1)] {
             assert_eq!(

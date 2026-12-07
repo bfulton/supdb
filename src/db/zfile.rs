@@ -11217,7 +11217,7 @@ mod tests {
             let dir = dir(name);
             let seg = dir.join("par-00000007-0000000000000099--.sup");
             write(&seg, &recs);
-            let blob = Blob::open(MmapBytes::open(&seg).unwrap()).unwrap();
+            let blob = Blob::open(MmapBytes::open_store(&seg).unwrap()).unwrap();
             Fixture {
                 out: dir.join(zpg_name(ID, END)),
                 dir,
@@ -14217,7 +14217,7 @@ mod tests {
         // a search would answer wrong from. The build fails, and the failure
         // leaves neither the form file nor its temp name.
         let fx = Fixture::new("order", suite(3000, 63), 256);
-        let map = MmapBytes::open(&fx.seg).unwrap();
+        let map = MmapBytes::open_store(&fx.seg).unwrap();
         let base = map.slice_at(0, 1).unwrap().as_ptr() as usize;
         let blob = Blob::open(map).unwrap();
         let (_, dir) = whole_records(&blob);
@@ -14273,7 +14273,7 @@ mod tests {
             let p = fx.dir.join(name);
             std::fs::copy(&fx.seg, &p).unwrap();
             evict(&p);
-            let m = MmapBytes::open(&p).unwrap();
+            let m = MmapBytes::open_store(&p).unwrap();
             let (res, all) = pages(&m);
             assert!(
                 res < all / 4,
@@ -14317,7 +14317,7 @@ mod tests {
         let n = 64usize;
         std::fs::write(&p, vec![7u8; n * ZPAGE]).unwrap();
         let file = super::super::vault::open(&p).unwrap();
-        let map = MmapBytes::open(&p).unwrap();
+        let map = MmapBytes::open_store(&p).unwrap();
         let base = map.addr();
         let mut pm = std::fs::File::open("/proc/self/pagemap").unwrap();
         let mut mapped = || -> Vec<bool> {
@@ -14359,7 +14359,7 @@ mod tests {
         };
         let page = crate::bytes::os_page_size();
         let pages = |p: &Path| {
-            let m = MmapBytes::open(p).unwrap();
+            let m = MmapBytes::open_store(p).unwrap();
             let len = m.len() as usize;
             let all = len.div_ceil(page);
             let share = m.resident_share(0, len).expect("the kernel says");
@@ -15115,7 +15115,7 @@ mod tests {
         // others: (resident, counted) over a run.
         let sampled = sample_pages(pages);
         let resident = |from: usize, n: usize| -> (usize, usize) {
-            let m = MmapBytes::open(&fx.out).unwrap();
+            let m = MmapBytes::open_store(&fx.out).unwrap();
             let (mut res, mut all) = (0, 0);
             for p in from..from + n {
                 if sampled.contains(&p) {
@@ -15291,7 +15291,7 @@ mod tests {
         // build crosses: a piece smaller than the file, a window smaller than
         // the records, a piece that is not a whole number of pages.
         let fx = Fixture::new("plans", suite(6000, 71), 256);
-        let map = MmapBytes::open(&fx.seg).unwrap();
+        let map = MmapBytes::open_store(&fx.seg).unwrap();
         let base = map.slice_at(0, 1).unwrap().as_ptr() as usize;
         let blob = Blob::open(map).unwrap();
         let (recs, dir) = whole_records(&blob);
@@ -16637,7 +16637,7 @@ mod tests {
     fn a_key_out_of_its_place_is_a_hole_at_its_rank() {
         let recs = stride_recs(600, 100, 0x58);
         let fx = Fixture::new("stride-out-of-place", recs, 1 << 16);
-        let map = MmapBytes::open(&fx.seg).unwrap();
+        let map = MmapBytes::open_store(&fx.seg).unwrap();
         let base = map.slice_at(0, 1).unwrap().as_ptr() as usize;
         let blob = Blob::open(map).unwrap();
         let (recs, dir) = whole_records(&blob);
@@ -16788,7 +16788,7 @@ mod tests {
     #[test]
     fn a_stride_file_is_the_same_bytes_whatever_the_piece_and_the_window() {
         let fx = Fixture::new("stride-plans", stride_recs(4000, 100, 0x5b), 1 << 16);
-        let map = MmapBytes::open(&fx.seg).unwrap();
+        let map = MmapBytes::open_store(&fx.seg).unwrap();
         let base = map.slice_at(0, 1).unwrap().as_ptr() as usize;
         let blob = Blob::open(map).unwrap();
         let (recs, dir) = whole_records(&blob);
@@ -16921,7 +16921,7 @@ mod tests {
         let v = recs[mid].1[0].clone();
         recs[mid].1.push(v);
         let fx = Fixture::new("stride-no-drop", recs, 1 << 16);
-        let map = MmapBytes::open(&fx.seg).unwrap();
+        let map = MmapBytes::open_store(&fx.seg).unwrap();
         let base = map.slice_at(0, 1).unwrap().as_ptr() as usize;
         let blob = Blob::open(map).unwrap();
         let (recs, dir) = whole_records(&blob);
@@ -18152,7 +18152,7 @@ mod tests {
     static HELD_MAPPING: std::sync::Mutex<Option<MmapBytes>> = std::sync::Mutex::new(None);
 
     fn hold_a_page_mapped(tmp: &Path) {
-        let map = MmapBytes::open(tmp).unwrap();
+        let map = MmapBytes::open_store(tmp).unwrap();
         std::hint::black_box(map.slice_at(ZPAGE as u64, 1).unwrap()[0]);
         *HELD_MAPPING.lock().unwrap() = Some(map);
     }
