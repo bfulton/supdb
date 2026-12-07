@@ -10126,30 +10126,42 @@ fn a_torn_second_seal_slot(tag: &str, base: Options) {
     os_round(&mut db, &mut model, "r0", 0, OS_KEYS);
     db.flush().unwrap();
     db.settle().unwrap();
-    // A seal in flight when the flush's own seal is handed: the drain
-    // lands both. Timing, so repeated until the tear was met.
-    let mut n = OS_KEYS;
-    let mut answers = Vec::new();
-    let mut torn = false;
-    for attempt in 0..20u32 {
-        os_round(&mut db, &mut model, &format!("a{attempt}"), n, OS_KEYS / 2);
-        n += OS_KEYS / 2;
-        db.seal().unwrap();
-        os_round(&mut db, &mut model, &format!("b{attempt}"), n, 100);
-        n += 100;
-        db.tear_next_slot_write();
-        answers.push(db.flush().err().map(|e| e.to_string()));
-        answers.push(db.settle().err().map(|e| e.to_string()));
-        torn = answers
+    // A seal in flight when the flush's own seal is handed, held there
+    // through the seam rather than met by timing: the segment work's poll
+    // lands no seal while the hold stands, and the drain's own join is
+    // not held, so the drain lands both. The first seal is waited for
+    // until a poll has met its readable phase under the hold, which is
+    // the shape a slow runner leaves: a seal finished before the flush.
+    // The round may reach `seal_bytes` and hand a seal of its own, which
+    // a writer's join (room for the next freeze) lands past the hold: it is
+    // landed before the hold, and the seal held is the one `seal` hands of
+    // a table a few more keys keep from reading empty.
+    let n = OS_KEYS;
+    os_round(&mut db, &mut model, "a", n, OS_KEYS / 2);
+    db.settle().unwrap();
+    os_round(&mut db, &mut model, "a2", n + OS_KEYS / 2, 100);
+    let polls = db.seal_waits().readable_held;
+    db.hold_readable_landing(true);
+    db.seal().unwrap();
+    assert!(db.in_flight().0, "{tag}: the seal held is in flight");
+    wait_for("the first seal's readable phase held", || {
+        db.seal_waits().readable_held > polls
+    });
+    os_round(&mut db, &mut model, "b", n + OS_KEYS / 2 + 100, 100);
+    db.tear_next_slot_write();
+    let answers = [
+        db.flush().err().map(|e| e.to_string()),
+        db.settle().err().map(|e| e.to_string()),
+    ];
+    db.hold_readable_landing(false);
+    // The tear fires only at a slot written while a drain's slot is owed
+    // its fdatasync, and a drain leaves one owed only at its own landing:
+    // a tear means the drain wrote two slots, one per seal.
+    assert!(
+        answers
             .iter()
             .flatten()
-            .any(|e| e.contains("a test tore this manifest slot write"));
-        if torn {
-            break;
-        }
-    }
-    assert!(
-        torn,
+            .any(|e| e.contains("a test tore this manifest slot write")),
         "{tag}: no drain landed a second seal over an owed slot; the case was not reached: \
          {answers:?}"
     );
