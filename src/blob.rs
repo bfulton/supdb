@@ -3960,6 +3960,51 @@ impl Blob<crate::bytes::MmapBytes> {
         Ok((blob, checks))
     }
 
+    /// Up to `max` pieces of the key section that `checks` has not
+    /// verified, each lent through the source (`check_as_read`), which
+    /// verifies a piece before it lends it: what a background verify does
+    /// so that a reader returns to the plain mapping without waiting for
+    /// reads to touch every piece. Where `ahead` says so, the span of the
+    /// pieces is asked of the kernel first (`WILLNEED`), and asked again
+    /// where its pages are not then resident, once. The pieces taken, the
+    /// bytes asked for, and the asks made.
+    #[doc(hidden)]
+    pub fn verify_key_pieces(
+        &self,
+        checks: &flatindex::PieceChecks,
+        max: usize,
+        ahead: bool,
+    ) -> (usize, u64, u32) {
+        let Index::Flat { key, idx } = &self.index else {
+            return (0, 0, 0);
+        };
+        let off = key.off();
+        let todo: Vec<(usize, usize)> = flatindex::pieces(idx.crc_off, idx.piece_shift, off)
+            .enumerate()
+            .filter(|(i, _)| !checks.is_verified(*i))
+            .take(max)
+            .map(|(_, r)| r)
+            .collect();
+        let (Some(&(a, _)), Some(&(_, b))) = (todo.first(), todo.last()) else {
+            return (0, 0, 0);
+        };
+        let (mut asked, mut asks) = (0u64, 0u32);
+        if ahead {
+            let (from, len) = (off + a as u64, b - a);
+            for _ in 0..2 {
+                if self.src.resident_share(from, len).unwrap_or(0.0) >= 1.0 {
+                    break;
+                }
+                asked += self.src.advise_willneed(from, len) as u64;
+                asks += 1;
+            }
+        }
+        for &(a, b) in &todo {
+            let _ = self.src.slice_at(off + a as u64, b - a);
+        }
+        (todo.len(), asked, asks)
+    }
+
     /// `open_checked_as_read` after the open, in place: a reader opened with
     /// its key section unverified has its source made the checked one and
     /// the pieces its open's parse read verified, where `opts` asks for

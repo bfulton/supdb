@@ -445,5 +445,9 @@ Blob::check_as_read	-	an opened segment's source made the checked one in place (
 Blob::open_checked_as_read	-	an open of a segment checked at a read's first touch (KeyCheck::AtFirstRead), once a segment's open, at no key, entry, block or step of an operation
 Db::level0_facts_walked	-	a test seam that counts the level-0 pieces an open walked for their facts, at no key, entry, block or step of an operation
 Db::segments_checked_as_read	-	a test seam that counts the segments whose open left their key sections' checks to their reads, read by tests/fuzz.rs under ZFUZZ_KEYCHECK, at no key, entry, block or step of an operation
+Blob::verify_key_pieces	-	the segment work's verify ahead of the reads under KeyCheck::AtFirstRead, a batch at a time off every read's path, at no key, entry, block or step of an operation
+Db::key_check_counts	-	a test seam that counts the segments returned to the plain mapping and the pieces verified ahead of the reads, at no key, entry, block or step of an operation
+Db::key_checks_routed	-	a test seam that says whether the store's handles still end their reads through the pieces' checks, at no key, entry, block or step of an operation
+Reader::reads_end_through_checks	-	a test seam that says whether a handle still ends its reads through the pieces' checks, at no key, entry, block or step of an operation
 Db::live_table_bytes	-	a probe's reading of the live table's bytes, at no key, entry, block or step of an operation
 Db::open_replayed	-	a probe's reading of what the open replayed, once an open

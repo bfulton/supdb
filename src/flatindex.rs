@@ -899,6 +899,13 @@ impl PieceChecks {
         }
     }
 
+    /// Whether piece `p` has been verified.
+    pub fn is_verified(&self, p: usize) -> bool {
+        self.bits
+            .get(p / 64)
+            .is_some_and(|w| w.load(std::sync::atomic::Ordering::Acquire) & (1u64 << (p % 64)) != 0)
+    }
+
     /// Pieces verified so far.
     pub fn verified(&self) -> u64 {
         self.done.load(std::sync::atomic::Ordering::Relaxed)

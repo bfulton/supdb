@@ -6420,6 +6420,198 @@ fn a_store_checked_at_first_read_refuses_an_open_whose_first_key_is_damaged() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// A store of a partition and level-0 pieces, closed: written under
+/// `AtFirstRead`, so that its pieces' indexes carry their facts, for the
+/// tests of a store reopened checked at first read.
+fn first_read_store(name: &str) -> (std::path::PathBuf, Options) {
+    let d = dir(name);
+    let o = Options {
+        key_check: supdb::KeyCheck::AtFirstRead,
+        compact: false,
+        ..common::options()
+    };
+    let mut db = Db::create(&d, o.clone()).unwrap();
+    for k in 0..3000u32 {
+        db.append(
+            format!("key-{k:05}").as_bytes(),
+            format!("value-{k:05}").as_bytes(),
+        );
+    }
+    db.commit().unwrap();
+    db.flush().unwrap();
+    for k in (0..3000u32).step_by(5) {
+        db.put(
+            format!("key-{k:05}").as_bytes(),
+            format!("again-{k:05}").as_bytes(),
+        );
+    }
+    db.commit().unwrap();
+    db.close().unwrap();
+    (d, o)
+}
+
+fn first_read_value(k: u32) -> Vec<u8> {
+    if k.is_multiple_of(5) {
+        format!("again-{k:05}").into_bytes()
+    } else {
+        format!("value-{k:05}").into_bytes()
+    }
+}
+
+/// Checked at first read (`KeyCheck::AtFirstRead`), a store's segments
+/// return to the plain mapping once every piece of each is verified: the
+/// segment work verifies the pieces no read touched (`Db::settle` waits for
+/// it), each segment is opened again on its file's mapping and published,
+/// and a handle -- the writer's and one claimed before the return alike --
+/// drops the route its reads ended through at its next read, so its reads
+/// are a store's that verified at its open. Every key reads as written
+/// before, during the checks and after.
+#[test]
+fn a_store_checked_at_first_read_returns_to_the_plain_mapping_once_verified() {
+    let (d, o) = first_read_store("first-read-return");
+    let db = Db::open(&d, o).unwrap();
+    let lazy = db.segments_checked_as_read();
+    assert!(lazy > 0, "segments left to their reads");
+    assert!(db.key_checks_routed() && db.reads_end_through_checks());
+    let h = db.reader().unwrap();
+    assert!(h.reads_end_through_checks(), "a handle claimed before it");
+    assert_eq!(read_vec(&db, b"key-00010"), vec![first_read_value(10)]);
+    let mut db = db;
+    db.settle().unwrap();
+    let [returned, verified, _] = db.key_check_counts();
+    assert_eq!(returned, lazy, "every segment returned");
+    assert!(
+        verified > 0,
+        "the segment work verified what no read touched"
+    );
+    assert_eq!(db.segments_checked_as_read(), 0);
+    assert!(!db.key_checks_routed(), "the store's route gone");
+    for k in 0..3000u32 {
+        let key = format!("key-{k:05}");
+        assert_eq!(read_vec(&db, key.as_bytes()), vec![first_read_value(k)]);
+        assert_eq!(read_vec(&h, key.as_bytes()), vec![first_read_value(k)]);
+    }
+    assert!(
+        !db.reads_end_through_checks(),
+        "the writer's reads are the plain path's"
+    );
+    assert!(!h.reads_end_through_checks(), "and the handle's");
+    drop(h);
+    db.close().unwrap();
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// A read in flight across a segment's return to the plain mapping answers
+/// as written: a handle scanning the whole store over and over on a thread
+/// of its own, its state pinned for each scan, while the writer's settle
+/// verifies the pieces and publishes the returned segments under it.
+#[test]
+fn a_read_across_the_return_to_the_plain_mapping_answers_as_written() {
+    let (d, o) = first_read_store("first-read-across");
+    let mut db = Db::open(&d, o).unwrap();
+    assert!(db.segments_checked_as_read() > 0);
+    let h = db.reader().unwrap();
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let scans = std::thread::scope(|sc| {
+        let stop2 = stop.clone();
+        let t = sc.spawn(move || {
+            let mut scans = 0u64;
+            while !stop2.load(std::sync::atomic::Ordering::Acquire) || scans < 2 {
+                let mut n = 0u32;
+                h.scan(
+                    b"",
+                    usize::MAX,
+                    kv(&mut |k, v| {
+                        assert_eq!(k, format!("key-{n:05}").as_bytes());
+                        assert_eq!(v, first_read_value(n).as_slice());
+                        n += 1;
+                    }),
+                )
+                .unwrap();
+                assert_eq!(n, 3000);
+                scans += 1;
+            }
+            scans
+        });
+        db.settle().unwrap();
+        stop.store(true, std::sync::atomic::Ordering::Release);
+        t.join().unwrap()
+    });
+    assert!(scans >= 2);
+    assert_eq!(
+        db.segments_checked_as_read(),
+        0,
+        "the return was made under the scans"
+    );
+    db.close().unwrap();
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// After its return to the plain mapping a segment's key section is read
+/// as a store that verified at its open reads it: a byte of a value held
+/// in a record, changed on the device after the pieces were verified, is
+/// read as the change, by the store opened at first read and by one
+/// opened checking at the open alike, and no check refuses it.
+#[test]
+fn damage_after_the_return_is_read_as_a_store_checked_at_its_open_reads_it() {
+    let (d, o) = first_read_store("first-read-after");
+    // The raw records read, as the damaged partition store reads them.
+    let o = Options {
+        zpages: supdb::ZPages::Off,
+        ..o
+    };
+    let mut lazy = Db::open(&d, o.clone()).unwrap();
+    lazy.settle().unwrap();
+    assert_eq!(lazy.segments_checked_as_read(), 0);
+    assert!(!lazy.key_checks_routed());
+    let at_open = d.with_extension("at-open");
+    let _ = std::fs::remove_dir_all(&at_open);
+    let _ = std::process::Command::new("cp")
+        .arg("-a")
+        .arg(&d)
+        .arg(&at_open)
+        .status();
+    let checked = Db::open(
+        &at_open,
+        Options {
+            key_check: supdb::KeyCheck::AtOpen,
+            ..o
+        },
+    )
+    .unwrap();
+    let damage = |dir: &std::path::Path| {
+        for n in common::store_names(dir) {
+            if !n.ends_with(".sup") {
+                continue;
+            }
+            let path = dir.join(&n);
+            let mut bytes = std::fs::read(&path).unwrap();
+            if let Some(at) = bytes.windows(11).position(|w| w == b"value-01001") {
+                bytes[at] = b'w';
+                // In place, as the device changes under a mapping.
+                use std::io::{Seek, Write};
+                let mut f = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+                f.seek(std::io::SeekFrom::Start(at as u64)).unwrap();
+                f.write_all(&bytes[at..at + 1]).unwrap();
+            }
+        }
+    };
+    damage(&d);
+    damage(&at_open);
+    let a = read_vec(&lazy, b"key-01001");
+    let b = read_vec(&checked, b"key-01001");
+    assert_eq!(a, b, "read as a store checked at its open reads it");
+    assert_eq!(
+        a,
+        vec![b"walue-01001".to_vec()],
+        "the change is what both read"
+    );
+    drop(checked);
+    lazy.close().unwrap();
+    let _ = std::fs::remove_dir_all(&d);
+    let _ = std::fs::remove_dir_all(&at_open);
+}
+
 /// A conditional write applies only where the key's newest value is the
 /// one expected (`Db::put_if`, `Db::delete_if`, and a transaction's): the
 /// writer's check reads its staged writes, a transaction's its own staged

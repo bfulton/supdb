@@ -8793,6 +8793,9 @@ struct KeySeq(u64);
 struct SegLazy {
     keys: Option<std::sync::Arc<crate::flatindex::PieceChecks>>,
     facts_walked: bool,
+    /// Set where its return to the plain mapping failed: kept, never
+    /// retried, the segment read through its checks for the open's life.
+    no_return: std::sync::atomic::AtomicBool,
 }
 
 struct Seg {
@@ -14592,6 +14595,7 @@ impl Seg {
             seg.lazy = Some(Box::new(SegLazy {
                 keys: None,
                 facts_walked: walked,
+                no_return: Default::default(),
             }));
             Ok(seg)
         };
@@ -14645,6 +14649,7 @@ impl Seg {
         seg.lazy = Some(Box::new(SegLazy {
             keys: checks,
             facts_walked: false,
+            no_return: Default::default(),
         }));
         Ok(seg)
     }
@@ -26772,13 +26777,20 @@ struct Shared {
     /// Ordered indexes the open rebuilt from their segments
     /// (`Seg::open_ord`); see `Db::ord_rebuilt`.
     ord_rebuilt: AtomicU64,
+    /// Under `KeyCheck::AtFirstRead`: the segments returned to the plain
+    /// mapping once every piece was verified, the pieces the segment work
+    /// verified ahead of the reads, and the kernel asks it made for them
+    /// (`Maint::key_check_step`, `Db::key_check_counts`).
+    key_returns: [AtomicU64; 3],
     /// The bits every handle's two bytes take at its constructor's end
     /// (`Reader::paged_bits`): `ATTN_PAGED` where the store is under a
     /// cipher (`pager`), and `ATTN_LAZY` where its open left pieces of its
     /// segments' key sections to their reads (`KeyCheck::AtFirstRead`),
     /// whose reads then end through the slow end that answers a piece's
-    /// failure. Fixed at the open, as both are.
-    attn_bits: u8,
+    /// failure. Set at the open; `ATTN_LAZY` goes once no segment's
+    /// pieces are left to its reads (`Maint::key_check_step`), and a
+    /// handle then drops it at its next slow end (`Reader::lazy_end`).
+    attn_bits: std::sync::atomic::AtomicU8,
     /// The partitions the open walked for a record with no value, the slot
     /// it took saying nothing of them (`MANIFEST_CLEAN`), and of those the
     /// ones that held one (`Seg::walk_bare`); see `Db::bare_walks`.
@@ -28444,7 +28456,10 @@ pub struct Reader {
     /// store under `Auto` where the controller runs, `ATTN_PAGED` for a
     /// handle of a store under a cipher. Zero for a read under `Off` or
     /// `Always` in the clear, which pays one load and a branch for it.
-    attn: u8,
+    /// A cell, since `ATTN_LAZY` goes once every segment's pieces are
+    /// verified (`Reader::lazy_end`), where the handle's reads return to
+    /// the code of a store that verified at its open.
+    attn: std::cell::Cell<u8>,
 }
 
 /// `Reader::attn`'s census bit, and `Reader::attn_open`'s open window.
@@ -28463,6 +28478,16 @@ const ATTN_COUNTING: u8 = 4;
 /// open verified every section, or that was created, has neither bit, and
 /// pays nothing for the check at first read.
 const ATTN_LAZY: u8 = 8;
+
+/// How long a turn of the segment work verifies pieces ahead of the reads
+/// (`Maint::key_check_step`), a batch of `KEY_CHECK_BATCH` at a time: short
+/// beside the landings the same thread serves, whose poll is a tenth of a
+/// millisecond while one is in flight.
+const KEY_CHECK_STEP: std::time::Duration = std::time::Duration::from_millis(20);
+
+/// The pieces of a batch of `Maint::key_check_step`'s: four mebibytes at
+/// 16 KiB a piece, one kernel ask.
+const KEY_CHECK_BATCH: usize = 256;
 
 /// `Reader::looks`: a handle whose fills look for no ask; the upkeep
 /// thread's understudy; the writer's own handle in a store under a
@@ -29519,12 +29544,13 @@ impl Entered<'_> {
     fn finish<T>(self, r: Result<T>) -> Result<T> {
         let rd = self.r;
         std::mem::forget(self);
-        let r =
-            if rd.attn != 0 && rd.attn_open.get() & (ATTN_COUNTING | ATTN_PAGED | ATTN_LAZY) != 0 {
-                rd.end_slow(r)
-            } else {
-                r
-            };
+        let r = if rd.attn.get() != 0
+            && rd.attn_open.get() & (ATTN_COUNTING | ATTN_PAGED | ATTN_LAZY) != 0
+        {
+            rd.end_slow(r)
+        } else {
+            r
+        };
         rd.leave_looked();
         r
     }
@@ -29748,7 +29774,7 @@ impl Reader {
         // (`end_slow`), at any depth, and nothing is written, or refused,
         // on the word of a key whose values did not read. Behind the
         // handle's byte, which a store in the clear has zero in.
-        let read = if self.attn & (ATTN_PAGED | ATTN_LAZY) != 0 {
+        let read = if self.attn.get() & (ATTN_PAGED | ATTN_LAZY) != 0 {
             self.end_slow(read)
         } else {
             read
@@ -31638,6 +31664,16 @@ fn settle_key<'a>(
 }
 
 impl Reader {
+    /// Whether this handle still ends its reads through the checks of the
+    /// pieces its store's open left to its reads (`ATTN_LAZY`); false once
+    /// it has read past their end (`Reader::lazy_end`).
+    #[doc(hidden)]
+    pub fn reads_end_through_checks(&self) -> bool {
+        self.attn.get() & ATTN_LAZY != 0
+    }
+}
+
+impl Reader {
     /// The state the writer last published. Valid for as long as the
     /// borrow of this handle: the writer frees a state only past every
     /// pinned reader, and never under its own handle.
@@ -31807,7 +31843,10 @@ impl Reader {
                 self.sweep_at_leave();
             }
         }
-        if census && self.attn != 0 && self.attn_open.get() & (ATTN_COUNTING | ATTN_PAGED) != 0 {
+        if census
+            && self.attn.get() != 0
+            && self.attn_open.get() & (ATTN_COUNTING | ATTN_PAGED) != 0
+        {
             self.leave_slow();
         }
         if let Some(slot) = self.slot {
@@ -31838,11 +31877,11 @@ impl Reader {
         {
             self.leave_slow();
         }
-        // A piece of a key section a read verified as it touched it, failed
-        // somewhere in the process: the answer is the damage where it is
-        // this store's (`KeyCheck::AtFirstRead`, `ATTN_LAZY`).
-        let r = if crate::blob::key_damage_seen() != 0 {
-            self.key_damage_answer(r)
+        // A handle of a store whose open left pieces of its key sections to
+        // its reads: the answer is the damage where a piece of this store's
+        // failed, and the bit goes once none is left (`lazy_end`).
+        let r = if self.attn.get() & ATTN_LAZY != 0 {
+            self.lazy_end(r)
         } else {
             r
         };
@@ -31860,7 +31899,7 @@ impl Reader {
     /// (`paged_begin`), which the slot's own word says.
     #[inline(never)]
     fn leave_slow(&self) {
-        if self.attn & ATTN_CENSUS != 0 && self.attn_open.get() & ATTN_COUNTING != 0 {
+        if self.attn.get() & ATTN_CENSUS != 0 && self.attn_open.get() & ATTN_COUNTING != 0 {
             self.zcensus_end();
         }
         if self.page_snap.get() {
@@ -31909,10 +31948,10 @@ impl Reader {
 
     /// A handle's two bytes with the cipher's bit, where its store is
     /// under one: at each constructor's end.
-    fn paged_bits(mut self) -> Reader {
-        let bits = self.shared.attn_bits;
+    fn paged_bits(self) -> Reader {
+        let bits = self.shared.attn_bits.load(AtomicOrdering::Relaxed);
         if bits != 0 {
-            self.attn |= bits;
+            self.attn.set(self.attn.get() | bits);
             self.attn_open.set(self.attn_open.get() | bits);
         }
         self
@@ -31922,7 +31961,7 @@ impl Reader {
     /// cipher its fills' looks are rests, and so are the understudy's,
     /// which is lent the same forms (`REST_HERE`).
     fn writer_rests(mut self) -> Reader {
-        if self.attn & ATTN_PAGED != 0 {
+        if self.attn.get() & ATTN_PAGED != 0 {
             self.looks = LOOKS_WRITER_RESTS;
             self.fs().abandoned.set(REST_HERE);
         }
@@ -31931,7 +31970,7 @@ impl Reader {
 
     /// The forms' word for no ask to give them up (`FormsState::abandoned`).
     fn not_asked(&self) -> u64 {
-        if self.attn & ATTN_PAGED != 0 {
+        if self.attn.get() & ATTN_PAGED != 0 {
             REST_HERE
         } else {
             u64::MAX
@@ -31944,7 +31983,7 @@ impl Reader {
     /// between two rests were sixty-four blocks' records the cache could
     /// not give back.
     fn look_mask(&self) -> usize {
-        if self.attn & ATTN_PAGED != 0 {
+        if self.attn.get() & ATTN_PAGED != 0 {
             0
         } else {
             63
@@ -31975,7 +32014,7 @@ impl Reader {
         // outermost read of a store under one, which a scan asks so as to
         // walk with rests where it is long. Behind the same two bytes, so
         // a store under none is asked nothing more than it was.
-        self.attn != 0
+        self.attn.get() != 0
             && (self.attn_open.get() != 0 || self.shared.zgate.load() != zselect::GATE_RAW)
             && self.begin_slow(scan)
     }
@@ -31990,7 +32029,7 @@ impl Reader {
         // but for a snapshot's handle or a cache far past its budget,
         // which two loads tell.
         let mut outer = false;
-        if self.attn & ATTN_PAGED != 0 {
+        if self.attn.get() & ATTN_PAGED != 0 {
             if self.depth.get() == 1 {
                 outer = true;
                 if let Some(p) = self.shared.pager.as_ref() {
@@ -32015,7 +32054,7 @@ impl Reader {
             // handle, or the gate away from raw. Called for every read, it
             // was twenty-three instructions a point read in memory, where
             // the controller is in FITS and the call returns at once.
-            if self.attn & ATTN_CENSUS != 0
+            if self.attn.get() & ATTN_CENSUS != 0
                 && (self.attn_open.get() & ATTN_OPEN != 0
                     || self.shared.zgate.load() != zselect::GATE_RAW)
             {
@@ -32023,7 +32062,7 @@ impl Reader {
             }
             return outer;
         }
-        if self.attn & ATTN_CENSUS != 0 {
+        if self.attn.get() & ATTN_CENSUS != 0 {
             self.zcensus_begin_slow(scan);
         }
         outer
@@ -32119,7 +32158,7 @@ impl Reader {
     #[inline]
     fn zcensus_slot(&self) -> Option<usize> {
         self.slot
-            .or(self.pin_slot.filter(|_| self.attn & ATTN_CENSUS != 0))
+            .or(self.pin_slot.filter(|_| self.attn.get() & ATTN_CENSUS != 0))
     }
 
     /// The thread's major faults, from the seam where a test injects them
@@ -32321,7 +32360,7 @@ impl Reader {
         // As the store's cache of plaintext is to see it (`Slot::page`):
         // holding nothing of any file until its next read. Not for a
         // snapshot taken inside a read, which is lent what that read is.
-        if self.attn & ATTN_PAGED != 0 && self.depth.get() == 0 {
+        if self.attn.get() & ATTN_PAGED != 0 && self.depth.get() == 0 {
             self.page_snap.set(true);
             self.shared.readers.page_idle(slot);
         }
@@ -32361,7 +32400,7 @@ impl Reader {
         self.held
             .store(std::ptr::null_mut(), AtomicOrdering::Relaxed);
         self.isolation.set(Isolation::Latest);
-        let snap = self.attn & ATTN_PAGED != 0 && self.page_snap.replace(false);
+        let snap = self.attn.get() & ATTN_PAGED != 0 && self.page_snap.replace(false);
         if snap && self.shared.readers.page_is_idle(slot) {
             // The count the idle took back, for the unpin to take.
             pager::debug_pinned(true);
@@ -34755,6 +34794,24 @@ impl Reader {
     /// too, until the store is opened again.
     #[cold]
     #[inline(never)]
+    fn lazy_end<T>(&self, r: Result<T>) -> Result<T> {
+        let r = if crate::blob::key_damage_seen() != 0 {
+            self.key_damage_answer(r)
+        } else {
+            r
+        };
+        // Every segment's pieces verified and its reader returned to the
+        // plain mapping: this handle's reads are a store's that verified
+        // at its open from here on.
+        if self.shared.attn_bits.load(AtomicOrdering::Acquire) & ATTN_LAZY == 0 && r.is_ok() {
+            self.attn.set(self.attn.get() & !ATTN_LAZY);
+            self.attn_open.set(self.attn_open.get() & !ATTN_LAZY);
+        }
+        r
+    }
+
+    #[cold]
+    #[inline(never)]
     fn key_damage_answer<T>(&self, r: Result<T>) -> Result<T> {
         for seg in self.state().segs.iter() {
             let lazy = seg.lazy.as_deref();
@@ -34797,12 +34854,14 @@ impl Reader {
         if !PAGED {
             self.advise(true);
             self.note_read(false);
-            if self.attn != 0
+            if self.attn.get() != 0
                 && (self.attn_open.get() != 0 || self.shared.zgate.load() != zselect::GATE_RAW)
             {
                 // SAFETY: a read of a field of `self`, which is borrowed;
                 // volatile only so that it is a load of its own (above).
-                if unsafe { std::ptr::read_volatile(&self.attn) } & (ATTN_PAGED | ATTN_LAZY) != 0 {
+                if unsafe { std::ptr::read_volatile(self.attn.as_ptr()) } & (ATTN_PAGED | ATTN_LAZY)
+                    != 0
+                {
                     return self.read_all_paged(key, f);
                 }
                 self.begin_slow(false);
@@ -44530,7 +44589,12 @@ impl Db {
             fill_owed_due: AtomicU64::new(0),
             ahead_cold: AtomicU64::new(0),
             ord_rebuilt: AtomicU64::new(0),
-            attn_bits: if held.is_some() { ATTN_PAGED } else { 0 },
+            key_returns: Default::default(),
+            attn_bits: std::sync::atomic::AtomicU8::new(if held.is_some() {
+                ATTN_PAGED
+            } else {
+                0
+            }),
             bare_walks: [AtomicU64::new(0), AtomicU64::new(0)],
             as_older: std::sync::atomic::AtomicBool::new(false),
             cond_hold: std::sync::atomic::AtomicU8::new(0),
@@ -44738,9 +44802,9 @@ impl Db {
             zmemo: opts.handle_memo(),
             zwin: std::cell::Cell::new(ZWindow::closed()),
             attn_open: std::cell::Cell::new(0),
-            attn: u8::from(
+            attn: std::cell::Cell::new(u8::from(
                 opts.zpages_writer_census && opts.zpages == ZPages::Auto && !z_auto_inert(&opts),
-            ),
+            )),
             slot: None,
             pin_slot,
             depth: std::cell::Cell::new(0),
@@ -46003,8 +46067,10 @@ impl Db {
             fill_owed_due: AtomicU64::new(0),
             ahead_cold: AtomicU64::new(0),
             ord_rebuilt: AtomicU64::new(ord_rebuilt),
-            attn_bits: if held.is_some() { ATTN_PAGED } else { 0 }
-                | if lazy_keys { ATTN_LAZY } else { 0 },
+            key_returns: Default::default(),
+            attn_bits: std::sync::atomic::AtomicU8::new(
+                if held.is_some() { ATTN_PAGED } else { 0 } | if lazy_keys { ATTN_LAZY } else { 0 },
+            ),
             bare_walks: [AtomicU64::new(bare_walked), AtomicU64::new(bare_found)],
             as_older: std::sync::atomic::AtomicBool::new(false),
             cond_hold: std::sync::atomic::AtomicU8::new(0),
@@ -46212,9 +46278,9 @@ impl Db {
             zmemo: opts.handle_memo(),
             zwin: std::cell::Cell::new(ZWindow::closed()),
             attn_open: std::cell::Cell::new(0),
-            attn: u8::from(
+            attn: std::cell::Cell::new(u8::from(
                 opts.zpages_writer_census && opts.zpages == ZPages::Auto && !z_auto_inert(&opts),
-            ),
+            )),
             slot: None,
             pin_slot,
             depth: std::cell::Cell::new(0),
@@ -51604,7 +51670,7 @@ impl Reader {
             zmemo: self.opts.handle_memo(),
             zwin: std::cell::Cell::new(ZWindow::closed()),
             attn_open: std::cell::Cell::new(0),
-            attn: 0,
+            attn: std::cell::Cell::new(0),
             slot: None,
             pin_slot,
             depth: std::cell::Cell::new(0),
@@ -51661,7 +51727,7 @@ impl Reader {
                 zmemo: self.opts.handle_memo(),
                 zwin: std::cell::Cell::new(ZWindow::closed()),
                 attn_open: std::cell::Cell::new(0),
-                attn: 0,
+                attn: std::cell::Cell::new(0),
                 slot: Some(slot),
                 pin_slot: None,
                 depth: std::cell::Cell::new(0),
@@ -51744,9 +51810,9 @@ impl Reader {
             zmemo: self.opts.handle_memo(),
             zwin: std::cell::Cell::new(ZWindow::closed()),
             attn_open: std::cell::Cell::new(0),
-            attn: u8::from(
+            attn: std::cell::Cell::new(u8::from(
                 counted && self.opts.zpages == ZPages::Auto && !z_auto_inert(&self.opts),
-            ),
+            )),
             slot: Some(slot),
             pin_slot: None,
             depth: std::cell::Cell::new(0),
@@ -52054,7 +52120,7 @@ impl Reader {
         // The builder's word (`AHEAD_STOP`): to go on, or, under a cipher,
         // to rest at each block.
         let stop = std::sync::Arc::new(std::sync::atomic::AtomicU8::new(
-            if self.attn & ATTN_PAGED != 0 {
+            if self.attn.get() & ATTN_PAGED != 0 {
                 AHEAD_REST
             } else {
                 0
@@ -55856,7 +55922,7 @@ impl Reader {
             zmemo: self.opts.handle_memo(),
             zwin: std::cell::Cell::new(ZWindow::closed()),
             attn_open: std::cell::Cell::new(0),
-            attn: 0,
+            attn: std::cell::Cell::new(0),
             slot: None,
             // A slot of its own for the passes, which pin it as the
             // writer's operations pin the writer's.
@@ -56721,6 +56787,22 @@ impl Db {
             .iter()
             .filter(|s| s.lazy.as_ref().is_some_and(|l| l.keys.is_some()))
             .count() as u64
+    }
+
+    /// Under `KeyCheck::AtFirstRead`: the segments returned to the plain
+    /// mapping, the pieces the segment work verified ahead of the reads,
+    /// and the kernel asks it made for them (`Maint::key_check_step`).
+    #[doc(hidden)]
+    pub fn key_check_counts(&self) -> [u64; 3] {
+        let c = &self.shared.key_returns;
+        [0, 1, 2].map(|i| c[i].load(AtomicOrdering::Relaxed))
+    }
+
+    /// Whether this store's handles still end their reads through the
+    /// checks of pieces left to them (`ATTN_LAZY`).
+    #[doc(hidden)]
+    pub fn key_checks_routed(&self) -> bool {
+        self.shared.attn_bits.load(AtomicOrdering::Acquire) & ATTN_LAZY != 0
     }
 
     /// Ordered indexes this open found missing, torn or describing another
@@ -60788,6 +60870,7 @@ impl Maint {
             self.idle_plan();
             self.shape_if_read(false);
             self.z_step();
+            self.key_check_step(KEY_CHECK_STEP);
             self.one_look(false);
             self.short_look();
             self.sweep_spares();
@@ -60865,6 +60948,10 @@ impl Maint {
             MaintAsk::Settle => {
                 self.join_seal(false)?;
                 self.join_compact()?;
+                // Every piece the open left to the reads verified, and the
+                // segments returned to the plain mapping
+                // (`KeyCheck::AtFirstRead`), while a turn makes progress.
+                while self.key_check_step(KEY_CHECK_STEP) {}
                 z_finish_wait(&self.shared);
                 self.z_rewarm_join();
                 self.z_join_asks();
@@ -63569,6 +63656,119 @@ impl Maint {
     /// its backoff has passed, the rebuild of a form file a check took out
     /// of service; the loop's own turns build only for partitions with
     /// none, and only under `Options::zpages_eager`.
+    /// Under `KeyCheck::AtFirstRead`, a turn of the segment work's: up to
+    /// `budget` pieces no read has touched verified, on the segments in
+    /// order (`Blob::verify_key_pieces`), the kernel asked for their span
+    /// first where the store fits in memory (`Shared::raw_ahead`); then
+    /// every segment whose pieces are all verified opened again on the
+    /// plain mapping and published, the old state freed past every pin as
+    /// any other (`publish_segs`), so that its reads take the code of a
+    /// store that verified at its open. A segment with a piece that failed
+    /// stays on its checks, which answer the damage. Once none is left,
+    /// the store's handles drop `ATTN_LAZY` (`Reader::lazy_end`). Whether
+    /// the turn verified or returned anything.
+    fn key_check_step(&mut self, budget: std::time::Duration) -> bool {
+        if self.shared.attn_bits.load(AtomicOrdering::Acquire) & ATTN_LAZY == 0 {
+            return false;
+        }
+        let ahead = self.shared.raw_ahead.load(AtomicOrdering::Relaxed);
+        let until = std::time::Instant::now() + budget;
+        let mut verified = 0u64;
+        let (ready, left) = {
+            let _op = self.op();
+            let (mut ready, mut left) = (Vec::new(), false);
+            for (si, seg) in self.segs().iter().enumerate() {
+                let Some(lazy) = seg.lazy.as_deref() else {
+                    continue;
+                };
+                let Some(checks) = lazy.keys.as_ref() else {
+                    continue;
+                };
+                if checks.failed().is_some() || lazy.no_return.load(AtomicOrdering::Relaxed) {
+                    left = true;
+                    continue;
+                }
+                while !checks.all()
+                    && checks.failed().is_none()
+                    && std::time::Instant::now() < until
+                {
+                    let (n, _, asks) = seg.blob.0.verify_key_pieces(checks, KEY_CHECK_BATCH, ahead);
+                    let c = &self.shared.key_returns;
+                    c[1].fetch_add(n as u64, AtomicOrdering::Relaxed);
+                    c[2].fetch_add(u64::from(asks), AtomicOrdering::Relaxed);
+                    verified += n as u64;
+                    if n == 0 {
+                        break;
+                    }
+                }
+                if checks.all() && checks.failed().is_none() {
+                    ready.push(si);
+                } else {
+                    left = true;
+                }
+            }
+            (ready, left)
+        };
+        let returned = !ready.is_empty() && self.key_check_return(&ready);
+        if !left && ready.is_empty() {
+            self.shared
+                .attn_bits
+                .fetch_and(!ATTN_LAZY, AtomicOrdering::AcqRel);
+        }
+        verified > 0 || returned
+    }
+
+    /// The segments at `ready`, every piece of each verified, opened again
+    /// on the plain mapping with what their open found (the Bloom and the
+    /// tombstone flags, a partition's record with no value) and published
+    /// in their places. A segment whose open fails keeps its checks for
+    /// the open's life (`SegLazy::no_return`).
+    fn key_check_return(&mut self, ready: &[usize]) -> bool {
+        let mut segs = {
+            let _op = self.op();
+            self.segs().to_vec()
+        };
+        let mut returned = 0u64;
+        for &si in ready {
+            let old = &segs[si];
+            let facts = old.bloom.clone().map(|b| {
+                (
+                    b,
+                    Tombs {
+                        any: old.tombs,
+                        bare: old.bare,
+                    },
+                )
+            });
+            match Seg::open_landed(
+                &self.dir,
+                &old.name,
+                self.advice_random(),
+                self.opts.read_advice != ReadAdvice::Normal,
+                self.opts.segment.checksums,
+                facts,
+            ) {
+                Ok(mut seg) => {
+                    seg.bare = old.bare;
+                    seg.ord_rebuilt = old.ord_rebuilt;
+                    segs[si] = std::sync::Arc::new(seg);
+                    returned += 1;
+                }
+                Err(_) => {
+                    if let Some(l) = old.lazy.as_deref() {
+                        l.no_return.store(true, AtomicOrdering::Relaxed);
+                    }
+                }
+            }
+        }
+        if returned == 0 || self.rank_before_publish(&segs).is_err() {
+            return false;
+        }
+        self.publish_segs(segs);
+        self.shared.key_returns[0].fetch_add(returned, AtomicOrdering::Relaxed);
+        true
+    }
+
     fn z_step(&mut self) {
         self.z_heads_look();
         if self.z_auto {
@@ -69872,7 +70072,7 @@ mod cipher_looks {
             db.settle().unwrap();
             let h = db.reader().unwrap();
             assert_ne!(
-                h.attn & ATTN_CENSUS,
+                h.attn.get() & ATTN_CENSUS,
                 0,
                 "paged {paged}: the handle is counted"
             );
