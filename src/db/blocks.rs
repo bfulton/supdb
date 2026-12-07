@@ -832,6 +832,11 @@ pub(crate) struct BigVec<T: Copy> {
     bytes: usize,
     mapped: bool,
     site: Site,
+    /// The buffer `map` points at is the allocator's after all: a growth
+    /// the kernel refused moved the values there (`grow_map`), and the
+    /// vector goes on through the same pointer, freed as a `Vec` at its
+    /// drop.
+    on_heap: bool,
 }
 
 // SAFETY: a `BigVec` owns its buffer of plain values, as a `Vec` does.
@@ -855,6 +860,7 @@ impl<T: Copy> BigVec<T> {
             bytes: 0,
             mapped: maps.into() != Maps::Heap,
             site,
+            on_heap: false,
         }
     }
 
@@ -881,7 +887,7 @@ impl<T: Copy> BigVec<T> {
     /// Whether the buffer is a mapping as it stands.
     #[cfg(test)]
     pub(crate) fn is_mapped(&self) -> bool {
-        !self.map.is_null()
+        !self.map.is_null() && !self.on_heap
     }
 
     /// The allocator's buffer left for a mapping of `cap` values, where
@@ -936,24 +942,30 @@ impl<T: Copy> BigVec<T> {
     }
 
     /// The mapping grown to hold at least `want` values, and at least
-    /// twice what it held, so pushes are amortised as a `Vec`'s are:
-    /// whether the values are in a mapping still. Where the kernel refuses
-    /// the growth, the values move to the allocator's buffer of that size
-    /// and the mapping is given back (`fell_back`): a job's array is a
-    /// mapping to give its pages back at its drop, never to be had at
-    /// all, so a refusal costs the job the copy and the store nothing.
+    /// twice what it held, so pushes are amortised as a `Vec`'s are. Where
+    /// the kernel refuses the growth, the values move to a buffer of the
+    /// allocator's of that size and the mapping is given back
+    /// (`leave_for_heap`): a job's array is a mapping to give its pages
+    /// back at its drop, never to be had at all, so a refusal costs the job
+    /// a copy and the store nothing. glibc's allocator takes its large
+    /// chunks from `brk` where `mmap` is refused, so the heap can answer
+    /// where the mapping could not; a null there is the `Vec`'s own abort,
+    /// as for any `Vec` of the library's.
     #[cold]
-    fn grow_map(&mut self, want: usize) -> bool {
+    fn grow_map(&mut self, want: usize) {
         let size = std::mem::size_of::<T>();
         let cap = want.max(self.cap.saturating_mul(2));
+        if self.on_heap {
+            return self.grow_heap(cap);
+        }
         let bytes = cap.checked_mul(size).expect("BigVec: capacity overflow");
-        // SAFETY: the mapping is `self.bytes` bytes from `alloc` or
-        // `regrow`, mapped, its first `self.len` values
-        // written, and `self.map` is replaced below; where the growth is
-        // refused it is left as it was.
         let grown = if job_map_refused() {
             Err(injected())
         } else {
+            // SAFETY: the mapping is `self.bytes` bytes from `alloc` or
+            // `regrow`, mapped, its first `self.len` values written, and
+            // `self.map` is replaced below; where the growth is refused it
+            // is left as it was.
             unsafe {
                 regrow(
                     self.map as *mut u8,
@@ -964,24 +976,47 @@ impl<T: Copy> BigVec<T> {
                 )
             }
         };
-        let Ok(p) = grown else {
-            let mut heap = Vec::with_capacity(cap);
-            heap.extend_from_slice(&self[..]);
-            // SAFETY: the mapping is `self.bytes` bytes from `alloc` or
-            // `regrow`, mapped, and its values are copied out above.
-            unsafe { free(self.map as *mut u8, self.bytes, true) };
-            self.heap = heap;
-            self.map = std::ptr::null_mut();
-            self.len = 0;
-            self.cap = 0;
-            self.bytes = 0;
-            self.fell_back();
-            return false;
-        };
-        self.map = p as *mut T;
-        self.cap = cap;
-        self.bytes = bytes;
-        true
+        match grown {
+            Ok(p) => {
+                self.map = p as *mut T;
+                self.cap = cap;
+                self.bytes = bytes;
+            }
+            Err(_) => self.leave_for_heap(cap),
+        }
+    }
+
+    /// The values moved out of the mapping into a buffer of the
+    /// allocator's of `cap` values, the mapping given back, and the vector
+    /// on through the buffer (`on_heap`).
+    #[cold]
+    #[inline(never)]
+    fn leave_for_heap(&mut self, cap: usize) {
+        let mut heap: Vec<T> = Vec::with_capacity(cap);
+        heap.extend_from_slice(&self[..]);
+        // SAFETY: the mapping is `self.bytes` bytes from `alloc` or
+        // `regrow`, mapped, and its values are copied out above.
+        unsafe { free(self.map as *mut u8, self.bytes, true) };
+        let mut heap = std::mem::ManuallyDrop::new(heap);
+        self.map = heap.as_mut_ptr();
+        self.cap = heap.capacity();
+        self.bytes = 0;
+        self.on_heap = true;
+        self.fell_back();
+    }
+
+    /// The allocator's buffer `on_heap` names, grown to `cap` values.
+    #[cold]
+    #[inline(never)]
+    fn grow_heap(&mut self, cap: usize) {
+        // SAFETY: `map` is a `Vec`'s buffer of `self.cap` values, the
+        // first `self.len` written (`leave_for_heap`), given up here and
+        // taken back below.
+        let mut heap = unsafe { Vec::from_raw_parts(self.map, self.len, self.cap) };
+        heap.reserve_exact(cap - self.len);
+        let mut heap = std::mem::ManuallyDrop::new(heap);
+        self.map = heap.as_mut_ptr();
+        self.cap = heap.capacity();
     }
 
     /// A mapping refused: the vector is the allocator's from here, and the
@@ -1005,8 +1040,8 @@ impl<T: Copy> BigVec<T> {
             .len
             .checked_add(more)
             .expect("BigVec: capacity overflow");
-        if want > self.cap && !self.grow_map(want) {
-            self.heap.reserve(more);
+        if want > self.cap {
+            self.grow_map(want);
         }
     }
 
@@ -1019,9 +1054,8 @@ impl<T: Copy> BigVec<T> {
                 return;
             }
         }
-        if self.len == self.cap && !self.grow_map(self.len + 1) {
-            self.heap.push(v);
-            return;
+        if self.len == self.cap {
+            self.grow_map(self.len + 1);
         }
         // SAFETY: `self.len < self.cap`, inside the mapping.
         unsafe { self.map.add(self.len).write(v) };
@@ -1037,9 +1071,8 @@ impl<T: Copy> BigVec<T> {
                 return;
             }
         }
-        if self.cap - self.len < s.len() && !self.grow_map(self.len + s.len()) {
-            self.heap.extend_from_slice(s);
-            return;
+        if self.cap - self.len < s.len() {
+            self.grow_map(self.len + s.len());
         }
         // SAFETY: room for `s.len()` values past the length, and `s`
         // borrows nothing of this buffer mutably.
@@ -1057,9 +1090,8 @@ impl<T: Copy> BigVec<T> {
             }
         }
         if n > self.len {
-            if n > self.cap && !self.grow_map(n) {
-                self.heap.resize(n, v);
-                return;
+            if n > self.cap {
+                self.grow_map(n);
             }
             for i in self.len..n {
                 // SAFETY: `i < n <= self.cap`.
@@ -1102,6 +1134,12 @@ impl<T: Copy> std::ops::DerefMut for BigVec<T> {
 impl<T: Copy> Drop for BigVec<T> {
     fn drop(&mut self) {
         if !self.map.is_null() {
+            if self.on_heap {
+                // SAFETY: a `Vec`'s buffer of `self.cap` values, the first
+                // `self.len` written (`leave_for_heap`), dropped once.
+                drop(unsafe { Vec::from_raw_parts(self.map, self.len, self.cap) });
+                return;
+            }
             // SAFETY: the mapping is `self.bytes` bytes from `alloc` or
             // `regrow`, mapped, and nothing reads it after.
             unsafe { free(self.map as *mut u8, self.bytes, true) }
@@ -1607,7 +1645,7 @@ mod tests {
         assert!(w.is_mapped(), "the premise, a mapping");
         w.extend_from_slice(&[5, 6, 7]);
         REFUSE_JOB_MAPS.with(|c| c.set(1));
-        assert!(!w.grow_map(2 * w.cap), "refused");
+        w.grow_map(2 * w.cap);
         assert!(
             !w.is_mapped() && w[..] == [5, 6, 7],
             "its values on the heap"
