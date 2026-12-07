@@ -24494,6 +24494,32 @@ impl MergeSteps {
     }
 }
 
+/// `SUPDB_IDLE_SLEEP=off`, read once: a store's threads never sleep without
+/// a deadline (`Maint::fall_asleep`, the upkeep thread's `LEND_ASLEEP`) and
+/// poll at their floors as they did before they slept. For the instruction
+/// count (scripts/cost.sh), whose probes count one tree twice and hold it
+/// to no move: a sleep, and the read or commit that wakes it, land inside a
+/// probe's toggle or outside it by the wall clock against valgrind's.
+fn idle_sleep_off() -> bool {
+    static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *OFF.get_or_init(|| std::env::var_os("SUPDB_IDLE_SLEEP").is_some_and(|v| v == "off"))
+}
+
+/// The sleeps of every store's threads in this process, the segment work's
+/// and the upkeep thread's (`idle_process_counts`).
+static IDLE_PROCESS_SLEEPS: AtomicU64 = AtomicU64::new(0);
+
+/// A test's: whether this process reads `SUPDB_IDLE_SLEEP=off`, and how
+/// many times any store's threads fell asleep in it -- what a store's close
+/// prints under the switch (`supdb-idle`, read by scripts/cost.sh).
+#[doc(hidden)]
+pub fn idle_process_counts() -> (bool, u64) {
+    (
+        idle_sleep_off(),
+        IDLE_PROCESS_SLEEPS.load(AtomicOrdering::Relaxed),
+    )
+}
+
 /// `SUPDB_DRAIN_STEPS`, read once: the segment writer's finish prints
 /// its own steps under it (`finishsteps`).
 fn finish_steps_on() -> bool {
@@ -56630,6 +56656,7 @@ impl Reader {
                 if cap == UPKEEP_POLL_MAX
                     && idle == UPKEEP_POLL_MAX
                     && last_pass.elapsed() >= UPKEEP_IDLE_AFTER
+                    && !idle_sleep_off()
                 {
                     let s = lend.state.load(AtomicOrdering::Acquire);
                     asleep = s & (LEND_POSTED | LEND_BUSY | LEND_WANT | LEND_ASLEEP) == 0
@@ -56648,6 +56675,7 @@ impl Reader {
                 // their word, which the loop's top reads.
                 let wait = if asleep {
                     lend.sleeps.fetch_add(1, AtomicOrdering::Relaxed);
+                    IDLE_PROCESS_SLEEPS.fetch_add(1, AtomicOrdering::Relaxed);
                     IDLE_FOREVER
                 } else {
                     idle.min(cap)
@@ -61800,7 +61828,7 @@ impl Maint {
             return;
         }
         self.quiet_looks += 1;
-        if self.quiet_looks < 2 {
+        if self.quiet_looks < 2 || idle_sleep_off() {
             return;
         }
         let Some(d) = self.fall_asleep() else {
@@ -61844,6 +61872,7 @@ impl Maint {
         } else {
             &self.shared.idle.sleeps
         });
+        IdleCounts::add(&IDLE_PROCESS_SLEEPS);
         std::thread::park_timeout(d);
         self.awake(true);
     }
@@ -70137,6 +70166,16 @@ impl Drop for Db {
         // The guards of this store's names are its files' now: the next
         // open finds them beside their files and keeps them again.
         vault::forget_guards(&self.dir);
+        // Under `SUPDB_IDLE_SLEEP=off`, the process's sleeps said at each
+        // close, so that a count taken under the switch says so by count
+        // (scripts/cost.sh); the probes are the base's and the head's
+        // alike, and only an engine that knows the switch prints this.
+        if idle_sleep_off() {
+            eprintln!(
+                "supdb-idle off=1 sleeps={}",
+                IDLE_PROCESS_SLEEPS.load(AtomicOrdering::Relaxed)
+            );
+        }
     }
 }
 
