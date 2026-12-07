@@ -22,38 +22,14 @@
 //! the relaxed accesses around it, which the memory model does not give.
 
 #[cfg(not(loom))]
-pub(crate) use self::plain::Landing;
-#[cfg(not(loom))]
 pub(crate) use std::hint::spin_loop;
 #[cfg(not(loom))]
 pub(crate) use std::sync::atomic::{fence, AtomicBool, AtomicPtr, AtomicU64, AtomicUsize};
 
 #[cfg(loom)]
 pub(crate) use self::model::{
-    fence, spin_loop, AtomicBool, AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Landing,
+    fence, spin_loop, AtomicBool, AtomicPtr, AtomicU32, AtomicU64, AtomicUsize,
 };
-
-#[cfg(not(loom))]
-mod plain {
-    /// Where a barrier on every thread lands on a thread
-    /// (`Readers::quiet_barrier`): the kernel's to arrange, and nothing here.
-    pub(crate) struct Landing;
-
-    impl Landing {
-        pub(crate) fn new(_threads: usize) -> Landing {
-            Landing
-        }
-
-        #[inline(always)]
-        pub(crate) fn rendezvous(&self) {}
-    }
-}
-
-/// Whether this is the model checker's build, for the one step it models
-/// by other means than the engine takes (`Readers::quiet_barrier`: a barrier
-/// on every thread, which loom has not, is a meeting with each of the
-/// model's threads there, `Landing`).
-pub(crate) const MODEL: bool = cfg!(loom);
 
 /// A word a shared table's stripe is: the generic protocol's view of an
 /// `AtomicU32`, so that the stripe's code runs over the table's own words
@@ -101,35 +77,6 @@ mod model {
 
     pub(crate) fn fence(order: Ordering) {
         loom::sync::atomic::fence(order)
-    }
-
-    /// A barrier on every thread (`membarrier`) as the model sees one: the
-    /// caller meets each other thread at a point between two of its steps
-    /// (`hold`, which a model's thread takes around each step the barrier
-    /// may not land inside), and what either did before the meeting is
-    /// seen by what the other does after it -- the barrier's promise.
-    /// A thread's meeting point is its own, so that two threads' steps
-    /// order nothing between them.
-    pub(crate) struct Landing(Vec<loom::sync::Mutex<()>>);
-
-    impl Landing {
-        pub(crate) fn new(threads: usize) -> Landing {
-            Landing((0..threads).map(|_| loom::sync::Mutex::new(())).collect())
-        }
-
-        /// The barrier reaching every thread in turn: once each is between
-        /// steps.
-        pub(crate) fn rendezvous(&self) {
-            for m in &self.0 {
-                drop(m.lock().unwrap());
-            }
-        }
-
-        /// A step of the thread on slot `at` that no barrier lands inside.
-        #[allow(dead_code)]
-        pub(crate) fn hold(&self, at: usize) -> loom::sync::MutexGuard<'_, ()> {
-            self.0[at].lock().unwrap()
-        }
     }
 
     /// A spin's turn, which under the model lets the other threads run.

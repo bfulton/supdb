@@ -16828,16 +16828,6 @@ pub(crate) struct Readers {
     /// Whether the sweep fences for the pins, see above: asked for and
     /// `membarrier` registered for this process at the table's making.
     asym: bool,
-    /// Whether this process is registered for `membarrier`, which a thread
-    /// about to go quiet issues before its last sweep (`quiet_barrier`),
-    /// whatever `asym` says.
-    barrier: bool,
-    /// A test's refusal of that barrier (`Reader::refuse_quiet_barrier`), as
-    /// a kernel without `membarrier` refuses it.
-    refused: std::sync::atomic::AtomicBool,
-    /// Where that barrier lands on a thread: nothing here, a meeting with
-    /// each of a model's threads under the model checker (`crate::sync`).
-    landing: crate::sync::Landing,
     /// Barriers issued, for the suite: each is a system call and an
     /// interrupt of every core a thread of the process is on.
     barriers: AtomicU64,
@@ -17135,21 +17125,6 @@ const _: () = assert!(std::mem::align_of::<Slot>() >= 128 && std::mem::size_of::
 
 const READER_SLOTS: usize = 256;
 
-/// The ordering of an unpin and of a leave's read of a retire list's
-/// length (`Readers::unpin`): a release and a relaxed load where a thread
-/// going quiet can issue a barrier on every thread (Linux), sequentially
-/// consistent elsewhere.
-const PIN_GIVEN_BACK: AtomicOrdering = if cfg!(target_os = "linux") {
-    AtomicOrdering::Release
-} else {
-    AtomicOrdering::SeqCst
-};
-const LEN_AT_LEAVE: AtomicOrdering = if cfg!(target_os = "linux") {
-    AtomicOrdering::Relaxed
-} else {
-    AtomicOrdering::SeqCst
-};
-
 /// Slots the engine keeps for itself ahead of the callers' 256: the
 /// writer's, which its operations pin, the upkeep thread's, which its
 /// passes pin, the segment work's (`Maint`), the seal threads', which
@@ -17174,16 +17149,10 @@ impl Readers {
     /// `new` with `slots` slots: the engine's and the callers', or a
     /// model's few (`loom_models`), whose sweeps walk every slot.
     fn with_slots(asym: bool, slots: usize) -> Readers {
-        // Registered once a store, the asymmetric pins or not: the thread
-        // that goes quiet issues the barrier too (`quiet_barrier`).
-        let barrier = register_membarrier();
         Readers {
             epoch: crate::sync::AtomicU64::new(1),
             slots: (0..slots).map(|_| Slot::new()).collect(),
-            asym: asym && barrier,
-            barrier,
-            refused: std::sync::atomic::AtomicBool::new(false),
-            landing: crate::sync::Landing::new(slots),
+            asym: asym && register_membarrier(),
             barriers: AtomicU64::new(0),
             block_slot: crate::sync::AtomicUsize::new(usize::MAX),
             block_epoch: crate::sync::AtomicU64::new(0),
@@ -17433,50 +17402,42 @@ impl Readers {
     }
 
     /// Release suffices: a sweep's `oldest_pinned` wants the unpin to
-    /// come after the reads it ends, and nothing here waits on it.
-    ///
-    /// The unpin and the retire lists' gate a leave reads after it
-    /// (`RetireList::len`) are the reader's side of a store-buffering pair
-    /// whose other side is a retirement: its push and then its read of the
-    /// pins. Neither side fences, so each can miss the other and a state
-    /// stays in its list past every pin. The thread about to go quiet
-    /// closes it (`Shared::sweep_quiet`): a barrier on every thread, then
-    /// the sweep again. The compiler fence keeps the gate's load after the
-    /// unpin's store in the instructions the barrier orders. Where there is
-    /// no such barrier, off Linux, the two are sequentially consistent.
-    #[inline(always)]
+    /// come after the reads it ends, and nothing here waits on it. A
+    /// handle's leave sweeps nothing after it, and so trusts nothing to
+    /// its read of a retire list (`quiet_litmus`): what a handle's read
+    /// held as it ended is the quiet sweep's (`sweep_quiet_lists`).
     fn unpin(&self, slot: usize) {
         pager::debug_pinned(false);
-        self.slots[slot].epoch.store(u64::MAX, PIN_GIVEN_BACK);
-        std::sync::atomic::compiler_fence(AtomicOrdering::SeqCst);
+        self.slots[slot]
+            .epoch
+            .store(u64::MAX, AtomicOrdering::Release);
+    }
+
+    /// A snapshot's unpin at its release (`release_and_sweep`), sequentially
+    /// consistent: its half of a store-buffering pair whose other half is a
+    /// retirement's push (`RetireList::push`) and the quiet sweep's read of
+    /// the pins after it (`Readers::read_in_flight`). The release then reads
+    /// the lists' lengths (`RetireList::len_quiet`), so that either it sees
+    /// what was retired and sweeps it, or the quiet sweep sees its pin gone.
+    fn unpin_snapshot(&self, slot: usize) {
+        pager::debug_pinned(false);
+        self.slots[slot]
+            .epoch
+            .store(u64::MAX, AtomicOrdering::SeqCst);
     }
 
     /// Whether a pin older than `below` stands that is no snapshot's,
     /// `snapshot` saying of a slot whether its pin is (`WriteCount`'s
     /// flag, set after a snapshot's pin and cleared before its unpin): a
-    /// read in flight that may hold something retired before `below`.
+    /// read in flight that may hold something retired before `below`. Its
+    /// reads of the pins are sequentially consistent, after the push of
+    /// everything it looks past (`RetireList::push`): the other half of the
+    /// pair a snapshot's release makes (`Readers::unpin_snapshot`).
     fn read_in_flight(&self, below: u64, snapshot: impl Fn(usize) -> bool) -> bool {
         self.slots.iter().enumerate().any(|(i, s)| {
             let e = s.epoch.load(AtomicOrdering::SeqCst);
             e != 0 && e != u64::MAX && e < below && !snapshot(i)
         })
-    }
-
-    /// A barrier on every thread of the process, for a thread about to go
-    /// quiet with something retired and still waiting (`Shared::sweep_quiet`):
-    /// whether there was one to issue. Under the model, a meeting with each
-    /// of the model's threads between two of its steps (`crate::sync`).
-    fn quiet_barrier(&self) -> bool {
-        if crate::sync::MODEL {
-            self.landing.rendezvous();
-            return true;
-        }
-        let have = self.barrier && !self.refused.load(AtomicOrdering::Relaxed);
-        if have {
-            self.barriers.fetch_add(1, AtomicOrdering::Relaxed);
-            membarrier_all_threads();
-        }
-        have
     }
 }
 
@@ -24052,9 +24013,8 @@ pub struct IdleWakes {
     /// The reads that woke it from one.
     pub read_wakes: u64,
     /// The retirements that woke it from one to sweep again (`Shared::owe`),
-    /// and the quiet sweeps that found something retired waiting and issued
-    /// the barrier on every thread before them (`Shared::sweep_quiet`), its
-    /// own and the upkeep thread's.
+    /// and the quiet sweeps that found something retired waiting
+    /// (`Shared::sweep_quiet`), its own and the upkeep thread's.
     pub owed: u64,
     pub quiet_sweeps: u64,
     /// The upkeep thread's parks, its sleeps with no deadline, and the
@@ -27412,15 +27372,15 @@ impl<T> RetireList<T> {
         }
     }
 
-    /// The gate a leave reads after its unpin (`Readers::unpin`).
-    #[inline(always)]
     fn len(&self) -> usize {
-        self.len.load(LEN_AT_LEAVE)
+        self.len.load(AtomicOrdering::Relaxed)
     }
 
-    /// The length as a thread about to go quiet reads it, after raising
-    /// the flag a retirement reads (`Shared::sweep_quiet`, `Shared::owe`):
-    /// the two sides of a store-buffering pair, sequentially consistent.
+    /// The length read sequentially consistent: by a thread about to go
+    /// quiet, after raising the flag a retirement reads (`Shared::owe`),
+    /// and by a snapshot's release after its unpin
+    /// (`Readers::unpin_snapshot`), each the second access of its half of
+    /// a store-buffering pair whose other half begins with the push.
     fn len_quiet(&self) -> usize {
         self.len.load(AtomicOrdering::SeqCst)
     }
@@ -27455,8 +27415,12 @@ impl<T> RetireList<T> {
             _item: item,
             next: std::ptr::null_mut(),
         }));
-        // Sequentially consistent: the quiet side's flag and length are
-        // read against it (`Shared::owe`). The language model needs it so;
+        // Sequentially consistent: the first access of the retirement's
+        // half of two store-buffering pairs, whose second is its read of
+        // the quiet side's flag (`Shared::owe`) or the quiet sweep's read of
+        // the pins (`Readers::read_in_flight`); the other halves, the flag
+        // and the length read after it, and a snapshot's release
+        // (`Readers::unpin_snapshot`). The language model needs it so;
         // a mutant that weakens it to relaxed survives the loom group and
         // could not be shown on the processors: the sweep that follows
         // every push makes sequentially consistent read-modify-writes
@@ -27502,7 +27466,7 @@ impl<T> RetireList<T> {
     /// pin it can see is at or past that tag (`Readers::oldest_for`).
     fn sweep(&self, mut oldest: impl FnMut(u64) -> u64) {
         // Nothing retired, in the list or in a sweep's hands.
-        if self.len.load(LEN_AT_LEAVE) == 0 {
+        if self.len.load(AtomicOrdering::Relaxed) == 0 {
             return;
         }
         // Said before the list is taken, and so after the unpin this sweep
@@ -31932,21 +31896,15 @@ impl Reader {
         self.shared.write_counts[slot]
             .1
             .store(false, AtomicOrdering::SeqCst);
-        self.shared.readers.unpin(slot);
+        // The unpin and what the snapshot held swept by its end: a
+        // handle's operations unpin and sweep nothing, and the segment
+        // work, gone quiet with only snapshots' pins holding what waits,
+        // sleeps on this (`sweep_quiet_lists`).
+        let lists: [&dyn QuietList; 2] = [&self.shared.retired, &self.shared.retired_z];
+        release_and_sweep(&self.shared.readers, slot, &lists);
         // After the unpin: the slot's pin says it all again.
         if snap {
             self.shared.readers.page_set(slot, 0);
-        }
-        // What the snapshot held, swept by its end: a handle's operations
-        // unpin and sweep nothing, and the segment work, gone quiet past
-        // its sweep with the snapshot's pin standing, sleeps on this
-        // (`Shared::sweep_quiet`). The gate after the unpin is the reader's
-        // side of the pair `Readers::unpin` names.
-        if self.shared.retired.len() > 0 {
-            self.sweep_retired_states();
-        }
-        if self.shared.retired_z.len() > 0 {
-            self.sweep_retired_z();
         }
     }
 
@@ -42926,18 +42884,6 @@ impl Reader {
             .seal_hold
             .fetch_and(!SEAL_HOLD_LANDING, AtomicOrdering::AcqRel);
         Db::set_hold(&self.shared.merge_hold, MERGE_HOLD_LANDING, false);
-    }
-
-    /// A test's seam: the barrier on every thread a thread going quiet
-    /// issues (`Shared::sweep_quiet`) refused from here on, as a kernel
-    /// without `membarrier` refuses it, so that the loop's poll in its
-    /// place is what a test reads.
-    #[doc(hidden)]
-    pub fn refuse_quiet_barrier(&self) {
-        self.shared
-            .readers
-            .refused
-            .store(true, AtomicOrdering::Relaxed);
     }
 
     /// A test's hold: the segment work's quiet sweep (`Shared::sweep_quiet`,
@@ -55548,17 +55494,11 @@ impl Reader {
                 // Asleep, the park has no deadline but one past any
                 // store's life; the stop and the crash unpark it after
                 // their word, which the loop's top reads.
-                // The thread going quiet sweeps what is retired and waits,
-                // past a barrier on every thread (`Shared::sweep_quiet`), as
-                // the segment work's does; where a read in flight holds
-                // what is left, or there is no barrier, it polls at its
-                // back-off's top while anything waits.
-                if asleep
-                    && matches!(
-                        shared.sweep_quiet(false),
-                        QuietEnd::Floor | QuietEnd::NoBarrier
-                    )
-                {
+                // The thread going quiet sweeps what is retired and waits
+                // (`Shared::sweep_quiet`), as the segment work's does; where
+                // a read in flight holds what is left, it polls at its
+                // back-off's top until none does.
+                if asleep && shared.sweep_quiet(false) == QuietEnd::Floor {
                     lend.state.fetch_and(!LEND_ASLEEP, AtomicOrdering::AcqRel);
                     asleep = false;
                 }
@@ -60436,17 +60376,13 @@ impl Shared {
 enum QuietEnd {
     /// Nothing waited in any list.
     Nothing,
-    /// Swept past a barrier on every thread, and nothing is left but what
-    /// a snapshot's pin holds, which its release sweeps: asleep with no
-    /// deadline.
+    /// Swept, and nothing is left but what a snapshot's pin holds, which
+    /// its release sweeps: asleep with no deadline.
     Sleep,
-    /// Swept past the barrier, and a read in flight -- a pin that is no
-    /// snapshot's -- holds what is left: the thread looks again at the
-    /// floor (`MAINT_POLL`) until none does.
+    /// Swept, and a read in flight -- a pin that is no snapshot's --
+    /// holds what is left: the thread looks again at the floor
+    /// (`MAINT_POLL`) until none does.
     Floor,
-    /// Something waited and there is no barrier to issue: the thread polls
-    /// as it did before there was one.
-    NoBarrier,
 }
 
 /// A retire list as a quiet sweep reads and sweeps it.
@@ -60465,13 +60401,17 @@ impl<T> QuietList for RetireList<T> {
 }
 
 /// The quiet sweep over `lists` (`Shared::sweep_quiet`), its flag raised
-/// by its caller: where anything waits, a barrier on every thread
-/// (`Readers::quiet_barrier`) and every list swept. What is left is held
-/// by pins that stood at the sweep. A snapshot's pin, which `snapshot`
-/// says of a slot, sweeps at its release (`Reader::release`); a read's pin
-/// in flight sweeps at no leave of a handle's (`Reader::leave_by`), so
-/// where one older than the epoch the barrier was issued at stands, the
-/// thread looks again at the floor. Where none does, every list is swept
+/// by its caller: where anything waits, every list swept. What is left is
+/// held by pins the sweep read standing. A handle's read sweeps nothing at
+/// its leave (`Reader::leave_by`), and its unpin and its read of a list
+/// cannot be trusted to see one another (`quiet_litmus`), so where a pin
+/// older than the epoch at the sweep's start stands that is no
+/// snapshot's, which `snapshot` says of a slot, the thread looks again at
+/// the floor. A snapshot's pin is swept by its release
+/// (`release_and_sweep`), whose unpin and read of the lists and this
+/// look's push-then-read of the pins are a store-buffering pair, each side
+/// sequentially consistent (`Readers::unpin_snapshot`,
+/// `Readers::read_in_flight`). Where no read stands, every list is swept
 /// once more: a read whose pin held something at the first sweep and has
 /// ended since is past it now, and a pin taken since is at an epoch past
 /// everything that waits. `hold` is a test's seam between the first sweep
@@ -60487,9 +60427,6 @@ fn sweep_quiet_lists(
         return QuietEnd::Nothing;
     }
     let below = rd.epoch.load(AtomicOrdering::SeqCst);
-    if !rd.quiet_barrier() {
-        return QuietEnd::NoBarrier;
-    }
     for l in lists {
         l.sweep_past(rd);
     }
@@ -60504,6 +60441,19 @@ fn sweep_quiet_lists(
         l.sweep_past(rd);
     }
     QuietEnd::Sleep
+}
+
+/// A snapshot's end (`Reader::release`), past its flag: the unpin and the
+/// lists' lengths read after it, each sequentially consistent, and what
+/// waits swept -- the holder's own sweep, which a quiet sweep that found
+/// only snapshots' pins sleeps on (`sweep_quiet_lists`).
+fn release_and_sweep(rd: &Readers, slot: usize, lists: &[&dyn QuietList]) {
+    rd.unpin_snapshot(slot);
+    for l in lists {
+        if l.len_quiet() > 0 {
+            l.sweep_past(rd);
+        }
+    }
 }
 
 /// The flag a thread going quiet raises before its quiet sweep
@@ -60992,7 +60942,7 @@ impl Maint {
         }
         // After the flag, which a retirement from here on reads and wakes
         // the thread by (`Shared::owe`): what is retired and waits, swept
-        // past a barrier on every thread.
+        // (`Shared::sweep_quiet`).
         match self.shared.sweep_quiet(true) {
             QuietEnd::Nothing | QuietEnd::Sleep => {}
             // A read in flight holds what is left, and a handle's leave
@@ -61008,12 +60958,6 @@ impl Maint {
             QuietEnd::Floor => {
                 self.relook();
                 return Some(MAINT_POLL);
-            }
-            // No barrier to issue: the loop polls while anything waits, as
-            // it did before there was one.
-            QuietEnd::NoBarrier => {
-                self.relook();
-                return Some(self.poll_floor());
             }
         }
         IdleCounts::add(if clock.is_some() {
@@ -73033,21 +72977,19 @@ mod put_index {
     }
 }
 
-/// The store-buffering pair `Readers::unpin` names, on the processors:
-/// a leave's unpin and then its read of a retire list's length, against a
-/// retirement's push and then its read of the pins, each side on a thread
-/// of its own and started together, for many rounds. The outcome the pair
-/// allows -- the leave reads the list empty and the retirement reads the
-/// pin still there -- is counted; and with the barrier on every thread
-/// that a thread going quiet issues (`Readers::quiet_barrier`) between the
-/// retirement's read and a second read of the pins, the outcome where the
-/// second read still finds the pin is required never to happen.
+/// Why a handle's unpin cannot be trusted to see a retire list
+/// (`Readers::unpin`), on the processors: a leave's unpin (a release) and
+/// then its read of the list's length, against a retirement's push and
+/// then its read of the pins, each side on a thread of its own and started
+/// together, for many rounds. The outcome the pair allows -- the leave
+/// reads the list empty and the retirement reads the pin still there --
+/// is counted, and has to show.
 #[cfg(test)]
 mod quiet_litmus {
     use super::{Readers, RetireList};
     use std::sync::atomic::{
-        AtomicU64,
-        Ordering::{Acquire, Relaxed, Release},
+        AtomicBool, AtomicU64,
+        Ordering::{Acquire, Relaxed, Release, SeqCst},
     };
     use std::sync::Arc;
 
@@ -73060,6 +73002,17 @@ mod quiet_litmus {
         retire_done: AtomicU64,
         /// The leave's read of the length, this round.
         saw_len: AtomicU64,
+        /// The reader's snapshot flag (`WriteCount`'s), for the release.
+        flag: AtomicBool,
+    }
+
+    /// Which pair a round runs: a handle's leave against a retirement's
+    /// push and read of the pins, or a snapshot's release against a
+    /// retirement's push and the quiet sweep's look at the pins.
+    #[derive(Clone, Copy, PartialEq)]
+    enum Pair {
+        Leave,
+        Release,
     }
 
     /// `at` waited for until it reads `v`: spun, then yielded, so that the
@@ -73091,12 +73044,11 @@ mod quiet_litmus {
         (i.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ side.wrapping_mul(0xc2b2_ae3d_27d4_eb4f)) >> 60
     }
 
-    /// `(missed, missed_after_barrier, barrier)` over `n` rounds: the
-    /// rounds whose leave read the list empty while the retirement read
-    /// the pin, and of those, where `barrier`, the ones whose read of the
-    /// pins after the barrier still found it; and whether this process has
-    /// the barrier.
-    fn rounds(n: u64, barrier: bool) -> (u64, u64, bool) {
+    /// The rounds of `n` whose leave read the list empty while the
+    /// retirement read the pin: under `Pair::Release`, the pin and the
+    /// snapshot's flag, which a quiet sweep reads as a snapshot that will
+    /// sweep at its release (`sweep_quiet_lists`).
+    fn rounds(n: u64, pair: Pair) -> u64 {
         let w = Arc::new(Round {
             rd: Readers::new(false),
             list: RetireList::new(),
@@ -73104,50 +73056,60 @@ mod quiet_litmus {
             read_done: AtomicU64::new(0),
             retire_done: AtomicU64::new(0),
             saw_len: AtomicU64::new(0),
+            flag: AtomicBool::new(false),
         });
-        let have = w.rd.barrier;
         let slot = w.rd.claim().expect("a slot");
         let r = w.clone();
         let reader = std::thread::spawn(move || {
             for i in 1..=n {
                 r.rd.pin(slot);
+                if pair == Pair::Release {
+                    r.flag.store(true, SeqCst);
+                }
                 r.read_done.store(i, Release);
                 wait(&r.go, i);
                 delay(jitter(i, 1));
-                // The leave: the unpin, and the gate after it.
-                r.rd.unpin(slot);
-                r.saw_len.store(r.list.len() as u64, Relaxed);
+                let len = if pair == Pair::Leave {
+                    // The leave: the unpin, and the gate after it.
+                    r.rd.unpin(slot);
+                    r.list.len()
+                } else {
+                    // The release (`Reader::release`, `release_and_sweep`):
+                    // the flag down, the unpin, and the lengths read.
+                    r.flag.store(false, SeqCst);
+                    r.rd.unpin_snapshot(slot);
+                    r.list.len_quiet()
+                };
+                r.saw_len.store(len as u64, Relaxed);
                 r.read_done.store(i + n, Release);
                 wait(&r.retire_done, i);
             }
         });
         let t = w.clone();
         let retirer = std::thread::spawn(move || {
-            let (mut missed, mut after) = (0, 0);
+            let mut missed = 0;
             for i in 1..=n {
                 // The item made before the round, so that the push is its
                 // count and its link alone.
                 let item = Box::new(i);
                 wait(&t.go, i);
                 delay(jitter(i, 2));
-                // The retirement: the push, then the read of the pins.
+                // The retirement: the push, then the read of the pins --
+                // and of the flag, the quiet sweep's look
+                // (`Readers::read_in_flight`).
                 t.list.push(i, *item);
-                let pinned = t.rd.walk_pins() != u64::MAX;
-                let pinned_after = barrier && {
-                    t.rd.quiet_barrier();
-                    t.rd.walk_pins() != u64::MAX
-                };
+                let pinned =
+                    t.rd.walk_pins() != u64::MAX && (pair == Pair::Leave || t.flag.load(SeqCst));
                 wait(&t.read_done, i + n);
                 if pinned && t.saw_len.load(Relaxed) == 0 {
                     missed += 1;
-                    after += u64::from(pinned_after);
                 }
                 // Nothing pinned now: the round's item freed before the next.
                 t.list.sweep(|low| t.rd.oldest_for(low));
                 assert_eq!(t.list.len(), 0);
                 t.retire_done.store(i, Release);
             }
-            (missed, after)
+            missed
         });
         for i in 1..=n {
             // Both sides started together, once the reader has pinned.
@@ -73156,58 +73118,40 @@ mod quiet_litmus {
             wait(&w.retire_done, i);
         }
         reader.join().unwrap();
-        let (missed, after) = retirer.join().unwrap();
-        (missed, after, have)
+        retirer.join().unwrap()
     }
 
-    /// `rounds` in batches of `batch` until `enough` rounds have missed
-    /// each other or twenty batches have run: the totals.
-    fn until(enough: u64, batch: u64, barrier: bool) -> (u64, u64, u64, bool) {
-        let (mut ran, mut missed, mut after, mut have) = (0, 0, 0, false);
-        while missed < enough && ran < 20 * batch {
-            let (m, a, h) = rounds(batch, barrier);
-            ran += batch;
-            missed += m;
-            after += a;
-            have = h;
-        }
-        (ran, missed, after, have)
-    }
-
-    /// Without the barrier the processors show the pair's outcome: a leave
-    /// that read the list empty beside a retirement that read its pin.
-    /// Under qemu-user, which runs the guest's threads on the host's with
-    /// a translation that orders their accesses its own way, the outcome is
-    /// not asked for (`supdb_emulated`).
+    /// Without a fence on the leave's side the processors show the pair's
+    /// outcome: a leave that read the list empty beside a retirement that
+    /// read its pin. Rounds of a million until one shows it, twenty at
+    /// most. Under qemu-user, which runs the guest's threads on the host's
+    /// with a translation that orders their accesses its own way, the
+    /// outcome is not asked for (`supdb_emulated`).
     #[test]
-    fn without_the_barrier_a_leave_and_a_retirement_can_miss_each_other() {
-        let (ran, missed, _, _) = until(1, 1_000_000, false);
+    fn a_handles_leave_and_a_retirement_can_miss_each_other() {
+        let (mut ran, mut missed) = (0, 0);
+        while missed == 0 && ran < 20_000_000 {
+            missed += rounds(1_000_000, Pair::Leave);
+            ran += 1_000_000;
+        }
         println!("rounds whose leave and retirement missed each other: {missed} of {ran}");
         #[cfg(not(supdb_emulated))]
         assert!(missed > 0, "the processors never showed the pair's outcome");
     }
 
-    /// With the barrier, the read of the pins after it sees every unpin
-    /// whose leave read the list empty: the thread going quiet frees what
-    /// such a leave left. Run until ten rounds have missed each other, the
-    /// test's premise, which qemu-user need not show (`supdb_emulated`).
+    /// A snapshot's release against the quiet sweep's look, each side
+    /// sequentially consistent (`Readers::unpin_snapshot`,
+    /// `Readers::read_in_flight`): the processors never show a release
+    /// that read the list empty beside a look that read its pin standing
+    /// and its flag up, the outcome that would leave the state to a release
+    /// that does not sweep it. On x86-64 the flag's store fences the
+    /// release whatever the unpin's ordering; on ARM, which the test
+    /// group's native legs run, the unpin and the read are what hold it.
     #[test]
-    fn after_the_barrier_the_pins_read_show_every_unpin_a_leave_read_past() {
-        let (ran, missed, after, have) = until(10, 250_000, true);
-        println!("rounds missed: {missed} of {ran}; still pinned past the barrier: {after}");
-        assert!(
-            have,
-            "this process has no barrier on every thread (membarrier)"
-        );
-        #[cfg(not(supdb_emulated))]
-        assert!(
-            missed >= 10,
-            "the premise: rounds whose sides missed each other"
-        );
-        assert_eq!(
-            after, 0,
-            "a pin read past the barrier that the leave had given up"
-        );
+    fn a_snapshots_release_and_the_quiet_sweeps_look_never_miss_each_other() {
+        let missed = rounds(2_000_000, Pair::Release);
+        println!("rounds whose release and look missed each other: {missed} of 2000000");
+        assert_eq!(missed, 0, "a release and a look that missed each other");
     }
 }
 

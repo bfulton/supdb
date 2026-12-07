@@ -22,8 +22,9 @@
 //! memory.
 
 use super::{
-    asleep_seen, publish_over, raise_asleep, retire_in, seq_begin, seq_kept, seq_write_begin,
-    shared_lock, shared_release, sweep_quiet_lists, QuietEnd, QuietList, Readers, RetireList,
+    asleep_seen, publish_over, raise_asleep, release_and_sweep, retire_in, seq_begin, seq_kept,
+    seq_write_begin, shared_lock, shared_release, sweep_quiet_lists, QuietEnd, QuietList, Readers,
+    RetireList,
 };
 use crate::sync::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64};
 use loom::cell::UnsafeCell;
@@ -122,15 +123,10 @@ impl World {
         self.leave(slot);
     }
 
-    /// An operation's end (`Reader::leave_by`): the unpin, and the gate
-    /// with its sweep, each a step a barrier on every thread does not land
-    /// inside (`Readers::quiet_barrier`), so that one lands before the
-    /// unpin, between the two, or after the gate.
+    /// An engine thread's operation's end (`Reader::leave_by`): the
+    /// unpin, and the gate with its sweep.
     fn leave(&self, slot: usize) {
-        let step = self.readers.landing.hold(slot);
         self.readers.unpin(slot);
-        drop(step);
-        let _step = self.readers.landing.hold(slot);
         if self.retired.len() > 0 {
             self.retired.sweep(|low| {
                 let pre = self.readers.block_slot.load(Relaxed);
@@ -189,27 +185,20 @@ impl World {
             match sweep_quiet_lists(&self.readers, &lists, snapshot, || {}) {
                 QuietEnd::Nothing | QuietEnd::Sleep => return,
                 QuietEnd::Floor => crate::sync::spin_loop(),
-                QuietEnd::NoBarrier => panic!("the model has its barrier"),
             }
         }
     }
 
     /// A handle's snapshot and its release (`Reader::snapshot`,
     /// `Reader::release`): pinned and flagged, the state read; then the
-    /// flag down, the unpin, and the gate with its sweep, each step one a
-    /// barrier does not land inside.
+    /// flag down, and the release's unpin and sweep (`release_and_sweep`).
     fn snapshot_read(&self, slot: usize) {
         self.readers.pin(slot);
         self.snapshots[slot].store(true, SeqCst);
         read(self.state.load(Acquire));
         self.snapshots[slot].store(false, SeqCst);
-        let step = self.readers.landing.hold(slot);
-        self.readers.unpin(slot);
-        drop(step);
-        let _step = self.readers.landing.hold(slot);
-        if self.retired.len() > 0 {
-            self.retired.sweep(|low| self.readers.oldest_for(low));
-        }
+        let lists: [&dyn QuietList; 1] = [&*self.retired];
+        release_and_sweep(&self.readers, slot, &lists);
     }
 
     /// A handle's read (`Reader::leave_by`'s second branch): pinned, the
@@ -218,7 +207,6 @@ impl World {
     fn handle_read(&self, slot: usize) {
         self.readers.pin(slot);
         read(self.state.load(Acquire));
-        let _step = self.readers.landing.hold(slot);
         self.readers.unpin(slot);
     }
 
@@ -261,8 +249,8 @@ fn model(threads_preempted: usize, f: impl Fn() + Sync + Send + 'static) {
 /// publisher replaces and retires it reads what it took until it leaves;
 /// and the state is freed, by the reader's leave or, where the reader's
 /// leave read the list empty past its unpin while the publisher's sweep
-/// read its pin (the store-buffering pair `Readers::unpin` names), by the
-/// publisher going quiet past a barrier on every thread.
+/// read its pin, by the publisher going quiet (`sweep_quiet_lists`), which
+/// looks again while the pin stands.
 #[test]
 fn a_pin_holds_what_it_read_past_a_publish() {
     model(3, || {
@@ -278,7 +266,7 @@ fn a_pin_holds_what_it_read_past_a_publish() {
 }
 
 /// A retirement beside the thread going quiet: the segment work raises
-/// its flag and sweeps past a barrier (`raise_asleep`, `sweep_quiet_in`, as
+/// its flag and sweeps (`raise_asleep`, `sweep_quiet_lists`, as
 /// `Maint::fall_asleep` calls them), while a publish retires a state a
 /// reader's pin holds and reads the flag after its push (`asleep_seen`, as
 /// `Shared::owe` reads it), waking the quiet thread to go quiet again where
@@ -310,7 +298,7 @@ fn a_retirement_beside_a_thread_going_quiet_leaves_nothing_behind() {
 }
 
 /// A handle's read against the thread going quiet: the read's pin holds
-/// what a publish retired, the quiet sweep past the barrier keeps it and
+/// what a publish retired, the quiet sweep keeps it and
 /// looks at the pins, and the read's unpin, which sweeps nothing, comes
 /// before that look, after it, or between the look and the sleep. The
 /// thread looks again while the read stands (`QuietEnd::Floor`) and, once
@@ -331,10 +319,13 @@ fn a_handles_read_ending_beside_a_quiet_sweep_leaves_nothing_behind() {
 }
 
 /// A snapshot's release beside the thread going quiet: the quiet sweep
-/// past the barrier finds the snapshot's pin holding what a publish
-/// retired, and sleeps, its release being the holder's own sweep; the
-/// release's gate, read past its unpin, sees what waits wherever the
-/// barrier landed, and frees it. Nothing is left once both have ended.
+/// finds the snapshot's pin holding what a publish retired, and sleeps, its
+/// release being the holder's own sweep. The release's unpin then its read
+/// of the list, against the publish's push then the quiet sweep's read of
+/// the pins, are a store-buffering pair, each side sequentially consistent
+/// (`Readers::unpin_snapshot`, `Readers::read_in_flight`): either the
+/// release sees what waits and frees it, or the look sees the pin gone and
+/// sweeps again. Nothing is left once both have ended.
 #[test]
 fn a_snapshots_release_beside_a_quiet_sweep_leaves_nothing_behind() {
     model(3, || {

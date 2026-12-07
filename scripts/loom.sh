@@ -15,21 +15,15 @@
 #                     pin the sweep reads past reads a state the sweep
 #                     frees, a read beside the free that nothing orders
 #                     (loom's check of the state's cell);
-#   the quiet sweep   the barrier on every thread reaching no thread
-#                     (`Readers::quiet_barrier`, `Landing::rendezvous`): a
-#                     state a
-#                     reader's leave read past as an empty list, while the
-#                     publisher's sweep read the reader's pin, is left
-#                     behind once both have ended;
+#   the look at reads a quiet sweep's look at the pins gone, or its sweep
+#                     after the look (`sweep_quiet_lists`): a handle's read,
+#                     whose leave sweeps nothing, holds a state past the
+#                     sweep and leaves it behind as the thread sleeps;
 #   the wake          a retirement's read of the quiet thread's flag
 #                     answering no (`asleep_seen`): a state retired after
 #                     the quiet sweep read the list empty, which the
 #                     reader's leave read past too, waits for a sweep that
 #                     never comes;
-#   the look at reads a quiet sweep's look at the pins gone, or its sweep
-#                     after the look (`sweep_quiet_lists`): a handle's read,
-#                     whose leave sweeps nothing, holds a state past the
-#                     sweep and leaves it behind as the thread sleeps;
 #   the publish       the compare-and-swap an unconditional swap
 #                     (`publish_over`): two publishers both replace the
 #                     state one of them read, which is retired twice;
@@ -46,18 +40,22 @@
 # accesses' own orderings; so it is on x86-64 (locked instructions) and
 # on ARM (a store-release no later load-acquire passes). The language
 # model needs both, and both stay sequentially consistent; the wake taken
-# away is the mutant that holds the pair.
+# away is the mutant that holds the pair. So it is with the pair a
+# snapshot's release (its unpin, then its read of the lists) and the
+# quiet sweep's look (the push, then its read of the pins) make: the
+# release's unpin weakened to a release, and the look's reads and the
+# push weakened to relaxed, each survive the snapshot model, since the
+# release clears its flag with a sequentially consistent store just
+# before the unpin, a fence under the mapping and on x86-64. The pair is
+# held on the processors by db::quiet_litmus, whose release case the
+# test group's native ARM legs run, where neither fence is there.
 # The copies stand under target/loom-red, so cargo reads the configuration
 # the tree's builds read, and are removed at the end.
 #
 # Under loom a `SeqCst` store or read-modify-write is followed by a `SeqCst`
 # fence (src/sync.rs says why, and what that can hide). The reader table's
 # `asym_pins` arm is not modelled: the table is made with the pins
-# fencing. The barrier on every thread a thread going quiet issues
-# (`Readers::quiet_barrier`) is modelled as a meeting with each other
-# thread between two of its steps (`crate::sync::Landing`): what either
-# did before is seen by what the other does after, which is `membarrier`'s
-# promise; a model's thread marks the steps a barrier does not land in.
+# fencing.
 #
 # Every warning is an error: the build's RUSTFLAGS carry `-D warnings`.
 set -u
@@ -83,6 +81,7 @@ db::loom_models::a_stripe_reader_never_keeps_a_torn_copy
 db::loom_models::a_stripe_hold_excludes_another
 db::loom_models::a_retirement_beside_a_thread_going_quiet_leaves_nothing_behind
 db::loom_models::a_handles_read_ending_beside_a_quiet_sweep_leaves_nothing_behind
+db::loom_models::a_snapshots_release_beside_a_quiet_sweep_leaves_nothing_behind
 "
 
 # run DIR TARGET LOG [FILTER...]: the models of DIR, the log to LOG; the
@@ -147,15 +146,6 @@ red pin src/db.rs db::loom_models::a_pin_holds_what_it_read_past_a_publish \
         loop {
             let e = self.epoch.load(AtomicOrdering::SeqCst);
             self.slots[slot].epoch.store(e, AtomicOrdering::Release);
-EOF
-
-red quiet src/sync.rs db::loom_models::a_pin_holds_what_it_read_past_a_publish \
-  "a retired state left behind past every pin" <<'EOF'
-            for m in &self.0 {
-                drop(m.lock().unwrap());
-            }
-=>
-            let _ = &self.0;
 EOF
 
 red publish src/db.rs db::loom_models::two_publishers_retire_each_replaced_state_once \
