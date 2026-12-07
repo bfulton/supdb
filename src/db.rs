@@ -14555,19 +14555,15 @@ impl Seg {
         self.key_hash.hash(key)
     }
 
-    /// The key's word in this segment where the segment may hold it, by
-    /// its fences and its filter, for the lookup after to take: one hash of
-    /// the key for both.
+    /// The key's word in this partition where its fences hold the key,
+    /// for the lookup after to take. A partition carries no filter to ask.
     #[inline(always)]
     fn word_if_may_hold(&self, key: &[u8]) -> Option<u64> {
+        debug_assert!(self.bloom.is_none(), "a partition carries no filter: each of Seg's three constructors gives a level-1 (`par-`) segment `bloom: None`");
         if self.below_lo(key) || self.hi.as_ref().is_some_and(|h| key >= h.as_slice()) {
             return None;
         }
-        let w = self.word(key);
-        match &self.bloom {
-            Some(b) if !b.maybe_contains_word(w) => None,
-            _ => Some(w),
-        }
+        Some(self.word(key))
     }
 
     /// `may_hold` for the reads, over the key's word in this segment.
@@ -34204,20 +34200,15 @@ impl Reader {
         self.read_sources(st, key, f)
     }
 
-    /// Whether the partition `seg`, which the read placed for `key`
-    /// (`State::part_of`), may hold it: its filter alone, since the
-    /// partitions tile the key space and the one placed holds the key in
-    /// its range. The key's word in the segment where it may, which the
-    /// lookup after takes: one hash of the key a segment, for its filter and
-    /// its index both.
+    /// The key's word in the partition `seg`, which the read placed for
+    /// `key` (`State::part_of`), for the lookup to take: the partitions
+    /// tile the key space, so the one placed holds the key in its range,
+    /// and a partition carries no filter to ask.
     #[inline(always)]
-    fn placed_word(&self, seg: &Seg, key: &[u8]) -> Option<u64> {
+    fn placed_word(&self, seg: &Seg, key: &[u8]) -> u64 {
         debug_assert!(!seg.below_lo(key) && seg.hi.as_ref().is_none_or(|h| key < h.as_slice()));
-        let w = seg.word(key);
-        match &seg.bloom {
-            Some(b) if !b.maybe_contains_word(w) => None,
-            _ => Some(w),
-        }
+        debug_assert!(seg.bloom.is_none(), "a partition carries no filter: each of Seg's three constructors gives a level-1 (`par-`) segment `bloom: None`");
+        seg.word(key)
     }
 
     /// The live table's read of `key` where it is a shared table of
@@ -34386,11 +34377,12 @@ impl Reader {
         let mut n = live_n as u64;
         if !cut {
             if let Some(seg) = segs[..np].get(at) {
-                if let Some(w) = self.placed_word(seg, key) {
-                    match seg.raw().read_all_fixed_hashed(key, w, f) {
-                        Ok(k) => n += k,
-                        Err(e) => return Some(Err(err(&format!("segment read: {e}")))),
-                    }
+                match seg
+                    .raw()
+                    .read_all_fixed_hashed(key, self.placed_word(seg, key), f)
+                {
+                    Ok(k) => n += k,
+                    Err(e) => return Some(Err(err(&format!("segment read: {e}")))),
                 }
             }
         }
@@ -34597,11 +34589,12 @@ impl Reader {
                 None => st.part_of(key),
             };
             if let Some(seg) = segs.get(at) {
-                if let Some(w) = self.placed_word(seg, key) {
-                    match seg.raw().read_all_fixed_hashed(key, w, f) {
-                        Ok(k) => below = k,
-                        Err(e) => return Some(Err(err(&format!("segment read: {e}")))),
-                    }
+                match seg
+                    .raw()
+                    .read_all_fixed_hashed(key, self.placed_word(seg, key), f)
+                {
+                    Ok(k) => below = k,
+                    Err(e) => return Some(Err(err(&format!("segment read: {e}")))),
                 }
             }
         }
