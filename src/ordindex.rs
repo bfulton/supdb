@@ -1922,10 +1922,20 @@ mod tests {
         };
         let set =
             |b: &mut Vec<u8>, at: usize, v: u64| b[at..at + 8].copy_from_slice(&v.to_le_bytes());
-        let forged: [(&str, Vec<u8>); 4] = [
+        let forged: [(&str, Vec<u8>); 5] = [
             (
                 "heads past the header",
                 forge(&|b| set(b, 24, HEADER as u64 + 8)),
+            ),
+            (
+                "heads and facts past the header",
+                forge(&|b| {
+                    set(b, 24, HEADER as u64 + 8);
+                    let at = word(b, FACTS_AT);
+                    set(b, FACTS_AT, at + 8);
+                    let len = word(b, FACTS_LEN_AT);
+                    set(b, FACTS_LEN_AT, len - 8);
+                }),
             ),
             (
                 "facts past the heads",
