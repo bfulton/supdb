@@ -23652,3 +23652,74 @@ fn a_store_with_no_controller_keeps_the_memory_looks_clock() {
         let _ = std::fs::remove_dir_all(&d);
     }
 }
+
+/// A seal handed while the segment work is on its way to a sleep is landed:
+/// the loop reads its jobs again past the idle flag rather than trusting
+/// the unpark the hand gave, which a wait in the turn's own work takes --
+/// the hold here (`Db::hold_idle_sleep`) parks as the turn's holds do
+/// (`Db::hold_one_look`). Read over, the job sat in the channel under a
+/// sleep with no deadline, and the seal landed never.
+#[test]
+fn a_seal_handed_on_the_way_to_a_sleep_is_landed() {
+    let opts = common::options();
+    // A sleep with no deadline is the controller's (`an_idle_store_sleeps_until_woken`):
+    // elsewhere the loop keeps the memory look's clock, and a job read over
+    // waits for the clock's next look, which the premise below would not
+    // tell from a landing.
+    let auto = opts.zpages == supdb::ZPages::Auto
+        && opts.publish_in_background
+        && cfg!(target_os = "linux");
+    let (d, mut db, h) = store_at_rest("idle-handed", opts);
+    if !auto {
+        assert!(
+            idle(&h).clock_sleeps > 0,
+            "a sleep with the clock's deadline"
+        );
+        drop(h);
+        drop(db);
+        let _ = std::fs::remove_dir_all(&d);
+        return;
+    }
+    for i in 20_000..21_000u32 {
+        db.put(&i.to_be_bytes(), b"value");
+    }
+    db.commit().unwrap();
+    let held = idle(&h).held;
+    db.hold_idle_sleep(true);
+    // Woken by a read, the loop looks twice more before it sleeps again,
+    // and the second look meets the hold.
+    let mut got = Vec::new();
+    h.read_all(&7u32.to_be_bytes(), vf(&mut |v| got.push(v.to_vec())))
+        .unwrap();
+    assert_eq!(got, vec![b"value".to_vec()]);
+    wait_for("the loop held on its way to a sleep", || {
+        idle(&h).held > held
+    });
+    let before = idle(&h);
+    db.seal().unwrap();
+    assert!(db.in_flight().0, "the seal in flight");
+    // The hold's wait parks for a while past the hand: the hand's unpark is
+    // taken there.
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    db.hold_idle_sleep(false);
+    let t = std::time::Instant::now();
+    while db.in_flight().0 {
+        assert!(
+            t.elapsed() < std::time::Duration::from_secs(20),
+            "the loop slept over a seal handed on its way to a sleep: {before:?} then {:?}",
+            idle(&h)
+        );
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    // Found where the loop would have slept: the case the test is for,
+    // not a look that went on turning.
+    assert!(
+        idle(&h).late_jobs > before.late_jobs,
+        "the seal was not found past the flag: {before:?} then {:?}",
+        idle(&h)
+    );
+    db.flush().unwrap();
+    drop(h);
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}

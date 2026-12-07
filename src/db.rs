@@ -23964,6 +23964,12 @@ pub struct IdleWakes {
     pub clock_sleeps: u64,
     /// The reads that woke it from one.
     pub read_wakes: u64,
+    /// Its looks a test's hold stopped on the way to a sleep
+    /// (`Db::hold_idle_sleep`).
+    pub held: u64,
+    /// The jobs it found handed when it read its channel again past the
+    /// idle flag, where it would otherwise have slept (`Maint::second_look_due`).
+    pub late_jobs: u64,
     /// The upkeep thread's parks, its sleeps with no deadline, and the
     /// commits that woke it from one.
     pub upkeep_parks: u64,
@@ -23986,6 +23992,8 @@ struct IdleCounts {
     sleeps: AtomicU64,
     clock_sleeps: AtomicU64,
     read_wakes: AtomicU64,
+    held: AtomicU64,
+    late_jobs: AtomicU64,
 }
 
 impl IdleCounts {
@@ -24000,6 +24008,8 @@ impl IdleCounts {
             sleeps: g(&self.sleeps),
             clock_sleeps: g(&self.clock_sleeps),
             read_wakes: g(&self.read_wakes),
+            held: g(&self.held),
+            late_jobs: g(&self.late_jobs),
             upkeep_parks: g(&lend.parks),
             upkeep_sleeps: g(&lend.sleeps),
             upkeep_wakes: g(&lend.wakes),
@@ -52640,6 +52650,16 @@ impl Db {
         self.set_seal_hold(SEAL_HOLD_LOOK, on);
     }
 
+    /// A test's: while `on`, the segment work's look that would sleep
+    /// where it finds the store at rest -- the second in a row -- waits
+    /// before it looks, counted in `IdleWakes::held`. The wait parks, as a
+    /// wait in the turn's own work does, and takes the unpark of a job
+    /// handed while it stands.
+    #[doc(hidden)]
+    pub fn hold_idle_sleep(&self, on: bool) {
+        self.set_seal_hold(SEAL_HOLD_IDLE, on);
+    }
+
     /// A test's: while `on`, a publish of the forms swaps them into their
     /// slots and leaves the position they are current to and their
     /// completeness where they were, as a reader finds them between the
@@ -58977,6 +58997,9 @@ const SEAL_HOLD_FAILED: u8 = 16;
 /// kept in one file, with nothing of the look read yet
 /// (`Db::hold_one_look`).
 const SEAL_HOLD_LOOK: u8 = 64;
+/// The segment work's look that would sleep held before it looks
+/// (`Db::hold_idle_sleep`).
+const SEAL_HOLD_IDLE: u8 = 128;
 
 /// A test's holds on the merge (`Shared::merge_hold`): the merge thread
 /// held before it returns its outputs; a planned merge made to wait for the
@@ -60244,7 +60267,7 @@ impl Maint {
             self.shape_if_read(false);
             self.z_step();
             self.one_look(false);
-            self.second_look();
+            self.second_look(&rx);
             self.sweep_spares();
             self.run_spare_look();
             std::thread::park_timeout(self.poll_floor());
@@ -60501,7 +60524,7 @@ impl Maint {
     /// store, and a look at every turn of a busy store's loop cost the
     /// loads twelve thousand instructions by `cost`.
     #[inline]
-    fn second_look(&mut self) {
+    fn second_look(&mut self, rx: &std::sync::mpsc::Receiver<MaintJob>) {
         let now = std::time::Instant::now();
         if self
             .short_last
@@ -60509,17 +60532,27 @@ impl Maint {
         {
             return;
         }
-        self.second_look_due(now);
+        self.second_look_due(now, rx);
     }
 
     /// `second_look` past its clock, out of line: once a second, so the
     /// loop it is a turn of keeps the shape it had.
     #[cold]
     #[inline(never)]
-    fn second_look_due(&mut self, now: std::time::Instant) {
+    fn second_look_due(
+        &mut self,
+        now: std::time::Instant,
+        rx: &std::sync::mpsc::Receiver<MaintJob>,
+    ) {
         self.short_last = Some(now);
         if self.opts.forms_fit_when_short {
             self.short_look();
+        }
+        if self.quiet_looks >= 1
+            && self.shared.seal_hold.load(AtomicOrdering::Relaxed) & SEAL_HOLD_IDLE != 0
+        {
+            IdleCounts::add(&self.shared.idle.held);
+            seal_hold_wait(&self.shared, SEAL_HOLD_IDLE);
         }
         if !self.idle_now() {
             self.quiet_looks = 0;
@@ -60529,11 +60562,43 @@ impl Maint {
         if self.quiet_looks < 2 {
             return;
         }
-        let wait = self.fall_asleep();
-        if let Some(d) = wait {
-            std::thread::park_timeout(d);
+        let Some(d) = self.fall_asleep() else {
+            self.quiet_looks = 0;
+            return;
+        };
+        // The jobs channel read again past the flag. A job handed since
+        // the turn's read of it gave an unpark alone, which a wait in the
+        // turn's own work takes (a test's hold of the turn,
+        // `Db::hold_one_look`), and the park below then slept over it
+        // with no deadline. The words `idle_now` read are read after any
+        // such wait; a job handed after this read is unparked after it,
+        // and nothing parks between.
+        match rx.try_recv() {
+            Ok(job) => {
+                self.awake(false);
+                IdleCounts::add(&self.shared.idle.late_jobs);
+                match job {
+                    MaintJob::Pause(here, until) => {
+                        let _ = here.send(());
+                        let _ = until.recv();
+                    }
+                    job => self.handle(job),
+                }
+                return;
+            }
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                self.awake(false);
+                return;
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {}
         }
-        self.awake(wait.is_none());
+        IdleCounts::add(if d < IDLE_FOREVER {
+            &self.shared.idle.clock_sleeps
+        } else {
+            &self.shared.idle.sleeps
+        });
+        std::thread::park_timeout(d);
+        self.awake(true);
     }
 
     /// Whether nothing is in flight and nothing is owed: no seal, merge,
@@ -60644,11 +60709,6 @@ impl Maint {
         if self.z_auto {
             self.shared.zgate.sleep();
         }
-        IdleCounts::add(if clock.is_some() {
-            &self.shared.idle.clock_sleeps
-        } else {
-            &self.shared.idle.sleeps
-        });
         Some(clock.unwrap_or(IDLE_FOREVER))
     }
 
@@ -60658,18 +60718,19 @@ impl Maint {
     /// again, as it does where it did not sleep at all; a wake of the
     /// clock's, a job's or a landing's leaves it to sleep at the next
     /// look that finds it at rest.
-    fn awake(&mut self, missed: bool) {
-        if missed {
-            self.quiet_looks = 0;
-            return;
-        }
+    /// `slept` false where the reads past the flag found work and the
+    /// thread never parked: the flag and the mark taken down, no wake
+    /// counted.
+    fn awake(&mut self, slept: bool) {
         let mine = self
             .shared
             .idle_asleep
             .0
             .swap(false, AtomicOrdering::SeqCst);
         self.shared.zgate.wake();
-        IdleCounts::add(&self.shared.idle.wakes);
+        if slept {
+            IdleCounts::add(&self.shared.idle.wakes);
+        }
         if !mine {
             self.quiet_looks = 0;
         }
