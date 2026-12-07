@@ -7828,6 +7828,101 @@ fn the_sequence_locks_copies_are_atomic_on_both_sides() {
     }
 }
 
+/// The store-buffering pair a snapshot's release and the quiet sweep's
+/// look make (src/db.rs, `Readers::unpin_snapshot`): each side's publish
+/// and then its read, all four sequentially consistent. The release half
+/// has a processor test that fails without it (`db::quiet_litmus`); the
+/// look half has none, nor a model, so its orderings are held here by
+/// their text: each site's one ordering, by name.
+const SB_RELEASE_SITES: &[&str] = &[
+    "Readers::unpin_snapshot",
+    "RetireList::len_quiet",
+    "RetireList::push",
+    "Readers::read_in_flight",
+];
+
+/// Where a site of the pair names an ordering other than `SeqCst`, or
+/// none, or is no longer there.
+fn sb_release_check(db_rs: &str) -> Result<(), String> {
+    let lines = lex::regions(db_rs);
+    let mut bad = Vec::new();
+    for scope in SB_RELEASE_SITES {
+        let body: String = lines
+            .iter()
+            .filter(|l| !l.test && l.scope == *scope)
+            .map(|l| format!("{}\n", l.code))
+            .collect();
+        if body.is_empty() {
+            bad.push(format!("{scope}: no such scope in src/db.rs"));
+            continue;
+        }
+        if !body.contains("AtomicOrdering::SeqCst") {
+            bad.push(format!("{scope}: no sequentially consistent access"));
+        }
+        for weak in ["Relaxed", "Release", "Acquire", "AcqRel"] {
+            if body.contains(&format!("AtomicOrdering::{weak}")) {
+                bad.push(format!("{scope}: an access weakened to {weak}"));
+            }
+        }
+    }
+    if bad.is_empty() {
+        Ok(())
+    } else {
+        Err(bad.join("\n"))
+    }
+}
+
+#[test]
+fn a_snapshots_release_and_the_quiet_sweeps_look_stay_sequentially_consistent() {
+    let text = std::fs::read_to_string(root().join("src/db.rs")).unwrap();
+    if let Err(e) = sb_release_check(&text) {
+        panic!("{e}\nThe release's unpin and read and the look's push and read are a store-buffering pair, each access sequentially consistent.");
+    }
+}
+
+/// The check's red inputs: each of the four sites weakened in turn, the
+/// failure naming that site.
+#[test]
+fn a_weakened_access_of_the_release_and_look_pair_fails_by_its_site() {
+    let text = std::fs::read_to_string(root().join("src/db.rs")).unwrap();
+    let swaps = [
+        (
+            "Readers::unpin_snapshot",
+            "            .store(u64::MAX, AtomicOrdering::SeqCst);",
+            "            .store(u64::MAX, AtomicOrdering::Release);",
+        ),
+        (
+            "RetireList::len_quiet",
+            "        self.len.load(AtomicOrdering::SeqCst)",
+            "        self.len.load(AtomicOrdering::Relaxed)",
+        ),
+        (
+            "RetireList::push",
+            "        self.len.fetch_add(1, AtomicOrdering::SeqCst);",
+            "        self.len.fetch_add(1, AtomicOrdering::Relaxed);",
+        ),
+        (
+            "Readers::read_in_flight",
+            "            let e = s.epoch.load(AtomicOrdering::SeqCst);\n            e != 0 && e != u64::MAX && e < below && !snapshot(i)",
+            "            let e = s.epoch.load(AtomicOrdering::Relaxed);\n            e != 0 && e != u64::MAX && e < below && !snapshot(i)",
+        ),
+    ];
+    for (scope, from, to) in swaps {
+        assert_eq!(
+            text.matches(from).count(),
+            1,
+            "{scope}: the red input's text, once"
+        );
+        let e = sb_release_check(&text.replacen(from, to, 1))
+            .expect_err(&format!("{scope} weakened passed"));
+        assert!(
+            e.lines().all(|l| l.starts_with(scope)),
+            "{scope} weakened: the failure names another site: {e}"
+        );
+        assert!(e.contains("weakened"), "{scope}: {e}");
+    }
+}
+
 /// The check's red inputs: each site with its atomic copy swapped for the
 /// plain one it replaced, and a plain copy added beside one.
 #[test]

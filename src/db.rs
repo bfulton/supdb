@@ -17435,7 +17435,17 @@ impl Readers {
     /// read in flight that may hold something retired before `below`. Its
     /// reads of the pins are sequentially consistent, after the push of
     /// everything it looks past (`RetireList::push`): the other half of the
-    /// pair a snapshot's release makes (`Readers::unpin_snapshot`).
+    /// pair a snapshot's release makes (`Readers::unpin_snapshot`). What
+    /// holds these reads' ordering: the language model's total order of
+    /// sequentially consistent accesses, which the pair needs; not loom,
+    /// which reads a sequentially consistent access as an acquire or a
+    /// release and fences after the push (`crate::sync`), so that a model
+    /// with these reads relaxed passes; not the processors either, where
+    /// the push's read-modify-write is a fence on x86-64 and the reads
+    /// relaxed showed nothing on any leg of hosted runs 47764899329 and
+    /// 47764954691 (2,000,000 rounds a group, three groups a leg, on
+    /// x86-64, ARM Linux and Apple Silicon). `tests/source.rs` holds the
+    /// four accesses of the pair to `SeqCst` by their text.
     fn read_in_flight(&self, below: u64, snapshot: impl Fn(usize) -> bool) -> bool {
         self.slots.iter().enumerate().any(|(i, s)| {
             let e = s.epoch.load(AtomicOrdering::SeqCst);
