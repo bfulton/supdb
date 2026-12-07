@@ -204,6 +204,11 @@ supdb::db::zlz4::
 ~land: supdb::db::Db::seal_table 0.002
 ~land: supdb::db::MemTable::index_insert 0.002
 ~land,merge: supdb::db::Reader::patch_block 0.13
+# The same field in the writer's round: `Reader::scan` one instruction a
+# scan more there, 9,995 over the run (`sh scripts/cost.sh 80ca119 work`),
+# where the scan probes read it seven fewer a scan, the round sixteen fewer
+# an operation in all.
+~work: supdb::db::Reader::scan 0.04
 # A read-modify-write's closure runs with its stripe marked on its thread
 # (`STRIPE_MARK`): a store before the closure and one after, which the
 # probes read in `Reader::rmw` at one instruction an rmw (20,008 over the
