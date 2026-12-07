@@ -2282,6 +2282,27 @@ impl Seed {
     }
 }
 
+impl Seed {
+    /// `key`'s hash in a live table under this seed: for a sixteen-byte
+    /// key, the fold of its two words each moved by a secret, then spread
+    /// by two rotations of itself; for any other, `Seed::hash`. One multiply
+    /// where `hash` takes two, for a structure whose seed is never written
+    /// anywhere: the fold alone follows the draw on a run of numbers, and
+    /// the rotations take its low half into the bits a table's slot is cut
+    /// from (`db::slot_of`), which holds the walk over numbered keys to a
+    /// random function's at every draw (`db::put_index`).
+    #[inline(always)]
+    pub fn table_hash(&self, key: &[u8]) -> u64 {
+        if let Ok(k) = <&[u8; 16]>::try_from(key) {
+            let a = u64::from_le_bytes(k[..8].try_into().expect("eight bytes"));
+            let b = u64::from_le_bytes(k[8..].try_into().expect("eight bytes"));
+            let x = fold_mul(a ^ self.s[0], b ^ self.s[1]);
+            return x ^ x.rotate_left(29) ^ x.rotate_left(47);
+        }
+        self.hash(key)
+    }
+}
+
 /// The hash a section's keys are found by: a version-3 section's FNV-1a,
 /// or a version-4 section's keyed hash under the seed it carries.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
