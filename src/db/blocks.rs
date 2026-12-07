@@ -828,15 +828,11 @@ pub(crate) struct BigVec<T: Copy> {
     map: *mut T,
     len: usize,
     cap: usize,
-    /// The mapping's length in bytes: `cap` values.
+    /// The mapping's length in bytes: `cap` values. Zero with `map` set
+    /// where the buffer is the allocator's after all (`on_heap`).
     bytes: usize,
     mapped: bool,
     site: Site,
-    /// The buffer `map` points at is the allocator's after all: a growth
-    /// the kernel refused moved the values there (`grow_map`), and the
-    /// vector goes on through the same pointer, freed as a `Vec` at its
-    /// drop.
-    on_heap: bool,
 }
 
 // SAFETY: a `BigVec` owns its buffer of plain values, as a `Vec` does.
@@ -860,7 +856,6 @@ impl<T: Copy> BigVec<T> {
             bytes: 0,
             mapped: maps.into() != Maps::Heap,
             site,
-            on_heap: false,
         }
     }
 
@@ -887,7 +882,17 @@ impl<T: Copy> BigVec<T> {
     /// Whether the buffer is a mapping as it stands.
     #[cfg(test)]
     pub(crate) fn is_mapped(&self) -> bool {
-        !self.map.is_null() && !self.on_heap
+        !self.map.is_null() && !self.on_heap()
+    }
+
+    /// Whether the buffer `map` points at is the allocator's after all: a
+    /// growth the kernel refused moved the values there (`leave_for_heap`),
+    /// and the vector goes on through the same pointer, freed as a `Vec`
+    /// at its drop. Said by `bytes`, zero for no mapping, so the vector
+    /// carries no word more than it did.
+    #[inline]
+    fn on_heap(&self) -> bool {
+        self.bytes == 0
     }
 
     /// The allocator's buffer left for a mapping of `cap` values, where
@@ -952,10 +957,11 @@ impl<T: Copy> BigVec<T> {
     /// where the mapping could not; a null there is the `Vec`'s own abort,
     /// as for any `Vec` of the library's.
     #[cold]
+    #[inline(never)]
     fn grow_map(&mut self, want: usize) {
         let size = std::mem::size_of::<T>();
         let cap = want.max(self.cap.saturating_mul(2));
-        if self.on_heap {
+        if self.on_heap() {
             return self.grow_heap(cap);
         }
         let bytes = cap.checked_mul(size).expect("BigVec: capacity overflow");
@@ -988,7 +994,7 @@ impl<T: Copy> BigVec<T> {
 
     /// The values moved out of the mapping into a buffer of the
     /// allocator's of `cap` values, the mapping given back, and the vector
-    /// on through the buffer (`on_heap`).
+    /// on through the buffer (`on_heap`), its `bytes` zero.
     #[cold]
     #[inline(never)]
     fn leave_for_heap(&mut self, cap: usize) {
@@ -1001,7 +1007,6 @@ impl<T: Copy> BigVec<T> {
         self.map = heap.as_mut_ptr();
         self.cap = heap.capacity();
         self.bytes = 0;
-        self.on_heap = true;
         self.fell_back();
     }
 
@@ -1134,7 +1139,7 @@ impl<T: Copy> std::ops::DerefMut for BigVec<T> {
 impl<T: Copy> Drop for BigVec<T> {
     fn drop(&mut self) {
         if !self.map.is_null() {
-            if self.on_heap {
+            if self.on_heap() {
                 // SAFETY: a `Vec`'s buffer of `self.cap` values, the first
                 // `self.len` written (`leave_for_heap`), dropped once.
                 drop(unsafe { Vec::from_raw_parts(self.map, self.len, self.cap) });

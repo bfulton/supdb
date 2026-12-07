@@ -15750,25 +15750,28 @@ impl ByteArena {
     /// where the arena's end is at `cap` or past it. A stride never runs
     /// across a block: one that would is left unused and the next claimed.
     /// A range of over half a block takes block-aligned blocks of its own.
-    /// A block the kernel or the allocator will not give is the error, the
-    /// stride's bytes claimed and left unused, as a stride's tail is.
+    /// A block the kernel or the allocator will not give is `None` too,
+    /// the error handed to `refused` and the stride's bytes claimed and
+    /// left unused, as a stride's tail is: the fast path is the test it
+    /// made before, and the refusal is in the branch that makes a block.
     fn reserve_shared(
         &self,
         stride: &mut (usize, usize),
         n: usize,
         cap: usize,
-    ) -> std::io::Result<Option<usize>> {
+        refused: impl FnOnce(std::io::Error),
+    ) -> Option<usize> {
         if stride.0 + n <= stride.1 && stride.1 > 0 {
             let off = stride.0;
             stride.0 += n;
-            return Ok(Some(off));
+            return Some(off);
         }
         if self.shared_tail.load(AtomicOrdering::Relaxed) >= cap {
-            return Ok(None);
+            return None;
         }
         let block = self.block_len();
         if n > block / 2 {
-            return self.reserve_shared_large(n).map(Some);
+            return self.reserve_shared_large(n).map_err(refused).ok();
         }
         let len = SHARED_STRIDE.max(n.next_multiple_of(64));
         loop {
@@ -15781,9 +15784,12 @@ impl ByteArena {
                 b < ARENA_BLOCKS,
                 "memtable arena: more bytes than it addresses"
             );
-            self.install_shared(b, block)?;
+            if let Err(e) = self.install_shared(b, block) {
+                refused(e);
+                return None;
+            }
             *stride = (at + n, at + len);
-            return Ok(Some(at));
+            return Some(at);
         }
     }
 
@@ -15795,9 +15801,10 @@ impl ByteArena {
         stride: &mut (usize, usize),
         n: usize,
         cap: usize,
-    ) -> std::io::Result<Option<usize>> {
+        refused: impl FnOnce(std::io::Error),
+    ) -> Option<usize> {
         stride.0 = stride.0.next_multiple_of(8).min(stride.1);
-        self.reserve_shared(stride, n, cap)
+        self.reserve_shared(stride, n, cap, refused)
     }
 
     /// Shared: `n` bytes over block-aligned blocks of their own, the first
@@ -20400,11 +20407,10 @@ impl MemTable {
             Some(_) if st.recycles => l.reuse(len),
             _ => None,
         };
-        let off = match reused {
-            Some(off) => Some(off),
-            None => st.made(self.vals.reserve_shared(&mut l.vals, len, st.cap_bytes)),
-        };
-        let Some(off) = off else {
+        let Some(off) = reused.or_else(|| {
+            self.vals
+                .reserve_shared(&mut l.vals, len, st.cap_bytes, |e| st.refuse(e))
+        }) else {
             st.full.store(true, AtomicOrdering::Relaxed);
             return None;
         };
@@ -20488,11 +20494,9 @@ impl MemTable {
         if self.records {
             return self.insert_record(st, l, idx, i, hash, key, w);
         }
-        let reserved = st
-            .made(
-                self.keys
-                    .reserve_shared(&mut l.keys, key.len(), st.cap_bytes),
-            )
+        let reserved = self
+            .keys
+            .reserve_shared(&mut l.keys, key.len(), st.cap_bytes, |e| st.refuse(e))
             .and_then(|k| self.chunks_shared(st, l, rd, NO_CHUNK, w).map(|c| (k, c)));
         let Some((key_off, chunk)) = reserved else {
             // No number claimed yet, so the slot goes back: a writer that
@@ -20551,11 +20555,12 @@ impl MemTable {
         w: SharedWrite<'_>,
     ) -> SharedInsert {
         let at = REC_HDR + key.len();
-        let Some(r) = st.made(self.vals.reserve_shared_aligned(
+        let Some(r) = self.vals.reserve_shared_aligned(
             &mut l.vals,
             at + shared_chunk_len(w),
             st.cap_bytes,
-        )) else {
+            |e| st.refuse(e),
+        ) else {
             // No number claimed yet, so the slot goes back.
             st.full.store(true, AtomicOrdering::Relaxed);
             idx.slots[i].store(0, AtomicOrdering::Release);
@@ -45659,16 +45664,15 @@ impl Db {
                         replay_max.clear();
                         replay_max.extend_from_slice(k);
                     }
-                    if refused.is_some() {
-                        return;
-                    }
                     let chunks = if kind == WAL_DEL {
                         MemTable::DELETE_BYTES
                     } else {
                         MemTable::append_bytes(v)
                     };
+                    // The first refusal kept: the open answers it once the
+                    // file's walk returns, and the table is dropped with it.
                     if let Err(e) = mem.room(wkey.writing(), k.len(), chunks, &readers) {
-                        refused = Some(e);
+                        refused.get_or_insert(e);
                         return;
                     }
                     if kind == WAL_DEL {
@@ -73066,8 +73070,7 @@ mod shared_table {
         let mut stride = (0, 0);
         assert!(
             m.vals
-                .reserve_shared(&mut stride, 64, cap)
-                .unwrap()
+                .reserve_shared(&mut stride, 64, cap, |e| panic!("{e}"))
                 .is_none(),
             "the arena's end is past the cap"
         );
@@ -73079,7 +73082,8 @@ mod shared_table {
         assert_eq!(bare.vals.caps[0].load(Acquire), 2 * block);
         let mut stride = (0, 0);
         assert_eq!(
-            bare.vals.reserve_shared(&mut stride, 64, roomy).unwrap(),
+            bare.vals
+                .reserve_shared(&mut stride, 64, roomy, |e| panic!("{e}")),
             Some(2 * block),
             "a table not made whole goes on past the range"
         );
