@@ -37,7 +37,9 @@ supdb::db::Reader::leave
 supdb::db::Reader::leave_looked
 supdb::db::Reader::advise
 supdb::db::State::pieces_over
-supdb::db::Seg::may_hold_fnv
+supdb::db::Seg::may_hold_kw
+supdb::db::Seg::rehash
+supdb::flatindex::Seed::hash
 supdb::db::key_cmp
 supdb::blob::Blob::read_exts
 supdb::blob::Blob::read_exts_inline

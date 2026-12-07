@@ -7956,8 +7956,9 @@ fn unhex(s: &str) -> Option<Vec<u8>> {
 ///
 /// A form file of the z form (`zpages`) stores this filter's words, and a
 /// filter answers "absent" for every key whose bits it does not hold. The
-/// bits are a function of `flatindex::key_hash` (a format quantity: its
-/// change moves the magic), of `finalize` (two multipliers and two shifts),
+/// bits are a function of the segment's key index hash (`Blob::key_hash`:
+/// a format quantity, whose change moves the magic, and under a seed the
+/// segment carries), of `finalize` (two multipliers and two shifts),
 /// of the block a hash chooses, of the probe walk in `slots_of`, and of the
 /// blocks `with_capacity` allocates a key. Only the first is format. An edit
 /// to any of the others moves no magic, no record version and no checksum,
@@ -7965,7 +7966,8 @@ fn unhex(s: &str) -> Option<Vec<u8>> {
 /// answer "absent" for keys it holds, with nothing raised. Whoever edits any
 /// of them bumps this constant, and `zpages`' pin test -- a CRC of the words
 /// of a filter built from fixed keys -- fails when they forget.
-const BLOOM_SIG: u64 = 1;
+/// 2 when the filter took the segment's keyed hash where it took FNV-1a's.
+const BLOOM_SIG: u64 = 2;
 /// Probe bits a key sets in its block, which `BLOOM_SIG` covers.
 const BLOOM_PROBES: u32 = 4;
 /// Filter bits a key, which `BLOOM_SIG` covers.
@@ -8083,26 +8085,21 @@ impl BlockedBloom {
         ((u128::from(magic.wrapping_mul(a)) * u128::from(n)) >> 64) as usize
     }
 
-    /// The hash's first half: the word `flatindex::key_hash` computes
-    /// for the index's slots, so a writer that has those words has this
-    /// half for every key. It was an FNV-1a of its own here, a multiplier
-    /// apart from the index's -- the filter was built at open and never
-    /// stored, so its hash was free to be the index's; the test beside the
-    /// landing holds the two halves to the whole. A form file of the z form
-    /// stores the filter's words, so this hash is a stored quantity there:
-    /// `BLOOM_SIG` moves with any edit to it, and `zpages` pins the words.
-    fn fnv(key: &[u8]) -> u64 {
-        crate::flatindex::key_hash(key)
-    }
-
     /// The hash's second half: the finalizer that spreads a key's word.
     fn finalize(h: u64) -> u64 {
         let h = (h ^ (h >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
         h ^ (h >> 31)
     }
 
-    fn hash(key: &[u8]) -> u64 {
-        BlockedBloom::finalize(BlockedBloom::fnv(key))
+    /// `key`'s hash in a filter of the segment whose key index hashes by
+    /// `kh` (`Blob::key_hash`): the finish of the index's word, so a writer
+    /// that kept the index's words has the filter's for every key, and a
+    /// read takes one word for the index and the filter. A form file of the
+    /// z form stores the filter's words, so this hash is a stored quantity
+    /// there: `BLOOM_SIG` moves with any edit to it, and `zpages` pins the
+    /// words.
+    fn hash(kh: &flatindex::KeyHash, key: &[u8]) -> u64 {
+        BlockedBloom::finalize(kh.hash(key))
     }
 
     /// The filter a walk of a segment's keys would build, from the keys'
@@ -8133,8 +8130,12 @@ impl BlockedBloom {
         }
     }
 
-    fn slots(&self, key: &[u8]) -> (usize, [(usize, u64); BLOOM_PROBES as usize]) {
-        self.slots_of(BlockedBloom::hash(key))
+    fn slots(
+        &self,
+        kh: &flatindex::KeyHash,
+        key: &[u8],
+    ) -> (usize, [(usize, u64); BLOOM_PROBES as usize]) {
+        self.slots_of(BlockedBloom::hash(kh, key))
     }
 
     fn slots_of(&self, h: u64) -> (usize, [(usize, u64); BLOOM_PROBES as usize]) {
@@ -8149,16 +8150,16 @@ impl BlockedBloom {
         (bi, probes)
     }
 
-    fn insert(&mut self, key: &[u8]) {
-        let (bi, probes) = self.slots(key);
+    fn insert(&mut self, kh: &flatindex::KeyHash, key: &[u8]) {
+        let (bi, probes) = self.slots(kh, key);
         for (w, m) in probes {
             self.blocks[bi][w] |= m;
         }
     }
 
     #[inline]
-    fn maybe_contains(&self, key: &[u8]) -> bool {
-        self.maybe_contains_hash(BlockedBloom::hash(key))
+    fn maybe_contains(&self, kh: &flatindex::KeyHash, key: &[u8]) -> bool {
+        self.maybe_contains_hash(BlockedBloom::hash(kh, key))
     }
 
     /// `maybe_contains` for a key whose hash (`BlockedBloom::hash`) the
@@ -14546,7 +14547,9 @@ impl Seg {
         if self.hi.as_ref().is_some_and(|h| key >= h.as_slice()) {
             return false;
         }
-        self.bloom.as_ref().is_none_or(|b| b.maybe_contains(key))
+        self.bloom
+            .as_ref()
+            .is_none_or(|b| b.maybe_contains(&self.key_hash, key))
     }
 
     /// This segment's key index word for `key`, by the word the read took
@@ -68694,7 +68697,7 @@ mod streaming_writes {
                 let k = key(i);
                 mem.append(
                     unsafe { super::Writing::for_test() },
-                    BlockedBloom::hash(&k),
+                    mem.hash(&k),
                     &k,
                     &value,
                     &rd,
@@ -68825,45 +68828,46 @@ mod landing_facts {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// The two halves of the Bloom's hash, taken apart, give the hash.
+    /// The two halves of the Bloom's hash, taken apart, give the hash: the
+    /// filter's word of a key is the finish of its key index word, under
+    /// either kind of index's hash.
     #[test]
     fn the_hash_halves_agree() {
-        for k in [
-            "key-00000000",
-            "key-00004999",
-            "",
-            "x",
-            "a longer key than sixteen bytes",
+        for kh in [
+            flatindex::KeyHash::Seeded(test_seed()),
+            flatindex::KeyHash::Fnv,
         ] {
-            let k = k.as_bytes();
-            assert_eq!(
-                BlockedBloom::hash(k),
-                BlockedBloom::finalize(crate::flatindex::key_hash(k)),
-                "{}",
-                String::from_utf8_lossy(k)
-            );
-        }
-        let keys: Vec<String> = (0..5000u32).map(|i| format!("key-{i:08}")).collect();
-        let mut by_key = BlockedBloom::with_capacity(keys.len());
-        for k in &keys {
-            by_key.insert(k.as_bytes());
-        }
-        let hashes: Vec<u64> = keys
-            .iter()
-            .map(|k| crate::flatindex::key_hash(k.as_bytes()))
-            .collect();
-        let by_hash = BlockedBloom::from_key_words(&hashes);
-        assert_eq!(
-            by_key.blocks, by_hash.blocks,
-            "inserted by key and by FNV word"
-        );
-        for n in [0usize, 1, 15, 16, 17, 40, 5000] {
-            let mut plain = BlockedBloom::with_capacity(n);
-            for k in &keys[..n] {
-                plain.insert(k.as_bytes());
+            for k in [
+                "key-00000000",
+                "key-00004999",
+                "",
+                "x",
+                "a longer key than sixteen bytes",
+            ] {
+                let k = k.as_bytes();
+                assert_eq!(
+                    BlockedBloom::hash(&kh, k),
+                    BlockedBloom::finalize(kh.hash(k)),
+                    "{}",
+                    String::from_utf8_lossy(k)
+                );
             }
-            let ahead = BlockedBloom::from_key_words(&hashes[..n]);
-            assert_eq!(plain.blocks, ahead.blocks, "{n} words, asked ahead");
+            let keys: Vec<String> = (0..5000u32).map(|i| format!("key-{i:08}")).collect();
+            let mut by_key = BlockedBloom::with_capacity(keys.len());
+            for k in &keys {
+                by_key.insert(&kh, k.as_bytes());
+            }
+            let hashes: Vec<u64> = keys.iter().map(|k| kh.hash(k.as_bytes())).collect();
+            let by_hash = BlockedBloom::from_key_words(&hashes);
+            assert_eq!(by_key.blocks, by_hash.blocks, "inserted by key and by word");
+            for n in [0usize, 1, 15, 16, 17, 40, 5000] {
+                let mut plain = BlockedBloom::with_capacity(n);
+                for k in &keys[..n] {
+                    plain.insert(&kh, k.as_bytes());
+                }
+                let ahead = BlockedBloom::from_key_words(&hashes[..n]);
+                assert_eq!(plain.blocks, ahead.blocks, "{n} words, asked ahead");
+            }
         }
     }
 
@@ -70013,7 +70017,7 @@ mod threading {
                     let v = vec![b'v'; (i % 7) as usize + 1];
                     mem.append(
                         unsafe { super::Writing::for_test() },
-                        super::BlockedBloom::hash(&k),
+                        mem.hash(&k),
                         &k,
                         &v,
                         &rd,

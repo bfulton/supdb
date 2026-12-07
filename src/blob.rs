@@ -1010,6 +1010,9 @@ pub struct ZSource {
     /// engine that lays them out otherwise must not attach it.
     pub rec_version: u32,
     pub rec_magic: u64,
+    /// How the segment's key index hashes a key (`Blob::key_hash`), which a
+    /// form file's filter of its keys hashes by.
+    pub key_hash: flatindex::KeyHash,
 }
 
 /// The walk of the common record -- one extent, inline, fixed width -- for
@@ -1943,6 +1946,7 @@ impl<B: Bytes> Blob<B> {
             // verbatim names: 0007's, which 0008 did not change, so a form
             // file of a segment of either attaches to the other's records.
             rec_magic: crate::format::MAGIC_FNV,
+            key_hash: idx.key_hash(),
         })
     }
 

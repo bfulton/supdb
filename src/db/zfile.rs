@@ -191,6 +191,7 @@ fn engine_filter(
     words: &[u8],
     fence: &ZFence,
     nkeys: usize,
+    key_hash: &crate::flatindex::KeyHash,
 ) -> std::result::Result<super::BlockedBloom, Reject> {
     if !t.filter_matches_engine() {
         return Err(Reject::Identity(
@@ -205,7 +206,7 @@ fn engine_filter(
     let f = super::BlockedBloom::from_words(words)
         .ok_or_else(|| Reject::Identity("the filter is not whole blocks".into()))?;
     for i in 0..fence.len() {
-        if fence.key(i).is_some_and(|k| !f.maybe_contains(k)) {
+        if fence.key(i).is_some_and(|k| !f.maybe_contains(key_hash, k)) {
             return Err(Reject::Identity(
                 "a key of the fence is not in the filter".into(),
             ));
@@ -3495,6 +3496,10 @@ pub(super) struct ZFile {
     /// read of a key it does not hold is answered absent from the heap,
     /// with no page touched. `None` for a form file built without one.
     filter: Option<super::BlockedBloom>,
+    /// How the source segment's key index hashes a key
+    /// (`Blob::key_hash`): the word the filter and the memo's key table
+    /// take a key by.
+    key_hash: crate::flatindex::KeyHash,
     nkeys: usize,
     n_pages: usize,
     /// The pages `verified` and `bad` hold a bit for: `n_pages`, and with
@@ -3667,6 +3672,7 @@ struct Assembly {
     advise: bool,
     fence: ZFence,
     filter: Option<super::BlockedBloom>,
+    key_hash: crate::flatindex::KeyHash,
     nkeys: usize,
     n_pages: usize,
     bind: u32,
@@ -3816,6 +3822,7 @@ impl ZFile {
                     advise,
                     fence: ZFence::new(),
                     filter: None,
+                    key_hash: blob.key_hash().unwrap_or(crate::flatindex::KeyHash::Fnv),
                     nkeys,
                     n_pages,
                     bind: body.trailer().bind32(),
@@ -3872,8 +3879,9 @@ impl ZFile {
             FenceSearch::Keys => {}
             FenceSearch::Words => fence.index_words(),
         }
+        let key_hash = blob.key_hash().unwrap_or(crate::flatindex::KeyHash::Fnv);
         let filter = if t.filter {
-            Some(engine_filter(&t, filter, &fence, nkeys)?)
+            Some(engine_filter(&t, filter, &fence, nkeys, &key_hash)?)
         } else {
             None
         };
@@ -3886,6 +3894,7 @@ impl ZFile {
                 advise,
                 fence,
                 filter,
+                key_hash,
                 nkeys,
                 n_pages,
                 bind,
@@ -3929,6 +3938,7 @@ impl ZFile {
             advised: a.advise,
             fence: a.fence,
             filter: a.filter,
+            key_hash: a.key_hash,
             nkeys: a.nkeys,
             n_pages: a.n_pages,
             checked,
@@ -4542,7 +4552,7 @@ impl ZFile {
         let ahead = memo.filter_ahead && filter.is_some();
         let hashed = keyed || ahead;
         let kh = if hashed {
-            super::BlockedBloom::hash(key)
+            super::BlockedBloom::hash(&self.key_hash, key)
         } else {
             0
         };
@@ -4574,7 +4584,7 @@ impl ZFile {
             if hashed {
                 !f.maybe_contains_hash(kh)
             } else {
-                !f.maybe_contains(key)
+                !f.maybe_contains(&self.key_hash, key)
             }
         };
         if !ahead && filter.is_some_and(filtered_out) {
@@ -8404,7 +8414,7 @@ fn write_pages<I: Images, W: Walked>(
                 for r in rank..rank + g.count {
                     let k = record_key(images.image(r), 0)
                         .ok_or_else(|| super::err("z build: a record has no key"))?;
-                    bloom.insert(k);
+                    bloom.insert(&facts.key_hash, k);
                 }
                 w.push(&page)?;
                 total_ulen += g.ulen as u64;
@@ -8423,7 +8433,7 @@ fn write_pages<I: Images, W: Walked>(
                 let first_rank = u32::try_from(rank)
                     .map_err(|_| super::err("z build: a rank past four billion"))?;
                 fence.push(first_rank, ZNOPAGE, key)?;
-                bloom.insert(key);
+                bloom.insert(&facts.key_hash, key);
                 last_nopage = Some(why);
                 rank += 1;
             }
@@ -12788,8 +12798,8 @@ mod tests {
         // A place that names another key's record, forged: the compare
         // there refuses it and the search answers.
         let (k0, k1) = (&keys[10], &keys[11]);
-        let h0 = crate::db::BlockedBloom::hash(k0);
-        let h1 = crate::db::BlockedBloom::hash(k1);
+        let h0 = crate::db::BlockedBloom::hash(&zfile.key_hash, k0);
+        let h1 = crate::db::BlockedBloom::hash(&zfile.key_hash, k1);
         let at1 = memo.key_at(zfile.id, h1).expect("a key just read");
         memo.key_put(zfile.id, h0, at1.0, at1.1, at1.2);
         memo.take_point();
@@ -12818,7 +12828,7 @@ mod tests {
         assert!(z_values(&small, &zfile, &fx.blob, kb).is_some());
         assert!(
             small
-                .key_at(zfile.id, crate::db::BlockedBloom::hash(ka))
+                .key_at(zfile.id, crate::db::BlockedBloom::hash(&zfile.key_hash, ka))
                 .is_some(),
             "the first key's place stands"
         );
@@ -12839,7 +12849,10 @@ mod tests {
         memo.take_point();
         for k in keys.iter().step_by(13) {
             assert!(memo
-                .key_at(second.id, crate::db::BlockedBloom::hash(k))
+                .key_at(
+                    second.id,
+                    crate::db::BlockedBloom::hash(&second.key_hash, k)
+                )
                 .is_none());
         }
         // Both options together answer every probe, twice over.
@@ -13343,6 +13356,7 @@ mod tests {
             row_crc: 0x1357_9BDF,
             rec_version: 3,
             rec_magic: 0x5355_5044_4200_0007,
+            key_hash: crate::flatindex::KeyHash::Fnv,
         };
         let (id, end_seq) = (17, 4_000);
         let block = Trailer {
