@@ -21934,6 +21934,9 @@ mod store_format {
         }
         db.crash();
         let run = d.join("direct-00000000.tmp");
+        // The run as that version wrote it -- its markers and note of the
+        // kinds before, no seed and no copy -- and its note lost.
+        assert!(markers_as_before(&run) > 0, "premise: markers");
         {
             use std::os::unix::fs::FileExt;
             let f = std::fs::OpenOptions::new().write(true).open(&run).unwrap();
@@ -21951,6 +21954,48 @@ mod store_format {
             db.read_all(format!("{i:016}").as_bytes(), |_| got += 1)
                 .unwrap();
             assert_eq!(got, 1, "key {i} of the run");
+        }
+        drop(db);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// In a store whose runs take numbers -- version 2, the first, its runs
+    /// of the markers and note before -- a run whose note is lost held
+    /// nothing a returned sync covered, and none of it is served.
+    #[test]
+    fn a_run_with_no_note_in_a_version_two_store_holds_nothing() {
+        let d = fresh("format-noteless-v2");
+        let opts = Options {
+            sync: SyncPolicy::EveryN(u32::MAX),
+            seal_bytes: 1 << 20,
+            zpages: ZPages::Off,
+            ..Options::default()
+        };
+        let mut db = Db::create(&d, opts.clone()).unwrap();
+        db.hold_seal_landing(true);
+        for i in 0..300u64 {
+            db.append(format!("{i:016}").as_bytes(), b"v");
+            if i % 100 == 99 {
+                db.commit().unwrap();
+            }
+        }
+        db.crash();
+        let run = d.join("direct-00000000.tmp");
+        assert!(markers_as_before(&run) > 0, "premise: markers");
+        {
+            use std::os::unix::fs::FileExt;
+            let f = std::fs::OpenOptions::new().write(true).open(&run).unwrap();
+            f.write_all_at(&[0u8; RUN_NOTE_BYTES], RUN_NOTE_OFF as u64)
+                .unwrap();
+        }
+        slots_as(&d, 2);
+        assert_eq!(manifest_read_all(&d).unwrap().0[0].format, 2);
+        let db = Db::open(&d, opts).unwrap();
+        for i in [0u64, 150, 299] {
+            let mut got = 0;
+            db.read_all(format!("{i:016}").as_bytes(), |_| got += 1)
+                .unwrap();
+            assert_eq!(got, 0, "key {i} of a run with no note");
         }
         drop(db);
         let _ = std::fs::remove_dir_all(&d);
