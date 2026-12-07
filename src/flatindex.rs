@@ -2179,6 +2179,11 @@ pub struct FlatIndex {
 /// could compute is one nobody outside can.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Seed {
+    /// The two words drawn, as a header holds them.
+    w: [u64; 2],
+    /// The four secrets the hashes take, each spread from the words, so
+    /// that two words chosen by hand (`SUPDB_HASH_SEED`, a test's) key the
+    /// hashes as a draw does.
     s: [u64; 4],
 }
 
@@ -2201,9 +2206,10 @@ impl Seed {
     /// The seed of two words, as a header holds them (`Seed::words`).
     pub const fn from_words(w: [u64; 2]) -> Seed {
         Seed {
+            w,
             s: [
-                w[0],
-                w[1],
+                splitmix(w[0]),
+                splitmix(w[1] ^ 0xBB67_AE85_84CA_A73B),
                 splitmix(w[0] ^ w[1].rotate_left(32)),
                 splitmix(w[1] ^ 0x6A09_E667_F3BC_C909),
             ],
@@ -2212,7 +2218,7 @@ impl Seed {
 
     /// The two words a header holds.
     pub fn words(&self) -> [u64; 2] {
-        [self.s[0], self.s[1]]
+        self.w
     }
 
     /// A seed nobody can predict: two words of the standard library's

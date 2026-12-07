@@ -72101,7 +72101,8 @@ mod put_index {
         // The suite's numbered keys, and a big-endian counter in the first
         // word with the second constant, where a fold alone multiplies by a
         // constant.
-        let shapes: [(&str, fn(usize) -> Vec<u8>); 2] = [
+        type Shape = (&'static str, fn(usize) -> Vec<u8>);
+        let shapes: [Shape; 2] = [
             ("numbered", |i| format!("{i:016}").into_bytes()),
             ("a counter", |i| {
                 [(i as u64).to_be_bytes(), [0u8; 8]].concat()

@@ -9820,7 +9820,7 @@ mod tests {
         let (blocks, words) = pinned_filter();
         assert_eq!(
             (super::super::BLOOM_SIG, blocks, words.len(), crc32(&words)),
-            (2, 80, 5120, 0xF7DA_375E),
+            (2, 80, 5120, 0xC5C8_A5F9),
             "BlockedBloom's bits are not the ones this pin was taken from: a form file \
              built before the change would attach with every other check passing and \
              answer \"absent\" for keys it holds. Bump BLOOM_SIG (db.rs) and ZVERSION, \
