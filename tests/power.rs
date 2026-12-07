@@ -652,6 +652,73 @@ fn a_creation_names_its_temp_behind_a_barrier_and_its_first_slot_whole_at_every_
     }
 }
 
+/// A form file in a store of files is named only once its bytes are
+/// synced: on the layer's trail every rename of a form file's temp name
+/// comes after a sync of that temp name since it was made, on its build's
+/// thread, and the store has built at least one.
+#[test]
+fn a_form_file_is_named_only_after_its_bytes_are_synced() {
+    let d = dir("form-synced");
+    let s = cutfs::watch(&[&d]);
+    let opts = Options {
+        zpages: supdb::ZPages::Always,
+        zpages_min_bytes: 0,
+        zpages_stride: supdb::ZStride::Forced,
+        one_file: false,
+        ..base()
+    };
+    let mut db = Db::create(&d, opts).unwrap();
+    // Keys out of order, so the seals are segments a form is built for
+    // and not a run of ordered ingest.
+    for i in 0..3000u32 {
+        let k = i.wrapping_mul(2_654_435_761) % 100_000;
+        db.append(format!("k{k:06}").as_bytes(), &[b'v'; 40]);
+        if i % 100 == 99 {
+            db.commit().unwrap();
+        }
+    }
+    db.commit().unwrap();
+    db.flush().unwrap();
+    db.settle().unwrap();
+    s.cut_now();
+    drop(db);
+    let trail = s.trail();
+    drop(s);
+    let steps: Vec<(&str, &str, &str)> = trail
+        .iter()
+        .filter(|l| l.starts_with('s'))
+        .map(|l| {
+            let mut w = l.splitn(4, ' ');
+            let (_, t, what, p) = (
+                w.next(),
+                w.next().unwrap(),
+                w.next().unwrap(),
+                w.next().unwrap(),
+            );
+            (t, what, p)
+        })
+        .collect();
+    let mut named = 0;
+    for (i, &(t, what, p)) in steps.iter().enumerate() {
+        if what != "rename" || !(p.contains("/zpg-") && p.ends_with(".tmp")) {
+            continue;
+        }
+        let made = steps[..i]
+            .iter()
+            .rposition(|&(_, w, q)| w == "create" && q == p)
+            .unwrap_or_else(|| panic!("{p} renamed and never made"));
+        assert!(
+            steps[made..i]
+                .iter()
+                .any(|&(u, w, q)| q == p && u == t && (w == "fdatasync" || w == "fsync")),
+            "{p} named before its bytes were synced"
+        );
+        named += 1;
+    }
+    assert!(named > 0, "premise: a form file built");
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// What a creation a crash ended before its first slot landed leaves --
 /// the lock, the temp name, the first log file, the data file of a store
 /// in one file -- is no store: the open says so and changes nothing, and

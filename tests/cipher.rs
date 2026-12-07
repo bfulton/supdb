@@ -3649,6 +3649,20 @@ fn a_retired_log_put_back_from_another_history_is_refused() {
     // The copy from before the cut put back.
     restore(&dir, &ran_on);
     std::fs::write(dir.join(&first), &whole).unwrap();
+    // The marker's temp name, which a creation's crash or a rewrap leaves
+    // and only the vault's sweep removes (`Vault::sweep_due`): the
+    // refusal is decided before it goes.
+    std::fs::copy(dir.join("supdb.cipher"), dir.join("supdb.cipher.tmp")).unwrap();
+    let before = snapshot(&dir);
+    let e = Db::open(&dir, opts())
+        .err()
+        .expect("refused beside the marker's temp name");
+    assert!(
+        e.to_string().contains("the log holds two histories"),
+        "refused as {e}"
+    );
+    assert!(snapshot(&dir) == before, "the directory was changed");
+    std::fs::remove_file(dir.join("supdb.cipher.tmp")).unwrap();
     // And an envelope no slot names, which the open sweeps
     // (`Vault::sweep`): the refusal is decided before it is removed. A
     // store of files' alone, whose envelopes are files of the directory's.
