@@ -22169,6 +22169,15 @@ struct MergeAhead {
     dirs: Vec<AheadRegion>,
     /// Each input's ranks, for the place in its directory a rank stands at.
     ranks: Vec<u64>,
+    /// The window split by shares (`Options::merge_ahead_shares`): the
+    /// whole window, each input's record bytes, whether the walk is in it
+    /// (0 not yet, 1 in, 2 past), and the record bytes of the inputs it is
+    /// in, which the shares are taken of.
+    window: u64,
+    shares: bool,
+    lens: Vec<u64>,
+    live: Vec<u8>,
+    live_total: u64,
     asks: u64,
     bytes: u64,
     counts: Option<std::sync::Arc<Shared>>,
@@ -22236,6 +22245,11 @@ impl MergeAhead {
             recs: recs.iter().copied().map(region).collect(),
             dirs: dirs.iter().copied().map(region).collect(),
             ranks: blobs.iter().map(|b| b.keys() as u64).collect(),
+            window: window as u64,
+            shares,
+            lens: recs.iter().map(|r| r.1).collect(),
+            live: vec![0; blobs.len()],
+            live_total: 0,
             asks: 0,
             bytes: 0,
             counts,
@@ -22254,6 +22268,9 @@ impl MergeAhead {
         if !rank.is_multiple_of(AHEAD_EVERY) {
             return;
         }
+        if self.shares {
+            self.share(i, rank);
+        }
         let d = self.dirs[i];
         if d.end > d.at {
             let n = self.ranks[i].max(1);
@@ -22262,6 +22279,34 @@ impl MergeAhead {
         }
         if let Some(off) = blobs[i].record_offset(rank) {
             self.ask(blobs, i, true, off);
+        }
+    }
+
+    /// Input `i`'s windows as its share of the inputs the walk is in, at
+    /// its look at `rank`: an input joins the share at its first look and
+    /// leaves it at its last, so the window is split among the inputs
+    /// whose keys the walk is reading and not every input of the merge.
+    /// The walk takes its inputs a range at a time (`MergeJoins`): split
+    /// over the 1,543 inputs of a flush's compaction over 23 ranges, each
+    /// input's share was a 1,500th of the window, which the floor then
+    /// made a piece each, and the pieces of every range at once.
+    fn share(&mut self, i: usize, rank: usize) {
+        if self.live[i] == 0 {
+            self.live[i] = 1;
+            self.live_total += self.lens[i];
+        }
+        let floor = crate::bytes::WILLNEED_PIECE as u64;
+        let total = self.live_total.max(1);
+        let of = |len: u64| ((self.window as u128 * len as u128 / total as u128) as u64).max(floor);
+        let (rw, dw) = (
+            of(self.recs[i].end - self.recs[i].at),
+            of(self.dirs[i].end - self.dirs[i].at),
+        );
+        self.recs[i].window = rw;
+        self.dirs[i].window = dw;
+        if self.live[i] == 1 && (rank + AHEAD_EVERY) as u64 >= self.ranks[i] {
+            self.live[i] = 2;
+            self.live_total -= self.lens[i];
         }
     }
 
@@ -22792,19 +22837,25 @@ fn merge_ranks<R: MergeRest>(
     for i in 0..blobs.len() {
         cur.push(key(i, 0)?);
     }
+    let mut joins = MergeJoins::new(cur.len(), |a, b| cur[a].cmp(&cur[b]), |i| cur[i].is_some());
+    // The rests an input waiting to join has its first key from: one read
+    // before a rest is read again at the input's first look after it.
+    let mut rests = 0usize;
+    let mut read_at = vec![0usize; blobs.len()];
     let mut tied: Vec<(usize, usize)> = Vec::with_capacity(blobs.len());
     let mut steps = 0usize;
     loop {
         steps += 1;
         if rest.step(steps) {
-            for (i, c) in cur.iter_mut().enumerate() {
-                *c = key(i, rank[i])?;
+            rests += 1;
+            for &i in &joins.live {
+                cur[i] = key(i, rank[i])?;
             }
         }
         let mut min: Option<&[u8]> = None;
         tied.clear();
-        for (i, c) in cur.iter().enumerate() {
-            let Some(k) = *c else {
+        for &i in &joins.live {
+            let Some(k) = cur[i] else {
                 continue;
             };
             match min {
@@ -22823,6 +22874,25 @@ fn merge_ranks<R: MergeRest>(
                 },
             }
         }
+        // The inputs whose first key the walk has reached join it.
+        while let Some(w) = joins.next() {
+            if read_at[w] != rests {
+                cur[w] = key(w, 0)?;
+                read_at[w] = rests;
+            }
+            let k = cur[w].ok_or_else(|| err("segment key walk: a waiting input with no key"))?;
+            let ord = min.map_or(std::cmp::Ordering::Less, |m| k.cmp(m));
+            if ord == std::cmp::Ordering::Greater {
+                break;
+            }
+            joins.join(w);
+            if ord == std::cmp::Ordering::Less {
+                min = Some(k);
+                tied.clear();
+            }
+            let at = tied.partition_point(|&(j, _)| j < w);
+            tied.insert(at, (w, 0));
+        }
         let Some(k) = min else {
             return Ok(());
         };
@@ -22830,6 +22900,65 @@ fn merge_ranks<R: MergeRest>(
         for &(i, _) in &tied {
             rank[i] += 1;
             cur[i] = key(i, rank[i])?;
+            if cur[i].is_none() {
+                joins.leave(i);
+            }
+        }
+    }
+}
+
+/// The inputs a merge's walk compares at a step (`merge_ranks`,
+/// `merge_keys`): those whose first key the walk has reached and that are
+/// not spent, in input order, so a key's inputs are found oldest first as
+/// a walk over every input finds them. An input waits until the walk
+/// reaches its first key and leaves at its last, so a merge of many
+/// ranges compares at each key the inputs that overlap it and not every
+/// input of every range: a flush's compaction over 64 seals cut by 23
+/// ranges read each key against 1,543 inputs at thirty million keys, and
+/// under a bound each of those inputs' current pages was a read from the
+/// device at every key -- 1.2 TB in twenty-five minutes with nothing
+/// written.
+struct MergeJoins {
+    /// The inputs that have not joined, the greatest first key last
+    /// taken, ties by input order, so the next to join is at the end.
+    waiting: Vec<usize>,
+    /// The inputs joined and not spent, in input order.
+    live: Vec<usize>,
+}
+
+impl MergeJoins {
+    /// Every input that has a key, ordered by `first` (their first keys'
+    /// order); an input without one is spent before it starts.
+    fn new(
+        len: usize,
+        first: impl Fn(usize, usize) -> std::cmp::Ordering,
+        has: impl Fn(usize) -> bool,
+    ) -> MergeJoins {
+        let mut waiting: Vec<usize> = (0..len).filter(|&i| has(i)).collect();
+        waiting.sort_by(|&a, &b| first(b, a).then(b.cmp(&a)));
+        MergeJoins {
+            waiting,
+            live: Vec::with_capacity(len.min(64)),
+        }
+    }
+
+    /// The input to join next, if any waits.
+    fn next(&self) -> Option<usize> {
+        self.waiting.last().copied()
+    }
+
+    /// `next` joins.
+    fn join(&mut self, i: usize) {
+        debug_assert_eq!(self.waiting.last(), Some(&i));
+        self.waiting.pop();
+        let at = self.live.partition_point(|&j| j < i);
+        self.live.insert(at, i);
+    }
+
+    /// Input `i` is spent.
+    fn leave(&mut self, i: usize) {
+        if let Ok(at) = self.live.binary_search(&i) {
+            self.live.remove(at);
         }
     }
 }
@@ -22874,6 +23003,11 @@ fn merge_keys<R: MergeRest>(
     for i in 0..blobs.len() {
         have[i] = fill(i, 0, &mut bufs[i])?;
     }
+    let mut joins = MergeJoins::new(
+        blobs.len(),
+        |a, b| bufs[a].as_slice().cmp(bufs[b].as_slice()),
+        |i| have[i],
+    );
     let mut tied: Vec<(usize, usize)> = Vec::with_capacity(blobs.len());
     let mut steps = 0usize;
     loop {
@@ -22881,10 +23015,7 @@ fn merge_keys<R: MergeRest>(
         let _ = rest.step(steps);
         let mut min: Option<usize> = None;
         tied.clear();
-        for i in 0..blobs.len() {
-            if !have[i] {
-                continue;
-            }
+        for &i in &joins.live {
             match min {
                 None => {
                     min = Some(i);
@@ -22901,6 +23032,24 @@ fn merge_keys<R: MergeRest>(
                 },
             }
         }
+        // The inputs whose first key the walk has reached join it.
+        while let Some(w) = joins.next() {
+            let ord = min.map_or(std::cmp::Ordering::Less, |m| {
+                bufs[w].as_slice().cmp(bufs[m].as_slice())
+            });
+            if ord == std::cmp::Ordering::Greater {
+                break;
+            }
+            joins.join(w);
+            if ord == std::cmp::Ordering::Less || min.is_some_and(|m| w < m) {
+                min = Some(w);
+            }
+            if ord == std::cmp::Ordering::Less {
+                tied.clear();
+            }
+            let at = tied.partition_point(|&(j, _)| j < w);
+            tied.insert(at, (w, 0));
+        }
         let Some(m) = min else {
             return Ok(());
         };
@@ -22908,6 +23057,9 @@ fn merge_keys<R: MergeRest>(
         for &(i, _) in &tied {
             rank[i] += 1;
             have[i] = fill(i, rank[i], &mut bufs[i])?;
+            if !have[i] {
+                joins.leave(i);
+            }
         }
     }
 }
@@ -54552,6 +54704,218 @@ impl PaceRuns {
     fn hold_pays(&self) -> bool {
         let (ended, reached) = self.ends_here();
         PACE_READ_WEIGHT * ended > reached
+    }
+}
+
+#[cfg(test)]
+mod merge_join_tests {
+    use super::{merge_keys, merge_ranks, MergeRest, NoRest, Result};
+    use crate::blob::Blob;
+    use crate::bytes::MmapBytes;
+    use std::path::Path;
+
+    /// A rest every `self.0` steps, so the walk asks again for the keys it
+    /// holds as a store under a cipher's does.
+    #[derive(Clone, Copy)]
+    struct Every(usize);
+
+    impl MergeRest for Every {
+        fn step(self, steps: usize) -> bool {
+            steps.is_multiple_of(self.0)
+        }
+        fn unheld<T>(self, wait: impl FnOnce() -> T) -> T {
+            wait()
+        }
+        fn open_input(self, _path: &Path) -> Result<MmapBytes> {
+            unreachable!("the walk opens nothing")
+        }
+    }
+
+    /// A merge's window ahead is split among the inputs the walk is in
+    /// (`MergeAhead::share`): two ranges of two inputs each, the second
+    /// range's inputs not yet reached while the first's are read, so each
+    /// of the first two asks half the window and not a quarter; the
+    /// second range's asks half again once the first's have left.
+    #[test]
+    fn a_merges_window_is_split_among_the_inputs_the_walk_is_in() {
+        let len = 64u64 << 20;
+        let window = 4u64 << 20;
+        let region = |i: u64| super::AheadRegion {
+            at: i * len,
+            asked_to: i * len,
+            end: (i + 1) * len,
+            window: 0,
+        };
+        let mut a = super::MergeAhead {
+            recs: (0..4).map(region).collect(),
+            dirs: (0..4).map(region).collect(),
+            ranks: vec![1024; 4],
+            window,
+            shares: true,
+            lens: vec![len; 4],
+            live: vec![0; 4],
+            live_total: 0,
+            asks: 0,
+            bytes: 0,
+            counts: None,
+        };
+        a.share(0, 0);
+        a.share(1, 0);
+        assert_eq!((a.recs[0].window, a.recs[1].window), (window, window / 2));
+        a.share(0, 64);
+        assert_eq!(
+            a.recs[0].window,
+            window / 2,
+            "half, beside the other one in"
+        );
+        a.share(0, 1024 - 64);
+        a.share(1, 1024 - 64);
+        assert_eq!(a.live_total, 0, "both left at their last look");
+        a.share(2, 0);
+        a.share(3, 0);
+        assert_eq!(a.recs[3].window, window / 2, "the second range's half");
+        assert_eq!(a.dirs[3].window, window / 2);
+    }
+
+    type Walk = Vec<(Vec<u8>, Vec<(usize, usize)>)>;
+
+    /// The walk as it was before inputs joined at their first key: every
+    /// input's key compared at every step, the minimum's inputs in input
+    /// order.
+    fn linear(inputs: &[Vec<Vec<u8>>]) -> Walk {
+        let mut rank = vec![0usize; inputs.len()];
+        let mut out = Vec::new();
+        loop {
+            let mut min: Option<&[u8]> = None;
+            let mut tied: Vec<(usize, usize)> = Vec::new();
+            for (i, keys) in inputs.iter().enumerate() {
+                let Some(k) = keys.get(rank[i]).map(Vec::as_slice) else {
+                    continue;
+                };
+                match min.map(|m| k.cmp(m)) {
+                    None | Some(std::cmp::Ordering::Less) => {
+                        min = Some(k);
+                        tied.clear();
+                        tied.push((i, rank[i]));
+                    }
+                    Some(std::cmp::Ordering::Equal) => tied.push((i, rank[i])),
+                    Some(std::cmp::Ordering::Greater) => {}
+                }
+            }
+            let Some(k) = min else {
+                return out;
+            };
+            out.push((k.to_vec(), tied.clone()));
+            for &(i, _) in &tied {
+                rank[i] += 1;
+            }
+        }
+    }
+
+    fn rng(state: &mut u64) -> u64 {
+        *state ^= *state << 13;
+        *state ^= *state >> 7;
+        *state ^= *state << 17;
+        *state
+    }
+
+    /// Inputs of one of four shapes: disjoint ranges in a shuffled input
+    /// order, the shape a flush's compaction over many ranges has; random
+    /// keys overlapping everywhere; ranges that overlap their neighbours;
+    /// and runs of one key many inputs hold. Keys from the whole of the
+    /// type: the empty key and keys of 0xff among them.
+    fn inputs(seed: u64) -> Vec<Vec<Vec<u8>>> {
+        let mut st = seed | 1;
+        let n = (rng(&mut st) % 24) as usize + 1;
+        let shape = rng(&mut st) % 4;
+        let mut ins: Vec<std::collections::BTreeSet<Vec<u8>>> = vec![Default::default(); n];
+        let span = 40u64;
+        for (i, set) in ins.iter_mut().enumerate() {
+            let count = rng(&mut st) % 30;
+            for _ in 0..count {
+                let x = match shape {
+                    0 => (i as u64 * 7 % n as u64) * span + rng(&mut st) % span,
+                    1 => rng(&mut st) % (span * 4),
+                    2 => i as u64 * span / 2 + rng(&mut st) % span,
+                    _ => rng(&mut st) % 3,
+                };
+                let k = match x % 11 {
+                    0 if x < span => Vec::new(),
+                    1 => vec![0xff; 1 + (x % 5) as usize],
+                    _ => format!("k{x:06}").into_bytes(),
+                };
+                set.insert(k);
+            }
+        }
+        ins.into_iter().map(|s| s.into_iter().collect()).collect()
+    }
+
+    fn walk_both(dir: &Path, ins: &[Vec<Vec<u8>>], rest: Option<usize>) -> (Walk, Walk) {
+        let mut maps = Vec::new();
+        for (i, keys) in ins.iter().enumerate() {
+            let path = dir.join(format!("in-{i}.sup"));
+            let mut w = crate::db::SegmentWriter::create(&path, &Default::default()).unwrap();
+            for k in keys {
+                w.begin(k).unwrap();
+                w.value(b"v");
+                w.end().unwrap();
+            }
+            w.finish(1).unwrap();
+            maps.push(Blob::open(MmapBytes::open(&path).unwrap()).unwrap());
+        }
+        let blobs: Vec<&Blob<MmapBytes>> = maps.iter().collect();
+        let ords = vec![None; blobs.len()];
+        let mut by_ranks = Walk::new();
+        let mut by_keys = Walk::new();
+        let mut ranks = |k: &[u8], t: &[(usize, usize)]| {
+            by_ranks.push((k.to_vec(), t.to_vec()));
+            Ok(())
+        };
+        let mut keys = |k: &[u8], t: &[(usize, usize)]| {
+            by_keys.push((k.to_vec(), t.to_vec()));
+            Ok(())
+        };
+        match rest {
+            None => {
+                merge_ranks(&blobs, NoRest, &mut ranks).unwrap();
+                merge_keys(&blobs, &ords, NoRest, &mut keys).unwrap();
+            }
+            Some(every) => {
+                merge_ranks(&blobs, Every(every), &mut ranks).unwrap();
+                merge_keys(&blobs, &ords, Every(every), &mut keys).unwrap();
+            }
+        }
+        (by_ranks, by_keys)
+    }
+
+    /// The walks that join inputs at their first key give every key, with
+    /// the same inputs at the same ranks in the same order, as the walk
+    /// that compared every input at every key, over inputs of every shape,
+    /// with and without rests.
+    #[test]
+    fn a_walk_that_joins_inputs_at_their_first_key_is_the_walk_over_every_input() {
+        let dir =
+            std::env::temp_dir().join(format!("supdb-next-merge-joins-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut shapes = [0usize; 4];
+        for seed in 1..=400u64 {
+            let ins = inputs(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15));
+            let want = linear(&ins);
+            for rest in [None, Some(1), Some(3)] {
+                let (ranks, keys) = walk_both(&dir, &ins, rest);
+                assert_eq!(ranks, want, "seed {seed}, rest {rest:?}: merge_ranks");
+                assert_eq!(keys, want, "seed {seed}, rest {rest:?}: merge_keys");
+            }
+            let mut st = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+            rng(&mut st);
+            shapes[(rng(&mut st) % 4) as usize] += 1;
+        }
+        assert!(
+            shapes.iter().all(|&c| c > 0),
+            "every shape drawn: {shapes:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 
