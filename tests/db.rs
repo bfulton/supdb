@@ -17383,14 +17383,17 @@ fn a_handle_whose_tables_pass_the_cache_budget_scans_without_them() {
     }
 }
 
-/// The seal grows with the store no further than the frozen tables' bytes
-/// (`Options::frozen_bytes`), and `seal_bytes` stays its floor: one store's
-/// shape under no bound but the count, under a bound below the grown seal,
-/// and under a bound below the floor. The grown seal is held to being past
-/// the bound at the fixture, or the bound would cap nothing.
+/// The seal, its floor among it, is held so that the three tables that
+/// stand whatever the frozen tables' bytes say fit them, each at twice its
+/// capacity (`Options::frozen_bytes`, `Reader::seal_threshold`): one store's
+/// shape under no bound but the count, which grows the seal past the
+/// floor; under a bound whose sixth is between the floor and the grown
+/// seal; under one whose sixth is below the floor, which the floor yields
+/// to; and under one below the megabyte no seal goes under. The grown
+/// seal is held to being past the floor at the fixture.
 #[test]
-fn the_seal_grows_no_further_than_the_frozen_tables_bytes() {
-    let floor = 16usize << 10;
+fn the_seal_fits_its_tables_to_the_frozen_tables_bytes() {
+    let floor = 2usize << 20;
     let threshold = |name: &str, bound: usize| -> usize {
         let d = dir(name);
         let mut db = Db::create(
@@ -17403,9 +17406,9 @@ fn the_seal_grows_no_further_than_the_frozen_tables_bytes() {
         )
         .unwrap();
         let value = vec![b'v'; 1000];
-        for k in 0..2000u32 {
-            db.append(format!("key-{k:05}").as_bytes(), &value);
-            if k % 100 == 99 {
+        for k in 0..40_000u32 {
+            db.append(format!("key-{k:06}").as_bytes(), &value);
+            if k % 1000 == 999 {
                 db.commit().unwrap();
             }
         }
@@ -17416,21 +17419,23 @@ fn the_seal_grows_no_further_than_the_frozen_tables_bytes() {
         let _ = std::fs::remove_dir_all(&d);
         t
     };
-    let grown = threshold("seal-cap-count", usize::MAX);
-    let bound = 64usize << 10;
-    assert!(
-        grown > bound,
-        "the grown seal {grown} past the bound {bound}"
+    let grown = threshold("seal-fit-count", usize::MAX);
+    assert!(grown > 3 << 20, "the grown seal {grown} past the floor");
+    let mb = |x: usize| x << 19;
+    assert_eq!(
+        threshold("seal-fit-grown", 6 * mb(5)),
+        mb(5),
+        "under the grown seal"
     );
     assert_eq!(
-        threshold("seal-cap-bound", bound),
-        bound,
-        "held to the bound"
+        threshold("seal-fit-floor", 6 * mb(3)),
+        mb(3),
+        "the floor yields"
     );
     assert_eq!(
-        threshold("seal-cap-floor", floor / 2),
-        floor,
-        "a bound under the floor leaves the floor"
+        threshold("seal-fit-least", 6 << 10),
+        1 << 20,
+        "a megabyte at least"
     );
 }
 

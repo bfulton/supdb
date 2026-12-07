@@ -1466,8 +1466,10 @@ pub struct Options {
     /// Memtable bytes that seal it at the next commit, 32 MiB by default.
     /// It is the floor: the seal grows with the store, to the store's size over
     /// `4 * l0_trigger`, so a merge takes in at least a quarter of what it
-    /// rewrites and level 0 stays a few pieces a range, and no further than
-    /// the frozen tables' bytes (`Options::frozen_bytes`).
+    /// rewrites and level 0 stays a few pieces a range. Under a bound the
+    /// seal, this floor among it, yields to the bound: the tables that
+    /// stand whatever it are held to the frozen tables' bytes
+    /// (`Options::frozen_bytes`, `Reader::seal_threshold`).
     pub seal_bytes: usize,
     /// EXPERIMENT: the share of the store's bytes the memtable may reach
     /// before a commit seals, as a cap on `seal_threshold` rather than a
@@ -3023,9 +3025,10 @@ pub struct Options {
     /// copies beside them, 620 MB of mapped blocks two seconds into a
     /// full rewrite, and the group killed the process in one sweep of
     /// four. `supdb-frozencount` and `supdb-heldpartfrozencount` are the
-    /// arms bounded by the count alone. The seal's growth stops at these
-    /// bytes (`Reader::seal_threshold`), since the one table frozen
-    /// whatever it holds is otherwise as large as the store makes it.
+    /// arms bounded by the count alone. The seal is held so that the
+    /// tables standing whatever these bytes say -- the live one, the one
+    /// frozen and the one kept for the upkeep -- fit them
+    /// (`Reader::seal_threshold`).
     #[doc(hidden)]
     pub frozen_bytes: usize,
     /// The upkeep thread's settle hears the ask to give its forms up
@@ -32301,6 +32304,12 @@ impl State {
 /// cap a no-op on a store too small to have a lag problem.
 const SEAL_CAP_FLOOR: usize = 1 << 20;
 
+/// The writer's tables that stand whatever the bounds on them
+/// (`Reader::seal_threshold`): the live table, the one frozen table a
+/// freeze lets through whatever it holds (`Options::frozen_bytes`), and the
+/// one kept for the upkeep's look (`Options::upkeep_keep_bytes`).
+const TABLES_AT_THE_FLOORS: u64 = 3;
+
 /// Data bytes per file byte, as a fraction, at the shape the seal rules
 /// were tuned in: the store's size in their terms is its key and value
 /// bytes scaled by the inverse, so the cadence stays where the tuning left
@@ -32339,19 +32348,28 @@ impl Reader {
         let _e = self.enter();
         let st = self.state();
         let sized = st.data_bytes.saturating_mul(DATA_PER_FILE.1) / DATA_PER_FILE.0;
-        // The growth is held to the frozen tables' bytes
-        // (`Options::frozen_bytes`), an eighth of the budget by default:
-        // one frozen table is let through whatever it holds, so a table
-        // grown past them is a table the bound has no say over. At thirty
-        // million keys under 332 MiB the grown seal was 304 MB, and the
-        // live table with the one frozen beside it put the process over
-        // its bound in the shuffled load.
-        let grown = (sized / self.opts.l0_trigger.max(1).saturating_mul(4) as u64)
-            .min(self.shared.frozen_bytes);
+        let grown = sized / self.opts.l0_trigger.max(1).saturating_mul(4) as u64;
         let base = self
             .opts
             .seal_bytes
             .max(usize::try_from(grown).unwrap_or(usize::MAX));
+        // The seal, its floor among it, is held to the frozen tables'
+        // bytes (`Options::frozen_bytes`), an eighth of the budget by
+        // default: the tables that stand whatever the bound -- the live
+        // one, the one frozen and the one kept for the upkeep's look, each
+        // counted at twice its capacity as the frozen tables are -- fit
+        // them, down to `SEAL_CAP_FLOOR`. At thirty million keys under
+        // 332 MiB the grown seal was 304 MB and the shuffled load went
+        // over the bound; with the growth alone held to an eighth of the
+        // budget, 43.5 MB there, those three tables stood at 98 MB of
+        // arena blocks in the lag sweep's bursts, beside the form files'
+        // resident parts, and the bound killed the process there.
+        let cap = self.shared.frozen_bytes / (2 * TABLES_AT_THE_FLOORS);
+        let base = base.min(
+            usize::try_from(cap)
+                .unwrap_or(usize::MAX)
+                .max(SEAL_CAP_FLOOR),
+        );
         if idle {
             return base;
         }

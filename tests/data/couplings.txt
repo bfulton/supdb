@@ -146,6 +146,9 @@ src/db.rs	Maint::z_sample_start	vault::hold	code	1	S1	vault::hold -> pin::hold
 src/db.rs	MemTable::logged	run logged	code	2	S4 (conditional; else stays)	
 src/db.rs	MergeRest::<item>	MergeRest/NoRest	code	1	R4	the lease
 src/db.rs	NoRest::<item>	MergeRest/NoRest	code	2	R4	Free
+src/db.rs	<item:merge_join_tests>	MergeRest/NoRest	test	2	R4	the model test of a merge walk that joins its inputs at their first key (merge_join_tests): the walks are generic over the rest, so the test names the plain store's (NoRest) and a rest every few steps of its own (impl MergeRest for Every), which is what holds a waiting input's key read again after a rest
+src/db.rs	Every::<item>	MergeRest/NoRest	test	1	R4	the model test of a merge walk that joins its inputs at their first key (merge_join_tests): the walks are generic over the rest, so the test names the plain store's (NoRest) and a rest every few steps of its own (impl MergeRest for Every), which is what holds a waiting input's key read again after a rest
+src/db.rs	walk_both	MergeRest/NoRest	test	2	R4	the model test of a merge walk that joins its inputs at their first key (merge_join_tests): the walks are generic over the rest, so the test names the plain store's (NoRest) and a rest every few steps of its own (impl MergeRest for Every), which is what holds a waiting input's key read again after a rest
 src/db.rs	Options::<item>	cipher	code	2	S5	zpages_under_cipher
 src/db.rs	Options::<item>	crypt	code	2	stays	Options.encryption
 src/db.rs	Options::default	cipher	code	2	S5	zpages_under_cipher
