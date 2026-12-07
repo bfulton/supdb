@@ -49188,7 +49188,14 @@ impl Db {
         // next table (`Db::write_shared_own`). Asked only of an empty one,
         // the one case it changes, so a seal of a store in the clear pays
         // nothing for it (`cost`).
-        if self.mem().is_empty() && !force && !self.mem().closed.load(AtomicOrdering::Acquire) {
+        // A shared table a refused block marked full is replaced too,
+        // empty as the refusal left it: its writes answer the refusal for
+        // as long as it stands (`SharedTable::refused`).
+        if self.mem().is_empty()
+            && !force
+            && !self.mem().closed.load(AtomicOrdering::Acquire)
+            && !self.mem().shared_full()
+        {
             return Ok(());
         }
         self.land_seal()?;
@@ -71052,7 +71059,7 @@ mod threading {
                     let v = vec![b'v'; (i % 7) as usize + 1];
                     mem.room(
                         unsafe { super::Writing::for_test() },
-                        (&k).len(),
+                        k.len(),
                         super::MemTable::append_bytes(&v),
                         &rd,
                     )
@@ -72966,7 +72973,7 @@ mod put_index {
                 let k = format!("pop-{i:08}").into_bytes();
                 m.room(
                     unsafe { super::Writing::for_test() },
-                    (&k).len(),
+                    k.len(),
                     MemTable::put_bytes(b"v"),
                     &rd,
                 )
@@ -73069,7 +73076,7 @@ mod put_index {
             let wrote = |m: &MemTable, v: &[u8]| {
                 m.room(
                     unsafe { super::Writing::for_test() },
-                    (&k).len(),
+                    k.len(),
                     MemTable::put_bytes(v),
                     &rd,
                 )
@@ -73099,7 +73106,7 @@ mod put_index {
             // is a value, not the tombstone, so the next put appends.
             m.room(
                 unsafe { super::Writing::for_test() },
-                (&k).len(),
+                k.len(),
                 MemTable::append_bytes(b"extra value!"),
                 &rd,
             )
@@ -73121,7 +73128,7 @@ mod put_index {
             let j = b"empty-then-more".to_vec();
             m.room(
                 unsafe { super::Writing::for_test() },
-                (&j).len(),
+                j.len(),
                 MemTable::append_bytes(b""),
                 &rd,
             )
@@ -73135,7 +73142,7 @@ mod put_index {
             );
             m.room(
                 unsafe { super::Writing::for_test() },
-                (&j).len(),
+                j.len(),
                 MemTable::append_bytes(b"abc"),
                 &rd,
             )
@@ -73149,7 +73156,7 @@ mod put_index {
             );
             m.room(
                 unsafe { super::Writing::for_test() },
-                (&j).len(),
+                j.len(),
                 MemTable::put_bytes(b"xyz"),
                 &rd,
             )
@@ -73173,7 +73180,7 @@ mod put_index {
             let a = b"appended-first".to_vec();
             m.room(
                 unsafe { super::Writing::for_test() },
-                (&a).len(),
+                a.len(),
                 MemTable::append_bytes(b"abcd"),
                 &rd,
             )
@@ -73187,7 +73194,7 @@ mod put_index {
             );
             m.room(
                 unsafe { super::Writing::for_test() },
-                (&a).len(),
+                a.len(),
                 MemTable::put_bytes(b"wxyz"),
                 &rd,
             )
@@ -73233,7 +73240,7 @@ mod put_index {
             let k = key(i);
             m.room(
                 unsafe { super::Writing::for_test() },
-                (&k).len(),
+                k.len(),
                 MemTable::put_bytes(format!("v{i}").as_bytes()),
                 &rd,
             )
@@ -73270,7 +73277,7 @@ mod put_index {
             let k = key(i);
             m.room(
                 unsafe { super::Writing::for_test() },
-                (&k).len(),
+                k.len(),
                 MemTable::put_bytes(format!("w{i}").as_bytes()),
                 &rd,
             )
@@ -73317,7 +73324,7 @@ mod put_index {
         let m = table();
         m.room(
             unsafe { super::Writing::for_test() },
-            (&ka).len(),
+            ka.len(),
             MemTable::put_bytes(b"a1"),
             &rd,
         )
@@ -73332,7 +73339,7 @@ mod put_index {
         );
         m.room(
             unsafe { super::Writing::for_test() },
-            (&kb).len(),
+            kb.len(),
             MemTable::put_bytes(b"b1"),
             &rd,
         )
@@ -73356,7 +73363,7 @@ mod put_index {
         // A second put of each lands on its own chain.
         m.room(
             unsafe { super::Writing::for_test() },
-            (&kb).len(),
+            kb.len(),
             MemTable::put_bytes(b"b2"),
             &rd,
         )
@@ -73371,7 +73378,7 @@ mod put_index {
         );
         m.room(
             unsafe { super::Writing::for_test() },
-            (&ka).len(),
+            ka.len(),
             MemTable::put_bytes(b"a2"),
             &rd,
         )

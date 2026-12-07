@@ -1,0 +1,383 @@
+//! A block the kernel or the allocator will not give a store -- a mapping
+//! refused with memory free (`vm.max_map_count`, `RLIMIT_AS`, the
+//! overcommit policy), or an allocator's null -- is an error and never a
+//! panic: the writer's batch is refused whole by its commit, a handle's
+//! write answers it, and the store reads before and after a reopen as it
+//! did before the batch. Each site is met through the store's own refusal
+//! (`Db::refuse_blocks`), so no other store of the binary meets it; each
+//! test holds the refusal to having fired (`Db::blocks_refused`) before it
+//! reads a verdict.
+
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+
+use supdb::db::BlockSite;
+use supdb::{Db, Options, Reader};
+
+mod common;
+use common::{kv, vf};
+
+type Store = BTreeMap<Vec<u8>, Vec<Vec<u8>>>;
+
+fn dir(name: &str) -> PathBuf {
+    let d = std::env::temp_dir().join(format!("supdb-next-maps-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).unwrap();
+    d
+}
+
+/// Every key the store reads and its values, in order.
+fn all(r: &Reader) -> Store {
+    let mut out = Store::new();
+    r.scan(
+        b"",
+        usize::MAX,
+        kv(&mut |k, v| out.entry(k.to_vec()).or_default().push(v.to_vec())),
+    )
+    .unwrap();
+    out
+}
+
+fn read_vec(r: &Reader, key: &[u8]) -> Vec<Vec<u8>> {
+    let mut out = Vec::new();
+    r.read_all(key, vf(&mut |v| out.push(v.to_vec()))).unwrap();
+    out
+}
+
+/// The options the writer's tests build on: the seal's threshold past
+/// anything they write, so every write stays in the one live table whose
+/// growth the test arms.
+fn opts() -> Options {
+    Options {
+        seal_bytes: 1 << 30,
+        seal_max_pct: 100,
+        ..common::options()
+    }
+}
+
+/// A batch `write` makes over a store `prep` filled and committed, with the
+/// store's blocks at `site` past the first `after` refused once: the
+/// refusal fired; the commit answers it, of the kernel's kind; nothing of
+/// the batch is staged -- the writer and a handle read the store as before
+/// it, its keys included, a commit of nothing is `Ok`, and the next batch
+/// carries nothing of it; and the store reopened reads as before it and
+/// the next batch.
+fn a_refused_batch(
+    tag: &str,
+    o: Options,
+    site: BlockSite,
+    after: u64,
+    prep: &dyn Fn(&mut Db, &std::path::Path),
+    write: &dyn Fn(&mut Db),
+    batch_keys: &[&[u8]],
+) {
+    let d = dir(tag);
+    let mut db = Db::create(&d, o.clone()).unwrap();
+    prep(&mut db, &d);
+    db.commit().unwrap();
+    let before = all(&db);
+    let h = db.reader().unwrap();
+    db.refuse_blocks(site, after, 1);
+    write(&mut db);
+    assert_eq!(
+        db.blocks_refused(),
+        1,
+        "{tag}: the premise, a block refused"
+    );
+    let e = db.commit().expect_err("the refusal is the commit's answer");
+    assert_eq!(
+        e.kind(),
+        std::io::ErrorKind::OutOfMemory,
+        "{tag}: the kernel's kind: {e}"
+    );
+    assert_eq!(
+        all(&db),
+        before,
+        "{tag}: the writer reads the store as before"
+    );
+    assert_eq!(all(&h), before, "{tag}: a handle reads it as before");
+    for k in batch_keys {
+        assert_eq!(
+            read_vec(&db, k),
+            before.get(*k).cloned().unwrap_or_default(),
+            "{tag}: the writer reads {k:?} as before"
+        );
+    }
+    db.commit()
+        .unwrap_or_else(|e| panic!("{tag}: a commit of nothing after: {e}"));
+    db.put(b"after", b"next");
+    db.commit()
+        .unwrap_or_else(|e| panic!("{tag}: the next batch: {e}"));
+    let mut expect = before.clone();
+    expect.insert(b"after".to_vec(), vec![b"next".to_vec()]);
+    assert_eq!(all(&db), expect, "{tag}: the next batch alone is added");
+    drop(h);
+    drop(db);
+    let db = Db::open(&d, o).unwrap_or_else(|e| panic!("{tag}: reopens: {e}"));
+    assert_eq!(all(&db), expect, "{tag}: the store reopened reads the same");
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// Whether the store has a run of ordered ingest open: its file, under
+/// its temp name.
+fn run_open(d: &std::path::Path) -> bool {
+    std::fs::read_dir(d).unwrap().any(|e| {
+        e.unwrap()
+            .file_name()
+            .to_string_lossy()
+            .starts_with("direct-")
+    })
+}
+
+fn puts(db: &mut Db, n: usize) {
+    for i in 0..n {
+        db.put(format!("key-{i:06}").as_bytes(), b"v");
+    }
+}
+
+/// The value arena's next block, refused at a put that does not fit the
+/// tail's: the room is made before the log's append (`MemTable::room`).
+#[test]
+fn a_refused_arena_block_refuses_the_batch() {
+    let big = vec![7u8; 3 << 20];
+    a_refused_batch(
+        "arena",
+        opts(),
+        BlockSite::ArenaTail,
+        0,
+        &|db, _| puts(db, 100),
+        &|db| {
+            db.put(b"big-a", &big);
+            db.put(b"big-b", &big);
+            db.delete(b"key-000001");
+        },
+        &[b"big-a", b"big-b", b"key-000001"],
+    );
+}
+
+/// The entry slab's next block, refused at the write past its first:
+/// 65,536 entries a block.
+#[test]
+fn a_refused_slab_block_refuses_the_batch() {
+    a_refused_batch(
+        "slab",
+        opts(),
+        BlockSite::SlabCell,
+        0,
+        &|db, _| puts(db, 65_535),
+        &|db| {
+            db.put(b"z-1", b"one");
+            db.put(b"z-2", b"two");
+            db.append(b"z-3", b"three");
+        },
+        &[b"z-1", b"z-2", b"z-3"],
+    );
+}
+
+/// The hash index's doubling, refused at the entry past half load: 512 of
+/// a table's first 1,024 slots.
+#[test]
+fn a_refused_index_doubling_refuses_the_batch() {
+    a_refused_batch(
+        "index",
+        opts(),
+        BlockSite::IndexDoubling,
+        0,
+        &|db, _| puts(db, 512),
+        &|db| {
+            db.put(b"key-000003", b"over");
+            db.put(b"new", b"n");
+        },
+        &[b"key-000003", b"new"],
+    );
+}
+
+/// The allocator's null, at the same doubling: an index of 2,048 slots is
+/// a block under the mapping's threshold.
+#[test]
+fn a_null_from_the_allocator_refuses_the_batch() {
+    a_refused_batch(
+        "heap",
+        opts(),
+        BlockSite::Heap,
+        0,
+        &|db, _| puts(db, 512),
+        &|db| {
+            db.delete(b"key-000003");
+            db.delete(b"gone");
+        },
+        &[b"key-000003", b"gone"],
+    );
+}
+
+/// A run of ordered ingest's stream, refused its next block: the run's file
+/// is the table's log, and the record is taken back before anything names
+/// it (`MemTable::append_ordered`).
+#[test]
+fn a_refused_stream_block_refuses_a_runs_batch() {
+    let val = vec![3u8; 300 << 10];
+    a_refused_batch(
+        "stream",
+        opts(),
+        BlockSite::ArenaTail,
+        0,
+        &|db, d| {
+            for i in 0..10 {
+                db.append(format!("run-{i:04}").as_bytes(), b"v");
+            }
+            db.commit().unwrap();
+            assert!(run_open(d), "the premise, a run");
+        },
+        &|db| {
+            for i in 10..16 {
+                db.append(format!("run-{i:04}").as_bytes(), &val);
+            }
+        },
+        &[b"run-0010", b"run-0015"],
+    );
+}
+
+/// A batch whose rollback is refused its blocks too: the fresh table the
+/// committed writes are copied into (`Db::drop_staged`). The batch cannot
+/// be dropped from the table, so the failure is kept: every commit after
+/// answers it, a handle reads the store as before the batch, and the store
+/// reopened holds none of it, the log having unstaged it first.
+#[test]
+fn a_refused_rollback_keeps_the_failure() {
+    let d = dir("rollback");
+    let o = opts();
+    let mut db = Db::create(&d, o.clone()).unwrap();
+    puts(&mut db, 512);
+    db.commit().unwrap();
+    let before = all(&db);
+    let h = db.reader().unwrap();
+    // A write staged first, which the rollback must drop from the table.
+    db.put(b"staged", b"s");
+    db.refuse_blocks(BlockSite::Any, 0, u64::MAX);
+    db.put(b"new", &vec![1u8; 5 << 20]);
+    let e = db.commit().expect_err("the refusal is the commit's answer");
+    assert!(db.blocks_refused() >= 2, "the write's and the rollback's");
+    assert!(e.to_string().contains("refused"), "{e}");
+    db.refuse_blocks(BlockSite::Any, 0, 0);
+    assert!(db.commit().is_err(), "the failure is kept");
+    assert_eq!(all(&h), before, "a handle reads the store as before");
+    drop(h);
+    drop(db);
+    let db = Db::open(&d, o).unwrap();
+    assert_eq!(all(&db), before, "reopened, the store before the batch");
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// A seal whose fresh live table is refused its index: the freeze makes
+/// the table first, so the flush answers the refusal with nothing frozen,
+/// the batch it was to seal committed and read, and the next flush seals
+/// it.
+#[test]
+fn a_refused_fresh_table_fails_the_flush_and_freezes_nothing() {
+    let d = dir("freeze");
+    let o = opts();
+    let mut db = Db::create(&d, o.clone()).unwrap();
+    puts(&mut db, 100);
+    db.commit().unwrap();
+    let before = all(&db);
+    db.refuse_blocks(BlockSite::IndexDoubling, 0, 1);
+    let e = db.flush().expect_err("the refusal is the flush's answer");
+    assert_eq!(db.blocks_refused(), 1, "the premise, a block refused");
+    assert_eq!(e.kind(), std::io::ErrorKind::OutOfMemory, "{e}");
+    assert_eq!(all(&db), before, "the store reads as before");
+    db.flush().unwrap_or_else(|e| panic!("the next flush: {e}"));
+    assert_eq!(all(&db), before, "and after the seal");
+    drop(db);
+    let db = Db::open(&d, o).unwrap();
+    assert_eq!(all(&db), before, "reopened");
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// The options of a store whose handles write a shared live table
+/// (`Options::shared_writers`), whose blocks of `HUGE` bytes or more are
+/// mapped on huge pages.
+fn shared_opts() -> Options {
+    Options {
+        sync: supdb::SyncPolicy::Explicit,
+        held_frames: false,
+        scan_block_cache: false,
+        upkeep: supdb::Upkeep::Inline,
+        direct_ingest: false,
+        shared_writers: true,
+        ..common::options()
+    }
+}
+
+/// A handle's write into a shared live table refused a block at `site`:
+/// the write answers the refusal, of the kernel's kind, and a conditional
+/// write beside it too, while the table stands; nothing of either is read;
+/// the writer's commit seals the table the refusal filled, and the writes
+/// after it land; the store flushed and reopened reads as before and the
+/// writes after.
+fn a_refused_shared_write(tag: &str, site: BlockSite) {
+    let d = dir(tag);
+    let o = shared_opts();
+    let mut db = Db::create(&d, o.clone()).unwrap();
+    let h = db.writer().unwrap();
+    assert!(h.put(b"first", b"one").unwrap(), "{tag}: a write before");
+    db.commit().unwrap();
+    db.flush().unwrap();
+    let before = all(&db);
+    db.refuse_blocks(site, 0, 1);
+    let e = h
+        .put(b"second", b"two")
+        .expect_err("the refusal is the write's answer");
+    assert_eq!(
+        db.blocks_refused(),
+        1,
+        "{tag}: the premise, a block refused"
+    );
+    assert_eq!(e.kind(), std::io::ErrorKind::OutOfMemory, "{tag}: {e}");
+    let e = h
+        .put_if(b"third", None, b"three")
+        .expect_err("a write that finds the table full for a refusal answers it");
+    assert_eq!(e.kind(), std::io::ErrorKind::OutOfMemory, "{tag}: {e}");
+    assert_eq!(
+        all(&h),
+        before,
+        "{tag}: the handle reads the store as before"
+    );
+    assert_eq!(all(&db), before, "{tag}: the writer too");
+    db.commit()
+        .unwrap_or_else(|e| panic!("{tag}: the commit after: {e}"));
+    let mut w = h.put(b"second", b"two").unwrap();
+    for _ in 0..8 {
+        if w {
+            break;
+        }
+        db.commit().unwrap();
+        w = h.put(b"second", b"two").unwrap();
+    }
+    assert!(w, "{tag}: the write lands in the table after");
+    let mut expect = before.clone();
+    expect.insert(b"second".to_vec(), vec![b"two".to_vec()]);
+    assert_eq!(all(&h), expect, "{tag}: the write after is read");
+    drop(h);
+    db.flush().unwrap();
+    drop(db);
+    let db = Db::open(&d, o).unwrap();
+    assert_eq!(all(&db), expect, "{tag}: reopened");
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// The shared table's value arena block, mapped on huge pages.
+#[test]
+fn a_refused_huge_block_refuses_a_handles_write() {
+    a_refused_shared_write("shared-huge", BlockSite::Huge);
+}
+
+/// The shared table's entry slab, whose block is made before the entry's
+/// number is claimed (`MemTable::claim_shared`).
+#[test]
+fn a_refused_shared_slab_block_refuses_a_handles_write() {
+    a_refused_shared_write("shared-slab", BlockSite::SlabCell);
+}

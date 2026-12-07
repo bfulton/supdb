@@ -95,8 +95,32 @@ impl Site {
 /// as the allocator's (`BigVec::fell_back`), process-wide, ever.
 static FALLBACKS: AtomicUsize = AtomicUsize::new(0);
 
+#[cfg(test)]
+thread_local! {
+    /// A unit test's: the next mappings of a `BigVec` on this thread
+    /// refused, as many as it holds; a thread's own, so no other test's
+    /// arrays meet it.
+    static REFUSE_JOB_MAPS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// A `BigVec`'s mapping asked of a unit test's refusal on this thread
+/// (`REFUSE_JOB_MAPS`); nothing outside the unit tests.
+#[inline]
+fn job_map_refused() -> bool {
+    #[cfg(test)]
+    {
+        let n = REFUSE_JOB_MAPS.with(|c| c.get());
+        if n > 0 {
+            REFUSE_JOB_MAPS.with(|c| c.set(n - 1));
+            return true;
+        }
+    }
+    false
+}
+
 /// The count of `BigVec` buffers that went on as the allocator's for a
 /// mapping refused.
+#[cfg(test)]
 pub(crate) fn job_fallbacks() -> usize {
     FALLBACKS.load(Ordering::Relaxed)
 }
@@ -516,6 +540,9 @@ impl Source {
             return Ok(p);
         }
         if maps(len, self.mapped) {
+            // Asked before the pool, so a test's refusal meets every block
+            // a structure asks for, pooled or not.
+            self.ask(BY_MAP)?;
             if let Some(pool) = &self.pool {
                 if let Some(p) = pool.take(len) {
                     if zeroed {
@@ -527,7 +554,6 @@ impl Source {
                 }
                 pool.missed(len);
             }
-            self.ask(BY_MAP)?;
             let p = alloc(len, zeroed, true)?;
             if zeroed && self.populate {
                 // SAFETY: the `len` bytes just mapped, nobody's yet.
@@ -872,7 +898,12 @@ impl<T: Copy> BigVec<T> {
         if !maps(bytes, self.mapped) {
             return false;
         }
-        let Ok(p) = alloc(bytes, false, true) else {
+        let made = if job_map_refused() {
+            Err(injected())
+        } else {
+            alloc(bytes, false, true)
+        };
+        let Ok(p) = made else {
             self.fell_back();
             return false;
         };
@@ -920,14 +951,18 @@ impl<T: Copy> BigVec<T> {
         // `regrow`, mapped, its first `self.len` values
         // written, and `self.map` is replaced below; where the growth is
         // refused it is left as it was.
-        let grown = unsafe {
-            regrow(
-                self.map as *mut u8,
-                self.bytes,
-                bytes,
-                self.len * size,
-                true,
-            )
+        let grown = if job_map_refused() {
+            Err(injected())
+        } else {
+            unsafe {
+                regrow(
+                    self.map as *mut u8,
+                    self.bytes,
+                    bytes,
+                    self.len * size,
+                    true,
+                )
+            }
         };
         let Ok(p) = grown else {
             let mut heap = Vec::with_capacity(cap);
@@ -1495,6 +1530,118 @@ mod tests {
         }
         // SAFETY: as above.
         unsafe { plain.free(r, len) };
+    }
+
+    /// A petabyte: past any process's address space on the machines the
+    /// gate runs (47 bits of user space on x86-64, 48 on arm64), so the
+    /// kernel refuses a mapping of it and the allocator answers null
+    /// whatever the overcommit policy.
+    const PAST_ANY: usize = 1 << 50;
+
+    /// A mapping the kernel refuses is `None` from the primitive, with
+    /// `errno` left for the caller, and the error of the kernel's kind
+    /// from `alloc`, with nothing counted as mapped; a null of the
+    /// allocator's is `OutOfMemory`; the refusals are real ones, a size no
+    /// kernel maps.
+    #[test]
+    fn a_refused_mapping_and_a_null_are_errors() {
+        assert!(map(PAST_ANY).is_none(), "map");
+        let e = std::io::Error::last_os_error();
+        assert_eq!(e.raw_os_error(), Some(libc::ENOMEM), "errno left: {e}");
+        assert!(map_huge(PAST_ANY).is_none(), "map_huge");
+        let e = alloc(PAST_ANY, false, true).expect_err("a mapping refused");
+        assert_eq!(e.kind(), std::io::ErrorKind::OutOfMemory, "{e}");
+        assert!(e.to_string().contains("refused"), "{e}");
+        let e = alloc(PAST_ANY, true, false).expect_err("a null");
+        assert_eq!(e.kind(), std::io::ErrorKind::OutOfMemory, "{e}");
+        let e = alloc_huge(PAST_ANY).expect_err("a huge mapping refused");
+        assert_eq!(e.kind(), std::io::ErrorKind::OutOfMemory, "{e}");
+        let src = Source::new(true, None).huge(true);
+        assert!(src.alloc(PAST_ANY, false).is_err(), "a source's huge block");
+        let src = Source::new(true, None);
+        assert!(
+            src.alloc(PAST_ANY, false).is_err(),
+            "a source's mapped block"
+        );
+        assert!(Slab::new(64, PAST_ANY / 64).is_err(), "a slab's block");
+    }
+
+    /// A growth the kernel refuses leaves the block where it was, the
+    /// caller's still, its bytes as they were: `mremap` between mappings,
+    /// and a fresh block for one from the allocator.
+    #[test]
+    fn a_refused_growth_leaves_the_block_as_it_was() {
+        for (len, mapped) in [(MAP_FROM, true), (4096, false)] {
+            let p = alloc(len, true, mapped).unwrap();
+            // SAFETY: `len` bytes just allocated.
+            unsafe { p.write(9) };
+            // SAFETY: from `alloc` with these arguments, one byte used.
+            let r = unsafe { regrow(p, len, PAST_ANY, 1, mapped) };
+            assert!(r.is_err(), "{len} {mapped}: refused");
+            // SAFETY: the block is still the caller's after a refusal.
+            assert_eq!(unsafe { p.read() }, 9, "{len} {mapped}: its bytes kept");
+            // SAFETY: as above, freed as it was made.
+            unsafe { free(p, len, mapped) };
+        }
+    }
+
+    /// A job's array whose mapping the kernel refuses goes on as the
+    /// allocator's, its values kept, and counts the fallback; refused at
+    /// its first mapping and at a growth of one.
+    #[test]
+    fn a_jobs_array_refused_its_mapping_goes_on_from_the_heap() {
+        let before = job_fallbacks();
+        // Its first mapping, asked for past any address space: the
+        // kernel's own refusal.
+        let mut v: BigVec<u8> = BigVec::new(Site::Test, true);
+        v.extend_from_slice(&[1, 2, 3]);
+        assert!(!v.become_mapping(PAST_ANY), "refused");
+        assert!(
+            !v.is_mapped() && v[..] == [1, 2, 3],
+            "the values where they were"
+        );
+        v.push(4);
+        assert_eq!(v[..], [1, 2, 3, 4], "and it goes on");
+        // A growth of a mapping, refused.
+        let mut w: BigVec<u64> = BigVec::with_capacity(MAP_FROM / 8, Site::Test, true);
+        assert!(w.is_mapped(), "the premise, a mapping");
+        w.extend_from_slice(&[5, 6, 7]);
+        REFUSE_JOB_MAPS.with(|c| c.set(1));
+        assert!(!w.grow_map(2 * w.cap), "refused");
+        assert!(
+            !w.is_mapped() && w[..] == [5, 6, 7],
+            "its values on the heap"
+        );
+        w.push(8);
+        w.resize(5, 9);
+        assert_eq!(w[..], [5, 6, 7, 8, 9]);
+        assert!(job_fallbacks() >= before + 2, "both counted");
+    }
+
+    /// A test's refusal names its roles and ways, lets the first `after`
+    /// through, refuses the `times` after them and nothing more, and counts
+    /// what it refused; one never armed refuses nothing.
+    #[test]
+    fn a_refusal_refuses_what_it_names_and_no_more() {
+        let r = Refusal::default();
+        assert!(r.ask(FOR_ARENA, BY_MAP).is_ok(), "unarmed");
+        r.arm(FOR_ARENA, BY_MAP, 1, 2);
+        assert!(r.ask(FOR_SLAB, BY_MAP).is_ok(), "another role");
+        assert!(r.ask(FOR_ARENA, BY_HEAP).is_ok(), "another way");
+        assert!(r.ask(FOR_ARENA, BY_MAP).is_ok(), "the first, let through");
+        assert!(r.ask(FOR_ARENA, BY_MAP).is_err(), "the second");
+        assert!(r.ask(FOR_ARENA, BY_MAP).is_err(), "the third");
+        assert!(r.ask(FOR_ARENA, BY_MAP).is_ok(), "no more");
+        assert_eq!(r.refused(), 2);
+        let pool = std::sync::Arc::new(BlockPool::new(0, false));
+        let src = Source::new(true, Some(pool.clone())).role(FOR_INDEX);
+        pool.refusal.arm(FOR_INDEX, BY_HEAP, 0, 1);
+        let p = src.alloc(MAP_FROM, false).expect("a mapping, not named");
+        // SAFETY: from this source's `alloc` with this length.
+        unsafe { src.free(p, MAP_FROM) };
+        let e = src.alloc(64, false).expect_err("a heap block, named");
+        assert_eq!(e.kind(), std::io::ErrorKind::OutOfMemory, "{e}");
+        assert_eq!(pool.refusal.refused(), 1);
     }
 
     /// A block of either kind is cache-line aligned, zero where asked,
