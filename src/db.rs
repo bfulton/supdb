@@ -60110,10 +60110,6 @@ struct Maint {
     /// How many of the loop's looks at itself in a row have found nothing
     /// in flight and nothing owed (`Maint::second_look`).
     quiet_looks: u32,
-    /// The last quiet sweep left something retired that a read in flight
-    /// holds, or had no barrier to issue: the next turn's look goes quiet
-    /// again at once, off the look's once-a-second clock (`fall_asleep`).
-    quiet_relook: bool,
     /// When the last build was collected, for the trace's gap between one
     /// build and the next (`SUPDB_ZPAGES_TRACE`).
     z_last_collect: Option<std::time::Instant>,
@@ -60846,21 +60842,6 @@ impl Maint {
     /// loads twelve thousand instructions by `cost`.
     #[inline]
     fn second_look(&mut self) {
-        if std::mem::take(&mut self.quiet_relook) {
-            // A quiet sweep's look again at the floor (`fall_asleep`): off
-            // the second's clock, and asleep at once where nothing has come
-            // in flight meanwhile.
-            if self.idle_now() {
-                let wait = self.fall_asleep();
-                if let Some(d) = wait {
-                    std::thread::park_timeout(d);
-                }
-                self.awake(wait.is_none());
-            } else {
-                self.quiet_looks = 0;
-            }
-            return;
-        }
         let now = std::time::Instant::now();
         if self
             .short_last
@@ -60869,6 +60850,15 @@ impl Maint {
             return;
         }
         self.second_look_due(now);
+    }
+
+    /// The next turn's look made due at once, off its once-a-second clock
+    /// (`second_look`): where a quiet sweep left something it must look at
+    /// again (`fall_asleep`), the look comes at the floor and the loop
+    /// pays nothing a turn for it -- the clock's check is the turn's one
+    /// test either way.
+    fn relook(&mut self) {
+        self.short_last = std::time::Instant::now().checked_sub(SHORT_LOOK_PERIOD);
     }
 
     /// `second_look` past its clock, out of line: once a second, so the
@@ -61007,7 +60997,7 @@ impl Maint {
             QuietEnd::Nothing | QuietEnd::Sleep => {}
             // A read in flight holds what is left, and a handle's leave
             // sweeps nothing: the loop looks again at the floor, its next
-            // turn's look made at once (`quiet_relook`), until no such pin
+            // turn's look made due at once (`relook`), until no such pin
             // stands. The sleeper bounds this wait, where CLAUDE.md has
             // whoever changes the condition bound a sleeper's sleep: the
             // condition's changer is every read's unpin, and to have it
@@ -61016,13 +61006,13 @@ impl Maint {
             // length, at a poll of the floor, and only where a read held
             // something retired as the loop went quiet.
             QuietEnd::Floor => {
-                self.quiet_relook = true;
+                self.relook();
                 return Some(MAINT_POLL);
             }
             // No barrier to issue: the loop polls while anything waits, as
             // it did before there was one.
             QuietEnd::NoBarrier => {
-                self.quiet_relook = true;
+                self.relook();
                 return Some(self.poll_floor());
             }
         }
@@ -61563,7 +61553,6 @@ impl Maint {
             merge_why: (0, false),
             short_last: None,
             quiet_looks: 0,
-            quiet_relook: false,
             z_last_collect: None,
             z_epoch: std::time::Instant::now(),
             z_last_step: None,
