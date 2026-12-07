@@ -242,7 +242,26 @@ pub fn render_all(runs: &Path, out: &Path, scale: Scale) -> io::Result<Vec<Rende
         }
     }
     if scale == Scale::Ooc {
-        written.extend(render_ratios(&latest, out)?);
+        // The ratio figure reads the rows a bound killed beside the banked
+        // ones: a ratio the roster did not fit is drawn as the kill it is.
+        let mut ratio_rows = latest.clone();
+        if let Ok(rd) = std::fs::read_dir(runs.join(crate::row::KILLED_DIR).join(scale.as_str())) {
+            for e in rd.flatten() {
+                let p = e.path();
+                if p.extension().and_then(|s| s.to_str()) != Some("json") {
+                    continue;
+                }
+                let r = Row::read(&p)?;
+                let c = r.class();
+                match ratio_rows.get(&c) {
+                    Some(have) if have.utc >= r.utc => {}
+                    _ => {
+                        ratio_rows.insert(c, r);
+                    }
+                }
+            }
+        }
+        written.extend(render_ratios(&ratio_rows, out)?);
     }
     Ok(written)
 }
@@ -259,7 +278,10 @@ pub const RATIO_FIGURE: &str = "ooc-read-reads_per_s-by-ratio";
 /// `out/<class without the bound>/`. The newest suite-shaped set's figure
 /// takes a copy under `LATEST`, and the same machine's rows of values that
 /// do not compress (`/c0`) theirs beside it, suffixed `-c0`, so the README
-/// embeds both by a path that survives a change of host.
+/// embeds both by a path that survives a change of host. A row the bound
+/// killed an arm in (`runs/killed/`) is read as the others are: its arms
+/// that ran are points, and each kill is drawn at its ratio, marked and
+/// named, so the figure never drops the point that most needs reading.
 fn render_ratios(latest: &BTreeMap<String, Row>, out: &Path) -> io::Result<Vec<Rendered>> {
     let mut groups: BTreeMap<String, Vec<&Row>> = BTreeMap::new();
     for r in latest.values() {
@@ -280,8 +302,18 @@ fn render_ratios(latest: &BTreeMap<String, Row>, out: &Path) -> io::Result<Vec<R
     let mut drawn: BTreeMap<String, (String, Rendered)> = BTreeMap::new();
     for (group, rows) in &groups {
         let mut arms: BTreeMap<String, Vec<(f64, Point)>> = BTreeMap::new();
+        let mut kills: Vec<(String, f64, String)> = Vec::new();
         for r in rows {
             let bound = r.machine.mem_limit_bytes.expect("filtered above") as f64;
+            for k in &r.killed {
+                let ratio = k.size as f64 * (KEY_SIZE + r.value_size) as f64 / bound;
+                if !kills
+                    .iter()
+                    .any(|(a, x, _)| *a == k.arm && (x - ratio).abs() < 1e-9)
+                {
+                    kills.push((k.arm.clone(), ratio, k.after()));
+                }
+            }
             for m in r.measurements.iter().filter(|m| {
                 m.workload == "read"
                     && m.quantity == "reads_per_s"
@@ -302,7 +334,12 @@ fn render_ratios(latest: &BTreeMap<String, Row>, out: &Path) -> io::Result<Vec<R
                 ));
             }
         }
-        let ratios: Vec<f64> = arms.values().flatten().map(|(x, _)| *x).collect();
+        let ratios: Vec<f64> = arms
+            .values()
+            .flatten()
+            .map(|(x, _)| *x)
+            .chain(kills.iter().map(|(_, x, _)| *x))
+            .collect();
         let distinct = ratios
             .iter()
             .map(|x| (x * 100.0).round() as u64)
@@ -325,7 +362,12 @@ fn render_ratios(latest: &BTreeMap<String, Row>, out: &Path) -> io::Result<Vec<R
             })
             .collect();
         curves.reverse();
-        let (svg, title) = ratio_figure(newest, group, rows.len(), &curves);
+        kills.sort_by(|a, b| {
+            a.1.partial_cmp(&b.1)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then(a.0.cmp(&b.0))
+        });
+        let (svg, title) = ratio_figure(newest, group, rows.len(), &curves, &kills);
         let sub = out.join(group.replace('/', "_"));
         std::fs::create_dir_all(&sub)?;
         let path = sub.join(format!("{RATIO_FIGURE}.svg"));
@@ -370,10 +412,12 @@ fn ratio_figure(
     group: &str,
     rows: usize,
     curves: &[(String, Vec<(f64, Point)>)],
+    kills: &[(String, f64, String)],
 ) -> (String, String) {
     let xs: Vec<f64> = curves
         .iter()
         .flat_map(|(_, p)| p.iter().map(|(x, _)| *x))
+        .chain(kills.iter().map(|(_, x, _)| *x))
         .collect();
     let xmin = xs.iter().copied().fold(f64::INFINITY, f64::min);
     let xmax = xs.iter().copied().fold(0.0, f64::max);
@@ -411,10 +455,18 @@ fn ratio_figure(
             }
         }
     }
-    let title = if parts.is_empty() {
-        format!("Point reads at {xmax:.1}× the bound")
-    } else {
-        format!("At {xmax:.1}× its bound supdb reads {}", parts.join(", "))
+    let killed: Vec<String> = kills
+        .iter()
+        .filter(|(a, _, _)| a == "supdb")
+        .map(|(_, x, _)| format!("{x:.1}×"))
+        .collect();
+    let title = match (killed.is_empty(), parts.is_empty()) {
+        (false, _) => format!(
+            "supdb was killed under its bound at {}",
+            killed.join(" and ")
+        ),
+        (true, true) => format!("Point reads at {xmax:.1}× the bound"),
+        (true, false) => format!("At {xmax:.1}× its bound supdb reads {}", parts.join(", ")),
     };
     let context = "Point reads under a memory bound, throughput against the store's records over the bound, durable per batch";
     let provenance = format!(
@@ -575,6 +627,31 @@ fn ratio_figure(
             r#"<text x="{lx:.1}" y="{:.1}" font-size="11" fill="{col}">{}</text>"#,
             py + 4.0,
             esc(text)
+        );
+    }
+    // Each kill at its ratio on the axis, a cross in the arm's colour and
+    // its name above, stacked where several fell at one ratio.
+    let mut stacked: BTreeMap<u64, usize> = BTreeMap::new();
+    for (arm, r, after) in kills {
+        let (col, _) = style(arm);
+        let (xx, yy) = (x(*r), TOP + plot_h);
+        let n = stacked.entry((r * 1000.0).round() as u64).or_insert(0);
+        let ty = yy - 10.0 - 13.0 * *n as f64;
+        *n += 1;
+        let _ = writeln!(
+            s,
+            r#"<path d="M{:.1},{:.1} L{:.1},{:.1} M{:.1},{:.1} L{:.1},{:.1}" stroke="{col}" stroke-width="2"/>
+<text x="{xx:.1}" y="{ty:.1}" font-size="11" text-anchor="end" fill="{col}">{} killed{}</text>"#,
+            xx - 4.0,
+            yy - 4.0,
+            xx + 4.0,
+            yy + 4.0,
+            xx - 4.0,
+            yy + 4.0,
+            xx + 4.0,
+            yy - 4.0,
+            esc(pretty(arm)),
+            esc(after)
         );
     }
     s.push_str("</svg>\n");
@@ -1431,16 +1508,38 @@ mod tests {
         ] {
             row(utc, sha, mib, c, v).write(&runs).unwrap();
         }
+        // Ten times the bound at the same commit, where the bound killed
+        // supdb after its scans and LMDB ran: a row under `runs/killed/`.
+        let mut killed = row("20260102T040000Z", "bbbbbbb", 110, 0.5, 1.0e5);
+        killed.measurements.retain(|m| m.arm != "supdb");
+        killed.killed = vec![crate::row::Kill {
+            arm: "supdb".to_string(),
+            size: 10_000_000,
+            rep: 1,
+            after_phase: Some("scan_2t".to_string()),
+            rss_bytes: None,
+            cache_bytes: None,
+            utc: "20260102T050000Z".to_string(),
+            retaken: false,
+        }];
+        killed.write(&runs).unwrap();
+        assert!(runs
+            .join(crate::row::KILLED_DIR)
+            .join("ooc")
+            .join(killed.file_name())
+            .is_file());
         let out = root.join("figs");
         render_all(&runs, &out, Scale::Ooc).unwrap();
         let latest = out.join(LATEST).join(format!("{RATIO_FIGURE}.svg"));
         let c0 = out.join(LATEST).join(format!("{RATIO_FIGURE}-c0.svg"));
         let text = std::fs::read_to_string(&latest).unwrap();
-        assert!(text.contains("2 rows · bbbbbbb"), "{text}");
+        assert!(text.contains("3 rows · bbbbbbb"), "{text}");
         assert!(
-            text.contains("At 2.0× its bound supdb reads 2.0× ahead of LMDB (no readahead)"),
+            text.contains("supdb was killed under its bound at 10.1×"),
             "{text}"
         );
+        assert!(text.contains("supdb killed after scan_2t"), "{text}");
+        assert!(text.contains(">10×<"), "{text}");
         assert!(text.contains(">1×<") && text.contains(">2×<"), "{text}");
         assert!(std::fs::read_to_string(&c0).unwrap().contains("/c0"));
         // Drawn again from the same rows, the same bytes.

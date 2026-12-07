@@ -30,6 +30,8 @@
 # and count; 2 a sitting that did not run. A sitting under a bound makes
 # room above it first (`scripts/room.sh`), as `pair.sh` does. Gated on
 # explicit tests and never on `set -e` (CLAUDE.md).
+# Itself by a path that holds after the `cd`: the red input calls it again.
+self="$(cd "$(dirname "$0")" && pwd -P)/$(basename "$0")"
 cd "$(dirname "$0")/.." || exit 2
 here=$(pwd -P)
 
@@ -48,7 +50,7 @@ if [ "${1:-}" = "--red" ]; then
   liar="$here/target-liar/release/bench"
   ab=${PAIR_RED_AB:---arms supdb,lmdb --passes load,read --reps 1}
   PAIR_AB="$ab" PAIR_SIZES=100000 PAIR_OUT="${PAIR_OUT:-pair-gate}/red-liar" \
-    PAIR_BASE_BIN="$head" PAIR_HEAD_BIN="$liar" sh "$0" red-liar
+    PAIR_BASE_BIN="$head" PAIR_HEAD_BIN="$liar" sh "$self" red-liar
   st=$?
   if [ "$st" -ne 1 ] && [ "$st" -ne 3 ]; then
     echo "pair-gate red: a head a tenth slower by hand exited $st, not 1 (worse) or 3 (unresolved)" >&2
@@ -62,7 +64,7 @@ if [ "${1:-}" = "--red" ]; then
     exit 1
   fi
   PAIR_AB="$ab" PAIR_SIZES=100000 PAIR_OUT="${PAIR_OUT:-pair-gate}/red-self" \
-    PAIR_BASE_BIN="$head" PAIR_HEAD_BIN="$head" sh "$0" red-self
+    PAIR_BASE_BIN="$head" PAIR_HEAD_BIN="$head" sh "$self" red-self
   st=$?
   if [ "$st" -ne 0 ]; then
     echo "pair-gate red: the head against itself exited $st, not 0" >&2
