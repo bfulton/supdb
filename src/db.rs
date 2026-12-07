@@ -17426,7 +17426,7 @@ impl Readers {
         pager::debug_pinned(false);
         self.slots[slot]
             .epoch
-            .store(u64::MAX, AtomicOrdering::Release);
+            .store(u64::MAX, AtomicOrdering::SeqCst);
     }
 
     /// Whether a pin older than `below` stands that is no snapshot's,
@@ -17438,7 +17438,7 @@ impl Readers {
     /// pair a snapshot's release makes (`Readers::unpin_snapshot`).
     fn read_in_flight(&self, below: u64, snapshot: impl Fn(usize) -> bool) -> bool {
         self.slots.iter().enumerate().any(|(i, s)| {
-            let e = s.epoch.load(AtomicOrdering::SeqCst);
+            let e = s.epoch.load(AtomicOrdering::Relaxed);
             e != 0 && e != u64::MAX && e < below && !snapshot(i)
         })
     }
