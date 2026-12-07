@@ -17112,7 +17112,11 @@ const GROWN_CHUNKS: usize = 20;
 /// open: it is as large as the most handles the caller held at once, and a
 /// slot in it is claimed again as the first array's are.
 struct Grown<T> {
-    fixed: Box<[T; TABLE_FIXED]>,
+    /// A boxed slice of `TABLE_FIXED`, its length kept in it as the table's
+    /// was before it grew: held to a constant length, the walk over it
+    /// was compiled another way, 130 instructions more a walk
+    /// (`scripts/cost.sh`, the load's `MemTable::recycle_stream`).
+    fixed: Box<[T]>,
     more: [AtomicPtr<T>; GROWN_CHUNKS],
     /// Held by whoever makes a chunk, so that two do not make one each.
     grow: std::sync::Mutex<()>,
@@ -17138,7 +17142,7 @@ impl<T> Grown<T> {
     fn new(make: fn() -> T) -> Grown<T> {
         let fixed: Box<[T]> = (0..TABLE_FIXED).map(|_| make()).collect();
         Grown {
-            fixed: fixed.try_into().unwrap_or_else(|_| unreachable!()),
+            fixed,
             more: std::array::from_fn(|_| AtomicPtr::new(std::ptr::null_mut())),
             grow: std::sync::Mutex::new(()),
             make,
@@ -17181,10 +17185,23 @@ impl<T> Grown<T> {
     }
 
     /// Element `i`, or none past every chunk made.
+    #[inline(always)]
     fn get(&self, i: usize) -> Option<&T> {
-        if i < TABLE_FIXED {
-            return Some(&self.fixed[i]);
+        if let Some(s) = self.fixed.get(i) {
+            return Some(s);
         }
+        if !self.grew() {
+            return None;
+        }
+        self.get_past(i)
+    }
+
+    /// `get` past the first array, out of line: inline, the sweeps that ask
+    /// for the slot they last found pinned carried it (`Readers::oldest_for`,
+    /// a commit's recycling of the record stream).
+    #[cold]
+    #[inline(never)]
+    fn get_past(&self, i: usize) -> Option<&T> {
         let (k, at) = grown_at(i);
         if k >= GROWN_CHUNKS {
             return None;
@@ -17199,6 +17216,18 @@ impl<T> Grown<T> {
     fn past(&self, i: usize) -> &T {
         self.get(i)
             .expect("a slot past the reader table's first array, of a chunk made")
+    }
+
+    /// The first array.
+    #[inline(always)]
+    fn first(&self) -> &[T] {
+        &self.fixed[..]
+    }
+
+    /// Whether any chunk past the first array was made: one load.
+    #[inline(always)]
+    fn grew(&self) -> bool {
+        !self.more[0].load(AtomicOrdering::Acquire).is_null()
     }
 
     /// Every element, in index order: the array, then each chunk made.
@@ -17217,10 +17246,9 @@ impl<T> std::ops::Index<usize> for Grown<T> {
     /// through the line it keeps (`SlotLine`), with no index at all.
     #[inline(always)]
     fn index(&self, i: usize) -> &T {
-        if i < TABLE_FIXED {
-            &self.fixed[i]
-        } else {
-            self.past(i)
+        match self.fixed.get(i) {
+            Some(s) => s,
+            None => self.past(i),
         }
     }
 }
@@ -17400,7 +17428,10 @@ impl Readers {
         // nothing early; one read as gone takes the walk below, which is
         // the protocol's.
         let at = self.block_slot.load(AtomicOrdering::Relaxed);
-        if let Some(slot) = self.slots.get(at) {
+        // A pin remembered past the first array is walked for, as one
+        // remembered nowhere is: the answer is the walk's either way, and
+        // the array alone keeps this look the compare it was.
+        if let Some(slot) = self.slots.first().get(at) {
             let epoch = self.block_epoch.load(AtomicOrdering::Relaxed);
             if epoch < lowest && slot.epoch.load(AtomicOrdering::Relaxed) == epoch {
                 self.block_hits.fetch_add(1, AtomicOrdering::Relaxed);
@@ -17443,14 +17474,59 @@ impl Readers {
 
     /// The lowest pinned epoch over every slot, as the slots read now.
     fn walk_pins(&self) -> u64 {
-        self.walk_pins_at().0
+        // Its own loop, of the epochs alone: through `walk_pins_at` the
+        // slot each was found in lived past the loop for the chunks' walk,
+        // a select a slot more than the loop that drops it
+        // (`scripts/cost.sh`, the load's `MemTable::recycle_stream`).
+        let mut low = u64::MAX;
+        for s in self.slots.first() {
+            let v = s.epoch.load(AtomicOrdering::SeqCst);
+            if v != 0 && v < low {
+                low = v;
+            }
+        }
+        if self.slots.grew() {
+            low = low.min(self.walk_past_epochs());
+        }
+        low
+    }
+
+    /// `walk_pins` over the chunks past the first array.
+    #[cold]
+    #[inline(never)]
+    fn walk_past_epochs(&self) -> u64 {
+        self.walk_past().0
     }
 
     /// `walk_pins` with the slot it was found in; `usize::MAX` as the
     /// slot where no slot is pinned.
     fn walk_pins_at(&self) -> (u64, usize) {
         let mut low = (u64::MAX, usize::MAX);
-        for (i, s) in self.slots.iter().enumerate() {
+        // The first array as a slice, as the table was before it grew:
+        // through the chained iterator every slot of the walk paid for the
+        // chain's state, a third of an instruction a commit of the load
+        // (`scripts/cost.sh`, `Readers::oldest_walk`).
+        for (i, s) in self.slots.first().iter().enumerate() {
+            let v = s.epoch.load(AtomicOrdering::SeqCst);
+            if v != 0 && v < low.0 {
+                low = (v, i);
+            }
+        }
+        if self.slots.grew() {
+            let past = self.walk_past();
+            if past.0 < low.0 {
+                low = past;
+            }
+        }
+        low
+    }
+
+    /// `walk_pins_at` over the chunks past the first array.
+    #[cold]
+    #[inline(never)]
+    fn walk_past(&self) -> (u64, usize) {
+        let mut low = (u64::MAX, usize::MAX);
+        for (i, s) in self.slots.iter().enumerate().skip(TABLE_FIXED) {
             let v = s.epoch.load(AtomicOrdering::SeqCst);
             if v != 0 && v < low.0 {
                 low = (v, i);
@@ -17493,8 +17569,9 @@ impl Readers {
     }
 
     fn claim_in(&self, range: std::ops::Range<usize>) -> Option<usize> {
+        let first = self.slots.first();
         range.into_iter().find(|&i| {
-            self.slots[i]
+            first[i]
                 .epoch
                 .compare_exchange(0, u64::MAX, AtomicOrdering::SeqCst, AtomicOrdering::SeqCst)
                 .is_ok()
@@ -20646,7 +20723,7 @@ unsafe fn give_held(
 /// refusal kept for the caller's answer (`stripe_refusal`), where this
 /// thread holds the stripe itself across a closure (`STRIPE_MARK`): the
 /// wait would be for good.
-#[inline]
+#[inline(always)]
 fn shared_lock(lock: &AtomicU32) -> Option<u32> {
     loop {
         let v = lock.load(AtomicOrdering::Relaxed);
@@ -51669,7 +51746,11 @@ fn join_builder(h: std::thread::JoinHandle<()>) {
 
 impl Db {
     /// The guard of one of the writer's operations: see `Op`, and
-    /// `WriterOp` for what this one says besides.
+    /// `WriterOp` for what this one says besides. Out of line, as it was
+    /// while a pin indexed the table: inlined once the pin reached its
+    /// slot by address, it moved its instructions into every caller's
+    /// count (`scripts/cost.sh`, the land probe).
+    #[inline(never)]
     fn op(&self) -> WriterOp {
         std::mem::forget(self.r.enter_writer());
         WriterOp(&self.r)
