@@ -14413,9 +14413,7 @@ impl Seg {
         // level, and a store's indexes are a byte in nine of its segments.
         // A store under a cipher reads its index by the piece and takes no
         // checksum of it, so its open reads none of it and is left as it is.
-        let (ord, ord_rebuilt) = if key_check == KeyCheck::AtFirstRead
-            && !crate::bytes::Bytes::piecewise(blob.source())
-        {
+        let (ord, ord_rebuilt) = if key_check == KeyCheck::AtFirstRead && blob.lends_whole() {
             (
                 SegOrd::late(dir.join(&oname), blob.keys(), advise_ord),
                 false,
