@@ -28,7 +28,6 @@
 //! manifest does not name, swept at open, beside a log that replays it,
 //! and replay skips what the manifest covers by sequence number.
 
-use std::cell::Cell;
 use std::cmp::Ordering;
 use std::io::{Read, Result, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -1513,8 +1512,8 @@ pub struct Options {
     pub direct_ingest: bool,
     /// How the store writes its segments (`SegmentOptions`): the block size,
     /// the checksums and the write piece a seal's and a merge's writers use.
-    /// Its `seed` is the store's to draw, a seal and a merge each their own,
-    /// and is not read here.
+    /// Its `seed` is the store's to draw, each file its own as it is
+    /// written, and is not read here.
     pub segment: SegmentOptions,
     /// The seed the store's hashes are keyed by, pinned: every table and
     /// every segment the store writes takes the seed of these two words,
@@ -14547,37 +14546,31 @@ impl Seg {
         self.bloom.as_ref().is_none_or(|b| b.maybe_contains(key))
     }
 
-    /// This segment's key index word for `key`, by the word the read holds
-    /// (`KeyWord`): that word where the segment's seed is the one it was
-    /// taken under -- a segment sealed from the table the read took it
-    /// from, or one beside the segment the read hashed for last -- and the
-    /// key hashed again under this segment's seed otherwise, which the
-    /// read then holds for the pieces after it (`Seg::rehash`).
+    /// This segment's key index word for `key`, by the word the read took
+    /// under the live table's seed (`KeyWord`): that word where this
+    /// segment's seed is the same, and the key hashed under this segment's
+    /// seed otherwise, which is every segment but one written under a
+    /// pinned seed (`Options::hash_seed`): a table draws its seed when it
+    /// is made and a file its own when it is written.
     #[inline(always)]
-    fn word(&self, key: &[u8], kw: &Cell<KeyWord>) -> u64 {
-        let w = kw.get();
-        if self.seed_words == Some(w.seed) {
-            w.h
+    fn word(&self, key: &[u8], kw: KeyWord) -> u64 {
+        if self.seed_words == Some(kw.seed) {
+            kw.h
         } else {
-            self.rehash(key, kw)
+            self.rehash(key)
         }
     }
 
-    /// `key`'s word by this segment's own hash, held by the read where the
-    /// hash is keyed; a segment from before seeds hashes by FNV-1a, which
-    /// no other source takes.
+    /// `key`'s word by this segment's own hash: its seed's, or FNV-1a's for
+    /// a segment from before seeds.
     #[inline(never)]
-    fn rehash(&self, key: &[u8], kw: &Cell<KeyWord>) -> u64 {
-        let h = self.key_hash.hash(key);
-        if let Some(seed) = self.seed_words {
-            kw.set(KeyWord { h, seed });
-        }
-        h
+    fn rehash(&self, key: &[u8]) -> u64 {
+        self.key_hash.hash(key)
     }
 
     /// `may_hold` for a key whose word (`KeyWord`) the caller has taken.
     #[inline(always)]
-    fn may_hold_kw(&self, key: &[u8], kw: &Cell<KeyWord>) -> bool {
+    fn may_hold_kw(&self, key: &[u8], kw: KeyWord) -> bool {
         if self.below_lo(key) {
             return false;
         }
@@ -14594,7 +14587,7 @@ impl Seg {
     /// will load first here: the filter's block, where the segment has a
     /// filter, else the index's first hash slot. Nothing is read.
     #[inline]
-    fn prefetch_probe(&self, key: &[u8], kw: &Cell<KeyWord>) {
+    fn prefetch_probe(&self, key: &[u8], kw: KeyWord) {
         match &self.bloom {
             Some(b) => b.prefetch_word(self.word(key, kw)),
             None => self.prefetch_slot(key, kw),
@@ -14606,7 +14599,7 @@ impl Seg {
     /// nothing is read, and nothing is asked of an index without a slot
     /// table.
     #[inline]
-    fn prefetch_slot(&self, key: &[u8], kw: &Cell<KeyWord>) {
+    fn prefetch_slot(&self, key: &[u8], kw: KeyWord) {
         if let Some(a) = self.slot_addr(self.word(key, kw)) {
             prefetch_lines(a as *const u8, crate::flatindex::SLOT_BYTES);
         }
@@ -19304,22 +19297,17 @@ impl MemTable {
         mem_hash_of(self.seed.hash(key))
     }
 
-    /// `hash` for a key whose word the read holds (`KeyWord`): that word
-    /// where it was taken under this table's seed, and the key hashed
-    /// again under it otherwise, which the read then holds. Each table
-    /// draws its own seed, so a read over a frozen table hashes again.
+    /// `hash` for a key whose word the read took (`KeyWord`): that word
+    /// where it was taken under this table's seed, the live table's, and
+    /// the key hashed again under this one's otherwise, since each table
+    /// draws its own.
     #[inline(always)]
-    fn hash_with(&self, key: &[u8], kw: &Cell<KeyWord>) -> u64 {
-        let w = kw.get();
-        if w.seed == self.seed.words() {
-            return mem_hash_of(w.h);
+    fn hash_with(&self, key: &[u8], kw: KeyWord) -> u64 {
+        if kw.seed == self.seed.words() {
+            mem_hash_of(kw.h)
+        } else {
+            self.hash(key)
         }
-        let h = self.seed.hash(key);
-        kw.set(KeyWord {
-            h,
-            seed: self.seed.words(),
-        });
-        mem_hash_of(h)
     }
 
     fn probe_or_vacant(&self, hash: u64, key: &[u8]) -> std::result::Result<usize, usize> {
@@ -34003,7 +33991,7 @@ impl Reader {
     /// lengths (`tests/db.rs`,
     /// `a_frozen_tables_sixteen_byte_key_is_read_beside_an_open_run`).
     #[inline(always)]
-    fn frozen_hash(fr: &MemTable, key: &[u8], kw: &Cell<KeyWord>) -> u64 {
+    fn frozen_hash(fr: &MemTable, key: &[u8], kw: KeyWord) -> u64 {
         fr.hash_with(key, kw)
     }
 
@@ -34013,7 +34001,7 @@ impl Reader {
         st: &'s State,
         l0: &[std::sync::Arc<Seg>],
         key: &[u8],
-        kw: &Cell<KeyWord>,
+        kw: KeyWord,
         hash: u64,
         mem_empty: bool,
         holds: impl Fn(&Seg) -> bool,
@@ -34174,13 +34162,13 @@ impl Reader {
         {
             return None;
         }
-        let kw = Cell::new(KeyWord::of(&st.mem.seed, key));
+        let kw = KeyWord::of(&st.mem.seed, key);
         let at = st.part_of(key);
         if let Some(seg) = st.segs[..st.parts].get(at) {
-            seg.prefetch_slot(key, &kw);
+            seg.prefetch_slot(key, kw);
         }
         self.fall_asks.set(self.fall_asks.get() + 1);
-        Some((kw.get(), at))
+        Some((kw, at))
     }
 
     /// The point read of `key` below the lean probe of a shared table:
@@ -34213,7 +34201,7 @@ impl Reader {
     /// partitions tile the key space and the one placed holds the key in
     /// its range.
     #[inline(always)]
-    fn placed_may_hold(&self, seg: &Seg, key: &[u8], kw: &Cell<KeyWord>) -> bool {
+    fn placed_may_hold(&self, seg: &Seg, key: &[u8], kw: KeyWord) -> bool {
         debug_assert!(!seg.below_lo(key) && seg.hi.as_ref().is_none_or(|h| key < h.as_slice()));
         seg.bloom
             .as_ref()
@@ -34278,10 +34266,10 @@ impl Reader {
         // others their asks' lead: timed by kind under the held log at
         // three hundred thousand keys, F's gets read 0.99x and 0.95x of
         // this order and the scrambled mixes' 1.04-1.16x slower.
-        let kw = &Cell::new(match pre {
+        let kw = match pre {
             Some((kw, _)) => kw,
             None => KeyWord::of(&mem.seed, key),
-        });
+        };
         let (at, l0) = match pre {
             Some((_, at)) => Reader::place_at(st, key, at, kw, false),
             None => Reader::place(st, key, kw),
@@ -34459,7 +34447,7 @@ impl Reader {
         if l0.len() > LAYERS_PIECES {
             return None;
         }
-        let kw = &Cell::new(KeyWord::of(&mem.seed, key));
+        let kw = KeyWord::of(&mem.seed, key);
         let mh = mem.hash_with(key, kw);
         for seg in l0 {
             seg.prefetch_probe(key, kw);
@@ -34572,10 +34560,10 @@ impl Reader {
             return None;
         }
         // The key's word, which the live table and the partition both take.
-        let kw = &Cell::new(match pre {
+        let kw = match pre {
             Some((kw, _)) => kw,
             None => KeyWord::of(&mem.seed, key),
-        });
+        };
         // The live table over the partition: the key's chain there read
         // once, newest first to its newest tombstone, which masks the
         // partition; then the partition where none does, and the chain's
@@ -34617,11 +34605,7 @@ impl Reader {
     /// the read's places for it, since as a closure it was a call and fifty
     /// instructions of every read.
     #[inline(always)]
-    fn place<'s>(
-        st: &'s State,
-        key: &[u8],
-        kw: &Cell<KeyWord>,
-    ) -> (usize, &'s [std::sync::Arc<Seg>]) {
+    fn place<'s>(st: &'s State, key: &[u8], kw: KeyWord) -> (usize, &'s [std::sync::Arc<Seg>]) {
         let at = st.part_of(key);
         Reader::place_at(st, key, at, kw, true)
     }
@@ -34633,7 +34617,7 @@ impl Reader {
         st: &'s State,
         key: &[u8],
         at: usize,
-        kw: &Cell<KeyWord>,
+        kw: KeyWord,
         ask_slot: bool,
     ) -> (usize, &'s [std::sync::Arc<Seg>]) {
         let (segs, np) = (&st.segs, st.parts);
@@ -34664,14 +34648,14 @@ impl Reader {
     fn read_sources<F: FnMut(&[u8])>(&self, st: &State, key: &[u8], mut f: F) -> Result<u64> {
         let (segs, mem) = (&st.segs, &*st.mem);
         let mem_empty = mem.is_empty();
-        // The key's word once for every source of one seed (`KeyWord`),
-        // and once more for each other seed the read meets: each source
-        // hashing the key itself by FNV, a byte at a time and a multiply a
+        // The key's word once under the live table's seed (`KeyWord`),
+        // and under its own by each other source, a fold of two multiplies
+        // for the suite's keys: each source hashing the key itself by FNV, a byte at a time and a multiply a
         // byte, three times over a read that met a piece, was a fifth of
         // the scrambled D mix's thread at a hundred and three hundred
         // thousand keys, where the unscrambled D, with no piece, put a
         // twenty-fifth on it.
-        let kw = &Cell::new(KeyWord::of(&mem.seed, key));
+        let kw = KeyWord::of(&mem.seed, key);
         let hash = if mem_empty {
             0
         } else {
@@ -42480,7 +42464,7 @@ impl Reader {
         let mem_empty = mem.is_empty();
         // One hash for every source and their first lines asked for
         // together, as the read takes them.
-        let kw = &Cell::new(KeyWord::of(&mem.seed, key));
+        let kw = KeyWord::of(&mem.seed, key);
         let hash = if mem_empty {
             0
         } else {
@@ -43665,7 +43649,7 @@ impl Db {
         // A store's jobs map their large arrays whatever its memory.
         s.buffers_mapped = true;
         // A seed of the writer's own, drawn as its keys are about to be
-        // fixed; a seal stamps the table's in its place (`Db::seal_frozen`).
+        // fixed: a seal's, a merge's and a run's alike.
         s.seed = Some(opts.draw_seed());
         s
     }
@@ -49001,11 +48985,6 @@ impl Db {
         let dir = self.dir.clone();
         let mut opts = Db::segment_opts(&self.opts);
         self.shared.job_buffers(&mut opts);
-        // The pieces stamp the table's seed, drawn when it was made and
-        // written by nobody since it froze: its keys are all in, so the
-        // seed may be read off the files, and a read over the table's
-        // pieces takes the word it took for the table.
-        opts.seed = Some(table.seed);
         let background_io = self.opts.background_io;
         let sync_every = self.opts.seal_sync_every;
         let inline_max = self.opts.inline_bytes;
@@ -72219,8 +72198,8 @@ mod put_index {
             })
             .collect();
         for k in &keys {
-            let kw = Cell::new(KeyWord::of(&test_seed(), k));
-            assert_eq!(m.hash(k), m.hash_with(k, &kw), "both ends");
+            let kw = KeyWord::of(&test_seed(), k);
+            assert_eq!(m.hash(k), m.hash_with(k, kw), "both ends");
             assert_eq!(m.hash(k), mem_hash(k));
             m.put(
                 unsafe { super::Writing::for_test() },
@@ -72232,10 +72211,10 @@ mod put_index {
             );
         }
         for k in &keys {
-            let kw = Cell::new(KeyWord::of(&test_seed(), k));
+            let kw = KeyWord::of(&test_seed(), k);
             assert!(m.get(k, MemTable::ALL).is_some(), "found by its own hash");
             assert!(
-                m.get_with(m.hash_with(k, &kw), k, MemTable::ALL).is_some(),
+                m.get_with(m.hash_with(k, kw), k, MemTable::ALL).is_some(),
                 "found by the reader's"
             );
         }
