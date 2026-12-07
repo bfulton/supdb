@@ -11,7 +11,7 @@
 # breaks the protocol it holds, in which that model has to fail with the
 # words its assertion or loom's check gives. A model that passes over its
 # mutant has shown nothing about the tree:
-#   the pin           its store a release (`Readers::pin`): a reader whose
+#   the pin           its store a release (`Readers::pin_at`): a reader whose
 #                     pin the sweep reads past reads a state the sweep
 #                     frees, a read beside the free that nothing orders
 #                     (loom's check of the state's cell);
@@ -141,11 +141,11 @@ red pin src/db.rs db::loom_models::a_pin_holds_what_it_read_past_a_publish \
   "Causality violation: Concurrent read and write accesses" <<'EOF'
         loop {
             let e = self.epoch.load(AtomicOrdering::SeqCst);
-            self.slots[slot].epoch.store(e, AtomicOrdering::SeqCst);
+            s.epoch.store(e, AtomicOrdering::SeqCst);
 =>
         loop {
             let e = self.epoch.load(AtomicOrdering::SeqCst);
-            self.slots[slot].epoch.store(e, AtomicOrdering::Release);
+            s.epoch.store(e, AtomicOrdering::Release);
 EOF
 
 red publish src/db.rs db::loom_models::two_publishers_retire_each_replaced_state_once \
@@ -173,10 +173,13 @@ EOF
 
 red stripe-hold src/db.rs db::loom_models::a_stripe_hold_excludes_another \
   "Causality violation" <<'EOF'
-        if v & 1 == 0
-            && lock
+        if v & 1 == 0 {
+            if lock
+                .compare_exchange_weak(v, v + 1, AtomicOrdering::Acquire, AtomicOrdering::Relaxed)
 =>
-        if lock
+        if v & 1 == 0 || v & 1 == 1 {
+            if lock
+                .compare_exchange_weak(v, v + 1, AtomicOrdering::Acquire, AtomicOrdering::Relaxed)
 EOF
 
 red owe src/db.rs db::loom_models::a_retirement_beside_a_thread_going_quiet_leaves_nothing_behind \

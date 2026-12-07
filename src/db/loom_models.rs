@@ -109,7 +109,7 @@ impl World {
 
     fn claim(&self) -> usize {
         self.readers
-            .claim_in(0..self.readers.slots.len())
+            .claim_in(0..self.readers.slots.first().len())
             .expect("a slot for each of the model's threads")
     }
 
@@ -394,7 +394,7 @@ impl Stripe {
     /// in two relaxed stores (`racy_copy_in`'s), the release past the
     /// change.
     fn rewrite(&self, to: u64) {
-        let v = shared_lock(&self.lock);
+        let v = shared_lock(&self.lock).expect("a hold no closure of this thread holds");
         self.held.with_mut(|n| unsafe { *n += 1 });
         seq_write_begin();
         self.lo.store(to, Relaxed);
