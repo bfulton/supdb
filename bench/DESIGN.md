@@ -695,7 +695,13 @@ ordered ingest it took, and the live table's bytes the replay rebuilt
 (`Db::open_replayed`), beside the seal threshold the reopened store holds
 its live table to. The threshold grows with the store's data
 (`Reader::seal_threshold`), and with it the table and the log a killed
-store's open replays.
+store's open replays. That growth is the price of two levels, accepted: a
+merge of level-0 pieces rewrites the partitions they reach, so a seal that
+stayed one size as the partitions grew would rewrite more of the store for
+each byte it took, and the threshold in step with the store is what holds
+the bytes written a byte stored to a bound at every size. A third level
+would let the seal stay one size and bound the replay with it, and the
+recovery at thirty million keys is the row that reads what the price is.
 Each cold open reads back the key the recovery's first read read, and an
 answer that differs fails the pass.
 
