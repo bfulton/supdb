@@ -17337,6 +17337,57 @@ fn the_frozen_tables_bound_is_taken_from_the_memory_available() {
     }
 }
 
+/// The seal grows with the store no further than the frozen tables' bytes
+/// (`Options::frozen_bytes`), and `seal_bytes` stays its floor: one store's
+/// shape under no bound but the count, under a bound below the grown seal,
+/// and under a bound below the floor. The grown seal is held to being past
+/// the bound at the fixture, or the bound would cap nothing.
+#[test]
+fn the_seal_grows_no_further_than_the_frozen_tables_bytes() {
+    let floor = 16usize << 10;
+    let threshold = |name: &str, bound: usize| -> usize {
+        let d = dir(name);
+        let mut db = Db::create(
+            &d,
+            Options {
+                seal_bytes: floor,
+                frozen_bytes: bound,
+                ..common::options()
+            },
+        )
+        .unwrap();
+        let value = vec![b'v'; 1000];
+        for k in 0..2000u32 {
+            db.append(format!("key-{k:05}").as_bytes(), &value);
+            if k % 100 == 99 {
+                db.commit().unwrap();
+            }
+        }
+        db.commit().unwrap();
+        db.flush().unwrap();
+        let t = db.reader().unwrap().seal_threshold();
+        drop(db);
+        let _ = std::fs::remove_dir_all(&d);
+        t
+    };
+    let grown = threshold("seal-cap-count", usize::MAX);
+    let bound = 64usize << 10;
+    assert!(
+        grown > bound,
+        "the grown seal {grown} past the bound {bound}"
+    );
+    assert_eq!(
+        threshold("seal-cap-bound", bound),
+        bound,
+        "held to the bound"
+    );
+    assert_eq!(
+        threshold("seal-cap-floor", floor / 2),
+        floor,
+        "a bound under the floor leaves the floor"
+    );
+}
+
 /// A table `sync` handed to a seal is frozen at the writer's next write
 /// once the list has room, and room is the bytes' too: beside one frozen
 /// table whose seal is held, past the bytes, the write waits for the
