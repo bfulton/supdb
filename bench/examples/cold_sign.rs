@@ -19,16 +19,27 @@
 //!
 //! A probe: no row reads it.
 
+#[cfg(target_os = "linux")]
 use std::collections::BTreeMap;
+#[cfg(target_os = "linux")]
 use supdb_bench::engines::{self, Batch};
+#[cfg(target_os = "linux")]
 use supdb_bench::run::{
     churn_before_cold, churn_contrast, cold_reads, ColdCell, ColdStep, Plan, COLD_ROUNDS, KEY_SIZE,
 };
+#[cfg(target_os = "linux")]
 use supdb_bench::workload::{Payload, Rng};
+#[cfg(target_os = "linux")]
 use supdb_bench::Scale;
+
+#[cfg(not(target_os = "linux"))]
+fn main() {
+    eprintln!("cold_sign: a probe of Linux's scheduler, and nothing to run on this host");
+}
 
 /// Every thread of the process but the caller, by id: its run time in
 /// nanoseconds (`schedstat`'s first field).
+#[cfg(target_os = "linux")]
 fn others() -> BTreeMap<u32, u64> {
     // SAFETY: a system call that takes nothing and returns this thread's id.
     let me = unsafe { libc::gettid() } as u32;
@@ -50,6 +61,7 @@ fn others() -> BTreeMap<u32, u64> {
 }
 
 /// What threads present at both readings ran between them.
+#[cfg(target_os = "linux")]
 fn ran(a: &BTreeMap<u32, u64>, b: &BTreeMap<u32, u64>) -> u64 {
     b.iter()
         .filter_map(|(t, v)| a.get(t).map(|u| v.saturating_sub(*u)))
@@ -57,6 +69,7 @@ fn ran(a: &BTreeMap<u32, u64>, b: &BTreeMap<u32, u64>) -> u64 {
 }
 
 /// Nanoseconds a step of a chase of 4,096 steps around `next`.
+#[cfg(target_os = "linux")]
 fn chase_ns(next: &[usize]) -> u64 {
     let t = std::time::Instant::now();
     let mut i = 0;
@@ -67,6 +80,7 @@ fn chase_ns(next: &[usize]) -> u64 {
     t.elapsed().as_nanos() as u64 / 4096
 }
 
+#[cfg(target_os = "linux")]
 fn main() {
     let a: Vec<String> = std::env::args().collect();
     // `cold_sign churn RUNS ROUNDS`: the churn's own test's distribution
