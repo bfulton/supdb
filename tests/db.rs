@@ -11077,23 +11077,6 @@ fn readers_through_seals_and_merges(name: &str, zpages: bool, cache: bool) {
     }
 }
 
-/// The reader table has a slot for each handle and no more: the handle
-/// past the last slot is refused, and a dropped handle's slot is free
-/// again.
-#[test]
-fn the_reader_table_has_a_slot_for_each_handle() {
-    let d = dir("reader-slots");
-    let db = Db::create(&d, common::options()).unwrap();
-    let mut held = Vec::new();
-    while let Ok(r) = db.reader() {
-        held.push(r);
-    }
-    assert_eq!(held.len(), 256, "the table's slots, all claimed");
-    assert!(db.reader().is_err(), "one more is refused");
-    held.pop();
-    assert!(db.reader().is_ok(), "a dropped handle's slot is free");
-}
-
 /// What a reopen replays from the WAL was committed before the crash, and
 /// a reader handle under `Latest` sees it from the open on: the replayed
 /// memtable carries the commit watermark, not zero until the writer's
@@ -23720,6 +23703,81 @@ fn a_seal_handed_on_the_way_to_a_sleep_is_landed() {
     );
     db.flush().unwrap();
     drop(h);
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// The reader table past its first 256 callers' slots: a handle past them
+/// is served, from a chunk the table makes, and a pin there holds a
+/// retired state as a pin in the first array does -- the snapshot of the
+/// last handle, in the second chunk, keeps the state the writer replaced
+/// after it, and reads it, with every other handle dropped. A slot given
+/// back past the array is claimed again before a chunk more is made.
+#[test]
+fn a_reader_past_the_tables_first_slots_is_served_and_its_pin_holds() {
+    let d = dir("readers-past");
+    let mut db = Db::open(&d, Options::default()).unwrap();
+    db.put(b"k", b"v1");
+    db.commit().unwrap();
+    // The first array's 256, the first chunk's 256, and three of the
+    // second's.
+    let mut held: Vec<Reader> = (0..256 + 256 + 3)
+        .map(|i| {
+            db.reader()
+                .unwrap_or_else(|e| panic!("handle {i} refused: {e}"))
+        })
+        .collect();
+    let read = |r: &Reader| {
+        let mut got = Vec::new();
+        r.read_all(b"k", vf(&mut |v| got.push(v.to_vec()))).unwrap();
+        got
+    };
+    for r in &held {
+        assert_eq!(read(r), vec![b"v1".to_vec()]);
+    }
+    let last = held.pop().unwrap();
+    last.snapshot();
+    drop(held);
+    db.put(b"k", b"v2");
+    db.commit().unwrap();
+    db.seal().unwrap();
+    db.settle().unwrap();
+    assert!(
+        db.retired_states() >= 1,
+        "the state the snapshot past the first array holds is kept"
+    );
+    assert_eq!(
+        read(&last),
+        vec![b"v1".to_vec()],
+        "the snapshot reads its view"
+    );
+    // The slots given back are claimed again: as many handles as before
+    // are served with the last still held.
+    let again: Vec<Reader> = (0..256 + 256 + 2).map(|_| db.reader().unwrap()).collect();
+    for r in &again {
+        assert_eq!(read(r), vec![b"v2".to_vec()]);
+    }
+    drop(again);
+    last.set_isolation(Isolation::Latest);
+    assert_eq!(
+        read(&last),
+        vec![b"v2".to_vec()],
+        "released: the latest commit"
+    );
+    drop(last);
+    db.append(b"j", b"x");
+    db.commit().unwrap();
+    db.seal().unwrap();
+    db.settle().unwrap();
+    let since = std::time::Instant::now();
+    while db.retired_states() != 0 {
+        assert!(
+            since.elapsed() < std::time::Duration::from_secs(60),
+            "nothing pins the retired states: {} left",
+            db.retired_states()
+        );
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
     drop(db);
     let _ = std::fs::remove_dir_all(&d);
 }
