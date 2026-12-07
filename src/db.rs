@@ -11286,6 +11286,9 @@ pub struct SegmentWriter {
     /// starts from; none for any other writer.
     mark_seed: Option<u64>,
     mark_start: usize,
+    /// The CRC a batch's starts from: the seed's (`seed_crc`), taken once
+    /// where the seed is set, and zero for a writer with none.
+    mark_base: u32,
     /// Where the last marker a returned sync covered ends, in the record
     /// section, as of the last marker made: what a marker names
     /// (`marker_bytes`).
@@ -11579,6 +11582,7 @@ impl SegmentWriter {
             mark_crc: 0,
             mark_seed: None,
             mark_start: 0,
+            mark_base: 0,
             mark_synced: 0,
             compress: false,
             checksums: opts.checksums,
@@ -11713,7 +11717,7 @@ impl SegmentWriter {
     fn marked(&mut self) {
         self.pos += DIRECT_MARK_LEN as u64;
         self.recs_len += DIRECT_MARK_LEN;
-        self.mark_crc = self.mark_seed.map_or(0, seed_crc);
+        self.mark_crc = self.mark_base;
         self.mark_start = self.recs_len;
     }
 
@@ -11774,7 +11778,7 @@ impl SegmentWriter {
             }
         }
         self.recs_len += rec_len;
-        if self.recs_len > self.recs_cap {
+        if self.recs_len > flatindex::MAX_RECS {
             return Err(err(RECS_REFUSED));
         }
         Ok(())
@@ -11845,7 +11849,7 @@ impl SegmentWriter {
         self.last_key.extend_from_slice(last);
         self.deferred = Some(had + n);
         self.recs_len += rec_bytes;
-        if self.recs_len > self.recs_cap {
+        if self.recs_len > flatindex::MAX_RECS {
             return Err(err(RECS_REFUSED));
         }
         Ok(())
@@ -12304,7 +12308,8 @@ impl SegmentWriter {
         // The seed the run's note carries, written back with it, and the
         // CRC the next batch starts from where the run goes on.
         w.mark_seed = run.seed;
-        w.mark_crc = run.seed.map_or(0, seed_crc);
+        w.mark_base = run.seed.map_or(0, seed_crc);
+        w.mark_crc = w.mark_base;
         Ok(w)
     }
 
@@ -12337,7 +12342,8 @@ impl SegmentWriter {
         self.out.patch_head(RUN_NOTE_COPY, &note)?;
         self.run_start = Some((seq, chained));
         self.mark_seed = Some(seed);
-        self.mark_crc = seed_crc(seed);
+        self.mark_base = seed_crc(seed);
+        self.mark_crc = self.mark_base;
         Ok(())
     }
 
@@ -12641,7 +12647,7 @@ impl SegmentWriter {
                 self.rec_offs.push(self.recs_len as u32);
                 self.recs_len += wrote;
                 self.hashes.push(flatindex::key_hash(key));
-                if self.recs_len > self.recs_cap {
+                if self.recs_len > flatindex::MAX_RECS {
                     return Err(err(RECS_REFUSED));
                 }
             }
@@ -12784,7 +12790,7 @@ impl SegmentWriter {
                 self.rec_offs.push(self.recs_len as u32);
                 self.recs_len += wrote;
                 self.hashes.push(flatindex::key_hash(key));
-                if self.recs_len > self.recs_cap {
+                if self.recs_len > flatindex::MAX_RECS {
                     return Err(err(RECS_REFUSED));
                 }
             }
@@ -12871,7 +12877,7 @@ impl SegmentWriter {
         self.rec_offs.push(self.recs_len as u32);
         self.recs_len += wrote;
         self.hashes.push(flatindex::key_hash(key));
-        if self.recs_len > self.recs_cap {
+        if self.recs_len > flatindex::MAX_RECS {
             return Err(err(RECS_REFUSED));
         }
         self.spans.push((start, key.len()));
@@ -13238,6 +13244,13 @@ impl SegmentWriter {
             return Err(err("segment writer: finish with a key still open"));
         }
         if compose.is_none() && self.deferred.is_some() {
+        // The limit a test lowered (`SegmentOptions::max_recs`), held here
+        // once: each record holds the section to the flat index's own,
+        // a constant, and a load of the cap there was an instruction a
+        // record of every merge and run.
+        if self.recs_len > self.recs_cap {
+            return Err(err(RECS_REFUSED));
+        }
             return Err(err(
                 "segment writer: deferred keys need their source at the finish",
             ));
@@ -22621,7 +22634,9 @@ fn remove_merge_leavings(dir: &Path, first: u64, n: u64) {
                 || name.starts_with("ord-")
                 || name.starts_with("zpg-") =>
             {
-                name.split('-').nth(1).and_then(|x| x.parse::<u64>().ok())
+                name.get(4..)
+                    .and_then(|r| r.get(..r.find('-').unwrap_or(r.len())))
+                    .and_then(|x| x.parse::<u64>().ok())
             }
             None => None,
         };
@@ -68792,9 +68807,11 @@ impl Maint {
                 ahead_shares,
                 zfinish,
             });
-            // A merge that failed lands nothing, and what it wrote under its
-            // ids is nobody's: its temp name and the outputs it finished.
-            if out.is_err() {
+            // A merge the key section's limit refused lands nothing, and
+            // what it wrote under its ids is nobody's: its temp name and the
+            // outputs it finished. One that failed otherwise -- a close's
+            // cancel among them -- leaves them to the open's sweep.
+            if out.as_ref().is_err_and(is_recs_refusal) {
                 remove_merge_leavings(&leavings, first_id, ids);
             }
             // A test's hold before the landing (`Db::hold_merge_landing`),
