@@ -21,11 +21,16 @@
 #                     reader's leave read past as an empty list, while the
 #                     publisher's sweep read the reader's pin, is left
 #                     behind once both have ended;
+#   the wake          a retirement's read of the quiet thread's flag
+#                     answering no (`asleep_seen`): a state retired after
+#                     the quiet sweep read the list empty, which the
+#                     reader's leave read past too, waits for a sweep that
+#                     never comes;
 #   the publish       the compare-and-swap an unconditional swap
 #                     (`publish_over`): two publishers both replace the
 #                     state one of them read, which is retired twice;
 #   a stripe's hold   the reader's second reading of the lock gone
-#                     (`seq_read`), and the writer's test for a hold taken
+#                     (`seq_kept`), and the writer's test for a hold taken
 #                     gone (`shared_lock`): a torn copy kept, two holds at
 #                     once.
 # The copies stand under target/loom-red, so cargo reads the configuration
@@ -62,6 +67,7 @@ db::loom_models::a_pin_holds_what_it_read_beside_another_reader
 db::loom_models::two_publishers_retire_each_replaced_state_once
 db::loom_models::a_stripe_reader_never_keeps_a_torn_copy
 db::loom_models::a_stripe_hold_excludes_another
+db::loom_models::a_retirement_beside_a_thread_going_quiet_leaves_nothing_behind
 "
 
 # run DIR TARGET LOG [FILTER...]: the models of DIR, the log to LOG; the
@@ -149,15 +155,15 @@ EOF
 
 red stripe-read src/db.rs db::loom_models::a_stripe_reader_never_keeps_a_torn_copy \
   "a kept copy that a hold overlapped" <<'EOF'
-        let t = read()?;
-        crate::sync::fence(AtomicOrdering::Acquire);
-        if lock.load(AtomicOrdering::Relaxed) == v {
-            return Ok(t);
-        }
+fn seq_kept<W: crate::sync::LockWord>(lock: &W, v: u32) -> bool {
+    crate::sync::fence(AtomicOrdering::Acquire);
+    lock.load(AtomicOrdering::Relaxed) == v
+}
 =>
-        let t = read()?;
-        let _ = v;
-        return Ok(t);
+fn seq_kept<W: crate::sync::LockWord>(lock: &W, v: u32) -> bool {
+    let _ = (lock, v);
+    true
+}
 EOF
 
 red stripe-hold src/db.rs db::loom_models::a_stripe_hold_excludes_another \
@@ -166,6 +172,18 @@ red stripe-hold src/db.rs db::loom_models::a_stripe_hold_excludes_another \
             && lock
 =>
         if lock
+EOF
+
+red owe src/db.rs db::loom_models::a_retirement_beside_a_thread_going_quiet_leaves_nothing_behind \
+  "a retired state left behind past every pin" <<'EOF'
+fn asleep_seen(flag: &crate::sync::AtomicBool) -> bool {
+    flag.load(AtomicOrdering::SeqCst)
+}
+=>
+fn asleep_seen(flag: &crate::sync::AtomicBool) -> bool {
+    let _ = flag.load(AtomicOrdering::SeqCst);
+    false
+}
 EOF
 
 echo "loom: ok ($n models)"

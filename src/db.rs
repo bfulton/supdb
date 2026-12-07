@@ -19910,7 +19910,8 @@ impl MemTable {
             };
         }
         let mut buf = [std::mem::MaybeUninit::<u8>::uninit(); LEAN_COPY];
-        let len = seq_read(lock, || {
+        loop {
+            let v = seq_begin(lock);
             let len = match self.lean_chain(head_at()) {
                 LeanChain::One(src, len, _) if len <= LEAN_COPY => {
                     // SAFETY: the value's bytes in their block (`lean_chain`
@@ -19924,20 +19925,16 @@ impl MemTable {
                 // A head is loaded once and the chunks it names never
                 // change, so a tombstone at the head ends the read however
                 // the lock reads.
-                LeanChain::Deleted => return Err(LeanRead::Done(0)),
-                _ => return Err(LeanRead::General),
+                LeanChain::Deleted => return LeanRead::Done(0),
+                _ => return LeanRead::General,
             };
             #[cfg(test)]
             shared_table::lean_copied();
-            Ok(len)
-        });
-        match len {
-            Ok(len) => {
+            if seq_kept(lock, v) {
                 // SAFETY: the first `len` bytes of the buffer, copied above.
                 f(unsafe { std::slice::from_raw_parts(buf.as_ptr() as *const u8, len) });
-                LeanRead::Done(1)
+                return LeanRead::Done(1);
             }
-            Err(r) => r,
         }
     }
 
@@ -20020,7 +20017,8 @@ impl MemTable {
         let r = e.key_off as usize - REC_HDR;
         let lock = self.rec_word32(r + REC_LOCK);
         let head = self.rec_word64(r + REC_HEAD);
-        let tomb = seq_read(lock, || {
+        loop {
+            let v = seq_begin(lock);
             out.bytes.clear();
             out.ends.clear();
             let mut at = match head.load(AtomicOrdering::Acquire) {
@@ -20038,11 +20036,11 @@ impl MemTable {
                 out.ends.push(out.bytes.len());
                 at = c.prev;
             }
-            Ok::<bool, std::convert::Infallible>(tomb)
-        });
-        let Ok(tomb) = tomb;
-        out.oldest_first();
-        tomb
+            if seq_kept(lock, v) {
+                out.oldest_first();
+                return tomb;
+            }
+        }
     }
 
     /// Entry `e`'s live values, oldest first, to `f`, where a tombstone ends
@@ -20453,31 +20451,34 @@ fn seq_write_begin() {
     crate::sync::fence(AtomicOrdering::Release);
 }
 
-/// The sequence lock's reader of a shared table's stripe or record: `read`
-/// run between two equal, even readings of `lock`, again while a writer
-/// holds it or changed it meanwhile, its answer kept from the run the lock
-/// says no writer overlapped. `read` reads what writers write by atomic
-/// accesses alone (`racy_copy_out`, a head's acquire), and an `Err` ends
-/// the read where it stands, for what `read` decided whatever the lock
-/// says. The writer's side: `shared_lock`, a release fence before the
-/// first store of what readers copy, the release of `v + 2`.
+/// The sequence lock's reader of a shared table's stripe or record, its
+/// first half: the lock read even, waiting while a writer holds it; the
+/// reading to hand `seq_kept` once what the lock guards has been read by
+/// atomic accesses alone (`racy_copy_out`, a head's acquire). The writer's
+/// side: `shared_lock`, a release fence before the first store of what
+/// readers copy (`seq_write_begin`), the release of `v + 2`.
 #[inline(always)]
-fn seq_read<W: crate::sync::LockWord, T, E>(
-    lock: &W,
-    mut read: impl FnMut() -> std::result::Result<T, E>,
-) -> std::result::Result<T, E> {
+fn seq_begin<W: crate::sync::LockWord>(lock: &W) -> u32 {
     loop {
         let v = lock.load(AtomicOrdering::Acquire);
-        if v & 1 == 1 {
-            crate::sync::spin_loop();
-            continue;
+        if v & 1 == 0 {
+            return v;
         }
-        let t = read()?;
-        crate::sync::fence(AtomicOrdering::Acquire);
-        if lock.load(AtomicOrdering::Relaxed) == v {
-            return Ok(t);
-        }
+        crate::sync::spin_loop();
     }
+}
+
+/// The sequence lock's reader, its second half: whether what was read
+/// since `seq_begin` answered `v` is whole -- no writer held the lock or
+/// changed what it guards meanwhile -- and may be kept; a read that is not
+/// is made again from `seq_begin`. Two halves, not one function over a
+/// closure, so that the reader's loop and what it does with a kept copy
+/// stay where its caller wrote them, in the instructions too
+/// (`scripts/cost.sh`'s shared reads).
+#[inline(always)]
+fn seq_kept<W: crate::sync::LockWord>(lock: &W, v: u32) -> bool {
+    crate::sync::fence(AtomicOrdering::Acquire);
+    lock.load(AtomicOrdering::Relaxed) == v
 }
 
 /// A stream table as the keys of its run's segment (`KeySource`): the
@@ -24052,7 +24053,7 @@ pub struct IdleWakes {
 /// work writes it twice a sleep.
 #[derive(Default)]
 #[repr(align(128))]
-struct IdleFlag(std::sync::atomic::AtomicBool);
+struct IdleFlag(crate::sync::AtomicBool);
 
 /// The counts behind `IdleWakes`.
 #[derive(Default)]
@@ -60322,7 +60323,7 @@ impl Shared {
     /// counts, are a store-buffering pair, sequentially consistent: either
     /// the flag is seen here, or the push is seen there.
     fn owe(&self) {
-        if self.idle_asleep.0.load(AtomicOrdering::SeqCst) {
+        if asleep_seen(&self.idle_asleep.0) {
             IdleCounts::add(&self.idle.owed);
             if let Some(t) = self.maint_thread.get() {
                 t.unpark();
@@ -60361,6 +60362,21 @@ impl Shared {
         }
         short
     }
+}
+
+/// The flag a thread going quiet raises before its quiet sweep
+/// (`Maint::fall_asleep`, `Shared::sweep_quiet`), and a retirement's read
+/// of it after its push (`Shared::owe`): with the push's count and the
+/// sweep's read of the counts, a store-buffering pair, so both sequentially
+/// consistent.
+#[inline]
+fn raise_asleep(flag: &crate::sync::AtomicBool) {
+    flag.store(true, AtomicOrdering::SeqCst);
+}
+
+#[inline]
+fn asleep_seen(flag: &crate::sync::AtomicBool) -> bool {
+    flag.load(AtomicOrdering::SeqCst)
 }
 
 /// One retire list's part of a quiet sweep (`Shared::sweep_quiet`).
@@ -60832,10 +60848,7 @@ impl Maint {
             return None;
         }
         let clock = self.clock_due();
-        self.shared
-            .idle_asleep
-            .0
-            .store(true, AtomicOrdering::SeqCst);
+        raise_asleep(&self.shared.idle_asleep.0);
         if self.z_auto {
             self.shared.zgate.sleep();
         }

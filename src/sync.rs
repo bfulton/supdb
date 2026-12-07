@@ -1,7 +1,7 @@
 //! The atomics the engine's lock-free protocols are written against: the
 //! reader table's pins and epoch (`db::Readers`), the retire lists
 //! (`db::RetireList`), the state pointer's publish, and a shared table's
-//! stripes (`db::shared_lock`, `db::seq_read`). Outside `cfg(loom)` these
+//! stripes (`db::shared_lock`, `db::seq_begin`, `db::seq_kept`). Outside `cfg(loom)` these
 //! are the standard library's types, re-exported, and nothing changes in
 //! what is compiled. Under `cfg(loom)` they are `loom`'s, so that the
 //! models in `db::loom_models` run the protocols' own code under the model
@@ -26,11 +26,11 @@ pub(crate) use self::plain::Landing;
 #[cfg(not(loom))]
 pub(crate) use std::hint::spin_loop;
 #[cfg(not(loom))]
-pub(crate) use std::sync::atomic::{fence, AtomicPtr, AtomicU64, AtomicUsize};
+pub(crate) use std::sync::atomic::{fence, AtomicBool, AtomicPtr, AtomicU64, AtomicUsize};
 
 #[cfg(loom)]
 pub(crate) use self::model::{
-    fence, spin_loop, AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Landing,
+    fence, spin_loop, AtomicBool, AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Landing,
 };
 
 #[cfg(not(loom))]
@@ -233,6 +233,33 @@ mod model {
     int!(AtomicU32, u32);
     int!(AtomicU64, u64);
     int!(AtomicUsize, usize);
+
+    pub(crate) struct AtomicBool(loom::sync::atomic::AtomicBool);
+
+    impl Default for AtomicBool {
+        fn default() -> AtomicBool {
+            AtomicBool(loom::sync::atomic::AtomicBool::new(false))
+        }
+    }
+
+    #[allow(dead_code)]
+    impl AtomicBool {
+        pub(crate) fn new(v: bool) -> AtomicBool {
+            AtomicBool(loom::sync::atomic::AtomicBool::new(v))
+        }
+        pub(crate) fn load(&self, order: Ordering) -> bool {
+            self.0.load(order)
+        }
+        pub(crate) fn store(&self, v: bool, order: Ordering) {
+            self.0.store(v, order);
+            after(order);
+        }
+        pub(crate) fn swap(&self, v: bool, order: Ordering) -> bool {
+            let r = self.0.swap(v, order);
+            after(order);
+            r
+        }
+    }
 
     pub(crate) struct AtomicPtr<T>(loom::sync::atomic::AtomicPtr<T>);
 

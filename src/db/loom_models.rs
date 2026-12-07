@@ -1,6 +1,6 @@
 //! The pins, the publish and a stripe's hold under the model checker: the
 //! engine's own `Readers`, `RetireList`, `publish_over`, `retire_in`,
-//! `shared_lock`, `seq_read` and the stripe's releases, over `loom`'s
+//! `shared_lock`, `seq_begin`, `seq_kept` and the stripe's releases, over `loom`'s
 //! atomics (`crate::sync`), explored by `loom` across every interleaving
 //! its bounds admit. Built only with `--cfg loom` (`sh scripts/check.sh
 //! loom`), where nothing else of the engine runs.
@@ -22,10 +22,10 @@
 //! memory.
 
 use super::{
-    publish_over, retire_in, seq_read, seq_write_begin, shared_lock, shared_release,
+    asleep_seen, publish_over, raise_asleep, retire_in, seq_begin, seq_kept, seq_write_begin, shared_lock, shared_release,
     sweep_quiet_in, Quiet, Readers, RetireList,
 };
-use crate::sync::{AtomicPtr, AtomicU32, AtomicU64};
+use crate::sync::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64};
 use loom::cell::UnsafeCell;
 use loom::sync::Arc;
 use std::sync::atomic::Ordering::{Acquire, Relaxed};
@@ -235,6 +235,38 @@ fn a_pin_holds_what_it_read_past_a_publish() {
     });
 }
 
+/// A retirement beside the thread going quiet: the segment work raises
+/// its flag and sweeps past a barrier (`raise_asleep`, `sweep_quiet_in`, as
+/// `Maint::fall_asleep` calls them), while a publish retires a state a
+/// reader's pin holds and reads the flag after its push (`asleep_seen`, as
+/// `Shared::owe` reads it), waking the quiet thread to go quiet again where
+/// it is up. Whichever way the two cross -- the flag seen by the
+/// retirement, or the push by the quiet sweep's read of the list -- nothing
+/// is left once every thread has ended.
+#[test]
+fn a_retirement_beside_a_thread_going_quiet_leaves_nothing_behind() {
+    model(2, || {
+        let w = World::new(3);
+        let (rs, ws) = (w.claim(), w.claim());
+        let asleep = Arc::new(AtomicBool::new(false));
+        let r = w.clone();
+        let reader = loom::thread::spawn(move || r.read_once(rs));
+        let (p, a) = (w.clone(), asleep.clone());
+        let publisher = loom::thread::spawn(move || {
+            p.publish(ws);
+            asleep_seen(&a)
+        });
+        raise_asleep(&asleep);
+        w.quiet();
+        reader.join().unwrap();
+        if publisher.join().unwrap() {
+            // Woken: the thread turns, and goes quiet again.
+            w.quiet();
+        }
+        w.settled(1);
+    });
+}
+
 /// Two readers' pins against one publish: the oldest pin holds the state
 /// whichever reader the sweep finds first (`Readers::oldest_for`'s
 /// remembered pin).
@@ -300,10 +332,13 @@ impl Stripe {
     /// A reader's copy (`MemTable::lean_read`): the two words by relaxed
     /// loads (`racy_copy_out`'s) inside the sequence lock's read.
     fn copy(&self) -> (u64, u64) {
-        let r: Result<(u64, u64), ()> = seq_read(&self.lock, || {
-            Ok((self.lo.load(Relaxed), self.hi.load(Relaxed)))
-        });
-        r.unwrap()
+        loop {
+            let v = seq_begin(&self.lock);
+            let pair = (self.lo.load(Relaxed), self.hi.load(Relaxed));
+            if seq_kept(&self.lock, v) {
+                return pair;
+            }
+        }
     }
 }
 
