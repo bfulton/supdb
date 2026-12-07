@@ -656,15 +656,27 @@ fn vmclock_marker(p: usize) -> u64 {
 
 /// Whether a test asks for the counted nonces alone, the vDSO's generator
 /// set aside: what a platform without it runs.
-#[cfg(test)]
+#[cfg(all(
+    test,
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
 static COUNTED_ONLY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-#[cfg(test)]
+#[cfg(all(
+    test,
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
 fn counted_only() -> bool {
     COUNTED_ONLY.load(Ordering::Relaxed)
 }
 
-#[cfg(not(test))]
+#[cfg(all(
+    not(test),
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
 #[inline(always)]
 fn counted_only() -> bool {
     false
@@ -688,6 +700,7 @@ fn generation_seam() -> u64 {
 
 /// `struct vmclock_abi` (include/uapi/linux/vmclock-abi.h): its magic, and
 /// where its disruption marker lies.
+#[cfg(target_os = "linux")]
 const VMCLOCK_MAGIC: u32 = 0x4b4c_4356;
 const VMCLOCK_DISRUPTION: usize = 16;
 

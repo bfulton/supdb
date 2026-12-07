@@ -565,14 +565,14 @@ impl Sha256 {
                 .wrapping_add(s1);
         }
         let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = self.h;
-        for i in 0..64 {
+        for (k, w) in Self::K.iter().zip(w) {
             let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
             let ch = (e & f) ^ (!e & g);
             let t1 = hh
                 .wrapping_add(s1)
                 .wrapping_add(ch)
-                .wrapping_add(Self::K[i])
-                .wrapping_add(w[i]);
+                .wrapping_add(*k)
+                .wrapping_add(w);
             let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
             let maj = (a & b) ^ (a & c) ^ (b & c);
             let t2 = s0.wrapping_add(maj);
@@ -753,7 +753,8 @@ pub(crate) mod vdso {
         F.get_or_init(find).as_ref()
     }
 
-    /// Whether the vDSO gives `getrandom` here.
+    /// Whether the vDSO gives `getrandom` here: a test's premise.
+    #[cfg(test)]
     pub(crate) fn present() -> bool {
         found().is_some()
     }
