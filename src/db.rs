@@ -15959,6 +15959,10 @@ impl ByteArena {
     /// has made room for them: the tail's block is made there, before the
     /// write's log append, so a block the kernel refuses refuses the write
     /// with nothing of it taken, and nothing after the append can fail.
+    // Out of line as the base left it (bd8ef95), for the cost gate's
+    // count by function: a shape held for the count, not a measured
+    // choice.
+    #[inline(never)]
     fn reserve(&self, w: Writing<'_>, n: usize) -> usize {
         self.tail.with(w, |t| self.reserve_tail(t, n))
     }
@@ -16045,6 +16049,10 @@ impl ByteArena {
     /// with the tail where it was: the blocks made before it stay
     /// published past the tail, where a rewind leaves its blocks, and the
     /// next reservation takes them up (`block_at`).
+    // Out of line as the base left it (bd8ef95), for the cost gate's
+    // count by function: a shape held for the count, not a measured
+    // choice.
+    #[inline(never)]
     fn reserve_contig(&self, w: Writing<'_>, n: usize) -> std::io::Result<usize> {
         self.tail.with(w, |t| self.reserve_contig_tail(t, n))
     }
@@ -17981,6 +17989,10 @@ impl MemTable {
     }
 
     /// Writer: the write logged, after the entry it names is published.
+    // Out of line as the base left it (bd8ef95), for the cost gate's
+    // count by function: a shape held for the count, not a measured
+    // choice.
+    #[inline(never)]
     fn log_write(&self, w: Writing<'_>, id: usize, new: bool) {
         if self.log_range {
             debug_assert!(
@@ -18539,6 +18551,10 @@ impl MemTable {
 
     /// Writer: a new entry, its key and first chunk written, published by
     /// the slab's length; the index is the caller's.
+    // Out of line as the base left it (bd8ef95), for the cost gate's
+    // count by function: a shape held for the count, not a measured
+    // choice.
+    #[inline(never)]
     fn new_entry(&self, mut w: Writing<'_>, hash: u64, key: &[u8], value: Option<&[u8]>) -> usize {
         debug_assert!(
             !self.stream && !self.slim_entries,
@@ -18709,6 +18725,10 @@ impl MemTable {
 
     /// Writer: entry `id` into the index at `hash`, which `room` has
     /// doubled where the entry would take it past half load.
+    // Out of line as the base left it (bd8ef95), for the cost gate's
+    // count by function: a shape held for the count, not a measured
+    // choice.
+    #[inline(never)]
     fn index_insert(&self, _: Writing<'_>, hash: u64, id: usize, _: &Readers) {
         let idx = self.index().expect("a hashed table has an index");
         debug_assert!(
@@ -18839,6 +18859,10 @@ impl MemTable {
     /// A block the kernel or the allocator will not give -- the stream's,
     /// or `vals2`'s for a value across a seam -- is the error, with the
     /// stream where it was (`unpush_record`).
+    // Out of line as the base left it (bd8ef95), for the cost gate's
+    // count by function: a shape held for the count, not a measured
+    // choice.
+    #[inline(never)]
     fn push_record(
         &self,
         mut w: Writing<'_>,
@@ -28472,6 +28496,10 @@ struct FormsState {
     /// ext-kv scan phase spent 15 minutes a rep in that walk, twice -- once
     /// through the live table and once through the frozen one.
     scan_keys: std::cell::RefCell<Option<(u64, std::sync::Arc<Snapshot>)>>,
+    /// The refusal a snapshot's build met (`Reader::refresh_snapshot_to`),
+    /// with `scan_keys` left empty for it: what the read that finds the
+    /// cache empty answers.
+    snap_refused: std::cell::Cell<Option<std::io::Error>>,
     /// PROTOTYPE: whether any partition holds a cached block, so a write
     /// with nothing cached skips the lookup that would drop one.
     cache_used: std::cell::Cell<bool>,
@@ -28748,6 +28776,7 @@ impl FormsState {
         FormsState {
             tables: std::cell::RefCell::new(Vec::new()),
             scan_keys: std::cell::RefCell::new(None),
+            snap_refused: std::cell::Cell::new(None),
             cache_used: std::cell::Cell::new(false),
             cache_bytes: std::cell::Cell::new(0),
             freed: std::cell::Cell::new(0),
@@ -35865,10 +35894,14 @@ impl Reader {
             self.scan_tick(2, t);
         }
         let t = self.tick_start();
-        self.refresh_snapshot(gen, use_cache, moved)?;
+        self.refresh_snapshot(gen, use_cache, moved);
         self.scan_tick(3, t);
         let cache = self.fs().scan_keys.borrow();
-        let unsealed: &Snapshot = &cache.as_ref().expect("scan snapshot").1;
+        // Empty only where the build was refused a block: its answer.
+        let Some((_, unsealed)) = cache.as_ref() else {
+            return Err(self.snapshot_refused());
+        };
+        let unsealed: &Snapshot = unsealed;
         // The block path finds the unsealed keys a block needs when it
         // builds the block, from the block's own bounds, and never from
         // this cursor. Seeking it anyway was a binary search over every
@@ -37790,12 +37823,10 @@ impl Reader {
             return;
         }
         // A snapshot the arena cannot be given a block for is none
-        // published: the handle builds its own at its scan, which answers
-        // the refusal where it meets it.
-        if self.segs().first().is_some_and(|s| s.level > 0)
-            && self.refresh_snapshot_to(st.gen, true, moved, true).is_err()
-        {
-            return;
+        // published (`refresh_snapshot_to`): the handle's next read that
+        // takes the cache answers the refusal.
+        if self.segs().first().is_some_and(|s| s.level > 0) {
+            self.refresh_snapshot_to(st.gen, true, moved, true);
         }
         if !self.opts.commit_forms
             || !self.fs().dirty_any.get()
@@ -38085,8 +38116,21 @@ impl Reader {
     /// The scan snapshot, current: what the scan preamble held inline
     /// before a commit needed the same. `gen` is the state's, `moved`
     /// whether the log or the state has moved since this handle looked.
-    fn refresh_snapshot(&self, gen: u64, use_cache: bool, moved: bool) -> std::io::Result<()> {
+    fn refresh_snapshot(&self, gen: u64, use_cache: bool, moved: bool) {
         self.refresh_snapshot_to(gen, use_cache, moved, false)
+    }
+
+    /// The error a snapshot's build was refused with, taken where a read
+    /// found the cache it left empty (`refresh_snapshot_to`).
+    #[cold]
+    #[inline(never)]
+    fn snapshot_refused(&self) -> std::io::Error {
+        self.fs().snap_refused.take().unwrap_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::OutOfMemory,
+                "scan snapshot: a block refused",
+            )
+        })
     }
 
     /// Whether the state's published snapshot carries the frozen table's
@@ -38129,9 +38173,27 @@ impl Reader {
     /// nothing: 70 µs of a first scan of 120, in a pass of a hundred
     /// scans that take two each.
     ///
-    /// A block the snapshot's arena cannot be given is the error, and the
-    /// handle keeps the snapshot it had.
-    fn refresh_snapshot_to(
+    /// A block the snapshot's arena cannot be given leaves the cache empty
+    /// and the refusal kept, for the read that finds it empty to answer
+    /// (`snapshot_refused`): a snapshot it had might not be current, and
+    /// the read takes the cache in a test it makes already.
+    fn refresh_snapshot_to(&self, gen: u64, use_cache: bool, moved: bool, current: bool) {
+        if let Err(e) = self.refresh_snapshot_try(gen, use_cache, moved, current) {
+            self.refuse_snapshot(e);
+        }
+    }
+
+    /// The cache emptied and `e` kept for the read that finds it so.
+    #[cold]
+    #[inline(never)]
+    fn refuse_snapshot(&self, e: std::io::Error) {
+        *self.fs().scan_keys.borrow_mut() = None;
+        self.fs().snap_refused.set(Some(e));
+    }
+
+    /// `refresh_snapshot_to`'s work, a refusal its error.
+    #[inline(always)]
+    fn refresh_snapshot_try(
         &self,
         gen: u64,
         use_cache: bool,
@@ -38577,10 +38639,13 @@ impl Reader {
         if self.abandon_forms() {
             return Ok(());
         }
-        self.refresh_snapshot(gen, true, moved)?;
+        self.refresh_snapshot(gen, true, moved);
         {
             let cache = self.fs().scan_keys.borrow();
-            let unsealed: &Snapshot = &cache.as_ref().expect("scan snapshot").1;
+            let Some((_, unsealed)) = cache.as_ref() else {
+                return Err(self.snapshot_refused());
+            };
+            let unsealed: &Snapshot = unsealed;
             self.install_ahead(unsealed)?;
             // The first batch after a scan filed in the commit leaves the
             // blocks it filed into with no form to the first walk that
