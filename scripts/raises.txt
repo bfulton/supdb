@@ -245,5 +245,6 @@ tests/data/couplings.txt	src/bytes.rs paged code	20	22	thread 4 of the storage f
 tests/data/cost-entries.txt	Blob::check_as_read	0	1	thread 4 of the storage forms: an opened segment's source made the checked one in place (KeyCheck::AtFirstRead), once a segment's open, at no key, entry, block or step of an operation
 tests/data/cost-entries.txt	Blob::open_checked_as_read	0	1	thread 4 of the storage forms: an open of a segment checked at a read's first touch (KeyCheck::AtFirstRead), once a segment's open, at no key, entry, block or step of an operation
 tests/data/cost-entries.txt	Db::level0_facts_walked	0	1	thread 4 of the storage forms: a test seam that counts the level-0 pieces an open walked for their facts, at no key, entry, block or step of an operation
+tests/data/cost-entries.txt	Db::segments_checked_as_read	0	1	thread 4 of the storage forms: a test seam that counts the segments whose open left their key sections' checks to their reads, read by tests/fuzz.rs under ZFUZZ_KEYCHECK, at no key, entry, block or step of an operation
 tests/data/cost-entries.txt	Db::live_table_bytes	0	1	thread 4 of the storage forms: a probe's reading of the live table's bytes, at no key, entry, block or step of an operation
 tests/data/cost-entries.txt	Db::open_replayed	0	1	thread 4 of the storage forms: a probe's reading of what the open replayed, once an open

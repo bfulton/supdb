@@ -56180,6 +56180,17 @@ impl Db {
         (walked, all)
     }
 
+    /// The segments of the state whose open left their key sections'
+    /// checks to their reads (`KeyCheck::AtFirstRead`, `Seg::open_first_read`).
+    #[doc(hidden)]
+    pub fn segments_checked_as_read(&self) -> u64 {
+        let _entered = self.enter();
+        self.segs()
+            .iter()
+            .filter(|s| s.lazy.as_ref().is_some_and(|l| l.keys.is_some()))
+            .count() as u64
+    }
+
     /// Ordered indexes this open found missing, torn or describing another
     /// segment and rebuilt from their segments' keys (`Options::ord_durable`).
     pub fn ord_rebuilt(&self) -> u64 {

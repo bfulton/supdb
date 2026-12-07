@@ -444,5 +444,6 @@ Db::delete_if	-	the same write's delete: the point read, and Db::delete's path, 
 Blob::check_as_read	-	an opened segment's source made the checked one in place (KeyCheck::AtFirstRead), once a segment's open, at no key, entry, block or step of an operation
 Blob::open_checked_as_read	-	an open of a segment checked at a read's first touch (KeyCheck::AtFirstRead), once a segment's open, at no key, entry, block or step of an operation
 Db::level0_facts_walked	-	a test seam that counts the level-0 pieces an open walked for their facts, at no key, entry, block or step of an operation
+Db::segments_checked_as_read	-	a test seam that counts the segments whose open left their key sections' checks to their reads, read by tests/fuzz.rs under ZFUZZ_KEYCHECK, at no key, entry, block or step of an operation
 Db::live_table_bytes	-	a probe's reading of the live table's bytes, at no key, entry, block or step of an operation
 Db::open_replayed	-	a probe's reading of what the open replayed, once an open
