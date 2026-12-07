@@ -5817,7 +5817,7 @@ pub(crate) mod tests {
     }
 
     /// The calling thread put in the idle I/O class, as a seal or a merge
-    /// puts itself under `BackgroundIo::Idle`.
+    /// once put itself under `BackgroundIo` (`db::low_io_priority`).
     #[cfg(debug_assertions)]
     fn set_io_idle() {
         // SAFETY: calls that take no pointer, on the calling thread's own

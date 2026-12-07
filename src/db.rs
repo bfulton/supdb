@@ -597,59 +597,49 @@ pub const MERGE_AHEAD_WINDOW: usize = 4 << 20;
 /// (`ZCounts::build_ahead_bytes`).
 const ZBUILD_AHEAD: usize = 4 << 20;
 
-/// I/O priority for the seal and merge threads. `Idle` asks the block layer
-/// to serve everything else -- the commit path's barrier above all -- before
-/// this thread's pages; the commit phase was measured slowing whenever a
-/// seal ran beside it, and this is the answer priced against that.
+/// I/O priority for the seal and merge threads. `Low` asks the block layer
+/// for the best-effort class at its lowest level, seven, so that a
+/// scheduler that weighs levels serves the store's other I/O -- the commit
+/// path's barrier above all -- before these threads' pages; the commit
+/// phase was measured slowing whenever a seal ran beside it. On a
+/// scheduler that queues by class alone (mq-deadline) it reads as
+/// `Normal`. No thread of the store asks for the idle class: these
+/// threads take locks every file operation of the process can wait on,
+/// whenever a store kept in one file or under a cipher is open in it, and
+/// an idle-class request waits behind everyone's (`pager::idle_class_refused`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BackgroundIo {
     Normal,
-    Idle,
-}
-
-/// What a thread of the store's asks of the block layer for its own I/O
-/// (`io_priority`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum IoAsk {
-    /// The idle class: served behind everything else, the commit path's
-    /// barrier above all, and under mq-deadline behind it for as long as
-    /// its aging allows, ten seconds by default; under BFQ with no bound.
-    /// A seal's and a merge's under `BackgroundIo::Idle`.
-    Idle,
-    /// The best-effort class at its lowest priority, seven: served after
-    /// the store's other threads' requests, and never starved by either
-    /// scheduler. The form builder's and the warm thread's, which take the
-    /// store's locks across the I/O they issue -- a store kept in one
-    /// file holds its table across a growth's `fallocate` and copy
-    /// (`onefile::ExtFile::grow`) -- so that a writer waiting on one of
-    /// those locks waits for I/O the device serves.
     Low,
 }
 
-/// Ask the block layer for the calling thread's I/O priority (`IoAsk`).
+/// Ask the block layer for the best-effort class at its lowest level,
+/// seven, for the calling thread's I/O: served after the store's other
+/// threads' requests where a scheduler weighs levels, and never starved by
+/// one, as the idle class can be -- served behind everything else, under
+/// mq-deadline for as long as its aging allows, ten seconds by default, and
+/// under BFQ with no bound. The form builder, the warm thread, and the seal
+/// and merge threads under `BackgroundIo::Low` take the store's locks
+/// across the I/O they issue -- a store kept in one file holds its table
+/// across a growth's `fallocate` and copy (`onefile::ExtFile::grow`) -- so
+/// a writer waiting on one of those locks waits for I/O the device serves.
 /// Linux only; elsewhere a no-op. A failure is ignored on purpose: a
 /// scheduler that does not honour classes leaves the writes where they
 /// were, which is a fact about the host that the measurement records
 /// rather than an error.
 // The door (tests/data/door.txt): not a file: a thread's I/O class.
 #[allow(clippy::disallowed_methods)]
-fn io_priority(ask: IoAsk) {
-    // The class in bits 13 and up of the priority value, the level in the
-    // bits below: idle is 3, best effort 2.
-    let _ = ask;
+fn low_io_priority() {
     #[cfg(target_os = "linux")]
     // SAFETY: a call that takes no pointer, on the calling thread's own
-    // I/O priority (IOPRIO_WHO_PROCESS = 1, who = 0 is this thread).
+    // I/O priority (IOPRIO_WHO_PROCESS = 1, who = 0 is this thread): the
+    // class in bits 13 and up, best effort 2, and the level below them.
     unsafe {
-        let value: libc::c_int = match ask {
-            IoAsk::Idle => 3 << 13,
-            IoAsk::Low => (2 << 13) | 7,
-        };
         let _ = libc::syscall(
             libc::SYS_ioprio_set,
             1 as libc::c_int,
             0 as libc::c_int,
-            value,
+            ((2 << 13) | 7) as libc::c_int,
         );
     }
 }
@@ -659,7 +649,7 @@ fn io_priority(ask: IoAsk) {
 /// kernel then reports kept in `class` and `level`.
 fn low_background(low: bool, class: &AtomicU64, level: &AtomicU64) {
     if low {
-        io_priority(IoAsk::Low);
+        low_io_priority();
     }
     let (c, l) = io_priority_class();
     class.store(c, AtomicOrdering::Relaxed);
@@ -23302,8 +23292,8 @@ fn compact_run<R: MergeRest>(plan: MergePlan, rest: R) -> Result<MergeOut> {
         zfinish,
     } = plan;
     let mut steps = MergeSteps::new();
-    if background_io == BackgroundIo::Idle {
-        io_priority(IoAsk::Idle);
+    if background_io == BackgroundIo::Low {
+        low_io_priority();
     }
     let opened = merge_open_inputs(
         &dir,
@@ -49231,8 +49221,8 @@ impl Db {
         // As the seal's writer has them (`Shared::job_buffers`, above).
         let jobs_mapped = opts.maps();
         let job = move |readable: &SealReadable| -> Result<Vec<String>> {
-            if background_io == BackgroundIo::Idle {
-                io_priority(IoAsk::Idle);
+            if background_io == BackgroundIo::Low {
+                low_io_priority();
             }
             let counts = &shared.seal_counts;
             let t_job = std::time::Instant::now();

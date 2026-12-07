@@ -644,10 +644,12 @@ pub struct Supdb {
     /// (`Options::forms_fit_when_short` off). `supdb-nofitshort`, and
     /// `supdb-nozpagesnofitshort` beside `supdb-nozpages`, durable.
     nofitshort: bool,
-    /// The seal and merge threads at the block layer's idle I/O class
-    /// (`Options::background_io` Idle), so the readers' faults are served
-    /// before the merges' reads and writes. `supdb-bgidle`, durable.
-    bgidle: bool,
+    /// The seal and merge threads at the block layer's lowest best-effort
+    /// level (`Options::background_io` Low), so that a scheduler that
+    /// weighs levels serves the readers' faults before the merges' reads
+    /// and writes; under mq-deadline, which queues by class alone, the
+    /// default's shape. `supdb-bglow`, durable.
+    bglow: bool,
     /// The settle's patch loop asking for the next block form's buffers
     /// alone, its header read cold (`Options::settle_form_ahead` zero):
     /// `supdb-settleformnear`.
@@ -1222,10 +1224,12 @@ struct Policy {
     /// (`Options::forms_fit_when_short` off). `supdb-nofitshort`, and
     /// `supdb-nozpagesnofitshort` beside `supdb-nozpages`, durable.
     nofitshort: bool,
-    /// The seal and merge threads at the block layer's idle I/O class
-    /// (`Options::background_io` Idle), so the readers' faults are served
-    /// before the merges' reads and writes. `supdb-bgidle`, durable.
-    bgidle: bool,
+    /// The seal and merge threads at the block layer's lowest best-effort
+    /// level (`Options::background_io` Low), so that a scheduler that
+    /// weighs levels serves the readers' faults before the merges' reads
+    /// and writes; under mq-deadline, which queues by class alone, the
+    /// default's shape. `supdb-bglow`, durable.
+    bglow: bool,
     /// The settle's patch loop asking for the next block form's buffers
     /// alone, its header read cold (`Options::settle_form_ahead` zero):
     /// `supdb-settleformnear`.
@@ -1651,7 +1655,7 @@ impl Default for Policy {
             heldfiles: false,
             mmapthr: false,
             nofitshort: false,
-            bgidle: false,
+            bglow: false,
             settleformnear: false,
             settlegallop: false,
             settlepatchwhole: false,
@@ -3192,17 +3196,18 @@ impl Supdb {
         )
     }
 
-    /// `supdb` with its seal and merge threads at the block layer's idle
-    /// I/O class (`Options::background_io` Idle), `supdb-bgidle`: against
-    /// `supdb` it prices the class on the lag sweep under a bound, where
+    /// `supdb` with its seal and merge threads at the block layer's lowest
+    /// best-effort level (`Options::background_io` Low), `supdb-bglow`:
+    /// against `supdb` it prices the level on the lag sweep under a bound,
+    /// where
     /// the full rewrite's merges read and write gigabytes at the device
     /// inside the pass whose scans fault behind them, and on the loads,
     /// whose seals the class would hold behind the commits' own I/O.
-    pub fn create_bgidle(path: &Path) -> Res<Supdb> {
+    pub fn create_bglow(path: &Path) -> Res<Supdb> {
         Supdb::with_policy(
             path,
             Policy {
-                bgidle: true,
+                bglow: true,
                 ..Policy::default()
             },
         )
@@ -4320,7 +4325,7 @@ impl Supdb {
             heldfiles,
             mmapthr,
             nofitshort,
-            bgidle,
+            bglow,
             settleformnear,
             settlegallop,
             settlepatchwhole,
@@ -4504,8 +4509,8 @@ impl Supdb {
             held_bursts_lend: !heldfiles,
             malloc_mmap_threshold: if mmapthr { 128 << 10 } else { 0 },
             forms_fit_when_short: !nofitshort,
-            background_io: if bgidle {
-                supdb::BackgroundIo::Idle
+            background_io: if bglow {
+                supdb::BackgroundIo::Low
             } else {
                 supdb::BackgroundIo::Normal
             },
@@ -4812,7 +4817,7 @@ impl Supdb {
             heldfiles,
             mmapthr,
             nofitshort,
-            bgidle,
+            bglow,
             settleformnear,
             settlegallop,
             settlepatchwhole,
@@ -5863,8 +5868,8 @@ impl Engine for Supdb {
                 "supdb-ingestmmapthr"
             };
         }
-        if self.bgidle {
-            return "supdb-bgidle";
+        if self.bglow {
+            return "supdb-bglow";
         }
         if self.nofitshort {
             return if self.zpages_off {
@@ -8486,7 +8491,7 @@ pub fn guarantee(arm: &str) -> Option<Guarantee> {
         | "supdb-oidxsync"
         | "supdb-mmapthr"
         | "supdb-nofitshort"
-        | "supdb-bgidle"
+        | "supdb-bglow"
         | "supdb-nozpagesnofitshort"
         | "supdb-settleformnear"
         | "supdb-settlegallop"
@@ -9369,7 +9374,7 @@ pub fn open(arm: &str, dir: &Path, map_gb: usize) -> Res<Box<dyn Engine>> {
             dir,
         )?,
         "supdb-nofitshort" => supdb_arm(Supdb::create_nofitshort, dir)?,
-        "supdb-bgidle" => supdb_arm(Supdb::create_bgidle, dir)?,
+        "supdb-bglow" => supdb_arm(Supdb::create_bglow, dir)?,
         "supdb-nozpagesnofitshort" => supdb_arm(Supdb::create_nozpages_nofitshort, dir)?,
         "supdb-settleformnear" => supdb_arm(
             |d| {
@@ -11649,7 +11654,7 @@ mod tests {
         };
         let base = Supdb::create(&dir("base")).unwrap();
         let b = base.db.as_ref().unwrap().options();
-        for arm in ["supdb-nofitshort", "supdb-bgidle"] {
+        for arm in ["supdb-nofitshort", "supdb-bglow"] {
             assert_eq!(
                 open(arm, &dir(&format!("{arm}-open")), 1).unwrap().name(),
                 arm
@@ -11660,11 +11665,11 @@ mod tests {
         let short = Supdb::create_nofitshort(&dir("short")).unwrap();
         {
             {
-                let z = Supdb::create_bgidle(&dir("bgidle")).unwrap();
+                let z = Supdb::create_bglow(&dir("bglow")).unwrap();
                 assert_eq!(z.features(), base.features());
                 let o = z.db.as_ref().unwrap().options();
                 assert_eq!(b.background_io, supdb::BackgroundIo::Normal);
-                assert_eq!(o.background_io, supdb::BackgroundIo::Idle);
+                assert_eq!(o.background_io, supdb::BackgroundIo::Low);
                 assert_eq!(
                     (
                         o.zpages,

@@ -4497,18 +4497,21 @@ fn a_batch_without_its_commit_frame_is_lost_whole() {
 }
 
 #[test]
-fn idle_io_priority_and_sync_spreading_change_nothing_observable() {
+fn low_io_priority_and_sync_spreading_change_nothing_observable() {
     // These two knobs move where the seal's and merge's bytes go and when;
     // neither may change what a reader sees, through seals, merges and a
-    // reopen. The idle class may be ignored by the host's scheduler and
-    // the syscall may fail -- both are silent by design, and the store
-    // must be identical either way.
+    // reopen. The lowered level may be ignored by the host's scheduler
+    // and the syscall may fail -- both are silent by design, and the store
+    // must be identical either way. Under `SUPDB_TEST_ONEFILE` the seal and
+    // merge threads take the store's table across their I/O, which a
+    // thread of the idle I/O class is refused under debug assertions
+    // (`pager::idle_class_refused`).
     use supdb::BackgroundIo;
     let d = dir("ioprio");
     let opts = Options {
         seal_bytes: 256 << 10,
         l0_trigger: 3,
-        background_io: BackgroundIo::Idle,
+        background_io: BackgroundIo::Low,
         seal_sync_every: 64 << 10,
         partition_bytes: Some(512 << 10),
         ..common::options()

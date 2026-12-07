@@ -271,7 +271,7 @@ impl Drop for Hold {
 /// cache held five to nine times its budget. A thread cannot leave the
 /// class again without a privilege the store does not ask for, so a
 /// thread that will hold stays out of it, and no thread of the store
-/// enters it (`db::IoAsk`).
+/// enters it (`db::low_io_priority`).
 #[inline]
 fn idle_class_holds_nothing() {
     idle_class_refused(
