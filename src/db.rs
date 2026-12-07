@@ -60572,7 +60572,13 @@ impl Maint {
         // `Db::hold_one_look`), and the park below then slept over it
         // with no deadline. The words `idle_now` read are read after any
         // such wait; a job handed after this read is unparked after it,
-        // and nothing parks between.
+        // and nothing parks between. Not the store-buffering shape: no
+        // side that hands a job reads the flag. Every send unparks the
+        // thread after it, whatever the flag (`hand_seal`,
+        // `maint_request`, the pause and the panic seams), and the close
+        // drops the sender before its unpark, so the order is the
+        // channel's: a send before this read is found here, and one
+        // after it is followed by an unpark the park takes.
         match rx.try_recv() {
             Ok(job) => {
                 self.awake(false);
