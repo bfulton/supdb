@@ -95,6 +95,46 @@ pub struct Measurement {
     pub samples: Vec<f64>,
 }
 
+/// A cold cell whose premise failed in both its attempts
+/// (`run::ColdCell::Refused`): left out of the row's samples and named
+/// here, with both attempts' rounds slower against the rounds, their
+/// prices a get in nanoseconds, and the refusal's words. One rep's is the
+/// host's placement; every rep's at an arm's rung, the store's or the
+/// churn's, fails the gate (`gate::Report::cold_refused`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ColdRefused {
+    pub arm: String,
+    pub size: u64,
+    pub rep: usize,
+    pub rounds: usize,
+    pub first_slower: usize,
+    pub first_cold_ns: f64,
+    pub first_unchurned_ns: f64,
+    pub slower: usize,
+    pub cold_ns: f64,
+    pub unchurned_ns: f64,
+    pub words: String,
+}
+
+impl ColdRefused {
+    pub fn describe(&self) -> String {
+        format!(
+            "{} at rep {} of {} keys, cold slower in {} and {} of {}, {:.0} ns a get against \
+             {:.0} and {:.0} against {:.0}",
+            self.arm,
+            self.rep,
+            self.size,
+            self.first_slower,
+            self.slower,
+            self.rounds,
+            self.first_cold_ns,
+            self.first_unchurned_ns,
+            self.cold_ns,
+            self.unchurned_ns
+        )
+    }
+}
+
 /// A pass the kernel killed under the run's bound (`run::PassOutcome`):
 /// the arm, the rung and the rep it was, the last phase it finished and
 /// what the group held at that phase's end. A row that carries one is
@@ -184,6 +224,9 @@ pub struct Row {
     /// the file, for a row every pass of which ran.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub killed: Vec<Kill>,
+    /// The cold cells the premise refused (`ColdRefused`), each no sample.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cold_refused: Vec<ColdRefused>,
     /// The sittings after the first of a resumed run (`Resumption`):
     /// empty, and absent, for a run in one sitting.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -445,6 +488,7 @@ mod tests {
                 device: Some("vda".into()),
             },
             killed: vec![],
+            cold_refused: vec![],
             resumptions: vec![],
             keys: KeyShape::Numbered,
             value_size: crate::run::VALUE_SIZE,

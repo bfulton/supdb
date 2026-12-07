@@ -152,6 +152,14 @@ mkdir -p "$L/tests/data" "$L/scripts"
 git init -q "$L"
 cp "$ROOT"/tests/data/couplings.txt "$ROOT"/tests/data/door.txt "$ROOT"/tests/data/cost-entries.txt \
   "$ROOT"/tests/data/crypt-v2.bin "$L/tests/data/"
+# A file of each path the tree's NOT_HELD names, since the fixture runs the
+# tree's registry and a path it names that is not there is red.
+python3 -B -c 'import sys; sys.path.insert(0, sys.argv[1]); import ratchet; print("\n".join(ratchet.NOT_HELD))' \
+  "$ROOT/scripts" | while read -r f; do
+  [ -n "$f" ] || continue
+  mkdir -p "$L/$(dirname "$f")"
+  printf 'not held\n' >"$L/$f"
+done
 # The file's header and none of the tree's own raises: the fixture's lists
 # are the tree's, each case declares the raises it needs (decl), and a raise
 # the tree declares for a list a case takes out of the registry would make
@@ -310,8 +318,8 @@ m = re.search(r'\n    "' + re.escape(path) + r'": \(\n.*?\n    \),', s, re.S)
 assert m, "the entry is in the registry"
 s = s.replace(m.group(0), "", 1)
 if why:
-    assert "NOT_HELD = {}" in s
-    s = s.replace("NOT_HELD = {}", "NOT_HELD = {" + repr(path) + ": " + repr(why) + "}", 1)
+    assert "NOT_HELD = {" in s
+    s = s.replace("NOT_HELD = {", "NOT_HELD = {" + repr(path) + ": " + repr(why) + ", ", 1)
 open(p, "w").write(s)
 PY
 }
@@ -348,8 +356,8 @@ not_held() { # PATH REASON
 import sys
 p, path, why = sys.argv[1:]
 s = open(p).read()
-assert "NOT_HELD = {}" in s
-open(p, "w").write(s.replace("NOT_HELD = {}", "NOT_HELD = {" + repr(path) + ": " + repr(why) + "}", 1))
+assert "NOT_HELD = {" in s
+open(p, "w").write(s.replace("NOT_HELD = {", "NOT_HELD = {" + repr(path) + ": " + repr(why) + ", ", 1))
 PY
 }
 at "$c1"; printf 'a\tb\n' >"$L/tests/data/notes.txt"; not_held tests/data/notes.txt "a fixture's notes, no list"
