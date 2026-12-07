@@ -4025,18 +4025,20 @@ fn recover_store(
 pub const SNAPSHOT_HOLD: &str = "snapshot-hold";
 
 /// What a snapshot held across a rewrite of the store keeps, on the store
-/// the lag sweep leaves: the store synced, settled and compacted
-/// (`Engine::compact`; the control,
-/// a store its last full rewrite left), a snapshot taken
-/// (`Engine::hold_snapshot`), every key updated once in key order in the
-/// plan's batches, and the store synced, settled and compacted again with the
-/// snapshot held. The cell is the footprint with the snapshot held less the
-/// control's, per byte stored: the bytes of the store's files on disk with
-/// the files it removed and still holds open or mapped
-/// (`held_deleted_bytes`), and the process's anonymous bytes, each read
-/// after the allocator's free pages are given back. The snapshot is dropped
-/// before the pass goes on. None for an arm with no snapshot to hold, and
-/// nothing rewritten for it.
+/// the lag sweep leaves: the store rewritten twice, every key updated once
+/// in key order in the plan's batches, the first time with nothing held
+/// (the control) and the second with a snapshot held from its start
+/// (`Engine::hold_snapshot`), and the footprint read before and after each
+/// with the store synced, settled and compacted (`Engine::compact`): the
+/// bytes of its files on disk with the files it removed and still holds
+/// open or mapped (`held_deleted_bytes`), and the process's anonymous
+/// bytes, each after the allocator's free pages are given back. The cell
+/// is what the held rewrite grew the footprint by less what the control's
+/// did, per byte stored: read against the store before it alone, it took
+/// the growth a rewrite leaves with nothing held for the snapshot's, 1.5
+/// bytes a byte of the engine's 6.8 at a hundred thousand keys. The
+/// snapshot is dropped before the pass goes on. None for an arm with no
+/// snapshot to hold, and nothing rewritten for it.
 #[allow(clippy::too_many_arguments)]
 fn snapshot_hold(
     e: &mut dyn Engine,
@@ -4047,42 +4049,54 @@ fn snapshot_hold(
     plan: &Plan,
     payload: &Payload,
 ) -> Result<Option<SnapshotHeld>, String> {
-    let settled = |e: &mut dyn Engine| -> Result<(u64, u64), String> {
+    // Asked first, so that an arm with none rewrites nothing.
+    match e.hold_snapshot()? {
+        Some(hold) => drop(hold),
+        None => return Ok(None),
+    }
+    let settled = |e: &mut dyn Engine| -> Result<[i64; 2], String> {
         e.sync()?;
         e.settle()?;
         e.compact()?;
         release_freed_memory();
         let disk = e.size_bytes() + held_deleted_bytes(dir);
-        Ok((disk, anon_resident_bytes().unwrap_or(0)))
+        Ok([disk as i64, anon_resident_bytes().unwrap_or(0) as i64])
     };
-    let (disk0, anon0) = settled(e)?;
-    let Some(hold) = e.hold_snapshot()? else {
-        return Ok(None);
-    };
-    let mut kb = [0u8; KEY_SIZE];
     let mut vrng = Rng::new(0x5A9);
-    let mut buf = Batch::with_capacity(plan.batch, payload.value_size());
-    for i in 0..size {
-        km.key_into(i, &mut kb);
-        buf.push(&kb, payload.get(&mut vrng));
-        if buf.len() == plan.batch {
+    let mut rewrite = |e: &mut dyn Engine| -> Result<(), String> {
+        let mut kb = [0u8; KEY_SIZE];
+        let mut buf = Batch::with_capacity(plan.batch, payload.value_size());
+        for i in 0..size {
+            km.key_into(i, &mut kb);
+            buf.push(&kb, payload.get(&mut vrng));
+            if buf.len() == plan.batch {
+                buf.flush_updates(e)?;
+            }
+        }
+        if !buf.is_empty() {
             buf.flush_updates(e)?;
         }
-    }
-    if !buf.is_empty() {
-        buf.flush_updates(e)?;
-    }
-    let (disk1, anon1) = settled(e)?;
+        Ok(())
+    };
+    let f0 = settled(e)?;
+    rewrite(e)?;
+    let fc = settled(e)?;
+    let hold = e
+        .hold_snapshot()?
+        .ok_or("a snapshot the arm held a moment ago")?;
+    rewrite(e)?;
+    let f1 = settled(e)?;
     drop(hold);
     let stored = size as f64 * (KEY_SIZE + plan.value_size) as f64;
+    let kept = |i: usize| ((f1[i] - fc[i]) - (fc[i] - f0[i])) as f64 / stored;
     let held = SnapshotHeld {
-        disk_bpb: disk1.saturating_sub(disk0) as f64 / stored,
-        memory_bpb: anon1.saturating_sub(anon0) as f64 / stored,
+        disk_bpb: kept(0),
+        memory_bpb: kept(1),
     };
     eprintln!(
-        "snapshothold {arm} {size}: disk {disk0} -> {disk1}, anon {anon0} -> {anon1}, \
+        "snapshothold {arm} {size}: disk {} -> {} -> {}, anon {} -> {} -> {}, \
          {:.3} and {:.3} bytes a byte stored",
-        held.disk_bpb, held.memory_bpb
+        f0[0], fc[0], f1[0], f0[1], fc[1], f1[1], held.disk_bpb, held.memory_bpb
     );
     Ok(Some(held))
 }
@@ -8451,19 +8465,22 @@ mod tests {
         let mapped = make(&dir.join("mapped"), 3 << 20);
         let m2 = map(&mapped, 3 << 20);
         drop(mapped);
+        // Held open, and not mapped.
+        let only_open = make(&dir.join("only-open"), 2 << 20);
         // Another directory's, and one still named.
         let elsewhere = make(&other.join("x"), 1 << 20);
         let named = make(&dir.join("named"), 1 << 20);
         std::fs::remove_file(dir.join("open")).unwrap();
         std::fs::remove_file(dir.join("mapped")).unwrap();
+        std::fs::remove_file(dir.join("only-open")).unwrap();
         std::fs::remove_file(other.join("x")).unwrap();
-        assert_eq!(held_deleted_bytes(&dir), (1 << 20) + (3 << 20));
+        assert_eq!(held_deleted_bytes(&dir), (1 << 20) + (3 << 20) + (2 << 20));
         // SAFETY: the mappings made above, unmapped once.
         unsafe {
             libc::munmap(m1, 1 << 20);
             libc::munmap(m2, 3 << 20);
         }
-        drop(open);
+        drop((open, only_open));
         assert_eq!(held_deleted_bytes(&dir), 0, "nothing held");
         drop((elsewhere, named));
         let _ = std::fs::remove_dir_all(&root);
