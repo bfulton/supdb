@@ -441,6 +441,23 @@ ordered index, the landing -- which is what the read passes are paid
 in. At a hundred thousand keys both loads read ahead in every order of
 the same sittings.
 
+A name past what a directory takes is a price every store of a process
+pays at the door once one is met. A partition's name carries its fences
+in hex, so a store whose neighbouring keys agree past forty bytes or so
+makes names longer than the 200 bytes the engine hands a directory as they
+are, and the door gives such a file a short name of its own
+(`vault::fitted`). From the first such name in a process, every call
+through the door, for every store of it, leaves its one load for a look at
+the path: with no store under a cipher or in one file open, a compare of
+the path's length, and a look at the name only where the whole path is
+longer than a name may be. Counted on the writer's thread over the suite's
+round of 300,000 operations on sixteen-byte keys, with a store of the long
+keys opened beside it first, the door's look is 150 instructions over the
+round, where taking every path apart into its directory and its name was
+426 (`sh scripts/cost.sh a54478a work_beside`, the head at this paragraph's
+commit). What it buys: names of any length a fence can make, in a
+directory that takes 255 bytes.
+
 The log's page headers are a price supdb pays at every commit and every
 replayed record. Every 4 KB page of a log file begins with sixteen bytes
 naming the sequence below which every commit was synced, and a commit's

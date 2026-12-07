@@ -587,18 +587,6 @@ a tenth behind its comparator or behind a shape the engine already reaches.
   store are paired against the byte search, and a search that wins stands
   where `sh scripts/check.sh cost` reads every read probe at the base's
   count.
-- [ ] **A long name met once slows the door for the process's life.**
-  `vault::LONG_NAMES`, a bit of the word the door already loads, is set
-  where a fence that could take a name past 200 bytes is written
-  (`vault::fence_named`) or such a name is read off a slot
-  (`vault::fitted`), and is never cleared. From then on every door call in
-  the process, for every store in it, leaves `behind`'s one load for
-  `behind_slow`, which takes the registries' two locks to answer a plain
-  path. Not measured: no probe of `cost` and no row of the suite holds a
-  long name. Done when the door's calls are counted in a process that has
-  set the bit (a `cost` probe over a store of long-prefix keys, and a
-  store of short keys opened beside one), and the count is either stated
-  in `bench/DESIGN.md` as a price or gone, the bit kept by directory.
 - [ ] **Keys that agree for 1,024 bytes stay in one partition.**
   `FENCE_CAP` is 1,024: no fence is made past it (`fence_len_above`), the
   slicer holds such a key in the run of the key before it, and the run is

@@ -117,13 +117,18 @@ probe() { # name -> "ops|toggle|binary|args"; the toggle one argument, spaces an
     commit_durable) echo "100000|$WB|load_only|supdb 100000 1" ;;
     commit_buffered) echo "100000|$WB|load_only|supdb-ingest 100000 1" ;;
     work) echo "300000||work_probe|100000 whole" ;;
-    # The round over keys behind a namespace of forty-eight bytes, at sizes
-    # that cut partitions whose names are past what a directory takes; and
-    # the suite's round with such a store opened beside it first, so that
-    # every call through the door is made in a process that has met a long
-    # name (`vault::LONG_NAMES`).
-    work_long) echo "300000||work_probe|100000 small long" ;;
-    work_beside) echo "300000||work_probe|100000 whole beside" ;;
+    # The point reads and counts of a settled store of keys behind a
+    # namespace of forty-eight bytes, cut into partitions whose names are
+    # past what a directory takes (`work_probe::reads`); and the suite's
+    # round on the writer's thread with a store of such keys opened beside
+    # it first, so that every call through the door is made in a process
+    # that has met a long name (`vault::LONG_NAMES`, `work_probe::round`).
+    # Each under a toggle, since what the store's own threads do around a
+    # merge follows the clock; and the long keys' store is cut whole at its
+    # first partitioning (`cut`), since at the small sizes the merges cut
+    # it into a count of partitions of their own each run (26 and 28).
+    work_long) echo "150000|work_probe::reads|work_probe|100000 cut long" ;;
+    work_beside) echo "300000|work_probe::round|work_probe|100000 whole beside" ;;
     merge) echo "200000||merge_walk|100000 4 1" ;;
     land) echo "100000|land_probe::rounds|land_probe|50000 8 4" ;;
     seal) echo "100000|seal_probe::seal|seal_probe|25000 4" ;;
