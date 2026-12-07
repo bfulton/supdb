@@ -407,6 +407,20 @@ and its filter beside the records, and out of core the compact form's
 files stand beside the raw ones: that is the price of the reads those
 structures serve.
 
+One barrier a sync is a price the durable ordered load is not asked to
+pay twice. A run's markers each name the extent the last returned sync
+of its file covered, so the claim reaches the device with the next
+sync's data, and an open refuses a run wherever a later marker names more
+than its walk reads. The commits of the very last sync before a crash
+are named by nothing durable yet: damage among them reads as a torn
+tail, the store opening at the last commit the walk reads whole, and
+supdb is willing to lose that. The claim written after the sync returns
+and synced again would close it, at 1.35x the ordered load's time under
+`Always` (2,000 commits of a hundred keys, 3,782 commits a second
+against 2,794, the median of nine alternated rounds:
+`cargo run --release --example second_sync -- 2000 9`, at the commit
+that states it).
+
 The durable ordered load at the smallest rung is a margin supdb is
 willing to lose for the same reason. Its `sync` drains: the run's
 trailer, ordered index and landing are made before it answers, so the

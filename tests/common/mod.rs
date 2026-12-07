@@ -120,6 +120,29 @@ pub fn without_the_clock(bytes: &[u8]) -> Vec<u8> {
     out
 }
 
+/// `without_the_clock`, and what a run's writer draws as well: the seed
+/// its note carries (both copies, at 2048 and 3072, and their CRCs) and
+/// the CRC each of its markers takes from it. Two runs of the same writes
+/// in two lives are the same bytes but those.
+pub fn without_the_draws(bytes: &[u8]) -> Vec<u8> {
+    let mut out = without_the_clock(bytes);
+    for at in [2048usize, 3072] {
+        if out.len() >= at + 32 {
+            out[at + 16..at + 32].fill(0);
+        }
+    }
+    let mut q = 4096;
+    while q + 24 <= out.len() {
+        if out[q..q + 4] == [0, 0, 0, 0] && &out[q + 4..q + 8] == b"SUPE" {
+            out[q + 8..q + 12].fill(0);
+            q += 24;
+        } else {
+            q += 1;
+        }
+    }
+    out
+}
+
 /// The names of a store's files, wherever it keeps them: the directory's
 /// own, and for a store in one file that is open there the names its
 /// data file holds (`Db::one_names`). A store in one file that is closed

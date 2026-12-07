@@ -4828,7 +4828,25 @@ const DIRECT_MARK_LEN: usize = 24;
 const RUN_NOTE_OFF: usize = 2048;
 const RUN_NOTE_MAGIC: u64 = 0x5355_5044_5255_4e31;
 const RUN_NOTE_CHAINED: u64 = 0x5355_5044_5255_4e32;
-const RUN_NOTE_BYTES: usize = 24;
+/// The two kinds again, of a run whose note carries a seed: a random word
+/// drawn as the run begins, behind its start and under the note's CRC,
+/// from which every one of the run's markers' CRCs starts
+/// (`DIRECT_MARK_NAMED`). A value's writer does not know it, so the bytes
+/// of a marker inside a value, whatever CRC they carry, are no marker of
+/// the run's: the search past a walk's end (`RunWalk::named_from`) finds
+/// only the run's own. Version 6's runs, and 7's in one file; a run whose
+/// note is of the two kinds before is walked unseeded, as it was written.
+const RUN_NOTE_SEEDED: u64 = 0x5355_5044_5255_4e33;
+const RUN_NOTE_SEEDED_CHAINED: u64 = 0x5355_5044_5255_4e34;
+/// Bytes of the head a note takes: a seeded run's note, magic, start, seed
+/// and the CRC of the three; every other note's is the first 24 of them.
+const RUN_NOTE_BYTES: usize = 32;
+/// Where a seeded run's note stands a second time, in a sector of the
+/// superblock page of its own: a run whose note is lost has its markers
+/// read by the copy's seed, so that a sync the markers name still says the
+/// note was on the device (`Db::run_refusals`), and its start read by the
+/// copy's.
+const RUN_NOTE_COPY: usize = 3072;
 
 /// Where a merge's output says it is one: in the run note's place, under
 /// a magic of its own, with the sequence the output covers, which its
@@ -4851,20 +4869,78 @@ fn head_note(magic: u64, n: u64) -> [u8; RUN_NOTE_BYTES] {
     b[..8].copy_from_slice(&magic.to_le_bytes());
     b[8..16].copy_from_slice(&n.to_le_bytes());
     let c = crc32(&b[..16]) as u64;
-    b[16..].copy_from_slice(&c.to_le_bytes());
+    b[16..24].copy_from_slice(&c.to_le_bytes());
     b
+}
+
+/// A seeded run's note: its kind, its start, its seed, and the CRC of the
+/// three (`RUN_NOTE_SEEDED`).
+fn seeded_note(chained: bool, start: u64, seed: u64) -> [u8; RUN_NOTE_BYTES] {
+    let magic = if chained {
+        RUN_NOTE_SEEDED_CHAINED
+    } else {
+        RUN_NOTE_SEEDED
+    };
+    let mut b = [0u8; RUN_NOTE_BYTES];
+    b[..8].copy_from_slice(&magic.to_le_bytes());
+    b[8..16].copy_from_slice(&start.to_le_bytes());
+    b[16..24].copy_from_slice(&seed.to_le_bytes());
+    let c = crc32(&b[..24]) as u64;
+    b[24..32].copy_from_slice(&c.to_le_bytes());
+    b
+}
+
+/// A seeded run's note out of the first bytes of a file: its start,
+/// whether it began chained, and its seed; none for any other note, or
+/// one whose CRC does not hold.
+fn seeded_note_of(head: &[u8]) -> Option<(u64, bool, u64)> {
+    seeded_note_at(head, RUN_NOTE_OFF).or_else(|| seeded_note_at(head, RUN_NOTE_COPY))
+}
+
+/// A seeded run's note at `at` in the first bytes of a file.
+fn seeded_note_at(head: &[u8], at: usize) -> Option<(u64, bool, u64)> {
+    let n = head.get(at..at + RUN_NOTE_BYTES)?;
+    let w = |i: usize| u64::from_le_bytes(n[i * 8..i * 8 + 8].try_into().expect("eight"));
+    let chained = match w(0) {
+        RUN_NOTE_SEEDED => false,
+        RUN_NOTE_SEEDED_CHAINED => true,
+        _ => return None,
+    };
+    (w(3) == crc32(&n[..24]) as u64).then(|| (w(1), chained, w(2)))
+}
+
+/// The CRC a seeded run's every batch starts from: its seed's.
+fn seed_crc(seed: u64) -> u32 {
+    crc32(&seed.to_le_bytes())
+}
+
+/// A seed for a run: a word no writer of a value can know, from the
+/// process's random hash keys over the run's start and the clock.
+fn draw_run_seed(start: u64) -> u64 {
+    use std::hash::{BuildHasher, Hasher};
+    let mut h = std::collections::hash_map::RandomState::new().build_hasher();
+    h.write_u64(start);
+    h.write_u128(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos()),
+    );
+    h.finish()
 }
 
 /// The kind and number of the note in the first bytes of a file; none for
 /// a file too short to hold one, without one, or whose note's CRC does not
 /// hold.
 fn head_note_of(head: &[u8]) -> Option<(u64, u64)> {
-    let n = head.get(RUN_NOTE_OFF..RUN_NOTE_OFF + RUN_NOTE_BYTES)?;
+    let n = head.get(RUN_NOTE_OFF..RUN_NOTE_OFF + 24)?;
     let w = |i: usize| u64::from_le_bytes(n[i * 8..i * 8 + 8].try_into().expect("eight"));
     (w(2) == crc32(&n[..16]) as u64).then(|| (w(0), w(1)))
 }
 
-fn run_note(start: u64, chained: bool) -> [u8; RUN_NOTE_BYTES] {
+fn run_note(start: u64, chained: bool, seed: Option<u64>) -> [u8; RUN_NOTE_BYTES] {
+    if let Some(seed) = seed {
+        return seeded_note(chained, start, seed);
+    }
     let magic = if chained {
         RUN_NOTE_CHAINED
     } else {
@@ -4878,6 +4954,9 @@ fn run_note(start: u64, chained: bool) -> [u8; RUN_NOTE_BYTES] {
 /// for a file too short to hold a note, without one, or whose note's CRC
 /// does not hold.
 fn run_note_start(head: &[u8]) -> Option<(u64, bool)> {
+    if let Some((start, chained, _)) = seeded_note_of(head) {
+        return Some((start, chained));
+    }
     let (magic, start) = head_note_of(head)?;
     let chained = magic == RUN_NOTE_CHAINED;
     (chained || magic == RUN_NOTE_MAGIC).then_some((start, chained))
@@ -10895,6 +10974,9 @@ pub(crate) struct RunWalk {
     /// none stands there. Past `end`, a commit a sync covered is not
     /// read (`RunWalk::whole`).
     named: u64,
+    /// The seed the run's note carries (`RUN_NOTE_SEEDED`), whose CRC its
+    /// markers' start from; none for a run whose note is of a kind before.
+    seed: Option<u64>,
 }
 
 impl RunWalk {
@@ -10936,8 +11018,9 @@ impl RunWalk {
     /// `end` names as covered by a returned sync, zero for none: each
     /// place the marker's head and tag stand, held to the CRC of the
     /// batch its length says lies before it and of its own words.
-    fn named_from(buf: &[u8], end: usize) -> u64 {
+    fn named_from(buf: &[u8], end: usize, seed: Option<u64>) -> u64 {
         let base = RunWalk::BASE;
+        let start_crc = seed.map_or(0, seed_crc);
         let mut head = [0u8; 8];
         head[4..8].copy_from_slice(&DIRECT_MARK_NAMED);
         let head = u64::from_le_bytes(head);
@@ -10953,7 +11036,11 @@ impl RunWalk {
                 |at: usize| u32::from_le_bytes(buf[q + at..q + at + 4].try_into().expect("four"));
             let len = word(12) as usize;
             if len <= q - base
-                && word(8) == block::crc32_resume(crc32(&buf[q - len..q]), &buf[q + 12..q + 24])
+                && word(8)
+                    == block::crc32_resume(
+                        block::crc32_resume(start_crc, &buf[q - len..q]),
+                        &buf[q + 12..q + 24],
+                    )
             {
                 named = named.max(base as u64 + word(20) as u64);
                 q += DIRECT_MARK_LEN;
@@ -10979,6 +11066,50 @@ impl RunWalk {
         RunWalk::BASE as u64 + head.recs_len as u64 == self.end
     }
 
+    /// A run's committed records found by their lengths from the record
+    /// section's start, each marker held to the batch length and the
+    /// record count before it and to no CRC: the records' offsets, where
+    /// the last whole marker ends, and their payload; none where no marker
+    /// stands.
+    fn by_lengths(buf: &[u8]) -> Option<(Vec<u32>, usize, u64)> {
+        let base = RunWalk::BASE;
+        let (mut p, mut batch) = (base, base);
+        let mut offs: Vec<u32> = Vec::new();
+        let (mut committed, mut end, mut payload, mut kept) = (0usize, None, 0u64, 0u64);
+        while p + 4 <= buf.len() {
+            let klen = u16::from_le_bytes([buf[p], buf[p + 1]]);
+            let n = u16::from_le_bytes([buf[p + 2], buf[p + 3]]);
+            if klen == 0 && n == 0 {
+                if p + DIRECT_MARK_LEN > buf.len() || buf[p + 4..p + 8] != DIRECT_MARK_NAMED {
+                    break;
+                }
+                let word = |at: usize| {
+                    u32::from_le_bytes(buf[p + at..p + at + 4].try_into().expect("four"))
+                };
+                if word(12) as usize != p - batch || word(16) as usize != offs.len() {
+                    break;
+                }
+                p += DIRECT_MARK_LEN;
+                committed = offs.len();
+                kept = payload;
+                end = Some(p);
+                batch = p;
+                continue;
+            }
+            let Some((key, value, len)) = RunWalk::parse(&buf[p..]) else {
+                break;
+            };
+            let Ok(off) = u32::try_from(p - base) else {
+                break;
+            };
+            offs.push(off);
+            payload += (key.len() + value.len()) as u64;
+            p += len;
+        }
+        offs.truncate(committed);
+        end.map(|e| (offs, e, kept))
+    }
+
     /// Whether any marker standing whole in the file, inside the walk or
     /// past it, names bytes a returned sync had covered
     /// (`DIRECT_MARK_NAMED`): what says a run's file was synced once, and
@@ -10990,7 +11121,43 @@ impl RunWalk {
         // SAFETY: the walk's own read-only mapping of the file, which
         // nothing writes while the open that walked it decides.
         let buf: &[u8] = unsafe { std::slice::from_raw_parts(map.as_ptr(), map.len()) };
-        RunWalk::named_from(buf, RunWalk::BASE) > RunWalk::BASE as u64
+        if self.seed.is_some() {
+            return RunWalk::named_from(buf, RunWalk::BASE, self.seed) > RunWalk::BASE as u64;
+        }
+        // With no note to read there is no seed to hold a marker's CRC to:
+        // the markers are found by the records' lengths from the section's
+        // start, where a value's bytes are inside a record and stepped
+        // over, and a marker is one whose batch length and count agree with
+        // the records before it.
+        let base = RunWalk::BASE;
+        let (mut p, mut batch, mut records) = (base, base, 0u64);
+        while p + 4 <= buf.len() {
+            let klen = u16::from_le_bytes([buf[p], buf[p + 1]]);
+            let n = u16::from_le_bytes([buf[p + 2], buf[p + 3]]);
+            if klen == 0 && n == 0 {
+                if p + DIRECT_MARK_LEN > buf.len() || buf[p + 4..p + 8] != DIRECT_MARK_NAMED {
+                    break;
+                }
+                let word = |at: usize| {
+                    u32::from_le_bytes(buf[p + at..p + at + 4].try_into().expect("four"))
+                };
+                if word(12) as usize != p - batch || u64::from(word(16)) != records {
+                    break;
+                }
+                if word(20) > 0 {
+                    return true;
+                }
+                p += DIRECT_MARK_LEN;
+                batch = p;
+                continue;
+            }
+            let Some((_, _, len)) = RunWalk::parse(&buf[p..]) else {
+                break;
+            };
+            records += 1;
+            p += len;
+        }
+        false
     }
 
     /// One record of a run's stream at the start of `rest`: its key, its
@@ -11103,6 +11270,9 @@ pub struct SegmentWriter {
     marks: bool,
     /// The CRC of the records since the last marker, and where they start.
     mark_crc: u32,
+    /// A seeded run's seed (`RUN_NOTE_SEEDED`), whose CRC every batch's
+    /// starts from; none for any other writer.
+    mark_seed: Option<u64>,
     mark_start: usize,
     /// Where the last marker a returned sync covered ends, in the record
     /// section, as of the last marker made: what a marker names
@@ -11395,6 +11565,7 @@ impl SegmentWriter {
             max_extent: u32::MAX as usize,
             marks: false,
             mark_crc: 0,
+            mark_seed: None,
             mark_start: 0,
             mark_synced: 0,
             compress: false,
@@ -11530,7 +11701,7 @@ impl SegmentWriter {
     fn marked(&mut self) {
         self.pos += DIRECT_MARK_LEN as u64;
         self.recs_len += DIRECT_MARK_LEN;
-        self.mark_crc = 0;
+        self.mark_crc = self.mark_seed.map_or(0, seed_crc);
         self.mark_start = self.recs_len;
     }
 
@@ -11899,6 +12070,7 @@ impl SegmentWriter {
                 end: base as u64,
                 payload: 0,
                 named: 0,
+                seed: None,
             });
         }
         // A raw mapping, which lends no slice of itself: the file is
@@ -11913,6 +12085,10 @@ impl SegmentWriter {
         // holds the store's lock over; nothing writes the file during the
         // walk, and the slice is dropped with this function.
         let buf: &[u8] = unsafe { std::slice::from_raw_parts(map.as_ptr(), map.len()) };
+        // A seeded run's markers take their CRC from its seed; one whose
+        // note is of a kind before, or does not read, was written unseeded.
+        let seed = seeded_note_of(buf).map(|(_, _, seed)| seed);
+        let start_crc = seed.map_or(0, seed_crc);
         let mut offs: Vec<u32> = Vec::new();
         let mut committed = 0usize;
         let mut end = base;
@@ -11943,7 +12119,11 @@ impl SegmentWriter {
                 };
                 if len as usize != p - batch
                     || count != offs.len() as u64
-                    || crc != block::crc32_resume(crc32(&buf[batch..p]), words)
+                    || crc
+                        != block::crc32_resume(
+                            block::crc32_resume(start_crc, &buf[batch..p]),
+                            words,
+                        )
                 {
                     break;
                 }
@@ -11965,10 +12145,34 @@ impl SegmentWriter {
             p += len;
         }
         offs.truncate(committed);
+        // A file with no note to read holds no seed, so a seeded run's
+        // markers do not hold under the walk's CRCs. Where it is a finished
+        // run -- its key section's header standing, as its close wrote it --
+        // the records are found by their lengths, each marker held to the
+        // batch length and the count before it, and taken only where that
+        // walk ends exactly where the header says the records do.
+        if seed.is_none() && head_note_of(buf).is_none() {
+            if let Some((o, e, pl)) = RunWalk::by_lengths(buf) {
+                let whole = buf
+                    .get(crate::format::SUPER as usize..)
+                    .and_then(flatindex::Header::parse)
+                    .is_some_and(|h| base + h.recs_len == e);
+                if whole {
+                    return Ok(RunWalk {
+                        map: Some(map),
+                        offs: o,
+                        end: e as u64,
+                        payload: pl,
+                        named: 0,
+                        seed,
+                    });
+                }
+            }
+        }
         // Where the walk stopped short of the file's end, what the
         // markers past that point name (`DIRECT_MARK`).
         let named = if end < buf.len() {
-            RunWalk::named_from(buf, end)
+            RunWalk::named_from(buf, end, seed)
         } else {
             0
         };
@@ -11978,6 +12182,7 @@ impl SegmentWriter {
             end: end as u64,
             payload: committed_payload,
             named,
+            seed,
         })
     }
 
@@ -12084,6 +12289,10 @@ impl SegmentWriter {
         w.last_key = run.key(run.len() - 1).to_vec();
         w.payload = run.payload;
         w.run_start = run_start;
+        // The seed the run's note carries, written back with it, and the
+        // CRC the next batch starts from where the run goes on.
+        w.mark_seed = run.seed;
+        w.mark_crc = run.seed.map_or(0, seed_crc);
         Ok(w)
     }
 
@@ -12110,8 +12319,13 @@ impl SegmentWriter {
                 "segment writer: a run's start is said before its first key",
             ));
         }
-        self.out.patch_head(RUN_NOTE_OFF, &run_note(seq, chained))?;
+        let seed = draw_run_seed(seq);
+        let note = run_note(seq, chained, Some(seed));
+        self.out.patch_head(RUN_NOTE_OFF, &note)?;
+        self.out.patch_head(RUN_NOTE_COPY, &note)?;
         self.run_start = Some((seq, chained));
+        self.mark_seed = Some(seed);
+        self.mark_crc = seed_crc(seed);
         Ok(())
     }
 
@@ -12127,9 +12341,9 @@ impl SegmentWriter {
 
     /// The first bytes of the file at `path`, as far as its note.
     fn head_of(path: &Path) -> Result<Vec<u8>> {
-        let mut head = Vec::with_capacity(RUN_NOTE_OFF + RUN_NOTE_BYTES);
+        let mut head = Vec::with_capacity(RUN_NOTE_COPY + RUN_NOTE_BYTES);
         vault::open(path)?
-            .take((RUN_NOTE_OFF + RUN_NOTE_BYTES) as u64)
+            .take((RUN_NOTE_COPY + RUN_NOTE_BYTES) as u64)
             .read_to_end(&mut head)?;
         Ok(head)
     }
@@ -13276,8 +13490,11 @@ impl SegmentWriter {
         let x = crate::blob::encode_super_ext(&ext, generation);
         page[1024..1024 + x.len()].copy_from_slice(&x);
         if let Some((start, chained)) = self.run_start {
-            page[RUN_NOTE_OFF..RUN_NOTE_OFF + RUN_NOTE_BYTES]
-                .copy_from_slice(&run_note(start, chained));
+            let note = run_note(start, chained, self.mark_seed);
+            page[RUN_NOTE_OFF..RUN_NOTE_OFF + RUN_NOTE_BYTES].copy_from_slice(&note);
+            if self.mark_seed.is_some() {
+                page[RUN_NOTE_COPY..RUN_NOTE_COPY + RUN_NOTE_BYTES].copy_from_slice(&note);
+            }
         } else if let Some(end) = self.merge_end {
             page[RUN_NOTE_OFF..RUN_NOTE_OFF + RUN_NOTE_BYTES]
                 .copy_from_slice(&head_note(MERGE_NOTE_MAGIC, end));
@@ -20737,21 +20954,39 @@ const MANIFEST_CLEAN: u32 = 1;
 /// number between is a store's kept in one file
 /// (`STORE_FORMAT_ONE_BEFORE`).
 ///
+/// Version 6 has a run's note carry a seed drawn as the run begins, the
+/// note standing twice in the superblock page, and every marker's CRC
+/// start from the seed's (`RUN_NOTE_SEEDED`): a marker's bytes inside a
+/// value, whatever CRC they carry, are no marker of the run's, so the
+/// open's search past a walk's end, which refuses where a marker names
+/// more than the walk read, finds the run's own alone. A release from
+/// before it reads the seeded note's kind as no note and takes the run
+/// wherever it stands with no marker of it whole, every commit of it cut
+/// away, so the version says it first. A store of version 4 reads as it
+/// did -- a run it left, its note of the kinds before, is walked unseeded
+/// -- and is a version-6 store from the open on; 5 is a version-4 store
+/// kept in one file, and 7 a version-6 one.
+///
 /// What a release promises: it opens a store of any version from
 /// `STORE_FORMAT_OLDEST` to its own, and refuses any other with an error
 /// that names the store's version and the ones it reads, so it never opens
 /// a store it would misread. A store whose manifests record no version was
 /// written before versions were, and is version 1; its files' magics hold
 /// it to that as they did before.
-pub const STORE_FORMAT: u32 = 4;
+pub const STORE_FORMAT: u32 = 6;
 
 /// The format version of a store kept in one file (`Options::one_file`):
-/// version 4's log, its runs and its segments' bytes, with the segments,
+/// version 6's log, its runs and its segments' bytes, with the segments,
 /// their ordered indexes and their form files extents of the store's data
 /// file, which each manifest lists the places of behind its own bytes
 /// (`onefile::One::image`). A release from before it finds none of the
 /// files such a manifest names, so the version says it first.
-pub const STORE_FORMAT_ONE: u32 = 5;
+pub const STORE_FORMAT_ONE: u32 = 7;
+
+/// A store kept in one file as it was beside version 4, its runs'
+/// markers unseeded: read, and `STORE_FORMAT_ONE` from the open on, as a
+/// version-4 store of files is version 6.
+const STORE_FORMAT_ONE_UNSEEDED: u32 = 5;
 
 /// A store kept in one file as it was beside version 2, its runs of the
 /// markers before version 4's: read, and `STORE_FORMAT_ONE` from the open
@@ -20760,7 +20995,9 @@ const STORE_FORMAT_ONE_BEFORE: u32 = 3;
 
 /// Whether `format` is of a store kept in one file.
 fn store_format_in_one(format: u32) -> bool {
-    format == STORE_FORMAT_ONE || format == STORE_FORMAT_ONE_BEFORE
+    format == STORE_FORMAT_ONE
+        || format == STORE_FORMAT_ONE_UNSEEDED
+        || format == STORE_FORMAT_ONE_BEFORE
 }
 
 /// The oldest store format version this release opens.
@@ -21550,7 +21787,9 @@ mod store_format {
     /// run's place in the sequence with it: the note in a run's file, in
     /// its two kinds. Version 4 moves the tag of a run's commit marker,
     /// which names what a sync had covered; version 3 is a version-2 store
-    /// kept in one file, and 5 a version-4 one.
+    /// kept in one file, and 5 a version-4 one. Version 6 adds the note's
+    /// two seeded kinds, whose seed every marker's CRC starts from, and 7
+    /// is a version-6 store kept in one file.
     ///
     /// The form file's two magics are a pair because a form file holds one
     /// of two bodies, and the stride form's magic joined version 2 without
@@ -21570,19 +21809,41 @@ mod store_format {
             (0x5355_5044_5255_4e31u64, 0x5355_5044_5255_4e32u64),
             *b"SUPE",
         );
+        let version_6 = (
+            version_4.0,
+            version_4.1,
+            version_4.2,
+            version_4.3,
+            version_4.4,
+            (
+                version_4.5,
+                (0x5355_5044_5255_4e33u64, 0x5355_5044_5255_4e34u64),
+            ),
+            version_4.6,
+        );
         let now = (
             crate::format::MAGIC,
             *MANIFEST_MAGIC,
             (*WAL_HEAD, WAL_CHAINED, WAL_LOOSE, WAL_LOOSE_RUN),
             crate::ordindex::MAGIC,
             (zpages::ZMAGIC, zpages::STRIDE_MAGIC),
-            (RUN_NOTE_MAGIC, RUN_NOTE_CHAINED),
+            (
+                (RUN_NOTE_MAGIC, RUN_NOTE_CHAINED),
+                (RUN_NOTE_SEEDED, RUN_NOTE_SEEDED_CHAINED),
+            ),
             DIRECT_MARK_NAMED,
         );
-        assert_eq!((STORE_FORMAT_ONE_BEFORE, STORE_FORMAT_ONE), (3, 5));
+        assert_eq!(
+            (
+                STORE_FORMAT_ONE_BEFORE,
+                STORE_FORMAT_ONE_UNSEEDED,
+                STORE_FORMAT_ONE
+            ),
+            (3, 5, 7)
+        );
         assert_eq!(
             (STORE_FORMAT, now),
-            (4, version_4),
+            (6, version_6),
             "a file's magic moved without the store's format version: \
              move STORE_FORMAT, this table and STORE_FORMAT_OLDEST together"
         );
@@ -21708,7 +21969,8 @@ mod store_format {
 
     /// The run's file with every marker as a store before version 4 wrote
     /// it: the tag before, the CRC of the batch alone, the count in eight
-    /// bytes and nothing named. How many it rewrote.
+    /// bytes and nothing named; and its note of the kinds before, unseeded.
+    /// How many markers it rewrote.
     fn markers_as_before(run: &Path) -> usize {
         let mut f = std::fs::read(run).unwrap();
         let mut head = [0u8; 8];
@@ -21723,6 +21985,13 @@ mod store_format {
             f[q + 4..q + 8].copy_from_slice(&DIRECT_MARK);
             f[q + 8..q + 12].copy_from_slice(&crc.to_le_bytes());
             f[q + 16..q + 24].copy_from_slice(&(count as u64).to_le_bytes());
+        }
+        // And its note of the kinds before, with no seed and no copy, as a
+        // store of that version wrote it.
+        if let Some((start, chained, _)) = seeded_note_of(&f) {
+            f[RUN_NOTE_OFF..RUN_NOTE_OFF + RUN_NOTE_BYTES]
+                .copy_from_slice(&run_note(start, chained, None));
+            f[RUN_NOTE_COPY..RUN_NOTE_COPY + RUN_NOTE_BYTES].fill(0);
         }
         std::fs::write(run, &f).unwrap();
         at.len()
@@ -21831,6 +22100,90 @@ mod store_format {
         let walk = SegmentWriter::walk_run(&run).unwrap();
         assert_eq!((walk.len(), walk.named), (1950, 0));
         drop(walk);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// A value may hold a whole marker whose CRC holds over the bytes its
+    /// length names -- eight bytes of the same value before it, which its
+    /// writer chose -- and over its own words, unseeded: past where the
+    /// walk ends it names nothing still, since a seeded run's markers take
+    /// their CRCs from its seed (`RUN_NOTE_SEEDED`), which no value's
+    /// writer knows.
+    #[test]
+    fn a_value_that_holds_a_marker_with_its_crc_names_nothing() {
+        let d = fresh("format-run-forged-crc");
+        let opts = Options {
+            sync: SyncPolicy::EveryN(u32::MAX),
+            ..Options::default()
+        };
+        let mut value = b"eightbyt".to_vec();
+        let mut forged = [0u8; DIRECT_MARK_LEN];
+        forged[4..8].copy_from_slice(&DIRECT_MARK_NAMED);
+        forged[12..16].copy_from_slice(&8u32.to_le_bytes());
+        forged[16..20].copy_from_slice(&1u32.to_le_bytes());
+        forged[20..24].copy_from_slice(&(u32::MAX / 2).to_le_bytes());
+        let crc = block::crc32_resume(crc32(&value), &forged[12..24]);
+        forged[8..12].copy_from_slice(&crc.to_le_bytes());
+        value.extend_from_slice(&forged);
+        let key = |i: u32| format!("key-{i:08}");
+        let mut db = Db::create(&d, opts.clone()).unwrap();
+        for b in 0..8u32 {
+            for j in 0..200u32 {
+                let v: &[u8] = if b >= 4 { &value } else { b"value-of-sixteen" };
+                db.append(key(b * 200 + j).as_bytes(), v);
+            }
+            db.commit().unwrap();
+        }
+        db.crash();
+        let run = std::fs::read_dir(&d)
+            .unwrap()
+            .map(|e| e.unwrap())
+            .find(|e| {
+                e.file_name().to_string_lossy().starts_with("direct-")
+                    && e.metadata().unwrap().len() > 0
+            })
+            .expect("premise: a run under its temp name")
+            .path();
+        let mut file = std::fs::read(&run).unwrap();
+        let walk = SegmentWriter::walk_run(&run).unwrap();
+        assert_eq!(
+            (walk.len(), walk.named),
+            (1600, 0),
+            "premise: the run whole"
+        );
+        let end = walk.end as usize;
+        drop(walk);
+        assert!(seeded_note_of(&file).is_some(), "premise: a seeded run");
+        // Premise: unseeded, each forged marker holds where it lies.
+        let forged_at: Vec<usize> = (8..file.len() - DIRECT_MARK_LEN)
+            .filter(|&q| file[q..q + DIRECT_MARK_LEN] == forged)
+            .collect();
+        assert_eq!(
+            forged_at.len(),
+            800,
+            "premise: the values lie in the file as written"
+        );
+        assert!(forged_at.iter().all(|&q| {
+            block::crc32_resume(crc32(&file[q - 8..q]), &file[q + 12..q + 24])
+                == u32::from_le_bytes(file[q + 8..q + 12].try_into().unwrap())
+        }));
+        let hole = RunWalk::BASE + (end - RunWalk::BASE) / 5;
+        file[hole..hole + 512].fill(0);
+        std::fs::write(&run, &file).unwrap();
+        let walk = SegmentWriter::walk_run(&run).unwrap();
+        assert_eq!((walk.len(), walk.named), (200, RunWalk::BASE as u64));
+        assert!(walk.whole(&run).is_ok());
+        drop(walk);
+        let db = Db::open(&d, opts).expect("a tail with a value that holds a whole marker");
+        let held = (0..1600u32)
+            .filter(|&i| {
+                let mut got = 0;
+                db.read_all(key(i).as_bytes(), |_| got += 1).unwrap();
+                got == 1
+            })
+            .count();
+        assert_eq!(held, 200);
+        drop(db);
         let _ = std::fs::remove_dir_all(&d);
     }
 
@@ -21996,7 +22349,7 @@ mod store_format {
             newer.to_string(),
             format!(
                 "the store at /store is format version {}, a newer release's; \
-                 this release reads versions 1 to 4, and 5, a store kept in one file",
+                 this release reads versions 1 to 6, and 7, a store kept in one file",
                 STORE_FORMAT_ONE + 1
             )
         );

@@ -1986,8 +1986,8 @@ fn a_run_begun_over_something_unsynced_does_not_say_otherwise() {
 /// A run's file from before runs took sequence numbers names no start, and
 /// is taken as those were, wherever it stands: a store a release from
 /// before was killed over opens with what that release would have found.
-/// The note out of a run's superblock page, as a tear that kept none of
-/// the page it is on leaves it.
+/// The note out of a run's superblock page, both its copies (at 2048 and
+/// at 3072), as a tear that kept neither sector they are on leaves it.
 fn note_lost(d: &Path, id: u64) {
     use std::os::unix::fs::FileExt;
     let f = std::fs::OpenOptions::new()
@@ -1995,6 +1995,34 @@ fn note_lost(d: &Path, id: u64) {
         .open(run_file(d, id))
         .unwrap();
     f.write_all_at(&[0u8; 512], 2048).unwrap();
+    f.write_all_at(&[0u8; 512], 3072).unwrap();
+}
+
+/// A run whose note is lost and whose copy stands is placed by the copy:
+/// nothing of it is lost.
+#[test]
+fn a_run_whose_note_is_lost_is_placed_by_its_copy() {
+    let d = dir("note-copy");
+    let mut db = Db::create(&d, torn(buffered())).unwrap();
+    db.hold_seal_landing(true);
+    for b in 0..3 {
+        ordered_batch(&mut db, b);
+    }
+    db.crash();
+    {
+        use std::os::unix::fs::FileExt;
+        let f = std::fs::OpenOptions::new()
+            .write(true)
+            .open(run_file(&d, 0))
+            .unwrap();
+        f.write_all_at(&[0u8; 512], 2048).unwrap();
+    }
+    let db = Db::open(&d, inline(buffered())).unwrap();
+    for b in 0..3 {
+        assert!(holds(&db, b), "batch {b} of a run whose note's copy stands");
+    }
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
 }
 
 /// A run with no note to read, in a store whose runs take numbers, held
@@ -2278,9 +2306,22 @@ fn a_run_an_open_takes_is_finished_where_it_lies() {
         write(&closed).close().unwrap();
         let (_, made) = one_segment(&closed, "the closed store");
         assert_eq!(taken.len(), made.len(), "{sync:?}: the two files' lengths");
+        // The same bytes but what each life drew: the clock, the run's
+        // seed and the CRCs its markers take from it, and past the records
+        // the checksum row's words over those markers.
+        let (a, b) = (
+            common::without_the_draws(&taken),
+            common::without_the_draws(&made),
+        );
+        assert_eq!(a.len(), b.len(), "{sync:?}: the two files' lengths");
+        let recs_end =
+            4096 + 192 + u64::from_le_bytes(a[4096 + 96..4096 + 104].try_into().unwrap()) as usize;
+        let diffs: Vec<usize> = (0..a.len()).filter(|&i| a[i] != b[i]).collect();
         assert!(
-            common::without_the_clock(&taken) == common::without_the_clock(&made),
-            "{sync:?}: a run finished at an open is not the segment its close makes"
+            diffs.iter().all(|&i| i >= recs_end) && diffs.len() <= 64,
+            "{sync:?}: a run finished at an open is not the segment its close makes: {} bytes differ, the first at {:?}, the records ending at {recs_end}",
+            diffs.len(),
+            diffs.first()
         );
         let _ = std::fs::remove_dir_all(&killed);
         let _ = std::fs::remove_dir_all(&closed);
@@ -4074,4 +4115,40 @@ fn a_damaged_run_is_refused_where_the_history_reaches_it_and_removed_where_not()
         }
         let _ = std::fs::remove_dir_all(&d);
     }
+}
+
+/// The price of one barrier a sync (`bench/DESIGN.md`, "Acceptable
+/// losses"): the commits of the last sync before a crash are named by no
+/// marker yet, so damage among them reads as a torn tail and not as a
+/// commit lost, and the store opens at the last commit the walk reads
+/// whole. Damage to commits a later marker names is refused
+/// (`a_damaged_run_is_refused_where_the_history_reaches_it_and_removed_where_not`).
+#[test]
+fn damage_to_the_last_syncs_commits_reads_as_a_torn_tail() {
+    let d = dir("last-sync-tail");
+    let mut db = Db::create(&d, torn(buffered())).unwrap();
+    db.hold_seal_landing(true);
+    for b in 0..3 {
+        ordered_batch(&mut db, b);
+    }
+    db.sync().unwrap();
+    db.crash();
+    {
+        use std::os::unix::fs::FileExt;
+        let f = std::fs::OpenOptions::new()
+            .write(true)
+            .open(run_file(&d, 0))
+            .unwrap();
+        // Inside the second batch, which the one sync covered.
+        f.write_all_at(&[0xa5u8; 512], 4096 + 192 + 160_000)
+            .unwrap();
+    }
+    let db = Db::open(&d, inline(buffered())).expect("a torn tail, not a refusal");
+    assert!(holds(&db, 0), "the first batch, before the damage");
+    assert!(
+        !holds(&db, 1) && !holds(&db, 2),
+        "the walk ends at the damage"
+    );
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
 }
