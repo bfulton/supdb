@@ -4882,10 +4882,16 @@ const CI_ON: &[(&str, &str, &str)] = &[
 ];
 
 /// Groups of scripts/check.sh no CI job runs, each with why.
-const CI_NOT_RUN: &[(&str, &str)] = &[(
-    "cost",
-    "most of an hour under valgrind, and red by function against a line the branch has grown apart from: run by hand, cost.yml",
-)];
+const CI_NOT_RUN: &[(&str, &str)] = &[
+    (
+        "cost",
+        "most of an hour under valgrind, and red by function against a line the branch has grown apart from: run by hand, cost.yml",
+    ),
+    (
+        "pair",
+        "two builds of the suite alternated for hours, and a verdict a hosted runner's moving speed may leave unresolved: run by hand, pair.yml",
+    ),
+];
 
 /// The groups scripts/check.sh's loop knows, by its case's labels (`a)` or
 /// `a | b)`, at the first label's indent, a case inside a group read past
@@ -5309,6 +5315,10 @@ const CI_OTHER: &[(&str, &str)] = &[
     (
         ".github/workflows/comparators.yml",
         "a measurement of the comparators against their own tools, by hand and weekly: a finding about an arm, not about a change",
+    ),
+    (
+        ".github/workflows/pair.yml",
+        "the suite at a head paired against the suite at a base for a tenth, by hand: hours of alternated builds, a verdict a person reads",
     ),
     (
         ".github/workflows/ooc-hosted.yml",
