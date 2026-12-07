@@ -299,6 +299,14 @@ fn holds_a_prefix_but(
         Err(e) => return Err(format!("open: {e}")),
     };
     let got: Vec<Vec<Vec<u8>>> = (0..37).map(|k| read_vec(&db, &key(k))).collect();
+    if db.ord_rebuilt() > 0 {
+        let at = LAID.with(|l| l.get());
+        ORD_REBUILT.with(|c| {
+            let mut v = c.get();
+            v[at] += 1;
+            c.set(v);
+        });
+    }
     for k in at_least..=at_most {
         let mut want: Vec<Vec<Vec<u8>>> = vec![Vec::new(); 37];
         for i in (0..k * 3).filter(|i| !refused.contains(&(i / 3))) {
@@ -335,6 +343,11 @@ fn holds_a_prefix_but(
 }
 
 thread_local! {
+    /// The reopens of this thread whose open rebuilt an ordered index
+    /// (`Db::ord_rebuilt`), by how the cut was laid: dropped, then torn.
+    static ORD_REBUILT: std::cell::Cell<[u64; 2]> = const { std::cell::Cell::new([0; 2]) };
+    /// How the cut being read was laid, an index into `ORD_REBUILT`.
+    static LAID: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// The names of runs' files the cuts of this thread laid without.
     static LOST_RUNS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
@@ -385,6 +398,7 @@ fn every_step_but(
             let (acked, done) = history(&d, &opts, &s, n);
             let cut = s.cut_step();
             let trail = s.trail();
+            LAID.with(|l| l.set(usize::from(mode != Mode::Drop)));
             let lost = s.restore(mode);
             LOST_RUNS.with(|c| {
                 c.set(c.get() + lost.iter().filter(|n| n.starts_with("direct-")).count() as u64)
@@ -473,7 +487,16 @@ fn held() -> Options {
 
 #[test]
 fn every_step_under_always_reopens_to_what_returned() {
+    let at = ORD_REBUILT.with(|c| c.get());
     every_step("cut-always", base(), 24, 2);
+    // An ordered index is renamed unsynced (`Options::ord_durable` off):
+    // reopens whose open rebuilt one, from a cut dropped and from one torn
+    // by sector, are among those that answered right.
+    let now = ORD_REBUILT.with(|c| c.get());
+    assert!(
+        now[0] > at[0] && now[1] > at[1],
+        "premise: an index rebuilt after a dropped cut and after a torn one: {at:?} to {now:?}"
+    );
 }
 
 #[test]
@@ -976,6 +999,7 @@ fn every_failed_beside(
             if !wrong.is_empty() {
                 fails.push(format!("{name}, failure {k}: {wrong:?}"));
             }
+            LAID.with(|l| l.set(usize::from(mode != Mode::Drop)));
             s.restore(mode);
             if let Err(e) = holds_a_prefix_but(&d, &opts, acked, done, &refused) {
                 fails.push(format!(
