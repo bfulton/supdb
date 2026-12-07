@@ -213,16 +213,20 @@ impl ZFilter {
     }
 
     /// Whether the filter says `key` is not in the partition: never where
-    /// there is no filter. `kh` is the key's filter hash where the caller
-    /// has it (`BlockedBloom::hash`).
-    #[inline]
-    fn holds_not(&self, key: &[u8], kh: Option<u64>) -> bool {
+    /// there is no filter. `kh` is the key's filter hash where `hashed`
+    /// says the caller has it (`BlockedBloom::hash`).
+    #[inline(always)]
+    fn holds_not(&self, key: &[u8], hashed: bool, kh: u64) -> bool {
         let fin = super::BlockedBloom::finalize;
         match self {
-            ZFilter::Seeded(f, s) => !f.maybe_contains_hash(kh.unwrap_or_else(|| fin(s.hash(key)))),
-            ZFilter::Fnv(f) => {
-                !f.maybe_contains_hash(kh.unwrap_or_else(|| fin(crate::flatindex::key_hash(key))))
+            ZFilter::Seeded(f, s) => {
+                !f.maybe_contains_hash(if hashed { kh } else { fin(s.hash(key)) })
             }
+            ZFilter::Fnv(f) => !f.maybe_contains_hash(if hashed {
+                kh
+            } else {
+                fin(crate::flatindex::key_hash(key))
+            }),
             ZFilter::None => false,
         }
     }
@@ -4630,7 +4634,7 @@ impl ZFile {
         // A key the filter does not hold is not in the partition: answered
         // from the heap, no page touched. Asked ahead, the fence is searched
         // first and the filter after it, the same answers in another order.
-        let filtered_out = || filter.holds_not(key, hashed.then_some(kh));
+        let filtered_out = || filter.holds_not(key, hashed, kh);
         if !ahead && filtered_out() {
             return Locate::Absent { decoded: false };
         }
