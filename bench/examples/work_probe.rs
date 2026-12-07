@@ -57,6 +57,16 @@ fn small() -> Options {
     }
 }
 
+/// The engine's sizes but its partitions', a megabyte: a load that is one
+/// seal, flushed, is cut by the first partitioning at its landing, and the
+/// same partitions come of it in every run.
+fn cut() -> Options {
+    Options {
+        partition_bytes: Some(1 << 20),
+        ..Options::default()
+    }
+}
+
 fn main() {
     let n: u64 = std::env::args()
         .nth(1)
@@ -75,13 +85,7 @@ fn main() {
     // every run.
     let opts = match std::env::args().nth(2).as_deref() {
         Some("whole") => Options::default(),
-        // The engine's sizes but its partitions', a megabyte: the whole
-        // load is one seal, cut by the first partitioning at its landing,
-        // and the same partitions come of it in every run.
-        Some("cut") => Options {
-            partition_bytes: Some(1 << 20),
-            ..Options::default()
-        },
+        Some("cut") => cut(),
         _ => small(),
     };
     let shape = std::env::args().nth(3);
@@ -91,7 +95,9 @@ fn main() {
     let beside_dir = dir.with_extension("beside");
     let _beside = (shape.as_deref() == Some("beside")).then(|| {
         let _ = std::fs::remove_dir_all(&beside_dir);
-        let mut b = Db::create(&beside_dir, small()).expect("create beside");
+        // Cut whole at its first partitioning (`cut`), so that its
+        // partitions, and the work that made them, are the same each run.
+        let mut b = Db::create(&beside_dir, cut()).expect("create beside");
         let value = [b'b'; 100];
         let m = 30_000u64;
         for i in 0..m {
@@ -102,15 +108,19 @@ fn main() {
         }
         b.commit().expect("commit beside");
         b.sync().expect("sync beside");
+        b.flush().expect("flush beside");
         b.settle().expect("settle beside");
-        // The premise, read off the directory as any release lays it out:
-        // a partition there under the short form a name past a
-        // directory's length is given (`vault::fitted`).
+        // What the round is made beside, read off the directory as any
+        // release lays it out: the partitions there under the short form
+        // a name past a directory's length is given (`vault::fitted`).
+        // Printed and not held: a release from before such fences cuts
+        // none, and `cost` counts the head against it.
         let fitted = std::fs::read_dir(&beside_dir)
             .expect("the store beside")
             .flatten()
-            .any(|e| e.file_name().to_string_lossy().contains("-="));
-        assert!(fitted, "the store beside is cut: its names carry long fences");
+            .filter(|e| e.file_name().to_string_lossy().contains("-="))
+            .count();
+        eprintln!("work_probe: the store beside holds {fitted} names past a directory's length");
         b
     });
     let sink = round(&dir, opts, n, long);

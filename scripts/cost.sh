@@ -95,7 +95,7 @@ if [ -n "${COST_TARGET:-}${COST_BASE_TARGET:-}${COST_HEAD_TARGET:-}" ]; then
     echo "cost: COST_TARGET, COST_BASE_TARGET and COST_HEAD_TARGET are gone: both sides build in $T, at a fixed path, since a target's path is in the binaries; nothing built"
     exit 2
 fi
-PROBES=${*:-read read_z read_s scan scan_long scan_z scan_long_z scan_s scan_long_s load_durable load_buffered commit_durable commit_buffered work work_long work_beside merge land seal scan_at shared_read shared_read_mixed shared_update shared_update_mixed shared_rmw shared_rmw_resized shared_rmw_appended}
+PROBES=${*:-read read_z read_s scan scan_long scan_z scan_long_z scan_s scan_long_s load_durable load_buffered commit_durable commit_buffered work merge land seal scan_at shared_read shared_read_mixed shared_update shared_update_mixed shared_rmw shared_rmw_resized shared_rmw_appended}
 WHOLE=0
 [ $# -ne 0 ] || WHOLE=1
 GET='<supdb_bench::engines::Supdb as supdb_bench::engines::Engine>::get'
@@ -117,16 +117,21 @@ probe() { # name -> "ops|toggle|binary|args"; the toggle one argument, spaces an
     commit_durable) echo "100000|$WB|load_only|supdb 100000 1" ;;
     commit_buffered) echo "100000|$WB|load_only|supdb-ingest 100000 1" ;;
     work) echo "300000||work_probe|100000 whole" ;;
-    # The point reads and counts of a settled store of keys behind a
-    # namespace of forty-eight bytes, cut into partitions whose names are
-    # past what a directory takes (`work_probe::reads`); and the suite's
-    # round on the writer's thread with a store of such keys opened beside
-    # it first, so that every call through the door is made in a process
-    # that has met a long name (`vault::LONG_NAMES`, `work_probe::round`).
-    # Each under a toggle, since what the store's own threads do around a
-    # merge follows the clock; and the long keys' store is cut whole at its
-    # first partitioning (`cut`), since at the small sizes the merges cut
-    # it into a count of partitions of their own each run (26 and 28).
+    # Two probes of keys behind a namespace of forty-eight bytes, whose
+    # partitions' names carry fences past what a directory takes: the point
+    # reads and counts of a settled store of them (`work_probe::reads`),
+    # and the suite's round on the writer's thread with a store of them
+    # opened beside it first, so that every call through the door is made
+    # in a process that has met a long name (`vault::LONG_NAMES`,
+    # `work_probe::round`). Each store of long keys is cut whole at its
+    # first partitioning (`cut`), and each probe counts under a toggle,
+    # since what the store's threads do around them follows the clock: of
+    # the whole process, two counts of one build read 12 instructions an
+    # operation apart. Named, never in the default set: a base from before
+    # fences past sixteen bytes (#79) holds such keys in one partition and
+    # makes no such names, so a count against it prices that change and
+    # not the one counted, and they are counted against a base that cuts
+    # such keys (`sh scripts/cost.sh a54478a work_long work_beside`).
     work_long) echo "150000|work_probe::reads|work_probe|100000 cut long" ;;
     work_beside) echo "300000|work_probe::round|work_probe|100000 whole beside" ;;
     merge) echo "200000||merge_walk|100000 4 1" ;;
