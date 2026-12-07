@@ -388,3 +388,14 @@ scan_at_probe::scans
 # +0.00, and 5062ab6b with BigVec's impl put back to the base's +4.0.
 ~seal: seal_probe::seal 4.002
 ~seal: alloc::raw_vec::RawVecInner::reserve::do_reserve_and_handle 0.004
+# A handle's write on the mixed shared probe, +0.449 an op at 59ed842e
+# against 80ca119, with the lean overwrite's source unchanged. Bisected:
+# +0.779 from 280c6df (the shared insert's room before its claim), +0.448
+# once e4f7002e answered a refusal through the Full arm. Read by
+# instruction (callgrind --dump-instr=yes, shared_copy::updates at both
+# sides): the head inlines the record lock's acquire (`lock cmpxchg`) and
+# three per-handle counters where the base called out, its frame 0x30
+# larger and its locals moved between registers; no line of the lean path
+# changed, and no source shape there reaches it -- the insert path's
+# growth under fat LTO's one codegen unit.
+~shared_update_mixed: supdb::db::Reader::write_shared 0.449
