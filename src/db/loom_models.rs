@@ -28,7 +28,7 @@ use super::{
 use crate::sync::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64};
 use loom::cell::UnsafeCell;
 use loom::sync::Arc;
-use std::sync::atomic::Ordering::{Acquire, Relaxed};
+use std::sync::atomic::Ordering::{Acquire, Relaxed, SeqCst};
 
 /// What readers follow: a payload whose cell is 1 while it stands and 0
 /// once a sweep has freed it.
@@ -81,6 +81,9 @@ struct World {
     /// Dropped before the payloads its items free (`World`'s drop).
     retired: std::mem::ManuallyDrop<RetireList<Gone>>,
     made: std::sync::Mutex<Vec<usize>>,
+    /// Each slot's snapshot flag (`WriteCount`'s), for the quiet sweep's
+    /// look at the pins.
+    snapshots: Vec<AtomicBool>,
     log: std::sync::Mutex<Vec<String>>,
 }
 
@@ -92,6 +95,7 @@ impl World {
             state: AtomicPtr::new(first),
             retired: std::mem::ManuallyDrop::new(RetireList::new()),
             made: std::sync::Mutex::new(vec![first as usize]),
+            snapshots: (0..slots).map(|_| AtomicBool::new(false)).collect(),
             log: std::sync::Mutex::new(Vec::new()),
         })
     }
@@ -181,11 +185,30 @@ impl World {
     fn quiet(&self) {
         loop {
             let lists: [&dyn QuietList; 1] = [&*self.retired];
-            match sweep_quiet_lists(&self.readers, &lists, |_| false, || {}) {
+            let snapshot = |i: usize| self.snapshots[i].load(SeqCst);
+            match sweep_quiet_lists(&self.readers, &lists, snapshot, || {}) {
                 QuietEnd::Nothing | QuietEnd::Sleep => return,
                 QuietEnd::Floor => crate::sync::spin_loop(),
                 QuietEnd::NoBarrier => panic!("the model has its barrier"),
             }
+        }
+    }
+
+    /// A handle's snapshot and its release (`Reader::snapshot`,
+    /// `Reader::release`): pinned and flagged, the state read; then the
+    /// flag down, the unpin, and the gate with its sweep, each step one a
+    /// barrier does not land inside.
+    fn snapshot_read(&self, slot: usize) {
+        self.readers.pin(slot);
+        self.snapshots[slot].store(true, SeqCst);
+        read(self.state.load(Acquire));
+        self.snapshots[slot].store(false, SeqCst);
+        let step = self.readers.landing.hold(slot);
+        self.readers.unpin(slot);
+        drop(step);
+        let _step = self.readers.landing.hold(slot);
+        if self.retired.len() > 0 {
+            self.retired.sweep(|low| self.readers.oldest_for(low));
         }
     }
 
@@ -300,6 +323,25 @@ fn a_handles_read_ending_beside_a_quiet_sweep_leaves_nothing_behind() {
         let (rs, ws) = (w.claim(), w.claim());
         let r = w.clone();
         let reader = loom::thread::spawn(move || r.handle_read(rs));
+        w.publish(ws);
+        w.quiet();
+        reader.join().unwrap();
+        w.settled(1);
+    });
+}
+
+/// A snapshot's release beside the thread going quiet: the quiet sweep
+/// past the barrier finds the snapshot's pin holding what a publish
+/// retired, and sleeps, its release being the holder's own sweep; the
+/// release's gate, read past its unpin, sees what waits wherever the
+/// barrier landed, and frees it. Nothing is left once both have ended.
+#[test]
+fn a_snapshots_release_beside_a_quiet_sweep_leaves_nothing_behind() {
+    model(3, || {
+        let w = World::new(2);
+        let (rs, ws) = (w.claim(), w.claim());
+        let r = w.clone();
+        let reader = loom::thread::spawn(move || r.snapshot_read(rs));
         w.publish(ws);
         w.quiet();
         reader.join().unwrap();
