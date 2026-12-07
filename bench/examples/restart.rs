@@ -14,7 +14,6 @@
 //! device reads over it, the first thousand uniform point reads' wall,
 //! and a pass of SIZE/10 uniform point reads and of SIZE/1000 scans of a
 //! hundred entries after them, each with the device bytes it read.
-use std::os::unix::io::AsRawFd as _;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 use supdb_bench::engines::{self, Batch};
@@ -32,18 +31,28 @@ fn files(dir: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
-/// Every file under `dir` synced and dropped from the page cache.
+/// Every file under `dir` synced and dropped from the page cache; synced
+/// alone off Linux, where a round is as warm as the cache leaves it.
 fn drop_cache(dir: &Path) {
     let mut fs = Vec::new();
     files(dir, &mut fs);
     for p in fs {
         if let Ok(f) = std::fs::File::open(&p) {
             let _ = f.sync_all();
-            // SAFETY: advice over a file this process holds open.
-            unsafe { libc::posix_fadvise(f.as_raw_fd(), 0, 0, libc::POSIX_FADV_DONTNEED) };
+            dont_need(&f);
         }
     }
 }
+
+#[cfg(target_os = "linux")]
+fn dont_need(f: &std::fs::File) {
+    use std::os::unix::io::AsRawFd as _;
+    // SAFETY: advice over a file this process holds open.
+    unsafe { libc::posix_fadvise(f.as_raw_fd(), 0, 0, libc::POSIX_FADV_DONTNEED) };
+}
+
+#[cfg(not(target_os = "linux"))]
+fn dont_need(_: &std::fs::File) {}
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
