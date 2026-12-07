@@ -14384,7 +14384,7 @@ fn a_writer_whose_helper_cannot_open_its_file_writes_without_one() {
             "marked {marked}: the writer asks for the helper's open once, and goes on without one"
         );
         // The open verifies the key section's checksum row.
-        let blob = supdb::Blob::open(supdb::bytes::MmapBytes::open(&path).unwrap())
+        let blob = supdb::Blob::open(unsafe { supdb::bytes::MmapBytes::open(&path) }.unwrap())
             .unwrap_or_else(|e| panic!("marked {marked}: the segment opens whole: {e}"));
         assert_eq!(blob.count(&hkey(0)).unwrap(), 1);
         assert_eq!(blob.count(&hkey(2999)).unwrap(), 1);

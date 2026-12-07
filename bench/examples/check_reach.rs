@@ -25,7 +25,7 @@ fn census(dir: &Path) -> (usize, usize, usize, usize) {
         let name = e.file_name().to_string_lossy().into_owned();
         tables += usize::from(name.ends_with(".sst"));
         if name.ends_with(".sup") {
-            let b = Blob::open(MmapBytes::open(&e.path()).unwrap()).unwrap();
+            let b = Blob::open(unsafe { MmapBytes::open(&e.path()) }.unwrap()).unwrap();
             segs += 1;
             keys += b.keys();
             blocks += b.blocks();

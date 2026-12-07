@@ -5438,10 +5438,10 @@ pub(crate) fn map_clear(path: impl AsRef<Path>) -> Result<MmapBytes> {
     let path = path.as_ref();
     match behind(path) {
         Behind::Fitted(p) => map_clear(p),
-        Behind::Plain => MmapBytes::open(path),
+        Behind::Plain => MmapBytes::open_store(path),
         Behind::One(o, name) => match o.map(&name) {
             Some(m) => m,
-            None => MmapBytes::open(path),
+            None => MmapBytes::open_store(path),
         },
         Behind::Vault(..) => Err(Error::new(
             ErrorKind::NotFound,
@@ -5458,12 +5458,12 @@ pub(crate) fn map(path: impl AsRef<Path>) -> Result<MmapBytes> {
     let path = path.as_ref();
     match behind(path) {
         Behind::Fitted(p) => round(&p, |p| map(p)),
-        Behind::Plain => MmapBytes::open(path),
-        Behind::Vault(v, name) if passes(&name) => MmapBytes::open(&v.real.join(name)),
+        Behind::Plain => MmapBytes::open_store(path),
+        Behind::Vault(v, name) if passes(&name) => MmapBytes::open_store(&v.real.join(name)),
         Behind::Vault(v, name) => Ok(MmapBytes::paged(v.page_of(&name)?)),
         Behind::One(o, name) => match o.map(&name) {
             Some(m) => m,
-            None => MmapBytes::open(path),
+            None => MmapBytes::open_store(path),
         },
     }
 }

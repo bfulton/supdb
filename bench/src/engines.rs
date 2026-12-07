@@ -8235,14 +8235,14 @@ impl Engine for Segment {
         let plain = self.plain.clone();
         w.finish(1).map_err(e)?;
         if self.envelope == Envelope::None {
-            let src = supdb::MmapBytes::open(&plain).map_err(e)?;
+            let src = unsafe { supdb::MmapBytes::open(&plain) }.map_err(e)?;
             let blob = Box::new(supdb::Blob::open(src).map_err(e)?);
             self.blob = Some(SegBlob::Plain(blob).into());
             return Ok(());
         }
         let stored = self.dir.join("segment.sup.enc");
         {
-            let src = supdb::MmapBytes::open(&plain).map_err(e)?;
+            let src = unsafe { supdb::MmapBytes::open(&plain) }.map_err(e)?;
             let mut out = std::fs::File::create(&stored).map_err(e)?;
             supdb::crypt::encrypt(&src, &mut out, &Gcm::new(), &Default::default()).map_err(e)?;
             out.sync_all().map_err(e)?;
@@ -8252,7 +8252,7 @@ impl Engine for Segment {
         if self.envelope == Envelope::Bounded {
             opts.keep_bytes = 0;
         }
-        let src = supdb::MmapBytes::open(&stored).map_err(e)?;
+        let src = unsafe { supdb::MmapBytes::open(&stored) }.map_err(e)?;
         let src = supdb::crypt::Encrypted::open_with(src, Gcm::new(), &opts).map_err(e)?;
         let blob = Box::new(supdb::Blob::open(src).map_err(e)?);
         self.blob = Some(SegBlob::Enc(blob).into());
