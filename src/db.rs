@@ -23955,15 +23955,15 @@ pub struct WakeCounts {
 /// no deadline, and what woke them.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct IdleWakes {
-    /// Turns of the segment work's loop.
-    pub turns: u64,
+    /// Times the segment work's loop came out of a sleep (`Maint::awake`):
+    /// a store at rest counts none.
+    pub wakes: u64,
     /// Its sleeps with no deadline (`Maint::fall_asleep`), and those with only a
     /// deadline that is the clock's own work.
     pub sleeps: u64,
     pub clock_sleeps: u64,
-    /// The reads that woke it from one, and the scans.
+    /// The reads that woke it from one.
     pub read_wakes: u64,
-    pub scan_wakes: u64,
     /// The upkeep thread's parks, its sleeps with no deadline, and the
     /// commits that woke it from one.
     pub upkeep_parks: u64,
@@ -23982,11 +23982,10 @@ struct IdleFlag(std::sync::atomic::AtomicBool);
 #[derive(Default)]
 #[repr(align(128))]
 struct IdleCounts {
-    turns: AtomicU64,
+    wakes: AtomicU64,
     sleeps: AtomicU64,
     clock_sleeps: AtomicU64,
     read_wakes: AtomicU64,
-    scan_wakes: AtomicU64,
 }
 
 impl IdleCounts {
@@ -23997,11 +23996,10 @@ impl IdleCounts {
     fn get(&self, lend: &Lend) -> IdleWakes {
         let g = |a: &AtomicU64| a.load(AtomicOrdering::Relaxed);
         IdleWakes {
-            turns: g(&self.turns),
+            wakes: g(&self.wakes),
             sleeps: g(&self.sleeps),
             clock_sleeps: g(&self.clock_sleeps),
             read_wakes: g(&self.read_wakes),
-            scan_wakes: g(&self.scan_wakes),
             upkeep_parks: g(&lend.parks),
             upkeep_sleeps: g(&lend.sleeps),
             upkeep_wakes: g(&lend.wakes),
@@ -31451,7 +31449,7 @@ impl Reader {
     #[inline(never)]
     fn zcensus_begin_slow(&self, scan: bool) {
         if self.shared.idle_asleep.0.load(AtomicOrdering::Relaxed) {
-            self.wake_idle_work(false);
+            self.wake_idle_work();
         }
         let gate = self.shared.zgate.load();
         // The writer's reads are counted while the controller decides, under
@@ -31518,13 +31516,12 @@ impl Reader {
     /// The segment work woken from its sleep with no deadline
     /// (`Maint::fall_asleep`) by a read under the census, which found the raw
     /// gate's mark of it (`ZGate::sleep`) or reads the slow half under any
-    /// other gate, or by a scan the seals count (`count_scan_life`): the
-    /// one that takes the flag down unparks the thread, so that the
-    /// controller's steps and the idle looks follow the reads again; the
-    /// reads after it find the raw gate and pay nothing.
+    /// other gate: the one that takes the flag down unparks the thread, so
+    /// that the controller's steps follow the reads again; the reads after
+    /// it find the raw gate and pay nothing.
     #[cold]
     #[inline(never)]
-    fn wake_idle_work(&self, scan: bool) {
+    fn wake_idle_work(&self) {
         if self
             .shared
             .idle_asleep
@@ -31532,57 +31529,9 @@ impl Reader {
             .swap(false, AtomicOrdering::SeqCst)
         {
             self.shared.zgate.wake();
-            IdleCounts::add(if scan {
-                &self.shared.idle.scan_wakes
-            } else {
-                &self.shared.idle.read_wakes
-            });
+            IdleCounts::add(&self.shared.idle.read_wakes);
             if let Some(t) = self.shared.maint_thread.get() {
                 t.unpark();
-            }
-        }
-    }
-
-    /// A scan counted in the store's scan life (`Shared::scans_life`, or
-    /// `scans_merged` where `merged`), which the segment work's idle plan
-    /// reads (`Maint::idle_plan`): where the work sleeps, the scan wakes
-    /// it. The count and the flag are each side's write and then read of
-    /// the other's, the store-buffering shape, so both are sequentially
-    /// consistent, as the sleep's are (`Maint::fall_asleep`): the count's add is
-    /// the locked add it was, and the load a plain one, on x86.
-    ///
-    /// A handle's scans alone ask, once a commit as they count: the
-    /// writer counts every scan of its own, and a question there was two
-    /// instructions a scan by `cost`. A writer's scan with the work asleep
-    /// is left to the work's own deadline where a scan is what it waits
-    /// for (`Maint::clock_due`).
-    #[inline]
-    fn count_scan_life(&self, merged: bool) {
-        let c = if merged {
-            &self.shared.scans_merged
-        } else {
-            &self.shared.scans_life
-        };
-        c.fetch_add(1, AtomicOrdering::SeqCst);
-        if self.shared.idle_asleep.0.load(AtomicOrdering::SeqCst) {
-            self.wake_idle_work(true);
-        }
-    }
-
-    /// The scan said to the regimes that follow scans (`signal_scan`,
-    /// `scan_blocks`): the state's count, the store's life, and a counted
-    /// handle's own; the writer's at every scan, a handle's once a commit.
-    #[inline(always)]
-    fn signal_counts(&self, st: &State) {
-        let now = (st.gen, self.mem().committed_log());
-        if self.slot.is_none() {
-            st.scans.fetch_add(1, AtomicOrdering::Relaxed);
-            self.shared.scans_life.fetch_add(1, AtomicOrdering::SeqCst);
-        } else if self.signalled.replace(now) != now {
-            st.scans.fetch_add(1, AtomicOrdering::Relaxed);
-            self.count_scan_life(false);
-            if self.counted {
-                st.reader_scans.fetch_add(1, AtomicOrdering::Relaxed);
             }
         }
     }
@@ -37208,7 +37157,14 @@ impl Reader {
             return;
         }
         let st = self.state();
-        self.signal_counts(st);
+        let now = (st.gen, self.mem().committed_log());
+        if self.slot.is_none() || self.signalled.replace(now) != now {
+            st.scans.fetch_add(1, AtomicOrdering::Relaxed);
+            self.shared.scans_life.fetch_add(1, AtomicOrdering::Relaxed);
+            if self.counted {
+                st.reader_scans.fetch_add(1, AtomicOrdering::Relaxed);
+            }
+        }
     }
 
     fn note_merged_scan(&self) {
@@ -37217,11 +37173,10 @@ impl Reader {
             if self.signalled.replace(now) == now {
                 return;
             }
-            return self.count_scan_life(true);
         }
         self.shared
             .scans_merged
-            .fetch_add(1, AtomicOrdering::SeqCst);
+            .fetch_add(1, AtomicOrdering::Relaxed);
     }
 
     /// `count_built`, with the kind of the form built kept for the counts
@@ -40736,7 +40691,15 @@ impl Reader {
         // read -- so four handles scanning do not bump one line a
         // thousand times a millisecond.
         if self.opts.commit_forms {
-            self.signal_counts(st);
+            let now = (st.gen, self.mem().committed_log());
+            let signal = self.slot.is_none() || self.signalled.replace(now) != now;
+            if signal {
+                st.scans.fetch_add(1, AtomicOrdering::Relaxed);
+                self.shared.scans_life.fetch_add(1, AtomicOrdering::Relaxed);
+                if self.counted {
+                    st.reader_scans.fetch_add(1, AtomicOrdering::Relaxed);
+                }
+            }
         }
         let canonical = self.opts.commit_forms
             && self
@@ -54779,6 +54742,9 @@ const UPKEEP_POLL_MAX: std::time::Duration = std::time::Duration::from_millis(20
 /// `Options::upkeep_alert_poll_us`.
 const UPKEEP_ALERT: std::time::Duration = std::time::Duration::from_millis(100);
 const UPKEEP_WAKE_WRITES: usize = 256;
+/// How long the upkeep thread finds nothing lent to file before it sleeps
+/// until a lend or a post wakes it (`LEND_ASLEEP`).
+const UPKEEP_IDLE_AFTER: std::time::Duration = std::time::Duration::from_secs(1);
 
 /// The share of a partition's pages, in percent, the page cache holds for
 /// the builder ahead to build its blocks out of core
@@ -55394,7 +55360,7 @@ impl Reader {
                     UPKEEP_POLL_MAX
                 };
                 lend.parks.fetch_add(1, AtomicOrdering::Relaxed);
-                // Past `IDLE_AFTER` with nothing lent to file, at the
+                // Past `UPKEEP_IDLE_AFTER` with nothing lent to file, at the
                 // back-off's top and not alert: asleep until a lend or a
                 // post wakes it (`LEND_ASLEEP`), where it woke fifty times a
                 // second for the life of a store at rest. The bit is set
@@ -55402,7 +55368,7 @@ impl Reader {
                 let mut asleep = false;
                 if cap == UPKEEP_POLL_MAX
                     && idle == UPKEEP_POLL_MAX
-                    && last_pass.elapsed() >= IDLE_AFTER
+                    && last_pass.elapsed() >= UPKEEP_IDLE_AFTER
                 {
                     let s = lend.state.load(AtomicOrdering::Acquire);
                     asleep = s & (LEND_POSTED | LEND_BUSY | LEND_WANT | LEND_ASLEEP) == 0
@@ -59320,27 +59286,23 @@ enum MaintAsk {
     Checkpoint(PathBuf),
 }
 
-/// How long the segment work's thread sleeps between turns while anything
-/// is in flight or owed, or was in the last `IDLE_AFTER` (`Maint::rest`),
-/// and how long the writer sleeps between looks while it waits for a
-/// landing. Both are woken early -- the thread by a job, a seal's or a
-/// merge's end, the writer by whatever changes what it waits on
-/// (`Wakers`) -- and the timeouts are the floor under a missed wake. A
-/// store at rest sleeps with no timeout (`Maint::fall_asleep`).
+/// How long the segment work's thread sleeps between turns, and how long
+/// the writer sleeps between looks while it waits for a landing. Both are
+/// woken early -- the thread by a job, a seal's or a merge's end, the
+/// writer by whatever changes what it waits on (`Wakers`) -- and the
+/// timeouts are the floor under a missed wake. A store at rest sleeps with
+/// no timeout (`Maint::second_look`).
 const MAINT_POLL: std::time::Duration = std::time::Duration::from_millis(10);
-
-/// How long the segment work's loop finds nothing in flight and nothing
-/// owed before it sleeps until woken (`Maint::rest`): long enough that a
-/// store under reads wakes it about once a period, through the read that
-/// finds it asleep, and not once a read.
-const IDLE_AFTER: std::time::Duration = std::time::Duration::from_secs(1);
 
 /// The segment work's sleep with no deadline (`Maint::fall_asleep`), as a
 /// timeout: one call for both of its sleeps.
 const IDLE_FOREVER: std::time::Duration = std::time::Duration::from_secs(1 << 40);
 
-/// How often the segment work looks at whether the store is short of
-/// memory (`Maint::short_look`).
+/// How often the segment work looks at itself (`Maint::second_look`): at
+/// whether the store is short of memory (`Maint::short_look`), and at
+/// whether it is at rest, which two looks in a row must find before it
+/// sleeps, so that a store under reads wakes it about once a period,
+/// through the read that finds it asleep, and not once a read.
 const SHORT_LOOK_PERIOD: std::time::Duration = std::time::Duration::from_secs(1);
 
 /// Who `Shared::slot_watching` tells of a slot's fdatasync
@@ -59968,10 +59930,9 @@ struct Maint {
     /// When the store's shortness of memory was last looked at
     /// (`Maint::short_look`).
     short_last: Option<std::time::Instant>,
-    /// Since when every turn of the loop has found nothing in flight and
-    /// nothing owed (`Maint::idle_now`), for the sleep with no deadline
-    /// (`Maint::rest`).
-    quiet_since: std::time::Instant,
+    /// How many of the loop's looks at itself in a row have found nothing
+    /// in flight and nothing owed (`Maint::second_look`).
+    quiet_looks: u32,
     /// When the last build was collected, for the trace's gap between one
     /// build and the next (`SUPDB_ZPAGES_TRACE`).
     z_last_collect: Option<std::time::Instant>,
@@ -60283,10 +60244,10 @@ impl Maint {
             self.shape_if_read(false);
             self.z_step();
             self.one_look(false);
-            self.short_look();
+            self.second_look();
             self.sweep_spares();
             self.run_spare_look();
-            self.rest();
+            std::thread::park_timeout(self.poll_floor());
         }
         self.sweep_spares();
         // Closing: whatever was handed over and not landed is joined, as
@@ -60531,32 +60492,48 @@ impl Maint {
         }
     }
 
-    /// The loop's rest after a turn: the poll's floor while anything is in
-    /// flight or owed, and for `IDLE_AFTER` past the last look that found
-    /// any; past that, asleep until woken (`fall_asleep`). A store at rest woke
-    /// its thread a hundred times a second for the life of the store.
-    fn rest(&mut self) {
-        IdleCounts::add(&self.shared.idle.turns);
-        // The look at whether anything is owed is made once an
-        // `IDLE_AFTER` at most, where it was every turn of a busy store's
-        // loop: twelve thousand instructions over the loads by `cost`. A
-        // look that finds the store busy puts the next one off by as much.
-        let mut asleep = false;
-        let wait = if self.quiet_since.elapsed() < IDLE_AFTER {
-            Some(self.poll_floor())
-        } else if !self.idle_now() {
-            self.quiet_since = std::time::Instant::now();
-            Some(self.poll_floor())
-        } else {
-            asleep = true;
-            self.fall_asleep()
-        };
+    /// The loop's look at itself, once a second, in the turn the look at
+    /// whether the store is short of memory is made (`short_look`), and on
+    /// that look's clock, so that a turn pays nothing for it that it did
+    /// not pay: where nothing is in flight or owed at this look and was
+    /// not at the last, asleep until woken (`fall_asleep`). A store at
+    /// rest woke its thread a hundred times a second for the life of the
+    /// store, and a look at every turn of a busy store's loop cost the
+    /// loads twelve thousand instructions by `cost`.
+    #[inline]
+    fn second_look(&mut self) {
+        let now = std::time::Instant::now();
+        if self
+            .short_last
+            .is_some_and(|t| now.duration_since(t) < SHORT_LOOK_PERIOD)
+        {
+            return;
+        }
+        self.second_look_due(now);
+    }
+
+    /// `second_look` past its clock, out of line: once a second, so the
+    /// loop it is a turn of keeps the shape it had.
+    #[cold]
+    #[inline(never)]
+    fn second_look_due(&mut self, now: std::time::Instant) {
+        self.short_last = Some(now);
+        if self.opts.forms_fit_when_short {
+            self.short_look();
+        }
+        if !self.idle_now() {
+            self.quiet_looks = 0;
+            return;
+        }
+        self.quiet_looks += 1;
+        if self.quiet_looks < 2 {
+            return;
+        }
+        let wait = self.fall_asleep();
         if let Some(d) = wait {
             std::thread::park_timeout(d);
         }
-        if asleep {
-            self.awake(wait.is_none());
-        }
+        self.awake(wait.is_none());
     }
 
     /// Whether nothing is in flight and nothing is owed: no seal, merge,
@@ -60643,21 +60620,22 @@ impl Maint {
     }
 
     /// Asleep with no deadline, or with only the clock's own work's
-    /// (`clock_due`), at the loop's park (`rest`): the flag raised and, under the controller, the raw
+    /// (`clock_due`): the flag raised and, under the controller, the raw
     /// gate marked (`ZGate::sleep`), so that the first read under the
-    /// census, or a scan the idle plan reads (`Reader::count_scan_life`),
-    /// wakes the thread; a job, a landing's thread, a read that asks for
-    /// the store's shaping, the close and a crash unpark it as they did.
-    /// The flag's store and the scan count's read after it are this side
-    /// of the store-buffering shape (`Reader::count_scan_life`): both
-    /// sequentially consistent, so that a scan counted before the flag
-    /// rose is read here, and one after finds it raised.
-    ///
-    /// The sleep's length, for the loop's one park (`rest`): the clock's
-    /// deadline, or none past any store's life; and none at all where a
-    /// scan came between the turn's look and the flag, and the loop turns
-    /// at once.
+    /// census wakes the thread; a job, a landing's thread, a read that
+    /// asks for the store's shaping, a test's seam, the close and a crash
+    /// unpark it as they did. The sleep's length, for `second_look`'s
+    /// park: the clock's deadline, or one past any store's life; none
+    /// where the idle plan has a scan it has not looked at, which the
+    /// loop takes at its next turn.
     fn fall_asleep(&mut self) -> Option<std::time::Duration> {
+        if self.opts.merge_plan_idle
+            && self.opts.merge_chains
+            && self.opts.compact
+            && self.scan_life() != self.idle_life
+        {
+            return None;
+        }
         let clock = self.clock_due();
         self.shared
             .idle_asleep
@@ -60665,13 +60643,6 @@ impl Maint {
             .store(true, AtomicOrdering::SeqCst);
         if self.z_auto {
             self.shared.zgate.sleep();
-        }
-        let missed = self.opts.merge_plan_idle
-            && self.opts.merge_chains
-            && self.opts.compact
-            && self.scan_life() != self.idle_life;
-        if missed {
-            return None;
         }
         IdleCounts::add(if clock.is_some() {
             &self.shared.idle.clock_sleeps
@@ -60682,19 +60653,25 @@ impl Maint {
     }
 
     /// After a sleep (`fall_asleep`), whatever woke it: the flag down and
-    /// the gate's mark off. A read or a scan that took the flag down
-    /// itself means reads are about, and the loop polls for `IDLE_AFTER`
-    /// again before it sleeps, as it does where the sleep was `missed`; a
-    /// wake of the clock's leaves it to sleep at the next quiet turn.
+    /// the gate's mark off. A read that took the flag down itself means
+    /// reads are about, and the loop looks twice more before it sleeps
+    /// again, as it does where it did not sleep at all; a wake of the
+    /// clock's, a job's or a landing's leaves it to sleep at the next
+    /// look that finds it at rest.
     fn awake(&mut self, missed: bool) {
+        if missed {
+            self.quiet_looks = 0;
+            return;
+        }
         let mine = self
             .shared
             .idle_asleep
             .0
             .swap(false, AtomicOrdering::SeqCst);
         self.shared.zgate.wake();
-        if !mine || missed {
-            self.quiet_since = std::time::Instant::now();
+        IdleCounts::add(&self.shared.idle.wakes);
+        if !mine {
+            self.quiet_looks = 0;
         }
     }
 
@@ -60702,22 +60679,25 @@ impl Maint {
     /// the look at whether the store is short of memory
     /// (`Options::forms_fit_when_short`), where no controller runs to be
     /// woken by the reads the look's word is for and the store has
-    /// partitions to weigh; and the idle plan's look for a scan of the
-    /// writer's own, which wakes nothing (`Reader::count_scan_life`),
-    /// where the store holds pieces for it to plan a merge of. None
-    /// where nothing is.
+    /// partitions to weigh; and the idle plan's look for a scan
+    /// (`Options::merge_plan_idle`), where the store holds what a plan
+    /// would merge -- pieces, or a partition due by itself
+    /// (`Reader::bare_due`). A scan asks nothing of the segment work: a
+    /// question at a scan's count was two to four instructions a scan by
+    /// `cost`, and a store that holds nothing a plan merges has nothing
+    /// for a scan to start. None where nothing is.
     fn clock_due(&self) -> Option<std::time::Duration> {
-        let (parts, pieces) = {
+        let (parts, plannable) = {
             let _op = self.op();
             let segs = self.segs();
             (
                 segs.iter().any(|s| s.level > 0),
-                segs.iter().any(|s| s.level == 0),
+                segs.iter().any(|s| s.level == 0) || self.bare_due(),
             )
         };
         let plan =
-            (self.opts.merge_plan_idle && self.opts.merge_chains && self.opts.compact && pieces)
-                .then_some(IDLE_AFTER);
+            (self.opts.merge_plan_idle && self.opts.merge_chains && self.opts.compact && plannable)
+                .then_some(SHORT_LOOK_PERIOD);
         let short = (!self.z_auto && self.opts.forms_fit_when_short && parts)
             .then(|| {
                 self.short_last
@@ -61010,11 +60990,13 @@ impl Maint {
             let _ = m.handle.join();
         }
         // After the merges: a merge joined above may have started the
-        // build of its outputs' form files at its finish, and waited for
-        // before them, that build ran on past the close, writing and
-        // renaming in the directory. Joined, and not only counted out: the
-        // count is given back before the thread's last drops.
-        z_finish_wait(&self.shared);
+        // build of its outputs' form files at its finish, and joined before
+        // them, that build ran on past the close, writing and renaming in
+        // the directory. Every such thread's handle is kept at its spawn,
+        // on the merge's thread, so with the merges joined the list holds
+        // them all; joined, and not only counted out, since the count is
+        // given back before the thread's last drops and a wait for it
+        // returned with the thread still running.
         let threads = std::mem::take(
             &mut *self
                 .shared
@@ -61200,7 +61182,7 @@ impl Maint {
             merge_trace: std::env::var_os("SUPDB_MERGE_TRACE").is_some(),
             merge_why: (0, false),
             short_last: None,
-            quiet_since: std::time::Instant::now(),
+            quiet_looks: 0,
             z_last_collect: None,
             z_epoch: std::time::Instant::now(),
             z_last_step: None,
@@ -67264,24 +67246,12 @@ impl Maint {
         }
     }
 
-    /// Once a second, whether the store is short of memory
+    /// Once a second (`second_look`), whether the store is short of memory
     /// (`Options::forms_fit_when_short`): its partitions' raw bytes, the
     /// hash slots and records a read touches, over the budget the memory
     /// available leaves (`z_budget`). A budget that cannot be read is not
     /// short. The first look that finds it short starts the trim thread.
     fn short_look(&mut self) {
-        // The word is read by the forms' fit, whose the trim thread is.
-        if !self.opts.forms_fit_when_short {
-            return;
-        }
-        let now = std::time::Instant::now();
-        if self
-            .short_last
-            .is_some_and(|t| now.duration_since(t) < SHORT_LOOK_PERIOD)
-        {
-            return;
-        }
-        self.short_last = Some(now);
         let raw = {
             let _op = self.op();
             self.segs()
