@@ -60533,8 +60533,8 @@ impl Maint {
     /// writes. Anything this does not know of keeps the loop polling.
     fn idle_now(&mut self) -> bool {
         // A drain's owed scheduling (`flush_owed`) is owed to a merge in
-        // flight, which the first term asks after: the last landing takes
-        // it (`Maint::join_merge`).
+        // flight, which the first term asks after: the last landing pays
+        // it (`Maint::pay_owed`).
         debug_assert!(!self.flush_owed || !self.compacting.is_empty());
         if !(self.sealing.is_empty()
             && self.compacting.is_empty()
@@ -68621,21 +68621,50 @@ impl Maint {
         Ok(())
     }
 
-    /// Every merge in flight collected, oldest first.
+    /// Every merge in flight collected, oldest first, and the merges what
+    /// a drain owed starts at the last landing (`pay_owed`) collected in
+    /// turn.
     fn join_compact(&mut self) -> Result<()> {
-        while !self.compacting.is_empty() {
-            self.join_merge(0)?;
+        loop {
+            while !self.compacting.is_empty() {
+                self.join_landing(0)?;
+            }
+            if !self.flush_owed {
+                return Ok(());
+            }
+            self.pay_owed()?;
         }
-        Ok(())
     }
 
     /// The merges in flight that have finished collected, oldest first,
     /// and the rest left running.
     fn join_finished(&mut self) -> Result<()> {
         while let Some(i) = self.compacting.iter().position(|m| m.handle.is_finished()) {
-            self.join_merge(i)?;
+            self.join_landing(i)?;
         }
-        Ok(())
+        self.pay_owed()
+    }
+
+    /// `join_merge`, and where its landing fails with nothing left in
+    /// flight, what a drain owed dropped with it (`flush_owed`): owed is
+    /// never left with no merge in flight to pay it.
+    fn join_landing(&mut self, i: usize) -> Result<()> {
+        let out = self.join_merge(i);
+        if out.is_err() && self.compacting.is_empty() {
+            self.flush_owed = false;
+        }
+        out
+    }
+
+    /// What a drain left owed while merges ran (`flush_owed`), scheduled
+    /// once the last of them has landed.
+    fn pay_owed(&mut self) -> Result<()> {
+        if !(self.flush_owed && self.compacting.is_empty()) {
+            return Ok(());
+        }
+        self.flush_owed = false;
+        SealCounts::add(&self.shared.seal_counts.flush_owed_paid, 1);
+        self.flush_schedule()
     }
 
     /// Whether a merge in flight has finished and waits to be landed.
@@ -68643,28 +68672,11 @@ impl Maint {
         self.compacting.iter().any(|m| m.handle.is_finished())
     }
 
-    /// Collect merge `i` (`land_merge`), and where it is the last in
-    /// flight, schedule what a drain left owed while it ran
-    /// (`flush_owed`): taken before the landing and paid after it, so that
-    /// nothing is left owed with nothing in flight to pay it, a landing
-    /// that fails included.
-    fn join_merge(&mut self, i: usize) -> Result<()> {
-        let owed = self.compacting.len() == 1 && std::mem::take(&mut self.flush_owed);
-        self.land_merge(i)?;
-        if owed {
-            SealCounts::add(&self.shared.seal_counts.flush_owed_paid, 1);
-            self.flush_schedule()?;
-        }
-        Ok(())
-    }
-
     /// Collect merge `i`: swap its outputs in, name them in the manifest --
     /// the atomic instant -- and only then delete the inputs. The merges
     /// still in flight hold none of its inputs, so the set it publishes
-    /// keeps theirs live for their own landings. Inlined into its one
-    /// caller, as the body it was.
-    #[inline(always)]
-    fn land_merge(&mut self, i: usize) -> Result<()> {
+    /// keeps theirs live for their own landings.
+    fn join_merge(&mut self, i: usize) -> Result<()> {
         let Merging {
             inputs,
             handle,
