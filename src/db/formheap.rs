@@ -75,40 +75,95 @@ const fn class_size(c: usize) -> usize {
     base + ((c - 4) % 4 + 1) * (base / 4)
 }
 
-/// What a chunk's header slot holds: its class, read by a free without
-/// the class's lock, since it is written before the chunk's first slot is
-/// handed out and never again while the chunk is mapped.
+/// What a chunk's header slot holds: its class and its place in the
+/// class's list, read by a free without the class's lock, since they are
+/// written before the chunk's first slot is handed out and never again
+/// while the chunk is mapped.
 #[repr(C)]
 struct Header {
     class: u32,
+    idx: u32,
 }
 
-/// One chunk's bookkeeping, kept beside it.
+/// One chunk's record in its class: where it is and its counts. What
+/// each slot and page holds is in the chunk's own header slots, after the
+/// `Header`: the live slots a bit each, the live slots overlapping each
+/// page, and the dirty pages a bit each (`Chunk::live`, `pages`,
+/// `dirty`). The header's pages are held by its slots for as long as the
+/// chunk is mapped, so a page made dirty holds none of it.
+#[derive(Clone, Copy)]
 struct Chunk {
     base: usize,
-    /// Live slots, a bit each; slot 0 is the header's and live for good.
-    live: Vec<u64>,
     slots: usize,
     used: usize,
     /// No free slot below this one.
     hint: usize,
-    /// The live slots that overlap each page.
-    pages: Vec<u16>,
-    /// The pages free and possibly resident, a bit each.
-    dirty: Vec<u64>,
     dirty_pages: usize,
+    /// The slots the header and the bookkeeping take, live for good, and
+    /// where the bookkeeping's three parts begin (`Layout`).
+    header_slots: usize,
+    live_at: usize,
+    pages_at: usize,
+    dirty_at: usize,
 }
 
+/// No chunk: a class's `cur` with none open.
+const NONE: u32 = u32::MAX;
+
+/// Where a chunk's bookkeeping lies after its `Header`, in bytes from the
+/// chunk's start, for slots of `size`: the live bitmap, the pages' counts
+/// and the dirty bitmap; and the slots the header and they take.
+#[derive(Clone, Copy)]
+struct Layout {
+    live: usize,
+    pages: usize,
+    dirty: usize,
+    header_slots: usize,
+}
+
+impl Layout {
+    fn of(size: usize) -> Layout {
+        let npages = CHUNK / blocks::page_size();
+        let slots = CHUNK / size;
+        let live = std::mem::size_of::<Header>().next_multiple_of(8);
+        let pages = live + slots.div_ceil(64) * 8;
+        let dirty = (pages + npages * 2).next_multiple_of(8);
+        let end = dirty + npages.div_ceil(64) * 8;
+        Layout {
+            live,
+            pages,
+            dirty,
+            header_slots: end.div_ceil(size),
+        }
+    }
+}
+
+/// A class's chunks, by the place each header names, and its counts.
 struct Class {
-    chunks: std::collections::BTreeMap<usize, Chunk>,
-    /// The chunks with a free slot.
-    open: std::collections::BTreeSet<usize>,
+    chunks: Vec<Option<Chunk>>,
+    /// Places of the list no chunk holds, for the next chunk mapped.
+    spare: Vec<u32>,
+    /// The chunks with a free slot, a bit a place, and the lowest of
+    /// them, the one a slot is taken from: the bits move only when a chunk
+    /// fills, frees its first slot after filling, is mapped or is
+    /// unmapped.
+    open: Vec<u64>,
+    cur: u32,
+    /// The chunks mapped, the live slots' bytes and the dirty pages.
+    mapped: usize,
+    live: usize,
+    dirty_pages: usize,
 }
 
 static CLASS: [Mutex<Class>; CLASSES] = [const {
     Mutex::new(Class {
-        chunks: std::collections::BTreeMap::new(),
-        open: std::collections::BTreeSet::new(),
+        chunks: Vec::new(),
+        spare: Vec::new(),
+        open: Vec::new(),
+        cur: NONE,
+        mapped: 0,
+        live: 0,
+        dirty_pages: 0,
     })
 }; CLASSES];
 
@@ -116,10 +171,10 @@ fn class(c: usize) -> std::sync::MutexGuard<'static, Class> {
     CLASS[c].lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Process-wide counts, in bytes but for the counts of events.
-static CHUNK_BYTES: AtomicUsize = AtomicUsize::new(0);
-static LIVE_BYTES: AtomicUsize = AtomicUsize::new(0);
-static DIRTY_BYTES: AtomicUsize = AtomicUsize::new(0);
+/// Process-wide counts of what changes rarely: chunks mapped and
+/// unmapped, the chunks with no live slot (`release_empty` looks no
+/// further where there are none), the large buffers, and the purges.
+static EMPTY_CHUNKS: AtomicUsize = AtomicUsize::new(0);
 static LARGE_BYTES: AtomicUsize = AtomicUsize::new(0);
 static PURGES: AtomicU64 = AtomicU64::new(0);
 static PURGED_BYTES: AtomicU64 = AtomicU64::new(0);
@@ -127,28 +182,66 @@ static CHUNKS_MAPPED: AtomicU64 = AtomicU64::new(0);
 static CHUNKS_UNMAPPED: AtomicU64 = AtomicU64::new(0);
 
 impl Chunk {
-    fn new(c: usize, size: usize) -> Chunk {
+    /// A chunk mapped for class `c` at place `idx`: its header written, its
+    /// bookkeeping zero as the mapping is, and the slots they take live.
+    fn new(c: usize, idx: u32) -> Chunk {
+        let size = class_size(c);
+        let lay = Layout::of(size);
         let base = blocks::map_aligned(CHUNK, CHUNK);
-        CHUNK_BYTES.fetch_add(CHUNK, Ordering::Relaxed);
         CHUNKS_MAPPED.fetch_add(1, Ordering::Relaxed);
         // SAFETY: the chunk's first bytes, its own, nobody's yet.
-        unsafe { (base as *mut Header).write(Header { class: c as u32 }) };
-        let page = blocks::page_size();
-        let npages = CHUNK / page;
-        let slots = CHUNK / size;
+        unsafe {
+            (base as *mut Header).write(Header {
+                class: c as u32,
+                idx,
+            })
+        };
         let mut ch = Chunk {
             base: base as usize,
-            live: vec![0; slots.div_ceil(64)],
-            slots,
+            slots: CHUNK / size,
             used: 0,
             hint: 0,
-            pages: vec![0; npages],
-            dirty: vec![0; npages.div_ceil(64)],
             dirty_pages: 0,
+            header_slots: lay.header_slots,
+            live_at: lay.live,
+            pages_at: lay.pages,
+            dirty_at: lay.dirty,
         };
-        let header = ch.take(size);
-        debug_assert_eq!(header, 0);
+        for k in 0..lay.header_slots {
+            let (i, _) = ch.take(size);
+            debug_assert_eq!(i, k);
+        }
         ch
+    }
+
+    /// The chunk's bookkeeping: the live bitmap, the pages' counts and the
+    /// dirty bitmap, three disjoint ranges of its header slots.
+    #[inline]
+    fn books(&mut self) -> (&mut [u64], &mut [u16], &mut [u64]) {
+        let npages = CHUNK / blocks::page_size();
+        // SAFETY: each range lies in the header slots of this chunk, apart
+        // from the others and from `Header` (`Layout::of`), mapped while the
+        // chunk is, aligned to its element, and reached only through this
+        // record under its class's lock, which `&mut self` stands for.
+        unsafe {
+            (
+                std::slice::from_raw_parts_mut(
+                    (self.base + self.live_at) as *mut u64,
+                    self.slots.div_ceil(64),
+                ),
+                std::slice::from_raw_parts_mut((self.base + self.pages_at) as *mut u16, npages),
+                std::slice::from_raw_parts_mut(
+                    (self.base + self.dirty_at) as *mut u64,
+                    npages.div_ceil(64),
+                ),
+            )
+        }
+    }
+
+    /// Whether no slot but the header's is live.
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.used == self.header_slots
     }
 
     /// The pages slot `i` overlaps, first and last.
@@ -158,137 +251,217 @@ impl Chunk {
         (i * size / page, ((i + 1) * size - 1) / page)
     }
 
-    /// The lowest free slot taken; the chunk has one.
-    fn take(&mut self, size: usize) -> usize {
-        let mut w = self.hint / 64;
-        while self.live[w] == u64::MAX {
+    /// The lowest free slot taken, the chunk having one; and the dirty
+    /// pages it took back.
+    fn take(&mut self, size: usize) -> (usize, usize) {
+        let hint = self.hint;
+        let (live, pages, dirty) = self.books();
+        let mut w = hint / 64;
+        while live[w] == u64::MAX {
             w += 1;
         }
-        let i = w * 64 + (!self.live[w]).trailing_zeros() as usize;
+        let i = w * 64 + (!live[w]).trailing_zeros() as usize;
+        live[w] |= 1 << (i % 64);
+        let (lo, hi) = Self::pages_of(i, size);
+        let mut cleaned = 0;
+        for k in lo..=hi {
+            if pages[k] == 0 && dirty[k / 64] & (1 << (k % 64)) != 0 {
+                dirty[k / 64] &= !(1 << (k % 64));
+                cleaned += 1;
+            }
+            pages[k] += 1;
+        }
         debug_assert!(i < self.slots);
-        self.live[w] |= 1 << (i % 64);
         self.used += 1;
         self.hint = i + 1;
-        let page = blocks::page_size();
-        let (lo, hi) = Self::pages_of(i, size);
-        for k in lo..=hi {
-            if self.pages[k] == 0 && self.dirty[k / 64] & (1 << (k % 64)) != 0 {
-                self.dirty[k / 64] &= !(1 << (k % 64));
-                self.dirty_pages -= 1;
-                DIRTY_BYTES.fetch_sub(page, Ordering::Relaxed);
-            }
-            self.pages[k] += 1;
-        }
-        i
+        self.dirty_pages -= cleaned;
+        (i, cleaned)
     }
 
-    /// Slot `i` freed: the pages it alone held made dirty.
-    fn give(&mut self, i: usize, size: usize) {
-        debug_assert!(i > 0 && i < self.slots);
-        debug_assert!(
-            self.live[i / 64] & (1 << (i % 64)) != 0,
-            "a slot freed twice"
-        );
-        self.live[i / 64] &= !(1 << (i % 64));
+    /// Slot `i` freed: the pages it alone held made dirty; how many.
+    fn give(&mut self, i: usize, size: usize) -> usize {
+        debug_assert!(i >= self.header_slots && i < self.slots);
+        let (live, pages, dirty) = self.books();
+        debug_assert!(live[i / 64] & (1 << (i % 64)) != 0, "a slot freed twice");
+        live[i / 64] &= !(1 << (i % 64));
+        let (lo, hi) = Self::pages_of(i, size);
+        let mut dirtied = 0;
+        for k in lo..=hi {
+            pages[k] -= 1;
+            if pages[k] == 0 {
+                dirty[k / 64] |= 1 << (k % 64);
+                dirtied += 1;
+            }
+        }
         self.used -= 1;
         self.hint = self.hint.min(i);
-        let page = blocks::page_size();
-        let (lo, hi) = Self::pages_of(i, size);
-        for k in lo..=hi {
-            self.pages[k] -= 1;
-            if self.pages[k] == 0 {
-                self.dirty[k / 64] |= 1 << (k % 64);
-                self.dirty_pages += 1;
-                DIRTY_BYTES.fetch_add(page, Ordering::Relaxed);
-            }
-        }
+        self.dirty_pages += dirtied;
+        dirtied
     }
 
-    /// Every dirty page given back, in runs of adjacent pages; the bytes.
+    /// Whether page `k` is dirty. For a test.
+    #[cfg(test)]
+    fn is_dirty(&mut self, k: usize) -> bool {
+        self.books().2[k / 64] & (1 << (k % 64)) != 0
+    }
+
+    /// The pages a live slot overlaps.
+    fn held_pages(&mut self) -> usize {
+        self.books().1.iter().filter(|&&n| n > 0).count()
+    }
+
+    /// Every dirty page given back, in runs of adjacent pages; the pages.
     fn purge(&mut self) -> usize {
         if self.dirty_pages == 0 {
             return 0;
         }
         let page = blocks::page_size();
-        let n = self.pages.len();
+        let base = self.base;
+        let (_, _, dirty) = self.books();
+        let n = CHUNK / page;
         let mut k = 0;
-        let mut bytes = 0;
+        let mut pages = 0;
         while k < n {
-            if self.dirty[k / 64] & (1 << (k % 64)) == 0 {
+            if dirty[k / 64] & (1 << (k % 64)) == 0 {
                 k += 1;
                 continue;
             }
             let start = k;
-            while k < n && self.dirty[k / 64] & (1 << (k % 64)) != 0 {
-                self.dirty[k / 64] &= !(1 << (k % 64));
+            while k < n && dirty[k / 64] & (1 << (k % 64)) != 0 {
+                dirty[k / 64] &= !(1 << (k % 64));
                 k += 1;
             }
-            let len = (k - start) * page;
             // SAFETY: whole pages of this chunk that no live slot
-            // overlaps, under the class's lock, so none is handed out
-            // meanwhile; the bookkeeping is not in them.
-            unsafe { blocks::drop_pages((self.base + start * page) as *mut u8, len) };
-            bytes += len;
+            // overlaps, the header's included, under the class's lock, so
+            // none is handed out meanwhile; the bookkeeping is in the
+            // header's pages, never among these.
+            unsafe { blocks::drop_pages((base + start * page) as *mut u8, (k - start) * page) };
+            pages += k - start;
         }
-        DIRTY_BYTES.fetch_sub(bytes, Ordering::Relaxed);
         self.dirty_pages = 0;
-        bytes
+        pages
     }
 
     fn unmap(self) {
-        DIRTY_BYTES.fetch_sub(self.dirty_pages * blocks::page_size(), Ordering::Relaxed);
-        CHUNK_BYTES.fetch_sub(CHUNK, Ordering::Relaxed);
         CHUNKS_UNMAPPED.fetch_add(1, Ordering::Relaxed);
         // SAFETY: mapped by `map_aligned` with these, and no slot of it is
-        // live but the header, which nothing reads once its class's lock
+        // live but the header's, which nothing reads once its class's lock
         // has dropped the chunk.
         unsafe { blocks::unmap_aligned(self.base as *mut u8, CHUNK, CHUNK) };
     }
 }
 
-/// A slot for `n` bytes, `0 < n`, and its bytes: from a class where it
-/// fits one, a mapping of its own of whole pages otherwise.
-pub(crate) fn alloc(n: usize) -> (*mut u8, usize) {
-    debug_assert!(n > 0);
-    if n > MAX_CLASS {
-        let len = n.next_multiple_of(blocks::page_size());
-        LARGE_BYTES.fetch_add(len, Ordering::Relaxed);
-        return (blocks::alloc(len, false, true), len);
-    }
-    let c = class_of(n);
-    let mut cl = class(c);
-    let size = class_size(c);
-    let base = match cl.open.first() {
-        Some(&b) => b,
-        None => {
-            let ch = Chunk::new(c, size);
-            let b = ch.base;
-            cl.chunks.insert(b, ch);
-            cl.open.insert(b);
-            b
+impl Class {
+    /// Place `idx` marked open or not.
+    fn set_open(&mut self, idx: u32, on: bool) {
+        let w = idx as usize / 64;
+        if w >= self.open.len() {
+            self.open.resize(w + 1, 0);
         }
-    };
-    let ch = cl.chunks.get_mut(&base).expect("an open chunk is kept");
-    let i = ch.take(size);
-    let full = ch.used == ch.slots;
-    if full {
-        cl.open.remove(&base);
+        if on {
+            self.open[w] |= 1 << (idx % 64);
+        } else {
+            self.open[w] &= !(1 << (idx % 64));
+        }
     }
-    drop(cl);
-    LIVE_BYTES.fetch_add(size, Ordering::Relaxed);
-    ((base + i * size) as *mut u8, size)
+
+    /// The lowest open place, or `NONE`.
+    fn first_open(&self) -> u32 {
+        self.open
+            .iter()
+            .position(|&w| w != 0)
+            .map_or(NONE, |w| (w * 64) as u32 + self.open[w].trailing_zeros())
+    }
+
+    /// A chunk mapped for class `c`, open, at a spare place or a new one;
+    /// its place.
+    #[cold]
+    #[inline(never)]
+    fn map_chunk(&mut self, c: usize) -> u32 {
+        let idx = match self.spare.pop() {
+            Some(i) => i,
+            None => {
+                // Room made by `reserve`, a call over no type of the
+                // engine's, ahead of the push, which then never grows.
+                if self.chunks.len() == self.chunks.capacity() {
+                    self.chunks.reserve(self.chunks.len().max(8));
+                }
+                self.chunks.push(None);
+                (self.chunks.len() - 1) as u32
+            }
+        };
+        self.chunks[idx as usize] = Some(Chunk::new(c, idx));
+        self.mapped += 1;
+        EMPTY_CHUNKS.fetch_add(1, Ordering::Relaxed);
+        self.set_open(idx, true);
+        self.cur = self.cur.min(idx);
+        idx
+    }
+
+    /// The chunk at `idx`, empty, unmapped and its place made spare.
+    #[cold]
+    #[inline(never)]
+    fn unmap_chunk(&mut self, idx: u32) {
+        let ch = self.chunks[idx as usize].take().expect("a mapped chunk");
+        debug_assert!(ch.is_empty());
+        self.set_open(idx, false);
+        if self.cur == idx {
+            self.cur = self.first_open();
+        }
+        self.spare.push(idx);
+        self.mapped -= 1;
+        self.dirty_pages -= ch.dirty_pages;
+        EMPTY_CHUNKS.fetch_sub(1, Ordering::Relaxed);
+        ch.unmap();
+    }
 }
 
-/// The class a slot at `p` of `bytes` came from: the header's, for a slot
-/// of a chunk.
-///
-/// # Safety
-/// `p` came from `alloc` and its slot is live.
-unsafe fn class_at(p: *mut u8) -> usize {
-    let base = p as usize & !(CHUNK - 1);
-    // SAFETY: the caller's slot is live, so its chunk is mapped, and the
-    // header is written once before any slot of it is handed out.
-    unsafe { (*(base as *const Header)).class as usize }
+/// A slot for `n` bytes, `0 < n`: from a class where it fits one, a
+/// mapping of its own of whole pages otherwise. Out of line, as the
+/// global allocator's calls are: inlined, it grew every function that
+/// drops or grows a form, the scan's walk among them, by its lock and
+/// its bookkeeping, on paths that never run it.
+#[inline(never)]
+pub(crate) fn alloc(n: usize) -> *mut u8 {
+    debug_assert!(n > 0);
+    if n > MAX_CLASS {
+        return alloc_large(n);
+    }
+    let c = class_of(n);
+    let size = class_size(c);
+    let mut cl = class(c);
+    let idx = if cl.cur != NONE {
+        cl.cur
+    } else {
+        cl.map_chunk(c)
+    };
+    let ch = cl.chunks[idx as usize]
+        .as_mut()
+        .expect("an open chunk is mapped");
+    let was_empty = ch.is_empty();
+    let (i, cleaned) = ch.take(size);
+    let full = ch.used == ch.slots;
+    let base = ch.base;
+    cl.dirty_pages -= cleaned;
+    cl.live += size;
+    if full {
+        cl.set_open(idx, false);
+        cl.cur = cl.first_open();
+    }
+    drop(cl);
+    if was_empty {
+        EMPTY_CHUNKS.fetch_sub(1, Ordering::Relaxed);
+    }
+    (base + i * size) as *mut u8
+}
+
+/// A buffer past `MAX_CLASS`: a mapping of its own, in whole pages.
+#[cold]
+#[inline(never)]
+fn alloc_large(n: usize) -> *mut u8 {
+    let len = n.next_multiple_of(blocks::page_size());
+    LARGE_BYTES.fetch_add(len, Ordering::Relaxed);
+    blocks::map_aligned(len, blocks::page_size())
 }
 
 /// A slot from `alloc` given back: `bytes` is any count whose slot
@@ -296,33 +469,52 @@ unsafe fn class_at(p: *mut u8) -> usize {
 ///
 /// # Safety
 /// `p` came from `alloc`, nothing reads it after, and it is freed once.
+#[inline(never)]
 pub(crate) unsafe fn free(p: *mut u8, bytes: usize) {
     if bytes > MAX_CLASS {
-        let len = bytes.next_multiple_of(blocks::page_size());
-        LARGE_BYTES.fetch_sub(len, Ordering::Relaxed);
-        // SAFETY: the caller's; mapped by `blocks::alloc` with this length.
-        unsafe { blocks::free(p, len, true) };
+        // SAFETY: the caller's.
+        unsafe { free_large(p, bytes) };
         return;
     }
-    // SAFETY: the caller's.
-    let c = unsafe { class_at(p) };
     let base = p as usize & !(CHUNK - 1);
-    let mut cl = class(c);
+    // SAFETY: the caller's slot is live, so its chunk is mapped, and the
+    // header is written once before any slot of it is handed out.
+    let Header { class: c, idx } = unsafe { (base as *const Header).read() };
+    let c = c as usize;
     let size = class_size(c);
-    let ch = cl
-        .chunks
-        .get_mut(&base)
-        .expect("a live slot's chunk is kept");
-    ch.give((p as usize - base) / size, size);
-    let empty = ch.used == 1;
-    cl.open.insert(base);
-    if empty && (cl.chunks.len() > 1 || TENANTS.load(Ordering::Acquire) == 0) {
-        cl.open.remove(&base);
-        let ch = cl.chunks.remove(&base).expect("the chunk just freed into");
-        ch.unmap();
+    let mut cl = class(c);
+    let ch = cl.chunks[idx as usize]
+        .as_mut()
+        .expect("a live slot's chunk is mapped");
+    let was_full = ch.used == ch.slots;
+    let dirtied = ch.give((p as usize - base) / size, size);
+    let empty = ch.is_empty();
+    cl.dirty_pages += dirtied;
+    cl.live -= size;
+    if was_full {
+        cl.set_open(idx, true);
+        cl.cur = cl.cur.min(idx);
     }
-    drop(cl);
-    LIVE_BYTES.fetch_sub(size, Ordering::Relaxed);
+    if empty {
+        EMPTY_CHUNKS.fetch_add(1, Ordering::Relaxed);
+        if cl.mapped > 1 || TENANTS.load(Ordering::Acquire) == 0 {
+            cl.unmap_chunk(idx);
+        }
+    }
+}
+
+/// A buffer `alloc_large` mapped given back.
+///
+/// # Safety
+/// As `free`'s.
+#[cold]
+#[inline(never)]
+unsafe fn free_large(p: *mut u8, bytes: usize) {
+    let len = bytes.next_multiple_of(blocks::page_size());
+    LARGE_BYTES.fetch_sub(len, Ordering::Relaxed);
+    // SAFETY: mapped by `map_aligned` with this length, whole pages of the
+    // bytes asked, which `bytes` rounds to again.
+    unsafe { blocks::unmap_aligned(p, len, blocks::page_size()) };
 }
 
 /// The stores open, the heap's tenants (`Tenant`).
@@ -351,21 +543,23 @@ impl Drop for Tenant {
     }
 }
 
-/// Every chunk with no live slot unmapped.
+/// Every chunk with no live slot unmapped; nothing looked at where none
+/// is empty.
 fn release_empty() {
+    if EMPTY_CHUNKS.load(Ordering::Relaxed) == 0 {
+        return;
+    }
     for c in 0..CLASSES {
         let mut cl = class(c);
-        let empty: Vec<usize> = cl
+        let empty: Vec<u32> = cl
             .chunks
             .iter()
-            .filter(|(_, ch)| ch.used == 1)
-            .map(|(&b, _)| b)
+            .enumerate()
+            .filter(|(_, ch)| ch.as_ref().is_some_and(Chunk::is_empty))
+            .map(|(i, _)| i as u32)
             .collect();
-        for b in empty {
-            cl.open.remove(&b);
-            if let Some(ch) = cl.chunks.remove(&b) {
-                ch.unmap();
-            }
+        for idx in empty {
+            cl.unmap_chunk(idx);
         }
     }
 }
@@ -383,21 +577,26 @@ pub(crate) fn slot_bytes(n: usize) -> usize {
 }
 
 /// The dirty pages' bytes: free, resident or possibly so, kept for the
-/// next slots.
+/// next slots; each class's count read under its lock.
 pub(crate) fn dirty_bytes() -> usize {
-    DIRTY_BYTES.load(Ordering::Relaxed)
+    let pages: usize = (0..CLASSES).map(|c| class(c).dirty_pages).sum();
+    pages * blocks::page_size()
 }
 
 /// Every dirty page given back to the system (`MADV_DONTNEED`), class by
 /// class under each class's lock; the bytes given.
 pub(crate) fn purge() -> usize {
-    let mut bytes = 0;
+    let mut pages = 0;
     for c in 0..CLASSES {
         let mut cl = class(c);
-        for ch in cl.chunks.values_mut() {
-            bytes += ch.purge();
+        let mut n = 0;
+        for ch in cl.chunks.iter_mut().flatten() {
+            n += ch.purge();
         }
+        cl.dirty_pages -= n;
+        pages += n;
     }
+    let bytes = pages * blocks::page_size();
     PURGES.fetch_add(1, Ordering::Relaxed);
     PURGED_BYTES.fetch_add(bytes as u64, Ordering::Relaxed);
     bytes
@@ -434,18 +633,20 @@ pub(crate) fn census() -> Census {
     let mut out = Census::default();
     for c in 0..CLASSES {
         let cl = class(c);
-        for ch in cl.chunks.values() {
+        let size = class_size(c);
+        for ch in cl.chunks.iter().flatten() {
+            let mut ch = *ch;
             out.mapped += CHUNK;
             #[cfg(target_os = "linux")]
             {
                 out.resident += blocks::resident_of(ch.base as *mut u8, CHUNK);
             }
-            out.live += (ch.used - 1) * class_size(c);
-            let used_pages = ch.pages.iter().filter(|&&n| n > 0).count();
-            out.slack += (used_pages * page).saturating_sub(ch.used * class_size(c));
+            let used_pages = ch.held_pages();
+            out.slack += (used_pages * page).saturating_sub(ch.used * size);
             out.held += used_pages * page;
-            out.dirty += ch.dirty_pages * page;
         }
+        out.live += cl.live;
+        out.dirty += cl.dirty_pages * page;
     }
     out.large = LARGE_BYTES.load(Ordering::Relaxed);
     out.purges = PURGES.load(Ordering::Relaxed);
@@ -499,6 +700,7 @@ impl<T: Copy> FormVec<T> {
         }
     }
 
+    #[inline(never)]
     pub(crate) fn with_capacity(n: usize) -> FormVec<T> {
         let mut v = Self::new();
         if n > 0 {
@@ -507,6 +709,7 @@ impl<T: Copy> FormVec<T> {
         v
     }
 
+    #[inline(never)]
     pub(crate) fn from_slice(s: &[T]) -> FormVec<T> {
         let mut v = Self::with_capacity(s.len());
         v.extend_from_slice(s);
@@ -542,7 +745,10 @@ impl<T: Copy> FormVec<T> {
     }
 
     /// The buffer moved to a slot for `cap` values, `cap >= len`, or freed
-    /// where `cap` is zero.
+    /// where `cap` is zero. Out of line, as a `Vec`'s growth is, so the
+    /// calls that grow stay small where they are inlined.
+    #[cold]
+    #[inline(never)]
     fn grow_to(&mut self, cap: usize) {
         debug_assert!(cap >= self.len);
         let sz = std::mem::size_of::<T>();
@@ -558,7 +764,7 @@ impl<T: Copy> FormVec<T> {
             self.cap = cap;
             return;
         }
-        let (p, _) = alloc(want);
+        let p = alloc(want);
         if self.len > 0 {
             // SAFETY: `len` values of the old buffer, into a new slot of
             // at least as many, apart from it.
@@ -571,6 +777,28 @@ impl<T: Copy> FormVec<T> {
         self.ptr = std::ptr::NonNull::new(p as *mut T).expect("form: a slot is not null");
         self.cap = cap;
         self.len = len;
+    }
+
+    /// Room for `n` more where there is not, exactly.
+    #[cold]
+    #[inline(never)]
+    fn grow_exact(&mut self, n: usize) {
+        self.grow_to(self.len.checked_add(n).expect("form: capacity overflow"));
+    }
+
+    /// Room for `n` more where there is not, by doubling as a `Vec` grows.
+    #[cold]
+    #[inline(never)]
+    fn grow_amortized(&mut self, n: usize) {
+        let need = self.len.checked_add(n).expect("form: capacity overflow");
+        let min = if std::mem::size_of::<T>() == 1 {
+            8
+        } else if std::mem::size_of::<T>() <= 1024 {
+            4
+        } else {
+            1
+        };
+        self.grow_to(need.max(2 * self.cap).max(min));
     }
 
     /// The buffer given back, the vector left empty with none.
@@ -591,36 +819,23 @@ impl<T: Copy> FormVec<T> {
     }
 
     /// Room for `n` more, by doubling as a `Vec` grows.
+    #[inline]
     pub(crate) fn reserve(&mut self, n: usize) {
-        if self.cap - self.len >= n {
-            return;
+        if self.cap - self.len < n {
+            self.grow_amortized(n);
         }
-        let need = self.len.checked_add(n).expect("form: capacity overflow");
-        let min = if std::mem::size_of::<T>() == 1 {
-            8
-        } else if std::mem::size_of::<T>() <= 1024 {
-            4
-        } else {
-            1
-        };
-        self.grow_to(need.max(2 * self.cap).max(min));
     }
 
     /// Room for `n` more and no more than a slot rounds it to.
+    #[inline]
     pub(crate) fn reserve_exact(&mut self, n: usize) {
-        if self.cap - self.len >= n {
-            return;
+        if self.cap - self.len < n {
+            self.grow_exact(n);
         }
-        let need = self.len.checked_add(n).expect("form: capacity overflow");
-        self.grow_to(need);
     }
 
     /// The buffer moved to the smallest slot that holds what it holds.
     pub(crate) fn shrink_to_fit(&mut self) {
-        if self.len == 0 {
-            self.release();
-            return;
-        }
         if self.len < self.cap {
             self.grow_to(self.len);
         }
@@ -629,17 +844,15 @@ impl<T: Copy> FormVec<T> {
     #[inline]
     pub(crate) fn push(&mut self, v: T) {
         if self.len == self.cap {
-            self.reserve(1);
+            self.grow_amortized(1);
         }
         // SAFETY: `len < cap`, inside the slot.
         unsafe { self.ptr.as_ptr().add(self.len).write(v) };
         self.len += 1;
     }
 
+    #[inline]
     pub(crate) fn extend_from_slice(&mut self, s: &[T]) {
-        if s.is_empty() {
-            return;
-        }
         self.reserve(s.len());
         // SAFETY: room for `s.len()` more past `len`, and `s` is not the
         // slot's, which only this vector reaches mutably.
@@ -652,7 +865,7 @@ impl<T: Copy> FormVec<T> {
     pub(crate) fn insert(&mut self, i: usize, v: T) {
         assert!(i <= self.len, "form: insert past the end");
         if self.len == self.cap {
-            self.reserve(1);
+            self.grow_amortized(1);
         }
         // SAFETY: room for one more; the tail moved up by one inside it.
         unsafe {
@@ -665,8 +878,19 @@ impl<T: Copy> FormVec<T> {
 }
 
 impl<T: Copy> Drop for FormVec<T> {
+    #[inline(never)]
     fn drop(&mut self) {
-        self.release();
+        if self.cap > 0 {
+            // SAFETY: the slot `alloc` answered, its bytes no fewer than
+            // `cap` whole values' and no more than the slot's, and nothing
+            // reads it after the drop.
+            unsafe {
+                free(
+                    self.ptr.as_ptr() as *mut u8,
+                    self.cap * std::mem::size_of::<T>(),
+                )
+            };
+        }
     }
 }
 
@@ -765,12 +989,12 @@ mod tests {
         // A class whose slots straddle pages, and one of slots within one.
         for size in [class_size(class_of(5000)), class_size(class_of(96))] {
             let c = class_of(size);
-            let mut ch = Chunk::new(c, size);
+            let mut ch = Chunk::new(c, 0);
             let mut slots = Vec::new();
             // Enough slots for several pages, each written whole.
             let want = (8 * page).div_ceil(size) + 2;
             for _ in 0..want {
-                let i = ch.take(size);
+                let (i, _) = ch.take(size);
                 // SAFETY: a slot this test holds.
                 unsafe { std::ptr::write_bytes((ch.base + i * size) as *mut u8, 0xa5, size) };
                 slots.push(i);
@@ -792,17 +1016,16 @@ mod tests {
                 .collect();
             // The dirty pages are exactly those no live slot, the header's
             // included, overlaps.
+            let header_slots = ch.header_slots;
             let held = |k: usize| {
-                std::iter::once(0).chain(live.iter().copied()).any(|i| {
+                (0..header_slots).chain(live.iter().copied()).any(|i| {
                     let (lo, hi) = Chunk::pages_of(i, size);
                     (lo..=hi).contains(&k)
                 })
             };
             let touched = Chunk::pages_of(*slots.last().unwrap(), size).1 + 1;
             let expect: Vec<usize> = (0..touched).filter(|&k| !held(k)).collect();
-            let dirty: Vec<usize> = (0..ch.pages.len())
-                .filter(|&k| ch.dirty[k / 64] & (1 << (k % 64)) != 0)
-                .collect();
+            let dirty: Vec<usize> = (0..CHUNK / page).filter(|&k| ch.is_dirty(k)).collect();
             assert_eq!(dirty, expect, "size {size}: the dirty pages");
             assert!(
                 !expect.is_empty(),
@@ -818,18 +1041,18 @@ mod tests {
                 );
             }
             // A slot taken again takes its pages out of the dirty count.
-            let again = ch.take(size);
+            let (again, cleaned) = ch.take(size);
             let (lo, hi) = Chunk::pages_of(again, size);
             for k in lo..=hi {
-                assert_eq!(
-                    ch.dirty[k / 64] & (1 << (k % 64)),
-                    0,
-                    "page {k} taken again"
-                );
+                assert!(!ch.is_dirty(k), "page {k} taken again");
             }
+            assert_eq!(
+                cleaned, 0,
+                "size {size}: the lowest free slot is on a held page"
+            );
             ch.give(again, size);
             let gave = ch.purge();
-            assert_eq!(gave, expect.len() * page, "size {size}: the bytes given");
+            assert_eq!(gave, expect.len(), "size {size}: the pages given");
             assert_eq!(ch.dirty_pages, 0);
             #[cfg(target_os = "linux")]
             {
@@ -860,7 +1083,7 @@ mod tests {
             for &i in &live {
                 ch.give(i, size);
             }
-            assert_eq!(ch.used, 1);
+            assert!(ch.is_empty());
             ch.unmap();
         }
     }

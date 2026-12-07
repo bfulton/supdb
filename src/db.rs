@@ -40888,7 +40888,7 @@ impl Reader {
                     if filed.len() > w.seen {
                         let fresh = ctx.sorted_filed(&filed[w.seen..]);
                         let key_of = |slot: u32| self.mem().key_of(self.mem().entry(slot as usize));
-                        let mut merged = FormVec::with_capacity(w.sorted.len() + fresh.len());
+                        let mut merged = Vec::with_capacity(w.sorted.len() + fresh.len());
                         let (mut i, mut j) = (0usize, 0usize);
                         while i < w.sorted.len() || j < fresh.len() {
                             let take_old = j >= fresh.len()
@@ -40903,7 +40903,7 @@ impl Reader {
                             }
                         }
                         let grew = (merged.len() - w.sorted.len()) * 8;
-                        w.sorted = merged;
+                        w.sorted = FormVec::from_slice(&merged);
                         w.seen = filed.len();
                         self.fs()
                             .cache_bytes
@@ -57322,9 +57322,9 @@ impl<'s> BuildCtx<'s> {
         merged
     }
     /// PROTOTYPE: the filed entries of a block in key order.
-    fn sorted_filed(&self, filed: &[(u32, u32)]) -> FormVec<(u32, u32)> {
+    fn sorted_filed(&self, filed: &[(u32, u32)]) -> Vec<(u32, u32)> {
         let key_of = |slot: u32| self.mem.key_of(self.mem.entry(slot as usize));
-        let mut v = FormVec::from_slice(filed);
+        let mut v = filed.to_vec();
         v.sort_by(|x, y| key_of(x.0).cmp(key_of(y.0)));
         v
     }
@@ -58123,7 +58123,7 @@ impl<'s> BuildCtx<'s> {
         }
         if (floor > WIDE && !self.wide_copy) || covered {
             return Ok(Cached::Wide(WideBlock {
-                sorted: self.sorted_filed(&table.added[b]),
+                sorted: FormVec::from_slice(&self.sorted_filed(&table.added[b])),
                 seen: table.added[b].len(),
                 covered: floor <= WIDE,
                 walks: 0,

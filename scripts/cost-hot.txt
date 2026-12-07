@@ -220,6 +220,46 @@ supdb::db::zlz4::
 ~scan_z: unlink_chunk.isra.0 20
 ~land: _int_malloc 14
 ~land: __memcpy_avx_unaligned_erms 30
+# The forms' buffers moved from the global allocator to the form heap
+# (`formheap`, the store's own mapped chunks): in `land`, whose settles build
+# and drop forms, the heap's own functions take what glibc's did, and the
+# probe's whole count fell 20 instructions an operation -- `_int_malloc`
+# -7.5, `CopyBuild::push` -3.5 and `begin` -2.0, `Reader::settle_each` -6.6,
+# `realloc` and `malloc` -0.9, against `formheap::Chunk::take` +1.25,
+# `alloc` +0.82, `FormVec::grow_to` +0.32 and `with_capacity` +0.16 -- with
+# the build's own steps laid out again around the calls that are no longer
+# the allocator's (`BuildCtx::copy_block` +1.76, `built` +0.33), the
+# chunks' maps and the class lists' growth (`Class::map_chunk`,
+# `blocks::map_aligned`, the `RawVecInner` lines), and the drop of the
+# tables' list, whose forms drop through `FormVec`'s own drop (+111 over
+# the run). Counted with `sh scripts/cost.sh 7f8459e scan scan_long land
+# merge` at the commit that added these lines; each bound is that count and
+# a quarter.
+~land: supdb::db::formheap::Chunk::take 1.6
+~land: supdb::db::formheap::alloc 1.0
+~land: supdb::db::formheap::FormVec::grow_to 0.4
+~land: supdb::db::formheap::FormVec::with_capacity 0.2
+~land: supdb::db::formheap::Class::map_chunk 0.04
+~land: supdb::db::formheap::free 0.015
+~land: supdb::db::formheap::slot_bytes 0.003
+~land: supdb::db::BuildCtx::copy_block 2.2
+~land: supdb::db::BuildCtx::built 0.41
+~land: supdb::db::BuildCtx::materialize 0.04
+~land: supdb::db::CopyBuild::new 0.08
+~land: supdb::db::blocks::map_aligned 0.017
+~land: supdb::db::blocks::free 0.015
+~land: alloc::raw_vec::RawVecInner::finish_grow 0.008
+~land: alloc::raw_vec::RawVecInner::reserve::do_reserve_and_handle 0.007
+~land: core::ptr::drop_glue (over the engine) 0.002
+# And the scan's walk (`Reader::scan_blocks`), laid out again by the
+# compiler around the wide block's buffer, which a form's slot holds now:
+# three instructions a scan in `scan` and `scan_long`, which reach no wide
+# block, on lines that touch no form (the walk's seek, its table's match,
+# the gate's word), read by instruction against 7f8459e
+# (`--dump-instr=yes`); with the buffer a `Vec` the walk read six under it,
+# and with the wide block's merge out of line, or the cursor's drop inline,
+# five and eight over. The same count; the bound is that and a sixth.
+~scan,scan_long: supdb::db::Reader::scan_blocks 3.5
 # The shared table (shared_read, shared_read_mixed, shared_update,
 # shared_update_mixed): a handle's point read, whose lean path copies the
 # value out under the record's sequence lock, and its put over a value of
