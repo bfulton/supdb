@@ -8533,6 +8533,43 @@ fn a_store_keeps_the_first_of_two_failures() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// A seal fails on the segment work's own turn while an error of the
+/// work's that no call has answered waits for the writer -- a merge's, say
+/// (`Db::put_segment_work_err`): the seal's failure takes its place, so the
+/// first commit after it answers the kept failure and so does every call
+/// after that. Once the stop was left only where nothing waited, and the
+/// commits after the one that answered the waiting error answered `Ok`.
+#[test]
+fn a_seal_failure_behind_a_waiting_error_is_kept() {
+    let d = dir("dur-ss-behind-waiting");
+    let mut model = SsModel::new();
+    let mut db = Db::create(&d, base()).unwrap();
+    // High to low, so the seal is the memtable's.
+    for k in (0..3000u32).rev() {
+        ss_put(&mut db, &mut model, &ss_key(k), "v");
+    }
+    db.commit().unwrap();
+    db.put_segment_work_err("a test's error of the segment work");
+    db.fail_next_seal_sync();
+    db.seal().unwrap();
+    wait_for("the seal's failure", || {
+        db.seals_wedged() && !db.in_flight().0
+    });
+    let cause = "a test failed this seal's fsync";
+    for (what, r) in [
+        ("the first commit", db.commit()),
+        ("a commit after", db.commit()),
+        ("a sync", db.sync()),
+        ("a flush", db.flush()),
+        ("a settle", db.settle()),
+    ] {
+        ss_wedged(r, cause, what);
+    }
+    ss_check(&db, &model, "after the failure");
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// The log's failed fdatasync is kept (`Db::lost`) where nothing of the
 /// segment work failed: the seal queue goes on, and every commit, `sync`,
 /// `flush` and `settle` answers the log's failure all the same, of its
