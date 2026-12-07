@@ -304,3 +304,56 @@ supdb_bench::engines::supdb_get
 supdb_bench::engines::supdb_range
 seal_probe::seal
 scan_at_probe::scans
+# A refused block is an error (the maps branch): a write's room is made
+# before its log's append (`MemTable::room`, `append_ordered`), so a write
+# refused a block leaves the log and the table as they were found. The
+# tests that made each block where a write took it moved from the
+# reservation into the write: the bounds hold the moves, each the count
+# observed in `COST_BASE=80ca119 sh scripts/check.sh cost` at 639c1edc, and
+# each line names the functions the tests left, with their drop in the
+# same run. Totals there: work +0.20 an op, loads -2.13 and -3.00, commits
+# -1.40, merge -9.95, land -17.64, shared_rmw_appended -16.15.
+# put_pinned: work +10.665, land +31.990; left ByteArena::reserve -15.517
+# and -38.006, MemTable::log_write -1.300 and -12.001, MemTable::write
+# -2.717 (work).
+~work: supdb::db::Db::put_pinned 10.665
+~land: supdb::db::Db::put_pinned 31.990
+# append_pinned: loads and commits +6.001, work +7.200, merge +28.502;
+# left ByteArena::reserve_contig -6.007 and MemTable::log_write -10.000
+# (loads), ByteArena::reserve -15.517 (work), MemTable::index_insert
+# -33.653, ByteArena::reserve -19.003 and MemTable::log_write -11.000
+# (merge).
+~load_durable,load_buffered,commit_durable,commit_buffered: supdb::db::Db::append_pinned 6.001
+~work: supdb::db::Db::append_pinned 7.201
+~merge: supdb::db::Db::append_pinned 28.502
+# delete: work +1.117; left ByteArena::reserve -15.517 (work).
+~work: supdb::db::Db::delete 1.117
+# push_record: loads and commits +10.001, merge +3.500 (the stream's room,
+# the slim slab's and the key's, ahead of the record); left
+# MemTable::log_write -10.000 and ByteArena::reserve_contig -6.007 (loads),
+# ByteArena::reserve_contig -3.001 and MemTable::new_entry -4.500 (merge).
+~load_durable,load_buffered,commit_durable,commit_buffered: supdb::db::MemTable::push_record 10.002
+~merge: supdb::db::MemTable::push_record 3.501
+# rebuild_index: work +13.178, merge +19.650, land +38.960, the doubling
+# the base inlined into index_insert, now made by the room ahead of the
+# append; left MemTable::index_insert -13.180, -33.653 and -38.987.
+~work: supdb::db::MemTable::rebuild_index 13.178
+~merge: supdb::db::MemTable::rebuild_index 19.651
+~land: supdb::db::MemTable::rebuild_index 38.960
+# Wal::replay_frames: merge +5.060, a replayed record's room inlined into
+# the replay; left as above in the same run.
+~merge: supdb::db::Wal::replay_frames 5.060
+# chunks_shared: shared_rmw_appended +0.683, the shared reservation inlined
+# into it now that a refusal is handed to its caller's closure; left
+# ByteArena::reserve_shared -15.206.
+~shared_rmw_appended: supdb::db::MemTable::chunks_shared 0.683
+# The growth branches, out of line and cold where the room calls them
+# (commits, land, merge): each under 0.03 an op; left the reservations
+# above.
+~commit_durable,commit_buffered: supdb::db::ByteArena::block_at 0.007
+~commit_durable,commit_buffered: supdb::db::ByteArena::contig_blocks 0.004
+~commit_durable,commit_buffered,land: supdb::db::ByteArena::grow_tail 0.009
+~commit_durable,commit_buffered,land: supdb::db::Slab::grow 0.004
+~commit_durable,commit_buffered,land,merge: supdb::db::blocks::Refusal::ask 0.027
+~commit_durable,commit_buffered,land: supdb::db::blocks::Source::alloc 0.007
+~commit_durable,commit_buffered: core::result::Result::expect 0.001
