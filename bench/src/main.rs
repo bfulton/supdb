@@ -452,6 +452,17 @@ fn cmd_ab(a: Args) -> i32 {
             }
         }
     }
+    if let Some(arm) = [&a0, &b0]
+        .into_iter()
+        .find(|a| !engines::takes_key_len(a, plan.keys.key_len()))
+    {
+        eprintln!(
+            "bench ab: {arm} takes sixteen-byte keys, and the {} keys are {} bytes",
+            plan.keys.name(),
+            plan.keys.key_len()
+        );
+        return 2;
+    }
     eprintln!(
         "bench ab: {a0} against {b0} at {size} keys{}, scans of {}, {reps} pairs{}{}{}{}{}",
         match plan.keys {
@@ -829,10 +840,27 @@ fn cmd_run(a: Args) -> i32 {
             .map(str::to_string)
             .collect(),
         None if bounded => engines::OOC_ARMS.iter().map(|s| s.to_string()).collect(),
-        None => engines::ARMS.iter().map(|s| s.to_string()).collect(),
+        // The roster, less an arm that cannot take the keys' shape: a row
+        // of that shape is a series of its own, without it.
+        None => engines::ARMS
+            .iter()
+            .filter(|a| engines::takes_key_len(a, keys.key_len()))
+            .map(|s| s.to_string())
+            .collect(),
     };
     if arms.is_empty() {
         eprintln!("--arms names no arm\n\n{USAGE}");
+        return 2;
+    }
+    if let Some(a) = arms
+        .iter()
+        .find(|a| !engines::takes_key_len(a, keys.key_len()))
+    {
+        eprintln!(
+            "bench run: {a} takes sixteen-byte keys, and the {} keys are {} bytes",
+            keys.name(),
+            keys.key_len()
+        );
         return 2;
     }
     // The top before the bound, since the scan floor's file is sized by

@@ -8715,6 +8715,14 @@ pub fn reopen(arm: &str, dir: &Path, map_gb: usize) -> Res<Box<dyn Engine>> {
     open(arm, dir, map_gb)
 }
 
+/// Whether `arm` takes keys of `len` bytes: FASTER's takes the sixteen of
+/// the numbered keys and the ids alone (`faster_get`), so a row of longer
+/// keys runs without it, and a run that names it with them is refused
+/// before anything is measured. A cell an arm cannot have is no sample.
+pub fn takes_key_len(arm: &str, len: usize) -> bool {
+    arm != "faster" || len == 16
+}
+
 pub fn open(arm: &str, dir: &Path, map_gb: usize) -> Res<Box<dyn Engine>> {
     Ok(match arm {
         "supdb" => supdb_arm(Supdb::create, dir)?,
@@ -10947,6 +10955,24 @@ mod tests {
             Some(64 << 20),
             "supdb-cipher64's is its policy's"
         );
+    }
+
+    /// FASTER's arm takes sixteen-byte keys alone: a roster over the long
+    /// keys leaves it out and nothing else, and the keys of sixteen bytes
+    /// leave the roster whole.
+    #[test]
+    fn only_fasters_arm_refuses_the_long_keys() {
+        use crate::workload::KeyShape;
+        for shape in [KeyShape::Numbered, KeyShape::Ids] {
+            assert!(ARMS.iter().all(|a| takes_key_len(a, shape.key_len())));
+        }
+        let refused: Vec<&str> = ARMS
+            .iter()
+            .copied()
+            .filter(|a| !takes_key_len(a, KeyShape::Long.key_len()))
+            .collect();
+        assert!(refused.iter().all(|a| *a == "faster"), "{refused:?}");
+        assert!(!takes_key_len("faster", KeyShape::Long.key_len()));
     }
 
     /// `supdb-nocacheordread` is the nocache policy with `ordread` alone
