@@ -654,6 +654,18 @@ fn io_priority(ask: IoAsk) {
     }
 }
 
+/// The form builder's or the warm thread's I/O asked for, where `low`
+/// says (`Options::zpages_build_low_io`), and the class and level the
+/// kernel then reports kept in `class` and `level`.
+fn low_background(low: bool, class: &AtomicU64, level: &AtomicU64) {
+    if low {
+        io_priority(IoAsk::Low);
+    }
+    let (c, l) = io_priority_class();
+    class.store(c, AtomicOrdering::Relaxed);
+    level.store(l, AtomicOrdering::Relaxed);
+}
+
 /// The calling thread's I/O class and its level as the kernel reports
 /// them: the class 3 idle, 2 best effort, 1 real time, 0 none, which the
 /// kernel serves as best effort at the thread's nice level, and the level
@@ -1138,6 +1150,10 @@ pub struct ZCounts {
     /// thread: 7 where it asked the lowest best-effort level
     /// (`Options::zpages_build_low_io`).
     pub build_io_level: u64,
+    /// The I/O class and level the kernel reported for the last warm
+    /// thread, as for a build thread's (`build_io_class`, `build_io_level`).
+    pub warm_io_class: u64,
+    pub warm_io_level: u64,
     /// Whether the kernel reported the last build thread in the idle
     /// scheduling class, read on the thread before its build: never, since
     /// no thread of the store takes that class.
@@ -33031,6 +33047,8 @@ impl Reader {
             job_ends: get(&ev.job_ends),
             build_io_class: get(&ev.build_io_class),
             build_io_level: get(&ev.build_io_level),
+            warm_io_class: get(&ev.warm_io_class),
+            warm_io_level: get(&ev.warm_io_level),
             build_cpu_idle: get(&ev.build_cpu_idle),
             build_ahead_bytes: get(&ev.build_ahead_bytes),
             build_cancelled: get(&ev.build_cancelled),
@@ -67833,12 +67851,7 @@ impl Maint {
                 // assertions the locks refuse a thread of that class
                 // (`pager::idle_class_refused`). The class and level the
                 // kernel reports are counted.
-                if low_io {
-                    io_priority(IoAsk::Low);
-                }
-                let (class, level) = io_priority_class();
-                io_ev.z.build_io_class.store(class, AtomicOrdering::Relaxed);
-                io_ev.z.build_io_level.store(level, AtomicOrdering::Relaxed);
+                low_background(low_io, &io_ev.z.build_io_class, &io_ev.z.build_io_level);
                 io_ev
                     .z
                     .build_cpu_idle
@@ -68219,9 +68232,7 @@ impl Maint {
                 let _live = live;
                 // As the builder's: the lowest best-effort level, in the
                 // store's own scheduling class (`Maint::z_start`).
-                if low_io {
-                    io_priority(IoAsk::Low);
-                }
+                low_background(low_io, &shared.z.warm_io_class, &shared.z.warm_io_level);
                 // A test's hold before the warm reads anything; in a store
                 // that was crashed the warm ends there, its work undone.
                 let r = if zbuild_hold_wait(&hold, ZHOLD_WARM, Some(&shared.life)) {
