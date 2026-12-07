@@ -11,6 +11,7 @@ use supdb_bench::engines::{self, Batch};
 use supdb_bench::workload::{db_key_into, Payload, Permutation, Rng};
 
 fn main() {
+    let _idle = supdb_bench::IdleLine;
     let args: Vec<String> = std::env::args().collect();
     let arm = args.get(1).cloned().unwrap_or("supdb-ingest".into());
     let size: u64 = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(300_000);

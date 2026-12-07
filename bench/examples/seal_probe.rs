@@ -30,6 +30,7 @@ fn seal(path: &Path, keys: &[[u8; 16]], vals: &[Vec<u8>], write: &SegmentWrite) 
 }
 
 fn main() {
+    let _idle = supdb_bench::IdleLine;
     let args: Vec<String> = std::env::args().collect();
     let n: u64 = args.get(1).and_then(|s| s.parse().ok()).unwrap_or(100_000);
     let rounds: u64 = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(1);

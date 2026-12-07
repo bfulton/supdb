@@ -26,6 +26,15 @@
 # fixed: one tree builds to one layout on any machine and for anyone who
 # counts it.
 #
+# Every probe runs under SUPDB_IDLE_SLEEP=off, on both sides: a store's
+# threads then poll at their floors and never sleep without a deadline, as
+# the base's always did. A sleep, and the read or commit that wakes it --
+# one wake a sleep, 94 instructions in the point read's probe, a sleep at
+# most every second quiet look -- fell inside a probe's toggle or outside
+# it by the wall clock against valgrind's, so one tree counted twice moved
+# (cost-red's step S). Each probe prints `supdb-idle off=1 sleeps=0` at its
+# end, which the run holds it to (`run`).
+#
 # The probes carry no RELRO segment: each is linked with -z norelro, on
 # both sides alike. valgrind 3.22 reads no symbols of a binary lld laid out
 # with its data segment beginning on the page where its RELRO segment ends,
@@ -400,12 +409,25 @@ run() { # side name
     # `-v` for valgrind's line that it read the binary's symbols, and
     # nothing of the program's: valgrind's own messages go to the .vg file.
     # shellcheck disable=SC2086
-    if ! TMPDIR="$t" valgrind -v --tool=callgrind --callgrind-out-file="$W/out/$side.$name.out" "$@" \
+    if ! TMPDIR="$t" SUPDB_IDLE_SLEEP=off valgrind -v --tool=callgrind --callgrind-out-file="$W/out/$side.$name.out" "$@" \
         "$BIN/$side/$bin" $args >"$W/out/$side.$name.stdout" 2>"$W/out/$side.$name.vg"; then
         echo "cost: $side $name exited non-zero; see $W/out/$side.$name.vg"
         exit 2
     fi
     rm -rf "$t"
+    # The store's threads kept from sleeping (the header says why), by the
+    # probe's own count: a probe that prints its line prints it as the
+    # switch's, and the head's every probe prints it. A base older than
+    # the switch prints none.
+    idle=$(grep '^supdb-idle ' "$W/out/$side.$name.stdout" || true)
+    if [ -n "$idle" ] && [ "$idle" != "supdb-idle off=1 sleeps=0" ]; then
+        echo "cost: $side $name ran with the store's threads let sleep ($idle): SUPDB_IDLE_SLEEP=off did not reach it"
+        exit 2
+    fi
+    if [ "$side" = head ] && [ -z "$idle" ]; then
+        echo "cost: head $name printed no supdb-idle line, so nothing says its store's threads were kept awake"
+        exit 2
+    fi
     # A binary valgrind read no symbols of has no function it can name: a
     # toggle never fires and a listing names nothing of it. Said so, and red.
     if ! grep -q "Reading syms from .*/bin/$side/$bin\$" "$W/out/$side.$name.vg"; then

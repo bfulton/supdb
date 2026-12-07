@@ -17,6 +17,7 @@ use supdb_bench::engines::{self, Batch};
 use supdb_bench::workload::{db_key_into, KeyDist, KeyGen, Payload, Permutation, Rng};
 
 fn main() {
+    let _idle = supdb_bench::IdleLine;
     let args: Vec<String> = std::env::args().collect();
     let arms: Vec<String> = args
         .get(1)

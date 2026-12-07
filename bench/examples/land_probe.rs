@@ -81,6 +81,7 @@ fn rounds(db: &mut Db, order: &[u64], per: usize, val: &[u8]) -> u64 {
 }
 
 fn main() {
+    let _idle = supdb_bench::IdleLine;
     let args: Vec<String> = std::env::args().collect();
     let keys: u64 = args.get(1).and_then(|a| a.parse().ok()).unwrap_or(50_000);
     let rounds_n: usize = args.get(2).and_then(|a| a.parse().ok()).unwrap_or(8);
