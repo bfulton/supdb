@@ -367,7 +367,7 @@ scan_at_probe::scans
 # SnapArena::make +0.002, fresh_table, seal_live, land_readable and
 # blocks::alloc +0.001 each).
 ~scan,scan_long: supdb::db::Reader::scan 1.002
-~land: core::ptr::drop_glue 0.049
+~land: core::ptr::drop_glue (over the engine) 0.049
 ~land: supdb::db::Db::freeze_table_under 0.010
 ~land: supdb::db::Db::freeze 0.003
 ~land: supdb::db::Reader::build_over 0.004
