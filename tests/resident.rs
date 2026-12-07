@@ -46,15 +46,14 @@ fn store_with_forms(name: &str, keys: u32) -> (Db, std::path::PathBuf) {
     (db, d)
 }
 
-/// A store's freed forms go back to the system: a chunk none of whose
-/// slots is live is unmapped at the free that empties it, and the rest
-/// are the heap's dirty pages, resident and counted as resident beyond
-/// use, until a purge gives every one of them back -- the kernel's count
-/// of the heap's chunks (`mincore`) falls to the pages live slots hold,
-/// the dirty count to nothing, and the resident count beyond use by most
-/// of what the kernel let go. A store left open keeps each class's last
-/// chunk meanwhile; once it closes too nothing of the heap is left,
-/// mapped or resident.
+/// A store's freed forms go back to the system: they are the heap's dirty
+/// pages, their chunks kept mapped, resident and counted as resident
+/// beyond use, until a purge gives every one of them back -- the chunks
+/// none of whose slots is live unmapped, the kernel's count of the rest
+/// (`mincore`) fallen to the pages live slots hold, the dirty count to
+/// nothing, and the resident count beyond use by most of what the kernel
+/// let go. Once the last store closes nothing of the heap is left, mapped
+/// or resident.
 #[test]
 fn a_purge_gives_the_kernel_back_the_pages_of_a_closed_stores_forms() {
     let (keep, keep_dir) = store_with_forms("heap-keep", 2_000);
@@ -66,15 +65,15 @@ fn a_purge_gives_the_kernel_back_the_pages_of_a_closed_stores_forms() {
     );
     drop(big);
     let freed = Db::form_heap();
-    // The premise: the closed store's forms left chunks with no live slot,
-    // unmapped, and the last chunk of each class it used with whole pages
-    // dirty, which the kernel holds.
+    // The premise: the closed store's forms left their chunks mapped, the
+    // pages no live slot holds dirty, which the kernel holds, for the next
+    // forms; nothing is unmapped while a store is open.
     assert!(
-        freed.mapped * 4 <= built.mapped && freed.chunks_unmapped > 0,
-        "a closed store's empty chunks are unmapped: {built:?} -> {freed:?}"
+        freed.mapped == built.mapped && freed.chunks_unmapped == built.chunks_unmapped,
+        "a closed store's chunks stay mapped for the purge: {built:?} -> {freed:?}"
     );
     assert!(
-        freed.dirty >= 64 << 10 && freed.resident > freed.held,
+        freed.dirty >= 2 << 20 && freed.resident > freed.held,
         "a closed store's forms leave dirty pages, resident: {freed:?}"
     );
     let beyond = Db::resident_beyond_use();
@@ -83,8 +82,12 @@ fn a_purge_gives_the_kernel_back_the_pages_of_a_closed_stores_forms() {
     assert_eq!(gave, freed.dirty, "the purge gives every dirty page");
     assert_eq!(purged.dirty, 0, "nothing dirty after a purge: {purged:?}");
     assert!(
-        purged.resident <= purged.held && purged.held == freed.held,
+        purged.resident <= purged.held && purged.held <= freed.held,
         "the kernel holds the pages live slots hold and no other: {freed:?} -> {purged:?}"
+    );
+    assert!(
+        purged.mapped * 4 <= freed.mapped && purged.chunks_unmapped > freed.chunks_unmapped,
+        "the purge unmaps the chunks with no live slot: {freed:?} -> {purged:?}"
     );
     let fell = freed.resident - purged.resident;
     assert!(

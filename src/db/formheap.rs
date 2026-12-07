@@ -497,7 +497,10 @@ pub(crate) unsafe fn free(p: *mut u8, bytes: usize) {
     }
     if empty {
         EMPTY_CHUNKS.fetch_add(1, Ordering::Relaxed);
-        if cl.mapped > 1 || TENANTS.load(Ordering::Acquire) == 0 {
+        // Kept mapped, its pages dirty and counted, for the next forms of
+        // its size: the purge unmaps it once the dirty pages are a stride.
+        // Unmapped at once where it frees the last forms of the last store.
+        if TENANTS.load(Ordering::Acquire) == 0 {
             cl.unmap_chunk(idx);
         }
     }
@@ -583,12 +586,34 @@ pub(crate) fn dirty_bytes() -> usize {
     pages * blocks::page_size()
 }
 
-/// Every dirty page given back to the system (`MADV_DONTNEED`), class by
-/// class under each class's lock; the bytes given.
+/// Every dirty page given back to the system, class by class under each
+/// class's lock: a chunk none of whose slots is live unmapped, but for a
+/// class's last, and every other dirty page advised away
+/// (`MADV_DONTNEED`); the bytes given. The heap is the process's, so a
+/// purge one store's stride asks for (`Options::forms_trim_bytes`, on that
+/// store's trim thread) gives back every store's dirty pages, the
+/// asking store's and the others'.
 pub(crate) fn purge() -> usize {
     let mut pages = 0;
     for c in 0..CLASSES {
         let mut cl = class(c);
+        // The empty chunks unmapped, all but the class's last chunk: their
+        // pages were dirty, and go back with the mapping.
+        let empty: Vec<u32> = cl
+            .chunks
+            .iter()
+            .enumerate()
+            .filter(|(_, ch)| ch.as_ref().is_some_and(Chunk::is_empty))
+            .map(|(i, _)| i as u32)
+            .collect();
+        for idx in empty {
+            if cl.mapped <= 1 {
+                break;
+            }
+            let dirty = cl.chunks[idx as usize].map_or(0, |ch| ch.dirty_pages);
+            cl.unmap_chunk(idx);
+            pages += dirty;
+        }
         let mut n = 0;
         for ch in cl.chunks.iter_mut().flatten() {
             n += ch.purge();
