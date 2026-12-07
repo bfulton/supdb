@@ -11885,6 +11885,37 @@ fn a_drain_owes_until_the_last_merge_in_flight_lands() {
     db.close().unwrap();
 }
 
+/// A merge whose landing fails, the last in flight, takes what a drain
+/// owed with it: nothing is left owed with no merge to pay it, and the
+/// segment work's loop, which an owed drain keeps from its sleep, falls
+/// asleep after the failure as after any other turn with nothing to do.
+#[test]
+fn a_failed_landing_leaves_nothing_owed() {
+    let (_d, _o, mut db) = owed_store("flush-owes-failed", true);
+    let h = db.reader().unwrap();
+    db.fail_next_slot_sync();
+    let asleep = idle(&h);
+    db.hold_merge_landing(false);
+    wait_for("the merge's landing", || db.merges_in_flight() == 0);
+    wait_for("the segment work asleep after the failed landing", || {
+        let c = idle(&h);
+        c.sleeps + c.clock_sleeps > asleep.sleeps + asleep.clock_sleeps
+    });
+    assert_eq!(
+        db.seal_waits().flush_owed_paid,
+        0,
+        "a failed landing paid what was owed"
+    );
+    // The premise: the landing failed, and the store answers so.
+    let e = db.flush().expect_err("a flush after the failed landing");
+    assert!(
+        e.to_string().contains("manifest slot's fdatasync"),
+        "the landing's failure: {e}"
+    );
+    drop(h);
+    drop(db);
+}
+
 /// A flush that does not partition answers without joining a merge it
 /// finds in flight: what it promises is its seal's landing, and the
 /// merge, begun by the flush before it here and at the load's last
