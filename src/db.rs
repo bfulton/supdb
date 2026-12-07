@@ -27357,13 +27357,25 @@ impl Shared {
     /// seal queue stopped for good (`seal_wedged`), `what` failed and `e`
     /// why kept as its cause -- the first failure, and no later one -- and
     /// the store's answer left for the writer in place of whatever error
-    /// was waiting (`maint_err`). Swapped in, not put where the slot is
-    /// empty: a merge's failure waiting there took the place of the first
-    /// version's, and the commits after the one that answered the merge
-    /// answered `Ok`. The flag is set before the swap, so a writer that
-    /// takes the answer, or anything that was waiting, reads the stop and
-    /// keeps it (`Db::refuse_for_maint`), and a commit whose look came
-    /// before the swap is one ordered before the failure.
+    /// was waiting (`maint_err`).
+    ///
+    /// Swapped in, not put where the slot is empty, and the order is the
+    /// reason. The writer reads the stop's flag only after it takes an
+    /// error from the slot (`Db::heard`), and what makes the flag's store
+    /// visible to that read is the take reading a store this thread made
+    /// after the flag. A put where the slot is empty, finding a merge's
+    /// error waiting there, fails and stores nothing: the writer's take
+    /// then reads the merge's store, made before the flag, and under the
+    /// language's model -- and on ARM, which the crate ships for -- may
+    /// read the flag unset. It answers the merge's error once, the slot is
+    /// empty behind it, and every commit after it answers `Ok` behind a
+    /// stopped queue. The swap is the store the take reads, whatever was
+    /// waiting: a take after it reads it, acquires the flag and keeps the
+    /// failure; a take before it reads the merge's error, answers it once,
+    /// and leaves the slot to the swap, which the next commit takes. A
+    /// commit whose look came before the swap is one ordered before the
+    /// failure. x86 orders the flag before the failed put's locked
+    /// instruction, so no test on this host tells the two apart.
     #[cold]
     #[inline(never)]
     fn wedge(&self, what: &str, e: &std::io::Error) {
