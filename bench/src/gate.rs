@@ -76,6 +76,7 @@ pub fn higher_is_better(quantity: &str) -> Option<bool> {
         | "sst_levels"
         | "sst_files_below_l0"
         | "store_to_bound"
+        | "block_cache_bytes"
         | "ops_div" => true,
         _ => return None,
     })

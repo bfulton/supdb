@@ -1611,6 +1611,16 @@ fn pass_measurements(size: u64, arm: &str, g: Guarantee, one: &OnePass) -> Vec<M
     if let Some(a) = one.appended_per_record {
         s.push(AUDIT_WORKLOAD, sz, arm, g, ("appended_per_record", "1"), a);
     }
+    if let Some(c) = one.block_cache {
+        s.push(
+            AUDIT_WORKLOAD,
+            sz,
+            arm,
+            g,
+            ("block_cache_bytes", "B"),
+            c as f64,
+        );
+    }
     if let Some(r) = one.store_to_bound {
         s.push(AUDIT_WORKLOAD, sz, arm, g, ("store_to_bound", "B/B"), r);
     }
@@ -2388,6 +2398,11 @@ pub struct OnePass {
     /// before its reads.
     #[serde(default)]
     sst_levels: Option<(u64, u64)>,
+    /// The capacity of the engine's own block cache, for RocksDB
+    /// (`Engine::block_cache_bytes`): recorded in the row's audit, the
+    /// count that says it was sized from the bound.
+    #[serde(default)]
+    block_cache: Option<u64>,
     /// The tails of a commit through each load, microseconds: the p99 of
     /// the ordered load's commits and of the shuffled load's, NaN where
     /// the load did not run. Absent from a pass taken before them.
@@ -2500,6 +2515,9 @@ impl OnePass {
         }
         if let Some(a) = self.appended_per_record {
             v.push((format!("{AUDIT_WORKLOAD} appended_per_record"), a));
+        }
+        if let Some(c) = self.block_cache {
+            v.push((format!("{AUDIT_WORKLOAD} block_cache_bytes"), c as f64));
         }
         if let Some(r) = self.store_to_bound {
             v.push((format!("{AUDIT_WORKLOAD} store_to_bound"), r));
@@ -3627,6 +3645,7 @@ fn one_pass(
     // compacted (`Engine::appended`, `Engine::sst_levels`).
     let appended = e.appended().map(|a| a as f64 / size as f64);
     let sst_levels = e.sst_levels();
+    let block_cache = e.block_cache_bytes();
 
     // The point reads: `size` of them, or the divided count out of core
     // (`Plan::divided`), each a key drawn uniformly over the loaded set.
@@ -4120,6 +4139,7 @@ fn one_pass(
         bound_room_above: None,
         appended_per_record: appended.filter(|_| passes.load),
         sst_levels: sst_levels.filter(|_| passes.load),
+        block_cache,
         load_commit_p99_us: if passes.load {
             load_commit_p99_us
         } else {
@@ -7578,6 +7598,9 @@ mod tests {
             "appended_per_record",
             "sst_levels",
             "sst_files_below_l0",
+            "block_cache_bytes",
+            "store_to_bound",
+            "ops_div",
         ] {
             assert!(gate::higher_is_better(q).is_some(), "{q}");
         }

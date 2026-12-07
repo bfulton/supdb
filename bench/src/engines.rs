@@ -427,6 +427,13 @@ pub trait Engine {
         None
     }
 
+    /// The capacity of the engine's own block cache, for an engine that
+    /// sizes one up front (RocksDB, `rocks_block_cache`): the count that
+    /// says it was sized from the bound.
+    fn block_cache_bytes(&self) -> Option<u64> {
+        None
+    }
+
     /// PROBE: writes lent to the engine's upkeep thread and not yet filed,
     /// by its last report, read without taking anything back from it.
     fn trail(&self) -> Option<u64> {
@@ -7429,6 +7436,12 @@ impl Engine for Rocks {
         }
         Some((levels, below))
     }
+    fn block_cache_bytes(&self) -> Option<u64> {
+        self.db
+            .property_int_value("rocksdb.block-cache-capacity")
+            .ok()
+            .flatten()
+    }
 }
 
 // ------------------------------------------------------------------- lmdb --
@@ -10743,6 +10756,7 @@ mod tests {
             assert_eq!(e.db.property_int_value(p).unwrap(), Some(0), "{p}");
         }
         let (levels, below) = e.sst_levels().unwrap();
+        assert_eq!(e.block_cache_bytes(), Some(256 << 20), "no bound: 256 MB");
         assert!(
             below > 0,
             "no file below level 0: the store never compacted"
