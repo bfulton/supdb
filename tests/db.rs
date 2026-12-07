@@ -23477,7 +23477,13 @@ fn store_at_rest(name: &str, opts: Options) -> (PathBuf, Db, Reader) {
 #[test]
 fn an_idle_store_sleeps_until_woken() {
     let opts = common::options();
-    let auto = opts.zpages == supdb::ZPages::Auto;
+    // The controller runs where it is not inert (`z_auto_inert`): under
+    // `Auto`, publishing in the background, on Linux. Elsewhere the store
+    // reads as `Off`: no read wakes the work, and the look at memory keeps
+    // its clock.
+    let auto = opts.zpages == supdb::ZPages::Auto
+        && opts.publish_in_background
+        && cfg!(target_os = "linux");
     let (d, mut db, h) = store_at_rest("idle-sleeps", opts);
     let a = idle(&h);
     // A stretch of wall with nothing done is the quantity, so the test
