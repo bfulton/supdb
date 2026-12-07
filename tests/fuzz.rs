@@ -1300,6 +1300,7 @@ fn power_on() -> bool {
 
 /// The steps of the file layer past an arming at which a cut may come,
 /// a draw below this.
+#[cfg(target_os = "linux")]
 const POWER_SPAN: usize = 400;
 
 /// A seed's power cuts: the layer's watch over both stores' directories,
