@@ -258,8 +258,11 @@ supdb::db::zlz4::
 # the gate's word), read by instruction against 7f8459e
 # (`--dump-instr=yes`); with the buffer a `Vec` the walk read six under it,
 # and with the wide block's merge out of line, or the cursor's drop inline,
-# five and eight over. The same count; the bound is that and a sixth.
-~scan,scan_long: supdb::db::Reader::scan_blocks 3.5
+# five and eight over. Against the gate's base, 80ca119, the walk reads
+# 5.2 a scan: the 3.0 above, and 2.2 that 7f8459e's own commits moved, which
+# a count of 7f8459e against 80ca119 shows apart. The bound is that and a
+# sixteenth.
+~scan,scan_long: supdb::db::Reader::scan_blocks 5.5
 # The shared table (shared_read, shared_read_mixed, shared_update,
 # shared_update_mixed): a handle's point read, whose lean path copies the
 # value out under the record's sequence lock, and its put over a value of
