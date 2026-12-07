@@ -21704,6 +21704,7 @@ mod manifest_names {
         out.push(fenced_name(NAME_PCS, 7, 0, &[], Some(&[0xff; 3])));
         out.push("seg-00000001-0000000000000005.sup".to_string());
         out.push("par-00000001-0000000000000005-AB-.sup".to_string());
+        out.push("par-00000001-0000000000000005-abc-.sup".to_string());
         out.push("par-012345678-0000000000000005-ab-.sup".to_string());
         out.push("par-00000001-0000000000000005-ab-cd-ef.sup".to_string());
         out.push("pcs-1-2-3.sup".to_string());
