@@ -7085,6 +7085,13 @@ fn rocks_write_buffer(bytes: u64, bound: u64) -> Option<u64> {
     (bytes > 0).then(|| (bytes / 32).clamp(64 << 10, most))
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Bytes a second RocksDB's background writes are held to in a test
+    /// that sets it (`Rocks::with`), none by default.
+    static ROCKS_TEST_RATE: std::cell::Cell<Option<i64>> = const { std::cell::Cell::new(None) };
+}
+
 /// RocksDB's block cache under a bound of `bound` bytes: a third of it,
 /// what RocksDB's "Setup Options and Basic Tuning" recommends a block
 /// cache be of the memory budget, where supdb sizes its own from the group
@@ -7198,6 +7205,12 @@ impl Rocks {
             o.set_level_zero_file_num_compaction_trigger(8);
             o.set_target_file_size_base(2 * wb);
             o.set_max_bytes_for_level_base(2 * 2 * 8 * wb);
+            // A test's seam: the flushes and compactions written slowly, so
+            // that they run past the writes and the sync is what ends them.
+            #[cfg(test)]
+            if let Some(rate) = ROCKS_TEST_RATE.with(|r| r.get()) {
+                o.set_ratelimiter(rate, 10_000, 10);
+            }
         }
         let db = rocksdb::DB::open(&o, path).map_err(|e| e.to_string())?;
         let read = rocks_read();
@@ -10702,12 +10715,14 @@ mod tests {
         one.db.flush().unwrap();
         assert_eq!(one.sst_levels(), Some((1, 0)));
         drop(one);
-        // Enough flushes that their compactions outlast the writes: the
-        // sync is what waits them out.
-        let n = 300_000u64;
+        // Flushes and compactions held to 8 MB a second, so they run past
+        // the writes: the sync is what waits them out.
+        let n = 60_000u64;
         set_store_keys(n);
         set_store_value(100);
+        ROCKS_TEST_RATE.with(|r| r.set(Some(8 << 20)));
         let mut e = Rocks::create_tuned(&root.join("rocks")).unwrap();
+        ROCKS_TEST_RATE.with(|r| r.set(None));
         let key = |i: u64| format!("{i:016}").into_bytes();
         let val = [9u8; 100];
         let keys: Vec<Vec<u8>> = (0..n).map(key).collect();
