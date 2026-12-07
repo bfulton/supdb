@@ -473,6 +473,15 @@ pub(crate) fn takes(name: &str) -> bool {
 }
 
 impl One {
+    /// The table, taken by a thread of the normal scheduling class
+    /// (`pager::idle_class_refused`): the writer, the segment work and every
+    /// file operation of the store wait on it, and a growth holds it across
+    /// an `fallocate` and a copy of the data file (`ExtFile::grow`).
+    fn s(&self) -> MutexGuard<'_, Inner> {
+        super::pager::idle_class_refused("a store's table of files in one data file");
+        lock(&self.s)
+    }
+
     /// The head page of a data file.
     fn head_page() -> Vec<u8> {
         let mut h = vec![0u8; GRAIN as usize];
@@ -556,7 +565,7 @@ impl One {
     }
 
     pub(crate) fn counts(&self) -> OneCounts {
-        let s = lock(&self.s);
+        let s = self.s();
         let mut seen: Vec<*const Ext> = Vec::new();
         let (mut held, mut listed) = (0, 0);
         for e in s.names.values() {
@@ -714,7 +723,7 @@ impl One {
         for &(_, at, len) in &gone {
             self.forget(at, len);
         }
-        let mut s = lock(&self.s);
+        let mut s = self.s();
         for (named, at, len) in gone {
             if named != 0 && named >= s.durable {
                 s.waiting.push((named, at, len));
@@ -749,7 +758,7 @@ impl One {
     /// one before it is replaced: the ranges that only those listed are
     /// free.
     pub(crate) fn durable(&self, seq: u64) {
-        let mut s = lock(&self.s);
+        let mut s = self.s();
         if seq <= s.durable {
             return;
         }
@@ -775,7 +784,7 @@ impl One {
     /// given to something else.
     pub(crate) fn kill(&self) {
         self.dead.store(true, Ordering::Release);
-        let files: Vec<Arc<Ext>> = lock(&self.s).names.values().cloned().collect();
+        let files: Vec<Arc<Ext>> = self.s().names.values().cloned().collect();
         for e in files {
             // A write holds its file's lock for reading across the call:
             // taken for writing, none is in flight.
@@ -788,7 +797,7 @@ impl One {
     /// The file under `name`, counted as in use before the table's lock is
     /// let go: its room cannot be given back between the look and the use.
     fn using(self: &Arc<One>, name: &str) -> Option<Using> {
-        let s = lock(&self.s);
+        let s = self.s();
         let e = s.names.get(name)?.clone();
         e.users.fetch_add(1, Ordering::AcqRel);
         Some(Using {
@@ -799,24 +808,24 @@ impl One {
 
     /// Whether `name` is a file of the table.
     pub(crate) fn holds(&self, name: &str) -> bool {
-        lock(&self.s).names.contains_key(name)
+        self.s().names.contains_key(name)
     }
 
     /// The table's names.
     pub(crate) fn names(&self) -> Vec<String> {
-        lock(&self.s).names.keys().cloned().collect()
+        self.s().names.keys().cloned().collect()
     }
 
     /// A file's length, where the table has it.
     pub(crate) fn len(&self, name: &str) -> Option<u64> {
-        lock(&self.s).names.get(name).map(|e| e.len())
+        self.s().names.get(name).map(|e| e.len())
     }
 
     /// The bytes of the file under `name`, read from the data file: a
     /// test's, which reads a store's files by their names (`Db::one_read`).
     /// Under the table's lock, so no move of the file is in flight.
     pub(crate) fn bytes(&self, name: &str) -> Option<Vec<u8>> {
-        let s = lock(&self.s);
+        let s = self.s();
         let e = s.names.get(name)?;
         let mut out = vec![0u8; e.len() as usize];
         self.file.read_exact_at(&mut out, e.loc().base).ok()?;
@@ -826,7 +835,7 @@ impl One {
     /// Where the file under `name` stands in the data file and how long
     /// it is: a test's, to cut or change its bytes as a crash would.
     pub(crate) fn place(&self, name: &str) -> Option<(u64, u64)> {
-        let s = lock(&self.s);
+        let s = self.s();
         let e = s.names.get(name)?;
         Some((e.loc().base, e.len()))
     }
@@ -862,7 +871,7 @@ impl One {
             ext: e.clone(),
         };
         let gone = {
-            let mut s = lock(&self.s);
+            let mut s = self.s();
             if let Some(old) = s.names.insert(name.to_string(), e) {
                 self.unname(&mut s, &old);
             }
@@ -882,7 +891,7 @@ impl One {
     /// The bytes the file under `name` is to hold, said before its first
     /// write, for its room (`vault::expect`).
     pub(crate) fn expect(&self, name: &str, bytes: u64) {
-        if let Some(e) = lock(&self.s).names.get(name) {
+        if let Some(e) = self.s().names.get(name) {
             e.expect.store(bytes, Ordering::Release);
         }
     }
@@ -911,7 +920,7 @@ impl One {
     /// has listed: whether any is covered by a sync, which the next
     /// manifest lists, and whether any rode and waits for one.
     pub(crate) fn owed(&self, with: &[String]) -> (bool, bool) {
-        let s = lock(&self.s);
+        let s = self.s();
         let (mut list, mut sync) = (false, false);
         for name in with {
             let Some(e) = s.names.get(name) else {
@@ -1011,7 +1020,7 @@ impl One {
     /// `ExtFile::ride` for the file under `name`, by a caller that has
     /// closed it.
     pub(crate) fn ride(&self, name: &str) {
-        if let Some(e) = lock(&self.s).names.get(name) {
+        if let Some(e) = self.s().names.get(name) {
             self.rides(e);
         }
     }
@@ -1021,7 +1030,7 @@ impl One {
     /// of the table.
     pub(crate) fn rename(&self, a: &str, b: &str) -> Option<()> {
         let gone = {
-            let mut s = lock(&self.s);
+            let mut s = self.s();
             let e = s.names.remove(a)?;
             if let Some(old) = s.names.insert(b.to_string(), e) {
                 self.unname(&mut s, &old);
@@ -1037,7 +1046,7 @@ impl One {
     /// as one is where `b` is a name already. `None` where `a` is no file
     /// of the table.
     pub(crate) fn link(&self, a: &str, b: &str) -> Option<Result<()>> {
-        let mut s = lock(&self.s);
+        let mut s = self.s();
         let e = s.names.get(a)?.clone();
         if s.names.contains_key(b) {
             return Some(Err(Error::new(
@@ -1055,7 +1064,7 @@ impl One {
     /// nothing else holds it. `None` where it is no file of the table.
     pub(crate) fn remove(&self, name: &str) -> Option<()> {
         let gone = {
-            let mut s = lock(&self.s);
+            let mut s = self.s();
             let e = s.names.remove(name)?;
             self.unname(&mut s, &e);
             std::mem::take(&mut s.dropping)
@@ -1101,7 +1110,7 @@ impl One {
     /// page under the checksum the manifest carried. `None` where it is no
     /// file of the table.
     pub(crate) fn on_device(&self, name: &str) -> Option<bool> {
-        let e = lock(&self.s).names.get(name)?.clone();
+        let e = self.s().names.get(name)?.clone();
         let want = match *lock(&e.head) {
             Head::Sum(want) => Some(want),
             Head::Page(_) | Head::Unread => None,
@@ -1145,7 +1154,7 @@ impl One {
     /// has covered. A segment the table holds and no sync has covered is
     /// refused: a manifest names only what the device holds.
     pub(crate) fn image(&self, seq: u64, segs: &[String], with: &[String]) -> Result<Vec<u8>> {
-        let s = lock(&self.s);
+        let s = self.s();
         let mut rows: Vec<(&str, Arc<Ext>)> = Vec::new();
         for name in segs {
             if let Some(e) = s.names.get(name) {
@@ -1267,7 +1276,7 @@ impl One {
     /// row holds free. Refused where two rows overlap or one lies outside
     /// the data file, which is a manifest that is not this file's.
     pub(crate) fn adopt(&self, seq: u64, rows: &[Row]) -> Result<()> {
-        let mut s = lock(&self.s);
+        let mut s = self.s();
         if s.names
             .values()
             .any(|e| e.users.load(Ordering::Acquire) != 0)
@@ -1403,7 +1412,7 @@ impl Using {
 impl Drop for Using {
     fn drop(&mut self) {
         let gone = {
-            let mut s = lock(&self.one.s);
+            let mut s = self.one.s();
             self.ext.users.fetch_sub(1, Ordering::AcqRel);
             self.one.let_go(&mut s, &self.ext);
             std::mem::take(&mut s.dropping)
@@ -1442,7 +1451,7 @@ impl Drop for ExtFile {
             return;
         }
         let (one, e) = (&self.u.one, &self.u.ext);
-        let mut s = lock(&one.s);
+        let mut s = one.s();
         if e.writers.fetch_sub(1, Ordering::AcqRel) == 1 {
             // The last writer: what it did not use goes back.
             let mut loc = e.loc.write().unwrap_or_else(|e| e.into_inner());
@@ -1607,7 +1616,7 @@ impl ExtFile {
     #[cold]
     fn grow(&self, end: u64) -> Result<()> {
         let (one, e) = (&self.u.one, &self.u.ext);
-        let mut s = lock(&one.s);
+        let mut s = one.s();
         // Under the table's lock, which a kill takes: a dead store is
         // given no room and moves nothing.
         if one.dead.load(Ordering::Acquire) {

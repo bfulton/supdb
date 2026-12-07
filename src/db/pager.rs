@@ -273,6 +273,23 @@ impl Drop for Hold {
 /// thread that will hold stays out of it (`db::idle_cpu_priority`).
 #[inline]
 fn idle_class_holds_nothing() {
+    idle_class_refused(
+        "the cache: the evictor waits for it to run, and it runs only when nothing else \
+         wants its core",
+    );
+}
+
+/// Under debug assertions, that the calling thread, about to take `what`,
+/// is not in the idle scheduling class (`SCHED_IDLE`): a lock a thread of
+/// the normal class waits on, held by a thread the kernel runs only when
+/// nothing else wants its core, is a wait as long as the busiest core's
+/// work, and a thread cannot leave the class again without a privilege the
+/// store does not ask for. The cache's hold (`idle_class_holds_nothing`),
+/// a store's table of files in one data file (`onefile::One`), the door's
+/// registries and a vault's table of files (`vault`) each ask at their
+/// taking.
+#[inline]
+pub(crate) fn idle_class_refused(what: &str) {
     #[cfg(all(debug_assertions, target_os = "linux"))]
     {
         // SAFETY: a call that takes no pointer and reads the calling
@@ -281,10 +298,11 @@ fn idle_class_holds_nothing() {
         assert_ne!(
             policy,
             libc::SCHED_IDLE,
-            "a thread of the idle scheduling class holds the cache: the evictor waits for it \
-             to run, and it runs only when nothing else wants its core"
+            "a thread of the idle scheduling class holds {what}"
         );
     }
+    #[cfg(not(all(debug_assertions, target_os = "linux")))]
+    let _ = what;
 }
 
 /// Count a pin of the other kind taken or given up, under debug assertions:
