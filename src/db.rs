@@ -38,6 +38,7 @@ use crate::bytes::MmapBytes;
 use crate::flatindex;
 use crate::index::{Ext, Extents};
 use crate::Blob;
+use formheap::FormVec;
 // The selector of the compact form: a controller that is a function of its
 // inputs, with no clock, thread or file of its own. Native only, stated here
 // and not left to `db` being native only already, as the browser's reader must
@@ -74,6 +75,9 @@ pub mod zlz4;
 // and nothing outside `db` names it.
 pub(crate) mod blocks;
 mod zfile;
+// The forms' buffers: slots of the store's own mapped memory, given back
+// to the system by the store (`formheap::FormVec`).
+mod formheap;
 /// The stride form's token for `MmapBytes::lend_whole_map`, named here for
 /// the seam, which cannot reach into this private module; made in `zfile`
 /// alone.
@@ -3713,25 +3717,21 @@ pub struct Options {
     pub forms_fit_sweep: bool,
     /// With `forms_to_fit`: one stride, counted twice. A handle that has
     /// freed this many bytes of forms, by a shed or by dropping its
-    /// tables, asks the trim thread to look at the allocator; and the
-    /// thread trims (`malloc_trim`) when the allocator holds this much
-    /// more free than it did after its last trim, so a cache that frees
-    /// what its next build takes again, on one thread, is not trimmed at
-    /// all. A freed form goes back to the arena its thread took it from,
-    /// and an arena gives memory to the system only from its top: the
-    /// forms a burst's patches built on the upkeep thread and the scans
-    /// after it shed stay as small free chunks in an arena nothing
-    /// allocates from any more, resident beside a cache that has shrunk.
-    /// The trim runs on a thread of its own, so the segment work (a
-    /// seal's landing, a flush's answer, a merge's publish) does not wait
-    /// for it; but it returns each arena's pages with that arena's lock
-    /// held, tens of milliseconds for an arena of tens of thousands of
-    /// small free chunks, and a thread that allocates or frees in it
-    /// waits meanwhile -- the thread that freed the forms among them.
-    /// Zero is never. There is no trim where the allocator is not
-    /// glibc's, or is older than 2.33, which has no `mallinfo2` to count
-    /// the free bytes by; the engine does not link against it, so such a
-    /// build still links.
+    /// tables, asks the trim thread to look at the form heap; and the
+    /// thread purges it (`formheap::purge`, `MADV_DONTNEED`) when it holds
+    /// this many more bytes of dirty pages than after its last purge, so a
+    /// cache that frees what its next build takes again is not purged at
+    /// all. The forms are slots of the store's own mapped memory
+    /// (`formheap::FormVec`): a freed slot leaves dirty the pages no live
+    /// slot overlaps, kept resident for the next forms of its size until a
+    /// purge gives them to the system, and a chunk none of whose slots is
+    /// live is unmapped at once. Nothing touches the host's allocator. The
+    /// purge runs on a thread of its own, so the segment work (a seal's
+    /// landing, a flush's answer, a merge's publish) does not wait for it;
+    /// it holds each size class's lock while that class's pages go, and a
+    /// thread that takes or frees a form of that size waits meanwhile.
+    /// Zero is never. Where the kernel has no `MADV_DONTNEED` the purge
+    /// gives nothing back.
     #[doc(hidden)]
     pub forms_trim_bytes: usize,
     /// The forms are built and grown to fit, with their three parts
@@ -4089,23 +4089,17 @@ pub struct Options {
     /// `supdb-zhotfillquiet` turns it on.
     #[doc(hidden)]
     pub zpages_hot_fill_quiet: bool,
-    /// EXPERIMENT: the rewarm gives the allocator's free pages back to the
-    /// system (`malloc_trim`) before it asks for the cold form files, so
-    /// the pages it brings in have the room the process's resident free
-    /// chunks held: after the lag sweep's full rewrite at ten million keys
-    /// under 1.25 GiB the process held 431-445 MB of anonymous memory with
-    /// 152 in use, beside 945 MB of form files in a cache of about 800, and
-    /// that pass took 0.45-0.98 major faults an operation where the arm
-    /// with no block cache took 0-0.14. A trim returned 79-170 MB at each
-    /// rewarm, and paired at ten million keys under 1.25 GiB in two
-    /// sittings the full rewrite's pass read 1.29x and 1.12x with a third
-    /// of the faults -- and the ten-percent pass 0.80x and 0.73x, under
-    /// RocksDB's where the default is level with it, and the bursts level
-    /// and 0.84-0.88x: the rewarm after the load trims the free chunks the
-    /// bursts after it would have taken again, and every page they touch
-    /// is a fresh one the host prices (`docs/engine.md`). On the rewarm's
-    /// own thread; an arena's lock is held while its pages go. Off;
-    /// `supdb-rewarmtrim` trims.
+    /// EXPERIMENT: the rewarm gives the form heap's free pages back to the
+    /// system (`formheap::purge`) before it asks for the cold form files,
+    /// so the pages it brings in have the room the heap's dirty pages
+    /// held. The figures in `docs/engine.md` were taken when the forms
+    /// were the allocator's and the rewarm trimmed its arenas
+    /// (`malloc_trim`): the full rewrite's pass at ten million keys under
+    /// 1.25 GiB read 1.29x and 1.12x, and the ten-percent pass 0.80x and
+    /// 0.73x, the rewarm after the load giving back the free pages the
+    /// bursts after it would have taken again. On the rewarm's own thread;
+    /// a size class's lock is held while its pages go. Off;
+    /// `supdb-rewarmtrim` purges.
     #[doc(hidden)]
     pub zpages_rewarm_trims: bool,
     /// The rewarm's look (`Maint::z_rewarm_look`) is taken at every turn of
@@ -24101,11 +24095,11 @@ pub struct SealWaits {
 /// over the block walks this and merges nothing.
 #[derive(Default, Clone)]
 struct CachedBlock {
-    keys: Vec<u8>,
-    vals: Vec<u8>,
+    keys: FormVec<u8>,
+    vals: FormVec<u8>,
     /// key offset, key length, run offset, run length; the run is values
     /// each behind a u32 length.
-    ents: Vec<[u32; 4]>,
+    ents: FormVec<[u32; 4]>,
     /// Whether the entries are the records of the partition `identity_of`
     /// names, entry `i` the block's record `lo + i` for every `i`: the
     /// copy was built over updates alone and no insert has been spliced
@@ -24189,15 +24183,15 @@ impl CopyBuild {
         CopyBuild {
             blk: CachedBlock {
                 keys: if packed {
-                    Vec::new()
+                    FormVec::new()
                 } else {
-                    Vec::with_capacity(keys)
+                    FormVec::with_capacity(keys)
                 },
-                vals: Vec::with_capacity(vals),
+                vals: FormVec::with_capacity(vals),
                 ents: if packed {
-                    Vec::new()
+                    FormVec::new()
                 } else {
-                    Vec::with_capacity(ents)
+                    FormVec::with_capacity(ents)
                 },
                 identity: false,
                 identity_of,
@@ -24333,9 +24327,9 @@ impl CachedBlock {
         };
         let (k, v) = (k as usize, v as usize);
         let n = self.vals.len() / (k + v);
-        let mut keys = Vec::with_capacity(n * k);
-        let mut vals = Vec::with_capacity(n * (4 + v));
-        let mut ents = Vec::with_capacity(n);
+        let mut keys = FormVec::with_capacity(n * k);
+        let mut vals = FormVec::with_capacity(n * (4 + v));
+        let mut ents = FormVec::with_capacity(n);
         for r in self.vals.chunks_exact(k + v) {
             ents.push([
                 keys.len() as u32,
@@ -24902,7 +24896,7 @@ enum Cached {
 /// at the next walk.
 #[derive(Default, Clone)]
 struct WideBlock {
-    sorted: Vec<(u32, u32)>,
+    sorted: FormVec<(u32, u32)>,
     seen: usize,
     /// PROTOTYPE: wide by the covered rule rather than by its count of
     /// keys, so a second touch copies it; and the touches so far.
@@ -24928,11 +24922,11 @@ const WIDE: usize = 4 * CACHE_BLOCK;
 /// over the block touches three allocations however many keys it has.
 #[derive(Default, Clone)]
 struct SparseBlock {
-    keys: Vec<u8>,
-    ents: Vec<DeltaEnt>,
+    keys: FormVec<u8>,
+    ents: FormVec<DeltaEnt>,
     /// Every delta's values, each behind a u32 length, as `CachedBlock`
     /// holds its runs.
-    vals: Vec<u8>,
+    vals: FormVec<u8>,
 }
 
 /// Room for `need` more in a buffer that is full, for a form kept to fit
@@ -24941,7 +24935,7 @@ struct SparseBlock {
 /// too. Doubling left half of a buffer empty after its last growth, and
 /// a growth at every write would have copied a form that a burst patches
 /// forty times forty times over.
-fn fit_room<T>(v: &mut Vec<T>, need: usize) {
+fn fit_room<T: Copy>(v: &mut FormVec<T>, need: usize) {
     if v.len() + need > v.capacity() {
         v.reserve_exact(need + (v.len() / 4).max(need));
     }
@@ -25014,9 +25008,9 @@ impl SparseBlock {
             ROOM_AT_BIRTH
         };
         SparseBlock {
-            keys: Vec::with_capacity(n * key_len.max(16)),
-            ents: Vec::with_capacity(n),
-            vals: Vec::with_capacity(n * (run_len + 8)),
+            keys: FormVec::with_capacity(n * key_len.max(16)),
+            ents: FormVec::with_capacity(n),
+            vals: FormVec::with_capacity(n * (run_len + 8)),
         }
     }
     /// Room for one more delta of a key and a run like these: a buffer
@@ -25025,7 +25019,7 @@ impl SparseBlock {
     /// as a copy grows on through the dense count, and growing it a
     /// delta at a time there was a reallocation a write.
     fn room(&mut self, key_len: usize, run_len: usize) {
-        fn grow<T>(v: &mut Vec<T>, need: usize, dense: usize) {
+        fn grow<T: Copy>(v: &mut FormVec<T>, need: usize, dense: usize) {
             if v.len() + need > v.capacity() {
                 let target = dense.max(2 * v.capacity()).max(v.len() + need);
                 v.reserve_exact(target - v.len());
@@ -25807,7 +25801,7 @@ struct State {
 /// What a reader takes for a published form newer than the position it
 /// reads at: a wide mark, which every reader of a slot builds its own for.
 static NEWER_FORM: Cached = Cached::Wide(WideBlock {
-    sorted: Vec::new(),
+    sorted: FormVec::new(),
     seen: 0,
     covered: false,
     walks: 0,
@@ -25884,7 +25878,7 @@ impl State {
                 let at = restamp.unwrap_or(src.at);
                 let form = if rebased && matches!(**form, Cached::Sparse(_)) {
                     std::sync::Arc::new(Cached::Wide(WideBlock {
-                        sorted: Vec::new(),
+                        sorted: FormVec::new(),
                         seen: 0,
                         covered: false,
                         walks: 0,
@@ -26733,9 +26727,9 @@ struct Shared {
     kept_hold: std::sync::atomic::AtomicU8,
     kept_holding: std::sync::atomic::AtomicU8,
     /// `Options::forms_trim_bytes`: a handle has freed enough forms that
-    /// the trim thread is to look at what the allocator holds free, and
-    /// the thread to wake; what the allocator held free after the last
-    /// trim; and the trims made. Only the trim thread reads the floor and
+    /// the trim thread is to look at the form heap's dirty pages, and the
+    /// thread to wake; the dirty bytes after the last purge; and the
+    /// purges made. Only the trim thread reads the floor and
     /// writes the counts.
     trim_wanted: std::sync::atomic::AtomicBool,
     trim_thread: std::sync::OnceLock<std::thread::Thread>,
@@ -26767,6 +26761,12 @@ struct Shared {
     /// sweep or skips one.
     fit_swept: AtomicUsize,
     fit_skips: std::sync::atomic::AtomicU32,
+    /// The store counted among the form heap's tenants for as long as it
+    /// stands: while one is open the heap keeps a class's last chunk
+    /// mapped when its forms have all gone, and once none is it unmaps
+    /// every empty chunk (`formheap::Tenant`). Last, so that it drops
+    /// after every field that holds a form.
+    _heap_tenant: formheap::Tenant,
 }
 
 /// A mapping's length, a paged one's included, whose slice is empty.
@@ -26864,12 +26864,14 @@ fn raw_rewarm_ask(
     maps
 }
 
-/// What the trim asks of glibc's allocator: the bytes it holds free in its
-/// arenas, and the return of the whole pages inside its free chunks to
-/// the system. The free count is `mallinfo2`'s, looked up by name when
-/// first asked for and not linked against: the symbol is new in glibc
-/// 2.33, and a reference to it kept the engine from linking on any older
-/// one, trim or no trim. Elsewhere there is no count, and so no trim.
+/// What the engine reads of glibc's allocator, and the one tunable an
+/// experiment sets (`Options::malloc_mmap_threshold`). Nothing here frees
+/// the allocator's memory: the forms, whose frees left its arenas holding
+/// free pages, live in the store's own blocks (`formheap`), which the
+/// store gives back itself. The in-use count is `mallinfo2`'s, looked up
+/// by name when first asked for and not linked against: the symbol is new
+/// in glibc 2.33, and a reference to it kept the engine from linking on
+/// any older one. Elsewhere there is no count.
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 mod heap {
     type Mallinfo2 = unsafe extern "C" fn() -> libc::mallinfo2;
@@ -26888,18 +26890,11 @@ mod heap {
         })
     }
 
-    /// The bytes the allocator holds free, or none where it cannot say.
-    pub fn free_bytes() -> Option<usize> {
-        let f = mallinfo2()?;
-        // SAFETY: reads the allocator's own totals under its own locks.
-        Some(unsafe { f() }.fordblks)
-    }
-
     /// The anonymous bytes this process holds resident beyond what the
     /// allocator has in use: `RssAnon` of `/proc/self/status` less
     /// `mallinfo2`'s in-use bytes in the arenas and its mmapped chunks.
-    /// Free chunks' resident pages, mostly, since the engine maps no
-    /// anonymous memory of its own; the stacks and the binary's data are a
+    /// Free chunks' resident pages, mostly, and the free pages of the form
+    /// heap still resident (`formheap::resident_free`); the stacks and the binary's data are a
     /// constant a difference of two readings absorbs, and an allocation not yet touched
     /// counts as in use and not as resident, so the reading runs under the
     /// truth and never over it. None where either reading cannot be had.
@@ -26919,16 +26914,9 @@ mod heap {
         // arena of thirty-two megabytes as seven.
         Some(
             anon.saturating_sub(mi.uordblks.saturating_add(mi.hblkhd))
-                .saturating_sub(super::blocks::mapped_resident_bytes()),
+                .saturating_sub(super::blocks::mapped_resident_bytes())
+                .saturating_add(super::formheap::resident_free()),
         )
-    }
-
-    /// The pages inside every free chunk of every arena given back,
-    /// each arena's lock held while its pages are.
-    pub fn trim() {
-        // SAFETY: releases the allocator's own free memory under its own
-        // locks.
-        unsafe { libc::malloc_trim(0) };
     }
 
     /// A fixed mmap threshold for the process (`Options::malloc_mmap_threshold`).
@@ -26941,20 +26929,41 @@ mod heap {
 
 #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
 mod heap {
-    pub fn free_bytes() -> Option<usize> {
-        None
-    }
-
     pub fn resident_beyond_use() -> Option<usize> {
         None
     }
 
-    pub fn trim() {}
-
     pub fn set_mmap_threshold(_bytes: usize) {}
 }
 
-/// Whether an allocator holding `held` bytes free is to be trimmed, and
+/// The form heap counted, process-wide (`Db::form_heap`), in bytes but for
+/// the counts of events.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FormHeapCounts {
+    /// The chunks' bytes mapped, and of them what the kernel has resident.
+    pub mapped: usize,
+    pub resident: usize,
+    /// The live slots' bytes: what the forms hold, slots rounded.
+    pub live: usize,
+    /// Free pages no live slot overlaps, not yet given back.
+    pub dirty: usize,
+    /// Free bytes on pages a live slot overlaps.
+    pub slack: usize,
+    /// The bytes of the pages a live slot overlaps: what the kernel holds
+    /// of the chunks once they are purged, and no more.
+    pub held: usize,
+    /// Buffers past the largest slot, each a mapping of its own.
+    pub large: usize,
+    /// Purges, and the bytes they gave back.
+    pub purges: u64,
+    pub purged: u64,
+    /// Chunks mapped and unmapped over the process's life.
+    pub chunks_mapped: u64,
+    pub chunks_unmapped: u64,
+}
+
+/// Whether a heap holding `held` bytes free is to be trimmed, and
 /// the floor the next stride is counted from: the bytes it held after the
 /// last trim (`floor`), lowered to what it holds now when that is less,
 /// so a cache that has grown into the free memory is not waited on for a
@@ -26964,16 +26973,14 @@ fn trim_due(held: usize, floor: usize, stride: usize) -> (usize, bool) {
     (floor, held >= floor.saturating_add(stride))
 }
 
-/// Give the system the pages the allocator holds free, if it holds
-/// `stride` more than it did when it was last asked to (`trim_due`), by
-/// its free count (`heap::free_bytes`). Pages, not chunks: glibc releases
-/// the whole pages inside every free chunk of every arena, not only a
-/// heap's top.
+/// Give the system the form heap's free pages (`formheap::purge`), if it
+/// holds `stride` more of them than it did when it was last asked to
+/// (`trim_due`), by its count of dirty pages (`formheap::dirty_bytes`):
+/// pages no live form's slot overlaps, kept resident for the next forms
+/// until then.
 fn trim_free_memory(shared: &Shared, stride: usize) {
     let t = std::time::Instant::now();
-    let Some(held) = heap::free_bytes() else {
-        return;
-    };
+    let held = formheap::dirty_bytes();
     let (floor, due) = trim_due(
         held,
         shared.trim_floor.load(AtomicOrdering::Relaxed),
@@ -26981,9 +26988,10 @@ fn trim_free_memory(shared: &Shared, stride: usize) {
     );
     shared.trim_floor.store(floor, AtomicOrdering::Relaxed);
     if due {
-        heap::trim();
-        let left = heap::free_bytes().unwrap_or(held);
-        shared.trim_floor.store(left, AtomicOrdering::Relaxed);
+        formheap::purge();
+        shared
+            .trim_floor
+            .store(formheap::dirty_bytes(), AtomicOrdering::Relaxed);
         shared.trims.fetch_add(1, AtomicOrdering::Relaxed);
     }
     shared.trim_looks.fetch_add(1, AtomicOrdering::Relaxed);
@@ -27005,12 +27013,13 @@ fn mono_secs() -> f64 {
 }
 
 /// The trim thread (`Options::forms_trim_bytes`): asleep until a handle
-/// has freed a stride of forms, then a look at the allocator, and a trim if
-/// it holds a stride more free than after the last one. A thread of its
-/// own and not the segment work's, which a trim of tens of milliseconds
-/// held from landing a seal or answering a flush; and not niced, since it
-/// holds an arena's lock for as long as it trims it and a thread that
-/// could be preempted holding one is the one that keeps the rest waiting.
+/// has freed a stride of forms, then a look at the form heap, and a purge
+/// if it holds a stride more dirty pages than after the last one. A
+/// thread of its own and not the segment work's, which a trim of tens of
+/// milliseconds held from landing a seal or answering a flush; and not
+/// niced, since it holds a size class's lock while it gives that class's
+/// pages back, and a thread that could be preempted holding one is the
+/// one that keeps the rest waiting.
 fn trim_loop(shared: &Shared, stop: &std::sync::atomic::AtomicBool, stride: usize) {
     while !stop.load(AtomicOrdering::Acquire) {
         if shared.trim_wanted.swap(false, AtomicOrdering::AcqRel) {
@@ -36032,8 +36041,8 @@ impl Reader {
         true
     }
 
-    /// `bytes` of forms freed, counted toward the next look at what the
-    /// allocator holds free (`Options::forms_trim_bytes`): asked of the
+    /// `bytes` of forms freed, counted toward the next look at the form
+    /// heap's dirty pages (`Options::forms_trim_bytes`): asked of the
     /// trim thread, which makes the look and the trim on a thread of its
     /// own whoever freed. A store with no trim thread (the stride zero, or
     /// the option off) is asked nothing, and one whose thread is gone is
@@ -37216,7 +37225,7 @@ impl Reader {
             return;
         }
         let marker = std::sync::Arc::new(Cached::Wide(WideBlock {
-            sorted: Vec::new(),
+            sorted: FormVec::new(),
             seen: 0,
             covered: false,
             walks: 0,
@@ -40879,7 +40888,7 @@ impl Reader {
                     if filed.len() > w.seen {
                         let fresh = ctx.sorted_filed(&filed[w.seen..]);
                         let key_of = |slot: u32| self.mem().key_of(self.mem().entry(slot as usize));
-                        let mut merged = Vec::with_capacity(w.sorted.len() + fresh.len());
+                        let mut merged = FormVec::with_capacity(w.sorted.len() + fresh.len());
                         let (mut i, mut j) = (0usize, 0usize);
                         while i < w.sorted.len() || j < fresh.len() {
                             let take_old = j >= fresh.len()
@@ -44107,6 +44116,7 @@ impl Db {
             trim_ns: AtomicU64::new(0),
             fit_swept: AtomicUsize::new(0),
             fit_skips: std::sync::atomic::AtomicU32::new(0),
+            _heap_tenant: formheap::Tenant::new(),
             trim_thread: std::sync::OnceLock::new(),
             trimmer: std::sync::Mutex::new(TrimSlot::default()),
             trim_hold: std::sync::atomic::AtomicBool::new(false),
@@ -45574,6 +45584,7 @@ impl Db {
             trim_ns: AtomicU64::new(0),
             fit_swept: AtomicUsize::new(0),
             fit_skips: std::sync::atomic::AtomicU32::new(0),
+            _heap_tenant: formheap::Tenant::new(),
             trim_thread: std::sync::OnceLock::new(),
             trimmer: std::sync::Mutex::new(TrimSlot::default()),
             trim_hold: std::sync::atomic::AtomicBool::new(false),
@@ -56582,13 +56593,12 @@ impl Db {
         }
     }
 
-    /// Whether this process's allocator can say what it holds free, which
-    /// the trim counts by (`Options::forms_trim_bytes`): not on a
-    /// platform without glibc's, nor on a glibc older than 2.33. For a
-    /// test that asks for a trim.
+    /// Whether the form heap's free pages go back to the system when it
+    /// is purged (`Options::forms_trim_bytes`): where the kernel takes
+    /// `MADV_DONTNEED`. For a test that asks for a trim.
     #[doc(hidden)]
     pub fn trim_supported() -> bool {
-        heap::free_bytes().is_some()
+        cfg!(target_os = "linux")
     }
 
     /// This process's anonymous bytes resident beyond the allocator's use,
@@ -56647,11 +56657,35 @@ impl Db {
     pub fn mapped_by_length() -> Vec<(usize, usize, usize, usize)> {
         blocks::by_length()
     }
-    /// A trim of every arena now, on the calling thread. For a test of what
-    /// the resident count reads before and after one.
+    /// The form heap purged now, on the calling thread: every free page of
+    /// it given back (`formheap::purge`), and the bytes given. For a test
+    /// of what the resident count reads before and after one.
     #[doc(hidden)]
-    pub fn trim_now() {
-        heap::trim();
+    pub fn trim_now() -> usize {
+        formheap::purge()
+    }
+
+    /// The form heap counted, process-wide: its chunks' bytes mapped and
+    /// resident, the live slots' bytes, the dirty pages' and the free
+    /// bytes on pages a live slot holds, the buffers mapped each on their
+    /// own, and the purges with the bytes they gave back. For the suite's
+    /// census and a test.
+    #[doc(hidden)]
+    pub fn form_heap() -> FormHeapCounts {
+        let c = formheap::census();
+        FormHeapCounts {
+            mapped: c.mapped,
+            resident: c.resident,
+            live: c.live,
+            dirty: c.dirty,
+            slack: c.slack,
+            held: c.held,
+            large: c.large,
+            purges: c.purges,
+            purged: c.purged,
+            chunks_mapped: c.chunks_mapped,
+            chunks_unmapped: c.chunks_unmapped,
+        }
     }
 
     /// A test's: while `on`, the trim thread waits where a trim would
@@ -57288,9 +57322,9 @@ impl<'s> BuildCtx<'s> {
         merged
     }
     /// PROTOTYPE: the filed entries of a block in key order.
-    fn sorted_filed(&self, filed: &[(u32, u32)]) -> Vec<(u32, u32)> {
+    fn sorted_filed(&self, filed: &[(u32, u32)]) -> FormVec<(u32, u32)> {
         let key_of = |slot: u32| self.mem.key_of(self.mem.entry(slot as usize));
-        let mut v = filed.to_vec();
+        let mut v = FormVec::from_slice(filed);
         v.sort_by(|x, y| key_of(x.0).cmp(key_of(y.0)));
         v
     }
@@ -58145,9 +58179,9 @@ impl<'s> BuildCtx<'s> {
         // Sized once from the key count: a buffer grown by doubling from
         // empty reallocates several times for a block of a few keys.
         let mut blk = SparseBlock {
-            keys: Vec::with_capacity(ov.over.len() * 24),
-            ents: Vec::with_capacity(ov.over.len()),
-            vals: Vec::with_capacity(ov.over.len() * 128),
+            keys: FormVec::with_capacity(ov.over.len() * 24),
+            ents: FormVec::with_capacity(ov.over.len()),
+            vals: FormVec::with_capacity(ov.over.len() * 128),
         };
         let mut rank = ranks.start;
         for (oi, o) in ov.over.iter().enumerate() {
@@ -64679,24 +64713,19 @@ impl Maint {
             .name("supdb-zrewarm".into())
             .spawn(move || {
                 let _live = live;
-                // The allocator's free pages back first, so the pages
+                // The form heap's free pages back first, so the pages
                 // asked for below have the room they held
                 // (`Options::zpages_rewarm_trims`).
                 if trims {
-                    let before = heap::resident_beyond_use();
-                    heap::trim();
-                    let after = heap::resident_beyond_use();
-                    let gave = match (before, after) {
-                        (Some(b), Some(a)) => b.saturating_sub(a),
-                        _ => 0,
-                    };
+                    let before = formheap::dirty_bytes();
+                    let gave = formheap::purge();
                     zfile::ZEvents::add(&shared.z.rewarm_trims, 1);
                     zfile::ZEvents::add(&shared.z.rewarm_trim_bytes, gave as u64);
                     if trace {
                         eprintln!(
                             "zrewarm trim before_mb {:.1} after_mb {:.1}",
-                            before.unwrap_or(0) as f64 / 1e6,
-                            after.unwrap_or(0) as f64 / 1e6
+                            before as f64 / 1e6,
+                            formheap::dirty_bytes() as f64 / 1e6
                         );
                     }
                 }

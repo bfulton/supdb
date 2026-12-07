@@ -7319,17 +7319,16 @@ fn trim_lock() -> std::sync::MutexGuard<'static, ()> {
     TRIM_LOCK.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// What a cache that frees forms asks of the allocator
-/// (`Options::forms_trim_bytes`): the trim thread gives back the free
+/// What a cache that frees forms asks of the form heap
+/// (`Options::forms_trim_bytes`): the trim thread gives back its dirty
 /// pages once the handles have freed a stride's worth of forms and the
-/// allocator holds that much more free than it did after the last trim.
-/// Kept to fit it trims. Nothing asks with a stride of zero, with a
+/// heap holds that much more dirty than it did after the last purge.
+/// Kept to fit it purges. Nothing asks with a stride of zero, with a
 /// stride beyond what the burst frees, or when the forms are not kept to
 /// fit: the thread takes up no request in any of those, which is counted
-/// and not waited out. (The allocator's own half of the stride is
-/// `trim_due`'s unit test, since what an allocator holds free is the
-/// whole process's and these tests share one.) Only where the allocator
-/// can say what it holds free.
+/// and not waited out. (The heap's own half of the stride is
+/// `trim_due`'s unit test, since the heap is the whole process's and
+/// these tests share one.) Only where the kernel gives pages back.
 #[test]
 fn a_cache_kept_to_fit_gives_the_allocator_back_the_pages_its_sheds_freed() {
     if !Db::trim_supported() {

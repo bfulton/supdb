@@ -712,12 +712,12 @@ pub struct Supdb {
     timers: bool,
     /// The block cache's forms counted, built and grown by what their
     /// buffers cost, with the budget kept where they grow, the retired
-    /// snapshots and forms swept when an operation ends and the
-    /// allocator's free pages given back (`Options::forms_to_fit` and the
+    /// snapshots and forms swept when an operation ends and the form
+    /// heap's free pages given back (`Options::forms_to_fit` and the
     /// three options beside it). `supdb-tofit`, `supdb-ingesttofit`
     /// buffered, and `supdb-cache256tofit` beside the 256 MB budget.
     tofit: bool,
-    /// With `tofit`, the trim that gives the allocator's free pages back
+    /// With `tofit`, the trim that gives the form heap's free pages back
     /// off (`Options::forms_trim_bytes` zero): against `tofit` alone it
     /// prices what the trim returns. `supdb-cache256tofitnotrim`.
     notrim: bool,
@@ -1290,12 +1290,12 @@ struct Policy {
     timers: bool,
     /// The block cache's forms counted, built and grown by what their
     /// buffers cost, with the budget kept where they grow, the retired
-    /// snapshots and forms swept when an operation ends and the
-    /// allocator's free pages given back (`Options::forms_to_fit` and the
+    /// snapshots and forms swept when an operation ends and the form
+    /// heap's free pages given back (`Options::forms_to_fit` and the
     /// three options beside it). `supdb-tofit`, `supdb-ingesttofit`
     /// buffered, and `supdb-cache256tofit` beside the 256 MB budget.
     tofit: bool,
-    /// With `tofit`, the trim that gives the allocator's free pages back
+    /// With `tofit`, the trim that gives the form heap's free pages back
     /// off (`Options::forms_trim_bytes` zero): against `tofit` alone it
     /// prices what the trim returns. `supdb-cache256tofitnotrim`.
     notrim: bool,
@@ -3517,7 +3517,7 @@ impl Supdb {
         )
     }
 
-    /// `supdb` whose rewarm trims the allocator before it asks for the cold
+    /// `supdb` whose rewarm purges the form heap before it asks for the cold
     /// form files (`Options::zpages_rewarm_trims`).
     pub fn create_rewarmtrim(path: &Path) -> Res<Supdb> {
         Supdb::with_policy(

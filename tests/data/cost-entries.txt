@@ -302,6 +302,7 @@ Db::memo_cells_taken	-	a test seam or a counter: reads or sets the store's bookk
 Db::mapped_resident_bytes	-	a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
 Db::mapped_by_length	-	a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
 Db::trim_now	-	a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
+Db::form_heap	-	a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
 Db::hold_trim	-	a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
 Db::release_trim_after	-	a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
 Db::snapshot_switches	-	a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation

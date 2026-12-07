@@ -12725,7 +12725,7 @@ fn the_controller_serves_the_hottest_partition_raw_within_the_budget() {
 /// before it asks for nothing again. The scan that brings the look is of one entry,
 /// so that the scan's own faults are not what brings the files back, and
 /// the writer's, since a handle counts its scans once a commit. With
-/// `Options::zpages_rewarm_trims` the rewarm trims the allocator before it
+/// `Options::zpages_rewarm_trims` the rewarm purges the form heap before it
 /// asks, once a rewarm, and without it asks with no trim.
 #[cfg(target_os = "linux")]
 #[test]

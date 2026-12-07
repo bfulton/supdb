@@ -1139,6 +1139,121 @@ unsafe fn unmap(p: *mut u8, len: usize) {
     debug_assert_eq!(r, 0, "block: munmap failed");
 }
 
+/// The system's page, read once.
+pub(crate) fn page_size() -> usize {
+    static PAGE: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *PAGE.get_or_init(|| {
+        #[cfg(unix)]
+        {
+            // SAFETY: a constant's read.
+            (unsafe { libc::sysconf(libc::_SC_PAGESIZE) }).max(4096) as usize
+        }
+        #[cfg(not(unix))]
+        {
+            4096
+        }
+    })
+}
+
+/// `len` bytes mapped as `map` maps them, at an address a multiple of
+/// `align` (a power of two, a page or more), counted as `alloc` counts a
+/// mapping (`mapped_bytes`, `LIVE`) and given back by `unmap_aligned`:
+/// the form heap's chunks (`formheap`), whose slots find their chunk's
+/// header by their address. Mapped `align` longer and the excess on
+/// either side unmapped.
+#[cfg(unix)]
+pub(crate) fn map_aligned(len: usize, align: usize) -> *mut u8 {
+    debug_assert!(align.is_power_of_two() && len > 0);
+    // SAFETY: an anonymous private mapping of `len + align` bytes, no
+    // file, no address asked for.
+    let p = unsafe {
+        libc::mmap(
+            std::ptr::null_mut(),
+            len + align,
+            libc::PROT_READ | libc::PROT_WRITE,
+            libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+            -1,
+            0,
+        )
+    };
+    assert!(p != libc::MAP_FAILED, "block: out of memory (mmap)");
+    let a = (p as usize).next_multiple_of(align);
+    let head = a - p as usize;
+    let tail = align - head;
+    // SAFETY: the parts of the mapping just made outside `[a, a + len)`,
+    // which nothing has seen.
+    unsafe {
+        if head > 0 {
+            libc::munmap(p, head);
+        }
+        if tail > 0 {
+            libc::munmap((a + len) as *mut libc::c_void, tail);
+        }
+    }
+    MAPPED.fetch_add(len, Ordering::Relaxed);
+    live().push((a, len));
+    a as *mut u8
+}
+
+#[cfg(not(unix))]
+pub(crate) fn map_aligned(len: usize, align: usize) -> *mut u8 {
+    let layout = std::alloc::Layout::from_size_align(len, align).expect("block layout");
+    // SAFETY: a non-zero layout.
+    let p = unsafe { std::alloc::alloc_zeroed(layout) };
+    assert!(!p.is_null(), "block: out of memory");
+    MAPPED.fetch_add(len, Ordering::Relaxed);
+    live().push((p as usize, len));
+    p
+}
+
+/// A mapping from `map_aligned(len, align)` given back.
+///
+/// # Safety
+/// `p` came from `map_aligned` with this `len` and `align`, and nothing
+/// reads it after.
+pub(crate) unsafe fn unmap_aligned(p: *mut u8, len: usize, align: usize) {
+    {
+        let mut l = live();
+        if let Some(i) = l.iter().position(|&(a, n)| a == p as usize && n == len) {
+            l.swap_remove(i);
+        }
+    }
+    MAPPED.fetch_sub(len, Ordering::Relaxed);
+    #[cfg(unix)]
+    {
+        let _ = align;
+        // SAFETY: the caller's; mapped with this length.
+        unsafe { unmap(p, len) };
+    }
+    #[cfg(not(unix))]
+    {
+        let layout = std::alloc::Layout::from_size_align(len, align).expect("block layout");
+        // SAFETY: the caller's; allocated with this layout.
+        unsafe { std::alloc::dealloc(p, layout) };
+    }
+}
+
+/// The pages of `[p, p + len)`, whole pages of a mapping from
+/// `map_aligned`, given back to the system (`MADV_DONTNEED`): resident
+/// nowhere after, and zero at their next touch. Where the advice is not
+/// the kernel's, nothing.
+///
+/// # Safety
+/// The range is page-aligned, inside a mapping from `map_aligned`, and
+/// nothing holds a byte of it it will read again.
+pub(crate) unsafe fn drop_pages(p: *mut u8, len: usize) {
+    #[cfg(target_os = "linux")]
+    {
+        // SAFETY: the caller's range; the advice frees what nobody reads.
+        let r = unsafe { libc::madvise(p as *mut libc::c_void, len, libc::MADV_DONTNEED) };
+        debug_assert_eq!(r, 0, "block: madvise(DONTNEED) failed");
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (p, len);
+    }
+}
+
 #[cfg(not(unix))]
 fn map(len: usize) -> *mut u8 {
     let layout = std::alloc::Layout::from_size_align(len, ALIGN).expect("block layout");

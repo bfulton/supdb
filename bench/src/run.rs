@@ -4396,12 +4396,23 @@ fn census_line(tag: &str, arm: &str, point: &str, e: &dyn Engine, detail: bool) 
             .find(|(k, _)| *k == name)
             .map_or(0.0, |(_, v)| *v)
     };
+    // The form heap's own count (`Db::form_heap`): its chunks mapped and
+    // resident, the forms' slots live, and what is resident and free --
+    // dirty pages and slots free beside live ones -- with the purges.
+    let fh = supdb::Db::form_heap();
     eprintln!(
-        "{tag} {arm} {point} anon_mb {} inuse_mb {:.0} free_mb {:.0} mapped_mb {:.0} trims {:.0} looks {:.0} look_ms {:.1} | {}",
+        "{tag} {arm} {point} anon_mb {} inuse_mb {:.0} free_mb {:.0} mapped_mb {:.0} heap_mapped_mb {:.1} heap_resident_mb {:.1} heap_live_mb {:.1} heap_dirty_mb {:.1} heap_slack_mb {:.1} heap_purges {} heap_purged_mb {:.1} trims {:.0} looks {:.0} look_ms {:.1} | {}",
         anon_resident_bytes().map_or(0, |b| b >> 20),
         mb(mi.0),
         mb(mi.1),
         mb(supdb::Db::mapped_bytes() as u64),
+        mb(fh.mapped as u64),
+        mb(fh.resident as u64),
+        mb(fh.live as u64),
+        mb(fh.dirty as u64),
+        mb(fh.slack as u64),
+        fh.purges,
+        mb(fh.purged),
         counter("forms_trims"),
         counter("forms_trim_looks"),
         counter("forms_trim_us") / 1e3,

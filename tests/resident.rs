@@ -1,46 +1,109 @@
-//! What the resident count reads and what a trim returns of it.
+//! What the form heap gives back of a store's freed forms, read from the
+//! kernel.
 //!
-//! A test binary of its own because the count is the process's: the
-//! anonymous bytes resident beyond the allocator's use, which any thread's
-//! allocation from free chunks already resident lowers. In the `db` binary,
-//! beside two hundred tests that allocate and free, a dead arena of
-//! thirty-two megabytes read as nine more between the two readings of one
-//! run of the gate, the other tests' allocations taking the rest.
+//! A test binary of its own because the heap is the process's: every
+//! store's forms are slots of it, and any thread's form taken from a page
+//! already resident moves the counts this test reads.
 
-use supdb::Db;
+use supdb::{Db, Options};
 
 mod common;
-use common::dead_arena;
+use common::kv;
 
-/// What the resident count reads (`Db::resident_beyond_use`) and what a
-/// trim returns of it: a dead arena of thirty-two megabytes reads as that
-/// much more resident beyond use, and a trim of every arena gives it back.
-/// Each difference is held to half the arena and not to its bytes, since
-/// the process's own threads allocate beside it.
-#[test]
-fn the_resident_count_reads_a_dead_arenas_pages_and_a_trim_returns_them() {
-    if !Db::trim_supported() {
-        return;
+/// A store with a scan cache over sealed partitions and unsealed keys
+/// among them, every block read once, so that each holds a form.
+fn store_with_forms(name: &str, keys: u32) -> (Db, std::path::PathBuf) {
+    let d = std::env::temp_dir().join(format!("supdb-next-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).unwrap();
+    let opts = Options {
+        seal_bytes: 64 << 20,
+        partition_bytes: Some(16 << 10),
+        l0_trigger: 64,
+        scan_block_cache: true,
+        scan_cache_ahead: false,
+        scan_cache_bytes: 1 << 30,
+        forms_trim_bytes: 0,
+        upkeep: supdb::Upkeep::Inline,
+        ..common::options()
+    };
+    let mut db = Db::create(&d, opts).unwrap();
+    let key = |k: u32| format!("key-{k:07}").into_bytes();
+    for k in 0..keys {
+        db.append(&key(k), &[1u8; 40]);
     }
-    // The process's resident free pages returned first, so the dead arena's
-    // pieces come from pages that have to be faulted in: in the gate's whole
-    // `db` run the process held 118 MB resident and free from the other
-    // tests' dead arenas, the pieces came from pages those had left
-    // resident, and the count rose 3 MB for an arena of 32.
-    Db::trim_now();
-    let before =
-        Db::resident_beyond_use().expect("the resident count reads where the free count does");
-    let keeper = dead_arena(32 << 20);
-    let freed = Db::resident_beyond_use().unwrap();
+    db.commit().unwrap();
+    db.flush().unwrap();
+    db.settle().unwrap();
+    for k in (0..keys).step_by(3) {
+        db.append(&key(k), &[2u8; 40]);
+    }
+    db.commit().unwrap();
+    let mut n = 0usize;
+    db.scan(&key(0), usize::MAX, kv(&mut |_, _| n += 1))
+        .unwrap();
+    assert_eq!(n, (keys + keys.div_ceil(3)) as usize, "{name}: every value");
+    (db, d)
+}
+
+/// A store's freed forms go back to the system: a chunk none of whose
+/// slots is live is unmapped at the free that empties it, and the rest
+/// are the heap's dirty pages, resident and counted as resident beyond
+/// use, until a purge gives every one of them back -- the kernel's count
+/// of the heap's chunks (`mincore`) falls to the pages live slots hold,
+/// the dirty count to nothing, and the resident count beyond use by most
+/// of what the kernel let go. A store left open keeps each class's last
+/// chunk meanwhile; once it closes too nothing of the heap is left,
+/// mapped or resident.
+#[test]
+fn a_purge_gives_the_kernel_back_the_pages_of_a_closed_stores_forms() {
+    let (keep, keep_dir) = store_with_forms("heap-keep", 2_000);
+    let (big, big_dir) = store_with_forms("heap-big", 200_000);
+    let built = Db::form_heap();
     assert!(
-        freed >= before + (16 << 20),
-        "a dead arena of 32 MB read {before} -> {freed} resident beyond use"
+        built.live >= 4 << 20,
+        "the forms are slots of the heap: {built:?}"
     );
-    Db::trim_now();
-    let trimmed = Db::resident_beyond_use().unwrap();
+    drop(big);
+    let freed = Db::form_heap();
+    // The premise: the closed store's forms left chunks with no live slot,
+    // unmapped, and the last chunk of each class it used with whole pages
+    // dirty, which the kernel holds.
     assert!(
-        freed - trimmed.min(freed) >= 16 << 20,
-        "a trim returned {freed} -> {trimmed} of the dead arena's pages"
+        freed.mapped * 4 <= built.mapped && freed.chunks_unmapped > 0,
+        "a closed store's empty chunks are unmapped: {built:?} -> {freed:?}"
     );
-    drop(keeper);
+    assert!(
+        freed.dirty >= 64 << 10 && freed.resident > freed.held,
+        "a closed store's forms leave dirty pages, resident: {freed:?}"
+    );
+    let beyond = Db::resident_beyond_use();
+    let gave = Db::trim_now();
+    let purged = Db::form_heap();
+    assert_eq!(gave, freed.dirty, "the purge gives every dirty page");
+    assert_eq!(purged.dirty, 0, "nothing dirty after a purge: {purged:?}");
+    assert!(
+        purged.resident <= purged.held && purged.held == freed.held,
+        "the kernel holds the pages live slots hold and no other: {freed:?} -> {purged:?}"
+    );
+    let fell = freed.resident - purged.resident;
+    assert!(
+        fell + freed.held >= freed.resident,
+        "the kernel's count fell by the dirty pages it held: {freed:?} -> {purged:?}"
+    );
+    if let (Some(b), Some(a)) = (beyond, Db::resident_beyond_use()) {
+        assert!(
+            b.saturating_sub(a) >= fell / 2,
+            "the resident count beyond use fell by what the purge gave: {b} -> {a}, {fell}"
+        );
+    }
+    drop(keep);
+    let closed = Db::form_heap();
+    assert_eq!(
+        (closed.mapped, closed.resident, closed.live),
+        (0, 0, 0),
+        "no store open, nothing of the heap left: {closed:?}"
+    );
+    let _ = std::fs::remove_dir_all(&keep_dir);
+    let _ = std::fs::remove_dir_all(&big_dir);
 }
