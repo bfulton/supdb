@@ -18,7 +18,7 @@
 use crate::gate::higher_is_better;
 use crate::row::{Guarantee, Row};
 use crate::run::{FLOOR_ARM, KEY_SIZE, VALUE_SIZE};
-use crate::stats::{Samples, CI_CONF, CI_RESAMPLES};
+use crate::stats::{Samples, CI_CONF};
 use crate::Scale;
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -289,7 +289,7 @@ fn render_ratios(latest: &BTreeMap<String, Row>, out: &Path) -> io::Result<Vec<R
             }) {
                 let Some(size) = m.size else { continue };
                 let s = Samples::new(m.samples.clone());
-                let (lo, hi) = s.median_ci(CI_CONF, CI_RESAMPLES);
+                let (lo, hi) = s.median_ci(CI_CONF);
                 let ratio = size as f64 * (KEY_SIZE + r.value_size) as f64 / bound;
                 arms.entry(m.arm.clone()).or_default().push((
                     ratio,
@@ -418,7 +418,7 @@ fn ratio_figure(
     };
     let context = "Point reads under a memory bound, throughput against the store's records over the bound, durable per batch";
     let provenance = format!(
-        "{group} · {} · {} · {}-{}-{} · median with {:.0}% CI",
+        "{group} · {} · {} · {}-{}-{} · median and its order statistics' interval",
         if rows == 1 {
             "1 row".to_string()
         } else {
@@ -428,7 +428,6 @@ fn ratio_figure(
         &newest.utc[..4],
         &newest.utc[4..6],
         &newest.utc[6..8],
-        CI_CONF * 100.0,
     );
     let mut s = String::new();
     let _ = writeln!(
@@ -631,7 +630,7 @@ fn render_row(row: &Row, out: &Path) -> io::Result<Vec<Rendered>> {
             continue;
         };
         let s = Samples::new(m.samples.clone());
-        let (lo, hi) = s.median_ci(CI_CONF, CI_RESAMPLES);
+        let (lo, hi) = s.median_ci(CI_CONF);
         groups
             .entry((
                 m.workload.clone(),
@@ -735,13 +734,13 @@ fn figure(
         .map(|m| m.samples.len())
         .unwrap_or(0);
     let provenance = format!(
-        "{} · {} · {}-{}-{} · median with {:.0}% CI over {} reps",
+        "{} · {} · {}-{}-{} · median and its {:.0}% interval over {} reps",
         row.class(),
         &row.sha[..row.sha.len().min(7)],
         &row.utc[..4],
         &row.utc[4..6],
         &row.utc[6..8],
-        CI_CONF * 100.0,
+        crate::stats::coverage(reps, CI_CONF) * 100.0,
         reps,
     );
 

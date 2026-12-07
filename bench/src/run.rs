@@ -491,6 +491,37 @@ pub fn rung_div(base: u64, ratio: f64) -> u64 {
     ((base as f64 * ratio.max(1.0)).ceil() as u64).max(base)
 }
 
+/// What the liar build (feature `liar`) reports of an engine arm against
+/// what it measured: every rate a tenth slower and every latency a tenth
+/// longer. The pairing gate's red input (`bench/scripts/pair-gate.sh
+/// --red`), made in the harness, so that the engine reads nothing of it.
+pub const LIAR_SCALE: f64 = 0.9;
+
+/// A pass's quantities as `ab` pairs them: as measured, and in the liar
+/// build an engine arm's rates and latencies made a tenth worse
+/// (`LIAR_SCALE`); a comparator's are as measured in either, being the
+/// control no change reaches.
+fn reported(arm: &str, flat: Vec<(String, f64)>) -> Vec<(String, f64)> {
+    if !cfg!(feature = "liar") || gate::is_comparator(arm) {
+        return flat;
+    }
+    flat.into_iter()
+        .map(|(name, v)| {
+            let q = name.split_once(' ').map_or(name.as_str(), |(_, q)| q);
+            let rate = q.ends_with("_per_s") || q.contains("_per_s_");
+            let latency = q.ends_with("_us") || q.ends_with("_ms");
+            let v = if rate {
+                v * LIAR_SCALE
+            } else if latency {
+                v / LIAR_SCALE
+            } else {
+                v
+            };
+            (name, v)
+        })
+        .collect()
+}
+
 /// The commits the rewrite beside the reads makes at least, where the
 /// store holds that many batches (`beside_rewrite`): its p99.9 is then of a
 /// thousand commits and not the slowest of a few, and a divided count of
@@ -5151,10 +5182,10 @@ pub fn ab(
                 let _ = writeln!(log, "{note}");
             }
             if i == 0 {
-                got = one.flat();
+                got = reported(arm, one.flat());
             } else if rep > 0 {
                 // Rep zero is the warmup, as it is for a row.
-                for (name, second) in one.flat() {
+                for (name, second) in reported(arm, one.flat()) {
                     let Some((_, first)) = got.iter().find(|(n, _)| *n == name) else {
                         continue;
                     };
@@ -8462,6 +8493,31 @@ mod tests {
         );
         assert!(b.commit_p99_us <= b.commit_p999_us);
         assert!(b.updates_s > 0.0);
+    }
+
+    /// The liar build reports an engine arm's rates a tenth slower and its
+    /// latencies a tenth longer and leaves every other quantity, and every
+    /// comparator's, as measured; every other build reports all as
+    /// measured.
+    #[test]
+    fn only_the_liar_reports_an_engine_a_tenth_worse() {
+        let flat: Vec<(String, f64)> = vec![
+            ("read reads_per_s".into(), 100.0),
+            ("read reads_per_s_3t".into(), 300.0),
+            ("read p99_us".into(), 9.0),
+            ("load device_bytes_per_byte".into(), 2.0),
+        ];
+        assert_eq!(reported("lmdb", flat.clone()), flat);
+        assert_eq!(reported("rocksdb-tuned", flat.clone()), flat);
+        let eng = reported("supdb", flat.clone());
+        if cfg!(feature = "liar") {
+            assert!((eng[0].1 - 90.0).abs() < 1e-9);
+            assert!((eng[1].1 - 270.0).abs() < 1e-9);
+            assert!((eng[2].1 - 10.0).abs() < 1e-9);
+            assert_eq!(eng[3].1, 2.0);
+        } else {
+            assert_eq!(eng, flat);
+        }
     }
 
     /// A load's commits are each timed, the short last batch with them:

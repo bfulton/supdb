@@ -28,3 +28,9 @@ perf.data*
 /vendor/faster/src
 /vendor/faster/LICENSE
 /vendor/faster/COMMIT
+
+# The pairing gate's builds and sittings (scripts/pair-gate.sh): the liar,
+# the base's suite, and the tables.
+/target-liar
+/target-pair-base
+/pair-gate

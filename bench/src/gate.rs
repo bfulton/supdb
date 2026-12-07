@@ -1,9 +1,19 @@
 //! The gate: is this row worse than its own history?
 //!
+//! It catches large drift, and not a tenth. A row's interval is its few
+//! reps' range (`Samples::median_ci`), and its history is other runs on
+//! hosts that move every cell by a tenth between sittings: gated against
+//! the ten rows before it, the median banked quick row had a seventh of
+//! its engine cells under 0.9 of their window, after its comparators'
+//! factor was taken out, and the worst more than half
+//! (`bench/scripts/window_spread.py`). A tenth is the pairing gate's,
+//! which alternates the two builds a process at a time until each cell's
+//! interval says (`scripts/check.sh pair`).
+//!
 //! For each (class, workload, arm, size, quantity), take the last `WINDOW`
 //! rows at the same scale in `runs/` for that class. The new row regresses
-//! if its CI lies entirely on the worse side of every one of those rows'
-//! CIs. A row better than every prior CI is flagged, not failed: it is
+//! if its interval lies entirely on the worse side of every one of those
+//! rows' intervals. A row better than every prior CI is flagged, not failed: it is
 //! either a win or a broken measurement, and a person should know which.
 //! Fewer than `MIN_HISTORY` prior rows: no band, and the gate says so.
 //!
@@ -26,7 +36,7 @@
 //! roster did not fit its bound, so the gate names every kill and fails.
 
 use crate::row::{Kill, Row};
-use crate::stats::{Samples, CI_CONF, CI_RESAMPLES};
+use crate::stats::{Samples, CI_CONF};
 use std::collections::HashMap;
 use std::io;
 use std::path::Path;
@@ -442,7 +452,7 @@ pub fn gate(row: &Row, runs: &Path) -> io::Result<Report> {
             prior
                 .entry(k.clone())
                 .or_default()
-                .push(s.median_ci(CI_CONF, CI_RESAMPLES));
+                .push(s.median_ci(CI_CONF));
             prior_med.entry(k).or_default().push(s.median());
         }
     }
@@ -456,7 +466,7 @@ pub fn gate(row: &Row, runs: &Path) -> io::Result<Report> {
             )));
         };
         let samples = Samples::new(m.samples.clone());
-        let ci = samples.median_ci(CI_CONF, CI_RESAMPLES);
+        let ci = samples.median_ci(CI_CONF);
         let med = samples.median();
         let k = (
             m.workload.clone(),

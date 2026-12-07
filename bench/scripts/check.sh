@@ -56,6 +56,7 @@ for g in $groups; do
       sh scripts/workflows.sh
       python3 scripts/policy_defaults.py
       python3 scripts/bank_commit.py --self-test
+      python3 scripts/alternate.py --self-test
       python3 scripts/rocksdb_platform.py
       ;;
     figures)

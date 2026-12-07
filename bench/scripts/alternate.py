@@ -1,32 +1,45 @@
 #!/usr/bin/env python3
 """alternate.py: two builds of the suite priced against each other, a
-process at a time.
+process at a time. The pairing gate's one implementation
+(`scripts/check.sh pair`, through `bench/scripts/pair-gate.sh`).
 
-    alternate.py run BASE_BIN HEAD_BIN OUT --rounds N --first base|head -- AB_ARGS...
-    alternate.py read OUT1 [OUT2]
+    alternate.py run BASE_BIN HEAD_BIN OUT [--first base|head]
+                     [--min-rounds N] [--max-rounds N] [--set VAR=VALUE ...]
+                     -- AB_ARGS...
+    alternate.py read OUT1 [OUT2 ...]
     alternate.py --self-test
 
-`run` is one sitting: N rounds, each round one process of each binary,
-`BIN ab AB_ARGS`, the binary named by --first first in every round. Each
-process's table goes to OUT/<round>-<base|head>.out, and a round whose
-two tables are already whole is kept, so a sitting cut by a restart is
-taken up where it stopped. Every SUPDB_ variable is scrubbed from both
-processes' environments, as `pair.sh` scrubs them. Run it on an otherwise
-idle machine.
+`run` is one sitting: rounds of one process of each binary, `BIN ab
+AB_ARGS`, the binary --first names first in every round, until every cell
+is resolved (`verdict`) after at least --min-rounds (6), or --max-rounds
+(100) are run. Each process's table goes to OUT/<round>-<base|head>.out, and a round
+whose two tables are already whole is kept, so a sitting cut by a restart
+is taken up where it stopped. Every SUPDB_ variable and glibc's two
+tunables are scrubbed from both processes' environments, as `pair.sh`
+scrubs them, and each --set is given to both, so an option the suite reads
+from the environment is the same in both arms. Its exit is 0 when every
+cell resolved, 3 when the cap came first, 2 when a process failed.
 
-`read` reads one sitting, or two with the order flipped: for every
-quantity of every arm both binaries' tables carry, the median of each
-binary's samples, the ratio of head's median to base's in the direction
-the quantity is good (above one: head is better), and the interval of the
-rounds' paired ratios that the order statistics give for their median at
-95% (`interval`), which is no bootstrap: with fewer than six rounds there
-is none, and the cell says so. A cell is worse by a tenth where its ratio
-is under 0.9; read over two sittings, a cell worse by a tenth in both is
-the verdict's, and the exit is 1 where any is, 0 where none, 2 where a
-sitting could not be read. The comparison is of two binaries, so every
-cell is of the change, the comparators' included: a cell the change
-cannot reach is the control, and its lean is what the reach's must
-exceed (CLAUDE.md, a pairing's control).
+`read` reads one sitting or several, by default two with the order
+flipped. For every quantity of every arm the two builds' tables carry
+whose direction is known, a cell's ratio is head's over base's in the
+direction the quantity is good (above one: head is better), taken a round
+at a time, and its interval is the order statistics' interval of those
+ratios' median at 95% (`interval`), with no bootstrap: under six rounds
+there is none. A sitting's verdict on a cell:
+
+    within a tenth   the interval lies above 0.9;
+    worse            the interval lies below one and the median is 0.9
+                     or less: slower, by a tenth or more;
+    unresolved       anything else: the rounds cannot tell, including a
+                     cell slower by less than a tenth whose interval still
+                     reaches 0.9.
+
+Across sittings a cell is within a tenth or worse only where every
+sitting says so, and unresolved otherwise. The exit is 1 where any cell
+is worse, else 3 where any is unresolved, else 0; 2 where a sitting
+could not be read. Every cell is of the change, the comparators' included:
+the cells the change cannot reach are the pairing's control (CLAUDE.md).
 """
 import math
 import os
@@ -35,12 +48,18 @@ import subprocess
 import sys
 
 ROW = re.compile(r"^(\S+ \S+)\s+(-?[\d.]+|NaN|nan)\s+(-?[\d.]+|NaN|nan)\s+")
+TENTH = 0.9
+EXIT_WORSE, EXIT_ERROR, EXIT_UNRESOLVED = 1, 2, 3
 
 
 def parse(path):
-    """An `ab` table: {quantity: (a, b)} and the arms' names."""
-    with open(path) as f:
-        lines = f.read().splitlines()
+    """An `ab` table: the arms' names and {quantity: (a, b)}, or none for
+    a file that is not a whole table."""
+    try:
+        with open(path) as f:
+            lines = f.read().splitlines()
+    except OSError:
+        return None, None
     hdr = next((l for l in lines if l.startswith("quantity")), None)
     if hdr is None or not any(" quantities: " in l for l in lines):
         return None, None
@@ -54,17 +73,16 @@ def parse(path):
 
 
 def higher_is_better(quantity):
-    """The direction of a quantity, None where it is no measure of the
-    engine (the prime is the host's)."""
-    q = quantity.split()[1]
-    if quantity.startswith("prime "):
+    """The direction of a quantity, or none for one that is no measure of
+    the engine: the prime is the host's, and a count is not a rate."""
+    workload, q = quantity.split(" ", 1)
+    if workload in ("prime", "bound-start"):
         return None
-    if q.endswith("_per_s") or "_per_s_" in q or q in ("appended_per_record", "sst_levels", "sst_files_below_l0", "room_above_bytes"):
+    if q.endswith("_per_s") or "_per_s_" in q:
         return True
-    if q.endswith("_us") or q.endswith("_ms") or q.endswith("_per_byte") or q.endswith("_bytes") or q == "unrecovered_batches":
+    if q.endswith("_us") or q.endswith("_ms"):
         return False
-    # A count per operation, under a bound: a cost.
-    return False
+    return None
 
 
 def median(xs):
@@ -92,30 +110,20 @@ def interval(xs, conf=0.95):
     return s[k - 1], s[n - k]
 
 
-def run(base, head, out, rounds, first, ab_args):
-    os.makedirs(out, exist_ok=True)
-    env = {k: v for k, v in os.environ.items() if not k.startswith("SUPDB_") and k not in ("GLIBC_TUNABLES", "MALLOC_ARENA_MAX")}
-    order = [("base", base), ("head", head)]
-    if first == "head":
-        order.reverse()
-    with open(os.path.join(out, "sitting.txt"), "w") as f:
-        f.write(f"first {first}\nbase {base}\nhead {head}\nab {' '.join(ab_args)}\n")
-    for r in range(1, rounds + 1):
-        for name, binary in order:
-            path = os.path.join(out, f"{r}-{name}.out")
-            if parse(path)[1] is not None:
-                continue
-            with open(path, "w") as o, open(path[:-4] + ".err", "w") as e:
-                rc = subprocess.call([binary, "ab"] + ab_args, stdout=o, stderr=e, env=env)
-            if rc != 0 or parse(path)[1] is None:
-                print(f"alternate: round {r}, {name}: exit {rc}; see {path[:-4]}.err", file=sys.stderr)
-                return 1
-        print(f"alternate: round {r} of {rounds} done", file=sys.stderr, flush=True)
-    return 0
+def verdict(ratios):
+    """A sitting's verdict on a cell from its rounds' ratios."""
+    iv = interval(ratios)
+    if iv is None:
+        return "unresolved", None
+    if iv[0] > TENTH:
+        return "within", iv
+    if iv[1] < 1.0 and median(ratios) <= TENTH:
+        return "worse", iv
+    return "unresolved", iv
 
 
 def sitting(out):
-    """{(arm, quantity): {"base": [..], "head": [..], "pairs": [..]}} of a sitting."""
+    """{(arm, quantity): [ratio a round]} of a sitting's whole rounds."""
     rounds = sorted({int(f.split("-")[0]) for f in os.listdir(out) if re.match(r"^\d+-(base|head)\.out$", f)})
     cells = {}
     for r in rounds:
@@ -128,60 +136,82 @@ def sitting(out):
         if len(tables) < 2:
             continue
         (ba, bg), (ha, hg) = tables["base"], tables["head"]
-        for q in bg.keys() & hg.keys():
+        for q in sorted(bg.keys() & hg.keys()):
+            up = higher_is_better(q)
+            if up is None:
+                continue
             for i in (0, 1):
                 if ba[i] != ha[i]:
                     continue
                 b, h = bg[q][i], hg[q][i]
-                if any(math.isnan(x) for x in (b, h)):
+                if any(math.isnan(x) for x in (b, h)) or b <= 0 or h <= 0:
                     continue
-                c = cells.setdefault((ba[i], q), {"base": [], "head": [], "pairs": []})
-                c["base"].append(b)
-                c["head"].append(h)
-                up = higher_is_better(q)
-                if up is not None and b > 0 and h > 0:
-                    c["pairs"].append(h / b if up else b / h)
+                cells.setdefault((ba[i], q), []).append(h / b if up else b / h)
     return cells
 
 
-def verdicts(cells):
-    out = {}
-    for key, c in cells.items():
-        up = higher_is_better(key[1])
-        if up is None or not c["pairs"]:
-            continue
-        mb, mh = median(c["base"]), median(c["head"])
-        if mb <= 0 or mh <= 0:
-            continue
-        ratio = mh / mb if up else mb / mh
-        out[key] = (ratio, interval(c["pairs"]), len(c["pairs"]))
-    return out
+def run(base, head, out, first, min_rounds, max_rounds, sets, ab_args):
+    os.makedirs(out, exist_ok=True)
+    env = {k: v for k, v in os.environ.items() if not k.startswith("SUPDB_") and k not in ("GLIBC_TUNABLES", "MALLOC_ARENA_MAX")}
+    for s in sets:
+        k, _, v = s.partition("=")
+        env[k] = v
+    order = [("base", base), ("head", head)]
+    if first == "head":
+        order.reverse()
+    with open(os.path.join(out, "sitting.txt"), "w") as f:
+        f.write(f"first {first}\nbase {base}\nhead {head}\nset {' '.join(sets)}\nab {' '.join(ab_args)}\n")
+    for r in range(1, max_rounds + 1):
+        for name, binary in order:
+            path = os.path.join(out, f"{r}-{name}.out")
+            if parse(path)[1] is not None:
+                continue
+            with open(path, "w") as o, open(path[:-4] + ".err", "w") as e:
+                rc = subprocess.call([binary, "ab"] + ab_args, stdout=o, stderr=e, env=env)
+            if rc != 0 or parse(path)[1] is None:
+                print(f"alternate: round {r}, {name}: exit {rc}; see {path[:-4]}.err", file=sys.stderr)
+                return EXIT_ERROR
+        if r >= min_rounds:
+            cells = sitting(out)
+            open_cells = [k for k, v in cells.items() if verdict(v)[0] == "unresolved"]
+            print(f"alternate: round {r}: {len(cells) - len(open_cells)} of {len(cells)} cells resolved", file=sys.stderr, flush=True)
+            if cells and not open_cells:
+                return 0
+        else:
+            print(f"alternate: round {r} of at least {min_rounds}", file=sys.stderr, flush=True)
+    return EXIT_UNRESOLVED
 
 
 def read(dirs):
-    vs = [verdicts(sitting(d)) for d in dirs]
-    if not all(vs):
+    sittings = [sitting(d) for d in dirs]
+    if not all(sittings):
         print("alternate: a sitting holds no whole round", file=sys.stderr)
-        return 2
-    keys = sorted(set.intersection(*(set(v) for v in vs)))
-    worse = []
-    print(f"{'arm':<22} {'quantity':<40} " + "  ".join(f"{'sitting ' + str(i + 1):>26}" for i in range(len(vs))))
+        return EXIT_ERROR
+    keys = sorted(set.intersection(*(set(s) for s in sittings)))
+    tally = {"within": 0, "worse": 0, "unresolved": 0}
+    print(f"{'arm':<22} {'quantity':<40} " + "  ".join(f"{'sitting ' + str(i + 1):>38}" for i in range(len(sittings))) + "  verdict")
     for k in keys:
-        parts = []
-        for v in vs:
-            ratio, iv, n = v[k]
+        parts, vs = [], []
+        for s in sittings:
+            v, iv = verdict(s[k])
+            vs.append(v)
             ivs = f"[{iv[0]:.3f}, {iv[1]:.3f}]" if iv else "[none: n<6]"
-            parts.append(f"{ratio:7.3f}x {ivs:>17}")
-        mark = ""
-        if all(v[k][0] < 0.9 for v in vs):
-            worse.append(k)
-            mark = "  WORSE BY A TENTH"
-        print(f"{k[0]:<22} {k[1]:<40} " + "  ".join(f"{p:>26}" for p in parts) + mark)
-    print(f"\n{len(keys)} cells; {len(worse)} worse by more than a tenth in every sitting read")
-    return 1 if worse else 0
+            parts.append(f"{median(s[k]):7.3f}x {ivs:>17} n={len(s[k]):<3}")
+        final = vs[0] if all(v == vs[0] for v in vs) and vs[0] != "unresolved" else "unresolved"
+        tally[final] += 1
+        mark = {"within": "", "worse": "  WORSE BY A TENTH", "unresolved": "  UNRESOLVED"}[final]
+        print(f"{k[0]:<22} {k[1]:<40} " + "  ".join(f"{p:>38}" for p in parts) + f"  {final}{mark}")
+    print(f"\n{len(keys)} cells: {tally['within']} within a tenth, {tally['worse']} worse by a tenth or more, {tally['unresolved']} unresolved")
+    if tally["worse"]:
+        return EXIT_WORSE
+    if tally["unresolved"]:
+        return EXIT_UNRESOLVED
+    return 0
 
 
 def self_test():
+    import tempfile
+
     # The interval: none under six at 95%, the extremes at six to eight,
     # and inside the range from nine.
     assert interval([1, 2, 3, 4, 5]) is None
@@ -191,39 +221,88 @@ def self_test():
     assert higher_is_better("read reads_per_s") is True
     assert higher_is_better("read p99_us") is False
     assert higher_is_better("prime us_per_page") is None
-    # Two sittings over a table made a tenth slower by hand fail; the same
-    # tables against themselves pass.
-    import tempfile
+    assert higher_is_better("load device_bytes_per_byte") is None
+    # The verdicts at their edges.
+    assert verdict([0.95, 0.96, 0.97, 0.98, 0.99, 1.0])[0] == "within"
+    assert verdict([0.80, 0.82, 0.85, 0.86, 0.88, 0.89])[0] == "worse"
+    assert verdict([0.80, 0.85, 0.92, 0.95, 0.97, 0.99])[0] == "unresolved"
+    assert verdict([0.88, 0.89, 0.91, 0.93, 0.95, 0.99])[0] == "unresolved"
+    assert verdict([0.95, 0.99])[0] == "unresolved"
     tbl = lambda a, b: (
         "quantity      supdb   lmdb   B/A B above A sign p\n"
         f"read reads_per_s    {a:.4f}   {b:.4f}   1.0x 0/1 1.000\n"
         f"read p99_us    {1e6 / a:.4f}   {1e6 / b:.4f}   1.0x 0/1 1.000\n\n"
         "2 quantities: 0 marked *\n"
     )
-    for slow, want in ((0.88, 1), (1.0, 0)):
+
+    def sittings(slow, jit, rounds=8):
         dirs = []
         for _ in range(2):
             d = tempfile.mkdtemp()
-            for r in range(1, 9):
-                jitter = 1 + 0.01 * ((r * 7) % 5 - 2)
-                open(os.path.join(d, f"{r}-base.out"), "w").write(tbl(1000 * jitter, 500))
-                open(os.path.join(d, f"{r}-head.out"), "w").write(tbl(1000 * jitter * slow, 500))
+            for r in range(1, rounds + 1):
+                j = 1 + jit * ((r * 7) % 5 - 2)
+                open(os.path.join(d, f"{r}-base.out"), "w").write(tbl(1000, 500))
+                open(os.path.join(d, f"{r}-head.out"), "w").write(tbl(1000 * j * slow, 500 * j))
             dirs.append(d)
-        devnull = open(os.devnull, "w")
-        old, sys.stdout = sys.stdout, devnull
+        return dirs
+
+    def quiet(f, *a):
+        old, sys.stdout = sys.stdout, open(os.devnull, "w")
+        olde, sys.stderr = sys.stderr, open(os.devnull, "w")
         try:
-            got = read(dirs)
+            return f(*a)
         finally:
-            sys.stdout = old
-        assert got == want, (slow, got)
+            sys.stdout, sys.stderr = old, olde
+
+    # A head made a tenth slower by hand is worse; the head against itself
+    # is within; one a twentieth slower with a wide spread is unresolved.
+    assert quiet(read, sittings(0.85, 0.01)) == EXIT_WORSE
+    assert quiet(read, sittings(1.0, 0.01)) == 0
+    assert quiet(read, sittings(0.95, 0.05)) == EXIT_UNRESOLVED
+    # Too few rounds is unresolved, never within.
+    assert quiet(read, sittings(1.0, 0.0, rounds=4)) == EXIT_UNRESOLVED
     # A sitting with no whole round is no verdict.
     d = tempfile.mkdtemp()
     open(os.path.join(d, "1-base.out"), "w").write("quantity a b\n")
-    old, sys.stderr = sys.stderr, open(os.devnull, "w")
-    try:
-        assert read([d]) == 2
-    finally:
-        sys.stderr = old
+    assert quiet(read, [d]) == EXIT_ERROR
+    # `run` stops once every cell resolves, and runs to the cap where
+    # none does: a stand-in for the binaries prints a table whose rate is
+    # its argument's.
+    stub = os.path.join(tempfile.mkdtemp(), "stub.sh")
+    open(stub, "w").write(
+        "#!/bin/sh\n"
+        'v=$(cat "$0.$STUB_WHO") || exit 1\n'
+        "printf 'quantity  supdb  lmdb  B/A\\nread reads_per_s  %s  500  1.0x\\n\\n1 quantities: 0 marked *\\n' \"$v\"\n"
+    )
+    os.chmod(stub, 0o755)
+    base, head = stub, stub
+    out = tempfile.mkdtemp()
+    open(stub + ".x", "w").write("1000\n")
+    os.environ["STUB_WHO"] = "x"
+    assert quiet(run, base, head, out, "base", 6, 20, [], []) == 0
+    assert len([f for f in os.listdir(out) if f.endswith("-head.out")]) == 6
+    # A --set reaches both processes: here it names the rate file both
+    # read, the one the environment names being gone, so without it the
+    # sitting fails and with it both read one rate and resolve within.
+    os.remove(stub + ".x")
+    open(stub + ".slow", "w").write("950\n")
+    assert quiet(run, base, head, tempfile.mkdtemp(), "base", 6, 9, [], []) == EXIT_ERROR
+    out = tempfile.mkdtemp()
+    assert quiet(run, base, head, out, "base", 6, 9, ["STUB_WHO=slow"], []) == 0
+    # A head whose rate swings between a tenth over and a tenth under
+    # never resolves: the sitting runs to its cap and says so.
+    swing = os.path.join(os.path.dirname(stub), "swing.sh")
+    open(swing, "w").write(
+        "#!/bin/sh\n"
+        'n=$(cat "$0.n" 2>/dev/null || echo 0); echo $((n + 1)) > "$0.n"\n'
+        "v=$((950 + (n % 2) * 100 - (n % 3) * 50))\n"
+        "printf 'quantity  supdb  lmdb  B/A\\nread reads_per_s  %s  500  1.0x\\n\\n1 quantities: 0 marked *\\n' \"$v\"\n"
+    )
+    os.chmod(swing, 0o755)
+    out = tempfile.mkdtemp()
+    assert quiet(run, base, swing, out, "base", 6, 9, ["STUB_WHO=slow"], []) == EXIT_UNRESOLVED
+    assert len([f for f in os.listdir(out) if f.endswith("-head.out")]) == 9
+    del os.environ["STUB_WHO"]
     print("alternate self-test: ok")
     return 0
 
@@ -238,17 +317,18 @@ def main(argv):
         head, ab_args = argv[2:cut], argv[cut + 1 :]
         if len(head) < 3:
             print(__doc__, file=sys.stderr)
-            return 2
+            return EXIT_ERROR
         base, headbin, out = head[:3]
         rest = head[3:]
-        rounds = int(rest[rest.index("--rounds") + 1]) if "--rounds" in rest else 8
-        first = rest[rest.index("--first") + 1] if "--first" in rest else "base"
+        opt = lambda name, d: rest[rest.index(name) + 1] if name in rest else d
+        first = opt("--first", "base")
         if first not in ("base", "head"):
             print("--first takes base or head", file=sys.stderr)
-            return 2
-        return run(base, headbin, out, rounds, first, ab_args)
+            return EXIT_ERROR
+        sets = [rest[i + 1] for i, a in enumerate(rest) if a == "--set"]
+        return run(base, headbin, out, first, int(opt("--min-rounds", "6")), int(opt("--max-rounds", "100")), sets, ab_args)
     print(__doc__, file=sys.stderr)
-    return 2
+    return EXIT_ERROR
 
 
 if __name__ == "__main__":

@@ -1553,13 +1553,25 @@ whatever is in `runs/`.
 
 ## Error bars
 
-For each measurement, the CI is a percentile bootstrap of the median over its
-samples, seeded from the values so it recomputes identically. With five to
-seven samples that interval is essentially the sample range — coarse, and
-true. It makes the gate conservative on a noisy machine, which is the right
-direction to be wrong in.
+For each measurement, the interval is the order statistics' interval of the
+median over its samples: the k-th smallest and the k-th largest, k the
+largest whose coverage reaches 95% (`stats::median_ci`). Under six samples
+no k reaches it, and the interval is the range, whose coverage is what the
+figures say: three quarters at three reps, fifteen sixteenths at five and
+sixty-three sixty-fourths at seven. It was a bootstrap of the median,
+which over that few samples is the range by another name. It is coarse,
+and true; it cannot see a tenth.
 
 ## The gate
+
+The series' gate catches large drift; it is not a gate of a tenth. Its
+intervals are a few reps' ranges and its history is other runs: gated
+against the ten rows before it, the median banked quick row had a seventh
+of its engine cells below 0.9 of their window's median, after the row's
+comparators' factor was taken out, from a fiftieth to more than half
+across the 65 rows of the three largest classes (`python3
+bench/scripts/window_spread.py quick`, at `a54478a`). A tenth is the
+pairing gate's, below.
 
 For each (class, workload, arm, size, quantity), take the last 10 rows at
 the same scale in `runs/` for that class. The new row **regresses** if its CI lies
@@ -1631,6 +1643,38 @@ verdict that would otherwise have been given.
 
 That is the whole rule. The window is the only parameter and it is stated
 once, here.
+
+### The pairing gate
+
+A change is held to a tenth by pairing the suite built at its head with the
+suite built at its base (`scripts/check.sh pair`): two binaries alternated
+a process at a time, each process one `bench ab` of the same arms, passes
+and sizes, in two sittings with the order flipped, as CLAUDE.md holds a
+pairing (`bench/scripts/pair-gate.sh`, `bench/scripts/alternate.py`). A
+cell's ratio is head's rate over base's in the direction it is good, taken
+a round at a time, and its interval is the order statistics' interval of
+those ratios' median at 95%. A sitting runs rounds until every cell is
+resolved, six at the least and a hundred at the most, which the head
+against itself needed at a hundred thousand keys: within a tenth where
+the interval lies above 0.9; worse where it lies below one and the median
+is 0.9 or less; unresolved otherwise. A cell is within or worse only where
+both sittings say so. The exit is 1 for a cell worse, 3 for one still
+unresolved, printed with its interval and its rounds, and 2 for a sitting
+that did not run, and each fails. Variables the suite reads from the
+environment are given to both builds alike (`PAIR_SETS`), every other
+`SUPDB_` one scrubbed from both, and a bound to both (`PAIR_AB`).
+
+Its red input runs first: a build that reports its engine arms a tenth
+slower and its comparators as measured (feature `liar`, `run::LIAR_SCALE`,
+in the harness, so the engine reads nothing of it) has to fail with not
+one engine cell within a tenth, and the head against itself has to pass,
+at a hundred thousand keys over the load and the reads. A cell slowed by
+exactly a tenth sits on the line, so its verdict is worse or unresolved
+by where the rounds fall, and within never. Every cell of the
+pairing is of the change, the comparators' included: the cells a change
+cannot reach are its control. It is a timing run and is outside the
+default set; CI runs it by hand (`pair.yml`), and a shared runner may
+leave a cell unresolved that the guest resolves.
 
 ## Figures
 

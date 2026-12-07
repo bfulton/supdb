@@ -2,7 +2,7 @@
 <rect width="760" height="420" fill="white"/>
 <text x="72" y="28" font-size="15" font-weight="600">At 0.9× its bound supdb reads 1.2× behind LMDB (no readahead), 5.4× ahead of RocksDB</text>
 <text x="72" y="47" font-size="12">Point reads under a memory bound, throughput against the store's records over the bound, durable per batch</text>
-<text x="72" y="64" font-size="11" fill="#6b6b6b">x86_64/intel-r-xeon-r-processor-2.10ghz/4c/16g/hypervisor/kids · 1 row · a728c4c · 2026-11-21 · median with 95% CI</text>
+<text x="72" y="64" font-size="11" fill="#6b6b6b">x86_64/intel-r-xeon-r-processor-2.10ghz/4c/16g/hypervisor/kids · 1 row · a728c4c · 2026-11-21 · median and its order statistics' interval</text>
 <line x1="72" y1="372" x2="610" y2="372" stroke="#c8c8c8" stroke-width="1"/>
 <line x1="72" y1="88" x2="72" y2="372" stroke="#c8c8c8" stroke-width="1"/>
 <line x1="359.7" y1="372" x2="359.7" y2="378" stroke="#c8c8c8" stroke-width="1"/>

@@ -1,0 +1,61 @@
+name: pair
+
+# The suite at the run's head against the suite at a base, two builds
+# alternated a process at a time in two sittings with the order flipped,
+# every cell read for a tenth (scripts/check.sh pair: bench/scripts/
+# pair-gate.sh, after the gate has been shown to fail a build made a tenth
+# slower by hand and to pass the head against itself). Run by hand: a
+# hosted runner is a shared machine whose speed moves between processes,
+# so a cell there may stay unresolved where the guest the series is
+# measured on resolves it, and every run costs hosted hours. The base left
+# empty is the merge-base of the run's head and main (scripts/base.sh).
+
+on:
+  workflow_dispatch:
+    inputs:
+      base:
+        description: 'The commit the head is paired against (empty: the merge-base with main)'
+        required: false
+        default: ''
+      ab:
+        description: "bench ab's options for both builds (empty: --arms supdb,lmdb --passes load,read,scan,mixes --reps 1)"
+        required: false
+        default: ''
+      sizes:
+        description: 'The rungs, space-separated (empty: 10000 100000)'
+        required: false
+        default: ''
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  pair:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      # The toolchain rust-toolchain.toml names, the one the local gate runs
+      # under; no workflow names a version or a channel of its own.
+      - name: The pinned toolchain
+        run: sh scripts/toolchain.sh
+      - name: libclang, for bindgen
+        run: sh bench/scripts/libclang.sh
+      # FASTER is a comparator too, and not a crate: the suite's build needs
+      # its sources, which the script fetches at the pinned commit.
+      - name: FASTER, for the `faster` arm
+        run: sh bench/scripts/faster.sh
+      # No cache of the suite's build: the base's, the head's and the liar's
+      # each build in a target of their own (bench/scripts/pair-gate.sh).
+      - name: The head against the base, for a tenth
+        env:
+          PAIR_BASE: ${{ inputs.base }}
+          PAIR_AB: ${{ inputs.ab }}
+          PAIR_SIZES: ${{ inputs.sizes }}
+        run: sh scripts/check.sh pair

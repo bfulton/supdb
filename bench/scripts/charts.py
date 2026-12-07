@@ -8,8 +8,8 @@ cell's samples in OUT/cells.csv, and OUT/index.html with every figure and a
 table view of each.
 
 The statistic is the suite's own (`bench/src/stats.rs`): the median, and a
-95% bootstrap interval of it from 2000 resamples seeded from the samples'
-bits, ported here bit for bit so that a cell prints what `bench` would.
+order statistics' interval of it, the range under six samples, ported
+here so that a cell prints what `bench` would.
 
 Arms: supdb, lmdb, rocksdb-tuned are the durable three; supdb-ingest,
 lmdb-nosync, rocksdb-tuned-nosync the buffered three (a row whose buffered
@@ -35,7 +35,6 @@ import json
 import math
 import os
 import re
-import struct
 import textwrap
 
 import matplotlib
@@ -49,13 +48,6 @@ from matplotlib.ticker import MaxNLocator, NullLocator  # noqa: E402
 
 # ---------------------------------------------------------------- statistic
 
-MASK = (1 << 64) - 1
-
-
-def _bits(v):
-    return struct.unpack("<Q", struct.pack("<d", v))[0]
-
-
 def quantile(vals, q):
     v = sorted(vals)
     if not v:
@@ -65,29 +57,30 @@ def quantile(vals, q):
     return v[lo] + (v[hi] - v[lo]) * (pos - lo)
 
 
-def median_ci(vals, conf=0.95, resamples=2000):
-    """`Samples::median_ci`, bit for bit."""
+def order_k(n, conf=0.95):
+    """`stats::order_k`: the largest k whose order statistics (k, n+1-k)
+    cover the median of n samples at `conf`, or None."""
+    tail = (1 - conf) / 2
+    k, cdf = 0, 0.0
+    for j in range(n + 1):
+        p = math.comb(n, j) / 2**n
+        if cdf + p > tail + 1e-12:
+            break
+        cdf += p
+        k = j + 1
+    return k if 1 <= k <= (n + 1) // 2 else None
+
+
+def median_ci(vals, conf=0.95):
+    """`Samples::median_ci`: the order statistics' interval of the median,
+    the range where no k reaches `conf`."""
     n = len(vals)
     if n < 2:
         m = quantile(vals, 0.5)
         return m, m
-    seed = 0x9E3779B97F4A7C15
-    for v in vals:
-        seed ^= _bits(v)
-        seed = (seed * 0x100000001B3) & MASK
-        seed = ((seed << 27) | (seed >> 37)) & MASK
-    meds = []
-    buf = [0.0] * n
-    for _ in range(resamples):
-        for i in range(n):
-            seed ^= (seed << 13) & MASK
-            seed ^= seed >> 7
-            seed ^= (seed << 17) & MASK
-            buf[i] = vals[seed % n]
-        s = sorted(buf)
-        meds.append(s[n // 2] if n % 2 else (s[n // 2 - 1] + s[n // 2]) / 2)
-    tail = (1 - conf) / 2
-    return quantile(meds, tail), quantile(meds, 1 - tail)
+    v = sorted(vals)
+    k = order_k(n, conf) or 1
+    return v[k - 1], v[n - k]
 
 
 # ---------------------------------------------------------------- the row
@@ -1107,7 +1100,7 @@ def meta_of(row, cells):
     reps = max(len(c["samples"]) for c in cells.values())
     date = f"{row['utc'][0:4]}-{row['utc'][4:6]}-{row['utc'][6:8]}"
     return (
-        f"One run, every arm interleaved rep by rep · {reps} reps per cell · median with 95% bootstrap CI of the median "
+        f"One run, every arm interleaved rep by rep · {reps} reps per cell · median with the order statistics' interval of the median "
         f"(the suite's statistic) · supdb {row['sha'][:7]} · {date} · {m['cpu_model']}, {m['cpus']} vCPU, "
         f"{m['mem_total_kb'] / 1048576:.1f} GiB, {m['virtualised']} · 16-byte keys, 100-byte values"
     )
