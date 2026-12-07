@@ -25800,8 +25800,9 @@ struct State {
     /// The seal's threshold as the partitions stand, before the share of
     /// the store a live table may take (`Db::seal_base_of`): made at the
     /// first commit that asks over this set of partitions and read by the
-    /// rest, where every commit computed it.
-    seal_base: std::sync::OnceLock<usize>,
+    /// rest, where every commit computed it; zero until then, which no
+    /// threshold is (`SEAL_CAP_FLOOR` at least).
+    seal_base: AtomicUsize,
     /// Whether every level-0 piece is aligned to a partition -- its fence
     /// one partition's -- so a read finds the pieces over its key by
     /// binary search instead of a walk over all of them; see
@@ -32352,9 +32353,14 @@ impl Reader {
     fn threshold_for(&self, idle: bool) -> usize {
         let _e = self.enter();
         let st = self.state();
-        let base = *st
-            .seal_base
-            .get_or_init(|| Db::seal_base_of(&self.opts, self.shared.frozen_bytes, st.data_bytes));
+        let base = match st.seal_base.load(AtomicOrdering::Relaxed) {
+            0 => {
+                let b = Db::seal_base_of(&self.opts, self.shared.frozen_bytes, st.data_bytes);
+                st.seal_base.store(b, AtomicOrdering::Relaxed);
+                b
+            }
+            b => b,
+        };
         if idle {
             return base;
         }
@@ -43854,7 +43860,7 @@ impl Db {
         let mean_key_bytes = 0;
         let store_bytes = 0;
         let data_bytes = 0;
-        let seal_base = std::sync::OnceLock::new();
+        let seal_base = AtomicUsize::new(0);
         let l0_aligned = false;
         let segs_tombs = false;
         let segs_bare = false;
@@ -45315,7 +45321,7 @@ impl Db {
         let mean_key_bytes = Db::mean_key_bytes_of(&segs);
         let store_bytes = Db::store_bytes_of(dir, &segs);
         let data_bytes = Db::data_bytes_of(&segs);
-        let seal_base = std::sync::OnceLock::new();
+        let seal_base = AtomicUsize::new(0);
         let segs_tombs = segs.iter().any(|s| s.tombs);
         let segs_bare = segs.iter().any(|s| s.level > 0 && s.bare);
         let parts_scan = !segs_bare && segs.first().is_some_and(|s| s.level > 0);
@@ -48833,7 +48839,7 @@ impl Db {
             mean_key_bytes: cur.mean_key_bytes,
             store_bytes: cur.store_bytes,
             data_bytes: cur.data_bytes,
-            seal_base: cur.seal_base.clone(),
+            seal_base: AtomicUsize::new(cur.seal_base.load(AtomicOrdering::Relaxed)),
             l0_aligned: cur.l0_aligned,
             parts: cur.parts,
             piece_runs: cur.piece_runs.clone(),
@@ -50256,7 +50262,7 @@ impl Db {
             mean_key_bytes: cur.mean_key_bytes,
             store_bytes: cur.store_bytes,
             data_bytes: cur.data_bytes,
-            seal_base: cur.seal_base.clone(),
+            seal_base: AtomicUsize::new(cur.seal_base.load(AtomicOrdering::Relaxed)),
             l0_aligned: cur.l0_aligned,
             parts: cur.parts,
             piece_runs: cur.piece_runs.clone(),
@@ -50569,7 +50575,7 @@ impl Db {
                 mean_key_bytes: cur.mean_key_bytes,
                 store_bytes: cur.store_bytes,
                 data_bytes: cur.data_bytes,
-                seal_base: cur.seal_base.clone(),
+                seal_base: AtomicUsize::new(cur.seal_base.load(AtomicOrdering::Relaxed)),
                 l0_aligned: cur.l0_aligned,
                 parts: cur.parts,
                 piece_runs: cur.piece_runs.clone(),
@@ -62117,7 +62123,7 @@ impl Maint {
                 mean_key_bytes,
                 store_bytes,
                 data_bytes,
-                seal_base: std::sync::OnceLock::new(),
+                seal_base: AtomicUsize::new(0),
                 l0_aligned,
                 parts,
                 piece_runs: piece_runs.clone(),
