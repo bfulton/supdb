@@ -43257,14 +43257,21 @@ impl Db {
         self.keep(answer)
     }
 
-    /// `keep_wedged` for a call that met the stopped queue as `e`, which the
-    /// kept failure answers in its place: one out-of-line call where the
-    /// call it replaced was one (`writes_go`, `leave_direct`).
+    /// The answer of a wait that met a failure the store keeps
+    /// (`land_seal`, `take_fresh_mem`, which keep a stopped queue's as they
+    /// answer it, `Db::heard`), dropped out of line: the caller's branch one
+    /// call, as the one it replaced was.
     #[cold]
     #[inline(never)]
-    fn keep_wedged_over(&mut self, e: std::io::Error) -> std::io::Error {
+    fn drop_kept(e: std::io::Error) {
         drop(e);
-        self.keep_wedged()
+    }
+
+    /// The kept failure's answer (`Db::lost`), where one is kept.
+    fn answer_kept(&self) -> std::io::Error {
+        self.lost
+            .as_ref()
+            .map_or_else(|| err("no failure is kept"), kept_copy)
     }
 
     /// `answer` kept (`Db::lost`) where nothing is, and the kept answer
@@ -46502,8 +46509,11 @@ impl Db {
                 // stopped the queue (`Maint::stop_seals`).
                 self.rehold();
                 let room = self.state().frozen.len() < FROZEN_CAP;
-                if !room && self.shared.seal_wedged.load(AtomicOrdering::Acquire) {
-                    let _ = self.keep_wedged_over(e);
+                // The wait keeps the stopped queue's failure where it meets
+                // it (`Db::heard`): an error it took before the stop goes
+                // round again, and the next wait meets the stop.
+                if !room && self.lost.is_some() {
+                    Db::drop_kept(e);
                     return false;
                 }
                 self.pending_err.get_or_insert(e);
@@ -46876,8 +46886,10 @@ impl Db {
             match self.take_fresh_mem() {
                 Ok(()) => return true,
                 Err(e) => {
-                    if self.shared.seal_wedged.load(AtomicOrdering::Acquire) {
-                        let _ = self.keep_wedged_over(e);
+                    // Kept where the wait met the stopped queue
+                    // (`Db::heard`); taken before the stop, it goes round.
+                    if self.lost.is_some() {
+                        Db::drop_kept(e);
                         return false;
                     }
                     self.pending_err.get_or_insert(e);
@@ -47474,8 +47486,9 @@ impl Db {
             while let Err(e) = self.land_seal() {
                 self.rehold();
                 let room = self.state().frozen.len() < FROZEN_CAP;
-                if !room && self.shared.seal_wedged.load(AtomicOrdering::Acquire) {
-                    return Err(self.keep_wedged_over(e));
+                if !room && self.lost.is_some() {
+                    Db::drop_kept(e);
+                    return Err(self.answer_kept());
                 }
                 self.owe(e);
                 if room {

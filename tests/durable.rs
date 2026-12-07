@@ -8575,6 +8575,86 @@ fn a_seal_failure_behind_a_waiting_error_is_kept() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// A merge in a store of files whose own fdatasync of its output fails --
+/// the helper thread's behind the writer (`HelperFault`), whose error the
+/// finish answers -- is kept as a seal's failed step is (`Db::lost`): the
+/// queue stops, no manifest names the merge's output, and every commit,
+/// `sync`, `flush` and `settle` answers the failure, in its own words, until
+/// the store is reopened, which holds every acknowledged commit. Once a
+/// merge's failure was answered once and the store went on.
+#[test]
+fn a_merge_whose_fdatasync_fails_in_a_store_of_files_is_kept() {
+    let d = dir("dur-ss-merge-fsync");
+    let fault = std::sync::Arc::new(HelperFault::default());
+    let opts = common::files(Options {
+        seal_bytes: 64 << 10,
+        partition_bytes: Some(64 << 20),
+        l0_trigger: 2,
+        segment: SegmentOptions {
+            write_piece: 4096,
+            sync_ahead: 16384,
+            helper_fault: Some(fault.clone()),
+            ..Default::default()
+        },
+        ..base()
+    });
+    let mut model = SsModel::new();
+    let mut db = Db::create(&d, opts.clone()).unwrap();
+    for k in 0..3000u32 {
+        ss_put(&mut db, &mut model, &ss_key(k), &"p".repeat(100));
+    }
+    db.commit().unwrap();
+    db.flush().unwrap();
+    db.settle().unwrap();
+    // Two pieces over keys the partition holds, landed, and the merge they
+    // make due held at its start.
+    db.hold_merge_start(true);
+    for r in 0..2u32 {
+        let pieces = db.levels().1;
+        for k in (0..3000u32).rev().step_by(2) {
+            ss_put(&mut db, &mut model, &ss_key(k), &format!("{r}").repeat(100));
+        }
+        db.commit().unwrap();
+        db.seal().unwrap();
+        wait_for("the piece's landing", || {
+            db.levels().1 > pieces && !db.in_flight().0
+        });
+    }
+    wait_for("the merge held at its start", || db.in_flight().1);
+    let levels = db.levels();
+    let failed = fault.failed();
+    fault.arm(true);
+    db.hold_merge_start(false);
+    // The settle joins the merge, whose finish answers its helper's error.
+    let settled = db.settle();
+    fault.arm(false);
+    assert!(
+        fault.failed() > failed,
+        "premise: the merge's helper sync failed"
+    );
+    assert!(db.seals_wedged(), "the merge's failed sync stops the queue");
+    let cause = "compact finish";
+    let mut refused = model.clone();
+    ss_put(&mut db, &mut refused, &ss_key(7), "after");
+    for (what, r) in [
+        ("the settle that joins it", settled),
+        ("a commit", db.commit()),
+        ("a sync", db.sync()),
+        ("a flush", db.flush()),
+        ("a settle", db.settle()),
+    ] {
+        kept_for(r, cause, what);
+    }
+    assert_eq!(db.levels(), levels, "the merge's inputs stand");
+    ss_check(&db, &model, "after the failure");
+    drop(db);
+    let db = Db::open(&d, opts).expect("the store opens");
+    assert_eq!(db.levels(), levels, "no manifest names the merge's output");
+    ss_check(&db, &model, "reopened");
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// The log's failed fdatasync is kept (`Db::lost`) where nothing of the
 /// segment work failed: the seal queue goes on, and every commit, `sync`,
 /// `flush` and `settle` answers the log's failure all the same, of its
