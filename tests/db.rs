@@ -11777,6 +11777,114 @@ fn owed_every_key(db: &Db, what: &str) {
     assert_eq!(n, order.len(), "{what}: every key, once");
 }
 
+/// What a drain owes is paid at the last landing of the merges in flight,
+/// not at the first: two merges in flight at the drain under
+/// `merge_parallel`, the first held before its landing and the second
+/// before it reads its inputs, and the first let land while the second is
+/// held, leaves the drain's scheduling owed until the second lands.
+#[test]
+fn a_drain_owes_until_the_last_merge_in_flight_lands() {
+    let d = dir("flush-owes-two");
+    let mut db = Db::create(
+        &d,
+        Options {
+            sync: supdb::SyncPolicy::Explicit,
+            held_frames: false,
+            partition_on_flush: false,
+            seal_bytes: 16 << 10,
+            partition_bytes: Some(8 << 10),
+            l0_trigger: 2,
+            merge_parallel: 2,
+            publish_in_background: true,
+            ..common::options()
+        },
+    )
+    .unwrap();
+    let order = owed_order();
+    let load = |db: &mut Db, ks: &[u32]| {
+        for (i, &k) in ks.iter().enumerate() {
+            db.put(&owed_key(k), &owed_val(k));
+            if i % 20 == 19 {
+                db.commit().unwrap();
+            }
+        }
+        db.commit().unwrap();
+    };
+    load(&mut db, &order);
+    // Partitioned with no piece left: a piece the settle left below the
+    // trigger would put every range in the first merge.
+    db.flush().unwrap();
+    db.settle().unwrap();
+    let (parts, pieces) = db.levels();
+    assert!(
+        parts >= 6 && pieces == 0,
+        "partitions to merge into: {parts}, {pieces} pieces"
+    );
+    // The first merge held before its landing, then the next held before
+    // it reads its inputs, each waited for by the count in flight.
+    // Each over a stretch of keys of its own, the low keys' partitions
+    // and then the high keys', so the second merge's ranges are not the
+    // first's.
+    let low: Vec<u32> = (0..200).collect();
+    let high: Vec<u32> = (3800..4000).collect();
+    db.hold_merge_landing(true);
+    let mut rounds = 0;
+    while db.merges_in_flight() < 1 && rounds < 50 {
+        load(&mut db, &low);
+        rounds += 1;
+    }
+    assert_eq!(db.merges_in_flight(), 1, "a first merge in flight");
+    // Past its start before the start is held, or the first is held there
+    // too and lands only once the second is let go.
+    wait_for("the first merge at its landing", || {
+        db.merge_waits_at_landing()
+    });
+    db.hold_merge_start(true);
+    while db.merges_in_flight() < 2 && rounds < 100 {
+        load(&mut db, &high);
+        rounds += 1;
+    }
+    assert_eq!(
+        db.merges_in_flight(),
+        2,
+        "a second merge in flight beside it"
+    );
+    let before = db.seal_waits();
+    let watch = Watchdog::arm("a flush that does not partition joined the merges in flight");
+    db.flush().unwrap();
+    drop(watch);
+    assert_eq!(
+        db.seal_waits().drains_owed - before.drains_owed,
+        1,
+        "the drain found the merges in flight"
+    );
+    // The first lands, waited for by the count of landings; the second,
+    // held at its start, stays in flight.
+    db.hold_merge_landing(false);
+    wait_for("the first merge landed", || {
+        db.seal_waits().merges > before.merges
+    });
+    assert!(
+        db.merges_in_flight() >= 1,
+        "the second merge held in flight"
+    );
+    assert_eq!(
+        db.seal_waits().flush_owed_paid,
+        before.flush_owed_paid,
+        "paid at a landing with a merge still in flight"
+    );
+    db.hold_merge_start(false);
+    db.settle().unwrap();
+    assert_eq!(
+        db.seal_waits().flush_owed_paid,
+        before.flush_owed_paid + 1,
+        "paid at the last landing"
+    );
+    assert_eq!(db.merges_in_flight(), 0);
+    owed_every_key(&db, "two merges landed");
+    db.close().unwrap();
+}
+
 /// A flush that does not partition answers without joining a merge it
 /// finds in flight: what it promises is its seal's landing, and the
 /// merge, begun by the flush before it here and at the load's last
