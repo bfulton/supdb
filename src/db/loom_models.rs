@@ -198,7 +198,7 @@ impl World {
         read(self.state.load(Acquire));
         self.snapshots[slot].store(false, SeqCst);
         let lists: [&dyn QuietList; 1] = [&*self.retired];
-        release_and_sweep(&self.readers, slot, &lists);
+        release_and_sweep(&self.readers, &self.readers.slots[slot], &lists);
     }
 
     /// A handle's read (`Reader::leave_by`'s second branch): pinned, the

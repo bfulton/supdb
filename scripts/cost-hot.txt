@@ -205,6 +205,34 @@ supdb::db::zlz4::
 ~land: std::thread::functions::park_timeout 0.03
 ~land: std::sys::pal::unix::time::Timespec::now 0.11
 ~commit_durable,commit_buffered: supdb::db::AlignedWriter::landed 0.002
+# The reader table grown past its first 256 slots (the commit that made
+# it): each walk of the table asks whether a chunk was made, a load and a
+# branch, which the land probe's walks read at 312 instructions over the
+# run in `oldest_walk` and 112 and 120 in `seal_table` and `index_insert`,
+# where a walk is inlined; and the handle carries its slot's address, a
+# field that moved the handle's layout and left `patch_block` one spilled
+# register a call, 12,459 over the run in land and in the merge
+# (`sh scripts/cost.sh 80ca119 land merge`). Each bound is its count over
+# the run's operations, rounded up.
+~land: supdb::db::Readers::oldest_walk 0.004
+~land: supdb::db::Db::seal_table 0.002
+~land: supdb::db::MemTable::index_insert 0.002
+~land,merge: supdb::db::Reader::patch_block 0.13
+# The same field in the writer's round: `Reader::scan` one instruction a
+# scan more there, 9,995 over the run (`sh scripts/cost.sh 80ca119 work`),
+# where the scan probes read it seven fewer a scan, the round sixteen fewer
+# an operation in all.
+~work: supdb::db::Reader::scan 0.04
+# A read-modify-write's closure runs with its stripe marked on its thread
+# (`STRIPE_MARK`): a store before the closure and one after, which the
+# probes read in `Reader::rmw` at one instruction an rmw (20,008 over the
+# run) and, where the key's chain was appended to, 2.26 (45,286), the
+# rest of the mark folded into what the hold already did; every rmw probe
+# reads fewer instructions in all, the handle's slot reached by address
+# (`sh scripts/cost.sh 80ca119 shared_rmw shared_rmw_resized
+# shared_rmw_appended`).
+~shared_rmw,shared_rmw_resized: supdb::db::Reader::rmw 1.01
+~shared_rmw_appended: supdb::db::Reader::rmw 2.3
 # A library function a `~` line names, under a toggle, is held to its bound
 # in place of the library tests (scripts/cost-diff.py): here glibc's, whose
 # counts follow the heap the run has left and the addresses that gives its

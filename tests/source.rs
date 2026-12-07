@@ -7888,8 +7888,8 @@ fn a_weakened_access_of_the_release_and_look_pair_fails_by_its_site() {
     let swaps = [
         (
             "Readers::unpin_snapshot",
-            "            .store(u64::MAX, AtomicOrdering::SeqCst);",
-            "            .store(u64::MAX, AtomicOrdering::Release);",
+            "        s.epoch.store(u64::MAX, AtomicOrdering::SeqCst);",
+            "        s.epoch.store(u64::MAX, AtomicOrdering::Release);",
         ),
         (
             "RetireList::len_quiet",
