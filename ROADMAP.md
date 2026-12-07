@@ -473,37 +473,45 @@ a tenth behind its comparator or behind a shape the engine already reaches.
   the raw form nor LMDB's file; the raw form alone reads below LMDB there,
   and the copy is paid for on disk (`bench/runs/ooc/`: the point reads,
   their major faults per read and the load's bytes on disk per byte stored,
-  under `supdb`, `supdb-nozpages` and `lmdb-nordahead`). The rows are of
-  one ratio of store to bound and one compressibility, so the lead they
-  show is of a copy that fits beside a file that does not. Done when the
-  bounded roster is banked at stores of two, five and ten times the bound
-  and at values that do not compress, and `README.md`'s bounded figure is
-  drawn from that set.
-- [ ] **RocksDB read as a tree of levels.** Its tuned arms flush once two
-  128 MB write buffers have filled and compact at eight level-0 files, so
-  every `quick` cell reads its memtable and the `full` top rung one file
-  beside a memtable, and no banked row is known to have compacted
-  (`bench/DESIGN.md`, "What the suite's shape reaches in each engine"),
-  while supdb is read drained into the shape it reads best. Beside it,
-  LMDB's ordered load is made without `MDB_APPEND`, and under a bound
-  RocksDB's block cache is 256 MB whatever the bound, where supdb sizes
-  itself from the group. Done when a banked row's RocksDB store has
-  compacted before its reads, by buffers sized to the rung or by an arm
-  that compacts, an LMDB arm loads in order with `MDB_APPEND`, RocksDB's
-  cache under a bound is sized from the bound, and the figures are of those
-  cells.
+  under `supdb`, `supdb-nozpages` and `lmdb-nordahead`). The banked rows
+  are of one ratio of store to bound and one compressibility, so the lead
+  they show is of a copy that fits beside a file that does not. The suite
+  now divides a bounded rung's read passes by ten times its ratio to the
+  bound (`Plan::at_rung`) and draws a point read against that ratio
+  across rows (`figures::render_ratios`), README's bounded figure. At ten
+  times its bound supdb was killed, its own anonymous memory at 282 MB of
+  a 331 MiB bound at thirty million keys (`sh bench/scripts/ooc.sh
+  348127232 --arms supdb,lmdb-nordahead --top 30000000 --bottom 30000000
+  --reps 1`, at `77e9cd88`), the engine's to fix before that row is
+  banked. Done when
+  the bounded roster (`supdb`, `supdb-nozpages`, `lmdb-nordahead`,
+  `rocksdb-tuned`, `rocksdb-tuned-lz4`, and `supdb-heldpart` beside
+  `faster` where FASTER is built) is banked at the final tree at twice the
+  bound at ten million keys and at five and ten times it at thirty
+  million, each at the suite's values and at values that do not compress
+  (`--compress 0`), three reps, and README's bounded figure is drawn from
+  that set.
+- [ ] **RocksDB read as a tree of levels.** The tuned RocksDB arms size
+  their write buffers to the store and their `sync` waits for the
+  compactions their flushes queued, so a loaded store from thirty thousand
+  keys up is a tree of levels (`engines::rocks_write_buffer`); every LMDB
+  arm's ordered load takes `MDB_APPEND`; and under a bound RocksDB's block
+  cache and its write buffers each take a third of the bound. The row's
+  audit counts each (`appended_per_record`, `sst_levels`,
+  `sst_files_below_l0`, `block_cache_bytes`), and no banked row has them
+  yet. Done when a full row at the final tree, numbered keys and ids, is
+  banked with those counts, and the figures are drawn from it.
 - [ ] **Rows the defaults were not chosen on.** A default lands where the
-  suite reads it better (`CLAUDE.md`), and every row's keys hold one
-  100-byte value each, inline, most rows' keys an exact run of numbers at
-  one width: the stride form, the 16-byte paths of `key_hash` and
-  `fold_hash16` and `Options::inline_bytes` are shaped to that, and no row
-  reads a key of several values, a value past `inline_bytes` or a value
-  block (`bench/DESIGN.md`, the same section), which is what the store is
-  named for. Done when the roster carries a workload of keys with several
-  values, a rung of 1 KB values, and the rows of ids ("Keys that are no run
-  of numbers", below) beside every figure of numbered keys, and one
-  workload is kept out of every default's pairing and read only at a
-  release.
+  suite reads it better (`CLAUDE.md`), and every banked row's keys hold one
+  100-byte value each, inline. The suite now carries keys of eight values
+  (`multi`), rows of any value length (`--value-size`, its own class), the
+  figures of ids beside the figures of numbered keys (`latest-ids/`), and
+  a held-out workload of ids, one to sixteen values a key and values of 8
+  bytes to 4 KiB, which no pairing and no row but a release's runs
+  (`bench run --release`). Done when a full row of numbered keys and one
+  of ids, a quick row of 1 KB values (`--value-size 1024`) and a release's
+  row (`--release`) are banked at the final tree, and every figure of
+  numbered keys has its figure of ids beside it.
 - [ ] **An interval that is one, and a gate that sees a tenth.** A cell's
   interval is a bootstrap of the median of three, five or seven samples,
   which is the samples' range (`bench/src/lib.rs` says so), and `bench
@@ -512,11 +520,12 @@ a tenth behind its comparator or behind a shape the engine already reaches.
   alternated samples to exclude a tenth, by the rule `CLAUDE.md` holds a
   pairing to, and the gate is held to failing a row made a tenth slower by
   hand and to passing its own history.
-- [ ] **Latency past one quantity.** A row carries a one-thread read's p99
-  and no other tail: none of a commit's, of a read beside a seal or a
-  merge, or of several writers'. Done when the rows carry the tails of a
-  commit and of a read while the segment work runs, drawn as figures, with
-  the comparators' beside them.
+- [ ] **Latency past one quantity.** Each load records the p99 of its
+  commits, and `beside` the p50, p99 and p99.9 of a read and the p99 and
+  p99.9 of a commit while the arm's own handle rewrites the store, every
+  arm's, the comparators' included; no banked row has them yet. Done when
+  a full row at the final tree carries them, drawn as figures with the
+  comparators' beside them.
 - [ ] **The tests' seams behind a feature.** `Options` and `Db` carry the
   tests' seams as public items hidden from the docs: failures to inject
   (`fail_open_slot_sync`, `tear_open_slot_write`, `zpages_inject`, the

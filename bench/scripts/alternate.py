@@ -14,7 +14,9 @@ AB_ARGS`, the binary --first names first in every round, until every cell
 is resolved (`verdict`) after at least --min-rounds (6), or --max-rounds
 (100) are run. Each process's table goes to OUT/<round>-<base|head>.out, and a round
 whose two tables are already whole is kept, so a sitting cut by a restart
-is taken up where it stopped. Every SUPDB_ variable and glibc's two
+is taken up where it stopped. Every process starts on a quiet device: the
+filesystems are synced before it, so what the one before it left to
+writeback is not in its commits. Every SUPDB_ variable and glibc's two
 tunables are scrubbed from both processes' environments, as `pair.sh`
 scrubs them, and each --set is given to both, so an option the suite reads
 from the environment is the same in both arms. Its exit is 0 when every
@@ -166,6 +168,11 @@ def run(base, head, out, first, min_rounds, max_rounds, sets, ab_args):
             path = os.path.join(out, f"{r}-{name}.out")
             if parse(path)[1] is not None:
                 continue
+            # The device quiet first: what the process before left to
+            # writeback is written now and not in this one's commits, whose
+            # tail it was (the second of a round read its load's commit
+            # p99 at 0.87x the first's, the head against itself).
+            os.sync()
             with open(path, "w") as o, open(path[:-4] + ".err", "w") as e:
                 rc = subprocess.call([binary, "ab"] + ab_args, stdout=o, stderr=e, env=env)
             if rc != 0 or parse(path)[1] is None:
