@@ -60983,11 +60983,13 @@ impl Maint {
             let _ = m.handle.join();
         }
         // After the merges: a merge joined above may have started the
-        // build of its outputs' form files at its finish, and waited for
-        // before them, that build ran on past the close, writing and
-        // renaming in the directory. Joined, and not only counted out: the
-        // count is given back before the thread's last drops.
-        z_finish_wait(&self.shared);
+        // build of its outputs' form files at its finish, and joined before
+        // them, that build ran on past the close, writing and renaming in
+        // the directory. Every such thread's handle is kept at its spawn,
+        // on the merge's thread, so with the merges joined the list holds
+        // them all; joined, and not only counted out, since the count is
+        // given back before the thread's last drops and a wait for it
+        // returned with the thread still running.
         let threads = std::mem::take(
             &mut *self
                 .shared
