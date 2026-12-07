@@ -3910,18 +3910,16 @@ struct KeyPieces {
 
 #[cfg(not(target_family = "wasm"))]
 impl crate::bytes::LendCheck for KeyPieces {
-    fn check(&self, whole: &[u8], off: u64, len: usize) -> bool {
+    fn source<'a>(&'a self, whole: &'a [u8], off: u64, len: usize) -> Option<&'a [u8]> {
         let end = off.saturating_add(len as u64);
         let sec_end = self.off.saturating_add(self.len as u64);
         if end <= self.off || off >= sec_end {
-            return true;
+            return Some(whole);
         }
-        let Some(sec) = whole.get(self.off as usize..sec_end as usize) else {
-            return false;
-        };
+        let sec = whole.get(self.off as usize..sec_end as usize)?;
         let a = off.saturating_sub(self.off) as usize;
         let b = (end.min(sec_end) - self.off) as usize;
-        self.checks.ensure(sec, a, b)
+        self.checks.ensure(sec, a, b).then_some(whole)
     }
 }
 

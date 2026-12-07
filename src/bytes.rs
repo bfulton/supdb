@@ -539,11 +539,13 @@ pub(crate) trait Paging: Send + Sync {
 }
 
 /// What a mapped file read as a paged one is held to before it lends a
-/// range (`MmapBytes::checked`): the bytes of the whole file and the range
-/// asked for, true where the range may be lent.
+/// range (`MmapBytes::checked`): given the bytes of the whole file and the
+/// range asked for, the bytes the range is lent from -- the file's own
+/// where the range holds, another copy of the file's bytes where the check
+/// made one, at the same offsets -- and none where it may not be lent.
 #[cfg(not(target_family = "wasm"))]
 pub(crate) trait LendCheck: Send + Sync {
-    fn check(&self, whole: &[u8], off: u64, len: usize) -> bool;
+    fn source<'a>(&'a self, whole: &'a [u8], off: u64, len: usize) -> Option<&'a [u8]>;
 }
 
 /// A mapped file lent as a paged mapping lends, a range at a time and each
@@ -578,18 +580,17 @@ impl Paging for CheckedMap {
     }
     fn place(&self, off: u64, len: usize) -> Option<*const u8> {
         let end = off.checked_add(len as u64)?;
-        if end > self.map.lend || !self.check.check(self.whole(), off, len) {
+        if end > self.map.lend {
             return None;
         }
-        // SAFETY: inside the mapped file's bytes.
-        Some(unsafe { self.map.ptr.add(off as usize) })
+        let from = self.check.source(self.whole(), off, len)?;
+        from.get(off as usize..end as usize).map(<[u8]>::as_ptr)
     }
     fn place_piece(&self, off: u64) -> Option<(*const u8, usize)> {
         let n = self.piece_from(off);
-        (n > 0).then(|| {
-            // SAFETY: inside the mapped file's bytes, `piece_from` says.
-            (unsafe { self.map.ptr.add(off as usize) }, n)
-        })
+        (n > 0)
+            .then(|| self.place(off, n).map(|p| (p, n)))
+            .flatten()
     }
     fn piece_end(&self, off: u64) -> u64 {
         self.map.piece_end(off)

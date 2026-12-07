@@ -8788,6 +8788,18 @@ impl SegBlob {
 #[derive(Default, Clone, Copy, PartialEq, Eq, Debug)]
 struct KeySeq(u64);
 
+/// What a segment opened under `KeyCheck::AtFirstRead` keeps of the checks
+/// its open left to its reads: its key section's pieces
+/// (`Blob::open_checked_as_read`), its ordered index's checksum
+/// (`ordindex::OrdIndex::open_deferred`), and whether its open walked its
+/// records for its Bloom and tombstone flags, its ordered index carrying
+/// none that checked out (`Seg::facts_or_walk`).
+struct SegLazy {
+    keys: Option<std::sync::Arc<crate::flatindex::PieceChecks>>,
+    ord: Option<std::sync::Arc<crate::ordindex::OrdCheck>>,
+    facts_walked: bool,
+}
+
 struct Seg {
     blob: SegBlob,
     /// The identity of this partition's key sequence: its own blob's id,
@@ -8860,14 +8872,10 @@ struct Seg {
     ord: crate::ordindex::OrdIndex,
     /// Whether `open` rebuilt the index, for `Db::ord_rebuilt`.
     ord_rebuilt: bool,
-    /// Whether a level-0 piece's open walked its records for its Bloom and
-    /// tombstone flags, its ordered index carrying none that checked out
-    /// (`Seg::facts_or_walk`), for `Db::level0_facts_walked`.
-    facts_walked: bool,
-    /// The key section's pieces where they are verified at a read's first
-    /// touch (`KeyCheck::AtFirstRead`, `Blob::open_checked_as_read`); `None`
-    /// where the open verified them, or nothing does.
-    key_checks: Option<std::sync::Arc<crate::flatindex::PieceChecks>>,
+    /// What an open that left the segment's checks to its reads keeps of
+    /// them (`KeyCheck::AtFirstRead`); none where the open checked it, or
+    /// nothing does.
+    lazy: Option<Box<SegLazy>>,
     /// Whether any extent here carries the tombstone flag. A read consults
     /// it before paying the newest-first pass that tombstones require.
     ///
@@ -14142,7 +14150,10 @@ impl Seg {
 
     /// Whether pieces of the key section are left to a read's first touch.
     fn key_checks_pending(&self) -> bool {
-        self.key_checks.as_ref().is_some_and(|c| !c.all())
+        self.lazy
+            .as_ref()
+            .and_then(|l| l.keys.as_ref())
+            .is_some_and(|c| !c.all())
     }
 
     /// The record region's place in the segment's file, where the file is
@@ -14281,6 +14292,7 @@ impl Seg {
         })?;
         let file_len = crate::bytes::Bytes::len(&src);
         let mut key_checks = None;
+        let mut ord_check = None;
         let blob = if FIRST_READ {
             let (blob, checks) = Blob::open_checked_as_read(
                 src,
@@ -14332,9 +14344,15 @@ impl Seg {
         // it whole for both, and a store's indexes are a byte in nine of its
         // segments. A store under a cipher reads its index by the piece and
         // takes no checksum of it, so its open reads none of it already.
-        let (mut ord, ord_rebuilt) =
-            Seg::open_ord::<FIRST_READ>(dir, name, &oname, &blob, key_checks.is_some())
-                .map_err(|e| Seg::refused(dir, name, e))?;
+        let (mut ord, ord_rebuilt) = Seg::open_ord::<FIRST_READ>(
+            dir,
+            name,
+            &oname,
+            &blob,
+            key_checks.is_some(),
+            &mut ord_check,
+        )
+        .map_err(|e| Seg::refused(dir, name, e))?;
         if let Some(first) = blob.key_at(0) {
             ord.learn_prefix(first);
             key0_len = first.len() as u32;
@@ -14352,6 +14370,15 @@ impl Seg {
         // Whether a level-0 piece's open walked its records for its facts
         // (`Seg::facts_or_walk`), for `Db::level0_facts_walked`.
         let mut facts_walked = false;
+        let lazy = |facts_walked: bool| {
+            FIRST_READ.then(|| {
+                Box::new(SegLazy {
+                    keys: key_checks.clone(),
+                    ord: ord_check.clone(),
+                    facts_walked,
+                })
+            })
+        };
         // `pcs-` is a range-ALIGNED L0 piece: a seal split at the live
         // partition boundaries, so it carries a fence like a partition and
         // overlaps only the pieces of its own range. That alignment is what
@@ -14390,8 +14417,7 @@ impl Seg {
                 bloom: Some(bloom),
                 ord,
                 ord_rebuilt,
-                facts_walked,
-                key_checks,
+                lazy: lazy(facts_walked),
                 tombs,
                 bare,
                 data,
@@ -14442,8 +14468,7 @@ impl Seg {
                 bloom: None,
                 ord,
                 ord_rebuilt,
-                facts_walked,
-                key_checks,
+                lazy: lazy(facts_walked),
                 tombs: false,
                 bare: false,
                 data,
@@ -14488,8 +14513,7 @@ impl Seg {
             bloom: Some(bloom),
             ord,
             ord_rebuilt,
-            facts_walked,
-            key_checks,
+            lazy: lazy(facts_walked),
             tombs,
             bare,
             data,
@@ -14546,6 +14570,7 @@ impl Seg {
         oname: &str,
         blob: &Blob<MmapBytes>,
         defer: bool,
+        check: &mut Option<std::sync::Arc<crate::ordindex::OrdCheck>>,
     ) -> Result<(crate::ordindex::OrdIndex, bool)> {
         // Checked as it is read, the index's checksum and its top level are
         // left to its first use (`OrdIndex::open_deferred`): its open reads
@@ -14553,11 +14578,12 @@ impl Seg {
         // segments. A store under a cipher reads its index by the piece and
         // takes no checksum of it, so its open reads none of it already.
         if FIRST_READ && defer {
-            if let Ok(ord) = crate::ordindex::OrdIndex::open_deferred(
+            if let Ok((ord, c)) = crate::ordindex::OrdIndex::open_deferred(
                 &dir.join(oname),
                 &dir.join(name),
                 blob.keys(),
             ) {
+                *check = c;
                 return Ok((ord, false));
             }
         }
@@ -26202,10 +26228,13 @@ struct Shared {
     /// Ordered indexes the open rebuilt from their segments
     /// (`Seg::open_ord`); see `Db::ord_rebuilt`.
     ord_rebuilt: AtomicU64,
-    /// Whether this store's open left pieces of its segments' key sections
-    /// to their reads (`KeyCheck::AtFirstRead`): its handles' reads then end
-    /// through the slow end that answers a piece's failure (`ATTN_LAZY`).
-    lazy_keys: bool,
+    /// The bits every handle's two bytes take at its constructor's end
+    /// (`Reader::paged_bits`): `ATTN_PAGED` where the store is under a
+    /// cipher (`pager`), and `ATTN_LAZY` where its open left pieces of its
+    /// segments' key sections to their reads (`KeyCheck::AtFirstRead`),
+    /// whose reads then end through the slow end that answers a piece's
+    /// failure. Fixed at the open, as both are.
+    attn_bits: u8,
     /// The partitions the open walked for a record with no value, the slot
     /// it took saying nothing of them (`MANIFEST_CLEAN`), and of those the
     /// ones that held one (`Seg::walk_bare`); see `Db::bare_walks`.
@@ -31337,13 +31366,10 @@ impl Reader {
     /// A handle's two bytes with the cipher's bit, where its store is
     /// under one: at each constructor's end.
     fn paged_bits(mut self) -> Reader {
-        if self.shared.pager.is_some() {
-            self.attn |= ATTN_PAGED;
-            self.attn_open.set(self.attn_open.get() | ATTN_PAGED);
-        }
-        if self.shared.lazy_keys {
-            self.attn |= ATTN_LAZY;
-            self.attn_open.set(self.attn_open.get() | ATTN_LAZY);
+        let bits = self.shared.attn_bits;
+        if bits != 0 {
+            self.attn |= bits;
+            self.attn_open.set(self.attn_open.get() | bits);
         }
         self
     }
@@ -34187,13 +34213,17 @@ impl Reader {
     #[inline(never)]
     fn key_damage_answer<T>(&self, r: Result<T>) -> Result<T> {
         for seg in self.state().segs.iter() {
-            if let Some(p) = seg.key_checks.as_ref().and_then(|c| c.failed()) {
+            let lazy = seg.lazy.as_deref();
+            if let Some(p) = lazy.and_then(|l| l.keys.as_ref()).and_then(|c| c.failed()) {
                 return Err(err(&format!(
                     "segment {}: key index checksum mismatch in piece {p}",
                     seg.name
                 )));
             }
-            if seg.ord.damaged() {
+            if lazy
+                .and_then(|l| l.ord.as_ref())
+                .is_some_and(|o| o.damaged())
+            {
                 return Err(err(&format!(
                     "segment {}: its ordered index's checksum does not match: an open that \
                      checks at the open (`KeyCheck::AtOpen`) rebuilds it",
@@ -43966,7 +43996,7 @@ impl Db {
             fill_owed_due: AtomicU64::new(0),
             ahead_cold: AtomicU64::new(0),
             ord_rebuilt: AtomicU64::new(0),
-            lazy_keys: false,
+            attn_bits: if held.is_some() { ATTN_PAGED } else { 0 },
             bare_walks: [AtomicU64::new(0), AtomicU64::new(0)],
             as_older: std::sync::atomic::AtomicBool::new(false),
             cond_hold: std::sync::atomic::AtomicU8::new(0),
@@ -45439,7 +45469,8 @@ impl Db {
             fill_owed_due: AtomicU64::new(0),
             ahead_cold: AtomicU64::new(0),
             ord_rebuilt: AtomicU64::new(ord_rebuilt),
-            lazy_keys,
+            attn_bits: if held.is_some() { ATTN_PAGED } else { 0 }
+                | if lazy_keys { ATTN_LAZY } else { 0 },
             bare_walks: [AtomicU64::new(bare_walked), AtomicU64::new(bare_found)],
             as_older: std::sync::atomic::AtomicBool::new(false),
             cond_hold: std::sync::atomic::AtomicU8::new(0),
@@ -56139,7 +56170,10 @@ impl Db {
         let _entered = self.enter();
         let l0 = self.segs().iter().filter(|s| s.level == 0);
         let (walked, all) = l0.fold((0u64, 0u64), |(w, a), s| {
-            (w + u64::from(s.facts_walked), a + 1)
+            (
+                w + u64::from(s.lazy.as_ref().is_some_and(|l| l.facts_walked)),
+                a + 1,
+            )
         });
         (walked, all)
     }
@@ -56151,7 +56185,16 @@ impl Db {
     /// (`KeyCheck::AtFirstRead`, `OrdIndex::open_deferred`).
     pub fn ord_rebuilt(&self) -> u64 {
         let _entered = self.enter();
-        let late = self.segs().iter().filter(|s| s.ord.rebuilt_late()).count() as u64;
+        let late = self
+            .segs()
+            .iter()
+            .filter(|s| {
+                s.lazy
+                    .as_ref()
+                    .and_then(|l| l.ord.as_ref())
+                    .is_some_and(|o| o.rebuilt_late())
+            })
+            .count() as u64;
         self.shared.ord_rebuilt.load(AtomicOrdering::Relaxed) + late
     }
 
