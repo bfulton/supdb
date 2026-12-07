@@ -12950,6 +12950,26 @@ mod tests {
         assert!(!plain.take_free().is_cell());
     }
 
+    /// A memo whose slab the kernel will not map keeps its groups in the
+    /// allocator's buffers, as a memo with no slab does, and asks the
+    /// kernel no more: the refusal is the memo's last ask.
+    #[test]
+    fn a_memo_refused_its_slab_keeps_its_groups_in_buffers() {
+        let cell = memo_cell_bytes(ZGROUP_BYTES).expect("a cell for the shipped cut");
+        let mut m = Memo::new(4, 3 * 2000);
+        m.slab_cell = cell;
+        m.slab_refusal
+            .arm(super::super::blocks::FOR_SLAB, super::super::blocks::BY_MAP, 0, 1);
+        let b = m.take_free();
+        assert!(!b.is_cell(), "the allocator's buffer");
+        assert_eq!(m.slab_refusal.refused(), 1, "the slab was asked for");
+        assert!(m.slab.is_none() && m.slab_cell == 0, "and is asked for no more");
+        m.put(1, 0, 0, false, Arc::new(b), 2000, 0, 1);
+        assert!(m.get(1, 0, 0, false).is_some(), "the group kept");
+        assert!(!m.take_free().is_cell());
+        assert_eq!(m.slab_refusal.refused(), 1, "nothing asked again");
+    }
+
     /// The memo: a direct-mapped table under a byte cap. An entry put is
     /// found until displaced, another form file's same page is not it, a put
     /// that passes the cap displaces others until the bytes held fit with
