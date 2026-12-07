@@ -4098,7 +4098,13 @@ fn one_pass(
             &mut heldout_got,
         ),
     ] {
-        if !on || engines::write_once(arm) {
+        // An arm of one value a key is given each value under the key
+        // and its round, twenty bytes, and an arm of a fixed record takes
+        // none of those (`engines::takes_record`).
+        if !on
+            || engines::write_once(arm)
+            || !engines::takes_record(arm, KEY_SIZE + 4, shape.mean_size() as usize)
+        {
             continue;
         }
         prime_fresh_pool(prime_bytes_for(size, plan.bound_bytes()))?;

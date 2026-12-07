@@ -964,6 +964,27 @@ fn cmd_run(a: Args) -> i32 {
             }
         }
     }
+    // A row of other values leaves out the arms that take only the
+    // suite's records, and refuses one named.
+    if plan.value_size != run::VALUE_SIZE {
+        if a.get("--arms").is_some() {
+            if let Some(arm) = plan
+                .arms
+                .iter()
+                .find(|arm| !engines::takes_record(arm, run::KEY_SIZE, plan.value_size))
+            {
+                eprintln!(
+                    "--arms names {arm}, which takes {}-byte values alone, not {}\n\n{USAGE}",
+                    run::VALUE_SIZE,
+                    plan.value_size
+                );
+                return 2;
+            }
+        }
+        let v = plan.value_size;
+        plan.arms
+            .retain(|arm| engines::takes_record(arm, run::KEY_SIZE, v));
+    }
     // A release's row: every pass of the series and the held-out workload,
     // which no pairing and no other row reads (`Passes::heldout`).
     if a.has("--release") {

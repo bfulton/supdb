@@ -10,7 +10,9 @@
 # What it pairs, from the environment, the same for both builds:
 #   PAIR_AB     `bench ab` options: the arms, the passes, the bound, the
 #               reps a process (default: --arms supdb,lmdb --passes
-#               load,read,scan,mixes --reps 1)
+#               load,read,scan,mixes --reps 1). Where the two builds' default
+#               passes differ, name the passes both have: the engine's
+#               counters sum over the whole pass
 #   PAIR_SIZES  the rungs, one pairing each (default 10000 100000)
 #   PAIR_SETS   VAR=VALUE words given to both builds' processes, as a
 #               count a pairing reads needs (`SUPDB_LOAD_PHASES=1`); every

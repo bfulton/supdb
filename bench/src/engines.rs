@@ -8021,6 +8021,15 @@ unsafe impl Sync for FasterHandle {}
 
 const FASTER_VALUE: usize = 100;
 
+/// Whether `arm` takes records of `key` and `value` bytes: every arm but
+/// FASTER's, whose binding is built for the suite's 16-byte keys and
+/// 100-byte values alone. A pass of other records leaves FASTER out
+/// (`multi`), and a row of other values leaves it out of the default
+/// roster and refuses it where named (`bench run --value-size`).
+pub fn takes_record(arm: &str, key: usize, value: usize) -> bool {
+    arm != "faster" || (key == crate::run::KEY_SIZE && value == FASTER_VALUE)
+}
+
 #[cfg(faster)]
 thread_local! {
     /// Where a read's value lands: FASTER copies a value out under its
@@ -10692,6 +10701,18 @@ mod tests {
         drop(r);
         drop(e);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// FASTER's arm takes the suite's records alone; every other arm takes
+    /// any.
+    #[test]
+    fn only_fasters_arm_takes_one_record_alone() {
+        assert!(takes_record("faster", 16, 100));
+        assert!(!takes_record("faster", 20, 100));
+        assert!(!takes_record("faster", 16, 1024));
+        for arm in ["supdb", "lmdb", "rocksdb-tuned", "supdb-heldnoframes"] {
+            assert!(takes_record(arm, 20, 1024), "{arm}");
+        }
     }
 
     /// RocksDB's write buffers follow the store and its block cache the

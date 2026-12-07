@@ -1662,7 +1662,11 @@ both sittings say so. The exit is 1 for a cell worse, 3 for one still
 unresolved, printed with its interval and its rounds, and 2 for a sitting
 that did not run, and each fails. Variables the suite reads from the
 environment are given to both builds alike (`PAIR_SETS`), every other
-`SUPDB_` one scrubbed from both, and a bound to both (`PAIR_AB`).
+`SUPDB_` one scrubbed from both, and a bound to both (`PAIR_AB`). The two
+builds run the same passes, named (`--passes`), wherever one has a pass
+the other lacks: the engine's counters a pairing reads (`count ...`) sum
+over the whole pass, and a head whose default passes added `beside` and
+`multi` read them up to ten times its base's with nothing changed.
 
 Its red input runs first: a build that reports its engine arms a tenth
 slower and its comparators as measured (feature `liar`, `run::LIAR_SCALE`,
