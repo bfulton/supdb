@@ -19652,7 +19652,7 @@ impl MemTable {
         hash: u64,
         key: &[u8],
         w: SharedWrite<'_>,
-    ) -> bool {
+    ) -> std::io::Result<bool> {
         let st = self.shared.as_deref().expect("a shared table's");
         if l.uid != st.uid {
             *l = TableLocal {
@@ -19672,8 +19672,8 @@ impl MemTable {
             let s = idx.slots[i].load(AtomicOrdering::Acquire);
             if s == 0 {
                 match self.insert_shared(st, l, rd, idx, i, hash, key, w) {
-                    SharedInsert::Done => return true,
-                    SharedInsert::Full => return false,
+                    SharedInsert::Done => return Ok(true),
+                    SharedInsert::Full => return self.full_answer(),
                     // The slot again: it holds a key now.
                     SharedInsert::Lost => continue,
                 }
@@ -19782,7 +19782,7 @@ impl MemTable {
         id: usize,
         e: Entry<'_>,
         w: SharedWrite<'_>,
-    ) -> bool {
+    ) -> std::io::Result<bool> {
         let c = self.key_cells(st, id, e);
         let v = shared_lock(c.lock);
         self.chain_write_locked(st, l, rd, &c, v, w)
@@ -19822,7 +19822,12 @@ impl MemTable {
             c.lock.store(v, AtomicOrdering::Release);
             return CondWrite::Refused;
         }
-        if self.chain_write_locked(st, l, rd, &c, v, w) {
+        // Full for a block refused is answered by the caller
+        // (`MemTable::refused_or`).
+        if self
+            .chain_write_locked(st, l, rd, &c, v, w)
+            .unwrap_or(false)
+        {
             CondWrite::Applied
         } else {
             CondWrite::Full
@@ -19839,7 +19844,7 @@ impl MemTable {
         c: &KeyCells<'_>,
         v: u32,
         w: SharedWrite<'_>,
-    ) -> bool {
+    ) -> std::io::Result<bool> {
         let head = match c.head.load(AtomicOrdering::Acquire) {
             0 => NO_CHUNK,
             h => h - 1,
@@ -19848,14 +19853,14 @@ impl MemTable {
             if self.rewrite_in_place(head, value) {
                 c.lock.store(v + 2, AtomicOrdering::Release);
                 l.rewrites += 1;
-                return true;
+                return Ok(true);
             }
         }
         let drops = st.recycles && !matches!(w, SharedWrite::Append(_));
         let below = if drops { NO_CHUNK } else { head };
         let Some(chunk) = self.chunks_shared(st, l, rd, below, w) else {
             c.lock.store(v, AtomicOrdering::Release);
-            return false;
+            return self.full_answer();
         };
         c.head.store(chunk + 1, AtomicOrdering::Release);
         let count = match w {
@@ -19870,7 +19875,7 @@ impl MemTable {
                 l.retire(off, len, rd);
             }
         }
-        true
+        Ok(true)
     }
 
     /// Shared: the words a writer changes key `id`'s chain through -- its
@@ -20629,6 +20634,19 @@ impl MemTable {
                 Ok(_) => return Ok(id),
                 Err(now) => id = now,
             }
+        }
+    }
+
+    /// Shared: a write that found the table full -- `Ok(false)`, the
+    /// caller's to commit and write again -- or, where a block refused
+    /// filled it, the refusal (`shared_refusal`). Out of line, where only
+    /// a full table goes.
+    #[cold]
+    #[inline(never)]
+    fn full_answer(&self) -> std::io::Result<bool> {
+        match self.shared_refusal() {
+            Some(e) => Err(e),
+            None => Ok(false),
         }
     }
 
@@ -29854,15 +29872,9 @@ impl Reader {
                 return Ok(true);
             }
         }
-        let done = mem.write_shared(&mut l, Some(&self.shared.readers), hash, key, w);
-        if !done {
-            // Full for a block refused: the refusal is the answer, not a
-            // commit and a write again.
-            if let Some(e) = mem.shared_refusal() {
-                return Err(e);
-            }
-        }
-        Ok(done)
+        // Full for a block refused answers the refusal, not a commit and a
+        // write again (`MemTable::full_answer`).
+        mem.write_shared(&mut l, Some(&self.shared.readers), hash, key, w)
     }
 
     /// EXPERIMENT (`Options::shared_writers`): `key`'s values given to `f`,
@@ -47647,7 +47659,9 @@ impl Db {
                 // operation's pin, as a handle reads it, so that a write
                 // that reads it open is one the close waits out.
                 !mem.closed.load(AtomicOrdering::SeqCst)
-                    && mem.write_shared(&mut l, Some(&self.shared.readers), mem.hash(key), key, w)
+                    && mem
+                        .write_shared(&mut l, Some(&self.shared.readers), mem.hash(key), key, w)
+                        .unwrap_or(false)
             };
             if done {
                 self.shared_local = l;
@@ -71429,7 +71443,9 @@ mod shared_table {
         let mut l = TableLocal::default();
         let k = key(7);
         let h = m.hash(&k);
-        assert!(m.write_shared(&mut l, None, h, &k, SharedWrite::Put(b"first")));
+        assert!(m
+            .write_shared(&mut l, None, h, &k, SharedWrite::Put(b"first"))
+            .unwrap());
         let st = m.shared.as_deref().unwrap();
         let (id, e) = m.probe_entry(h, &k).unwrap();
         let lock = m.key_cells(st, id, e).lock;
@@ -71501,12 +71517,18 @@ mod shared_table {
                 // its own.
                 let vals: Vec<Vec<u8>> = (0..n).map(|i| vec![b'a' + i as u8; 3 + i]).collect();
                 let first = vals.first().map_or(&b"gone"[..], |v| v);
-                assert!(m.write_shared(&mut l, None, h, &k, SharedWrite::Put(first)));
+                assert!(m
+                    .write_shared(&mut l, None, h, &k, SharedWrite::Put(first))
+                    .unwrap());
                 if n == 0 {
-                    assert!(m.write_shared(&mut l, None, h, &k, SharedWrite::Delete));
+                    assert!(m
+                        .write_shared(&mut l, None, h, &k, SharedWrite::Delete)
+                        .unwrap());
                 }
                 for v in vals.iter().skip(1) {
-                    assert!(m.write_shared(&mut l, None, h, &k, SharedWrite::Append(v)));
+                    assert!(m
+                        .write_shared(&mut l, None, h, &k, SharedWrite::Append(v))
+                        .unwrap());
                 }
                 assert_eq!(held(&k), vals, "premise: {n} values over a tombstone");
                 let mut got = Vec::new();
@@ -71559,13 +71581,9 @@ mod shared_table {
                     go.wait();
                     for i in 0..EACH {
                         let k = key(w * EACH + i);
-                        assert!(m.write_shared(
-                            &mut l,
-                            None,
-                            m.hash(&k),
-                            &k,
-                            SharedWrite::Put(b"v")
-                        ));
+                        assert!(m
+                            .write_shared(&mut l, None, m.hash(&k), &k, SharedWrite::Put(b"v"))
+                            .unwrap());
                     }
                 });
             }
@@ -71622,7 +71640,10 @@ mod shared_table {
         pool.refusal.arm(super::blocks::FOR_SLAB, u8::MAX, 0, 1);
         let mut l = TableLocal::default();
         let k = key(7);
-        assert!(!m.write_shared(&mut l, None, m.hash(&k), &k, SharedWrite::Put(b"v")));
+        let e = m
+            .write_shared(&mut l, None, m.hash(&k), &k, SharedWrite::Put(b"v"))
+            .expect_err("the refusal is the write's answer");
+        assert_eq!(e.kind(), std::io::ErrorKind::OutOfMemory, "{e}");
         assert_eq!(pool.refusal.refused(), 1, "the premise, the block refused");
         let st = m.shared.as_deref().unwrap();
         assert_eq!(st.claimed.load(Acquire), 0, "no number claimed");
@@ -71723,7 +71744,7 @@ mod shared_table {
                                     SharedWrite::Put(&v)
                                 };
                                 assert!(
-                                    m.write_shared(&mut l, None, m.hash(&k), &k, w),
+                                    m.write_shared(&mut l, None, m.hash(&k), &k, w).unwrap(),
                                     "the table filled"
                                 );
                             }
@@ -71821,13 +71842,16 @@ mod shared_table {
         assert_eq!(sized.index().unwrap().slots.len(), (2 << 20) / 64);
         let mut l = TableLocal::default();
         let mut made = 0u64;
-        while asked.write_shared(
-            &mut l,
-            None,
-            asked.hash(&key(made)),
-            &key(made),
-            SharedWrite::Put(b"v"),
-        ) {
+        while asked
+            .write_shared(
+                &mut l,
+                None,
+                asked.hash(&key(made)),
+                &key(made),
+                SharedWrite::Put(b"v"),
+            )
+            .unwrap()
+        {
             made += 1;
             assert!(made <= 8192, "the index took more entries than its slots");
         }
@@ -71863,13 +71887,9 @@ mod shared_table {
                         started.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
                         wait(started, 2 * (r + 1));
                         let k = key((2 * r + t) as u64);
-                        assert!(m.write_shared(
-                            &mut l,
-                            None,
-                            m.hash(&k),
-                            &k,
-                            SharedWrite::Put(b"v")
-                        ));
+                        assert!(m
+                            .write_shared(&mut l, None, m.hash(&k), &k, SharedWrite::Put(b"v"))
+                            .unwrap());
                         done.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
                         wait(done, 2 * (r + 1));
                         if t == 0 && m.len() != 2 * (r + 1) {
@@ -71899,13 +71919,15 @@ mod shared_table {
             let held = s.spawn(|| {
                 HOLD_AFTER_CLAIM.with(|h| h.set(300_000));
                 let mut l = TableLocal::default();
-                assert!(m.write_shared(
-                    &mut l,
-                    None,
-                    m.hash(&key(1)),
-                    &key(1),
-                    SharedWrite::Put(b"held")
-                ));
+                assert!(m
+                    .write_shared(
+                        &mut l,
+                        None,
+                        m.hash(&key(1)),
+                        &key(1),
+                        SharedWrite::Put(b"held")
+                    )
+                    .unwrap());
             });
             let t = std::time::Instant::now();
             while st.claimed.load(Acquire) == 0 {
@@ -71913,13 +71935,15 @@ mod shared_table {
                 std::thread::yield_now();
             }
             let mut l = TableLocal::default();
-            assert!(m.write_shared(
-                &mut l,
-                None,
-                m.hash(&key(2)),
-                &key(2),
-                SharedWrite::Put(b"free")
-            ));
+            assert!(m
+                .write_shared(
+                    &mut l,
+                    None,
+                    m.hash(&key(2)),
+                    &key(2),
+                    SharedWrite::Put(b"free")
+                )
+                .unwrap());
             assert_eq!(head_value(&m, &key(2)), Some(Some(b"free".to_vec())));
             assert_eq!(
                 m.len(),
@@ -71942,13 +71966,16 @@ mod shared_table {
         let mut l = TableLocal::default();
         let v = [7u8; 200];
         let mut made = 0u64;
-        while m.write_shared(
-            &mut l,
-            None,
-            m.hash(&key(made)),
-            &key(made),
-            SharedWrite::Put(&v),
-        ) {
+        while m
+            .write_shared(
+                &mut l,
+                None,
+                m.hash(&key(made)),
+                &key(made),
+                SharedWrite::Put(&v),
+            )
+            .unwrap()
+        {
             made += 1;
             assert!(made < 1 << 20, "the table never filled");
         }
@@ -71961,15 +71988,19 @@ mod shared_table {
         // Refused again, and promptly: the slot the refused insert claimed
         // went back, where a word left tentative would hold a writer of the
         // key for ever.
-        assert!(!m.write_shared(
-            &mut l,
-            None,
-            m.hash(&key(made)),
-            &key(made),
-            SharedWrite::Put(&v)
-        ));
+        assert!(!m
+            .write_shared(
+                &mut l,
+                None,
+                m.hash(&key(made)),
+                &key(made),
+                SharedWrite::Put(&v)
+            )
+            .unwrap());
         let w = [9u8; 200];
-        assert!(!m.write_shared(&mut l, None, m.hash(&key(0)), &key(0), SharedWrite::Put(&w)));
+        assert!(!m
+            .write_shared(&mut l, None, m.hash(&key(0)), &key(0), SharedWrite::Put(&w))
+            .unwrap());
         assert_eq!(
             head_value(&m, &key(0)),
             Some(Some(v.to_vec())),
@@ -71995,7 +72026,9 @@ mod shared_table {
             let rd = Readers::new(false);
             let mut l = TableLocal::default();
             let put = |m: &MemTable, l: &mut TableLocal, k: &[u8], v: &[u8]| {
-                assert!(m.write_shared(l, Some(&rd), m.hash(k), k, SharedWrite::Put(v)));
+                assert!(m
+                    .write_shared(l, Some(&rd), m.hash(k), k, SharedWrite::Put(v))
+                    .unwrap());
             };
             let mut room = Box::new(std::mem::MaybeUninit::<MemTable>::uninit());
             let a: &MemTable = room.write(shaped(64 << 20, true));
@@ -72041,7 +72074,9 @@ mod shared_table {
         let k = key(1);
         let put = |l: &mut TableLocal, b: usize| {
             let v = [b as u8; 100];
-            assert!(m.write_shared(l, Some(&rd), m.hash(&k), &k, SharedWrite::Put(&v)));
+            assert!(m
+                .write_shared(l, Some(&rd), m.hash(&k), &k, SharedWrite::Put(&v))
+                .unwrap());
         };
         for i in 0..4 * RECYCLE_BATCH {
             put(&mut l, i);
@@ -72171,7 +72206,8 @@ mod shared_table {
                                 SharedWrite::Put(&v)
                             };
                             assert!(
-                                m.write_shared(&mut l, Some(rd), m.hash(&k), &k, op),
+                                m.write_shared(&mut l, Some(rd), m.hash(&k), &k, op)
+                                    .unwrap(),
                                 "the table filled"
                             );
                         }
@@ -72207,7 +72243,9 @@ mod shared_table {
         let mut l = TableLocal::default();
         let k = key(1);
         let put = |l: &mut TableLocal, v: &[u8]| {
-            assert!(m.write_shared(l, None, m.hash(&k), &k, SharedWrite::Put(v)));
+            assert!(m
+                .write_shared(l, None, m.hash(&k), &k, SharedWrite::Put(v))
+                .unwrap());
         };
         put(&mut l, &[1u8; 100]);
         let (_, e) = m.probe_entry(m.hash(&k), &k).unwrap();
@@ -72246,13 +72284,9 @@ mod shared_table {
             let mut l = TableLocal::default();
             for i in 0..KEYS {
                 let k = key(i);
-                assert!(m.write_shared(
-                    &mut l,
-                    None,
-                    m.hash(&k),
-                    &k,
-                    SharedWrite::Put(&[1u8; 256])
-                ));
+                assert!(m
+                    .write_shared(&mut l, None, m.hash(&k), &k, SharedWrite::Put(&[1u8; 256]))
+                    .unwrap());
             }
         }
         let stop = std::sync::atomic::AtomicBool::new(false);
@@ -72286,13 +72320,9 @@ mod shared_table {
                         for n in 0..PUTS {
                             let k = key((n + w) % KEYS);
                             let v = [(2 + (n * 2 + w) % 250) as u8; 256];
-                            assert!(m.write_shared(
-                                &mut l,
-                                None,
-                                m.hash(&k),
-                                &k,
-                                SharedWrite::Put(&v)
-                            ));
+                            assert!(m
+                                .write_shared(&mut l, None, m.hash(&k), &k, SharedWrite::Put(&v))
+                                .unwrap());
                         }
                     })
                 })
@@ -72361,7 +72391,7 @@ mod shared_table {
             let mut l = TableLocal::default();
             let w = |l: &mut TableLocal, i: u64, w: SharedWrite<'_>| {
                 let k = key(i);
-                assert!(m.write_shared(l, None, m.hash(&k), &k, w));
+                assert!(m.write_shared(l, None, m.hash(&k), &k, w).unwrap());
             };
             w(&mut l, 1, SharedWrite::Put(&[1u8; 100]));
             w(&mut l, 2, SharedWrite::Put(&[2u8; 100]));
@@ -72399,7 +72429,9 @@ mod shared_table {
         let m: &'static MemTable = Box::leak(Box::new(rewriting(1 << 20)));
         let k = key(1);
         let mut l = TableLocal::default();
-        assert!(m.write_shared(&mut l, None, m.hash(&k), &k, SharedWrite::Put(&[1u8; 100])));
+        assert!(m
+            .write_shared(&mut l, None, m.hash(&k), &k, SharedWrite::Put(&[1u8; 100]))
+            .unwrap());
         LEAN_COPIED.with(|h| {
             *h.borrow_mut() = Some(Box::new(move || {
                 let mut l = TableLocal::default();
@@ -72432,7 +72464,9 @@ mod shared_table {
             let m: &'static MemTable = Box::leak(Box::new(rewriting(1 << 20)));
             let k = key(1);
             let mut l = TableLocal::default();
-            assert!(m.write_shared(&mut l, None, m.hash(&k), &k, SharedWrite::Put(&[1u8; 100])));
+            assert!(m
+                .write_shared(&mut l, None, m.hash(&k), &k, SharedWrite::Put(&[1u8; 100]))
+                .unwrap());
             let before = lock_of(m, &k);
             assert_eq!(before & 1, 0, "premise: no writer in the record");
             m.rewrite_hold.fetch_or(1, AcqRel);
@@ -72490,7 +72524,7 @@ mod shared_table {
         let mut l = TableLocal::default();
         let w = |l: &mut TableLocal, i: u64, w: SharedWrite<'_>| {
             let k = key(i);
-            assert!(m.write_shared(l, None, m.hash(&k), &k, w));
+            assert!(m.write_shared(l, None, m.hash(&k), &k, w).unwrap());
         };
         w(&mut l, 1, SharedWrite::Put(&[1u8; 100]));
         w(&mut l, 2, SharedWrite::Delete);
@@ -72542,13 +72576,15 @@ mod shared_table {
         assert_eq!(lean(&m, &k1), ("done", vec![vec![2u8; 100]]));
         let kept = records_kept(1 << 20);
         let mut lk = TableLocal::default();
-        assert!(kept.write_shared(
-            &mut lk,
-            None,
-            kept.hash(&k1),
-            &k1,
-            SharedWrite::Put(&[1u8; 100])
-        ));
+        assert!(kept
+            .write_shared(
+                &mut lk,
+                None,
+                kept.hash(&k1),
+                &k1,
+                SharedWrite::Put(&[1u8; 100])
+            )
+            .unwrap());
         refused(&kept, &mut lk, &k1, &[3u8; 100]);
         assert_eq!(lean(&kept, &k1), ("done", vec![vec![1u8; 100]]));
         // A table that recycles nothing lays a put of another length's
@@ -72574,7 +72610,9 @@ mod shared_table {
         .unwrap();
         let mut lp = TableLocal::default();
         let put = |l: &mut TableLocal, v: &[u8]| {
-            assert!(piled.write_shared(l, None, piled.hash(&k1), &k1, SharedWrite::Put(v)));
+            assert!(piled
+                .write_shared(l, None, piled.hash(&k1), &k1, SharedWrite::Put(v))
+                .unwrap());
         };
         put(&mut lp, &[1u8; 100]);
         put(&mut lp, &[2u8; 60]);
@@ -72621,7 +72659,9 @@ mod shared_table {
         let mut other = a.clone();
         *other.last_mut().unwrap() ^= 1;
         for k in [&longer, &other] {
-            assert!(m.write_shared(&mut l, None, m.hash(k), k, SharedWrite::Put(b"v")));
+            assert!(m
+                .write_shared(&mut l, None, m.hash(k), k, SharedWrite::Put(b"v"))
+                .unwrap());
             let idx = m.index().unwrap();
             let named = (0..idx.slots.len())
                 .map(|i| idx.slots[i].load(Relaxed))
@@ -72746,13 +72786,9 @@ mod shared_table {
             let mut l = TableLocal::default();
             for i in 0..KEYS {
                 let k = key(i);
-                assert!(m.write_shared(
-                    &mut l,
-                    None,
-                    m.hash(&k),
-                    &k,
-                    SharedWrite::Put(&[1u8; 256])
-                ));
+                assert!(m
+                    .write_shared(&mut l, None, m.hash(&k), &k, SharedWrite::Put(&[1u8; 256]))
+                    .unwrap());
             }
         }
         let stop = std::sync::atomic::AtomicBool::new(false);
@@ -72838,7 +72874,9 @@ mod shared_table {
         let m = rewriting(1 << 20);
         let mut l = TableLocal::default();
         let k = key(1);
-        assert!(m.write_shared(&mut l, None, m.hash(&k), &k, SharedWrite::Put(b"v")));
+        assert!(m
+            .write_shared(&mut l, None, m.hash(&k), &k, SharedWrite::Put(b"v"))
+            .unwrap());
         let (_, e) = m.probe_entry(m.hash(&k), &k).unwrap();
         let _ = m.value_at(MemTable::head(e) as usize);
     }
@@ -72997,13 +73035,9 @@ mod shared_table {
             for i in 0..200 {
                 let k = key(i);
                 let v = format!("made-{i}");
-                assert!(m.write_shared(
-                    &mut l,
-                    None,
-                    m.hash(&k),
-                    &k,
-                    SharedWrite::Put(v.as_bytes())
-                ));
+                assert!(m
+                    .write_shared(&mut l, None, m.hash(&k), &k, SharedWrite::Put(v.as_bytes()))
+                    .unwrap());
             }
             for i in 0..200 {
                 let k = key(i);
@@ -73062,11 +73096,15 @@ mod shared_table {
         let mut l = TableLocal::default();
         for i in 0..50 {
             let k = key(i);
-            assert!(m.write_shared(&mut l, None, m.hash(&k), &k, SharedWrite::Put(b"small")));
+            assert!(m
+                .write_shared(&mut l, None, m.hash(&k), &k, SharedWrite::Put(b"small"))
+                .unwrap());
         }
         let big: Vec<u8> = (0..block + 4096).map(|i| (i % 251) as u8).collect();
         let k = key(1000);
-        assert!(m.write_shared(&mut l, None, m.hash(&k), &k, SharedWrite::Put(&big)));
+        assert!(m
+            .write_shared(&mut l, None, m.hash(&k), &k, SharedWrite::Put(&big))
+            .unwrap());
         assert_eq!(
             copied(&m, &k).map(|(v, _)| v),
             Some(vec![big]),
@@ -73119,7 +73157,9 @@ mod shared_table {
             .unwrap();
             let mut l = TableLocal::default();
             let k = key(1);
-            assert!(m.write_shared(&mut l, None, m.hash(&k), &k, SharedWrite::Put(b"v")));
+            assert!(m
+                .write_shared(&mut l, None, m.hash(&k), &k, SharedWrite::Put(b"v"))
+                .unwrap());
             let (_, p) = m.lean_find(m.hash(&k), &k, false).unwrap().unwrap();
             let idx = m.index().unwrap();
             assert_eq!(advised(p), huge, "the record's mapping, huge {huge}");
@@ -73144,7 +73184,9 @@ mod shared_table {
             let mut l = TableLocal::default();
             for i in 0..100 {
                 let k = key(i);
-                assert!(m.write_shared(&mut l, None, m.hash(&k), &k, SharedWrite::Put(b"v")));
+                assert!(m
+                    .write_shared(&mut l, None, m.hash(&k), &k, SharedWrite::Put(b"v"))
+                    .unwrap());
             }
             let carried = m.entries.len();
             assert_eq!(carried, if lazy { 0 } else { 100 }, "lazy {lazy}");
