@@ -14555,6 +14555,21 @@ impl Seg {
         self.key_hash.hash(key)
     }
 
+    /// The key's word in this segment where the segment may hold it, by
+    /// its fences and its filter, for the lookup after to take: one hash of
+    /// the key for both.
+    #[inline(always)]
+    fn word_if_may_hold(&self, key: &[u8]) -> Option<u64> {
+        if self.below_lo(key) || self.hi.as_ref().is_some_and(|h| key >= h.as_slice()) {
+            return None;
+        }
+        let w = self.word(key);
+        match &self.bloom {
+            Some(b) if !b.maybe_contains_word(w) => None,
+            _ => Some(w),
+        }
+    }
+
     /// `may_hold` for the reads, over the key's word in this segment.
     #[inline(always)]
     fn may_hold_kw(&self, key: &[u8]) -> bool {
@@ -34192,13 +34207,17 @@ impl Reader {
     /// Whether the partition `seg`, which the read placed for `key`
     /// (`State::part_of`), may hold it: its filter alone, since the
     /// partitions tile the key space and the one placed holds the key in
-    /// its range.
+    /// its range. The key's word in the segment where it may, which the
+    /// lookup after takes: one hash of the key a segment, for its filter and
+    /// its index both.
     #[inline(always)]
-    fn placed_may_hold(&self, seg: &Seg, key: &[u8]) -> bool {
+    fn placed_word(&self, seg: &Seg, key: &[u8]) -> Option<u64> {
         debug_assert!(!seg.below_lo(key) && seg.hi.as_ref().is_none_or(|h| key < h.as_slice()));
-        seg.bloom
-            .as_ref()
-            .is_none_or(|b| b.maybe_contains_word(seg.word(key)))
+        let w = seg.word(key);
+        match &seg.bloom {
+            Some(b) if !b.maybe_contains_word(w) => None,
+            _ => Some(w),
+        }
     }
 
     /// The live table's read of `key` where it is a shared table of
@@ -34366,10 +34385,12 @@ impl Reader {
         // live one.
         let mut n = live_n as u64;
         if !cut {
-            if let Some(seg) = segs[..np].get(at).filter(|s| self.placed_may_hold(s, key)) {
-                match seg.raw().read_all_fixed_hashed(key, seg.word(key), f) {
-                    Ok(k) => n += k,
-                    Err(e) => return Some(Err(err(&format!("segment read: {e}")))),
+            if let Some(seg) = segs[..np].get(at) {
+                if let Some(w) = self.placed_word(seg, key) {
+                    match seg.raw().read_all_fixed_hashed(key, w, f) {
+                        Ok(k) => n += k,
+                        Err(e) => return Some(Err(err(&format!("segment read: {e}")))),
+                    }
                 }
             }
         }
@@ -34486,10 +34507,12 @@ impl Reader {
         // Oldest first from the tombstone on.
         let mut n = 0u64;
         if !cut {
-            if let Some(seg) = segs[..np].get(at).filter(|s| s.may_hold_kw(key)) {
-                match seg.raw().read_all_fixed_hashed(key, seg.word(key), f) {
-                    Ok(k) => n += k,
-                    Err(e) => return Some(Err(err(&format!("segment read: {e}")))),
+            if let Some(seg) = segs[..np].get(at) {
+                if let Some(w) = seg.word_if_may_hold(key) {
+                    match seg.raw().read_all_fixed_hashed(key, w, f) {
+                        Ok(k) => n += k,
+                        Err(e) => return Some(Err(err(&format!("segment read: {e}")))),
+                    }
                 }
             }
         }
@@ -34573,10 +34596,12 @@ impl Reader {
                 Some((_, at)) => at,
                 None => st.part_of(key),
             };
-            if let Some(seg) = segs.get(at).filter(|s| self.placed_may_hold(s, key)) {
-                match seg.raw().read_all_fixed_hashed(key, seg.word(key), f) {
-                    Ok(k) => below = k,
-                    Err(e) => return Some(Err(err(&format!("segment read: {e}")))),
+            if let Some(seg) = segs.get(at) {
+                if let Some(w) = self.placed_word(seg, key) {
+                    match seg.raw().read_all_fixed_hashed(key, w, f) {
+                        Ok(k) => below = k,
+                        Err(e) => return Some(Err(err(&format!("segment read: {e}")))),
+                    }
                 }
             }
         }

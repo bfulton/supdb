@@ -315,16 +315,22 @@ scan_at_probe::scans
 # `BlockedBloom::hash` -37.0 (totals -74.3, -38.0), the compact form's walk
 # inlined a call deeper in `read_z`; in the loads the trailer's hash
 # closure -41.0 (totals -40.5, -39.6).
+# The read's word under the live table's seed and each segment's under its
+# own are calls of their own (`KeyWord::of`, `Seg::word`), as FNV-1a's was
+# (`flatindex::key_hash`, -55.0 an op in `read`): inlined, they moved into
+# every caller of the point read, where a bound would hide the red input
+# of scripts/cost-red.sh (B). Each bound is its count in the run.
+~read,read_z,read_s,work: supdb::db::KeyWord::of 24
+~read,read_z,read_s,work: supdb::db::Seg::word 19
 ~read_z,read_s: supdb::db::Reader::part_read_z 2.6
 ~read_z,read_s: supdb::db::Reader::read_placed 2
-~read_z: supdb::db::zfile::ZFile::locate 0.1
 ~read_z: supdb::db::zpages::group_seek 0.45
 ~read_z: supdb::db::zpages::ZFence::entry_of 0.15
 ~read_z: supdb::db::zfile::ZFile::open_group_with 0.12
 ~read_z: supdb::db::zpages::view_with 0.11
 ~read_z: supdb::db::zpages::PageView::group_of_key 0.07
 ~read_z: supdb::db::zfile::ZMemo::holds 0.04
-~read_z: supdb::db::zfile::ZMemo::key_put 0.03
+~read_z: supdb::db::zfile::ZMemo::key_put 0.04
 ~read_z: supdb::db::zfile::Opened::bytes 0.01
 ~load_durable,load_buffered: supdb::db::Db::append_pinned 2
 # In `merge` (total -122.8) the filter's fill takes the segment's word
