@@ -151,6 +151,18 @@ supdb::db::zlz4::
 ~merge: supdb::db::Reader::sweep_retired_states 35
 ~merge: supdb::db::Readers::oldest_walk 0.15
 ~merge: supdb::db::WriterOp::drop 1.2
+# And the segment work's quiet sweep (`Shared::sweep_quiet`, its lists'
+# sweeps `RetireList::sweep_past`), made where the loop's once-a-second
+# look finds it at rest with something retired that the probe's background
+# pin holds, and again at the floor while that pin stands: how many it
+# makes follows the clock, as the loop's other looks do. The sweeping it
+# does is the sweeping the loop's poll did at its operations' ends
+# (`sweep_retired_states` above, which it bounds), and the probe's total
+# fell 1.33 an op in the count that first read them: sweep_past +0.032 an
+# op (6,453 over the run) and sweep_quiet +0.018 (3,626) against none at
+# 80ca119, one count, three times over and rounded up.
+~merge: supdb::db::RetireList::sweep_past 0.1
+~merge: supdb::db::Shared::sweep_quiet 0.06
 # And the engine's free of its mapped blocks, as many as the seals and the
 # merges leave (`blocks::free`): 11,324 to 14,510 over the run in sixteen
 # one-path listings, 0.016 an op; the loads read it at 568 in every one.
