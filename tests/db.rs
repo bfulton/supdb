@@ -11916,6 +11916,62 @@ fn a_failed_landing_leaves_nothing_owed() {
     drop(db);
 }
 
+/// Inline, a merge the seals started lands at the next seal, and a store
+/// whose drain owed it its scheduling has stopped sealing: the drain asks
+/// the commits after it to land the merge (`Db::flush_merge_finished`), so
+/// the owed scheduling is paid without another seal.
+#[test]
+fn inline_a_drain_owed_to_a_seals_merge_is_paid_at_the_commits_after() {
+    let d = dir("flush-owes-inline-trigger");
+    let mut db = Db::create(
+        &d,
+        Options {
+            partition_on_flush: false,
+            seal_bytes: 16 << 10,
+            l0_trigger: 2,
+            publish_in_background: false,
+            ..common::options()
+        },
+    )
+    .unwrap();
+    db.hold_merge_landing(true);
+    let order = owed_order();
+    let mut i = 0usize;
+    while db.merges_in_flight() == 0 && i < order.len() {
+        for &k in &order[i..(i + 20).min(order.len())] {
+            db.put(&owed_key(k), &owed_val(k));
+        }
+        db.commit().unwrap();
+        i += 20;
+    }
+    assert_eq!(db.merges_in_flight(), 1, "a merge the seals started, held");
+    for &k in &order[i..] {
+        db.put(&owed_key(k), &owed_val(k));
+    }
+    db.commit().unwrap();
+    let watch = Watchdog::arm("a flush that does not partition joined the merge in flight");
+    db.flush().unwrap();
+    drop(watch);
+    assert_eq!(
+        db.seal_waits().drains_owed,
+        1,
+        "the drain found the seals' merge"
+    );
+    db.hold_merge_landing(false);
+    let t = std::time::Instant::now();
+    while db.seal_waits().flush_owed_paid == 0 && t.elapsed() < std::time::Duration::from_secs(10) {
+        db.commit().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert_eq!(
+        db.seal_waits().flush_owed_paid,
+        1,
+        "the commits after the drain landed the merge and paid what was owed"
+    );
+    owed_every_key(&db, "inline, after the seals' merge");
+    db.close().unwrap();
+}
+
 /// A flush that does not partition answers without joining a merge it
 /// finds in flight: what it promises is its seal's landing, and the
 /// merge, begun by the flush before it here and at the load's last
