@@ -180,6 +180,25 @@ if (large === 0) fails.push("LARGE: no pristine case was opened past the limit")
   if (new Uint8Array(big.buffer)[ptr] !== 9) fails.push("HOSTREAD ptr: nothing written at 2^31 + 8");
 }
 
+// What the host copies an object into lies 8-aligned, as an opened
+// object's sections are read in place: supdb_alloc gives out one layout
+// of that alignment whatever the length, so an object opened from memory
+// is lent, never copied again. Lengths of every remainder, each held while
+// the next is taken.
+{
+  const { instance } = await WebAssembly.instantiate(wasm, {
+    env: { supdb_host_len: () => 0, supdb_host_read: () => 1 },
+  });
+  const e = instance.exports;
+  const held = [];
+  for (let len = 1; len <= 17; len++) {
+    const ptr = e.supdb_alloc(len) >>> 0;
+    if (ptr % 8 !== 0) fails.push(`ALLOC ${len} bytes at ${ptr}, off 8`);
+    held.push([ptr, len]);
+  }
+  for (const [ptr, len] of held) e.supdb_free(ptr, len);
+}
+
 for (const f of fails.slice(0, 40)) console.log(f);
 console.log(
   `hostile: ${cases.length} cases, ${opened} opened, ${refused} refused, ` +

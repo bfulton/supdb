@@ -556,9 +556,79 @@ pub(crate) mod lend_seal {
 /// source for the bytes it wants through `flatindex::Pieces`. Borrowed
 /// whole, such a section would be asked for whole at every lookup, and a
 /// source that lends by the piece makes present what it is asked for.
+///
+/// A section the parsers read in place (the key index's records, the block
+/// table's entries) lies 8-aligned (`SECTION_ALIGN`): the writer pads each
+/// to a multiple of 8 from the object's start, so a lent section is as
+/// aligned as the source's bytes, and one whose bytes lie off it is copied
+/// at open like a section the source cannot lend (`realigned`). A copy is
+/// held in words, since a byte vector promises no alignment at all.
 enum Sec {
     Lent { off: u64, len: usize },
-    Owned(Vec<u8>, u64),
+    Owned(Words, u64),
+}
+
+/// What the parsers ask of the bytes they read in place: the block table's
+/// entries are 8-aligned structures, an index record's extents 4-aligned.
+const SECTION_ALIGN: usize = 8;
+
+/// Bytes held in 64-bit words, so that they lie `SECTION_ALIGN`-aligned
+/// wherever the allocator puts them, as `SparseBlob`'s record spans and a
+/// decoded group's buffer are held.
+pub(crate) struct Words {
+    words: Vec<u64>,
+    len: usize,
+}
+
+impl Words {
+    /// `len` zero bytes.
+    pub(crate) fn zeroed(len: usize) -> Words {
+        Words {
+            words: vec![0u64; len.div_ceil(8)],
+            len,
+        }
+    }
+
+    pub(crate) fn bytes(&self) -> &[u8] {
+        // SAFETY: `words` owns at least `len` initialised bytes, and `u8`
+        // asks no alignment of them.
+        unsafe { std::slice::from_raw_parts(self.words.as_ptr() as *const u8, self.len) }
+    }
+
+    pub(crate) fn bytes_mut(&mut self) -> &mut [u8] {
+        // SAFETY: as `bytes`, and the borrow of `self` is the only access
+        // while the slice lives.
+        unsafe { std::slice::from_raw_parts_mut(self.words.as_mut_ptr() as *mut u8, self.len) }
+    }
+}
+
+/// Whether bytes lie where the parsers can read them in place.
+#[inline(always)]
+fn section_aligned(b: &[u8]) -> bool {
+    (b.as_ptr() as usize).is_multiple_of(SECTION_ALIGN)
+}
+
+/// Sections copied at open because their source lent them off
+/// `SECTION_ALIGN`, over the process's life.
+static REALIGNED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// How many sections, and `SparseBlob` record spans, this process has
+/// copied into words because their source lent them off the alignment the
+/// parsers read in place. Zero over a mapped file, whose sections lie on
+/// the page at multiples of 8.
+#[doc(hidden)]
+pub fn realigned() -> u64 {
+    REALIGNED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// `bytes` copied into words, counted in `realigned`.
+#[cold]
+#[inline(never)]
+fn realign(bytes: &[u8]) -> Words {
+    REALIGNED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let mut w = Words::zeroed(bytes.len());
+    w.bytes_mut().copy_from_slice(bytes);
+    w
 }
 
 impl Sec {
@@ -572,8 +642,11 @@ impl Sec {
                 _ => Err(short(off, len, src.len())),
             };
         }
-        if src.slice_at(off, len).is_some() {
-            return Ok(Sec::Lent { off, len });
+        if let Some(b) = src.slice_at(off, len) {
+            if section_aligned(b) {
+                return Ok(Sec::Lent { off, len });
+            }
+            return Ok(Sec::Owned(realign(b), off));
         }
         // The superblock's length, held to the object before it sizes
         // anything (`pick_super` holds it to the high water as well).
@@ -583,8 +656,8 @@ impl Sec {
         {
             return Err(short(off, len, src.len()));
         }
-        let mut v = vec![0u8; len];
-        src.read_at(off, &mut v)?;
+        let mut v = Words::zeroed(len);
+        src.read_at(off, v.bytes_mut())?;
         Ok(Sec::Owned(v, off))
     }
 
@@ -593,7 +666,7 @@ impl Sec {
             Sec::Lent { off, len } => src
                 .lend_at(*off, *len, lend_seal::Token::new())
                 .ok_or_else(|| not_lent(src, *off, *len)),
-            Sec::Owned(v, _) => Ok(v),
+            Sec::Owned(v, _) => Ok(v.bytes()),
         }
     }
 
@@ -604,7 +677,7 @@ impl Sec {
     fn lend<'a, B: Bytes>(&'a self, src: &'a B) -> Option<&'a [u8]> {
         match self {
             Sec::Lent { off, len } => src.lend_at(*off, *len, lend_seal::Token::new()),
-            Sec::Owned(v, _) => Some(v),
+            Sec::Owned(v, _) => Some(v.bytes()),
         }
     }
 
@@ -630,7 +703,7 @@ impl Sec {
     fn len(&self) -> usize {
         match self {
             Sec::Lent { len, .. } => *len,
-            Sec::Owned(v, _) => v.len(),
+            Sec::Owned(v, _) => v.len,
         }
     }
 }
@@ -3823,12 +3896,24 @@ impl<B: Bytes> SparseBlob<B> {
         let d = self.dir_slice(r0, r1)?;
         let (abs, len, base) = self.record_span(r0, r1, &d)?;
         self.verify_span((abs - self.sp().off) as usize, len)?;
-        // The records: lent when the source can, else copied into an aligned
-        // buffer, because extents are borrowed in place and want 4-byte
-        // alignment, which a byte vector does not promise.
+        // The records: lent when the source can and they lie where their
+        // extents can be borrowed in place (4-byte aligned, a record's
+        // alignment), else copied into an aligned buffer, which a byte
+        // vector does not promise; a copy of bytes the source lent off it is
+        // counted (`realigned`).
         let mut words: Vec<u64> = Vec::new();
+        let realigned;
         let buf: &[u8] = match self.blob.src.slice_at(abs, len) {
-            Some(sl) => sl,
+            Some(sl)
+                if (sl.as_ptr() as usize)
+                    .is_multiple_of(std::mem::align_of::<crate::index::Ext>()) =>
+            {
+                sl
+            }
+            Some(sl) => {
+                realigned = realign(sl);
+                realigned.bytes()
+            }
             None => {
                 words.resize(len.div_ceil(8), 0);
                 // SAFETY: `words` owns at least `len` initialised bytes and
