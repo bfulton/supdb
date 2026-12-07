@@ -34807,7 +34807,7 @@ impl Reader {
         // Every segment's pieces verified and its reader returned to the
         // plain mapping: this handle's reads are a store's that verified
         // at its open from here on.
-        if self.shared.attn_bits.load(AtomicOrdering::Acquire) & ATTN_LAZY == 0 && r.is_ok() {
+        if self.shared.attn_bits.load(AtomicOrdering::Acquire) & ATTN_LAZY == 0 {
             self.attn.set(self.attn.get() & !ATTN_LAZY);
             self.attn_open.set(self.attn_open.get() & !ATTN_LAZY);
         }
@@ -60958,9 +60958,11 @@ impl Maint {
                 // Every piece the open left to the reads verified, and the
                 // segments returned to the plain mapping
                 // (`KeyCheck::AtFirstRead`), while a turn makes progress.
-                while self.shared.attn_bits.load(AtomicOrdering::Acquire) & ATTN_LAZY != 0
-                    && self.key_check_step(KEY_CHECK_STEP)
-                {}
+                while self.shared.attn_bits.load(AtomicOrdering::Acquire) & ATTN_LAZY != 0 {
+                    if !self.key_check_step(KEY_CHECK_STEP) {
+                        break;
+                    }
+                }
                 z_finish_wait(&self.shared);
                 self.z_rewarm_join();
                 self.z_join_asks();
@@ -63685,14 +63687,14 @@ impl Maint {
         let (ready, left) = {
             let _op = self.op();
             let (mut ready, mut left) = (Vec::new(), false);
-            for (si, seg) in self.segs().iter().enumerate() {
+            for seg in self.segs().iter() {
                 let Some(lazy) = seg.lazy.as_deref() else {
                     continue;
                 };
                 let Some(checks) = lazy.keys.as_ref() else {
                     continue;
                 };
-                if checks.failed().is_some() || lazy.no_return.load(AtomicOrdering::Relaxed) {
+                if lazy.no_return.load(AtomicOrdering::Relaxed) {
                     left = true;
                     continue;
                 }
@@ -63709,8 +63711,10 @@ impl Maint {
                         break;
                     }
                 }
-                if checks.all() && checks.failed().is_none() {
-                    ready.push(si);
+                // A failed piece is never verified, so `all` is never true
+                // of a segment with one.
+                if checks.all() {
+                    ready.push(seg.clone());
                 } else {
                     left = true;
                 }
@@ -63726,18 +63730,24 @@ impl Maint {
         verified > 0 || returned
     }
 
-    /// The segments at `ready`, every piece of each verified, opened again
+    /// The segments `ready`, every piece of each verified, opened again
     /// on the plain mapping with what their open found (the Bloom and the
     /// tombstone flags, a partition's record with no value) and published
     /// in their places. A segment whose open fails keeps its checks for
-    /// the open's life (`SegLazy::no_return`).
-    fn key_check_return(&mut self, ready: &[usize]) -> bool {
+    /// the open's life (`SegLazy::no_return`). Each is found in the list
+    /// as it stands now by its identity, never by the place it had when
+    /// it was verified, and one no longer in it is left to whatever
+    /// replaced it.
+    fn key_check_return(&mut self, ready: &[std::sync::Arc<Seg>]) -> bool {
         let mut segs = {
             let _op = self.op();
             self.segs().to_vec()
         };
         let mut returned = 0u64;
-        for &si in ready {
+        for r in ready {
+            let Some(si) = segs.iter().position(|s| std::sync::Arc::ptr_eq(s, r)) else {
+                continue;
+            };
             let old = &segs[si];
             let facts = old.bloom.clone().map(|b| {
                 (

@@ -6612,6 +6612,156 @@ fn damage_after_the_return_is_read_as_a_store_checked_at_its_open_reads_it() {
     let _ = std::fs::remove_dir_all(&at_open);
 }
 
+/// A store of a partition and a level-0 piece of several pieces of keys
+/// over it, written under `AtFirstRead`, with a byte of a key in a piece of
+/// the level-0 piece's key section changed on the device after its close,
+/// and opened with its segment work run by the writer's calls alone, so
+/// that nothing verifies a piece before a test's reads but the reads.
+fn damaged_first_read_store(name: &str) -> (std::path::PathBuf, Db) {
+    // A partition, and a level-0 piece of several pieces of keys over it:
+    // a store's level-0 pieces are what its open leaves to their reads.
+    let d = dir(name);
+    let o = Options {
+        key_check: supdb::KeyCheck::AtFirstRead,
+        compact: false,
+        zpages: supdb::ZPages::Off,
+        ..common::options()
+    };
+    let mut db = Db::create(&d, o.clone()).unwrap();
+    for k in 0..3000u32 {
+        db.append(format!("key-{k:05}").as_bytes(), b"first");
+    }
+    db.commit().unwrap();
+    db.flush().unwrap();
+    for k in 0..3000u32 {
+        db.put(
+            format!("key-{k:05}").as_bytes(),
+            format!("again-{k:05}").as_bytes(),
+        );
+    }
+    db.commit().unwrap();
+    db.close().unwrap();
+    // A key of the piece, in a piece of keys between its first and its
+    // last, which the open reads.
+    let mut damaged = 0;
+    for n in common::store_names(&d) {
+        if !n.ends_with(".sup") {
+            continue;
+        }
+        let path = d.join(&n);
+        let bytes = std::fs::read(&path).unwrap();
+        if bytes.windows(6).all(|w| w != b"again-") {
+            continue;
+        }
+        if let Some(at) = bytes.windows(9).position(|w| w == b"key-01501") {
+            use std::io::{Seek, Write};
+            let mut f = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+            f.seek(std::io::SeekFrom::Start(at as u64 + 4)).unwrap();
+            f.write_all(b"1").unwrap();
+            damaged += 1;
+        }
+    }
+    assert_eq!(damaged, 1, "the piece's key found and changed");
+    // The premise: the change is in a key piece, which the open refuses
+    // when it checks.
+    let refused = Db::open(
+        &d,
+        Options {
+            key_check: supdb::KeyCheck::AtOpen,
+            ..o.clone()
+        },
+    )
+    .err()
+    .expect("an open checking its key sections refuses the store");
+    assert!(
+        refused.to_string().contains("checksum"),
+        "refused by the check: {refused}"
+    );
+    let db = Db::open(
+        &d,
+        Options {
+            publish_in_background: false,
+            ..o
+        },
+    )
+    .unwrap();
+    (d, db)
+}
+
+/// Damage a store checked at first read meets in a read, before its pieces
+/// are all verified, keeps the damaged segment off the plain mapping: a
+/// clean piece reads, the damaged piece's first read is refused by its
+/// words, and from it every read of the store answers the damage until the
+/// store is opened again; the settle's verify does not return the segment,
+/// and the store, the handle and a handle claimed after keep the route.
+#[test]
+fn damage_met_before_the_return_keeps_the_segment_checked_and_its_reads_refused() {
+    let (d, mut db) = damaged_first_read_store("first-read-before");
+    let lazy = db.segments_checked_as_read();
+    assert!(lazy > 0);
+    let h = db.reader().unwrap();
+    // A clean piece reads; the damaged piece's first read is refused by
+    // its words; and from it every read of the store answers the damage,
+    // a clean piece's too, until the store is opened again.
+    assert_eq!(read_vec(&h, b"key-00011"), vec![b"again-00011".to_vec()]);
+    let refused = |r: &Reader, k: &[u8]| {
+        let e = r
+            .read_all(k, vf(&mut |_| {}))
+            .expect_err("a read of the store is refused");
+        assert!(e.to_string().contains("key index checksum mismatch"), "{e}");
+    };
+    refused(&h, b"key-01501");
+    refused(&h, b"key-00011");
+    db.settle().unwrap();
+    let [returned, _, _] = db.key_check_counts();
+    assert_eq!(
+        db.segments_checked_as_read(),
+        lazy - returned,
+        "what was not returned is still checked"
+    );
+    assert!(
+        db.segments_checked_as_read() >= 1,
+        "the damaged segment is not returned"
+    );
+    assert!(db.key_checks_routed(), "the store keeps its route");
+    assert!(h.reads_end_through_checks(), "and the handle its");
+    let h2 = db.reader().unwrap();
+    assert!(h2.reads_end_through_checks(), "a handle claimed after it");
+    refused(&h2, b"key-01501");
+    refused(&h, b"key-01501");
+    drop(h2);
+    drop(h);
+    let _ = db.close();
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// Damage the segment work's verify meets first, with no read before it,
+/// keeps the damaged segment off the plain mapping as a read's meeting it
+/// does: the settle returns what verified and not the damaged segment, and
+/// the store's reads end through the checks and are refused.
+#[test]
+fn damage_the_verify_meets_first_keeps_the_segment_checked() {
+    let (d, mut db) = damaged_first_read_store("first-read-verify");
+    let lazy = db.segments_checked_as_read();
+    db.settle().unwrap();
+    let [returned, verified, _] = db.key_check_counts();
+    assert!(verified > 0, "the verify ran");
+    assert_eq!(db.segments_checked_as_read(), lazy - returned);
+    assert!(
+        db.segments_checked_as_read() >= 1,
+        "the damaged segment is not returned"
+    );
+    assert!(db.key_checks_routed());
+    let h = db.reader().unwrap();
+    let e = h
+        .read_all(b"key-01501", vf(&mut |_| {}))
+        .expect_err("the damaged piece's read is refused");
+    assert!(e.to_string().contains("key index checksum mismatch"), "{e}");
+    drop(h);
+    let _ = db.close();
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// A conditional write applies only where the key's newest value is the
 /// one expected (`Db::put_if`, `Db::delete_if`, and a transaction's): the
 /// writer's check reads its staged writes, a transaction's its own staged
