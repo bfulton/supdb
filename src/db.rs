@@ -70561,6 +70561,41 @@ mod shared_table {
         n
     }
 
+    /// A pin in a chunk past the reader table's first array is found by
+    /// every sweep's walk: the epochs' alone (`oldest_pinned`, which the
+    /// tables' retired indexes and recycled ranges wait out), the walk that
+    /// remembers its slot (`oldest_for`), and the cipher's (`oldest_lent`);
+    /// and once it unpins, by none. The other slots are given back first,
+    /// so that the pin is the only one.
+    #[test]
+    fn a_pin_past_the_tables_first_array_holds_every_sweep() {
+        let rd = Readers::new(false);
+        let mut held = Vec::new();
+        while held.len() < super::READER_SLOTS * 2 + 3 {
+            held.push(rd.claim().expect("a slot"));
+        }
+        let past = held.pop().unwrap();
+        assert!(
+            past >= super::TABLE_FIXED + super::READER_SLOTS,
+            "premise: a slot of the second chunk, {past}"
+        );
+        for s in held {
+            rd.release(s);
+        }
+        rd.pin(past);
+        let e = rd.epoch.load(Acquire);
+        rd.bump();
+        rd.bump();
+        assert_eq!(rd.oldest_pinned(), e);
+        assert_eq!(rd.walk_pins_at(), (e, past));
+        assert_eq!(rd.oldest_for(u64::MAX), e);
+        assert_eq!(rd.oldest_lent(), e);
+        rd.unpin(past);
+        assert_eq!(rd.oldest_pinned(), u64::MAX);
+        assert_eq!(rd.oldest_for(u64::MAX), u64::MAX);
+        rd.release(past);
+    }
+
     /// `f` run on a thread of its own, its answer awaited for a minute: a
     /// test of a wait that must not happen ends as a failure where the wait
     /// is for good, not as the test binary's hang.
