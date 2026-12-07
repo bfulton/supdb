@@ -17,7 +17,7 @@
 //! not the end of the run.
 
 use crate::bound::Bound;
-use crate::engines::{self, Batch, Engine, ZState};
+use crate::engines::{self, Batch, Engine, Features, ZState};
 use crate::env::{self, IoCounters};
 use crate::gate;
 use crate::hist::Hist;
@@ -1502,6 +1502,22 @@ fn pass_measurements(size: u64, arm: &str, g: Guarantee, one: &OnePass) -> Vec<M
         sz,
         arm,
         g,
+        ("handed_bytes_per_byte", "B/B"),
+        one.load_handed_bpb,
+    );
+    s.push(
+        "load",
+        sz,
+        arm,
+        g,
+        ("fs_bytes_per_byte", "B/B"),
+        one.load_fs_bpb,
+    );
+    s.push(
+        "load",
+        sz,
+        arm,
+        g,
         ("bytes_on_disk_per_byte", "B/B"),
         one.disk_bpb,
     );
@@ -2152,6 +2168,15 @@ pub struct OnePass {
     load_ops_s: f64,
     #[serde(with = "nan_null")]
     load_bpb: f64,
+    /// What the process handed the kernel across the load's device window
+    /// (`LoadBytes::handed`), per byte stored: the engine's write calls.
+    /// Absent from a pass taken before it.
+    #[serde(with = "nan_null", default = "nan")]
+    load_handed_bpb: f64,
+    /// The device's bytes less those, per byte stored: the filesystem's own
+    /// blocks, net of what the page cache folded. Absent before it.
+    #[serde(with = "nan_null", default = "nan")]
+    load_fs_bpb: f64,
     /// Bytes the store's files hold on disk after the load, per byte
     /// stored: what a user pays in space, beside what the device was made
     /// to write to get there.
@@ -2267,6 +2292,8 @@ impl OnePass {
             ("prime us_per_page".into(), self.prime_us_per_page),
             ("load ops_per_s".into(), self.load_ops_s),
             ("load device_bytes_per_byte".into(), self.load_bpb),
+            ("load handed_bytes_per_byte".into(), self.load_handed_bpb),
+            ("load fs_bytes_per_byte".into(), self.load_fs_bpb),
             ("load bytes_on_disk_per_byte".into(), self.disk_bpb),
             ("load-shuffled ops_per_s".into(), self.shuffled_ops_s),
             ("read reads_per_s".into(), self.reads_s),
@@ -2868,7 +2895,7 @@ fn ordered_load(
     plan: &Plan,
     payload: &Payload,
     counting: &mut Counting<'_>,
-) -> Result<(f64, Option<u64>), String> {
+) -> Result<(f64, Option<LoadBytes>), String> {
     // The device's writes across the load (`bench/DESIGN.md`): the
     // filesystem synced before the first batch, so that the window holds
     // nothing an earlier pass left the kernel to write, and again after
@@ -2885,14 +2912,22 @@ fn ordered_load(
     };
     env::sync_filesystem(&counting.store_dir)?;
     let d0 = dev();
+    let h0 = env::IoCounters::read_now();
     let c0 = counting.begin();
     let (secs, process) = load(e, size, plan, payload, |i| i)?;
     let d1 = dev();
     env::sync_filesystem(&counting.store_dir)?;
+    let h2 = env::IoCounters::read_now().since(&h0);
     let d2 = dev();
     counting.end(c0, "load", "", None, size);
+    // What the device wrote, and of it what the process handed the kernel
+    // in the same window (`LoadBytes`).
     let device = match (d0, d2) {
-        (Some(a), Some(c)) => Some(c.saturating_sub(a)),
+        (Some(a), Some(c)) => Some(LoadBytes::of(
+            c.saturating_sub(a),
+            h2.handed_bytes,
+            &e.features(),
+        )),
         _ => None,
     };
     // Beside the load's phases: the process's count of what it dirtied
@@ -2901,14 +2936,44 @@ fn ordered_load(
     if std::env::var_os("SUPDB_LOAD_PHASES").is_some() {
         let mb = |b: Option<u64>| b.map_or("n/a".to_string(), |b| format!("{:.4}", b as f64 / 1e6));
         eprintln!(
-            "loadbytes {arm} size {size} device_mb {} process_mb {} after_sync_mb {}",
-            mb(device),
+            "loadbytes {arm} size {size} device_mb {} handed_mb {} process_mb {} after_sync_mb {} \
+             device {} handed {}",
+            mb(device.map(|b| b.device)),
+            mb(device.and_then(|b| b.handed)),
             mb(Some(process)),
-            mb(d2.zip(d1).map(|(c, b)| c.saturating_sub(b)))
+            mb(d2.zip(d1).map(|(c, b)| c.saturating_sub(b))),
+            device.map_or(-1, |b| b.device as i64),
+            device.and_then(|b| b.handed).map_or(-1, |h| h as i64)
         );
     }
     zpages_refusal(arm, size, ZStage::Loaded, e.zpages_state())?;
     Ok((secs, device))
+}
+
+/// The ordered load's bytes at the device and what the process handed the
+/// kernel across the same window (`ordered_load`): the second is the
+/// engine's and its harness's write calls, file by file as written, and
+/// the first is those once the filesystem has done with them -- blocks
+/// rewritten in the page cache written once, files removed before
+/// writeback not written, and the journal's and the metadata's blocks
+/// added, which move with when the journal commits.
+/// None where the engine writes its files other than by write calls
+/// (`Features::write_calls`), whose bytes the count cannot see.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LoadBytes {
+    pub device: u64,
+    pub handed: Option<u64>,
+}
+
+impl LoadBytes {
+    /// The device's bytes, and the bytes handed where the engine's
+    /// features say its writes are write calls.
+    pub fn of(device: u64, handed: u64, f: &Features) -> LoadBytes {
+        LoadBytes {
+            device,
+            handed: f.write_calls.then_some(handed),
+        }
+    }
 }
 
 /// The pass's second store loaded in a shuffled order, its seconds returned.
@@ -3715,7 +3780,15 @@ fn one_pass(
             f64::NAN
         },
         load_bpb: match wrote {
-            Some(w) if passes.load => w as f64 / stored,
+            Some(w) if passes.load => w.device as f64 / stored,
+            _ => f64::NAN,
+        },
+        load_handed_bpb: match wrote.and_then(|w| w.handed) {
+            Some(h) if passes.load => h as f64 / stored,
+            _ => f64::NAN,
+        },
+        load_fs_bpb: match wrote.and_then(|w| w.handed.map(|h| (w.device, h))) {
+            Some((d, h)) if passes.load => (d as f64 - h as f64) / stored,
             _ => f64::NAN,
         },
         disk_bpb: if passes.load {
@@ -7405,6 +7478,44 @@ mod tests {
         assert!(w.others_cpu_us > 0, "{w}");
     }
 
+    /// The load's device bytes are split only for an engine whose writes
+    /// are write calls (`Features::write_calls`): FASTER's go by libaio,
+    /// which the process's count never sees, and its total stands alone.
+    #[test]
+    fn an_engine_that_writes_by_other_than_write_calls_gets_no_split() {
+        let mut f = Features {
+            durable_commit: true,
+            transactions: true,
+            checksums: false,
+            reopen_for_write: true,
+            read_your_writes: true,
+            ordered_scan: true,
+            write_calls: true,
+        };
+        assert_eq!(
+            LoadBytes::of(1_712_128, 1_513_057, &f),
+            LoadBytes {
+                device: 1_712_128,
+                handed: Some(1_513_057)
+            }
+        );
+        f.write_calls = false;
+        assert_eq!(LoadBytes::of(33_632_256, 2_506, &f).handed, None);
+        #[cfg(faster)]
+        {
+            let root =
+                std::env::temp_dir().join(format!("supdb-next-nosplit-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&root);
+            std::fs::create_dir_all(&root).unwrap();
+            crate::engines::set_store_keys(1_000);
+            crate::engines::set_store_bound(None);
+            let e = crate::engines::open("faster", &root, 1).unwrap();
+            assert!(!e.features().write_calls, "FASTER writes by libaio");
+            drop(e);
+            let _ = std::fs::remove_dir_all(&root);
+        }
+    }
+
     #[test]
     fn a_row_is_of_its_plans_keys_and_its_build() {
         let machine = crate::env::capture();
@@ -7808,6 +7919,7 @@ mod tests {
                 reopen_for_write: false,
                 read_your_writes: true,
                 ordered_scan: true,
+                write_calls: true,
             }
         }
         fn write_batch(&mut self, _: &[(&[u8], &[u8])]) -> engines::Res<()> {
@@ -8137,6 +8249,7 @@ mod tests {
                 reopen_for_write: false,
                 read_your_writes: true,
                 ordered_scan: true,
+                write_calls: true,
             }
         }
         fn write_batch(&mut self, _: &[(&[u8], &[u8])]) -> engines::Res<()> {
@@ -8262,6 +8375,7 @@ mod tests {
                 reopen_for_write: false,
                 read_your_writes: true,
                 ordered_scan: true,
+                write_calls: true,
             }
         }
         fn write_batch(&mut self, items: &[(&[u8], &[u8])]) -> engines::Res<()> {
