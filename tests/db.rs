@@ -23477,7 +23477,13 @@ fn store_at_rest(name: &str, opts: Options) -> (PathBuf, Db, Reader) {
 #[test]
 fn an_idle_store_sleeps_until_woken() {
     let opts = common::options();
-    let auto = opts.zpages == supdb::ZPages::Auto;
+    // The controller runs where it is not inert (`z_auto_inert`): under
+    // `Auto`, publishing in the background, on Linux. Elsewhere the store
+    // reads as `Off`: no read wakes the work, and the look at memory keeps
+    // its clock.
+    let auto = opts.zpages == supdb::ZPages::Auto
+        && opts.publish_in_background
+        && cfg!(target_os = "linux");
     let (d, mut db, h) = store_at_rest("idle-sleeps", opts);
     let a = idle(&h);
     // A stretch of wall with nothing done is the quantity, so the test
@@ -23487,8 +23493,8 @@ fn an_idle_store_sleeps_until_woken() {
     let b = idle(&h);
     let clock = b.clock_sleeps - a.clock_sleeps;
     assert!(
-        b.turns - a.turns <= clock + 1,
-        "the loop turned with nothing to do: {a:?} then {b:?}"
+        b.wakes - a.wakes <= clock + 1,
+        "the loop woke with nothing to do: {a:?} then {b:?}"
     );
     if auto {
         assert_eq!(clock, 0, "a sleep with a deadline under the controller");
@@ -23503,7 +23509,7 @@ fn an_idle_store_sleeps_until_woken() {
             .unwrap();
         assert_eq!(got, vec![b"value".to_vec()]);
         wait_for("the read's wake", || idle(&h).read_wakes > b.read_wakes);
-        wait_for("the loop's turn after it", || idle(&h).turns > b.turns);
+        wait_for("the loop out of its sleep", || idle(&h).wakes > b.wakes);
     }
     // The segment work answers after its sleeps: a flush is its to land.
     db.flush().unwrap();
@@ -23512,42 +23518,42 @@ fn an_idle_store_sleeps_until_woken() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
-/// A scan wakes the segment work asleep where no read does: under the raw
-/// form alone (`ZPages::Off`) a read is asked nothing of the controller,
-/// and the idle plan, which plans a merge where a scan has come since its
-/// last look (`Options::merge_plan_idle`), is woken by the scan's count
-/// (`Reader::count_scan_life`).
+/// The idle plan's clock (`Maint::clock_due`): a scan asks nothing of the
+/// segment work asleep, so where the store holds what a plan would merge
+/// -- a piece over its partitions -- the work sleeps with a deadline of
+/// the plan's look and makes it, and with the piece merged away it sleeps
+/// with none. Under the raw form alone (`ZPages::Off`) and with the look
+/// at memory taken off, nothing else gives it a deadline.
 #[test]
-fn a_scan_wakes_an_idle_store() {
+fn a_store_with_pieces_keeps_the_idle_plans_clock() {
     let opts = Options {
         zpages: supdb::ZPages::Off,
+        forms_fit_when_short: false,
         ..common::options()
     };
-    let (d, db, h) = store_at_rest("idle-scan", opts);
+    let (d, mut db, h) = store_at_rest("idle-plan", opts);
     let a = idle(&h);
-    // A commit after the rest, so that the handle's scan is counted: a
-    // handle counts its scans once a commit.
-    drop(h);
-    let mut db = db;
-    db.put(b"\xff", b"tail");
+    assert_eq!(a.clock_sleeps, 0, "premise: partitions alone, no deadline");
+    for i in 0..100u32 {
+        db.put(&i.to_be_bytes(), b"piece");
+    }
     db.commit().unwrap();
-    let h = db.reader().unwrap();
-    wait_for("the store asleep again", || {
-        let c = idle(&h);
-        c.sleeps + c.clock_sleeps > a.sleeps + a.clock_sleeps
+    db.seal().unwrap();
+    wait_for("the piece landed", || db.levels().1 > 0);
+    wait_for("a sleep with the plan's deadline", || {
+        idle(&h).clock_sleeps > a.clock_sleeps
     });
-    let b = idle(&h);
-    let mut n = 0u64;
-    h.scan(&0u32.to_be_bytes(), 10, kv(&mut |_, _| n += 1))
-        .unwrap();
-    assert_eq!(n, 10);
-    wait_for("the scan's wake", || idle(&h).scan_wakes > b.scan_wakes);
-    assert_eq!(
-        idle(&h).read_wakes,
-        b.read_wakes,
-        "a read under Off woke it"
-    );
     db.flush().unwrap();
+    assert_eq!(db.levels().1, 0, "premise: the flush merged the piece");
+    let b = idle(&h);
+    wait_for("a sleep with no deadline", || idle(&h).sleeps > b.sleeps);
+    let c = idle(&h);
+    std::thread::sleep(std::time::Duration::from_millis(1500));
+    assert_eq!(
+        idle(&h).clock_sleeps,
+        c.clock_sleeps,
+        "a deadline with nothing for a plan"
+    );
     drop(h);
     drop(db);
     let _ = std::fs::remove_dir_all(&d);
@@ -23613,4 +23619,33 @@ fn a_commit_wakes_the_upkeep_thread_asleep() {
     drop(h);
     drop(db);
     let _ = std::fs::remove_dir_all(&d);
+}
+
+/// The look at whether the store is short of memory keeps its clock while
+/// the segment work sleeps where no controller runs to be woken by the
+/// reads the look's word is for (`Maint::clock_due`): under the raw form
+/// alone (`ZPages::Off`), a store of partitions at rest sleeps with that
+/// look's deadline, and with the look taken off it sleeps with none.
+#[test]
+fn a_store_with_no_controller_keeps_the_memory_looks_clock() {
+    for short in [true, false] {
+        let opts = Options {
+            zpages: supdb::ZPages::Off,
+            forms_fit_when_short: short,
+            ..common::options()
+        };
+        let (d, db, h) = store_at_rest(&format!("idle-short-{short}"), opts);
+        let c = idle(&h);
+        if short {
+            assert!(
+                c.clock_sleeps > 0 && c.sleeps == 0,
+                "the look's clock: {c:?}"
+            );
+        } else {
+            assert!(c.sleeps > 0 && c.clock_sleeps == 0, "no clock: {c:?}");
+        }
+        drop(h);
+        drop(db);
+        let _ = std::fs::remove_dir_all(&d);
+    }
 }
