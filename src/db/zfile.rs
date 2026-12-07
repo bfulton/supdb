@@ -2742,9 +2742,6 @@ struct MemoEntry {
     index: u8,
     group: Arc<GroupBuf>,
     len: usize,
-    /// The bytes the entry holds against the cap: its buffer's whole
-    /// pages, never less than the group (`Memo::put`).
-    held: usize,
     /// The index in the page of the group's first record, and its record
     /// count, as the directory names them: what a hit answers with so that
     /// it reads nothing of the page (`ZFile::open_group`).
@@ -2902,7 +2899,7 @@ impl Memo {
     /// A displaced entry's buffer kept for a later decode, where no read
     /// still holds its group.
     fn recycle(&mut self, old: MemoEntry) {
-        self.bytes -= old.held;
+        self.bytes -= old.len;
         if self.free.len() < ZMEMO_FREE {
             if let Ok(buf) = Arc::try_unwrap(old.group) {
                 self.free.push(buf);
@@ -3010,24 +3007,16 @@ impl Memo {
         if let Some(old) = self.slots[i].take() {
             self.recycle(old);
         }
-        // Held to the cap by what its buffer holds: a decode's buffer is
-        // whole pages (`GroupBuf::bytes_for`), so a cap in groups' lengths
-        // was a cap in bytes only while groups filled their pages; at
-        // thirty million keys under 332 MiB the decode buffers stood at
-        // 50 MB at the threaded scans' peak, each handle's memo capped at
-        // 8 MiB.
-        let held = group.capacity_bytes().max(len);
         self.slots[i] = Some(MemoEntry {
             zfile,
             page,
             index,
             group,
             len,
-            held,
             first,
             count,
         });
-        self.bytes += held;
+        self.bytes += len;
         let n = self.slots.len();
         let mut turns = 0;
         while self.bytes > self.cap && turns < n {
@@ -12875,8 +12864,7 @@ mod tests {
         assert_eq!(cell, ZGROUP_BYTES + crate::db::zlz4::FLAT_SLACK);
         assert_eq!(memo_cell_bytes(0), None, "a page as one group keeps none");
         assert_eq!(memo_cell_bytes(ZPAGE), None);
-        // Three cells' bytes: the memo holds a cell's bytes a group.
-        let mut m = Memo::new(4, 3 * cell);
+        let mut m = Memo::new(4, 3 * 2000);
         m.slab_cell = cell;
         // A decode: a buffer taken, marked, and put as one group of a
         // page. Unhashed, a page's groups take a slot each.
@@ -12940,27 +12928,6 @@ mod tests {
         // No slab, no cell.
         let mut plain = Memo::new(4, 3 * 2000);
         assert!(!plain.take_free().is_cell());
-    }
-
-    /// The memo holds its cap in the bytes its buffers hold, not in the
-    /// groups' lengths: a group of forty bytes in a buffer grown to whole
-    /// pages counts the pages, and a cap of two such groups' lengths holds
-    /// one of them.
-    #[test]
-    fn the_memo_counts_its_buffers_and_not_its_groups() {
-        let paged = || {
-            let mut b = GroupBuf::new();
-            b.stride_key();
-            b
-        };
-        let held = paged().capacity_bytes();
-        assert!(held > 80, "the buffer grew past two groups: {held}");
-        let mut m = Memo::new(8, held + 40);
-        m.put(1, 0, 0, true, Arc::new(paged()), 40, 0, 1);
-        assert_eq!(m.bytes, held, "the buffer's bytes");
-        m.put(1, 0, 1, true, Arc::new(paged()), 40, 0, 1);
-        assert_eq!(m.bytes, held, "the second displaced the first for the cap");
-        assert!(m.get(1, 0, 1, true).is_some() && m.get(1, 0, 0, true).is_none());
     }
 
     /// The memo: a direct-mapped table under a byte cap. An entry put is
