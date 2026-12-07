@@ -67,6 +67,7 @@ pub fn higher_is_better(quantity: &str) -> Option<bool> {
         // the rewrite's own rate.
         "p999_us" | "commit_p99_us" | "commit_p999_us" => false,
         "updates_per_s" => true,
+        "handed_bytes_per_byte" | "fs_bytes_per_byte" => false,
         // The recovery workloads': the open of a crashed store, and the
         // first read through it.
         // And a buffered arm's batches that went with its process.
@@ -145,34 +146,58 @@ pub fn is_comparator(arm: &str) -> bool {
     )
 }
 
-/// Whether an arm's quantity moves with the machine. The byte ratios are
-/// counts of what the engine wrote and stored -- they came back identical
-/// to three decimals across hosts that moved every rate by half, and the
-/// device's count of the load repeats between reps to a fortieth at ten
-/// thousand keys and three places at three hundred thousand -- so they
-/// are judged whatever the floors say, but for the device's bytes of an
-/// arm whose ingest run a hand-off cuts (`cut_by_hand_off`): where the
-/// hand-off cuts the run depends on how fast the host runs the writer
-/// against it, so the run's length moves by whole writes with the host,
-/// and a hosted quick row on a host out of band read four of those cells
-/// worse by one 124,024-byte write of the run file, every other file's
-/// bytes and syncs identical. Everything else is a rate or a latency, and
-/// a bounded row's counts per operation are the device's and the
-/// kernel's as much as the engine's: readahead, reclaim and the host's
-/// cache of reads move every one of them.
-pub fn machine_dependent(arm: &str, quantity: &str) -> bool {
-    match quantity {
-        "bytes_on_disk_per_byte" => false,
-        "device_bytes_per_byte" => cut_by_hand_off(arm),
-        _ => true,
+/// A cell of a row: its workload, arm, rung and quantity.
+type CellKey = (String, String, Option<u64>, String);
+
+/// Whether a cell is judged by the window's range rather than by its CIs:
+/// worse only when it lies above the window's highest sample by more than
+/// the window's range of samples, better the mirror. The load's
+/// filesystem bytes (`fs_bytes_per_byte`, the device's bytes less those
+/// the process handed the kernel) always: they are whole blocks of the
+/// journal and the metadata, which move with when the journal commits, and
+/// with what the page cache folded. And the device's bytes of a cell whose
+/// window does not yet hold the split into the bytes handed and the
+/// filesystem's in every row: once it does, those two are judged and the
+/// total is the sum of what they say (`device_bytes_shown`).
+fn judged_by_range(k: &CellKey, prior: &HashMap<CellKey, Vec<(f64, f64)>>) -> bool {
+    match k.3.as_str() {
+        "handed_bytes_per_byte" | "fs_bytes_per_byte" => true,
+        "device_bytes_per_byte" => !device_bytes_shown(k, prior),
+        _ => false,
     }
 }
 
-/// The arms whose ordered ingest writes a run a hand-off cuts: the
-/// buffered arm and its kin (`supdb-ingest*`) and the arms of the held
-/// log (`supdb-held*`).
-fn cut_by_hand_off(arm: &str) -> bool {
-    arm.starts_with("supdb-ingest") || arm.starts_with("supdb-held")
+/// Whether a device-bytes cell's window holds its split in every row: as
+/// many prior rows with the bytes handed as with the device's bytes.
+fn device_bytes_shown(k: &CellKey, prior: &HashMap<CellKey, Vec<(f64, f64)>>) -> bool {
+    let rows_of = |q: &str| {
+        prior
+            .get(&(k.0.clone(), k.1.clone(), k.2, q.to_string()))
+            .map_or(0, Vec::len)
+    };
+    let device = rows_of("device_bytes_per_byte");
+    device > 0
+        && rows_of("handed_bytes_per_byte") == device
+        && rows_of("fs_bytes_per_byte") == device
+}
+
+/// Whether a quantity moves with the machine. The byte ratios are counts
+/// of what the engine wrote and stored -- they came back identical to
+/// three decimals across hosts that moved every rate by half, and the
+/// device's count of the load repeats between reps to a fortieth at ten
+/// thousand keys and three places at three hundred thousand -- so they
+/// are judged whatever the floors say. Everything else is a rate or a
+/// latency, and a bounded row's counts per operation are the device's
+/// and the kernel's as much as the engine's: readahead, reclaim and the
+/// host's cache of reads move every one of them.
+pub fn machine_dependent(quantity: &str) -> bool {
+    !matches!(
+        quantity,
+        "device_bytes_per_byte"
+            | "handed_bytes_per_byte"
+            | "fs_bytes_per_byte"
+            | "bytes_on_disk_per_byte"
+    )
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -503,9 +528,10 @@ pub fn gate(row: &Row, runs: &Path) -> io::Result<Report> {
     let window: Vec<&Row> = all.iter().rev().take(WINDOW).collect();
 
     // Prior CIs and medians by key.
-    type Key = (String, String, Option<u64>, String);
+    type Key = CellKey;
     let mut prior: HashMap<Key, Vec<(f64, f64)>> = HashMap::new();
     let mut prior_med: HashMap<Key, Vec<f64>> = HashMap::new();
+    let mut prior_samples: HashMap<Key, Vec<f64>> = HashMap::new();
     for r in &window {
         for m in r.measurements.iter().filter(|m| !is_audit(&m.workload)) {
             let k = (
@@ -519,6 +545,10 @@ pub fn gate(row: &Row, runs: &Path) -> io::Result<Report> {
                 .entry(k.clone())
                 .or_default()
                 .push(s.median_ci(CI_CONF));
+            prior_samples
+                .entry(k.clone())
+                .or_default()
+                .extend(m.samples.iter().copied());
             prior_med.entry(k).or_default().push(s.median());
         }
     }
@@ -564,6 +594,37 @@ pub fn gate(row: &Row, runs: &Path) -> io::Result<Report> {
             let (lo, hi) = med_envelope.expect("history counted above");
             let worse = if up { med < lo } else { med > hi };
             let better = if up { med > hi } else { med < lo };
+            let v = if worse {
+                Verdict::Regressed
+            } else if better {
+                Verdict::Flagged
+            } else {
+                Verdict::Within
+            };
+            (v, Some((lo, hi)))
+        } else if k.3 == "device_bytes_per_byte" && device_bytes_shown(&k, &prior) {
+            // Its parts are judged, each at its own resolution: the total
+            // is shown and judged once, through them.
+            (Verdict::Within, None)
+        } else if judged_by_range(&k, &prior) {
+            // The device's bytes carry the filesystem's own, which move by
+            // whole blocks with when its journal commits: judged at the
+            // resolution the window shows, worse only above the window's
+            // top by more than its range (`judged_by_range`).
+            let v = prior_samples.get(&k).map(Vec::as_slice).unwrap_or(&[]);
+            let lo = v.iter().copied().fold(f64::INFINITY, f64::min);
+            let hi = v.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+            let range = hi - lo;
+            let worse = if up {
+                ci.1 < lo - range
+            } else {
+                ci.0 > hi + range
+            };
+            let better = if up {
+                ci.0 > hi + range
+            } else {
+                ci.1 < lo - range
+            };
             let v = if worse {
                 Verdict::Regressed
             } else if better {
@@ -621,7 +682,7 @@ pub fn gate(row: &Row, runs: &Path) -> io::Result<Report> {
         if f.verdict != Verdict::Regressed
             || is_floor(&f.workload)
             || is_comparator(&f.arm)
-            || !machine_dependent(&f.arm, &f.quantity)
+            || !machine_dependent(&f.quantity)
         {
             continue;
         }
@@ -1053,6 +1114,190 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// The load's device quantities are judged by the window's range, in
+    /// the steps the device counts in: a cell one step past the window's
+    /// top plus its range reads worse and one at that edge reads green,
+    /// with a range of zero as much as one of two steps. Where the window
+    /// holds the split, the parts are judged and the total is shown; where
+    /// it does not, the total is judged by the same rule. Values in
+    /// sixteenths of a sixteenth, so that every sum is exact.
+    #[test]
+    fn device_quantities_are_judged_by_the_windows_range_in_its_steps() {
+        const STEP: f64 = 1.0 / 256.0;
+        let load = |q: &str, samples: Vec<f64>| Measurement {
+            workload: "load".into(),
+            arm: "supdb".into(),
+            guarantee: Guarantee::Durable,
+            size: Some(10_000),
+            quantity: q.into(),
+            unit: "B/B".into(),
+            samples,
+        };
+        let fresh = |r: Row| {
+            let mut r = r;
+            r.measurements.retain(|m| m.workload != "load");
+            r
+        };
+        // A window of six rows, each with these quantities' samples.
+        let window = |qs: &[(&str, Vec<f64>)]| {
+            let dir = fixture_with_control(6);
+            for p in std::fs::read_dir(dir.join("quick")).unwrap() {
+                let p = p.unwrap().path();
+                let mut r = fresh(Row::read(&p).unwrap());
+                for (q, v) in qs {
+                    r.measurements.push(load(q, v.clone()));
+                }
+                std::fs::remove_file(&p).unwrap();
+                r.write(&dir).unwrap();
+            }
+            dir
+        };
+        let new_row = |qs: &[(&str, f64)]| {
+            let mut r = fresh(with_control(
+                row(
+                    "20260201T000000Z",
+                    4,
+                    [100.0, 101.0, 99.5, 100.2, 100.8],
+                    [5.0, 5.1, 5.0, 5.2, 4.9],
+                ),
+                1_000_000.0,
+                9.0e9,
+                3_000_000.0,
+                1.44,
+            ));
+            for (q, v) in qs {
+                r.measurements.push(load(q, vec![*v; 5]));
+            }
+            r
+        };
+        let verdict = |dir: &std::path::Path, r: &Row, q: &str| {
+            gate(r, dir)
+                .unwrap()
+                .findings
+                .into_iter()
+                .find(|f| f.workload == "load" && f.quantity == q)
+                .unwrap_or_else(|| panic!("no finding for {q}"))
+                .verdict
+        };
+        let base = 1.5;
+        // The total alone, its window two steps wide: top 1.5 + 2 steps.
+        let dir = window(&[(
+            "device_bytes_per_byte",
+            vec![base, base + STEP, base, base + 2.0 * STEP, base],
+        )]);
+        let edge = base + 4.0 * STEP;
+        for (v, want) in [
+            (edge, Verdict::Within),
+            (edge + STEP, Verdict::Regressed),
+            (base - 2.0 * STEP, Verdict::Within),
+            (base - 3.0 * STEP, Verdict::Flagged),
+        ] {
+            let r = new_row(&[("device_bytes_per_byte", v)]);
+            assert_eq!(verdict(&dir, &r, "device_bytes_per_byte"), want, "{v}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        // A window that agrees to the byte: a range of zero, strict.
+        let dir = window(&[("device_bytes_per_byte", vec![base; 5])]);
+        for (v, want) in [(base, Verdict::Within), (base + STEP, Verdict::Regressed)] {
+            let r = new_row(&[("device_bytes_per_byte", v)]);
+            assert_eq!(verdict(&dir, &r, "device_bytes_per_byte"), want, "{v}");
+        }
+        // The split new in the row and not in the window: the total is
+        // still judged, the parts have no history.
+        let r = new_row(&[
+            ("device_bytes_per_byte", base + STEP),
+            ("handed_bytes_per_byte", 1.25),
+            ("fs_bytes_per_byte", base + STEP - 1.25),
+        ]);
+        assert_eq!(
+            verdict(&dir, &r, "device_bytes_per_byte"),
+            Verdict::Regressed
+        );
+        assert_eq!(
+            verdict(&dir, &r, "handed_bytes_per_byte"),
+            Verdict::InsufficientHistory(0)
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        // The split in every row of the window: the bytes handed spread a
+        // step, as a racing slot write spreads them, the filesystem's two.
+        let handed = vec![1.25, 1.25 + STEP, 1.25, 1.25, 1.25];
+        let fs = vec![0.25, 0.25 + STEP, 0.25, 0.25 + 2.0 * STEP, 0.25];
+        let device: Vec<f64> = handed.iter().zip(&fs).map(|(h, f)| h + f).collect();
+        let dir = window(&[
+            ("device_bytes_per_byte", device),
+            ("handed_bytes_per_byte", handed),
+            ("fs_bytes_per_byte", fs),
+        ]);
+        let (h_edge, fs_edge) = (1.25 + 2.0 * STEP, 0.25 + 4.0 * STEP);
+        // Both parts at their edges: the total is six steps past the
+        // window's top, past its own edge of four, and is shown, judged
+        // through its parts.
+        let r = new_row(&[
+            ("device_bytes_per_byte", h_edge + fs_edge),
+            ("handed_bytes_per_byte", h_edge),
+            ("fs_bytes_per_byte", fs_edge),
+        ]);
+        assert_eq!(verdict(&dir, &r, "device_bytes_per_byte"), Verdict::Within);
+        assert_eq!(verdict(&dir, &r, "handed_bytes_per_byte"), Verdict::Within);
+        assert_eq!(verdict(&dir, &r, "fs_bytes_per_byte"), Verdict::Within);
+        assert!(!gate(&r, &dir).unwrap().failed());
+        // One step past either part's edge.
+        let r = new_row(&[
+            ("device_bytes_per_byte", h_edge + fs_edge + STEP),
+            ("handed_bytes_per_byte", h_edge),
+            ("fs_bytes_per_byte", fs_edge + STEP),
+        ]);
+        assert_eq!(verdict(&dir, &r, "fs_bytes_per_byte"), Verdict::Regressed);
+        assert_eq!(verdict(&dir, &r, "device_bytes_per_byte"), Verdict::Within);
+        let r = new_row(&[
+            ("device_bytes_per_byte", h_edge + STEP + 0.25),
+            ("handed_bytes_per_byte", h_edge + STEP),
+            ("fs_bytes_per_byte", 0.25),
+        ]);
+        assert_eq!(
+            verdict(&dir, &r, "handed_bytes_per_byte"),
+            Verdict::Regressed
+        );
+        assert!(gate(&r, &dir).unwrap().failed());
+        let _ = std::fs::remove_dir_all(&dir);
+        // The split in half the window's rows: the total is still judged,
+        // and a total past its edge reads worse though its parts do not.
+        let dir = fixture_with_control(6);
+        let mut paths: Vec<_> = std::fs::read_dir(dir.join("quick"))
+            .unwrap()
+            .map(|p| p.unwrap().path())
+            .collect();
+        paths.sort();
+        for (i, p) in paths.iter().enumerate() {
+            let mut r = fresh(Row::read(p).unwrap());
+            r.measurements.push(load(
+                "device_bytes_per_byte",
+                vec![1.5, 1.5 + STEP, 1.5, 1.5, 1.5],
+            ));
+            if i % 2 == 0 {
+                r.measurements.push(load(
+                    "handed_bytes_per_byte",
+                    vec![1.25, 1.25 + STEP, 1.25, 1.25, 1.25],
+                ));
+                r.measurements
+                    .push(load("fs_bytes_per_byte", vec![0.25; 5]));
+            }
+            std::fs::remove_file(p).unwrap();
+            r.write(&dir).unwrap();
+        }
+        let r = new_row(&[
+            ("device_bytes_per_byte", 1.5 + 3.0 * STEP),
+            ("handed_bytes_per_byte", 1.25 + 2.0 * STEP),
+            ("fs_bytes_per_byte", 0.25),
+        ]);
+        assert_eq!(
+            verdict(&dir, &r, "device_bytes_per_byte"),
+            Verdict::Regressed
+        );
+        assert_eq!(verdict(&dir, &r, "handed_bytes_per_byte"), Verdict::Within);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// Every arm the suite runs is on one side of the control or the
     /// other: an arm added without a side would be a control nobody
     /// declared, or an engine nobody judges.
@@ -1122,68 +1367,6 @@ mod tests {
             .find(|f| f.quantity == "bytes_on_disk_per_byte")
             .expect("the ratio is a finding");
         assert_eq!(ratio.verdict, Verdict::Regressed, "{text}");
-    }
-
-    /// The device's bytes of an arm whose ingest a hand-off cuts move with
-    /// the host: a row of `supdb-ingest` whose device bytes sit one run
-    /// write above every prior row's reads no verdict on a host out of
-    /// band, and worse on one in band; the same shift on `supdb`, whose
-    /// writes no timing cuts, reads worse on either.
-    #[test]
-    fn device_bytes_cut_by_a_hand_off_move_with_the_host() {
-        let device = |mut r: Row, v: f64| {
-            for arm in ["supdb", "supdb-ingest", "supdb-heldnoframes"] {
-                r.measurements.push(Measurement {
-                    workload: "load".into(),
-                    arm: arm.into(),
-                    guarantee: Guarantee::Durable,
-                    size: Some(100_000),
-                    quantity: "device_bytes_per_byte".into(),
-                    unit: "B/B".into(),
-                    samples: vec![v; 5],
-                });
-            }
-            r
-        };
-        let dir = fixture_with_control(6);
-        for p in std::fs::read_dir(dir.join("quick")).unwrap() {
-            let p = p.unwrap().path();
-            device(Row::read(&p).unwrap(), 1.3925).write(&dir).unwrap();
-        }
-        let shifted = |wal: f64, scan: f64, mem: f64| {
-            let r = row(
-                "20260201T000000Z",
-                4,
-                [100.0, 101.0, 99.0, 100.5, 100.0],
-                [5.0, 5.2, 4.9, 5.1, 5.0],
-            );
-            // One write of the run file, 124,024 bytes over 100,000
-            // records of 116, above the window's 1.3925.
-            device(with_control(r, wal, scan, mem, 1.44), 1.3925 + 0.0107)
-        };
-        let verdict = |rep: &Report, arm: &str| {
-            rep.findings
-                .iter()
-                .find(|f| f.arm == arm && f.quantity == "device_bytes_per_byte")
-                .expect("the device's bytes are a finding")
-                .verdict
-                .clone()
-        };
-        let out = gate(&shifted(600_000.0, 6.0e9, 1_800_000.0), &dir).unwrap();
-        assert!(!out.host_out_of_band().is_empty(), "{}", out.render());
-        assert_eq!(verdict(&out, "supdb-ingest"), Verdict::NoVerdict);
-        assert_eq!(verdict(&out, "supdb-heldnoframes"), Verdict::NoVerdict);
-        assert_eq!(verdict(&out, "supdb"), Verdict::Regressed);
-        let inband = gate(&shifted(1_000_000.0, 9.0e9, 3_000_000.0), &dir).unwrap();
-        assert!(inband.host_out_of_band().is_empty(), "{}", inband.render());
-        assert_eq!(verdict(&inband, "supdb-ingest"), Verdict::Regressed);
-        assert_eq!(verdict(&inband, "supdb-heldnoframes"), Verdict::Regressed);
-        assert_eq!(verdict(&inband, "supdb"), Verdict::Regressed);
-        assert!(machine_dependent("supdb-ingest", "device_bytes_per_byte"));
-        assert!(!machine_dependent("supdb", "device_bytes_per_byte"));
-        assert!(!machine_dependent("supdb-ingest", "bytes_on_disk_per_byte"));
-        assert!(!machine_dependent("lmdb-nosync", "device_bytes_per_byte"));
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// The control in band is the case the gate exists for.
@@ -1509,7 +1692,7 @@ mod tests {
                 format!("{base}_lag100pct"),
             ] {
                 assert_eq!(higher_is_better(&q), Some(false), "{q}");
-                assert!(machine_dependent("supdb", &q), "{q}");
+                assert!(machine_dependent(&q), "{q}");
                 assert_eq!(crate::run::count_of(&q), Some(base), "{q}");
             }
         }

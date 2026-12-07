@@ -1070,6 +1070,8 @@ fn message(
         "first_read_us" => "first read".to_string(),
         "unrecovered_batches" => "acknowledged batches not recovered".to_string(),
         "device_bytes_per_byte" => "device bytes per byte".to_string(),
+        "handed_bytes_per_byte" => "bytes handed the kernel per byte".to_string(),
+        "fs_bytes_per_byte" => "filesystem's own bytes per byte".to_string(),
         "bytes_on_disk_per_byte" => "bytes on disk per byte".to_string(),
         q => match crate::run::threads_of(q) {
             Some(t) => format!("aggregate throughput on {t} threads"),

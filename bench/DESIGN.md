@@ -443,6 +443,38 @@ its rate by no more than the sitting moved the shuffled load, which no
 sync reaches
 (`bench/CLAUDE.md`, the device bytes that were the process's).
 
+The device's bytes are two things in one count, and the row carries them
+apart: what the process handed the kernel through its write calls across
+the same window (`handed_bytes_per_byte`, `wchar` from `/proc/self/io`,
+read between the two syncs that bound the device's count), and the rest
+(`fs_bytes_per_byte`): the filesystem's own journal and metadata blocks,
+less what the page cache folded, so `lmdb-nosync`, which rewrites pages
+the device writes once, reads a remainder below zero. The bytes handed are
+the store's files and the harness's own writes to the byte, every arm of
+the quick roster, two loads each at ten thousand keys, held to the write
+calls strace counts in the window (`strace -f -y -e
+trace=write,pwrite64,writev,pwritev,pwritev2,syncfs` around `bench run
+--scale quick --top 10000 --reps 1 --arms ARM --passes load`, at the commit
+of this paragraph). FASTER writes its log and index by libaio, which the
+count does not see, so its arm has no split and its total is judged whole
+(`engines::Features::write_calls`). The remainder moves in the device's
+own steps, whole 4 KiB blocks, with when the journal commits: on the hosted
+runners every sample of every supdb arm's load differs from the others by
+whole blocks, a row one to six blocks above a window of three read worse
+than it, and the files' bytes are the same in both loads strace counts. The
+bytes handed agree to the byte between reps for every arm and rung but six
+supdb arms below three hundred thousand keys, which differ by one 91-byte
+write of the store's manifest slot: the store's upkeep thread writes it as
+the load's `sync` ends, and it falls inside the window in some reps and
+after it in others (`bench run --scale quick --reps 3 --passes load`). So
+each of the three is judged at the resolution its window shows: a cell
+reads worse only when it lies above the window's highest sample by more
+than the window's range of samples, which is strict wherever the window
+agrees to the byte (`gate::judged_by_range`). Where every row of the window
+holds the split, the bytes handed and the remainder are judged and the
+total is shown; where it does not, or the arm has no split, the total is
+judged by the same rule.
+
 Bytes on disk per byte stored is
 a state: what the store's files hold once the load is done and before any
 read, every file under the arm's directory at any depth, in allocated
@@ -1108,7 +1140,13 @@ the store's blocks after the load, read while it is open, count the log's
 whole allocation. RocksDB's `bytes_on_disk_per_byte` at three hundred
 thousand keys read 4.36 after the change and 1.03 before, falling toward
 the stored bytes as the store grows past one write buffer, and the first
-Linux row after it is a definition step for that quantity.
+Linux row after it is a definition step for that quantity. The hosted x86
+runners' class had banked no row since: its three rows before it read
+RocksDB at 1.04-1.07, and the three quick rows after it at 130.93 at ten
+thousand keys and 4.36 at three hundred thousand, 151.88 MB at every rung,
+which the base's own binary reads here to the kilobyte (`bench run --scale
+quick --top 300000 --reps 1 --arms rocksdb-tuned --passes load`, at
+`a54478a`: 151,883,776 bytes at each rung).
 
 ## Scale
 
@@ -1653,8 +1691,8 @@ it does.
 
 Either control withholds; neither ever fails. A floor or a comparator below
 its window is the machine, and the run did not choose its machine. What
-keeps its verdict whatever they say is `device_bytes_per_byte` and
-`bytes_on_disk_per_byte`: counts of what the engine wrote and stored,
+keeps its verdict whatever they say is `device_bytes_per_byte`, its two
+parts and `bytes_on_disk_per_byte`: counts of what the engine wrote and stored,
 which came back identical to three decimals across hosts that moved every
 rate by half, and the device's count repeats between reps to a fortieth
 at the smallest rung and to three places at the quick scale's top.
