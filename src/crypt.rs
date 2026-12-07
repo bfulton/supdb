@@ -711,6 +711,178 @@ where
     encrypt_with_id(src, out, aead, opts, id, context)
 }
 
+/// Random bytes from the kernel's generator without a system call: the
+/// vDSO's `getrandom` (Linux 6.11 on), which generates in user space from a
+/// state the kernel throws away whenever its generator moves on -- at a
+/// fork, and where a virtual machine is copied (vmgenid) -- so that two
+/// copies of a process draw apart. For what draws at a rate a system call
+/// would show in: a log record's nonce under a cipher (`db::vault`).
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+pub(crate) mod vdso {
+    use std::sync::OnceLock;
+
+    type Vgetrandom = unsafe extern "C" fn(*mut u8, usize, u32, *mut u8, usize) -> isize;
+
+    /// `struct vgetrandom_opaque_params` (include/uapi/linux/random.h).
+    #[repr(C)]
+    #[derive(Default)]
+    struct Params {
+        size_of_opaque_state: u32,
+        mmap_prot: u32,
+        mmap_flags: u32,
+        reserved: [u32; 13],
+    }
+
+    struct Found {
+        f: Vgetrandom,
+        size: usize,
+        prot: i32,
+        flags: i32,
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    const NAME: &[u8] = b"__vdso_getrandom";
+    #[cfg(target_arch = "aarch64")]
+    const NAME: &[u8] = b"__kernel_getrandom";
+
+    fn found() -> Option<&'static Found> {
+        static F: OnceLock<Option<Found>> = OnceLock::new();
+        F.get_or_init(find).as_ref()
+    }
+
+    /// Whether the vDSO gives `getrandom` here.
+    pub(crate) fn present() -> bool {
+        found().is_some()
+    }
+
+    fn find() -> Option<Found> {
+        // SAFETY: a read of the process's auxiliary vector.
+        let base = unsafe { libc::getauxval(libc::AT_SYSINFO_EHDR) } as usize;
+        if base == 0 {
+            return None;
+        }
+        let at = lookup(base, NAME)?;
+        // SAFETY: the vDSO's `getrandom`, found by its name in the image the
+        // kernel mapped, and called as the kernel documents it.
+        let f: Vgetrandom = unsafe { std::mem::transmute::<usize, Vgetrandom>(at) };
+        let mut p = Params::default();
+        // SAFETY: the call that answers the state's parameters: no buffer,
+        // and a length of all ones with the parameters' place.
+        let r = unsafe {
+            f(
+                std::ptr::null_mut(),
+                0,
+                0,
+                (&mut p as *mut Params).cast(),
+                usize::MAX,
+            )
+        };
+        if r != 0 || p.size_of_opaque_state == 0 {
+            return None;
+        }
+        Some(Found {
+            f,
+            size: p.size_of_opaque_state as usize,
+            prot: p.mmap_prot as i32,
+            flags: p.mmap_flags as i32,
+        })
+    }
+
+    /// The address of the vDSO's dynamic symbol `name`, by the image's
+    /// section headers, which the kernel maps with it.
+    fn lookup(base: usize, name: &[u8]) -> Option<usize> {
+        // SAFETY: reads within the vDSO's image, whose header says where
+        // its tables are; every offset below is the image's own.
+        unsafe {
+            let at = |off: usize| base + off;
+            let u16_at = |off: usize| std::ptr::read_unaligned(at(off) as *const u16);
+            let u32_at = |off: usize| std::ptr::read_unaligned(at(off) as *const u32);
+            let u64_at = |off: usize| std::ptr::read_unaligned(at(off) as *const u64) as usize;
+            if std::slice::from_raw_parts(base as *const u8, 5) != b"\x7fELF\x02" {
+                return None;
+            }
+            let (phoff, shoff) = (u64_at(0x20), u64_at(0x28));
+            let (phentsize, phnum) = (u16_at(0x36) as usize, u16_at(0x38) as usize);
+            let (shentsize, shnum) = (u16_at(0x3a) as usize, u16_at(0x3c) as usize);
+            // The image's first loaded segment says where its addresses
+            // begin.
+            let bias = (0..phnum)
+                .map(|i| phoff + i * phentsize)
+                .find(|&ph| u32_at(ph) == 1)
+                .map(|ph| base + u64_at(ph + 8) - u64_at(ph + 0x10))?;
+            let sh = |i: usize| shoff + i * shentsize;
+            let dynsym = (0..shnum).find(|&i| u32_at(sh(i) + 4) == 11)?;
+            let (symoff, symsize, entsize) = (
+                u64_at(sh(dynsym) + 0x18),
+                u64_at(sh(dynsym) + 0x20),
+                u64_at(sh(dynsym) + 0x38),
+            );
+            let strtab = u32_at(sh(dynsym) + 0x28) as usize;
+            if entsize == 0 || strtab >= shnum {
+                return None;
+            }
+            let stroff = u64_at(sh(strtab) + 0x18);
+            for s in (0..symsize / entsize).map(|i| symoff + i * entsize) {
+                let value = u64_at(s + 8);
+                if value == 0 {
+                    continue;
+                }
+                let n = std::ffi::CStr::from_ptr(
+                    at(stroff + u32_at(s) as usize) as *const libc::c_char
+                );
+                if n.to_bytes() == name {
+                    return Some(bias + value);
+                }
+            }
+            None
+        }
+    }
+
+    /// A state of the vDSO's generator, one thread's at a time.
+    pub(crate) struct State {
+        at: *mut u8,
+        len: usize,
+    }
+
+    // SAFETY: the state is a mapping this owns, used through `&mut`.
+    unsafe impl Send for State {}
+
+    impl State {
+        /// A state of the generator's, where the vDSO has one.
+        pub(crate) fn new() -> Option<State> {
+            let f = found()?;
+            let page = crate::bytes::os_page_size().max(4096);
+            let len = f.size.div_ceil(page) * page;
+            // SAFETY: a new anonymous mapping as the vDSO asks for its
+            // state, at an address the kernel chooses.
+            let p = unsafe { libc::mmap(std::ptr::null_mut(), len, f.prot, f.flags, -1, 0) };
+            if p == libc::MAP_FAILED {
+                return None;
+            }
+            Some(State { at: p.cast(), len })
+        }
+
+        /// `buf` filled; false where the generator would not.
+        pub(crate) fn fill(&mut self, buf: &mut [u8]) -> bool {
+            let Some(f) = found() else { return false };
+            // SAFETY: the vDSO's call over a buffer this borrows and the
+            // state this owns, of the size the vDSO asked for.
+            let r = unsafe { (f.f)(buf.as_mut_ptr(), buf.len(), 0, self.at, f.size) };
+            r == buf.len() as isize
+        }
+    }
+
+    impl Drop for State {
+        fn drop(&mut self) {
+            // SAFETY: the mapping `new` made, used by nothing after.
+            unsafe { libc::munmap(self.at.cast(), self.len) };
+        }
+    }
+}
+
 /// Bytes from the operating system's generator: `getrandom` on Linux, which
 /// waits until the pool is seeded, and `/dev/urandom` elsewhere. The one
 /// source of every id, key and nonce prefix the crate draws.

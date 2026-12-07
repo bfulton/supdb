@@ -453,12 +453,16 @@ What is not detected:
 - with a mark, a store run on from an earlier copy of itself while it was
   opened without the mark: two histories of one store, either of which
   can stand past the mark;
-- on a platform whose hypervisor maps no clock page (`/dev/vmclock0`), a
-  copy of a running process resumed twice from one snapshot can seal
-  under a nonce the other copy used, under the key of the log file live
-  at the snapshot and no other key; where the kernel does not reseed its
-  generator at such a resume (vmgenid) either, the salts and keys the two
-  copies draw next can repeat too.
+- a copy of a running process resumed twice from one snapshot of a
+  virtual machine: on Linux 6.11 and later, whose vDSO gives each log
+  record's nonce eight bytes of the kernel's generator, two copies repeat
+  a nonce only where those bytes agree too, and in the moment before the
+  kernel handles the hypervisor's word of the copy (vmgenid), which a
+  hypervisor that maps its clock page (`/dev/vmclock0`) closes. On an
+  older kernel with no clock page, the two copies can seal under each
+  other's nonces under the key of the log file live at the snapshot and
+  under no other key; and where the hypervisor gives no word of the copy
+  at all, the salts and keys the two copies draw next can repeat too.
 
 A store made by v0.1.0 opens, and its marker is written anew at that open,
 after which v0.1.0 refuses it by the marker's version. A build refuses a

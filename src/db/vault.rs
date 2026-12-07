@@ -108,22 +108,26 @@
 //! a nonce is the envelope's chunk index behind eight bytes drawn from the
 //! envelope's id, drawn where the envelope is written, so a file sealed
 //! twice -- a form file written again -- is under nonces of its own; and
-//! the log's record count behind eight random bytes drawn at each begin
-//! and resume of the file (`Nonces`), the one count kept, since a draw
-//! from the operating system at every commit would show in it.
+//! for the log, the one place a count is kept, a record's count behind
+//! eight bytes drawn for that record from the kernel's generator in the
+//! vDSO, without a system call, where the kernel gives one (Linux 6.11
+//! on), and behind eight bytes drawn at each begin and resume of the file
+//! where it does not (`Nonces`).
 //!
-//! A child of a `fork` draws its own prefix before it seals anything. A
-//! copy of the process it cannot see -- a virtual machine's snapshot
-//! resumed twice, a process restored from a checkpoint -- draws again
-//! where the platform says so: the hypervisor's clock page
-//! (`/dev/vmclock0`, Linux 6.13 on) moves its disruption marker before a
-//! restored copy runs, and the next record of the log draws a prefix from
-//! the kernel's generator, which the kernel reseeds at the same event
-//! (vmgenid). Where the platform has no clock page, two copies resumed
-//! from one snapshot go on from one count under the key of the log file
+//! A child of a `fork` draws apart from its parent before it seals
+//! anything. A copy of the process it cannot see -- a virtual machine's
+//! snapshot resumed twice -- draws apart where the platform lets it: the
+//! vDSO's generator is thrown away once the kernel's has moved on, which
+//! it does where the hypervisor says the machine was copied (vmgenid), so
+//! two copies repeat a log nonce only where sixty-four random bits agree
+//! as well; and where the hypervisor maps its clock page (`/dev/vmclock0`,
+//! Linux 6.13 on), whose disruption marker it moves before a restored copy
+//! runs, the next record draws again before the kernel has handled the
+//! resume. On a kernel without the vDSO's generator and with no clock
+//! page, two copies go on from one count under the key of the log file
 //! that was live, and seal under each other's nonces there and under no
-//! other key; where it does not reseed its generator either, the salts,
-//! ids and keys the two copies draw next can repeat as well.
+//! other key; where the kernel does not reseed at the resume either, the
+//! salts, ids and keys the two copies draw next can repeat as well.
 //!
 //! # What an attacker who can write the directory can and cannot do
 //!
@@ -619,6 +623,13 @@ struct Nonces {
     forks: u64,
     /// The platform's generation when the prefix was drawn.
     generation: u64,
+    /// The vDSO's generator, where the kernel gives one: each nonce's eight
+    /// bytes drawn from it, as cheaply as a call (`crypt::vdso`).
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    fast: Option<crypt::vdso::State>,
 }
 
 /// The platform's word that the machine was copied or moved: the
@@ -641,6 +652,22 @@ fn vmclock_marker(p: usize) -> u64 {
     u64::from_le(unsafe {
         (*((p + VMCLOCK_DISRUPTION) as *const AtomicU64)).load(Ordering::Acquire)
     })
+}
+
+/// Whether a test asks for the counted nonces alone, the vDSO's generator
+/// set aside: what a platform without it runs.
+#[cfg(test)]
+static COUNTED_ONLY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(test)]
+fn counted_only() -> bool {
+    COUNTED_ONLY.load(Ordering::Relaxed)
+}
+
+#[cfg(not(test))]
+#[inline(always)]
+fn counted_only() -> bool {
+    false
 }
 
 /// What a test moves in the platform's place: the copies of a process a
@@ -742,6 +769,15 @@ impl Nonces {
             next: 0,
             forks,
             generation,
+            #[cfg(all(
+                target_os = "linux",
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            ))]
+            fast: if counted_only() {
+                None
+            } else {
+                crypt::vdso::State::new()
+            },
         })
     }
 
@@ -753,6 +789,21 @@ impl Nonces {
             self.next = 0;
             self.forks = forks;
             self.generation = generation;
+        }
+        // Each nonce's eight bytes drawn afresh where the vDSO gives the
+        // kernel's generator: a copy of the process the process cannot see
+        // draws apart from the original once the kernel's generator has
+        // moved on, which it does at the copy's resume, and two copies
+        // repeat a nonce only where sixty-four random bits agree too. The
+        // count behind them still keeps one history's nonces apart.
+        #[cfg(all(
+            target_os = "linux",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        ))]
+        if let Some(f) = &mut self.fast {
+            if !f.fill(&mut self.prefix) {
+                random(&mut self.prefix)?;
+            }
         }
         let mut n = [0u8; NONCE];
         n[..8].copy_from_slice(&self.prefix);
@@ -4124,13 +4175,21 @@ impl LogCipher {
                 nonces.push((prefix, count(last)));
             }
         }
-        for (prefix, after) in nonces {
+        for (i, (prefix, after)) in nonces.into_iter().enumerate() {
             if prefix.iter().all(|&b| b == 0) {
                 continue;
             }
+            // The record after the failed one is the next of the open that
+            // wrote it: under its prefix and a count past it where an open
+            // draws one prefix; where it draws eight bytes a nonce from the
+            // kernel's generator (`Nonces`), the count alone says it, the
+            // failed record's next, or past the last that opened, the one
+            // after the failed record's.
+            let next = after.wrapping_add(1 + i as u32);
             let mut q = p + 1;
             while q + RECORD_HEAD + TAG <= file.len() {
-                if &file[q + 4..q + 12] == prefix && count(q) > after {
+                let c = count(q);
+                if (&file[q + 4..q + 12] == prefix && c > after) || c == next {
                     if let Some(e) = record_end(&flat, q) {
                         spend(e - q)?;
                         if self.open_record(&flat, q, plain).is_some() {
@@ -7573,7 +7632,9 @@ pub(crate) mod tests {
         let mut n = Nonces::new().unwrap();
         let (a, b) = (n.take().unwrap(), n.take().unwrap());
         assert_ne!(a, b);
-        assert_eq!(a[..8], b[..8]);
+        // One open's prefix, or, where the vDSO gives the kernel's
+        // generator, one of each nonce's own.
+        assert_eq!(a[..8] == b[..8], !crypt::vdso::present());
         n.next = u32::MAX;
         let last = n.take().unwrap();
         let after = n.take().unwrap();
@@ -7649,7 +7710,14 @@ pub(crate) mod tests {
     fn a_state_resumed_twice_seals_under_nonces_of_its_own() {
         let real = dir("resume");
         let held = Vault::create(&real, &cipher(1)).unwrap();
-        let (mut log, _) = held.vault().log_begin(3, 5, 4, [0; TAG]).unwrap();
+        // The counted nonces of a platform whose kernel gives no generator
+        // in the vDSO: the vDSO's state is wiped at a copy the kernel makes,
+        // which a snapshot's copy is not, so a copy made here stands for a
+        // snapshot only where the count is all there is.
+        COUNTED_ONLY.store(true, Ordering::Relaxed);
+        let made = held.vault().log_begin(3, 5, 4, [0; TAG]);
+        COUNTED_ONLY.store(false, Ordering::Relaxed);
+        let (mut log, _) = made.unwrap();
         let mut out = Vec::with_capacity(1 << 12);
         log.seal_into(0, b"before the snapshot", &mut out).unwrap();
         // One copy of the process: in it the generation moved or not, one
@@ -7770,6 +7838,37 @@ pub(crate) mod tests {
             v.unseal_store(b"slot", &slot).unwrap().unwrap().0,
             b"a slot's bytes"
         );
+        drop(held);
+        let _ = std::fs::remove_dir_all(&real);
+    }
+
+    /// Where the kernel gives its generator in the vDSO, each log record's
+    /// nonce draws its eight bytes from it afresh, the count behind them
+    /// going on: two records of one open share no prefix, and their counts
+    /// follow each other. Where it does not (a kernel before 6.11), the
+    /// prefix is the open's and the count alone moves.
+    #[cfg(all(
+        not(supdb_emulated),
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    #[test]
+    fn a_log_record_draws_its_nonce_from_the_vdso_where_the_kernel_gives_one() {
+        let fast = crypt::vdso::present();
+        eprintln!("the vDSO gives getrandom: {fast}");
+        let real = dir("vdso");
+        let held = Vault::create(&real, &cipher(1)).unwrap();
+        let (mut log, _) = held.vault().log_begin(3, 5, 4, [0; TAG]).unwrap();
+        let mut out = Vec::new();
+        let mut nonces = Vec::new();
+        for i in 0..4u64 {
+            log.seal_into(i * 64, b"a record", &mut out).unwrap();
+            nonces.push(<[u8; NONCE]>::try_from(&out[4..4 + NONCE]).unwrap());
+        }
+        for w in nonces.windows(2) {
+            assert_eq!(w[0][..8] == w[1][..8], !fast, "a record's prefix");
+            let c = |n: &[u8; NONCE]| u32::from_le_bytes(n[8..].try_into().unwrap());
+            assert_eq!(c(&w[1]), c(&w[0]) + 1, "the count goes on");
+        }
         drop(held);
         let _ = std::fs::remove_dir_all(&real);
     }
