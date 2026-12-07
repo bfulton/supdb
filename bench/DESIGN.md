@@ -465,16 +465,17 @@ in hex, so a store whose neighbouring keys agree past forty bytes or so
 makes names longer than the 200 bytes the engine hands a directory as they
 are, and the door gives such a file a short name of its own
 (`vault::fitted`). From the first such name in a process, every call
-through the door, for every store of it, leaves its one load for a look at
-the path: with no store under a cipher or in one file open, a compare of
-the path's length, and a look at the name only where the whole path is
-longer than a name may be. Counted on the writer's thread over the suite's
-round of 300,000 operations on sixteen-byte keys, with a store of the long
-keys opened beside it first, the door's look is 150 instructions over the
-round, where taking every path apart into its directory and its name was
-426 (`sh scripts/cost.sh a54478a work_beside`, the head at this paragraph's
-commit). What it buys: names of any length a fence can make, in a
-directory that takes 255 bytes.
+through the door, for every store of it, adds a compare of the path's
+length to its one load, and looks at the name only where the whole path is
+longer than a name may be; where no store under a cipher or in one file is
+open, every lookup of one is still answered on the load. Counted on the
+writer's thread over the suite's round of 300,000 operations on
+sixteen-byte keys, with a store of the long keys opened beside it first,
+the door's look out of its line is no instruction over the round, where
+taking every path apart into its directory and its name was 426, and the
+lookups' 282 are 88 (`sh scripts/cost.sh a54478a work_beside`, at the
+commit of this paragraph). What it buys: names of any length a fence can
+make, in a directory that takes 255 bytes.
 
 The log's page headers are a price supdb pays at every commit and every
 replayed record. Every 4 KB page of a log file begins with sixteen bytes

@@ -21011,6 +21011,10 @@ fn manifest_encode_body(
     body.extend_from_slice(&covered_seq.to_le_bytes());
     body.extend_from_slice(&(names.len() as u32).to_le_bytes());
     if v4 {
+        // A partition's fields and the few bytes its fences do not share
+        // with the fences before them: once, where the body grew a step at
+        // a time.
+        body.reserve(names.len() * 40 + 32);
         manifest_names_v4(&mut body, names, pending);
     } else {
         for n in names {
@@ -21070,11 +21074,16 @@ fn fenced_fields(name: &str) -> Option<(u8, u64, u64, &str, Option<&str>)> {
     }
     // A number as `{:0w}` writes it: digits alone, `w` of them at least,
     // and no zero ahead of a longer one.
+    // Read in one pass.
     let number = |t: &str, w: usize| -> Option<u64> {
-        let ok = t.len() >= w
-            && t.bytes().all(|b| b.is_ascii_digit())
-            && (t.len() == w || !t.starts_with('0'));
-        ok.then(|| t.parse().ok()).flatten()
+        if t.len() < w || (t.len() > w && t.starts_with('0')) {
+            return None;
+        }
+        t.bytes().try_fold(0u64, |v, b| {
+            b.is_ascii_digit()
+                .then(|| v.checked_mul(10)?.checked_add(u64::from(b - b'0')))
+                .flatten()
+        })
     };
     let (id, seq) = (number(id, 8)?, number(seq, 16)?);
     Some((kind, id, seq, lo, (!hi.is_empty()).then_some(hi)))
