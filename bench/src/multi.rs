@@ -22,7 +22,9 @@
 
 use crate::engines::{Batch, Engine};
 use crate::hist::Hist;
-use crate::workload::{mix64, KeyDist, KeyGen, KeyMap, KeyShape, Payload, Permutation, Rng};
+use crate::workload::{
+    mix64, KeyDist, KeyGen, KeyMap, KeyShape, Payload, Permutation, Rng, KEY_MAX,
+};
 use std::time::Instant;
 
 /// The workload of keys of several values, in every row.
@@ -151,20 +153,26 @@ pub struct Multi {
     pub read_p99_us: f64,
 }
 
-/// A key's sixteen bytes, and for an engine of one value a key the
-/// round's four bytes after them.
-fn key_of(km: &KeyMap, k: u64, r: Option<u32>, buf: &mut [u8; 20]) -> usize {
-    let mut kb = [0u8; 16];
-    km.key_into(k, &mut kb);
-    buf[..16].copy_from_slice(&kb);
+/// A key's bytes at its shape's width, and for an engine of one value a key
+/// the round's four bytes after them: the length written into `buf`.
+fn key_of(km: &KeyMap, k: u64, r: Option<u32>, buf: &mut [u8; COMPOSITE_MAX]) -> usize {
+    let w = km.width();
+    match w {
+        16 => km.key_into::<16>(k, buf.first_chunk_mut().expect("sixteen bytes")),
+        KEY_MAX => km.key_into::<KEY_MAX>(k, buf.first_chunk_mut().expect("the long keys")),
+        w => unreachable!("no key shape is {w} bytes"),
+    }
     match r {
         Some(r) => {
-            buf[16..].copy_from_slice(&r.to_be_bytes());
-            20
+            buf[w..w + 4].copy_from_slice(&r.to_be_bytes());
+            w + 4
         }
-        None => 16,
+        None => w,
     }
 }
+
+/// The longest key `key_of` writes: the long keys and a round.
+const COMPOSITE_MAX: usize = KEY_MAX + 4;
 
 /// Run `shape` over a fresh store `e` of `size` values: the appends in
 /// rounds, then `reads` point reads of a key's every value, each read's
@@ -187,7 +195,7 @@ pub fn run(
     let payload = Payload::new(shape.longest(), compress, shape.salt);
     let mut vrng = Rng::new(shape.salt ^ 0xA11);
     let mut buf = Batch::with_capacity(batch, shape.longest());
-    let mut kb = [0u8; 20];
+    let mut kb = [0u8; COMPOSITE_MAX];
     let mut values = 0u64;
     let t = Instant::now();
     for r in 0..shape.most() {

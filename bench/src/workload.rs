@@ -312,7 +312,7 @@ impl KeyShape {
     }
 
     /// The bytes of a key of this shape.
-    pub fn len(self) -> usize {
+    pub fn key_len(self) -> usize {
         match self {
             KeyShape::Numbered | KeyShape::Ids => 16,
             KeyShape::Long => KEY_MAX,

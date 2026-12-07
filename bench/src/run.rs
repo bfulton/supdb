@@ -2059,7 +2059,7 @@ pub fn run(
         // 994 GB used, and a rung that dies on ENOSPC costs every hour it
         // had already spent. A rung the ledger holds whole runs nothing
         // and is not refused.
-        let need = size * (plan.keys.len() + plan.value_size) as u64 * 3;
+        let need = size * (plan.keys.key_len() + plan.value_size) as u64 * 3;
         if todo.iter().any(|(sz, _, _)| *sz == size) {
             if let Some(free) = free_bytes(root) {
                 if free < need {
@@ -2345,8 +2345,47 @@ fn row_of(
         value_size: plan.value_size,
         compress: plan.compress,
         build: build().to_string(),
-        left_out: crate::engines::left_out(plan.keys.key_len()),
+        left_out: left_out(plan),
     }
+}
+
+/// The arms a plan's row runs without, in whole or in a workload, each
+/// with why: an arm of the roster that cannot take the row's records
+/// (`engines::left_out`), and an arm of the plan that cannot take the
+/// composite keys of `multi` and the held-out workload, the key and its
+/// round (`multi::run`), where the plan runs them. What the row and the
+/// run's header carry, by one function.
+pub fn left_out(plan: &Plan) -> Vec<(String, String)> {
+    let key = plan.keys.key_len();
+    let mut out = engines::left_out(key, plan.value_size);
+    for (on, workload, shape) in [
+        (
+            plan.passes.multi,
+            MULTI_WORKLOAD,
+            multi::multi(plan.value_size),
+        ),
+        (plan.passes.heldout, HELDOUT_WORKLOAD, multi::HELDOUT),
+    ] {
+        if !on {
+            continue;
+        }
+        let value = shape.mean_size() as usize;
+        for arm in &plan.arms {
+            if !engines::takes_record(arm, key, plan.value_size) {
+                continue;
+            }
+            if !engines::takes_record(arm, key + 4, value) && !engines::write_once(arm) {
+                out.push((
+                    arm.clone(),
+                    format!(
+                        "the {workload} workload: {}",
+                        engines::why_not(key + 4, value)
+                    ),
+                ));
+            }
+        }
+    }
+    out
 }
 
 /// A rate's NaN across the process boundary a pass crosses as JSON
@@ -3369,6 +3408,20 @@ fn beside_rewrite(
     plan: &Plan,
     payload: &Payload,
 ) -> Result<Beside, String> {
+    by_width!(
+        plan.keys.key_len(),
+        beside_rewrite_w::<N>(e, arm, size, plan, payload)
+    )
+}
+
+/// `beside_rewrite` at the keys' width, chosen once (`by_width`).
+fn beside_rewrite_w<const N: usize>(
+    e: &mut dyn Engine,
+    arm: &str,
+    size: u64,
+    plan: &Plan,
+    payload: &Payload,
+) -> Result<Beside, String> {
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use std::sync::Arc;
     let km = plan.keymap(size);
@@ -3383,7 +3436,7 @@ fn beside_rewrite(
             .spawn(move || -> Result<(Hist, u64, f64), String> {
                 let mut r = opener()?;
                 let mut g = KeyGen::new(KeyDist::Uniform, size, BESIDE_READ_SEED);
-                let mut kb = [0u8; KEY_SIZE];
+                let mut kb = [0u8; N];
                 let mut h = Hist::new();
                 let (mut seen, mut n) = (0u64, 0u64);
                 let t = Instant::now();
@@ -3420,7 +3473,7 @@ fn beside_rewrite(
     let mut g = KeyGen::new(KeyDist::Uniform, size, BESIDE_WRITE_SEED);
     let mut vrng = Rng::new(BESIDE_VALUE_SEED);
     let mut buf = Batch::with_capacity(plan.batch, payload.value_size());
-    let mut kb = [0u8; KEY_SIZE];
+    let mut kb = [0u8; N];
     let mut ch = Hist::new();
     phase_mark(arm, BESIDE_WORKLOAD, "start");
     let t = Instant::now();
@@ -3792,7 +3845,7 @@ fn one_pass(
     let can_reopen = e.features().reopen_for_write;
     let (load_s, wrote, load_commit_p99_us) =
         ordered_load(e.as_mut(), arm, size, plan, payload, &mut counting)?;
-    let stored = size as f64 * (plan.keys.len() + plan.value_size) as f64;
+    let stored = size as f64 * (plan.keys.key_len() + plan.value_size) as f64;
     // Read here so that this and the device bytes describe one moment: what
     // the engine wrote to get there, and what it occupies having got there.
     // Neither follows from the other -- ordered ingest cut supdb's device
@@ -4292,7 +4345,7 @@ fn one_pass(
         // none of those (`engines::takes_record`).
         if !on
             || engines::write_once(arm)
-            || !engines::takes_record(arm, KEY_SIZE + 4, shape.mean_size() as usize)
+            || !engines::takes_record(arm, plan.keys.key_len() + 4, shape.mean_size() as usize)
         {
             continue;
         }
@@ -7472,7 +7525,7 @@ pub fn cold_reads(
     km: &KeyMap,
     plan: &Plan,
     before: &mut dyn FnMut(ColdStep),
-) -> Result<ColdReads, String> {
+) -> Result<ColdCell, String> {
     by_width!(
         km.width(),
         cold_reads_w::<N>(e, arm, size, km, plan, before)

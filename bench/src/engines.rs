@@ -8048,9 +8048,12 @@ const FASTER_VALUE: usize = 100;
 
 /// Whether `arm` takes records of `key` and `value` bytes: every arm but
 /// FASTER's, whose binding is built for the suite's 16-byte keys and
-/// 100-byte values alone. A pass of other records leaves FASTER out
-/// (`multi`), and a row of other values leaves it out of the default
-/// roster and refuses it where named (`bench run --value-size`).
+/// 100-byte values alone (`faster_get`). A pass of other records leaves
+/// FASTER out (`multi`), a row of other keys or values leaves it out of the
+/// default roster, and a run that names it with them is refused before
+/// anything is measured (`bench run --keys`, `--value-size`); the row and
+/// the run's header say which arm went and why (`left_out`). A cell an arm
+/// cannot have is no sample.
 pub fn takes_record(arm: &str, key: usize, value: usize) -> bool {
     arm != "faster" || (key == crate::run::KEY_SIZE && value == FASTER_VALUE)
 }
@@ -8994,27 +8997,24 @@ pub fn reopen(arm: &str, dir: &Path, map_gb: usize) -> Res<Box<dyn Engine>> {
     open(arm, dir, map_gb)
 }
 
-/// Whether `arm` takes keys of `len` bytes: FASTER's takes the sixteen of
-/// the numbered keys and the ids alone (`faster_get`), so a row of longer
-/// keys runs without it, and a run that names it with them is refused
-/// before anything is measured. A cell an arm cannot have is no sample.
-pub fn takes_key_len(arm: &str, len: usize) -> bool {
-    arm != "faster" || len == 16
+/// The roster's arms a row of keys of `key` bytes and values of `value`
+/// runs without, each with why (`takes_record`): what a row of such
+/// records and the run's header say, so that a reader of either sees why
+/// a column is missing.
+pub fn left_out(key: usize, value: usize) -> Vec<(String, String)> {
+    ARMS.iter()
+        .filter(|a| !takes_record(a, key, value))
+        .map(|a| (a.to_string(), why_not(key, value)))
+        .collect()
 }
 
-/// The roster's arms a row of keys of `len` bytes runs without, each with
-/// why (`takes_key_len`): what a row of such keys and the run's header say,
-/// so that a reader of either sees why a column is missing.
-pub fn left_out(len: usize) -> Vec<(String, String)> {
-    ARMS.iter()
-        .filter(|a| !takes_key_len(a, len))
-        .map(|a| {
-            (
-                a.to_string(),
-                format!("its binding takes sixteen-byte keys, and these are {len}"),
-            )
-        })
-        .collect()
+/// Why FASTER's arm, the one `takes_record` leaves out, cannot take a
+/// record of `key` and `value` bytes.
+pub fn why_not(key: usize, value: usize) -> String {
+    format!(
+        "its binding takes {}-byte keys and {FASTER_VALUE}-byte values, and these are {key} and {value}",
+        crate::run::KEY_SIZE
+    )
 }
 
 pub fn open(arm: &str, dir: &Path, map_gb: usize) -> Res<Box<dyn Engine>> {
@@ -11404,28 +11404,38 @@ mod tests {
         );
     }
 
-    /// FASTER's arm takes sixteen-byte keys alone: a roster over the long
-    /// keys leaves it out and nothing else, and the keys of sixteen bytes
-    /// leave the roster whole.
+    /// FASTER's arm takes the suite's record alone: a roster over the long
+    /// keys or over values of another length leaves it out and nothing
+    /// else, says so with why, and the suite's records leave the roster
+    /// whole.
     #[test]
-    fn only_fasters_arm_refuses_the_long_keys() {
+    fn only_fasters_arm_refuses_the_long_keys_and_other_values() {
         use crate::workload::KeyShape;
         for shape in [KeyShape::Numbered, KeyShape::Ids] {
-            assert!(ARMS.iter().all(|a| takes_key_len(a, shape.key_len())));
+            assert!(ARMS.iter().all(|a| takes_record(a, shape.key_len(), 100)));
+            assert!(left_out(shape.key_len(), 100).is_empty());
         }
-        let refused: Vec<&str> = ARMS
-            .iter()
-            .copied()
-            .filter(|a| !takes_key_len(a, KeyShape::Long.key_len()))
-            .collect();
-        assert!(refused.iter().all(|a| *a == "faster"), "{refused:?}");
-        let said: Vec<String> = left_out(KeyShape::Long.key_len())
-            .into_iter()
-            .map(|(a, _)| a)
-            .collect();
-        assert_eq!(said, refused, "the row says what the roster left out");
-        assert!(left_out(16).is_empty());
-        assert!(!takes_key_len("faster", KeyShape::Long.key_len()));
+        for (key, value) in [(KeyShape::Long.key_len(), 100), (16, 1024)] {
+            let refused: Vec<&str> = ARMS
+                .iter()
+                .copied()
+                .filter(|a| !takes_record(a, key, value))
+                .collect();
+            assert!(refused.iter().all(|a| *a == "faster"), "{refused:?}");
+            let said = left_out(key, value);
+            assert_eq!(
+                said.iter().map(|(a, _)| a.as_str()).collect::<Vec<_>>(),
+                refused,
+                "the row says what the roster left out"
+            );
+            for (_, why) in &said {
+                assert!(
+                    why.contains(&format!("these are {key} and {value}")),
+                    "{why}"
+                );
+            }
+        }
+        assert!(!takes_record("faster", KeyShape::Long.key_len(), 100));
     }
 
     /// `supdb-nocacheordread` is the nocache policy with `ordread` alone

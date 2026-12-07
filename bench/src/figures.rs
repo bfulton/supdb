@@ -1499,6 +1499,7 @@ mod tests {
                 value_size: crate::run::VALUE_SIZE,
                 compress,
                 build: String::new(),
+                left_out: Vec::new(),
                 measurements: vec![m("supdb", reads), m("lmdb-nordahead", reads / 2.0)],
             }
         };

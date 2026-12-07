@@ -466,12 +466,12 @@ fn cmd_ab(a: Args) -> i32 {
     }
     if let Some(arm) = [&a0, &b0]
         .into_iter()
-        .find(|a| !engines::takes_key_len(a, plan.keys.key_len()))
+        .find(|a| !engines::takes_record(a, plan.keys.key_len(), plan.value_size))
     {
         eprintln!(
-            "bench ab: {arm} takes sixteen-byte keys, and the {} keys are {} bytes",
+            "bench ab: {arm} cannot take the {} keys: {}",
             plan.keys.name(),
-            plan.keys.key_len()
+            engines::why_not(plan.keys.key_len(), plan.value_size)
         );
         return 2;
     }
@@ -859,7 +859,7 @@ fn cmd_run(a: Args) -> i32 {
         // of that shape is a series of its own, without it.
         None => engines::ARMS
             .iter()
-            .filter(|a| engines::takes_key_len(a, keys.key_len()))
+            .filter(|a| engines::takes_record(a, keys.key_len(), run::VALUE_SIZE))
             .map(|s| s.to_string())
             .collect(),
     };
@@ -869,12 +869,12 @@ fn cmd_run(a: Args) -> i32 {
     }
     if let Some(a) = arms
         .iter()
-        .find(|a| !engines::takes_key_len(a, keys.key_len()))
+        .find(|a| !engines::takes_record(a, keys.key_len(), run::VALUE_SIZE))
     {
         eprintln!(
-            "bench run: {a} takes sixteen-byte keys, and the {} keys are {} bytes",
+            "bench run: {a} cannot take the {} keys: {}",
             keys.name(),
-            keys.key_len()
+            engines::why_not(keys.key_len(), run::VALUE_SIZE)
         );
         return 2;
     }
@@ -1005,7 +1005,7 @@ fn cmd_run(a: Args) -> i32 {
             if let Some(arm) = plan
                 .arms
                 .iter()
-                .find(|arm| !engines::takes_record(arm, run::KEY_SIZE, plan.value_size))
+                .find(|arm| !engines::takes_record(arm, plan.keys.key_len(), plan.value_size))
             {
                 eprintln!(
                     "--arms names {arm}, which takes {}-byte values alone, not {}\n\n{USAGE}",
@@ -1017,7 +1017,7 @@ fn cmd_run(a: Args) -> i32 {
         }
         let v = plan.value_size;
         plan.arms
-            .retain(|arm| engines::takes_record(arm, run::KEY_SIZE, v));
+            .retain(|arm| engines::takes_record(arm, plan.keys.key_len(), v));
     }
     // A release's row: every pass of the series and the held-out workload,
     // which no pairing and no other row reads (`Passes::heldout`).
@@ -1059,7 +1059,7 @@ fn cmd_run(a: Args) -> i32 {
     // run that never finishes leaves behind.
     let rungs = supdb_bench::ladder_from(plan.bottom, top);
     eprintln!(
-        "bench run: scale {} on {} ({} reps, rungs {}, arms {}{}{})",
+        "bench run: scale {} on {} ({} reps, rungs {}, arms {}{}{}{})",
         scale.as_str(),
         machine.cpu_model,
         plan.reps,
@@ -1075,15 +1075,12 @@ fn cmd_run(a: Args) -> i32 {
         },
         match plan.keys {
             supdb_bench::workload::KeyShape::Numbered => String::new(),
-            k => format!(
-                ", {} for keys{}",
-                k.name(),
-                engines::left_out(k.key_len())
-                    .iter()
-                    .map(|(a, why)| format!("; {a} left out: {why}"))
-                    .collect::<String>()
-            ),
-        }
+            k => format!(", {} for keys", k.name()),
+        },
+        run::left_out(&plan)
+            .iter()
+            .map(|(a, why)| format!("; {a} left out: {why}"))
+            .collect::<String>()
     );
     let mut log = |s: &str| eprintln!("{s}");
     match run::run(&plan, machine, &mut log, Some(&out), &root, None) {

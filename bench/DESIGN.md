@@ -67,7 +67,7 @@ one shape of them (`bench run --keys`, `bench ab --keys`,
   arm takes sixteen-byte keys alone: a row of this shape runs the roster
   without it, and says so in its header line and in the row itself
   (`Row::left_out`), and a run or a pairing that names it is refused
-  before anything is measured (`engines::takes_key_len`).
+  before anything is measured (`engines::takes_record`).
 
 The workloads, the sizes and the quantities are the same over any shape. What
 differs is what an engine can make of a key, which is part of what is
