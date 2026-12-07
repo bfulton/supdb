@@ -152,13 +152,23 @@
 //! history the store left behind after a cut, where a later log file holds
 //! records at the sequences it holds past the slot, is refused: no log the
 //! store writes holds a sequence twice (`Wal::overlap`). Where nothing
-//! after it overlaps it, the newest file for one, it is not told apart: its
-//! records are this store's, under this file's key, and the store can open
-//! as a mix of the two histories (`ROADMAP.md`).
+//! after it overlaps it, the newest file for one, its link is what refuses
+//! it: each log file's header holds the tag of the last record sealed
+//! before it (`Link`), bound to its key's wrap, and the slot names the link
+//! of the log file it hands on to, so a file of another history, whose
+//! records open under its key as readily as this one's, is not walked
+//! after a history it was not written after (`Wal::replay`).
 //!
-//! What is not refused is the store taken back to an earlier state of
-//! itself on purpose: an old copy of the whole directory, or the log cut at
-//! a record's end. Nothing in a directory can say that a newer one existed.
+//! What a directory cannot refuse is the store taken back to an earlier
+//! state of itself: an old copy of the whole directory, or the log cut at a
+//! record's end -- which is all a page header rewritten under its public
+//! checksum can do, by naming less as durable than was. Nothing in a
+//! directory can say that a newer one existed. The caller can: the mark it
+//! holds outside the store (`CipherMark`) names the store's id and how far
+//! on it was durable, and an open given one refuses another store and a
+//! store behind it. What a mark does not see is a store run on from an
+//! earlier copy of itself while it was opened without the mark.
+//!
 //! And what is not hidden: how many files the store has and how large each
 //! is, the size of each commit in the log, and the caller's name for its
 //! key.

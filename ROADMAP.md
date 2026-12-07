@@ -297,39 +297,6 @@ a tenth behind its comparator or behind a shape the engine already reaches.
   release exported is kept in `tests/data` and every later release imports
   it to the same store, and a store exported and imported reads back equal
   under the differential fuzz.
-- [ ] **A log under a cipher bound to its history.** A log file put back
-  from a history the store left after a cut (the copy taken before the
-  cut, the store run on from it) replays where no later file holds the
-  sequences it holds, the newest file for one: its records are under its
-  own key, and the open splices the two histories into a state it never
-  held. Where a later file overlaps it, the open refuses already. Wanted: each log file bound to what comes before it (its
-  first sequence and a value from the file before it in its key's wrap, or
-  an epoch an open draws and the sealed slot carries). Done when the case
-  is refused in a store test, every crash window of a rotation still opens,
-  and the README's sentence on it goes.
-- [ ] **Nonces under a cipher, over a store's life and across copies of a
-  process the process cannot see.** A store's key never changes, and each
-  open draws eight random bytes as its nonces' prefix: two opens share one by
-  chance, one chance in 2^32 by about ninety-two thousand opens, and a
-  finished file's key over as many objects has the same count by the hash of
-  each object's id. A fork draws a fresh prefix; a virtual machine's snapshot
-  resumed twice, or a process restored from a checkpoint, goes on from one
-  count in both copies. Wanted: a key of each open's own, derived by a vetted
-  crate's hash (as the envelope's commitment is, above) from the store's key
-  and a wide random value kept beside what it seals, so that a nonce has only
-  to be unique within one open, which its count makes it. That answers the
-  opens and not the copies, which hold one open's key and one count between
-  them. For those (the owner, 2026-11-29), what costs a write nothing: a
-  generation the platform gives, such as vmgenid, at which the store draws
-  its prefix again as it does after a fork. A cipher that a nonce used twice
-  does not break (AES-GCM-SIV, which `aws-lc-rs` has) seals in two passes: it
-  is for what no commit and no read waits on, a key's wrap and a manifest's
-  slot, and for a log's records or a file's chunks only where the suite's
-  cells under a cipher read it level with the comparators' in two sittings.
-  Open, for review: the derivation and what is kept beside it, and what a
-  platform with no such generation is told. Done when neither two opens nor
-  two such copies can share a nonce to any harm, a test resumes one state
-  twice, and no cell under a cipher reads slower for it.
 - [ ] **The page layer.** The cipher runs through the engine as an envelope
   a file, a memory file while it is written and a sealed record in the log,
   so a run's double write, an envelope written after its segment, a form

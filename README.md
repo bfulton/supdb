@@ -337,9 +337,13 @@ the segments, the log and the manifest. What that hides is the store's
 contents, not its files' names or their sizes; a segment's file goes under
 a name of the store's own making, where a plain store's carries the first
 bytes of keys. Your cipher wraps one key, the
-store's own, at `create` and at each `open`, so your key can be slow to
-reach or kept elsewhere; the store draws a key for each file and makes
-their ciphers with your constructor. It needs no filesystem feature and no
+store's own, at `create` and unwraps it at each `open`, so your key can be
+slow to reach or kept elsewhere: it is a `supdb::crypt::KeyWrap`, which
+any `Aead` is, and which a key service implements with a wrap of its own
+form. A wrap or unwrap your service fails is the `create`'s, `open`'s or
+`cipher_rewrap`'s error, naming the step, with the directory as found. The
+store draws a key for each file and makes their ciphers with your
+constructor. It needs no filesystem feature and no
 privilege. `create` wants an empty directory; `open` refuses a store that
 is not under the cipher it was given, and a store under a cipher is refused
 where none is given. `supdb::cipher_key_id` reads back the `key_id` of a
@@ -408,7 +412,7 @@ directory made without the key does, each held by the test named
 - a byte changed in a log record: the `open` is refused where a page's
   header names the commit, and otherwise -- the last commit synced -- the
   log ends before that record, as at a torn write, and the store opens as
-  a state it acknowledged
+  a state it acknowledged, or, under a mark past it, is refused
   (`damage_to_a_paged_log_is_refused_where_a_header_names_it_under_a_cipher`,
   `a_changed_byte_is_refused_or_is_where_the_log_ends`);
 - a byte changed in a log file's header: the `open` is refused, the
@@ -419,19 +423,47 @@ directory made without the key does, each held by the test named
 - a log file put back from a history the store left behind after a cut of
   it, where a later log file holds records at the sequences it holds past
   the manifest: the `open` is refused, the directory as found
-  (`a_retired_log_put_back_from_another_history_is_refused`).
+  (`a_retired_log_put_back_from_another_history_is_refused`);
+- a log file put back from such a history where nothing after it holds
+  its sequences: each log file's header holds the tag of the last record
+  sealed before it, bound to its key, and a slot names that of the log
+  file it hands on to, so the `open` is refused
+  (`a_log_file_from_another_history_after_a_cut_is_refused`,
+  `a_log_file_from_another_history_behind_its_own_is_refused`);
+- with a mark you hold (below), another store under the same key put in
+  this one's place, and the store taken back to a copy from before the
+  mark, or its log cut at a record's end past it: the `open` is refused,
+  the directory as found
+  (`a_store_behind_the_mark_or_another_store_is_refused`).
 
-The layout of a store under a cipher is not yet one a release promises to
-read: its marker names the layout's version, and a build refuses a store
-of a version it does not read, by name, before it touches anything. An
-envelope names its version the same way, and is refused the same way.
+A store remembers nothing that says a newer copy of it existed, so you
+hold that outside it. `Db::cipher_mark` gives the store's id and the
+sequence below which every commit was durable when the last `sync`,
+`flush` or commit the policy synced returned; it never names a commit a
+crash can take. `CipherMark::to_bytes` keeps it, and
+`StoreCipher::expect` gives it back to `open`. `supdb::cipher_store_id`
+reads the id without the key.
 
-What is not detected is the store taken back to an earlier state of
-itself: the directory, or files of it, put back from an older copy, or the
-log cut at a record's end. Nothing in a directory can say that a newer one
-existed. Nor is a log file put back from a history the store left behind
-after such a cut where no later log file holds the sequences it holds, the
-newest file for one: the store can open as a mix of the two histories.
+What is not detected:
+
+- without a mark, the store taken back to an earlier state of itself: the
+  directory put back from an older copy, or the log cut at a record's end.
+  A log page's header names what was durable under a checksum anyone can
+  compute, so rewriting one gains nothing such a cut does not;
+- with a mark, a store run on from an earlier copy of itself while it was
+  opened without the mark: two histories of one store, either of which
+  can stand past the mark;
+- on a platform whose hypervisor maps no clock page (`/dev/vmclock0`), a
+  copy of a running process resumed twice from one snapshot can seal
+  under a nonce the other copy used, under the key of the log file live
+  at the snapshot and no other key; where the kernel does not reseed its
+  generator at such a resume (vmgenid) either, the salts and keys the two
+  copies draw next can repeat too.
+
+A store made by v0.1.0 opens, and its marker is written anew at that open,
+after which v0.1.0 refuses it by the marker's version. A build refuses a
+marker of a version it does not read, by name, before it touches anything.
+An envelope names its version the same way, and is refused the same way.
 
 What it costs beside the cipher: an ordered load is written to the log as
 well as to its segment, and it is Linux only. Every option a store in the
