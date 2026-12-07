@@ -1400,12 +1400,6 @@ a tenth behind its comparator or behind a shape the engine already reaches.
   256. Done when the bytes a held snapshot keeps beside a rewrite of the
   store are a quantity of a row, and the reader past the table's last slot
   is served, or refused by words a test holds.
-- [ ] **The pins and the stripes under a model checker.** The epoch scheme,
-  the sequence locks and the retire lists are held by stress tests and by
-  reading; ThreadSanitizer runs over the shared table alone
-  (`scripts/tsan.sh`) and Miri in no gate ("Miri in a gate", above). Done
-  when the pin, the publish and a stripe's hold are models `loom` explores
-  in a group of the gate, each with the mutant that breaks it failing.
 - [ ] **A library's manners in a host process.** The upkeep thread wakes
   every 10 ms for the life of a store (`MAINT_POLL`); the store trims the
   host's heap from a thread of its own (`malloc_trim`); a segment is read

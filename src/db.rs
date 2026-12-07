@@ -8697,6 +8697,7 @@ fn z_take_cell(shared: &Shared, seg: &Seg, drop: bool) -> bool {
     }
     shared.retired_z.push(tag, RetiredZ(p));
     shared.retired_z.sweep(|low| shared.readers.oldest_for(low));
+    shared.owe();
     true
 }
 
@@ -16827,6 +16828,13 @@ pub(crate) struct Readers {
     /// Whether the sweep fences for the pins, see above: asked for and
     /// `membarrier` registered for this process at the table's making.
     asym: bool,
+    /// Whether this process is registered for `membarrier`, which a thread
+    /// about to go quiet issues before its last sweep (`quiet_barrier`),
+    /// whatever `asym` says.
+    barrier: bool,
+    /// Where that barrier lands on a thread: nothing here, a meeting with
+    /// each of a model's threads under the model checker (`crate::sync`).
+    landing: crate::sync::Landing,
     /// Barriers issued, for the suite: each is a system call and an
     /// interrupt of every core a thread of the process is on.
     barriers: AtomicU64,
@@ -17124,6 +17132,21 @@ const _: () = assert!(std::mem::align_of::<Slot>() >= 128 && std::mem::size_of::
 
 const READER_SLOTS: usize = 256;
 
+/// The ordering of an unpin and of a leave's read of a retire list's
+/// length (`Readers::unpin`): a release and a relaxed load where a thread
+/// going quiet can issue a barrier on every thread (Linux), sequentially
+/// consistent elsewhere.
+const PIN_GIVEN_BACK: AtomicOrdering = if cfg!(target_os = "linux") {
+    AtomicOrdering::Release
+} else {
+    AtomicOrdering::SeqCst
+};
+const LEN_AT_LEAVE: AtomicOrdering = if cfg!(target_os = "linux") {
+    AtomicOrdering::Relaxed
+} else {
+    AtomicOrdering::SeqCst
+};
+
 /// Slots the engine keeps for itself ahead of the callers' 256: the
 /// writer's, which its operations pin, the upkeep thread's, which its
 /// passes pin, the segment work's (`Maint`), the seal threads', which
@@ -17148,10 +17171,15 @@ impl Readers {
     /// `new` with `slots` slots: the engine's and the callers', or a
     /// model's few (`loom_models`), whose sweeps walk every slot.
     fn with_slots(asym: bool, slots: usize) -> Readers {
+        // Registered once a store, the asymmetric pins or not: the thread
+        // that goes quiet issues the barrier too (`quiet_barrier`).
+        let barrier = register_membarrier();
         Readers {
             epoch: crate::sync::AtomicU64::new(1),
             slots: (0..slots).map(|_| Slot::new()).collect(),
-            asym: asym && register_membarrier(),
+            asym: asym && barrier,
+            barrier,
+            landing: crate::sync::Landing::new(slots),
             barriers: AtomicU64::new(0),
             block_slot: crate::sync::AtomicUsize::new(usize::MAX),
             block_epoch: crate::sync::AtomicU64::new(0),
@@ -17402,11 +17430,37 @@ impl Readers {
 
     /// Release suffices: a sweep's `oldest_pinned` wants the unpin to
     /// come after the reads it ends, and nothing here waits on it.
+    ///
+    /// The unpin and the retire lists' gate a leave reads after it
+    /// (`RetireList::len`) are the reader's side of a store-buffering pair
+    /// whose other side is a retirement: its push and then its read of the
+    /// pins. Neither side fences, so each can miss the other and a state
+    /// stays in its list past every pin. The thread about to go quiet
+    /// closes it (`Shared::sweep_quiet`): a barrier on every thread, then
+    /// the sweep again. The compiler fence keeps the gate's load after the
+    /// unpin's store in the instructions the barrier orders. Where there is
+    /// no such barrier, off Linux, the two are sequentially consistent.
+    #[inline(always)]
     fn unpin(&self, slot: usize) {
         pager::debug_pinned(false);
-        self.slots[slot]
-            .epoch
-            .store(u64::MAX, AtomicOrdering::Release);
+        self.slots[slot].epoch.store(u64::MAX, PIN_GIVEN_BACK);
+        std::sync::atomic::compiler_fence(AtomicOrdering::SeqCst);
+    }
+
+    /// A barrier on every thread of the process, for a thread about to go
+    /// quiet with something retired and still waiting (`Shared::sweep_quiet`):
+    /// whether there was one to issue. Under the model, a meeting with each
+    /// of the model's threads between two of its steps (`crate::sync`).
+    fn quiet_barrier(&self) -> bool {
+        if crate::sync::MODEL {
+            self.landing.rendezvous();
+            return true;
+        }
+        if self.barrier {
+            self.barriers.fetch_add(1, AtomicOrdering::Relaxed);
+            membarrier_all_threads();
+        }
+        self.barrier
     }
 }
 
@@ -23980,6 +24034,12 @@ pub struct IdleWakes {
     /// The reads that woke it from one, and the scans.
     pub read_wakes: u64,
     pub scan_wakes: u64,
+    /// The retirements that woke it from one to sweep again (`Shared::owe`),
+    /// and the quiet sweeps that found something retired waiting and issued
+    /// the barrier on every thread before them (`Shared::sweep_quiet`), its
+    /// own and the upkeep thread's.
+    pub owed: u64,
+    pub quiet_sweeps: u64,
     /// The upkeep thread's parks, its sleeps with no deadline, and the
     /// commits that woke it from one.
     pub upkeep_parks: u64,
@@ -24003,6 +24063,8 @@ struct IdleCounts {
     clock_sleeps: AtomicU64,
     read_wakes: AtomicU64,
     scan_wakes: AtomicU64,
+    owed: AtomicU64,
+    quiet_sweeps: AtomicU64,
 }
 
 impl IdleCounts {
@@ -24018,6 +24080,8 @@ impl IdleCounts {
             clock_sleeps: g(&self.clock_sleeps),
             read_wakes: g(&self.read_wakes),
             scan_wakes: g(&self.scan_wakes),
+            owed: g(&self.owed),
+            quiet_sweeps: g(&self.quiet_sweeps),
             upkeep_parks: g(&lend.parks),
             upkeep_sleeps: g(&lend.sleeps),
             upkeep_wakes: g(&lend.wakes),
@@ -27330,8 +27394,17 @@ impl<T> RetireList<T> {
         }
     }
 
+    /// The gate a leave reads after its unpin (`Readers::unpin`).
+    #[inline(always)]
     fn len(&self) -> usize {
-        self.len.load(AtomicOrdering::Relaxed)
+        self.len.load(LEN_AT_LEAVE)
+    }
+
+    /// The length as a thread about to go quiet reads it, after raising
+    /// the flag a retirement reads (`Shared::sweep_quiet`, `Shared::owe`):
+    /// the two sides of a store-buffering pair, sequentially consistent.
+    fn len_quiet(&self) -> usize {
+        self.len.load(AtomicOrdering::SeqCst)
     }
 
     /// `f` on every item, for `Reader::memory_census`: the list is taken
@@ -27364,7 +27437,9 @@ impl<T> RetireList<T> {
             _item: item,
             next: std::ptr::null_mut(),
         }));
-        self.len.fetch_add(1, AtomicOrdering::Relaxed);
+        // Sequentially consistent: the quiet side's flag and length are
+        // read against it (`Shared::owe`).
+        self.len.fetch_add(1, AtomicOrdering::SeqCst);
         self.splice(node, node);
     }
 
@@ -27403,7 +27478,7 @@ impl<T> RetireList<T> {
     /// pin it can see is at or past that tag (`Readers::oldest_for`).
     fn sweep(&self, mut oldest: impl FnMut(u64) -> u64) {
         // Nothing retired, in the list or in a sweep's hands.
-        if self.len.load(AtomicOrdering::Relaxed) == 0 {
+        if self.len.load(LEN_AT_LEAVE) == 0 {
             return;
         }
         // Said before the list is taken, and so after the unpin this sweep
@@ -36828,6 +36903,7 @@ impl Reader {
                     if !cur.is_null() {
                         let epoch = self.shared.readers.epoch.load(AtomicOrdering::SeqCst);
                         self.shared.retired_snaps.push(epoch + 1, RetiredSnap(cur));
+                        self.shared.owe();
                         // The epoch moved past the retirement, so a
                         // handle that pins from here on is not one that
                         // could hold the replaced snapshot, and the
@@ -37426,6 +37502,7 @@ impl Reader {
             // swap; one pinned after cannot.
             let epoch = self.shared.readers.epoch.load(AtomicOrdering::SeqCst);
             self.shared.retired_forms.push(epoch + 1, RetiredForm(old));
+            self.shared.owe();
         }
     }
 
@@ -55429,6 +55506,14 @@ impl Reader {
                 // Asleep, the park has no deadline but one past any
                 // store's life; the stop and the crash unpark it after
                 // their word, which the loop's top reads.
+                // The thread going quiet sweeps what is retired and waits,
+                // past a barrier on every thread (`Shared::sweep_quiet`), as
+                // the segment work's does; where there is no barrier, it
+                // polls at its back-off's top while anything waits.
+                if asleep && shared.sweep_quiet() {
+                    lend.state.fetch_and(!LEND_ASLEEP, AtomicOrdering::AcqRel);
+                    asleep = false;
+                }
                 let wait = if asleep {
                     lend.sleeps.fetch_add(1, AtomicOrdering::Relaxed);
                     IDLE_FOREVER
@@ -60251,6 +60336,84 @@ fn retire_state(shared: &Shared, old: *mut State) {
     retire_in(&shared.readers, &shared.retired, unsafe {
         Box::from_raw(old)
     });
+    shared.owe();
+}
+
+impl Shared {
+    /// A retirement's end, after its push and its sweep: where the segment
+    /// work has gone quiet (`Maint::fall_asleep`), it is woken to turn once
+    /// and go quiet again through `sweep_quiet`, since a reader whose pin
+    /// held what was just retired may have read the list as empty at its
+    /// leave (`Readers::unpin`) and swept nothing. The push's count and
+    /// this read, against the flag's store and `sweep_quiet`'s read of the
+    /// counts, are a store-buffering pair, sequentially consistent: either
+    /// the flag is seen here, or the push is seen there.
+    fn owe(&self) {
+        if self.idle_asleep.0.load(AtomicOrdering::SeqCst) {
+            IdleCounts::add(&self.idle.owed);
+            if let Some(t) = self.maint_thread.get() {
+                t.unpark();
+            }
+        }
+    }
+
+    /// What a thread about to go quiet does once, after it has raised the
+    /// flag a retirement reads (`owe`): where anything waits in a retire
+    /// list, a barrier on every thread (`Readers::quiet_barrier`), then
+    /// every list swept. A reader whose unpin came before the barrier
+    /// reached its thread is seen unpinned by the sweep after it; one whose
+    /// unpin came after reads each list's length past a full fence, sees
+    /// what waits there, and sweeps it at its leave; a pin the sweep still
+    /// finds is one that stands, and its leave sweeps. So nothing a reader
+    /// sweeps for is left waiting once every pin has left, with no poll and
+    /// no instruction added to a read. Whether something waits that this
+    /// could not see to: no barrier to issue (a kernel without
+    /// `membarrier`), where the caller keeps polling as it did.
+    fn sweep_quiet(&self) -> bool {
+        let rd = &self.readers;
+        let mut swept = 0;
+        let mut short = false;
+        for q in [
+            sweep_quiet_in(rd, &self.retired),
+            sweep_quiet_in(rd, &self.retired_z),
+            sweep_quiet_in(rd, &self.retired_forms),
+            sweep_quiet_in(rd, &self.retired_snaps),
+            sweep_quiet_in(rd, &self.retired_heads),
+        ] {
+            swept += usize::from(q != Quiet::Nothing);
+            short |= q == Quiet::NoBarrier;
+        }
+        if swept > 0 {
+            IdleCounts::add(&self.idle.quiet_sweeps);
+        }
+        short
+    }
+}
+
+/// One retire list's part of a quiet sweep (`Shared::sweep_quiet`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Quiet {
+    /// Nothing waited in it.
+    Nothing,
+    /// Swept past a barrier on every thread.
+    Swept,
+    /// Something waited and there is no barrier to issue.
+    NoBarrier,
+}
+
+/// `list`, about to be left by a thread going quiet, read past the flag
+/// its retirements read: where anything waits there, a barrier on every
+/// thread and the list swept (`Shared::sweep_quiet`). A barrier a list:
+/// five at most, at a sleep that finds every list waiting.
+fn sweep_quiet_in<T>(rd: &Readers, list: &RetireList<T>) -> Quiet {
+    if list.len_quiet() == 0 {
+        return Quiet::Nothing;
+    }
+    if !rd.quiet_barrier() {
+        return Quiet::NoBarrier;
+    }
+    list.sweep(|low| rd.oldest_for(low));
+    Quiet::Swept
 }
 
 /// `item`, which its caller has just replaced in what readers follow,
@@ -60690,6 +60853,13 @@ impl Maint {
             .store(true, AtomicOrdering::SeqCst);
         if self.z_auto {
             self.shared.zgate.sleep();
+        }
+        // After the flag, which a retirement from here on reads and wakes
+        // the thread by (`Shared::owe`): what is retired and waits, swept
+        // past a barrier on every thread. Where there is no barrier to
+        // issue, the loop polls while anything waits, as it did.
+        if self.shared.sweep_quiet() {
+            return Some(self.poll_floor());
         }
         let missed = self.opts.merge_plan_idle
             && self.opts.merge_chains
@@ -68065,6 +68235,7 @@ impl Maint {
                             let tag = shared.readers.bump();
                             shared.retired_z.push(tag, RetiredZ(old));
                             shared.retired_z.sweep(|low| shared.readers.oldest_for(low));
+                            shared.owe();
                         }
                         ev.built(&built);
                         zfile::ZEvents::add(&ev.attached, 1);
@@ -72700,6 +72871,184 @@ mod put_index {
         assert_eq!(m.len(), 2);
         assert_eq!(values(&m, &ka), Some((vec![b"a2".to_vec()], true)));
         assert_eq!(values(&m, &kb), Some((vec![b"b2".to_vec()], true)));
+    }
+}
+
+/// The store-buffering pair `Readers::unpin` names, on the processors:
+/// a leave's unpin and then its read of a retire list's length, against a
+/// retirement's push and then its read of the pins, each side on a thread
+/// of its own and started together, for many rounds. The outcome the pair
+/// allows -- the leave reads the list empty and the retirement reads the
+/// pin still there -- is counted; and with the barrier on every thread
+/// that a thread going quiet issues (`Readers::quiet_barrier`) between the
+/// retirement's read and a second read of the pins, the outcome where the
+/// second read still finds the pin is required never to happen.
+#[cfg(test)]
+mod quiet_litmus {
+    use super::{Readers, RetireList};
+    use std::sync::atomic::{
+        AtomicU64,
+        Ordering::{Acquire, Relaxed, Release},
+    };
+    use std::sync::Arc;
+
+    struct Round {
+        rd: Readers,
+        list: RetireList<u64>,
+        /// The round both sides start on, and the rounds each has ended.
+        go: AtomicU64,
+        read_done: AtomicU64,
+        retire_done: AtomicU64,
+        /// The leave's read of the length, this round.
+        saw_len: AtomicU64,
+    }
+
+    /// `at` waited for until it reads `v`: spun, then yielded, so that the
+    /// three threads of a round beside the other tests' do not hold cores
+    /// that the one they wait for needs.
+    fn wait(at: &AtomicU64, v: u64) {
+        let mut spins = 0u32;
+        while at.load(Acquire) != v {
+            if spins < 256 {
+                spins += 1;
+                std::hint::spin_loop();
+            } else {
+                std::thread::yield_now();
+            }
+        }
+    }
+
+    /// A spin of `n` turns: each side's start within a round is moved by
+    /// a few of these, so that the two sides' accesses meet.
+    fn delay(n: u64) {
+        for k in 0..n {
+            std::hint::black_box(k);
+        }
+    }
+
+    /// A round's delay for a side: 0 to 15 turns, from the round and the
+    /// side by a multiplicative hash.
+    fn jitter(i: u64, side: u64) -> u64 {
+        (i.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ side.wrapping_mul(0xc2b2_ae3d_27d4_eb4f)) >> 60
+    }
+
+    /// `(missed, missed_after_barrier, barrier)` over `n` rounds: the
+    /// rounds whose leave read the list empty while the retirement read
+    /// the pin, and of those, where `barrier`, the ones whose read of the
+    /// pins after the barrier still found it; and whether this process has
+    /// the barrier.
+    fn rounds(n: u64, barrier: bool) -> (u64, u64, bool) {
+        let w = Arc::new(Round {
+            rd: Readers::new(false),
+            list: RetireList::new(),
+            go: AtomicU64::new(0),
+            read_done: AtomicU64::new(0),
+            retire_done: AtomicU64::new(0),
+            saw_len: AtomicU64::new(0),
+        });
+        let have = w.rd.barrier;
+        let slot = w.rd.claim().expect("a slot");
+        let r = w.clone();
+        let reader = std::thread::spawn(move || {
+            for i in 1..=n {
+                r.rd.pin(slot);
+                r.read_done.store(i, Release);
+                wait(&r.go, i);
+                delay(jitter(i, 1));
+                // The leave: the unpin, and the gate after it.
+                r.rd.unpin(slot);
+                r.saw_len.store(r.list.len() as u64, Relaxed);
+                r.read_done.store(i + n, Release);
+                wait(&r.retire_done, i);
+            }
+        });
+        let t = w.clone();
+        let retirer = std::thread::spawn(move || {
+            let (mut missed, mut after) = (0, 0);
+            for i in 1..=n {
+                // The item made before the round, so that the push is its
+                // count and its link alone.
+                let item = Box::new(i);
+                wait(&t.go, i);
+                delay(jitter(i, 2));
+                // The retirement: the push, then the read of the pins.
+                t.list.push(i, *item);
+                let pinned = t.rd.walk_pins() != u64::MAX;
+                let pinned_after = barrier && {
+                    t.rd.quiet_barrier();
+                    t.rd.walk_pins() != u64::MAX
+                };
+                wait(&t.read_done, i + n);
+                if pinned && t.saw_len.load(Relaxed) == 0 {
+                    missed += 1;
+                    after += u64::from(pinned_after);
+                }
+                // Nothing pinned now: the round's item freed before the next.
+                t.list.sweep(|low| t.rd.oldest_for(low));
+                assert_eq!(t.list.len(), 0);
+                t.retire_done.store(i, Release);
+            }
+            (missed, after)
+        });
+        for i in 1..=n {
+            // Both sides started together, once the reader has pinned.
+            wait(&w.read_done, i);
+            w.go.store(i, Release);
+            wait(&w.retire_done, i);
+        }
+        reader.join().unwrap();
+        let (missed, after) = retirer.join().unwrap();
+        (missed, after, have)
+    }
+
+    /// `rounds` in batches of `batch` until `enough` rounds have missed
+    /// each other or twenty batches have run: the totals.
+    fn until(enough: u64, batch: u64, barrier: bool) -> (u64, u64, u64, bool) {
+        let (mut ran, mut missed, mut after, mut have) = (0, 0, 0, false);
+        while missed < enough && ran < 20 * batch {
+            let (m, a, h) = rounds(batch, barrier);
+            ran += batch;
+            missed += m;
+            after += a;
+            have = h;
+        }
+        (ran, missed, after, have)
+    }
+
+    /// Without the barrier the processors show the pair's outcome: a leave
+    /// that read the list empty beside a retirement that read its pin.
+    /// Under qemu-user, which runs the guest's threads on the host's with
+    /// a translation that orders their accesses its own way, the outcome is
+    /// not asked for (`supdb_emulated`).
+    #[test]
+    fn without_the_barrier_a_leave_and_a_retirement_can_miss_each_other() {
+        let (ran, missed, _, _) = until(1, 1_000_000, false);
+        println!("rounds whose leave and retirement missed each other: {missed} of {ran}");
+        #[cfg(not(supdb_emulated))]
+        assert!(missed > 0, "the processors never showed the pair's outcome");
+    }
+
+    /// With the barrier, the read of the pins after it sees every unpin
+    /// whose leave read the list empty: the thread going quiet frees what
+    /// such a leave left. Run until ten rounds have missed each other, the
+    /// test's premise, which qemu-user need not show (`supdb_emulated`).
+    #[test]
+    fn after_the_barrier_the_pins_read_show_every_unpin_a_leave_read_past() {
+        let (ran, missed, after, have) = until(10, 250_000, true);
+        println!("rounds missed: {missed} of {ran}; still pinned past the barrier: {after}");
+        assert!(
+            have,
+            "this process has no barrier on every thread (membarrier)"
+        );
+        #[cfg(not(supdb_emulated))]
+        assert!(
+            missed >= 10,
+            "the premise: rounds whose sides missed each other"
+        );
+        assert_eq!(
+            after, 0,
+            "a pin read past the barrier that the leave had given up"
+        );
     }
 }
 

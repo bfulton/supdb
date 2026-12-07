@@ -22,8 +22,8 @@
 //! memory.
 
 use super::{
-    publish_over, retire_in, seq_read, seq_write_begin, shared_lock, shared_release, Readers,
-    RetireList,
+    publish_over, retire_in, seq_read, seq_write_begin, shared_lock, shared_release,
+    sweep_quiet_in, Quiet, Readers, RetireList,
 };
 use crate::sync::{AtomicPtr, AtomicU32, AtomicU64};
 use loom::cell::UnsafeCell;
@@ -118,9 +118,15 @@ impl World {
         self.leave(slot);
     }
 
-    /// An operation's end (`Reader::leave_by`).
+    /// An operation's end (`Reader::leave_by`): the unpin, and the gate
+    /// with its sweep, each a step a barrier on every thread does not land
+    /// inside (`Readers::quiet_barrier`), so that one lands before the
+    /// unpin, between the two, or after the gate.
     fn leave(&self, slot: usize) {
+        let step = self.readers.landing.hold(slot);
         self.readers.unpin(slot);
+        drop(step);
+        let _step = self.readers.landing.hold(slot);
         if self.retired.len() > 0 {
             self.retired.sweep(|low| {
                 let pre = self.readers.block_slot.load(Relaxed);
@@ -167,6 +173,13 @@ impl World {
         self.leave(slot);
     }
 
+    /// The thread that retires going quiet (`Shared::sweep_quiet`, as the
+    /// segment work's sleep calls it).
+    fn quiet(&self) {
+        let q = sweep_quiet_in(&self.readers, &self.retired);
+        assert_ne!(q, Quiet::NoBarrier, "the model has its barrier");
+    }
+
     /// After every thread has ended: what is retired has all been freed,
     /// the current state stands, and the replaced ones are freed.
     fn settled(&self, replaced: usize) {
@@ -203,8 +216,11 @@ fn model(threads_preempted: usize, f: impl Fn() + Sync + Send + 'static) {
 }
 
 /// The pin against a publish: a reader that takes the state while a
-/// publisher replaces and retires it reads what it took until it leaves,
-/// and the state is freed by whichever of the two leaves last.
+/// publisher replaces and retires it reads what it took until it leaves;
+/// and the state is freed, by the reader's leave or, where the reader's
+/// leave read the list empty past its unpin while the publisher's sweep
+/// read its pin (the store-buffering pair `Readers::unpin` names), by the
+/// publisher going quiet past a barrier on every thread.
 #[test]
 fn a_pin_holds_what_it_read_past_a_publish() {
     model(3, || {
@@ -213,6 +229,7 @@ fn a_pin_holds_what_it_read_past_a_publish() {
         let r = w.clone();
         let reader = loom::thread::spawn(move || r.read_once(rs));
         w.publish(ws);
+        w.quiet();
         reader.join().unwrap();
         w.settled(1);
     });
@@ -231,6 +248,7 @@ fn a_pin_holds_what_it_read_beside_another_reader() {
         let b = w.clone();
         let rb = loom::thread::spawn(move || b.read_once(r2));
         w.publish(ws);
+        w.quiet();
         ra.join().unwrap();
         rb.join().unwrap();
         w.settled(1);
@@ -251,6 +269,7 @@ fn two_publishers_retire_each_replaced_state_once() {
         let maint = loom::thread::spawn(move || m.publish(b));
         w.publish(a);
         maint.join().unwrap();
+        w.quiet();
         w.settled(2);
     });
 }

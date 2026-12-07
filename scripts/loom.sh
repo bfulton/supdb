@@ -11,9 +11,16 @@
 # breaks the protocol it holds, in which that model has to fail with the
 # words its assertion or loom's check gives. A model that passes over its
 # mutant has shown nothing about the tree:
-#   the pin           its recheck of the epoch gone (`Readers::pin`): a
-#                     reader pinned at an epoch a publish has passed reads
-#                     a state the sweep frees;
+#   the pin           its store a release (`Readers::pin`): a reader whose
+#                     pin the sweep reads past reads a state the sweep
+#                     frees, a read beside the free that nothing orders
+#                     (loom's check of the state's cell);
+#   the quiet sweep   the barrier on every thread reaching no thread
+#                     (`Readers::quiet_barrier`, `Landing::rendezvous`): a
+#                     state a
+#                     reader's leave read past as an empty list, while the
+#                     publisher's sweep read the reader's pin, is left
+#                     behind once both have ended;
 #   the publish       the compare-and-swap an unconditional swap
 #                     (`publish_over`): two publishers both replace the
 #                     state one of them read, which is retired twice;
@@ -25,9 +32,13 @@
 # the tree's builds read, and are removed at the end.
 #
 # Under loom a `SeqCst` store or read-modify-write is followed by a `SeqCst`
-# fence (src/sync.rs says why, and what that can hide), and the reader
-# table's `asym_pins` arm is not modelled: loom has no barrier on every
-# thread, so the table is made with the pins fencing.
+# fence (src/sync.rs says why, and what that can hide). The reader table's
+# `asym_pins` arm is not modelled: the table is made with the pins
+# fencing. The barrier on every thread a thread going quiet issues
+# (`Readers::quiet_barrier`) is modelled as a meeting with each other
+# thread between two of its steps (`crate::sync::Landing`): what either
+# did before is seen by what the other does after, which is `membarrier`'s
+# promise; a model's thread marks the steps a barrier does not land in.
 #
 # Every warning is an error: the build's RUSTFLAGS carry `-D warnings`.
 set -u
@@ -107,32 +118,23 @@ open(p, "w").write(s.replace(a, b.rstrip("\n")))
 }
 
 red pin src/db.rs db::loom_models::a_pin_holds_what_it_read_past_a_publish \
-  "a pinned reader read a freed state" <<'EOF'
-                std::sync::atomic::compiler_fence(AtomicOrdering::SeqCst);
-                if self.epoch.load(AtomicOrdering::Acquire) == e {
-                    return;
-                }
-            }
-        }
+  "Causality violation: Concurrent read and write accesses" <<'EOF'
         loop {
             let e = self.epoch.load(AtomicOrdering::SeqCst);
             self.slots[slot].epoch.store(e, AtomicOrdering::SeqCst);
-            if self.epoch.load(AtomicOrdering::SeqCst) == e {
-                return;
-            }
-        }
 =>
-                std::sync::atomic::compiler_fence(AtomicOrdering::SeqCst);
-                if self.epoch.load(AtomicOrdering::Acquire) == e {
-                    return;
-                }
-            }
-        }
         loop {
             let e = self.epoch.load(AtomicOrdering::SeqCst);
-            self.slots[slot].epoch.store(e, AtomicOrdering::SeqCst);
-            return;
-        }
+            self.slots[slot].epoch.store(e, AtomicOrdering::Release);
+EOF
+
+red quiet src/sync.rs db::loom_models::a_pin_holds_what_it_read_past_a_publish \
+  "a retired state left behind past every pin" <<'EOF'
+            for m in &self.0 {
+                drop(m.lock().unwrap());
+            }
+=>
+            let _ = &self.0;
 EOF
 
 red publish src/db.rs db::loom_models::two_publishers_retire_each_replaced_state_once \
