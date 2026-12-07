@@ -4256,13 +4256,26 @@ fn a_key_service_that_fails_is_answered_at_each_step_and_changes_nothing() {
 /// had, which is not the one the slot says, nor, `behind`, the one the
 /// file before it in the walk ends at, and the open refuses it, with the
 /// directory as found. Each history alone opens as itself.
-fn splice_after_a_cut_is_refused(behind: bool) {
+///
+/// `Splice::Elsewhere`: the first history runs on one file past the
+/// second -- its last batch sealed behind paused work and another
+/// committed -- and its newest file, which begins where the second's
+/// newest ends, is put beside the second's. `Splice::Forged`: the file put
+/// back carries the link the second history's own file had, written over
+/// its own; the link is bound to the file's key, so the header does not
+/// open.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Splice {
+    Head,
+    Behind,
+    Elsewhere,
+    Forged,
+}
+
+fn splice_after_a_cut_is_refused(how: Splice) {
     let _one = one_at_a_time();
-    let dir = scratch(if behind {
-        "splice-behind"
-    } else {
-        "splice-head"
-    });
+    let behind = how == Splice::Behind;
+    let dir = scratch(&format!("splice-{how:?}"));
     let opts = || Options {
         recycle_wal: false,
         seal_rotates_wal: true,
@@ -4291,7 +4304,7 @@ fn splice_after_a_cut_is_refused(behind: bool) {
     // A history run on from the copy: batch `a` sealed, `b` in the log,
     // and `behind`, `b` sealed behind paused work and `c` in the log after
     // it; the directory as a kill leaves it.
-    let run = |a: u32, b: u32, c: u32| {
+    let run = |a: u32, b: u32, c: u32, behind: bool| {
         restore(&dir, &copy);
         let mut db = Db::open(&dir, opts()).unwrap();
         batch(&mut db, a);
@@ -4310,8 +4323,8 @@ fn splice_after_a_cut_is_refused(behind: bool) {
         drop(db);
         s
     };
-    let first = run(2, 3, 6);
-    let second = run(4, 5, 7);
+    let first = run(2, 3, 6, behind || how == Splice::Elsewhere);
+    let second = run(4, 5, 7, behind);
     let logs = |s: &[(String, Vec<u8>)]| s.iter().filter(|(n, _)| n.starts_with("wal-")).count();
     if behind {
         assert!(
@@ -4327,18 +4340,31 @@ fn splice_after_a_cut_is_refused(behind: bool) {
             .cloned()
             .unwrap()
     };
-    let (name, from_first) = newest(&first);
-    assert_eq!(
-        newest(&second).0,
-        name,
-        "the premise: the histories' newest log files share a name"
-    );
+    let (name, mut from_first) = newest(&first);
+    if how == Splice::Elsewhere {
+        assert!(
+            newest(&second).0 < name,
+            "the premise: the first history ends a file past the second"
+        );
+    } else {
+        assert_eq!(
+            newest(&second).0,
+            name,
+            "the premise: the histories' newest log files share a name"
+        );
+    }
+    if how == Splice::Forged {
+        // The link the second history's own file holds, over the first's.
+        let own = newest(&second).1;
+        assert_ne!(from_first[16..32], own[16..32], "the premise: two links");
+        from_first[16..32].copy_from_slice(&own[16..32]);
+    }
     // Each history opens as itself.
-    let last = |b: u32, c: u32| if behind { c } else { b };
     for (s, a, b, c) in [(&first, 2, 3, 6), (&second, 4, 5, 7)] {
         restore(&dir, s);
         let db = Db::open(&dir, opts()).unwrap();
-        assert_eq!(at(&db, 0), Some(v(0, last(b, c))), "the history of {a}");
+        let last = if logs(s) >= 2 { c } else { b };
+        assert_eq!(at(&db, 0), Some(v(0, last)), "the history of {a}");
         drop(db);
     }
     // The second history, its newest file the first's.
@@ -4352,10 +4378,12 @@ fn splice_after_a_cut_is_refused(behind: bool) {
         ),
         Err(e) => e.to_string(),
     };
-    assert!(
-        e.contains("was not written after the history the log holds before it"),
-        "refused as {e}"
-    );
+    let words = if how == Splice::Forged {
+        "does not open under the store's key as what it says"
+    } else {
+        "was not written after the history the log holds before it"
+    };
+    assert!(e.contains(words), "{how:?}: refused as {e}");
     // As found, but for what the open removes once its slot is checked
     // and before it walks the log: an envelope no slot names, the paused
     // seal's, which held nothing the log does not.
@@ -4375,14 +4403,28 @@ fn splice_after_a_cut_is_refused(behind: bool) {
 /// hands on to.
 #[test]
 fn a_log_file_from_another_history_after_a_cut_is_refused() {
-    splice_after_a_cut_is_refused(false);
+    splice_after_a_cut_is_refused(Splice::Head);
+}
+
+/// `splice_after_a_cut_is_refused`, the history the file is put into
+/// ending a file before the one it came from.
+#[test]
+fn a_log_file_of_a_copy_that_ends_at_another_file_is_refused() {
+    splice_after_a_cut_is_refused(Splice::Elsewhere);
+}
+
+/// `splice_after_a_cut_is_refused`, the file put back with the link the
+/// walk wants written over its own.
+#[test]
+fn a_log_file_with_a_forged_link_is_refused() {
+    splice_after_a_cut_is_refused(Splice::Forged);
 }
 
 /// `splice_after_a_cut_is_refused`, the file put back behind one of the
 /// history it was put into.
 #[test]
 fn a_log_file_from_another_history_behind_its_own_is_refused() {
-    splice_after_a_cut_is_refused(true);
+    splice_after_a_cut_is_refused(Splice::Behind);
 }
 
 /// The directory as a power cut leaves the store `db` keeps in it: every
