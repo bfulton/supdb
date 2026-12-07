@@ -8790,13 +8790,11 @@ struct KeySeq(u64);
 
 /// What a segment opened under `KeyCheck::AtFirstRead` keeps of the checks
 /// its open left to its reads: its key section's pieces
-/// (`Blob::open_checked_as_read`), its ordered index's checksum
-/// (`ordindex::OrdIndex::open_deferred`), and whether its open walked its
-/// records for its Bloom and tombstone flags, its ordered index carrying
-/// none that checked out (`Seg::facts_or_walk`).
+/// (`Blob::check_as_read`), none where the open verified them; and whether
+/// the open walked its records for its Bloom and tombstone flags, its
+/// ordered index carrying none that checked out (`Seg::open_first_read`).
 struct SegLazy {
     keys: Option<std::sync::Arc<crate::flatindex::PieceChecks>>,
-    ord: Option<std::sync::Arc<crate::ordindex::OrdCheck>>,
     facts_walked: bool,
 }
 
@@ -14214,7 +14212,18 @@ impl Seg {
         verify: bool,
         key_check: KeyCheck,
     ) -> Result<Seg> {
-        Seg::open_full(dir, name, random, advise_ord, verify, key_check, None)
+        match key_check {
+            KeyCheck::AtFirstRead => Seg::open_first_read(dir, name, random, advise_ord, verify),
+            k => Seg::open_full(
+                dir,
+                name,
+                random,
+                advise_ord,
+                verify,
+                k == KeyCheck::AtOpen,
+                None,
+            ),
+        }
     }
 
     /// `open` for a segment this process has just written and synced:
@@ -14229,15 +14238,7 @@ impl Seg {
         verify: bool,
         facts: Option<(BlockedBloom, Tombs)>,
     ) -> Result<Seg> {
-        Seg::open_full(
-            dir,
-            name,
-            random,
-            advise_ord,
-            verify,
-            KeyCheck::Never,
-            facts,
-        )
+        Seg::open_full(dir, name, random, advise_ord, verify, false, facts)
     }
 
     /// What an open of segment `name` that failed with `e` answers. Under
@@ -14267,7 +14268,7 @@ impl Seg {
         random: bool,
         advise_ord: bool,
         verify: bool,
-        key_check: KeyCheck,
+        verify_index: bool,
         facts: Option<(BlockedBloom, Tombs)>,
     ) -> Result<Seg> {
         let src = vault::map(dir.join(name)).map_err(|e| {
@@ -14280,21 +14281,15 @@ impl Seg {
             ))
         })?;
         let file_len = crate::bytes::Bytes::len(&src);
-        // What the open leaves to the segment's reads, where it leaves
-        // anything (`KeyCheck::AtFirstRead`, `SegLazy`).
-        let mut blob = Blob::open_with(
+        let blob = Blob::open_with(
             src,
             crate::blob::BlobOptions {
                 verify_checksums: verify,
-                verify_index: key_check == KeyCheck::AtOpen,
+                verify_index,
                 ..Default::default()
             },
         )
         .map_err(|e| Seg::refused(dir, name, e))?;
-        let mut lazy: Option<Box<SegLazy>> = None;
-        if key_check == KeyCheck::AtFirstRead {
-            Seg::open_lazily(dir, name, &mut blob, verify, &mut lazy)?;
-        }
         if random {
             blob.advise_random();
         } else {
@@ -14315,11 +14310,11 @@ impl Seg {
             .payload_bytes()
             .unwrap_or(file_len / DATA_PER_FILE.1 * DATA_PER_FILE.0);
         let oname = Db::ord_name_for(name).ok_or_else(|| err("segment name is malformed"))?;
+        let (mut ord, ord_rebuilt) =
+            Seg::open_ord(dir, name, &oname, &blob).map_err(|e| Seg::refused(dir, name, e))?;
         // The common prefix, once, off the first key, so a seek's prefix
         // check reads no record.
         let mut key0_len = 0u32;
-        let (mut ord, ord_rebuilt) = Seg::open_ord(dir, name, &oname, &blob, &mut lazy)
-            .map_err(|e| Seg::refused(dir, name, e))?;
         if let Some(first) = blob.key_at(0) {
             ord.learn_prefix(first);
             key0_len = first.len() as u32;
@@ -14354,7 +14349,7 @@ impl Seg {
             };
             let (bloom, tombs) = match facts {
                 Some(f) => f,
-                None => Seg::facts_or_walk(&blob, &ord, &mut lazy)?,
+                None => Seg::bloom_and_tombs(&blob)?,
             };
             let Tombs { any: tombs, bare } = tombs;
             return Ok(Seg {
@@ -14371,7 +14366,7 @@ impl Seg {
                 bloom: Some(bloom),
                 ord,
                 ord_rebuilt,
-                lazy,
+                lazy: None,
                 tombs,
                 bare,
                 data,
@@ -14422,7 +14417,7 @@ impl Seg {
                 bloom: None,
                 ord,
                 ord_rebuilt,
-                lazy,
+                lazy: None,
                 tombs: false,
                 bare: false,
                 data,
@@ -14449,7 +14444,7 @@ impl Seg {
         // is bounded where the level below it is not.
         let (bloom, tombs) = match facts {
             Some(f) => f,
-            None => Seg::facts_or_walk(&blob, &ord, &mut lazy)?,
+            None => Seg::bloom_and_tombs(&blob)?,
         };
         let Tombs { any: tombs, bare } = tombs;
         Ok(Seg {
@@ -14466,7 +14461,7 @@ impl Seg {
             bloom: Some(bloom),
             ord,
             ord_rebuilt,
-            lazy,
+            lazy: None,
             tombs,
             bare,
             data,
@@ -14522,18 +14517,7 @@ impl Seg {
         name: &str,
         oname: &str,
         blob: &Blob<MmapBytes>,
-        lazy: &mut Option<Box<SegLazy>>,
     ) -> Result<(crate::ordindex::OrdIndex, bool)> {
-        // Checked as it is read, the index's checksum and its top level are
-        // left to its first use (`OrdIndex::open_deferred`): its open reads
-        // it whole for both, and a store's indexes are a byte in nine of its
-        // segments. A store under a cipher reads its index by the piece and
-        // takes no checksum of it, so its open reads none of it already.
-        if lazy.is_some() {
-            if let Some(ord) = Seg::open_ord_deferred(dir, name, oname, blob, lazy) {
-                return Ok((ord, false));
-            }
-        }
         let path = dir.join(oname);
         let first = match crate::ordindex::OrdIndex::open(&path, blob.keys()) {
             Ok(ord) => return Ok((ord, false)),
@@ -14545,16 +14529,7 @@ impl Seg {
             blob.keys() * blob.key_at(0).map_or(0, |k| k.len()),
         );
         Seg::for_each_key(blob, |k| b.push(k))?;
-        // A level-0 piece's index carries its facts where the store's writers
-        // write them (`KeyCheck::AtFirstRead`), so that the open after
-        // this one walks nothing.
-        if lazy.is_some() && !name.starts_with("par-") {
-            let (bloom, tombs) = Seg::bloom_and_tombs(blob)?;
-            let ord = crate::ordindex::with_facts(b.finish(), &piece_facts(&bloom, tombs));
-            write_ord(dir, name, &ord, true)?;
-        } else {
-            write_ord(dir, name, &b.finish(), true)?;
-        }
+        write_ord(dir, name, &b.finish(), true)?;
         let ord = crate::ordindex::OrdIndex::open(&path, blob.keys()).map_err(|e| {
             err(&format!(
                 "ordered index rebuilt after `{first}` and refused again: {e}"
@@ -14567,81 +14542,115 @@ impl Seg {
     /// the tombstone flag and whether any of its records holds no value:
     /// one walk of the key section for all three, which a piece pays for
     /// the Bloom anyway.
-    /// A level-0 piece's Bloom and tombstone flags at its open, where its
-    /// writer did not hand them over: those its ordered index carries
-    /// (`stored_facts`), from the index the open took, or from the file's
-    /// facts alone where the index is left to its first use
-    /// (`ordindex::read_facts`); and where it carries none that check out,
-    /// the walk of its records (`bloom_and_tombs`), which sets `walked`.
-    fn facts_or_walk(
-        blob: &Blob<MmapBytes>,
-        ord: &crate::ordindex::OrdIndex,
-        lazy: &mut Option<Box<SegLazy>>,
-    ) -> Result<(BlockedBloom, Tombs)> {
-        let Some(lazy) = lazy.as_deref_mut() else {
-            return Seg::bloom_and_tombs(blob);
+    /// A level-0 piece's ordered index written again from its keys with the
+    /// Bloom and tombstone flags its open walked for (`piece_facts`), so the
+    /// next open under `KeyCheck::AtFirstRead` takes them from there: a new
+    /// file renamed over the old, as an open's rebuild of an index is.
+    fn write_facts(dir: &Path, name: &str, seg: &Seg) -> Result<()> {
+        let Some(bloom) = seg.bloom.as_ref() else {
+            return Ok(());
         };
-        match ord.facts().and_then(|f| stored_facts(f, blob.keys())) {
-            Some(f) => Ok(f),
-            None => {
-                lazy.facts_walked = true;
-                Seg::bloom_and_tombs(blob)
-            }
-        }
+        let blob = &seg.blob.0;
+        let mut b = crate::ordindex::Builder::new();
+        b.reserve(
+            blob.keys(),
+            blob.keys() * blob.key_at(0).map_or(0, |k| k.len()),
+        );
+        Seg::for_each_key(blob, |k| b.push(k))?;
+        let tombs = Tombs {
+            any: seg.tombs,
+            bare: seg.bare,
+        };
+        let ord = crate::ordindex::with_facts(b.finish(), &piece_facts(bloom, tombs));
+        write_ord(dir, name, &ord, true)
     }
 
-    /// The segment's reader, opened unverified, made one that leaves its key
-    /// section's pieces to their first reads (`KeyCheck::AtFirstRead`,
-    /// `Blob::check_as_read`), and `lazy` made to keep the checks. Out of
-    /// line of an open that checks at the open.
+    /// `open` under `KeyCheck::AtFirstRead`: the segment opened with its key
+    /// section unverified, then its reader made one that verifies a piece
+    /// at the first read that touches it (`Blob::check_as_read`), the
+    /// checks kept (`SegLazy`). What the open read of the section before
+    /// that -- its first key, for the prefix -- is read again through the
+    /// checks. A level-0 piece's Bloom and tombstone flags are taken from
+    /// its ordered index (`ordindex::read_facts`, `stored_facts`), since
+    /// their walk would read every key unverified; one whose index carries
+    /// none that check out is opened verifying every piece, as
+    /// `KeyCheck::AtOpen` opens it, and its index written again with the
+    /// facts its open walked for (`write_facts`); a segment whose ordered
+    /// index the open rebuilt from its keys, read unverified, is opened
+    /// again so. The ordered index itself is checked at the open, as every
+    /// open checks it. Out of line of every other open.
     #[inline(never)]
-    fn open_lazily(
+    fn open_first_read(
         dir: &Path,
         name: &str,
-        blob: &mut Blob<MmapBytes>,
+        random: bool,
+        advise_ord: bool,
         verify: bool,
-        lazy: &mut Option<Box<SegLazy>>,
-    ) -> Result<()> {
-        let keys = blob
+    ) -> Result<Seg> {
+        let checked = |walked: bool, rebuilt: bool| -> Result<Seg> {
+            let mut seg = Seg::open_full(dir, name, random, advise_ord, verify, true, None)?;
+            seg.ord_rebuilt |= rebuilt;
+            if walked {
+                Seg::write_facts(dir, name, &seg).map_err(|e| Seg::refused(dir, name, e))?;
+            }
+            seg.lazy = Some(Box::new(SegLazy {
+                keys: None,
+                facts_walked: walked,
+            }));
+            Ok(seg)
+        };
+        let facts = if name.starts_with("par-") {
+            None
+        } else {
+            let oname = Db::ord_name_for(name).ok_or_else(|| err("segment name is malformed"))?;
+            match crate::ordindex::read_facts(&dir.join(oname))
+                .and_then(|(f, n)| stored_facts(&f, n).map(|f| (f, n)))
+            {
+                Some(f) => Some(f),
+                None => return checked(true, false),
+            }
+        };
+        let keys = facts.as_ref().map(|(_, n)| *n);
+        let mut seg = Seg::open_full(
+            dir,
+            name,
+            random,
+            advise_ord,
+            verify,
+            false,
+            facts.map(|(f, _)| f),
+        )?;
+        if seg.ord_rebuilt || keys.is_some_and(|n| n != seg.blob.0.keys()) {
+            drop(seg);
+            return checked(false, true);
+        }
+        let checks = seg
+            .blob
+            .0
             .check_as_read(crate::blob::BlobOptions {
                 verify_checksums: verify,
                 ..Default::default()
             })
             .map_err(|e| Seg::refused(dir, name, e))?;
-        *lazy = Some(Box::new(SegLazy {
-            keys,
-            ord: None,
+        if seg.blob.0.keys() > 0 {
+            match seg.blob.0.key_at(0) {
+                Some(first) if first.len() as u32 == seg.key0_len => {
+                    seg.ord.learn_prefix(first);
+                }
+                _ => {
+                    let why = match checks.as_ref().and_then(|c| c.failed()) {
+                        Some(p) => format!("key index checksum mismatch in piece {p}"),
+                        None => "its first key does not read".to_string(),
+                    };
+                    return Err(Seg::refused(dir, name, err(&why)));
+                }
+            }
+        }
+        seg.lazy = Some(Box::new(SegLazy {
+            keys: checks,
             facts_walked: false,
         }));
-        Ok(())
-    }
-
-    /// The ordered index of a segment whose key section is checked as it
-    /// is read, with its checksum and its top level left to its first use
-    /// (`OrdIndex::open_deferred`): its open reads it whole for both, and
-    /// a store's indexes are a byte in nine of its segments. None where the
-    /// section is not, or the file does not open so, for the open that
-    /// checks it (`open_ord`). A store under a cipher reads its index by
-    /// the piece and takes no checksum of it, so its open reads none of it
-    /// already.
-    #[inline(never)]
-    fn open_ord_deferred(
-        dir: &Path,
-        name: &str,
-        oname: &str,
-        blob: &Blob<MmapBytes>,
-        lazy: &mut Option<Box<SegLazy>>,
-    ) -> Option<crate::ordindex::OrdIndex> {
-        let lazy = lazy.as_deref_mut()?;
-        lazy.keys.as_ref()?;
-        let (ord, check) = crate::ordindex::OrdIndex::open_deferred(
-            &dir.join(oname),
-            &dir.join(name),
-            blob.keys(),
-        )
-        .ok()?;
-        lazy.ord = check;
-        Some(ord)
+        Ok(seg)
     }
 
     fn bloom_and_tombs(blob: &Blob<MmapBytes>) -> Result<(BlockedBloom, Tombs)> {
@@ -34221,16 +34230,6 @@ impl Reader {
             if let Some(p) = lazy.and_then(|l| l.keys.as_ref()).and_then(|c| c.failed()) {
                 return Err(err(&format!(
                     "segment {}: key index checksum mismatch in piece {p}",
-                    seg.name
-                )));
-            }
-            if lazy
-                .and_then(|l| l.ord.as_ref())
-                .is_some_and(|o| o.damaged())
-            {
-                return Err(err(&format!(
-                    "segment {}: its ordered index's checksum does not match: an open that \
-                     checks at the open (`KeyCheck::AtOpen`) rebuilds it",
                     seg.name
                 )));
             }
@@ -56183,23 +56182,9 @@ impl Db {
     }
 
     /// Ordered indexes this open found missing, torn or describing another
-    /// segment and rebuilt from their segments' keys (`Options::ord_durable`),
-    /// and those of the state's segments whose first read composed their
-    /// heads again in memory, their open having left the check to it
-    /// (`KeyCheck::AtFirstRead`, `OrdIndex::open_deferred`).
+    /// segment and rebuilt from their segments' keys (`Options::ord_durable`).
     pub fn ord_rebuilt(&self) -> u64 {
-        let _entered = self.enter();
-        let late = self
-            .segs()
-            .iter()
-            .filter(|s| {
-                s.lazy
-                    .as_ref()
-                    .and_then(|l| l.ord.as_ref())
-                    .is_some_and(|o| o.rebuilt_late())
-            })
-            .count() as u64;
-        self.shared.ord_rebuilt.load(AtomicOrdering::Relaxed) + late
+        self.shared.ord_rebuilt.load(AtomicOrdering::Relaxed)
     }
 
     /// The partitions the open walked for a record with no value, the slot

@@ -490,6 +490,26 @@ fn facts_fill(heads_at: usize, want: usize, body: usize, at: u64, len: u64) -> R
     }
 }
 
+/// The facts a level-0 piece's ordered index carries for its open
+/// (`with_facts`), as they lie, and the key count its header names; none
+/// for a file that carries none, or whose header does not read. Read
+/// without the file's checksum: they hold to a checksum of their own,
+/// which the caller takes (`db::Seg::open_first_read`).
+pub(crate) fn read_facts(path: &Path) -> Option<(Vec<u8>, usize)> {
+    let map = crate::db::vault::map(path).ok()?;
+    let head = map.slice_at(0, HEADER)?;
+    let rd = |at: usize| u64::from_le_bytes(head[at..at + 8].try_into().expect("eight bytes"));
+    if rd(0) != MAGIC {
+        return None;
+    }
+    let n = usize::try_from(rd(8)).ok()?;
+    let body = (map.len() as usize).checked_sub(4)?;
+    let want = n.checked_mul(HEAD)?;
+    let (at, len) =
+        facts_span(rd(FACTS_AT), rd(FACTS_LEN_AT), HEADER as u64, want, body).ok()??;
+    Some((map.slice_at(at as u64, len)?.to_vec(), n))
+}
+
 /// The bytes every key shares, from the first and the last: the keys are
 /// sorted, so no key between them can differ earlier than those two do.
 fn common_prefix(first: &[u8], last: &[u8]) -> usize {
@@ -511,111 +531,6 @@ pub struct SeekPlan {
 }
 
 /// One segment's ordered index, mapped.
-/// A deferred index's check (`OrdIndex::open_deferred`): what the index's
-/// mapping is lent through (`bytes::MmapBytes::checked`), so that the open
-/// reads the header alone and the file's checksum is taken at the first
-/// read past it, once, and kept. Where the file fails it, the heads are
-/// composed again from the segment's keys, as an open that checks rebuilds
-/// the file (`db::Seg::open_ord`), and lent from there: done by the first
-/// read and written by nobody. Only where the file's header disagrees with
-/// the keys -- its prefix or its one length not theirs, on which every
-/// seek of the heads rests -- is the failure answered as damage, and
-/// nothing past the header lent: counted with the key sections' own
-/// (`flatindex::KEY_DAMAGE_SEEN`), which every read of the store asks at
-/// its end (`db::Reader::key_damage_answer`). The facts past the heads are
-/// lent as they lie, held to a checksum of their own (`facts`).
-pub(crate) struct OrdCheck {
-    /// The segment the index is of, for its keys where the file fails.
-    seg: std::path::PathBuf,
-    n: usize,
-    /// `None` until the first read past the header; then the file composed
-    /// again where it failed, none where it held, and `Err` where it could
-    /// not be.
-    checked: std::sync::OnceLock<std::result::Result<Option<Box<[u8]>>, ()>>,
-}
-
-impl crate::bytes::LendCheck for OrdCheck {
-    fn source<'a>(&'a self, whole: &'a [u8], off: u64, len: usize) -> Option<&'a [u8]> {
-        let heads_end = HEADER + self.n * HEAD;
-        let end = off.saturating_add(len as u64);
-        if end <= HEADER as u64 || off >= heads_end as u64 {
-            return Some(whole);
-        }
-        match self.checked.get_or_init(|| self.verdict(whole)) {
-            Ok(None) => Some(whole),
-            Ok(Some(again)) => Some(again),
-            Err(()) => None,
-        }
-    }
-}
-
-impl OrdCheck {
-    /// The first read's verdict (`LendCheck::source`).
-    #[cold]
-    #[inline(never)]
-    fn verdict(&self, whole: &[u8]) -> std::result::Result<Option<Box<[u8]>>, ()> {
-        let body = whole.len().saturating_sub(4);
-        if whole.len() >= HEADER + 4
-            && crc32(&whole[..body])
-                == u32::from_le_bytes(whole[body..].try_into().expect("four bytes"))
-        {
-            return Ok(None);
-        }
-        // The file again, of the segment's own keys, verified whole.
-        let again = (|| -> Option<Vec<u8>> {
-            let blob = crate::blob::Blob::open(crate::db::vault::map(&self.seg).ok()?).ok()?;
-            if blob.keys() != self.n {
-                return None;
-            }
-            let (first, last) = match self.n {
-                0 => (&[][..], &[][..]),
-                n => (blob.key_at(0)?, blob.key_at(n - 1)?),
-            };
-            let mut c = Composer::new(self.n, first, last);
-            for i in 0..self.n {
-                c.push(blob.key_at(i)?);
-            }
-            let again = c.finish();
-            // The prefix and the one length the open took from the file.
-            let word = |b: &[u8], at: usize| b.get(at..at + 8).map(<[u8]>::to_vec);
-            if word(&again, 16) != word(whole, 16)
-                || word(&again, UNIFORM_AT) != word(whole, UNIFORM_AT)
-            {
-                return None;
-            }
-            Some(again)
-        })();
-        match again {
-            Some(file) => Ok(Some(file.into_boxed_slice())),
-            None => {
-                crate::flatindex::KEY_DAMAGE_SEEN
-                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                Err(())
-            }
-        }
-    }
-
-    /// Whether the first read composed the heads again from the segment's
-    /// keys, the file having failed its checksum: what `db::Db::ord_rebuilt`
-    /// counts beside the rebuilds of the open.
-    pub(crate) fn rebuilt_late(&self) -> bool {
-        matches!(self.checked.get(), Some(Ok(Some(_))))
-    }
-
-    /// Whether the file failed its checksum and its heads could not be
-    /// composed again: the store answers the damage
-    /// (`db::Reader::key_damage_answer`).
-    pub(crate) fn damaged(&self) -> bool {
-        matches!(self.checked.get(), Some(Err(())))
-    }
-
-    /// Whether the first read has taken the file's checksum.
-    #[cfg(test)]
-    fn taken(&self) -> bool {
-        self.checked.get().is_some()
-    }
-}
-
 pub struct OrdIndex {
     map: MmapBytes,
     /// What was last asked of the kernel for this mapping, so a check can
@@ -672,32 +587,7 @@ impl OrdIndex {
         Self::over(crate::db::vault::map(path)?, keys)
     }
 
-    /// `open` with the file's checksum and its top level left to the first
-    /// read of its heads (`OrdCheck`), for a store that checks its sections
-    /// as they are read (`db::KeyCheck::AtFirstRead`): the open reads the
-    /// header alone, and the index reads its heads as one over a mapping
-    /// read by the piece does, through the check. The check is handed back
-    /// for what it found; none where the mapping is one read by the piece
-    /// already, which takes no checksum.
-    pub(crate) fn open_deferred(
-        path: &Path,
-        seg: &Path,
-        keys: usize,
-    ) -> Result<(OrdIndex, Option<std::sync::Arc<OrdCheck>>)> {
-        let map = crate::db::vault::map(path)?;
-        let check = std::sync::Arc::new(OrdCheck {
-            seg: seg.to_path_buf(),
-            n: keys,
-            checked: std::sync::OnceLock::new(),
-        });
-        match MmapBytes::checked(map, check.clone()) {
-            Ok(map) => Ok((Self::over(map, keys)?, Some(check))),
-            Err(map) => Ok((Self::over(map, keys)?, None)),
-        }
-    }
-
     /// `open` over a mapping already made.
-    #[inline(always)]
     fn over(map: MmapBytes, keys: usize) -> Result<OrdIndex> {
         // A mapping that lends by the piece (`Bytes::piecewise`: a store
         // under a cipher's, whose bytes are decrypted as they are asked
@@ -790,20 +680,6 @@ impl OrdIndex {
             top_eager: top,
             top_late: std::sync::OnceLock::new(),
         })
-    }
-
-    /// The facts the file carries for its segment's open
-    /// (`Composer::finish_with`), as they lie; none for a file that carries
-    /// none. Checked by the file's checksum where its open took it, and by
-    /// their own where the caller takes it.
-    pub(crate) fn facts(&self) -> Option<&[u8]> {
-        let head = self.map.slice_at(0, HEADER)?;
-        let rd = |at: usize| u64::from_le_bytes(head[at..at + 8].try_into().expect("eight bytes"));
-        let body = (self.map.len() as usize).checked_sub(4)?;
-        let want = self.n.checked_mul(HEAD)?;
-        let (at, len) =
-            facts_span(rd(FACTS_AT), rd(FACTS_LEN_AT), HEADER as u64, want, body).ok()??;
-        self.map.slice_at(at as u64, len)
     }
 
     /// The top level: every `TOP_STRIDE`th head, in memory. Read at the
@@ -2636,48 +2512,6 @@ mod tests {
                 assert_eq!(by_piece.seek_exact_planned(pp, k, resolver(&keys)), want);
             }
         }
-        let _ = std::fs::remove_file(&p);
-    }
-
-    /// An index opened deferred (`open_deferred`) reads its header alone at
-    /// the open -- no checksum taken, no top level read, no heads lent for
-    /// a copy -- and seeks as the one checked at its open, every seek's
-    /// answer the same, having taken its checksum at the first read of its
-    /// heads and found the file whole, so nothing is composed again.
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn an_index_opened_deferred_seeks_as_the_one_checked_at_its_open() {
-        let owned: Vec<Vec<u8>> = (0u32..2_000)
-            .map(|i| format!("{:016}", i * 3).into_bytes())
-            .collect();
-        let keys: Vec<&[u8]> = owned.iter().map(|k| k.as_slice()).collect();
-        let p = write(&build(&keys), "deferred");
-        let mut checked = OrdIndex::open(&p, keys.len()).expect("opens");
-        let (mut deferred, check) =
-            OrdIndex::open_deferred(&p, Path::new("no-segment"), keys.len()).expect("opens");
-        let check = check.expect("a mapped file is checked as it is read");
-        assert!(
-            checked.top_is_read(),
-            "an open that checks reads its top level"
-        );
-        assert!(!deferred.top_is_read(), "a deferred open reads no heads");
-        assert!(deferred.mapped_heads().is_none(), "no heads lent unchecked");
-        assert!(!check.taken(), "nothing past the header read at the open");
-        checked.learn_prefix(keys[0]);
-        deferred.learn_prefix(keys[0]);
-        for i in 0u32..6_100 {
-            let k = format!("{i:016}").into_bytes();
-            assert_eq!(
-                deferred.seek_exact(&k, resolver(&keys)),
-                checked.seek_exact(&k, resolver(&keys)),
-                "{i}"
-            );
-        }
-        assert!(deferred.top_is_read());
-        assert!(
-            check.taken() && !check.rebuilt_late() && !check.damaged(),
-            "the file held its checksum, and nothing was composed again"
-        );
         let _ = std::fs::remove_file(&p);
     }
 

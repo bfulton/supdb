@@ -1952,21 +1952,18 @@ fn ord_names(d: &std::path::Path) -> Vec<String> {
     common::ord_names(d)
 }
 
-/// Checked as it is read (`KeyCheck::AtFirstRead`), an open leaves each
-/// segment's ordered index's checksum to the index's first use, and takes
-/// a level-0 piece's Bloom and tombstone flags from the facts its index
-/// carries rather than walking the piece (`Db::level0_facts_walked`). An
-/// index damaged on the device -- a flipped byte, in its heads or in its
-/// facts, as a power cut leaves an index a merge wrote unsynced -- is no
-/// refusal: the facts that do not check out are walked for, the heads are
-/// composed again in memory from the segment's keys at the index's first
-/// use and counted (`Db::ord_rebuilt`), every key and every deletion reads
-/// as written, and nothing is written over the damaged files, which an
-/// open that checks at the open then rebuilds as the writer wrote them. A
-/// header whose prefix is not the keys' is the one damage the heads cannot
-/// be composed again under, and every read of the store answers it.
+/// Checked as it is read (`KeyCheck::AtFirstRead`), an open takes a
+/// level-0 piece's Bloom and tombstone flags from the facts its ordered
+/// index carries rather than walking the piece, whose keys it does not
+/// verify (`Db::level0_facts_walked`). An index damaged on the device -- a
+/// flipped byte, in its heads or in its facts, as a power cut leaves an
+/// index a merge wrote unsynced -- or missing is no refusal: the piece is
+/// opened verifying its keys, as an open that checks at the open does, and
+/// walked for its facts, the index is rebuilt and counted
+/// (`Db::ord_rebuilt`), written again with its facts as the writer wrote
+/// it, and every key and every deletion reads as written.
 #[test]
-fn a_store_checked_at_first_read_opens_its_indexes_at_their_first_use() {
+fn a_store_checked_at_first_read_takes_its_pieces_facts_from_their_indexes() {
     let opts = |check: supdb::KeyCheck| Options {
         compact: false,
         key_check: check,
@@ -2042,9 +2039,8 @@ fn a_store_checked_at_first_read_opens_its_indexes_at_their_first_use() {
     assert_eq!(db.ord_rebuilt(), 0);
     drop(db);
 
-    // Damaged, in the heads and in the facts: opened, read right, rebuilt
-    // in memory at the first use and counted, and the files left as found.
-    let mut facts_hit = 0;
+    // Damaged, in the heads and in the facts: opened, the pieces walked,
+    // every index rebuilt and counted, and read right.
     for (n, bytes) in ords.iter().zip(&written) {
         let mut damaged = bytes.clone();
         // A byte of the heads, and the last byte before the checksum,
@@ -2053,38 +2049,30 @@ fn a_store_checked_at_first_read_opens_its_indexes_at_their_first_use() {
         damaged[heads] ^= 0x40;
         let last = damaged.len() - 5;
         damaged[last] ^= 0x40;
-        facts_hit += 1;
         std::fs::write(d.join(n), &damaged).unwrap();
     }
-    let damaged_files: Vec<Vec<u8>> = ords
-        .iter()
-        .map(|n| std::fs::read(d.join(n)).unwrap())
-        .collect();
     let db = Db::open(&d, opts(supdb::KeyCheck::AtFirstRead)).unwrap();
     assert_eq!(
         db.level0_facts_walked(),
         (pieces as u64, pieces as u64),
-        "facts that do not check out are walked for ({facts_hit} damaged)"
+        "facts that do not check out are walked for"
     );
-    assert_eq!(db.ord_rebuilt(), 0, "nothing rebuilt before a first use");
+    assert_eq!(db.ord_rebuilt(), ords.len() as u64, "every index rebuilt");
     reads_whole(&db);
-    assert_eq!(
-        db.ord_rebuilt(),
-        ords.len() as u64,
-        "every damaged index rebuilt at its first use"
-    );
     drop(db);
-    for (n, bytes) in ords.iter().zip(&damaged_files) {
+    for (n, bytes) in ords.iter().zip(&written) {
         assert_eq!(
             &std::fs::read(d.join(n)).unwrap(),
             bytes,
-            "{n} written over by a read"
+            "{n} written again otherwise than its writer wrote it"
         );
     }
+    let db = Db::open(&d, opts(supdb::KeyCheck::AtFirstRead)).unwrap();
+    assert_eq!(db.level0_facts_walked(), (0, pieces as u64), "facts again");
+    assert_eq!(db.ord_rebuilt(), 0);
+    drop(db);
 
-    // Opened under the check at first read, the indexes are rebuilt as
-    // the writer wrote them, facts included, at an open that finds them
-    // missing: an open that checks at the open does the same of torn ones.
+    // Missing: the same, the indexes written as the writer wrote them.
     for n in &ords {
         std::fs::remove_file(d.join(n)).unwrap();
     }
@@ -2102,35 +2090,7 @@ fn a_store_checked_at_first_read_opens_its_indexes_at_their_first_use() {
     let db = Db::open(&d, opts(supdb::KeyCheck::AtOpen)).unwrap();
     reads_whole(&db);
     assert_eq!(db.ord_rebuilt(), 0, "the rebuilt files read whole");
-    assert_eq!(
-        db.level0_facts_walked(),
-        (0, pieces as u64),
-        "their facts too"
-    );
     db.close().unwrap();
-
-    // A header's prefix that is not the keys' (`pfx`, the third word):
-    // opened, the heads under it not to be composed again, and answered.
-    for n in &ords {
-        let mut bytes = std::fs::read(d.join(n)).unwrap();
-        assert_eq!(bytes[16], 5, "the keys share `key-0`");
-        bytes[16] = 4;
-        std::fs::write(d.join(n), &bytes).unwrap();
-    }
-    let db = Db::open(&d, opts(supdb::KeyCheck::AtFirstRead)).unwrap();
-    let e = db
-        .scan(b"key-01000", 3, |_, _| {})
-        .expect_err("the damage answered");
-    assert!(
-        e.to_string()
-            .contains("ordered index's checksum does not match"),
-        "the refusal names the index: {e}"
-    );
-    assert!(
-        db.read_all(b"key-00500", |_| {}).is_err(),
-        "every read after it is refused"
-    );
-    drop(db);
     let _ = std::fs::remove_dir_all(&d);
 }
 
