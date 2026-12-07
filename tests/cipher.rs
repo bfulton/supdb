@@ -3649,20 +3649,6 @@ fn a_retired_log_put_back_from_another_history_is_refused() {
     // The copy from before the cut put back.
     restore(&dir, &ran_on);
     std::fs::write(dir.join(&first), &whole).unwrap();
-    // The marker's temp name, which a creation's crash or a rewrap leaves
-    // and only the vault's sweep removes (`Vault::sweep_due`): the
-    // refusal is decided before it goes.
-    std::fs::copy(dir.join("supdb.cipher"), dir.join("supdb.cipher.tmp")).unwrap();
-    let before = snapshot(&dir);
-    let e = Db::open(&dir, opts())
-        .err()
-        .expect("refused beside the marker's temp name");
-    assert!(
-        e.to_string().contains("the log holds two histories"),
-        "refused as {e}"
-    );
-    assert!(snapshot(&dir) == before, "the directory was changed");
-    std::fs::remove_file(dir.join("supdb.cipher.tmp")).unwrap();
     // And an envelope no slot names, which the open sweeps
     // (`Vault::sweep`): the refusal is decided before it is removed. A
     // store of files' alone, whose envelopes are files of the directory's.
@@ -3700,6 +3686,57 @@ fn a_retired_log_put_back_from_another_history_is_refused() {
     };
     assert!(e.contains("the log holds two histories"), "refused as {e}");
     assert!(snapshot(&dir) == before, "the directory was changed");
+}
+
+/// An open under a cipher that refuses a damaged log decides it before
+/// the vault's sweep removes anything: with the marker's temp name the
+/// only thing due (`Vault::sweep_due`), the refusal leaves the directory
+/// as found, and the same store with its log whole opens and sweeps it.
+#[test]
+fn a_refused_open_leaves_the_markers_temp_name_where_it_lay() {
+    let _one = one_at_a_time();
+    let dir = scratch("refused-marker-tmp");
+    let opts = || Options {
+        sync: supdb::SyncPolicy::Always,
+        ..under(13)
+    };
+    let mut db = Db::create(&dir, opts()).unwrap();
+    for b in 0..3u32 {
+        for i in 0..200 {
+            db.put(&k(i), &v(i, b));
+        }
+        db.commit().unwrap();
+    }
+    drop(db);
+    std::fs::copy(dir.join("supdb.cipher"), dir.join("supdb.cipher.tmp")).unwrap();
+    let wal = dir_names(&dir)
+        .into_iter()
+        .find(|n| n.starts_with("wal-"))
+        .expect("premise: a log file");
+    let whole = snapshot(&dir);
+    // The premise: whole, the open removes the temp name.
+    drop(Db::open(&dir, opts()).unwrap());
+    assert!(
+        !dir.join("supdb.cipher.tmp").exists(),
+        "premise: the open sweeps the marker's temp name"
+    );
+    restore(&dir, &whole);
+    let mut bad = std::fs::read(dir.join(&wal)).unwrap();
+    assert!(bad.len() > 4096, "premise: the log past a page");
+    let at = bad.len() / 2;
+    bad[at] ^= 1;
+    std::fs::write(dir.join(&wal), &bad).unwrap();
+    let before = snapshot(&dir);
+    let e = Db::open(&dir, opts()).err().expect("a damaged log refused");
+    assert!(
+        e.to_string().contains("a durable commit is missing"),
+        "refused in the headers' words: {e}"
+    );
+    assert!(
+        snapshot(&dir) == before,
+        "the refused open changed the directory: {e}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A checkpoint of a store under a cipher is refused, by its words and
