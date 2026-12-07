@@ -7137,7 +7137,14 @@ and renamed into place unsynced now, and an open that finds it missing,
 torn, or describing another segment composes it again from the
 segment's keys, writes it synced and counts the rebuild
 (`Options::ord_durable`, `Db::ord_rebuilt`; the fsync is `supdb-oidxsync`
-and `supdb-ingestoidxsync`). The contract test flips a byte in every
+and `supdb-ingestoidxsync`). An index describes its segment by the key
+count and by what it is bound to: the CRC-32C of the segment's key-section
+checksum row, in its header (`ordindex::SOURCE_AT`). Segment ids are
+handed out again after a crash, so an index a swept orphan left can stand
+under the name a later segment takes. Bound to the content, the outcome
+does not hang on the order a filesystem lands the renames inside one
+directory sync's window: a cut that keeps a segment's name and the
+orphan's index, its own index's rename lost, opens to a rebuild. The contract test flips a byte in every
 index of a store with a tombstone piece and deletes one, and requires the
 rebuilt files to equal the written ones byte for byte. Priced by the
 load's own phase print, the drain's median moved 0.4 ms in every cell

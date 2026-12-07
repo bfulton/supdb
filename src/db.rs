@@ -117,6 +117,17 @@ fn write_ord(dir: &Path, seg_name: &str, bytes: &[u8], durable: bool) -> Result<
     Ok(())
 }
 
+/// The CRC-32C of a segment's key-section checksum row, which its ordered
+/// index is bound to (`ordindex::SOURCE_AT`): read off the row, a few
+/// hundred kilobytes a gigabyte of keys, through whatever the reader holds
+/// of the section (`Blob::z_source_facts`). Every segment names a row; one
+/// that names none was refused as damage at its open (`blob::named_row`).
+fn key_row_crc(blob: &Blob<MmapBytes>) -> Result<u32> {
+    blob.z_source_facts().map(|f| f.row_crc).ok_or_else(|| {
+        err("segment: its key section names no checksum row to bind its ordered index to")
+    })
+}
+
 /// `write_ord` with the fsync left to the caller: the index is renamed
 /// into place unsynced and its file handed back, for a seal that publishes
 /// its segment to readers before it pays the fsyncs (`Db::seal`). The
@@ -13129,7 +13140,15 @@ impl SegmentWriter {
     /// fsync afterwards; a caller that wants the segment durable syncs the
     /// file it is handed.
     pub(crate) fn finish_unsynced(self, generation: u64) -> Result<vault::File> {
-        self.finish_unsynced_with(generation, None).map(|(f, _)| f)
+        self.finish_unsynced_with(generation, None)
+            .map(|(f, _, _)| f)
+    }
+
+    /// `finish_unsynced`, with the CRC-32C of the key section's checksum
+    /// row the segment's ordered index is bound to (`ordindex::SOURCE_AT`).
+    pub(crate) fn finish_unsynced_row(self, generation: u64) -> Result<(vault::File, u32)> {
+        self.finish_unsynced_with(generation, None)
+            .map(|(f, _, row)| (f, row))
     }
 
     /// The buffer a finish composes its trailer in, for `n` keys whose
@@ -13200,11 +13219,11 @@ impl SegmentWriter {
         src: &S,
         on_key: &mut impl FnMut(&[u8]),
         bloom: bool,
-    ) -> Result<(vault::File, Option<BlockedBloom>)> {
+    ) -> Result<(vault::File, Option<BlockedBloom>, u32)> {
         let mut compose = |w: &SegmentWriter| w.compose_from(src, on_key, generation, bloom);
-        let (file, made) = self.finish_unsynced_with(generation, Some(&mut compose))?;
+        let (file, made, row) = self.finish_unsynced_with(generation, Some(&mut compose))?;
         debug_assert_eq!(made.is_some(), bloom, "a Bloom where one was asked for");
-        Ok((file, made))
+        Ok((file, made, row))
     }
 
     /// The trailer of a writer whose keys were deferred, composed from
@@ -13252,7 +13271,7 @@ impl SegmentWriter {
         mut self,
         generation: u64,
         compose: Option<&mut ComposeFn<'_>>,
-    ) -> Result<(vault::File, Option<BlockedBloom>)> {
+    ) -> Result<(vault::File, Option<BlockedBloom>, u32)> {
         if self.open_key.is_some() {
             return Err(err("segment writer: finish with a key still open"));
         }
@@ -13285,6 +13304,10 @@ impl SegmentWriter {
             self.batch_buf.clear();
         }
 
+        // The CRC-32C of the key section's checksum row, as a reader takes
+        // it (`Blob::z_source_facts`): what the ordered index is bound to
+        // (`ordindex::SOURCE_AT`), taken here off the row as it is written.
+        let mut row_crc = 0u32;
         let (key_off, key_len, header): (u64, usize, Option<Vec<u8>>) = match layout {
             Layout::RecordsFirst => {
                 let key_off = self.key_start();
@@ -13336,6 +13359,7 @@ impl SegmentWriter {
                 let helped = self.out.join_helper()?;
                 t_marks[2] = t_finish.elapsed().as_micros();
                 let row = SegmentWriter::row_for(&self.out, &header, key_off, total, helped)?;
+                row_crc = block::crc32(&row);
                 self.out.write_all(&row)?;
                 self.pos += row.len() as u64;
                 let total = total + row.len();
@@ -13407,6 +13431,13 @@ impl SegmentWriter {
                 ));
             }
             let section = flatindex::with_checksums(section, key_off);
+            row_crc = flatindex::Header::parse(&section)
+                .and_then(|h| {
+                    let n = flatindex::checksum_row_len(h.crc_off, h.piece_shift, key_off);
+                    section.get(h.crc_off..h.crc_off.checked_add(n)?)
+                })
+                .map(block::crc32)
+                .ok_or_else(|| err("segment writer: the section it wrote names no checksum row"))?;
             self.out.write_all(&section)?;
             let key_len = reserve.max(section.len());
             if key_len > section.len() {
@@ -13551,7 +13582,7 @@ impl SegmentWriter {
                 thread_minflt() - flt0
             );
         }
-        Ok((file, bloom))
+        Ok((file, bloom, row_crc))
     }
 }
 
@@ -14083,15 +14114,17 @@ impl PieceWriter {
     /// beside it. Returning them rather than writing them keeps the naming
     /// with the two callers that know the segment's final name.
     fn finish(self) -> Result<Vec<u8>> {
-        (*self.0).finish(1)?;
-        Ok(self.1.finish())
+        let (file, ord) = self.finish_unsynced()?;
+        file.sync_all()?;
+        Ok(ord)
     }
 
     /// `finish` with the segment's fsync left to the caller: the segment's
-    /// file, complete and unsynced, and the ordered index's bytes.
+    /// file, complete and unsynced, and the ordered index's bytes, bound to
+    /// the segment's key section (`ordindex::SOURCE_AT`).
     fn finish_unsynced(self) -> Result<(vault::File, Vec<u8>)> {
-        let file = (*self.0).finish_unsynced(1)?;
-        Ok((file, self.1.finish()))
+        let (file, row) = (*self.0).finish_unsynced_row(1)?;
+        Ok((file, self.1.finish_bound(row)))
     }
 
     /// `finish_unsynced` for deferred keys (`set_deferred_keys`): the
@@ -14114,8 +14147,9 @@ impl PieceWriter {
         } else {
             crate::ordindex::Composer::new(n, src.key_at(0), src.key_at(n - 1))
         };
-        let (file, made) = (*self.0).finish_unsynced_from(1, src, &mut |k| ord.push(k), bloom)?;
-        Ok((file, ord.finish(), made.map(|b| (b, tombs))))
+        let (file, made, row) =
+            (*self.0).finish_unsynced_from(1, src, &mut |k| ord.push(k), bloom)?;
+        Ok((file, ord.finish_bound(row), made.map(|b| (b, tombs))))
     }
 
     /// `SegmentWriter::finished_len_bound`, the fence's keys from `src`
@@ -14669,7 +14703,8 @@ impl Seg {
         blob: &Blob<MmapBytes>,
     ) -> Result<(crate::ordindex::OrdIndex, bool)> {
         let path = dir.join(oname);
-        let first = match crate::ordindex::OrdIndex::open(&path, blob.keys()) {
+        let row = key_row_crc(blob)?;
+        let first = match crate::ordindex::OrdIndex::open_bound(&path, blob.keys(), row) {
             Ok(ord) => return Ok((ord, false)),
             Err(e) => e,
         };
@@ -14679,8 +14714,8 @@ impl Seg {
             blob.keys() * blob.key_at(0).map_or(0, |k| k.len()),
         );
         Seg::for_each_key(blob, |k| b.push(k))?;
-        write_ord(dir, name, &b.finish(), true)?;
-        let ord = crate::ordindex::OrdIndex::open(&path, blob.keys()).map_err(|e| {
+        write_ord(dir, name, &b.finish_bound(row), true)?;
+        let ord = crate::ordindex::OrdIndex::open_bound(&path, blob.keys(), row).map_err(|e| {
             err(&format!(
                 "ordered index rebuilt after `{first}` and refused again: {e}"
             ))
@@ -23994,7 +24029,9 @@ fn compact_run<R: MergeRest>(plan: MergePlan, rest: R) -> Result<MergeOut> {
         .zip(&blobs)
         .map(|(name, b)| {
             let oname = Db::ord_name_for(name)?;
-            let mut ord = crate::ordindex::OrdIndex::open(&dir.join(&oname), b.keys()).ok()?;
+            let row = key_row_crc(b).ok()?;
+            let mut ord =
+                crate::ordindex::OrdIndex::open_bound(&dir.join(&oname), b.keys(), row).ok()?;
             ord.learn_prefix(b.key_at(0)?);
             let mut buf = Vec::new();
             ord.whole_key_at(0, &mut buf)?;
