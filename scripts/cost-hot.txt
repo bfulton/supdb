@@ -315,8 +315,6 @@ scan_at_probe::scans
 # `BlockedBloom::hash` -37.0 (totals -74.3, -38.0), the compact form's walk
 # inlined a call deeper in `read_z`; in the loads the trailer's hash
 # closure -41.0 (totals -40.5, -39.6).
-~read: supdb_bench::engines::supdb_get 21
-~read: core::option::Option::filter 5
 ~read_z,read_s: supdb::db::Reader::part_read_z 2.6
 ~read_z,read_s: supdb::db::Reader::read_placed 2
 ~read_z: supdb::db::zfile::ZFile::locate 0.1

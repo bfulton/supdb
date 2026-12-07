@@ -15524,7 +15524,11 @@ struct KeyWord {
 }
 
 impl KeyWord {
-    #[inline(always)]
+    /// A call of its own, as FNV-1a's word was (`flatindex::key_hash`):
+    /// inlined, it moved its instructions into every caller of the point
+    /// read, where a bound for them would hide anything else the read
+    /// gained (`scripts/cost-red.sh`, B).
+    #[inline(never)]
     fn of(seed: &flatindex::Seed, key: &[u8]) -> KeyWord {
         KeyWord {
             h: seed.table_hash(key),
