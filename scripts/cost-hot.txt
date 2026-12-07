@@ -397,5 +397,7 @@ scan_at_probe::scans
 # three per-handle counters where the base called out, its frame 0x30
 # larger and its locals moved between registers; no line of the lean path
 # changed, and no source shape there reaches it -- the insert path's
-# growth under fat LTO's one codegen unit.
+# growth under fat LTO's one codegen unit. Counted in the probe's toggle
+# (callgrind_annotate at 59ed842e): no line of the insert path runs -- every
+# update a lean overwrite in place, `l.rewrites += 1` 20,000.
 ~shared_update_mixed: supdb::db::Reader::write_shared 0.449
