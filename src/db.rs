@@ -35465,9 +35465,18 @@ impl Reader {
         let mut offs: Vec<u32> = Vec::with_capacity(n + 1);
         let mut recs: Vec<(u64, u64, u32)> = Vec::with_capacity(n);
         let mut ends: Vec<(usize, u32)> = Vec::with_capacity(2);
+        // Both tables' reservations made ahead of the copy, so a block the
+        // arena is refused is answered before any key is copied and the
+        // copy's loop asks nothing of it.
+        let mut rooms: [Option<(u32, &mut [u8])>; 2] = [None, None];
+        for (t, &(m, _)) in tables.iter().enumerate() {
+            if m.is_some() {
+                rooms[t] = Some(snap.arena.reserve_bytes(bytes[t])?);
+            }
+        }
         for (t, &(m, upto)) in tables.iter().enumerate() {
             let Some(m) = m else { continue };
-            let (mut at, mut room) = snap.arena.reserve_bytes(bytes[t])?;
+            let (mut at, mut room) = rooms[t].take().expect("reserved above");
             for i in 0..upto {
                 let e = m.entry(i);
                 let k = m.key_at(e.key_off, e.key_len());
