@@ -10732,10 +10732,13 @@ mod tests {
             e.write_batch(&items).unwrap();
         }
         e.sync().unwrap();
-        // Nothing the flushes queued is pending or running once it returns.
+        // Nothing the writes queued, flush or compaction, is pending or
+        // running once it returns.
         for p in [
             "rocksdb.compaction-pending",
             "rocksdb.num-running-compactions",
+            "rocksdb.mem-table-flush-pending",
+            "rocksdb.num-running-flushes",
         ] {
             assert_eq!(e.db.property_int_value(p).unwrap(), Some(0), "{p}");
         }
