@@ -190,6 +190,9 @@ fn val(i: usize) -> Vec<u8> {
     format!("v{i:06}-").repeat(1 + i % 5).into_bytes()
 }
 
+/// The batches a history dropped after a put overwrote in place.
+static IN_PLACE_DROPS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
 /// A history of `n` commits of three appends each under `opts`, with a
 /// seal, a flush or a sync every few: the count of commits that a call
 /// which returned before the cut promised, and the count that returned at
@@ -200,6 +203,22 @@ fn history(d: &Path, opts: &Options, s: &cutfs::Session, n: usize) -> (usize, us
     let mut acked = 0;
     let mut done = 0;
     for c in 0..n {
+        // Under `put_in_place`, a batch that overwrites the committed value
+        // of `pin` where it lies, dropped, before every other commit: the
+        // live table made again from the log (`Db::rollback`).
+        if opts.put_in_place {
+            if c % 2 == 1 {
+                let at = db.puts_in_place();
+                db.put(b"pin", format!("drop{c:04}").as_bytes());
+                if db.puts_in_place() > at {
+                    IN_PLACE_DROPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+                if db.rollback().is_err() {
+                    break;
+                }
+            }
+            db.put(b"pin", format!("pin-{c:04}").as_bytes());
+        }
         for j in 0..3 {
             let i = c * 3 + j;
             db.append(&key(i), &val(i));
@@ -453,6 +472,28 @@ fn every_step_under_every_n_reopens_to_what_a_sync_promised() {
 #[test]
 fn every_step_of_a_held_log_reopens_to_what_a_sync_promised() {
     every_step("cut-held", held(), 24, 2);
+}
+
+/// A held log under `put_in_place`, a batch that overwrote in place
+/// dropped before every other commit (ROADMAP, "A batch that overwrote in
+/// place cannot be dropped"): the drop writes nothing, and a cut at every
+/// step, in the clear and under a cipher, reopens to what a sync promised.
+#[test]
+fn every_step_of_a_held_log_dropping_what_it_overwrote_in_place_reopens_to_what_a_sync_promised()
+{
+    let in_place = |o: Options| Options {
+        put_in_place: true,
+        scan_block_cache: false,
+        upkeep: supdb::Upkeep::Inline,
+        ..o
+    };
+    let at = IN_PLACE_DROPS.load(std::sync::atomic::Ordering::Relaxed);
+    every_step("cut-in-place", in_place(held()), 24, 2);
+    assert!(
+        IN_PLACE_DROPS.load(std::sync::atomic::Ordering::Relaxed) > at,
+        "premise: a dropped batch overwrote in place"
+    );
+    every_step("cut-in-place-cipher", in_place(cipher(held())), 24, 1);
 }
 
 #[test]
@@ -733,6 +774,73 @@ fn every_failed(name: &str, opts: Options, n: usize, kept: Kept, hits: fn(&str, 
 fn named(p: &Path, prefix: &str) -> bool {
     p.file_name()
         .is_some_and(|n| n.to_string_lossy().starts_with(prefix))
+}
+
+/// A device out of space under the log's write, and under a run's
+/// (ROADMAP, "A log's device errors held on a device that makes them"):
+/// the commit answers `StorageFull` and none of its batch is read, the
+/// commits after it go on once the space is back, and a cut after them
+/// reopens to every commit acknowledged and none of the failed one.
+#[test]
+fn a_full_device_fails_a_write_and_the_store_commits_once_space_is_freed() {
+    let cases: [(&str, &'static str, Options); 2] = [
+        (
+            "wal",
+            "wal-",
+            Options {
+                direct_ingest: false,
+                ..base()
+            },
+        ),
+        ("run", "direct-", base()),
+    ];
+    for (tag, prefix, opts) in cases {
+        let d = dir(&format!("full-{tag}"));
+        let s = cutfs::watch(&[&d]);
+        let mut db = Db::create(&d, opts.clone()).unwrap();
+        let k = |b: usize, j: usize| format!("b{b:04}-{j}").into_bytes();
+        let batch = |db: &mut Db, b: usize| {
+            for j in 0..4 {
+                db.append(&k(b, j), &val(b * 4 + j));
+            }
+            db.commit()
+        };
+        for b in 0..20 {
+            batch(&mut db, b).unwrap();
+        }
+        let mut armed = true;
+        s.fault(Box::new(move |w, p| {
+            if armed && w.contains("write") && named(p, prefix) {
+                armed = false;
+                return Some(libc::ENOSPC);
+            }
+            None
+        }));
+        let e = batch(&mut db, 20).expect_err("the full device");
+        assert_eq!(s.faults(), 1, "{tag}: premise, the write failed");
+        assert_eq!(e.kind(), std::io::ErrorKind::StorageFull, "{tag}: {e}");
+        assert_eq!(db.count(&k(20, 0)).unwrap(), 0, "{tag}: the failed batch");
+        for b in 21..30 {
+            batch(&mut db, b).unwrap_or_else(|e| panic!("{tag}: batch {b} once space is back: {e}"));
+        }
+        s.cut_now();
+        drop(db);
+        s.restore(Mode::Drop);
+        let db = Db::open(&d, opts.clone()).unwrap();
+        for b in (0..30).filter(|&b| b != 20) {
+            for j in 0..4 {
+                assert_eq!(
+                    read_vec(&db, &k(b, j)),
+                    vec![val(b * 4 + j)],
+                    "{tag}: batch {b} acknowledged"
+                );
+            }
+        }
+        assert_eq!(db.count(&k(20, 0)).unwrap(), 0, "{tag}: the failed batch reopened");
+        drop(db);
+        drop(s);
+        let _ = std::fs::remove_dir_all(&d);
+    }
 }
 
 /// The log's device errors (ROADMAP, "A log's device errors held on a

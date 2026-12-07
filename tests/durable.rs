@@ -18974,50 +18974,145 @@ fn a_held_logs_failed_commit_drops_its_batch() {
     }
 }
 
-/// A batch whose puts overwrote values where they lay cannot be dropped
-/// (`Options::put_in_place`): the store keeps that, and commits nothing
-/// more, so the batch is in no reopened store. A batch that overwrote
-/// nothing in place is dropped as any is.
+/// A batch whose puts overwrote values where they lay is dropped as any
+/// is (`Options::put_in_place`): the live table made again from the log
+/// its commits went to, from where the table began -- the log's files,
+/// one a size rotation closed among them, and the batches it holds
+/// unwritten -- and nothing of what a seal took out of it made again. By
+/// a rollback and by a commit whose spill failed, in the clear and under
+/// a cipher; the store goes on, and reopens to what it read.
 #[test]
-fn a_batch_that_overwrote_in_place_is_kept_out_by_the_store() {
+fn a_batch_that_overwrote_in_place_is_dropped_and_the_table_made_from_the_log() {
+    for (tag, cipher) in [("clear", false), ("cipher", cfg!(target_os = "linux"))] {
+        let d = dir(&format!("dur-contract-in-place-{tag}"));
+        let o = Options {
+            sync: SyncPolicy::Explicit,
+            put_in_place: true,
+            scan_block_cache: false,
+            upkeep: supdb::Upkeep::Inline,
+            wal_hold_bytes: 2 << 10,
+            seal_bytes: 16 << 10,
+            ..logged()
+        };
+        let opts = if cipher { ciphered(o) } else { o };
+        let mut db = Db::create(&d, opts.clone()).unwrap();
+        // Values a seal took out of the live table, which a replay from
+        // anywhere before the table began would make again in it.
+        for i in 0..40u32 {
+            db.append(format!("s{i:03}").as_bytes(), &[b's'; 600]);
+            db.commit().unwrap();
+        }
+        db.seal().unwrap();
+        let rotations = db.seal_waits().wal_rotations;
+        // Commits enough that the held log spills and the size rotation
+        // closes a file with the live table's frames in it.
+        let mut i = 0u32;
+        while db.seal_waits().wal_rotations == rotations || i < 200 {
+            db.put(format!("k{:03}", i % 97).as_bytes(), format!("v{i:07}").as_bytes());
+            db.append(b"multi", format!("m{i:07}").as_bytes());
+            if i % 13 == 0 {
+                db.delete(format!("k{:03}", (i + 5) % 97).as_bytes());
+            }
+            db.commit().unwrap();
+            i += 1;
+            assert!(i < 20_000, "the log never rotated");
+        }
+        assert_eq!(
+            db.seal_waits().wal_rotations,
+            rotations + 1,
+            "premise: one rotation inside the live table, no seal"
+        );
+        let before = whole(&db);
+        // Dropped by a rollback.
+        let at = db.puts_in_place();
+        db.put(b"k001", b"vXXXXXXX");
+        db.append(b"new", b"x");
+        assert_eq!(db.puts_in_place(), at + 1, "premise: overwritten in place");
+        db.rollback().unwrap();
+        assert_eq!(whole(&db), before, "{tag}: the rollback");
+        // Dropped by a commit that failed before its batch committed.
+        db.put(b"k002", b"vYYYYYYY");
+        db.append(b"big", &vec![b'b'; 4 << 10]);
+        assert_eq!(db.puts_in_place(), at + 2, "premise: overwritten in place");
+        db.fail_next_wal_write(0);
+        db.commit().expect_err("the spill's injected failure");
+        assert_eq!(whole(&db), before, "{tag}: the failed commit");
+        // The store goes on.
+        db.put(b"k003", b"vZZZZZZZ");
+        db.commit().unwrap();
+        db.sync().unwrap();
+        let after = whole(&db);
+        assert_eq!(read_vec(&db, b"k003"), vec![b"vZZZZZZZ".to_vec()]);
+        drop(db);
+        let mut db = Db::open(&d, opts).unwrap();
+        assert_eq!(whole(&db), after, "{tag}: the reopened store");
+        // And dropped where the live table is the open's, made by its
+        // replay from where the manifest left off.
+        let at = db.puts_in_place();
+        db.put(b"k003", b"vWWWWWWW");
+        assert_eq!(db.puts_in_place(), at + 1, "premise: overwritten in place");
+        db.rollback().unwrap();
+        assert_eq!(whole(&db), after, "{tag}: the rollback after the open");
+        drop(db);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
+/// `o` under a cipher.
+fn ciphered(o: Options) -> Options {
+    Options {
+        encryption: under_cipher().encryption,
+        ..o
+    }
+}
+
+/// Under the held log with no frames there is no log to make the table
+/// again from: what each overwrite of the batch wrote over is kept, and a
+/// drop puts it back. A value overwritten twice in the batch ends as its
+/// commit left it, an overwrite of a batch committed before is no part of
+/// the drop, and the store goes on.
+#[test]
+fn a_frameless_batch_that_overwrote_in_place_is_dropped_by_what_it_kept() {
     let d = dir("dur-contract-in-place");
     let opts = Options {
         sync: SyncPolicy::Explicit,
         put_in_place: true,
+        held_frames: false,
         scan_block_cache: false,
         upkeep: supdb::Upkeep::Inline,
         ..logged()
     };
     let mut db = Db::create(&d, opts.clone()).unwrap();
     db.put(b"k", b"v0");
+    db.put(b"j", b"w0");
     db.commit().unwrap();
+    // Overwritten in place and committed: the next batch's drop leaves it.
+    let at = db.puts_in_place();
+    db.put(b"j", b"w1");
+    db.commit().unwrap();
+    assert_eq!(db.puts_in_place(), at + 1, "premise: overwritten in place");
     // Appends alone: dropped.
     db.append(b"other", b"x");
     db.rollback().unwrap();
     assert_eq!(db.count(b"other").unwrap(), 0);
-    assert_eq!(read_vec(&db, b"k"), vec![b"v0".to_vec()]);
-    db.commit().unwrap();
-    // A put over a committed value of its length, where it lies.
-    let in_place = db.puts_in_place();
+    let before = whole(&db);
+    // Twice over one value, and once over another.
     db.put(b"k", b"v1");
-    assert_eq!(
-        db.puts_in_place(),
-        in_place + 1,
-        "premise: overwritten in place"
-    );
-    let e = db.rollback().expect_err("a batch that overwrote in place");
-    assert!(e.to_string().contains("put_in_place"), "{e}");
     db.put(b"k", b"v2");
-    db.commit()
-        .expect_err("kept: the store commits nothing more");
-    db.flush().expect_err("nor drains");
+    db.put(b"j", b"w2");
+    db.append(b"other", b"y");
+    assert_eq!(db.puts_in_place(), at + 4, "premise: overwritten in place");
+    db.rollback().unwrap();
+    assert_eq!(whole(&db), before, "the rollback");
+    assert_eq!(read_vec(&db, b"k"), vec![b"v0".to_vec()]);
+    assert_eq!(read_vec(&db, b"j"), vec![b"w1".to_vec()]);
+    db.put(b"k", b"v3");
+    db.commit().unwrap();
+    db.flush().unwrap();
+    let after = whole(&db);
     drop(db);
     let db = Db::open(&d, opts).unwrap();
-    assert_eq!(
-        read_vec(&db, b"k"),
-        vec![b"v0".to_vec()],
-        "the reopened store holds the last commit"
-    );
+    assert_eq!(whole(&db), after, "the reopened store");
     drop(db);
     let _ = std::fs::remove_dir_all(&d);
 }

@@ -3109,11 +3109,12 @@ pub struct Options {
     /// table's values beside the writer: the block cache and its upkeep
     /// thread (`scan_block_cache`, `Upkeep::Inline` alone), the run keeper
     /// and the kept merge snapshot. A batch with such a put holds no copy
-    /// of the value it overwrote, so it cannot be dropped: a commit of it
-    /// that fails, and a `Db::rollback` of it, is kept as a failed sync is,
-    /// and the store commits nothing more until it is reopened, which
-    /// finds none of the batch (`Db::drop_staged`). Off: `supdb-held`'s
-    /// shape, a put appending.
+    /// of the value it overwrote, so a commit of it that fails, and a
+    /// `Db::rollback` of it, makes the live table again from the log, as
+    /// an open's replay makes it (`Db::remake_live`). With no frames
+    /// (`held_frames` off) there is no log to make it from, and each
+    /// overwrite keeps the bytes it wrote over for the drop to put back
+    /// (`Undo`). Off: `supdb-held`'s shape, a put appending.
     #[doc(hidden)]
     pub put_in_place: bool,
     /// EXPERIMENT: the live table takes writes from handles on any thread
@@ -11285,10 +11286,10 @@ pub struct SegmentWriter {
     /// A seeded run's seed (`RUN_NOTE_SEEDED`), whose CRC every batch's
     /// starts from; none for any other writer.
     mark_seed: Option<u64>,
-    mark_start: usize,
     /// The CRC a batch's starts from: the seed's (`seed_crc`), taken once
     /// where the seed is set, and zero for a writer with none.
     mark_base: u32,
+    mark_start: usize,
     /// Where the last marker a returned sync covered ends, in the record
     /// section, as of the last marker made: what a marker names
     /// (`marker_bytes`).
@@ -11581,8 +11582,8 @@ impl SegmentWriter {
             marks: false,
             mark_crc: 0,
             mark_seed: None,
-            mark_start: 0,
             mark_base: 0,
+            mark_start: 0,
             mark_synced: 0,
             compress: false,
             checksums: opts.checksums,
@@ -13243,7 +13244,6 @@ impl SegmentWriter {
         if self.open_key.is_some() {
             return Err(err("segment writer: finish with a key still open"));
         }
-        if compose.is_none() && self.deferred.is_some() {
         // The limit a test lowered (`SegmentOptions::max_recs`), held here
         // once: each record holds the section to the flat index's own,
         // a constant, and a load of the cap there was an instruction a
@@ -13251,6 +13251,7 @@ impl SegmentWriter {
         if self.recs_len > self.recs_cap {
             return Err(err(RECS_REFUSED));
         }
+        if compose.is_none() && self.deferred.is_some() {
             return Err(err(
                 "segment writer: deferred keys need their source at the finish",
             ));
@@ -14878,6 +14879,19 @@ struct BlockShape {
     pool: Option<std::sync::Arc<blocks::BlockPool>>,
 }
 
+/// The bytes the overwrites of the batch being staged wrote over, under
+/// `Options::put_in_place` with a log that builds no frames, which has no
+/// log to make the table again from: each value's chunk and where its old
+/// bytes begin in `bytes`, for a drop to put back (`MemTable::put_back`).
+/// Kept as of the commit count `at` names (`Db::in_place_at`): an
+/// overwrite under another finds a committed batch's, and clears it.
+#[derive(Default)]
+struct Undo {
+    at: (u64, u64),
+    heads: Vec<(u64, usize)>,
+    bytes: Vec<u8>,
+}
+
 struct MemTable {
     /// Whether the index hashes a sixteen-byte key by the fold of its
     /// words (`MemTable::hash`), fixed for the
@@ -14999,6 +15013,12 @@ struct MemTable {
     /// A test's: an overwrite in place waits inside the record's lock while
     /// bit 0 stands (`Reader::hold_rewrites`); bit 1 says one is waiting there.
     rewrite_hold: std::sync::atomic::AtomicU8,
+    /// The log's sequence where the table began: every record it holds
+    /// took a number at or past it, and every record the log took past it
+    /// is in it or staged. What a drop that cannot copy the table's
+    /// committed writes replays the log from (`Db::remake_live`).
+    /// Set by the writer before the table is published.
+    from: AtomicU64,
 }
 
 /// `Reader::merge_asks`: a scan the cache did not serve asks for the
@@ -17754,6 +17774,7 @@ impl MemTable {
             tombs: AtomicUsize::new(0),
             marks: Default::default(),
             mark: AtomicU64::new(0),
+            from: AtomicU64::new(0),
             retired: WriterOnly::new(Vec::new()),
             log: Slab::new(src()),
             snaps: FrozenSnaps::new(),
@@ -17985,6 +18006,7 @@ impl MemTable {
             tombs: AtomicUsize::new(0),
             marks: Default::default(),
             mark: AtomicU64::new(0),
+            from: AtomicU64::new(0),
             retired: WriterOnly::new(Vec::new()),
             log: Slab::new(src()),
             snaps: FrozenSnaps::new(),
@@ -18389,8 +18411,26 @@ impl MemTable {
     /// Whether the put overwrote the key's value where it lies, which it
     /// tries where `overwrite` says it may (`Options::put_in_place`,
     /// `MemTable::overwrite`, `Db::put_pinned`), growing the table by its
-    /// log's entry alone.
+    /// log's entry alone. The writer's own call keeps what an overwrite
+    /// wrote over where it asks (`put_with`); the unit tests call this.
+    #[cfg(test)]
     fn put(
+        &self,
+        w: Writing<'_>,
+        hash: u64,
+        key: &[u8],
+        value: &[u8],
+        rd: &Readers,
+        overwrite: bool,
+    ) -> bool {
+        self.put_with(w, hash, key, value, rd, overwrite, None)
+    }
+
+    /// `put`, with the bytes an overwrite writes over kept in `undo` where
+    /// one is given (`Undo`).
+    #[allow(clippy::too_many_arguments)]
+    #[inline(always)]
+    fn put_with(
         &self,
         mut w: Writing<'_>,
         hash: u64,
@@ -18398,13 +18438,14 @@ impl MemTable {
         value: &[u8],
         rd: &Readers,
         overwrite: bool,
+        undo: Option<&mut Undo>,
     ) -> bool {
         assert!(!self.ordered, "a put never reaches an ordered memtable");
         let vacant = match self.probe_or_vacant(hash, key) {
             Ok(id) => {
                 let e = self.fat(id);
                 let head = e.chain_head();
-                if overwrite && self.overwrite(w.by_ref(), head, value) {
+                if overwrite && self.overwrite(w.by_ref(), head, value, undo) {
                     self.log_write(w, id, false);
                     return true;
                 }
@@ -18431,7 +18472,7 @@ impl MemTable {
     /// over a tombstone. Sound only while no other thread reads the table's
     /// values: no handle live (`Db::put_pinned`), and none of the engine's
     /// threads that read a live table's values (`check_options`).
-    fn overwrite(&self, _: Writing<'_>, head: u64, value: &[u8]) -> bool {
+    fn overwrite(&self, _: Writing<'_>, head: u64, value: &[u8], undo: Option<&mut Undo>) -> bool {
         if head == NO_CHUNK || head < CHUNK_HDR as u64 {
             return false;
         }
@@ -18445,8 +18486,24 @@ impl MemTable {
         if self.vals.chunk(c.prev as usize).len != TOMB_LEN {
             return false;
         }
+        if let Some(u) = undo {
+            u.heads.push((head, u.bytes.len()));
+            u.bytes.extend_from_slice(self.value_at(head as usize));
+        }
         self.vals.write(head as usize + CHUNK_HDR, value);
         true
+    }
+
+    /// Writer: the bytes the overwrites `undo` kept wrote over, put back
+    /// where they lay, the last overwrite first, so that a value
+    /// overwritten twice in the batch ends as its commit left it.
+    #[cold]
+    fn put_back(&self, _: Writing<'_>, undo: &Undo) {
+        let mut end = undo.bytes.len();
+        for &(head, at) in undo.heads.iter().rev() {
+            self.vals.write(head as usize + CHUNK_HDR, &undo.bytes[at..end]);
+            end = at;
+        }
     }
 
     /// End every value of `key` before this point: a tombstone chunk at the
@@ -28875,6 +28932,9 @@ pub struct Db {
     /// table at both holds a put no commit has covered over a value one
     /// had, which a rollback cannot give back (`Db::drop_staged`).
     in_place_at: (u64, u64),
+    /// What the overwrites of the batch being staged wrote over, where the
+    /// log builds no frames (`Undo`).
+    undo: Undo,
     /// The segment ordered ingest streams into, while one is open. The
     /// memtable is ordered exactly while a run is forming or open.
     direct: Option<Direct>,
@@ -44539,6 +44599,7 @@ impl Db {
             mem_bytes: 0,
             puts_in_place: 0,
             in_place_at: (u64::MAX, u64::MAX),
+            undo: Undo::default(),
             direct: None,
             mem_handed: None,
             read_mode: (0, 0, true),
@@ -44997,6 +45058,36 @@ impl Db {
         // once for all that follows: one whose markers name a commit the
         // walk does not reach is refused with the others.
         let mut run_walks = Db::run_refusals(dir, &listed, sealed, &live, numbered)?;
+        // What the replay below would refuse, decided here, before the
+        // open removes or writes anything: the log walked dry wherever
+        // something stands to go or to be written before the replay --
+        // a run to take, an orphan or a temp name to sweep, a slot to
+        // write -- so a refusal leaves the directory as found. Nothing in
+        // the walk reads what the sweeps take: the log's files, the runs'
+        // and the ranges' are none of theirs.
+        let acts = !had_manifest
+            || had_pending
+            || upgrade
+            || MANIFEST_SLOTS.iter().any(|n| listed.binary_search_by(|l| l.as_str().cmp(n)).is_err())
+            || (held.is_none() && listed.iter().any(|n| n == DIR_LOST_MARK))
+            || on_disk.iter().any(|n| !live.contains(n))
+            || listed.iter().any(|n| {
+                (n.starts_with("compact-") || n.starts_with("seal-")) && n.ends_with(".tmp")
+            })
+            || (one.is_none()
+                && listed
+                    .binary_search_by(|n| n.as_str().cmp(onefile::NAME))
+                    .is_ok())
+            || held.as_ref().is_some_and(|h| h.vault().sweep_due());
+        let dry_walked = Db::log_named_past_runs(
+            dir,
+            &listed,
+            sealed,
+            &live,
+            &run_walks,
+            held.is_some(),
+            acts,
+        )?;
         // The last life kept a directory failure it could not guard
         // (`DIR_LOST_MARK`): its names, seen here in the kernel's cache, may
         // be ones the failed fsync dropped, which an fsync through this
@@ -45058,36 +45149,6 @@ impl Db {
         {
             let _ = vault::remove_file(dir.join(onefile::NAME));
         }
-        // What the replay below would refuse, decided here, before the
-        // open removes or writes anything: the log walked dry wherever
-        // something stands to go or to be written before the replay --
-        // a run to take, an orphan or a temp name to sweep, a slot to
-        // write -- so a refusal leaves the directory as found. Nothing in
-        // the walk reads what the sweeps take: the log's files, the runs'
-        // and the ranges' are none of theirs.
-        let acts = !had_manifest
-            || had_pending
-            || upgrade
-            || MANIFEST_SLOTS.iter().any(|n| listed.binary_search_by(|l| l.as_str().cmp(n)).is_err())
-            || (held.is_none() && listed.iter().any(|n| n == DIR_LOST_MARK))
-            || on_disk.iter().any(|n| !live.contains(n))
-            || listed.iter().any(|n| {
-                (n.starts_with("compact-") || n.starts_with("seal-")) && n.ends_with(".tmp")
-            })
-            || (one.is_none()
-                && listed
-                    .binary_search_by(|n| n.as_str().cmp(onefile::NAME))
-                    .is_ok())
-            || held.as_ref().is_some_and(|h| h.vault().sweep_due());
-        let dry_walked = Db::log_named_past_runs(
-            dir,
-            &listed,
-            sealed,
-            &live,
-            &run_walks,
-            held.is_some(),
-            acts,
-        )?;
         // A store from before manifests gets one here, naming what the
         // scan found: its next seal renames a segment into place before
         // the fsync, and a crash between would otherwise leave a `seg-`
@@ -45443,6 +45504,7 @@ impl Db {
         // store is made, before any handle can write, and an empty one is
         // the shared table from the start (below).
         let mem = opts.table_of(false, &block_pool, opts.seal_bytes);
+        mem.from.store(sealed, AtomicOrdering::Relaxed);
         // Replay's own table, for the index resizes a replayed delete
         // frees through; nothing reads beside it.
         let readers = Readers::new(false);
@@ -46086,6 +46148,7 @@ impl Db {
             mem_bytes,
             puts_in_place: 0,
             in_place_at: (u64::MAX, u64::MAX),
+            undo: Undo::default(),
             direct: None,
             mem_handed: None,
             read_mode: (0, 0, true),
@@ -46988,12 +47051,15 @@ impl Db {
     /// from its first open, and a walk made for it read the whole log
     /// twice at every open after a crash. Answers whether the walk was
     /// made (`SealWaits::log_dry_walks`).
+    #[allow(clippy::too_many_arguments)]
     fn log_named_past_runs(
         dir: &Path,
         listed: &[String],
         sealed: u64,
         live: &[String],
         walks: &RunWalks,
+        sealed_floor: bool,
+        acts: bool,
     ) -> Result<bool> {
         let acted = acts
             || listed.iter().any(|n| {
@@ -47051,7 +47117,6 @@ impl Db {
                 covs.push((start, start + len));
             } else if len > 0 {
                 runs.insert(start, len);
-    #[allow(clippy::too_many_arguments)]
             }
         }
         let mut fill = |mut next: u64, upto: u64| -> Result<u64> {
@@ -47063,8 +47128,6 @@ impl Db {
                 } else {
                     return Ok(next);
                 }
-        sealed_floor: bool,
-        acts: bool,
             }
         };
         let mut at = sealed;
@@ -47380,13 +47443,30 @@ impl Db {
         // what it is charged toward the seal.
         let overwrite =
             self.opts.put_in_place && self.shared.live_handles.load(AtomicOrdering::Acquire) == 0;
-        if self.r.mem().put(
+        // With no log to make the table again from, what an overwrite
+        // writes over is kept for a drop to put back (`Undo`).
+        let undo = if overwrite && self.wal.frameless {
+            let at = (
+                self.state().lives,
+                self.r.mem().mark.load(AtomicOrdering::Relaxed),
+            );
+            if self.undo.at != at {
+                self.undo.at = at;
+                self.undo.heads.clear();
+                self.undo.bytes.clear();
+            }
+            Some(&mut self.undo)
+        } else {
+            None
+        };
+        if self.r.mem().put_with(
             self.wkey.writing(),
             hash,
             key,
             value,
             &self.r.shared.readers,
             overwrite,
+            undo,
         ) {
             self.mem_bytes += std::mem::size_of::<u32>();
             self.puts_in_place += 1;
@@ -48101,12 +48181,10 @@ impl Db {
     ///
     /// `Err` is a failure the store had kept for its next call, which
     /// this call answers as a commit would have; the batch is dropped all
-    /// the same. Two batches cannot be dropped, and the store keeps the
-    /// failure and answers no commit after it (`SyncPolicy`): one whose
-    /// puts overwrote values where they lay (`Options::put_in_place`),
-    /// which holds no copy of what it overwrote, and one of an ordered
-    /// run that cannot close for want of room behind a seal queue that
-    /// stopped.
+    /// the same. One batch cannot be dropped, and the store keeps the
+    /// failure and answers no commit after it (`SyncPolicy`): one of an
+    /// ordered run that cannot close for want of room behind a seal queue
+    /// that stopped.
     ///
     /// A store whose handles write its live table
     /// (`Options::shared_writers`, or a table shared on demand) stages
@@ -48163,15 +48241,24 @@ impl Db {
         if mem.log_len() == mem.committed_log() {
             return Ok(());
         }
-        if self.in_place_at == (self.state().lives, mem.mark.load(AtomicOrdering::Relaxed)) {
-            return Err(self.keep_lost(err(
-                "put_in_place: a staged put overwrote a committed value where it lay, and \
-                 the batch cannot be dropped; the store commits nothing more until it is \
-                 reopened",
-            )));
-        }
         let fresh = MemTable::new(self.opts.block_shape(&self.shared.block_pool));
-        let bytes = mem.copy_committed(self.wkey.writing(), &fresh, &self.r.shared.readers);
+        fresh.from.store(mem.from.load(AtomicOrdering::Relaxed), AtomicOrdering::Relaxed);
+        let bytes = if self.in_place_at
+            == (self.state().lives, mem.mark.load(AtomicOrdering::Relaxed))
+        {
+            if self.wal.frameless {
+                debug_assert_eq!(self.undo.at, self.in_place_at, "the batch's overwrites kept");
+                mem.put_back(self.wkey.writing(), &self.undo);
+                mem.copy_committed(self.wkey.writing(), &fresh, &self.r.shared.readers)
+            } else {
+                match self.remake_live(&fresh) {
+                    Ok(bytes) => bytes,
+                    Err(e) => return Err(self.keep_lost(e)),
+                }
+            }
+        } else {
+            mem.copy_committed(self.wkey.writing(), &fresh, &self.r.shared.readers)
+        };
         // The writer's own tables and snapshot name the table that goes,
         // and its scans may have filed the staged writes into them.
         *self.fs().scan_keys.borrow_mut() = None;
@@ -48183,6 +48270,78 @@ impl Db {
         self.recount_max_key();
         SealCounts::add(&self.shared.seal_counts.batches_dropped, 1);
         Ok(())
+    }
+
+    /// The live table's committed writes made again in `fresh` from the
+    /// log, as an open's replay makes them, for a batch whose puts
+    /// overwrote committed values where they lay (`Options::put_in_place`):
+    /// the table holds no copy of what they overwrote. The log's files,
+    /// oldest first, and then the batches it holds unwritten
+    /// (`SyncPolicy::Explicit`), each frame at or past where the table
+    /// began (`MemTable::from`) applied, and `fresh` left marked committed
+    /// to its end. A log that builds no frames (`Options::held_frames`
+    /// off) has the bytes the overwrites wrote over put back instead
+    /// (`Undo`). `Err` where the log does not reach the last commit.
+    #[cold]
+    #[inline(never)]
+    fn remake_live(&mut self, fresh: &MemTable) -> Result<usize> {
+        let from = fresh.from.load(AtomicOrdering::Relaxed);
+        let mut ids: Vec<u64> = vault::names(&self.dir)?
+            .iter()
+            .filter_map(|n| n.strip_prefix("wal-"))
+            .filter(|r| !r.ends_with(".aside"))
+            .filter_map(|r| r.parse().ok())
+            .filter(|&id| id <= self.wal_id)
+            .collect();
+        ids.sort_unstable();
+        let held = &self.wal.pending[self.wal.held_from..self.wal.batch_at];
+        let rd = &self.r.shared.readers;
+        let mut w = self.wkey.writing();
+        let mut bytes = 0usize;
+        let mut next = from;
+        {
+            let mut apply = |kind: u8, _: u64, k: &[u8], v: &[u8]| {
+                if kind == WAL_DEL {
+                    fresh.delete(w.by_ref(), fresh.hash(k), k, rd);
+                    bytes += k.len() + 16;
+                } else {
+                    fresh.append(w.by_ref(), fresh.hash(k), k, v, rd);
+                    bytes += k.len() + v.len();
+                }
+            };
+            for &id in &ids {
+                let path = Db::wal_path(&self.dir, id);
+                next = Wal::replay(&path, id, next, from, true, None, &mut apply, |n, _| Ok(n))?.0;
+            }
+            if !held.is_empty() {
+                let mut buf = wal_header(WAL_CHAINED).to_vec();
+                buf.extend_from_slice(held);
+                next = Wal::replay_frames(
+                    &buf,
+                    false,
+                    self.wal_id,
+                    next,
+                    from,
+                    true,
+                    &mut apply,
+                    |n, _| Ok(n),
+                )?
+                .0;
+            }
+        }
+        if next != self.wal.seq {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!(
+                    "put_in_place: a staged put overwrote a committed value where it lay, and \
+                     the log from where the live table began ({from}) reaches {next}, not the \
+                     last commit's {}; the store commits nothing more until it is reopened",
+                    self.wal.seq
+                ),
+            ));
+        }
+        fresh.commit(w);
+        Ok(bytes)
     }
 
     /// `max_key` counted again from what the store holds, after a batch
@@ -49426,6 +49585,9 @@ impl Db {
             &self.shared.block_pool,
             self.shared.shared_cap.load(AtomicOrdering::Relaxed),
         );
+        // Where it begins in the log: nothing is staged when a table is
+        // made, so every record past this number is the new table's.
+        t.from.store(self.wal.seq, AtomicOrdering::Relaxed);
         // The table the writer installs for its handles, made whole here,
         // before anyone else has it.
         if shared && self.share_flip.take() {
