@@ -331,6 +331,11 @@ scan_at_probe::scans
 ~read_z: supdb::db::zfile::ZMemo::holds 0.04
 ~read_z: supdb::db::zfile::ZMemo::key_put 0.04
 ~read_z: supdb::db::zfile::Opened::bytes 0.01
+# A form file's filter is asked by its one tag, which says the hash too
+# (`ZFilter::holds_not`, inlined into the ask's closure): the closure that
+# asked the filter -48.8 an op, `locate` -15.2, the total down 8.7 against
+# the filter apart from its hash, at 013eae6c.
+~read_z: supdb::db::zfile::ZFile::locate::{closure#0} 55
 ~load_durable,load_buffered: supdb::db::Db::append_pinned 2
 # In `work` (total -20.2) the live table's hash inlined into the put and
 # the delete where `mem_hash` took FNV-1a's word as a call of its own.
