@@ -2590,9 +2590,14 @@ struct Memo {
     free: Vec<GroupBuf>,
     /// The cell a decoded group is kept in under
     /// `Options::zpages_memo_slab`, in bytes, or zero for buffers of the
-    /// allocator's; and the slab of them, made at the first decode.
+    /// allocator's; and the slab of them, made at the first decode. A
+    /// slab the kernel will not map leaves the memo the allocator's
+    /// buffers, as it is without one.
     slab_cell: usize,
     slab: Option<super::blocks::Slab>,
+    /// A test's: the slab's mapping refused (`blocks::Refusal`), the memo's
+    /// own.
+    slab_refusal: super::blocks::Refusal,
     hits: u64,
     misses: u64,
     /// E2's footprint (design 4.7): while the handle reads the compact form
@@ -2760,6 +2765,7 @@ impl Memo {
             free: Vec::new(),
             slab_cell: 0,
             slab: None,
+            slab_refusal: Default::default(),
             hits: 0,
             misses: 0,
             track: false,
@@ -2919,10 +2925,24 @@ impl Memo {
         if self.slab_cell == 0 {
             return GroupBuf::default();
         }
-        let (cell, cells) = (self.slab_cell, self.n + ZMEMO_FREE + ZMEMO_HELD);
-        let slab = self
-            .slab
-            .get_or_insert_with(|| super::blocks::Slab::new(cell, cells));
+        if self.slab.is_none() {
+            let (cell, cells) = (self.slab_cell, self.n + ZMEMO_FREE + ZMEMO_HELD);
+            let made = self
+                .slab_refusal
+                .ask(super::blocks::FOR_SLAB, super::blocks::BY_MAP)
+                .and_then(|()| super::blocks::Slab::new(cell, cells));
+            match made {
+                Ok(slab) => self.slab = Some(slab),
+                Err(_) => {
+                    // The allocator's buffers from here: a decode that
+                    // asked the kernel again each time would pay a refused
+                    // system call a miss.
+                    self.slab_cell = 0;
+                    return GroupBuf::default();
+                }
+            }
+        }
+        let slab = self.slab.as_ref().expect("made above");
         slab.take().map(GroupBuf::in_cell).unwrap_or_default()
     }
 
