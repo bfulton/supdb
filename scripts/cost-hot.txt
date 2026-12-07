@@ -357,3 +357,34 @@ scan_at_probe::scans
 ~commit_durable,commit_buffered,land,merge: supdb::db::blocks::Refusal::ask 0.027
 ~commit_durable,commit_buffered,land: supdb::db::blocks::Source::alloc 0.007
 ~commit_durable,commit_buffered: core::result::Result::expect 0.001
+# The price of a refusal where there was a panic, accepted as such: the
+# scan answers a snapshot refused a block in the let-else that replaced
+# its `expect("scan snapshot")`, one instruction a scan (scan, scan_long
+# +1.001 at 639c1edc against 80ca119); the seal's path makes the fresh
+# table before the freeze and the snapshot's build answers a Result, tens
+# of instructions a seal (land: drop_glue +0.049, freeze_table_under
+# +0.010, freeze +0.003, build_over +0.004, snapshot_to +0.002,
+# SnapArena::make +0.002, fresh_table, seal_live, land_readable and
+# blocks::alloc +0.001 each).
+~scan,scan_long: supdb::db::Reader::scan 1.002
+~land: core::ptr::drop_glue 0.049
+~land: supdb::db::Db::freeze_table_under 0.010
+~land: supdb::db::Db::freeze 0.003
+~land: supdb::db::Reader::build_over 0.004
+~land: supdb::db::Reader::snapshot_to 0.002
+~land: supdb::db::SnapArena::make 0.003
+~land: supdb::db::Db::fresh_table 0.001
+~land: supdb::db::Db::seal_live 0.001
+~land: supdb::db::Maint::land_readable 0.001
+~land: supdb::db::blocks::alloc 0.002
+# The seal probe's loop, +4.001 an op at 639c1edc against 80ca119, with the
+# segment writer's source unchanged. Read by instruction (callgrind
+# --dump-instr=yes on seal_probe at both sides): the same unrolled FNV of
+# the sixteen-byte key on both, and per key a test of the key's length
+# (`cmp $0x10` and its branch) and two reloads of spilled locals the base
+# held in registers, the frame's slots moved by eight -- fat LTO's one
+# codegen unit placing the loop anew. Bisected: +2.0 from 280c6df and
+# +4.0 from 5062ab6b; 280c6df's BigVec region alone over bd8ef95 reads
+# +0.00, and 5062ab6b with BigVec's impl put back to the base's +4.0.
+~seal: seal_probe::seal 4.002
+~seal: alloc::raw_vec::RawVecInner::reserve::do_reserve_and_handle 0.004
