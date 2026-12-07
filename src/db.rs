@@ -71456,6 +71456,38 @@ mod shared_table {
         /// claiming an entry's number and writing the entry, the window in
         /// which the slab's length must not pass the number.
         static HOLD_AFTER_CLAIM: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+        /// A test's: a gate this thread's shared inserts wait at between
+        /// claiming an entry's number and writing the entry, until the test
+        /// opens it (`ClaimGate`). A state held, where `HOLD_AFTER_CLAIM`
+        /// only widens a window.
+        static CLAIM_GATE: std::cell::RefCell<Option<std::sync::Arc<ClaimGate>>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    /// A gate a writer waits at after its claim, opened by the test once it
+    /// has looked at the state the claim left. The wait is bounded, so a
+    /// test that never opens it ends red rather than hanging.
+    #[derive(Default)]
+    struct ClaimGate {
+        open: std::sync::Mutex<bool>,
+        wake: std::sync::Condvar,
+    }
+
+    impl ClaimGate {
+        fn open(&self) {
+            *self.open.lock().unwrap() = true;
+            self.wake.notify_all();
+        }
+
+        fn wait(&self) {
+            let limit = std::time::Instant::now() + std::time::Duration::from_secs(600);
+            let mut open = self.open.lock().unwrap();
+            while !*open {
+                let left = limit.saturating_duration_since(std::time::Instant::now());
+                assert!(!left.is_zero(), "a claim gate the test never opened");
+                open = self.wake.wait_timeout(open, left).unwrap().0;
+            }
+        }
     }
 
     thread_local! {
@@ -71520,6 +71552,9 @@ mod shared_table {
         let us = HOLD_AFTER_CLAIM.with(|h| h.get());
         if us > 0 {
             std::thread::sleep(std::time::Duration::from_micros(us));
+        }
+        if let Some(gate) = CLAIM_GATE.with(|g| g.borrow().clone()) {
+            gate.wait();
         }
     }
 
@@ -72180,9 +72215,10 @@ mod shared_table {
     fn the_length_waits_at_an_entry_claimed_and_not_written() {
         let m = table(64 << 20);
         let st = m.shared.as_deref().unwrap();
+        let gate = std::sync::Arc::new(ClaimGate::default());
         std::thread::scope(|s| {
             let held = s.spawn(|| {
-                HOLD_AFTER_CLAIM.with(|h| h.set(300_000));
+                CLAIM_GATE.with(|g| *g.borrow_mut() = Some(gate.clone()));
                 let mut l = TableLocal::default();
                 assert!(m.write_shared(
                     &mut l,
@@ -72211,6 +72247,7 @@ mod shared_table {
                 0,
                 "the length passed an entry claimed and not written"
             );
+            gate.open();
             held.join().unwrap();
         });
         assert_eq!(m.len(), 2);
