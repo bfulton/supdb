@@ -31513,6 +31513,12 @@ impl Reader {
     /// the other's, the store-buffering shape, so both are sequentially
     /// consistent, as the sleep's are (`Maint::fall_asleep`): the count's add is
     /// the locked add it was, and the load a plain one, on x86.
+    ///
+    /// A handle's scans alone ask, once a commit as they count: the
+    /// writer counts every scan of its own, and a question there was two
+    /// instructions a scan by `cost`. A writer's scan with the work asleep
+    /// is left to the work's own deadline where a scan is what it waits
+    /// for (`Maint::clock_due`).
     #[inline]
     fn count_scan_life(&self, merged: bool) {
         let c = if merged {
@@ -31523,6 +31529,24 @@ impl Reader {
         c.fetch_add(1, AtomicOrdering::SeqCst);
         if self.shared.idle_asleep.0.load(AtomicOrdering::SeqCst) {
             self.wake_idle_work(true);
+        }
+    }
+
+    /// The scan said to the regimes that follow scans (`signal_scan`,
+    /// `scan_blocks`): the state's count, the store's life, and a counted
+    /// handle's own; the writer's at every scan, a handle's once a commit.
+    #[inline(always)]
+    fn signal_counts(&self, st: &State) {
+        let now = (st.gen, self.mem().committed_log());
+        if self.slot.is_none() {
+            st.scans.fetch_add(1, AtomicOrdering::Relaxed);
+            self.shared.scans_life.fetch_add(1, AtomicOrdering::SeqCst);
+        } else if self.signalled.replace(now) != now {
+            st.scans.fetch_add(1, AtomicOrdering::Relaxed);
+            self.count_scan_life(false);
+            if self.counted {
+                st.reader_scans.fetch_add(1, AtomicOrdering::Relaxed);
+            }
         }
     }
 
@@ -37144,14 +37168,7 @@ impl Reader {
             return;
         }
         let st = self.state();
-        let now = (st.gen, self.mem().committed_log());
-        if self.slot.is_none() || self.signalled.replace(now) != now {
-            st.scans.fetch_add(1, AtomicOrdering::Relaxed);
-            self.count_scan_life(false);
-            if self.counted {
-                st.reader_scans.fetch_add(1, AtomicOrdering::Relaxed);
-            }
-        }
+        self.signal_counts(st);
     }
 
     fn note_merged_scan(&self) {
@@ -37160,8 +37177,11 @@ impl Reader {
             if self.signalled.replace(now) == now {
                 return;
             }
+            return self.count_scan_life(true);
         }
-        self.count_scan_life(true);
+        self.shared
+            .scans_merged
+            .fetch_add(1, AtomicOrdering::SeqCst);
     }
 
     /// `count_built`, with the kind of the form built kept for the counts
@@ -40676,15 +40696,7 @@ impl Reader {
         // read -- so four handles scanning do not bump one line a
         // thousand times a millisecond.
         if self.opts.commit_forms {
-            let now = (st.gen, self.mem().committed_log());
-            let signal = self.slot.is_none() || self.signalled.replace(now) != now;
-            if signal {
-                st.scans.fetch_add(1, AtomicOrdering::Relaxed);
-                self.count_scan_life(false);
-                if self.counted {
-                    st.reader_scans.fetch_add(1, AtomicOrdering::Relaxed);
-                }
-            }
+            self.signal_counts(st);
         }
         let canonical = self.opts.commit_forms
             && self
@@ -60491,20 +60503,24 @@ impl Maint {
     }
 
     /// The loop's rest after a turn: the poll's floor while anything is in
-    /// flight or owed, and for `IDLE_AFTER` past the last turn that found
-    /// any; past that, asleep until woken (`sleep`). A store at rest woke
+    /// flight or owed, and for `IDLE_AFTER` past the last look that found
+    /// any; past that, asleep until woken (`fall_asleep`). A store at rest woke
     /// its thread a hundred times a second for the life of the store.
     fn rest(&mut self) {
         IdleCounts::add(&self.shared.idle.turns);
+        // The look at whether anything is owed is made once an
+        // `IDLE_AFTER` at most, where it was every turn of a busy store's
+        // loop: twelve thousand instructions over the loads by `cost`. A
+        // look that finds the store busy puts the next one off by as much.
         let mut asleep = false;
-        let wait = if !self.idle_now() {
+        let wait = if self.quiet_since.elapsed() < IDLE_AFTER {
+            Some(self.poll_floor())
+        } else if !self.idle_now() {
             self.quiet_since = std::time::Instant::now();
             Some(self.poll_floor())
-        } else if self.quiet_since.elapsed() >= IDLE_AFTER {
+        } else {
             asleep = true;
             self.fall_asleep()
-        } else {
-            Some(self.poll_floor())
         };
         if let Some(d) = wait {
             std::thread::park_timeout(d);
@@ -60657,20 +60673,32 @@ impl Maint {
     /// the look at whether the store is short of memory
     /// (`Options::forms_fit_when_short`), where no controller runs to be
     /// woken by the reads the look's word is for and the store has
-    /// partitions to weigh. None where nothing is.
+    /// partitions to weigh; and the idle plan's look for a scan of the
+    /// writer's own, which wakes nothing (`Reader::count_scan_life`),
+    /// where the store holds pieces for it to plan a merge of. None
+    /// where nothing is.
     fn clock_due(&self) -> Option<std::time::Duration> {
-        if self.z_auto || !self.opts.forms_fit_when_short {
-            return None;
-        }
-        let parts = {
+        let (parts, pieces) = {
             let _op = self.op();
-            self.segs().iter().any(|s| s.level > 0)
+            let segs = self.segs();
+            (
+                segs.iter().any(|s| s.level > 0),
+                segs.iter().any(|s| s.level == 0),
+            )
         };
-        if !parts {
-            return None;
+        let plan =
+            (self.opts.merge_plan_idle && self.opts.merge_chains && self.opts.compact && pieces)
+                .then_some(IDLE_AFTER);
+        let short = (!self.z_auto && self.opts.forms_fit_when_short && parts)
+            .then(|| {
+                self.short_last
+                    .map(|t| SHORT_LOOK_PERIOD.saturating_sub(t.elapsed()))
+            })
+            .flatten();
+        match (plan, short) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
         }
-        let last = self.short_last?;
-        Some(SHORT_LOOK_PERIOD.saturating_sub(last.elapsed()))
     }
 
     /// `poll_floor` for the second form's settle, which waits for the
@@ -68842,7 +68870,8 @@ mod streaming_writes {
             "the helper hashed most of a quarter megabyte of section in 16 KB pieces, not {}",
             hashed.load(AtomicOrdering::Relaxed)
         );
-        let blob = crate::blob::Blob::open(crate::bytes::MmapBytes::open(&path).unwrap()).unwrap();
+        let blob =
+            crate::blob::Blob::open(crate::bytes::MmapBytes::open_store(&path).unwrap()).unwrap();
         assert_eq!(blob.count(b"key-00000000").unwrap(), 1);
         assert_eq!(blob.count(b"key-00001999").unwrap(), 1);
         assert_eq!(blob.count(b"key-00002000").unwrap(), 0);
@@ -68927,7 +68956,8 @@ mod streaming_writes {
             w.out.own_row.len()
         );
         w.finish(1).unwrap();
-        let blob = crate::blob::Blob::open(crate::bytes::MmapBytes::open(&path).unwrap()).unwrap();
+        let blob =
+            crate::blob::Blob::open(crate::bytes::MmapBytes::open_store(&path).unwrap()).unwrap();
         assert_eq!(blob.count(b"key-00002999").unwrap(), 1);
     }
 
@@ -68960,7 +68990,7 @@ mod streaming_writes {
         write(&alone, 0);
         for p in [&helped, &alone] {
             crate::blob::Blob::open_with(
-                crate::bytes::MmapBytes::open(p).unwrap(),
+                crate::bytes::MmapBytes::open_store(p).unwrap(),
                 crate::blob::BlobOptions {
                     verify_index: true,
                     ..Default::default()

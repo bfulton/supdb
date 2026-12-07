@@ -151,7 +151,7 @@ fn reads_what_was_written_opts<B: Bytes>(
 fn blob_reads_back_every_key_of_a_segment() {
     let path = scratch("agree");
     let want = build(&path, 500, false);
-    let blob = Blob::open(MmapBytes::open(&path).unwrap()).expect("blob open");
+    let blob = Blob::open(unsafe { MmapBytes::open(&path) }.unwrap()).expect("blob open");
     assert!(blob.zero_copy(), "the native path must not copy");
     reads_what_was_written(&blob, &want);
 }
@@ -399,7 +399,7 @@ fn a_source_that_lends_by_the_piece_answers_the_same() {
         let path = scratch(&format!("piecewise-{name}"));
         let want = build_opts(&path, 600, compress, 256, compact);
         let raw = std::fs::read(&path).unwrap();
-        let mapped = Blob::open(MmapBytes::open(&path).unwrap()).expect("blob open");
+        let mapped = Blob::open(unsafe { MmapBytes::open(&path) }.unwrap()).expect("blob open");
         for piece in [24, 64, 4080, 1 << 16] {
             // A source that has checked what it lends, as a paged mapping
             // has: one that has not has its row verified at the open,
@@ -658,7 +658,7 @@ fn a_record_with_no_value_is_no_key_of_a_scan_from_a_key() {
         want.len() < records,
         "the fixture holds records with no value"
     );
-    let mapped = Blob::open(MmapBytes::open(&path).unwrap()).expect("blob open");
+    let mapped = Blob::open(unsafe { MmapBytes::open(&path) }.unwrap()).expect("blob open");
     counts_keys_with_a_value(&mapped, records, &want, "a mapping");
     let copying = Blob::open(Copying(raw.clone())).expect("open copying");
     counts_keys_with_a_value(&copying, records, &want, "a copying source");
@@ -705,12 +705,12 @@ fn a_source_by_the_piece_that_checks_nothing_has_its_row_verified_at_open() {
     let path = scratch("piecewise-unchecked-row");
     build_opts(&path, 3000, false, 256, false);
     let clean = std::fs::read(&path).unwrap();
-    let mapped = MmapBytes::open(&path).unwrap();
+    let mapped = unsafe { MmapBytes::open(&path) }.unwrap();
     assert!(!mapped.authenticated(), "a mapped file checks nothing");
     let empty = path.with_file_name("empty");
     std::fs::write(&empty, b"").unwrap();
     assert!(
-        !MmapBytes::open(&empty).unwrap().authenticated(),
+        !unsafe { MmapBytes::open(&empty) }.unwrap().authenticated(),
         "an empty mapped file checks nothing either"
     );
     assert!(!VecBytes(Vec::new()).authenticated());
@@ -897,7 +897,7 @@ fn a_piece_whose_crc_moves_in_its_top_byte_alone_is_refused_by_the_piece() {
     build_opts(&path, 3000, false, 256, false);
     let clean = std::fs::read(&path).unwrap();
     let (key_off, key_len) = {
-        let b = Blob::open(MmapBytes::open(&path).unwrap()).expect("blob open");
+        let b = Blob::open(unsafe { MmapBytes::open(&path) }.unwrap()).expect("blob open");
         (b.index_offset() as usize, b.index_bytes())
     };
     let hdr = supdb::flatindex::Header::parse(&clean[key_off..key_off + key_len])
@@ -1112,7 +1112,7 @@ fn the_advice_by_rank_answers_the_same_for_a_source_by_the_piece() {
         let want = build_opts(&path, 600, false, 256, compact);
         let raw = std::fs::read(&path).unwrap();
         let keys = want.len();
-        let mapped = Blob::open(MmapBytes::open(&path).unwrap()).expect("blob open");
+        let mapped = Blob::open(unsafe { MmapBytes::open(&path) }.unwrap()).expect("blob open");
         let whole = Blob::open(Advised::new(VecBytes(raw.clone()))).expect("open whole");
         assert!(!blob_source(&whole).piecewise() && whole.zero_copy());
         let whole_trace = advice_trace(&whole);
@@ -1384,7 +1384,7 @@ fn compact_records_read_the_same_through_both_sources() {
         a < b,
         "compact records make the file smaller: {a} against {b}"
     );
-    let lending = Blob::open(MmapBytes::open(&path).unwrap()).expect("blob open");
+    let lending = Blob::open(unsafe { MmapBytes::open(&path) }.unwrap()).expect("blob open");
     assert!(lending.zero_copy(), "the native path must not copy");
     reads_what_was_written(&lending, &want);
     let copying = Blob::open(Copying(std::fs::read(&path).unwrap())).expect("copying open");
@@ -1399,7 +1399,7 @@ fn compressed_blocks_read_the_same_as_plain_ones() {
     // in the key section either way.
     let path = scratch("compressed");
     let want = build(&path, 200, true);
-    let blob = Blob::open(MmapBytes::open(&path).unwrap()).expect("blob open");
+    let blob = Blob::open(unsafe { MmapBytes::open(&path) }.unwrap()).expect("blob open");
     reads_what_was_written(&blob, &want);
 }
 
@@ -1407,7 +1407,7 @@ fn compressed_blocks_read_the_same_as_plain_ones() {
 fn scanning_walks_the_dictionary_in_key_order_with_counts() {
     let path = scratch("scan");
     let want = build(&path, 400, false);
-    let blob = Blob::open(MmapBytes::open(&path).unwrap()).expect("blob open");
+    let blob = Blob::open(unsafe { MmapBytes::open(&path) }.unwrap()).expect("blob open");
 
     // From a prefix, in order, with each key's count.
     let mut seen: Vec<(Vec<u8>, u64)> = Vec::new();
@@ -1567,7 +1567,7 @@ fn a_fixed_width_schema_counts_without_touching_a_block() {
     w.end().expect("end");
     w.finish(1).expect("finish");
 
-    let blob = Blob::open(MmapBytes::open(&path).unwrap()).expect("blob open");
+    let blob = Blob::open(unsafe { MmapBytes::open(&path) }.unwrap()).expect("blob open");
     for (key, n) in &want {
         assert_eq!(blob.count(key).unwrap(), *n, "the walk is the authority");
         assert_eq!(
@@ -1620,7 +1620,7 @@ fn a_count_from_the_extent_list_checks_two_quantities_not_one() {
         w.end().expect("end");
         w.finish(1).expect("finish");
 
-        let blob = Blob::open(MmapBytes::open(&path).unwrap()).expect("blob open");
+        let blob = Blob::open(unsafe { MmapBytes::open(&path) }.unwrap()).expect("blob open");
         assert_eq!(blob.count(key).unwrap(), 17, "the walk is the authority");
         assert_eq!(blob.stored_bytes(key) % 4, 0, "the trap needs divisibility");
         assert_eq!(
@@ -1640,7 +1640,7 @@ fn a_count_from_the_extent_list_checks_two_quantities_not_one() {
     }
     w.end().expect("end");
     w.finish(1).expect("finish");
-    let blob = Blob::open(MmapBytes::open(&path).unwrap()).expect("blob open");
+    let blob = Blob::open(unsafe { MmapBytes::open(&path) }.unwrap()).expect("blob open");
     assert_eq!(blob.count_fixed(key, 4), Some(17));
 }
 
@@ -1779,7 +1779,7 @@ fn the_writer_stores_uniform_runs_without_prefixes() {
     want.push((b"mixed".to_vec(), b));
     w.finish(1).expect("finish");
 
-    let blob = Blob::open(MmapBytes::open(&path).unwrap()).unwrap();
+    let blob = Blob::open(unsafe { MmapBytes::open(&path) }.unwrap()).unwrap();
     let ef = blob.lookup(b"fixed").unwrap();
     assert!(
         ef.iter().all(|e| e.is_fixed()),
@@ -1818,7 +1818,7 @@ fn a_walk_over_a_compressed_block_decompresses_each_chunk_once() {
     // section and is never compressed, so a fixture that inlines measures
     // nothing at all.
     let want = build_with(&path, 400, true, 0);
-    let blob = Blob::open(MmapBytes::open(&path).expect("map")).expect("open");
+    let blob = Blob::open(unsafe { MmapBytes::open(&path) }.expect("map")).expect("open");
 
     for (key, runs) in &want {
         let mut got: Vec<Vec<u8>> = Vec::new();
@@ -1872,7 +1872,7 @@ fn a_walk_by_the_piece_across_its_windows_answers_as_the_mapped_one() {
         }
         w.finish(1).expect("finish");
         let raw = std::fs::read(&path).unwrap();
-        let mapped = Blob::open(MmapBytes::open(&path).unwrap()).expect("blob open");
+        let mapped = Blob::open(unsafe { MmapBytes::open(&path) }.unwrap()).expect("blob open");
         for piece in [64, 4080, 1 << 16] {
             let blob = Blob::open(Piecewise::new(raw.clone(), piece)).expect("open by the piece");
             reads_what_was_written(&blob, &want);
@@ -1961,7 +1961,7 @@ fn a_scan_hands_out_the_bytes_read_all_does() {
             "scan-bytes"
         });
         let want = build(&path, 400, compress);
-        let blob = Blob::open(MmapBytes::open(&path).expect("map")).expect("open");
+        let blob = Blob::open(unsafe { MmapBytes::open(&path) }.expect("map")).expect("open");
 
         let mut got: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
         blob.scan(b"", usize::MAX, |k, v| got.push((k.to_vec(), v.to_vec())))
