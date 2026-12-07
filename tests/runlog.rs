@@ -2069,6 +2069,75 @@ fn a_run_with_no_note_past_a_run_cut_short_is_not_served() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// A run with no note that a piece name places is placed by it only where
+/// the walk read the run's record section whole: a tear inside the
+/// records makes the walk count too few, and a start taken from the name
+/// with that count put the run over the next one's sequence, and the open
+/// refused two runs at one start where nothing was promised. Such a run is
+/// one nothing places, past where the history ends, and the run after it
+/// with it.
+#[test]
+fn a_run_with_no_note_and_its_records_torn_is_not_placed_by_its_name() {
+    let d = dir("noteless-torn");
+    let mut db = Db::create(&d, torn(buffered())).unwrap();
+    // The first run's seal held between its piece's link and its fsyncs,
+    // the second run begun behind it.
+    db.hold_seal_durable(true);
+    let mut n = 0;
+    while !run_began(&d, 1) {
+        assert!(n < 64, "no second run after {n} batches");
+        ordered_batch(&mut db, n);
+        n += 1;
+    }
+    for _ in 0..3 {
+        ordered_batch(&mut db, n);
+        n += 1;
+    }
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while !names(&d, "")
+        .iter()
+        .any(|x| x.starts_with("seg-00000000-") || x.starts_with("pcs-00000000-"))
+    {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the first run's piece never linked"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    db.crash();
+    let linked: Vec<String> = names(&d, "")
+        .into_iter()
+        .filter(|x| {
+            (x.starts_with("seg-00000000-") || x.starts_with("pcs-00000000-"))
+                && x.ends_with(".sup")
+        })
+        .collect();
+    assert!(
+        !linked.is_empty(),
+        "premise: the first run's close linked its piece: {:?}",
+        names(&d, "")
+    );
+    note_lost(&d, 0);
+    {
+        use std::os::unix::fs::FileExt;
+        let f = std::fs::OpenOptions::new()
+            .write(true)
+            .open(run_file(&d, 0))
+            .unwrap();
+        f.write_all_at(&[0u8; 512], 64 << 10).unwrap();
+    }
+    let db = Db::open(&d, inline(buffered())).unwrap();
+    let kept = (0..n).take_while(|&b| holds(&db, b)).count() as u64;
+    for b in kept..n {
+        assert!(
+            !holds(&db, b),
+            "batch {b} is there and batch {kept}, before it, is not"
+        );
+    }
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// A run with no note whose markers name a sync had its note on the
 /// device, which has lost it since: the open refuses, and leaves the
 /// directory as it found it.
