@@ -17126,6 +17126,7 @@ const fn grown_len(k: usize) -> usize {
 
 /// The chunk an index past the first array lies in, and its place there:
 /// chunk `k` starts `READER_SLOTS * (2^k - 1)` past the array.
+#[inline(always)]
 fn grown_at(i: usize) -> (usize, usize) {
     let j = i - TABLE_FIXED;
     let q = j / READER_SLOTS + 1;
@@ -17192,8 +17193,7 @@ impl<T> Grown<T> {
     }
 
     /// An index past the array, whose chunk was made before the index was
-    /// handed out. Out of line, so that the array's index stays the
-    /// compare and the address.
+    /// handed out.
     #[cold]
     #[inline(never)]
     fn past(&self, i: usize) -> &T {
@@ -17212,6 +17212,9 @@ impl<T> Grown<T> {
 impl<T> std::ops::Index<usize> for Grown<T> {
     type Output = T;
 
+    /// The array's element by a compare and an address, and past it the
+    /// chunk's, out of line. A handle's own operations reach its slot
+    /// through the line it keeps (`SlotLine`), with no index at all.
     #[inline(always)]
     fn index(&self, i: usize) -> &T {
         if i < TABLE_FIXED {
@@ -17239,6 +17242,22 @@ impl<T> Drop for Grown<T> {
 // the elements' own `Sync` is what a shared table relies on.
 unsafe impl<T: Send> Send for Grown<T> {}
 unsafe impl<T: Sync> Sync for Grown<T> {}
+
+/// A handle's own slot, by its address: resolved once, when the handle is
+/// made (`Reader::tallied`), so that each operation's pin, unpin and
+/// counts reach the slot with no index into the table and no compare for
+/// the chunks past its first array. Null for a handle with no slot.
+#[derive(Clone, Copy)]
+struct SlotLine(*const Slot);
+
+impl SlotLine {
+    const NONE: SlotLine = SlotLine(std::ptr::null());
+}
+
+// SAFETY: the address of a slot of the reader table, whose slots are
+// shared by `&` and never move; the handle that keeps it holds the table's
+// `Shared` by an `Arc`, so the slot outlives it.
+unsafe impl Send for SlotLine {}
 
 /// Slots the engine keeps for itself ahead of the callers' 256: the
 /// writer's, which its operations pin, the upkeep thread's, which its
@@ -17318,10 +17337,10 @@ impl Readers {
     /// before now: `page` at the epoch as it stands, by the pin's own
     /// protocol, and always fenced, since the cache's evictor issues no
     /// barrier of its own before it reads this.
-    fn page_pin(&self, slot: usize) {
+    fn page_pin_at(&self, s: &Slot) {
         loop {
             let e = self.epoch.load(AtomicOrdering::SeqCst);
-            self.slots[slot].page.store(e, AtomicOrdering::SeqCst);
+            s.page.store(e, AtomicOrdering::SeqCst);
             if self.epoch.load(AtomicOrdering::SeqCst) == e {
                 return;
             }
@@ -17331,13 +17350,13 @@ impl Readers {
     /// `slot`'s `page` set to `to`: zero for a slot whose pin says it all
     /// again, `u64::MAX` for one that holds nothing of any file though it
     /// is pinned -- a snapshot between its reads, an operation waiting.
-    fn page_set(&self, slot: usize, to: u64) {
-        self.slots[slot].page.store(to, AtomicOrdering::SeqCst);
+    fn page_set_at(&self, s: &Slot, to: u64) {
+        s.page.store(to, AtomicOrdering::SeqCst);
     }
 
     /// Whether `slot` says it holds nothing of any file (`page_idle`).
-    fn page_is_idle(&self, slot: usize) -> bool {
-        self.slots[slot].page.load(AtomicOrdering::Relaxed) == u64::MAX
+    fn page_is_idle_at(&self, s: &Slot) -> bool {
+        s.page.load(AtomicOrdering::Relaxed) == u64::MAX
     }
 
     /// `slot`'s reader holds nothing it was lent, for a wait or a step
@@ -17345,14 +17364,19 @@ impl Readers {
     /// thread counts as unpinned meanwhile, so a read of a file inside
     /// what was called a wait panics (`pager::debug_pinned`) where in a
     /// release build it would read pages the cache may be giving back.
-    fn page_idle(&self, slot: usize) {
+    fn page_idle_at(&self, s: &Slot) {
         pager::debug_pinned(false);
-        self.page_set(slot, u64::MAX);
+        self.page_set_at(s, u64::MAX);
     }
 
     /// The end of `page_idle`: what the reader is lent from here it holds.
     fn page_back(&self, slot: usize) {
-        self.page_pin(slot);
+        self.page_back_at(&self.slots[slot]);
+    }
+
+    /// `page_back` of a slot by its address.
+    fn page_back_at(&self, s: &Slot) {
+        self.page_pin_at(s);
         pager::debug_pinned(true);
     }
 
@@ -17500,13 +17524,20 @@ impl Readers {
     /// on this thread resolves: a load it moved ahead of the store either
     /// precedes the barrier, in which case the sweep's bump is what it
     /// re-reads after, or follows it, in which case so does the store.
+    #[cfg(test)]
     fn pin(&self, slot: usize) {
+        self.pin_at(&self.slots[slot]);
+    }
+
+    /// `pin` of a slot by its address.
+    #[inline]
+    fn pin_at(&self, s: &Slot) {
         pager::debug_pinned(true);
 
         if self.asym {
             loop {
                 let e = self.epoch.load(AtomicOrdering::Acquire);
-                self.slots[slot].epoch.store(e, AtomicOrdering::Release);
+                s.epoch.store(e, AtomicOrdering::Release);
                 std::sync::atomic::compiler_fence(AtomicOrdering::SeqCst);
                 if self.epoch.load(AtomicOrdering::Acquire) == e {
                     return;
@@ -17515,7 +17546,7 @@ impl Readers {
         }
         loop {
             let e = self.epoch.load(AtomicOrdering::SeqCst);
-            self.slots[slot].epoch.store(e, AtomicOrdering::SeqCst);
+            s.epoch.store(e, AtomicOrdering::SeqCst);
             if self.epoch.load(AtomicOrdering::SeqCst) == e {
                 return;
             }
@@ -17534,11 +17565,16 @@ impl Readers {
 
     /// Release suffices: a sweep's `oldest_pinned` wants the unpin to
     /// come after the reads it ends, and nothing here waits on it.
+    #[cfg(test)]
     fn unpin(&self, slot: usize) {
+        self.unpin_at(&self.slots[slot]);
+    }
+
+    /// `unpin` of a slot by its address.
+    #[inline]
+    fn unpin_at(&self, s: &Slot) {
         pager::debug_pinned(false);
-        self.slots[slot]
-            .epoch
-            .store(u64::MAX, AtomicOrdering::Release);
+        s.epoch.store(u64::MAX, AtomicOrdering::Release);
     }
 }
 
@@ -27692,6 +27728,8 @@ pub struct Reader {
     /// This handle's slot in the reader table, or none for the writer's
     /// own handle, under which nothing is ever freed.
     slot: Option<usize>,
+    /// The address of the slot `slot` or `pin_slot` names (`SlotLine`).
+    line: SlotLine,
     /// The writer's own slot in the reader table, apart from `slot`
     /// because everything that asks whether a handle is the writer asks
     /// `slot`: pinned, and the state held, for the length of each of the
@@ -31065,14 +31103,14 @@ impl Reader {
         if depth > 0 {
             return Entered { r: self };
         }
-        if let Some(slot) = self.pin_slot {
+        if let Some(_) = self.pin_slot {
             // The writer's own: pinned and held, and read as its latest,
             // with no watermark and no log bound.
-            self.shared.readers.pin(slot);
+            self.shared.readers.pin_at(self.own());
             let p = self.shared.state.load(AtomicOrdering::Acquire);
             self.held.store(p, AtomicOrdering::Relaxed);
         }
-        if let Some(slot) = self.slot {
+        if let Some(_) = self.slot {
             match self.isolation.get() {
                 // The state was pinned when the snapshot was taken, and
                 // stays so. What a read through it may be lent of the
@@ -31080,7 +31118,7 @@ impl Reader {
                 // and its end, out of line (`paged_begin`, `end_slow`).
                 Isolation::Snapshot => {}
                 Isolation::Latest => {
-                    self.shared.readers.pin(slot);
+                    self.shared.readers.pin_at(self.own());
                     let p = self.shared.state.load(AtomicOrdering::Acquire);
                     self.held.store(p, AtomicOrdering::Relaxed);
                     // SAFETY: pinned above, so not freed under this handle.
@@ -31107,7 +31145,7 @@ impl Reader {
                     self.wm.set(wm);
                 }
                 Isolation::Dirty => {
-                    self.shared.readers.pin(slot);
+                    self.shared.readers.pin_at(self.own());
                     let p = self.shared.state.load(AtomicOrdering::Acquire);
                     self.held.store(p, AtomicOrdering::Relaxed);
                     self.log_bound.set(usize::MAX);
@@ -31146,10 +31184,10 @@ impl Reader {
         if depth > 0 {
             return;
         }
-        if let Some(slot) = self.pin_slot {
+        if let Some(_) = self.pin_slot {
             self.held
                 .store(std::ptr::null_mut(), AtomicOrdering::Relaxed);
-            self.shared.readers.unpin(slot);
+            self.shared.readers.unpin_at(self.own());
             // The states this operation replaced waited for its own pin;
             // swept now rather than at the next publish, which a writer
             // gone quiet may never make, and which left the frozen
@@ -31186,11 +31224,11 @@ impl Reader {
         if census && self.attn != 0 && self.attn_open.get() & (ATTN_COUNTING | ATTN_PAGED) != 0 {
             self.leave_slow();
         }
-        if let Some(slot) = self.slot {
+        if let Some(_) = self.slot {
             if self.isolation.get() != Isolation::Snapshot {
                 self.held
                     .store(std::ptr::null_mut(), AtomicOrdering::Relaxed);
-                self.shared.readers.unpin(slot);
+                self.shared.readers.unpin_at(self.own());
             }
         }
     }
@@ -31232,9 +31270,9 @@ impl Reader {
             self.zcensus_end();
         }
         if self.page_snap.get() {
-            if let Some(slot) = self.slot {
-                if !self.shared.readers.page_is_idle(slot) {
-                    self.shared.readers.page_idle(slot);
+            if let Some(_) = self.slot {
+                if !self.shared.readers.page_is_idle_at(self.own()) {
+                    self.shared.readers.page_idle_at(self.own());
                 }
             }
         }
@@ -31253,7 +31291,7 @@ impl Reader {
     #[inline(never)]
     fn paged_begin(&self, p: &pager::Pager, snap: bool) {
         let slot = self.slot.or(self.pin_slot);
-        let Some(slot) = slot else {
+        let Some(_) = slot else {
             return;
         };
         // A handle that is not a snapshot's holds from its pin, which its
@@ -31261,17 +31299,17 @@ impl Reader {
         // snapshot since released would have the cache give back under
         // this read.
         debug_assert!(
-            snap || !self.shared.readers.page_is_idle(slot),
+            snap || !self.shared.readers.page_is_idle_at(self.own()),
             "a read begins with its slot saying it holds nothing"
         );
         if p.swamped() {
             if !snap {
-                self.shared.readers.page_idle(slot);
+                self.shared.readers.page_idle_at(self.own());
             }
             p.breathe_swamped();
-            self.shared.readers.page_back(slot);
+            self.shared.readers.page_back_at(self.own());
         } else if snap {
-            self.shared.readers.page_back(slot);
+            self.shared.readers.page_back_at(self.own());
         }
     }
 
@@ -31367,9 +31405,9 @@ impl Reader {
                     }
                     #[cfg(debug_assertions)]
                     if !snap {
-                        if let Some(slot) = self.slot {
+                        if let Some(_) = self.slot {
                             debug_assert!(
-                                !self.shared.readers.page_is_idle(slot),
+                                !self.shared.readers.page_is_idle_at(self.own()),
                                 "a read begins with its slot saying it holds nothing"
                             );
                         }
@@ -31535,10 +31573,8 @@ impl Reader {
         }
         self.zmemo.track(on);
         if !on {
-            if let Some(slot) = self.zcensus_slot() {
-                self.shared.readers.slots[slot]
-                    .zcpages
-                    .store(0, AtomicOrdering::Relaxed);
+            if let Some(_) = self.zcensus_slot() {
+                self.own().zcpages.store(0, AtomicOrdering::Relaxed);
             }
         }
     }
@@ -31549,10 +31585,10 @@ impl Reader {
     /// `ZWINDOW_TARGET` of wall.
     fn zwindow_close(&self, w: &mut ZWindow, gate: u8) {
         self.attn_open.set(self.attn_open.get() & !ATTN_OPEN);
-        let Some(slot) = self.zcensus_slot() else {
+        let Some(_) = self.zcensus_slot() else {
             return;
         };
-        let s = &self.shared.readers.slots[slot];
+        let s = self.own();
         let bump = |c: &AtomicU64, n: u64| {
             c.store(
                 c.load(AtomicOrdering::Relaxed).saturating_add(n),
@@ -31666,7 +31702,7 @@ impl Reader {
         if self.isolation.get() == Isolation::Snapshot {
             return;
         }
-        self.shared.readers.pin(slot);
+        self.shared.readers.pin_at(self.own());
         let p = self.shared.state.load(AtomicOrdering::Acquire);
         self.held.store(p, AtomicOrdering::Relaxed);
         // SAFETY: pinned above, so not freed under this handle.
@@ -31690,7 +31726,7 @@ impl Reader {
         // snapshot taken inside a read, which is lent what that read is.
         if self.attn & ATTN_PAGED != 0 && self.depth.get() == 0 {
             self.page_snap.set(true);
-            self.shared.readers.page_idle(slot);
+            self.shared.readers.page_idle_at(self.own());
         }
     }
 
@@ -31700,15 +31736,15 @@ impl Reader {
     /// and nothing held, when the state has moved on already.
     fn pin_at(&self, at: &AtCommit) -> bool {
         let AtCommit { gen, wm, log, len } = *at;
-        let Some(slot) = self.slot else { return false };
+        let Some(_) = self.slot else { return false };
         if self.isolation.get() == Isolation::Snapshot {
             self.release();
         }
-        self.shared.readers.pin(slot);
+        self.shared.readers.pin_at(self.own());
         let p = self.shared.state.load(AtomicOrdering::Acquire);
         // SAFETY: pinned above, so not freed under this handle.
         if unsafe { &*p }.gen != gen {
-            self.shared.readers.unpin(slot);
+            self.shared.readers.unpin_at(self.own());
             return false;
         }
         self.held.store(p, AtomicOrdering::Relaxed);
@@ -31729,7 +31765,7 @@ impl Reader {
             .store(std::ptr::null_mut(), AtomicOrdering::Relaxed);
         self.isolation.set(Isolation::Latest);
         let snap = self.attn & ATTN_PAGED != 0 && self.page_snap.replace(false);
-        if snap && self.shared.readers.page_is_idle(slot) {
+        if snap && self.shared.readers.page_is_idle_at(self.own()) {
             // The count the idle took back, for the unpin to take.
             pager::debug_pinned(true);
         }
@@ -31737,10 +31773,10 @@ impl Reader {
         self.shared.write_counts[slot]
             .1
             .store(false, AtomicOrdering::SeqCst);
-        self.shared.readers.unpin(slot);
+        self.shared.readers.unpin_at(self.own());
         // After the unpin: the slot's pin says it all again.
         if snap {
-            self.shared.readers.page_set(slot, 0);
+            self.shared.readers.page_set_at(self.own(), 0);
         }
     }
 
@@ -33228,8 +33264,8 @@ impl Reader {
     /// `zbump`, by `n`.
     #[inline]
     fn zbump_by(&self, pick: impl Fn(&Slot) -> &AtomicU64, n: u64) {
-        if let Some(i) = self.slot.or(self.pin_slot) {
-            let c = pick(&self.shared.readers.slots[i]);
+        if let Some(s) = self.line() {
+            let c = pick(s);
             c.store(c.load(AtomicOrdering::Relaxed) + n, AtomicOrdering::Relaxed);
         }
     }
@@ -33258,11 +33294,30 @@ impl Reader {
         }
     }
 
+    /// The handle's own slot, by the address it keeps (`SlotLine`); none
+    /// for a handle with no slot.
+    #[inline(always)]
+    fn line(&self) -> Option<&Slot> {
+        // SAFETY: a slot of the table this handle's `Shared` holds, which
+        // its `Arc` keeps; set once by `tallied` and never moved.
+        unsafe { self.line.0.as_ref() }
+    }
+
+    /// The handle's own slot where its operations hold one: `slot` or
+    /// `pin_slot`, which name the same line.
+    #[inline(always)]
+    fn own(&self) -> &Slot {
+        // SAFETY: as `line`; called only where `slot` or `pin_slot` is set,
+        // which `tallied` resolved.
+        unsafe { &*self.line.0 }
+    }
+
     /// The handle, its memo's stride counts sent to its slot line
     /// (`zfile::ZMemo::tally_into`) where it has one: every handle's
     /// constructor ends in it.
-    fn tallied(self) -> Reader {
+    fn tallied(mut self) -> Reader {
         if let Some(i) = self.slot.or(self.pin_slot) {
+            self.line = SlotLine(&self.shared.readers.slots[i]);
             // SAFETY: the slot is in the reader table of the `Shared` this
             // handle holds an `Arc` of, and the memo is a field of the
             // handle, so the slot outlives the memo.
@@ -35049,10 +35104,10 @@ impl Reader {
     fn unlent<R>(&self, wait: impl FnOnce() -> R) -> R {
         let slot = self.slot.or(self.pin_slot);
         match (&self.shared.pager, slot) {
-            (Some(_), Some(slot)) if self.depth.get() > 0 && !self.page_snap.get() => {
-                self.shared.readers.page_idle(slot);
+            (Some(_), Some(_)) if self.depth.get() > 0 && !self.page_snap.get() => {
+                self.shared.readers.page_idle_at(self.own());
                 let r = wait();
-                self.shared.readers.page_back(slot);
+                self.shared.readers.page_back_at(self.own());
                 r
             }
             _ => wait(),
@@ -35067,8 +35122,8 @@ impl Reader {
     fn rest(&self) -> bool {
         let slot = self.slot.or(self.pin_slot);
         match (&self.shared.pager, slot) {
-            (Some(p), Some(slot)) if self.depth.get() > 0 && !self.page_snap.get() => {
-                self.shared.readers.page_pin(slot);
+            (Some(p), Some(_)) if self.depth.get() > 0 && !self.page_snap.get() => {
+                self.shared.readers.page_pin_at(self.own());
                 p.crowded()
             }
             (Some(p), _) => p.crowded(),
@@ -35113,16 +35168,16 @@ impl Reader {
             return false;
         };
         let slot = self.slot.or(self.pin_slot);
-        let Some(slot) = slot.filter(|_| !self.page_snap.get()) else {
+        let Some(_) = slot.filter(|_| !self.page_snap.get()) else {
             return p.crowded();
         };
-        self.shared.readers.page_pin(slot);
+        self.shared.readers.page_pin_at(self.own());
         if !p.crowded() {
             return false;
         }
-        self.shared.readers.page_idle(slot);
+        self.shared.readers.page_idle_at(self.own());
         p.breathe_unless(leave);
-        self.shared.readers.page_back(slot);
+        self.shared.readers.page_back_at(self.own());
         p.crowded()
     }
 
@@ -35134,7 +35189,7 @@ impl Reader {
         let slot = self.slot.or(self.pin_slot);
         match (&self.shared.pager, slot) {
             (Some(_), Some(slot)) if self.depth.get() > 0 && !self.page_snap.get() => {
-                self.shared.readers.page_idle(slot);
+                self.shared.readers.page_idle_at(self.own());
                 Unlent(Some((self.shared.clone(), slot)))
             }
             _ => Unlent(None),
@@ -35184,8 +35239,8 @@ impl Reader {
             if n < want || seen >= limit {
                 return Ok(seen);
             }
-            if let Some(slot) = slot {
-                self.read_rest(slot);
+            if let Some(_) = slot {
+                self.read_rest();
             }
             // The least key above the last: the last with a zero after it.
             next.clear();
@@ -35265,8 +35320,8 @@ impl Reader {
             self.count_unshaped();
             self.note_merged_scan();
         }
-        if let (true, Some(slot)) = (self.counted, self.slot) {
-            let s = &self.shared.readers.slots[slot];
+        if let (true, Some(_)) = (self.counted, self.slot) {
+            let s = self.own();
             s.scans.fetch_add(1, AtomicOrdering::Relaxed);
             if use_cache {
                 s.blockpath.fetch_add(1, AtomicOrdering::Relaxed);
@@ -36165,8 +36220,8 @@ impl Reader {
     #[cold]
     fn rest_ahead(&self) {
         let slot = self.slot.or(self.pin_slot);
-        if let Some(slot) = slot.filter(|_| !self.page_snap.get()) {
-            self.read_rest(slot);
+        if let Some(_) = slot.filter(|_| !self.page_snap.get()) {
+            self.read_rest();
         }
     }
 
@@ -36176,13 +36231,13 @@ impl Reader {
     /// first, holding nothing (`pager::Pager::breathe_swamped`). Between
     /// two walks of a long scan (`scan_rested`) and at a look ahead of a
     /// read's walk (`rest_ahead`).
-    fn read_rest(&self, slot: usize) {
+    fn read_rest(&self) {
         if let Some(p) = self.shared.pager.as_ref().filter(|p| p.swamped()) {
-            self.shared.readers.page_idle(slot);
+            self.shared.readers.page_idle_at(self.own());
             p.breathe_swamped();
-            self.shared.readers.page_back(slot);
+            self.shared.readers.page_back_at(self.own());
         } else {
-            self.shared.readers.page_pin(slot);
+            self.shared.readers.page_pin_at(self.own());
         }
     }
 
@@ -36536,10 +36591,8 @@ impl Reader {
             return;
         }
         match self.slot {
-            Some(slot) => {
-                self.shared.readers.slots[slot]
-                    .takes
-                    .fetch_add(n, AtomicOrdering::Relaxed);
+            Some(_) => {
+                self.own().takes.fetch_add(n, AtomicOrdering::Relaxed);
             }
             None => {
                 self.shared.form_takes.fetch_add(n, AtomicOrdering::Relaxed);
@@ -36865,10 +36918,8 @@ impl Reader {
             return;
         }
         match (self.counted, self.slot) {
-            (true, Some(slot)) => {
-                self.shared.readers.slots[slot]
-                    .unshaped
-                    .fetch_add(1, AtomicOrdering::Relaxed);
+            (true, Some(_)) => {
+                self.own().unshaped.fetch_add(1, AtomicOrdering::Relaxed);
             }
             _ => SealCounts::add(&self.shared.seal_counts.unshaped, 1),
         }
@@ -37116,10 +37167,8 @@ impl Reader {
     /// One block materialised, charged to whoever built it.
     fn count_built(&self) {
         match (self.counted, self.slot) {
-            (true, Some(slot)) => {
-                self.shared.readers.slots[slot]
-                    .built
-                    .fetch_add(1, AtomicOrdering::Relaxed);
+            (true, Some(_)) => {
+                self.own().built.fetch_add(1, AtomicOrdering::Relaxed);
             }
             _ => {
                 self.shared.blk_engine.fetch_add(1, AtomicOrdering::Relaxed);
@@ -40523,9 +40572,9 @@ impl Reader {
         }
         let st = self.state();
         match self.slot {
-            Some(slot) => {
+            Some(_) => {
                 self.signalled.set((st.gen, self.mem().committed_log()));
-                let s = &self.shared.readers.slots[slot];
+                let s = self.own();
                 s.tried.fetch_sub(1, AtomicOrdering::Relaxed);
                 if hit {
                     s.hit.fetch_sub(1, AtomicOrdering::Relaxed);
@@ -40628,8 +40677,8 @@ impl Reader {
                 .is_some_and(|n| st.forms_at.load(AtomicOrdering::Acquire) == n);
         if self.opts.commit_forms && self.forms_bound().is_some() {
             match self.slot {
-                Some(slot) => {
-                    let s = &self.shared.readers.slots[slot];
+                Some(_) => {
+                    let s = self.own();
                     s.tried.fetch_add(1, AtomicOrdering::Relaxed);
                     if canonical {
                         s.hit.fetch_add(1, AtomicOrdering::Relaxed);
@@ -44078,6 +44127,7 @@ impl Db {
             ),
             slot: None,
             pin_slot,
+            line: SlotLine::NONE,
             depth: std::cell::Cell::new(0),
             isolation: std::cell::Cell::new(Isolation::Dirty),
             page_snap: std::cell::Cell::new(false),
@@ -45538,6 +45588,7 @@ impl Db {
             ),
             slot: None,
             pin_slot,
+            line: SlotLine::NONE,
             depth: std::cell::Cell::new(0),
             isolation: std::cell::Cell::new(Isolation::Dirty),
             page_snap: std::cell::Cell::new(false),
@@ -50918,6 +50969,7 @@ impl Reader {
             attn: 0,
             slot: None,
             pin_slot,
+            line: SlotLine::NONE,
             depth: std::cell::Cell::new(0),
             isolation: std::cell::Cell::new(Isolation::Dirty),
             page_snap: std::cell::Cell::new(false),
@@ -50975,6 +51027,7 @@ impl Reader {
                 attn: 0,
                 slot: Some(slot),
                 pin_slot: None,
+                line: SlotLine::NONE,
                 depth: std::cell::Cell::new(0),
                 isolation: std::cell::Cell::new(Isolation::Dirty),
                 page_snap: std::cell::Cell::new(false),
@@ -51063,6 +51116,7 @@ impl Reader {
             ),
             slot: Some(slot),
             pin_slot: None,
+            line: SlotLine::NONE,
             depth: std::cell::Cell::new(0),
             isolation: std::cell::Cell::new(Isolation::Latest),
             page_snap: std::cell::Cell::new(false),
@@ -55156,6 +55210,7 @@ impl Reader {
             // A slot of its own for the passes, which pin it as the
             // writer's operations pin the writer's.
             pin_slot: self.shared.readers.claim_engine(),
+            line: SlotLine::NONE,
             depth: std::cell::Cell::new(0),
             isolation: std::cell::Cell::new(Isolation::Dirty),
             page_snap: std::cell::Cell::new(false),
