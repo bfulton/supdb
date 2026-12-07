@@ -186,6 +186,48 @@ pub(super) enum Reject {
 /// engine builds for `nkeys`, and every key of `fence` tests present. Each
 /// failure is an identity refusal, since the file is whole and of something
 /// this engine does not compute.
+/// A form file's filter, with the hash its words were taken by
+/// (`Blob::key_hash`) settled where the file opens: a read's ask of it
+/// tests the one tag that says the filter is there and how a key reaches
+/// it, where a filter and a hash kind apart were a test each.
+pub(super) enum ZFilter {
+    None,
+    Seeded(super::BlockedBloom, crate::flatindex::Seed),
+    Fnv(super::BlockedBloom),
+}
+
+impl ZFilter {
+    fn of(f: super::BlockedBloom, key_hash: &crate::flatindex::KeyHash) -> ZFilter {
+        match key_hash {
+            crate::flatindex::KeyHash::Seeded(s) => ZFilter::Seeded(f, *s),
+            crate::flatindex::KeyHash::Fnv => ZFilter::Fnv(f),
+        }
+    }
+
+    #[inline]
+    fn bloom(&self) -> Option<&super::BlockedBloom> {
+        match self {
+            ZFilter::Seeded(f, _) | ZFilter::Fnv(f) => Some(f),
+            ZFilter::None => None,
+        }
+    }
+
+    /// Whether the filter says `key` is not in the partition: never where
+    /// there is no filter. `kh` is the key's filter hash where the caller
+    /// has it (`BlockedBloom::hash`).
+    #[inline]
+    fn holds_not(&self, key: &[u8], kh: Option<u64>) -> bool {
+        let fin = super::BlockedBloom::finalize;
+        match self {
+            ZFilter::Seeded(f, s) => !f.maybe_contains_hash(kh.unwrap_or_else(|| fin(s.hash(key)))),
+            ZFilter::Fnv(f) => {
+                !f.maybe_contains_hash(kh.unwrap_or_else(|| fin(crate::flatindex::key_hash(key))))
+            }
+            ZFilter::None => false,
+        }
+    }
+}
+
 fn engine_filter(
     t: &Trailer,
     words: &[u8],
@@ -3494,8 +3536,9 @@ pub(super) struct ZFile {
     fence: ZFence,
     /// The filter the file stores, over every key of the partition: a
     /// read of a key it does not hold is answered absent from the heap,
-    /// with no page touched. `None` for a form file built without one.
-    filter: Option<super::BlockedBloom>,
+    /// with no page touched. `ZFilter::None` for a form file built
+    /// without one.
+    filter: ZFilter,
     /// How the source segment's key index hashes a key
     /// (`Blob::key_hash`): the word the filter and the memo's key table
     /// take a key by.
@@ -3671,7 +3714,7 @@ struct Assembly {
     file: Option<super::vault::File>,
     advise: bool,
     fence: ZFence,
-    filter: Option<super::BlockedBloom>,
+    filter: ZFilter,
     key_hash: crate::flatindex::KeyHash,
     nkeys: usize,
     n_pages: usize,
@@ -3821,7 +3864,7 @@ impl ZFile {
                     file,
                     advise,
                     fence: ZFence::new(),
-                    filter: None,
+                    filter: ZFilter::None,
                     key_hash: blob.key_hash().unwrap_or(crate::flatindex::KeyHash::Fnv),
                     nkeys,
                     n_pages,
@@ -3881,9 +3924,12 @@ impl ZFile {
         }
         let key_hash = blob.key_hash().unwrap_or(crate::flatindex::KeyHash::Fnv);
         let filter = if t.filter {
-            Some(engine_filter(&t, filter, &fence, nkeys, &key_hash)?)
+            ZFilter::of(
+                engine_filter(&t, filter, &fence, nkeys, &key_hash)?,
+                &key_hash,
+            )
         } else {
-            None
+            ZFilter::None
         };
         let bind = bind32(id, end_seq, facts.nkeys, facts.row_crc);
         let mut zfile = ZFile::assemble(
@@ -4548,8 +4594,12 @@ impl ZFile {
         // The filter's block asked for now and the fence searched while it
         // comes in (`Options::zpages_filter_ahead`): the probe was a line
         // the core's cache did not hold for a cold key, waited for alone.
-        let filter = self.filter.as_ref().filter(|_| memo.point_filter);
-        let ahead = memo.filter_ahead && filter.is_some();
+        let filter = if memo.point_filter {
+            &self.filter
+        } else {
+            &ZFilter::None
+        };
+        let ahead = memo.filter_ahead && filter.bloom().is_some();
         let hashed = keyed || ahead;
         let kh = if hashed {
             super::BlockedBloom::hash(&self.key_hash, key)
@@ -4557,7 +4607,7 @@ impl ZFile {
             0
         };
         if ahead {
-            if let Some(f) = filter {
+            if let Some(f) = filter.bloom() {
                 f.prefetch_hash(kh);
             }
         }
@@ -4580,21 +4630,15 @@ impl ZFile {
         // A key the filter does not hold is not in the partition: answered
         // from the heap, no page touched. Asked ahead, the fence is searched
         // first and the filter after it, the same answers in another order.
-        let filtered_out = |f: &super::BlockedBloom| {
-            if hashed {
-                !f.maybe_contains_hash(kh)
-            } else {
-                !f.maybe_contains(&self.key_hash, key)
-            }
-        };
-        if !ahead && filter.is_some_and(filtered_out) {
+        let filtered_out = || filter.holds_not(key, hashed.then_some(kh));
+        if !ahead && filtered_out() {
             return Locate::Absent { decoded: false };
         }
         // A key below the first key is not in the partition.
         let Some(e) = self.fence.entry_of(key) else {
             return Locate::Absent { decoded: false };
         };
-        if ahead && filter.is_some_and(filtered_out) {
+        if ahead && filtered_out() {
             return Locate::Absent { decoded: false };
         }
         let Some(p) = self.fence.page(e) else {
@@ -5562,7 +5606,7 @@ impl ZFile {
     /// (`Db::zpage_counts`).
     pub(super) fn resident_bytes(&self) -> usize {
         self.fence.heap_bytes()
-            + self.filter.as_ref().map_or(0, |f| f.blocks.len() * 64)
+            + self.filter.bloom().map_or(0, |f| f.blocks.len() * 64)
             + self.stride().map_or(0, StrideBody::heap_bytes)
     }
 
@@ -15617,7 +15661,7 @@ mod tests {
             "{answer:?}"
         );
         let mut zfile = zfile;
-        zfile.filter = None;
+        zfile.filter = ZFilter::None;
         assert_eq!(
             zfile.count(&fx.memo, &inside),
             ZRead::NoPage,
