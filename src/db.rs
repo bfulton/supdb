@@ -54375,6 +54375,46 @@ fn cpu_class_idle() -> bool {
     }
 }
 
+/// A probe's, taken out after its pairing: the form builder's and the warm
+/// thread's classes from the environment. `SUPDB_PROBE_IO=be7` asks the
+/// best-effort I/O class at priority 7 where the idle one was asked;
+/// `SUPDB_PROBE_CPU` is `nice0` (the normal class), `nice19` (the normal
+/// class at nice 19), or unset, the idle class where `idle` says.
+#[allow(clippy::disallowed_methods)]
+fn probe_background(idle: bool) {
+    let io = std::env::var("SUPDB_PROBE_IO").unwrap_or_default();
+    if io == "be7" {
+        #[cfg(target_os = "linux")]
+        // SAFETY: a call on the calling thread's own I/O priority.
+        unsafe {
+            let _ = libc::syscall(
+                libc::SYS_ioprio_set,
+                1 as libc::c_int,
+                0 as libc::c_int,
+                ((2 << 13) | 7) as libc::c_int,
+            );
+        }
+    } else {
+        idle_io_priority();
+    }
+    match std::env::var("SUPDB_PROBE_CPU").unwrap_or_default().as_str() {
+        "nice0" => {}
+        "nice19" => {
+            #[cfg(target_os = "linux")]
+            // SAFETY: a call on the calling thread's own nice value.
+            unsafe {
+                let tid = libc::syscall(libc::SYS_gettid) as libc::id_t;
+                let _ = libc::setpriority(libc::PRIO_PROCESS, tid, 19);
+            }
+        }
+        _ => {
+            if idle {
+                idle_cpu_priority();
+            }
+        }
+    }
+}
+
 /// Put the calling thread in the idle scheduling class, which runs only
 /// when nothing else wants the core. Linux only; elsewhere a no-op, and
 /// a failure is ignored on purpose, as `idle_io_priority` ignores its.
@@ -67802,7 +67842,8 @@ impl Maint {
                 // and the readers are faulting: the readers' cores first,
                 // and the device's queue too; the class the kernel reports
                 // is counted.
-                idle_io_priority();
+                let cpu_idle = build_idle && matches!(file, zfile::SegSrc::File(_));
+                probe_background(cpu_idle);
                 io_ev
                     .z
                     .build_io_class
@@ -67815,9 +67856,6 @@ impl Maint {
                 // beside four busy threads held the evictor 120 to 400 ms
                 // while the segment work took a merge's outputs in whole,
                 // and the cache held five to nine times its budget.
-                if build_idle && matches!(file, zfile::SegSrc::File(_)) {
-                    idle_cpu_priority();
-                }
                 io_ev
                     .z
                     .build_cpu_idle
@@ -68195,8 +68233,7 @@ impl Maint {
             .name("supdb-zwarm".into())
             .spawn(move || {
                 let _live = live;
-                idle_io_priority();
-                idle_cpu_priority();
+                probe_background(true);
                 // A test's hold before the warm reads anything; in a store
                 // that was crashed the warm ends there, its work undone.
                 let r = if zbuild_hold_wait(&hold, ZHOLD_WARM, Some(&shared.life)) {
