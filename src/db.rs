@@ -19258,11 +19258,18 @@ impl MemTable {
     /// --arms supdb,lmdb-nosync --reps 1` at 10,000 to 300,000 keys): the
     /// reads at 300,000 keys 1.17x and 1.21x, the comparator's 1.30x and
     /// 0.76x.
+    ///
+    /// Inlined always: the merge of long keys and keyed hashes, under a
+    /// hint alone, compiled it out of line in the put, the append and the
+    /// delete (`cost`'s `work`, 145,000 calls of 26 instructions), a call
+    /// around the table's hash that FNV-1a's inlined word never paid.
+    #[inline(always)]
     fn prefetch(&self, key: &[u8]) -> u64 {
         self.prefetch_hashed(self.hash(key))
     }
 
     /// `prefetch` for a key whose hash (`mem_hash`) the caller has.
+    #[inline(always)]
     fn prefetch_hashed(&self, hash: u64) -> u64 {
         if let Some((idx, i)) = self.hint_slot(hash) {
             prefetch_lines(idx.slots[i..].as_ptr() as *const u8, 64);
