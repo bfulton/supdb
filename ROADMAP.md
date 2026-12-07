@@ -1396,15 +1396,14 @@ a tenth behind its comparator or behind a shape the engine already reaches.
   size.
 - [ ] **A snapshot's hold against the comparators.** The `snapshot-hold`
   cell reads what a snapshot held across a rewrite of the store keeps, and
-  the comparators keep less: at a hundred thousand keys supdb kept 6.8
-  bytes on disk and 5.0 anonymous bytes a byte stored, LMDB 1.5 and none,
-  RocksDB 1.0 and 0.2 (`bench run --scale quick --top 100000 --bottom
+  the comparators keep less: at a hundred thousand keys supdb kept 5.4
+  bytes on disk and 5.0 anonymous bytes a byte stored, LMDB 1.2 and none,
+  RocksDB 1.0 and none (`bench run --scale quick --top 100000 --bottom
   100000 --reps 1 --passes load,lag --arms supdb,lmdb,rocksdb-tuned --out
-  DIR`, at `351386c`). A
-  reader's pin holds every state retired after it, whatever the reader
-  goes on to read. Done when the cell is no worse than the comparators' at
-  every rung, or `bench/DESIGN.md` states what is kept as the price of
-  something.
+  DIR`, at `29bb04a0`). A reader's pin holds every state retired after
+  it, whatever the reader goes on to read. Done when the cell is no worse
+  than the comparators' at every rung, or `bench/DESIGN.md` states what is
+  kept as the price of something.
 - [ ] **The pins and the stripes under a model checker.** The epoch scheme,
   the sequence locks and the retire lists are held by stress tests and by
   reading; ThreadSanitizer runs over the shared table alone
