@@ -30004,6 +30004,24 @@ impl Reader {
         self.fs.0.get_mut().take()
     }
 
+    /// The writer's own: with `bound`, its reads of the live table bound to
+    /// the table's last commit -- the log's length, the entry count and
+    /// the watermark a handle's read takes (`MemTable::committed_at`) -- so
+    /// that it reads none of a batch the store could not drop
+    /// (`Db::drop_staged`); without, unbound again, all it has staged
+    /// read. The words every read of the live table compares already.
+    fn bind_to_commit(&self, bound: bool) {
+        debug_assert!(self.slot.is_none(), "the writer's own handle");
+        let (log, len, wm) = if bound {
+            self.mem().committed_at()
+        } else {
+            (usize::MAX, usize::MAX, SEE_ALL)
+        };
+        self.log_bound.set(log);
+        self.len_bound.set(len);
+        self.wm.set(wm);
+    }
+
     /// The live memtable's write log as far as this handle's upkeep may
     /// read it: all of it for the writer, to the named commit on the
     /// upkeep thread.
@@ -48120,9 +48138,26 @@ impl Db {
     ///
     /// `Err` where the batch cannot be dropped, with the failure kept
     /// (`Db::lost`): see `rollback`.
+    ///
+    /// Where the table still holds staged writes after it -- the batch
+    /// could not be dropped and the failure is kept, or a store that kept
+    /// one leaves a run as it stands -- the writer's own reads are bound
+    /// to the table's last commit, as a handle's are (`Reader::bind_to_commit`):
+    /// what the log and a reopen hold, and every handle reads, is what the
+    /// writer reads. Bound through the three words every read of the live
+    /// table already compares, so no read asks anything more.
     #[cold]
     #[inline(never)]
     fn drop_staged(&mut self) -> Result<()> {
+        let r = self.drop_staged_now();
+        let mem = self.mem();
+        let left = mem.shared.is_none() && mem.log_len() > mem.committed_log();
+        self.r.bind_to_commit(left);
+        r
+    }
+
+    /// `drop_staged`'s work, before the writer's reads are bound.
+    fn drop_staged_now(&mut self) -> Result<()> {
         self.wal.unstage();
         if self.mem_handed.is_some() {
             return Ok(());

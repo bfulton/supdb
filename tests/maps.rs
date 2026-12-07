@@ -238,36 +238,83 @@ fn a_refused_stream_block_refuses_a_runs_batch() {
     );
 }
 
-/// A batch whose rollback is refused its blocks too: the fresh table the
-/// committed writes are copied into (`Db::drop_staged`). The batch cannot
-/// be dropped from the table, so the failure is kept: every commit after
-/// answers it, a handle reads the store as before the batch, and the store
-/// reopened holds none of it, the log having unstaged it first.
-#[test]
-fn a_refused_rollback_keeps_the_failure() {
-    let d = dir("rollback");
+/// A batch whose drop is refused its blocks: the fresh table the committed
+/// writes are copied into (`Db::drop_staged`). The batch cannot be dropped
+/// from the table, so the failure is kept: every commit after answers it;
+/// the writer's own reads, a handle's and the store reopened all read the
+/// store as before the batch -- the log unstaged it first, and the writer's
+/// reads are bound to the table's last commit. `how` is the way into the
+/// drop: a write refused, `rollback`, a commit whose log write fails.
+fn a_refused_drop_keeps_the_failure(tag: &str, how: &dyn Fn(&mut Db) -> std::io::Result<()>) {
+    let d = dir(tag);
     let o = opts();
     let mut db = Db::create(&d, o.clone()).unwrap();
     puts(&mut db, 512);
     db.commit().unwrap();
     let before = all(&db);
     let h = db.reader().unwrap();
-    // A write staged first, which the rollback must drop from the table.
+    // A write staged first, which the drop must take out of the table.
     db.put(b"staged", b"s");
+    db.put(b"key-000007", b"over");
     db.refuse_blocks(BlockSite::Any, 0, u64::MAX);
-    db.put(b"new", &vec![1u8; 5 << 20]);
-    let e = db.commit().expect_err("the refusal is the commit's answer");
-    assert!(db.blocks_refused() >= 2, "the write's and the rollback's");
-    assert!(e.to_string().contains("refused"), "{e}");
+    how(&mut db).expect_err("the failure is the answer");
+    assert!(
+        db.blocks_refused() >= 1,
+        "{tag}: the premise, the drop's block refused"
+    );
+    let reads_before = |db: &Db, when: &str| {
+        for k in [&b"staged"[..], b"key-000007"] {
+            assert_eq!(
+                read_vec(db, k),
+                before.get(k).cloned().unwrap_or_default(),
+                "{tag}, {when}: the writer reads {k:?} as before the batch"
+            );
+        }
+        assert_eq!(all(db), before, "{tag}, {when}: the writer's scan");
+    };
+    reads_before(&db, "the drop refused");
+    assert_eq!(all(&h), before, "{tag}: a handle reads the store as before");
+    // Still refused, so the drop the next commit makes is refused too.
+    assert!(db.commit().is_err(), "{tag}: the failure is kept");
+    reads_before(&db, "a second drop refused");
     db.refuse_blocks(BlockSite::Any, 0, 0);
-    assert!(db.commit().is_err(), "the failure is kept");
-    assert_eq!(all(&h), before, "a handle reads the store as before");
+    assert!(db.commit().is_err(), "{tag}: and kept once a drop is made");
+    reads_before(&db, "a drop made");
+    assert_eq!(all(&h), before, "{tag}: a handle reads the store as before");
     drop(h);
     drop(db);
     let db = Db::open(&d, o).unwrap();
-    assert_eq!(all(&db), before, "reopened, the store before the batch");
+    assert_eq!(
+        all(&db),
+        before,
+        "{tag}: reopened, the store before the batch"
+    );
     drop(db);
     let _ = std::fs::remove_dir_all(&d);
+}
+
+/// The drop of a batch with a write refused its block.
+#[test]
+fn a_refused_write_whose_drop_is_refused_keeps_the_failure() {
+    a_refused_drop_keeps_the_failure("drop-write", &|db| {
+        db.put(b"new", &vec![1u8; 5 << 20]);
+        db.commit()
+    });
+}
+
+/// The drop `rollback` makes.
+#[test]
+fn a_rollback_refused_keeps_the_failure() {
+    a_refused_drop_keeps_the_failure("drop-rollback", &|db| db.rollback());
+}
+
+/// The drop of a commit whose log write failed.
+#[test]
+fn a_failed_commits_drop_refused_keeps_the_failure() {
+    a_refused_drop_keeps_the_failure("drop-commit", &|db| {
+        db.fail_next_wal_write(0);
+        db.commit()
+    });
 }
 
 /// A seal whose fresh live table is refused its index: the freeze makes
