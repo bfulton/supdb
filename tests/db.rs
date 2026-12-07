@@ -2109,8 +2109,7 @@ fn a_store_checked_at_first_read_opens_its_indexes_at_their_first_use() {
     let db = Db::open(&d, opts(supdb::KeyCheck::AtFirstRead)).unwrap();
     let e = db
         .scan(b"key-01000", 3, |_, _| {})
-        .err()
-        .expect("the damage answered");
+        .expect_err("the damage answered");
     assert!(
         e.to_string()
             .contains("ordered index's checksum does not match"),
