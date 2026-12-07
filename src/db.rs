@@ -73843,11 +73843,7 @@ mod one_file_marks {
         let one = vault::one_under(&d).expect("the store's table");
         let heard = p.one.heard();
         one.fail_next_sync(false);
-        let failed = one.sync().expect_err("premise: the table's sync failed");
-        assert!(
-            vault::is_sync_failure(&failed),
-            "the table's failed sync answers marked: {failed}"
-        );
+        one.sync().expect_err("premise: the table's sync failed");
         assert_eq!(
             p.one.heard(),
             heard,

@@ -93,7 +93,10 @@ const FORM: &[&str] = &[
 /// sync on one, the table of a store kept in one file by
 /// its directory -- a plain store's (`one_under`) or whichever store's
 /// (`one_of`), whose callers do with it what they do for a plain store --
-/// and the I/O trace the tests read. Any other
+/// and the I/O trace the tests read, and the mark a failed sync or
+/// barrier answers with (`SyncFailed`: `sync_failed`, `is_sync_failure`,
+/// and `context`, which keeps it), which says of a sync's answer what a
+/// party that hears it keeps. Any other
 /// `vault::name` a form writes is counted under its own name. `vault::real`
 /// is not one: it is the log's name passed through to the directory under a
 /// cipher. `File` is the type every one of those opens and creates answers,
@@ -146,6 +149,9 @@ const DOOR: &[&str] = &[
     "watch",
     "mark_failed",
     "mark_failed_dir",
+    "sync_failed",
+    "is_sync_failure",
+    "context",
 ];
 
 /// The stages a line may name (forms.md section 4, design.md section 10).
