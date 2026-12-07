@@ -37,6 +37,8 @@ src/bytes.rs	MmapBytes::advise_random	paged	code	1	stays	the seam: Paging, piece
 src/bytes.rs	MmapBytes::advise_willneed	paged	code	1	stays	the seam: Paging, piecewise and the paged mapping are R0's allowed vocabulary
 src/bytes.rs	MmapBytes::map	paged	code	1	stays	the seam: Paging, piecewise and the paged mapping are R0's allowed vocabulary
 src/bytes.rs	MmapBytes::mapped_share	paged	code	1	stays	the seam: Paging, piecewise and the paged mapping are R0's allowed vocabulary
+src/bytes.rs	CheckedMap::<item>	paged	code	1	stays	a segment's key section checked at a read's first touch (KeyCheck::AtFirstRead) is a mapped file lent as a paged mapping lends, each range held to its pieces' words first: the seam's own vocabulary, in the seam
+src/bytes.rs	MmapBytes::checked	paged	code	1	stays	a segment's key section checked at a read's first touch (KeyCheck::AtFirstRead) is a mapped file lent as a paged mapping lends, each range held to its pieces' words first: the seam's own vocabulary, in the seam
 src/bytes.rs	MmapBytes::paged	paged	code	2	stays	the seam: Paging, piecewise and the paged mapping are R0's allowed vocabulary
 src/bytes.rs	MmapBytes::paged	pager	code	4	stays	the seam: Paging, piecewise and the paged mapping are R0's allowed vocabulary
 src/bytes.rs	MmapBytes::piece_at	paged	code	1	stays	the seam: Paging, piecewise and the paged mapping are R0's allowed vocabulary

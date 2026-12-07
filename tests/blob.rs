@@ -311,6 +311,13 @@ impl Bytes for Piecewise {
 /// Every answer of one reader held to another's, rank by rank and key by
 /// key: the keys, the extents, the seeks, the scans and the counts.
 fn agree<A: Bytes, B: Bytes>(a: &Blob<A>, b: &Blob<B>) {
+    agree_with(a, b, true)
+}
+
+/// `agree`, the scans left out where `scans` is false: for a reader over a
+/// mapping lent by the piece, which the engine scans by its own entry
+/// (`Blob::scan_either`) and the public scan refuses.
+fn agree_with<A: Bytes, B: Bytes>(a: &Blob<A>, b: &Blob<B>, scans: bool) {
     assert_eq!(a.keys(), b.keys());
     assert_eq!(a.blocks(), b.blocks());
     assert_eq!(a.index_bytes(), b.index_bytes());
@@ -345,6 +352,9 @@ fn agree<A: Bytes, B: Bytes>(a: &Blob<A>, b: &Blob<B>) {
             b.lookup(key).map(|e| e.iter().copied().collect::<Vec<_>>()),
             "lookup"
         );
+        if !scans {
+            continue;
+        }
         for limit in [0, 1, 5, 64, usize::MAX] {
             let (mut sa, mut sb) = (Vec::new(), Vec::new());
             let na = a
@@ -435,17 +445,13 @@ fn a_source_that_lends_by_the_piece_answers_the_same() {
 }
 
 /// A reader that verifies its key section a piece at the first read that
-/// touches it (`BlobOptions::verify_index_lazily`) answers as one that
+/// touches it (`Blob::open_checked_as_read`) answers as one that
 /// verified the section at its open, in each shape a record takes, having
 /// verified at the open only the pieces its own parse read, and every piece
 /// once the reads have touched every record, slot and fence word; with
 /// nothing found damaged.
 #[test]
 fn a_section_verified_at_first_read_answers_the_same() {
-    let lazy_opts = BlobOptions {
-        verify_index_lazily: true,
-        ..BlobOptions::default()
-    };
     for (name, compress, compact) in [
         ("plain", false, false),
         ("compact", false, true),
@@ -454,17 +460,15 @@ fn a_section_verified_at_first_read_answers_the_same() {
         let path = scratch(&format!("lazy-{name}"));
         let want = build_opts(&path, 1200, compress, 256, compact);
         let mapped = Blob::open(MmapBytes::open(&path).unwrap()).expect("blob open");
-        assert_eq!(
-            mapped.key_pieces_checked(),
-            (0, 0),
-            "{name}: a section verified at the open has nothing left to verify"
-        );
-        let lazy = Blob::open_with(MmapBytes::open(&path).unwrap(), lazy_opts).expect("lazy open");
+        let (lazy, checks) =
+            Blob::open_checked_as_read(MmapBytes::open(&path).unwrap(), BlobOptions::default())
+                .expect("lazy open");
+        let checks = checks.expect("a section with a row is checked as it is read");
         assert!(
             lazy.zero_copy(),
             "{name}: a section read through its checks is lent"
         );
-        let (at_open, all) = lazy.key_pieces_checked();
+        let (at_open, all) = (checks.verified() as usize, checks.pieces());
         assert!(
             all > 4,
             "{name}: the fixture's section spans several pieces: {all}"
@@ -474,25 +478,25 @@ fn a_section_verified_at_first_read_answers_the_same() {
             "{name}: the open verified {at_open} pieces of {all}"
         );
         reads_what_was_written(&lazy, &want);
-        agree(&mapped, &lazy);
+        agree_with(&mapped, &lazy, false);
         assert_eq!(
-            lazy.key_pieces_checked(),
-            (all, all),
+            (checks.verified() as usize, checks.all()),
+            (all, true),
             "{name}: every piece the reads touched is verified"
         );
-        assert_eq!(lazy.key_damage(), None, "{name}: nothing damaged");
+        assert_eq!(checks.failed(), None, "{name}: nothing damaged");
         // Read again with every piece verified, through the reader's plain
         // paths: the same answers.
-        agree(&mapped, &lazy);
+        agree_with(&mapped, &lazy, false);
     }
 }
 
 /// A byte flipped anywhere in the bytes a section's row covers is found by
-/// a reader that verifies at first read (`BlobOptions::verify_index_lazily`):
+/// a reader that verifies at first read (`Blob::open_checked_as_read`):
 /// the open refuses it where the flip lies in a piece the open's parse
 /// reads, and otherwise opens, and a walk of every rank, every key's lookup
 /// and a scan from the start answer without a panic, the reader naming the
-/// flipped piece as its damage (`Blob::key_damage`); no value a read hands
+/// flipped piece as its damage (`PieceChecks::failed`); no value a read hands
 /// over comes from the flipped piece, since every record of it reads as
 /// bytes the section does not hold.
 #[test]
@@ -508,10 +512,7 @@ fn a_flip_is_found_by_the_first_read_that_touches_it() {
         .expect("the section's header");
     let (crc_off, shift) = (hdr.crc_off, hdr.piece_shift);
     let lead = key_off % (1usize << shift);
-    let lazy_opts = BlobOptions {
-        verify_index_lazily: true,
-        ..BlobOptions::default()
-    };
+    let flipped = scratch("lazy-flipped");
     let (mut opened, mut refused, mut handed_any) = (0, 0, 0u64);
     for i in 0..26 {
         let rel = i * crc_off / 26 + crc_off / 52;
@@ -519,8 +520,10 @@ fn a_flip_is_found_by_the_first_read_that_touches_it() {
         let piece = (lead + rel) >> shift;
         let mut bytes = clean.clone();
         bytes[at] ^= 0x40;
-        let blob = match Blob::open_with(VecBytes(bytes), lazy_opts) {
-            Ok(b) => b,
+        std::fs::write(&flipped, &bytes).unwrap();
+        let src = MmapBytes::open(&flipped).unwrap();
+        let (blob, checks) = match Blob::open_checked_as_read(src, BlobOptions::default()) {
+            Ok((b, c)) => (b, c.expect("a section with a row is checked as it is read")),
             Err(e) => {
                 assert!(
                     e.to_string().contains("checksum mismatch"),
@@ -551,7 +554,7 @@ fn a_flip_is_found_by_the_first_read_that_touches_it() {
         }
         let _ = blob.scan(b"", usize::MAX, |_, _| {});
         assert_eq!(
-            blob.key_damage(),
+            checks.failed(),
             Some(piece),
             "the flip at section offset {rel}, in piece {piece}, found by the reads"
         );

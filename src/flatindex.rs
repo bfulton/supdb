@@ -836,9 +836,9 @@ impl<'a> Sect<'a> for &'a [u8] {
 /// Failures of pieces read lazily, in this process (`blob::key_damage_seen`).
 pub static KEY_DAMAGE_SEEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// The pieces of a section held whole that a reader verifies as it first
-/// touches them (`Pieces::checked`), where the open verified none
-/// (`blob::BlobOptions::verify_index_lazily`): the row's place and the
+/// The pieces of a section that its source verifies as a read first
+/// touches them, where the open verified none
+/// (`blob::Blob::open_checked_as_read`): the row's place and the
 /// pieces' arithmetic, a bit a piece already verified through this reader,
 /// and the first piece that failed. Atomic words, since a reader is shared
 /// between threads; a piece verified twice by two of them is a race nobody
@@ -855,10 +855,10 @@ pub struct PieceChecks {
     /// The first piece that failed, plus one; zero while none has.
     failed: std::sync::atomic::AtomicU64,
     /// Whether every piece is verified: set by whoever verified the last
-    /// one, after which a reader may read the section as a plain slice.
+    /// one: nothing of the section is left to a read's first touch.
     all: std::sync::atomic::AtomicBool,
     /// Pieces verified through this reader, for the counts a test and a
-    /// row read (`Blob::key_pieces_checked`).
+    /// row read (`PieceChecks::verified`).
     done: std::sync::atomic::AtomicU64,
 }
 
@@ -929,22 +929,6 @@ impl PieceChecks {
         }
     }
 
-    /// Every piece not yet verified, verified: what a reader that is to
-    /// lend the section whole asks first (a merge's inputs, a build's
-    /// source). `Err(piece)` names the first that fails.
-    pub fn ensure_all(&self, whole: &[u8]) -> std::result::Result<(), usize> {
-        if self.all() {
-            return Ok(());
-        }
-        for p in 0..self.pieces() {
-            let w = self.bits[p / 64].load(std::sync::atomic::Ordering::Acquire);
-            if w & (1u64 << (p % 64)) == 0 && !self.verify(whole, p) {
-                return Err(p);
-            }
-        }
-        Ok(())
-    }
-
     /// Piece `p` held to its word in the row; its bit set where it holds,
     /// and the first failure kept where it does not.
     #[cold]
@@ -984,11 +968,6 @@ pub struct Pieces<'a, B: ?Sized> {
     src: &'a B,
     off: u64,
     len: usize,
-    /// The checks of a section held whole whose pieces are verified as
-    /// reads first touch them (`Pieces::checked`), with the whole section
-    /// as it lies and where it begins in the source; none for a source
-    /// that lends by the piece, which checks what it lends itself.
-    chk: Option<(&'a PieceChecks, &'a [u8], u64)>,
 }
 
 impl<B: ?Sized> Clone for Pieces<'_, B> {
@@ -1006,46 +985,7 @@ const RECORD_WINDOW: usize = 16 << 20;
 impl<'a, B: crate::bytes::Bytes + ?Sized> Pieces<'a, B> {
     /// `len` bytes of `src` at `off`, as a section.
     pub fn new(src: &'a B, off: u64, len: usize) -> Pieces<'a, B> {
-        Pieces {
-            src,
-            off,
-            len,
-            chk: None,
-        }
-    }
-
-    /// The section `whole`, at `off` in `src`, read by the piece through
-    /// `chk`: each read verifies the pieces its bytes lie in before it lends
-    /// them, and a piece that fails its word reads as bytes the section
-    /// does not hold. For a reader that holds a section whole and leaves
-    /// its verification to its reads (`blob::BlobOptions::verify_index_lazily`),
-    /// which reads it as a source that lends by the piece is read, out of
-    /// line of the reader that verified at its open.
-    pub(crate) fn checked(
-        src: &'a B,
-        off: u64,
-        whole: &'a [u8],
-        chk: &'a PieceChecks,
-    ) -> Pieces<'a, B> {
-        Pieces {
-            src,
-            off,
-            len: whole.len(),
-            chk: Some((chk, whole, off)),
-        }
-    }
-
-    /// Whether this window's bytes `a..b` lie in pieces that hold their
-    /// words: true where nothing checks them here.
-    #[inline]
-    fn verified(self, a: usize, b: usize) -> bool {
-        match self.chk {
-            None => true,
-            Some((c, whole, base)) => {
-                let at = (self.off - base) as usize;
-                c.ensure(whole, at + a, at + b)
-            }
-        }
+        Pieces { src, off, len }
     }
 
     /// `f` over a window of the section from `off` that holds what `f`
@@ -1104,11 +1044,10 @@ impl<'a, B: crate::bytes::Bytes + ?Sized> Pieces<'a, B> {
     /// holds them. What a reader that copies records out whole asks for,
     /// one ask a record that does not cross a piece.
     pub fn image(self, off: usize) -> Option<&'a [u8]> {
-        let img = self.window(off, |w| {
+        self.window(off, |w| {
             let (_, next) = record_key_next(w, 0)?;
             w.get(..next)
-        })?;
-        self.verified(off, off + img.len()).then_some(img)
+        })
     }
 }
 
@@ -1119,12 +1058,11 @@ impl<'a, B: crate::bytes::Bytes + ?Sized> Sect<'a> for Pieces<'a, B> {
             src: self.src,
             off: self.off + a as u64,
             len: b - a,
-            chk: self.chk,
         })
     }
     #[inline]
     fn range(self, a: usize, b: usize) -> Option<&'a [u8]> {
-        if a > b || b > self.len || !self.verified(a, b) {
+        if a > b || b > self.len {
             return None;
         }
         self.src.slice_at(self.off + a as u64, b - a)
@@ -1139,15 +1077,11 @@ impl<'a, B: crate::bytes::Bytes + ?Sized> Sect<'a> for Pieces<'a, B> {
     }
     #[inline]
     fn record(self, off: usize) -> Option<ParsedRecord<'a>> {
-        // Parsed in the window, then the span the parse says the record
-        // has held to its pieces' words, before anything of it is lent.
-        let r = self.window(off, |w| parse_record(w, 0))?;
-        self.verified(off, off + r.3).then_some(r)
+        self.window(off, |w| parse_record(w, 0))
     }
     #[inline]
     fn key(self, off: usize) -> Option<&'a [u8]> {
-        let k = self.window(off, |w| record_key(w, 0))?;
-        self.verified(off, off + 4 + k.len()).then_some(k)
+        self.window(off, |w| record_key(w, 0))
     }
     #[inline]
     fn size(self) -> usize {

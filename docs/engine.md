@@ -202,11 +202,13 @@ checkpoint.
   alone and a read that meets a piece that fails its word answers the
   damage; or never, and its doc says what each leaves unchecked. The sparse reader rounds its
   plans to the same pages and verifies each on first use. Checked at
-  first read, a mapped reader reads its section as one that lends by the
-  piece is read, out of line of the reader that verified at its open, its
-  reads testing a bit a piece and hashing a piece the first time it is
-  touched (`flatindex::Pieces::checked`, `PieceChecks`); a piece that fails
-  stays failed and reads as bytes the section does not hold, and a store
+  first read, a segment's mapping is lent as a paged mapping lends, each
+  range held first to the pieces under it (`MmapBytes::checked`,
+  `Blob::open_checked_as_read`, `PieceChecks`), so its reader reads by the
+  piece as a reader under a cipher does, out of line of the reader that
+  verified at its open, testing a bit a piece and hashing a piece the
+  first time it is touched; a piece that fails stays failed and is lent to
+  nothing, so it reads as bytes the section does not hold, and a store
   whose open left pieces to its reads ends every read where a store under
   a cipher ends its own (`ATTN_LAZY`, `Reader::end_slow`), which answers a
   failed piece with its segment's damage, so a damaged piece is never an

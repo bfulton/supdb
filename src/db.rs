@@ -1471,7 +1471,7 @@ pub enum KeyCheck {
     #[default]
     AtOpen,
     /// Each piece at the first read that touches it, through the segment's
-    /// reader (`blob::BlobOptions::verify_index_lazily`), and the pieces
+    /// reader (`blob::Blob::open_checked_as_read`), and the pieces
     /// the open's own parse reads at the open: a segment's header. A read
     /// that meets a piece that fails its word is answered with the damage,
     /// and so is every read of the store after it until the store is
@@ -8864,6 +8864,10 @@ struct Seg {
     /// tombstone flags, its ordered index carrying none that checked out
     /// (`Seg::facts_or_walk`), for `Db::level0_facts_walked`.
     facts_walked: bool,
+    /// The key section's pieces where they are verified at a read's first
+    /// touch (`KeyCheck::AtFirstRead`, `Blob::open_checked_as_read`); `None`
+    /// where the open verified them, or nothing does.
+    key_checks: Option<std::sync::Arc<crate::flatindex::PieceChecks>>,
     /// Whether any extent here carries the tombstone flag. A read consults
     /// it before paying the newest-first pass that tombstones require.
     ///
@@ -14165,6 +14169,11 @@ impl Seg {
             .unwrap_or(0.0)
     }
 
+    /// Whether pieces of the key section are left to a read's first touch.
+    fn key_checks_pending(&self) -> bool {
+        self.key_checks.as_ref().is_some_and(|c| !c.all())
+    }
+
     /// The record region's place in the segment's file, where the file is
     /// one the directory holds under its name and its descriptor is what a
     /// drop of its page cache is given: a reader that holds its section
@@ -14172,13 +14181,12 @@ impl Seg {
     /// the store's cache and is dropped and asked for through its source.
     fn records_by_descriptor(&self) -> Option<(u64, u64)> {
         let raw = self.blob.for_zfile();
-        // Where the region lies, and not its bytes: asked of a reader that
-        // lends it whole without the region lent, which would verify every
-        // piece of it first where its pieces are left to its reads.
-        if !raw.lends_whole() {
-            return None;
+        match raw.records()? {
+            crate::blob::Records::Whole(..) => {
+                raw.record_region_place().map(|(at, len)| (at, len as u64))
+            }
+            crate::blob::Records::Pieces(..) => None,
         }
-        raw.record_region_place().map(|(at, len)| (at, len as u64))
     }
 
     /// The raw form, for a read of the records on purpose (`SegBlob`):
@@ -14290,15 +14298,16 @@ impl Seg {
             ))
         })?;
         let file_len = crate::bytes::Bytes::len(&src);
-        let blob = Blob::open_with(
-            src,
-            crate::blob::BlobOptions {
-                verify_checksums: verify,
-                verify_index: key_check != KeyCheck::Never,
-                verify_index_lazily: key_check == KeyCheck::AtFirstRead,
-                ..Default::default()
-            },
-        )
+        let bopts = crate::blob::BlobOptions {
+            verify_checksums: verify,
+            verify_index: key_check != KeyCheck::Never,
+            ..Default::default()
+        };
+        let (blob, key_checks) = if key_check == KeyCheck::AtFirstRead {
+            Blob::open_checked_as_read(src, bopts)
+        } else {
+            Blob::open_with(src, bopts).map(|b| (b, None))
+        }
         .map_err(|e| Seg::refused(dir, name, e))?;
         if random {
             blob.advise_random();
@@ -14328,7 +14337,7 @@ impl Seg {
         // it whole for both, and a store's indexes are a byte in nine of its
         // segments. A store under a cipher reads its index by the piece and
         // takes no checksum of it, so its open reads none of it already.
-        let lazy_ord = key_check == KeyCheck::AtFirstRead && blob.lends_whole();
+        let lazy_ord = key_checks.is_some();
         let (mut ord, ord_rebuilt) = if lazy_ord {
             match crate::ordindex::OrdIndex::open_deferred(
                 &dir.join(&oname),
@@ -14399,6 +14408,7 @@ impl Seg {
                 ord,
                 ord_rebuilt,
                 facts_walked,
+                key_checks,
                 tombs,
                 bare,
                 data,
@@ -14450,6 +14460,7 @@ impl Seg {
                 ord,
                 ord_rebuilt,
                 facts_walked,
+                key_checks,
                 tombs: false,
                 bare: false,
                 data,
@@ -14494,6 +14505,7 @@ impl Seg {
             ord,
             ord_rebuilt,
             facts_walked,
+            key_checks,
             tombs,
             bare,
             data,
@@ -34176,7 +34188,7 @@ impl Reader {
     #[inline(never)]
     fn key_damage_answer<T>(&self, r: Result<T>) -> Result<T> {
         for seg in self.state().segs.iter() {
-            if let Some(p) = seg.blob.0.key_damage() {
+            if let Some(p) = seg.key_checks.as_ref().and_then(|c| c.failed()) {
                 return Err(err(&format!(
                     "segment {}: key index checksum mismatch in piece {p}",
                     seg.name
@@ -45263,7 +45275,7 @@ impl Db {
             segs.into_iter().map(std::sync::Arc::new).collect();
         // Whether a segment's reader left pieces to its reads: its handles'
         // reads then end where a piece's failure is answered (`ATTN_LAZY`).
-        let lazy_keys = segs.iter().any(|s| s.blob.0.key_checks_pending());
+        let lazy_keys = segs.iter().any(|s| s.key_checks_pending());
         let l0_aligned = sort_segs(&mut segs);
         let (parts, piece_runs, fence_words) = State::placing(&segs, l0_aligned);
         // A store reopened under `Always` attaches the form files it finds
@@ -62430,7 +62442,7 @@ impl Maint {
                 // read where that reader had pieces left to its reads, an
                 // open's under `AtFirstRead`, and unchecked where it had
                 // none, the open having verified it or its writer handed it.
-                if segs[si].blob.0.key_checks_pending() {
+                if segs[si].key_checks_pending() {
                     KeyCheck::AtFirstRead
                 } else {
                     KeyCheck::Never

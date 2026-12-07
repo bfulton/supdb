@@ -6475,6 +6475,7 @@ src/bytes.rs    | mod whole_map_readers     | whole_map_readers
 src/bytes.rs    | Bytes::lend_at            | lend_at LendToken
 src/bytes.rs    | MmapBytes::lend_at        | lend_at LendToken
 src/bytes.rs    | Paging::base_address      | base_address BaseAddressToken
+src/bytes.rs    | CheckedMap::base_address  | base_address BaseAddressToken
 src/bytes.rs    | Paging::<item>            | base_address BaseAddressToken
 src/bytes.rs    | struct BaseAddressToken   | BaseAddressToken
 src/bytes.rs    | MmapBytes::lend_whole_map | lend_whole_map whole_map_readers

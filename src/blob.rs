@@ -823,15 +823,6 @@ pub struct BlobOptions {
     /// reader verifies each piece as it is first used. On by default for
     /// the same reason.
     pub verify_index: bool,
-    /// Under `verify_index`, a section held whole is verified a piece at a
-    /// time as its reads first touch each (`flatindex::Pieces::checked`), and not
-    /// at the open, which then verifies only the pieces its own parse reads:
-    /// the header's. A read that meets a piece that fails its word reads it
-    /// as bytes the section does not hold and the failure is kept
-    /// (`Blob::key_damage`, `key_damage_seen`), so the open's time and its
-    /// reads are the header's whatever the section's size. Off by default.
-    /// A section held by the piece is verified as `verify_index` says.
-    pub verify_index_lazily: bool,
     /// Sparse reader only: fetch the whole directory in the open wave and
     /// answer every directory slice from memory, so a lookup after open is
     /// one dependent read -- the records -- instead of two. Costs the
@@ -857,7 +848,6 @@ impl Default for BlobOptions {
             verify_checksums: true,
             read_ahead: 0,
             verify_index: true,
-            verify_index_lazily: false,
             resident_directory: false,
         }
     }
@@ -867,19 +857,7 @@ impl Default for BlobOptions {
 /// reader over an object it will not fetch whole -- its header and fence
 /// alone, with every other region reached by offset through the source.
 enum Index {
-    Flat {
-        key: Sec,
-        idx: FlatIndex,
-    },
-    /// A section held whole whose pieces are verified as reads first touch
-    /// them (`BlobOptions::verify_index_lazily`): read through its checks
-    /// (`flatindex::Pieces::checked`) and never as a plain slice, so a reader that
-    /// verified its section at the open, `Flat`, takes no test of it.
-    Lazy {
-        key: Sec,
-        idx: FlatIndex,
-        chk: Box<flatindex::PieceChecks>,
-    },
+    Flat { key: Sec, idx: FlatIndex },
     Sparse(SparseIndex),
 }
 
@@ -937,17 +915,6 @@ pub struct Blob<B: Bytes> {
     /// invisible to any correctness check -- the bytes are identical either
     /// way -- so a test needs to be able to count the work instead.
     decodes: AtomicU64,
-}
-
-/// How many times a piece of a key section read lazily has failed its word
-/// in this process (`flatindex::PieceChecks`): zero while none has, one
-/// relaxed load, for a read's end to ask. A store that reads it nonzero
-/// asks its own segments which (`Blob::key_damage`) and answers the read
-/// with the damage, where the read itself read the failed piece as bytes
-/// the section does not hold.
-#[inline(always)]
-pub fn key_damage_seen() -> u64 {
-    flatindex::KEY_DAMAGE_SEEN.load(AtomicOrdering::Relaxed)
 }
 
 /// The thread's reused buffers for a source that cannot lend and for
@@ -1265,30 +1232,9 @@ impl<B: Bytes> Blob<B> {
         // anywhere: its row is verified a piece an ask where the source
         // has not checked what it lends, and skipped where it has
         // (`verify_row_by_piece`).
-        let mut key_checks = None;
         if opts.verify_index {
             match key.pieces(&src) {
                 Some(p) => verify_row_by_piece(&src, p, idx.crc_off, idx.piece_shift, sb.key_off)?,
-                // Verified as the reads touch it: the pieces the open's own
-                // parse read, here, and every other at its first read. The
-                // section is parsed again through its checks, so that what
-                // the reader holds of its header came from verified bytes.
-                None if opts.verify_index_lazily && idx.crc_off != 0 => {
-                    let sec = key.get(&src)?;
-                    let chk = Box::new(flatindex::PieceChecks::new(
-                        idx.crc_off,
-                        idx.piece_shift,
-                        sb.key_off,
-                    ));
-                    let again = FlatIndex::parse_in(Pieces::checked(&src, sb.key_off, sec, &chk));
-                    if again.is_none() {
-                        let p = chk.failed().unwrap_or(0);
-                        return Err(corrupt(&format!(
-                            "key index checksum mismatch in piece {p}"
-                        )));
-                    }
-                    key_checks = Some(chk);
-                }
                 None => {
                     let sec = key.get(&src)?;
                     // The walk asked ahead of itself where the option says so: the
@@ -1342,10 +1288,7 @@ impl<B: Bytes> Blob<B> {
             // actually looking at. `tests/blob.rs` caught this by requiring
             // the two readers to agree, which is what it is for.
             generation: idx.generation,
-            index: match key_checks {
-                None => Index::Flat { key, idx },
-                Some(chk) => Index::Lazy { key, idx, chk },
-            },
+            index: Index::Flat { key, idx },
             blk,
             blocks,
             timestamp: sb.timestamp,
@@ -1363,70 +1306,8 @@ impl<B: Bytes> Blob<B> {
     fn flat(&self) -> Option<(&[u8], &FlatIndex)> {
         match &self.index {
             Index::Flat { key, idx } => Some((key.get(&self.src).ok()?, idx)),
-            Index::Lazy { .. } | Index::Sparse(_) => None,
-        }
-    }
-
-    /// `flat` whatever is left to verify: for a hint, which reads nothing it
-    /// trusts -- an address asked of the cache or the kernel -- and for the
-    /// lazily verified arms, which verify what they read
-    /// (`flatindex::Pieces::checked`).
-    #[inline(always)]
-    fn flat_raw(&self) -> Option<(&[u8], &FlatIndex)> {
-        match &self.index {
-            Index::Flat { key, idx } | Index::Lazy { key, idx, .. } => {
-                Some((key.get(&self.src).ok()?, idx))
-            }
             Index::Sparse(_) => None,
         }
-    }
-
-    /// The checks of a section verified as it is read, whatever of it they
-    /// have verified so far.
-    #[inline]
-    fn lazy_checks(&self) -> Option<&flatindex::PieceChecks> {
-        match &self.index {
-            Index::Lazy { chk, .. } => Some(chk),
-            Index::Flat { .. } | Index::Sparse(_) => None,
-        }
-    }
-
-    /// The checks of a section with pieces still to verify; none where the
-    /// open verified it or every piece has been verified since.
-    #[inline(always)]
-    fn pending_checks(&self) -> Option<&flatindex::PieceChecks> {
-        self.lazy_checks().filter(|c| !c.all())
-    }
-
-    /// Every piece of the section verified, for a reader about to lend the
-    /// section's regions whole: `Err` names the first that fails.
-    #[cfg(not(target_family = "wasm"))]
-    fn ensure_key_all(&self) -> Result<()> {
-        match (self.lazy_checks(), self.flat_raw()) {
-            (Some(chk), Some((sec, _))) => chk
-                .ensure_all(sec)
-                .map_err(|p| corrupt(&format!("key index checksum mismatch in piece {p}"))),
-            _ => Ok(()),
-        }
-    }
-
-    /// The first piece of this reader's key section that failed its word
-    /// at a read's first touch, if one has (`BlobOptions::verify_index_lazily`).
-    pub fn key_damage(&self) -> Option<usize> {
-        self.lazy_checks().and_then(|c| c.failed())
-    }
-
-    /// Whether this reader has pieces of its key section left to verify as
-    /// reads first touch them (`BlobOptions::verify_index_lazily`).
-    pub fn key_checks_pending(&self) -> bool {
-        self.pending_checks().is_some()
-    }
-
-    /// The key section's pieces this reader has verified at reads' first
-    /// touches, and how many it has: both zero where the open verified it.
-    pub fn key_pieces_checked(&self) -> (u64, u64) {
-        self.lazy_checks()
-            .map_or((0, 0), |c| (c.verified(), c.pieces() as u64))
     }
 
     /// `flat` with no error made for a section not lent whole (`Sec::lend`):
@@ -1438,7 +1319,7 @@ impl<B: Bytes> Blob<B> {
     fn flat_lent(&self) -> Option<(&[u8], &FlatIndex)> {
         match &self.index {
             Index::Flat { key, idx } => Some((key.lend(&self.src)?, idx)),
-            Index::Lazy { .. } | Index::Sparse(_) => None,
+            Index::Sparse(_) => None,
         }
     }
 
@@ -1455,12 +1336,6 @@ impl<B: Bytes> Blob<B> {
     fn pieces(&self) -> Option<(Pieces<'_, B>, &FlatIndex)> {
         match &self.index {
             Index::Flat { key, idx } => Some((key.pieces(&self.src)?, idx)),
-            // Held whole and read by the piece through its checks, out of
-            // line of the section held whole and verified at the open.
-            Index::Lazy { key, idx, chk } => Some((
-                Pieces::checked(&self.src, key.off(), key.get(&self.src).ok()?, chk),
-                idx,
-            )),
             Index::Sparse(_) => None,
         }
     }
@@ -1476,7 +1351,7 @@ impl<B: Bytes> Blob<B> {
     /// in-place-editable index does not).
     pub fn index_checksummed(&self) -> bool {
         match &self.index {
-            Index::Flat { idx, .. } | Index::Lazy { idx, .. } => idx.crc_off != 0,
+            Index::Flat { idx, .. } => idx.crc_off != 0,
             Index::Sparse(s) => !s.crcs.is_empty(),
         }
     }
@@ -1484,7 +1359,7 @@ impl<B: Bytes> Blob<B> {
     /// Where the key index section starts in the object.
     pub fn index_offset(&self) -> u64 {
         match &self.index {
-            Index::Flat { key, .. } | Index::Lazy { key, .. } => key.off(),
+            Index::Flat { key, .. } => key.off(),
             Index::Sparse(s) => s.off,
         }
     }
@@ -1507,7 +1382,7 @@ impl<B: Bytes> Blob<B> {
 
     pub fn keys(&self) -> usize {
         match &self.index {
-            Index::Flat { idx, .. } | Index::Lazy { idx, .. } => idx.len(),
+            Index::Flat { idx, .. } => idx.len(),
             Index::Sparse(s) => s.hdr.nkeys,
         }
     }
@@ -1515,7 +1390,7 @@ impl<B: Bytes> Blob<B> {
     /// Bytes of key index this reader addresses.
     pub fn index_bytes(&self) -> usize {
         match &self.index {
-            Index::Flat { key, .. } | Index::Lazy { key, .. } => key.len(),
+            Index::Flat { key, .. } => key.len(),
             Index::Sparse(s) => s.len,
         }
     }
@@ -1584,9 +1459,6 @@ impl<B: Bytes> Blob<B> {
         matches!(
             &self.index,
             Index::Flat {
-                key: Sec::Lent { .. },
-                ..
-            } | Index::Lazy {
                 key: Sec::Lent { .. },
                 ..
             }
@@ -1846,8 +1718,7 @@ impl<B: Bytes> Blob<B> {
         self.record_offset_in(sec, idx, rank)
     }
 
-    /// `record_offset` for a source that lends by the piece, or a section
-    /// verified as it is read, out of line.
+    /// `record_offset` for a source that lends by the piece, out of line.
     #[cold]
     #[inline(never)]
     fn record_offset_by_piece(&self, rank: usize) -> Option<u64> {
@@ -1940,36 +1811,8 @@ impl<B: Bytes> Blob<B> {
         if let Some((sec, idx)) = self.flat_lent() {
             return idx.regions(sec).map(|(r, d)| Records::Whole(r, d));
         }
-        if self.lazy_checks().is_some() {
-            return self.records_verified();
-        }
         let (sec, idx) = self.pieces()?;
         idx.regions(sec).map(|(r, d)| Records::Pieces(r, d))
-    }
-
-    /// `records` of a section verified as it is read: lent whole, so
-    /// verified whole first; a piece that fails is kept (`key_damage`) and
-    /// nothing is lent.
-    #[cfg(not(target_family = "wasm"))]
-    #[cold]
-    #[inline(never)]
-    fn records_verified(&self) -> Option<Records<'_, B>> {
-        self.ensure_key_all().ok()?;
-        let (sec, idx) = match &self.index {
-            Index::Lazy { key, idx, .. } => (key.lend(&self.src)?, idx),
-            Index::Flat { .. } | Index::Sparse(_) => return None,
-        };
-        idx.regions(sec).map(|(r, d)| Records::Whole(r, d))
-    }
-
-    /// Whether this reader holds its key section lent whole, as a mapping
-    /// lends it: the regions `records` lends are then `Records::Whole`.
-    #[cfg(not(target_family = "wasm"))]
-    pub(crate) fn lends_whole(&self) -> bool {
-        match &self.index {
-            Index::Flat { key, .. } | Index::Lazy { key, .. } => key.lend(&self.src).is_some(),
-            Index::Sparse(_) => false,
-        }
     }
 
     /// The record region's length, bytes, however the reader holds its
@@ -1979,7 +1822,7 @@ impl<B: Bytes> Blob<B> {
     #[doc(hidden)]
     pub fn record_region_bytes(&self) -> usize {
         match &self.index {
-            Index::Flat { idx, .. } | Index::Lazy { idx, .. } => idx.record_bytes(),
+            Index::Flat { idx, .. } => idx.record_bytes(),
             Index::Sparse(_) => 0,
         }
     }
@@ -2026,7 +1869,7 @@ impl<B: Bytes> Blob<B> {
     #[cfg(not(target_family = "wasm"))]
     #[doc(hidden)]
     pub fn raw_read_span(&self) -> Option<(u64, u64)> {
-        let (Index::Flat { idx, .. } | Index::Lazy { idx, .. }) = &self.index else {
+        let Index::Flat { idx, .. } = &self.index else {
             return None;
         };
         let (h, r) = idx.population_spans();
@@ -2041,7 +1884,7 @@ impl<B: Bytes> Blob<B> {
     #[doc(hidden)]
     pub fn hash_region_bytes(&self) -> usize {
         match &self.index {
-            Index::Flat { idx, .. } | Index::Lazy { idx, .. } => idx.hash_bytes(),
+            Index::Flat { idx, .. } => idx.hash_bytes(),
             Index::Sparse(_) => 0,
         }
     }
@@ -2053,7 +1896,7 @@ impl<B: Bytes> Blob<B> {
     #[cfg(not(target_family = "wasm"))]
     #[doc(hidden)]
     pub fn z_records_len(&self) -> Option<u64> {
-        let (sec, _) = self.flat_raw()?;
+        let (sec, _) = self.flat()?;
         flatindex::Header::parse(sec).map(|h| h.recs_len as u64)
     }
 
@@ -3823,9 +3666,7 @@ impl<B: Bytes> SparseBlob<B> {
     fn sp(&self) -> &SparseIndex {
         match &self.blob.index {
             Index::Sparse(s) => s,
-            Index::Flat { .. } | Index::Lazy { .. } => {
-                unreachable!("a SparseBlob holds a sparse index")
-            }
+            Index::Flat { .. } => unreachable!("a SparseBlob holds a sparse index"),
         }
     }
 
@@ -4053,5 +3894,92 @@ impl<B: Bytes> SparseBlob<B> {
 
     pub fn read_exts<F: FnMut(&[u8])>(&self, exts: &[Ext], tail: &[u8], f: F) -> Result<u64> {
         self.blob.read_exts(exts, tail, f)
+    }
+}
+
+/// What a segment's key section is held to as its reads touch it
+/// (`Blob::open_checked_as_read`): a range of the file that meets the
+/// section has the pieces under it verified against the row first, and is
+/// refused where one fails.
+#[cfg(not(target_family = "wasm"))]
+struct KeyPieces {
+    off: u64,
+    len: usize,
+    checks: std::sync::Arc<flatindex::PieceChecks>,
+}
+
+#[cfg(not(target_family = "wasm"))]
+impl crate::bytes::LendCheck for KeyPieces {
+    fn check(&self, whole: &[u8], off: u64, len: usize) -> bool {
+        let end = off.saturating_add(len as u64);
+        let sec_end = self.off.saturating_add(self.len as u64);
+        if end <= self.off || off >= sec_end {
+            return true;
+        }
+        let Some(sec) = whole.get(self.off as usize..sec_end as usize) else {
+            return false;
+        };
+        let a = off.saturating_sub(self.off) as usize;
+        let b = (end.min(sec_end) - self.off) as usize;
+        self.checks.ensure(sec, a, b)
+    }
+}
+
+/// Failures of key-section pieces found at a read's first touch, in this
+/// process: zero while none has been, which is all a read's end asks.
+#[cfg(not(target_family = "wasm"))]
+pub fn key_damage_seen() -> u64 {
+    flatindex::KEY_DAMAGE_SEEN.load(AtomicOrdering::Relaxed)
+}
+
+#[cfg(not(target_family = "wasm"))]
+impl Blob<crate::bytes::MmapBytes> {
+    /// A segment's reader whose key section is verified a piece at the
+    /// first read that touches it, where `open_with` verifies every piece
+    /// before it returns: the mapping is lent as a paged one is, each range
+    /// held to its pieces' words first (`MmapBytes::checked`), so a reader
+    /// of it reads by the piece, and the checks are handed back for the
+    /// counts and the damage a caller asks about. A source already lent by
+    /// the piece, or a section with no row, is opened as `open_with` opens
+    /// it, with no checks. Its reader is the engine's: scanned through
+    /// `scan_either`, as a paged mapping is, where `scan` refuses it.
+    #[doc(hidden)]
+    pub fn open_checked_as_read(
+        src: crate::bytes::MmapBytes,
+        opts: BlobOptions,
+    ) -> Result<(Self, Option<std::sync::Arc<flatindex::PieceChecks>>)> {
+        let sb = open_head(&src)?;
+        let len = sb.key_stored as usize;
+        let hdr = src
+            .slice_at(sb.key_off, len)
+            .and_then(flatindex::Header::parse);
+        let Some(hdr) = hdr.filter(|h| h.crc_off != 0) else {
+            return Ok((Blob::open_with(src, opts)?, None));
+        };
+        named_row(hdr.crc_off)?;
+        let checks = std::sync::Arc::new(flatindex::PieceChecks::new(
+            hdr.crc_off,
+            hdr.piece_shift,
+            sb.key_off,
+        ));
+        let check = std::sync::Arc::new(KeyPieces {
+            off: sb.key_off,
+            len,
+            checks: checks.clone(),
+        });
+        let src = match crate::bytes::MmapBytes::checked(src, check) {
+            Ok(src) => src,
+            Err(src) => return Ok((Blob::open_with(src, opts)?, None)),
+        };
+        // The checked mapping lends only what its pieces hold, so the open
+        // reads no row of its own (`Bytes::authenticated`); a piece its
+        // parse read and found damaged is named as the open would name it.
+        match Blob::open_with(src, opts) {
+            Ok(blob) => Ok((blob, Some(checks))),
+            Err(e) => Err(match checks.failed() {
+                Some(p) => corrupt(&format!("key index checksum mismatch in piece {p}")),
+                None => e,
+            }),
+        }
     }
 }

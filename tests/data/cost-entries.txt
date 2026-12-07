@@ -441,9 +441,7 @@ Reader::own_seal_held	-	a test seam or a counter: reads or sets the store's book
 Reader::release_own_seal	-	a test seam that lets the writer's own write go from that hold, at no key, entry, block or step of an operation
 Db::put_if	-	a write on condition: a point read, which the read probes count through read_all, and Db::put's path past its pin, which work and land count through Db::put; no probe writes on condition
 Db::delete_if	-	the same write's delete: the point read, and Db::delete's path, which work counts
-Blob::key_damage	-	the first failed piece of a section checked as it is read, asked by a read's end only once a piece has failed in the process (blob::key_damage_seen), at no key, entry, block or step of an operation of a store at rest
-Blob::key_pieces_checked	-	a test seam that counts the pieces a section checked as it is read has verified, at no key, entry, block or step of an operation
-Blob::key_checks_pending	-	asked once a promotion by a link, of the segment it promotes, at no key, entry, block or step of an operation
+Blob::open_checked_as_read	-	an open of a segment checked at a read's first touch (KeyCheck::AtFirstRead), once a segment's open, at no key, entry, block or step of an operation
 Db::level0_facts_walked	-	a test seam that counts the level-0 pieces an open walked for their facts, at no key, entry, block or step of an operation
 Db::live_table_bytes	-	a probe's reading of the live table's bytes, at no key, entry, block or step of an operation
 Db::open_replayed	-	a probe's reading of what the open replayed, once an open
