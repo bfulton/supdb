@@ -597,54 +597,84 @@ pub const MERGE_AHEAD_WINDOW: usize = 4 << 20;
 /// (`ZCounts::build_ahead_bytes`).
 const ZBUILD_AHEAD: usize = 4 << 20;
 
-/// I/O priority for the seal and merge threads. `Idle` asks the block layer
-/// to serve everything else -- the commit path's barrier above all -- before
-/// this thread's pages; the commit phase was measured slowing whenever a
-/// seal ran beside it, and this is the answer priced against that.
+/// I/O priority for the seal and merge threads. `Low` asks the block layer
+/// for the best-effort class at its lowest level, seven, so that a
+/// scheduler that weighs levels serves the store's other I/O -- the commit
+/// path's barrier above all -- before these threads' pages; the commit
+/// phase was measured slowing whenever a seal ran beside it. On a
+/// scheduler that queues by class alone (mq-deadline) it reads as
+/// `Normal`. No thread of the store asks for the idle class: these
+/// threads take locks every file operation of the process can wait on,
+/// whenever a store kept in one file or under a cipher is open in it, and
+/// an idle-class request waits behind everyone's (`onefile::idle_class_refused`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BackgroundIo {
     Normal,
-    Idle,
+    Low,
 }
 
-/// Lower the calling thread's I/O priority to the idle class. Linux only;
-/// elsewhere a no-op. A failure is ignored on purpose: a scheduler that does
-/// not honour classes leaves the writes where they were, which is a fact
-/// about the host that the measurement records rather than an error.
+/// Ask the block layer for the best-effort class at its lowest level,
+/// seven, for the calling thread's I/O: served after the store's other
+/// threads' requests where a scheduler weighs levels, and never starved by
+/// one, as the idle class can be -- served behind everything else, under
+/// mq-deadline for as long as its aging allows, ten seconds by default, and
+/// under BFQ with no bound. The form builder, the warm thread, and the seal
+/// and merge threads under `BackgroundIo::Low` take the store's locks
+/// across the I/O they issue -- a store kept in one file holds its table
+/// across a growth's `fallocate` and copy (`onefile::ExtFile::grow`) -- so
+/// a writer waiting on one of those locks waits for I/O the device serves.
+/// Linux only; elsewhere a no-op. A failure is ignored on purpose: a
+/// scheduler that does not honour classes leaves the writes where they
+/// were, which is a fact about the host that the measurement records
+/// rather than an error.
 // The door (tests/data/door.txt): not a file: a thread's I/O class.
 #[allow(clippy::disallowed_methods)]
-fn idle_io_priority() {
+fn low_io_priority() {
     #[cfg(target_os = "linux")]
+    // SAFETY: a call that takes no pointer, on the calling thread's own
+    // I/O priority (IOPRIO_WHO_PROCESS = 1, who = 0 is this thread): the
+    // class in bits 13 and up, best effort 2, and the level below them.
     unsafe {
-        // IOPRIO_WHO_PROCESS = 1, who = 0 is this thread, class IDLE = 3
-        // sits in bits 13 and up of the priority value.
         let _ = libc::syscall(
             libc::SYS_ioprio_set,
             1 as libc::c_int,
             0 as libc::c_int,
-            (3 << 13) as libc::c_int,
+            ((2 << 13) | 7) as libc::c_int,
         );
     }
 }
 
-/// The calling thread's I/O class as the kernel reports it: 3 idle, 2 best
-/// effort, 1 real time, 0 none, which the kernel serves as best effort at
-/// the thread's nice level. Zero where the call is not had or fails.
+/// The form builder's or the warm thread's I/O asked for, where `low`
+/// says (`Options::zpages_build_low_io`), and the class and level the
+/// kernel then reports kept in `class` and `level`.
+fn low_background(low: bool, class: &AtomicU64, level: &AtomicU64) {
+    if low {
+        low_io_priority();
+    }
+    let (c, l) = io_priority_class();
+    class.store(c, AtomicOrdering::Relaxed);
+    level.store(l, AtomicOrdering::Relaxed);
+}
+
+/// The calling thread's I/O class and its level as the kernel reports
+/// them: the class 3 idle, 2 best effort, 1 real time, 0 none, which the
+/// kernel serves as best effort at the thread's nice level, and the level
+/// within it. Zeros where the call is not had or fails.
 // The door (tests/data/door.txt): not a file: a thread's I/O class.
 #[allow(clippy::disallowed_methods)]
-fn io_priority_class() -> u64 {
+fn io_priority_class() -> (u64, u64) {
     #[cfg(target_os = "linux")]
     unsafe {
         let v = libc::syscall(libc::SYS_ioprio_get, 1 as libc::c_int, 0 as libc::c_int);
         if v < 0 {
-            0
+            (0, 0)
         } else {
-            (v as u64) >> 13
+            ((v as u64) >> 13, (v as u64) & 0x1fff)
         }
     }
     #[cfg(not(target_os = "linux"))]
     {
-        0
+        (0, 0)
     }
 }
 
@@ -1106,9 +1136,17 @@ pub struct ZCounts {
     /// on the thread after it chose: 3 idle, 2
     /// best effort, 0 none, which is best effort at the thread's nice.
     pub build_io_class: u64,
+    /// The level within that class the kernel reported for the last build
+    /// thread: 7 where it asked the lowest best-effort level
+    /// (`Options::zpages_build_low_io`).
+    pub build_io_level: u64,
+    /// The I/O class and level the kernel reported for the last warm
+    /// thread, as for a build thread's (`build_io_class`, `build_io_level`).
+    pub warm_io_class: u64,
+    pub warm_io_level: u64,
     /// Whether the kernel reported the last build thread in the idle
-    /// scheduling class, read on the thread after it chose: 1 where it
-    /// was, 0 where it kept its store's (`Options::zpages_build_idle`).
+    /// scheduling class, read on the thread before its build: never, since
+    /// no thread of the store takes that class.
     pub build_cpu_idle: u64,
     /// The raw record bytes the builds asked for ahead of their walks
     /// (`ZBUILD_AHEAD`).
@@ -4300,19 +4338,18 @@ pub struct Options {
     /// conversion's file in the cache as it is written.
     #[doc(hidden)]
     pub zpages_convert_drops_output: bool,
-    /// Whether the form builder's thread takes the idle scheduling class
-    /// over a store in the clear (`idle_cpu_priority`), which it does: the
-    /// forms are derived data, built behind the readers' cores. A test's
-    /// seam: false keeps the thread in its store's class, for a test whose
-    /// subject is what the builder makes and not when it is given a core.
-    /// The idle class runs only where nothing else wants the core, and
-    /// beside four busy threads on four cores the differential fuzz's
-    /// conversions, each a build, came to none or one in twenty-four seeds
-    /// where thirty-two land on a quiet machine, and its own check that a
-    /// partition changed form failed four runs of six. The class the
-    /// kernel reports is counted (`ZCounts::build_cpu_idle`).
+    /// Whether the form builder's thread and the warm thread ask the block
+    /// layer for the best-effort class at its lowest level, seven, which
+    /// they do: the forms are derived data, written and read behind the
+    /// store's other I/O. Neither thread leaves the store's scheduling
+    /// class: each takes locks the store's other threads wait on, and a
+    /// thread of the idle class holding one is a wait as long as the
+    /// busiest core's work (`onefile::idle_class_refused`). A test's seam:
+    /// false keeps both in the store's I/O class. The class and level the
+    /// kernel reports are counted (`ZCounts::build_io_class`,
+    /// `ZCounts::build_io_level`).
     #[doc(hidden)]
-    pub zpages_build_idle: bool,
+    pub zpages_build_low_io: bool,
     /// The stride form takes a partition whose keys are numbers with gaps
     /// between them, and keys of hex digits with it (`zfile::BuildPlan::
     /// stride_sparse`, `zpages::StrideSparse`). The form as it shipped holds
@@ -4759,7 +4796,7 @@ impl Default for Options {
             zpages_stride_trust_built: true,
             zpages_stride_convert: true,
             zpages_convert_drops_output: true,
-            zpages_build_idle: true,
+            zpages_build_low_io: true,
             zpages_stride_sparse: false,
             zpages_stride_sparse_waits: true,
         }
@@ -16819,7 +16856,7 @@ impl pager::Grace for PagerGrace {
 /// its fence whatever the option says.
 pub(crate) struct Readers {
     epoch: AtomicU64,
-    slots: Box<[Slot]>,
+    slots: Grown<Slot>,
     /// Whether the sweep fences for the pins, see above: asked for and
     /// `membarrier` registered for this process at the table's making.
     asym: bool,
@@ -17117,6 +17154,201 @@ const _: () = assert!(std::mem::align_of::<Slot>() >= 128 && std::mem::size_of::
 
 const READER_SLOTS: usize = 256;
 
+/// The slots a table of readers holds in its first array: the engine's and
+/// the callers' first 256.
+const TABLE_FIXED: usize = ENGINE_SLOTS + READER_SLOTS;
+
+/// The chunks past the first array a table may claim, chunk `k` of
+/// `READER_SLOTS << k` slots: room for a quarter of a billion handles past
+/// the first, more than the memory their slots would take.
+const GROWN_CHUNKS: usize = 20;
+
+/// A table indexed by reader slot -- the slots themselves (`Readers`) or
+/// each slot's count of shared writes (`Shared::write_counts`): the first
+/// `TABLE_FIXED` in one array, whose index is a compare with a constant as
+/// the boxed slice's was a compare with its length, and past them chunks
+/// made as handles come to need them (`Readers::claim`, `Grown::reach`),
+/// each published once and kept to the table's drop, so that a reader past
+/// the callers' 256th is served and no slot's address ever moves under a
+/// thread that holds it. A chunk is never given back while the store is
+/// open: it is as large as the most handles the caller held at once, and a
+/// slot in it is claimed again as the first array's are.
+struct Grown<T> {
+    /// A boxed slice of `TABLE_FIXED`, its length kept in it as the table's
+    /// was before it grew: held to a constant length, the walk over it
+    /// was compiled another way, 130 instructions more a walk
+    /// (`scripts/cost.sh`, the load's `MemTable::recycle_stream`).
+    fixed: Box<[T]>,
+    more: [AtomicPtr<T>; GROWN_CHUNKS],
+    /// Held by whoever makes a chunk, so that two do not make one each.
+    grow: std::sync::Mutex<()>,
+    make: fn() -> T,
+}
+
+/// Chunk `k`'s length.
+const fn grown_len(k: usize) -> usize {
+    READER_SLOTS << k
+}
+
+/// The chunk an index past the first array lies in, and its place there:
+/// chunk `k` starts `READER_SLOTS * (2^k - 1)` past the array.
+#[inline(always)]
+fn grown_at(i: usize) -> (usize, usize) {
+    let j = i - TABLE_FIXED;
+    let q = j / READER_SLOTS + 1;
+    let k = (usize::BITS - 1 - q.leading_zeros()) as usize;
+    (k, j - READER_SLOTS * ((1 << k) - 1))
+}
+
+impl<T> Grown<T> {
+    fn new(make: fn() -> T) -> Grown<T> {
+        let fixed: Box<[T]> = (0..TABLE_FIXED).map(|_| make()).collect();
+        Grown {
+            fixed,
+            more: std::array::from_fn(|_| AtomicPtr::new(std::ptr::null_mut())),
+            grow: std::sync::Mutex::new(()),
+            make,
+        }
+    }
+
+    /// Chunk `k`, or none where nobody has made it.
+    fn chunk(&self, k: usize) -> Option<&[T]> {
+        let p = self.more[k].load(AtomicOrdering::SeqCst);
+        // SAFETY: a chunk published is `grown_len(k)` made elements, freed
+        // only by the table's drop.
+        (!p.is_null()).then(|| unsafe { std::slice::from_raw_parts(p, grown_len(k)) })
+    }
+
+    /// Chunk `k`, made where nobody has: published sequentially consistent
+    /// before any of its slots is claimed, so that a sweep that reads the
+    /// pointer after its bump sees every slot pinned past the bump.
+    fn chunk_made(&self, k: usize) -> &[T] {
+        if let Some(c) = self.chunk(k) {
+            return c;
+        }
+        let _g = self.grow.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(c) = self.chunk(k) {
+            return c;
+        }
+        let made: Box<[T]> = (0..grown_len(k)).map(|_| (self.make)()).collect();
+        let p = Box::into_raw(made) as *mut T;
+        self.more[k].store(p, AtomicOrdering::SeqCst);
+        // SAFETY: just made, and kept to the drop.
+        unsafe { std::slice::from_raw_parts(p, grown_len(k)) }
+    }
+
+    /// The chunk that holds index `i` made, where `i` is past the array:
+    /// what a table indexed beside the slots does for a slot the reader
+    /// table has just handed out.
+    fn reach(&self, i: usize) {
+        if i >= TABLE_FIXED {
+            self.chunk_made(grown_at(i).0);
+        }
+    }
+
+    /// Element `i`, or none past every chunk made.
+    #[inline(always)]
+    fn get(&self, i: usize) -> Option<&T> {
+        if let Some(s) = self.fixed.get(i) {
+            return Some(s);
+        }
+        if !self.grew() {
+            return None;
+        }
+        self.get_past(i)
+    }
+
+    /// `get` past the first array, out of line: inline, the sweeps that ask
+    /// for the slot they last found pinned carried it (`Readers::oldest_for`,
+    /// a commit's recycling of the record stream).
+    #[cold]
+    #[inline(never)]
+    fn get_past(&self, i: usize) -> Option<&T> {
+        let (k, at) = grown_at(i);
+        if k >= GROWN_CHUNKS {
+            return None;
+        }
+        self.chunk(k).map(|c| &c[at])
+    }
+
+    /// An index past the array, whose chunk was made before the index was
+    /// handed out.
+    #[cold]
+    #[inline(never)]
+    fn past(&self, i: usize) -> &T {
+        self.get(i)
+            .expect("a slot past the reader table's first array, of a chunk made")
+    }
+
+    /// The first array.
+    #[inline(always)]
+    fn first(&self) -> &[T] {
+        &self.fixed[..]
+    }
+
+    /// Whether any chunk past the first array was made: one load.
+    #[inline(always)]
+    fn grew(&self) -> bool {
+        !self.more[0].load(AtomicOrdering::Acquire).is_null()
+    }
+
+    /// Every element, in index order: the array, then each chunk made.
+    fn iter(&self) -> impl Iterator<Item = &T> {
+        self.fixed
+            .iter()
+            .chain((0..GROWN_CHUNKS).map_while(|k| self.chunk(k)).flatten())
+    }
+}
+
+impl<T> std::ops::Index<usize> for Grown<T> {
+    type Output = T;
+
+    /// The array's element by a compare and an address, and past it the
+    /// chunk's, out of line. A handle's own operations reach its slot
+    /// through the line it keeps (`SlotLine`), with no index at all.
+    #[inline(always)]
+    fn index(&self, i: usize) -> &T {
+        match self.fixed.get(i) {
+            Some(s) => s,
+            None => self.past(i),
+        }
+    }
+}
+
+impl<T> Drop for Grown<T> {
+    fn drop(&mut self) {
+        for (k, p) in self.more.iter().enumerate() {
+            let p = p.load(AtomicOrdering::Relaxed);
+            if !p.is_null() {
+                // SAFETY: made by `chunk_made` as a boxed slice of this
+                // length, and nothing borrows the table at its drop.
+                drop(unsafe { Box::from_raw(std::ptr::slice_from_raw_parts_mut(p, grown_len(k))) });
+            }
+        }
+    }
+}
+
+// SAFETY: the chunks are owned as the array is, and shared only by `&`;
+// the elements' own `Sync` is what a shared table relies on.
+unsafe impl<T: Send> Send for Grown<T> {}
+unsafe impl<T: Sync> Sync for Grown<T> {}
+
+/// A handle's own slot, by its address: resolved once, when the handle is
+/// made (`Reader::tallied`), so that each operation's pin, unpin and
+/// counts reach the slot with no index into the table and no compare for
+/// the chunks past its first array. Null for a handle with no slot.
+#[derive(Clone, Copy)]
+struct SlotLine(*const Slot);
+
+impl SlotLine {
+    const NONE: SlotLine = SlotLine(std::ptr::null());
+}
+
+// SAFETY: the address of a slot of the reader table, whose slots are
+// shared by `&` and never move; the handle that keeps it holds the table's
+// `Shared` by an `Arc`, so the slot outlives it.
+unsafe impl Send for SlotLine {}
+
 /// Slots the engine keeps for itself ahead of the callers' 256: the
 /// writer's, which its operations pin, the upkeep thread's, which its
 /// passes pin, the segment work's (`Maint`), the seal threads', which
@@ -17137,9 +17369,7 @@ impl Readers {
     fn new(asym: bool) -> Readers {
         Readers {
             epoch: AtomicU64::new(1),
-            slots: (0..ENGINE_SLOTS + READER_SLOTS)
-                .map(|_| Slot::new())
-                .collect(),
+            slots: Grown::new(Slot::new),
             asym: asym && register_membarrier(),
             barriers: AtomicU64::new(0),
             block_slot: AtomicUsize::new(usize::MAX),
@@ -17197,10 +17427,10 @@ impl Readers {
     /// before now: `page` at the epoch as it stands, by the pin's own
     /// protocol, and always fenced, since the cache's evictor issues no
     /// barrier of its own before it reads this.
-    fn page_pin(&self, slot: usize) {
+    fn page_pin_at(&self, s: &Slot) {
         loop {
             let e = self.epoch.load(AtomicOrdering::SeqCst);
-            self.slots[slot].page.store(e, AtomicOrdering::SeqCst);
+            s.page.store(e, AtomicOrdering::SeqCst);
             if self.epoch.load(AtomicOrdering::SeqCst) == e {
                 return;
             }
@@ -17210,13 +17440,13 @@ impl Readers {
     /// `slot`'s `page` set to `to`: zero for a slot whose pin says it all
     /// again, `u64::MAX` for one that holds nothing of any file though it
     /// is pinned -- a snapshot between its reads, an operation waiting.
-    fn page_set(&self, slot: usize, to: u64) {
-        self.slots[slot].page.store(to, AtomicOrdering::SeqCst);
+    fn page_set_at(&self, s: &Slot, to: u64) {
+        s.page.store(to, AtomicOrdering::SeqCst);
     }
 
     /// Whether `slot` says it holds nothing of any file (`page_idle`).
-    fn page_is_idle(&self, slot: usize) -> bool {
-        self.slots[slot].page.load(AtomicOrdering::Relaxed) == u64::MAX
+    fn page_is_idle_at(&self, s: &Slot) -> bool {
+        s.page.load(AtomicOrdering::Relaxed) == u64::MAX
     }
 
     /// `slot`'s reader holds nothing it was lent, for a wait or a step
@@ -17224,14 +17454,19 @@ impl Readers {
     /// thread counts as unpinned meanwhile, so a read of a file inside
     /// what was called a wait panics (`pager::debug_pinned`) where in a
     /// release build it would read pages the cache may be giving back.
-    fn page_idle(&self, slot: usize) {
+    fn page_idle_at(&self, s: &Slot) {
         pager::debug_pinned(false);
-        self.page_set(slot, u64::MAX);
+        self.page_set_at(s, u64::MAX);
     }
 
     /// The end of `page_idle`: what the reader is lent from here it holds.
     fn page_back(&self, slot: usize) {
-        self.page_pin(slot);
+        self.page_back_at(&self.slots[slot]);
+    }
+
+    /// `page_back` of a slot by its address.
+    fn page_back_at(&self, s: &Slot) {
+        self.page_pin_at(s);
         pager::debug_pinned(true);
     }
 
@@ -17255,7 +17490,10 @@ impl Readers {
         // nothing early; one read as gone takes the walk below, which is
         // the protocol's.
         let at = self.block_slot.load(AtomicOrdering::Relaxed);
-        if let Some(slot) = self.slots.get(at) {
+        // A pin remembered past the first array is walked for, as one
+        // remembered nowhere is: the answer is the walk's either way, and
+        // the array alone keeps this look the compare it was.
+        if let Some(slot) = self.slots.first().get(at) {
             let epoch = self.block_epoch.load(AtomicOrdering::Relaxed);
             if epoch < lowest && slot.epoch.load(AtomicOrdering::Relaxed) == epoch {
                 self.block_hits.fetch_add(1, AtomicOrdering::Relaxed);
@@ -17298,14 +17536,59 @@ impl Readers {
 
     /// The lowest pinned epoch over every slot, as the slots read now.
     fn walk_pins(&self) -> u64 {
-        self.walk_pins_at().0
+        // Its own loop, of the epochs alone: through `walk_pins_at` the
+        // slot each was found in lived past the loop for the chunks' walk,
+        // a select a slot more than the loop that drops it
+        // (`scripts/cost.sh`, the load's `MemTable::recycle_stream`).
+        let mut low = u64::MAX;
+        for s in self.slots.first() {
+            let v = s.epoch.load(AtomicOrdering::SeqCst);
+            if v != 0 && v < low {
+                low = v;
+            }
+        }
+        if self.slots.grew() {
+            low = low.min(self.walk_past_epochs());
+        }
+        low
     }
 
-    /// `walk_pins` with the slot it was found in; the table's length as
-    /// the slot where no slot is pinned.
+    /// `walk_pins` over the chunks past the first array.
+    #[cold]
+    #[inline(never)]
+    fn walk_past_epochs(&self) -> u64 {
+        self.walk_past().0
+    }
+
+    /// `walk_pins` with the slot it was found in; `usize::MAX` as the
+    /// slot where no slot is pinned.
     fn walk_pins_at(&self) -> (u64, usize) {
-        let mut low = (u64::MAX, self.slots.len());
-        for (i, s) in self.slots.iter().enumerate() {
+        let mut low = (u64::MAX, usize::MAX);
+        // The first array as a slice, as the table was before it grew:
+        // through the chained iterator every slot of the walk paid for the
+        // chain's state, a third of an instruction a commit of the load
+        // (`scripts/cost.sh`, `Readers::oldest_walk`).
+        for (i, s) in self.slots.first().iter().enumerate() {
+            let v = s.epoch.load(AtomicOrdering::SeqCst);
+            if v != 0 && v < low.0 {
+                low = (v, i);
+            }
+        }
+        if self.slots.grew() {
+            let past = self.walk_past();
+            if past.0 < low.0 {
+                low = past;
+            }
+        }
+        low
+    }
+
+    /// `walk_pins_at` over the chunks past the first array.
+    #[cold]
+    #[inline(never)]
+    fn walk_past(&self) -> (u64, usize) {
+        let mut low = (u64::MAX, usize::MAX);
+        for (i, s) in self.slots.iter().enumerate().skip(TABLE_FIXED) {
             let v = s.epoch.load(AtomicOrdering::SeqCst);
             if v != 0 && v < low.0 {
                 low = (v, i);
@@ -17314,10 +17597,32 @@ impl Readers {
         low
     }
 
-    /// A slot for a reader handle's life, or none when every slot is
-    /// taken.
+    /// A slot for a reader handle's life: one of the first array's
+    /// callers' slots, or past them one of a chunk's, the chunk made where
+    /// every slot of those before it is taken (`Grown`). None only past
+    /// every chunk the table may make.
     fn claim(&self) -> Option<usize> {
         self.claim_in(ENGINE_SLOTS..ENGINE_SLOTS + READER_SLOTS)
+            .or_else(|| self.claim_past())
+    }
+
+    /// `claim` past the first array. The slot is claimed after its chunk
+    /// is published, so a sweep that misses the chunk misses no pin.
+    #[cold]
+    fn claim_past(&self) -> Option<usize> {
+        let mut base = TABLE_FIXED;
+        for k in 0..GROWN_CHUNKS {
+            let c = self.slots.chunk_made(k);
+            if let Some(at) = c.iter().position(|s| {
+                s.epoch
+                    .compare_exchange(0, u64::MAX, AtomicOrdering::SeqCst, AtomicOrdering::SeqCst)
+                    .is_ok()
+            }) {
+                return Some(base + at);
+            }
+            base += c.len();
+        }
+        None
     }
 
     /// One of the engine's own slots, for the writer or the upkeep thread.
@@ -17326,8 +17631,9 @@ impl Readers {
     }
 
     fn claim_in(&self, range: std::ops::Range<usize>) -> Option<usize> {
+        let first = self.slots.first();
         range.into_iter().find(|&i| {
-            self.slots[i]
+            first[i]
                 .epoch
                 .compare_exchange(0, u64::MAX, AtomicOrdering::SeqCst, AtomicOrdering::SeqCst)
                 .is_ok()
@@ -17357,13 +17663,20 @@ impl Readers {
     /// on this thread resolves: a load it moved ahead of the store either
     /// precedes the barrier, in which case the sweep's bump is what it
     /// re-reads after, or follows it, in which case so does the store.
+    #[cfg(test)]
     fn pin(&self, slot: usize) {
+        self.pin_at(&self.slots[slot]);
+    }
+
+    /// `pin` of a slot by its address.
+    #[inline]
+    fn pin_at(&self, s: &Slot) {
         pager::debug_pinned(true);
 
         if self.asym {
             loop {
                 let e = self.epoch.load(AtomicOrdering::Acquire);
-                self.slots[slot].epoch.store(e, AtomicOrdering::Release);
+                s.epoch.store(e, AtomicOrdering::Release);
                 std::sync::atomic::compiler_fence(AtomicOrdering::SeqCst);
                 if self.epoch.load(AtomicOrdering::Acquire) == e {
                     return;
@@ -17372,7 +17685,7 @@ impl Readers {
         }
         loop {
             let e = self.epoch.load(AtomicOrdering::SeqCst);
-            self.slots[slot].epoch.store(e, AtomicOrdering::SeqCst);
+            s.epoch.store(e, AtomicOrdering::SeqCst);
             if self.epoch.load(AtomicOrdering::SeqCst) == e {
                 return;
             }
@@ -17391,11 +17704,16 @@ impl Readers {
 
     /// Release suffices: a sweep's `oldest_pinned` wants the unpin to
     /// come after the reads it ends, and nothing here waits on it.
+    #[cfg(test)]
     fn unpin(&self, slot: usize) {
+        self.unpin_at(&self.slots[slot]);
+    }
+
+    /// `unpin` of a slot by its address.
+    #[inline]
+    fn unpin_at(&self, s: &Slot) {
         pager::debug_pinned(false);
-        self.slots[slot]
-            .epoch
-            .store(u64::MAX, AtomicOrdering::Release);
+        s.epoch.store(u64::MAX, AtomicOrdering::Release);
     }
 }
 
@@ -19445,7 +19763,11 @@ impl MemTable {
         w: SharedWrite<'_>,
     ) -> bool {
         let c = self.key_cells(st, id, e);
-        let v = shared_lock(c.lock);
+        // Refused under this thread's own hold, answered as a full table
+        // is and the refusal kept (`stripe_refusal`).
+        let Some(v) = shared_lock(c.lock) else {
+            return false;
+        };
         self.chain_write_locked(st, l, rd, &c, v, w)
     }
 
@@ -19466,7 +19788,10 @@ impl MemTable {
         expect: Option<&[u8]>,
     ) -> CondWrite {
         let c = self.key_cells(st, id, e);
-        let v = shared_lock(c.lock);
+        // As `chain_shared` answers its own hold.
+        let Some(v) = shared_lock(c.lock) else {
+            return CondWrite::Full;
+        };
         let head = match c.head.load(AtomicOrdering::Acquire) {
             0 => NO_CHUNK,
             h => h - 1,
@@ -19583,7 +19908,10 @@ impl MemTable {
             return SharedRmw::Spread;
         };
         let c = self.key_cells(st, id, e);
-        let v = shared_lock(c.lock);
+        // As `chain_shared` answers its own hold.
+        let Some(v) = shared_lock(c.lock) else {
+            return SharedRmw::Whole(false);
+        };
         // Read again under the lock: the probe's view of the chain may be a
         // writer's older one.
         let e = if self.records {
@@ -19604,6 +19932,7 @@ impl MemTable {
             // this key can take, then overwritten where it lies.
             // SAFETY: the first `n` are written.
             unsafe { give_held(c.lock, v, &live[..n], f) };
+            stripe_writes(c.lock);
             if self.rewrite_in_place(head, value) {
                 c.lock.store(v + 2, AtomicOrdering::Release);
                 l.rewrites += 1;
@@ -19625,6 +19954,7 @@ impl MemTable {
         // unwind here leaves the chunk laid and no head on it.
         // SAFETY: the first `n` are written.
         unsafe { give_held(c.lock, v, &live[..n], f) };
+        stripe_writes(c.lock);
         c.head.store(chunk + 1, AtomicOrdering::Release);
         c.count.store(1, AtomicOrdering::Relaxed);
         c.lock.store(v + 2, AtomicOrdering::Release);
@@ -19847,7 +20177,11 @@ impl MemTable {
         let mut buf = [std::mem::MaybeUninit::<u8>::uninit(); LEAN_COPY];
         loop {
             let v = lock.load(AtomicOrdering::Acquire);
-            if v & 1 == 1 {
+            // A word this thread holds across a read-modify-write's closure
+            // is read as it lies: nothing is written under it until the
+            // closure returns (`STRIPE_MARK`), and the wait would be for
+            // good.
+            if v & 1 == 1 && !stripe_marked(lock) {
                 std::hint::spin_loop();
                 continue;
             }
@@ -19904,7 +20238,9 @@ impl MemTable {
             Err(()) => return LeanWrite::Other,
         };
         let (lock, head) = self.lean_words(r, p);
-        let v = shared_lock(lock);
+        let Some(v) = shared_lock(lock) else {
+            return LeanWrite::Other;
+        };
         // Read after the lock is taken, as `rewrite_in_place` reads it.
         if self.closed.load(AtomicOrdering::SeqCst) {
             lock.store(v, AtomicOrdering::Release);
@@ -19924,11 +20260,14 @@ impl MemTable {
         }
         if let Some(f) = f {
             let back = Unwound(lock, v);
+            stripe_mark(lock);
             // SAFETY: the value's bytes, which no writer of the key can
             // change while this one holds its lock.
             f(unsafe { std::slice::from_raw_parts(old, len) });
+            stripe_unmark();
             std::mem::forget(back);
         }
+        stripe_writes(lock);
         std::sync::atomic::fence(AtomicOrdering::Release);
         if self.rewrite_hold.load(AtomicOrdering::Acquire) & 1 != 0 {
             self.hold_rewrite();
@@ -19959,7 +20298,11 @@ impl MemTable {
         let head = self.rec_word64(r + REC_HEAD);
         loop {
             let v = lock.load(AtomicOrdering::Acquire);
-            if v & 1 == 1 {
+            // A word this thread holds across a read-modify-write's closure
+            // is read as it lies: nothing is written under it until the
+            // closure returns (`STRIPE_MARK`), and the wait would be for
+            // good.
+            if v & 1 == 1 && !stripe_marked(lock) {
                 std::hint::spin_loop();
                 continue;
             }
@@ -20315,8 +20658,87 @@ struct Unwound<'a>(&'a AtomicU32, u32);
 impl Drop for Unwound<'_> {
     #[cold]
     fn drop(&mut self) {
+        stripe_unmark();
         self.0.store(self.1, AtomicOrdering::Release);
     }
+}
+
+thread_local! {
+    /// The stripe word this thread holds across a caller's closure
+    /// (`give_held`, `MemTable::lean_overwrite`), by its address; zero
+    /// outside one. Set just before the closure is called and cleared
+    /// just after it returns or unwinds, before anything is written under
+    /// the hold, so that while it names a word the chain under it is the
+    /// one the closure is given, whole.
+    static STRIPE_MARK: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// A write this thread asked under its own hold, refused by
+    /// `shared_lock` and not yet answered (`stripe_refusal`).
+    static STRIPE_REFUSED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// The words a write a read-modify-write's closure makes under the hold
+/// the closure runs inside is refused by: a write of the key, or of
+/// another key on its stripe, would wait for that hold for good.
+pub(crate) const STRIPE_HELD: &str = "the closure wrote a key whose stripe it holds";
+
+/// The words a write through the handle a read-modify-write's closure
+/// runs inside is refused by, whatever its key: the handle's table-local
+/// state is the rmw's for as long as the closure runs.
+pub(crate) const RMW_HANDLE_HELD: &str =
+    "the closure wrote through the handle whose read-modify-write it runs in";
+
+/// This thread holds `lock` across a closure from here (`STRIPE_MARK`).
+#[inline(always)]
+fn stripe_mark(lock: &AtomicU32) {
+    STRIPE_MARK.with(|m| m.set(lock as *const AtomicU32 as usize));
+}
+
+/// The closure has returned: nothing is marked held.
+#[inline(always)]
+fn stripe_unmark() {
+    #[cfg(test)]
+    if shared_table::clear_late() {
+        return;
+    }
+    STRIPE_MARK.with(|m| m.set(0));
+}
+
+/// Whether `lock` is the word this thread holds across a closure: asked
+/// only where the word reads odd, which nothing but a held word does, so
+/// that no read or write that finds its word free pays for the question.
+#[cold]
+#[inline(never)]
+fn stripe_marked(lock: &AtomicU32) -> bool {
+    STRIPE_MARK.with(|m| m.get() == lock as *const AtomicU32 as usize)
+}
+
+/// Before a write under the hold of `lock`: the mark no longer names it,
+/// so a read the closure made was of the chain as it stood.
+#[inline(always)]
+fn stripe_writes(lock: &AtomicU32) {
+    debug_assert!(
+        STRIPE_MARK.with(|m| m.get()) != lock as *const AtomicU32 as usize,
+        "a write under a stripe while a closure's mark still names it"
+    );
+}
+
+/// The refusal of a write through the handle a read-modify-write's
+/// closure runs inside (`RMW_HANDLE_HELD`).
+#[cold]
+#[inline(never)]
+fn rmw_handle_refusal() -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::Deadlock, RMW_HANDLE_HELD)
+}
+
+/// The refusal a write under this thread's own hold left
+/// (`STRIPE_REFUSED`), taken: asked only where a write answered as a full
+/// table answers.
+#[cold]
+#[inline(never)]
+fn stripe_refusal() -> Option<std::io::Error> {
+    STRIPE_REFUSED
+        .with(|r| r.replace(false))
+        .then(|| std::io::Error::new(std::io::ErrorKind::Deadlock, STRIPE_HELD))
 }
 
 /// A key's values `live`, newest first, given to `f` oldest first inside
@@ -20340,6 +20762,7 @@ unsafe fn give_held(
 ) {
     const EACH: usize = std::mem::size_of::<std::mem::MaybeUninit<&[u8]>>();
     let back = Unwound(lock, v);
+    stripe_mark(lock);
     let first = live.as_ptr();
     let mut left = std::mem::size_of_val(live);
     if left != 0 {
@@ -20353,21 +20776,29 @@ unsafe fn give_held(
             }
         }
     }
+    stripe_unmark();
     std::mem::forget(back);
 }
 
 /// A shared table's stripe taken from even to odd, waiting while another
-/// writer holds it; the even word it held, for the release.
-#[inline]
-fn shared_lock(lock: &AtomicU32) -> u32 {
+/// writer holds it; the even word it held, for the release. None, and the
+/// refusal kept for the caller's answer (`stripe_refusal`), where this
+/// thread holds the stripe itself across a closure (`STRIPE_MARK`): the
+/// wait would be for good.
+#[inline(always)]
+fn shared_lock(lock: &AtomicU32) -> Option<u32> {
     loop {
         let v = lock.load(AtomicOrdering::Relaxed);
-        if v & 1 == 0
-            && lock
+        if v & 1 == 0 {
+            if lock
                 .compare_exchange_weak(v, v + 1, AtomicOrdering::Acquire, AtomicOrdering::Relaxed)
                 .is_ok()
-        {
-            return v;
+            {
+                return Some(v);
+            }
+        } else if stripe_marked(lock) {
+            STRIPE_REFUSED.with(|r| r.set(true));
+            return None;
         }
         std::hint::spin_loop();
     }
@@ -23255,8 +23686,8 @@ fn compact_run<R: MergeRest>(plan: MergePlan, rest: R) -> Result<MergeOut> {
         zfinish,
     } = plan;
     let mut steps = MergeSteps::new();
-    if background_io == BackgroundIo::Idle {
-        idle_io_priority();
+    if background_io == BackgroundIo::Low {
+        low_io_priority();
     }
     let opened = merge_open_inputs(
         &dir,
@@ -23934,6 +24365,12 @@ pub struct IdleWakes {
     pub clock_sleeps: u64,
     /// The reads that woke it from one.
     pub read_wakes: u64,
+    /// Its looks a test's hold stopped on the way to a sleep
+    /// (`Db::hold_idle_sleep`).
+    pub held: u64,
+    /// The jobs it found handed when it read its channel again past the
+    /// idle flag, where it would otherwise have slept (`Maint::second_look_due`).
+    pub late_jobs: u64,
     /// The upkeep thread's parks, its sleeps with no deadline, and the
     /// commits that woke it from one.
     pub upkeep_parks: u64,
@@ -23956,6 +24393,8 @@ struct IdleCounts {
     sleeps: AtomicU64,
     clock_sleeps: AtomicU64,
     read_wakes: AtomicU64,
+    held: AtomicU64,
+    late_jobs: AtomicU64,
 }
 
 impl IdleCounts {
@@ -23970,6 +24409,8 @@ impl IdleCounts {
             sleeps: g(&self.sleeps),
             clock_sleeps: g(&self.clock_sleeps),
             read_wakes: g(&self.read_wakes),
+            held: g(&self.held),
+            late_jobs: g(&self.late_jobs),
             upkeep_parks: g(&lend.parks),
             upkeep_sleeps: g(&lend.sleeps),
             upkeep_wakes: g(&lend.wakes),
@@ -25991,6 +26432,12 @@ const ZGATE_Z: u8 = zselect::GATE_Z + 1;
 #[repr(align(128))]
 struct WriteCount(AtomicU64, std::sync::atomic::AtomicBool);
 
+impl WriteCount {
+    fn new() -> WriteCount {
+        WriteCount(AtomicU64::new(0), std::sync::atomic::AtomicBool::new(false))
+    }
+}
+
 impl ZGate {
     fn new(zpages: ZPages) -> ZGate {
         ZGate(std::sync::atomic::AtomicU8::new(match zpages {
@@ -26402,7 +26849,7 @@ struct Shared {
     writer_slots: std::sync::Mutex<Vec<usize>>,
     /// Each reader slot's count of the shared writes its handles asked,
     /// by the slot's index (`WriteCount`).
-    write_counts: Box<[WriteCount]>,
+    write_counts: Grown<WriteCount>,
     /// The writes of the handles that have left `writer_slots`, added
     /// under its lock as each leaves, so that what `handle_writes` sums
     /// never goes down.
@@ -27718,6 +28165,8 @@ pub struct Reader {
     /// This handle's slot in the reader table, or none for the writer's
     /// own handle, under which nothing is ever freed.
     slot: Option<usize>,
+    /// The address of the slot `slot` or `pin_slot` names (`SlotLine`).
+    line: SlotLine,
     /// The writer's own slot in the reader table, apart from `slot`
     /// because everything that asks whether a handle is the writer asks
     /// `slot`: pinned, and the state held, for the length of each of the
@@ -29080,7 +29529,7 @@ impl Reader {
         }
         // The handle's table-local state taken out of its cell for the
         // write, since the read below the table reads through this handle.
-        let mut l = std::mem::take(&mut *self.shared_local.borrow_mut());
+        let mut l = std::mem::take(&mut *self.held_local()?);
         let r = self.cond_shared(&mut l, st, key, expect, w);
         *self.shared_local.borrow_mut() = l;
         r
@@ -29110,6 +29559,13 @@ impl Reader {
         let (mut vals, mut ends) = (Vec::new(), Vec::new());
         loop {
             let i = match mem.write_shared_if(l, rd, hash, key, w, expect) {
+                // Full, or refused under this thread's own hold.
+                SharedIf::Done(CondWrite::Full) => {
+                    return match stripe_refusal() {
+                        Some(e) => Err(e),
+                        None => Ok(CondWrite::Full),
+                    };
+                }
                 SharedIf::Done(done) => return Ok(done),
                 SharedIf::Vacant(i) => i,
             };
@@ -29453,7 +29909,7 @@ impl Reader {
                 .fetch_add(1, AtomicOrdering::AcqRel);
             std::thread::sleep(std::time::Duration::from_micros(hold));
         }
-        let mut l = self.shared_local.borrow_mut();
+        let mut l = self.held_local()?;
         let hash = mem.hash(key);
         if let SharedWrite::Put(value) = w {
             if mem.records && mem.lean_overwrite(&mut l, hash, key, value, None) == LeanWrite::Done
@@ -29462,7 +29918,24 @@ impl Reader {
                 return Ok(true);
             }
         }
-        Ok(mem.write_shared(&mut l, Some(&self.shared.readers), hash, key, w))
+        let done = mem.write_shared(&mut l, Some(&self.shared.readers), hash, key, w);
+        if !done {
+            if let Some(e) = stripe_refusal() {
+                return Err(e);
+            }
+        }
+        Ok(done)
+    }
+
+    /// This handle's table-local state for a write, or the refusal of a
+    /// write a read-modify-write's closure makes through the handle the
+    /// read-modify-write holds it for (`RMW_HANDLE_HELD`): the borrow the
+    /// write takes anyway, its failure answered rather than a panic.
+    #[inline(always)]
+    fn held_local(&self) -> Result<std::cell::RefMut<'_, TableLocal>> {
+        self.shared_local
+            .try_borrow_mut()
+            .map_err(|_| rmw_handle_refusal())
     }
 
     /// EXPERIMENT (`Options::shared_writers`): `key`'s values given to `f`,
@@ -29471,10 +29944,15 @@ impl Reader {
     /// live table holds the whole of what the key reads -- an entry whose
     /// chain a tombstone ends, which every put leaves -- the two are one
     /// probe and one hold of the key's stripe (`MemTable::rmw_shared`), as
-    /// FASTER's `Rmw` is one operation; `f` runs inside the hold and must
-    /// not read or write the store, through this handle or another: a read
-    /// or a write of a key under the same hold waits for the hold `f` is
-    /// inside. Otherwise the read is made and then the put on
+    /// FASTER's `Rmw` is one operation; `f` runs inside the hold. A read
+    /// `f` makes of the store is served, the key's own included, which
+    /// reads the values `f` is given; a write `f` makes of a key under the
+    /// hold -- the key, or in a table that does not rewrite another key on
+    /// its stripe -- is refused with `ErrorKind::Deadlock`, through any
+    /// handle, and the writer's own is answered by its next commit; and any
+    /// write through this handle is refused the same way while `f` runs.
+    /// Another thread's read or write of the key waits for the hold.
+    /// Otherwise the read is made and then the put on
     /// condition that the key's newest value is still the one read, as
     /// `put_if` puts, both again where another writer's write of the key
     /// came between, and `f` is given the values of the read the put was
@@ -29504,7 +29982,7 @@ impl Reader {
             return Ok(false);
         }
         let hash = mem.hash(key);
-        let mut l = self.shared_local.borrow_mut();
+        let mut l = self.held_local()?;
         // The read past the table's: the general one, unless the lean
         // probe found no record of the key.
         let mut hint = (false, None);
@@ -29532,7 +30010,14 @@ impl Reader {
         if !hint.0 {
             let rd = Some(&self.shared.readers);
             match mem.rmw_shared(&mut l, rd, hash, key, value, &mut f) {
-                SharedRmw::Whole(done) => return Ok(done),
+                SharedRmw::Whole(true) => return Ok(true),
+                // Full, or refused under this thread's own hold.
+                SharedRmw::Whole(false) => {
+                    return match stripe_refusal() {
+                        Some(e) => Err(e),
+                        None => Ok(false),
+                    };
+                }
                 SharedRmw::Spread => {}
             }
             if lean {
@@ -31091,14 +31576,14 @@ impl Reader {
         if depth > 0 {
             return Entered { r: self };
         }
-        if let Some(slot) = self.pin_slot {
+        if self.pin_slot.is_some() {
             // The writer's own: pinned and held, and read as its latest,
             // with no watermark and no log bound.
-            self.shared.readers.pin(slot);
+            self.shared.readers.pin_at(self.own());
             let p = self.shared.state.load(AtomicOrdering::Acquire);
             self.held.store(p, AtomicOrdering::Relaxed);
         }
-        if let Some(slot) = self.slot {
+        if self.slot.is_some() {
             match self.isolation.get() {
                 // The state was pinned when the snapshot was taken, and
                 // stays so. What a read through it may be lent of the
@@ -31106,7 +31591,7 @@ impl Reader {
                 // and its end, out of line (`paged_begin`, `end_slow`).
                 Isolation::Snapshot => {}
                 Isolation::Latest => {
-                    self.shared.readers.pin(slot);
+                    self.shared.readers.pin_at(self.own());
                     let p = self.shared.state.load(AtomicOrdering::Acquire);
                     self.held.store(p, AtomicOrdering::Relaxed);
                     // SAFETY: pinned above, so not freed under this handle.
@@ -31133,7 +31618,7 @@ impl Reader {
                     self.wm.set(wm);
                 }
                 Isolation::Dirty => {
-                    self.shared.readers.pin(slot);
+                    self.shared.readers.pin_at(self.own());
                     let p = self.shared.state.load(AtomicOrdering::Acquire);
                     self.held.store(p, AtomicOrdering::Relaxed);
                     self.log_bound.set(usize::MAX);
@@ -31172,10 +31657,10 @@ impl Reader {
         if depth > 0 {
             return;
         }
-        if let Some(slot) = self.pin_slot {
+        if self.pin_slot.is_some() {
             self.held
                 .store(std::ptr::null_mut(), AtomicOrdering::Relaxed);
-            self.shared.readers.unpin(slot);
+            self.shared.readers.unpin_at(self.own());
             // The states this operation replaced waited for its own pin;
             // swept now rather than at the next publish, which a writer
             // gone quiet may never make, and which left the frozen
@@ -31212,12 +31697,10 @@ impl Reader {
         if census && self.attn != 0 && self.attn_open.get() & (ATTN_COUNTING | ATTN_PAGED) != 0 {
             self.leave_slow();
         }
-        if let Some(slot) = self.slot {
-            if self.isolation.get() != Isolation::Snapshot {
-                self.held
-                    .store(std::ptr::null_mut(), AtomicOrdering::Relaxed);
-                self.shared.readers.unpin(slot);
-            }
+        if self.slot.is_some() && self.isolation.get() != Isolation::Snapshot {
+            self.held
+                .store(std::ptr::null_mut(), AtomicOrdering::Relaxed);
+            self.shared.readers.unpin_at(self.own());
         }
     }
 
@@ -31257,12 +31740,11 @@ impl Reader {
         if self.attn & ATTN_CENSUS != 0 && self.attn_open.get() & ATTN_COUNTING != 0 {
             self.zcensus_end();
         }
-        if self.page_snap.get() {
-            if let Some(slot) = self.slot {
-                if !self.shared.readers.page_is_idle(slot) {
-                    self.shared.readers.page_idle(slot);
-                }
-            }
+        if self.page_snap.get()
+            && self.slot.is_some()
+            && !self.shared.readers.page_is_idle_at(self.own())
+        {
+            self.shared.readers.page_idle_at(self.own());
         }
     }
 
@@ -31279,7 +31761,7 @@ impl Reader {
     #[inline(never)]
     fn paged_begin(&self, p: &pager::Pager, snap: bool) {
         let slot = self.slot.or(self.pin_slot);
-        let Some(slot) = slot else {
+        let Some(_) = slot else {
             return;
         };
         // A handle that is not a snapshot's holds from its pin, which its
@@ -31287,17 +31769,17 @@ impl Reader {
         // snapshot since released would have the cache give back under
         // this read.
         debug_assert!(
-            snap || !self.shared.readers.page_is_idle(slot),
+            snap || !self.shared.readers.page_is_idle_at(self.own()),
             "a read begins with its slot saying it holds nothing"
         );
         if p.swamped() {
             if !snap {
-                self.shared.readers.page_idle(slot);
+                self.shared.readers.page_idle_at(self.own());
             }
             p.breathe_swamped();
-            self.shared.readers.page_back(slot);
+            self.shared.readers.page_back_at(self.own());
         } else if snap {
-            self.shared.readers.page_back(slot);
+            self.shared.readers.page_back_at(self.own());
         }
     }
 
@@ -31392,13 +31874,11 @@ impl Reader {
                         self.paged_begin(p, snap);
                     }
                     #[cfg(debug_assertions)]
-                    if !snap {
-                        if let Some(slot) = self.slot {
-                            debug_assert!(
-                                !self.shared.readers.page_is_idle(slot),
-                                "a read begins with its slot saying it holds nothing"
-                            );
-                        }
+                    if !snap && self.slot.is_some() {
+                        debug_assert!(
+                            !self.shared.readers.page_is_idle_at(self.own()),
+                            "a read begins with its slot saying it holds nothing"
+                        );
                     }
                 }
             }
@@ -31585,12 +32065,8 @@ impl Reader {
             return;
         }
         self.zmemo.track(on);
-        if !on {
-            if let Some(slot) = self.zcensus_slot() {
-                self.shared.readers.slots[slot]
-                    .zcpages
-                    .store(0, AtomicOrdering::Relaxed);
-            }
+        if !on && self.zcensus_slot().is_some() {
+            self.own().zcpages.store(0, AtomicOrdering::Relaxed);
         }
     }
 
@@ -31600,10 +32076,10 @@ impl Reader {
     /// `ZWINDOW_TARGET` of wall.
     fn zwindow_close(&self, w: &mut ZWindow, gate: u8) {
         self.attn_open.set(self.attn_open.get() & !ATTN_OPEN);
-        let Some(slot) = self.zcensus_slot() else {
+        let Some(_) = self.zcensus_slot() else {
             return;
         };
-        let s = &self.shared.readers.slots[slot];
+        let s = self.own();
         let bump = |c: &AtomicU64, n: u64| {
             c.store(
                 c.load(AtomicOrdering::Relaxed).saturating_add(n),
@@ -31717,7 +32193,7 @@ impl Reader {
         if self.isolation.get() == Isolation::Snapshot {
             return;
         }
-        self.shared.readers.pin(slot);
+        self.shared.readers.pin_at(self.own());
         let p = self.shared.state.load(AtomicOrdering::Acquire);
         self.held.store(p, AtomicOrdering::Relaxed);
         // SAFETY: pinned above, so not freed under this handle.
@@ -31741,7 +32217,7 @@ impl Reader {
         // snapshot taken inside a read, which is lent what that read is.
         if self.attn & ATTN_PAGED != 0 && self.depth.get() == 0 {
             self.page_snap.set(true);
-            self.shared.readers.page_idle(slot);
+            self.shared.readers.page_idle_at(self.own());
         }
     }
 
@@ -31751,15 +32227,15 @@ impl Reader {
     /// and nothing held, when the state has moved on already.
     fn pin_at(&self, at: &AtCommit) -> bool {
         let AtCommit { gen, wm, log, len } = *at;
-        let Some(slot) = self.slot else { return false };
+        let Some(_) = self.slot else { return false };
         if self.isolation.get() == Isolation::Snapshot {
             self.release();
         }
-        self.shared.readers.pin(slot);
+        self.shared.readers.pin_at(self.own());
         let p = self.shared.state.load(AtomicOrdering::Acquire);
         // SAFETY: pinned above, so not freed under this handle.
         if unsafe { &*p }.gen != gen {
-            self.shared.readers.unpin(slot);
+            self.shared.readers.unpin_at(self.own());
             return false;
         }
         self.held.store(p, AtomicOrdering::Relaxed);
@@ -31780,7 +32256,7 @@ impl Reader {
             .store(std::ptr::null_mut(), AtomicOrdering::Relaxed);
         self.isolation.set(Isolation::Latest);
         let snap = self.attn & ATTN_PAGED != 0 && self.page_snap.replace(false);
-        if snap && self.shared.readers.page_is_idle(slot) {
+        if snap && self.shared.readers.page_is_idle_at(self.own()) {
             // The count the idle took back, for the unpin to take.
             pager::debug_pinned(true);
         }
@@ -31788,10 +32264,10 @@ impl Reader {
         self.shared.write_counts[slot]
             .1
             .store(false, AtomicOrdering::SeqCst);
-        self.shared.readers.unpin(slot);
+        self.shared.readers.unpin_at(self.own());
         // After the unpin: the slot's pin says it all again.
         if snap {
-            self.shared.readers.page_set(slot, 0);
+            self.shared.readers.page_set_at(self.own(), 0);
         }
     }
 
@@ -32960,6 +33436,9 @@ impl Reader {
             warm_collected: get(&ev.warm_collected),
             job_ends: get(&ev.job_ends),
             build_io_class: get(&ev.build_io_class),
+            build_io_level: get(&ev.build_io_level),
+            warm_io_class: get(&ev.warm_io_class),
+            warm_io_level: get(&ev.warm_io_level),
             build_cpu_idle: get(&ev.build_cpu_idle),
             build_ahead_bytes: get(&ev.build_ahead_bytes),
             build_cancelled: get(&ev.build_cancelled),
@@ -33279,8 +33758,8 @@ impl Reader {
     /// `zbump`, by `n`.
     #[inline]
     fn zbump_by(&self, pick: impl Fn(&Slot) -> &AtomicU64, n: u64) {
-        if let Some(i) = self.slot.or(self.pin_slot) {
-            let c = pick(&self.shared.readers.slots[i]);
+        if let Some(s) = self.line() {
+            let c = pick(s);
             c.store(c.load(AtomicOrdering::Relaxed) + n, AtomicOrdering::Relaxed);
         }
     }
@@ -33309,11 +33788,30 @@ impl Reader {
         }
     }
 
+    /// The handle's own slot, by the address it keeps (`SlotLine`); none
+    /// for a handle with no slot.
+    #[inline(always)]
+    fn line(&self) -> Option<&Slot> {
+        // SAFETY: a slot of the table this handle's `Shared` holds, which
+        // its `Arc` keeps; set once by `tallied` and never moved.
+        unsafe { self.line.0.as_ref() }
+    }
+
+    /// The handle's own slot where its operations hold one: `slot` or
+    /// `pin_slot`, which name the same line.
+    #[inline(always)]
+    fn own(&self) -> &Slot {
+        // SAFETY: as `line`; called only where `slot` or `pin_slot` is set,
+        // which `tallied` resolved.
+        unsafe { &*self.line.0 }
+    }
+
     /// The handle, its memo's stride counts sent to its slot line
     /// (`zfile::ZMemo::tally_into`) where it has one: every handle's
     /// constructor ends in it.
-    fn tallied(self) -> Reader {
+    fn tallied(mut self) -> Reader {
         if let Some(i) = self.slot.or(self.pin_slot) {
+            self.line = SlotLine(&self.shared.readers.slots[i]);
             // SAFETY: the slot is in the reader table of the `Shared` this
             // handle holds an `Arc` of, and the memo is a field of the
             // handle, so the slot outlives the memo.
@@ -35100,10 +35598,10 @@ impl Reader {
     fn unlent<R>(&self, wait: impl FnOnce() -> R) -> R {
         let slot = self.slot.or(self.pin_slot);
         match (&self.shared.pager, slot) {
-            (Some(_), Some(slot)) if self.depth.get() > 0 && !self.page_snap.get() => {
-                self.shared.readers.page_idle(slot);
+            (Some(_), Some(_)) if self.depth.get() > 0 && !self.page_snap.get() => {
+                self.shared.readers.page_idle_at(self.own());
                 let r = wait();
-                self.shared.readers.page_back(slot);
+                self.shared.readers.page_back_at(self.own());
                 r
             }
             _ => wait(),
@@ -35118,8 +35616,8 @@ impl Reader {
     fn rest(&self) -> bool {
         let slot = self.slot.or(self.pin_slot);
         match (&self.shared.pager, slot) {
-            (Some(p), Some(slot)) if self.depth.get() > 0 && !self.page_snap.get() => {
-                self.shared.readers.page_pin(slot);
+            (Some(p), Some(_)) if self.depth.get() > 0 && !self.page_snap.get() => {
+                self.shared.readers.page_pin_at(self.own());
                 p.crowded()
             }
             (Some(p), _) => p.crowded(),
@@ -35164,16 +35662,16 @@ impl Reader {
             return false;
         };
         let slot = self.slot.or(self.pin_slot);
-        let Some(slot) = slot.filter(|_| !self.page_snap.get()) else {
+        let Some(_) = slot.filter(|_| !self.page_snap.get()) else {
             return p.crowded();
         };
-        self.shared.readers.page_pin(slot);
+        self.shared.readers.page_pin_at(self.own());
         if !p.crowded() {
             return false;
         }
-        self.shared.readers.page_idle(slot);
+        self.shared.readers.page_idle_at(self.own());
         p.breathe_unless(leave);
-        self.shared.readers.page_back(slot);
+        self.shared.readers.page_back_at(self.own());
         p.crowded()
     }
 
@@ -35185,7 +35683,7 @@ impl Reader {
         let slot = self.slot.or(self.pin_slot);
         match (&self.shared.pager, slot) {
             (Some(_), Some(slot)) if self.depth.get() > 0 && !self.page_snap.get() => {
-                self.shared.readers.page_idle(slot);
+                self.shared.readers.page_idle_at(self.own());
                 Unlent(Some((self.shared.clone(), slot)))
             }
             _ => Unlent(None),
@@ -35235,8 +35733,8 @@ impl Reader {
             if n < want || seen >= limit {
                 return Ok(seen);
             }
-            if let Some(slot) = slot {
-                self.read_rest(slot);
+            if slot.is_some() {
+                self.read_rest();
             }
             // The least key above the last: the last with a zero after it.
             next.clear();
@@ -35316,8 +35814,8 @@ impl Reader {
             self.count_unshaped();
             self.note_merged_scan();
         }
-        if let (true, Some(slot)) = (self.counted, self.slot) {
-            let s = &self.shared.readers.slots[slot];
+        if let (true, Some(_)) = (self.counted, self.slot) {
+            let s = self.own();
             s.scans.fetch_add(1, AtomicOrdering::Relaxed);
             if use_cache {
                 s.blockpath.fetch_add(1, AtomicOrdering::Relaxed);
@@ -36216,8 +36714,8 @@ impl Reader {
     #[cold]
     fn rest_ahead(&self) {
         let slot = self.slot.or(self.pin_slot);
-        if let Some(slot) = slot.filter(|_| !self.page_snap.get()) {
-            self.read_rest(slot);
+        if slot.filter(|_| !self.page_snap.get()).is_some() {
+            self.read_rest();
         }
     }
 
@@ -36227,13 +36725,13 @@ impl Reader {
     /// first, holding nothing (`pager::Pager::breathe_swamped`). Between
     /// two walks of a long scan (`scan_rested`) and at a look ahead of a
     /// read's walk (`rest_ahead`).
-    fn read_rest(&self, slot: usize) {
+    fn read_rest(&self) {
         if let Some(p) = self.shared.pager.as_ref().filter(|p| p.swamped()) {
-            self.shared.readers.page_idle(slot);
+            self.shared.readers.page_idle_at(self.own());
             p.breathe_swamped();
-            self.shared.readers.page_back(slot);
+            self.shared.readers.page_back_at(self.own());
         } else {
-            self.shared.readers.page_pin(slot);
+            self.shared.readers.page_pin_at(self.own());
         }
     }
 
@@ -36587,10 +37085,8 @@ impl Reader {
             return;
         }
         match self.slot {
-            Some(slot) => {
-                self.shared.readers.slots[slot]
-                    .takes
-                    .fetch_add(n, AtomicOrdering::Relaxed);
+            Some(_) => {
+                self.own().takes.fetch_add(n, AtomicOrdering::Relaxed);
             }
             None => {
                 self.shared.form_takes.fetch_add(n, AtomicOrdering::Relaxed);
@@ -36916,10 +37412,8 @@ impl Reader {
             return;
         }
         match (self.counted, self.slot) {
-            (true, Some(slot)) => {
-                self.shared.readers.slots[slot]
-                    .unshaped
-                    .fetch_add(1, AtomicOrdering::Relaxed);
+            (true, Some(_)) => {
+                self.own().unshaped.fetch_add(1, AtomicOrdering::Relaxed);
             }
             _ => SealCounts::add(&self.shared.seal_counts.unshaped, 1),
         }
@@ -37167,10 +37661,8 @@ impl Reader {
     /// One block materialised, charged to whoever built it.
     fn count_built(&self) {
         match (self.counted, self.slot) {
-            (true, Some(slot)) => {
-                self.shared.readers.slots[slot]
-                    .built
-                    .fetch_add(1, AtomicOrdering::Relaxed);
+            (true, Some(_)) => {
+                self.own().built.fetch_add(1, AtomicOrdering::Relaxed);
             }
             _ => {
                 self.shared.blk_engine.fetch_add(1, AtomicOrdering::Relaxed);
@@ -40574,9 +41066,9 @@ impl Reader {
         }
         let st = self.state();
         match self.slot {
-            Some(slot) => {
+            Some(_) => {
                 self.signalled.set((st.gen, self.mem().committed_log()));
-                let s = &self.shared.readers.slots[slot];
+                let s = self.own();
                 s.tried.fetch_sub(1, AtomicOrdering::Relaxed);
                 if hit {
                     s.hit.fetch_sub(1, AtomicOrdering::Relaxed);
@@ -40679,8 +41171,8 @@ impl Reader {
                 .is_some_and(|n| st.forms_at.load(AtomicOrdering::Acquire) == n);
         if self.opts.commit_forms && self.forms_bound().is_some() {
             match self.slot {
-                Some(slot) => {
-                    let s = &self.shared.readers.slots[slot];
+                Some(_) => {
+                    let s = self.own();
                     s.tried.fetch_add(1, AtomicOrdering::Relaxed);
                     if canonical {
                         s.hit.fetch_add(1, AtomicOrdering::Relaxed);
@@ -43998,9 +44490,7 @@ impl Db {
             live_handles: AtomicUsize::new(0),
             shared_cap: AtomicUsize::new(opts.shared_cap(opts.seal_bytes)),
             writer_slots: std::sync::Mutex::new(Vec::new()),
-            write_counts: (0..ENGINE_SLOTS + READER_SLOTS)
-                .map(|_| WriteCount(AtomicU64::new(0), std::sync::atomic::AtomicBool::new(false)))
-                .collect(),
+            write_counts: Grown::new(WriteCount::new),
             writes_departed: AtomicU64::new(0),
             writer_pin: AtomicUsize::new(usize::MAX),
             share_idle: Default::default(),
@@ -44143,6 +44633,7 @@ impl Db {
             ),
             slot: None,
             pin_slot,
+            line: SlotLine::NONE,
             depth: std::cell::Cell::new(0),
             isolation: std::cell::Cell::new(Isolation::Dirty),
             page_snap: std::cell::Cell::new(false),
@@ -45465,9 +45956,7 @@ impl Db {
             live_handles: AtomicUsize::new(0),
             shared_cap: AtomicUsize::new(opts.shared_cap(opts.seal_bytes)),
             writer_slots: std::sync::Mutex::new(Vec::new()),
-            write_counts: (0..ENGINE_SLOTS + READER_SLOTS)
-                .map(|_| WriteCount(AtomicU64::new(0), std::sync::atomic::AtomicBool::new(false)))
-                .collect(),
+            write_counts: Grown::new(WriteCount::new),
             writes_departed: AtomicU64::new(0),
             writer_pin: AtomicUsize::new(usize::MAX),
             share_idle: Default::default(),
@@ -45610,6 +46099,7 @@ impl Db {
             ),
             slot: None,
             pin_slot,
+            line: SlotLine::NONE,
             depth: std::cell::Cell::new(0),
             isolation: std::cell::Cell::new(Isolation::Dirty),
             page_snap: std::cell::Cell::new(false),
@@ -47033,6 +47523,13 @@ impl Db {
             if done {
                 self.shared_local = l;
                 return;
+            }
+            // Refused under this thread's own hold: answered by the next
+            // commit, as a write past its limit is, and not asked again of
+            // a fresh table, which the hold would refuse for good.
+            if let Some(e) = stripe_refusal() {
+                self.shared_local = l;
+                return self.refuse_write(e);
             }
             if let Err(e) = self.seal() {
                 self.shared_local = l;
@@ -49156,8 +49653,8 @@ impl Db {
         // As the seal's writer has them (`Shared::job_buffers`, above).
         let jobs_mapped = opts.maps();
         let job = move |readable: &SealReadable| -> Result<Vec<String>> {
-            if background_io == BackgroundIo::Idle {
-                idle_io_priority();
+            if background_io == BackgroundIo::Low {
+                low_io_priority();
             }
             let counts = &shared.seal_counts;
             let t_job = std::time::Instant::now();
@@ -50922,6 +51419,14 @@ impl Db {
         self.state().forms_at.load(AtomicOrdering::Acquire)
     }
 
+    /// A test's: the slots the reader table has made, its first array's
+    /// and its chunks', which grows only where a handle finds every slot
+    /// taken (`Grown`).
+    #[doc(hidden)]
+    pub fn reader_slots_made(&self) -> usize {
+        self.shared.readers.slots.iter().count()
+    }
+
     /// PROTOTYPE: how many states a publish replaced are still held for a
     /// reader, for a test to hold the reader table to its word.
     pub fn retired_states(&self) -> usize {
@@ -50948,7 +51453,8 @@ impl Reader {
     /// isolation to begin with, with caches of its own and a slot in the
     /// reader table for its life. It is `Send` and not `Sync`: one
     /// thread reads through it at a time, and a thread that wants its
-    /// own asks for its own. Fails when every slot is taken.
+    /// own asks for its own. The table grows past its first 256 slots as
+    /// handles come (`Grown`), and the first 256 pin as cheaply as ever.
     pub fn reader(&self) -> Result<Reader> {
         let _e = self.enter();
         self.new_reader(true)
@@ -50989,6 +51495,7 @@ impl Reader {
             attn: 0,
             slot: None,
             pin_slot,
+            line: SlotLine::NONE,
             depth: std::cell::Cell::new(0),
             isolation: std::cell::Cell::new(Isolation::Dirty),
             page_snap: std::cell::Cell::new(false),
@@ -51046,6 +51553,7 @@ impl Reader {
                 attn: 0,
                 slot: Some(slot),
                 pin_slot: None,
+                line: SlotLine::NONE,
                 depth: std::cell::Cell::new(0),
                 isolation: std::cell::Cell::new(Isolation::Dirty),
                 page_snap: std::cell::Cell::new(false),
@@ -51079,6 +51587,9 @@ impl Reader {
             .readers
             .claim()
             .ok_or_else(|| err("reader table: every slot is taken"))?;
+        // The slot's count of shared writes, in a chunk of its own past the
+        // first array where the slot is.
+        self.shared.write_counts.reach(slot);
         if counted {
             self.shared
                 .live_handles
@@ -51131,6 +51642,7 @@ impl Reader {
             ),
             slot: Some(slot),
             pin_slot: None,
+            line: SlotLine::NONE,
             depth: std::cell::Cell::new(0),
             isolation: std::cell::Cell::new(Isolation::Latest),
             page_snap: std::cell::Cell::new(false),
@@ -51527,7 +52039,11 @@ fn join_builder(h: std::thread::JoinHandle<()>) {
 
 impl Db {
     /// The guard of one of the writer's operations: see `Op`, and
-    /// `WriterOp` for what this one says besides.
+    /// `WriterOp` for what this one says besides. Out of line, as it was
+    /// while a pin indexed the table: inlined once the pin reached its
+    /// slot by address, it moved its instructions into every caller's
+    /// count (`scripts/cost.sh`, the land probe).
+    #[inline(never)]
     fn op(&self) -> WriterOp {
         std::mem::forget(self.r.enter_writer());
         WriterOp(&self.r)
@@ -52610,6 +53126,16 @@ impl Db {
     #[doc(hidden)]
     pub fn hold_one_look(&self, on: bool) {
         self.set_seal_hold(SEAL_HOLD_LOOK, on);
+    }
+
+    /// A test's: while `on`, the segment work's look that would sleep
+    /// where it finds the store at rest -- the second in a row -- waits
+    /// before it looks, counted in `IdleWakes::held`. The wait parks, as a
+    /// wait in the turn's own work does, and takes the unpark of a job
+    /// handed while it stands.
+    #[doc(hidden)]
+    pub fn hold_idle_sleep(&self, on: bool) {
+        self.set_seal_hold(SEAL_HOLD_IDLE, on);
     }
 
     /// A test's: while `on`, a publish of the forms swaps them into their
@@ -54350,17 +54876,6 @@ fn cpu_class_idle() -> bool {
     }
 }
 
-/// Put the calling thread in the idle scheduling class, which runs only
-/// when nothing else wants the core. Linux only; elsewhere a no-op, and
-/// a failure is ignored on purpose, as `idle_io_priority` ignores its.
-fn idle_cpu_priority() {
-    #[cfg(target_os = "linux")]
-    unsafe {
-        let param: libc::sched_param = std::mem::zeroed();
-        let _ = libc::sched_setscheduler(0, libc::SCHED_IDLE, &param);
-    }
-}
-
 /// The calling thread's time on a core so far, in nanoseconds, for the
 /// gap between a pass's wall time and its time running: zero where the
 /// clock is not had.
@@ -55270,6 +55785,7 @@ impl Reader {
             // A slot of its own for the passes, which pin it as the
             // writer's operations pin the writer's.
             pin_slot: self.shared.readers.claim_engine(),
+            line: SlotLine::NONE,
             depth: std::cell::Cell::new(0),
             isolation: std::cell::Cell::new(Isolation::Dirty),
             page_snap: std::cell::Cell::new(false),
@@ -58960,6 +59476,9 @@ const SEAL_HOLD_FAILED: u8 = 16;
 /// kept in one file, with nothing of the look read yet
 /// (`Db::hold_one_look`).
 const SEAL_HOLD_LOOK: u8 = 64;
+/// The segment work's look that would sleep held before it looks
+/// (`Db::hold_idle_sleep`).
+const SEAL_HOLD_IDLE: u8 = 128;
 
 /// A test's holds on the merge (`Shared::merge_hold`): the merge thread
 /// held before it returns its outputs; a planned merge made to wait for the
@@ -60233,7 +60752,7 @@ impl Maint {
             self.shape_if_read(false);
             self.z_step();
             self.one_look(false);
-            self.second_look();
+            self.second_look(&rx);
             self.sweep_spares();
             self.run_spare_look();
             std::thread::park_timeout(self.poll_floor());
@@ -60490,7 +61009,7 @@ impl Maint {
     /// store, and a look at every turn of a busy store's loop cost the
     /// loads twelve thousand instructions by `cost`.
     #[inline]
-    fn second_look(&mut self) {
+    fn second_look(&mut self, rx: &std::sync::mpsc::Receiver<MaintJob>) {
         let now = std::time::Instant::now();
         if self
             .short_last
@@ -60498,17 +61017,27 @@ impl Maint {
         {
             return;
         }
-        self.second_look_due(now);
+        self.second_look_due(now, rx);
     }
 
     /// `second_look` past its clock, out of line: once a second, so the
     /// loop it is a turn of keeps the shape it had.
     #[cold]
     #[inline(never)]
-    fn second_look_due(&mut self, now: std::time::Instant) {
+    fn second_look_due(
+        &mut self,
+        now: std::time::Instant,
+        rx: &std::sync::mpsc::Receiver<MaintJob>,
+    ) {
         self.short_last = Some(now);
         if self.opts.forms_fit_when_short {
             self.short_look();
+        }
+        if self.quiet_looks >= 1
+            && self.shared.seal_hold.load(AtomicOrdering::Relaxed) & SEAL_HOLD_IDLE != 0
+        {
+            IdleCounts::add(&self.shared.idle.held);
+            seal_hold_wait(&self.shared, SEAL_HOLD_IDLE);
         }
         if !self.idle_now() {
             self.quiet_looks = 0;
@@ -60518,11 +61047,49 @@ impl Maint {
         if self.quiet_looks < 2 {
             return;
         }
-        let wait = self.fall_asleep();
-        if let Some(d) = wait {
-            std::thread::park_timeout(d);
+        let Some(d) = self.fall_asleep() else {
+            self.quiet_looks = 0;
+            return;
+        };
+        // The jobs channel read again past the flag. A job handed since
+        // the turn's read of it gave an unpark alone, which a wait in the
+        // turn's own work takes (a test's hold of the turn,
+        // `Db::hold_one_look`), and the park below then slept over it
+        // with no deadline. The words `idle_now` read are read after any
+        // such wait; a job handed after this read is unparked after it,
+        // and nothing parks between. Not the store-buffering shape: no
+        // side that hands a job reads the flag. Every send unparks the
+        // thread after it, whatever the flag (`hand_seal`,
+        // `maint_request`, the pause and the panic seams), and the close
+        // drops the sender before its unpark, so the order is the
+        // channel's: a send before this read is found here, and one
+        // after it is followed by an unpark the park takes.
+        match rx.try_recv() {
+            Ok(job) => {
+                self.awake(false);
+                IdleCounts::add(&self.shared.idle.late_jobs);
+                match job {
+                    MaintJob::Pause(here, until) => {
+                        let _ = here.send(());
+                        let _ = until.recv();
+                    }
+                    job => self.handle(job),
+                }
+                return;
+            }
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                self.awake(false);
+                return;
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {}
         }
-        self.awake(wait.is_none());
+        IdleCounts::add(if d < IDLE_FOREVER {
+            &self.shared.idle.clock_sleeps
+        } else {
+            &self.shared.idle.sleeps
+        });
+        std::thread::park_timeout(d);
+        self.awake(true);
     }
 
     /// Whether nothing is in flight and nothing is owed: no seal, merge,
@@ -60637,11 +61204,6 @@ impl Maint {
         if self.z_auto {
             self.shared.zgate.sleep();
         }
-        IdleCounts::add(if clock.is_some() {
-            &self.shared.idle.clock_sleeps
-        } else {
-            &self.shared.idle.sleeps
-        });
         Some(clock.unwrap_or(IDLE_FOREVER))
     }
 
@@ -60651,18 +61213,19 @@ impl Maint {
     /// again, as it does where it did not sleep at all; a wake of the
     /// clock's, a job's or a landing's leaves it to sleep at the next
     /// look that finds it at rest.
-    fn awake(&mut self, missed: bool) {
-        if missed {
-            self.quiet_looks = 0;
-            return;
-        }
+    /// `slept` false where the reads past the flag found work and the
+    /// thread never parked: the flag and the mark taken down, no wake
+    /// counted.
+    fn awake(&mut self, slept: bool) {
         let mine = self
             .shared
             .idle_asleep
             .0
             .swap(false, AtomicOrdering::SeqCst);
         self.shared.zgate.wake();
-        IdleCounts::add(&self.shared.idle.wakes);
+        if slept {
+            IdleCounts::add(&self.shared.idle.wakes);
+        }
         if !mine {
             self.quiet_looks = 0;
         }
@@ -67195,8 +67758,11 @@ impl Maint {
             self.z_scan_len = d(sums.skeys, last.skeys) as f64 / d(sums.scans, last.scans) as f64;
         }
         let mut threads = 0u32;
-        self.z_census_slots.resize(rd.slots.len(), 0);
         for (i, s) in rd.slots.iter().enumerate() {
+            if i == self.z_census_slots.len() {
+                // A slot of a chunk the table made since the last tick.
+                self.z_census_slots.push(0);
+            }
             let n = s.zcwindows.load(AtomicOrdering::Relaxed);
             if n != self.z_census_slots[i] {
                 threads += 1;
@@ -67808,32 +68374,27 @@ impl Maint {
         // temp name as a build nobody had started.
         zfile::ZEvents::add(&ev.build_starts, 1);
         let io_ev = shared.clone();
-        let build_idle = self.opts.zpages_build_idle;
+        let low_io = self.opts.zpages_build_low_io;
         let live = shared.life.job();
         let spawned = std::thread::Builder::new()
             .name("supdb-zbuild".into())
             .spawn(move || {
                 let _live = live;
                 // Derived data, built when the store is short of memory
-                // and the readers are faulting: the readers' cores first,
-                // and the device's queue too; the class the kernel reports
-                // is counted.
-                idle_io_priority();
-                io_ev
-                    .z
-                    .build_io_class
-                    .store(io_priority_class(), AtomicOrdering::Relaxed);
-                // Not for a segment read through the cache of a store
-                // under a cipher, which the build holds from its first read
-                // to its last (`pager::Hold`): the idle class runs only when
-                // nothing else wants the core, and the cache gives nothing
-                // back while a hold stands, so a builder off its core
-                // beside four busy threads held the evictor 120 to 400 ms
-                // while the segment work took a merge's outputs in whole,
-                // and the cache held five to nine times its budget.
-                if build_idle && matches!(file, zfile::SegSrc::File(_)) {
-                    idle_cpu_priority();
-                }
+                // and the readers are faulting: the device's queue after
+                // the store's other threads, at the lowest best-effort
+                // level and not in the idle class, and the core in the
+                // store's own class. The builder takes what every thread of
+                // the store waits on -- the map lock of the process at each
+                // mapping, a store's table of files in one data file, a
+                // cache's hold under a cipher -- and a thread of the idle
+                // class holding one runs only when nothing else wants its
+                // core: a builder off its core beside four busy threads
+                // held the cipher's evictor 120 to 400 ms. Under debug
+                // assertions the locks refuse a thread of that class
+                // (`onefile::idle_class_refused`). The class and level the
+                // kernel reports are counted.
+                low_background(low_io, &io_ev.z.build_io_class, &io_ev.z.build_io_level);
                 io_ev
                     .z
                     .build_cpu_idle
@@ -68207,12 +68768,14 @@ impl Maint {
         let shared = self.shared.clone();
         let hold = self.shared.zbuild_hold.clone();
         let live = self.shared.life.job();
+        let low_io = self.opts.zpages_build_low_io;
         let spawned = std::thread::Builder::new()
             .name("supdb-zwarm".into())
             .spawn(move || {
                 let _live = live;
-                idle_io_priority();
-                idle_cpu_priority();
+                // As the builder's: the lowest best-effort level, in the
+                // store's own scheduling class (`Maint::z_start`).
+                low_background(low_io, &shared.z.warm_io_class, &shared.z.warm_io_level);
                 // A test's hold before the warm reads anything; in a store
                 // that was crashed the warm ends there, its work undone.
                 let r = if zbuild_hold_wait(&hold, ZHOLD_WARM, Some(&shared.life)) {
@@ -70635,6 +71198,19 @@ mod shared_table {
         }
     }
 
+    thread_local! {
+        /// A test's: this thread's closures leave their stripe's mark
+        /// standing past their return (`stripe_unmark`), as a change that
+        /// moved a write ahead of the clear would, for the guard at each
+        /// write under the hold (`stripe_writes`) to refuse.
+        static CLEAR_LATE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    /// A test's seam in `stripe_unmark`; see `CLEAR_LATE`.
+    pub(super) fn clear_late() -> bool {
+        CLEAR_LATE.with(|c| c.get())
+    }
+
     /// A test's seam in `insert_shared`; see `HOLD_AFTER_CLAIM`.
     pub(super) fn hold_after_claim() {
         let us = HOLD_AFTER_CLAIM.with(|h| h.get());
@@ -70721,6 +71297,208 @@ mod shared_table {
             at = m.chunk_prev(at);
         }
         n
+    }
+
+    /// A pin in a chunk past the reader table's first array is found by
+    /// every sweep's walk: the epochs' alone (`oldest_pinned`, which the
+    /// tables' retired indexes and recycled ranges wait out), the walk that
+    /// remembers its slot (`oldest_for`), and the cipher's (`oldest_lent`);
+    /// and once it unpins, by none. The other slots are given back first,
+    /// so that the pin is the only one.
+    #[test]
+    fn a_pin_past_the_tables_first_array_holds_every_sweep() {
+        let rd = Readers::new(false);
+        let mut held = Vec::new();
+        while held.len() < super::READER_SLOTS * 2 + 3 {
+            held.push(rd.claim().expect("a slot"));
+        }
+        let past = held.pop().unwrap();
+        assert!(
+            past >= super::TABLE_FIXED + super::READER_SLOTS,
+            "premise: a slot of the second chunk, {past}"
+        );
+        for s in held {
+            rd.release(s);
+        }
+        rd.pin(past);
+        let e = rd.epoch.load(Acquire);
+        rd.bump();
+        rd.bump();
+        assert_eq!(rd.oldest_pinned(), e);
+        assert_eq!(rd.walk_pins_at(), (e, past));
+        assert_eq!(rd.oldest_for(u64::MAX), e);
+        assert_eq!(rd.oldest_lent(), e);
+        rd.unpin(past);
+        assert_eq!(rd.oldest_pinned(), u64::MAX);
+        assert_eq!(rd.oldest_for(u64::MAX), u64::MAX);
+        rd.release(past);
+    }
+
+    /// `f` run on a thread of its own, its answer awaited for a minute: a
+    /// test of a wait that must not happen ends as a failure where the wait
+    /// is for good, not as the test binary's hang.
+    fn ends<T: Send + 'static>(what: &str, f: impl FnOnce() -> T + Send + 'static) -> T {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)));
+        });
+        match rx.recv_timeout(std::time::Duration::from_secs(60)) {
+            Ok(Ok(v)) => v,
+            Ok(Err(p)) => std::panic::resume_unwind(p),
+            Err(_) => panic!("{what}: still waiting a minute on"),
+        }
+    }
+
+    /// A write a read-modify-write's closure makes under the hold it runs
+    /// inside is refused, and a read there is served the chain as it lies.
+    /// In a table that does not rewrite, the stripe a key's entry number
+    /// names (`SHARED_STRIPES`) is shared: the key the closure is given and
+    /// a key whose number is a stripe's count on are both written under it,
+    /// and both writes are refused, kept for the caller's answer with the
+    /// words a test holds (`stripe_refusal`); neither key is written; the
+    /// reads of both, which take no stripe there, read what they held. In a
+    /// table of records each key has its record's lock: the closure's key's
+    /// write is refused, and its reads, the lean one and the layered copy,
+    /// which wait on the lock, are served the values the closure is given,
+    /// on the lean path and on the layered. With the match taken out of the
+    /// odd word's branches, each waits for good, and `ends` fails it.
+    #[test]
+    fn a_closures_write_under_its_own_hold_is_refused_and_its_read_served() {
+        use std::io::ErrorKind;
+        ends("a non-record table's closure", || {
+            let m: &'static MemTable = Box::leak(Box::new(table(16 << 20)));
+            assert!(!m.records && !m.rewrites, "the table this case is for");
+            let mut l = TableLocal::default();
+            let (a, b) = (key(0), key(super::SHARED_STRIPES as u64));
+            for i in 0..=super::SHARED_STRIPES as u64 {
+                let k = key(i);
+                assert!(m.write_shared(&mut l, None, m.hash(&k), &k, SharedWrite::Put(&k)));
+            }
+            let st = m.shared.as_deref().unwrap();
+            let lock = |k: &[u8]| {
+                let (id, e) = m.probe_entry(m.hash(k), k).unwrap();
+                m.key_cells(st, id, e).lock as *const _
+            };
+            assert_eq!(lock(&a), lock(&b), "premise: one stripe for both keys");
+            assert_ne!(lock(&a), lock(&key(1)), "and another for the next");
+            let mut seen = Vec::new();
+            let done = m.rmw_shared(&mut l, None, m.hash(&a), &a, b"second", &mut |old| {
+                let mut wl = TableLocal::default();
+                for k in [a, b] {
+                    let w = SharedWrite::Put(b"inside");
+                    assert!(!m.write_shared(&mut wl, None, m.hash(&k), &k, w));
+                    let e = super::stripe_refusal().expect("the refusal kept");
+                    assert_eq!(e.kind(), ErrorKind::Deadlock);
+                    assert_eq!(e.to_string(), super::STRIPE_HELD);
+                    assert!(super::stripe_refusal().is_none(), "answered once");
+                }
+                // Another stripe's key is written beside the hold.
+                let c = key(1);
+                assert!(m.write_shared(&mut wl, None, m.hash(&c), &c, SharedWrite::Put(b"c")));
+                seen.push((old.to_vec(), head_value(m, &a), head_value(m, &b)));
+            });
+            assert!(matches!(done, SharedRmw::Whole(true)));
+            assert_eq!(
+                seen,
+                vec![(a.to_vec(), Some(Some(a.to_vec())), Some(Some(b.to_vec())))]
+            );
+            assert_eq!(head_value(m, &a), Some(Some(b"second".to_vec())));
+            assert_eq!(head_value(m, &b), Some(Some(b.to_vec())), "not written");
+            assert_eq!(head_value(m, &key(1)), Some(Some(b"c".to_vec())));
+        });
+        for layered in [false, true] {
+            ends("a table of records' closure", move || {
+                let m: &'static MemTable = Box::leak(Box::new(rewriting(1 << 20)));
+                assert!(m.records && m.rewrites, "the table this case is for");
+                let mut l = TableLocal::default();
+                let (a, c) = (key(0), key(1));
+                for k in [a, c] {
+                    let w = SharedWrite::Put(&[1u8; 100]);
+                    assert!(m.write_shared(&mut l, None, m.hash(&k), &k, w));
+                }
+                let mut seen = Vec::new();
+                let mut give = |old: &[u8]| {
+                    assert_eq!(lock_of(m, &a) & 1, 1, "premise: inside the hold");
+                    let mut wl = TableLocal::default();
+                    let w = SharedWrite::Put(&[3u8; 100]);
+                    assert!(!m.write_shared(&mut wl, None, m.hash(&a), &a, w));
+                    assert_eq!(
+                        super::stripe_refusal().map(|e| e.kind()),
+                        Some(ErrorKind::Deadlock)
+                    );
+                    assert_eq!(
+                        m.lean_overwrite(&mut wl, m.hash(&a), &a, &[3u8; 100], None),
+                        LeanWrite::Other
+                    );
+                    assert!(super::stripe_refusal().is_some(), "the lean put's too");
+                    let w = SharedWrite::Put(&[4u8; 100]);
+                    assert!(m.write_shared(&mut wl, None, m.hash(&c), &c, w));
+                    seen.push((old.to_vec(), lean(m, &a), copied(m, &a)));
+                };
+                let h = m.hash(&a);
+                let done = if layered {
+                    matches!(
+                        m.rmw_shared(&mut l, None, h, &a, &[2u8; 100], &mut give),
+                        SharedRmw::Whole(true)
+                    )
+                } else {
+                    m.lean_overwrite(&mut l, h, &a, &[2u8; 100], Some(&mut give)) == LeanWrite::Done
+                };
+                assert!(done, "layered {layered}");
+                let given = vec![vec![1u8; 100]];
+                assert_eq!(
+                    seen,
+                    vec![(
+                        given[0].clone(),
+                        ("done", given.clone()),
+                        Some((given, true))
+                    )],
+                    "layered {layered}"
+                );
+                assert_eq!(lean(m, &a), ("done", vec![vec![2u8; 100]]));
+                assert_eq!(lean(m, &c), ("done", vec![vec![4u8; 100]]));
+            });
+        }
+    }
+
+    /// The guard at every write under a hold (`stripe_writes`): with the
+    /// closure's mark left standing past its return, as a change that moved
+    /// a write ahead of the clear would leave it (`CLEAR_LATE`), the write
+    /// is refused before a byte of it, on the layered path of both tables
+    /// and on the lean one.
+    #[test]
+    fn a_write_under_a_mark_left_standing_is_refused_by_its_guard() {
+        for (records, lean_path) in [(false, false), (true, false), (true, true)] {
+            let m = if records {
+                rewriting(1 << 20)
+            } else {
+                table(1 << 20)
+            };
+            let mut l = TableLocal::default();
+            let k = key(9);
+            assert!(m.write_shared(&mut l, None, m.hash(&k), &k, SharedWrite::Put(&[1u8; 100])));
+            CLEAR_LATE.with(|c| c.set(true));
+            let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let h = m.hash(&k);
+                if lean_path {
+                    m.lean_overwrite(&mut l, h, &k, &[2u8; 100], Some(&mut |_| ()));
+                } else {
+                    m.rmw_shared(&mut l, None, h, &k, &[2u8; 100], &mut |_| ());
+                }
+            }));
+            CLEAR_LATE.with(|c| c.set(false));
+            super::stripe_unmark();
+            let p = caught.expect_err("the guard fired");
+            let said = p
+                .downcast_ref::<String>()
+                .cloned()
+                .or_else(|| p.downcast_ref::<&str>().map(|s| s.to_string()))
+                .unwrap_or_default();
+            assert!(
+                said.contains("a write under a stripe while a closure's mark still names it"),
+                "records {records} lean {lean_path}: {said}"
+            );
+        }
     }
 
     /// A closure that panics inside the layered read-modify-write of a

@@ -960,15 +960,6 @@ fn opts_z(c: &Cfg) -> Options {
         o.zpages_stride_trust_built = s.trust;
         // And under `ZFUZZ_SPARSE` the form takes a run with gaps.
         o.zpages_stride_sparse = sparse_on();
-        // Under `ZFUZZ_CONVERT` the builder keeps the store's scheduling
-        // class (`Options::zpages_build_idle`): every move between the
-        // forms is a build, and the range fails where no partition left
-        // the stride form, which is whether the builder was given a core
-        // and not what the store did. In the idle class, beside four busy
-        // loops on four cores, none or one left in twenty-four seeds, and
-        // the range failed four runs of six; in the store's class, 22 to
-        // 32 left in every run of six.
-        o.zpages_build_idle = !convert_on();
     }
     // Under `ZFUZZ_SETTLELATE` the commits leave their batches to the
     // backlog bound and the scans, the shape before a commit near reads

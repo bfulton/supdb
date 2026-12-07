@@ -1576,6 +1576,12 @@ fn pass_measurements(size: u64, arm: &str, g: Guarantee, one: &OnePass) -> Vec<M
         let w = format!("threads-{name}");
         s.push(&w, sz, arm, g, (q.as_str(), "ops/s"), *v);
     }
+    if let Some(h) = one.snapshot_held {
+        let q = ("held_disk_bytes_per_byte", "B/B");
+        s.push(SNAPSHOT_HOLD, sz, arm, g, q, h.disk_bpb);
+        let q = ("held_memory_bytes_per_byte", "B/B");
+        s.push(SNAPSHOT_HOLD, sz, arm, g, q, h.memory_bpb);
+    }
     for (workload, r) in one.recoveries() {
         s.push(workload, sz, arm, g, ("open_ms", "ms"), r.open_ms);
         if let Some(us) = r.first_read_us {
@@ -2196,6 +2202,19 @@ pub struct OnePass {
     /// it is passed around at.
     #[serde(default)]
     recovered: Option<Box<[Recovered; 2]>>,
+    /// What a snapshot held across a rewrite of the store kept
+    /// (`snapshot_hold`): its bytes on disk and the process's anonymous
+    /// bytes, each per byte stored. None where the lag sweep did not run,
+    /// under a bound, and for an arm with no snapshot to hold.
+    #[serde(default)]
+    snapshot_held: Option<SnapshotHeld>,
+}
+
+/// The `snapshot-hold` cell's two quantities (`snapshot_hold`).
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+pub struct SnapshotHeld {
+    disk_bpb: f64,
+    memory_bpb: f64,
 }
 
 /// What one recovery read (`recover_store`): the open of a store its
@@ -2280,6 +2299,16 @@ impl OnePass {
         }
         for (c, x) in &self.ycsbs_ops_s {
             v.push((format!("ycsbs-{c} ops_per_s"), *x));
+        }
+        if let Some(h) = self.snapshot_held {
+            v.push((
+                format!("{SNAPSHOT_HOLD} held_disk_bytes_per_byte"),
+                h.disk_bpb,
+            ));
+            v.push((
+                format!("{SNAPSHOT_HOLD} held_memory_bytes_per_byte"),
+                h.memory_bpb,
+            ));
         }
         for (workload, r) in self.recoveries() {
             v.push((format!("{workload} open_ms"), r.open_ms));
@@ -3541,6 +3570,7 @@ fn one_pass(
     let mut burst_lag = Vec::with_capacity(LAG_PCT.len());
     let mut prime_b = f64::NAN;
     let mut shuf_s = f64::NAN;
+    let mut snapshot_held = None;
     // An arm that writes once and in order takes neither: its shuffled
     // load is left the NaN a phase not run leaves, and a sweep asked of it
     // is refused by its first update.
@@ -3580,6 +3610,13 @@ fn one_pass(
                 Some((_, had)) => *had += v,
                 None => counters.push((name, v)),
             }
+        }
+        // Last on this store and after its counts are read, since it
+        // rewrites the store once more under a snapshot and times nothing;
+        // in core alone, since what the snapshot keeps under a bound is
+        // what a pass's group is killed for.
+        if passes.lag && plan.bound.is_none() {
+            snapshot_held = snapshot_hold(e.as_mut(), arm, dir, size, &km, plan, payload)?;
         }
         drop(e);
         release_freed_memory();
@@ -3653,6 +3690,7 @@ fn one_pass(
 
     Ok(OnePass {
         recovered,
+        snapshot_held,
         bound_start_bytes: None,
         start_process_bytes: None,
         bound_room_above: None,
@@ -3981,6 +4019,144 @@ fn recover_store(
         first_read_us: hit.then_some(first_s * 1e6),
         unrecovered_batches: (!durable).then_some(lost),
     })
+}
+
+/// The workload of `snapshot_hold`'s cell.
+pub const SNAPSHOT_HOLD: &str = "snapshot-hold";
+
+/// What a snapshot held across a rewrite of the store keeps, on the store
+/// the lag sweep leaves: the store rewritten twice, every key updated once
+/// in key order in the plan's batches, the first time with nothing held
+/// (the control) and the second with a snapshot held from its start
+/// (`Engine::hold_snapshot`), and the footprint read before and after each
+/// with the store synced, settled and compacted (`Engine::compact`): the
+/// bytes of its files on disk with the files it removed and still holds
+/// open or mapped (`held_deleted_bytes`), and the process's anonymous
+/// bytes, each after the allocator's free pages are given back. The cell
+/// is what the held rewrite grew the footprint by less what the control's
+/// did, per byte stored: read against the store before it alone, it took
+/// the growth a rewrite leaves with nothing held for the snapshot's, 1.5
+/// bytes a byte of the engine's 6.8 at a hundred thousand keys. The
+/// snapshot is dropped before the pass goes on. None for an arm with no
+/// snapshot to hold, and nothing rewritten for it.
+#[allow(clippy::too_many_arguments)]
+fn snapshot_hold(
+    e: &mut dyn Engine,
+    arm: &str,
+    dir: &Path,
+    size: u64,
+    km: &KeyMap,
+    plan: &Plan,
+    payload: &Payload,
+) -> Result<Option<SnapshotHeld>, String> {
+    // Asked first, so that an arm with none rewrites nothing.
+    match e.hold_snapshot()? {
+        Some(hold) => drop(hold),
+        None => return Ok(None),
+    }
+    let settled = |e: &mut dyn Engine| -> Result<[i64; 2], String> {
+        e.sync()?;
+        e.settle()?;
+        e.compact()?;
+        release_freed_memory();
+        let disk = e.size_bytes() + held_deleted_bytes(dir);
+        Ok([disk as i64, anon_resident_bytes().unwrap_or(0) as i64])
+    };
+    let mut vrng = Rng::new(0x5A9);
+    let mut rewrite = |e: &mut dyn Engine| -> Result<(), String> {
+        let mut kb = [0u8; KEY_SIZE];
+        let mut buf = Batch::with_capacity(plan.batch, payload.value_size());
+        for i in 0..size {
+            km.key_into(i, &mut kb);
+            buf.push(&kb, payload.get(&mut vrng));
+            if buf.len() == plan.batch {
+                buf.flush_updates(e)?;
+            }
+        }
+        if !buf.is_empty() {
+            buf.flush_updates(e)?;
+        }
+        Ok(())
+    };
+    let f0 = settled(e)?;
+    rewrite(e)?;
+    let fc = settled(e)?;
+    let hold = e
+        .hold_snapshot()?
+        .ok_or("a snapshot the arm held a moment ago")?;
+    rewrite(e)?;
+    let f1 = settled(e)?;
+    drop(hold);
+    let stored = size as f64 * (KEY_SIZE + plan.value_size) as f64;
+    let kept = |i: usize| ((f1[i] - fc[i]) - (fc[i] - f0[i])) as f64 / stored;
+    let held = SnapshotHeld {
+        disk_bpb: kept(0),
+        memory_bpb: kept(1),
+    };
+    eprintln!(
+        "snapshothold {arm} {size}: disk {} -> {} -> {}, anon {} -> {} -> {}, \
+         {:.3} and {:.3} bytes a byte stored",
+        f0[0], fc[0], f1[0], f0[1], fc[1], f1[1], held.disk_bpb, held.memory_bpb
+    );
+    Ok(Some(held))
+}
+
+/// The bytes of files under `dir` this process has removed and still holds,
+/// open or mapped: what a store keeps of the files a rewrite replaced while
+/// a reader may still read them, which the directory's listing no longer
+/// shows. Each file once, by its inode: an open file by its allocation, a
+/// file mapped and no longer open by the furthest byte a mapping of it
+/// reaches. Zero off Linux, where there is no `/proc` to read it from.
+fn held_deleted_bytes(dir: &Path) -> u64 {
+    use std::os::unix::fs::MetadataExt as _;
+    let Ok(dir) = dir.canonicalize() else {
+        return 0;
+    };
+    let prefix = dir.to_string_lossy().into_owned();
+    let under =
+        |target: &str| -> bool { target.starts_with(&prefix) && target.ends_with(" (deleted)") };
+    let mut by_inode: BTreeMap<u64, u64> = BTreeMap::new();
+    if let Ok(fds) = std::fs::read_dir("/proc/self/fd") {
+        for fd in fds.flatten() {
+            let Ok(target) = std::fs::read_link(fd.path()) else {
+                continue;
+            };
+            if !under(&target.to_string_lossy()) {
+                continue;
+            }
+            if let Ok(m) = std::fs::metadata(fd.path()) {
+                let held = by_inode.entry(m.ino()).or_insert(0);
+                *held = (*held).max(m.blocks() * 512);
+            }
+        }
+    }
+    if let Ok(maps) = std::fs::read_to_string("/proc/self/maps") {
+        for line in maps.lines() {
+            // start-end perms offset dev inode path
+            let mut f = line.splitn(6, char::is_whitespace);
+            let (Some(range), Some(_), Some(off), Some(_), Some(ino), Some(path)) =
+                (f.next(), f.next(), f.next(), f.next(), f.next(), f.next())
+            else {
+                continue;
+            };
+            if !under(path.trim_start()) {
+                continue;
+            }
+            let (Some((a, b)), Ok(off), Ok(ino)) = (
+                range.split_once('-'),
+                u64::from_str_radix(off, 16),
+                ino.parse::<u64>(),
+            ) else {
+                continue;
+            };
+            let (Ok(a), Ok(b)) = (u64::from_str_radix(a, 16), u64::from_str_radix(b, 16)) else {
+                continue;
+            };
+            let held = by_inode.entry(ino).or_insert(0);
+            *held = (*held).max(off + (b - a));
+        }
+    }
+    by_inode.values().sum()
 }
 
 /// The lag sweep, on the store the shuffled load just left, so it
@@ -8207,6 +8383,220 @@ mod tests {
         .unwrap();
         assert_eq!(n, 3, "the bursts that write");
         drop(e);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The snapshot cell (`snapshot_hold`): on the lag sweep's store, a
+    /// snapshot held across a rewrite keeps bytes of the store's on disk
+    /// for every arm with one, which the row carries under `snapshot-hold`
+    /// with a direction; an arm with none has no cell. The premise, that
+    /// the hold holds, is asserted by what it kept: a hold that held
+    /// nothing reads zero on disk.
+    #[test]
+    fn a_snapshot_held_across_a_rewrite_is_a_cell_of_the_row() {
+        let root =
+            std::env::temp_dir().join(format!("supdb-bench-snaphold-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let mut plan = Plan::new(Scale::Quick, vec![], 30_000, 4);
+        let payload = Payload::new(plan.value_size, plan.compress, 0xE2);
+        plan.passes = Passes::parse("load,lag").unwrap();
+        for arm in ["supdb", "lmdb-nosync"] {
+            let one = one_pass(arm, &root.join(arm), 2_000, 1, &plan, &payload, None).unwrap();
+            let held = one
+                .snapshot_held
+                .unwrap_or_else(|| panic!("{arm}: no cell"));
+            // LMDB's rewrite under the snapshot draws on the pages the
+            // sweep's rewrites freed before it, so at this size its file
+            // grows by little; the engine's keeps the replaced files.
+            if arm == "supdb" {
+                assert!(held.disk_bpb > 0.5, "{arm}: the snapshot kept {held:?}");
+            }
+            let g = engines::guarantee(arm).unwrap();
+            let ms = pass_measurements(2_000, arm, g, &one);
+            for q in ["held_disk_bytes_per_byte", "held_memory_bytes_per_byte"] {
+                assert!(
+                    ms.iter()
+                        .any(|m| m.workload == SNAPSHOT_HOLD && m.quantity == q),
+                    "{arm}: {q} in the row"
+                );
+                assert_eq!(gate::higher_is_better(q), Some(false), "{q}");
+            }
+        }
+        // Not under a bound, and not without the lag sweep.
+        plan.passes = Passes::parse("load").unwrap();
+        let one = one_pass(
+            "supdb",
+            &root.join("noload"),
+            2_000,
+            1,
+            &plan,
+            &payload,
+            None,
+        )
+        .unwrap();
+        assert!(one.snapshot_held.is_none(), "no sweep, no cell");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// An engine whose footprint grows by a known amount at each rewrite,
+    /// and by a known amount more while a snapshot is held: the cell
+    /// (`snapshot_hold`) asked of one whose answer is known, since no real
+    /// engine's growth with nothing held is.
+    struct Growing {
+        bytes: std::rc::Rc<std::cell::Cell<u64>>,
+        held: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        snapshots: bool,
+    }
+
+    /// Each record written grows a `Growing` by this, and by as much again
+    /// while a snapshot is held.
+    const GROWING_RECORD: u64 = 64;
+
+    impl Engine for Growing {
+        fn name(&self) -> &'static str {
+            "growing"
+        }
+        fn features(&self) -> engines::Features {
+            engines::Features {
+                durable_commit: true,
+                transactions: false,
+                checksums: false,
+                reopen_for_write: false,
+                read_your_writes: true,
+                ordered_scan: true,
+            }
+        }
+        fn write_batch(&mut self, items: &[(&[u8], &[u8])]) -> engines::Res<()> {
+            let held = self.held.load(std::sync::atomic::Ordering::SeqCst);
+            let each = GROWING_RECORD * if held { 2 } else { 1 };
+            self.bytes.set(self.bytes.get() + each * items.len() as u64);
+            Ok(())
+        }
+        fn get(&mut self, _: &[u8]) -> engines::Res<usize> {
+            Ok(0)
+        }
+        fn range(&mut self, _: &[u8], _: usize) -> engines::Res<usize> {
+            Ok(0)
+        }
+        fn sync(&mut self) -> engines::Res<()> {
+            Ok(())
+        }
+        fn size_bytes(&self) -> u64 {
+            self.bytes.get()
+        }
+        fn thread_reader(&self) -> engines::Res<engines::ReaderOpener> {
+            Err("no reader".into())
+        }
+        fn hold_snapshot(&mut self) -> engines::Res<Option<engines::SnapshotHold>> {
+            if !self.snapshots {
+                return Ok(None);
+            }
+            let held = self.held.clone();
+            engines::SnapshotHold::on_thread(move |holding| {
+                held.store(true, std::sync::atomic::Ordering::SeqCst);
+                holding.until_dropped();
+                held.store(false, std::sync::atomic::Ordering::SeqCst);
+                Ok(())
+            })
+            .map(Some)
+        }
+    }
+
+    /// The cell is what the held rewrite grew the store by less what the
+    /// rewrite with nothing held did: of a store that grows by a record's
+    /// size at every rewrite and by as much again under a snapshot, exactly
+    /// a record's size a record, the growth with nothing held not counted;
+    /// and an engine with no snapshot has no cell and is not rewritten.
+    #[test]
+    fn the_snapshot_cell_is_the_held_rewrites_growth_past_the_controls() {
+        let root = std::env::temp_dir().join(format!("supdb-bench-growing-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let plan = Plan::new(Scale::Quick, vec![], 30_000, 4);
+        let payload = Payload::new(plan.value_size, plan.compress, 0xE3);
+        let size = 1_000;
+        let km = plan.keymap(size);
+        let bytes = std::rc::Rc::new(std::cell::Cell::new(1 << 20));
+        let mut e = Growing {
+            bytes: bytes.clone(),
+            held: Default::default(),
+            snapshots: true,
+        };
+        let got = snapshot_hold(&mut e, "growing", &root, size, &km, &plan, &payload)
+            .unwrap()
+            .expect("a cell");
+        let stored = (KEY_SIZE + plan.value_size) as f64;
+        assert_eq!(got.disk_bpb, GROWING_RECORD as f64 / stored);
+        assert_eq!(bytes.get(), (1 << 20) + 3 * GROWING_RECORD * size);
+        let mut none = Growing {
+            bytes: bytes.clone(),
+            held: Default::default(),
+            snapshots: false,
+        };
+        let before = bytes.get();
+        assert!(
+            snapshot_hold(&mut none, "growing", &root, size, &km, &plan, &payload)
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(bytes.get(), before, "nothing rewritten");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The files a store removed and holds: one held open is counted by its
+    /// allocation, one only mapped by the reach of its mapping, each once
+    /// however many ways it is held, and a file of another directory or one
+    /// still named not at all.
+    #[test]
+    fn a_removed_file_held_open_or_mapped_is_counted_once() {
+        let root =
+            std::env::temp_dir().join(format!("supdb-bench-heldfiles-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (dir, other) = (root.join("store"), root.join("other"));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::create_dir_all(&other).unwrap();
+        let make = |p: &Path, len: usize| {
+            std::fs::write(p, vec![7u8; len]).unwrap();
+            std::fs::File::open(p).unwrap()
+        };
+        assert_eq!(held_deleted_bytes(&dir), 0, "nothing removed");
+        // Held open, and mapped as well.
+        let open = make(&dir.join("open"), 1 << 20);
+        // SAFETY: a mapping of a file this test made and nothing changes.
+        let map = |f: &std::fs::File, len: usize| unsafe {
+            let p = libc::mmap(
+                std::ptr::null_mut(),
+                len,
+                libc::PROT_READ,
+                libc::MAP_SHARED,
+                f.as_raw_fd(),
+                0,
+            );
+            assert_ne!(p, libc::MAP_FAILED);
+            p
+        };
+        let m1 = map(&open, 1 << 20);
+        // Mapped, its descriptor closed.
+        let mapped = make(&dir.join("mapped"), 3 << 20);
+        let m2 = map(&mapped, 3 << 20);
+        drop(mapped);
+        // Held open, and not mapped.
+        let only_open = make(&dir.join("only-open"), 2 << 20);
+        // Another directory's, and one still named.
+        let elsewhere = make(&other.join("x"), 1 << 20);
+        let named = make(&dir.join("named"), 1 << 20);
+        std::fs::remove_file(dir.join("open")).unwrap();
+        std::fs::remove_file(dir.join("mapped")).unwrap();
+        std::fs::remove_file(dir.join("only-open")).unwrap();
+        std::fs::remove_file(other.join("x")).unwrap();
+        assert_eq!(held_deleted_bytes(&dir), (1 << 20) + (3 << 20) + (2 << 20));
+        // SAFETY: the mappings made above, unmapped once.
+        unsafe {
+            libc::munmap(m1, 1 << 20);
+            libc::munmap(m2, 3 << 20);
+        }
+        drop((open, only_open));
+        assert_eq!(held_deleted_bytes(&dir), 0, "nothing held");
+        drop((elsewhere, named));
         let _ = std::fs::remove_dir_all(&root);
     }
 

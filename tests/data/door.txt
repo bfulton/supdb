@@ -24,7 +24,7 @@ allow	src/db/onefile.rs	<file>	1	the files a store keeps in its data file: opene
 allow	src/db/pager.rs	<file>	1	the cache's memory files, their mappings and their advice
 allow	src/db/vault.rs	<file>	1	the door itself
 # The engine: not a file.
-allow	src/db.rs	idle_io_priority	1	syscall(SYS_ioprio_set): a thread's I/O class, not a file
+allow	src/db.rs	low_io_priority	1	syscall(SYS_ioprio_set): a thread's I/O class, not a file
 allow	src/db.rs	io_priority_class	1	syscall(SYS_ioprio_get): a thread's I/O class, not a file
 allow	src/db.rs	register_membarrier	1	syscall(SYS_membarrier): not a file
 allow	src/db.rs	membarrier_all_threads	1	syscall(SYS_membarrier): not a file

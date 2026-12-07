@@ -210,7 +210,9 @@ def hot_list(path, name, mode):
     for l in lines:
         if l[0] != "~":
             continue
-        m = re.match(r"^~(?:([\w,]+): +)?(\S+) +([\d.]+)$", l)
+        # A path, or a library function's monomorphs over the engine's
+        # types as `key` names them: `<path> (over the engine)`.
+        m = re.match(r"^~(?:([\w,]+): +)?(\S+(?: \(over the engine\))?) +([\d.]+)$", l)
         if m is None:
             print(f"cost: the `~` line `{l}` names no bound an operation")
             sys.exit(2)
