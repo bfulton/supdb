@@ -17438,7 +17438,7 @@ impl Readers {
     /// pair a snapshot's release makes (`Readers::unpin_snapshot`).
     fn read_in_flight(&self, below: u64, snapshot: impl Fn(usize) -> bool) -> bool {
         self.slots.iter().enumerate().any(|(i, s)| {
-            let e = s.epoch.load(AtomicOrdering::Relaxed);
+            let e = s.epoch.load(AtomicOrdering::SeqCst);
             e != 0 && e != u64::MAX && e < below && !snapshot(i)
         })
     }
