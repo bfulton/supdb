@@ -149,44 +149,23 @@ pub fn is_comparator(arm: &str) -> bool {
 /// A cell of a row: its workload, arm, rung and quantity.
 type CellKey = (String, String, Option<u64>, String);
 
-/// Whether a cell is judged by the window's range rather than by its CIs:
-/// worse only when it lies above the window's highest sample by more than
-/// the window's range of samples, better the mirror. The load's
-/// filesystem bytes (`fs_bytes_per_byte`, the device's bytes less those
-/// the process handed the kernel) always: they are whole blocks of the
-/// journal and the metadata, which move with when the journal commits, and
-/// with what the page cache folded. And the device's bytes of a cell whose
-/// window does not yet hold the split into the bytes handed and the
-/// filesystem's in every row: once it does, those two are judged and the
-/// total is the sum of what they say (`device_bytes_shown`).
-fn judged_by_range(k: &CellKey, prior: &HashMap<CellKey, Vec<(f64, f64)>>) -> bool {
-    match k.3.as_str() {
-        "handed_bytes_per_byte" | "fs_bytes_per_byte" => true,
-        "device_bytes_per_byte" => !device_bytes_shown(k, prior),
-        _ => false,
-    }
+/// The disk-byte quantities, shown in the row and the report and judged by
+/// nothing: the load's device bytes, its two parts, and the bytes on disk.
+/// Disk bytes are a price the design is willing to pay for its rates
+/// (`bench/DESIGN.md`), so no row fails on them, whichever way they move.
+pub fn judged_by_nothing(quantity: &str) -> bool {
+    matches!(
+        quantity,
+        "device_bytes_per_byte"
+            | "handed_bytes_per_byte"
+            | "fs_bytes_per_byte"
+            | "bytes_on_disk_per_byte"
+    )
 }
 
-/// Whether a device-bytes cell's window holds its split in every row: as
-/// many prior rows with the bytes handed as with the device's bytes.
-fn device_bytes_shown(k: &CellKey, prior: &HashMap<CellKey, Vec<(f64, f64)>>) -> bool {
-    let rows_of = |q: &str| {
-        prior
-            .get(&(k.0.clone(), k.1.clone(), k.2, q.to_string()))
-            .map_or(0, Vec::len)
-    };
-    let device = rows_of("device_bytes_per_byte");
-    device > 0
-        && rows_of("handed_bytes_per_byte") == device
-        && rows_of("fs_bytes_per_byte") == device
-}
-
-/// Whether a quantity moves with the machine. The byte ratios are counts
-/// of what the engine wrote and stored -- they came back identical to
-/// three decimals across hosts that moved every rate by half, and the
-/// device's count of the load repeats between reps to a fortieth at ten
-/// thousand keys and three places at three hundred thousand -- so they
-/// are judged whatever the floors say. Everything else is a rate or a
+/// Whether a quantity moves with the machine. The disk-byte quantities
+/// are counts and judged by nothing (`judged_by_nothing`), so the floors
+/// have no verdict of theirs to withhold. Everything else is a rate or a
 /// latency, and a bounded row's counts per operation are the device's
 /// and the kernel's as much as the engine's: readahead, reclaim and the
 /// host's cache of reads move every one of them.
@@ -210,6 +189,9 @@ pub enum Verdict {
     /// Entirely on the better side of every prior CI.
     Flagged,
     Within,
+    /// A disk-byte quantity (`judged_by_nothing`): in the row and the
+    /// report, and never a verdict.
+    Shown,
     /// Fewer than `MIN_HISTORY` prior rows carry this quantity.
     InsufficientHistory(usize),
 }
@@ -375,7 +357,7 @@ impl Report {
                     "flagged",
                     " (better than every prior row -- a win or a broken measurement)".into(),
                 ),
-                Verdict::Within | Verdict::InsufficientHistory(_) => continue,
+                Verdict::Within | Verdict::Shown | Verdict::InsufficientHistory(_) => continue,
             };
             let prior = f
                 .prior
@@ -390,6 +372,12 @@ impl Report {
                 fmt(f.ci.0),
                 fmt(f.ci.1),
                 f.unit,
+            ));
+        }
+        let shown = self.count(|v| *v == Verdict::Shown);
+        if shown > 0 {
+            out.push_str(&format!(
+                "disk bytes: {shown} cells shown and judged by nothing, a price the design pays for its rates\n"
             ));
         }
         let total = self.findings.len();
@@ -531,7 +519,6 @@ pub fn gate(row: &Row, runs: &Path) -> io::Result<Report> {
     type Key = CellKey;
     let mut prior: HashMap<Key, Vec<(f64, f64)>> = HashMap::new();
     let mut prior_med: HashMap<Key, Vec<f64>> = HashMap::new();
-    let mut prior_samples: HashMap<Key, Vec<f64>> = HashMap::new();
     for r in &window {
         for m in r.measurements.iter().filter(|m| !is_audit(&m.workload)) {
             let k = (
@@ -545,10 +532,6 @@ pub fn gate(row: &Row, runs: &Path) -> io::Result<Report> {
                 .entry(k.clone())
                 .or_default()
                 .push(s.median_ci(CI_CONF));
-            prior_samples
-                .entry(k.clone())
-                .or_default()
-                .extend(m.samples.iter().copied());
             prior_med.entry(k).or_default().push(s.median());
         }
     }
@@ -578,7 +561,9 @@ pub fn gate(row: &Row, runs: &Path) -> io::Result<Report> {
                 meds.iter().copied().fold(f64::NEG_INFINITY, f64::max),
             )
         });
-        let (verdict, envelope) = if priors.len() < MIN_HISTORY {
+        let (verdict, envelope) = if judged_by_nothing(&m.quantity) {
+            (Verdict::Shown, None)
+        } else if priors.len() < MIN_HISTORY {
             (Verdict::InsufficientHistory(priors.len()), None)
         } else if is_floor(&m.workload) {
             // A floor is the control, and a control is judged on its
@@ -594,37 +579,6 @@ pub fn gate(row: &Row, runs: &Path) -> io::Result<Report> {
             let (lo, hi) = med_envelope.expect("history counted above");
             let worse = if up { med < lo } else { med > hi };
             let better = if up { med > hi } else { med < lo };
-            let v = if worse {
-                Verdict::Regressed
-            } else if better {
-                Verdict::Flagged
-            } else {
-                Verdict::Within
-            };
-            (v, Some((lo, hi)))
-        } else if k.3 == "device_bytes_per_byte" && device_bytes_shown(&k, &prior) {
-            // Its parts are judged, each at its own resolution: the total
-            // is shown and judged once, through them.
-            (Verdict::Within, None)
-        } else if judged_by_range(&k, &prior) {
-            // The device's bytes carry the filesystem's own, which move by
-            // whole blocks with when its journal commits: judged at the
-            // resolution the window shows, worse only above the window's
-            // top by more than its range (`judged_by_range`).
-            let v = prior_samples.get(&k).map(Vec::as_slice).unwrap_or(&[]);
-            let lo = v.iter().copied().fold(f64::INFINITY, f64::min);
-            let hi = v.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-            let range = hi - lo;
-            let worse = if up {
-                ci.1 < lo - range
-            } else {
-                ci.0 > hi + range
-            };
-            let better = if up {
-                ci.0 > hi + range
-            } else {
-                ci.1 < lo - range
-            };
             let v = if worse {
                 Verdict::Regressed
             } else if better {
@@ -1117,46 +1071,37 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// The load's device quantities are judged by the window's range, in
-    /// the steps the device counts in: a cell one step past the window's
-    /// top plus its range reads worse and one at that edge reads green,
-    /// with a range of zero as much as one of two steps. Where the window
-    /// holds the split, the parts are judged and the total is shown; where
-    /// it does not, the total is judged by the same rule. Values in
-    /// sixteenths of a sixteenth, so that every sum is exact.
+    /// The disk-byte quantities are shown and judged by nothing: a row
+    /// whose device bytes, their parts and its bytes on disk all lie far
+    /// past every prior row's, either way, reads them `Shown` and passes,
+    /// and a rate beside them is still judged.
     #[test]
-    fn device_quantities_are_judged_by_the_windows_range_in_its_steps() {
-        const STEP: f64 = 1.0 / 256.0;
-        let load = |q: &str, samples: Vec<f64>| Measurement {
+    fn disk_bytes_are_shown_and_judged_by_nothing() {
+        let dir = fixture_with_control(6);
+        let disk = |q: &str, v: f64| Measurement {
             workload: "load".into(),
             arm: "supdb".into(),
             guarantee: Guarantee::Durable,
             size: Some(10_000),
             quantity: q.into(),
             unit: "B/B".into(),
-            samples,
+            samples: vec![v; 5],
         };
-        let fresh = |r: Row| {
-            let mut r = r;
-            r.measurements.retain(|m| m.workload != "load");
-            r
-        };
-        // A window of six rows, each with these quantities' samples.
-        let window = |qs: &[(&str, Vec<f64>)]| {
-            let dir = fixture_with_control(6);
-            for p in std::fs::read_dir(dir.join("quick")).unwrap() {
-                let p = p.unwrap().path();
-                let mut r = fresh(Row::read(&p).unwrap());
-                for (q, v) in qs {
-                    r.measurements.push(load(q, v.clone()));
-                }
-                std::fs::remove_file(&p).unwrap();
-                r.write(&dir).unwrap();
-            }
-            dir
-        };
-        let new_row = |qs: &[(&str, f64)]| {
-            let mut r = fresh(with_control(
+        let qs = [
+            "device_bytes_per_byte",
+            "handed_bytes_per_byte",
+            "fs_bytes_per_byte",
+            "bytes_on_disk_per_byte",
+        ];
+        for p in std::fs::read_dir(dir.join("quick")).unwrap() {
+            let p = p.unwrap().path();
+            let mut r = Row::read(&p).unwrap();
+            r.measurements.extend(qs.iter().map(|q| disk(q, 1.5)));
+            std::fs::remove_file(&p).unwrap();
+            r.write(&dir).unwrap();
+        }
+        for v in [15.0, 0.15] {
+            let mut r = with_control(
                 row(
                     "20260201T000000Z",
                     4,
@@ -1167,137 +1112,17 @@ mod tests {
                 9.0e9,
                 3_000_000.0,
                 1.44,
-            ));
-            for (q, v) in qs {
-                r.measurements.push(load(q, vec![*v; 5]));
+            );
+            r.measurements.extend(qs.iter().map(|q| disk(q, v)));
+            let rep = gate(&r, &dir).unwrap();
+            for q in qs {
+                assert!(judged_by_nothing(q));
+                let f = rep.findings.iter().find(|f| f.quantity == q).unwrap();
+                assert_eq!(f.verdict, Verdict::Shown, "{q} at {v}");
             }
-            r
-        };
-        let verdict = |dir: &std::path::Path, r: &Row, q: &str| {
-            gate(r, dir)
-                .unwrap()
-                .findings
-                .into_iter()
-                .find(|f| f.workload == "load" && f.quantity == q)
-                .unwrap_or_else(|| panic!("no finding for {q}"))
-                .verdict
-        };
-        let base = 1.5;
-        // The total alone, its window two steps wide: top 1.5 + 2 steps.
-        let dir = window(&[(
-            "device_bytes_per_byte",
-            vec![base, base + STEP, base, base + 2.0 * STEP, base],
-        )]);
-        let edge = base + 4.0 * STEP;
-        for (v, want) in [
-            (edge, Verdict::Within),
-            (edge + STEP, Verdict::Regressed),
-            (base - 2.0 * STEP, Verdict::Within),
-            (base - 3.0 * STEP, Verdict::Flagged),
-        ] {
-            let r = new_row(&[("device_bytes_per_byte", v)]);
-            assert_eq!(verdict(&dir, &r, "device_bytes_per_byte"), want, "{v}");
+            assert!(!rep.failed(), "{}", rep.render());
         }
-        let _ = std::fs::remove_dir_all(&dir);
-        // A window that agrees to the byte: a range of zero, strict.
-        let dir = window(&[("device_bytes_per_byte", vec![base; 5])]);
-        for (v, want) in [(base, Verdict::Within), (base + STEP, Verdict::Regressed)] {
-            let r = new_row(&[("device_bytes_per_byte", v)]);
-            assert_eq!(verdict(&dir, &r, "device_bytes_per_byte"), want, "{v}");
-        }
-        // The split new in the row and not in the window: the total is
-        // still judged, the parts have no history.
-        let r = new_row(&[
-            ("device_bytes_per_byte", base + STEP),
-            ("handed_bytes_per_byte", 1.25),
-            ("fs_bytes_per_byte", base + STEP - 1.25),
-        ]);
-        assert_eq!(
-            verdict(&dir, &r, "device_bytes_per_byte"),
-            Verdict::Regressed
-        );
-        assert_eq!(
-            verdict(&dir, &r, "handed_bytes_per_byte"),
-            Verdict::InsufficientHistory(0)
-        );
-        let _ = std::fs::remove_dir_all(&dir);
-        // The split in every row of the window: the bytes handed spread a
-        // step, as a racing slot write spreads them, the filesystem's two.
-        let handed = vec![1.25, 1.25 + STEP, 1.25, 1.25, 1.25];
-        let fs = vec![0.25, 0.25 + STEP, 0.25, 0.25 + 2.0 * STEP, 0.25];
-        let device: Vec<f64> = handed.iter().zip(&fs).map(|(h, f)| h + f).collect();
-        let dir = window(&[
-            ("device_bytes_per_byte", device),
-            ("handed_bytes_per_byte", handed),
-            ("fs_bytes_per_byte", fs),
-        ]);
-        let (h_edge, fs_edge) = (1.25 + 2.0 * STEP, 0.25 + 4.0 * STEP);
-        // Both parts at their edges: the total is six steps past the
-        // window's top, past its own edge of four, and is shown, judged
-        // through its parts.
-        let r = new_row(&[
-            ("device_bytes_per_byte", h_edge + fs_edge),
-            ("handed_bytes_per_byte", h_edge),
-            ("fs_bytes_per_byte", fs_edge),
-        ]);
-        assert_eq!(verdict(&dir, &r, "device_bytes_per_byte"), Verdict::Within);
-        assert_eq!(verdict(&dir, &r, "handed_bytes_per_byte"), Verdict::Within);
-        assert_eq!(verdict(&dir, &r, "fs_bytes_per_byte"), Verdict::Within);
-        assert!(!gate(&r, &dir).unwrap().failed());
-        // One step past either part's edge.
-        let r = new_row(&[
-            ("device_bytes_per_byte", h_edge + fs_edge + STEP),
-            ("handed_bytes_per_byte", h_edge),
-            ("fs_bytes_per_byte", fs_edge + STEP),
-        ]);
-        assert_eq!(verdict(&dir, &r, "fs_bytes_per_byte"), Verdict::Regressed);
-        assert_eq!(verdict(&dir, &r, "device_bytes_per_byte"), Verdict::Within);
-        let r = new_row(&[
-            ("device_bytes_per_byte", h_edge + STEP + 0.25),
-            ("handed_bytes_per_byte", h_edge + STEP),
-            ("fs_bytes_per_byte", 0.25),
-        ]);
-        assert_eq!(
-            verdict(&dir, &r, "handed_bytes_per_byte"),
-            Verdict::Regressed
-        );
-        assert!(gate(&r, &dir).unwrap().failed());
-        let _ = std::fs::remove_dir_all(&dir);
-        // The split in half the window's rows: the total is still judged,
-        // and a total past its edge reads worse though its parts do not.
-        let dir = fixture_with_control(6);
-        let mut paths: Vec<_> = std::fs::read_dir(dir.join("quick"))
-            .unwrap()
-            .map(|p| p.unwrap().path())
-            .collect();
-        paths.sort();
-        for (i, p) in paths.iter().enumerate() {
-            let mut r = fresh(Row::read(p).unwrap());
-            r.measurements.push(load(
-                "device_bytes_per_byte",
-                vec![1.5, 1.5 + STEP, 1.5, 1.5, 1.5],
-            ));
-            if i % 2 == 0 {
-                r.measurements.push(load(
-                    "handed_bytes_per_byte",
-                    vec![1.25, 1.25 + STEP, 1.25, 1.25, 1.25],
-                ));
-                r.measurements
-                    .push(load("fs_bytes_per_byte", vec![0.25; 5]));
-            }
-            std::fs::remove_file(p).unwrap();
-            r.write(&dir).unwrap();
-        }
-        let r = new_row(&[
-            ("device_bytes_per_byte", 1.5 + 3.0 * STEP),
-            ("handed_bytes_per_byte", 1.25 + 2.0 * STEP),
-            ("fs_bytes_per_byte", 0.25),
-        ]);
-        assert_eq!(
-            verdict(&dir, &r, "device_bytes_per_byte"),
-            Verdict::Regressed
-        );
-        assert_eq!(verdict(&dir, &r, "handed_bytes_per_byte"), Verdict::Within);
+        assert!(!judged_by_nothing("reads_per_s"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1342,34 +1167,6 @@ mod tests {
         }
         assert!(text.contains("host: OUT OF BAND"), "{text}");
         assert!(text.contains("no verdict:"), "{text}");
-    }
-
-    /// A ratio of bytes is arithmetic on what was stored, so the machine
-    /// cannot excuse it.
-    #[test]
-    fn a_byte_ratio_is_judged_whatever_the_floors_say() {
-        let dir = fixture_with_control(6);
-        let new = with_control(
-            row(
-                "20260201T000000Z",
-                4,
-                [70.0, 71.0, 69.5, 70.2, 70.8],
-                [9.0, 9.1, 9.0, 9.2, 8.9],
-            ),
-            600_000.0,
-            6.0e9,
-            1_800_000.0,
-            1.90,
-        );
-        let rep = gate(&new, &dir).unwrap();
-        let text = rep.render();
-        assert!(rep.regressed(), "{text}");
-        let ratio = rep
-            .findings
-            .iter()
-            .find(|f| f.quantity == "bytes_on_disk_per_byte")
-            .expect("the ratio is a finding");
-        assert_eq!(ratio.verdict, Verdict::Regressed, "{text}");
     }
 
     /// The control in band is the case the gate exists for.

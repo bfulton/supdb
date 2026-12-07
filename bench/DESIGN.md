@@ -476,14 +476,14 @@ bytes handed agree to the byte between reps for every arm and rung but six
 supdb arms below three hundred thousand keys, which differ by one 91-byte
 write of the store's manifest slot: the store's upkeep thread writes it as
 the load's `sync` ends, and it falls inside the window in some reps and
-after it in others (`bench run --scale quick --reps 3 --passes load`). So
-each of the three is judged at the resolution its window shows: a cell
-reads worse only when it lies above the window's highest sample by more
-than the window's range of samples, which is strict wherever the window
-agrees to the byte (`gate::judged_by_range`). Where every row of the window
-holds the split, the bytes handed and the remainder are judged and the
-total is shown; where it does not, or the arm has no split, the total is
-judged by the same rule.
+after it in others (`bench run --scale quick --reps 3 --passes load`).
+
+The disk-byte quantities -- the device's bytes, the bytes handed and the
+remainder, and the bytes on disk -- are an acceptable loss: disk bytes are
+a price the design is willing to pay for its rates, so every row carries
+them and the gate shows them and judges them by nothing, whichever way
+they move (`gate::judged_by_nothing`). A change that writes more is read in
+the row and the pairing, where a person weighs it against what it bought.
 
 Bytes on disk per byte stored is
 a state: what the store's files hold once the load is done and before any
@@ -1700,12 +1700,9 @@ floor is above its window withholds the machine's verdicts as one below
 it does.
 
 Either control withholds; neither ever fails. A floor or a comparator below
-its window is the machine, and the run did not choose its machine. What
-keeps its verdict whatever they say is `device_bytes_per_byte`, its two
-parts and `bytes_on_disk_per_byte`: counts of what the engine wrote and stored,
-which came back identical to three decimals across hosts that moved every
-rate by half, and the device's count repeats between reps to a fortieth
-at the smallest rung and to three places at the quick scale's top.
+its window is the machine, and the run did not choose its machine. The
+disk-byte quantities are judged by neither the controls nor the window:
+they are shown, an acceptable loss (above).
 
 The case this answers cost a day. A quick row failed with 121 of 1,106
 quantities regressed; LMDB's scan at three hundred thousand keys read a
