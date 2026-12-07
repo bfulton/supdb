@@ -164,6 +164,53 @@ unsafe fn meta<'a>(base: usize) -> &'a mut Meta {
     unsafe { &mut *(base as *mut Meta) }
 }
 
+/// The bits `lo..hi` of a bitmap, word by word: each word's mask of the
+/// range, and the word's index.
+#[inline]
+fn masks(lo: usize, hi: usize) -> impl Iterator<Item = (usize, u64)> {
+    (lo / 64..hi.div_ceil(64)).map(move |w| {
+        let a = lo.max(w * 64) - w * 64;
+        let b = hi.min(w * 64 + 64) - w * 64;
+        let m = if b - a == 64 {
+            u64::MAX
+        } else {
+            ((1u64 << (b - a)) - 1) << a
+        };
+        (w, m)
+    })
+}
+
+/// How many of the bits `lo..hi` are set.
+#[inline]
+fn count_range(words: &[u64], lo: usize, hi: usize) -> usize {
+    masks(lo, hi)
+        .map(|(w, m)| (words[w] & m).count_ones() as usize)
+        .sum()
+}
+
+/// The bits `lo..hi` cleared; how many were set.
+#[inline]
+fn clear_range(words: &mut [u64], lo: usize, hi: usize) -> usize {
+    let mut n = 0;
+    for (w, m) in masks(lo, hi) {
+        n += (words[w] & m).count_ones() as usize;
+        words[w] &= !m;
+    }
+    n
+}
+
+/// The bits `lo..hi` set; how many were set before.
+#[inline]
+fn set_range(words: &mut [u64], lo: usize, hi: usize) -> usize {
+    let mut n = 0;
+    for (w, m) in masks(lo, hi) {
+        n += (words[w] & m).count_ones() as usize;
+        words[w] |= m;
+    }
+    n
+}
+
+#[cfg(test)]
 #[inline]
 fn bit(words: &[u64], k: usize) -> bool {
     words[k / 64] & (1 << (k % 64)) != 0
@@ -187,7 +234,7 @@ impl Runs {
         let m = unsafe { meta(base) };
         m.free_len[start] = len as u16;
         m.free_head[start + len - 1] = start as u16 + 1;
-        let any_dirty = (start..start + len).any(|k| bit(&m.dirty, k));
+        let any_dirty = count_range(&m.dirty, start, start + len) > 0;
         let run = (len as u32, base, start as u32);
         if any_dirty {
             self.dirty.insert(run);
@@ -246,13 +293,7 @@ impl Runs {
         }
         // SAFETY: a chunk this heap mapped.
         let m = unsafe { meta(base) };
-        let mut cleaned = 0;
-        for k in start..start + n {
-            if bit(&m.dirty, k) {
-                m.dirty[k / 64] &= !(1 << (k % 64));
-                cleaned += 1;
-            }
-        }
+        let cleaned = clear_range(&mut m.dirty, start, start + n);
         m.free_granules -= n as u32;
         self.dirty_granules -= cleaned;
         self.used_granules += n;
@@ -268,10 +309,8 @@ impl Runs {
         // SAFETY: a chunk this heap mapped, the run's.
         let m = unsafe { meta(base) };
         debug_assert!(start >= META && start + n <= GRANULES);
-        for k in start..start + n {
-            debug_assert!(!bit(&m.dirty, k), "a free granule freed again");
-            m.dirty[k / 64] |= 1 << (k % 64);
-        }
+        let was = set_range(&mut m.dirty, start, start + n);
+        debug_assert_eq!(was, 0, "a free granule freed again");
         m.free_granules += n as u32;
         let (prev_head, next_len) = (
             if start > META {
@@ -323,13 +362,7 @@ impl Runs {
         }
         // SAFETY: as above.
         let m = unsafe { meta(base) };
-        let mut cleaned = 0;
-        for k in next..next + more {
-            if bit(&m.dirty, k) {
-                m.dirty[k / 64] &= !(1 << (k % 64));
-                cleaned += 1;
-            }
-        }
+        let cleaned = clear_range(&mut m.dirty, next, next + more);
         m.free_granules -= more as u32;
         self.dirty_granules -= cleaned;
         self.used_granules += more;
@@ -356,13 +389,8 @@ impl Runs {
             let mut q = lo;
             while q < hi {
                 let s = q;
-                while q < hi && (q * per..(q + 1) * per).any(|k| bit(&m.dirty, k)) {
-                    for k in q * per..(q + 1) * per {
-                        if bit(&m.dirty, k) {
-                            m.dirty[k / 64] &= !(1 << (k % 64));
-                            given += 1;
-                        }
-                    }
+                while q < hi && count_range(&m.dirty, q * per, (q + 1) * per) > 0 {
+                    given += clear_range(&mut m.dirty, q * per, (q + 1) * per);
                     q += 1;
                 }
                 if q > s {
@@ -375,7 +403,7 @@ impl Runs {
                     q += 1;
                 }
             }
-            let still = (start..start + len).any(|k| bit(&m.dirty, k));
+            let still = count_range(&m.dirty, start, start + len) > 0;
             let run = (len as u32, base, start as u32);
             if still {
                 self.dirty.insert(run);
@@ -391,7 +419,7 @@ impl Runs {
             let m = unsafe { meta(base) };
             let empty = m.free_granules as usize == GRANULES - META;
             if empty && (!keep_one || self.chunks.len() > 1) {
-                let left = (META..GRANULES).filter(|&k| bit(&m.dirty, k)).count();
+                let left = count_range(&m.dirty, META, GRANULES);
                 self.dirty_granules -= left;
                 given += left;
                 self.unput(base, META, GRANULES - META);
