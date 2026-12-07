@@ -27033,6 +27033,10 @@ struct Shared {
     /// Whether the store shares its live table on demand
     /// (`Options::shares`), resolved at the open.
     shares: bool,
+    /// Whether a seal's ordered index carries its piece's facts
+    /// (`KeyCheck::AtFirstRead`), read by the seal's job from the state
+    /// it already holds rather than captured beside it.
+    index_facts: bool,
     /// What a scan the block cache did not serve asks of the store
     /// (`merge_asks_of`), resolved at the open, so that a reader made at
     /// every seal copies a byte rather than ask the options again (`cost`).
@@ -31948,10 +31952,10 @@ impl Reader {
 
     /// A handle's two bytes with the cipher's bit, where its store is
     /// under one: at each constructor's end.
-    fn paged_bits(self) -> Reader {
+    fn paged_bits(mut self) -> Reader {
         let bits = self.shared.attn_bits.load(AtomicOrdering::Relaxed);
         if bits != 0 {
-            self.attn.set(self.attn.get() | bits);
+            *self.attn.get_mut() |= bits;
             self.attn_open.set(self.attn_open.get() | bits);
         }
         self
@@ -44669,6 +44673,7 @@ impl Db {
             writer_pin: AtomicUsize::new(usize::MAX),
             share_idle: Default::default(),
             shares: opts.shares(),
+            index_facts: opts.key_check == KeyCheck::AtFirstRead,
             merge_asks: merge_asks_of(&opts),
             share_counts: Default::default(),
             share_populated: AtomicU64::new(0),
@@ -46145,6 +46150,7 @@ impl Db {
             writer_pin: AtomicUsize::new(usize::MAX),
             share_idle: Default::default(),
             shares: opts.shares(),
+            index_facts: opts.key_check == KeyCheck::AtFirstRead,
             merge_asks: merge_asks_of(&opts),
             share_counts: Default::default(),
             share_populated: AtomicU64::new(0),
@@ -49070,7 +49076,6 @@ impl Db {
         // The finish: the trailer composed and written, the Bloom and the
         // ordered index with it, from the table where the writer kept no
         // key copies and from its own copies otherwise, on the seal thread.
-        let index_facts = self.opts.key_check == KeyCheck::AtFirstRead;
         let finish = {
             let shared = shared.clone();
             move |w: PieceWriter, keys: &MemTable| {
@@ -49088,7 +49093,7 @@ impl Db {
                         .map_err(|e| err(&format!("direct finish: {e}")))?;
                     (seg, ord, fact)
                 };
-                let ord = if index_facts {
+                let ord = if shared.index_facts {
                     ord_with_facts(ord, fact.as_ref())
                 } else {
                     ord
@@ -49788,7 +49793,6 @@ impl Db {
         let sync_every = self.opts.seal_sync_every;
         let inline_max = self.opts.inline_bytes;
         let ord_durable = self.opts.ord_durable;
-        let index_facts = self.opts.key_check == KeyCheck::AtFirstRead;
         let end_seq = self.wal.seq;
         let limit = self.partition_limit();
         let mem = table.clone();
@@ -50164,7 +50168,7 @@ impl Db {
                                 .map_err(|e| err(&format!("seal finish: {e}")))?;
                         }
                     }
-                    if index_facts {
+                    if shared.index_facts {
                         ord = ord_with_facts(ord, fact.as_ref());
                     }
                     debug_assert!(
@@ -51703,6 +51707,8 @@ impl Reader {
     /// are taken, and the seal publishes nothing.
     fn seal_reader(&self) -> Option<Reader> {
         let slot = self.shared.readers.claim_engine()?;
+        // The bits `paged_bits` gives a handle, made in place.
+        let bits = self.shared.attn_bits.load(AtomicOrdering::Relaxed);
         Some(
             Reader {
                 shared: self.shared.clone(),
@@ -51726,8 +51732,8 @@ impl Reader {
                 ord_declined: std::cell::Cell::new(0),
                 zmemo: self.opts.handle_memo(),
                 zwin: std::cell::Cell::new(ZWindow::closed()),
-                attn_open: std::cell::Cell::new(0),
-                attn: std::cell::Cell::new(0),
+                attn_open: std::cell::Cell::new(bits),
+                attn: std::cell::Cell::new(bits),
                 slot: Some(slot),
                 pin_slot: None,
                 depth: std::cell::Cell::new(0),
@@ -51749,7 +51755,6 @@ impl Reader {
                 shared_local: std::cell::RefCell::new(TableLocal::default()),
                 wrote_shared: std::cell::Cell::new(false),
             }
-            .paged_bits()
             .tallied(),
         )
     }
@@ -60870,7 +60875,9 @@ impl Maint {
             self.idle_plan();
             self.shape_if_read(false);
             self.z_step();
-            self.key_check_step(KEY_CHECK_STEP);
+            if self.shared.attn_bits.load(AtomicOrdering::Acquire) & ATTN_LAZY != 0 {
+                self.key_check_step(KEY_CHECK_STEP);
+            }
             self.one_look(false);
             self.short_look();
             self.sweep_spares();
@@ -60951,7 +60958,9 @@ impl Maint {
                 // Every piece the open left to the reads verified, and the
                 // segments returned to the plain mapping
                 // (`KeyCheck::AtFirstRead`), while a turn makes progress.
-                while self.key_check_step(KEY_CHECK_STEP) {}
+                while self.shared.attn_bits.load(AtomicOrdering::Acquire) & ATTN_LAZY != 0
+                    && self.key_check_step(KEY_CHECK_STEP)
+                {}
                 z_finish_wait(&self.shared);
                 self.z_rewarm_join();
                 self.z_join_asks();
@@ -63667,10 +63676,9 @@ impl Maint {
     /// stays on its checks, which answer the damage. Once none is left,
     /// the store's handles drop `ATTN_LAZY` (`Reader::lazy_end`). Whether
     /// the turn verified or returned anything.
+    #[cold]
+    #[inline(never)]
     fn key_check_step(&mut self, budget: std::time::Duration) -> bool {
-        if self.shared.attn_bits.load(AtomicOrdering::Acquire) & ATTN_LAZY == 0 {
-            return false;
-        }
         let ahead = self.shared.raw_ahead.load(AtomicOrdering::Relaxed);
         let until = std::time::Instant::now() + budget;
         let mut verified = 0u64;
