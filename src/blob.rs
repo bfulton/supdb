@@ -1419,6 +1419,12 @@ impl<B: Bytes> Blob<B> {
         self.key_checks.as_deref().and_then(|c| c.failed())
     }
 
+    /// Whether this reader has pieces of its key section left to verify as
+    /// reads first touch them (`BlobOptions::verify_index_lazily`).
+    pub fn key_checks_pending(&self) -> bool {
+        self.pending_checks().is_some()
+    }
+
     /// The key section's pieces this reader has verified at reads' first
     /// touches, and how many it has: both zero where the open verified it.
     pub fn key_pieces_checked(&self) -> (u64, u64) {

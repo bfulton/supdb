@@ -1487,30 +1487,6 @@ pub enum KeyCheck {
     Never,
 }
 
-impl KeyCheck {
-    /// How a merge's output is opened at its landing: verified, at the open
-    /// or as it is read where the store reads so, whatever the store does
-    /// at its own open, since the output is a file no open of this store's
-    /// has read.
-    fn landed(self) -> KeyCheck {
-        match self {
-            KeyCheck::AtFirstRead => KeyCheck::AtFirstRead,
-            KeyCheck::AtOpen | KeyCheck::Never => KeyCheck::AtOpen,
-        }
-    }
-
-    /// How a segment promoted by a link is opened under its new name: the
-    /// same file, whose open under the old name verified it where the store
-    /// verifies at its open, so not again; and as it is read where that
-    /// open left its pieces to its reads.
-    fn linked(self) -> KeyCheck {
-        match self {
-            KeyCheck::AtFirstRead => KeyCheck::AtFirstRead,
-            KeyCheck::AtOpen | KeyCheck::Never => KeyCheck::Never,
-        }
-    }
-}
-
 #[derive(Clone)]
 pub struct Options {
     /// When a commit is made durable (`SyncPolicy`): `Always`, the default,
@@ -62519,8 +62495,14 @@ impl Maint {
                 self.opts.read_advice != ReadAdvice::Normal,
                 self.opts.segment.checksums,
                 // Read as the old name's reader read it: checked as it is
-                // read where that reader's pieces were (`AtFirstRead`).
-                self.opts.key_check.linked(),
+                // read where that reader had pieces left to its reads, an
+                // open's under `AtFirstRead`, and unchecked where it had
+                // none, the open having verified it or its writer handed it.
+                if segs[si].blob.0.key_checks_pending() {
+                    KeyCheck::AtFirstRead
+                } else {
+                    KeyCheck::Never
+                },
             )?;
             // What the old name's open found of its records goes with the
             // file: a partition the open found holding a record with no
@@ -68498,7 +68480,15 @@ impl Maint {
                 self.advice_random(),
                 self.opts.read_advice != ReadAdvice::Normal,
                 self.opts.segment.checksums,
-                self.opts.key_check.landed(),
+                // Verified whole at its landing, whatever the store does at
+                // its own open: a file no open of this store's has read, and
+                // the landing is the segment work's, off every read's path.
+                // Left to its reads under `AtFirstRead`, the hashing moved
+                // into the passes that first read the outputs: the scan after
+                // the load at 0.53x and the point reads a tenth slower, four
+                // reps of four (`pair.sh supdb supdb-keyfirstread 3000000
+                // --reps 4`, at `7f08d09`).
+                KeyCheck::AtOpen,
             )?;
             // The key sequence of the partition this output rewrote, where
             // the merge wrote it no key that partition did not hold and it

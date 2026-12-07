@@ -201,7 +201,37 @@ checkpoint.
   at a piece's first read, where the open then reads a section's header
   alone and a read that meets a piece that fails its word answers the
   damage; or never, and its doc says what each leaves unchecked. The sparse reader rounds its
-  plans to the same pages and verifies each on first use. A store's
+  plans to the same pages and verifies each on first use. Checked at
+  first read, a mapped reader verifies a piece through a section type that
+  tests a bit a piece at each touch and hashes a piece the first time
+  (`flatindex::Checked`, `PieceChecks`); a piece that fails stays failed
+  and reads as bytes the section does not hold, and every read of the
+  store ends by asking a process-wide count of such failures, which a store
+  answers with its own segment's damage, so a damaged piece is never an
+  absent key. The fast fixed-record read and the scan's fixed walk verify
+  the spans they read before they read them, a lender of whole regions
+  verifies them first, and a form file's build verifies its source where
+  the open did not.
+- **An open reads a segment's header and nothing else of it, checked at
+  first read.** A segment's ordered index is opened, its checksum taken
+  and its top level read at the segment's first use of it (`Seg::ord`),
+  where an open that checks at the open reads every index whole; an index
+  that does not open is rebuilt in memory from the segment's keys at that
+  use and counted, as the open rebuilds one, and nothing is written from a
+  read. A level-0 piece's ordered index carries the Bloom and the
+  tombstone flags its writer composed (`piece_facts`: the Bloom's
+  signature and block count, the flags, the blocks, under a CRC of their
+  own, between the heads and the file's checksum), and an open takes them
+  from there instead of walking the piece's records for them, walking
+  only where they do not check out (`Db::level0_facts_walked`). An older
+  release finds such a file's heads short of its length, refuses it and
+  rebuilds it, so the index's magic stays. Measured on the recovered
+  store's cold open, the files dropped from the page cache, at three
+  million keys: checked at the open 225 ms and 459 MB read after the
+  ordered load, 317 ms and 474 MB after the shuffled one; checked at first
+  read 12 ms and 5.3 MB, and 57 ms and 43 MB, all but a few megabytes of
+  it the log the open replays (`bench ab --arms supdb,supdb-keyfirstread
+  --size 3000000 --passes recover --reps 1`, at `7f08d09`). A store's
   in-place-editable index carries no row. `tests/segwriter.rs` flips every
   seventh byte of a segment's key section and requires the open to fail.
 - **Write scaling** = one active memtable+WAL per shard or per writer;
