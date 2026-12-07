@@ -31329,14 +31329,14 @@ impl Reader {
         if depth > 0 {
             return Entered { r: self };
         }
-        if let Some(_) = self.pin_slot {
+        if self.pin_slot.is_some() {
             // The writer's own: pinned and held, and read as its latest,
             // with no watermark and no log bound.
             self.shared.readers.pin_at(self.own());
             let p = self.shared.state.load(AtomicOrdering::Acquire);
             self.held.store(p, AtomicOrdering::Relaxed);
         }
-        if let Some(_) = self.slot {
+        if self.slot.is_some() {
             match self.isolation.get() {
                 // The state was pinned when the snapshot was taken, and
                 // stays so. What a read through it may be lent of the
@@ -31410,7 +31410,7 @@ impl Reader {
         if depth > 0 {
             return;
         }
-        if let Some(_) = self.pin_slot {
+        if self.pin_slot.is_some() {
             self.held
                 .store(std::ptr::null_mut(), AtomicOrdering::Relaxed);
             self.shared.readers.unpin_at(self.own());
@@ -31450,12 +31450,10 @@ impl Reader {
         if census && self.attn != 0 && self.attn_open.get() & (ATTN_COUNTING | ATTN_PAGED) != 0 {
             self.leave_slow();
         }
-        if let Some(_) = self.slot {
-            if self.isolation.get() != Isolation::Snapshot {
-                self.held
-                    .store(std::ptr::null_mut(), AtomicOrdering::Relaxed);
-                self.shared.readers.unpin_at(self.own());
-            }
+        if self.slot.is_some() && self.isolation.get() != Isolation::Snapshot {
+            self.held
+                .store(std::ptr::null_mut(), AtomicOrdering::Relaxed);
+            self.shared.readers.unpin_at(self.own());
         }
     }
 
@@ -31495,12 +31493,11 @@ impl Reader {
         if self.attn & ATTN_CENSUS != 0 && self.attn_open.get() & ATTN_COUNTING != 0 {
             self.zcensus_end();
         }
-        if self.page_snap.get() {
-            if let Some(_) = self.slot {
-                if !self.shared.readers.page_is_idle_at(self.own()) {
-                    self.shared.readers.page_idle_at(self.own());
-                }
-            }
+        if self.page_snap.get()
+            && self.slot.is_some()
+            && !self.shared.readers.page_is_idle_at(self.own())
+        {
+            self.shared.readers.page_idle_at(self.own());
         }
     }
 
@@ -31630,13 +31627,11 @@ impl Reader {
                         self.paged_begin(p, snap);
                     }
                     #[cfg(debug_assertions)]
-                    if !snap {
-                        if let Some(_) = self.slot {
-                            debug_assert!(
-                                !self.shared.readers.page_is_idle_at(self.own()),
-                                "a read begins with its slot saying it holds nothing"
-                            );
-                        }
+                    if !snap && self.slot.is_some() {
+                        debug_assert!(
+                            !self.shared.readers.page_is_idle_at(self.own()),
+                            "a read begins with its slot saying it holds nothing"
+                        );
                     }
                 }
             }
@@ -31798,10 +31793,8 @@ impl Reader {
             return;
         }
         self.zmemo.track(on);
-        if !on {
-            if let Some(_) = self.zcensus_slot() {
-                self.own().zcpages.store(0, AtomicOrdering::Relaxed);
-            }
+        if !on && self.zcensus_slot().is_some() {
+            self.own().zcpages.store(0, AtomicOrdering::Relaxed);
         }
     }
 
@@ -35465,7 +35458,7 @@ impl Reader {
             if n < want || seen >= limit {
                 return Ok(seen);
             }
-            if let Some(_) = slot {
+            if slot.is_some() {
                 self.read_rest();
             }
             // The least key above the last: the last with a zero after it.
@@ -36446,7 +36439,7 @@ impl Reader {
     #[cold]
     fn rest_ahead(&self) {
         let slot = self.slot.or(self.pin_slot);
-        if let Some(_) = slot.filter(|_| !self.page_snap.get()) {
+        if slot.filter(|_| !self.page_snap.get()).is_some() {
             self.read_rest();
         }
     }
