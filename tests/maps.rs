@@ -428,3 +428,51 @@ fn a_refused_huge_block_refuses_a_handles_write() {
 fn a_refused_shared_slab_block_refuses_a_handles_write() {
     a_refused_shared_write("shared-slab", BlockSite::SlabCell);
 }
+
+/// A scan whose snapshot of the unsealed keys is refused its arena's block,
+/// mapped and then from the allocator: the scan answers the refusal, of
+/// the kernel's kind and in its words, with no snapshot made; once the
+/// refusal is spent the scan answers right, and the store reopened reads
+/// the same.
+#[test]
+fn a_scan_refused_its_snapshot_answers_the_refusal() {
+    let d = dir("snapshot");
+    let o = opts();
+    let mut db = Db::create(&d, o.clone()).unwrap();
+    puts(&mut db, 200);
+    db.commit().unwrap();
+    db.flush().unwrap();
+    let h = db.reader().unwrap();
+    // Refused from before the keys the snapshot holds are written, so no
+    // pass of the store's own made one that a scan could adopt.
+    db.refuse_blocks(BlockSite::Snapshot, 0, u64::MAX);
+    for i in 0..50 {
+        db.put(format!("late-{i:04}").as_bytes(), b"l");
+    }
+    db.commit().unwrap();
+    let mut expect = Store::new();
+    for i in 0..200 {
+        expect.insert(format!("key-{i:06}").into_bytes(), vec![b"v".to_vec()]);
+    }
+    for i in 0..50 {
+        expect.insert(format!("late-{i:04}").into_bytes(), vec![b"l".to_vec()]);
+    }
+    let e = h
+        .scan(b"", usize::MAX, kv(&mut |_, _| {}))
+        .expect_err("the refusal is the scan's answer");
+    assert!(
+        db.blocks_refused() >= 2,
+        "the premise: the mapping and the allocator's block refused"
+    );
+    assert_eq!(e.kind(), std::io::ErrorKind::OutOfMemory, "{e}");
+    assert!(e.to_string().contains("refused"), "its words: {e}");
+    db.refuse_blocks(BlockSite::Snapshot, 0, 0);
+    assert_eq!(all(&h), expect, "the scan after, right");
+    assert_eq!(all(&db), expect, "the writer's too");
+    drop(h);
+    drop(db);
+    let db = Db::open(&d, o).unwrap();
+    assert_eq!(all(&db), expect, "reopened");
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}

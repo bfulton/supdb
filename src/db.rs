@@ -30321,10 +30321,12 @@ impl SnapArena {
     /// `n` contiguous bytes, at the offset returned. Any thread. No bytes
     /// take no block, as `reserve_bytes` answers them: the offset is the
     /// tail, which the next reservation shares, and a read or a write of
-    /// no bytes there touches no block.
-    fn reserve(&self, n: usize) -> u32 {
+    /// no bytes there touches no block. A block neither the kernel nor the
+    /// allocator will give is the error (`make`): the build that asked
+    /// answers it, and no snapshot is made of it.
+    fn reserve(&self, n: usize) -> std::io::Result<u32> {
         if n == 0 {
-            return self.tail.load(AtomicOrdering::Relaxed) as u32;
+            return Ok(self.tail.load(AtomicOrdering::Relaxed) as u32);
         }
         loop {
             let off = self.tail.fetch_add(n, AtomicOrdering::Relaxed);
@@ -30344,7 +30346,7 @@ impl SnapArena {
                 // Not zeroed: a byte is read only past a write that
                 // covered it. Freed by `Drop`, or below when another
                 // thread's won.
-                let p = self.make(b, cap);
+                let p = self.make(b, cap)?;
                 if self.blocks[b]
                     .compare_exchange(
                         std::ptr::null_mut(),
@@ -30359,7 +30361,7 @@ impl SnapArena {
                     unsafe { self.unmake(b, p, cap) };
                 }
             }
-            return off as u32;
+            return Ok(off as u32);
         }
     }
 
@@ -30367,26 +30369,23 @@ impl SnapArena {
     /// kernel refuses the mapping, the allocator's, marked so (`heaped`):
     /// a snapshot is the scans' copy of the unsealed keys, and a refusal
     /// costs it a block of the heap's, never the scan. A null of the
-    /// allocator's is what every other buffer of the build meets there,
-    /// `handle_alloc_error`.
+    /// allocator's too is the error, the block left unmade.
     #[cold]
     #[inline(never)]
-    fn make(&self, b: usize, cap: usize) -> *mut u8 {
-        if self.mapped {
-            let asked = self
-                .pool
+    fn make(&self, b: usize, cap: usize) -> std::io::Result<*mut u8> {
+        let ask = |way| {
+            self.pool
                 .as_ref()
-                .map_or(Ok(()), |p| p.refusal.ask(blocks::FOR_SNAP, blocks::BY_MAP));
-            if let Ok(p) = asked.and_then(|()| blocks::alloc(cap, false, true)) {
-                return p;
+                .map_or(Ok(()), |p| p.refusal.ask(blocks::FOR_SNAP, way))
+        };
+        if self.mapped {
+            if let Ok(p) = ask(blocks::BY_MAP).and_then(|()| blocks::alloc(cap, false, true)) {
+                return Ok(p);
             }
             self.heaped.fetch_or(1 << b, AtomicOrdering::Relaxed);
         }
-        blocks::alloc(cap, false, false).unwrap_or_else(|_| {
-            std::alloc::handle_alloc_error(
-                std::alloc::Layout::from_size_align(cap, blocks::ALIGN).expect("block layout"),
-            )
-        })
+        ask(blocks::BY_HEAP)?;
+        blocks::alloc(cap, false, false)
     }
 
     /// Block `b` at `p`, `cap` bytes, given back as `make` made it.
@@ -30452,25 +30451,25 @@ impl SnapArena {
         unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), p.add(w), bytes.len()) };
     }
 
-    fn append(&self, bytes: &[u8]) -> u32 {
-        let off = self.reserve(bytes.len());
+    fn append(&self, bytes: &[u8]) -> std::io::Result<u32> {
+        let off = self.reserve(bytes.len())?;
         self.write(off, bytes);
-        off
+        Ok(off)
     }
     /// `n` contiguous bytes reserved at once: the offset of the first,
     /// and the range to write them into. For a build that appends many
     /// keys at a time, one atomic where `append` takes one a key.
     #[allow(clippy::mut_from_ref)]
-    fn reserve_bytes(&self, n: usize) -> (u32, &mut [u8]) {
+    fn reserve_bytes(&self, n: usize) -> std::io::Result<(u32, &mut [u8])> {
         if n == 0 {
-            return (self.tail.load(AtomicOrdering::Relaxed) as u32, &mut []);
+            return Ok((self.tail.load(AtomicOrdering::Relaxed) as u32, &mut []));
         }
-        let off = self.reserve(n);
+        let off = self.reserve(n)?;
         let (p, w) = self.block(off as usize, n);
         // SAFETY: as in `write`: inside the block, a range this thread
         // reserved and no reader can reach until an entry naming it is
         // published; the caller writes it before publishing any.
-        (off, unsafe { std::slice::from_raw_parts_mut(p.add(w), n) })
+        Ok((off, unsafe { std::slice::from_raw_parts_mut(p.add(w), n) }))
     }
 
     /// Published bytes at `off`; none touch no block.
@@ -30495,7 +30494,12 @@ impl SnapArena {
     /// as a count and then each chunk's memtable offset, its length and,
     /// for a value, its bytes, in one contiguous reservation. Returns
     /// where the run starts.
-    fn copy_run(&self, mem: &MemTable, e: Entry<'_>, scratch: &mut Vec<(u64, u32)>) -> u32 {
+    fn copy_run(
+        &self,
+        mem: &MemTable,
+        e: Entry<'_>,
+        scratch: &mut Vec<(u64, u32)>,
+    ) -> std::io::Result<u32> {
         scratch.clear();
         let mut at = MemTable::head(e);
         let mut bytes = 0usize;
@@ -30509,7 +30513,7 @@ impl SnapArena {
         // run once and parses plain bytes: a copy that read every word
         // through the block lookup and its bounds checks, twice a key,
         // cost 11 µs a block against 8 from the chains.
-        let off = self.reserve(8 + bytes);
+        let off = self.reserve(8 + bytes)?;
         self.write(off, &(scratch.len() as u32).to_le_bytes());
         self.write(off + 4, &(bytes as u32).to_le_bytes());
         let mut p = off + 8;
@@ -30522,7 +30526,7 @@ impl SnapArena {
                 p += len;
             }
         }
-        off
+        Ok(off)
     }
 
     /// The key of `e` and then its whole chain, laid out as `copy_run`
@@ -30785,7 +30789,8 @@ impl Snapshot {
             return None;
         }
         let arena = SnapArena::with_capacity(bytes, true, mem.block_pool());
-        let (base, buf) = arena.reserve_bytes(bytes);
+        // A block refused: no copy, and the seal writes from the chains.
+        let (base, buf) = arena.reserve_bytes(bytes).ok()?;
         let mut p = 0usize;
         let mut ents: Vec<SnapKey> = Vec::with_capacity(n);
         let mut scratch: Vec<(u64, u32)> = Vec::new();
@@ -30942,13 +30947,27 @@ impl Snapshot {
     /// as a sorted run: their keys copied into the arena, the batch
     /// sorted, merged into `fresh`, and `fresh` folded into `side` once
     /// it holds more than `SNAP_FRESH`.
-    fn file(&mut self, mem: &MemTable, slots: &[u32]) {
+    /// The keys copied in one reservation, as the lean builds copy a
+    /// table's: a block the arena cannot be given is the error, with
+    /// nothing filed.
+    fn file(&mut self, mem: &MemTable, slots: &[u32]) -> std::io::Result<()> {
         let mut batch: Vec<SnapKey> = Vec::with_capacity(slots.len());
+        let total: usize = slots
+            .iter()
+            .map(|&slot| mem.entry(slot as usize).key_len() as usize)
+            .sum();
+        let arena = self.arena.clone();
+        let (mut at, mut room) = arena.reserve_bytes(total)?;
         for &slot in slots {
             let e = mem.entry(slot as usize);
             let key = mem.key_of(e);
+            let (head, rest) = std::mem::take(&mut room).split_at_mut(key.len());
+            head.copy_from_slice(key);
+            room = rest;
+            let off = at;
+            at += key.len() as u32;
             batch.push(SnapKey {
-                off: self.arena.append(key),
+                off,
                 len: key.len() as u32,
                 mem: slot,
                 frozen: u32::MAX,
@@ -30966,6 +30985,7 @@ impl Snapshot {
             );
             self.side = self.merged(side, fresh);
         }
+        Ok(())
     }
     /// This snapshot with the live slots from where it stops up to `to`
     /// folded in: their keys and runs appended to the shared arena, that
@@ -30980,7 +31000,9 @@ impl Snapshot {
     /// over one burst of writes. Only for a run with nothing filed into
     /// it: a handle's side runs are that handle's own and are not what
     /// gets published.
-    fn extend(&self, mem: &MemTable, to: usize, runs: bool) -> Snapshot {
+    ///
+    /// A block the arena cannot be given is the error, and no snapshot.
+    fn extend(&self, mem: &MemTable, to: usize, runs: bool) -> std::io::Result<Snapshot> {
         debug_assert!(
             self.ents.iter().all(|e| e.frozen == u32::MAX),
             "an extension is of live runs; a frozen table's own is a base"
@@ -31006,7 +31028,7 @@ impl Snapshot {
         let mut recs: Vec<(u64, u64, u32)> = Vec::with_capacity(to - from);
         if lean {
             let total: usize = (from..to).map(|i| mem.entry(i).key_len() as usize).sum();
-            let (mut at, mut room) = arena.reserve_bytes(total);
+            let (mut at, mut room) = arena.reserve_bytes(total)?;
             for i in from..to {
                 let key = mem.key_of(mem.entry(i));
                 let (a, b) = key_prefix(key);
@@ -31025,12 +31047,12 @@ impl Snapshot {
                 let (a, b) = key_prefix(key);
                 recs.push((a, b, batch.len() as u32));
                 let lrun = if runs {
-                    arena.copy_run(mem, e, &mut rscratch)
+                    arena.copy_run(mem, e, &mut rscratch)?
                 } else {
                     NO_RUN
                 };
                 batch.push(SnapKey {
-                    off: arena.append(key),
+                    off: arena.append(key)?,
                     len: key.len() as u32,
                     mem: i as u32,
                     frozen: u32::MAX,
@@ -31155,11 +31177,11 @@ impl Snapshot {
                     .get(at)
                     .is_some_and(|a| a.mem == id && a.lrun != NO_RUN)
                 {
-                    out.ents[at].lrun = arena.copy_run(mem, e, &mut rscratch);
+                    out.ents[at].lrun = arena.copy_run(mem, e, &mut rscratch)?;
                 }
             }
         }
-        out
+        Ok(out)
     }
 
     fn merged(&self, a: Vec<SnapKey>, b: Vec<SnapKey>) -> Vec<SnapKey> {
@@ -35378,22 +35400,22 @@ impl Reader {
     /// `live_len` entries: the count is the caller's, taken once, since
     /// the writer may be appending while this builds, and what the
     /// snapshot covers is what the log replay must not file again.
-    fn build_snapshot(&self, live_len: usize) -> Snapshot {
+    fn build_snapshot(&self, live_len: usize) -> std::io::Result<Snapshot> {
         self.shared
             .snap_builds
             .fetch_add(1, AtomicOrdering::Relaxed);
         // The log's length before any chain is read: see `extend`.
         let log_at = self.log_end();
-        let live = self.build_over(Some((self.mem(), live_len)), None, log_at);
+        let live = self.build_over(Some((self.mem(), live_len)), None, log_at)?;
         if self.frozen().is_empty() {
-            return live;
+            return Ok(live);
         }
         let bases = self
             .frozen()
             .iter()
             .map(|fr| self.frozen_snapshot(fr))
-            .collect();
-        live.with_bases(bases)
+            .collect::<std::io::Result<_>>()?;
+        Ok(live.with_bases(bases))
     }
 
     /// The build itself, over the first `live_len` entries of a live
@@ -35404,7 +35426,7 @@ impl Reader {
         live: Option<(&MemTable, usize)>,
         frozen: Option<&MemTable>,
         log_at: usize,
-    ) -> Snapshot {
+    ) -> std::io::Result<Snapshot> {
         let live_len = live.map_or(0, |(_, n)| n);
         let n = live_len + frozen.map_or(0, |f| f.len());
         // The arena's first block sized to what the build appends: the
@@ -35450,7 +35472,7 @@ impl Reader {
         let mut ends: Vec<(usize, u32)> = Vec::with_capacity(2);
         for (t, &(m, upto)) in tables.iter().enumerate() {
             let Some(m) = m else { continue };
-            let (mut at, mut room) = snap.arena.reserve_bytes(bytes[t]);
+            let (mut at, mut room) = snap.arena.reserve_bytes(bytes[t])?;
             for i in 0..upto {
                 let e = m.entry(i);
                 let k = m.key_at(e.key_off, e.key_len());
@@ -35522,7 +35544,7 @@ impl Reader {
             snap.push_folded(e, same);
             last = Some((r.0, r.1, e.len));
         }
-        snap
+        Ok(snap)
     }
 
     /// The keys from `from` on, in key order, at most `limit` of them, each
@@ -35843,7 +35865,7 @@ impl Reader {
             self.scan_tick(2, t);
         }
         let t = self.tick_start();
-        self.refresh_snapshot(gen, use_cache, moved);
+        self.refresh_snapshot(gen, use_cache, moved)?;
         self.scan_tick(3, t);
         let cache = self.fs().scan_keys.borrow();
         let unsealed: &Snapshot = &cache.as_ref().expect("scan snapshot").1;
@@ -37094,44 +37116,49 @@ impl Reader {
     /// `have` when it is a run of the same state that stops short of
     /// `to`, and sorted from nothing when it is not. Whatever comes back
     /// is offered to the state.
+    ///
+    /// A block the arena cannot be given is the error, with nothing
+    /// published.
     fn snapshot_to(
         &self,
         to: usize,
         have: Option<std::sync::Arc<Snapshot>>,
-    ) -> std::sync::Arc<Snapshot> {
+    ) -> std::io::Result<std::sync::Arc<Snapshot>> {
         // With no run of this state to carry, the frozen table's own
         // snapshot is one -- of the frozen table and none of the live --
         // and carrying it forward merges the live keys alone, where a
         // build sorts the frozen table again with them.
         let carry = have
             .filter(|s| s.live_len <= to && s.side.is_empty() && s.fresh.is_empty())
-            .or_else(|| self.frozen_base());
+            .map(Ok)
+            .or_else(|| self.frozen_base().transpose())
+            .transpose()?;
         let snap = match carry {
-            Some(s) if s.live_len == to => return s,
+            Some(s) if s.live_len == to => return Ok(s),
             Some(s) => {
                 self.shared
                     .snap_extends
                     .fetch_add(1, AtomicOrdering::Relaxed);
-                std::sync::Arc::new(s.extend(self.mem(), to, false))
+                std::sync::Arc::new(s.extend(self.mem(), to, false)?)
             }
-            None => std::sync::Arc::new(self.build_snapshot(to)),
+            None => std::sync::Arc::new(self.build_snapshot(to)?),
         };
         self.publish_snapshot(&snap);
-        snap
+        Ok(snap)
     }
 
     /// The frozen table's own snapshot (`FrozenSnaps`): the one whoever
     /// sorted the table first set on it, and otherwise sorted here, alone,
     /// by the build a scan would make, and set for whoever comes next.
-    fn frozen_snapshot(&self, fr: &MemTable) -> std::sync::Arc<Snapshot> {
+    fn frozen_snapshot(&self, fr: &MemTable) -> std::io::Result<std::sync::Arc<Snapshot>> {
         if !self.opts.share_snapshot {
             // Each its own, sorted from nothing: what those arms price.
-            return std::sync::Arc::new(self.build_over(None, Some(fr), 0));
+            return Ok(std::sync::Arc::new(self.build_over(None, Some(fr), 0)?));
         }
         if let Some(s) = fr.snaps.best() {
-            return s;
+            return Ok(s);
         }
-        let s = std::sync::Arc::new(self.build_over(None, Some(fr), 0));
+        let s = std::sync::Arc::new(self.build_over(None, Some(fr), 0)?);
         self.shared
             .frozen_sorts
             .fetch_add(1, AtomicOrdering::Relaxed);
@@ -37140,28 +37167,28 @@ impl Reader {
         } else {
             &fr.snaps.sorted
         };
-        if cell.set(s.clone()) {
+        Ok(if cell.set(s.clone()) {
             s
         } else {
             cell.get().expect("set by whoever won")
-        }
+        })
     }
 
     /// A snapshot of no live entry over the frozen tables' own, the
     /// start an extension carries forward with the live keys, where
     /// snapshots are shared: unshared, each handle builds its own from
     /// nothing, which is that arm's meaning.
-    fn frozen_base(&self) -> Option<std::sync::Arc<Snapshot>> {
+    fn frozen_base(&self) -> std::io::Result<Option<std::sync::Arc<Snapshot>>> {
         if !self.opts.share_snapshot || self.frozen().is_empty() {
-            return None;
+            return Ok(None);
         }
         let bases: Vec<std::sync::Arc<Snapshot>> = self
             .frozen()
             .iter()
             .map(|fr| self.frozen_snapshot(fr))
-            .collect();
+            .collect::<std::io::Result<_>>()?;
         let runs = bases.iter().all(|b| b.runs);
-        Some(std::sync::Arc::new(Snapshot::over_bases(bases, runs)))
+        Ok(Some(std::sync::Arc::new(Snapshot::over_bases(bases, runs))))
     }
 
     /// `s` over the frozen tables' copies with every chain, where a base
@@ -37762,8 +37789,13 @@ impl Reader {
         if moved && self.settle_pending().is_err() {
             return;
         }
-        if self.segs().first().is_some_and(|s| s.level > 0) {
-            self.refresh_snapshot_to(st.gen, true, moved, true);
+        // A snapshot the arena cannot be given a block for is none
+        // published: the handle builds its own at its scan, which answers
+        // the refusal where it meets it.
+        if self.segs().first().is_some_and(|s| s.level > 0)
+            && self.refresh_snapshot_to(st.gen, true, moved, true).is_err()
+        {
+            return;
         }
         if !self.opts.commit_forms
             || !self.fs().dirty_any.get()
@@ -38053,7 +38085,7 @@ impl Reader {
     /// The scan snapshot, current: what the scan preamble held inline
     /// before a commit needed the same. `gen` is the state's, `moved`
     /// whether the log or the state has moved since this handle looked.
-    fn refresh_snapshot(&self, gen: u64, use_cache: bool, moved: bool) {
+    fn refresh_snapshot(&self, gen: u64, use_cache: bool, moved: bool) -> std::io::Result<()> {
         self.refresh_snapshot_to(gen, use_cache, moved, false)
     }
 
@@ -38096,7 +38128,16 @@ impl Reader {
     /// and every handle claimed after the mixes built its own from
     /// nothing: 70 µs of a first scan of 120, in a pass of a hundred
     /// scans that take two each.
-    fn refresh_snapshot_to(&self, gen: u64, use_cache: bool, moved: bool, current: bool) {
+    ///
+    /// A block the snapshot's arena cannot be given is the error, and the
+    /// handle keeps the snapshot it had.
+    fn refresh_snapshot_to(
+        &self,
+        gen: u64,
+        use_cache: bool,
+        moved: bool,
+        current: bool,
+    ) -> std::io::Result<()> {
         // Nothing moved, but the seal has published the frozen table's
         // snapshot with its runs since this handle built or carried one
         // without them: switch, or every scan for the rest of the seal
@@ -38105,7 +38146,7 @@ impl Reader {
             && !current
             && self.seal_snapshot_ahead(gen, self.fs().scan_keys.borrow().as_ref());
         if !moved && !current && !switch {
-            return;
+            return Ok(());
         }
         let mut cache = self.fs().scan_keys.borrow_mut();
         if current {
@@ -38113,7 +38154,7 @@ impl Reader {
                 .as_ref()
                 .is_none_or(|(g, s)| *g != gen || s.live_len < self.mem_len());
             if !short {
-                return;
+                return Ok(());
             }
         }
         // What a snapshot may lack before it is worth building again:
@@ -38155,7 +38196,7 @@ impl Reader {
                 // its own keys into it is the handle's business alone:
                 // the copy is taken here and not by every reader.
                 let snap = std::sync::Arc::make_mut(snap);
-                snap.file(self.mem(), &added[snap.filed..]);
+                snap.file(self.mem(), &added[snap.filed..])?;
                 snap.filed = added.len();
             }
         }
@@ -38199,7 +38240,7 @@ impl Reader {
                         (Some(a), _) => Some(a),
                         (None, b) => b,
                     };
-                    self.snapshot_to(live_len, base)
+                    self.snapshot_to(live_len, base)?
                 }
             };
             // The keys the snapshot has are not added keys; an adopted
@@ -38254,6 +38295,7 @@ impl Reader {
                 }
             }
         }
+        Ok(())
     }
 
     /// EXPERIMENT: the writer's commit keeps the canonical forms current.
@@ -38535,7 +38577,7 @@ impl Reader {
         if self.abandon_forms() {
             return Ok(());
         }
-        self.refresh_snapshot(gen, true, moved);
+        self.refresh_snapshot(gen, true, moved)?;
         {
             let cache = self.fs().scan_keys.borrow();
             let unsealed: &Snapshot = &cache.as_ref().expect("scan snapshot").1;
@@ -54873,7 +54915,8 @@ impl Reader {
         // what it ends with, which is the point of it -- this work is on
         // a core the reads are not using, and a handle that reads the
         // state after takes these keys instead of sorting them again.
-        let unsealed = self.snapshot_to(len, self.adopt_snapshot().filter(|s| s.live_len <= len));
+        let unsealed =
+            self.snapshot_to(len, self.adopt_snapshot().filter(|s| s.live_len <= len))?;
         let ctx = BuildCtx {
             copy_dense: true,
             ..self.build_ctx()
@@ -55091,7 +55134,9 @@ impl Reader {
             let own = match live.snaps.best() {
                 Some(have) => have,
                 None => {
-                    let own = self.own_snapshot(s, live);
+                    // None where the arena is refused a block: the freeze
+                    // carries no snapshot, and the readers build their own.
+                    let own = self.own_snapshot(s, live)?;
                     // Offered to the table, which is final now, for the
                     // seal and every reader after: with every chain, as
                     // the seal's own copy is, or as an order alone.
@@ -55115,17 +55160,18 @@ impl Reader {
 
     /// The live snapshot `s` of a table the freeze just made frozen,
     /// brought current to its end and its entries made frozen ones: the
-    /// table's own snapshot, with `s`'s bounds where nothing moved.
+    /// table's own snapshot, with `s`'s bounds where nothing moved; none
+    /// where the arena is refused a block.
     fn own_snapshot(
         &self,
         s: std::sync::Arc<Snapshot>,
         live: &MemTable,
-    ) -> std::sync::Arc<Snapshot> {
+    ) -> Option<std::sync::Arc<Snapshot>> {
         let s = if s.live_len < live.len() || s.log_at < live.log_len() {
             self.shared
                 .snap_extends
                 .fetch_add(1, AtomicOrdering::Relaxed);
-            std::sync::Arc::new(s.extend(live, live.len(), s.runs))
+            std::sync::Arc::new(s.extend(live, live.len(), s.runs).ok()?)
         } else {
             s
         };
@@ -55152,7 +55198,7 @@ impl Reader {
                 frun: e.lrun,
             });
         }
-        std::sync::Arc::new(out)
+        Some(std::sync::Arc::new(out))
     }
 }
 
@@ -70039,16 +70085,16 @@ mod snap_arena {
     #[test]
     fn no_bytes_take_no_block_and_read_as_none() {
         let a = SnapArena::default();
-        let (off, room) = a.reserve_bytes(0);
+        let (off, room) = a.reserve_bytes(0).unwrap();
         assert!(room.is_empty());
         assert_eq!(a.slice(off, 0), b"");
-        let off2 = a.append(b"");
+        let off2 = a.append(b"").unwrap();
         assert_eq!(off2, off, "no bytes move the tail nowhere");
         a.write(off2, b"");
         assert_eq!(a.slice(off2, 0), b"");
         assert_eq!(a.census(), (0, 0), "nothing written, no block allocated");
         // Real bytes after them share the offset and read back whole.
-        let off3 = a.append(b"abc");
+        let off3 = a.append(b"abc").unwrap();
         assert_eq!(off3, off);
         assert_eq!(a.slice(off3, 3), b"abc");
         assert_eq!(a.slice(off, 0), b"");
@@ -70066,7 +70112,7 @@ mod snap_arena {
             let bytes: Vec<u8> = (0..(i % 37 + 1) as u8)
                 .map(|b| b.wrapping_mul(i as u8))
                 .collect();
-            got.push((a.append(&bytes), bytes));
+            got.push((a.append(&bytes).unwrap(), bytes));
         }
         for (off, bytes) in &got {
             assert_eq!(a.slice(*off, bytes.len() as u32), &bytes[..]);
@@ -70088,7 +70134,7 @@ mod snap_arena {
                 let mut mine = Vec::new();
                 for i in 0..20_000u32 {
                     let bytes = [t, (i & 0xff) as u8, (i >> 8) as u8, 7];
-                    mine.push((a.append(&bytes), bytes));
+                    mine.push((a.append(&bytes).unwrap(), bytes));
                 }
                 mine
             }));
