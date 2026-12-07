@@ -22893,7 +22893,11 @@ fn merge_ranks<R: MergeRest>(
                 min = Some(k);
                 tied.clear();
             }
-            let at = tied.partition_point(|&(j, _)| j < w);
+            // `w` has just joined, so no entry is its: the search finds
+            // where it goes.
+            let at = tied
+                .binary_search_by_key(&w, |&(j, _)| j)
+                .unwrap_or_else(|at| at);
             tied.insert(at, (w, 0));
         }
         let Some(k) = min else {
@@ -22954,7 +22958,7 @@ impl MergeJoins {
     fn join(&mut self, i: usize) {
         debug_assert_eq!(self.waiting.last(), Some(&i));
         self.waiting.pop();
-        let at = self.live.partition_point(|&j| j < i);
+        let at = self.live.binary_search(&i).unwrap_or_else(|at| at);
         self.live.insert(at, i);
     }
 
@@ -23050,7 +23054,11 @@ fn merge_keys<R: MergeRest>(
                 min = Some(w);
                 tied.clear();
             }
-            let at = tied.partition_point(|&(j, _)| j < w);
+            // `w` has just joined, so no entry is its: the search finds
+            // where it goes.
+            let at = tied
+                .binary_search_by_key(&w, |&(j, _)| j)
+                .unwrap_or_else(|at| at);
             tied.insert(at, (w, 0));
         }
         let Some(m) = min else {

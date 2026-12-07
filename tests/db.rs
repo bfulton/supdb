@@ -17391,6 +17391,53 @@ fn a_handle_whose_tables_pass_the_cache_budget_scans_without_them() {
     }
 }
 
+/// The budget a handle's tables are held to is met exactly: a handle
+/// whose tables, beside the writer's, come to the budget makes them, and
+/// one a byte over keeps none (`Reader::tables_refused`), under a budget
+/// given and under the store's own (`Options::scan_cache_auto_bytes`).
+/// The writer's tables over every partition, and a handle's the same
+/// bytes, are held to that at the fixture.
+#[test]
+fn a_handles_tables_are_held_to_the_cache_budget_to_the_byte() {
+    let total = |name: &str| -> u64 {
+        let (db, m, _) = partitions_under_a_piece(name, common::options());
+        m.check(&db, name);
+        let (w, _) = db.tables_held();
+        let r = db.reader().unwrap();
+        m.check(&r, name);
+        let (both, refused) = db.tables_held();
+        assert_eq!(refused, 0, "{name}: no budget binds");
+        assert_eq!(
+            both,
+            2 * w,
+            "{name}: the handle's tables are the writer's bytes"
+        );
+        both
+    };
+    let both = total("tables-byte-free") as usize;
+    for (name, given, auto, refused) in [
+        ("tables-byte-at", both, 0, false),
+        ("tables-byte-over", both - 1, 0, true),
+        ("tables-byte-auto-at", 0, both, false),
+        ("tables-byte-auto-over", 0, both - 1, true),
+    ] {
+        let (db, m, _) = partitions_under_a_piece(
+            name,
+            Options {
+                scan_cache_bytes: given,
+                scan_cache_auto_bytes: auto,
+                ..common::options()
+            },
+        );
+        m.check(&db, name);
+        let (_, r0) = db.tables_held();
+        let r = db.reader().unwrap();
+        m.check(&r, name);
+        let (_, r1) = db.tables_held();
+        assert_eq!(r1 - r0, u64::from(refused), "{name}");
+    }
+}
+
 /// The seal, its floor among it, is held so that the three tables that
 /// stand whatever the frozen tables' bytes say fit them, each at twice its
 /// capacity (`Options::frozen_bytes`, `Reader::seal_threshold`): one store's
