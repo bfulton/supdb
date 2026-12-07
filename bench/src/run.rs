@@ -8428,6 +8428,110 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    /// An engine whose footprint grows by a known amount at each rewrite,
+    /// and by a known amount more while a snapshot is held: the cell
+    /// (`snapshot_hold`) asked of one whose answer is known, since no real
+    /// engine's growth with nothing held is.
+    struct Growing {
+        bytes: std::rc::Rc<std::cell::Cell<u64>>,
+        held: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        snapshots: bool,
+    }
+
+    /// Each record written grows a `Growing` by this, and by as much again
+    /// while a snapshot is held.
+    const GROWING_RECORD: u64 = 64;
+
+    impl Engine for Growing {
+        fn name(&self) -> &'static str {
+            "growing"
+        }
+        fn features(&self) -> engines::Features {
+            engines::Features {
+                durable_commit: true,
+                transactions: false,
+                checksums: false,
+                reopen_for_write: false,
+                read_your_writes: true,
+                ordered_scan: true,
+            }
+        }
+        fn write_batch(&mut self, items: &[(&[u8], &[u8])]) -> engines::Res<()> {
+            let held = self.held.load(std::sync::atomic::Ordering::SeqCst);
+            let each = GROWING_RECORD * if held { 2 } else { 1 };
+            self.bytes.set(self.bytes.get() + each * items.len() as u64);
+            Ok(())
+        }
+        fn get(&mut self, _: &[u8]) -> engines::Res<usize> {
+            Ok(0)
+        }
+        fn range(&mut self, _: &[u8], _: usize) -> engines::Res<usize> {
+            Ok(0)
+        }
+        fn sync(&mut self) -> engines::Res<()> {
+            Ok(())
+        }
+        fn size_bytes(&self) -> u64 {
+            self.bytes.get()
+        }
+        fn thread_reader(&self) -> engines::Res<engines::ReaderOpener> {
+            Err("no reader".into())
+        }
+        fn hold_snapshot(&mut self) -> engines::Res<Option<engines::SnapshotHold>> {
+            if !self.snapshots {
+                return Ok(None);
+            }
+            let held = self.held.clone();
+            engines::SnapshotHold::on_thread(move |holding| {
+                held.store(true, std::sync::atomic::Ordering::SeqCst);
+                holding.until_dropped();
+                held.store(false, std::sync::atomic::Ordering::SeqCst);
+                Ok(())
+            })
+            .map(Some)
+        }
+    }
+
+    /// The cell is what the held rewrite grew the store by less what the
+    /// rewrite with nothing held did: of a store that grows by a record's
+    /// size at every rewrite and by as much again under a snapshot, exactly
+    /// a record's size a record, the growth with nothing held not counted;
+    /// and an engine with no snapshot has no cell and is not rewritten.
+    #[test]
+    fn the_snapshot_cell_is_the_held_rewrites_growth_past_the_controls() {
+        let root = std::env::temp_dir().join(format!("supdb-bench-growing-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let plan = Plan::new(Scale::Quick, vec![], 30_000, 4);
+        let payload = Payload::new(plan.value_size, plan.compress, 0xE3);
+        let size = 1_000;
+        let km = plan.keymap(size);
+        let bytes = std::rc::Rc::new(std::cell::Cell::new(1 << 20));
+        let mut e = Growing {
+            bytes: bytes.clone(),
+            held: Default::default(),
+            snapshots: true,
+        };
+        let got = snapshot_hold(&mut e, "growing", &root, size, &km, &plan, &payload)
+            .unwrap()
+            .expect("a cell");
+        let stored = (KEY_SIZE + plan.value_size) as f64;
+        assert_eq!(got.disk_bpb, GROWING_RECORD as f64 / stored);
+        assert_eq!(bytes.get(), (1 << 20) + 3 * GROWING_RECORD * size);
+        let mut none = Growing {
+            bytes: bytes.clone(),
+            held: Default::default(),
+            snapshots: false,
+        };
+        let before = bytes.get();
+        assert!(
+            snapshot_hold(&mut none, "growing", &root, size, &km, &plan, &payload)
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(bytes.get(), before, "nothing rewritten");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     /// The files a store removed and holds: one held open is counted by its
     /// allocation, one only mapped by the reach of its mapping, each once
     /// however many ways it is held, and a file of another directory or one
