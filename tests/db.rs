@@ -11663,12 +11663,19 @@ fn a_flush_that_does_not_partition_merges_the_rest_in_the_background() {
     }
 }
 
-/// The keys of the owed drain's tests, in an order of their own, and
-/// the value each holds: a hundred bytes, the suite's, so the loads seal
-/// several times.
-fn owed_keys() -> (Vec<u32>, impl Fn(u32) -> Vec<u8>, impl Fn(u32) -> Vec<u8>) {
-    let key = |k: u32| format!("key-{k:06}").into_bytes();
-    let val = |k: u32| format!("v{k:06}-{}", "x".repeat(92)).into_bytes();
+/// A key of the owed drain's tests.
+fn owed_key(k: u32) -> Vec<u8> {
+    format!("key-{k:06}").into_bytes()
+}
+
+/// The value `owed_key(k)` holds: a hundred bytes, the suite's, so the
+/// loads seal several times.
+fn owed_val(k: u32) -> Vec<u8> {
+    format!("v{k:06}-{}", "x".repeat(92)).into_bytes()
+}
+
+/// The owed drain's tests' keys, in an order of their own.
+fn owed_order() -> Vec<u32> {
     let mut order: Vec<u32> = (0..4000).collect();
     let mut x = 0x9E37_79B9_7F4A_7C15u64;
     for i in (1..order.len()).rev() {
@@ -11677,7 +11684,7 @@ fn owed_keys() -> (Vec<u32>, impl Fn(u32) -> Vec<u8>, impl Fn(u32) -> Vec<u8>) {
         x ^= x << 17;
         order.swap(i, (x % (i as u64 + 1)) as usize);
     }
-    (order, key, val)
+    order
 }
 
 /// A store of the held arm's shape (`SyncPolicy::Explicit` with no
@@ -11688,7 +11695,7 @@ fn owed_keys() -> (Vec<u32>, impl Fn(u32) -> Vec<u8>, impl Fn(u32) -> Vec<u8>) {
 /// so the second flush returns only if it does not join it; one that did
 /// is ended by the watchdog.
 fn owed_store(name: &str, away: bool) -> (PathBuf, Options, Db) {
-    let (order, key, val) = owed_keys();
+    let (order, key, val) = (owed_order(), owed_key, owed_val);
     let d = dir(name);
     let o = Options {
         sync: supdb::SyncPolicy::Explicit,
@@ -11752,7 +11759,7 @@ fn owed_store(name: &str, away: bool) -> (PathBuf, Options, Db) {
 
 /// Every key, once, by a scan and by a point read of a few.
 fn owed_every_key(db: &Db, what: &str) {
-    let (order, key, val) = owed_keys();
+    let (order, key, val) = (owed_order(), owed_key, owed_val);
     for k in [0, 1234, 3999] {
         assert_eq!(read_vec(db, &key(k)), vec![val(k)], "{what}");
     }
