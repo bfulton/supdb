@@ -4184,6 +4184,7 @@ fn drop_from_cache(_dir: &Path) -> Result<(), String> {
 }
 
 /// The regular files under `dir`, its subdirectories' included.
+#[cfg(target_os = "linux")]
 fn collect_files(dir: &Path, out: &mut Vec<PathBuf>) {
     let Ok(rd) = std::fs::read_dir(dir) else {
         return;
