@@ -715,6 +715,18 @@ fn a_form_file_is_named_only_after_its_bytes_are_synced() {
     db.commit().unwrap();
     db.flush().unwrap();
     db.settle().unwrap();
+    // The builds run on a thread of their own: waited for by their count,
+    // under a bound.
+    let t = std::time::Instant::now();
+    while db.zpage_counts().builds == 0 {
+        assert!(
+            t.elapsed() < std::time::Duration::from_secs(60),
+            "premise: a form file built: {:?}",
+            db.zpage_counts()
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        db.settle().unwrap();
+    }
     s.cut_now();
     drop(db);
     let trail = s.trail();
@@ -1178,8 +1190,10 @@ fn a_failed_sync_of_a_run_beside_its_helpers_sync_is_kept_and_the_store_reopens_
     let helper = |w: &str, p: &Path| w == "fsync" && named(p, "direct-");
     let mut owed = 0;
     for (name, opts) in [
-        ("fail-run-beside-always", base()),
-        ("fail-run-beside-every", every(3)),
+        // A store of files: kept in one file, a run is an extent of the
+        // store's data file, with no file and no helper's sync of its own.
+        ("fail-run-beside-always", common::files(base())),
+        ("fail-run-beside-every", common::files(every(3))),
     ] {
         owed += every_failed_beside(name, opts, 24, Kept::Everything, run, Some(helper));
     }
