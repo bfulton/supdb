@@ -22068,7 +22068,12 @@ mod store_format {
     /// manifest names, and an engine from before it takes such a file's
     /// trailer at the block form's length, refuses it at the magic as
     /// damage and builds the form again, which a derived file is for -- a
-    /// refusal, never a misread, so nothing a release reads changed.
+    /// refusal, never a misread, so nothing a release reads changed. The
+    /// ordered index's magic moved inside version 6 on the same ground
+    /// (`ordindex::MAGIC`, "SUPDORD1" to "SUPDORD2", which binds the index
+    /// to its segment's key section): a derived file no manifest names,
+    /// which each release refuses at the other's magic and rebuilds from
+    /// its segment's keys, once.
     #[test]
     fn store_format_names_the_files_magics() {
         let version_4 = (
@@ -22084,7 +22089,7 @@ mod store_format {
             version_4.0,
             version_4.1,
             version_4.2,
-            version_4.3,
+            0x3244_524f_4450_5553u64,
             version_4.4,
             (
                 version_4.5,
