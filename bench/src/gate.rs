@@ -24,8 +24,10 @@
 //! stated once, in DESIGN.md; this is the code for it. A row that carries
 //! a kill (`Row::killed`) is not the series' whatever its cells read: its
 //! roster did not fit its bound, so the gate names every kill and fails.
+//! A cold cell the premise refused (`Row::cold_refused`) is named; one
+//! refused in every rep of an arm's rung fails the row (`every_rep_refused`).
 
-use crate::row::{Kill, Row};
+use crate::row::{ColdRefused, Kill, Row};
 use crate::stats::{Samples, CI_CONF, CI_RESAMPLES};
 use std::collections::HashMap;
 use std::io;
@@ -178,14 +180,20 @@ pub struct Report {
     pub findings: Vec<Finding>,
     /// The row's kills, a retaken rep's among them: any one fails it.
     pub killed: Vec<Kill>,
+    /// The row's refused cold cells (`Row::cold_refused`), printed.
+    pub cold_refused: Vec<ColdRefused>,
+    /// The arms and rungs whose cold cell was refused in every rep, which
+    /// fail the row (`every_rep_refused`).
+    pub cold_refused_every_rep: Vec<(String, u64)>,
 }
 
 impl Report {
     /// Whether the row fails the gate: an engine quantity worse than its
-    /// window (`regressed`), or a pass the bound killed, which no cell of
-    /// the row can answer for.
+    /// window (`regressed`), a pass the bound killed, which no cell of
+    /// the row can answer for, or a cold cell refused in every rep of an
+    /// arm's rung (`every_rep_refused`).
     pub fn failed(&self) -> bool {
-        self.regressed() || !self.killed.is_empty()
+        self.regressed() || !self.killed.is_empty() || !self.cold_refused_every_rep.is_empty()
     }
 
     /// A floor or a comparator below its window is the machine, never the
@@ -368,8 +376,48 @@ impl Report {
                 which.join("; ")
             ));
         }
+        if !self.cold_refused.is_empty() {
+            let which: Vec<String> = self
+                .cold_refused
+                .iter()
+                .map(ColdRefused::describe)
+                .collect();
+            out.push_str(&format!(
+                "cold reads refused: {} cell{} left out, the premise failed in both attempts ({})\n",
+                self.cold_refused.len(),
+                if self.cold_refused.len() == 1 { "" } else { "s" },
+                which.join("; ")
+            ));
+        }
+        for (arm, size) in &self.cold_refused_every_rep {
+            out.push_str(&format!(
+                "COLD REFUSED IN EVERY REP: {arm} at {size} keys; the store's or the churn's, \
+                 not the host's\n"
+            ));
+        }
         out
     }
+}
+
+/// The arms and rungs whose cold cell the premise refused in every rep the
+/// row ran: a refusal and no sample of the cell. Placement is the host's
+/// and an attempt's, so a refusal in some reps is the host's and is
+/// printed; one in all of them is the store's, or a churn that no longer
+/// reaches it, which an engine change can make as well as a host.
+pub fn every_rep_refused(row: &Row) -> Vec<(String, u64)> {
+    let mut out: Vec<(String, u64)> = Vec::new();
+    for r in &row.cold_refused {
+        let sampled = row.measurements.iter().any(|m| {
+            m.workload == crate::run::COLD_WORKLOAD
+                && m.arm == r.arm
+                && m.size == Some(r.size)
+                && !m.samples.is_empty()
+        });
+        if !sampled && !out.iter().any(|(a, z)| *a == r.arm && *z == r.size) {
+            out.push((r.arm.clone(), r.size));
+        }
+    }
+    out
 }
 
 /// A floor finding that says the machine is out of band: below the
@@ -551,6 +599,8 @@ pub fn gate(row: &Row, runs: &Path) -> io::Result<Report> {
         prior_rows: window.len(),
         findings,
         killed: row.killed.clone(),
+        cold_refused: row.cold_refused.clone(),
+        cold_refused_every_rep: every_rep_refused(row),
     })
 }
 
@@ -604,6 +654,7 @@ mod tests {
             scale: Scale::Quick,
             machine: machine(cpus),
             killed: vec![],
+            cold_refused: vec![],
             resumptions: vec![],
             keys: Default::default(),
             build: String::new(),
@@ -728,6 +779,7 @@ mod tests {
                 scale: Scale::Quick,
                 machine: machine(4),
                 killed: vec![],
+                cold_refused: vec![],
                 resumptions: vec![],
                 keys: Default::default(),
                 build: String::new(),
@@ -801,6 +853,7 @@ mod tests {
                 scale: Scale::Quick,
                 machine: machine(4),
                 killed: vec![],
+                cold_refused: vec![],
                 resumptions: vec![],
                 keys: Default::default(),
                 build: String::new(),
@@ -873,6 +926,87 @@ mod tests {
             assert!(rep.failed(), "the kill fails it\n{text}");
             assert!(text.ends_with(&format!("{line}\n")), "{text}");
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A cold cell refused in some reps of an arm's rung is printed and
+    /// fails nothing, the host's placement being an attempt's; refused in
+    /// every rep, which leaves the cell no sample, it fails the row by the
+    /// arm and rung, whatever the rest of the row reads.
+    #[test]
+    fn a_cold_cell_refused_in_every_rep_fails_the_row_and_in_some_does_not() {
+        let dir = fixture_with_control(6);
+        let clean = with_control(
+            row(
+                "20260201T000000Z",
+                4,
+                [100.0, 101.0, 99.5, 100.2, 100.8],
+                [5.0, 5.1, 5.0, 5.2, 4.9],
+            ),
+            1_000_000.0,
+            9.0e9,
+            3_000_000.0,
+            1.44,
+        );
+        let refused = |arm: &str, rep: usize| ColdRefused {
+            arm: arm.into(),
+            size: 10_000,
+            rep,
+            rounds: 32,
+            first_slower: 19,
+            first_cold_ns: 599.0,
+            first_unchurned_ns: 544.0,
+            slower: 22,
+            cold_ns: 657.0,
+            unchurned_ns: 866.0,
+            words: "the cell cannot say its reads were cold".into(),
+        };
+        let cold = |arm: &str, samples: Vec<f64>| Measurement {
+            workload: crate::run::COLD_WORKLOAD.into(),
+            arm: arm.into(),
+            guarantee: Guarantee::Durable,
+            size: Some(10_000),
+            quantity: "reads_per_s".into(),
+            unit: "reads/s".into(),
+            samples,
+        };
+        // Refused in rep 2 of two, read in rep 1: the host's.
+        let mut some = clean.clone();
+        some.measurements.push(cold("supdb", vec![2.0e6]));
+        some.cold_refused = vec![refused("supdb", 2)];
+        let rep = gate(&some, &dir).unwrap();
+        let text = rep.render();
+        assert!(!rep.failed(), "{text}");
+        assert!(rep.cold_refused_every_rep.is_empty(), "{text}");
+        assert!(
+            text.contains(
+                "cold reads refused: 1 cell left out, the premise failed in both attempts \
+                 (supdb at rep 2 of 10000 keys, cold slower in 19 and 22 of 32, 599 ns a get \
+                 against 544 and 657 against 866)"
+            ),
+            "{text}"
+        );
+        // Refused in both reps, no sample: the store's or the churn's.
+        let mut all = clean.clone();
+        all.cold_refused = vec![refused("supdb", 1), refused("supdb", 2)];
+        let rep = gate(&all, &dir).unwrap();
+        let text = rep.render();
+        assert!(!rep.regressed(), "no cell is worse\n{text}");
+        assert!(rep.failed(), "{text}");
+        assert_eq!(
+            rep.cold_refused_every_rep,
+            vec![("supdb".to_string(), 10_000)]
+        );
+        assert!(
+            text.ends_with(
+                "COLD REFUSED IN EVERY REP: supdb at 10000 keys; the store's or the churn's, \
+                 not the host's\n"
+            ),
+            "{text}"
+        );
+        // Another arm's sample does not answer for it.
+        all.measurements.push(cold("lmdb", vec![1.0e6, 1.1e6]));
+        assert!(gate(&all, &dir).unwrap().failed());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
