@@ -293,33 +293,6 @@ pub const LONG_PREFIX: &[u8; 48] = b"tenants/acme-corporation/regions/eu-west/or
 /// The longest key any shape makes.
 pub const KEY_MAX: usize = LONG_PREFIX.len() + 16;
 
-/// A key as a shape makes it (`KeyMap::key_into`): up to `KEY_MAX` bytes
-/// in place, read as the slice of its length.
-#[derive(Clone, Copy)]
-pub struct KeyBuf {
-    b: [u8; KEY_MAX],
-    len: usize,
-}
-
-impl Default for KeyBuf {
-    fn default() -> KeyBuf {
-        KeyBuf {
-            b: [0; KEY_MAX],
-            len: 16,
-        }
-    }
-}
-
-impl std::ops::Deref for KeyBuf {
-    type Target = [u8];
-    #[inline]
-    fn deref(&self) -> &[u8] {
-        debug_assert!(self.len <= KEY_MAX);
-        // SAFETY: every write of `len` is 16 or `KEY_MAX`, within `b`.
-        unsafe { self.b.get_unchecked(..self.len) }
-    }
-}
-
 impl KeyShape {
     pub fn parse(s: &str) -> Option<KeyShape> {
         match s {
@@ -517,35 +490,28 @@ impl KeyMap {
 
     /// The key of index `n`, into a caller-owned buffer.
     #[inline]
-    pub fn key_into(&self, n: u64, buf: &mut KeyBuf) {
-        // The sixteen-byte shapes in the loop as they were before a key
-        // had a length of its own, and the long one out of it: a key is
-        // made at every operation of every arm, the comparators' too.
-        if self.shape == KeyShape::Long {
-            return Self::long_into(n, buf);
+    pub fn key_into<const N: usize>(&self, n: u64, buf: &mut [u8; N]) {
+        debug_assert_eq!(N, self.width(), "a key buffer of the shape's width");
+        // `N` is the pass's, chosen once at its entry (`run::by_width`): at
+        // sixteen this is the code before keys had a length of their own,
+        // and the long shape is no branch of it.
+        if N == 16 {
+            let k: &mut [u8; 16] = buf.first_chunk_mut().expect("sixteen bytes");
+            match &self.ids {
+                None => db_key_into(n, k),
+                Some(ids) => id_key_into(ids.of(n), k),
+            }
+        } else {
+            let (head, tail) = buf.split_at_mut(LONG_PREFIX.len());
+            head.copy_from_slice(LONG_PREFIX);
+            db_key_into(n, tail.first_chunk_mut().expect("the long keys' digits"));
         }
-        let head: &mut [u8; 16] = buf
-            .b
-            .first_chunk_mut()
-            .expect("a key buffer holds sixteen bytes");
-        match &self.ids {
-            None => db_key_into(n, head),
-            Some(ids) => id_key_into(ids.of(n), head),
-        }
-        buf.len = 16;
     }
 
-    /// `key_into` for the long keys (`KeyShape::Long`).
-    #[inline(never)]
-    fn long_into(n: u64, buf: &mut KeyBuf) {
-        let (head, tail) = buf.b.split_at_mut(LONG_PREFIX.len());
-        head.copy_from_slice(LONG_PREFIX);
-        db_key_into(
-            n,
-            tail.first_chunk_mut()
-                .expect("a key buffer holds the long keys"),
-        );
-        buf.len = KEY_MAX;
+    /// The bytes of each key of this map's shape: the width a pass's key
+    /// buffer is made at (`run::by_width`).
+    pub fn width(&self) -> usize {
+        self.shape.key_len()
     }
 }
 
@@ -636,9 +602,8 @@ mod tests {
                 let (mut prev, mut pk) = (None, [0u8; 16]);
                 for i in from..to {
                     let id = ids.of(i);
-                    let mut kb = KeyBuf::default();
-                    km.key_into(i, &mut kb);
-                    let k: [u8; 16] = (*kb).try_into().unwrap();
+                    let mut k = [0u8; 16];
+                    km.key_into(i, &mut k);
                     assert!(k.iter().all(|b| b.is_ascii_hexdigit()), "{k:?}");
                     assert_eq!(
                         u64::from_str_radix(std::str::from_utf8(&k).unwrap(), 16),
@@ -682,10 +647,10 @@ mod tests {
             }
         }
         // The numbered shape is db_bench's, whatever the count.
-        let (mut a, mut b) = (KeyBuf::default(), [0u8; 16]);
+        let (mut a, mut b) = ([0u8; 16], [0u8; 16]);
         KeyMap::numbered().key_into(42, &mut a);
         db_key_into(42, &mut b);
-        assert_eq!(*a, b);
+        assert_eq!(a, b);
         assert_eq!(KeyShape::parse("ids"), Some(KeyShape::Ids));
         assert_eq!(KeyShape::parse("long"), Some(KeyShape::Long));
         assert_eq!(
@@ -744,16 +709,16 @@ mod tests {
     /// index, each agreeing with the next for more than sixteen bytes.
     #[test]
     fn the_long_keys_agree_past_sixteen_bytes_and_ascend() {
-        for shape in [KeyShape::Numbered, KeyShape::Ids, KeyShape::Long] {
-            let km = KeyMap::new(shape, 1_000);
-            let mut k = KeyBuf::default();
-            km.key_into(7, &mut k);
-            assert_eq!(k.len(), shape.len(), "{}", shape.name());
+        for (shape, width) in [
+            (KeyShape::Numbered, 16),
+            (KeyShape::Ids, 16),
+            (KeyShape::Long, KEY_MAX),
+        ] {
+            assert_eq!(KeyMap::new(shape, 1_000).width(), width, "{}", shape.name());
+            assert_eq!(shape.key_len(), width);
         }
         let km = KeyMap::new(KeyShape::Long, 0);
-        let (mut a, mut b) = (KeyBuf::default(), KeyBuf::default());
-        // After an ids key, so a buffer reused across shapes is whole.
-        KeyMap::new(KeyShape::Ids, 10).key_into(3, &mut a);
+        let (mut a, mut b) = ([0u8; KEY_MAX], [0u8; KEY_MAX]);
         km.key_into(41, &mut a);
         let mut digits = [0u8; 16];
         db_key_into(41, &mut digits);
@@ -762,7 +727,7 @@ mod tests {
         for n in [0u64, 9, 99, 12_345, 9_999_999] {
             km.key_into(n, &mut a);
             km.key_into(n + 1, &mut b);
-            assert!(*a < *b, "{n}");
+            assert!(a < b, "{n}");
             let agree = a.iter().zip(b.iter()).take_while(|(x, y)| x == y).count();
             assert!(agree > 16, "{n}: {agree}");
         }

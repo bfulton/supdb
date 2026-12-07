@@ -60,7 +60,7 @@ fn cold_reads_whose_churn_did_not_take_are_refused() {
     let mut e = engines::open("lmdb-nosync", &root, 1).unwrap();
     let km = plan.keymap(size);
     let mut vrng = Rng::new(0xE1);
-    let mut kb = supdb_bench::workload::KeyBuf::default();
+    let mut kb = [0u8; 16];
     let mut batch = Batch::with_capacity(1000, plan.value_size);
     for i in 0..size {
         km.key_into(i, &mut kb);
