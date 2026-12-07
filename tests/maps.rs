@@ -213,12 +213,41 @@ fn a_null_from_the_allocator_refuses_the_batch() {
 
 /// A run of ordered ingest's stream, refused its next block: the run's file
 /// is the table's log, and the record is taken back before anything names
-/// it (`MemTable::append_ordered`).
+/// it (`MemTable::append_ordered`). Values small enough to go direct, a
+/// megabyte and more of them, so the stream steps to a block of its own.
 #[test]
 fn a_refused_stream_block_refuses_a_runs_batch() {
-    let val = vec![3u8; 300 << 10];
+    let val = vec![3u8; 1 << 10];
     a_refused_batch(
         "stream",
+        opts(),
+        BlockSite::ArenaTail,
+        0,
+        &|db, d| {
+            for i in 0..10 {
+                db.append(format!("run-{i:04}").as_bytes(), b"v");
+            }
+            db.commit().unwrap();
+            assert!(run_open(d), "the premise, a run");
+        },
+        &|db| {
+            for i in 10..1210 {
+                db.append(format!("run-{i:04}").as_bytes(), &val);
+            }
+        },
+        &[b"run-0010", b"run-1209"],
+    );
+}
+
+/// A run left for values too large to go direct, refused a block as its
+/// records move into the hashed table (`Db::leave_direct`, each record's
+/// room made before it moves): the write that ended the run is refused,
+/// the run and its batch as they stood.
+#[test]
+fn a_refused_block_as_a_run_is_left_refuses_the_batch() {
+    let val = vec![3u8; 300 << 10];
+    a_refused_batch(
+        "leave",
         opts(),
         BlockSite::ArenaTail,
         0,
@@ -235,6 +264,30 @@ fn a_refused_stream_block_refuses_a_runs_batch() {
             }
         },
         &[b"run-0010", b"run-0015"],
+    );
+}
+
+/// A run left for a put, the hashed table it moves to refused its index
+/// (`Db::leave_direct`, the fresh table made before anything of the run
+/// is taken): the put is refused, the run as it stood.
+#[test]
+fn a_refused_fresh_table_as_a_run_is_left_refuses_the_batch() {
+    a_refused_batch(
+        "leave-fresh",
+        opts(),
+        BlockSite::IndexDoubling,
+        0,
+        &|db, d| {
+            for i in 0..10 {
+                db.append(format!("run-{i:04}").as_bytes(), b"v");
+            }
+            db.commit().unwrap();
+            assert!(run_open(d), "the premise, a run");
+        },
+        &|db| {
+            db.put(b"put-0000", b"p");
+        },
+        &[b"put-0000"],
     );
 }
 
@@ -387,6 +440,14 @@ fn a_refused_shared_write(tag: &str, site: BlockSite) {
         .put_if(b"third", None, b"three")
         .expect_err("a write that finds the table full for a refusal answers it");
     assert_eq!(e.kind(), std::io::ErrorKind::OutOfMemory, "{tag}: {e}");
+    // The writer's own write into the table the refusal filled answers it
+    // too, through its commit, and is not written to a table sealed in
+    // its place (`Db::write_shared_own`).
+    db.put(b"own", b"mine");
+    let e = db
+        .commit()
+        .expect_err("the writer's write answers the refusal");
+    assert_eq!(e.kind(), std::io::ErrorKind::OutOfMemory, "{tag}: {e}");
     assert_eq!(
         all(&h),
         before,
@@ -465,7 +526,10 @@ fn a_scan_refused_its_snapshot_answers_the_refusal() {
         "the premise: the mapping and the allocator's block refused"
     );
     assert_eq!(e.kind(), std::io::ErrorKind::OutOfMemory, "{e}");
-    assert!(e.to_string().contains("refused"), "its words: {e}");
+    assert!(
+        e.to_string().contains("(injected)"),
+        "the refusal's own words: {e}"
+    );
     db.refuse_blocks(BlockSite::Snapshot, 0, 0);
     assert_eq!(all(&h), expect, "the scan after, right");
     assert_eq!(all(&db), expect, "the writer's too");
