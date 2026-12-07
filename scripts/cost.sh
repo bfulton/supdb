@@ -419,9 +419,11 @@ run() { # side name
     # probe's own count: a probe that prints its line prints it as the
     # switch's, and the head's every probe prints it. A base older than
     # the switch prints none.
+    # A line a time: a probe run twice over (cost-red's step C) prints two.
     idle=$(grep '^supdb-idle ' "$W/out/$side.$name.stdout" || true)
-    if [ -n "$idle" ] && [ "$idle" != "supdb-idle off=1 sleeps=0" ]; then
-        echo "cost: $side $name ran with the store's threads let sleep ($idle): SUPDB_IDLE_SLEEP=off did not reach it"
+    slept=$(printf '%s\n' "$idle" | grep -v -x -e 'supdb-idle off=1 sleeps=0' -e '' | head -1 || true)
+    if [ -n "$slept" ]; then
+        echo "cost: $side $name ran with the store's threads let sleep ($slept): SUPDB_IDLE_SLEEP=off did not reach it"
         exit 2
     fi
     if [ "$side" = head ] && [ -z "$idle" ]; then
