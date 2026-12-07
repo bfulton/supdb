@@ -8536,6 +8536,8 @@ mod tests {
     /// allocation, one only mapped by the reach of its mapping, each once
     /// however many ways it is held, and a file of another directory or one
     /// still named not at all.
+    // `/proc` is Linux's: `held_deleted_bytes` reads zero elsewhere.
+    #[cfg(target_os = "linux")]
     #[test]
     fn a_removed_file_held_open_or_mapped_is_counted_once() {
         let root =
