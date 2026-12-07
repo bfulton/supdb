@@ -14548,8 +14548,9 @@ impl Seg {
     /// This segment's key index word for `key`, under the seed the
     /// segment carries, or FNV-1a's for a segment from before seeds: a
     /// table's word is its own (`Seed::table_hash`) and a file draws its
-    /// seed when it is written, so no word a read took is a segment's.
-    #[inline(always)]
+    /// seed when it is written, so no word a read took is a segment's. A
+    /// call of its own, as `KeyWord::of` is.
+    #[inline(never)]
     fn word(&self, key: &[u8]) -> u64 {
         self.key_hash.hash(key)
     }
