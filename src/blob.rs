@@ -1404,6 +1404,7 @@ impl<B: Bytes> Blob<B> {
 
     /// Every piece of the section verified, for a reader about to lend the
     /// section's regions whole: `Err` names the first that fails.
+    #[cfg(not(target_family = "wasm"))]
     fn ensure_key_all(&self) -> Result<()> {
         match (self.key_checks.as_deref(), self.flat_raw()) {
             (Some(chk), Some((sec, _))) => chk
