@@ -60,7 +60,11 @@ fn print(key: &[u8; 32]) -> Print {
 static PRINTS: Mutex<Vec<Print>> = Mutex::new(Vec::new());
 
 /// The caller's key: made from a seed where it is used, and wiped after.
+/// The seed is opaque to the compiler, which would otherwise fold the key
+/// into a constant of the binary's (aarch64 lays it in the text segment's
+/// literals), where the scan finds the test's own key and not the store's.
 fn caller_key(seed: u8) -> [u8; 32] {
+    let seed = std::hint::black_box(seed);
     let mut k = [0u8; 32];
     for (i, b) in k.iter_mut().enumerate() {
         *b = seed ^ (i as u8).wrapping_mul(151).wrapping_add(7);
