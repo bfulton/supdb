@@ -46859,6 +46859,14 @@ impl Db {
         if self.mem_handed.is_none() {
             return true;
         }
+        self.writes_go_handed()
+    }
+
+    /// `writes_go` once a `sync` has handed the live table: out of line,
+    /// so the question every write asks stays a load and a branch.
+    #[cold]
+    #[inline(never)]
+    fn writes_go_handed(&mut self) -> bool {
         loop {
             // A handed table not yet replaced has its seal in flight, or
             // the seal has stopped the queue before it was counted out
