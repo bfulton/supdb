@@ -376,7 +376,10 @@ run() { # side name
     # `-v` for valgrind's line that it read the binary's symbols, and
     # nothing of the program's: valgrind's own messages go to the .vg file.
     # shellcheck disable=SC2086
-    if ! TMPDIR="$t" valgrind -v --tool=callgrind --callgrind-out-file="$W/out/$side.$name.out" "$@" \
+    # Every seed the head's stores draw pinned, so that each count walks
+    # the same index (Options::hash_seed); a base from before seeds reads
+    # no such variable.
+    if ! TMPDIR="$t" SUPDB_HASH_SEED=1,2 valgrind -v --tool=callgrind --callgrind-out-file="$W/out/$side.$name.out" "$@" \
         "$BIN/$side/$bin" $args >"$W/out/$side.$name.stdout" 2>"$W/out/$side.$name.vg"; then
         echo "cost: $side $name exited non-zero; see $W/out/$side.$name.vg"
         exit 2

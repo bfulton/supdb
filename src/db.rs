@@ -1521,6 +1521,9 @@ pub struct Options {
     /// (`Options::draw_seed`). For a count that must walk the same index in
     /// two builds (`scripts/cost.sh`) and a test that holds two stores to
     /// one byte, and for nothing a store anyone can reach should run under.
+    /// `SUPDB_HASH_SEED=A,B` pins every store of the process the same way
+    /// where this is not set: the count's probes are built from one source
+    /// against two trees, and the older one has no such option.
     #[doc(hidden)]
     pub hash_seed: Option<[u64; 2]>,
     /// Whether the open verifies each segment's key section against its
@@ -4560,7 +4563,7 @@ impl Options {
     /// a table is made and where a writer's keys are about to be fixed,
     /// never on a read.
     fn draw_seed(&self) -> flatindex::Seed {
-        match self.hash_seed {
+        match self.hash_seed.or_else(env_hash_seed) {
             None => flatindex::Seed::draw(),
             Some(w) => flatindex::Seed::from_words(w),
         }
@@ -15526,6 +15529,17 @@ const PLACED_ASKS: usize = 4 * LAYERS_PIECES;
 
 /// No watermark: every chunk in a chain is visible, committed or not.
 const SEE_ALL: u64 = u64::MAX;
+
+/// `SUPDB_HASH_SEED`, two words a comma apart, read once: the pin of
+/// `Options::hash_seed` for every store of the process.
+fn env_hash_seed() -> Option<[u64; 2]> {
+    static PIN: std::sync::OnceLock<Option<[u64; 2]>> = std::sync::OnceLock::new();
+    *PIN.get_or_init(|| {
+        let v = std::env::var("SUPDB_HASH_SEED").ok()?;
+        let (a, b) = v.split_once(',')?;
+        Some([a.trim().parse().ok()?, b.trim().parse().ok()?])
+    })
+}
 
 /// A key's hash under the store's seed (`flatindex::Seed::hash`), taken
 /// once by a read for every source it reads: the live and frozen tables,
