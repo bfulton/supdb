@@ -89,7 +89,8 @@ fn a_purge_gives_the_kernel_back_the_pages_of_a_closed_stores_forms() {
         "the purge gives every dirty granule it does not leave: {freed:?} -> {purged:?}"
     );
     assert!(
-        purged.dirty <= (purged.mapped / (1 << 20)) * 4096 * 64 && purged.dirty * 100 <= freed.dirty,
+        purged.dirty <= (purged.mapped / (1 << 20)) * 4096 * 64
+            && purged.dirty * 100 <= freed.dirty,
         "what a purge leaves dirty is the edges of free runs: {purged:?}"
     );
     assert!(
