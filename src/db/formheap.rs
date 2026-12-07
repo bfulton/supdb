@@ -298,6 +298,39 @@ impl Runs {
         self.put(base, start, len);
     }
 
+    /// The run of `n` pages at `p` made `more` pages longer where it stands,
+    /// from the free run that begins where it ends, if that is long enough;
+    /// whether it was. The pages taken leave the dirty count as a take's do.
+    pub(crate) fn extend(&mut self, p: usize, n: usize, more: usize) -> bool {
+        let base = p & !(CHUNK - 1);
+        let next = (p - base) / blocks::page_size() + n;
+        if next >= chunk_pages() {
+            return false;
+        }
+        // SAFETY: a chunk this heap mapped, the run's.
+        let len = unsafe { meta(base) }.free_len[next] as usize;
+        if len < more {
+            return false;
+        }
+        self.unput(base, next, len);
+        if len > more {
+            self.put(base, next + more, len - more);
+        }
+        // SAFETY: as above.
+        let m = unsafe { meta(base) };
+        let mut cleaned = 0;
+        for k in next..next + more {
+            if bit(&m.dirty, k) {
+                m.dirty[k / 64] &= !(1 << (k % 64));
+                cleaned += 1;
+            }
+        }
+        m.free_pages -= more as u32;
+        self.dirty_pages -= cleaned;
+        self.used_pages += more;
+        true
+    }
+
     /// Every dirty page given back (`MADV_DONTNEED`), in runs of adjacent
     /// dirty pages, and every chunk with no page handed out unmapped but
     /// the last; the pages given, the unmapped chunks' included.
@@ -643,6 +676,30 @@ pub(crate) unsafe fn free(p: *mut u8, bytes: usize) {
     }
 }
 
+/// The run at `p`, given for `old` bytes, made the run for `new` bytes
+/// where it stands: its tail given back, or the free run after it taken
+/// for its growth where that is long enough; whether it was. Runs alone,
+/// both lengths past `SLAB_MAX` and within `MAX_RUN`.
+///
+/// # Safety
+/// `p` came from `alloc` for `old` bytes and is live.
+#[inline(never)]
+unsafe fn resize_in_place(p: *mut u8, old: usize, new: usize) -> bool {
+    let run = |n: usize| n > SLAB_MAX && n.next_multiple_of(blocks::page_size()) <= MAX_RUN;
+    if !run(old) || !run(new) {
+        return false;
+    }
+    let page = blocks::page_size();
+    let (from, to) = (old.div_ceil(page), new.div_ceil(page));
+    let mut r = runs();
+    if to < from {
+        r.give(p as usize + to * page, from - to);
+        true
+    } else {
+        r.extend(p as usize, from, to - from)
+    }
+}
+
 /// A buffer `alloc_pages` handed out given back.
 ///
 /// # Safety
@@ -909,6 +966,18 @@ impl<T: Copy> FormVec<T> {
         // there, as a `Vec` would report it, so the store counts a form as
         // it did and the slot's rounding is the heap's alone.
         if self.cap > 0 && slot_bytes(want) == slot_bytes(self.cap * sz) {
+            self.cap = cap;
+            return;
+        }
+        // A run made longer or shorter where it stands, as glibc's
+        // `realloc` does a chunk with free memory beside it: a fitted
+        // build's last shrink and a patch's growth copied every byte into
+        // pages faulted fresh where the old ones were beside them.
+        // SAFETY: the buffer `alloc` gave for `cap * sz` bytes, this
+        // vector's.
+        if self.cap > 0
+            && unsafe { resize_in_place(self.ptr.as_ptr() as *mut u8, self.cap * sz, want) }
+        {
             self.cap = cap;
             return;
         }
@@ -1282,7 +1351,43 @@ mod tests {
                     unsafe { std::ptr::write_bytes(p as *mut u8, fill, n * page) };
                     live.push((p, n, fill));
                 }
-                5..=8 if !live.is_empty() => {
+                8 if !live.is_empty() => {
+                    // A run made longer or shorter where it stands.
+                    let i = (next(&mut s) as usize) % live.len();
+                    let (p, n, fill) = live[i];
+                    let to = (next(&mut s) % 40 + 1) as usize;
+                    let base = p & !(CHUNK - 1);
+                    let start = (p - base) / page;
+                    if to < n {
+                        r.give(p + to * page, n - to);
+                        for k in start + to..start + n {
+                            m.used.get_mut(&base).unwrap()[k] = false;
+                            m.dirty.get_mut(&base).unwrap()[k] = true;
+                        }
+                        live[i] = (p, to, fill);
+                    } else if to > n {
+                        let used = &m.used[&base];
+                        let room = (start + n..n_pages).take_while(|&k| !used[k]).count();
+                        let grew = r.extend(p, n, to - n);
+                        assert_eq!(grew, room >= to - n, "step {step}: a run grown in place iff the free run after it is long enough");
+                        if grew {
+                            for k in start + n..start + to {
+                                m.used.get_mut(&base).unwrap()[k] = true;
+                                m.dirty.get_mut(&base).unwrap()[k] = false;
+                            }
+                            // SAFETY: the pages just added to this test's run.
+                            unsafe {
+                                std::ptr::write_bytes(
+                                    (p + n * page) as *mut u8,
+                                    fill,
+                                    (to - n) * page,
+                                )
+                            };
+                            live[i] = (p, to, fill);
+                        }
+                    }
+                }
+                5..=7 if !live.is_empty() => {
                     let i = (next(&mut s) as usize) % live.len();
                     let (p, n, fill) = live.swap_remove(i);
                     // SAFETY: a run this test holds.
