@@ -59,17 +59,27 @@ engine in the way (a durable framed append, a mapped sequential read, a
 dependent load, a fresh page). Every comparison is
 guarantee-matched, durable against durable and buffered against buffered.
 A run writes one row of raw samples; `bench figures` draws every figure
-from the committed rows, and `bench gate` fails a change whose row is worse
-than the last ten of its machine class. [`bench/DESIGN.md`](bench/DESIGN.md)
+from the committed rows, and `bench gate` fails a row whose cells fall
+clear of the last ten of its machine class, which catches large drift; a
+change is held to a tenth by `sh scripts/check.sh pair`, which runs the
+suite built at the change and at its base a process at a time. [`bench/DESIGN.md`](bench/DESIGN.md)
 is the specification.
 
 What the suite's shape reaches in each engine is said there, and a row is
-read with it: every key holds one 100-byte value, half of it compressible,
-so no row reads a key of several values or a value block; the `ycsb-*`
-mixes draw their keys from a Zipfian over the key space itself, whose hot
-keys lie together, and `ycsbs-*` from YCSB's own distributions; and in the
-`quick` and `full` rows RocksDB's cells read its memtable and at most one
-file beside it, no banked row being known to have compacted its levels.
+read with it. Every key of a row holds one 100-byte value, half of it
+compressible, but in `multi`, whose keys hold eight; a row of longer values
+(`--value-size`), whose values lie in value blocks, or of values that do not
+compress (`--compress 0`) is a series of its own, as a row of ids is
+(`--keys ids`). The `ycsb-*` mixes take YCSB's proportions and draw their
+keys from a Zipfian over the key space itself, whose hot keys lie together,
+and `ycsbs-*` from YCSB's own distributions. RocksDB's write buffers are
+sized to the store, so a loaded store from thirty thousand keys up is a
+tree of levels its `sync` waited to compact, and LMDB loads keys in order
+with `MDB_APPEND`. Each load records the p99 of a commit, and `beside`
+the tails of a read and of a commit while the store rewrites itself. A
+held-out workload of ids, one to sixteen values a key and values of 8
+bytes to 4 KiB runs in a release's row alone, so no default is chosen on
+it.
 
 What the curves show is in the figures, drawn from the committed rows into
 [`docs/figures/`](docs/figures/) and held to them by the checks; a summary
@@ -80,18 +90,21 @@ each scale, on the host class each figure names:
 
 ![Shuffled loads across the ladder, durable](docs/figures/full/latest/full-load-shuffled-ops_per_s-durable.svg)
 
-![Point reads under a memory bound](docs/figures/ooc/latest/ooc-read-reads_per_s-durable.svg)
+![Point reads against the store's ratio to its bound](docs/figures/ooc/latest/ooc-read-reads_per_s-by-ratio.svg)
 
-The bounded figure reads its rows by arm: `supdb` is the engine's defaults
-at the row's commit, `supdb-autozpages` the compact form's controller named
-on its own where it was not yet the default, and `supdb-nozpages` the raw
-form alone where it is. The default arm reads the compact form there, a
-compressed second copy of each partition that the bound nearly holds at
-these rows' values, where it holds neither the raw form nor LMDB's file;
-the rows' major faults per read say which arms leave core. The arm that
-reads as LMDB does there is `supdb-nozpages`, and what the copy costs is in
-the rows' bytes on disk per byte stored. The rest of the set, every
-workload and option, is under `docs/figures/` by scale and machine class.
+The bounded figure is drawn across rows: a point read's rate against the
+store's records over the memory bound, from the rows of one machine at one
+commit, under several bounds, one curve per arm, and the same of values
+that do not compress beside it (`ooc-read-reads_per_s-by-ratio-c0.svg`,
+where such rows are banked). `supdb` is the engine's defaults at the
+rows' commit, and `supdb-nozpages` the raw form alone: the default reads
+the compact form, a compressed second copy of each partition, which a
+bound can hold where it holds neither the raw form nor LMDB's file, and
+what the copy costs is in the rows' bytes on disk per byte stored. A
+bounded rung's read passes divide their operations by ten times its
+ratio to the bound, every arm alike. The rest of the set, every workload
+and option, is under `docs/figures/` by scale and machine class, the
+figures of ids beside the figures of numbered keys (`latest-ids/`).
 
 ### Reproducing a row
 
