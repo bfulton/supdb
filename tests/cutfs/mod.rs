@@ -35,6 +35,26 @@
 //! `taken` turns true as the cut starts, before anything is read: a call
 //! that returned while it is still false returned before the cut, and
 //! what its syncs covered is in it.
+//!
+//! # What a failed sync loses
+//!
+//! A test fails a call by a rule (`fault`), and the layer answers as Linux
+//! does since 4.13, whose page cache records a writeback error on the file
+//! (`errseq_t`) and not on the descriptor:
+//!
+//! - the pages dirty at the failure are lost: marked clean and dropped, so
+//!   a crash after it keeps the bytes a sync covered before it, unless a
+//!   later write dirties a page again and a later sync covers that;
+//! - a sync that began before the failure and is still in flight covers
+//!   what it read, as the device took it;
+//! - every other description open on the file at the failure is owed the
+//!   error, once, at its next sync, and one opened after it is owed nothing
+//!   (`errseq_sample` at the open).
+//!
+//! What it does not model: a journal's failed commit, which takes ext4 or
+//! xfs read only, and the block layer's own retries. `tests/kernel.rs`
+//! holds the layer's answer beside a kernel's, on a device that fails
+//! writes for one call's length (`scripts/kernel.sh`, by hand).
 #![allow(dead_code)]
 
 use std::cell::Cell;
