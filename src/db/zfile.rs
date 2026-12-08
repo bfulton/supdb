@@ -9963,6 +9963,16 @@ pub struct ZInject {
     /// the drops (`ZInject::skip_drops`): a drop that takes nothing, as one
     /// over pages dirty, under writeback, locked or mapped leaves its range.
     pub drop_skips: AtomicU64,
+    /// The group's limit the seal's room reads (`Options::room_top`), bytes;
+    /// 0 for the platform's reading, and with it the two below, and
+    /// `u64::MAX` for a platform that says nothing.
+    pub room_limit: AtomicU64,
+    /// The anonymous bytes of the process's other owners the room reads:
+    /// the seam reads the group's anonymous bytes as these and the store's
+    /// tables' own bytes beside them, as the platform's reading holds both.
+    pub room_others: AtomicU64,
+    /// The kernel's charge the room reads.
+    pub room_kernel: AtomicU64,
 }
 
 impl Default for ZInject {
@@ -9981,6 +9991,9 @@ impl Default for ZInject {
             late_ask_ms: AtomicU64::new(0),
             convert_price_ns: AtomicU64::new(0),
             drop_skips: AtomicU64::new(0),
+            room_limit: AtomicU64::new(0),
+            room_others: AtomicU64::new(0),
+            room_kernel: AtomicU64::new(0),
         }
     }
 }
@@ -10009,6 +10022,35 @@ impl ZInject {
 
     pub fn set_slack(&self, bytes: u64) {
         self.slack.store(bytes, Ordering::Release);
+    }
+
+    /// The seal's room read as a group limited at `limit` bytes, the
+    /// process's other owners at `others` anonymous bytes beside the
+    /// store's tables, and the kernel's charge at `kernel`.
+    pub fn set_room(&self, limit: u64, others: u64, kernel: u64) {
+        self.room_others.store(others, Ordering::Release);
+        self.room_kernel.store(kernel, Ordering::Release);
+        self.room_limit.store(limit, Ordering::Release);
+    }
+
+    /// The seal's room read as a platform that says nothing of a limit.
+    pub fn set_room_unread(&self) {
+        self.room_limit.store(u64::MAX, Ordering::Release);
+    }
+
+    /// The room's reading as set, `None` for the platform's: the limit,
+    /// the other owners' anonymous bytes and the kernel's charge, or
+    /// nothing read.
+    pub(crate) fn room(&self) -> Option<Option<(u64, u64, u64)>> {
+        match self.room_limit.load(Ordering::Acquire) {
+            0 => None,
+            u64::MAX => Some(None),
+            limit => Some(Some((
+                limit,
+                self.room_others.load(Ordering::Acquire),
+                self.room_kernel.load(Ordering::Acquire),
+            ))),
+        }
     }
 
     /// The next `drops` drops a build asks of its own output, where it
@@ -10637,10 +10679,13 @@ fn budget_from(read: &dyn Fn(&Path) -> Option<String>) -> Option<Budget> {
                     .filter(|l| *l < V1_NO_LIMIT)
                     .unwrap_or(total)
                     .min(total);
+                let usage = read(&dir.join("memory.usage_in_bytes"))
+                    .and_then(|t| t.trim().parse::<u64>().ok());
                 return Some(
                     Budget::of(limit, st.rss.saturating_add(st.rss_huge), st.refaults)
                         .with_cache(st.cache)
                         .with_shmem(st.shmem)
+                        .with_usage(usage)
                         .within_available(available),
                 );
             }
@@ -10667,10 +10712,13 @@ fn budget_from(read: &dyn Fn(&Path) -> Option<String>) -> Option<Budget> {
                         _ => break,
                     }
                 }
+                let usage =
+                    read(&leaf.join("memory.current")).and_then(|t| t.trim().parse::<u64>().ok());
                 return Some(
                     Budget::of(limit, st.anon, st.refaults)
                         .with_cache(st.file)
                         .with_shmem(st.shmem)
+                        .with_usage(usage)
                         .within_available(available),
                 );
             }

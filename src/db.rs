@@ -4491,7 +4491,7 @@ impl Options {
     /// A fresh live table: shared by the handles' writes where
     /// `shared_writers` says, its value arena capped at `cap` bytes, the
     /// seal's threshold when it is made, and the one writer's otherwise.
-    fn live_table(&self, pool: &Option<std::sync::Arc<blocks::BlockPool>>, cap: usize) -> MemTable {
+    fn live_table(&self, pool: &TablePool, cap: usize) -> MemTable {
         self.table_of(self.shared_writers, pool, cap)
     }
 
@@ -4499,13 +4499,8 @@ impl Options {
     /// (`SharedTable`), or the one writer's. `live_table` asks for what
     /// `shared_writers` says, and a store that shares on demand
     /// (`share_on_write`) for what its writer last chose (`Db::fresh_table`).
-    fn table_of(
-        &self,
-        shared: bool,
-        pool: &Option<std::sync::Arc<blocks::BlockPool>>,
-        cap: usize,
-    ) -> MemTable {
-        if shared {
+    fn table_of(&self, shared: bool, pool: &TablePool, cap: usize) -> MemTable {
+        let t = if shared {
             MemTable::new_shared(
                 self.block_shape(pool),
                 cap.max(4 * SHARED_STRIDE),
@@ -4519,7 +4514,47 @@ impl Options {
             )
         } else {
             MemTable::new(self.block_shape(pool))
-        }
+        };
+        t.charge.set_top(self.room_top(pool));
+        t
+    }
+
+    /// The top of a fresh table's blocks, in the allocator's bytes: the
+    /// room the platform reads over the tables that may stand, read once
+    /// as the table is made and never at a commit. The room is the group's
+    /// limit less what the process's other owners hold that the kernel
+    /// cannot take back -- its anonymous bytes that are not the store's
+    /// tables' own blocks, its shared memory -- and less what the kernel
+    /// holds charged; the live table, the one frozen and the one kept for
+    /// the upkeep's look share it (`TABLES_AT_THE_FLOORS`). The tables are
+    /// what this moves, so their own bytes are taken out of what it reads:
+    /// left in, a table's blocks would shrink the next table's top, and the
+    /// tops would walk down to the floor. The page cache is the kernel's to
+    /// take back and is not subtracted. No limit read, no top.
+    #[cold]
+    #[inline(never)]
+    fn room_top(&self, pool: &TablePool) -> usize {
+        let tables = pool
+            .1
+            .as_ref()
+            .map_or(0, |t| t.load(AtomicOrdering::Relaxed)) as u64;
+        let (limit, anon, kernel) = match self.zpages_inject.as_ref().and_then(|i| i.room()) {
+            // The seam reads as the platform does: the group's anonymous
+            // bytes hold the tables' beside the other owners'.
+            Some(Some((limit, others, kernel))) => (limit, others.saturating_add(tables), kernel),
+            Some(None) => return usize::MAX,
+            None => match zfile::read_budget() {
+                Some(b) => (
+                    b.limit,
+                    b.anon.saturating_add(b.shmem.unwrap_or(0)),
+                    b.kernel.unwrap_or(0),
+                ),
+                None => return usize::MAX,
+            },
+        };
+        let others = anon.saturating_sub(tables);
+        let room = limit.saturating_sub(others).saturating_sub(kernel);
+        usize::try_from(room / TABLES_AT_THE_FLOORS).unwrap_or(usize::MAX)
     }
 
     /// Whether the store shares its live table on demand
@@ -4551,11 +4586,12 @@ impl Options {
         }
     }
 
-    fn block_shape(&self, pool: &Option<std::sync::Arc<blocks::BlockPool>>) -> BlockShape {
+    fn block_shape(&self, pool: &TablePool) -> BlockShape {
         BlockShape {
             index_populated: self.index_populated,
             fold_hash: true,
-            pool: pool.clone(),
+            pool: pool.0.clone(),
+            tables: pool.1.clone(),
         }
     }
 
@@ -14596,6 +14632,13 @@ struct CommitMark {
 /// The writer is the store, made single by `&mut Db`; the writer-only
 /// fields are cells it alone touches, and that is the whole of what the
 /// `Sync` below asserts.
+/// The store's pool of given-back blocks and its count of its tables'
+/// bytes, as a table is made from them (`Options::block_shape`).
+type TablePool = (
+    Option<std::sync::Arc<blocks::BlockPool>>,
+    Option<std::sync::Arc<AtomicUsize>>,
+);
+
 /// How a table's blocks are made, mapped from the kernel and unmapped at
 /// their drop (`blocks::Source`).
 #[derive(Clone)]
@@ -14609,9 +14652,15 @@ struct BlockShape {
     /// The store's pool of blocks its tables gave back (`BLOCK_POOL_BYTES`);
     /// none where it keeps none.
     pool: Option<std::sync::Arc<blocks::BlockPool>>,
+    /// The store's count of the bytes its tables' blocks hold
+    /// (`Shared::table_bytes`); none for a table no store counts.
+    tables: Option<std::sync::Arc<AtomicUsize>>,
 }
 
 struct MemTable {
+    /// What the table's blocks hold while they are out, and the top a seal
+    /// of it is due at (`Reader::room_top`).
+    charge: std::sync::Arc<blocks::Charge>,
     /// Whether the index hashes a sixteen-byte key by the fold of its
     /// words (`MemTable::hash`), fixed for the
     /// table's life: every hash handed to it is the table's own.
@@ -17427,6 +17476,12 @@ impl MemTable {
         MemTable::new_with(shape, None)
     }
 
+    /// A table's charge, counted into the store's count where it has one.
+    fn charge_of(tables: Option<std::sync::Arc<AtomicUsize>>) -> std::sync::Arc<blocks::Charge> {
+        let store = tables.unwrap_or_default();
+        std::sync::Arc::new(blocks::Charge::new(&store))
+    }
+
     /// A hashed table, shared by several writers where `shared` gives the
     /// cap of its value arena (`MemTable::new_shared`).
     /// `shared`: the cap of a shared table's values and the slots its
@@ -17436,8 +17491,10 @@ impl MemTable {
             index_populated,
             fold_hash,
             pool,
+            tables,
         } = shape;
-        let src = || blocks::Source::new(true, pool.clone());
+        let charge = MemTable::charge_of(tables);
+        let src = || blocks::Source::new(true, pool.clone()).charged(&charge);
         // A shared table's value arena and index on huge pages, where it
         // asks: the two a probe loads from.
         let huge = shared.is_some_and(|(_, _, h)| h);
@@ -17450,6 +17507,7 @@ impl MemTable {
             slots.max(1024).next_power_of_two()
         });
         MemTable {
+            charge: charge.clone(),
             fold_hash,
             entries: if shared.is_some() {
                 Slab::new_shared(src())
@@ -17690,9 +17748,12 @@ impl MemTable {
             index_populated: _,
             fold_hash: _,
             pool,
+            tables,
         } = shape;
-        let src = || blocks::Source::new(true, pool.clone());
+        let charge = MemTable::charge_of(tables);
+        let src = || blocks::Source::new(true, pool.clone()).charged(&charge);
         MemTable {
+            charge: charge.clone(),
             fold_hash: false,
             entries: Slab::new(src()),
             index: AtomicPtr::new(std::ptr::null_mut()),
@@ -23919,6 +23980,9 @@ struct SealCounts {
     /// Seals a commit under the threshold started because no seal was
     /// writing (`Options::seal_idle`).
     idle_seals: AtomicU64,
+    /// Seals a commit under the threshold started because the live
+    /// table's blocks reached the room's top (`Db::room_due`).
+    room_seals: AtomicU64,
     /// Batches dropped out of the live table: a failed commit's and a
     /// rollback's (`Db::drop_staged`).
     batches_dropped: AtomicU64,
@@ -24000,6 +24064,7 @@ impl SealCounts {
             seal_sorts: get(&self.seal_sorts),
             seal_laid: get(&self.seal_laid),
             idle_seals: get(&self.idle_seals),
+            room_seals: get(&self.room_seals),
             batches_dropped: get(&self.batches_dropped),
             drains_early: get(&self.drains_early),
             drains_beside: get(&self.drains_beside),
@@ -24106,6 +24171,9 @@ pub struct SealWaits {
     /// Seals started by a commit under the threshold because no seal was
     /// writing (`Options::seal_idle`).
     pub idle_seals: u64,
+    /// Seals started by a commit under the threshold because the live
+    /// table's blocks reached the room's top (`Options::room_top`).
+    pub room_seals: u64,
     /// Batches dropped out of the live table, by a commit that failed
     /// and by `Db::rollback`.
     pub batches_dropped: u64,
@@ -26124,6 +26192,9 @@ struct Shared {
     /// The store's pool of blocks its tables gave back,
     /// turned off with the gate.
     block_pool: Option<std::sync::Arc<blocks::BlockPool>>,
+    /// The pool beside the store's count of its tables' blocks' bytes,
+    /// which every table the store makes is charged to (`blocks::Charge`).
+    table_pool: TablePool,
     /// Whether a raw walk asks for its records ahead of it
     /// (`raw_ahead_on`): the partitions' key and value bytes past the
     /// last-level cache. Set at the open and at
@@ -26682,14 +26753,11 @@ struct Shared {
     /// tables may take before a freeze waits for a landing, more than any
     /// tables hold where nothing bounds them but the count.
     frozen_bytes: u64,
-    /// The seal's divisor and top as the open made them
-    /// (`Reader::seal_threshold`): `DATA_PER_FILE.0` times `4 *
-    /// l0_trigger`, which the data's bytes times `DATA_PER_FILE.1` is
-    /// divided by for the growth, and a sixth of the frozen tables' bytes
-    /// (`TABLES_AT_THE_FLOORS` at twice their capacity), never under
-    /// `SEAL_CAP_FLOOR`. Made once, so a commit's threshold divides once.
+    /// The seal's divisor as the open made it (`Reader::seal_threshold`):
+    /// `DATA_PER_FILE.0` times `4 * l0_trigger`, which the data's bytes
+    /// times `DATA_PER_FILE.1` is divided by for the growth. Made once, so
+    /// a commit's threshold divides once.
     seal_div: u64,
-    seal_top: usize,
     /// The block cache's automatic budget as resolved at open
     /// (`Options::scan_cache_auto`), zero for none.
     auto_cache_bytes: usize,
@@ -32321,9 +32389,9 @@ impl State {
 const SEAL_CAP_FLOOR: usize = 1 << 20;
 
 /// The writer's tables that stand whatever the bounds on them
-/// (`Reader::seal_threshold`): the live table, the one frozen table a
-/// freeze lets through whatever it holds (`Options::frozen_bytes`), and the
-/// one kept for the upkeep's look (`Options::upkeep_keep_bytes`).
+/// (`Options::room_top`): the live table, the one frozen table a freeze
+/// lets through whatever it holds (`Options::frozen_bytes`), and the one
+/// kept for the upkeep's look (`Options::upkeep_keep_bytes`).
 const TABLES_AT_THE_FLOORS: u64 = 3;
 
 /// Data bytes per file byte, as a fraction, at the shape the seal rules
@@ -32370,18 +32438,9 @@ impl Reader {
             .opts
             .seal_bytes
             .max(usize::try_from(grown).unwrap_or(usize::MAX));
-        // The seal, its floor among it, is held to the frozen tables'
-        // bytes (`Options::frozen_bytes`), an eighth of the budget by
-        // default: the tables that stand whatever the bound -- the live
-        // one, the one frozen and the one kept for the upkeep's look, each
-        // counted at twice its capacity as the frozen tables are -- fit
-        // them, down to `SEAL_CAP_FLOOR`. At thirty million keys under
-        // 332 MiB the grown seal was 304 MB and the shuffled load went
-        // over the bound; with the growth alone held to an eighth of the
-        // budget, 43.5 MB there, those three tables stood at 98 MB of
-        // arena blocks in the lag sweep's bursts, beside the form files'
-        // resident parts, and the bound killed the process there.
-        let base = base.min(self.shared.seal_top);
+        // What a bound gives the tables is not a threshold of this: a
+        // table is sealed once its blocks reach the room the platform read
+        // as it was made (`Options::room_top`, `Db::room_due`).
         if idle {
             return base;
         }
@@ -41833,6 +41892,22 @@ impl Reader {
             "tab_all",
             self.shared.tables_bytes.load(AtomicOrdering::Relaxed),
         );
+        // The tables' blocks, every table the store has made and not yet
+        // freed, and the top the live table was made with
+        // (`Options::room_top`), absent where it has none.
+        put(
+            &mut out,
+            "mem_charged",
+            self.shared
+                .table_pool
+                .1
+                .as_ref()
+                .map_or(0, |t| t.load(AtomicOrdering::Relaxed)) as u64,
+        );
+        let top = st.mem.charge.top();
+        if top != usize::MAX {
+            put(&mut out, "room_top", top as u64);
+        }
         let misc = (fs.pending.borrow().capacity() * 16
             + fs.snap_added.borrow().capacity() * 4
             + fs.snap_stale.borrow().bits.capacity() * 8
@@ -43504,6 +43579,16 @@ impl Db {
     /// to drop its batch or, of batches the log held, for the next write
     /// to make again; unless its bytes could not be cut back off the file,
     /// which is kept (`Db::lost`).
+    /// Whether the live table's blocks reached the top the room gave it as
+    /// it was made (`Options::room_top`), with `SEAL_CAP_FLOOR` or more of
+    /// records in it: a table's first blocks take more than a small room's
+    /// top before a record is in them, and a seal a commit over a table
+    /// that holds nothing is a pile of pieces nothing gains by.
+    #[inline]
+    fn room_due(&self) -> bool {
+        self.mem().charge.full() && self.mem_bytes >= SEAL_CAP_FLOOR
+    }
+
     #[cold]
     #[inline(never)]
     fn wal_write_failed(&mut self, e: std::io::Error) -> std::io::Error {
@@ -43877,7 +43962,7 @@ impl Db {
         manifest_write_slot(dir, 0, 0, 0, 0, true, &[], &[], false)?;
         manifest_make_slots(dir, false, false)?;
         let segs: Vec<std::sync::Arc<Seg>> = Vec::new();
-        let block_pool = opts.block_pool();
+        let block_pool: TablePool = (opts.block_pool(), Some(Default::default()));
         let mean_key_bytes = 0;
         let store_bytes = 0;
         let data_bytes = 0;
@@ -43977,7 +44062,8 @@ impl Db {
             z_convert_ask: AtomicU64::new(0),
             z_redrop_owe: std::sync::atomic::AtomicBool::new(false),
             zgate: ZGate::new(opts.zpages),
-            block_pool: block_pool.clone(),
+            block_pool: block_pool.0.clone(),
+            table_pool: block_pool.clone(),
             asks: AskCounts::default(),
             run_remaps: AtomicU64::new(0),
             stream_recycled: AtomicU64::new(0),
@@ -44078,7 +44164,6 @@ impl Db {
             keep_bytes: Db::resolve_keep_bytes(&opts),
             frozen_bytes,
             seal_div: Db::seal_div_of(&opts),
-            seal_top: Db::seal_top_of(frozen_bytes),
             auto_cache_bytes: Db::resolve_auto_cache(&opts),
             tables_bytes: Default::default(),
             tables_refusals: AtomicU64::new(0),
@@ -45019,7 +45104,7 @@ impl Db {
             }
         }
         wal_ids.sort_unstable();
-        let block_pool = opts.block_pool();
+        let block_pool: TablePool = (opts.block_pool(), Some(Default::default()));
         // The one writer's table whatever the store shares: the replay
         // writes through the one writer's path (`MemTable::write`), which a
         // shared table's records do not hold. A store opened with every
@@ -45444,7 +45529,8 @@ impl Db {
             z_convert_ask: AtomicU64::new(0),
             z_redrop_owe: std::sync::atomic::AtomicBool::new(false),
             zgate: ZGate::new(opts.zpages),
-            block_pool: block_pool.clone(),
+            block_pool: block_pool.0.clone(),
+            table_pool: block_pool.clone(),
             asks: AskCounts::default(),
             run_remaps: AtomicU64::new(0),
             stream_recycled: AtomicU64::new(0),
@@ -45545,7 +45631,6 @@ impl Db {
             keep_bytes: Db::resolve_keep_bytes(&opts),
             frozen_bytes,
             seal_div: Db::seal_div_of(&opts),
-            seal_top: Db::seal_top_of(frozen_bytes),
             auto_cache_bytes: Db::resolve_auto_cache(&opts),
             tables_bytes: Default::default(),
             tables_refusals: AtomicU64::new(0),
@@ -45830,7 +45915,7 @@ impl Db {
                 if !self.mem().ordered {
                     let old = self.mem().clone();
                     let table = MemTable::new_ordered(
-                        self.opts.block_shape(&self.shared.block_pool),
+                        self.opts.block_shape(&self.shared.table_pool),
                         self.opts.segment.compact_records,
                     );
                     // Under a cipher the run's file is a memory file, and
@@ -47281,7 +47366,7 @@ impl Db {
             let threshold = self.threshold_for(self.opts.seal_idle && self.read_mode.2);
             // A shared table counts nothing toward the threshold, which is its
             // cap: it seals where a write found it full.
-            let due = self.mem_bytes >= threshold || self.mem().shared_full();
+            let due = self.mem_bytes >= threshold || self.mem().shared_full() || self.room_due();
             // For a store that shares on demand as for one that always does:
             // a shared table made after this commit takes the threshold this
             // commit found. No test tells the two apart where the threshold is
@@ -47294,6 +47379,8 @@ impl Db {
             if due || self.seal_while_idle() {
                 if !due {
                     SealCounts::add(&self.shared.seal_counts.idle_seals, 1);
+                } else if self.mem_bytes < threshold && !self.mem().shared_full() {
+                    SealCounts::add(&self.shared.seal_counts.room_seals, 1);
                 }
                 let ts = std::time::Instant::now();
                 tail!(self.seal());
@@ -47358,7 +47445,7 @@ impl Db {
             return false;
         }
         let threshold = self.threshold_for(self.opts.seal_idle && self.read_mode.2);
-        if self.mem_bytes < threshold && !self.mem().shared_full() {
+        if self.mem_bytes < threshold && !self.mem().shared_full() && !self.room_due() {
             return false;
         }
         matches!(self.maint, MaintHome::Here(_)) || !self.frozen_room().1
@@ -47629,7 +47716,10 @@ impl Db {
                  reopened",
             )));
         }
-        let fresh = MemTable::new(self.opts.block_shape(&self.shared.block_pool));
+        let fresh = MemTable::new(self.opts.block_shape(&self.shared.table_pool));
+        // The batch's table holds what the old one held: the top it was
+        // made with stands.
+        fresh.charge.set_top(mem.charge.top());
         let bytes = mem.copy_committed(self.wkey.writing(), &fresh, &self.r.shared.readers);
         // The writer's own tables and snapshot name the table that goes,
         // and its scans may have filed the staged writes into them.
@@ -48882,7 +48972,7 @@ impl Db {
         let shared = self.opts.shared_writers || self.share_next;
         let t = self.opts.table_of(
             shared,
-            &self.shared.block_pool,
+            &self.shared.table_pool,
             self.shared.shared_cap.load(AtomicOrdering::Relaxed),
         );
         // The table the writer installs for its handles, made whole here,
@@ -50391,13 +50481,6 @@ impl Db {
     /// `Shared::seal_div` for these options.
     fn seal_div_of(opts: &Options) -> u64 {
         (opts.l0_trigger.max(1).saturating_mul(4) as u64).saturating_mul(DATA_PER_FILE.0)
-    }
-
-    /// `Shared::seal_top` for frozen tables' bytes of `frozen_bytes`.
-    fn seal_top_of(frozen_bytes: u64) -> usize {
-        usize::try_from(frozen_bytes / (2 * TABLES_AT_THE_FLOORS))
-            .unwrap_or(usize::MAX)
-            .max(SEAL_CAP_FLOOR)
     }
 
     /// `Options::frozen_bytes` as `given`, with `limit` the memory
@@ -62041,7 +62124,7 @@ impl Maint {
         let make_fresh = |m: &Self| {
             SealCounts::add(&m.shared.seal_counts.landing_tables, 1);
             std::sync::Arc::new(m.opts.live_table(
-                &m.shared.block_pool,
+                &m.shared.table_pool,
                 m.shared.shared_cap.load(AtomicOrdering::Relaxed),
             ))
         };
@@ -69061,6 +69144,7 @@ mod streaming_writes {
                     index_populated: true,
                     fold_hash: false,
                     pool: None,
+                    tables: None,
                 },
                 compact,
             );
@@ -70403,6 +70487,7 @@ mod threading {
             index_populated: true,
             fold_hash: false,
             pool: None,
+            tables: None,
         });
         fill(
             &dry,
@@ -70415,6 +70500,7 @@ mod threading {
             index_populated: true,
             fold_hash: false,
             pool: None,
+            tables: None,
         });
         let stop = AtomicBool::new(false);
         // The reader's reads, counted where the writer sees them.
@@ -70543,6 +70629,7 @@ mod shared_table {
                 index_populated: false,
                 fold_hash: true,
                 pool: None,
+                tables: None,
             },
             cap,
             0,
@@ -70563,6 +70650,7 @@ mod shared_table {
                 index_populated: false,
                 fold_hash: true,
                 pool: None,
+                tables: None,
             },
             cap,
             0,
@@ -70896,6 +70984,7 @@ mod shared_table {
             index_populated: false,
             fold_hash: true,
             pool: None,
+            tables: None,
         };
         let asked = MemTable::new_shared(
             shape(),
@@ -71407,6 +71496,7 @@ mod shared_table {
                 index_populated: false,
                 fold_hash: true,
                 pool: None,
+                tables: None,
             },
             cap,
             0,
@@ -71653,6 +71743,7 @@ mod shared_table {
                 index_populated: false,
                 fold_hash: true,
                 pool: None,
+                tables: None,
             },
             1 << 20,
             0,
@@ -72002,6 +72093,7 @@ mod shared_table {
                 index_populated: true,
                 fold_hash: true,
                 pool: None,
+                tables: None,
             },
             cap,
             0,
@@ -72193,6 +72285,7 @@ mod shared_table {
                     index_populated: false,
                     fold_hash: true,
                     pool: None,
+                    tables: None,
                 },
                 64 << 20,
                 1 << 20,
@@ -72249,6 +72342,7 @@ mod put_index {
             index_populated: true,
             fold_hash: false,
             pool: None,
+            tables: None,
         })
     }
 
@@ -72266,7 +72360,7 @@ mod put_index {
                 index_populated: on,
                 ..Options::default()
             };
-            let shape = opts.block_shape(&None);
+            let shape = opts.block_shape(&(None, None));
             assert_eq!(shape.index_populated, on);
             let m = MemTable::new(shape);
             assert_eq!(
@@ -72306,6 +72400,7 @@ mod put_index {
                 index_populated: true,
                 fold_hash: fold,
                 pool: None,
+                tables: None,
             });
             let keys: Vec<Vec<u8>> = (0..3_000u64)
                 .map(|i| {
@@ -72361,6 +72456,7 @@ mod put_index {
                 index_populated: true,
                 fold_hash: true,
                 pool: None,
+                tables: None,
             });
             let k = b"overwritten-key".to_vec();
             let wrote = |m: &MemTable, v: &[u8]| {

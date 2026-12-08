@@ -6304,6 +6304,9 @@ impl Engine for Supdb {
             ("seals", db.seal_waits().joins as f64),
             ("publishes", db.seal_waits().publishes as f64),
             ("seals_idle", db.seal_waits().idle_seals as f64),
+            // Seals the room's top made due under the threshold
+            // (`Options::room_top`).
+            ("seals_room", db.seal_waits().room_seals as f64),
             // Flushes answered at their seal's readable landing
             // (`Options::drain_answers_readable`).
             ("drains_early", db.seal_waits().drains_early as f64),

@@ -17438,70 +17438,167 @@ fn a_handles_tables_are_held_to_the_cache_budget_to_the_byte() {
     }
 }
 
-/// The seal, its floor among it, is held so that the three tables that
-/// stand whatever the frozen tables' bytes say fit them, each at twice its
-/// capacity (`Options::frozen_bytes`, `Reader::seal_threshold`): one store's
-/// shape under no bound but the count, which grows the seal past the
-/// floor; under a bound whose sixth is between the floor and the grown
-/// seal; under one whose sixth is below the floor, which the floor yields
-/// to; and under one below the megabyte no seal goes under. The grown
-/// seal is held to being past the floor at the fixture.
-#[test]
-fn the_seal_fits_its_tables_to_the_frozen_tables_bytes() {
-    let floor = 2usize << 20;
-    let threshold = |name: &str, bound: usize| -> (usize, u64) {
-        let d = dir(name);
-        let mut db = Db::create(
-            &d,
-            Options {
-                seal_bytes: floor,
-                frozen_bytes: bound,
-                ..common::options()
-            },
-        )
-        .unwrap();
-        let value = vec![b'v'; 1000];
-        for k in 0..40_000u32 {
-            db.append(format!("key-{k:06}").as_bytes(), &value);
-            if k % 1000 == 999 {
-                db.commit().unwrap();
+/// A store's load under the room's seam (`ZInject::set_room`), the seam
+/// left to the platform where `room` is `None`, and its seals: the seals
+/// joined by the flush and a settle, the flush's own among them, those the
+/// room's top made due under the threshold,
+/// and the tops the live table was made with, read off the census after
+/// every commit, each change once.
+fn room_load(
+    name: &str,
+    room: Option<Option<(u64, u64, u64)>>,
+    seal_bytes: usize,
+    keys: u32,
+    value: usize,
+) -> (u64, u64, Vec<u64>) {
+    let d = dir(name);
+    let inject = std::sync::Arc::new(supdb::ZInject::new());
+    match room {
+        Some(Some((limit, others, kernel))) => inject.set_room(limit, others, kernel),
+        Some(None) => inject.set_room_unread(),
+        None => {}
+    }
+    let mut db = Db::create(
+        &d,
+        Options {
+            seal_bytes,
+            // The share of the store's size no table of these loads would
+            // pass; off, so that the threshold is `seal_bytes`.
+            seal_max_pct: 0,
+            zpages_inject: Some(inject),
+            ..common::options()
+        },
+    )
+    .unwrap();
+    let top = |db: &Db| {
+        db.memory_census()
+            .into_iter()
+            .find(|(k, _)| k == "room_top")
+            .map(|(_, v)| v)
+    };
+    let mut tops = Vec::new();
+    tops.extend(top(&db));
+    let v = vec![b'v'; value];
+    for k in 0..keys {
+        // Out of order, so that the hashed table takes every key and no
+        // run of ordered ingest does: an odd multiplier is one to one on
+        // the 32-bit words.
+        let key = k.wrapping_mul(2_654_435_761);
+        db.append(format!("key-{key:010}").as_bytes(), &v);
+        if k % 100 == 99 {
+            db.commit().unwrap();
+            if let Some(t) = top(&db) {
+                if tops.last() != Some(&t) {
+                    tops.push(t);
+                }
             }
         }
-        db.commit().unwrap();
-        db.flush().unwrap();
-        let r = db.reader().unwrap();
-        let t = r.seal_threshold();
-        let (_, data) = r.sized_bytes();
-        drop(r);
-        drop(db);
-        let _ = std::fs::remove_dir_all(&d);
-        (t, data)
+    }
+    db.commit().unwrap();
+    // Every seal joined, the flush's own among them: a flush is answered
+    // before its seal is joined, and the settle joins it.
+    db.flush().unwrap();
+    db.settle().unwrap();
+    let w = db.seal_waits();
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+    (w.joins, w.room_seals, tops)
+}
+
+/// A fresh table's top is the room read as it is made, over the tables
+/// that may stand (`Options::room_top`): the limit less the process's
+/// other owners and the kernel's charge, over three, whatever the store's
+/// own tables hold at the time -- the seam reads them into the group's
+/// anonymous bytes as the platform does, so a rule that left them in would
+/// read a top that falls as tables are made. Each of the three moved both
+/// ways moves the top by its share, and every table of a load of several
+/// is made with the same one.
+#[test]
+fn a_tables_top_is_the_room_over_the_tables_that_may_stand() {
+    let mb = |x: u64| x << 20;
+    let (limit, others, kernel) = (mb(600), mb(60), mb(30));
+    let at = |name: &str, l: u64, o: u64, k: u64| {
+        let (seals, _, tops) = room_load(name, Some(Some((l, o, k))), 1 << 20, 20_000, 400);
+        assert!(seals >= 3, "{name}: the load seals {seals} tables");
+        assert!(!tops.is_empty(), "{name}: no table read a top");
+        for t in &tops {
+            assert_eq!(*t, (l - o - k) / 3, "{name}: every table's top");
+        }
+        tops[0]
     };
-    let (grown, data) = threshold("seal-fit-count", usize::MAX);
-    // The store's size over `4 * l0_trigger`, the size the data's bytes
-    // at seven fifths (`DATA_PER_FILE`).
-    assert_eq!(
-        grown as u64,
-        data * 7 / 5 / 16,
-        "the growth over {data} bytes"
+    let base = at("room-top-base", limit, others, kernel);
+    assert_eq!(base, mb(170));
+    assert!(at("room-top-limit-up", limit + mb(30), others, kernel) > base);
+    assert!(at("room-top-limit-down", limit - mb(30), others, kernel) < base);
+    assert!(at("room-top-others-up", limit, others + mb(30), kernel) < base);
+    assert!(at("room-top-others-down", limit, others - mb(30), kernel) > base);
+    assert!(at("room-top-kernel-up", limit, others, kernel + mb(15)) < base);
+    assert!(at("room-top-kernel-down", limit, others, kernel - mb(15)) > base);
+}
+
+/// Where the room holds the tables the threshold makes, the room seals
+/// nothing and the seals are the ones a store with no limit read makes,
+/// by count; with no limit read a table has no top at all.
+#[test]
+fn a_room_with_space_leaves_the_seals_the_threshold_makes() {
+    let (unread, unread_room, unread_tops) =
+        room_load("room-space-unread", Some(None), 2 << 20, 40_000, 400);
+    assert!(
+        unread_tops.is_empty(),
+        "no limit read, no top: {unread_tops:?}"
     );
-    assert!(grown > 3 << 20, "the grown seal {grown} past the floor");
-    let threshold = |name: &str, bound: usize| threshold(name, bound).0;
-    let mb = |x: usize| x << 19;
-    assert_eq!(
-        threshold("seal-fit-grown", 6 * mb(5)),
-        mb(5),
-        "under the grown seal"
+    assert_eq!(unread_room, 0);
+    assert!(unread >= 4, "the fixture seals {unread} tables");
+    let (roomy, roomy_room, tops) = room_load(
+        "room-space",
+        Some(Some((1 << 40, 1 << 20, 1 << 20))),
+        2 << 20,
+        40_000,
+        400,
     );
-    assert_eq!(
-        threshold("seal-fit-floor", 6 * mb(3)),
-        mb(3),
-        "the floor yields"
+    assert!(!tops.is_empty());
+    assert_eq!(roomy_room, 0, "the room sealed none");
+    assert_eq!(roomy, unread, "the threshold's seals, by count");
+}
+
+/// Where the room's top is below the tables the threshold makes, a table
+/// is sealed once its blocks reach the top, each seal the room's; where
+/// the top is below what a table's first blocks take, a table is still
+/// not sealed before it holds `SEAL_CAP_FLOOR` of records -- a megabyte
+/// of keys and values here is never sealed by the room, two are.
+#[test]
+fn a_small_room_seals_a_table_at_its_top_and_no_sooner_than_the_floor() {
+    let mb = |x: u64| x << 20;
+    // A threshold of 256 MiB no table of this load reaches; a top of 24
+    // MiB each table's blocks pass.
+    let (seals, room, _) = room_load(
+        "room-small",
+        Some(Some((mb(80), mb(4), mb(4)))),
+        256 << 20,
+        120_000,
+        400,
     );
+    assert!(room >= 2, "the small room sealed {room} of {seals}");
+    // The same load with no limit read seals at the flush alone: the
+    // room's seals are every seal but the flush's.
+    let (unread, unread_room, _) =
+        room_load("room-small-unread", Some(None), 256 << 20, 120_000, 400);
+    assert_eq!((unread, unread_room), (1, 0), "the threshold seals nothing");
+    assert_eq!(seals, room + 1, "every seal the room's but the flush's");
+    // A top of a few kilobytes, which the table's first blocks pass at its
+    // first write: a megabyte's records less a little are never sealed, two
+    // megabytes' are, by the floor.
+    let tiny = Some(Some((mb(10), mb(5), mb(5) - (12 << 10))));
+    let (under, under_room, _) = room_load("room-floor-under", tiny, 256 << 20, 2_000, 400);
     assert_eq!(
-        threshold("seal-fit-least", 6 << 10),
-        1 << 20,
-        "a megabyte at least"
+        (under, under_room),
+        (1, 0),
+        "under the floor the flush alone seals"
+    );
+    let (over, over_room, _) = room_load("room-floor-over", tiny, 256 << 20, 6_000, 400);
+    assert!(
+        over_room >= 1,
+        "past the floor the room seals: {over} {over_room}"
     );
 }
 

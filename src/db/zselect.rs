@@ -2643,6 +2643,11 @@ pub struct Budget {
     /// take back and a count of what was put in them need not match
     /// (`zfile::unreclaimable_slack`).
     pub shmem: Option<u64>,
+    /// What the kernel holds charged to the group beside its anonymous and
+    /// file pages -- its usage less the two -- `None` where the platform
+    /// does not say: the kernel's own memory, which a bound kills on as it
+    /// does on the process's (`Reader::room_top`).
+    pub kernel: Option<u64>,
 }
 
 /// A twentieth of the limit, and sixty-four mebibytes at least: what the
@@ -2660,6 +2665,7 @@ impl Budget {
             budget: limit.saturating_sub(anon).saturating_sub(margin(limit)),
             cache: None,
             shmem: None,
+            kernel: None,
         }
     }
 
@@ -2671,6 +2677,16 @@ impl Budget {
     /// The budget with the shared memory charged read beside it.
     pub fn with_shmem(self, shmem: Option<u64>) -> Budget {
         Budget { shmem, ..self }
+    }
+
+    /// The budget with the group's usage read beside it: the kernel's
+    /// charge is the usage less the anonymous memory and the file pages,
+    /// `None` where either the usage or the file pages are not known.
+    pub fn with_usage(self, usage: Option<u64>) -> Budget {
+        let kernel = usage
+            .zip(self.cache)
+            .map(|(u, c)| u.saturating_sub(self.anon).saturating_sub(c));
+        Budget { kernel, ..self }
     }
 
     /// The group's unused memory less the margin: its limit less its
@@ -3128,6 +3144,21 @@ mod tests {
         assert_eq!(b.refaults, Some(7));
         // The anon past the limit leaves nothing, never a wrap.
         assert_eq!(Budget::of(1 << 30, 2 << 30, None).budget, 0);
+    }
+
+    /// The kernel's charge is the group's usage less its anonymous and
+    /// file pages, and nothing where the usage or the file pages are not
+    /// read; a usage below the two reads none, never a wrapped count.
+    #[test]
+    fn the_kernels_charge_is_the_usage_less_the_anon_and_the_files() {
+        let b = Budget::of(1000, 300, None).with_cache(Some(200));
+        assert_eq!(b.with_usage(Some(560)).kernel, Some(60));
+        assert_eq!(b.with_usage(Some(400)).kernel, Some(0));
+        assert_eq!(b.with_usage(None).kernel, None);
+        assert_eq!(
+            Budget::of(1000, 300, None).with_usage(Some(560)).kernel,
+            None
+        );
     }
 
     #[test]

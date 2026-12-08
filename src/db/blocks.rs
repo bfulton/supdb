@@ -306,6 +306,71 @@ pub(crate) unsafe fn free(p: *mut u8, len: usize, mapped: bool) {
     unsafe { std::alloc::dealloc(p, layout) };
 }
 
+/// What a table's blocks cost while they are out, in the allocator's bytes:
+/// the table's own count, the store's count over every table it has made
+/// and not yet freed, and the table's top, which a block that takes the
+/// table's count to it or past marks the table `full`
+/// (`Reader::room_top`). The top is set once, as the table is made, and
+/// is no bound on what a block may take: the table is sealed at the next
+/// commit, never refused a block.
+#[derive(Debug)]
+pub(crate) struct Charge {
+    bytes: AtomicUsize,
+    top: AtomicUsize,
+    full: std::sync::atomic::AtomicBool,
+    store: std::sync::Arc<AtomicUsize>,
+}
+
+impl Charge {
+    /// A table's charge, its top none, counted into `store` beside it.
+    pub(crate) fn new(store: &std::sync::Arc<AtomicUsize>) -> Charge {
+        Charge {
+            bytes: AtomicUsize::new(0),
+            top: AtomicUsize::new(usize::MAX),
+            full: std::sync::atomic::AtomicBool::new(false),
+            store: store.clone(),
+        }
+    }
+
+    fn add(&self, len: usize) {
+        self.store.fetch_add(len, Ordering::Relaxed);
+        let now = self.bytes.fetch_add(len, Ordering::Relaxed) + len;
+        if now >= self.top.load(Ordering::Relaxed) {
+            self.full.store(true, Ordering::Relaxed);
+        }
+    }
+
+    fn sub(&self, len: usize) {
+        self.store.fetch_sub(len, Ordering::Relaxed);
+        self.bytes.fetch_sub(len, Ordering::Relaxed);
+    }
+
+    /// The table's blocks' bytes out now.
+    pub(crate) fn bytes(&self) -> usize {
+        self.bytes.load(Ordering::Relaxed)
+    }
+
+    /// The top set, `usize::MAX` for none.
+    pub(crate) fn top(&self) -> usize {
+        self.top.load(Ordering::Relaxed)
+    }
+
+    /// The table's top set to `top`: full at once where its blocks are
+    /// there already.
+    pub(crate) fn set_top(&self, top: usize) {
+        self.top.store(top, Ordering::Relaxed);
+        if self.bytes() >= top {
+            self.full.store(true, Ordering::Relaxed);
+        }
+    }
+
+    /// Whether a block took the table to its top.
+    #[inline]
+    pub(crate) fn full(&self) -> bool {
+        self.full.load(Ordering::Relaxed)
+    }
+}
+
 /// Where a structure's blocks come from and go back to: mapped from the
 /// kernel or not, and for a mapped block the
 /// store's pool first, where it has one. A
@@ -315,6 +380,9 @@ pub(crate) unsafe fn free(p: *mut u8, len: usize, mapped: bool) {
 pub(crate) struct Source {
     pub(crate) mapped: bool,
     pool: Option<std::sync::Arc<BlockPool>>,
+    /// The table whose blocks these are, charged each block's bytes while
+    /// it is out (`Charge`); none for a structure nobody counts.
+    charge: Option<std::sync::Arc<Charge>>,
     /// A zeroed block mapped fresh is populated for writing before it is
     /// handed out (`Options::index_populated`, `populate_write`).
     populate: bool,
@@ -329,9 +397,17 @@ impl Source {
         Source {
             mapped,
             pool,
+            charge: None,
             populate: false,
             huge: false,
         }
+    }
+
+    /// This source with every block it hands out charged to `charge` until
+    /// it is given back.
+    pub(crate) fn charged(mut self, charge: &std::sync::Arc<Charge>) -> Source {
+        self.charge = Some(charge.clone());
+        self
     }
 
     /// This source with its mapped blocks of `HUGE` bytes or more mapped on
@@ -365,6 +441,14 @@ impl Source {
     /// its pages touched already, and zeroed here where asked, since a
     /// pooled block holds what its last table wrote.
     pub(crate) fn alloc(&self, len: usize, zeroed: bool) -> *mut u8 {
+        let p = self.alloc_uncharged(len, zeroed);
+        if let Some(c) = &self.charge {
+            c.add(len);
+        }
+        p
+    }
+
+    fn alloc_uncharged(&self, len: usize, zeroed: bool) -> *mut u8 {
         if self.maps_huge(len) {
             let p = alloc_huge(len);
             if zeroed && self.populate {
@@ -401,6 +485,9 @@ impl Source {
     /// As `free`: `p` came from this source's `alloc` with this `len`, and
     /// nothing reads it after.
     pub(crate) unsafe fn free(&self, p: *mut u8, len: usize) {
+        if let Some(c) = &self.charge {
+            c.sub(len);
+        }
         if maps(len, self.mapped) && !self.maps_huge(len) {
             if let Some(pool) = &self.pool {
                 if pool.give(p, len) {
