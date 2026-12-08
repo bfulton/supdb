@@ -5824,6 +5824,14 @@ fn ci_jobs_have_limits_and_the_quick_gates_shape() {
             "the job `quick` has no timeout-minutes",
         ),
         (
+            yaml.replacen(
+                quick_job,
+                &quick_job.replacen("QUICK_PHASE: read", "QUICK_PHASE: slice", 1),
+                1,
+            ),
+            "not the group's read",
+        ),
+        (
             ci_edit(&yaml, "  lists:\n", "  lists:\n    needs: quick-build\n"),
             "the job `lists` needs",
         ),
