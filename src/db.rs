@@ -13612,28 +13612,65 @@ struct Tombs {
 /// A finished piece's ordered index with its facts carried in it, where
 /// the store checks its sections as they are read (`KeyCheck::AtFirstRead`) and the
 /// landing has them (`PieceWriter::landing_facts`): so that an open of the
-/// piece takes them from there rather than walking it (`Seg::open_full`).
-/// Out of line of a seal of a store that writes none.
+/// piece takes them from there rather than walking it (`Seg::open_full`),
+/// bound to the piece by its checksum row, read back from `seg`, the
+/// piece's file as its finish left it (`row_crc_of`). Out of line of a seal
+/// of a store that writes none.
 #[cold]
 #[inline(never)]
-fn ord_with_facts(ord: Vec<u8>, facts: Option<&(BlockedBloom, Tombs)>) -> Vec<u8> {
-    match facts {
-        Some((b, t)) => crate::ordindex::with_facts(ord, &piece_facts(b, *t)),
+fn ord_with_facts(
+    ord: Vec<u8>,
+    facts: Option<&(BlockedBloom, Tombs)>,
+    seg: &vault::File,
+) -> Result<Vec<u8>> {
+    Ok(match facts {
+        Some((b, t)) => crate::ordindex::with_facts(ord, &piece_facts(b, *t, row_crc_of(seg)?)),
         None => ord,
+    })
+}
+
+/// The CRC-32C of a finished piece's key-section checksum row, read back
+/// from its file where its superblock's extension names the row: four
+/// bytes a 16 KiB piece of the section, so a fingerprint of every byte its
+/// keys and records lie in, which is what a piece's facts are bound to
+/// (`piece_facts`) and what an open takes of the piece it opens
+/// (`Blob::z_source_facts`). 0 for a file whose extension names no row, as
+/// the open reads such a piece.
+fn row_crc_of(seg: &vault::File) -> Result<u32> {
+    let mut page = vec![0u8; crate::format::SUPER as usize];
+    seg.read_exact_at(&mut page, 0)?;
+    let x = crate::blob::decode_super_ext(&page, 1)
+        .ok_or_else(|| err("a finished piece's superblock names no extension"))?;
+    if x.row.1 == 0 {
+        return Ok(0);
     }
+    let len = usize::try_from(x.row.1).map_err(|_| err("a finished piece's row overflows"))?;
+    let mut row = vec![0u8; len];
+    seg.read_exact_at(&mut row, x.row.0)?;
+    Ok(block::crc32(&row))
+}
+
+/// The checksum row's CRC of the piece `blob` reads (`row_crc_of`), as its
+/// open finds it: 0 where its section names none.
+fn row_crc_in(blob: &Blob<MmapBytes>) -> u32 {
+    blob.z_source_facts().map_or(0, |z| z.row_crc)
 }
 
 /// A level-0 piece's facts as its ordered index carries them
-/// (`ordindex::Composer::finish_with`): the Bloom's signature, its block
-/// count and the tombstone flags as three little-endian words, the blocks,
-/// and a CRC-32C of all of it. What its open takes rather than walking the
-/// piece's records (`Seg::bloom_and_tombs`), and refuses where they do not
-/// check out (`stored_facts`).
-fn piece_facts(bloom: &BlockedBloom, tombs: Tombs) -> Vec<u8> {
-    let mut v = Vec::with_capacity(24 + bloom.blocks.len() * 64 + 4);
+/// (`ordindex::with_facts`): the Bloom's signature, its block count, the
+/// tombstone flags and the CRC of the piece's checksum row (`row_crc_of`)
+/// as four little-endian words, the blocks, and a CRC-32C of all of it.
+/// What its open takes rather than walking the piece's records
+/// (`Seg::bloom_and_tombs`), and refuses where they do not check out
+/// (`stored_facts`) or are another piece's (`Seg::open_first_read`): an
+/// index is bound to its piece by its key count alone, and a Bloom of
+/// another piece's keys answers present keys absent with nothing raised.
+fn piece_facts(bloom: &BlockedBloom, tombs: Tombs, row: u32) -> Vec<u8> {
+    let mut v = Vec::with_capacity(FACT_WORDS * 8 + bloom.blocks.len() * 64 + 4);
     v.extend_from_slice(&BLOOM_SIG.to_le_bytes());
     v.extend_from_slice(&(bloom.blocks.len() as u64).to_le_bytes());
     v.extend_from_slice(&(u64::from(tombs.any) | u64::from(tombs.bare) << 1).to_le_bytes());
+    v.extend_from_slice(&u64::from(row).to_le_bytes());
     for b in &bloom.blocks {
         for w in b {
             v.extend_from_slice(&w.to_le_bytes());
@@ -13644,18 +13681,23 @@ fn piece_facts(bloom: &BlockedBloom, tombs: Tombs) -> Vec<u8> {
     v
 }
 
-/// The facts `piece_facts` wrote, for a piece of `keys` keys: none where
-/// their checksum does not hold, the Bloom's signature is not the running
-/// engine's (`BLOOM_SIG`), its block count is not the one the engine builds
-/// for the key count, or the flags hold a bit no writer sets -- a filter is
-/// a function of engine code no checksum can see, and a stale one would
-/// answer present keys absent with nothing raised.
-fn stored_facts(bytes: &[u8], keys: usize) -> Option<(BlockedBloom, Tombs)> {
+/// The words before a piece's facts' blocks (`piece_facts`).
+const FACT_WORDS: usize = 4;
+
+/// The facts `piece_facts` wrote, for a piece of `keys` keys, and the
+/// checksum row's CRC they are bound to, which the caller holds to the
+/// piece it opens: none where their checksum does not hold, the Bloom's
+/// signature is not the running engine's (`BLOOM_SIG`), its block count is
+/// not the one the engine builds for the key count, or the flags hold a bit no
+/// writer sets -- a filter is a function of engine code no checksum can
+/// see, and a stale one would answer present keys absent with nothing
+/// raised.
+fn stored_facts(bytes: &[u8], keys: usize) -> Option<(BlockedBloom, Tombs, u64)> {
     let (body, crc) = bytes.split_last_chunk::<4>()?;
     if crate::block::crc32(body) != u32::from_le_bytes(*crc) {
         return None;
     }
-    let (words, blocks) = body.split_first_chunk::<24>()?;
+    let (words, blocks) = body.split_first_chunk::<{ FACT_WORDS * 8 }>()?;
     let w = |i: usize| u64::from_le_bytes(words[i * 8..i * 8 + 8].try_into().expect("a word"));
     let n = BlockedBloom::blocks_for(keys);
     if w(0) != BLOOM_SIG || w(1) != n as u64 || w(2) > 3 || blocks.len() != n * 64 {
@@ -13677,6 +13719,7 @@ fn stored_facts(bytes: &[u8], keys: usize) -> Option<(BlockedBloom, Tombs)> {
             any: w(2) & 1 != 0,
             bare: w(2) & 2 != 0,
         },
+        w(3),
     ))
 }
 
@@ -14560,8 +14603,27 @@ impl Seg {
             any: seg.tombs,
             bare: seg.bare,
         };
-        let ord = crate::ordindex::with_facts(b.finish(), &piece_facts(bloom, tombs));
+        let row = row_crc_in(blob);
+        let ord = crate::ordindex::with_facts(b.finish(), &piece_facts(bloom, tombs, row));
         write_ord(dir, name, &ord, true)
+    }
+
+    /// The ordered index taken again from its file, as the open takes it,
+    /// once the open has written it again from this piece's keys
+    /// (`write_facts`) over one it took that was another piece's: counted
+    /// as rebuilt (`Db::ord_rebuilt`).
+    fn retake_ord(&mut self, dir: &Path, name: &str, advise_ord: bool) -> Result<()> {
+        let oname = Db::ord_name_for(name).ok_or_else(|| err("segment name is malformed"))?;
+        let mut ord = crate::ordindex::OrdIndex::open(&dir.join(oname), self.blob.0.keys())?;
+        if let Some(first) = self.blob.0.key_at(0) {
+            ord.learn_prefix(first);
+        }
+        if advise_ord {
+            ord.advise_random();
+        }
+        self.ord = ord;
+        self.ord_rebuilt = true;
+        Ok(())
     }
 
     /// `open` under `KeyCheck::AtFirstRead`: the segment opened with its key
@@ -14586,11 +14648,18 @@ impl Seg {
         advise_ord: bool,
         verify: bool,
     ) -> Result<Seg> {
-        let checked = |walked: bool, rebuilt: bool| -> Result<Seg> {
+        // `misbound`: the index is another piece's, its heads with its
+        // facts, and is written again from this piece's keys and taken
+        // again, counted as rebuilt.
+        let checked = |walked: bool, rebuilt: bool, misbound: bool| -> Result<Seg> {
             let mut seg = Seg::open_full(dir, name, random, advise_ord, verify, true, None)?;
             seg.ord_rebuilt |= rebuilt;
             if walked {
                 Seg::write_facts(dir, name, &seg).map_err(|e| Seg::refused(dir, name, e))?;
+            }
+            if misbound && !seg.ord_rebuilt {
+                seg.retake_ord(dir, name, advise_ord)
+                    .map_err(|e| Seg::refused(dir, name, e))?;
             }
             seg.lazy = Some(Box::new(SegLazy {
                 keys: None,
@@ -14607,10 +14676,11 @@ impl Seg {
                 .and_then(|(f, n)| stored_facts(&f, n).map(|f| (f, n)))
             {
                 Some(f) => Some(f),
-                None => return checked(true, false),
+                None => return checked(true, false, false),
             }
         };
         let keys = facts.as_ref().map(|(_, n)| *n);
+        let row = facts.as_ref().map(|((_, _, r), _)| *r);
         let mut seg = Seg::open_full(
             dir,
             name,
@@ -14618,11 +14688,19 @@ impl Seg {
             advise_ord,
             verify,
             false,
-            facts.map(|(f, _)| f),
+            facts.map(|((b, t, _), _)| (b, t)),
         )?;
         if seg.ord_rebuilt || keys.is_some_and(|n| n != seg.blob.0.keys()) {
             drop(seg);
-            return checked(false, true);
+            return checked(false, true, false);
+        }
+        // Facts bound to another piece's checksum row are that piece's, and
+        // so is the index that carries them: the piece is walked for its
+        // own and its index written again from its keys, as for facts
+        // that do not check out.
+        if row.is_some_and(|r| r != u64::from(row_crc_in(&seg.blob.0))) {
+            drop(seg);
+            return checked(true, false, true);
         }
         let checks = seg
             .blob
@@ -47017,6 +47095,12 @@ impl Db {
         // A piece, whose open takes the Bloom the finish composes.
         let (seg, ord, fact) = w.finish_unsynced_from(run, true)?;
         let fact = fact.expect("a Bloom asked for");
+        // The facts in the index as a seal's finish puts them.
+        let ord = if opts.key_check == KeyCheck::AtFirstRead {
+            ord_with_facts(ord, Some(&fact), &seg)?
+        } else {
+            ord
+        };
         drop(seg);
         vault::sync_file(tmp)?;
         write_ord(dir, &name, &ord, true)?;
@@ -49040,6 +49124,12 @@ impl Db {
                 let (seg, ord, fact) = w
                     .finish_unsynced_from(&src, !ahead)
                     .map_err(|e| err(&format!("direct finish: {e}")))?;
+                // The facts in the index as the seal's finish puts them.
+                let ord = if shared.index_facts {
+                    ord_with_facts(ord, fact.as_ref(), &seg)?
+                } else {
+                    ord
+                };
                 shared.drain_steps.stamp(3);
                 debug_assert!(
                     bound.is_none_or(|b| vault::len(&tmp).is_ok_and(|n| n <= b)),
@@ -49094,7 +49184,7 @@ impl Db {
                     (seg, ord, fact)
                 };
                 let ord = if shared.index_facts {
-                    ord_with_facts(ord, fact.as_ref())
+                    ord_with_facts(ord, fact.as_ref(), &seg)?
                 } else {
                     ord
                 };
@@ -50169,7 +50259,7 @@ impl Db {
                         }
                     }
                     if shared.index_facts {
-                        ord = ord_with_facts(ord, fact.as_ref());
+                        ord = ord_with_facts(ord, fact.as_ref(), &seg)?;
                     }
                     debug_assert!(
                         bound.is_none_or(|b| seg.len().is_ok_and(|n| n <= b)),

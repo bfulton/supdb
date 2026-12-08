@@ -2080,6 +2080,105 @@ fn a_store_checked_at_first_read_takes_its_pieces_facts_from_their_indexes() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// A level-0 piece's facts are bound to the piece by the CRC of its key
+/// section's checksum row (`piece_facts`): an index is otherwise bound by
+/// its key count alone, and an index another piece of that count wrote --
+/// here two pieces' indexes swapped, each whole and checking out -- carries
+/// a Bloom of the other's keys, which would answer this piece's keys
+/// absent. Checked at first read, the open walks each piece for its own
+/// facts (`Db::level0_facts_walked`), writes its index again from its keys,
+/// as its writer wrote it, takes that one and counts it rebuilt
+/// (`Db::ord_rebuilt`); every key reads, and the next open takes the
+/// facts.
+#[test]
+fn a_pieces_facts_in_another_pieces_index_are_not_taken() {
+    let opts = Options {
+        compact: false,
+        key_check: supdb::KeyCheck::AtFirstRead,
+        ..common::files(common::options())
+    };
+    let d = dir("ord-facts-misplaced");
+    let mut db = Db::create(&d, opts.clone()).unwrap();
+    // Two pieces of one key count: each batch a delete of a key nothing
+    // holds, so neither is named a partition.
+    for batch in ["a", "b"] {
+        for k in 0u32..1_000 {
+            db.append(
+                format!("key-{batch}-{k:05}").as_bytes(),
+                format!("v-{batch}-{k}").as_bytes(),
+            );
+        }
+        db.delete(format!("gone-{batch}").as_bytes());
+        db.commit().unwrap();
+        db.flush().unwrap();
+    }
+    assert_eq!(db.levels().1, 2, "two pieces: {:?}", db.levels());
+    db.close().unwrap();
+    let ords = ord_names(&d);
+    assert_eq!(ords.len(), 2, "two indexes: {ords:?}");
+    let written: Vec<Vec<u8>> = ords
+        .iter()
+        .map(|n| std::fs::read(d.join(n)).unwrap())
+        .collect();
+    assert_ne!(written[0], written[1]);
+    let reads_whole = |db: &Db| {
+        for batch in ["a", "b"] {
+            for k in (0u32..1_000).step_by(37) {
+                assert_eq!(
+                    read_vec(db, format!("key-{batch}-{k:05}").as_bytes()),
+                    vec![format!("v-{batch}-{k}").into_bytes()],
+                    "key-{batch}-{k:05}"
+                );
+            }
+            assert!(read_vec(db, format!("gone-{batch}").as_bytes()).is_empty());
+        }
+        let mut n = 0usize;
+        db.scan(b"", usize::MAX, kv(&mut |_, _| n += 1)).unwrap();
+        assert_eq!(n, 2_000);
+        let mut got = Vec::new();
+        db.scan(b"key-b-00500", 2, kv(&mut |k, _| got.push(k.to_vec())))
+            .unwrap();
+        assert_eq!(got, [b"key-b-00500".to_vec(), b"key-b-00501".to_vec()]);
+    };
+
+    // Whole and in place: the facts taken, nothing walked.
+    let db = Db::open(&d, opts.clone()).unwrap();
+    assert_eq!(
+        db.level0_facts_walked(),
+        (0, 2),
+        "the facts from the indexes"
+    );
+    reads_whole(&db);
+    drop(db);
+
+    // Swapped: each index whole, its key count the piece's, its facts
+    // another piece's.
+    std::fs::write(d.join(&ords[0]), &written[1]).unwrap();
+    std::fs::write(d.join(&ords[1]), &written[0]).unwrap();
+    let db = Db::open(&d, opts.clone()).unwrap();
+    assert_eq!(
+        db.level0_facts_walked(),
+        (2, 2),
+        "another piece's facts are walked for"
+    );
+    assert_eq!(db.ord_rebuilt(), 2, "another piece's index is rebuilt");
+    reads_whole(&db);
+    drop(db);
+    for (n, bytes) in ords.iter().zip(&written) {
+        assert_eq!(
+            &std::fs::read(d.join(n)).unwrap(),
+            bytes,
+            "{n} written again otherwise than its writer wrote it"
+        );
+    }
+    let db = Db::open(&d, opts).unwrap();
+    assert_eq!(db.level0_facts_walked(), (0, 2), "facts again");
+    assert_eq!(db.ord_rebuilt(), 0);
+    reads_whole(&db);
+    db.close().unwrap();
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// A frozen table is probed by its own hash, whatever table is live over
 /// it. A hashed table folds a sixteen-byte key's two words where every
 /// other key takes its FNV word, and an ordered

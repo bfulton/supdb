@@ -234,13 +234,16 @@ checkpoint.
 - **Checked at first read, an open takes a level-0 piece's facts from its
   ordered index.** A level-0 piece's ordered index carries the Bloom and
   the tombstone flags its writer composed (`piece_facts`: the Bloom's
-  signature and block count, the flags, the blocks, under a CRC of their
-  own, between the heads and the file's checksum), written where the
-  store checks at first read, and its open takes them from there
-  (`ordindex::read_facts`) instead of walking the piece's records for
-  them, a walk that would read every key unverified. A piece whose index
-  carries none that check out is opened verifying its keys, walked, and
-  its index written again with its facts (`Db::level0_facts_walked`). The
+  signature and block count, the flags, the CRC of the piece's key-section
+  checksum row, the blocks, under a CRC of their own, between the heads
+  and the file's checksum), written where the store checks at first read,
+  and its open takes them from there (`ordindex::read_facts`) instead of
+  walking the piece's records for them, a walk that would read every key
+  unverified. A piece whose index carries none that check out is opened
+  verifying its keys, walked, and its index written again with its facts
+  (`Db::level0_facts_walked`); one whose facts name another piece's row
+  has another piece's index, its heads too, and is walked and its index
+  written again and taken again, counted as rebuilt. The
   ordered indexes themselves are opened and checked at the open, as every
   open checks them. An older release finds such a file's heads short of
   its length, refuses it and rebuilds it, so the index's magic stays. A
