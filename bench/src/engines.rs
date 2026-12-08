@@ -7128,7 +7128,7 @@ const ROCKS_WB_COMMITS: u64 = 4;
 /// The buffers RocksDB is given where a buffer is small: enough that a
 /// load at the suite's rate never has a buffer to wait for while the ones
 /// before it flush (`bench/DESIGN.md`, the stall count).
-const ROCKS_BUFFERS: u64 = 16;
+const ROCKS_BUFFERS: u64 = 32;
 
 /// The bytes RocksDB's buffers hold together at most in core: the four
 /// buffers of 128 MiB the base gave every store, which the full rows ran.
@@ -10974,7 +10974,7 @@ mod tests {
 
     /// RocksDB's write buffers follow the store and its block cache the
     /// bound: a buffer a thirty-second of the records, between four
-    /// commits and 128 MiB; sixteen of them while their total stays within
+    /// commits and 128 MiB; thirty-two of them while their total stays within
     /// the base's four of 128 MiB, fewer as the buffer rises and four at
     /// its cap; under a bound, the buffers together a third of it; and the
     /// block cache a third of the bound, 256 MB with none.
@@ -10984,15 +10984,15 @@ mod tests {
         assert_eq!(rocks_write_side(0, 0, batch), None);
         // The quick rungs: four commits a buffer at ten and thirty
         // thousand keys and at a hundred thousand, a thirty-second of the
-        // store at three hundred thousand; sixteen buffers.
-        assert_eq!(rocks_write_side(1_160_000, 0, batch), Some((464_000, 16)));
-        assert_eq!(rocks_write_side(11_600_000, 0, batch), Some((464_000, 16)));
+        // store at three hundred thousand; thirty-two buffers.
+        assert_eq!(rocks_write_side(1_160_000, 0, batch), Some((464_000, 32)));
+        assert_eq!(rocks_write_side(11_600_000, 0, batch), Some((464_000, 32)));
         assert_eq!(
             rocks_write_side(34_800_000, 0, batch),
-            Some((1_087_500, 16))
+            Some((1_087_500, 32))
         );
         // A commit of no size said: 64 KiB the least.
-        assert_eq!(rocks_write_side(1 << 20, 0, 0), Some((64 << 10, 16)));
+        assert_eq!(rocks_write_side(1 << 20, 0, 0), Some((64 << 10, 32)));
         // The count falls as the buffer rises, the total within four of
         // 128 MiB, and four at the cap.
         assert_eq!(rocks_write_side(1 << 30, 0, batch), Some((32 << 20, 16)));
