@@ -359,8 +359,9 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    /// An engine of one value a key whose scan hands back nothing is held
-    /// to what its keys were given, and refused with the bytes named.
+    /// An engine of one value a key whose reads hand back less than its keys
+    /// were given, or more, is held to what they were given, and refused
+    /// with the bytes named.
     #[cfg(feature = "lmdb")]
     #[test]
     fn a_read_of_several_values_that_comes_back_short_is_refused() {
@@ -371,7 +372,9 @@ mod tests {
         // Values appended to an engine of one value a key under the key
         // alone: each round replaces the last, and a key reads back one
         // value where it was given eight.
-        struct OneValue(Box<dyn Engine>);
+        // Its reads handed back `.1` times over: a read too long is as
+        // much another store's as one too short.
+        struct OneValue(Box<dyn Engine>, usize);
         impl Engine for OneValue {
             fn name(&self) -> &'static str {
                 "one-value"
@@ -386,7 +389,7 @@ mod tests {
                 self.0.write_batch(items)
             }
             fn get(&mut self, key: &[u8]) -> crate::engines::Res<usize> {
-                self.0.get(key)
+                Ok(self.0.get(key)? * self.1)
             }
             fn range(&mut self, from: &[u8], n: usize) -> crate::engines::Res<usize> {
                 self.0.range(from, n)
@@ -401,14 +404,22 @@ mod tests {
                 self.0.thread_reader()
             }
         }
-        let mut e =
-            OneValue(crate::engines::open("lmdb", &root, &crate::engines::Sizing::map(1)).unwrap());
-        let why = run(&mut e, "one-value", 800, 50, &plan(), &multi(100), false).unwrap_err();
-        assert!(
-            why.contains("handed back 5000 bytes where the keys were given 40000"),
-            "{why}"
-        );
-        drop(e);
+        for (times, got) in [(1, 5_000), (16, 80_000)] {
+            let _ = std::fs::remove_dir_all(&root);
+            std::fs::create_dir_all(&root).unwrap();
+            let mut e = OneValue(
+                crate::engines::open("lmdb", &root, &crate::engines::Sizing::map(1)).unwrap(),
+                times,
+            );
+            let why = run(&mut e, "one-value", 800, 50, &plan(), &multi(100), false).unwrap_err();
+            assert!(
+                why.contains(&format!(
+                    "handed back {got} bytes where the keys were given 40000"
+                )),
+                "{why}"
+            );
+            drop(e);
+        }
         let _ = std::fs::remove_dir_all(&root);
     }
 

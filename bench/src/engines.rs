@@ -11266,6 +11266,22 @@ mod tests {
         );
         assert_eq!(rocks_block_cache(0), 256 << 20);
         assert_eq!(rocks_block_cache(3 << 30), 1 << 30);
+        // A store opened under a bound has the bound's third, as RocksDB
+        // reads its own cache's capacity; in core, 256 MB.
+        let root = std::env::temp_dir().join(format!("supdb-bench-cache-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        for (bound, cache) in [(Some(3u64 << 30), 1u64 << 30), (None, 256 << 20)] {
+            let sizing = Sizing {
+                keys: 10_000,
+                value: 100,
+                bound,
+                ..Sizing::map(1)
+            };
+            let dir = root.join(format!("{bound:?}"));
+            let r = sized(&sizing, || Rocks::create_tuned(&dir)).unwrap();
+            assert_eq!(r.block_cache_bytes(), Some(cache), "{bound:?}");
+        }
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// A load's background work still running is read off the engine as

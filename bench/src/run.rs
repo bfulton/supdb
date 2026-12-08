@@ -9580,7 +9580,10 @@ mod tests {
         }
         fn write_batch(&mut self, _: &[(&[u8], &[u8])]) -> engines::Res<()> {
             self.batches += 1;
-            std::thread::sleep(std::time::Duration::from_millis(2));
+            // Every commit 2 ms, and the second 12: a tail and a median
+            // that differ, so a p99 taken as the median is told.
+            let ms = if self.batches == 2 { 12 } else { 2 };
+            std::thread::sleep(std::time::Duration::from_millis(ms));
             Ok(())
         }
         fn get(&mut self, _: &[u8]) -> engines::Res<usize> {
@@ -9638,8 +9641,8 @@ mod tests {
         );
         assert!(b.read_p50_us <= b.read_p99_us && b.read_p99_us <= b.read_p999_us);
         assert!(
-            b.commit_p99_us >= 2_000.0,
-            "a commit waits 2 ms: {}",
+            b.commit_p99_us >= 12_000.0,
+            "the slowest commit waits 12 ms: {}",
             b.commit_p99_us
         );
         assert!(b.commit_p99_us <= b.commit_p999_us);
@@ -9715,9 +9718,10 @@ mod tests {
         let plan = Plan::new(Scale::Quick, vec![], 2_500, 4);
         let payload = Payload::new(100, 0.5, 0xE1);
         let mut e = rewriting(100, false);
-        let (_, _, Tail { p99_us: p99, .. }) = load(&mut e, 2_500, &plan, &payload, |i| i).unwrap();
+        let (_, _, Tail { p99_us: p99, n }) = load(&mut e, 2_500, &plan, &payload, |i| i).unwrap();
         assert_eq!(e.batches, 3);
-        assert!(p99 >= 2_000.0, "{p99}");
+        assert_eq!(n, 3, "a sample a commit");
+        assert!(p99 >= 12_000.0, "the slowest of three: {p99}");
         // Full batches alone.
         let mut e = rewriting(100, false);
         let (_, _, Tail { p99_us: p99, .. }) = load(&mut e, 2_000, &plan, &payload, |i| i).unwrap();
@@ -10238,6 +10242,23 @@ mod tests {
         // No bound: nothing to take a ratio of.
         assert_eq!(p.store_to_bound(30_000_000), None);
         assert_eq!(p.at_rung(30_000_000).ops_div, OOC_OPS_DIV);
+        // Under a bound, each rung's plan takes its store's divisor: a
+        // gibibyte holds three million keys' records and not ten million,
+        // and a plan that does not follow the ratio keeps its own.
+        p.bound = Some(
+            serde_json::from_str(
+                r#"{"group":"/nonexistent","parent":"/nonexistent","limit":1073741824}"#,
+            )
+            .unwrap(),
+        );
+        assert_eq!(p.at_rung(3_000_000).ops_div, 10);
+        assert_eq!(p.at_rung(10_000_000).ops_div, 11);
+        assert!(
+            !p.at_rung(10_000_000).ratio_div,
+            "the rung's own divisor, taken once"
+        );
+        p.ratio_div = false;
+        assert_eq!(p.at_rung(10_000_000).ops_div, OOC_OPS_DIV);
     }
 
     #[test]
