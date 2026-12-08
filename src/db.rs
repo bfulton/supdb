@@ -17454,15 +17454,43 @@ impl<T> Drop for Grown<T> {
 unsafe impl<T: Send> Send for Grown<T> {}
 unsafe impl<T: Sync> Sync for Grown<T> {}
 
-/// A handle's own slot, by its address: resolved once, when the handle is
-/// made (`Reader::tallied`), so that each operation's pin, unpin and
-/// counts reach the slot with no index into the table and no compare for
-/// the chunks past its first array. Null for a handle with no slot.
-#[derive(Clone, Copy)]
-struct SlotLine(*const Slot);
+use slot_line::SlotLine;
 
-impl SlotLine {
-    const NONE: SlotLine = SlotLine(std::ptr::null());
+/// A handle's own slot, by its address, in a module of its own so that
+/// the one way to make one is `SlotLine::of`: a handle's literal names a
+/// line resolved from the slot it is given, and a handle that holds a slot
+/// with no line to it does not compile.
+mod slot_line {
+    use super::{Readers, Slot};
+
+    /// A handle's own slot, by its address: resolved once, when the handle
+    /// is made, so that each operation's pin, unpin and counts reach the
+    /// slot with no index into the table and no compare for the chunks
+    /// past its first array. Null for a handle with no slot, whose
+    /// operations ask nothing of it (`Reader::own`).
+    #[derive(Clone, Copy)]
+    pub(super) struct SlotLine(*const Slot);
+
+    impl SlotLine {
+        /// The line of `slot`, or else of `pin_slot`, in `readers`: the
+        /// table of the `Shared` the handle holds.
+        pub(super) fn of(
+            readers: &Readers,
+            slot: Option<usize>,
+            pin_slot: Option<usize>,
+        ) -> SlotLine {
+            SlotLine(
+                slot.or(pin_slot)
+                    .map_or(std::ptr::null(), |i| &readers.slots[i] as *const Slot),
+            )
+        }
+
+        /// The address: null for a handle with no slot.
+        #[inline(always)]
+        pub(super) fn get(self) -> *const Slot {
+            self.0
+        }
+    }
 }
 
 // SAFETY: the address of a slot of the reader table, whose slots are
@@ -34650,8 +34678,9 @@ impl Reader {
     #[inline(always)]
     fn line(&self) -> Option<&Slot> {
         // SAFETY: a slot of the table this handle's `Shared` holds, which
-        // its `Arc` keeps; set once by `tallied` and never moved.
-        unsafe { self.line.0.as_ref() }
+        // its `Arc` keeps; set once by the handle's literal
+        // (`SlotLine::of`) and never moved.
+        unsafe { self.line.get().as_ref() }
     }
 
     /// The handle's own slot where its operations hold one: `slot` or
@@ -34659,16 +34688,19 @@ impl Reader {
     #[inline(always)]
     fn own(&self) -> &Slot {
         // SAFETY: as `line`; called only where `slot` or `pin_slot` is set,
-        // which `tallied` resolved.
-        unsafe { &*self.line.0 }
+        // which the handle's literal resolved (`SlotLine::of`).
+        unsafe { &*self.line.get() }
     }
 
     /// The handle, its memo's stride counts sent to its slot line
     /// (`zfile::ZMemo::tally_into`) where it has one: every handle's
     /// constructor ends in it.
-    fn tallied(mut self) -> Reader {
+    fn tallied(self) -> Reader {
         if let Some(i) = self.slot.or(self.pin_slot) {
-            self.line = SlotLine(&self.shared.readers.slots[i]);
+            debug_assert!(
+                std::ptr::eq(self.line.get(), &self.shared.readers.slots[i]),
+                "the handle's line is its slot's"
+            );
             // SAFETY: the slot is in the reader table of the `Shared` this
             // handle holds an `Arc` of, and the memo is a field of the
             // handle, so the slot outlives the memo.
@@ -45493,6 +45525,7 @@ impl Db {
         shared.writer_pin.store(writer_pin, AtomicOrdering::Release);
         let pin_slot = Some(writer_pin);
         let merge_asks = shared.merge_asks;
+        let line = SlotLine::of(&shared.readers, None, pin_slot);
         let r = Reader {
             shared,
             counted: false,
@@ -45521,7 +45554,7 @@ impl Db {
             ),
             slot: None,
             pin_slot,
-            line: SlotLine::NONE,
+            line,
             depth: std::cell::Cell::new(0),
             isolation: std::cell::Cell::new(Isolation::Dirty),
             page_snap: std::cell::Cell::new(false),
@@ -46959,6 +46992,7 @@ impl Db {
         shared.writer_pin.store(writer_pin, AtomicOrdering::Release);
         let pin_slot = Some(writer_pin);
         let merge_asks = shared.merge_asks;
+        let line = SlotLine::of(&shared.readers, None, pin_slot);
         let r = Reader {
             shared,
             counted: false,
@@ -46987,7 +47021,7 @@ impl Db {
             ),
             slot: None,
             pin_slot,
-            line: SlotLine::NONE,
+            line,
             depth: std::cell::Cell::new(0),
             isolation: std::cell::Cell::new(Isolation::Dirty),
             page_snap: std::cell::Cell::new(false),
@@ -52379,7 +52413,7 @@ impl Reader {
             attn: 0,
             slot: None,
             pin_slot,
-            line: SlotLine::NONE,
+            line: SlotLine::of(&self.shared.readers, None, pin_slot),
             depth: std::cell::Cell::new(0),
             isolation: std::cell::Cell::new(Isolation::Dirty),
             page_snap: std::cell::Cell::new(false),
@@ -52437,7 +52471,7 @@ impl Reader {
                 attn: 0,
                 slot: Some(slot),
                 pin_slot: None,
-                line: SlotLine::NONE,
+                line: SlotLine::of(&self.shared.readers, Some(slot), None),
                 depth: std::cell::Cell::new(0),
                 isolation: std::cell::Cell::new(Isolation::Dirty),
                 page_snap: std::cell::Cell::new(false),
@@ -52526,7 +52560,7 @@ impl Reader {
             ),
             slot: Some(slot),
             pin_slot: None,
-            line: SlotLine::NONE,
+            line: SlotLine::of(&self.shared.readers, Some(slot), None),
             depth: std::cell::Cell::new(0),
             isolation: std::cell::Cell::new(Isolation::Latest),
             page_snap: std::cell::Cell::new(false),
@@ -56641,6 +56675,9 @@ impl Reader {
     /// It pins an engine slot of its own for each pass, so what a pass
     /// walks is not freed under it whoever publishes meanwhile.
     fn understudy(&self) -> Reader {
+        // A slot of its own for the passes, which pin it as the writer's
+        // operations pin the writer's.
+        let pin_slot = self.shared.readers.claim_engine();
         Reader {
             shared: self.shared.clone(),
             counted: false,
@@ -56666,10 +56703,8 @@ impl Reader {
             attn_open: std::cell::Cell::new(0),
             attn: 0,
             slot: None,
-            // A slot of its own for the passes, which pin it as the
-            // writer's operations pin the writer's.
-            pin_slot: self.shared.readers.claim_engine(),
-            line: SlotLine::NONE,
+            pin_slot,
+            line: SlotLine::of(&self.shared.readers, None, pin_slot),
             depth: std::cell::Cell::new(0),
             isolation: std::cell::Cell::new(Isolation::Dirty),
             page_snap: std::cell::Cell::new(false),
