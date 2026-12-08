@@ -2179,6 +2179,69 @@ fn a_pieces_facts_in_another_pieces_index_are_not_taken() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// A level-0 piece's facts hold a Bloom keyed by the piece's own hash
+/// (`BLOOM_SIG` 2): facts written under another signature -- a release
+/// whose filter was filled by FNV-1a, signature 1, and so answers this
+/// engine's keys by words it never set -- are refused though their
+/// checksums hold, and the piece is walked for its own (`Db::level0_facts_walked`),
+/// its index written again with them; every key reads.
+#[test]
+fn a_pieces_facts_under_another_blooms_signature_are_walked_for() {
+    let opts = Options {
+        compact: false,
+        key_check: supdb::KeyCheck::AtFirstRead,
+        ..common::files(common::options())
+    };
+    let d = dir("ord-facts-sig");
+    let mut db = Db::create(&d, opts.clone()).unwrap();
+    for k in 0u32..1_000 {
+        db.append(format!("key-{k:05}").as_bytes(), b"v");
+    }
+    db.delete(b"gone");
+    db.commit().unwrap();
+    db.flush().unwrap();
+    assert_eq!(db.levels().1, 1, "a piece: {:?}", db.levels());
+    db.close().unwrap();
+    let ords = ord_names(&d);
+    assert_eq!(ords.len(), 1);
+    let path = d.join(&ords[0]);
+    let written = std::fs::read(&path).unwrap();
+    let word = |b: &[u8], at: usize| u64::from_le_bytes(b[at..at + 8].try_into().unwrap());
+    let (at, len) = (word(&written, 40) as usize, word(&written, 48) as usize);
+    assert!(len > 0, "premise: the index carries facts");
+    assert_eq!(word(&written, at), 2, "premise: the facts' signature is 2");
+    // Signature 1, with both checksums made to hold over it.
+    let mut forged = written.clone();
+    forged[at..at + 8].copy_from_slice(&1u64.to_le_bytes());
+    let facts_crc = common::crc32c_from(0, &forged[at..at + len - 4]);
+    forged[at + len - 4..at + len].copy_from_slice(&facts_crc.to_le_bytes());
+    let body = forged.len() - 4;
+    let file_crc = common::crc32c_from(0, &forged[..body]);
+    forged[body..].copy_from_slice(&file_crc.to_le_bytes());
+    std::fs::write(&path, &forged).unwrap();
+    let db = Db::open(&d, opts.clone()).unwrap();
+    assert_eq!(db.ord_rebuilt(), 0, "premise: the forged index opens whole");
+    assert_eq!(
+        db.level0_facts_walked(),
+        (1, 1),
+        "facts under another signature walked for"
+    );
+    for k in (0u32..1_000).step_by(13) {
+        assert_eq!(
+            read_vec(&db, format!("key-{k:05}").as_bytes()),
+            vec![b"v".to_vec()],
+            "key {k}"
+        );
+    }
+    drop(db);
+    assert_eq!(
+        std::fs::read(&path).unwrap(),
+        written,
+        "the index written again as its writer wrote it"
+    );
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// Checked at first read, a piece made of a run of ordered ingest carries
 /// its facts in its index wherever its finish runs -- an open's finish of
 /// a run a crash left and a drain's close on the writer
