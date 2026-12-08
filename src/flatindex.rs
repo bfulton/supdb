@@ -3958,7 +3958,9 @@ mod tests {
     /// checked profile, where a window past the keys is refused.
     #[test]
     fn every_seek_searches_inside_the_keys() {
-        for n in [1usize, 2, 3, 15, 16, 17, 63, 64, 65, 255, 257, 500, 999, 1025] {
+        for n in [
+            1usize, 2, 3, 15, 16, 17, 63, 64, 65, 255, 257, 500, 999, 1025,
+        ] {
             let all = corpus(n);
             let sec = padded(encode(&refs(&all), 1, None, H, 0, false).unwrap());
             let ix = FlatIndex::parse(&sec).unwrap();
@@ -3966,9 +3968,17 @@ mod tests {
                 assert_eq!(ix.seek_with(&sec[..], k, true), i, "{n} keys, key {i}");
                 let mut past = k.clone();
                 past.push(0);
-                assert_eq!(ix.seek_with(&sec[..], &past, true), i + 1, "{n} keys, past key {i}");
+                assert_eq!(
+                    ix.seek_with(&sec[..], &past, true),
+                    i + 1,
+                    "{n} keys, past key {i}"
+                );
             }
-            assert_eq!(ix.seek_with(&sec[..], b"\xff", true), n, "{n} keys, past the last");
+            assert_eq!(
+                ix.seek_with(&sec[..], b"\xff", true),
+                n,
+                "{n} keys, past the last"
+            );
         }
     }
 
