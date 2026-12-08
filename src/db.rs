@@ -33138,6 +33138,14 @@ impl Reader {
     /// the last commit -- for every read until `release`. A snapshot
     /// held keeps what the writer replaces after it in memory and holds
     /// nothing else: the writer never waits for it.
+    ///
+    /// Taken inside an operation of this handle's (a read's callback, a
+    /// write's), the snapshot reads as of its taking, as one taken outside
+    /// does: the store and the last commit at the call. Its pin is the
+    /// operation's, which is older, so it keeps in memory, for as long as
+    /// it is held, every state the writer replaced between the operation's
+    /// start and the snapshot as well: the price of a snapshot that never
+    /// leaves what the operation walks unpinned.
     pub fn snapshot(&self) {
         let Some(slot) = self.slot else { return };
         if self.isolation.get() == Isolation::Snapshot {

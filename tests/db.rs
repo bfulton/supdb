@@ -7620,10 +7620,13 @@ fn a_sweep_a_pin_holds_remembers_the_pin() {
     }
 }
 
-/// A handle's snapshot pins the epoch it is at, the writer's commits and
-/// scans publish under it, and what they replace -- forms, snapshots --
-/// waits for the pin; the writer's operations end and sweep, and find
-/// those held. Returns what waited under the pin and what waits after
+/// A handle's read in flight on another thread pins the epoch it is at,
+/// the writer's commits and scans publish under it, and what they replace
+/// -- forms, snapshots -- waits for the pin; the writer's operations end
+/// and sweep, and find those held. The read's end sweeps nothing, so the
+/// writer's operation ends are what free them: a snapshot's release sweeps
+/// what it held (`Reader::release`), and as the pin it left nothing to
+/// them. Returns what waited under the pin and what waits after
 /// the pin is lifted and the writer has made four hundred point reads,
 /// which publish and retire nothing: the sweep at each of their ends has
 /// the same number waiting as the last sweep of the pinned stretch left.
@@ -7645,7 +7648,25 @@ fn waiting_after_a_pin(name: &str, sweep: bool) -> ((usize, usize), (usize, usiz
     });
     let key = |k: u32| format!("key-{k:05}");
     let mut sink = 0usize;
-    r.snapshot();
+    let reader = db.reader().unwrap();
+    let (go, wait) = std::sync::mpsc::channel::<()>();
+    let (inside, entered) = std::sync::mpsc::channel::<()>();
+    let first = key(0);
+    let open = std::thread::spawn(move || {
+        let mut once = Some((inside, wait));
+        reader
+            .read_all(
+                first.as_bytes(),
+                vf(&mut |_| {
+                    if let Some((inside, wait)) = once.take() {
+                        let _ = inside.send(());
+                        let _ = wait.recv();
+                    }
+                }),
+            )
+            .unwrap();
+    });
+    entered.recv().expect("premise: the read in flight");
     for round in 0..4u32 {
         for k in (round..3000u32).step_by(40) {
             m.delete(&mut db, &key(k));
@@ -7666,7 +7687,8 @@ fn waiting_after_a_pin(name: &str, sweep: bool) -> ((usize, usize), (usize, usiz
         held.0 + held.1 > 0,
         "{name}: the pin held nothing back, so nothing below tested the sweep"
     );
-    r.release();
+    go.send(()).unwrap();
+    open.join().unwrap();
     for i in 0..400u32 {
         db.read_all(key(i * 7 % 3000).as_bytes(), vf(&mut |v| sink += v.len()))
             .unwrap();
@@ -24075,6 +24097,69 @@ fn a_snapshot_taken_inside_a_read_keeps_the_reads_state() {
         "the read's state was freed under the read, its slot pinned again at the snapshot"
     );
     h.release();
+    drop(h);
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// A snapshot taken inside a read reads as of its taking, though its pin
+/// is the read's, which is older: a write committed between the read's
+/// start and the snapshot is seen through it, and one committed after the
+/// snapshot is not.
+#[test]
+fn a_snapshot_taken_inside_a_read_reads_as_of_its_taking() {
+    let d = dir("snap-inside-read-asof");
+    let mut db = Db::open(&d, common::options()).unwrap();
+    for i in 0..2_000u32 {
+        db.put(&i.to_be_bytes(), b"value");
+    }
+    db.commit().unwrap();
+    db.flush().unwrap();
+    let h = db.reader().unwrap();
+    let mut called = 0;
+    h.read_all(
+        &7u32.to_be_bytes(),
+        vf(&mut |_| {
+            called += 1;
+            if called > 1 {
+                return;
+            }
+            db.put(&8u32.to_be_bytes(), b"between");
+            db.commit().unwrap();
+            db.flush().unwrap();
+            db.put(&9u32.to_be_bytes(), b"between");
+            db.commit().unwrap();
+            h.snapshot();
+            db.put(&8u32.to_be_bytes(), b"after");
+            db.put(&10u32.to_be_bytes(), b"after");
+            db.commit().unwrap();
+        }),
+    )
+    .unwrap();
+    assert_eq!(called, 1, "premise: the read called back once");
+    let read = |k: u32| {
+        let mut got = Vec::new();
+        h.read_all(&k.to_be_bytes(), vf(&mut |v| got.push(v.to_vec())))
+            .unwrap();
+        got
+    };
+    assert_eq!(
+        read(8),
+        vec![b"between".to_vec()],
+        "a write sealed before the snapshot"
+    );
+    assert_eq!(
+        read(9),
+        vec![b"between".to_vec()],
+        "a write committed before the snapshot"
+    );
+    assert_eq!(
+        read(10),
+        vec![b"value".to_vec()],
+        "a write after the snapshot"
+    );
+    h.release();
+    assert_eq!(read(8), vec![b"after".to_vec()]);
     drop(h);
     drop(db);
     let _ = std::fs::remove_dir_all(&d);
