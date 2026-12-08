@@ -46479,6 +46479,14 @@ impl Db {
         for &later in &wal_later {
             vault::remove_file(Db::wal_path(dir, later))?;
         }
+        // And behind a barrier before any frame of this life: a log past
+        // the end holds frames of a life a cut took back, at sequences this
+        // life's frames take, and a removal a cut loses would bring it back
+        // to be read after them once those frames are durable. A spare a
+        // cut brings back is removed by the next open again.
+        if !wal_later.is_empty() {
+            vault::sync_dir(dir)?;
+        }
         // The same for ordered indexes, which outlive their segment by a
         // crash window at either end: written before a seal's rename, and
         // still there after a merge unlinks its inputs. A promotion renames

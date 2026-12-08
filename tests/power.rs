@@ -1613,3 +1613,169 @@ fn lost_life_in_a_spare(name: &str, opts: &Options, past: bool) {
         let _ = std::fs::remove_dir_all(p);
     }
 }
+
+/// A log the open finds past the end of history stays gone. An open that
+/// ends the log at one file removes the files after it, which hold frames
+/// of a life a cut took back; this life then writes its own frames at the
+/// same sequences, and a cut that loses the removal must not bring the old
+/// file back to be read after them.
+#[test]
+fn a_log_past_the_end_of_history_stays_gone() {
+    // Life A's options, with seals small enough to rotate the log, and life
+    // 1's: its own policy, its seals out of reach so that its frames stay
+    // in the log the open kept.
+    let held = |o: Options| Options {
+        seal_bytes: 64 << 20,
+        ..o
+    };
+    for (name, small, big) in [
+        ("past-end", every(1 << 20), held(every(1 << 20))),
+        (
+            "past-end-one",
+            one(every(1 << 20)),
+            held(one(every(1 << 20))),
+        ),
+        ("past-end-always", every(1 << 20), held(base())),
+        (
+            "past-end-nospare",
+            every(1 << 20),
+            held(Options {
+                run_spare: false,
+                ..every(1 << 20)
+            }),
+        ),
+    ] {
+        let copy = |from: &Path, to: &str| {
+            let to = dir(&format!("{name}-{to}"));
+            for n in names(from) {
+                std::fs::copy(from.join(&n), to.join(&n)).unwrap();
+            }
+            to
+        };
+        // Life 0: a few commits, synced; crashed.
+        let start = dir(name);
+        let mut db = Db::create(&start, big.clone()).unwrap();
+        for i in 0..8 {
+            db.put(&key(i * 17 % 37), &val(i));
+            db.commit().unwrap();
+        }
+        db.sync().unwrap();
+        db.crash();
+        let life0 = copy(&start, "life0");
+        let _ = std::fs::remove_dir_all(&start);
+        let logs = |d: &Path| -> Vec<String> {
+            names(d)
+                .into_iter()
+                .filter(|n| n.starts_with("wal-") && !n.ends_with(".aside"))
+                .collect()
+        };
+        // Life A, which a cut takes back: commits, unsynced, until seals
+        // have rotated the log twice, and more in the last log.
+        let lost = |i: usize| {
+            let mut v = val(i);
+            v[0] = b'L';
+            v
+        };
+        let a = copy(&life0, "a");
+        let mut db = Db::open(&a, small.clone()).unwrap();
+        let mut j = 8;
+        while logs(&a).len() < 3 {
+            db.put(&key(j * 17 % 37), &lost(j));
+            db.commit().unwrap();
+            j += 1;
+            assert!(j < 4000, "{name}: no rotation");
+        }
+        let first = j;
+        for j in j..j + 32 {
+            db.put(&key(j * 17 % 37), &lost(j));
+            db.commit().unwrap();
+        }
+        db.crash();
+        let later: Vec<String> = logs(&a)
+            .into_iter()
+            .filter(|n| !life0.join(n).exists())
+            .collect();
+        assert_eq!(later.len(), 2, "{name}: {:?}", names(&a));
+        // The cut's state: life 0's log, whose tail life A wrote lost, and
+        // life A's two logs after it: the first begins past a gap under a
+        // loose boundary, where the log ends, and the second lies past the
+        // end of history.
+        let state = copy(&life0, "state");
+        for n in &later {
+            std::fs::copy(a.join(n), state.join(n)).unwrap();
+        }
+        // Life 1 from that state, cut at each of its steps: the open
+        // removes the log past the end, and commits of its own go past that
+        // log's first sequence, synced. No reopen holds a value of life A's
+        // or refuses, and once the sync returned it holds every commit.
+        let d = dir(&format!("{name}-cut"));
+        let lay = || {
+            for e in std::fs::read_dir(&d).unwrap().flatten() {
+                std::fs::remove_file(e.path()).unwrap();
+            }
+            for n in names(&state) {
+                std::fs::copy(state.join(&n), d.join(&n)).unwrap();
+                std::fs::File::open(d.join(&n)).unwrap().sync_all().unwrap();
+            }
+            sync_dir(&d);
+        };
+        let mut want: Vec<Vec<Vec<u8>>> = vec![Vec::new(); 37];
+        for k in 0..8 {
+            want[k * 17 % 37] = vec![val(k)];
+        }
+        let life1 = |s: &cutfs::Session| -> bool {
+            let mut db = Db::open(&d, big.clone()).unwrap();
+            if !s.taken() {
+                assert!(
+                    names(&d).contains(&later[0]) && !names(&d).contains(&later[1]),
+                    "{name}: premise: the open removed the log past the end: {:?}",
+                    names(&d)
+                );
+            }
+            for k in 8..first + 16 {
+                db.put(&key(k * 17 % 37), &format!("w{k:06}").into_bytes());
+                db.commit().unwrap();
+            }
+            db.sync().unwrap();
+            let acked = !s.taken();
+            drop(db);
+            acked
+        };
+        let mut every = want.clone();
+        for k in 8..first + 16 {
+            every[k * 17 % 37] = vec![format!("w{k:06}").into_bytes()];
+        }
+        lay();
+        let s = cutfs::watch(&[&d]);
+        life1(&s);
+        let total = s.steps();
+        drop(s);
+        for at in 1..=total + 1 {
+            lay();
+            let s = cutfs::watch(&[&d]);
+            s.cut_at(at);
+            let acked = life1(&s);
+            let cut = s.cut_step();
+            s.restore(Mode::Drop);
+            let db = Db::open(&d, big.clone())
+                .unwrap_or_else(|e| panic!("{name}: cut at {cut:?}: the open refused: {e}"));
+            let r = db.reader().unwrap();
+            for k in 0..37 {
+                let got = read_vec(&r, &key(k));
+                assert!(
+                    got.iter().all(|v| v[0] != b'L'),
+                    "{name}: cut at {cut:?}: key {k} holds a value of life A"
+                );
+                if acked {
+                    assert_eq!(got, every[k], "{name}: cut at {cut:?}: key {k}");
+                }
+            }
+            drop(r);
+            db.close().unwrap();
+            drop(s);
+        }
+        for p in [&d, &life0, &a, &state] {
+            let _ = std::fs::remove_dir_all(p);
+        }
+    }
+}
