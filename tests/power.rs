@@ -1790,3 +1790,284 @@ fn a_log_past_the_end_of_history_stays_gone() {
         }
     }
 }
+
+// -- a reopen that writes, under a cipher ----------------------------------
+
+/// Every file of `d` with its bytes, by name.
+fn files_of(d: &Path) -> Vec<(String, Vec<u8>)> {
+    names(d)
+        .into_iter()
+        .map(|n| {
+            let b = std::fs::read(d.join(&n)).unwrap();
+            (n, b)
+        })
+        .collect()
+}
+
+/// `d` made to hold exactly `files`, each synced and the names with them:
+/// what the layer takes as on the device.
+fn lay(d: &Path, files: &[(String, Vec<u8>)]) {
+    use std::io::Write;
+    for e in std::fs::read_dir(d).unwrap().flatten() {
+        let _ = std::fs::remove_file(e.path());
+    }
+    for (n, b) in files {
+        let mut f = std::fs::File::create(d.join(n)).unwrap();
+        f.write_all(b).unwrap();
+        f.sync_all().unwrap();
+    }
+    sync_dir(d);
+}
+
+/// A reopen of the store `found` is, and `n` commits past the `from` it
+/// holds, with a sync every fourth: the commits a call that returned
+/// before the cut promised, and the ones that returned at all.
+fn reopened_history(
+    d: &Path,
+    opts: &Options,
+    s: &cutfs::Session,
+    from: usize,
+    n: usize,
+) -> (usize, usize) {
+    let mut db = Db::open(d, opts.clone()).unwrap();
+    let every = matches!(opts.sync, SyncPolicy::Always);
+    let (mut acked, mut done) = (from, from);
+    for c in from..from + n {
+        for j in 0..3 {
+            db.append(&key(c * 3 + j), &val(c * 3 + j));
+        }
+        db.commit().unwrap();
+        done += 1;
+        if every && !s.taken() {
+            acked = done;
+        }
+        if c % 4 == 3 {
+            db.sync().unwrap();
+            if !s.taken() {
+                acked = done;
+            }
+        }
+    }
+    s.cut_now();
+    drop(db);
+    (acked, done)
+}
+
+/// Every step of a reopen of the store `found` and of the commits past
+/// it, cut, dropped and torn: every open after reads the `from` commits
+/// the store held and what a call promised since. The calls the cuts
+/// were taken before, each once.
+fn every_step_of_a_reopen(
+    name: &str,
+    opts: &Options,
+    found: &[(String, Vec<u8>)],
+    from: usize,
+    n: usize,
+    laid: &mut dyn FnMut(&Path) -> Result<(), String>,
+) -> Vec<String> {
+    let d = dir(name);
+    let s = cutfs::watch(&[&d]);
+    lay(&d, found);
+    s.restore(Mode::Drop);
+    let before = s.steps();
+    reopened_history(&d, opts, &s, from, n);
+    let total = s.steps() - before;
+    assert!(total > 10, "{name}: the reopen took {total} steps");
+    let mut cuts = Vec::new();
+    let mut fails = Vec::new();
+    for at in 1..=total + 1 {
+        for mode in [Mode::Drop, Mode::Tear(at * 131), Mode::Tear(at * 131 + 1)] {
+            s.restore(Mode::Drop);
+            lay(&d, found);
+            s.restore(Mode::Drop);
+            s.cut_at(at);
+            let (acked, done) = reopened_history(&d, opts, &s, from, n);
+            let cut = s.cut_step();
+            if mode == Mode::Drop {
+                cuts.extend(cut.iter().map(|(_, what)| what.clone()));
+            }
+            s.restore(mode);
+            let held = laid(&d).and_then(|()| holds_a_prefix(&d, opts, acked, done).map(|_| ()));
+            if let Err(e) = held {
+                fails.push(format!(
+                    "{name}: cut before step {at} ({cut:?}), {mode:?}: {e}; {acked} promised"
+                ));
+            }
+        }
+        if fails.len() >= 3 {
+            break;
+        }
+    }
+    drop(s);
+    let _ = std::fs::remove_dir_all(&d);
+    assert!(fails.is_empty(), "{}", fails.join("\n"));
+    cuts
+}
+
+/// A store under a cipher made and closed outside the layer, `n` commits
+/// in it under `opts`: its files.
+fn closed_store(name: &str, opts: &Options, n: usize) -> (PathBuf, Vec<(String, Vec<u8>)>) {
+    let d = dir(name);
+    let mut db = Db::create(&d, opts.clone()).unwrap();
+    for c in 0..n {
+        for j in 0..3 {
+            db.append(&key(c * 3 + j), &val(c * 3 + j));
+        }
+        db.commit().unwrap();
+        if c % 4 == 3 {
+            db.seal().unwrap();
+        }
+    }
+    drop(db);
+    let files = files_of(&d);
+    (d, files)
+}
+
+/// A store whose marker is of v0.1.0's layout has it written anew at its
+/// first open (`supdb.cipher`, by a temp name, a sync, a rename and a sync
+/// of the directory), after the open has decided the store is what it
+/// reads. A power cut before any step of that open, or of the commits
+/// after it, leaves a store that opens -- under the old marker or the new
+/// -- with every commit it held and every one promised since. Held to a
+/// count: cuts were taken before the temp name's write, its sync and its
+/// rename.
+#[test]
+fn a_marker_written_anew_at_an_open_holds_the_store_at_every_cut() {
+    let opts = cipher(base());
+    let (fix, _) = closed_store("cut-marker-anew-made", &opts, 9);
+    common::marker_as_v2(&fix, &common::Gcm::new(&[0x5a; 32]));
+    let found = files_of(&fix);
+    let version = |files: &[(String, Vec<u8>)]| {
+        let m = &files.iter().find(|(n, _)| n == "supdb.cipher").unwrap().1;
+        u32::from_le_bytes(m[8..12].try_into().unwrap())
+    };
+    assert_eq!(version(&found), 2, "the premise: v0.1.0's marker");
+    // The premise: an open writes it anew.
+    drop(Db::open(&fix, opts.clone()).unwrap());
+    assert_eq!(version(&files_of(&fix)), 3, "the premise: written anew");
+    let _ = std::fs::remove_dir_all(&fix);
+    // A log file begun after the open is of this layout, which a build of
+    // v0.1.0 would misread: none is on the device while the marker that
+    // build reads still is.
+    let bound = found
+        .iter()
+        .filter_map(|(n, _)| n.strip_prefix("wal-")?.parse::<u64>().ok())
+        .max()
+        .expect("the premise: a log file")
+        + 1;
+    let (mut anew, mut begun) = (0u64, 0u64);
+    let mut laid = |d: &Path| {
+        let files = files_of(d);
+        let past = files
+            .iter()
+            .filter_map(|(n, _)| n.strip_prefix("wal-")?.parse::<u64>().ok())
+            .any(|id| id >= bound);
+        let v = version(&files);
+        anew += u64::from(v == 3);
+        begun += u64::from(past);
+        if past && v != 3 {
+            return Err(format!(
+                "a log file past wal-{bound:08} beside a marker of version {v}"
+            ));
+        }
+        Ok(())
+    };
+    let cuts = every_step_of_a_reopen("cut-marker-anew", &opts, &found, 9, 24, &mut laid);
+    assert!(
+        anew > 0 && begun > 0,
+        "cuts that laid the marker anew, {anew}, and a log file begun after it, {begun}"
+    );
+    let of_marker = |call: &str, name: &str| {
+        cuts.iter()
+            .filter(|w| w.starts_with(call) && w.ends_with(name))
+            .count()
+    };
+    let counts = [
+        of_marker("write", "supdb.cipher.tmp"),
+        of_marker("fsync", "supdb.cipher.tmp"),
+        cuts.iter()
+            .filter(|w| w.starts_with("rename") && w.contains("supdb.cipher"))
+            .count(),
+    ];
+    println!(
+        "cut-marker-anew: {} cuts, before the marker's write, sync and rename {counts:?}; \
+         {anew} states with the marker anew, {begun} with a log file begun after it",
+        cuts.len()
+    );
+    assert!(
+        counts.iter().all(|&c| c > 0),
+        "cuts before the marker's write, sync and rename: {counts:?} of {cuts:#?}"
+    );
+}
+
+/// A log file with nothing in it but its header, whose link names a
+/// history a power cut shortened, is begun again where the store goes on
+/// (`Wal::open_append`): cut to nothing and given a header after the
+/// history the walk ends at, in place. A power cut before any step of
+/// that open, the two of the file's own among them, or of the commits
+/// after it, leaves a store that opens with what it held and every commit
+/// promised since: the file cut to nothing and no header is a log with
+/// nothing in it. Held to a count: cuts were taken before the file's
+/// truncation and before the write of its header.
+#[test]
+fn a_bare_log_file_begun_again_holds_the_store_at_every_cut() {
+    let opts = Options {
+        seal_rotates_wal: false,
+        seal_bytes: 64 << 10,
+        wal_hold_bytes: 4 << 10,
+        recycle_wal: false,
+        direct_ingest: false,
+        ..cipher(held())
+    };
+    // The state as the store stands with its log rotated and nothing of
+    // it synced, and the power cut: each log file left its header and its
+    // first page's.
+    let fix = dir("cut-bare-made");
+    let mut db = Db::create(&fix, opts.clone()).unwrap();
+    let logs = |d: &Path| -> Vec<String> {
+        names(d)
+            .into_iter()
+            .filter(|n| n.starts_with("wal-"))
+            .collect()
+    };
+    let mut c = 0;
+    while logs(&fix).len() < 2 {
+        assert!(c < 4000, "the premise: a rotation");
+        for j in 0..3 {
+            db.append(&key(c * 3 + j), &val(c * 3 + j));
+        }
+        db.commit().unwrap();
+        c += 1;
+    }
+    let mut found = files_of(&fix);
+    drop(db);
+    const BARE: usize = 108 + 16;
+    let live = logs(&fix).pop().unwrap();
+    for (n, b) in &mut found {
+        if n.starts_with("wal-") {
+            assert!(b.len() >= BARE, "the premise: {n} is a sealed log");
+            b.truncate(BARE);
+        }
+    }
+    // What the store holds after the cut: a prefix, which the commits of
+    // the reopen go on from.
+    lay(&fix, &found);
+    let from = holds_a_prefix(&fix, &opts, 0, c).expect("the cut's store opens");
+    let _ = std::fs::remove_dir_all(&fix);
+    let cuts = every_step_of_a_reopen("cut-bare", &opts, &found, from, 24, &mut |_| Ok(()));
+    let of_live = |call: &str| {
+        cuts.iter()
+            .filter(|w| w.starts_with(call) && w.ends_with(&live))
+            .count()
+    };
+    let counts = [of_live("ftruncate"), of_live("write")];
+    println!(
+        "cut-bare: {} cuts from {from} commits held, before the bare file's truncation and \
+         writes {counts:?}",
+        cuts.len()
+    );
+    assert!(
+        counts.iter().all(|&c| c > 0),
+        "cuts before the bare file's truncation and its header's write: {counts:?} of {cuts:#?}"
+    );
+}

@@ -19,7 +19,7 @@ use std::path::{Path, PathBuf};
 use supdb::{Db, Encryption, Options, StoreCipher, Upkeep};
 
 mod common;
-use common::{kv, log_stream, log_unstream, vf, Gcm};
+use common::{kv, log_stream, log_unstream, marker_as_v2, store_key_of, vf, Gcm};
 
 fn cipher(n: u8) -> StoreCipher {
     StoreCipher::new(Gcm::new(&[n; 32]), Gcm::new).key_id(u64::from(n))
@@ -4281,30 +4281,6 @@ impl supdb::crypt::KeyWrap for Service {
         };
         supdb::crypt::KeyWrap::unwrap(&*self.inner, inner, context, out)
     }
-}
-
-/// The store's key out of a marker of this layout, unwrapped by the
-/// cipher `master` was made with: what a test writes a marker of v0.1.0's
-/// form around.
-fn store_key_of(dir: &Path, master: &Gcm) -> [u8; 32] {
-    let m = std::fs::read(dir.join("supdb.cipher")).unwrap();
-    assert_eq!(u32::from_le_bytes(m[8..12].try_into().unwrap()), 3);
-    let len = u32::from_le_bytes(m[48..52].try_into().unwrap()) as usize;
-    let mut key = [0u8; 32];
-    assert!(supdb::crypt::KeyWrap::unwrap(master, &m[52..52 + len], &m[..48], &mut key).unwrap());
-    key
-}
-
-/// The store's marker written as v0.1.0 wrote one, version 2, its key
-/// wrapped under `master` with the first forty bytes as the context.
-fn marker_as_v2(dir: &Path, master: &Gcm) {
-    let key = store_key_of(dir, master);
-    let m = std::fs::read(dir.join("supdb.cipher")).unwrap();
-    let mut head = m[..40].to_vec();
-    head[8..12].copy_from_slice(&2u32.to_le_bytes());
-    let wrap = supdb::crypt::KeyWrap::wrap(master, &key, &head).unwrap();
-    assert_eq!(wrap.len(), 60, "v0.1.0's wrap");
-    std::fs::write(dir.join("supdb.cipher"), [head, wrap].concat()).unwrap();
 }
 
 /// The caller's key service may fail, and a store answers it at each step
