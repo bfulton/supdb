@@ -1358,11 +1358,6 @@ a tenth behind its comparator or behind a shape the engine already reaches.
   each word once, a design of a length to be read in a sitting says what
   the store is and why, the measurements kept beside it, and every note
   this file cites is at a path and a commit a clone of `main` reaches.
-- [ ] **Generated files beside the source.** The figures and the rows are
-  most of the tracked files, so a clone, a diff and a search are mostly of
-  them. Done when they live where `bench figures`, the checks and the
-  README's links still find them and a clone of the source does not carry
-  them; the place is the owner's to choose.
 - [ ] **An API a caller can program against.** An error is an `io::Error`
   with words, which the tests match on; a `Txn`'s read of its own writes
   searches them in order; a scan is given to a callback and there is no

@@ -22,7 +22,10 @@ check script with the same group names, so what passes here passes there.
 `bench/` is the benchmark suite and its own cargo workspace. It measures
 every arm over a ladder of store sizes and writes one row of raw samples
 under `bench/runs/<scale>/`; `bench/DESIGN.md` is the specification and
-`bench/CLAUDE.md` the rules. Two scales:
+`bench/CLAUDE.md` the rules. The rows and the figures drawn from them
+(`docs/figures/`) are marked generated: GitHub folds their diffs
+(`.gitattributes`), and `rg` passes over them unless the directory is named
+(`.ignore`). Two scales:
 
 - `quick` runs on every pull request, on a hosted runner, about twenty
   minutes. It gates the change against the last ten rows of that runner's
