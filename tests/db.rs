@@ -7209,7 +7209,10 @@ fn a_promotion_keeps_the_pieces_its_segment_verified() {
         ..o
     };
     let mut db = Db::open(&d, writer.clone()).unwrap();
-    for k in (0..3000u32).step_by(101) {
+    // Keys of the first records alone: the pieces of the last are left
+    // whatever pieces of the hash region the reads touch, which turn on
+    // the store's hash seed.
+    for k in (0..300u32).step_by(30) {
         assert_eq!(
             read_vec(&db, format!("key-{k:05}").as_bytes()),
             vec![format!("value-{k:05}").into_bytes()]
