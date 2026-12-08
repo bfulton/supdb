@@ -1,6 +1,8 @@
 # The quantities a change removes from the quick row on purpose, read by the
 # quick gate (scripts/quick-gate.sh, `alternate.py read --removed`): one a
-# line, `WORKLOAD QUANTITY  # why`. A cell the base measured and the head
-# measures in no round is a check that did not run unless it is declared
-# here; a line the head still measures fails the read, as a declaration
-# with no reason does. A change that removes nothing leaves this empty.
+# line, `WORKLOAD QUANTITY  # why`, and the arms it removes from the row,
+# `arm NAME  # why`. A cell the base measured and the head measures in no
+# round, and an arm the base's plan names and the head's does not, is a
+# check that did not run unless it is declared here; a line the head still
+# measures or names fails the read, as a declaration with no reason does.
+# A change that removes nothing leaves this empty.

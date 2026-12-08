@@ -208,6 +208,12 @@ case $cmd in
       done
       printf ']}\n'
     } > "$out/quick/20261208T000000Z-s.json"
+    # A liar whose rows a sitting takes and the read cannot: each holds a
+    # pass the bound killed, so its read dies with an empty table.
+    if [ "$(basename "$0")" = liar ] && [ -e "$0.broken" ]; then
+      sed 's/^{"sha": "s"/{"sha": "s", "killed": [{"arm": "supdb", "size": 10000, "rep": 1}]/' \
+        "$out/quick/20261208T000000Z-s.json" > "$out/quick/k" && mv "$out/quick/k" "$out/quick/20261208T000000Z-s.json"
+    fi
     ;;
   gate) echo "gate: a report"; exit "$(cat "$0.gate")" ;;
   figures) exit 0 ;;
@@ -276,9 +282,21 @@ STUB
   # An arm the base's plan lacks is new, and one the head's lacks removed:
   # each printed and judged by nothing, the rest paired as before.
   echo supdb-a,lmdb-c,zz > "$t/bin/base.roster"
-  check new 1000 "$t/slices" 0
-  grep -q "supdb-b is new" "$t/out-new/read.txt" && grep -q "zz is removed" "$t/out-new/read.txt" \
+  # An arm the base names and the head does not is declared removed with
+  # its reason, or the read is no verdict.
+  check new 1000 "$t/slices" 2
+  grep -q "declared removed nowhere.* zz" "$t/out-new/read.txt" || { echo "quick-gate self-test: an undeclared removed arm was read" >&2; fails=1; }
+  printf 'arm zz  # the change retires it\n' > "$t/removed-arm"
+  QUICK_REMOVED="$t/removed-arm" QUICK_SLICES="$t/slices" QUICK_OUT="$t/out-new" sh "$self" read > "$t/out-new/read.txt" 2>&1
+  [ $? -eq 0 ] || { echo "quick-gate self-test: a declared removed arm was refused" >&2; sed 's/^/  /' "$t/out-new/read.txt" >&2; fails=1; }
+  grep -q "supdb-b is new" "$t/out-new/read.txt" && grep -q "zz is removed, declared" "$t/out-new/read.txt" \
     || { echo "quick-gate self-test: the new and removed arms not named" >&2; fails=1; }
+  printf 'arm zz\n' > "$t/removed-arm"
+  QUICK_REMOVED="$t/removed-arm" QUICK_SLICES="$t/slices" QUICK_OUT="$t/out-new" sh "$self" read > /dev/null 2>&1
+  [ $? -eq 2 ] || { echo "quick-gate self-test: an arm declared removed with no reason was read" >&2; fails=1; }
+  printf 'arm zz  # the change retires it\narm supdb-a  # a mistake\n' > "$t/removed-arm"
+  QUICK_REMOVED="$t/removed-arm" QUICK_SLICES="$t/slices" QUICK_OUT="$t/out-new" sh "$self" read > "$t/kept.txt" 2>&1
+  [ $? -eq 2 ] && grep -q "still named by the head: supdb-a" "$t/kept.txt" || { echo "quick-gate self-test: a declared arm the head names was read" >&2; fails=1; }
   grep -q "^supdb-b " "$t/out-new/read.txt" && { echo "quick-gate self-test: a new arm was judged" >&2; fails=1; }
   [ -d "$t/out-new/slices/s2-base-first" ] && { echo "quick-gate self-test: a new arm's slice ran" >&2; fails=1; }
   rm "$t/bin/base.roster"
@@ -317,6 +335,12 @@ STUB
   QUICK_SLICES="$t/slices" QUICK_OUT="$t/out-honest" sh "$self" read > "$t/honest.txt" 2>&1
   [ $? -eq 1 ] && grep -q "a head a tenth slower by hand exited 0" "$t/honest.txt" && ! grep -q "^drift" "$t/honest.txt" \
     || { echo "quick-gate self-test: a liar no slower than the head passed the red input" >&2; sed 's/^/  /' "$t/honest.txt" >&2; fails=1; }
+  # A liar whose read dies does not pass the red input.
+  cp -r "$t/out-same" "$t/out-broken" && : > "$t/out-broken/bin/liar.broken" || exit 2
+  QUICK_SLICES="$t/slices" QUICK_OUT="$t/out-broken" sh "$self" read > "$t/broken.txt" 2>&1
+  st=$?
+  [ "$st" -ne 0 ] && grep -q "quick-gate red: a head a tenth slower by hand exited 2 with 0 of 0" "$t/broken.txt" && ! grep -q "^drift" "$t/broken.txt" \
+    || { echo "quick-gate self-test: a liar whose read died passed the red input ($st)" >&2; sed 's/^/  /' "$t/broken.txt" >&2; fails=1; }
   cp -r "$t/out-same" "$t/out-noliar" && rm "$t/out-noliar/bin/liar" || exit 2
   QUICK_SLICES="$t/slices" QUICK_OUT="$t/out-noliar" sh "$self" read > "$t/noliar.txt" 2>&1
   [ $? -eq 2 ] && grep -q "no liar binary" "$t/noliar.txt" || { echo "quick-gate self-test: a read with no liar ran" >&2; fails=1; }
@@ -431,6 +455,15 @@ case "${1:-}" in
     "$out/bin/head" run $common $opts --out "$red/probe.row" > "$red/probe.out" 2> "$red/probe.err" \
       || { echo "quick-gate red: the probe did not run; see $red/probe.err" >&2; exit 2; }
     n=$(python3 scripts/alternate.py least "$red/probe.row") || exit 2
+    # The engine cells the red's plan has, from the probe's row: the liar's
+    # table is held to holding every one of them.
+    m=$(python3 -c '
+import glob, json, sys
+sys.path.insert(0, "scripts")
+import alternate as A
+row = json.load(open(glob.glob(sys.argv[1] + "/*/*.json")[0]))
+print(sum(1 for x in row["measurements"] if A.engine(x["arm"]) and A.higher_is_better(x["workload"] + " " + x["quantity"]) is not None))
+' "$red/probe.row") || exit 2
     # shellcheck disable=SC2086
     plan "$out/bin/head" $opts > "$red/plan.txt" || exit 2
     for pair in liar self; do
@@ -444,10 +477,14 @@ case "${1:-}" in
       python3 scripts/alternate.py read "$red/$pair-base-first" "$red/$pair-head-first" > "$red/$pair.txt"
       eval "${pair}_st=\$?"
     done
-    within=$(awk '$1 ~ /^supdb/ && ($NF == "within" || $NF == "better" || $NF == "TENTH")' "$red/liar.txt" | wc -l)
+    # Its table's engine cells, by their verdict: a read that died with 1
+    # and an empty table is no red input.
+    cells=$(awk '$1 ~ /^supdb/ && ($NF == "within" || $NF == "unresolved" || $NF == "WORSE" || $NF == "TENTH")' "$red/liar.txt" | wc -l)
+    worse=$(awk '$1 ~ /^supdb/ && $NF == "WORSE"' "$red/liar.txt" | wc -l)
+    within=$(awk '$1 ~ /^supdb/ && ($NF == "within" || $NF == "TENTH")' "$red/liar.txt" | wc -l)
     # shellcheck disable=SC2154
-    if [ "$liar_st" -ne 1 ] || [ "$within" -ne 0 ]; then
-      echo "quick-gate red: a head a tenth slower by hand exited $liar_st with $within engine cells within a tenth or better, not 1 and none" >&2
+    if [ "$liar_st" -ne 1 ] || [ "$within" -ne 0 ] || [ "$worse" -eq 0 ] || [ "$cells" -ne "$m" ]; then
+      echo "quick-gate red: a head a tenth slower by hand exited $liar_st with $worse of $cells engine cells worse and $within within a tenth or better, where it must exit 1 with some worse, none within and all $m of its plan's" >&2
       sed 's/^/  /' "$red/liar.txt" >&2
       exit 1
     fi
@@ -471,9 +508,32 @@ case "${1:-}" in
     while read -r a; do
       [ -n "$a" ] && echo "quick-gate: $a is new, with no base to pair it with: judged by nothing"
     done < "$out/new.txt"
+    # An arm the head lost is a removal the change declares, with its
+    # reason, or a check that did not run: a head built without a
+    # comparator's feature, or a roster that lost an arm by mistake, reads
+    # as a removal otherwise. A declared arm the head still names is no
+    # removal.
+    undeclared=""
     while read -r a; do
-      [ -n "$a" ] && echo "quick-gate: $a is removed, with no head to pair it with: judged by nothing"
+      [ -n "$a" ] || continue
+      if grep -q "^arm $a[[:space:]][[:space:]]*#[[:space:]]*[^[:space:]]" "$removed" 2>/dev/null; then
+        echo "quick-gate: $a is removed, declared in $removed: judged by nothing"
+      else
+        undeclared="$undeclared $a"
+      fi
     done < "$out/removed.txt"
+    if [ -n "$undeclared" ]; then
+      echo "quick-gate: arms the base names and the head does not, declared removed nowhere ($removed, \`arm NAME  # why\`):$undeclared" >&2
+      exit 2
+    fi
+    kept=""
+    for a in $(sed -n 's/^arm \([^[:space:]#]*\).*/\1/p' "$removed" 2>/dev/null); do
+      echo ",$all," | grep -q ",$a," && kept="$kept $a"
+    done
+    if [ -n "$kept" ]; then
+      echo "quick-gate: declared removed and still named by the head:$kept" >&2
+      exit 2
+    fi
     [ -n "$all" ] || { echo "quick-gate: no arm of the row is in both builds" >&2; exit 2; }
     plan "$head" --arms "$all" > "$out/want-plan.txt" || exit 2
     sort "$out/want-plan.txt" > "$out/want.txt" || exit 2

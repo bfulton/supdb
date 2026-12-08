@@ -4,11 +4,11 @@ process at a time. The pairing gate's one implementation
 (`scripts/check.sh pair` and `quick`, through `bench/scripts/pair-gate.sh`).
 
     alternate.py run BASE_BIN HEAD_BIN OUT [--first base|head]
-                     [--rounds N] [--set VAR=VALUE ...] -- ab|run ARGS...
-    alternate.py read OUT1 OUT2 [...]
+                     [--rounds N] [--plan FILE] [--set VAR=VALUE ...] -- ab|run ARGS...
+    alternate.py read [--removed FILE] OUT1 OUT2 [...]
     alternate.py widths OUT1 OUT2 [...]
+    alternate.py rows base|head OUTDIR OUT1 [...]
     alternate.py least ROWDIR
-    alternate.py rows base|head OUT1 [...]
     alternate.py --self-test
 
 `run` is one sitting: --rounds rounds (default 12) of one process of each
@@ -47,23 +47,40 @@ level. A cell is
 
     worse            its interval lies wholly below one, and the median of
                      every sitting leans below one too;
+    better           its interval lies wholly above 1/0.9, every sitting
+                     leaning above one: better by more than a tenth, its
+                     own word and count, which fails nothing;
     within a tenth   its interval lies above 0.9;
     unresolved       anything else, printed with its half-width, the
                      smallest change the rounds could have seen there.
 
-Every cell is printed, worst median first. The exit is 1 where an engine
-cell is worse, else 0; 2 where a sitting could not be read, a cell is not
-in sittings of both orders, or no cell is an engine arm's. `widths` prints
-the half-widths the signed-rank and the order statistics' intervals give
-the engine cells, by kind of quantity: the count the estimator was chosen
-by.
+Every cell is printed, worst median first. A cell only the head's rows
+hold is printed as new and judged by nothing; one the base's rows hold
+and the head's hold in no round is a check that did not run, unless
+--removed names its quantity with a reason. The exit is 1 where an engine
+cell is worse, else 0; and 2, with words, where the read has not earned a
+verdict: a sitting with no record, a row cut short, with no measurements
+or naming a cell twice, a row that is not its sitting's plan or holds a
+killed pass, a sitting short of the rounds it recorded or of the other's
+count, a cell not in sittings of both orders, a cell both builds measured
+with a ratio in fewer rounds than recorded (but the rounds a row says it
+refused the cold reads in), a cold cell refused in every round, a
+declared removal still measured or with no reason, no engine cell, or a
+family whose rounds give no interval at its level (the fewest that do
+named). Anything else that stops the script is 2 as well (`entry`),
+never the 1 of a traceback. `widths` prints the half-widths the
+signed-rank and the order statistics' intervals give the engine cells,
+by kind of quantity: the count the estimator was chosen by. `least`
+prints the fewest rounds a sitting needs for the engine cells of one
+process's row.
 
-`rows` prints one build's rows of `run` sittings as one row on stdout,
-each cell's samples the rounds' in the order they ran, and every list a
-row keeps (its kills, its refusals) the processes' together: the series'
-gate reads it against the banked rows as a report of drift, and the
-figures are drawn from it. Exit 2 where a sitting holds no whole round of
-that build, or its rows are of two commits.
+`rows` writes one build's rows of `run` sittings as rows under
+OUTDIR/quick/, one a machine, each cell's samples the rounds' in the
+order they ran, and every list a row keeps (its kills, its refusals) the
+processes' together, and prints each row's path: the series' gate reads
+each against the banked rows of its class as a report of drift, and the
+figures are drawn from them. Exit 2 where a sitting holds no whole round
+of that build, or its rows, on any machine, are of two commits.
 """
 import math
 import os
@@ -78,6 +95,9 @@ import shutil
 ROW = re.compile(r"^(\S+ \S+)\s+(-?[\d.]+|NaN|nan)\s+(-?[\d.]+|NaN|nan)\s+")
 TENTH = 0.9
 EXIT_WORSE, EXIT_ERROR = 1, 2
+# The workload of the cold point reads, whose cell a row may refuse in a
+# round and say so (`run::COLD_WORKLOAD`).
+COLD_WORKLOAD = "read-cold"
 ALPHA = 0.05
 
 
@@ -319,9 +339,14 @@ class Sitting:
         # each cell a build's row refused its cold reads in.
         self.seen = {"base": set(), "head": set()}
         self.refused = {"base": {}, "head": {}}
+        # The rounds a cell has no ratio in that a row says why: its cold
+        # reads refused there (`cold_refused`), the one absence a row
+        # records.
+        self.excused = {}
         self.whole = 0
         for r in nums:
             got = {}
+            cold = set()
             for name in ("base", "head"):
                 stem = os.path.join(out, f"{r}-{name}")
                 cells = cells_of(stem, rec["kind"], size)
@@ -338,6 +363,7 @@ class Sitting:
                     for c in row.get("cold_refused") or []:
                         k = (c["arm"], c["size"])
                         self.refused[name][k] = self.refused[name].get(k, 0) + 1
+                        cold.add(k)
                 got[name] = cells
             if len(got) < 2:
                 continue
@@ -348,10 +374,29 @@ class Sitting:
             for k in sorted(b.keys() & h.keys()):
                 up = higher_is_better(k[1])
                 if up is None or not valid(b[k]) or not valid(h[k]):
+                    if up is not None and k[1].startswith(COLD_WORKLOAD + " ") and (k[0], k[2]) in cold:
+                        self.excused[k] = self.excused.get(k, 0) + 1
                     continue
                 self.ratios.setdefault(k, []).append(h[k] / b[k] if up else b[k] / h[k])
         if self.whole != self.rounds:
             raise Refused(f"{out} holds {self.whole} whole rounds of the {self.rounds} it recorded")
+        # Every cell with a direction that both builds measured has a ratio
+        # in every round, or the rows say why it has none: a cell the two
+        # builds measured only in different rounds, or one with rounds
+        # missing, would otherwise be read on fewer rounds, or none, in
+        # silence.
+        short = sorted(
+            k
+            for k in self.seen["base"] & self.seen["head"]
+            if higher_is_better(k[1]) is not None
+            and len(self.ratios.get(k, [])) + self.excused.get(k, 0) != self.whole
+        )
+        if short:
+            k = short[0]
+            raise Refused(
+                f"{out}: {len(short)} cells both builds measured have a ratio in fewer rounds than the "
+                f"{self.whole} recorded, as {k} in {len(self.ratios.get(k, []))}"
+            )
 
 
 def sitting(out):
@@ -450,7 +495,8 @@ def removed_of(path):
         with open(path) as f:
             for line in f:
                 body, _, why = line.partition("#")
-                if body.strip():
+                # An arm's removal is the gate's to read (`quick-gate.sh`).
+                if body.strip() and not body.strip().startswith("arm "):
                     if not why.strip():
                         raise Refused(f"{path}: `{body.strip()}` is declared removed with no reason")
                     out[" ".join(body.split())] = why.strip()
@@ -620,6 +666,7 @@ def rows(name, outdir, dirs):
     since a row's class is its machine's and the series reads a row against
     its own class's window."""
     by_machine = {}
+    sha = None
     try:
         for d in dirs:
             rounds = sorted(int(f.split("-")[0]) for f in os.listdir(d) if re.match(rf"^\d+-{name}\.ok$", f))
@@ -627,6 +674,11 @@ def rows(name, outdir, dirs):
                 raise Refused(f"{d} holds no whole round of {name}")
             for r in rounds:
                 row = row_of(os.path.join(d, f"{r}-{name}"))
+                # One commit over every row, whatever its machine.
+                if sha is None:
+                    sha = row.get("sha")
+                if row.get("sha") != sha:
+                    raise Refused(f"rows of two commits, {sha} and {row.get('sha')}")
                 mkey = json.dumps(row.get("machine"), sort_keys=True)
                 if mkey not in by_machine:
                     by_machine[mkey] = (row, {})
@@ -634,8 +686,6 @@ def rows(name, outdir, dirs):
                         by_machine[mkey][1][(m["workload"], m["arm"], m.get("size"), m["quantity"])] = m
                     continue
                 merged, at = by_machine[mkey]
-                if row.get("sha") != merged.get("sha"):
-                    raise Refused(f"rows of {merged.get('sha')} and {row.get('sha')}")
                 for k, v in row.items():
                     if isinstance(v, list) and k != "measurements":
                         merged[k] = merged.get(k, []) + v
@@ -894,6 +944,35 @@ def self_test():
     refuse = {"cold_refused": [{"arm": "supdb", "size": 10000, "rep": 1}]}
     assert "refused in every round" in said_by(read, row_sittings(both, head, extra=refuse))
     assert quiet(read, row_sittings(both, head, extra=lambda r: refuse if r % 2 else {})) == 0
+    # A cell both builds measured but never in one round, or in fewer
+    # rounds than recorded, is no verdict: it would be read on none, or on
+    # fewer, in silence.
+    scan = ("scan", "supdb", 10000, "scan_per_s")
+    alt_b = lambda r: {**both, scan: 2000.0 if r % 2 else [None]}
+    alt_h = lambda r: {**head(r), scan: [None] if r % 2 else 1000.0}
+    said = said_by(read, row_sittings(alt_b, alt_h, plan=False))
+    assert "have a ratio in fewer rounds" in said and "scan scan_per_s" in said, said
+    few_h = lambda r: {**head(r), scan: 1000.0 if r > 2 else [None]}
+    assert quiet(read, row_sittings({**both, scan: 2000.0}, few_h, plan=False)) == EXIT_ERROR
+    # A cold cell a row refused in a round has no ratio there, and the row
+    # says why; one missing with no refusal recorded is short.
+    cold = ("read-cold", "supdb", 10000, "reads_per_s")
+    cold_h = lambda r: {**head(r), cold: [None] if r == 3 else 900.0}
+    refused3 = lambda r: {"cold_refused": [{"arm": "supdb", "size": 10000, "rep": 1}]} if r == 3 else {}
+    assert quiet(read, row_sittings({**both, cold: 900.0}, cold_h, plan=False, extra=refused3)) == 0
+    assert quiet(read, row_sittings({**both, cold: 900.0}, cold_h, plan=False)) == EXIT_ERROR
+    # Anything that is not a verdict is exit 2 in words, never the 1 of a
+    # traceback, which is the code of a cell worse: a measurement with no
+    # arm, a plan that is not ARM:SIZE, and `widths` over no engine cell.
+    noarm = row_sittings(both, head, plan=False,
+                         text=lambda n, r: json.dumps({"measurements": [{"workload": "read", "size": 1, "quantity": "reads_per_s", "samples": [1.0]}]}) if (n, r) == ("head", 1) else None)
+    assert quiet(entry, ["alternate.py", "read"] + noarm) == EXIT_ERROR
+    badplan = row_sittings(both, head)
+    text = open(os.path.join(badplan[0], "sitting.txt")).read().replace("plan ", "plan supdb ", 1)
+    open(os.path.join(badplan[0], "sitting.txt"), "w").write(text)
+    assert quiet(entry, ["alternate.py", "read"] + badplan) == EXIT_ERROR
+    nofam = row_sittings({ctl: 500.0}, {ctl: 500.0}, plan=False)
+    assert quiet(entry, ["alternate.py", "widths"] + nofam) == EXIT_ERROR
     # A row cut mid-line, a row with no measurements and a row that names
     # one cell twice are each no verdict, with words, never a traceback.
     for text, words in (
@@ -1016,6 +1095,9 @@ def self_test():
     assert sorted(len(r["measurements"][0]["samples"]) for r in one) == [1, 15], one
     open(other, "w").write(text.replace('"abc"', '"abd"'))
     assert quiet(rows, "head", tempfile.mkdtemp(), dirs) == EXIT_ERROR
+    # Two commits are no row whatever their machines.
+    open(other, "w").write(text.replace('"sha": "abc"', '"sha": "abd", "machine": {"cpu_model": "other"}'))
+    assert "rows of two commits" in said_by(rows, "head", tempfile.mkdtemp(), dirs)
     # The fewest rounds for the engine cells of a row: here the row's one
     # cell with a direction of an engine arm, so a family of one.
     assert least(os.path.join(dirs[0], "1-head.row")) == least_rounds(1 - ALPHA / 1) == 3
@@ -1084,5 +1166,21 @@ def main(argv):
     return EXIT_ERROR
 
 
+def entry(argv):
+    """`main`, with anything that is not a verdict made exit 2 in words: a
+    traceback's exit is 1, which is the code of a cell worse."""
+    try:
+        return main(argv)
+    except Refused as e:
+        print(f"alternate: {e}", file=sys.stderr)
+        return EXIT_ERROR
+    except Exception as e:  # noqa: BLE001 -- every failure is a check that did not run
+        import traceback
+
+        traceback.print_exc()
+        print(f"alternate: did not run: {type(e).__name__}: {e}", file=sys.stderr)
+        return EXIT_ERROR
+
+
 if __name__ == "__main__":
-    sys.exit(main(sys.argv))
+    sys.exit(entry(sys.argv))
