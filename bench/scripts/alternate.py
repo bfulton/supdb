@@ -514,6 +514,8 @@ def self_test():
     # The two estimators differ where the rounds are skewed.
     skew = [0.90, 0.97, 0.98, 0.985, 0.99, 0.995, 1.0, 1.005, 1.01, 1.02, 1.03, 1.2]
     assert interval(skew) != signed_rank_interval(skew)
+    assert verdict([skew[:6], skew[6:]], estimator="signed-rank")[1] == signed_rank_interval(skew)
+    assert verdict([skew[:6], skew[6:]])[1] == interval(skew)
     # The family's size sets the level: eight rounds over both sittings
     # give a cell of four an interval and a cell of eight none.
     held, _ = held_cells(sittings(1.0, 0.0, rounds=4))
