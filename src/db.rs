@@ -32450,13 +32450,25 @@ impl Reader {
     /// overlaps: one whose seal cut it at the fences it found, where a
     /// merge that landed before the seal did has since split a partition
     /// under it -- at the first partitioning, and at every split under a
-    /// load after it. Every such piece's ranges at once: the first version
-    /// named the first one's alone, so a store with many was merged about
-    /// a piece a call, each call a merge and a landing, and a flush over
-    /// three thousand of them ran rounds by the thousand. Otherwise a
-    /// range is selected when it holds at least `threshold` pieces.
-    /// `maybe_compact` uses the trigger as the threshold; a flush uses one.
+    /// load after it. The first such piece's ranges, a call: the trigger
+    /// under a load takes them a piece at a time, each merge small beside
+    /// the writes it runs with. A flush's drain asks for every such
+    /// piece's at once (`merge_due_of`, `Maint::drain_round`): taken a
+    /// piece a round there, a flush over three thousand of them ran rounds
+    /// by the thousand, each a merge and a landing, where the trigger
+    /// taking them all at once under a load merged twice as often and
+    /// wrote a tenth more before the flush (the suite's shuffled load at
+    /// ten million keys). Otherwise a range is selected when it holds at
+    /// least `threshold` pieces. `maybe_compact` uses the trigger as the
+    /// threshold; a flush uses one.
     fn merge_due(&self, threshold: usize) -> Option<Vec<Fence>> {
+        self.merge_due_of(threshold, false)
+    }
+
+    /// `merge_due`, naming the ranges of every piece aligned to no live
+    /// range where `every` is set, and of the first such piece alone
+    /// where it is not.
+    fn merge_due_of(&self, threshold: usize, every: bool) -> Option<Vec<Fence>> {
         let parts: Vec<Fence> = self
             .segs()
             .iter()
@@ -32470,6 +32482,7 @@ impl Reader {
             .segs()
             .iter()
             .filter(|s| s.level == 0 && !parts.iter().any(|f| s.lo == f.0 && s.hi == f.1))
+            .take(if every { usize::MAX } else { 1 })
             .collect();
         if !wide.is_empty() {
             return Some(
@@ -62258,9 +62271,10 @@ impl Maint {
     /// the background trigger waits for several -- so a flush after an
     /// ordered or skewed load rewrites the partitions it touched and not
     /// the store. Before the first partitioning everything is partitioned
-    /// from every key.
+    /// from every key. Pieces aligned to no partition are taken together,
+    /// the ranges of all of them one merge (`merge_due_of`).
     fn drain_round(&mut self) -> Result<()> {
-        match self.merge_due(1) {
+        match self.merge_due_of(1, true) {
             Some(fences) if !fences.is_empty() => {
                 let fences = if self.opts.promote {
                     self.promote_ranges(fences)?

@@ -23460,11 +23460,13 @@ fn unaligned_pieces(d: &std::path::Path) -> (usize, usize, usize) {
 /// fences as it found them; here a seal is held before it writes while a
 /// merge splits every partition under it, so each of its pieces lands
 /// over two partitions and aligned to neither, more than a hundred of
-/// them. The drain's planner names the ranges of every such piece at once
-/// (`merge_due`). The first version named the first piece's alone, a
-/// round a piece, and bound the drain at sixty-four rounds whatever they
-/// had drained: this flush, and the one after it, answered an error, of a
-/// store with nothing wrong and a drain that was going well.
+/// them. A flush's drain names the ranges of every such piece at once
+/// (`Maint::drain_round`), where the trigger under a load takes them a
+/// piece at a time: here one merge the seal's landing planned, and then
+/// the drain's. The first version drained them a round a piece too, and
+/// bound the drain at sixty-four rounds whatever they had drained: this
+/// flush, and the one after it, answered an error, of a store with
+/// nothing wrong and a drain that was going well.
 #[test]
 fn a_flush_drains_pieces_cut_at_fences_a_merge_replaced_in_a_round() {
     let d = dir("flush-rounds");
@@ -23538,9 +23540,12 @@ fn a_flush_drains_pieces_cut_at_fences_a_merge_replaced_in_a_round() {
     db.flush()
         .unwrap_or_else(|e| panic!("the flush over {unaligned} unaligned pieces: {e}"));
     let rounds = db.seal_waits().merges - merged;
+    // The plans the trigger made before the flush began, each of one
+    // piece's ranges, and the drain's: a handful of merges, where a round
+    // a piece is as many as the pieces.
     assert!(
-        (1..=2).contains(&rounds),
-        "the drain took the unaligned pieces' ranges together: {rounds} merges"
+        rounds >= 1 && rounds * 8 < unaligned as u64,
+        "the drain took the unaligned pieces' ranges together: {rounds} merges over {unaligned}"
     );
     let (unaligned, pieces, _) = unaligned_pieces(&d);
     assert_eq!((unaligned, pieces), (0, 0), "the flush left no piece");
