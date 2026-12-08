@@ -6640,6 +6640,7 @@ impl Engine for Supdb {
             ("bounds_records", z.bounds_records as f64),
             ("land_bound_walks", z.land_bound_walks as f64),
             ("land_bounds_left", z.land_bounds_left as f64),
+            ("bounds_walks", z.bounds_walks as f64),
             ("zpage_group_aheads", z.group_aheads as f64),
             ("zpage_declined_small", z.declined_small as f64),
             ("zpage_declined_small_bytes", z.declined_small_bytes as f64),
@@ -6990,6 +6991,26 @@ impl Engine for Supdb {
                 crate::alloc_census::report("syncthreads", "supdb", at);
             };
             line(db, "before");
+            if census {
+                crate::run::lag_arenas("syncarenas", "supdb", "before");
+            }
+            // PROBE: with `SUPDB_SYNC_TRIM` set, the allocator's free bytes
+            // handed back before the flush starts the closing merge, and
+            // the process's anonymous bytes either side (`synctrim`);
+            // never set for a row.
+            #[cfg(all(target_os = "linux", target_env = "gnu"))]
+            if std::env::var_os("SUPDB_SYNC_TRIM").is_some() {
+                let a0 = crate::run::anon_resident_bytes().unwrap_or(0);
+                // SAFETY: malloc_trim takes the allocator's own locks.
+                unsafe {
+                    libc::malloc_trim(0);
+                }
+                let a1 = crate::run::anon_resident_bytes().unwrap_or(0);
+                eprintln!("synctrim anon_mb {} after_mb {}", a0 >> 20, a1 >> 20);
+                if census {
+                    crate::run::lag_arenas("syncarenas", "supdb", "trimmed");
+                }
+            }
             if self.drain {
                 db.flush().map_err(|e| e.to_string())?;
             } else {

@@ -4589,7 +4589,7 @@ fn census_line(tag: &str, arm: &str, point: &str, e: &dyn Engine, detail: bool) 
 /// engine, so it takes nothing back from the upkeep; it still takes each
 /// arena's lock to walk its free chunks, so where a burst ends it is
 /// asked for (`SUPDB_LAG_ARENAS`) and not given.
-fn lag_arenas(tag: &str, arm: &str, point: &str) {
+pub(crate) fn lag_arenas(tag: &str, arm: &str, point: &str) {
     let mb = |b: u64| b as f64 / (1u64 << 20) as f64;
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     let mi = {
@@ -7212,7 +7212,7 @@ fn blocks_watch_line(
 /// This process's anonymous resident bytes (Linux `RssAnon`): the memory
 /// a bound charges that the page cache cannot give back. `resident_bytes`
 /// counts the mapped segments' pages too.
-fn anon_resident_bytes() -> Option<u64> {
+pub(crate) fn anon_resident_bytes() -> Option<u64> {
     let status = std::fs::read_to_string("/proc/self/status").ok()?;
     let line = status.lines().find(|l| l.starts_with("RssAnon:"))?;
     let kb: u64 = line.split_whitespace().nth(1)?.parse().ok()?;

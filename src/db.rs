@@ -907,6 +907,8 @@ pub struct ZCounts {
     /// no table stood to read them (`Options::land_bounds_read`).
     pub land_bound_walks: u64,
     pub land_bounds_left: u64,
+    /// Bounds walks of every kind, a landing's and a reader's own.
+    pub bounds_walks: u64,
     /// Point reads and counts of a partition answered from its form file.
     pub reads: u64,
     pub counts: u64,
@@ -25627,6 +25629,7 @@ fn block_bounds_of(
     advance: impl Fn(usize, &[u8]) -> usize,
     key_at: impl Fn(usize, &mut Vec<u8>) -> bool,
 ) -> Result<Vec<u32>> {
+    counts.bounds_walks.fetch_add(1, AtomicOrdering::Relaxed);
     let mut at = Vec::with_capacity(nblocks + 1);
     let mut i = if seg.lo.is_empty() { 0 } else { seek(&seg.lo) };
     at.push(i as u32);
@@ -32993,6 +32996,7 @@ impl Reader {
             bounds_records: get(&self.shared.asks.bounds_records),
             land_bound_walks: get(&self.shared.asks.land_bounds),
             land_bounds_left: get(&self.shared.asks.land_bounds_left),
+            bounds_walks: get(&self.shared.asks.bounds_walks),
             nopage_reads: rd.stat(|s| &s.znopage),
             scans: rd.stat(|s| &s.zscanz),
             scan_groups: rd.stat(|s| &s.zscangroups),
@@ -57025,6 +57029,9 @@ struct AskCounts {
     /// stood to read them (`Options::land_bounds_read`).
     land_bounds: AtomicU64,
     land_bounds_left: AtomicU64,
+    /// Bounds walks of every kind, a landing's and a reader's own
+    /// (`block_bounds_of`): a reader's are these less the landing's.
+    bounds_walks: AtomicU64,
 }
 
 /// The most heads a bounds walk asks for at once
@@ -57074,7 +57081,22 @@ fn bound_pieces_of(
     ask: Option<&Shared>,
     by_heads: (bool, &AskCounts),
     walks: &AtomicU64,
+    tables: &AtomicU64,
 ) -> Result<()> {
+    // A piece's bounds are for a block table's scan, and a table made
+    // after this walks its own (`BuildCtx::table_bounds`): with no table
+    // standing in the store, the bounds walked here would be held by a
+    // piece nobody reads before the merge that retires it, a vector of
+    // its partition's blocks a piece -- at thirty million keys under
+    // 332 MiB, a pile of 1,400 pieces held 117 MB of them in the sync
+    // the shuffled load ends in, a load no scan had run beside.
+    if tables.load(AtomicOrdering::Relaxed) == 0 {
+        by_heads
+            .1
+            .land_bounds_left
+            .fetch_add(1, AtomicOrdering::Relaxed);
+        return Ok(());
+    }
     for seg in segs.iter().filter(|s| s.level > 0) {
         let nblocks = seg.blocks();
         let against = seg.blob.id();
@@ -61793,7 +61815,13 @@ impl Maint {
             }
             let ask = out_of_core(&self.opts, self.shared.zgate.load()).then_some(&*self.shared);
             let by_heads = (self.opts.bounds_by_heads, &self.shared.asks);
-            bound_pieces_of(segs, ask, by_heads, &self.shared.asks.land_bounds)?;
+            bound_pieces_of(
+                segs,
+                ask,
+                by_heads,
+                &self.shared.asks.land_bounds,
+                &self.shared.tables_bytes,
+            )?;
         }
         Ok(())
     }
