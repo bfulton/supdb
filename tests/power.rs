@@ -2454,6 +2454,7 @@ fn a_sync_after_a_reopen_covers_the_name_of_a_log_file_no_barrier_had() {
         // The life killed after a loose rotation: the commits it made, and
         // the log file it was writing.
         let first_life = |d: &Path| {
+            use std::io::Write;
             let mut db = Db::create(d, opts.clone()).unwrap();
             let mut made = 0;
             let mut commit = |db: &mut Db| {
@@ -2464,21 +2465,34 @@ fn a_sync_after_a_reopen_covers_the_name_of_a_log_file_no_barrier_had() {
                 made += 1;
                 made
             };
+            let mut c = 0;
             if alone {
-                // Everything before the rotation in segments a slot on
-                // the device names: the file the log rotates into is the
-                // one file the reopen replays.
+                // The one log file of the store, as a rotation leaves the
+                // file it makes: the kill, and then the file made again
+                // under its name with what it held, so that its name is
+                // behind no barrier and no other file stands for the
+                // reopen to replay. A rotation with nothing in the file
+                // before it is not to be had from a store.
                 for _ in 0..4 {
-                    commit(&mut db);
+                    c = commit(&mut db);
                 }
-                db.flush().unwrap();
-                db.settle().unwrap();
+                let live = logs(d).pop().unwrap();
+                db.crash();
+                let held = std::fs::read(d.join(&live)).unwrap();
+                std::fs::remove_file(d.join(&live)).unwrap();
+                std::fs::write(d.join(&live), &held).unwrap();
+                std::fs::OpenOptions::new()
+                    .append(true)
+                    .open(d.join(&live))
+                    .unwrap()
+                    .write_all(&[9, 0, 0, 0, 1, 2, 3])
+                    .unwrap();
+                return (c, live);
             }
             // No seal's landing syncs the directory behind the rotation.
             db.hold_seal_durable(true);
             let start = logs(d).pop().unwrap();
             let mut past = 0;
-            let mut c = 0;
             while past < 3 {
                 c = commit(&mut db);
                 assert!(c < 4000, "{name}: premise: a rotation");
@@ -2490,7 +2504,6 @@ fn a_sync_after_a_reopen_covers_the_name_of_a_log_file_no_barrier_had() {
                 // A batch the kill came in the middle of: the open cuts
                 // it off and syncs the file, which says the frames before
                 // it are durable.
-                use std::io::Write;
                 std::fs::OpenOptions::new()
                     .append(true)
                     .open(d.join(&live))
@@ -2525,15 +2538,23 @@ fn a_sync_after_a_reopen_covers_the_name_of_a_log_file_no_barrier_had() {
         };
         // The premise: the kill's own cut loses the newest log's name.
         let (made, live) = first_life(&d);
-        assert!(
-            live != "wal-00000000",
+        assert_eq!(
+            live == "wal-00000000",
+            alone,
             "{name}: premise: a rotation: {:?}",
             names(&d)
         );
         let trail = s.trail();
         s.restore(Mode::Drop);
+        let lost = if alone {
+            // The file under the name is the one the store was made
+            // with, which held no commit.
+            holds_a_prefix(&d, &opts, 0, made) == Ok(0)
+        } else {
+            !d.join(&live).exists()
+        };
         assert!(
-            !d.join(&live).exists(),
+            lost,
             "{name}: premise: no barrier covered {live}: {:?}\n{}",
             names(&d),
             trail.join("\n")
