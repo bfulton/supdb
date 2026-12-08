@@ -4112,9 +4112,13 @@ impl Blob<crate::bytes::MmapBytes> {
     /// verifies a piece before it lends it: what a background verify does
     /// so that a reader returns to the plain mapping without waiting for
     /// reads to touch every piece. The pieces are taken `per_ask` at a
-    /// time, each run's span asked of the kernel (`WILLNEED`) where its
-    /// pages are not resident, and asked again where they are not then,
-    /// once, just before the walk touches it: the walk reads every page of
+    /// time, each run's span asked of the kernel (`WILLNEED`) once, where
+    /// its pages are not resident, just before the walk touches it. The
+    /// touch that follows reads whatever the kernel did not: the read an
+    /// ask starts lands after the call returns, so a count of the span's
+    /// pages between the ask and the touch cannot tell an ask that fell
+    /// short from one still in flight, and read so it asked every run
+    /// twice. The walk reads every page of
     /// it in order, and a segment in a phase of point reads is advised
     /// random, under which the walk read its span a page a fault -- 30,138
     /// faults for 123 MB of a store of a million keys, every one 4,096
@@ -4145,10 +4149,7 @@ impl Blob<crate::bytes::MmapBytes> {
                 continue;
             };
             let (from, len) = (off + a as u64, b - a);
-            for _ in 0..2 {
-                if self.src.resident_share(from, len).unwrap_or(0.0) >= 1.0 {
-                    break;
-                }
+            if self.src.resident_share(from, len).unwrap_or(0.0) < 1.0 {
                 asked += self.src.advise_willneed(from, len) as u64;
                 asks += 1;
             }

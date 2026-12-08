@@ -6736,7 +6736,7 @@ fn a_store_checked_at_first_read_returns_to_the_plain_mapping_once_verified() {
     assert_eq!(read_vec(&db, b"key-00010"), vec![first_read_value(10)]);
     let mut db = db;
     db.settle().unwrap();
-    let [returned, verified, _] = db.key_check_counts();
+    let [returned, verified, _, _] = db.key_check_counts();
     assert_eq!(returned, lazy, "every segment returned");
     assert!(
         verified > 0,
@@ -7063,7 +7063,7 @@ fn damage_met_before_the_return_keeps_the_segment_checked_and_its_reads_refused(
         .settle()
         .expect_err("a settle over a failed piece answers it");
     assert!(e.to_string().contains("key index checksum mismatch"), "{e}");
-    let [returned, _, _] = db.key_check_counts();
+    let [returned, _, _, _] = db.key_check_counts();
     assert_eq!(
         db.segments_checked_as_read(),
         lazy - returned,
@@ -7540,7 +7540,7 @@ fn damage_the_verify_meets_first_keeps_the_segment_checked() {
         .settle()
         .expect_err("a settle whose verify met damage answers it");
     assert!(e.to_string().contains("key index checksum mismatch"), "{e}");
-    let [returned, verified, _] = db.key_check_counts();
+    let [returned, verified, _, _] = db.key_check_counts();
     assert!(verified > 0, "the verify ran");
     assert_eq!(db.segments_checked_as_read(), lazy - returned);
     assert!(

@@ -403,11 +403,11 @@ fn a_cold_stores_piece_checks_ask_for_their_pieces() {
     );
     assert_eq!(
         db.key_check_counts(),
-        [0, 0, 0],
+        [0, 0, 0, 0],
         "premise: nothing verified ahead of the reads"
     );
     db.settle().unwrap();
-    let [returned, verified, asks] = db.key_check_counts();
+    let [returned, verified, asks, _] = db.key_check_counts();
     assert!(
         returned > 0 && verified > 0,
         "premise: the segment work verified and returned: {:?}",
@@ -422,6 +422,132 @@ fn a_cold_stores_piece_checks_ask_for_their_pieces() {
         "{verified} pieces verified in {asks} asks: the verify asked ahead of what it touched"
     );
     reads_whole_n(&db, n as usize);
+    db.close().unwrap();
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// The keys of `checked_store`'s stores.
+#[cfg(all(target_os = "linux", not(supdb_emulated)))]
+const CHECKED_KEYS: u32 = 20_000;
+
+/// A store of `CHECKED_KEYS` keys checked at first read, written out of
+/// order in batches, settled and closed.
+#[cfg(all(target_os = "linux", not(supdb_emulated)))]
+fn checked_store(name: &str) -> PathBuf {
+    let d = dir(name);
+    let mut db = Db::create(&d, opts(KeyCheck::AtFirstRead)).unwrap();
+    let n = CHECKED_KEYS;
+    for i in 0..n {
+        let k = i * 7919 % n;
+        db.append(format!("key-{k:06}").as_bytes(), &[b'v'; 40]);
+        if i % 1000 == 999 {
+            db.commit().unwrap();
+        }
+    }
+    db.commit().unwrap();
+    db.flush().unwrap();
+    db.settle().unwrap();
+    db.close().unwrap();
+    d
+}
+
+/// The store at `d` opened checked at first read, its segment work run by
+/// the writer's calls alone, with segments on their checks and nothing
+/// verified ahead of the reads.
+#[cfg(all(target_os = "linux", not(supdb_emulated)))]
+fn open_checked(d: &Path) -> Db {
+    let db = Db::open(
+        d,
+        Options {
+            publish_in_background: false,
+            ..opts(KeyCheck::AtFirstRead)
+        },
+    )
+    .unwrap();
+    assert!(
+        db.segments_checked_as_read() > 0,
+        "premise: segments on their checks"
+    );
+    assert_eq!(
+        db.key_check_counts(),
+        [0, 0, 0, 0],
+        "premise: nothing verified ahead of the settle"
+    );
+    db
+}
+
+/// The segment work's verify of a cold store that no read has touched
+/// asks the kernel at most once for each run of pieces it takes, two
+/// pieces a run (`KEY_CHECK_ASK`), and for the whole of each run it asks:
+/// never a run twice, though a count of the run's pages taken just after
+/// the ask finds them still to come, and never a run left in part to the
+/// walk's faults, a page a fault under random advice. A run the open's
+/// own reads left resident is asked nothing, and a section's last run may
+/// hold one piece and its last piece fewer than a piece's 16 KiB.
+#[cfg(all(target_os = "linux", not(supdb_emulated)))]
+#[test]
+fn a_cold_stores_verify_asks_each_run_once_and_the_whole_of_it() {
+    let d = checked_store("walks-runs");
+    drop_cache(&d);
+    let mut db = open_checked(&d);
+    let segs = db.segments_checked_as_read();
+    db.settle().unwrap();
+    let [returned, verified, asks, asked] = db.key_check_counts();
+    assert!(
+        returned > 0 && verified > 0,
+        "premise: the segment work verified and returned: {:?}",
+        db.key_check_counts()
+    );
+    eprintln!("{verified} pieces of {segs} segments verified in {asks} asks of {asked} bytes");
+    assert!(
+        asks * 2 <= verified + segs,
+        "{asks} asks for {verified} pieces of {segs} segments: a run asked more than once"
+    );
+    assert!(asks > 0, "premise: a cold store's runs asked for");
+    assert!(
+        asked >= (asks * 2).saturating_sub(segs) * 16_384,
+        "{asked} bytes asked in {asks} asks over {segs} segments: an ask of part of its run"
+    );
+    reads_whole_n(&db, CHECKED_KEYS as usize);
+    db.close().unwrap();
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// The segment work's verify of a store whose files are resident asks the
+/// kernel for nothing.
+#[cfg(all(target_os = "linux", not(supdb_emulated)))]
+#[test]
+fn a_warm_stores_verify_asks_for_nothing() {
+    let d = checked_store("walks-warm");
+    for f in std::fs::read_dir(&d).unwrap() {
+        let path = f.unwrap().path();
+        let len = std::fs::metadata(&path).unwrap().len() as usize;
+        if len > 0 {
+            // Read through, since the writer leaves none of a file it
+            // wrote to the cache on its word.
+            std::fs::read(&path).unwrap();
+            assert_eq!(
+                common::cached_pages(&path, 0, len),
+                len.div_ceil(4096),
+                "premise: {} resident",
+                path.display()
+            );
+        }
+    }
+    let mut db = open_checked(&d);
+    db.settle().unwrap();
+    let [returned, verified, asks, asked] = db.key_check_counts();
+    assert!(
+        returned > 0 && verified > 0,
+        "premise: the segment work verified and returned: {:?}",
+        db.key_check_counts()
+    );
+    assert_eq!(
+        (asks, asked),
+        (0, 0),
+        "the verify of {verified} resident pieces asked the kernel"
+    );
+    reads_whole_n(&db, CHECKED_KEYS as usize);
     db.close().unwrap();
     let _ = std::fs::remove_dir_all(&d);
 }

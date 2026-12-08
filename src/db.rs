@@ -27151,9 +27151,10 @@ struct Shared {
     ord_rebuilt: AtomicU64,
     /// Under `KeyCheck::AtFirstRead`: the segments returned to the plain
     /// mapping once every piece was verified, the pieces the segment work
-    /// verified ahead of the reads, and the kernel asks it made for them
-    /// (`Maint::key_check_step`, `Db::key_check_counts`).
-    key_returns: [AtomicU64; 3],
+    /// verified ahead of the reads, the kernel asks it made for them and
+    /// the bytes they asked for (`Maint::key_check_step`,
+    /// `Db::key_check_counts`).
+    key_returns: [AtomicU64; 4],
     /// The first piece of a key section that failed its word, kept for the
     /// store until it is opened again (`StoreChecks`): every read's end
     /// through the checks answers it (`Reader::lazy_end`).
@@ -57230,11 +57231,12 @@ impl Db {
 
     /// Under `KeyCheck::AtFirstRead`: the segments returned to the plain
     /// mapping, the pieces the segment work verified ahead of the reads,
-    /// and the kernel asks it made for them (`Maint::key_check_step`).
+    /// the kernel asks it made for them, and the bytes they asked for
+    /// (`Maint::key_check_step`).
     #[doc(hidden)]
-    pub fn key_check_counts(&self) -> [u64; 3] {
+    pub fn key_check_counts(&self) -> [u64; 4] {
         let c = &self.shared.key_returns;
-        [0, 1, 2].map(|i| c[i].load(AtomicOrdering::Relaxed))
+        [0, 1, 2, 3].map(|i| c[i].load(AtomicOrdering::Relaxed))
     }
 
     /// The pieces of key sections this open of the store has hashed after
@@ -64199,13 +64201,14 @@ impl Maint {
                     && checks.failed().is_none()
                     && std::time::Instant::now() < until
                 {
-                    let (n, _, asks) =
+                    let (n, asked, asks) =
                         seg.blob
                             .0
                             .verify_key_pieces(checks, KEY_CHECK_BATCH, KEY_CHECK_ASK);
                     let c = &self.shared.key_returns;
                     c[1].fetch_add(n as u64, AtomicOrdering::Relaxed);
                     c[2].fetch_add(u64::from(asks), AtomicOrdering::Relaxed);
+                    c[3].fetch_add(asked, AtomicOrdering::Relaxed);
                     verified += n as u64;
                     if n == 0 {
                         break;
