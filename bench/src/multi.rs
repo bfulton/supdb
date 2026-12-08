@@ -294,7 +294,9 @@ mod tests {
         ] {
             let _ = std::fs::remove_dir_all(&root);
             let mut e =
-                crate::engines::Lmdb::create_bytes(&root, map.next_multiple_of(4096) as usize)
+                // A multiple of every page size LMDB is built for here: 4 KiB
+                // on x86 Linux, 16 KiB on Apple's ARM.
+                crate::engines::Lmdb::create_bytes(&root, map.next_multiple_of(64 << 10) as usize)
                     .unwrap();
             let got = run(&mut e, "lmdb", size, 300, &p, &HELDOUT, false);
             assert_eq!(got.is_ok(), fits, "a map of {map} bytes: {got:?}");

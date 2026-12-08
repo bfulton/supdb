@@ -7268,7 +7268,11 @@ fn rocks_write_side(bytes: u64, bound: u64, batch_bytes: u64) -> Option<(u64, u6
 /// are required of an arm of RocksDB's, and a store of no other engine's
 /// is not read.
 pub fn opened_alike(arm: &str, dir: &Path) -> Res<()> {
-    if !arm.starts_with("rocksdb") {
+    // An arm on the encrypted Env writes its options files as ciphertext,
+    // which no read of the directory can name a write buffer from; it
+    // opens through the same `Rocks::with` and sizing as its twin in the
+    // clear, whose recovery this checks.
+    if !arm.starts_with("rocksdb") || arm.ends_with("-enc") {
         return Ok(());
     }
     let sizes = options_write_buffers(dir)?;
