@@ -26,7 +26,7 @@ The workloads below, plus four floors. Each yields one or more quantities.
 | `recover` | a fresh store given the `load` workload's batches by a process of its own, each committed under the arm's guarantee with no sync behind the last, and one batch more staged and never committed; the process killed there, and the store it left opened in the run's process | open ms, first read µs; for a buffered arm, acknowledged batches not recovered |
 | `recover-shuffled` | the same after the `load-shuffled` workload's batches | the same |
 | `beside` | on the store the lag sweep leaves, last: the arm's own handle updates keys drawn uniformly over the store, a store's worth (the divided count out of core), in batches, while one thread of its own reads keys drawn uniformly, every read and every commit timed; the reader takes the last commit before the read that follows it (`ThreadReader::fresh`, a new read transaction for LMDB and nothing for the engines whose every read takes the state standing), so each engine's reads see what its own handle would and no reader holds a writer's pages | reads/s, p50, p99 and p99.9 µs of a read; p99 and p99.9 µs of a commit; updates/s |
-| `multi` | on a store of its own, keys of eight values each: `size` values over `size/8` keys, given a value a key a round over eight rounds, each round the keys in an order of its own and committed in the plan's batches, then uniform point reads of a key's every value. supdb appends a value to its key and reads a key whole (`Engine::appends`); an engine of one value a key is given each value under the key and the round's four bytes, big-endian, and reads a key's values by a scan of as many entries from its first, or by a get of each without an ordered scan, as a user of it keeps several values a key (`multi.rs`) | values/s appended, the closing sync in the window; keys/s read whole; p99 µs of a key's read |
+| `multi` | on a store of its own, keys of eight values each: `size` values over `size/8` keys, given a value a key a round over eight rounds, each round the keys in an order of its own and committed in the plan's batches, then uniform point reads of a key's every value. supdb appends a value to its key and reads a key whole (`Engine::appends`); an engine of one value a key keeps them in the form for keys of several values that read faster for it in this shape (`engines::multimap_form`): LMDB as the sorted duplicates of an `MDB_DUPSORT` database read by `MDB_SET` and `MDB_NEXT_DUP` where its values fit its key size, and RocksDB under the key and the round's four bytes, big-endian, read by a scan of as many entries from the first, the form its "Prefix Seek" page names multi-maps as the motivating case for read slower for it (below) (`multi.rs`) | values/s appended, the closing sync in the window; keys/s read whole; p99 µs of a key's read |
 | `heldout` | the held-out workload: `multi`'s machinery over a shape no other workload has, random ids for keys, one to sixteen values a key and values of 8 bytes to 4 KiB drawn log-uniformly, inline and in value blocks both (`multi::HELDOUT`). In a release's row alone (`bench run --release`): no pairing and no other row runs it and no list of passes names it, so every default is chosen without it and read on it once, at the release | the same |
 | `wal-floor` | framed 1,000-record batches appended to one file, one `fdatasync` each, no engine | ops/s |
 | `scan-floor` | one `mmap` sequential walk of a file the top rung's size (capped at 4 GiB), no engine | bytes/s |
@@ -986,12 +986,36 @@ of both sittings and are RocksDB's defaults again (each with
 against none, `bench run --scale quick --top 3000000 --bottom 3000000
 --reps 1 --passes load --arms rocksdb-tuned,rocksdb-tuned-nosync`, the
 options rotated within each round, at `b5213446`).
+Keys of several values (`multi`) are kept in each comparator's faster
+form. Each engine's own form -- LMDB's `MDB_DUPSORT` duplicates, and the
+form RocksDB's "Prefix Seek" page (as edited on 3 August 2021) gives for
+"representing multi-maps": a fixed prefix extractor of the key before its
+round, prefix Bloom filters in the tables and the memtable, an iterator
+bounded by `prefix_same_as_start` -- was paired against the composite keys
+read by an ordered scan, both arms of each engine at every quick rung, six
+alternated rounds in each of two sittings (`SUPDB_MULTI_FORM=own` against
+`composite`, `bench run --scale quick --reps 1 --passes multi --arms
+lmdb,lmdb-nosync,rocksdb-tuned,rocksdb-tuned-nosync`, at `7501efd7`). LMDB's
+duplicates read faster by most rounds at a hundred and three hundred
+thousand keys in both sittings (1.04x-1.20x) and level below, and LMDB
+keeps them; a value past its key size, as the held-out workload's of up to
+4 KiB are, keeps composite keys. RocksDB's prefix seek read slower by most
+rounds of both sittings from ten to a hundred thousand keys (0.53x-0.93x)
+and split at three hundred thousand, and RocksDB keeps the composite keys.
+
 Two buffers merged at a flush, where RocksDB merges one, were paired again
 beside level 0's eight: they read the durable shuffled load faster by most
 rounds of both sittings and the buffered shuffled load slower by most
 rounds of both (two rounds of six favouring them, then one), so RocksDB
 merges one (`SUPDB_ROCKS_MERGE=2` against none, the same command, at
-`d73932bc`).
+`d73932bc`). Level 0's slowdown and stop stand where RocksDB ships them
+from its trigger, sixteen and thirty-two files past it, so 24 and 40: at
+RocksDB's 20 and 36 over a trigger of eight, the buffered shuffled load
+met level 0's slowdown in two runs of six at three million keys
+(`shuffled_stalls_l0_delays` 1, `bench run --scale quick --top 3000000
+--bottom 3000000 --reps 1 --passes load --arms
+rocksdb-tuned,rocksdb-tuned-nosync`, at `26e8d67a`). The trigger is the
+suite's departure; the headroom past it is RocksDB's.
 
 The scale model. The suite's stores at quick are 1.16 to 34.8 MB, far below
 the memory any engine is configured for in a deployment, and each engine

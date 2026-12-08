@@ -7196,17 +7196,12 @@ pub struct Rocks {
 
 /// Whether `arm`'s keys of several values are kept in its engine's own form
 /// for them (`Engine::multimap`) rather than under composite keys read by
-/// an ordered scan. PROBE: `SUPDB_MULTI_FORM=own` or `composite` sets it
-/// for every arm, for the pairing that decides it.
+/// an ordered scan: the form that read faster for the engine in `multi`'s
+/// shape (`bench/DESIGN.md`). LMDB's duplicates did, at every quick rung
+/// or level; RocksDB's prefix seek read slower from ten to a hundred
+/// thousand keys, and RocksDB keeps the composite keys.
 pub fn multimap_form(arm: &str) -> bool {
-    match std::env::var("SUPDB_MULTI_FORM").as_deref() {
-        Ok("own") => true,
-        Ok("composite") => false,
-        _ => {
-            let _ = arm;
-            false
-        }
-    }
+    arm.starts_with("lmdb")
 }
 
 /// The commits a RocksDB write buffer holds at least: the count at which
@@ -7223,6 +7218,15 @@ const ROCKS_BUFFERS: u64 = 32;
 /// four: paired at three million keys, both loads of both arms read faster
 /// or level at eight in two sittings (`bench/DESIGN.md`).
 const ROCKS_L0_TRIGGER: i32 = 8;
+
+/// The files level 0 takes past its compaction trigger before RocksDB slows
+/// its writers, and before it stops them: RocksDB's own distances, its
+/// defaults of 20 and 36 over its trigger of 4, kept as it ships them
+/// beside the trigger the suite moved, so the trigger narrows no headroom.
+/// At eight and RocksDB's 20, its buffered shuffled load met level 0's
+/// slowdown at three million keys.
+const ROCKS_L0_SLOWDOWN_AFTER: i32 = 16;
+const ROCKS_L0_STOP_AFTER: i32 = 32;
 
 /// The bytes RocksDB's buffers hold together at most in core: the four
 /// buffers of 128 MiB the base gave every store, which the full rows ran.
@@ -7457,6 +7461,8 @@ impl Rocks {
             o.set_write_buffer_size(wb as usize);
             o.set_max_write_buffer_number(n as i32);
             o.set_level_zero_file_num_compaction_trigger(ROCKS_L0_TRIGGER);
+            o.set_level_zero_slowdown_writes_trigger(ROCKS_L0_TRIGGER + ROCKS_L0_SLOWDOWN_AFTER);
+            o.set_level_zero_stop_writes_trigger(ROCKS_L0_TRIGGER + ROCKS_L0_STOP_AFTER);
             // A test's seam: the flushes and compactions written slowly, so
             // that they run past the writes and the sync is what ends them.
             #[cfg(test)]
@@ -11473,6 +11479,31 @@ mod tests {
             assert_eq!(e.db.property_int_value(p).unwrap(), Some(0), "{p}");
         }
         assert_eq!(e.memtable_entries(), Some(0), "the memtables flushed");
+        // Level 0's trigger the suite's, its slowdown and stop RocksDB's
+        // distances past it, as the store's options file names them.
+        let opts = std::fs::read_dir(root.join("rocks"))
+            .unwrap()
+            .map(|d| d.unwrap().path())
+            .filter(|p| {
+                p.file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .starts_with("OPTIONS-")
+            })
+            .max()
+            .unwrap();
+        let text = std::fs::read_to_string(opts).unwrap();
+        for (name, want) in [
+            ("level0_file_num_compaction_trigger", 8),
+            ("level0_slowdown_writes_trigger", 24),
+            ("level0_stop_writes_trigger", 40),
+        ] {
+            let got = text
+                .lines()
+                .find_map(|l| l.trim().strip_prefix(&format!("{name}=")))
+                .unwrap_or_else(|| panic!("no {name}"));
+            assert_eq!(got, want.to_string(), "{name}");
+        }
         let (levels, _) = e.sst_levels().unwrap();
         assert_eq!(e.block_cache_bytes(), Some(256 << 20), "no bound: 256 MB");
         assert!(levels >= 1, "no table file");

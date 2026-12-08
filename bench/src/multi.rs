@@ -10,8 +10,9 @@
 //! of one value a key is given each value under a key of its own, the key
 //! and the value's round as four bytes, big-endian, after it, so a key's
 //! values are adjacent, and reads a key's values by a scan of as many
-//! entries from its first, or by a get of each where it has no ordered
-//! scan. That is how a user of LMDB or RocksDB keeps several values a key.
+//! entries from its first; or, where the engine has a form of its own for
+//! such keys and it read faster in this shape (`engines::multimap_form`),
+//! in that form: LMDB's `MDB_DUPSORT` duplicates.
 //!
 //! The held-out workload (`HELDOUT`) is the same machinery over a shape
 //! nothing else in the suite has: random ids for keys, one to sixteen

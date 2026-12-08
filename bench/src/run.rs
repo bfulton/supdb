@@ -3458,6 +3458,12 @@ fn ordered_load(
     e.ordered_load(true)?;
     let (secs, process, tail) = load(e, size, plan, payload, |i| i)?;
     e.ordered_load(false)?;
+    // PROBE: the store settled before its bytes are read, outside the
+    // clock (`SUPDB_LOAD_SETTLE`), for the probe of whether they are read
+    // while its seal's writes still land.
+    if std::env::var_os("SUPDB_LOAD_SETTLE").is_some() {
+        e.settle()?;
+    }
     let d1 = dev();
     env::sync_filesystem(&counting.store_dir)?;
     let h2 = env::IoCounters::read_now().since(&h0);
