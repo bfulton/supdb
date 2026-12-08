@@ -102,7 +102,12 @@ fn expected(name: &str) -> Expected {
 
 /// A copy of the fixture's store, since an open writes to it.
 fn copy(name: &str) -> PathBuf {
-    let d = std::env::temp_dir().join(format!("supdb-next-v010-{name}-{}", std::process::id()));
+    copy_as(name, name)
+}
+
+/// `copy` to a directory named for `test`, for a second test of one store.
+fn copy_as(name: &str, test: &str) -> PathBuf {
+    let d = std::env::temp_dir().join(format!("supdb-next-v010-{test}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&d);
     std::fs::create_dir_all(&d).unwrap();
     for f in std::fs::read_dir(fixture(name).join("store")).unwrap() {
@@ -263,6 +268,56 @@ fn reads_the_v010_store(name: &str, one_file: bool) {
 
     let db = Db::open(&d, opts()).unwrap_or_else(|err| panic!("{name}: reopen: {err}"));
     hold_to(&db, &want, &format!("{name}: reopened"));
+    db.close().unwrap();
+    std::fs::remove_dir_all(&d).unwrap();
+}
+
+/// The forms built over v0.1.0's partitions, whose key indexes hash by
+/// FNV-1a: each form's filter is asked by the word the source segment's
+/// index takes (`ZFilter::Fnv`), so every key reads through the forms and
+/// a key the store does not hold is answered absent by them.
+#[test]
+fn forms_over_a_v010_stores_partitions_read_as_its_records() {
+    let name = "files-clear";
+    let e = expected(name);
+    let d = copy_as(name, "forms");
+    premise(&d, false, 0);
+    let mut db = Db::open(
+        &d,
+        Options {
+            zpages: supdb::ZPages::Always,
+            zpages_min_bytes: 0,
+            ..options(false, 0)
+        },
+    )
+    .unwrap();
+    db.zpages_settle().unwrap();
+    let c = db.zpage_counts();
+    // Forms of the block body, which carry the filter, over partitions of
+    // the old hash (a partition backed by blocks declines a form).
+    assert!(
+        c.form_files > c.stride_files && c.form_files + c.declined_block_backed == c.partitions,
+        "forms over the partitions of the old hash: {c:?}"
+    );
+    let before = db.zpage_counts();
+    let mut absent = 0;
+    for (k, vs) in &e.keys {
+        let mut got = Vec::new();
+        db.read_all(k, vf(&mut |v| got.push(v.to_vec()))).unwrap();
+        assert_eq!(&got, vs, "the values of {k:02x?}");
+        let mut beside = k.clone();
+        beside.push(0);
+        if !e.keys.contains_key(&beside) {
+            assert_eq!(db.read_all(&beside, vf(&mut |_| {})).unwrap(), 0);
+            absent += 1;
+        }
+    }
+    let after = db.zpage_counts();
+    assert!(absent > 0);
+    assert!(
+        after.reads > before.reads,
+        "reads through the forms: {before:?} {after:?}"
+    );
     db.close().unwrap();
     std::fs::remove_dir_all(&d).unwrap();
 }

@@ -94,8 +94,14 @@ const AHEAD_MOST: u64 = 1024 * BIG;
 fn ahead(end: u64) -> u64 {
     (end / 8).clamp(STEP, AHEAD_MOST)
 }
-/// The magic of the section a manifest carries behind its own bytes.
+/// The magic of the section a manifest carries behind its own bytes, as a
+/// version-3 manifest's was: each name under a two-byte length. Read, and
+/// never written.
 const SECTION: &[u8; 8] = b"SUPDBEXT";
+/// The section as a version-4 manifest's: each name under a four-byte
+/// length, since a partition's name carries fences as long as a key can be
+/// and a key of 65,535 bytes makes a name of four times that.
+const SECTION_WIDE: &[u8; 8] = b"SUPDBEX4";
 
 /// A row of the table a manifest lists: a file's name, its offset in the
 /// data file, its length, and the checksum of its first page.
@@ -1238,7 +1244,7 @@ impl One {
                 *h = Head::Sum(c);
                 c
             };
-            body.extend_from_slice(&(name.len() as u16).to_le_bytes());
+            body.extend_from_slice(&(name.len() as u32).to_le_bytes());
             body.extend_from_slice(name.as_bytes());
             body.extend_from_slice(&loc.base.to_le_bytes());
             body.extend_from_slice(&e.len().to_le_bytes());
@@ -1246,7 +1252,7 @@ impl One {
             e.named.fetch_max(seq, Ordering::AcqRel);
         }
         let mut out = Vec::with_capacity(body.len() + 16);
-        out.extend_from_slice(SECTION);
+        out.extend_from_slice(SECTION_WIDE);
         out.extend_from_slice(&(body.len() as u32).to_le_bytes());
         out.extend_from_slice(&One::section_crc(seq, &body).to_le_bytes());
         out.extend_from_slice(&body);
@@ -1267,9 +1273,10 @@ impl One {
     /// page's checksum.
     pub(crate) fn parse(seq: u64, section: &[u8]) -> Result<Vec<Row>> {
         let torn = || bad("a manifest's table of extents is torn");
-        if section.len() < 16 || &section[..8] != SECTION {
+        if section.len() < 16 || (&section[..8] != SECTION && &section[..8] != SECTION_WIDE) {
             return Err(torn());
         }
+        let wide = &section[..8] == SECTION_WIDE;
         let n = u32::from_le_bytes(section[8..12].try_into().unwrap()) as usize;
         let crc = u32::from_le_bytes(section[12..16].try_into().unwrap());
         let body = section.get(16..16 + n).ok_or_else(torn)?;
@@ -1280,9 +1287,15 @@ impl One {
         let count = u32::from_le_bytes(body.get(8..12).ok_or_else(torn)?.try_into().unwrap());
         let mut rows = Vec::with_capacity(count as usize);
         for _ in 0..count {
-            let l = u16::from_le_bytes(body.get(at..at + 2).ok_or_else(torn)?.try_into().unwrap())
-                as usize;
-            at += 2;
+            let l = if wide {
+                let w = body.get(at..at + 4).ok_or_else(torn)?;
+                at += 4;
+                u32::from_le_bytes(w.try_into().unwrap()) as usize
+            } else {
+                let w = body.get(at..at + 2).ok_or_else(torn)?;
+                at += 2;
+                u16::from_le_bytes(w.try_into().unwrap()) as usize
+            };
             let name = std::str::from_utf8(body.get(at..at + l).ok_or_else(torn)?)
                 .map_err(|_| torn())?
                 .to_string();
@@ -1299,10 +1312,34 @@ impl One {
         Ok(rows)
     }
 
+    /// A test's: the section `wide` of the manifest of sequence `seq` as a
+    /// version-3 manifest's was written, each name under a two-byte length
+    /// (`SECTION`), to make the store a release before this one left.
+    #[cfg(test)]
+    pub(crate) fn narrowed(seq: u64, wide: &[u8]) -> Vec<u8> {
+        assert_eq!(&wide[..8], SECTION_WIDE);
+        let n = u32::from_le_bytes(wide[8..12].try_into().unwrap()) as usize;
+        let body = &wide[16..16 + n];
+        let count = u32::from_le_bytes(body[8..12].try_into().unwrap());
+        let mut out_body = body[..12].to_vec();
+        let mut at = 12;
+        for _ in 0..count {
+            let l = u32::from_le_bytes(body[at..at + 4].try_into().unwrap()) as usize;
+            out_body.extend_from_slice(&u16::try_from(l).unwrap().to_le_bytes());
+            out_body.extend_from_slice(&body[at + 4..at + 4 + l + 20]);
+            at += 4 + l + 20;
+        }
+        let mut out = SECTION.to_vec();
+        out.extend_from_slice(&(out_body.len() as u32).to_le_bytes());
+        out.extend_from_slice(&One::section_crc(seq, &out_body).to_le_bytes());
+        out.extend_from_slice(&out_body);
+        out
+    }
+
     /// The bytes of a section at the front of `buf`, for a reader that
     /// finds it behind a manifest.
     pub(crate) fn section_len(buf: &[u8]) -> Option<usize> {
-        if buf.len() < 16 || &buf[..8] != SECTION {
+        if buf.len() < 16 || (&buf[..8] != SECTION && &buf[..8] != SECTION_WIDE) {
             return None;
         }
         let n = u32::from_le_bytes(buf[8..12].try_into().unwrap()) as usize;

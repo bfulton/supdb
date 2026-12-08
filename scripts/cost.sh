@@ -26,6 +26,16 @@
 # fixed: one tree builds to one layout on any machine and for anyone who
 # counts it.
 #
+# Every probe runs under SUPDB_IDLE_SLEEP=off, on both sides: a store's
+# threads then poll at their floors and never sleep without a deadline, as
+# the base's always did. A sleep, and the read or commit that wakes it --
+# one wake a sleep, 94 instructions in the point read's probe, a sleep at
+# most every second quiet look -- fell inside a probe's toggle or outside
+# it by the wall clock against valgrind's, so one tree counted twice moved
+# (cost-red's step S). Under the switch each store's close prints
+# `supdb-idle off=1 sleeps=0` on stderr, which the run holds every head
+# probe to (`run`).
+#
 # The probes carry no RELRO segment: each is linked with -z norelro, on
 # both sides alike. valgrind 3.22 reads no symbols of a binary lld laid out
 # with its data segment beginning on the page where its RELRO segment ends,
@@ -136,6 +146,23 @@ probe() { # name -> "ops|toggle|binary|args"; the toggle one argument, spaces an
     commit_durable) echo "100000|$WB|load_only|supdb 100000 1" ;;
     commit_buffered) echo "100000|$WB|load_only|supdb-ingest 100000 1" ;;
     work) echo "300000||work_probe|100000 whole" ;;
+    # Two probes of keys behind a namespace of forty-eight bytes, whose
+    # partitions' names carry fences past what a directory takes: the point
+    # reads and counts of a settled store of them (`work_probe::reads`),
+    # and the suite's round on the writer's thread with a store of them
+    # opened beside it first, so that every call through the door is made
+    # in a process that has met a long name (`vault::LONG_NAMES`,
+    # `work_probe::round`). Each store of long keys is cut whole at its
+    # first partitioning (`cut`), and each probe counts under a toggle,
+    # since what the store's threads do around them follows the clock: of
+    # the whole process, two counts of one build read 12 instructions an
+    # operation apart. Named, never in the default set: a base from before
+    # fences past sixteen bytes (#79) holds such keys in one partition and
+    # makes no such names, so a count against it prices that change and
+    # not the one counted, and they are counted against a base that cuts
+    # such keys (`sh scripts/cost.sh a54478a work_long work_beside`).
+    work_long) echo "150000|work_probe::reads|work_probe|100000 cut long" ;;
+    work_beside) echo "300000|work_probe::round|work_probe|100000 whole beside" ;;
     merge) echo "200000||merge_walk|100000 4 1" ;;
     land) echo "100000|land_probe::rounds|land_probe|50000 8 4" ;;
     seal) echo "100000|seal_probe::seal|seal_probe|25000 4" ;;
@@ -400,12 +427,33 @@ run() { # side name
     # `-v` for valgrind's line that it read the binary's symbols, and
     # nothing of the program's: valgrind's own messages go to the .vg file.
     # shellcheck disable=SC2086
-    if ! TMPDIR="$t" valgrind -v --tool=callgrind --callgrind-out-file="$W/out/$side.$name.out" "$@" \
+    # Every seed the head's stores draw pinned, so that each count walks
+    # the same index (Options::hash_seed); a base from before seeds reads
+    # no such variable.
+    if ! TMPDIR="$t" SUPDB_IDLE_SLEEP=off SUPDB_HASH_SEED=1,2 valgrind -v --tool=callgrind --callgrind-out-file="$W/out/$side.$name.out" "$@" \
         "$BIN/$side/$bin" $args >"$W/out/$side.$name.stdout" 2>"$W/out/$side.$name.vg"; then
         echo "cost: $side $name exited non-zero; see $W/out/$side.$name.vg"
         exit 2
     fi
     rm -rf "$t"
+    # The store's threads kept from sleeping (the header says why), by the
+    # engine's own count: under the switch every store's close prints the
+    # process's sleeps on stderr (into the .vg file), and the head's every
+    # probe closes one. A base older than the switch prints none. A line a
+    # time: a probe run twice over (cost-red's step C) prints more than one.
+    idle=$(grep '^supdb-idle ' "$W/out/$side.$name.vg" || true)
+    slept=$(printf '%s\n' "$idle" | grep -v -x -e 'supdb-idle off=1 sleeps=0' -e '' | head -1 || true)
+    if [ -n "$slept" ]; then
+        echo "cost: $side $name ran with the store's threads let sleep ($slept): SUPDB_IDLE_SLEEP=off did not reach it"
+        exit 2
+    fi
+    # The seal and scan_at probes open no store, only a segment's writer
+    # and its reader, so no thread of a store's runs in them to sleep.
+    case $name in seal | scan_at) idle=none ;; esac
+    if [ "$side" = head ] && [ -z "$idle" ]; then
+        echo "cost: head $name printed no supdb-idle line, so nothing says its store's threads were kept awake"
+        exit 2
+    fi
     # A binary valgrind read no symbols of has no function it can name: a
     # toggle never fires and a listing names nothing of it. Said so, and red.
     if ! grep -q "Reading syms from .*/bin/$side/$bin\$" "$W/out/$side.$name.vg"; then

@@ -13,6 +13,10 @@ use supdb::bytes::MmapBytes;
 use supdb::SegmentWriter;
 use supdb::{Blob, SegmentOptions, SparseBlob};
 
+/// The seed every writer here keys its index by: two writers of the same
+/// records are compared byte for byte, and each would draw its own.
+const SEED: Option<supdb::flatindex::Seed> = Some(supdb::flatindex::Seed::from_words([1, 2]));
+
 mod common;
 use common::{kv, vf, without_the_clock};
 
@@ -91,6 +95,7 @@ fn opts() -> SegmentOptions {
         // 9,000-byte values overflow one.
         block_size: 4096,
         checksums: true,
+        seed: SEED,
         ..SegmentOptions::default()
     }
 }
@@ -913,6 +918,7 @@ fn a_compressed_segment_agrees_with_an_uncompressed_one() {
     let o = SegmentOptions {
         block_size: 64 << 10,
         checksums: true,
+        seed: SEED,
         ..SegmentOptions::default()
     };
     let plain = dir.join("plain.sup");
@@ -1805,6 +1811,7 @@ fn a_key_with_no_values_and_nothing_inline_reads_in_every_reader() {
         let o = SegmentOptions {
             block_size,
             checksums: true,
+            seed: SEED,
             ..SegmentOptions::default()
         };
         let mut w = SegmentWriter::create(&path, &o).expect("create");

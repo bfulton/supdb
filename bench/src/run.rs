@@ -37,6 +37,33 @@ use std::time::Instant;
 /// Every record the suite writes is this key and this value, so a figure
 /// can turn a byte rate into an entry rate and a key count into bytes.
 pub const KEY_SIZE: usize = 16;
+
+/// A call of a pass's body at the keys' width (`KeyMap::width`), chosen
+/// once at the pass's entry: `f::<N>(...)` with `N` sixteen, for the
+/// numbered keys and the ids, or `KEY_MAX`, for the long keys. A key is
+/// made into an array of the shape's width, so the sixteen-byte shapes'
+/// passes are the code they were before keys had more than one length,
+/// with no branch on the shape and no length carried with a key.
+macro_rules! by_width {
+    ($w:expr, $f:ident :: <N> ( $($a:expr),* $(,)? )) => {
+        match $w {
+            16 => $f::<16>($($a),*),
+            crate::workload::KEY_MAX => {
+                crate::run::apart(|| $f::<{ crate::workload::KEY_MAX }>($($a),*))
+            }
+            w => Err(format!("no pass is built for keys of {w} bytes")),
+        }
+    };
+}
+
+/// The call of a pass of the long keys, kept out of the caller the
+/// sixteen-byte pass is inlined into, so that the default shape's pass is
+/// laid out as it was while the keys had one width.
+#[cold]
+#[inline(never)]
+pub(crate) fn apart<R>(f: impl FnOnce() -> R) -> R {
+    f()
+}
 pub const VALUE_SIZE: usize = 100;
 
 /// The arm name the floors are recorded under: no engine ran.
@@ -1849,7 +1876,7 @@ pub fn run(
         // 994 GB used, and a rung that dies on ENOSPC costs every hour it
         // had already spent. A rung the ledger holds whole runs nothing
         // and is not refused.
-        let need = size * (KEY_SIZE + plan.value_size) as u64 * 3;
+        let need = size * (plan.keys.key_len() + plan.value_size) as u64 * 3;
         if todo.iter().any(|(sz, _, _)| *sz == size) {
             if let Some(free) = free_bytes(root) {
                 if free < need {
@@ -2133,6 +2160,7 @@ fn row_of(
         resumptions: resumptions.to_vec(),
         keys: plan.keys,
         build: build().to_string(),
+        left_out: crate::engines::left_out(plan.keys.key_len()),
     }
 }
 
@@ -2884,7 +2912,7 @@ fn zpages_refusal(arm: &str, size: u64, stage: ZStage, z: Option<ZState>) -> Res
 /// counted around, and its seconds returned. Then the question whether a
 /// forced arm read through its form, asked here and not left to the row:
 /// reads that went to the raw form post its throughput under the form's name.
-fn read_phase(
+fn read_phase_w<const N: usize>(
     e: &mut dyn Engine,
     arm: &str,
     size: u64,
@@ -2893,7 +2921,7 @@ fn read_phase(
     h: &mut Hist,
     counting: &mut Counting<'_>,
 ) -> Result<f64, String> {
-    let mut kb = [0u8; KEY_SIZE];
+    let mut kb = [0u8; N];
     let mut g = KeyGen::new(KeyDist::Uniform, size, READ_SEED);
     let c0 = counting.begin();
     phase_mark(arm, "read", "start");
@@ -2909,6 +2937,22 @@ fn read_phase(
     counting.end(c0, "read", "", None, reads);
     zpages_refusal(arm, size, ZStage::Read, e.zpages_state())?;
     Ok(read_s)
+}
+
+/// `read_phase_w` at the keys' width, chosen once.
+fn read_phase(
+    e: &mut dyn Engine,
+    arm: &str,
+    size: u64,
+    km: &KeyMap,
+    reads: u64,
+    h: &mut Hist,
+    counting: &mut Counting<'_>,
+) -> Result<f64, String> {
+    by_width!(
+        km.width(),
+        read_phase_w::<N>(e, arm, size, km, reads, h, counting)
+    )
 }
 
 /// The pass's store loaded in key order, its seconds and the bytes its
@@ -3294,6 +3338,34 @@ pub fn one_pass_child(spec_path: &Path) -> Result<(), String> {
         .map_err(|e| format!("writing the pass's result {}: {e}", spec.out.display()))
 }
 
+/// The single-threaded scans of `one_pass`, `scans` of `len` entries
+/// from keys of `g`, at the keys' width `N` (`by_width`); each timed
+/// alone into `op_us` where `per_op`. Inlined, as the loop was in
+/// `one_pass` while the keys had one width.
+#[inline(always)]
+fn scan_pass<const N: usize>(
+    e: &mut dyn Engine,
+    km: &KeyMap,
+    g: &mut KeyGen,
+    scans: u64,
+    len: usize,
+    per_op: bool,
+    op_us: &mut Vec<f64>,
+) -> Result<(), String> {
+    let mut kb = [0u8; N];
+    for _ in 0..scans {
+        km.key_into(g.next(), &mut kb);
+        if per_op {
+            let t0 = Instant::now();
+            e.range(&kb, len)?;
+            op_us.push(t0.elapsed().as_secs_f64() * 1e6);
+        } else {
+            e.range(&kb, len)?;
+        }
+    }
+    Ok(())
+}
+
 fn one_pass(
     arm: &str,
     dir: &Path,
@@ -3327,7 +3399,7 @@ fn one_pass(
     // workload, which is a store reopened after its writer was killed.
     let can_reopen = e.features().reopen_for_write;
     let (load_s, wrote) = ordered_load(e.as_mut(), arm, size, plan, payload, &mut counting)?;
-    let stored = size as f64 * (KEY_SIZE + plan.value_size) as f64;
+    let stored = size as f64 * (plan.keys.key_len() + plan.value_size) as f64;
     // Read here so that this and the device bytes describe one moment: what
     // the engine wrote to get there, and what it occupies having got there.
     // Neither follows from the other -- ordered ingest cut supdb's device
@@ -3351,7 +3423,6 @@ fn one_pass(
     // The point reads: `size` of them, or the divided count out of core
     // (`Plan::divided`), each a key drawn uniformly over the loaded set.
     let reads = plan.divided(size);
-    let mut kb = [0u8; KEY_SIZE];
     let mut h = Hist::new();
     let mut read_s = f64::NAN;
     if passes.read {
@@ -3411,16 +3482,18 @@ fn one_pass(
         let c0 = counting.begin();
         phase_mark(arm, "scan", "start");
         let t = Instant::now();
-        for _ in 0..scans {
-            km.key_into(g2.next(), &mut kb);
-            if per_op {
-                let t0 = Instant::now();
-                e.range(&kb, plan.scan_len)?;
-                op_us.push(t0.elapsed().as_secs_f64() * 1e6);
-            } else {
-                e.range(&kb, plan.scan_len)?;
-            }
-        }
+        by_width!(
+            km.width(),
+            scan_pass::<N>(
+                e.as_mut(),
+                &km,
+                &mut g2,
+                scans,
+                plan.scan_len,
+                per_op,
+                &mut op_us
+            )
+        )?;
         scan_s = t.elapsed().as_secs_f64();
         phase_mark(arm, "scan", "end");
         counting.end(c0, "scan", "", None, scans);
@@ -3929,28 +4002,43 @@ pub fn crash_load_child(spec_path: &Path) -> Result<(), String> {
     let mut e = engines::open(&spec.arm, &spec.dir, spec.map_gb)?;
     let perm = spec.shuffled.then(|| Permutation::new(spec.size, 0x5EED));
     let km = KeyMap::new(spec.keys, spec.size);
-    let mut vrng = Rng::new(0xE1);
-    let mut buf = Batch::with_capacity(spec.batch, payload.value_size());
-    let mut kb = [0u8; KEY_SIZE];
-    for i in 0..spec.size {
-        km.key_into(load_key(perm.as_ref(), i), &mut kb);
-        buf.push(&kb, payload.get(&mut vrng));
-        if buf.len() == spec.batch {
-            buf.flush(e.as_mut())?;
-        }
-    }
-    buf.flush(e.as_mut())?;
-    for i in spec.size..spec.size + spec.batch as u64 {
-        km.key_into(i, &mut kb);
-        buf.push(&kb, payload.get(&mut vrng));
-    }
-    buf.stage(e.as_mut())?;
+    by_width!(
+        km.width(),
+        crash_load_into::<N>(e.as_mut(), &km, &spec, perm.as_ref(), &payload)
+    )?;
     let mut out = std::io::stdout();
     writeln!(out, "{CRASH_READY}").map_err(|e| e.to_string())?;
     out.flush().map_err(|e| e.to_string())?;
     loop {
         std::thread::sleep(std::time::Duration::from_secs(3600));
     }
+}
+
+/// The crash load's batches at the keys' width `N` (`by_width`): every
+/// key loaded and the tail staged.
+fn crash_load_into<const N: usize>(
+    e: &mut dyn Engine,
+    km: &KeyMap,
+    spec: &CrashSpec,
+    perm: Option<&Permutation>,
+    payload: &Payload,
+) -> Result<(), String> {
+    let mut vrng = Rng::new(0xE1);
+    let mut buf = Batch::with_capacity(spec.batch, payload.value_size());
+    let mut kb = [0u8; N];
+    for i in 0..spec.size {
+        km.key_into(load_key(perm, i), &mut kb);
+        buf.push_key(&kb, payload.get(&mut vrng));
+        if buf.len() == spec.batch {
+            buf.flush(e)?;
+        }
+    }
+    buf.flush(e)?;
+    for i in spec.size..spec.size + spec.batch as u64 {
+        km.key_into(i, &mut kb);
+        buf.push_key(&kb, payload.get(&mut vrng));
+    }
+    buf.stage(e)
 }
 
 /// A store at `dir` as a crash leaves it: this binary again, `bench
@@ -4022,7 +4110,7 @@ fn crash_load(
 /// from a durable arm's store; a key of the staged tail; and a timed read
 /// of the last committed key, `got` bytes, that does not agree with what
 /// this read of the last batch.
-fn unrecovered(
+fn unrecovered_w<const N: usize>(
     e: &mut dyn Engine,
     who: &str,
     size: u64,
@@ -4031,7 +4119,7 @@ fn unrecovered(
     durable: bool,
     got: usize,
 ) -> Result<u64, String> {
-    let mut kb = [0u8; KEY_SIZE];
+    let mut kb = [0u8; N];
     let km = plan.keymap(size);
     let batch = plan.batch as u64;
     let batches = size.div_ceil(batch);
@@ -4088,6 +4176,22 @@ fn unrecovered(
     Ok(lost)
 }
 
+/// `unrecovered_w` at the keys' width, chosen once.
+fn unrecovered(
+    e: &mut dyn Engine,
+    who: &str,
+    size: u64,
+    plan: &Plan,
+    perm: Option<&Permutation>,
+    durable: bool,
+    got: usize,
+) -> Result<u64, String> {
+    by_width!(
+        plan.keys.key_len(),
+        unrecovered_w::<N>(e, who, size, plan, perm, durable, got)
+    )
+}
+
 /// One recovery workload: the store a killed process left (`crash_load`),
 /// opened under the arm's own options with the clock around the open, and
 /// then around one point read of the last key the process committed. The
@@ -4111,7 +4215,7 @@ fn unrecovered(
 /// the same way: the held log's arm loses every batch no seal's manifest
 /// covered and no spill wrote, which is its whole shuffled load at a rung
 /// that seals nothing, and that is the quantity and no failure.
-fn recover_store(
+fn recover_store_w<const N: usize>(
     arm: &str,
     dir: &Path,
     size: u64,
@@ -4124,7 +4228,7 @@ fn recover_store(
     let _ = std::fs::remove_dir_all(dir);
     crash_load(arm, dir, size, map_gb, plan, shuffled)?;
     let perm = shuffled.then(|| Permutation::new(size, 0x5EED));
-    let mut kb = [0u8; KEY_SIZE];
+    let mut kb = [0u8; N];
     plan.keymap(size)
         .key_into(load_key(perm.as_ref(), size.saturating_sub(1)), &mut kb);
     prime_fresh_pool(prime_bytes_for(size, plan.bound_bytes()))?;
@@ -4177,6 +4281,23 @@ fn snapshot_hold(
     plan: &Plan,
     payload: &Payload,
 ) -> Result<Option<SnapshotHeld>, String> {
+    by_width!(
+        plan.keys.key_len(),
+        snapshot_hold_w::<N>(e, arm, dir, size, km, plan, payload)
+    )
+}
+
+/// `snapshot_hold` at the keys' width, chosen once.
+#[allow(clippy::too_many_arguments)]
+fn snapshot_hold_w<const N: usize>(
+    e: &mut dyn Engine,
+    arm: &str,
+    dir: &Path,
+    size: u64,
+    km: &KeyMap,
+    plan: &Plan,
+    payload: &Payload,
+) -> Result<Option<SnapshotHeld>, String> {
     // Asked first, so that an arm with none rewrites nothing.
     match e.hold_snapshot()? {
         Some(hold) => drop(hold),
@@ -4192,7 +4313,7 @@ fn snapshot_hold(
     };
     let mut vrng = Rng::new(0x5A9);
     let mut rewrite = |e: &mut dyn Engine| -> Result<(), String> {
-        let mut kb = [0u8; KEY_SIZE];
+        let mut kb = [0u8; N];
         let mut buf = Batch::with_capacity(plan.batch, payload.value_size());
         for i in 0..size {
             km.key_into(i, &mut kb);
@@ -4215,7 +4336,7 @@ fn snapshot_hold(
     rewrite(e)?;
     let f1 = settled(e)?;
     drop(hold);
-    let stored = size as f64 * (KEY_SIZE + plan.value_size) as f64;
+    let stored = size as f64 * (N + plan.value_size) as f64;
     let kept = |i: usize| ((f1[i] - fc[i]) - (fc[i] - f0[i])) as f64 / stored;
     let held = SnapshotHeld {
         disk_bpb: kept(0),
@@ -4287,6 +4408,21 @@ fn held_deleted_bytes(dir: &Path) -> u64 {
     by_inode.values().sum()
 }
 
+/// `recover_store_w` at the keys' width, chosen once.
+fn recover_store(
+    arm: &str,
+    dir: &Path,
+    size: u64,
+    map_gb: usize,
+    plan: &Plan,
+    shuffled: bool,
+) -> Result<Recovered, String> {
+    by_width!(
+        plan.keys.key_len(),
+        recover_store_w::<N>(arm, dir, size, map_gb, plan, shuffled)
+    )
+}
+
 /// The lag sweep, on the store the shuffled load just left, so it
 /// costs no load of its own: the same scans as the scan workload, at
 /// each depth of unmerged writes. The first point is the drained
@@ -4298,7 +4434,7 @@ fn held_deleted_bytes(dir: &Path) -> u64 {
 /// point's scans are counted around under `scan-lag` and its burst
 /// under `lag-burst`, both with the point's suffix.
 #[allow(clippy::too_many_arguments)]
-fn lag_sweep(
+fn lag_sweep_w<const N: usize>(
     e: &mut dyn Engine,
     arm: &str,
     dir: &Path,
@@ -4313,7 +4449,7 @@ fn lag_sweep(
     rewarm_bursts: bool,
 ) -> Result<u32, String> {
     let mut rewarms = 0u32;
-    let mut kb = [0u8; KEY_SIZE];
+    let mut kb = [0u8; N];
     let km = plan.keymap(size);
     let mut vrng = Rng::new(0x1A5);
     let mut updated = 0u64;
@@ -4360,7 +4496,7 @@ fn lag_sweep(
         let tw = Instant::now();
         while updated < want {
             km.key_into(ug.next(), &mut kb);
-            buf.push(&kb, payload.get(&mut vrng));
+            buf.push_key(&kb, payload.get(&mut vrng));
             updated += 1;
             if buf.len() == plan.batch {
                 buf.flush_updates(e)?;
@@ -4657,6 +4793,41 @@ fn lag_sweep(
         }
     }
     Ok(rewarms)
+}
+
+/// `lag_sweep_w` at the keys' width, chosen once.
+#[allow(clippy::too_many_arguments)]
+fn lag_sweep(
+    e: &mut dyn Engine,
+    arm: &str,
+    dir: &Path,
+    size: u64,
+    scans: u64,
+    scan_keys: u64,
+    plan: &Plan,
+    payload: &Payload,
+    counting: &mut Counting<'_>,
+    scan_lag: &mut Vec<(u64, f64)>,
+    burst_lag: &mut Vec<(u64, f64)>,
+    rewarm_bursts: bool,
+) -> Result<u32, String> {
+    by_width!(
+        plan.keys.key_len(),
+        lag_sweep_w::<N>(
+            e,
+            arm,
+            dir,
+            size,
+            scans,
+            scan_keys,
+            plan,
+            payload,
+            counting,
+            scan_lag,
+            burst_lag,
+            rewarm_bursts
+        )
+    )
 }
 
 /// With `SUPDB_LAG_COUNTERS`, the lines after a point's `lagmem`: the
@@ -5209,7 +5380,7 @@ fn thread_seed(seed: u64, i: usize) -> u64 {
 /// blend the readers' faults with the engine's merges beside them.
 // Eight parameters: clippy::too_many_arguments, allowed as `lag_sweep` allows it.
 #[allow(clippy::too_many_arguments)]
-fn threaded(
+fn threaded_w<const N: usize>(
     e: &dyn Engine,
     pass: &str,
     threads: usize,
@@ -5247,7 +5418,7 @@ fn threaded(
                     let opened = std::panic::catch_unwind(std::panic::AssertUnwindSafe(open))
                         .unwrap_or_else(|_| Err("the reader's opener panicked".to_string()));
                     let mut g = KeyGen::new(KeyDist::Uniform, keys, seed);
-                    let mut kb = [0u8; KEY_SIZE];
+                    let mut kb = [0u8; N];
                     barrier.wait();
                     // This thread's own counters at its release, read
                     // before its clock starts so the two `/proc` reads
@@ -5388,6 +5559,25 @@ fn threaded(
     Ok(Threaded { secs, bytes, own })
 }
 
+/// `threaded_w` at the keys' width, chosen once.
+#[allow(clippy::too_many_arguments)]
+fn threaded(
+    e: &dyn Engine,
+    pass: &str,
+    threads: usize,
+    ops: u64,
+    keys: u64,
+    km: &KeyMap,
+    seed: u64,
+    op: Op,
+    count: bool,
+) -> Result<Threaded, String> {
+    by_width!(
+        km.width(),
+        threaded_w::<N>(e, pass, threads, ops, keys, km, seed, op, count)
+    )
+}
+
 /// What a threaded pass measured: the span from the first thread's release
 /// to the last's finish, the bytes every thread read back, and under a
 /// bound the threads' own (device bytes read, major faults), summed.
@@ -5430,7 +5620,7 @@ struct ThreadedMixed {
 /// the operations its own probe ended and the first touches it read
 /// below it, which say which regime a cell is in.
 #[allow(clippy::too_many_arguments)]
-fn threaded_mix(
+fn threaded_mix_w<const N: usize>(
     e: &mut dyn Engine,
     pass: &str,
     threads: usize,
@@ -5467,7 +5657,7 @@ fn threaded_mix(
                     let mut g = KeyGen::new(dist, keys, seed);
                     let mut pick = Rng::new(seed ^ 0x5EED);
                     let mut vrng = Rng::new(seed ^ 0xE2);
-                    let mut kb = [0u8; KEY_SIZE];
+                    let mut kb = [0u8; N];
                     let mut wbuf = Batch::with_capacity(YCSB_BATCH, payload.value_size());
                     barrier.wait();
                     let start = Instant::now();
@@ -5482,7 +5672,7 @@ fn threaded_mix(
                                     bytes += w.get(&kb)? as u64;
                                     reads += 1;
                                 } else {
-                                    wbuf.push(&kb, payload.get(&mut vrng));
+                                    wbuf.push_key(&kb, payload.get(&mut vrng));
                                 }
                             }
                             ThreadedMix::Rmw => {
@@ -5492,7 +5682,7 @@ fn threaded_mix(
                                     Some(read) => bytes += read? as u64,
                                     None => {
                                         bytes += w.get(&kb)? as u64;
-                                        wbuf.push(&kb, v);
+                                        wbuf.push_key(&kb, v);
                                     }
                                 }
                             }
@@ -5562,6 +5752,26 @@ fn threaded_mix(
         eprintln!("{line}");
     }
     Ok(ThreadedMixed { secs, reads, bytes })
+}
+
+/// `threaded_mix_w` at the keys' width, chosen once.
+#[allow(clippy::too_many_arguments)]
+fn threaded_mix(
+    e: &mut dyn Engine,
+    pass: &str,
+    threads: usize,
+    ops: u64,
+    keys: u64,
+    km: &KeyMap,
+    seed: u64,
+    mix: ThreadedMix,
+    dist: KeyDist,
+    payload: &Payload,
+) -> Result<ThreadedMixed, String> {
+    by_width!(
+        km.width(),
+        threaded_mix_w::<N>(e, pass, threads, ops, keys, km, seed, mix, dist, payload)
+    )
 }
 
 /// The calling thread's own user and system time, in microseconds, and
@@ -5817,7 +6027,7 @@ fn mix_family(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn ycsb(
+fn ycsb_w<const N: usize>(
     e: &mut dyn Engine,
     arm: &str,
     mix: &str,
@@ -5851,7 +6061,7 @@ fn ycsb(
     let mut committed = *inserted;
     let mut pick = Rng::new(0x5EED ^ letter as u64);
     let mut vrng = Rng::new(0xE2);
-    let mut kb = [0u8; KEY_SIZE];
+    let mut kb = [0u8; N];
     let mut wbuf = Batch::with_capacity(YCSB_BATCH, payload.value_size());
     let mut wbuf_is_insert = false;
     let mut kinds = MixKinds::new(&*e);
@@ -5873,12 +6083,12 @@ fn ycsb(
             kinds.add_get(t0);
         } else if roll < pread + pupd {
             km.key_into(existing(&mut keys, committed), &mut kb);
-            wbuf.push(&kb, payload.get(&mut vrng));
+            wbuf.push_key(&kb, payload.get(&mut vrng));
             wbuf_is_insert = false;
         } else if roll < pread + pupd + pins {
             km.key_into(size + *inserted, &mut kb);
             *inserted += 1;
-            wbuf.push(&kb, payload.get(&mut vrng));
+            wbuf.push_key(&kb, payload.get(&mut vrng));
             wbuf_is_insert = true;
         } else if roll < pread + pupd + pins + pscan {
             km.key_into(existing(&mut keys, committed), &mut kb);
@@ -5890,7 +6100,7 @@ fn ycsb(
             let t0 = kinds.start();
             e.get(&kb)?;
             kinds.add_get(t0);
-            wbuf.push(&kb, payload.get(&mut vrng));
+            wbuf.push_key(&kb, payload.get(&mut vrng));
             wbuf_is_insert = false;
         }
         if wbuf.len() >= YCSB_BATCH {
@@ -5912,6 +6122,26 @@ fn ycsb(
     let total = t.elapsed().as_secs_f64();
     kinds.report(&*e, arm, mix, size, ops, total);
     Ok(total)
+}
+
+/// `ycsb_w` at the keys' width, chosen once.
+#[allow(clippy::too_many_arguments)]
+fn ycsb(
+    e: &mut dyn Engine,
+    arm: &str,
+    mix: &str,
+    w: &(char, u32, u32, u32, u32, u32, KeyDist),
+    seed_salt: u64,
+    size: u64,
+    km: &KeyMap,
+    ops: u64,
+    inserted: &mut u64,
+    payload: &Payload,
+) -> Result<f64, String> {
+    by_width!(
+        km.width(),
+        ycsb_w::<N>(e, arm, mix, w, seed_salt, size, km, ops, inserted, payload)
+    )
 }
 
 fn flush_ycsb(b: &mut Batch, e: &mut dyn Engine, insert: bool) -> Result<(), String> {
@@ -5939,9 +6169,25 @@ pub fn replay_row<E: Engine>(
     e: &mut E,
     size: u64,
     plan: &Plan,
+    phase: impl FnMut(&mut E, &str, u64),
+) -> Result<(), String> {
+    match plan.keys.key_len() {
+        16 => replay_row_w::<16, E>(e, size, plan, phase),
+        crate::workload::KEY_MAX => {
+            apart(|| replay_row_w::<{ crate::workload::KEY_MAX }, E>(e, size, plan, phase))
+        }
+        w => Err(format!("no pass is built for keys of {w} bytes")),
+    }
+}
+
+/// `replay_row` at the keys' width `N` (`by_width`).
+fn replay_row_w<const N: usize, E: Engine>(
+    e: &mut E,
+    size: u64,
+    plan: &Plan,
     mut phase: impl FnMut(&mut E, &str, u64),
 ) -> Result<(), String> {
-    fn turns(
+    fn turns<const N: usize>(
         e: &mut dyn Engine,
         threads: usize,
         ops: u64,
@@ -5958,7 +6204,7 @@ pub fn replay_row<E: Engine>(
                 )
             })
             .collect();
-        let mut kb = [0u8; KEY_SIZE];
+        let mut kb = [0u8; N];
         let mut left = ops;
         while left > 0 {
             for (g, mine) in &mut gens {
@@ -5977,7 +6223,7 @@ pub fn replay_row<E: Engine>(
         Ok(())
     }
     let payload = Payload::new(plan.value_size, plan.compress, 0xE1);
-    let mut kb = [0u8; KEY_SIZE];
+    let mut kb = [0u8; N];
     let km = plan.keymap(size);
 
     let reads = plan.divided(size);
@@ -5989,7 +6235,7 @@ pub fn replay_row<E: Engine>(
     phase(e, "read", reads);
     for &threads in &plan.threads {
         let ops = reads * threads as u64;
-        turns(e, threads, ops, size, &km, READ_THREADED_SEED, None)?;
+        turns::<N>(e, threads, ops, size, &km, READ_THREADED_SEED, None)?;
         phase(e, &format!("read_{threads}t"), ops);
     }
 
@@ -6008,7 +6254,7 @@ pub fn replay_row<E: Engine>(
      -> Result<(), String> {
         for &threads in &plan.threads {
             let ops = plan.divided(size) * threads as u64;
-            turns(e, threads, ops, scan_keys, &km, seed, Some(plan.scan_len))?;
+            turns::<N>(e, threads, ops, scan_keys, &km, seed, Some(plan.scan_len))?;
             phase(e, &format!("{name}_{threads}t"), ops);
         }
         Ok(())
@@ -6053,7 +6299,7 @@ pub fn replay_row<E: Engine>(
 /// (seconds, the bytes the process dirtied, from `/proc/self/io`'s
 /// `write_bytes`), the second for the `loadbytes` line alone: a count of
 /// pages dirtied is not what the device wrote (`ordered_load`).
-fn load(
+fn load_w<const N: usize>(
     e: &mut dyn Engine,
     size: u64,
     plan: &Plan,
@@ -6062,8 +6308,18 @@ fn load(
 ) -> Result<(f64, u64), String> {
     let mut vrng = Rng::new(0xE1);
     let mut buf = Batch::with_capacity(plan.batch, payload.value_size());
-    let mut kb = [0u8; KEY_SIZE];
+    let mut kb = [0u8; N];
     let km = plan.keymap(size);
+    // The drains that left a merge in flight unjoined, read on either side
+    // of the load and outside its clock (`SealWaits::drains_owed`).
+    let phases = std::env::var_os("SUPDB_LOAD_PHASES").is_some();
+    let owed = |e: &dyn Engine| {
+        e.counters()
+            .iter()
+            .find(|c| c.0 == "drains_owed")
+            .map_or(0.0, |c| c.1)
+    };
+    let owed0 = if phases { owed(&*e) } else { 0.0 };
     let io0 = IoCounters::read_now();
     let t = Instant::now();
     let (mut tc, mut tfirst, mut tmax, mut nc) = (0f64, 0f64, 0f64, 0usize);
@@ -6072,7 +6328,7 @@ fn load(
     phase_mark(e.name(), "load", "start");
     for i in 0..size {
         km.key_into(order(i), &mut kb);
-        buf.push(&kb, payload.get(&mut vrng));
+        buf.push_key(&kb, payload.get(&mut vrng));
         if buf.len() == plan.batch {
             let t0 = Instant::now();
             buf.flush(e)?;
@@ -6105,15 +6361,29 @@ fn load(
     // against a comparator's one fdatasync of 2 -- and where its loss at
     // the large ones did: commits at the same fault count in every rep
     // and two to four times the CPU in some.
-    if std::env::var_os("SUPDB_LOAD_PHASES").is_some() {
+    if phases {
         eprintln!(
-            "loadphases {} size {} commits {} ms {:.2} first {:.2} max {:.2} sync {:.2} total {:.2} | commits cpu {:.1} flt {} | sync cpu {:.1} flt {}",
+            "loadphases {} size {} commits {} ms {:.2} first {:.2} max {:.2} sync {:.2} total {:.2} | commits cpu {:.1} flt {} | sync cpu {:.1} flt {} | drains_owed {}",
             e.name(), size, nc, tc * 1e3, tfirst * 1e3, tmax * 1e3, tsync * 1e3, secs * 1e3,
-            cpu_c as f64 / 1e3, flt_c, cpu_s as f64 / 1e3, flt_s
+            cpu_c as f64 / 1e3, flt_c, cpu_s as f64 / 1e3, flt_s, owed(&*e) - owed0
         );
     }
     let dirtied = IoCounters::read_now().since(&io0).write_bytes;
     Ok((secs, dirtied))
+}
+
+/// `load_w` at the keys' width, chosen once.
+fn load(
+    e: &mut dyn Engine,
+    size: u64,
+    plan: &Plan,
+    payload: &Payload,
+    order: impl Fn(u64) -> u64,
+) -> Result<(f64, u64), String> {
+    by_width!(
+        plan.keys.key_len(),
+        load_w::<N>(e, size, plan, payload, order)
+    )
 }
 
 /// The durable-write floor: the load's records, framed as length-prefixed
@@ -6401,7 +6671,7 @@ const REWARM_SEED: u64 = 0x2E3A;
 /// displace the lines the reads before had reused, and the mix after the
 /// threaded scans waited on its slot table as before. One, the count
 /// `OnePass::rewarms` takes.
-fn rewarm(
+fn rewarm_w<const N: usize>(
     e: &mut dyn Engine,
     arm: &str,
     size: u64,
@@ -6409,7 +6679,7 @@ fn rewarm(
     plan: &Plan,
 ) -> Result<u32, String> {
     let reads = plan.divided(size);
-    let mut kb = [0u8; KEY_SIZE];
+    let mut kb = [0u8; N];
     let mut g = KeyGen::new(KeyDist::Uniform, size, REWARM_SEED);
     let mut bytes = 0u64;
     phase_mark(arm, "rewarm", "start");
@@ -6427,6 +6697,17 @@ fn rewarm(
         ));
     }
     Ok(1)
+}
+
+/// `rewarm_w` at the keys' width, chosen once.
+fn rewarm(
+    e: &mut dyn Engine,
+    arm: &str,
+    size: u64,
+    km: &KeyMap,
+    plan: &Plan,
+) -> Result<u32, String> {
+    by_width!(km.width(), rewarm_w::<N>(e, arm, size, km, plan))
 }
 
 /// The workload of the cold point reads (`cold_reads`), named apart from
@@ -6757,7 +7038,7 @@ pub fn churn_caches_of(total: usize) {
 /// rounds; one of fewer than `2 * COLD_ROUNDS` keys reads none.
 /// `before` runs ahead of every round: `churn_before_cold` on every real
 /// path, and a test's liar on the others.
-pub fn cold_reads(
+fn cold_reads_w<const N: usize>(
     e: &mut dyn Engine,
     arm: &str,
     size: u64,
@@ -6780,7 +7061,7 @@ pub fn cold_reads(
     let cold_keys: Vec<Vec<u64>> = (0..COLD_ROUNDS)
         .map(|_| next.by_ref().take(round as usize).collect())
         .collect();
-    let mut kb = [0u8; KEY_SIZE];
+    let mut kb = [0u8; N];
     let mut timed = |e: &mut dyn Engine, keys: &[u64]| -> Result<f64, String> {
         let t = Instant::now();
         let mut bytes = 0u64;
@@ -6871,6 +7152,21 @@ pub fn cold_reads(
         first = Some(got);
     }
     unreachable!("the second attempt returns")
+}
+
+/// `cold_reads_w` at the keys' width, chosen once.
+pub fn cold_reads(
+    e: &mut dyn Engine,
+    arm: &str,
+    size: u64,
+    km: &KeyMap,
+    plan: &Plan,
+    before: &mut dyn FnMut(ColdStep),
+) -> Result<ColdCell, String> {
+    by_width!(
+        km.width(),
+        cold_reads_w::<N>(e, arm, size, km, plan, before)
+    )
 }
 
 /// What a round of the cold reads is about to be (`cold_reads`): a round of

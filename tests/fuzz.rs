@@ -458,6 +458,11 @@ struct Cfg {
     /// (`Options::settle_convert_fills` off): in a quarter of the seeds
     /// under `ZFUZZ_OPTVARY`, the side generator's draw after those.
     settle_quiet: bool,
+    /// Whether a flush partitions what it sealed
+    /// (`Options::partition_on_flush`), off in a quarter of the seeds under
+    /// `ZFUZZ_OPTVARY`: a flush that does not partition leaves a merge in
+    /// flight to land and owes it what it would schedule (`drains_owed`).
+    flush_partitions: bool,
     /// Under `ZFUZZ_STRIDE`, the stride form's steer; `None` without it.
     stride: Option<StrideSteer>,
 }
@@ -872,6 +877,8 @@ fn pick_cfg(rng: &mut Rng, want_cache: bool) -> Cfg {
         copy_packed: !vary || copy_packed,
         held_files: vary && held_files,
         settle_quiet: vary && settle_quiet,
+        // A generator of its own, as `stride`'s, so that no draw moves.
+        flush_partitions: !(vary && Rng::new(rng.0 ^ 0x5791_DE57_0000_0003).chance(25)),
         stride,
     }
 }
@@ -887,6 +894,7 @@ fn opts(c: &Cfg) -> Options {
         sync: c.sync,
         compact: c.compact,
         promote: c.promote,
+        partition_on_flush: c.flush_partitions,
         zpages_raw_tails: c.raw_tails,
         zpages_point_part: c.point_part,
         zpages_point_keys: c.point_keys,
@@ -1104,20 +1112,22 @@ fn key_pool(rng: &mut Rng, n: usize) -> Vec<Vec<u8>> {
                 }
             }
             7 => format!("user{:08}", rng.below(100_000_000)).into_bytes(),
-            // Keys that agree for sixteen bytes, seventeen, sixty-four and
-            // three hundred, and part in a short tail over the bytes at
-            // the ends: a key that is the prefix alone, one that is a
-            // prefix of the next, and tails that differ only in length
-            // among them, so that a partition's fence is longer than a
-            // word and a key ties with it there.
+            // Keys that agree for sixteen bytes, seventeen, sixty-four,
+            // three hundred and eleven hundred -- past the 1,024 bytes a
+            // fence was once held to -- and part in a short tail over the
+            // bytes at the ends: a key that is the prefix alone, one that
+            // is a prefix of the next, and tails that differ only in
+            // length among them, so that a partition's fence is longer
+            // than a word and a key ties with it there.
             8 => {
-                let mut v = match rng.below(4) {
+                let mut v = match rng.below(5) {
                     0 => b"sixteen bytes../".to_vec(),
                     1 => b"seventeen bytes./".to_vec(),
                     2 => {
                         b"https://example.com/a/path/of/sixty-four/bytes/shared/by/all/of/".to_vec()
                     }
-                    _ => b"tenant-00000042/".repeat(19)[..300].to_vec(),
+                    3 => b"tenant-00000042/".repeat(19)[..300].to_vec(),
+                    _ => b"tenant-00000042/".repeat(69)[..1100].to_vec(),
                 };
                 let l = rng.below(9);
                 v.extend((0..l).map(|_| [0u8, 1, b'a', 0xfe, 0xff][rng.below(5)]));
@@ -2535,6 +2545,9 @@ struct Stats {
     /// Partition merges started beside another in flight, summed as
     /// `abandons` is: what says a run under `ZFUZZ_MERGEPAR` reached them.
     beside: u64,
+    /// Drains that found a merge in flight and owed its landing what they
+    /// would schedule (`SealWaits::drains_owed`), summed as `beside`.
+    owed: u64,
     /// Under a cipher: the megabytes of plaintext the `z` store's cache
     /// gave back and the chunks it decrypted, summed over the store's
     /// opens. What says a run under a small cache read through one.
@@ -2963,6 +2976,7 @@ fn run_seed_inner(seed: u64, want_cache: bool, verbose: bool) -> Result<Stats, S
         abandons: 0,
         bindings: 0,
         beside: 0,
+        owed: 0,
         evicted: 0,
         fills: 0,
         one: 0,
@@ -3345,6 +3359,7 @@ fn run_seed_inner(seed: u64, want_cache: bool, verbose: bool) -> Result<Stats, S
                     st.abandons += z.upkeep_abandons() + r.upkeep_abandons();
                     st.bindings += z.cache_bindings() + r.cache_bindings();
                     st.beside += z.seal_waits().merges_beside + r.seal_waits().merges_beside;
+                    st.owed += z.seal_waits().drains_owed + r.seal_waits().drains_owed;
                     if let Some(c) = z.cipher_counts() {
                         st.evicted += c.cache.evicted_units;
                         st.fills += c.cache.fills;
@@ -3585,6 +3600,7 @@ fn run_seed_inner(seed: u64, want_cache: bool, verbose: bool) -> Result<Stats, S
     st.abandons += z.upkeep_abandons() + r.upkeep_abandons();
     st.bindings += z.cache_bindings() + r.cache_bindings();
     st.beside += z.seal_waits().merges_beside + r.seal_waits().merges_beside;
+    st.owed += z.seal_waits().drains_owed + r.seal_waits().drains_owed;
     if let Some(c) = z.cipher_counts() {
         st.evicted += c.cache.evicted_units;
         st.fills += c.cache.fills;
@@ -3699,6 +3715,7 @@ fn run_range() {
     let mut held = [0u64; 2];
     let mut reads = [0u64; 3];
     let mut frameless = 0u64;
+    let (mut unpartitioned, mut owed) = (0u64, 0u64);
     let mut in_place = [0u64; 2];
     let mut share = [0u64; 7];
     let mut cond = [0u64; 7];
@@ -3720,6 +3737,9 @@ fn run_range() {
         if !drawn.held_frames {
             frameless += 1;
         }
+        if !drawn.flush_partitions {
+            unpartitioned += 1;
+        }
         if drawn.in_place {
             in_place[0] += 1;
         }
@@ -3737,6 +3757,7 @@ fn run_range() {
                 abandons += s.abandons;
                 bindings += s.bindings;
                 beside += s.beside;
+                owed += s.owed;
                 evicted += s.evicted;
                 fills += s.fills;
                 one += s.one;
@@ -3805,6 +3826,16 @@ fn run_range() {
         "seeds {from}..{to}: paged walks {}, over a deleted key held unsealed {} in a piece {} in a partition under its delete {}",
         paged[0], paged[1], paged[2], paged[3]
     );
+    eprintln!(
+        "seeds {from}..{to}: flushes that do not partition {unpartitioned} seeds, drains that left a merge in flight owed {owed}"
+    );
+    // A range that drew flushes that do not partition and never had one
+    // find a merge in flight tested nothing of the owed drain.
+    if bad.is_empty() && unpartitioned > 0 && owed == 0 {
+        bad.push(format!(
+            "{unpartitioned} seeds flushed without partitioning and no drain found a merge in flight"
+        ));
+    }
     // The pages are held to the model wherever the deletes stand: a range
     // whose walks never met a deleted key's record in one of the places a
     // store keeps it tested nothing of that place.

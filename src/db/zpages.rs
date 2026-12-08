@@ -9641,9 +9641,10 @@ mod tests {
         if let Some(at) = run.take() {
             fence.push(at as u32, ZNOPAGE, &recs[at].0).unwrap();
         }
+        let kh = crate::flatindex::KeyHash::Seeded(crate::flatindex::Seed::from_words([1, 2]));
         let mut bloom = BlockedBloom::with_capacity(n);
         for (k, _) in &recs {
-            bloom.insert(k);
+            bloom.insert(&kh, k);
         }
         let filter = bloom.words();
         let (res, f) = fence.encode_resident(&filter).unwrap();
@@ -9680,7 +9681,10 @@ mod tests {
         assert!(t.filter_matches_engine());
         let bloom = BlockedBloom::from_words(filter).expect("whole blocks");
         for (k, _) in &recs {
-            assert!(bloom.maybe_contains(k), "the stored filter holds every key");
+            assert!(
+                bloom.maybe_contains(&kh, k),
+                "the stored filter holds every key"
+            );
         }
         // Every entry that has a page passes a reader's first decode.
         let mut buf = GroupBuf::new();
@@ -9797,15 +9801,16 @@ mod tests {
     /// A filter over 4,096 fixed keys, its words as bytes.
     fn pinned_filter() -> (usize, Vec<u8>) {
         use super::super::BlockedBloom;
+        let kh = crate::flatindex::KeyHash::Seeded(crate::flatindex::Seed::from_words([1, 2]));
         let mut f = BlockedBloom::with_capacity(4096);
         let keys: Vec<Vec<u8>> = (0..4096u32)
             .map(|i| format!("{i:016}").into_bytes())
             .collect();
         for k in &keys {
-            f.insert(k);
+            f.insert(&kh, k);
         }
         for k in &keys {
-            assert!(f.maybe_contains(k), "a filter has no false negatives");
+            assert!(f.maybe_contains(&kh, k), "a filter has no false negatives");
         }
         (f.blocks.len(), f.words())
     }
@@ -9815,7 +9820,7 @@ mod tests {
         let (blocks, words) = pinned_filter();
         assert_eq!(
             (super::super::BLOOM_SIG, blocks, words.len(), crc32(&words)),
-            (1, 80, 5120, 0x2EA5_76A7),
+            (2, 80, 5120, 0xC5C8_A5F9),
             "BlockedBloom's bits are not the ones this pin was taken from: a form file \
              built before the change would attach with every other check passing and \
              answer \"absent\" for keys it holds. Bump BLOOM_SIG (db.rs) and ZVERSION, \
@@ -9828,7 +9833,10 @@ mod tests {
         use super::super::{BlockedBloom, BLOOM_BITS_PER_KEY, BLOOM_PROBES};
         let f = BlockedBloom::with_capacity(512);
         assert_eq!(f.blocks.len(), 512 * BLOOM_BITS_PER_KEY as usize / 512);
-        assert_eq!(f.slots(b"any key").1.len(), BLOOM_PROBES as usize);
+        assert_eq!(
+            f.slots(&crate::flatindex::KeyHash::Fnv, b"any key").1.len(),
+            BLOOM_PROBES as usize
+        );
     }
 
     #[test]
