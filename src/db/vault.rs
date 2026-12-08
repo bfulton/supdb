@@ -6673,6 +6673,30 @@ pub(crate) mod tests {
         hay.windows(needle.len()).any(|w| w == needle)
     }
 
+    /// A store under a cipher that a test crashed (`crash`) gives up its
+    /// registration, so its directory is no store's in this process and
+    /// opens again; and its table, where it is kept in one file, takes no
+    /// write after it: a merge the forgotten store left running would
+    /// write into room the store opened after it has given away.
+    #[test]
+    fn a_crashed_store_leaves_the_registry_and_its_table_takes_no_write() {
+        let real = dir("crashed");
+        let held = Vault::create(&real, &cipher(5)).unwrap();
+        let d = held.dir();
+        let one = One::create(&real).unwrap();
+        held.vault().keep_in(one.clone());
+        let f = one.make("compact-1.tmp").unwrap();
+        one.expect("compact-1.tmp", 1 << 20);
+        f.write_all_at(&[1u8; 1000], 0).unwrap();
+        assert!(under(&d).is_some(), "the premise: registered");
+        crash(&d);
+        assert!(under(&d).is_none(), "the registration given up");
+        let e = f.write_all_at(&[2u8; 1000], 1000).unwrap_err();
+        assert!(e.to_string().contains("gone"), "{e}");
+        drop(held);
+        let _ = std::fs::remove_dir_all(&real);
+    }
+
     /// A form file's envelope is written beside its segment's where the
     /// segment stands under another name by then: a promotion links an
     /// ordered run's last partition under the name with its upper fence
