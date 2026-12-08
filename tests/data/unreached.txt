@@ -116,7 +116,7 @@ src/crypt.rs	impl<B:Bytes, A:Aead>Encrypted<B, A>::fn keep_with	1	untested
 src/db.rs	impl Reader::fn debug_key	111	untested
 src/db.rs	impl Maint::fn z_hot_look	77	untested
 src/db.rs	impl Maint::fn z_collect	48	untested
-src/db.rs	impl Maint::fn z_convert_look	46	race	differs between two whole runs of the group, 46 lines at 8095aeb and 45 at 2b2ed14, in code neither changed: a branch a schedule reaches, held at the larger until a seam holds it or the reason is accepted
+src/db.rs	impl Maint::fn z_convert_look	45	untested
 src/db.rs	impl SegmentWriter::fn put_encoded	40	untested
 src/db.rs	impl Reader::fn forms_by_partition	36	untested
 src/db.rs	impl Maint::fn z_apply	34	untested
@@ -132,8 +132,8 @@ src/db.rs	impl SnapArena::fn copy_run	21	untested
 src/db.rs	impl Db::fn z_give	20	untested
 src/db.rs	impl Maint::fn z_rewarm_look	19	untested
 src/db.rs	impl Maint::fn z_start	19	untested
-src/db.rs	impl Reader::fn carry_snapshot	19	race	differs between two whole runs of the group, 19 lines at 8095aeb and 18 at 2b2ed14, in code neither changed: a branch a schedule reaches, held at the larger until a seam holds it or the reason is accepted
 src/db.rs	impl Db::fn close_run	18	untested
+src/db.rs	impl Reader::fn carry_snapshot	18	untested
 src/db.rs	impl Reader::fn scan_blocks	18	untested
 src/db.rs	impl Reader::fn block_cache_layout	17	untested
 src/db.rs	impl AlignedWriter::fn read_section	16	untested
@@ -147,7 +147,6 @@ src/db.rs	impl Reader::fn promotion_chain	14	untested
 src/db.rs	impl Maint::fn z_convert_tick	13	untested
 src/db.rs	impl Reader::fn keep_upkeep	13	untested
 src/db.rs	impl SegmentWriter::fn put_encoded_run	13	untested
-src/db.rs	impl Snapshot::fn front	13	race	differs between two whole runs of the group, 13 lines at 8095aeb and 0 at 2b2ed14, in code neither changed: a branch a schedule reaches, held at the larger until a seam holds it or the reason is accepted
 src/db.rs	impl ZFinish::fn build	13	untested
 src/db.rs	impl SegmentWriter::fn put_one	12	untested
 src/db.rs	fn compact_run	11	untested
@@ -155,14 +154,14 @@ src/db.rs	impl Db::fn freeze_carry	11	untested
 src/db.rs	impl Db::fn open	11	untested
 src/db.rs	impl Maint::fn join_merge	11	untested
 src/db.rs	impl MemTable::fn stream_eq_contig	11	untested
-src/db.rs	impl Reader::fn complete_forms	11	race	differs between two whole runs of the group, 10 lines at 8095aeb and 11 at 2b2ed14, in code neither changed: a branch a schedule reaches, held at the larger until a seam holds it or the reason is accepted
+src/db.rs	impl Reader::fn complete_forms	11	untested
 src/db.rs	impl Reader::fn settle_pending_more	11	untested
 src/db.rs	impl Db::fn unwrite_run_batch	10	untested
 src/db.rs	impl PieceWriter::fn put_encoded	10	untested
 src/db.rs	impl Reader::fn settle_each	10	untested
 src/db.rs	impl MemTable::fn stream_read_contig	9	untested
-src/db.rs	impl Reader::fn part_cut_z	9	race	differs between two whole runs of the group, 3 lines at 8095aeb and 9 at 2b2ed14, in code neither changed: a branch a schedule reaches, held at the larger until a seam holds it or the reason is accepted
-src/db.rs	impl Reader::fn part_scan_rest	9	race	differs between two whole runs of the group, 9 lines at 8095aeb and 1 at 2b2ed14, in code neither changed: a branch a schedule reaches, held at the larger until a seam holds it or the reason is accepted
+src/db.rs	impl Reader::fn part_cut_z	9	untested
+src/db.rs	impl Reader::fn part_scan_rest	9	race	its count differs between whole runs of the group on one engine: 9, 1 and 9 lines in three runs (8095aeb, 2b2ed14, 508c266); a branch a schedule reaches, held at the largest until a seam holds it or the reason is accepted
 src/db.rs	impl Reader::fn part_seek_z	9	untested
 src/db.rs	impl SegmentWriter::fn end_with	9	untested
 src/db.rs	impl Wal::fn write_sealed	9	untested
@@ -174,10 +173,9 @@ src/db.rs	impl Maint::fn z_sample_refresh	8	untested
 src/db.rs	impl MergeSteps::fn print	8	untested
 src/db.rs	impl Reader::fn part_values_z	8	untested
 src/db.rs	impl Reader::fn refill_forms	8	untested
-src/db.rs	impl Snapshot::fn advance	8	race	differs between two whole runs of the group, 8 lines at 8095aeb and 1 at 2b2ed14, in code neither changed: a branch a schedule reaches, held at the larger until a seam holds it or the reason is accepted
 src/db.rs	fn thread_majflt	7	untested
 src/db.rs	fn thread_minflt	7	untested
-src/db.rs	impl Db::fn log_named_past_runs	7	untested
+src/db.rs	impl Db::fn log_named_past_runs	7	race	its count differs between whole runs of the group on one engine: 7, 7 and 6 lines in three runs (8095aeb, 2b2ed14, 508c266); a branch a schedule reaches, held at the largest until a seam holds it or the reason is accepted
 src/db.rs	impl Maint::fn z_stride_fits	7	untested
 src/db.rs	impl MemTable::fn stream_prefetch	7	untested
 src/db.rs	impl Snapshot::fn push_folded	7	untested
@@ -189,8 +187,8 @@ src/db.rs	impl Maint::fn retire_seg	6	untested
 src/db.rs	impl Maint::fn z_redrop_look	6	untested
 src/db.rs	impl Maint::fn z_repick	6	untested
 src/db.rs	impl MergeSteps::fn step	6	untested
-src/db.rs	impl Reader::fn fill_forms	6	race	differs between two whole runs of the group, 5 lines at 8095aeb and 6 at 2b2ed14, in code neither changed: a branch a schedule reaches, held at the larger until a seam holds it or the reason is accepted
-src/db.rs	impl Reader::fn part_scan_z	6	race	differs between two whole runs of the group, 6 lines at 8095aeb and 3 at 2b2ed14, in code neither changed: a branch a schedule reaches, held at the larger until a seam holds it or the reason is accepted
+src/db.rs	impl Reader::fn fill_forms	6	untested
+src/db.rs	impl Reader::fn part_scan_z	6	race	its count differs between whole runs of the group on one engine: 6, 3 and 6 lines in three runs (8095aeb, 2b2ed14, 508c266); a branch a schedule reaches, held at the largest until a seam holds it or the reason is accepted
 src/db.rs	impl Reader::fn settle_room	6	untested
 src/db.rs	impl<'a>PartReader<'a>::fn cursor_at	6	untested
 src/db.rs	fn raw_rewarm_ask	5	untested
@@ -200,7 +198,7 @@ src/db.rs	impl Db::fn wal_owed	5	untested
 src/db.rs	impl Maint::fn publish_segs_with	5	untested
 src/db.rs	impl Maint::fn z_drive	5	untested
 src/db.rs	impl Maint::fn z_raw_settle	5	untested
-src/db.rs	impl Reader::fn install_ahead	5	race	differs between two whole runs of the group, 4 lines at 8095aeb and 5 at 2b2ed14, in code neither changed: a branch a schedule reaches, held at the larger until a seam holds it or the reason is accepted
+src/db.rs	impl Reader::fn install_ahead	5	race	its count differs between whole runs of the group on one engine: 4, 5 and 4 lines in three runs (8095aeb, 2b2ed14, 508c266); a branch a schedule reaches, held at the largest until a seam holds it or the reason is accepted
 src/db.rs	impl Reader::fn start_ahead	5	untested
 src/db.rs	impl Readers::fn oldest_walk	5	untested
 src/db.rs	impl Readers::fn pin	5	untested
@@ -209,14 +207,13 @@ src/db.rs	fn manifest_parse	4	untested
 src/db.rs	impl ByteArena::fn block_at	4	untested
 src/db.rs	impl Db::fn commit_run_batch	4	untested
 src/db.rs	impl Db::fn next_wal_file	4	untested
-src/db.rs	impl Db::fn release_seal_landing_once_taken	4	untested
+src/db.rs	impl Db::fn release_seal_landing_once_taken	4	race	its count differs between whole runs of the group on one engine: 4, 4 and 2 lines in three runs (8095aeb, 2b2ed14, 508c266); a branch a schedule reaches, held at the largest until a seam holds it or the reason is accepted
 src/db.rs	impl Db::fn seal_table	4	untested
 src/db.rs	impl KeyList::fn push_last_again	4	untested
 src/db.rs	impl Maint::fn drain	4	untested
 src/db.rs	impl Maint::fn write_slot	4	untested
 src/db.rs	impl Maint::fn z_reading	4	untested
 src/db.rs	impl Maint::fn z_reading_from_files	4	untested
-src/db.rs	impl Maint::fn z_sample_start	4	untested
 src/db.rs	impl Reader::fn build_ahead_job	4	untested
 src/db.rs	impl Reader::fn forget_form_unretracted	4	untested
 src/db.rs	impl Reader::fn forms_off_trace	4	untested
@@ -240,7 +237,7 @@ src/db.rs	impl Db::fn convert_us	3	untested
 src/db.rs	impl Db::fn fail_no_run_write	3	untested
 src/db.rs	impl Db::fn forms_walks	3	untested
 src/db.rs	impl Db::fn go_away	3	untested
-src/db.rs	impl Db::fn guard_names	3	race	differs between two whole runs of the group, 2 lines at 8095aeb and 3 at 2b2ed14, in code neither changed: a branch a schedule reaches, held at the larger until a seam holds it or the reason is accepted
+src/db.rs	impl Db::fn guard_names	3	untested
 src/db.rs	impl Db::fn hand_over_upkeep	3	untested
 src/db.rs	impl Db::fn hand_tail	3	untested
 src/db.rs	impl Db::fn panic_segment_work	3	untested
@@ -249,13 +246,15 @@ src/db.rs	impl Db::fn take_fresh_mem	3	untested
 src/db.rs	impl Db::fn wal_ahead_counts	3	untested
 src/db.rs	impl Db::fn write_shared_own	3	untested
 src/db.rs	impl DrainSteps::fn stamp	3	untested
+src/db.rs	impl Lend::fn take_back	3	race	its count differs between whole runs of the group on one engine: 2, 2 and 3 lines in three runs (8095aeb, 2b2ed14, 508c266); a branch a schedule reaches, held at the largest until a seam holds it or the reason is accepted
 src/db.rs	impl Maint::fn answer	3	untested
 src/db.rs	impl Maint::fn partitions_tile	3	untested
 src/db.rs	impl Maint::fn promote_ranges	3	untested
 src/db.rs	impl Maint::fn run_spare_make	3	untested
 src/db.rs	impl Maint::fn shape_if_read	3	untested
+src/db.rs	impl Maint::fn z_sample_start	3	untested
 src/db.rs	impl Maint::fn z_warm	3	untested
-src/db.rs	impl MemTable::fn rmw_shared	3	untested
+src/db.rs	impl MemTable::fn rmw_shared	3	race	its count differs between whole runs of the group on one engine: 3, 3 and 0 lines in three runs (8095aeb, 2b2ed14, 508c266); a branch a schedule reaches, held at the largest until a seam holds it or the reason is accepted
 src/db.rs	impl Reader::fn block_state	3	untested
 src/db.rs	impl Reader::fn cache_key_at	3	untested
 src/db.rs	impl Reader::fn emit_unsealed	3	untested
@@ -270,8 +269,7 @@ src/db.rs	impl Reader::fn uncount_scan	3	untested
 src/db.rs	impl Reader::fn zwindow_close	3	untested
 src/db.rs	impl Seg::fn open_ord	3	untested
 src/db.rs	impl SegmentWriter::fn compose_from	3	untested
-src/db.rs	impl Since::fn settle	3	untested
-src/db.rs	impl Snapshot::fn peek	3	race	differs between two whole runs of the group, 3 lines at 8095aeb and 0 at 2b2ed14, in code neither changed: a branch a schedule reaches, held at the larger until a seam holds it or the reason is accepted
+src/db.rs	impl Since::fn settle	3	race	its count differs between whole runs of the group on one engine: 3, 3 and 0 lines in three runs (8095aeb, 2b2ed14, 508c266); a branch a schedule reaches, held at the largest until a seam holds it or the reason is accepted
 src/db.rs	impl Wal::fn replay_frames	3	untested
 src/db.rs	impl<'s>BuildCtx<'s>::fn overlay_runs	3	untested
 src/db.rs	mod heap::fn set_mmap_threshold	3	untested
@@ -306,7 +304,6 @@ src/db.rs	impl Db::fn snapshot_refreshes	2	untested
 src/db.rs	impl Db::fn snapshot_switches	2	untested
 src/db.rs	impl Db::fn write_if	2	untested
 src/db.rs	impl Db::fn z_retire	2	untested
-src/db.rs	impl Lend::fn take_back	2	untested
 src/db.rs	impl Maint::fn checkpoint_into	2	untested
 src/db.rs	impl Maint::fn land_front	2	untested
 src/db.rs	impl Maint::fn promote_unpartitioned	2	untested
@@ -320,7 +317,6 @@ src/db.rs	impl Maint::fn z_take_finish_codings	2	untested
 src/db.rs	impl MemTable::fn lean_read	2	untested
 src/db.rs	impl MemTable::fn lone_write	2	untested
 src/db.rs	impl MemTable::fn prefetch_key	2	untested
-src/db.rs	impl MemTable::fn write_shared_if	2	race	differs between two whole runs of the group, 2 lines at 8095aeb and 0 at 2b2ed14, in code neither changed: a branch a schedule reaches, held at the larger until a seam holds it or the reason is accepted
 src/db.rs	impl MergeAhead::fn new	2	untested
 src/db.rs	impl PieceWriter::fn put_encoded_run	2	untested
 src/db.rs	impl PieceWriter::fn put_laid_run	2	untested
@@ -412,7 +408,7 @@ src/db.rs	impl Db::fn hold_within	1	untested
 src/db.rs	impl Db::fn join_upkeep	1	untested
 src/db.rs	impl Db::fn leave_direct	1	untested
 src/db.rs	impl Db::fn log_run	1	untested
-src/db.rs	impl Db::fn look_after_a_landing	1	race	differs between two whole runs of the group, 0 lines at 8095aeb and 1 at 2b2ed14, in code neither changed: a branch a schedule reaches, held at the larger until a seam holds it or the reason is accepted
+src/db.rs	impl Db::fn look_after_a_landing	1	race	its count differs between whole runs of the group on one engine: 0, 1 and 0 lines in three runs (8095aeb, 2b2ed14, 508c266); a branch a schedule reaches, held at the largest until a seam holds it or the reason is accepted
 src/db.rs	impl Db::fn maint_request	1	untested
 src/db.rs	impl Db::fn note_loose_run	1	untested
 src/db.rs	impl Db::fn run_commit_failed	1	untested
@@ -471,14 +467,13 @@ src/db.rs	impl Reader::fn bind_cache	1	untested
 src/db.rs	impl Reader::fn block_built	1	untested
 src/db.rs	impl Reader::fn block_cache_kinds	1	untested
 src/db.rs	impl Reader::fn block_cache_size	1	untested
-src/db.rs	impl Reader::fn build_slot	1	race	differs between two whole runs of the group, 0 lines at 8095aeb and 1 at 2b2ed14, in code neither changed: a branch a schedule reaches, held at the larger until a seam holds it or the reason is accepted
-src/db.rs	impl Reader::fn cache_cut	1	race	differs between two whole runs of the group, 0 lines at 8095aeb and 1 at 2b2ed14, in code neither changed: a branch a schedule reaches, held at the larger until a seam holds it or the reason is accepted
+src/db.rs	impl Reader::fn build_slot	1	untested
+src/db.rs	impl Reader::fn cache_cut	1	untested
 src/db.rs	impl Reader::fn cache_values	1	untested
 src/db.rs	impl Reader::fn copies_place	1	untested
 src/db.rs	impl Reader::fn count_in	1	untested
 src/db.rs	impl Reader::fn count_takes	1	untested
 src/db.rs	impl Reader::fn failed_presync_extent	1	untested
-src/db.rs	impl Reader::fn forms_off_scan	1	race	differs between two whole runs of the group, 1 lines at 8095aeb and 0 at 2b2ed14, in code neither changed: a branch a schedule reaches, held at the larger until a seam holds it or the reason is accepted
 src/db.rs	impl Reader::fn forms_off_scan_writer	1	untested
 src/db.rs	impl Reader::fn frozen_snapshot	1	untested
 src/db.rs	impl Reader::fn grant_copies	1	untested
@@ -512,7 +507,6 @@ src/db.rs	impl RunWalk::fn parse	1	untested
 src/db.rs	impl Seg::fn bloom_and_tombs	1	untested
 src/db.rs	impl Seg::fn for_each_key	1	untested
 src/db.rs	impl Seg::fn heads_bytes	1	untested
-src/db.rs	impl Seg::fn may_reach	1	race	differs between two whole runs of the group, 1 lines at 8095aeb and 0 at 2b2ed14, in code neither changed: a branch a schedule reaches, held at the larger until a seam holds it or the reason is accepted
 src/db.rs	impl Seg::fn prefetch_probe	1	untested
 src/db.rs	impl Seg::fn walk_bare	1	untested
 src/db.rs	impl Seg::fn z_retry_due	1	untested
@@ -530,6 +524,7 @@ src/db.rs	impl Since::fn file	1	untested
 src/db.rs	impl Since::fn meets	1	untested
 src/db.rs	impl Slab<MemEntry>::fn peek_shared_head	1	untested
 src/db.rs	impl SnapArena::fn block	1	untested
+src/db.rs	impl Snapshot::fn advance	1	untested
 src/db.rs	impl Snapshot::fn from_frozen	1	untested
 src/db.rs	impl Snapshot::fn run_visible	1	untested
 src/db.rs	impl StoreLock::fn take	1	untested
@@ -543,7 +538,7 @@ src/db.rs	impl WriterHelper::fn run	1	untested
 src/db.rs	impl<'a>PartReader<'a>::fn values_at	1	untested
 src/db.rs	impl<'a>Slicer<'a>::fn finish	1	untested
 src/db.rs	impl<'s>BuildCtx<'s>::fn copy_block	1	untested
-src/db.rs	impl<'s>BuildCtx<'s>::fn copy_from_deltas	1	race	differs between two whole runs of the group, 1 lines at 8095aeb and 0 at 2b2ed14, in code neither changed: a branch a schedule reaches, held at the larger until a seam holds it or the reason is accepted
+src/db.rs	impl<'s>BuildCtx<'s>::fn copy_from_deltas	1	race	its count differs between whole runs of the group on one engine: 1, 0 and 1 lines in three runs (8095aeb, 2b2ed14, 508c266); a branch a schedule reaches, held at the largest until a seam holds it or the reason is accepted
 src/db.rs	impl<'s>BuildCtx<'s>::fn deltas_for	1	untested
 src/db.rs	impl<'s>BuildCtx<'s>::fn materialize	1	untested
 src/db.rs	impl<'s>BuildCtx<'s>::fn materialize_with	1	untested
@@ -556,6 +551,7 @@ src/db.rs	impl<'s>BuildCtx<'s>::fn overlay_window	1	untested
 src/db.rs	impl<'s>BuildCtx<'s>::fn snap_bounds	1	untested
 src/db.rs	impl<'s>BuildCtx<'s>::fn table_bounds	1	untested
 src/db.rs	impl<R:MergeRest>Emitter<'_, R>::fn finish	1	untested
+src/db.rs	impl<T>IdCache<T>::fn put	1	race	its count differs between whole runs of the group on one engine: 0, 0 and 1 lines in three runs (8095aeb, 2b2ed14, 508c266); a branch a schedule reaches, held at the largest until a seam holds it or the reason is accepted
 src/db/blocks.rs	fn populate_write	4	untested
 src/db/blocks.rs	fn map_huge	1	untested
 src/db/dirkey.rs	mod sys::fn filesystem_root	13	untested
@@ -615,10 +611,10 @@ src/db/pager.rs	impl Paging for Stream::fn populate	2	untested
 src/db/pager.rs	impl Paging for Stream::fn resident	2	untested
 src/db/pager.rs	fn map_shared	1	untested
 src/db/pager.rs	fn memfile	1	untested
-src/db/pager.rs	impl Paged::fn slow	1	race	differs between two whole runs of the group, 0 lines at 8095aeb and 1 at 2b2ed14, in code neither changed: a branch a schedule reaches, held at the larger until a seam holds it or the reason is accepted
+src/db/pager.rs	impl Paged::fn slow	1	untested
 src/db/pager.rs	impl Paged::fn stored_pages	1	untested
 src/db/pager.rs	impl Pager::fn breathe_unless	1	untested
-src/db/pager.rs	impl Pager::fn mark	1	race	differs between two whole runs of the group, 0 lines at 8095aeb and 1 at 2b2ed14, in code neither changed: a branch a schedule reaches, held at the larger until a seam holds it or the reason is accepted
+src/db/pager.rs	impl Pager::fn mark	1	untested
 src/db/pager.rs	impl Pager::fn run	1	untested
 src/db/pager.rs	impl Paging for Paged::fn mapped	1	untested
 src/db/pager.rs	impl Paging for Paged::fn populate	1	untested
@@ -719,10 +715,10 @@ src/db/vault.rs	impl Vault::fn unmapped	1	untested
 src/db/vault.rs	impl std::io::Seek for&File::fn seek	1	untested
 src/db/zfile.rs	impl ZFile::fn scan_in	23	untested
 src/db/zfile.rs	impl<'a>ZCursor<'a>::fn advance_until	22	untested
-src/db/zfile.rs	impl ZFile::fn locate	19	race	differs between two whole runs of the group, 19 lines at 8095aeb and 18 at 2b2ed14, in code neither changed: a branch a schedule reaches, held at the larger until a seam holds it or the reason is accepted
+src/db/zfile.rs	impl ZFile::fn locate	19	race	its count differs between whole runs of the group on one engine: 19, 18 and 19 lines in three runs (8095aeb, 2b2ed14, 508c266); a branch a schedule reaches, held at the largest until a seam holds it or the reason is accepted
 src/db/zfile.rs	fn sample_of	18	untested
 src/db/zfile.rs	impl ZFile::fn open_group_with	13	untested
-src/db/zfile.rs	fn build_file_seen	11	race	differs between two whole runs of the group, 10 lines at 8095aeb and 11 at 2b2ed14, in code neither changed: a branch a schedule reaches, held at the larger until a seam holds it or the reason is accepted
+src/db/zfile.rs	fn build_file_seen	11	race	its count differs between whole runs of the group on one engine: 10, 11 and 10 lines in three runs (8095aeb, 2b2ed14, 508c266); a branch a schedule reaches, held at the largest until a seam holds it or the reason is accepted
 src/db/zfile.rs	impl ZFile::fn seek	11	untested
 src/db/zfile.rs	impl<'a>ZCursor<'a>::fn seek	10	untested
 src/db/zfile.rs	impl<'a>ZCursor<'a>::fn walk_inner	9	untested
@@ -764,7 +760,6 @@ src/db/zfile.rs	impl<'a>ZCursor<'a>::fn load	2	untested
 src/db/zfile.rs	impl<'a>ZCursor<'a>::fn stride_load	2	untested
 src/db/zfile.rs	impl<'a>ZCursor<'a>::fn stride_seek	2	untested
 src/db/zfile.rs	impl<'a>ZCursor<'a>::fn stride_skip_to	2	untested
-src/db/zfile.rs	fn ask_file	1	race	differs between two whole runs of the group, 1 lines at 8095aeb and 0 at 2b2ed14, in code neither changed: a branch a schedule reaches, held at the larger until a seam holds it or the reason is accepted
 src/db/zfile.rs	fn budget_from	1	untested
 src/db/zfile.rs	fn reads_device	1	untested
 src/db/zfile.rs	fn stride_record	1	untested
