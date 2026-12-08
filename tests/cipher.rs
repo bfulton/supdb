@@ -529,6 +529,85 @@ fn stored_bytes(dir: &Path) -> u64 {
         .sum()
 }
 
+/// A snapshot taken inside a read of its handle's, in the read's callback,
+/// says at the read's end what a snapshot taken outside one says at once:
+/// that it holds nothing of the cache until its next read. Until then its
+/// pin is the read's, which is lent what the read is; left so, the pin
+/// held the cache to the epoch it stood at for the snapshot's life, and the
+/// writer's read through a store several times the cache could not turn it
+/// over within its budget.
+#[test]
+fn a_snapshot_taken_inside_a_read_under_a_cipher_holds_none_of_the_cache() {
+    let _quiet = one_at_a_time();
+    let n = 100_000;
+    let cache: u64 = 2 << 20;
+    let slack: u64 = 8 << 20;
+    let dir = scratch("snapshot-inside");
+    let mut db = Db::create(
+        &dir,
+        Options {
+            encryption: Encryption::Cipher(cipher(11).cache_bytes(cache)),
+            ..small()
+        },
+    )
+    .unwrap();
+    fill(&mut db, n);
+    let size = stored_bytes(&dir);
+    assert!(
+        size > 4 * cache,
+        "the store is {size} bytes, not several times its cache of {cache}"
+    );
+    let snap = db.reader().unwrap();
+    let mut called = 0u32;
+    snap.read_all(
+        &k(7),
+        vf(&mut |_| {
+            if called == 0 {
+                snap.snapshot();
+            }
+            called += 1;
+        }),
+    )
+    .unwrap();
+    assert!(called > 0, "premise: the snapshot taken inside the read");
+    for i in (0..n).step_by(2) {
+        db.put(&k(i), &v(i, 5));
+        if i % 1000 == 0 {
+            db.commit().unwrap();
+        }
+    }
+    db.commit().unwrap();
+    db.flush().unwrap();
+    db.settle().unwrap();
+    let before = db.cipher_counts().unwrap().cache.evicted_units;
+    let mut seen = 0u32;
+    db.scan(b"", usize::MAX, kv(&mut |_k, _v| seen += 1))
+        .unwrap();
+    assert_eq!(seen, n);
+    let t = std::time::Instant::now();
+    let c = loop {
+        let c = db.cipher_counts().unwrap().cache;
+        if c.held <= c.budget {
+            break c;
+        }
+        assert!(
+            t.elapsed() < std::time::Duration::from_secs(20),
+            "the cache stayed over its budget with nothing reading: {c:?}"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    };
+    assert!(c.evicted_units > before, "nothing was given back: {c:?}");
+    assert!(
+        c.peak < cache + slack,
+        "the cache held {} bytes of a budget of {cache}: {c:?}",
+        c.peak
+    );
+    snap.release();
+    drop(snap);
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A snapshot under a cipher holds a state and nothing of the cache. Its
 /// handle is pinned for the snapshot's life, and the cache of plaintext
 /// gives nothing back that a pinned reader could have been lent, so the

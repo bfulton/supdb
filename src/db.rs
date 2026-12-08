@@ -29116,6 +29116,11 @@ pub struct Reader {
     /// (`pin_at`, the keeper's tick) read under their pin throughout and
     /// leave this off.
     page_snap: std::cell::Cell<bool>,
+    /// A snapshot taken inside an operation of this handle's, whose pin is
+    /// that operation's until it ends: what a snapshot taken outside one
+    /// says at once (`Reader::snapshot_settle`) is owed to the outermost
+    /// operation's end (`leave_by`).
+    snap_owed: std::cell::Cell<bool>,
     /// The state pinned by `snapshot`, or null: what `state` answers
     /// instead of the writer's latest while it is held. An atomic only
     /// so the handle is `Send`; one thread touches it.
@@ -32629,10 +32634,16 @@ impl Reader {
         if census && self.attn != 0 && self.attn_open.get() & (ATTN_COUNTING | ATTN_PAGED) != 0 {
             self.leave_slow();
         }
-        if self.slot.is_some() && self.isolation.get() != Isolation::Snapshot {
-            self.held
-                .store(std::ptr::null_mut(), AtomicOrdering::Relaxed);
-            self.shared.readers.unpin_at(self.own());
+        if let Some(slot) = self.slot {
+            if self.isolation.get() != Isolation::Snapshot {
+                self.held
+                    .store(std::ptr::null_mut(), AtomicOrdering::Relaxed);
+                self.shared.readers.unpin_at(self.own());
+            } else if self.snap_owed.get() {
+                // A snapshot taken inside this operation: from here its
+                // pin is the snapshot's alone.
+                self.snapshot_settle(slot);
+            }
         }
     }
 
@@ -33109,6 +33120,13 @@ impl Reader {
         if self.isolation.get() == Isolation::Snapshot {
             self.release();
         }
+        // A snapshot is taken, pinned and held, as `snapshot` takes it: set
+        // as a bare word it said `Snapshot` over no pin and no state held,
+        // and the handle's reads walked the writer's latest state unpinned.
+        if isolation == Isolation::Snapshot {
+            self.snapshot();
+            return;
+        }
         self.isolation.set(isolation);
     }
 
@@ -33125,29 +33143,50 @@ impl Reader {
         if self.isolation.get() == Isolation::Snapshot {
             return;
         }
-        self.shared.readers.pin_at(self.own());
+        // Inside an operation of this handle's the slot is pinned from the
+        // operation's start, which holds the state it took and every state
+        // published since: the snapshot's pin is that one. Pinned again
+        // here, at the epoch of a publish since, the slot held nothing of
+        // the operation's own state, which the next sweep freed under it.
+        if self.depth.get() == 0 {
+            self.shared.readers.pin_at(self.own());
+        }
         let p = self.shared.state.load(AtomicOrdering::Acquire);
         self.held.store(p, AtomicOrdering::Relaxed);
-        // SAFETY: pinned above, so not freed under this handle.
+        // SAFETY: pinned above, or from the operation's start, before this
+        // state was replaced, so not freed under this handle.
         let mem = &unsafe { &*p }.mem;
         let (log, len, wm) = mem.committed_at();
         self.log_bound.set(log);
         self.len_bound.set(len);
         self.wm.set(wm);
         self.isolation.set(Isolation::Snapshot);
-        // As a freeze of a shared table is to see it (`WriteCount`): a pin
-        // of no write. Not for a snapshot taken inside an operation of
-        // this handle's, a write's callback among them, whose pin is that
-        // operation's too.
+        // Inside an operation of this handle's, a write's callback among
+        // them, the pin is that operation's too, and lent what a read is
+        // lent: what the snapshot says of itself waits for the outermost
+        // operation's end (`leave_by`).
         if self.depth.get() == 0 {
-            self.shared.write_counts[slot]
-                .1
-                .store(true, AtomicOrdering::SeqCst);
+            self.snapshot_settle(slot);
+        } else {
+            self.snap_owed.set(true);
         }
-        // As the store's cache of plaintext is to see it (`Slot::page`):
-        // holding nothing of any file until its next read. Not for a
-        // snapshot taken inside a read, which is lent what that read is.
-        if self.attn & ATTN_PAGED != 0 && self.depth.get() == 0 {
+    }
+
+    /// What a snapshot held outside any operation of its handle's says of
+    /// itself: to a freeze of a shared table (`WriteCount`) and to the
+    /// quiet sweep's look (`sweep_quiet_lists`), a pin of no write and no
+    /// read in flight; to the store's cache of plaintext (`Slot::page`),
+    /// holding nothing of any file until its next read. At the snapshot,
+    /// or at the end of the operation it was taken inside. Out of line:
+    /// an operation's end reaches it only where a snapshot is owed.
+    #[cold]
+    #[inline(never)]
+    fn snapshot_settle(&self, slot: usize) {
+        self.snap_owed.set(false);
+        self.shared.write_counts[slot]
+            .1
+            .store(true, AtomicOrdering::SeqCst);
+        if self.attn & ATTN_PAGED != 0 {
             self.page_snap.set(true);
             self.shared.readers.page_idle_at(self.own());
         }
@@ -33187,6 +33226,8 @@ impl Reader {
         self.held
             .store(std::ptr::null_mut(), AtomicOrdering::Relaxed);
         self.isolation.set(Isolation::Latest);
+        // Released inside the operation it was taken in: nothing owed.
+        self.snap_owed.set(false);
         let snap = self.attn & ATTN_PAGED != 0 && self.page_snap.replace(false);
         if snap && self.shared.readers.page_is_idle_at(self.own()) {
             // The count the idle took back, for the unpin to take.
@@ -33196,6 +33237,17 @@ impl Reader {
         self.shared.write_counts[slot]
             .1
             .store(false, AtomicOrdering::SeqCst);
+        // Inside an operation of this handle's the pin is that operation's
+        // too, which walks what it took under it: the operation's end,
+        // under `Latest` now, unpins (`leave_by`), and the quiet sweep
+        // takes what waited on it. The slot's word for the cache says its
+        // pin speaks again, as after the unpin below.
+        if self.depth.get() > 0 {
+            if snap {
+                self.shared.readers.page_set_at(self.own(), 0);
+            }
+            return;
+        }
         // The unpin and what the snapshot held swept by its end: a
         // handle's operations unpin and sweep nothing, and the segment
         // work, gone quiet with only snapshots' pins holding what waits,
@@ -45611,6 +45663,7 @@ impl Db {
             depth: std::cell::Cell::new(0),
             isolation: std::cell::Cell::new(Isolation::Dirty),
             page_snap: std::cell::Cell::new(false),
+            snap_owed: std::cell::Cell::new(false),
             held: AtomicPtr::new(std::ptr::null_mut()),
             wm: std::cell::Cell::new(SEE_ALL),
             opts,
@@ -47080,6 +47133,7 @@ impl Db {
             depth: std::cell::Cell::new(0),
             isolation: std::cell::Cell::new(Isolation::Dirty),
             page_snap: std::cell::Cell::new(false),
+            snap_owed: std::cell::Cell::new(false),
             held: AtomicPtr::new(std::ptr::null_mut()),
             wm: std::cell::Cell::new(SEE_ALL),
             opts,
@@ -52472,6 +52526,7 @@ impl Reader {
             depth: std::cell::Cell::new(0),
             isolation: std::cell::Cell::new(Isolation::Dirty),
             page_snap: std::cell::Cell::new(false),
+            snap_owed: std::cell::Cell::new(false),
             held: AtomicPtr::new(std::ptr::null_mut()),
             wm: std::cell::Cell::new(SEE_ALL),
             opts: self.opts.clone(),
@@ -52530,6 +52585,7 @@ impl Reader {
                 depth: std::cell::Cell::new(0),
                 isolation: std::cell::Cell::new(Isolation::Dirty),
                 page_snap: std::cell::Cell::new(false),
+                snap_owed: std::cell::Cell::new(false),
                 held: AtomicPtr::new(std::ptr::null_mut()),
                 wm: std::cell::Cell::new(SEE_ALL),
                 opts: self.opts.clone(),
@@ -52619,6 +52675,7 @@ impl Reader {
             depth: std::cell::Cell::new(0),
             isolation: std::cell::Cell::new(Isolation::Latest),
             page_snap: std::cell::Cell::new(false),
+            snap_owed: std::cell::Cell::new(false),
             held: AtomicPtr::new(std::ptr::null_mut()),
             wm: std::cell::Cell::new(SEE_ALL),
             opts: self.opts.clone(),
@@ -56763,6 +56820,7 @@ impl Reader {
             depth: std::cell::Cell::new(0),
             isolation: std::cell::Cell::new(Isolation::Dirty),
             page_snap: std::cell::Cell::new(false),
+            snap_owed: std::cell::Cell::new(false),
             held: AtomicPtr::new(std::ptr::null_mut()),
             wm: std::cell::Cell::new(SEE_ALL),
             opts: self.opts.clone(),

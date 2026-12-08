@@ -23975,6 +23975,214 @@ fn a_store_asleep_with_a_state_held_frees_it_at_the_holders_drop() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// As `a_store_asleep_with_a_state_held_frees_it_at_the_holders_leave`,
+/// the snapshot taken inside a read of the holder's, in its callback: the
+/// pin is the read's until the read ends and the snapshot's alone after
+/// (`Reader::snapshot_settle`), so the loop's quiet sweep reads no read in
+/// flight and the thread sleeps, where it looked again at the floor for as
+/// long as the snapshot was held.
+#[test]
+fn a_snapshot_taken_inside_a_read_lets_the_store_sleep() {
+    let (d, mut db, h) = store_at_rest("idle-held-inside", common::options());
+    let held = db.reader().unwrap();
+    let mut called = 0;
+    held.read_all(
+        &7u32.to_be_bytes(),
+        vf(&mut |_| {
+            if called == 0 {
+                held.snapshot();
+            }
+            called += 1;
+        }),
+    )
+    .unwrap();
+    assert!(called > 0, "premise: the snapshot taken inside the read");
+    assert_eq!(held.isolation(), Isolation::Snapshot);
+    let before = db.retired_states();
+    db.put(&7u32.to_be_bytes(), b"later");
+    db.commit().unwrap();
+    db.flush().unwrap();
+    assert!(
+        db.retired_states() > before,
+        "premise: a state retired and held by the snapshot"
+    );
+    let a = idle(&h);
+    wait_for("a quiet sweep, and a sleep after it", || {
+        let c = idle(&h);
+        c.quiet_sweeps > a.quiet_sweeps && c.sleeps + c.clock_sleeps > a.sleeps + a.clock_sleeps
+    });
+    assert!(
+        db.retired_states() > 0,
+        "premise: the snapshot holds the state"
+    );
+    let slept = idle(&h);
+    held.set_isolation(Isolation::Latest);
+    assert_eq!(db.retired_states(), 0, "the release swept what it held");
+    assert_eq!(
+        idle(&h).wakes,
+        slept.wakes,
+        "the loop woke between its sleep and the release"
+    );
+    drop(held);
+    drop(h);
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// A read whose callback, after the writer published past the read's
+/// start, takes a snapshot: the read's own state, taken once at its start,
+/// stays held until the read ends. The snapshot's pin is the read's, which
+/// is older: pinned again at the publish's epoch, the slot held nothing the
+/// read walked, and the writer's next operation freed it under the read.
+#[test]
+fn a_snapshot_taken_inside_a_read_keeps_the_reads_state() {
+    let d = dir("snap-inside-read-state");
+    let mut db = Db::open(&d, common::options()).unwrap();
+    for i in 0..2_000u32 {
+        db.put(&i.to_be_bytes(), b"value");
+    }
+    db.commit().unwrap();
+    db.flush().unwrap();
+    let h = db.reader().unwrap();
+    let mut called = 0;
+    let mut held_in_read = None;
+    h.read_all(
+        &7u32.to_be_bytes(),
+        vf(&mut |_| {
+            called += 1;
+            if called > 1 {
+                return;
+            }
+            let before = db.retired_states();
+            db.put(&9u32.to_be_bytes(), b"later");
+            db.commit().unwrap();
+            db.flush().unwrap();
+            assert!(
+                db.retired_states() > before,
+                "premise: the publish retired the read's state"
+            );
+            h.snapshot();
+            // The writer's operation, whose end sweeps what is retired.
+            db.put(&10u32.to_be_bytes(), b"later");
+            db.commit().unwrap();
+            held_in_read = Some(db.retired_states());
+        }),
+    )
+    .unwrap();
+    assert_eq!(called, 1, "premise: the read called back once");
+    assert!(
+        held_in_read.unwrap() > 0,
+        "the read's state was freed under the read, its slot pinned again at the snapshot"
+    );
+    h.release();
+    drop(h);
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// A read under a snapshot whose callback releases the snapshot: the read
+/// walks the snapshot's state to its end, so the slot stays pinned until
+/// then and the operation's end unpins it. Unpinned and swept at the
+/// release, the state was freed under the read still walking it.
+#[test]
+fn a_release_inside_a_read_keeps_the_reads_state() {
+    let d = dir("release-inside-read-state");
+    let mut db = Db::open(&d, common::options()).unwrap();
+    for i in 0..2_000u32 {
+        db.put(&i.to_be_bytes(), b"value");
+    }
+    db.commit().unwrap();
+    db.flush().unwrap();
+    let h = db.reader().unwrap();
+    h.snapshot();
+    let before = db.retired_states();
+    db.put(&9u32.to_be_bytes(), b"later");
+    db.commit().unwrap();
+    db.flush().unwrap();
+    assert!(
+        db.retired_states() > before,
+        "premise: the snapshot holds a state the publish retired"
+    );
+    let mut called = 0;
+    let mut held_in_read = None;
+    h.read_all(
+        &7u32.to_be_bytes(),
+        vf(&mut |_| {
+            called += 1;
+            if called > 1 {
+                return;
+            }
+            h.release();
+            // The writer's operation, whose end sweeps what is retired.
+            db.put(&10u32.to_be_bytes(), b"later");
+            db.commit().unwrap();
+            held_in_read = Some(db.retired_states());
+        }),
+    )
+    .unwrap();
+    assert_eq!(called, 1, "premise: the read called back once");
+    assert!(
+        held_in_read.unwrap() > 0,
+        "the snapshot's state was freed under the read walking it"
+    );
+    assert_eq!(h.isolation(), Isolation::Latest);
+    // The read's end unpinned: the writer's next operation sweeps it.
+    db.put(&11u32.to_be_bytes(), b"later");
+    db.commit().unwrap();
+    assert_eq!(db.retired_states(), 0, "the read's end let the state go");
+    drop(h);
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// `set_isolation(Snapshot)` takes a snapshot, as `snapshot` does: the
+/// handle's reads hold the store as it was then, pinned. Set as a bare
+/// word, the isolation said `Snapshot` over no pin and no held state, and
+/// each read walked the writer's latest state unpinned.
+#[test]
+fn setting_snapshot_isolation_holds_the_store_as_snapshot_does() {
+    let d = dir("snap-set-isolation");
+    let mut db = Db::open(&d, common::options()).unwrap();
+    for i in 0..2_000u32 {
+        db.put(&i.to_be_bytes(), b"value");
+    }
+    db.commit().unwrap();
+    db.flush().unwrap();
+    let h = db.reader().unwrap();
+    h.set_isolation(Isolation::Snapshot);
+    assert_eq!(h.isolation(), Isolation::Snapshot);
+    let before = db.retired_states();
+    db.put(&7u32.to_be_bytes(), b"later");
+    db.commit().unwrap();
+    db.flush().unwrap();
+    db.put(&8u32.to_be_bytes(), b"later");
+    db.commit().unwrap();
+    assert!(
+        db.retired_states() > before,
+        "the state the snapshot holds was freed: no pin held it"
+    );
+    let mut got = Vec::new();
+    h.read_all(&7u32.to_be_bytes(), vf(&mut |v| got.push(v.to_vec())))
+        .unwrap();
+    assert_eq!(
+        got,
+        vec![b"value".to_vec()],
+        "the snapshot's reads see the store as it was"
+    );
+    h.set_isolation(Isolation::Latest);
+    got.clear();
+    h.read_all(&7u32.to_be_bytes(), vf(&mut |v| got.push(v.to_vec())))
+        .unwrap();
+    assert_eq!(
+        got,
+        vec![b"later".to_vec()],
+        "released, the reads see the latest"
+    );
+    drop(h);
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// A handle's read in flight, whose leave sweeps nothing, holding a state
 /// across the segment work's quiet sweep: the read is a callback the test
 /// holds open, and the state the writer retires under it.
