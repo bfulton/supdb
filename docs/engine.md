@@ -208,7 +208,9 @@ checkpoint.
   `PieceChecks`, `Seg::open_first_read`), so its reader reads by the piece
   as a reader under a cipher does, out of line of the reader that
   verified at its open, testing a bit a piece and hashing a piece the
-  first time it is touched; what the open had read of the section, its
+  first time it is touched, the piece asked of the kernel first where it
+  is not resident, since a mapping advised for point reads read its pages
+  a fault each; what the open had read of the section, its
   header and its first key, is verified as the checks are made. A piece
   that fails stays failed and is lent to nothing, so it reads as bytes the
   section does not hold, and a store whose open left pieces to its reads
@@ -219,10 +221,19 @@ checkpoint.
   open at the open is the one it was, and the first-read open wraps it. A
   merge's outputs are verified at their landing as before, and a form
   file's build verifies its source where the open did not.
+- **An open's walks of a key section are read around a fault.** A level-0
+  piece's walk for its facts, an ordered index's rebuild, a piece's index
+  written again with its facts and an older store's partitions walked for
+  a record with no value read the section in order, so a segment opened in
+  a phase of point reads is advised random only once they are done
+  (`Seg::open_full`, `Seg::walk_bare`); `Db::in_order_walks` counts each
+  with the walks made under random advice, which `tests/walks.rs` holds at
+  none.
 - **Checked at first read, a segment returns to the plain mapping once
   every piece is verified.** The upkeep verifies the pieces no read has
   touched, a batch at a time within a turn's budget, asking the kernel
-  ahead where the store reads ahead (`Maint::key_check_step`); a segment
+  for each batch's span where it is not resident
+  (`Maint::key_check_step`); a segment
   whose every piece holds is opened again on its file's mapping with the
   Bloom and tombstone flags its first open found, and published in its
   place, found by its identity in the list as it stands
