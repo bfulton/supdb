@@ -1599,6 +1599,78 @@ fn keys_sharing_a_long_prefix_partition_as_keys_that_part_early_do() {
     }
 }
 
+/// Keys that agree for more than two kilobytes, past the 1,024 bytes a
+/// fence was once held to, are cut into partitions as any keys are: the
+/// fences are as long as the keys need, each boundary one value, every key
+/// read at its partition and the scan crossing each boundary once, and all
+/// of it again after a reopen, whose manifest carries those fences.
+#[test]
+fn keys_that_agree_past_two_kilobytes_partition_and_reopen() {
+    let prefix = "k".repeat(2100);
+    let key = |i: u32| format!("{prefix}/{i:08}");
+    let d = scratch("past-two-kib");
+    let opts = || Options {
+        sync: supdb::SyncPolicy::EveryN(1_000_000),
+        seal_bytes: 1 << 20,
+        partition_bytes: Some(1 << 20),
+        ..common::options()
+    };
+    let n = 4_000u32;
+    let value = [b'v'; 100];
+    let mut db = Db::create(&d, opts()).unwrap();
+    for j in 0..n {
+        let i = (j as u64 * 2_654_435_761 % n as u64) as u32;
+        db.put(key(i).as_bytes(), &value);
+        if j % 500 == 499 {
+            db.commit().unwrap();
+        }
+    }
+    db.commit().unwrap();
+    db.flush().unwrap();
+    db.settle().unwrap();
+    let hold = |db: &Db, when: &str| {
+        let parts = db.partition_ranges();
+        assert!(parts.len() >= 3, "{when}: {} partitions", parts.len());
+        assert!(
+            parts[1..].iter().all(|p| p.lo.len() > 2100),
+            "{when}: fences past the shared bytes"
+        );
+        for w in parts.windows(2) {
+            assert_eq!(
+                w[0].hi.as_ref(),
+                Some(&w[1].lo),
+                "{when}: a boundary is one value"
+            );
+        }
+        assert_eq!(
+            parts.iter().map(|p| p.keys).sum::<usize>(),
+            n as usize,
+            "{when}"
+        );
+        for i in (0..n).step_by(37) {
+            let mut seen = 0;
+            db.read_all(key(i).as_bytes(), vf(&mut |_| seen += 1))
+                .unwrap();
+            assert_eq!(seen, 1, "{when}: key {i}");
+        }
+        let mut count = 0u32;
+        db.scan(b"", usize::MAX, kv(&mut |_, _| count += 1))
+            .unwrap();
+        assert_eq!(count, n, "{when}: the scan's keys");
+        parts
+    };
+    let before = hold(&db, "loaded");
+    drop(db);
+    let db = Db::open(&d, opts()).unwrap();
+    assert_eq!(
+        hold(&db, "reopened"),
+        before,
+        "the partitions the manifest names"
+    );
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 type Model = std::collections::BTreeMap<Vec<u8>, Vec<u8>>;
 
 /// Keys with their values, as a scan hands them over.
@@ -1797,7 +1869,9 @@ fn tied_keys_through_a_stores_life(arm: &str, opts: &dyn Fn() -> Options, expect
         db.flush().unwrap();
         db.settle().unwrap();
         // The premise: the store is cut, and where the shape is one prefix
-        // every cut is a fence longer than a word, at most a fence's cap.
+        // every cut is a fence longer than a word; where each key is a
+        // prefix of the next, to past the 1,024 bytes a fence was once
+        // held to.
         let parts = db.partition_ranges();
         assert!(parts.len() >= 3, "{what}: {} partitions", parts.len());
         let long = parts.iter().filter(|p| p.lo.len() > 16).count();
@@ -1805,10 +1879,12 @@ fn tied_keys_through_a_stores_life(arm: &str, opts: &dyn Fn() -> Options, expect
             assert_eq!(long, parts.len() - 1, "{what}: fences past a word");
         }
         assert!(long > 0, "{what}: no fence past a word");
-        assert!(
-            parts.iter().all(|p| p.lo.len() <= 1024),
-            "{what}: a fence past the cap"
-        );
+        if shape == "prefix-of-next" {
+            assert!(
+                parts.iter().any(|p| p.lo.len() > 1024),
+                "{what}: no fence past a kibibyte"
+            );
+        }
         any_fitted |= !short_names(&d).is_empty();
         hold_store(&format!("{what}, loaded"), &db, &model);
 

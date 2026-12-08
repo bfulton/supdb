@@ -56,15 +56,25 @@ one shape of them (`bench run --keys`, `bench ab --keys`,
   Zipfian's hot keys are still the lowest and contiguous; a key inserted
   after the load is a uniform draw of the whole space and falls anywhere
   among the loaded keys, never above them, so an insert is never an append.
+- `long`: a namespace of forty-eight bytes every key shares
+  (`workload::LONG_PREFIX`), then the numbered key's sixteen digits, what an
+  application's composite keys -- tenant, region, table, row -- look like
+  to a store. Neighbours agree for sixty bytes and more, so the bounds an
+  engine keeps between its pieces of the key space are longer than any
+  sixteen-byte key's, and the stored bytes a key are sixty-four. FASTER's
+  arm takes sixteen-byte keys alone: a row of this shape runs the roster
+  without it, and says so in its header line and in the row itself
+  (`Row::left_out`), and a run or a pairing that names it is refused
+  before anything is measured (`engines::takes_key_len`).
 
-The workloads, the sizes and the quantities are the same over either. What
+The workloads, the sizes and the quantities are the same over any shape. What
 differs is what an engine can make of a key, which is part of what is
 measured: a partition whose keys are a run of numbers can have its values
-read by arithmetic on the key, and one of random ids cannot. So the two
-shapes are two series: a row of ids carries its shape (`Row::keys`; a row
+read by arithmetic on the key, and one of random ids cannot. So each shape
+is a series of its own: a row of ids carries its shape (`Row::keys`; a row
 of numbered keys says nothing of them, so the rows before the field read as
-they did), its class ends in `/kids`, the gate holds it to rows of ids of
-its machine and bound alone, and the figures draw it under its own class,
+they did), its class ends in `/kids` (`/klong` for the long keys), the gate
+holds it to rows of its shape on its machine and bound alone, and the figures draw it under its own class,
 the `latest` copy staying the numbered keys' newest.
 `KEYS=ids sh scripts/check.sh quick` takes the quick row of ids.
 
@@ -498,6 +508,42 @@ the segment itself -- the trailer's write and the head's copies, the
 ordered index, the landing -- which is what the read passes are paid
 in. At a hundred thousand keys both loads read ahead in every order of
 the same sittings.
+
+A state whose fences are past a word is searched by its fences' bytes,
+two pointers and a compare from the first byte a step, and that is a price
+the long keys pay for the short keys' read. A search that compared the
+bytes every fence shares once and then words, with the bytes past a word
+only where two tied, read 50.7 instructions fewer a read and a count over
+twenty partitions of keys behind a namespace of 48 bytes (`sh
+scripts/cost.sh a54478a work_long` at `fc6ab68`, which has the search); paired
+against the byte search over the suite's long keys at three million (`sh
+bench/scripts/pair.sh supdb supdb-fencebytes 3000000 --keys long --passes
+load,read,read-threaded,scan,scan-threaded --reps 4`, at `8cac4d3`), its
+point read read 1.04x and 1.07x in the two sittings, with the ordered
+load, which no search reaches, leaning the same way by as much, and the
+threaded reads and the scans with no direction. And every form of it --
+the search inline in the read, out of its line, cold or not -- moved the
+sixteen-byte keys' read, whose fences are words and never take it, by an
+instruction an operation (`Reader::read_sources` in `cost`'s `work`), by
+how the compiler gave the read its registers.
+
+A name past what a directory takes is a price every store of a process
+pays at the door once one is met. A partition's name carries its fences
+in hex, so a store whose neighbouring keys agree past forty bytes or so
+makes names longer than the 200 bytes the engine hands a directory as they
+are, and the door gives such a file a short name of its own
+(`vault::fitted`). From the first such name in a process, every call
+through the door, for every store of it, adds a compare of the path's
+length to its one load, and looks at the name only where the whole path is
+longer than a name may be; where no store under a cipher or in one file is
+open, every lookup of one is still answered on the load. Counted on the
+writer's thread over the suite's round of 300,000 operations on
+sixteen-byte keys, with a store of the long keys opened beside it first,
+the door's look out of its line is no instruction over the round, where
+taking every path apart into its directory and its name was 426, and the
+lookups' 282 are 88 (`sh scripts/cost.sh a54478a work_beside`, at the
+commit of this paragraph). What it buys: names of any length a fence can
+make, in a directory that takes 255 bytes.
 
 The log's page headers are a price supdb pays at every commit and every
 replayed record. Every 4 KB page of a log file begins with sixteen bytes
