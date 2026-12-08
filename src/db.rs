@@ -75109,10 +75109,18 @@ mod quiet_litmus {
     /// sweep's read of the pins, or a snapshot's release
     /// (`Readers::unpin_snapshot`, then `RetireList::len_quiet`) against the
     /// push and the quiet sweep's look (`Readers::read_in_flight`).
+    ///
+    /// Under fenced pins (`Readers::asym`), a read's pin against the quiet
+    /// sweep's look (`sweep_quiet_lists`): the pin, a plain store, and then
+    /// what the read reads of the loop (the list's length); the loop's
+    /// push, the barrier the look issues (`Readers::sync_pins`), and its
+    /// read of the pins. `AsymBare` is the same without the barrier.
     #[derive(Clone, Copy, PartialEq)]
     enum Pair {
         Leave,
         Release,
+        Asym,
+        AsymBare,
     }
 
     /// `at` waited for until it reads `v`: spun, then yielded, so that the
@@ -75147,18 +75155,33 @@ mod quiet_litmus {
     /// The rounds of `n` whose leave read the list empty while the
     /// retirement read the pin.
     fn rounds(n: u64, pair: Pair) -> u64 {
+        let asym = matches!(pair, Pair::Asym | Pair::AsymBare);
         let w = Arc::new(Round {
-            rd: Readers::new(false),
+            rd: Readers::new(asym),
             list: RetireList::new(),
             go: AtomicU64::new(0),
             read_done: AtomicU64::new(0),
             retire_done: AtomicU64::new(0),
             saw_len: AtomicU64::new(0),
         });
+        assert_eq!(w.rd.asym, asym, "premise: the pins fenced as the pair asks");
         let slot = w.rd.claim().expect("a slot");
         let r = w.clone();
         let reader = std::thread::spawn(move || {
             for i in 1..=n {
+                if asym {
+                    // The read's pin is the round's race: taken after the
+                    // start, then the read of what the loop wrote.
+                    r.read_done.store(i, Release);
+                    wait(&r.go, i);
+                    delay(jitter(i, 1));
+                    r.rd.pin(slot);
+                    let len = r.list.len_quiet();
+                    r.saw_len.store(len as u64, Relaxed);
+                    r.read_done.store(i + n, Release);
+                    wait(&r.retire_done, i);
+                    continue;
+                }
                 r.rd.pin(slot);
                 r.read_done.store(i, Release);
                 wait(&r.go, i);
@@ -75190,14 +75213,27 @@ mod quiet_litmus {
                 // The retirement: the push, then the read of the pins, the
                 // sweep's or the quiet sweep's look's.
                 t.list.push(i, *item);
+                if pair == Pair::Asym {
+                    t.rd.sync_pins();
+                }
                 let pinned = if pair == Pair::Leave {
                     t.rd.walk_pins() != u64::MAX
                 } else {
                     t.rd.read_in_flight(u64::MAX, |_| false)
                 };
                 wait(&t.read_done, i + n);
-                if pinned && t.saw_len.load(Relaxed) == 0 {
+                let missed_here = if asym {
+                    // The look read no pin while the read read the list
+                    // empty: the loop sleeps on what the read holds.
+                    !pinned && t.saw_len.load(Relaxed) == 0
+                } else {
+                    pinned && t.saw_len.load(Relaxed) == 0
+                };
+                if missed_here {
                     missed += 1;
+                }
+                if asym {
+                    t.rd.unpin_at(&t.rd.slots[slot]);
                 }
                 // Nothing pinned now: the round's item freed before the next.
                 t.list.sweep(|low| t.rd.oldest_for(low));
@@ -75241,6 +75277,43 @@ mod quiet_litmus {
     /// the outcome that would leave the state to a release that does not
     /// sweep it. The test group's native ARM legs run it, where a release
     /// store and a relaxed load are not ordered.
+    /// Under fenced pins a read's pin is a plain store, which the look's
+    /// own barrier makes seen (`Readers::sync_pins` in
+    /// `sweep_quiet_lists`): the processors never show a read that read
+    /// the list empty beside a look that read no pin. Where the kernel
+    /// will not register the barrier the pins fence themselves and there
+    /// is no pair to test.
+    #[test]
+    fn a_fenced_reads_pin_and_the_quiet_sweeps_look_never_miss_each_other() {
+        if !super::register_membarrier() {
+            println!("no membarrier on this kernel: the pins fence themselves");
+            return;
+        }
+        let missed = rounds(2_000_000, Pair::Asym);
+        println!("rounds whose fenced pin and look missed each other: {missed} of 2000000");
+        assert_eq!(missed, 0, "a fenced pin and a look that missed each other");
+    }
+
+    /// The same pair without the look's barrier: the processors show the
+    /// outcome the barrier is for. Rounds of a million until one shows it,
+    /// twenty at most, as the leave's test runs; under qemu-user the
+    /// outcome is not asked for (`supdb_emulated`).
+    #[test]
+    fn a_fenced_reads_pin_and_a_look_without_its_barrier_can_miss_each_other() {
+        if !super::register_membarrier() {
+            println!("no membarrier on this kernel: the pins fence themselves");
+            return;
+        }
+        let (mut ran, mut missed) = (0, 0);
+        while missed == 0 && ran < 20_000_000 {
+            missed += rounds(1_000_000, Pair::AsymBare);
+            ran += 1_000_000;
+        }
+        println!("rounds whose fenced pin and bare look missed each other: {missed} of {ran}");
+        #[cfg(not(supdb_emulated))]
+        assert!(missed > 0, "the processors never showed the pair's outcome");
+    }
+
     #[test]
     fn a_snapshots_release_and_the_quiet_sweeps_look_never_miss_each_other() {
         let missed = rounds(2_000_000, Pair::Release);

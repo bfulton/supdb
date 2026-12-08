@@ -7880,6 +7880,51 @@ fn a_snapshots_release_and_the_quiet_sweeps_look_stay_sequentially_consistent() 
     }
 }
 
+/// The quiet sweep's look issues its own barrier before it reads the pins
+/// (src/db.rs, `sweep_quiet_lists`): under fenced pins a read's pin is a
+/// plain store the barrier makes seen, and the sweeps before the look may
+/// issue none. `db::quiet_litmus` shows the pair missing without the
+/// barrier on the processors and never with it; this holds the engine's
+/// own look to calling it, before its read of the pins.
+fn quiet_look_barrier_check(db_rs: &str) -> Result<(), String> {
+    let start = db_rs
+        .find("\nfn sweep_quiet_lists(")
+        .ok_or("sweep_quiet_lists: no such function in src/db.rs")?;
+    let body = &db_rs[start..];
+    let body = &body[..body.find("\n}\n").ok_or("sweep_quiet_lists: no end")?];
+    let look = body
+        .find("rd.read_in_flight(")
+        .ok_or("sweep_quiet_lists: no look at the pins")?;
+    match body.find("rd.sync_pins();") {
+        Some(at) if at < look => Ok(()),
+        Some(_) => Err("sweep_quiet_lists: the barrier after the look at the pins".into()),
+        None => Err("sweep_quiet_lists: no barrier before the look at the pins".into()),
+    }
+}
+
+#[test]
+fn the_quiet_sweeps_look_fences_for_the_pins_it_reads() {
+    let text = std::fs::read_to_string(root().join("src/db.rs")).unwrap();
+    if let Err(e) = quiet_look_barrier_check(&text) {
+        panic!("{e}\nUnder fenced pins the look's barrier is what makes a read's pin seen (db::quiet_litmus).");
+    }
+}
+
+/// The check's red input: the look's barrier taken away.
+#[test]
+fn a_quiet_look_without_its_barrier_fails() {
+    let text = std::fs::read_to_string(root().join("src/db.rs")).unwrap();
+    let from = "    rd.sync_pins();\n    if rd.read_in_flight(below, snapshot) {";
+    assert_eq!(text.matches(from).count(), 1, "the red input's text, once");
+    let e = quiet_look_barrier_check(&text.replacen(
+        from,
+        "    if rd.read_in_flight(below, snapshot) {",
+        1,
+    ))
+    .expect_err("the look without its barrier passed");
+    assert!(e.contains("no barrier before the look"), "{e}");
+}
+
 /// The check's red inputs: each of the four sites weakened in turn, the
 /// failure naming that site.
 #[test]
