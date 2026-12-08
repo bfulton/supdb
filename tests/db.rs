@@ -2225,8 +2225,8 @@ fn a_segment_whose_ordered_index_is_missing_or_damaged_rebuilds_it_at_open() {
 
 /// The blocks-first layout (`inline_bytes` 0) binds its segments' ordered
 /// indexes to the checksum row the writer took from the section it
-/// encoded at the finish: each index the seal wrote opens as it stands,
-/// and the open rebuilds none.
+/// encoded at the finish: each index the seal wrote installs as it stands,
+/// and neither the install nor the open rebuilds one.
 #[test]
 fn a_blocks_first_segments_ordered_index_is_bound_to_the_row_it_wrote() {
     let opts = || Options {
@@ -2262,10 +2262,12 @@ fn a_blocks_first_segments_ordered_index_is_bound_to_the_row_it_wrote() {
         segs.len(),
         "one index a segment: {segs:?} {ords:?}"
     );
-    // `ord_rebuilt` counts what an open rebuilt; the seal's install opens
-    // each index against its segment's row too, and a rebuild there is not
-    // counted yet, so a writer that bound another row is not seen here.
-    assert_eq!(db.ord_rebuilt(), 0);
+    // The seal's install opens each index against its segment's row: one
+    // its writer bound to another row is rebuilt there, and counted.
+    assert!(
+        db.ord_rebuilt_at_install() == 0,
+        "the seal's indexes bound as written"
+    );
     db.close().unwrap();
 
     let db = Db::open(&d, opts()).unwrap();

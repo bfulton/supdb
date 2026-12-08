@@ -27942,6 +27942,10 @@ struct Shared {
     /// Ordered indexes the open rebuilt from their segments
     /// (`Seg::open_ord`); see `Db::ord_rebuilt`.
     ord_rebuilt: AtomicU64,
+    /// Ordered indexes a live store rebuilt as it installed a segment it
+    /// wrote, a seal's, a merge's or a promotion's; see
+    /// `Db::ord_rebuilt_at_install`.
+    ord_rebuilt_at_install: AtomicU64,
     /// The partitions the open walked for a record with no value, the slot
     /// it took saying nothing of them (`MANIFEST_CLEAN`), and of those the
     /// ones that held one (`Seg::walk_bare`); see `Db::bare_walks`.
@@ -45851,6 +45855,7 @@ impl Db {
             fill_owed_due: AtomicU64::new(0),
             ahead_cold: AtomicU64::new(0),
             ord_rebuilt: AtomicU64::new(0),
+            ord_rebuilt_at_install: AtomicU64::new(0),
             bare_walks: [AtomicU64::new(0), AtomicU64::new(0)],
             as_older: std::sync::atomic::AtomicBool::new(false),
             cond_hold: std::sync::atomic::AtomicU8::new(0),
@@ -47469,6 +47474,7 @@ impl Db {
             fill_owed_due: AtomicU64::new(0),
             ahead_cold: AtomicU64::new(0),
             ord_rebuilt: AtomicU64::new(ord_rebuilt),
+            ord_rebuilt_at_install: AtomicU64::new(0),
             bare_walks: [AtomicU64::new(bare_walked), AtomicU64::new(bare_found)],
             as_older: std::sync::atomic::AtomicBool::new(false),
             cond_hold: std::sync::atomic::AtomicU8::new(0),
@@ -58437,6 +58443,16 @@ impl Db {
         self.shared.ord_rebuilt.load(AtomicOrdering::Relaxed)
     }
 
+    /// Ordered indexes this store rebuilt as it installed a segment it had
+    /// just written: one its writer bound to another row than the segment's
+    /// key section holds, which the install's open composes again.
+    #[doc(hidden)]
+    pub fn ord_rebuilt_at_install(&self) -> u64 {
+        self.shared
+            .ord_rebuilt_at_install
+            .load(AtomicOrdering::Relaxed)
+    }
+
     /// The partitions the open walked for a record with no value, the slot
     /// it took saying nothing of them (`MANIFEST_CLEAN`), and of those the
     /// ones that held one, which the scans take the merge paths around
@@ -63709,14 +63725,16 @@ impl Maint {
             // where it has them, not a walk of every record. The walk and
             // the row's check were three quarters of the segment work's
             // time over an ordered load, inside the sync the load ends in.
-            segs.push(std::sync::Arc::new(Seg::open_landed(
+            let seg = Seg::open_landed(
                 &self.dir,
                 name,
                 self.advice_random(),
                 self.opts.read_advice != ReadAdvice::Normal,
                 self.opts.segment.checksums,
                 facts.get(i).cloned().flatten(),
-            )?));
+            )?;
+            self.count_install(&seg);
+            segs.push(std::sync::Arc::new(seg));
         }
         self.rank_before_publish(&segs)?;
         self.publish_segs_with(segs, Some(table));
@@ -64803,6 +64821,16 @@ impl Maint {
     /// Give each segment its new fence and level by hard link, publish,
     /// then unlink the old names.
     /// The renames are `promotion_names`' of the store as it stands.
+    /// A segment this store wrote, opened to be installed: an index its
+    /// open rebuilt is counted (`Db::ord_rebuilt_at_install`).
+    fn count_install(&self, seg: &Seg) {
+        if seg.ord_rebuilt {
+            self.shared
+                .ord_rebuilt_at_install
+                .fetch_add(1, AtomicOrdering::Relaxed);
+        }
+    }
+
     fn apply_promotion(&mut self, named: Vec<(usize, String, String)>) -> Result<()> {
         let mut old_names = Vec::with_capacity(named.len());
         let mut segs = self.segs().to_vec();
@@ -64823,6 +64851,7 @@ impl Maint {
                 self.opts.segment.checksums,
                 false,
             )?;
+            self.count_install(&seg);
             // What the old name's open found of its records goes with the
             // file: a partition the open found holding a record with no
             // value, its fence closed by the pieces promoted above it,
@@ -70972,6 +71001,7 @@ impl Maint {
                 self.opts.segment.checksums,
                 true,
             )?;
+            self.count_install(&out);
             // The key sequence of the partition this output rewrote, where
             // the merge wrote it no key that partition did not hold and it
             // holds as many: within one partition's fences every key a
