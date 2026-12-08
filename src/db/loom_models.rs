@@ -22,9 +22,9 @@
 //! memory.
 
 use super::{
-    asleep_seen, publish_over, raise_asleep, release_and_sweep, retire_in, seq_begin, seq_kept,
-    seq_write_begin, shared_lock, shared_release, sweep_quiet_lists, QuietEnd, QuietList, Readers,
-    RetireList,
+    asleep_seen, publish_over, raise_asleep, release_and_sweep, retire_bumped, retire_in,
+    seq_begin, seq_kept, seq_write_begin, shared_lock, shared_release, sweep_quiet_lists, QuietEnd,
+    QuietList, Readers, RetireList,
 };
 use crate::sync::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64};
 use loom::cell::UnsafeCell;
@@ -81,6 +81,10 @@ struct World {
     state: AtomicPtr<Payload>,
     /// Dropped before the payloads its items free (`World`'s drop).
     retired: std::mem::ManuallyDrop<RetireList<Gone>>,
+    /// A list no operation's leave sweeps, as the forms' and the
+    /// snapshots' are not: its keeper's sweep or the quiet sweep frees
+    /// what it holds (`retire_bumped`).
+    forms: std::mem::ManuallyDrop<RetireList<Gone>>,
     made: std::sync::Mutex<Vec<usize>>,
     /// Each slot's snapshot flag (`WriteCount`'s), for the quiet sweep's
     /// look at the pins.
@@ -95,6 +99,7 @@ impl World {
             readers: Readers::with_slots(false, slots),
             state: AtomicPtr::new(first),
             retired: std::mem::ManuallyDrop::new(RetireList::new()),
+            forms: std::mem::ManuallyDrop::new(RetireList::new()),
             made: std::sync::Mutex::new(vec![first as usize]),
             snapshots: (0..slots).map(|_| AtomicBool::new(false)).collect(),
             log: std::sync::Mutex::new(Vec::new()),
@@ -173,6 +178,19 @@ impl World {
         self.leave(slot);
     }
 
+    /// A form's publish (`Reader::publish_form`): pinned, the state
+    /// replaced and retired to the list no leave sweeps (`retire_bumped`),
+    /// then the operation's end, whose sweep is of the other list.
+    fn publish_form(&self, slot: usize) {
+        self.readers.pin(slot);
+        let next = self.make();
+        let cur = self.state.load(Acquire);
+        read(cur);
+        assert!(publish_over(&self.state, cur, next), "the one publisher");
+        retire_bumped(&self.readers, &self.forms, Gone(cur));
+        self.leave(slot);
+    }
+
     /// The thread that retires going quiet (`Shared::sweep_quiet`, as the
     /// segment work's sleep calls it).
     /// A quiet sweep that finds a read in flight holding what is left
@@ -180,7 +198,7 @@ impl World {
     /// sleep. No pin of the models is a snapshot's.
     fn quiet(&self) {
         loop {
-            let lists: [&dyn QuietList; 1] = [&*self.retired];
+            let lists: [&dyn QuietList; 2] = [&*self.retired, &*self.forms];
             let snapshot = |i: usize| self.snapshots[i].load(SeqCst);
             match sweep_quiet_lists(&self.readers, &lists, snapshot, || {}) {
                 QuietEnd::Nothing | QuietEnd::Sleep => return,
@@ -197,7 +215,7 @@ impl World {
         self.snapshots[slot].store(true, SeqCst);
         read(self.state.load(Acquire));
         self.snapshots[slot].store(false, SeqCst);
-        let lists: [&dyn QuietList; 1] = [&*self.retired];
+        let lists: [&dyn QuietList; 2] = [&*self.retired, &*self.forms];
         release_and_sweep(&self.readers, &self.readers.slots[slot], &lists);
     }
 
@@ -214,7 +232,7 @@ impl World {
     /// the current state stands, and the replaced ones are freed.
     fn settled(&self, replaced: usize) {
         assert_eq!(
-            self.retired.len(),
+            self.retired.len() + self.forms.len(),
             0,
             "a retired state left behind past every pin: {:#?}",
             self.log.lock().unwrap()
@@ -231,6 +249,8 @@ impl Drop for World {
     fn drop(&mut self) {
         // SAFETY: dropped once, here, and not used after.
         unsafe { std::mem::ManuallyDrop::drop(&mut self.retired) };
+        // SAFETY: as `retired`.
+        unsafe { std::mem::ManuallyDrop::drop(&mut self.forms) };
         for &p in self.made.get_mut().unwrap().iter() {
             // SAFETY: made by `payload`, and every thread of the run ended.
             drop(unsafe { Box::from_raw(p as *mut Payload) });
@@ -334,6 +354,27 @@ fn a_snapshots_release_beside_a_quiet_sweep_leaves_nothing_behind() {
         let r = w.clone();
         let reader = loom::thread::spawn(move || r.snapshot_read(rs));
         w.publish(ws);
+        w.quiet();
+        reader.join().unwrap();
+        w.settled(1);
+    });
+}
+
+/// A handle's read against a retirement to a list no leave sweeps, pushed
+/// at the epoch its bump makes (`retire_bumped`): the quiet sweep counts
+/// the read's pin, below the epoch the sweep began at, as holding what
+/// waits and looks again until the read ends (`QuietEnd::Floor`), though
+/// neither the read's leave nor the publisher's sweeps that list. Pushed
+/// at the epoch past the current one before any bump, the pin is at the
+/// sweep's epoch, uncounted, and the thread sleeps on what it holds.
+#[test]
+fn a_retirement_no_leave_sweeps_beside_a_quiet_sweep_leaves_nothing_behind() {
+    model(3, || {
+        let w = World::new(2);
+        let (rs, ws) = (w.claim(), w.claim());
+        let r = w.clone();
+        let reader = loom::thread::spawn(move || r.handle_read(rs));
+        w.publish_form(ws);
         w.quiet();
         reader.join().unwrap();
         w.settled(1);

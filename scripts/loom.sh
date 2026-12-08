@@ -82,6 +82,7 @@ db::loom_models::a_stripe_hold_excludes_another
 db::loom_models::a_retirement_beside_a_thread_going_quiet_leaves_nothing_behind
 db::loom_models::a_handles_read_ending_beside_a_quiet_sweep_leaves_nothing_behind
 db::loom_models::a_snapshots_release_beside_a_quiet_sweep_leaves_nothing_behind
+db::loom_models::a_retirement_no_leave_sweeps_beside_a_quiet_sweep_leaves_nothing_behind
 "
 
 # run DIR TARGET LOG [FILTER...]: the models of DIR, the log to LOG; the
@@ -191,6 +192,19 @@ fn asleep_seen(flag: &crate::sync::AtomicBool) -> bool {
 fn asleep_seen(flag: &crate::sync::AtomicBool) -> bool {
     let _ = flag.load(AtomicOrdering::SeqCst);
     false
+}
+EOF
+
+red bumped src/db.rs db::loom_models::a_retirement_no_leave_sweeps_beside_a_quiet_sweep_leaves_nothing_behind \
+  "a retired state left behind past every pin" <<'EOF'
+fn retire_bumped<T>(readers: &Readers, list: &RetireList<T>, item: T) {
+    let tag = readers.bump();
+    list.push(tag, item);
+}
+=>
+fn retire_bumped<T>(readers: &Readers, list: &RetireList<T>, item: T) {
+    let tag = readers.epoch.load(AtomicOrdering::SeqCst) + 1;
+    list.push(tag, item);
 }
 EOF
 

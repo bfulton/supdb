@@ -17272,6 +17272,28 @@ const fn grown_len(k: usize) -> usize {
     READER_SLOTS << k
 }
 
+#[cfg(test)]
+mod grown_tests {
+    use super::*;
+
+    /// A table reached at a slot two chunks past the first array walks to
+    /// that slot: its walk ends at the first chunk not made, so the reach
+    /// makes the chunks before the slot's as well as its own.
+    #[test]
+    fn a_reach_past_the_first_chunk_is_inside_the_walk() {
+        let g: Grown<u8> = Grown::new(|| 0);
+        let i = TABLE_FIXED + READER_SLOTS * 3;
+        assert_eq!(grown_at(i), (2, 0), "premise: the first slot of chunk 2");
+        g.reach(i);
+        assert_eq!(
+            g.iter().count(),
+            TABLE_FIXED + grown_len(0) + grown_len(1) + grown_len(2),
+            "the walk reaches the slot's chunk"
+        );
+        assert!(g.get(i).is_some(), "the slot is the table's");
+    }
+}
+
 /// The chunk an index past the first array lies in, and its place there:
 /// chunk `k` starts `READER_SLOTS * (2^k - 1)` past the array.
 #[inline(always)]
@@ -17326,12 +17348,17 @@ impl<T> Grown<T> {
         unsafe { std::slice::from_raw_parts(p, grown_len(k)) }
     }
 
-    /// The chunk that holds index `i` made, where `i` is past the array:
-    /// what a table indexed beside the slots does for a slot the reader
-    /// table has just handed out.
+    /// The chunk that holds index `i` made, where `i` is past the array,
+    /// and every chunk before it: what a table indexed beside the slots
+    /// does for a slot the reader table has just handed out. Every chunk
+    /// to `i`'s, since a walk of the table (`iter`) ends at the first
+    /// chunk not made, and a slot handed out past a chunk this table was
+    /// never asked to reach would be past the walk's end.
     fn reach(&self, i: usize) {
         if i >= TABLE_FIXED {
-            self.chunk_made(grown_at(i).0);
+            for k in 0..=grown_at(i).0 {
+                self.chunk_made(k);
+            }
         }
     }
 
@@ -17375,10 +17402,15 @@ impl<T> Grown<T> {
         &self.fixed[..]
     }
 
-    /// Whether any chunk past the first array was made: one load.
+    /// Whether any chunk past the first array was made: one load,
+    /// sequentially consistent, as the chunk's publish is (`chunk_made`):
+    /// a sweep reads it after its bump, and a pin in a chunk made before
+    /// the bump is one that walk has to see. An acquire after the bump's
+    /// read-modify-write is not ordered by it in the language model;
+    /// on x86-64 and ARMv8 the two compile alike.
     #[inline(always)]
     fn grew(&self) -> bool {
-        !self.more[0].load(AtomicOrdering::Acquire).is_null()
+        !self.more[0].load(AtomicOrdering::SeqCst).is_null()
     }
 
     /// Every element, in index order: the array, then each chunk made.
@@ -33089,8 +33121,7 @@ impl Reader {
         // handle's operations unpin and sweep nothing, and the segment
         // work, gone quiet with only snapshots' pins holding what waits,
         // sleeps on this (`sweep_quiet_lists`).
-        let lists: [&dyn QuietList; 2] = [&self.shared.retired, &self.shared.retired_z];
-        release_and_sweep(&self.shared.readers, self.own(), &lists);
+        release_and_sweep(&self.shared.readers, self.own(), &self.shared.quiet_lists());
         // After the unpin: the slot's pin says it all again.
         if snap {
             self.shared.readers.page_set_at(self.own(), 0);
@@ -38077,17 +38108,22 @@ impl Reader {
             ) {
                 Ok(_) => {
                     if !cur.is_null() {
-                        let epoch = self.shared.readers.epoch.load(AtomicOrdering::SeqCst);
-                        self.shared.retired_snaps.push(epoch + 1, RetiredSnap(cur));
-                        self.shared.owe();
-                        // The epoch moved past the retirement, so a
+                        // The epoch moved past the retirement before its
+                        // push, as every retirement's (`retire_in`), so a
                         // handle that pins from here on is not one that
-                        // could hold the replaced snapshot, and the
-                        // sweep can free it once the ones before leave.
-                        // Left to the writer's own bumps, the keeper's
-                        // versions between two seals were freed by none
-                        // of them and held every run they had copied.
-                        self.shared.readers.bump();
+                        // could hold the replaced snapshot, the sweep can
+                        // free it once the ones before leave, and a quiet
+                        // sweep the push wakes counts a pin that holds it
+                        // (`Readers::read_in_flight`). Left to the writer's
+                        // own bumps, the keeper's versions between two seals
+                        // were freed by none of them and held every run
+                        // they had copied.
+                        retire_bumped(
+                            &self.shared.readers,
+                            &self.shared.retired_snaps,
+                            RetiredSnap(cur),
+                        );
+                        self.shared.owe();
                         self.sweep_retired_snaps();
                     }
                     return true;
@@ -38672,10 +38708,17 @@ impl Reader {
             // count its bytes out, and freed past every pinned reader.
             let old_bytes = unsafe { &*old }.bytes;
             st.forms_bytes.fetch_sub(old_bytes, AtomicOrdering::Relaxed);
-            // A reader pinned at this epoch may have loaded it before the
-            // swap; one pinned after cannot.
-            let epoch = self.shared.readers.epoch.load(AtomicOrdering::SeqCst);
-            self.shared.retired_forms.push(epoch + 1, RetiredForm(old));
+            // A reader pinned before the bump may have loaded it before
+            // the swap; one pinned after cannot. Bumped before the push,
+            // as every retirement is (`retire_in`): a quiet sweep counts a
+            // pin as holding what waits by its being below the epoch the
+            // sweep began at (`Readers::read_in_flight`), which a push at
+            // the epoch past the current one, before its bump, is not.
+            retire_bumped(
+                &self.shared.readers,
+                &self.shared.retired_forms,
+                RetiredForm(old),
+            );
             self.shared.owe();
         }
     }
@@ -61569,6 +61612,19 @@ fn retire_state(shared: &Shared, old: *mut State) {
 }
 
 impl Shared {
+    /// Every retire list, as the quiet sweep sleeps on them and a
+    /// snapshot's release sweeps them: one list of lists, so that the
+    /// release sweeps whatever the sleep slept on.
+    fn quiet_lists(&self) -> [&dyn QuietList; 5] {
+        [
+            &self.retired,
+            &self.retired_z,
+            &self.retired_forms,
+            &self.retired_snaps,
+            &self.retired_heads,
+        ]
+    }
+
     /// A retirement's end, after its push and its sweep: where the segment
     /// work has gone quiet (`Maint::fall_asleep`), it is woken to turn once
     /// and go quiet again through `sweep_quiet`, since a reader whose pin
@@ -61592,16 +61648,9 @@ impl Shared {
     /// `seam` where the segment work calls it, whose sweep a test may hold
     /// (`Reader::hold_quiet_sweep`).
     fn sweep_quiet(&self, seam: bool) -> QuietEnd {
-        let lists: [&dyn QuietList; 5] = [
-            &self.retired,
-            &self.retired_z,
-            &self.retired_forms,
-            &self.retired_snaps,
-            &self.retired_heads,
-        ];
         let end = sweep_quiet_lists(
             &self.readers,
-            &lists,
+            &self.quiet_lists(),
             |slot| self.write_counts[slot].1.load(AtomicOrdering::SeqCst),
             || {
                 if seam {
@@ -61719,6 +61768,19 @@ fn raise_asleep(flag: &crate::sync::AtomicBool) {
 #[inline]
 fn asleep_seen(flag: &crate::sync::AtomicBool) -> bool {
     flag.load(AtomicOrdering::SeqCst)
+}
+
+/// `item`, which its caller has just replaced in what readers follow,
+/// retired at an epoch the bump makes before the push, with no sweep of its
+/// own: a list its keeper or the quiet sweep sweeps (the forms, the
+/// snapshots). Bumped first, as `retire_in` is, since a quiet sweep counts
+/// a pin as holding what waits by its being below the epoch the sweep began
+/// at (`Readers::read_in_flight`): an item pushed at the epoch past the
+/// current one before its bump is held by a pin at the current one, which
+/// that count passes over, and the thread slept on it.
+fn retire_bumped<T>(readers: &Readers, list: &RetireList<T>, item: T) {
+    let tag = readers.bump();
+    list.push(tag, item);
 }
 
 /// `item`, which its caller has just replaced in what readers follow,
@@ -75403,8 +75465,8 @@ mod sweep_gate {
                 bytes: 0,
                 at: 0,
             }));
-            let epoch = db.shared.readers.epoch.load(AtomicOrdering::SeqCst);
-            db.shared.retired_forms.push(epoch + 1, RetiredForm(form));
+            let tag = db.shared.readers.bump();
+            db.shared.retired_forms.push(tag, RetiredForm(form));
         };
 
         // The holder's operation ends, and sweeps it.
