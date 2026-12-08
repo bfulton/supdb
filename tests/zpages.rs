@@ -7684,6 +7684,55 @@ fn a_build_in_one_file_syncs_the_data_file_before_its_raw_pages_are_dropped() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// The builds a settle gives in a store kept in one file, on the writer's
+/// thread where the segment work has none of its own (`Db::zpages_settle`),
+/// sync the data file once their files are named where the raw pages are
+/// dropped behind the form, and otherwise ride its next sync and issue none
+/// (`Options::z_build_syncs`): a settle's build keeps its output.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_settles_builds_in_one_file_sync_where_the_raw_pages_are_dropped() {
+    for drop_raw in [true, false] {
+        let what = format!("raw dropped {drop_raw}");
+        let dir = scratch(&format!("settle-one-sync-{drop_raw}"));
+        let mut db = Db::create(
+            &dir,
+            forced(|o| {
+                o.one_file = true;
+                o.partition_bytes = Some(160 << 10);
+                o.zpages_drop_raw = drop_raw;
+                // The settle's own builds: nothing built at a landing.
+                o.upkeep = supdb::Upkeep::Inline;
+                o.publish_in_background = false;
+                o.zpages_eager = false;
+            }),
+        )
+        .unwrap();
+        let model = ordered_load(&mut db, 6000, 0x5E77);
+        db.settle().unwrap();
+        assert_eq!(
+            db.zpage_counts().builds,
+            0,
+            "{what}: premise: nothing built before the settle"
+        );
+        db.zpages_settle().unwrap();
+        let c = db.zpage_counts();
+        assert!(
+            c.builds >= 3 && c.form_files == c.partitions,
+            "{what}: premise: a file beside every partition: {c:?}"
+        );
+        assert_eq!(
+            c.build_synced,
+            if drop_raw { c.builds } else { 0 },
+            "{what}: {c:?}"
+        );
+        let keys: Vec<Vec<u8>> = model.keys().step_by(53).cloned().collect();
+        check(&db, &model, &keys, &what);
+        db.close().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
 /// A served partition's ordered index is dropped from the page cache a
 /// second time, a second after its drop (`Options::zpages_drop_again`): the
 /// index is written unsynced, so a page of it still dirty at the first drop
@@ -9971,6 +10020,13 @@ fn a_merges_outputs_have_their_form_files_when_it_lands() {
                 c.finish_builds >= c.partitions && c.finish_live == 0 && c.build_starts == 0,
                 "{what}: every output built at its finish: {c:?}"
             );
+            // Each synced by its build: before its name, or where the files
+            // ride the data file's sync once named, the raw pages dropped
+            // behind the form (`Options::z_build_syncs`).
+            assert_eq!(
+                c.build_synced, c.builds,
+                "{what}: every build's file synced: {c:?}"
+            );
             assert!(
                 form_files(&dir).len() as u64 >= c.partitions,
                 "{what}: a file beside every partition: {:?}",
@@ -10815,9 +10871,18 @@ fn a_settle_waits_for_the_form_files_the_store_asked_for() {
 #[cfg(target_os = "linux")]
 #[test]
 fn form_files_are_synced_by_their_build() {
-    {
-        let what = "build sync true".to_string();
-        let (dir, db, model, inject, raw) = land_store_with("auto-land-sync-true", 50, |_| {});
+    // As the store is kept, and in one file with the raw pages kept behind
+    // the form: a build ahead drops its output, which syncs its file
+    // whatever the raw pages' drop (`Options::z_build_syncs`).
+    for (name, kept) in [("true", false), ("one-kept", true)] {
+        let what = format!("build sync {name}");
+        let (dir, db, model, inject, raw) =
+            land_store_with(&format!("auto-land-sync-{name}"), 50, |o| {
+                if kept {
+                    o.one_file = true;
+                    o.zpages_drop_raw = false;
+                }
+            });
         inject.set_budget(raw * 3 / 2);
         assert!(
             tick_until(&db, 200, |c| c.prebuilt >= c.partitions),
@@ -10825,6 +10890,7 @@ fn form_files_are_synced_by_their_build() {
             db.zpage_counts()
         );
         let c = db.zpage_counts();
+        assert!(c.builds >= 1, "{what}: premise: built: {c:?}");
         assert_eq!(c.build_synced, c.builds, "{what}: {c:?}");
         assert_eq!(
             form_files(&dir).len() as u64,
