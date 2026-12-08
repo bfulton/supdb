@@ -418,7 +418,7 @@ fn a_cold_stores_piece_checks_ask_for_their_pieces() {
     // never a whole batch at once: a read issued while the verify runs
     // queues behind one run's span at most.
     assert!(
-        asks * 16 >= verified,
+        asks * 4 >= verified,
         "{verified} pieces verified in {asks} asks: the verify asked ahead of what it touched"
     );
     reads_whole_n(&db, n as usize);

@@ -28873,11 +28873,13 @@ const KEY_CHECK_STEP: std::time::Duration = std::time::Duration::from_millis(20)
 const KEY_CHECK_BATCH: usize = 256;
 
 /// The pieces of one kernel ask of `Maint::key_check_step`'s, made just
-/// before the verify touches them (`Blob::verify_key_pieces`): 128 KiB at
-/// 16 KiB a piece, the kernel's readahead window by default, so that a
-/// read issued while the verify runs queues behind no more than a fault's
-/// own readahead would put ahead of it.
-const KEY_CHECK_ASK: usize = 8;
+/// before the verify touches them (`Blob::verify_key_pieces`): 32 KiB at
+/// 16 KiB a piece, so that a read issued while the verify runs queues
+/// behind one device read of the verify's at most: the largest run at
+/// which a reader beside the verify was measured to read as one beside
+/// none, the verify still reading the section faster than the faults of
+/// a walk under the kernel's own readahead did.
+const KEY_CHECK_ASK: usize = 2;
 
 /// `Reader::looks`: a handle whose fills look for no ask; the upkeep
 /// thread's understudy; the writer's own handle in a store under a
