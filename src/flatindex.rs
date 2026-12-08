@@ -3077,7 +3077,7 @@ impl FlatIndex {
         true
     }
 
-    fn search<'a, S: Sect<'a>>(&self, sec: S, key: &[u8], mut lo: usize, mut hi: usize) -> usize {
+    fn search<'a, S: Sect<'a>>(&self, sec: S, key: &[u8], lo: usize, hi: usize) -> usize {
         // The two regions once, before the loop, and `key_at`'s body over
         // them in it: resolved at every probe, the section's base was one
         // more value the loop kept across each compare's call. A region
@@ -3091,21 +3091,32 @@ impl FlatIndex {
         ) else {
             return lo;
         };
-        while lo < hi {
-            let mid = lo + (hi - lo) / 2;
-            let at = if mid < self.nkeys {
-                dir.u32_at(mid * 4).and_then(|off| recs.key(off as usize))
+        // Every caller's window ends at or before the last key (`seek_with`,
+        // `fence_window`), so a probe never asks past it; `u32_at` and `key`
+        // bound each probe to the section all the same.
+        debug_assert!(lo <= hi && hi <= self.nkeys, "a search past the keys");
+        // The window as where it starts and how many keys it holds: the
+        // fewer values the loop keeps across each compare's call, the fewer
+        // it reloads after it.
+        let mut base = lo;
+        let mut len = hi - lo;
+        while len > 0 {
+            let half = len / 2;
+            let mid = base + half;
+            // A record that will not decode sorts as "not less", which
+            // keeps the search terminating on damaged input.
+            let less = dir
+                .u32_at(mid * 4)
+                .and_then(|off| recs.key(off as usize))
+                .is_some_and(|k| k < key);
+            if less {
+                base = mid + 1;
+                len -= half + 1;
             } else {
-                None
-            };
-            match at.map(|k| k.cmp(key)) {
-                Some(std::cmp::Ordering::Less) => lo = mid + 1,
-                // A record that will not decode sorts as "not less", which
-                // keeps the search terminating on damaged input.
-                _ => hi = mid,
+                len = half;
             }
         }
-        lo
+        base
     }
 }
 
@@ -3687,6 +3698,40 @@ mod tests {
         }
         assert_eq!(ix.seek_with(&sec[..], b"\x00", true), 0);
         assert_eq!(ix.seek_with(&sec[..], b"\xff", true), all.len());
+    }
+
+    /// The search's window ends at or before the last key for every index
+    /// the parse takes (its fence count is the keys over the stride, so the
+    /// last window starts inside them and `fence_window` clamps its end):
+    /// a seek of every key, and of keys between and past them, over key
+    /// counts that are and are not a multiple of the stride, each in the
+    /// checked profile, where a window past the keys is refused.
+    #[test]
+    fn every_seek_searches_inside_the_keys() {
+        for n in [1usize, 2, 3, 15, 16, 17, 63, 64, 65, 255, 257, 500, 999, 1025] {
+            let all = corpus(n);
+            let sec = padded(encode(&refs(&all), 1, None, h, 0, false).unwrap());
+            let ix = FlatIndex::parse(&sec).unwrap();
+            for (i, (k, _)) in all.iter().enumerate() {
+                assert_eq!(ix.seek_with(&sec[..], k, true), i, "{n} keys, key {i}");
+                let mut past = k.clone();
+                past.push(0);
+                assert_eq!(ix.seek_with(&sec[..], &past, true), i + 1, "{n} keys, past key {i}");
+            }
+            assert_eq!(ix.seek_with(&sec[..], b"\xff", true), n, "{n} keys, past the last");
+        }
+    }
+
+    /// A window past the keys is a caller's mistake the checked profile
+    /// refuses, never a read past the directory's keys.
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "a search past the keys")]
+    fn a_search_past_the_keys_is_refused() {
+        let all = corpus(100);
+        let sec = padded(encode(&refs(&all), 1, None, h, 0, false).unwrap());
+        let ix = FlatIndex::parse(&sec).unwrap();
+        let _ = ix.search(&sec[..], b"\xff", 0, ix.len() + 1);
     }
 
     /// The reason this module exists rather than a struct with a `decode`:
