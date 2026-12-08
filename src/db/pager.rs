@@ -1261,6 +1261,9 @@ impl Back {
     /// (`crypt::encrypt_for`): its header checked as an open of an envelope
     /// checks it, and nothing decrypted.
     pub(crate) fn open(path: &std::path::Path, aead: Box<DynAead>, context: &[u8]) -> Result<Back> {
+        // The door's question of a store's thread (`vault::door`): this
+        // open reaches the kernel past the vault's own.
+        super::vault::door("opens an envelope");
         let file = File::open(path)?;
         // SAFETY: the contract `MmapBytes::open` takes: an envelope is
         // written once, before the store names it, and not again.
@@ -1464,6 +1467,7 @@ fn trace_back(label: &str, back: &Back) {
 /// elsewhere, where no store under a cipher is made (`memfile`).
 #[cfg(target_os = "linux")]
 fn drop_cached(path: &std::path::Path, from: usize, len: usize) {
+    super::vault::door("opens an envelope");
     if let Ok(f) = File::open(path) {
         use std::os::fd::AsRawFd;
         // SAFETY: an advice over a descriptor this call holds.

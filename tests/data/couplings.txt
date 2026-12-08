@@ -130,6 +130,9 @@ src/db.rs	Hold::<item>	pager	code	1	R4	impl MergeRest for &pager::Hold
 src/db.rs	Hold::open_input	vault::stream	code	1	stays	the hold opens a merge's input beside the store's cache where the merge asks it to (MergeRest::open_input, Options::merge_streams_inputs): a plain store's NoRest maps it
 src/db.rs	Maint::answer	unlent/unlend	code	1	S1	a wait under no pin: pin::idle (R6)
 src/db.rs	Maint::promotion_names	vault::one_name	code	1	stays	a promotion asks whether a segment's new name and its old one are one name in the directory, two past what a directory takes whose short forms collide, before it links anything
+src/db.rs	LifeJob::on_thread	vault::Counted	code	1	stays	a counted thread's count is held on the thread with the door's guard beside it, the type the door hands back for it
+src/db.rs	LifeJob::on_thread	vault::counted	code	1	stays	a thread a crash waits for says so to the door at its start, which asks every thread of the store's at a file for it
+src/db.rs	WriterHelper::spawn	vault::counted	code	1	stays	the writer's helper says what covers it: its writer's finish joins it, on a thread a crash waits for
 src/db.rs	Maint::join_merge	unlent/unlend	code	1	S1	a wait under no pin: pin::idle (R6)
 src/db.rs	Maint::land_front	unlent/unlend	code	1	S1	a wait under no pin: pin::idle (R6)
 src/db.rs	Maint::merge_window	cipher	code	1	stays	the window a merge asks ahead of its inputs, the plain store's option or the cipher's (merge_read_ahead_cipher), chosen once a merge by whether the store has a cache

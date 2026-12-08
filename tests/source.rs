@@ -4935,6 +4935,14 @@ const CI_NOT_RUN: &[(&str, &str)] = &[
         "pair",
         "two builds of the suite alternated for hours, and a verdict a hosted runner's moving speed may leave unresolved: run by hand, pair.yml",
     ),
+    (
+        "cover",
+        "its rows of kind race are branches only some schedules reach, so a run is red on a tree nothing changed until each is held by a seam: by hand, cover.yml",
+    ),
+    (
+        "fuzz",
+        "hours of seeds past the gate's, a finding about the engine and not about a change: on a schedule and by hand, fuzz.yml",
+    ),
 ];
 
 /// The groups scripts/check.sh's loop knows, by its case's labels (`a)` or
@@ -5380,6 +5388,14 @@ const CI_OTHER: &[(&str, &str)] = &[
     (
         ".github/workflows/pair.yml",
         "the suite at a head paired against the suite at a base for a tenth, by hand: hours of alternated builds, a verdict a person reads",
+    ),
+    (
+        ".github/workflows/cover.yml",
+        "the engine's lines no test reaches held to their list, by hand: red on an unchanged tree where a run meets a branch a schedule reaches, until the list's race rows are closed",
+    ),
+    (
+        ".github/workflows/fuzz.yml",
+        "the fuzz past the gate's seeds for hours under each set of its switches, weekly and by hand: a failing seed is a finding about the engine, banked as an artifact",
     ),
     (
         ".github/workflows/ooc-hosted.yml",

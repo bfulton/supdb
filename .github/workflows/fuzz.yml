@@ -1,0 +1,97 @@
+name: fuzz
+
+# The differential fuzz past the gate's seeds, for hours, a job for each set
+# of its switches (scripts/check.sh fuzz: scripts/fuzz.sh, which defines the
+# sets and is asked for them here, so that no list of them is kept twice).
+# Weekly and by hand. The gate's groups run seeds 0..24 of each set on every
+# change; this is where the seeds after them are run at all.
+#
+# A run starts at its run number times a million unless a person names the
+# first seed, so successive runs cover new seeds and a run's seeds are named
+# by its number; each job's log and summary say which it covered. A range
+# that fails is banked in the job's artifact with what runs it again -- the
+# commit, the switches, the seeds, the log and the stores it left -- and the
+# job is red. A switch's green is the fuzz's own count that the switch's
+# mechanism fired, asserted by the range (tests/fuzz.rs).
+#
+# A failure is a finding about the engine, not about a change: nothing here
+# gates a pull request.
+
+on:
+  workflow_dispatch:
+    inputs:
+      minutes:
+        description: 'Minutes of ranges a set (no range starts after them)'
+        required: false
+        default: '180'
+      from:
+        description: 'The first seed (empty: the run number times a million)'
+        required: false
+        default: ''
+  schedule:
+    - cron: '43 2 * * 6'
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  sets:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      sets: ${{ steps.sets.outputs.sets }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: The sets scripts/fuzz.sh defines
+        id: sets
+        run: |
+          sets=$(sh scripts/fuzz.sh sets | jq -R . | jq -sc .)
+          [ "$sets" != "[]" ]
+          echo "sets=$sets" >> "$GITHUB_OUTPUT"
+
+  fuzz:
+    needs: sets
+    strategy:
+      fail-fast: false
+      matrix:
+        set: ${{ fromJSON(needs.sets.outputs.sets) }}
+    runs-on: ubuntu-24.04
+    # The minutes of ranges, a last range of an hour at most, and the build.
+    timeout-minutes: 300
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # The toolchain rust-toolchain.toml names, the one the local gate runs
+      # under; no workflow names a version or a channel of its own.
+      - name: The pinned toolchain
+        run: sh scripts/toolchain.sh
+      - name: The fuzz, range after range
+        env:
+          FUZZ_SET: ${{ matrix.set }}
+          FUZZ_MINUTES: ${{ inputs.minutes || '180' }}
+          FUZZ_FROM: ${{ inputs.from }}
+          FUZZ_RUN: ${{ github.run_number }}
+        run: sh scripts/check.sh fuzz
+      - name: The seeds covered
+        if: always()
+        env:
+          FUZZ_SET: ${{ matrix.set }}
+        run: |
+          {
+            echo "### fuzz $FUZZ_SET"
+            echo '```'
+            cat "target/fuzz/$FUZZ_SET/covered.txt" 2>/dev/null || echo "no range ran"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: fuzz-${{ matrix.set }}
+          path: target/fuzz/
+          if-no-files-found: error
