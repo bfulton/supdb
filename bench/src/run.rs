@@ -7388,6 +7388,7 @@ const COLD_SEED: u64 = 0xC01D;
 /// What the cold reads measured: the timed gets and their seconds, the
 /// round and the rounds, the mean prices of a get cold and in the
 /// unchurned rounds beside them, and the rounds the cold one was slower.
+#[derive(Debug)]
 pub struct ColdReads {
     pub reads: u64,
     pub secs: f64,
