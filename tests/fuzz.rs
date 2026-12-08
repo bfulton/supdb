@@ -1119,20 +1119,22 @@ fn key_pool(rng: &mut Rng, n: usize) -> Vec<Vec<u8>> {
                 }
             }
             7 => format!("user{:08}", rng.below(100_000_000)).into_bytes(),
-            // Keys that agree for sixteen bytes, seventeen, sixty-four and
-            // three hundred, and part in a short tail over the bytes at
-            // the ends: a key that is the prefix alone, one that is a
-            // prefix of the next, and tails that differ only in length
-            // among them, so that a partition's fence is longer than a
-            // word and a key ties with it there.
+            // Keys that agree for sixteen bytes, seventeen, sixty-four,
+            // three hundred and eleven hundred -- past the 1,024 bytes a
+            // fence was once held to -- and part in a short tail over the
+            // bytes at the ends: a key that is the prefix alone, one that
+            // is a prefix of the next, and tails that differ only in
+            // length among them, so that a partition's fence is longer
+            // than a word and a key ties with it there.
             8 => {
-                let mut v = match rng.below(4) {
+                let mut v = match rng.below(5) {
                     0 => b"sixteen bytes../".to_vec(),
                     1 => b"seventeen bytes./".to_vec(),
                     2 => {
                         b"https://example.com/a/path/of/sixty-four/bytes/shared/by/all/of/".to_vec()
                     }
-                    _ => b"tenant-00000042/".repeat(19)[..300].to_vec(),
+                    3 => b"tenant-00000042/".repeat(19)[..300].to_vec(),
+                    _ => b"tenant-00000042/".repeat(69)[..1100].to_vec(),
                 };
                 let l = rng.below(9);
                 v.extend((0..l).map(|_| [0u8, 1, b'a', 0xfe, 0xff][rng.below(5)]));

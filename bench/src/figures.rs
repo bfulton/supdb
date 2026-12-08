@@ -905,6 +905,7 @@ mod tests {
                 resumptions: vec![],
                 keys: Default::default(),
                 build: String::new(),
+                left_out: Vec::new(),
                 measurements: vec![m("supdb", 2.0e6), m("lmdb", 1.0e6)],
             }
         };
@@ -1021,6 +1022,7 @@ mod tests {
                 resumptions: vec![],
                 keys: Default::default(),
                 build: String::new(),
+                left_out: Vec::new(),
                 measurements,
             }
         };

@@ -77,9 +77,13 @@
 #      the head's on both sides, so a probe that changes is no cost.
 #   Q. the job's shared-table probes, the read and the update at the
 #      suite's shape, over a scratch copy whose sequence-lock copy
-#      (`copy_bytewise`) begins with the load and the branch of B, against
-#      HEAD: exit 1, `cost: RED`, the gain reported in the read's function
-#      and in the update's, which the copy is inlined into.
+#      (`copy_bytewise`) begins with the load and the branch of B three
+#      times over, against HEAD: exit 1, `cost: RED`, the gain reported in
+#      the read's function and in the update's, which the copy is inlined
+#      into. Three times, since the read's function carries a bound of its
+#      own in the shared read (scripts/cost-hot.txt, 5.1 an operation, a
+#      price of keyed hashes), which one load and branch, 3 an operation,
+#      stays under: a gain the bound lets through is not this step's.
 #   R. the probes' link: a program built here, padded with thread-local
 #      data until lld lays its data segment on the page where its RELRO
 #      segment ends, which valgrind reads no symbols of with RELRO and whose
@@ -562,14 +566,21 @@ rm -rf "$R/h"
 
 step_Q() {
 same_as_head Q
-# Q. A load and a branch at the top of the sequence lock's copy, which the
-# shared table's read and its overwrite in place both make.
+# Q. A load and a branch, three times, at the top of the sequence lock's
+# copy, which the shared table's read and its overwrite in place both make:
+# past the bound the read's function carries in the shared read.
 copy "$R/h"
 edit "$R/h/src/db.rs" \
     '    unsafe {
         if len > 64 {
             asm!(' \
     '    unsafe {
+        if std::hint::black_box(len) == usize::MAX {
+            std::hint::black_box(());
+        }
+        if std::hint::black_box(len) == usize::MAX {
+            std::hint::black_box(());
+        }
         if std::hint::black_box(len) == usize::MAX {
             std::hint::black_box(());
         }

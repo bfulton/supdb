@@ -485,24 +485,139 @@ pub fn crc32c_from(seed: u32, data: &[u8]) -> u32 {
     !crc
 }
 
-/// A plain version-3 manifest's covered sequence and names as the
-/// version-2 manifest of `seq` a writer before the pending flags would have
-/// written: the 25-byte header (magic, sequence, body length, CRC over the
-/// sequence and the body), then the covered sequence, a count, and per name
-/// a u16 length and the bytes.
-pub fn manifest_v2_of(v3: &[u8], seq: u64) -> Vec<u8> {
-    assert_eq!(&v3[..9], b"SUPDBMAN\x03", "a plain version-3 manifest");
-    let body3 = &v3[25..];
-    let n = u32::from_le_bytes(body3[8..12].try_into().unwrap()) as usize;
-    let mut body = Vec::new();
-    body.extend_from_slice(&body3[..8]);
-    body.extend_from_slice(&(n as u32).to_le_bytes());
-    let mut p = 12;
+/// A plain manifest slot as a test reads it: its version (2, 3 or 4),
+/// publish sequence, covered sequence, its names with their pending flags,
+/// and the body's bytes behind the names (the format word and what follows
+/// it), as they are.
+pub struct PlainSlot {
+    pub version: u8,
+    pub seq: u64,
+    pub covered: u64,
+    pub names: Vec<(String, bool)>,
+    pub tail: Vec<u8>,
+}
+
+/// `bytes` as a plain slot of version 2, 3 or 4, read as far as its body
+/// holds; `None` for anything else -- an empty slot, a sealed one, a body
+/// cut short, which a slot read while the engine writes it may be. The
+/// header: an eight-byte magic, the version byte, the sequence, the
+/// body's length and its CRC; the body: the covered sequence, a count, and
+/// the names -- in version 2 a u16 length and the bytes, in version 3 a
+/// flag byte after those, and in version 4 a kind byte (the pending flag
+/// its high bit) and either a u32 length and the bytes (kind 0) or a
+/// partition's or a piece's fields (kinds 1 and 2): id, sequence and its
+/// fences, each the u16 bytes it shares with the fence before, a u32 count
+/// and the rest, the upper fence behind a byte that says whether it is
+/// there.
+pub fn plain_slot(bytes: &[u8]) -> Option<PlainSlot> {
+    if bytes.len() < 25 || &bytes[..8] != b"SUPDBMAN" || !matches!(bytes[8], 2..=4) {
+        return None;
+    }
+    let version = bytes[8];
+    let seq = u64::from_le_bytes(bytes[9..17].try_into().unwrap());
+    let len = u32::from_le_bytes(bytes[17..21].try_into().unwrap()) as usize;
+    let body = bytes.get(25..25 + len)?;
+    let covered = u64::from_le_bytes(body.get(..8)?.try_into().unwrap());
+    let n = u32::from_le_bytes(body.get(8..12)?.try_into().unwrap()) as usize;
+    let mut p = 12usize;
+    let mut take = |k: usize| -> Option<&[u8]> {
+        let b = body.get(p..p + k)?;
+        p += k;
+        Some(b)
+    };
+    let hex = |b: &[u8]| b.iter().map(|x| format!("{x:02x}")).collect::<String>();
+    let mut names = Vec::new();
+    let mut prev: Vec<u8> = Vec::new();
     for _ in 0..n {
-        let l = u16::from_le_bytes(body3[p..p + 2].try_into().unwrap()) as usize;
-        body.extend_from_slice(&body3[p..p + 2 + l]);
-        // The version-3 flag byte after the name has no version-2 place.
-        p += 2 + l + 1;
+        if version < 4 {
+            let l = u16::from_le_bytes(take(2)?.try_into().unwrap()) as usize;
+            let name = String::from_utf8(take(l)?.to_vec()).ok()?;
+            let pending = version == 3 && take(1)?[0] & 1 != 0;
+            names.push((name, pending));
+            continue;
+        }
+        let k = take(1)?[0];
+        let name = match k & 0x7f {
+            0 => {
+                let l = u32::from_le_bytes(take(4)?.try_into().unwrap()) as usize;
+                String::from_utf8(take(l)?.to_vec()).ok()?
+            }
+            kind @ (1 | 2) => {
+                let id = u64::from_le_bytes(take(8)?.try_into().unwrap());
+                let fseq = u64::from_le_bytes(take(8)?.try_into().unwrap());
+                let mut fence =
+                    |take: &mut dyn FnMut(usize) -> Option<Vec<u8>>| -> Option<Vec<u8>> {
+                        let shared = u16::from_le_bytes(take(2)?.try_into().unwrap()) as usize;
+                        let rest = u32::from_le_bytes(take(4)?.try_into().unwrap()) as usize;
+                        let mut f = prev.get(..shared)?.to_vec();
+                        f.extend_from_slice(&take(rest)?);
+                        prev.clone_from(&f);
+                        Some(f)
+                    };
+                let mut owned = |k: usize| take(k).map(<[u8]>::to_vec);
+                let lo = fence(&mut owned)?;
+                let hi = match owned(1)?[0] {
+                    0 => None,
+                    1 => Some(fence(&mut owned)?),
+                    _ => return None,
+                };
+                let head = if kind == 2 { "pcs" } else { "par" };
+                format!(
+                    "{head}-{id:08}-{fseq:016}-{}-{}.sup",
+                    hex(&lo),
+                    hi.as_deref().map(hex).unwrap_or_default()
+                )
+            }
+            _ => return None,
+        };
+        names.push((name, k & 0x80 != 0));
+    }
+    let tail = body[p..].to_vec();
+    Some(PlainSlot {
+        version,
+        seq,
+        covered,
+        names,
+        tail,
+    })
+}
+
+/// A plain slot's bytes: `slot` in a version-4 body, each name written
+/// whole (kind 0), which a release reads as it reads any, under `slot`'s
+/// sequence and a checksum made again.
+pub fn plain_slot_bytes(slot: &PlainSlot) -> Vec<u8> {
+    let mut body = Vec::new();
+    body.extend_from_slice(&slot.covered.to_le_bytes());
+    body.extend_from_slice(&(slot.names.len() as u32).to_le_bytes());
+    for (name, pending) in &slot.names {
+        body.push(if *pending { 0x80 } else { 0 });
+        body.extend_from_slice(&(name.len() as u32).to_le_bytes());
+        body.extend_from_slice(name.as_bytes());
+    }
+    body.extend_from_slice(&slot.tail);
+    let crc = crc32c_from(crc32c_from(0, &slot.seq.to_le_bytes()), &body);
+    let mut out = b"SUPDBMAN\x04".to_vec();
+    out.extend_from_slice(&slot.seq.to_le_bytes());
+    out.extend_from_slice(&(body.len() as u32).to_le_bytes());
+    out.extend_from_slice(&crc.to_le_bytes());
+    out.extend_from_slice(&body);
+    out
+}
+
+/// A plain manifest's covered sequence and names as the version-2
+/// manifest of `seq` a writer before the pending flags would have written:
+/// the 25-byte header (magic, sequence, body length, CRC over the sequence
+/// and the body), then the covered sequence, a count, and per name a u16
+/// length and the bytes.
+pub fn manifest_v2_of(slot: &[u8], seq: u64) -> Vec<u8> {
+    let read = plain_slot(slot).expect("a plain manifest");
+    let mut body = Vec::new();
+    body.extend_from_slice(&read.covered.to_le_bytes());
+    body.extend_from_slice(&(read.names.len() as u32).to_le_bytes());
+    // The pending flag has no version-2 place.
+    for (name, _) in &read.names {
+        body.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        body.extend_from_slice(name.as_bytes());
     }
     let crc = crc32c_from(crc32c_from(0, &seq.to_le_bytes()), &body);
     let mut v2 = Vec::new();

@@ -279,13 +279,26 @@ pub enum KeyShape {
     /// bytes of no use to a compressor, and a key inserted later falling
     /// anywhere among the ones there.
     Ids,
+    /// A namespace of forty-eight bytes every key shares (`LONG_PREFIX`),
+    /// then the numbered key's sixteen digits: an application's composite
+    /// keys -- tenant, region, table -- in which neighbours agree for more
+    /// than sixty bytes, so a store's partitions are cut between keys that
+    /// agree well past sixteen.
+    Long,
 }
+
+/// The namespace every key of the long shape starts with (`KeyShape::Long`).
+pub const LONG_PREFIX: &[u8; 48] = b"tenants/acme-corporation/regions/eu-west/orders/";
+
+/// The longest key any shape makes.
+pub const KEY_MAX: usize = LONG_PREFIX.len() + 16;
 
 impl KeyShape {
     pub fn parse(s: &str) -> Option<KeyShape> {
         match s {
             "numbered" => Some(KeyShape::Numbered),
             "ids" => Some(KeyShape::Ids),
+            "long" => Some(KeyShape::Long),
             _ => None,
         }
     }
@@ -294,6 +307,15 @@ impl KeyShape {
         match self {
             KeyShape::Numbered => "numbered",
             KeyShape::Ids => "ids",
+            KeyShape::Long => "long",
+        }
+    }
+
+    /// The bytes of a key of this shape.
+    pub fn key_len(self) -> usize {
+        match self {
+            KeyShape::Numbered | KeyShape::Ids => 16,
+            KeyShape::Long => KEY_MAX,
         }
     }
 
@@ -468,11 +490,28 @@ impl KeyMap {
 
     /// The key of index `n`, into a caller-owned buffer.
     #[inline]
-    pub fn key_into(&self, n: u64, buf: &mut [u8; 16]) {
-        match &self.ids {
-            None => db_key_into(n, buf),
-            Some(ids) => id_key_into(ids.of(n), buf),
+    pub fn key_into<const N: usize>(&self, n: u64, buf: &mut [u8; N]) {
+        debug_assert_eq!(N, self.width(), "a key buffer of the shape's width");
+        // `N` is the pass's, chosen once at its entry (`run::by_width`): at
+        // sixteen this is the code before keys had a length of their own,
+        // and the long shape is no branch of it.
+        if N == 16 {
+            let k: &mut [u8; 16] = buf.first_chunk_mut().expect("sixteen bytes");
+            match &self.ids {
+                None => db_key_into(n, k),
+                Some(ids) => id_key_into(ids.of(n), k),
+            }
+        } else {
+            let (head, tail) = buf.split_at_mut(LONG_PREFIX.len());
+            head.copy_from_slice(LONG_PREFIX);
+            db_key_into(n, tail.first_chunk_mut().expect("the long keys' digits"));
         }
+    }
+
+    /// The bytes of each key of this map's shape: the width a pass's key
+    /// buffer is made at (`run::by_width`).
+    pub fn width(&self) -> usize {
+        self.shape.key_len()
     }
 }
 
@@ -613,6 +652,7 @@ mod tests {
         db_key_into(42, &mut b);
         assert_eq!(a, b);
         assert_eq!(KeyShape::parse("ids"), Some(KeyShape::Ids));
+        assert_eq!(KeyShape::parse("long"), Some(KeyShape::Long));
         assert_eq!(
             KeyShape::parse(KeyShape::Numbered.name()),
             Some(KeyShape::Numbered)
@@ -662,6 +702,35 @@ mod tests {
             (0.7 * mean..1.3 * mean).contains(&var),
             "the counts' variance {var:.1} beside their mean {mean:.1}"
         );
+    }
+
+    /// Every shape's key is as long as the shape says, and the long keys
+    /// are the namespace and then the numbered key, ascending with the
+    /// index, each agreeing with the next for more than sixteen bytes.
+    #[test]
+    fn the_long_keys_agree_past_sixteen_bytes_and_ascend() {
+        for (shape, width) in [
+            (KeyShape::Numbered, 16),
+            (KeyShape::Ids, 16),
+            (KeyShape::Long, KEY_MAX),
+        ] {
+            assert_eq!(KeyMap::new(shape, 1_000).width(), width, "{}", shape.name());
+            assert_eq!(shape.key_len(), width);
+        }
+        let km = KeyMap::new(KeyShape::Long, 0);
+        let (mut a, mut b) = ([0u8; KEY_MAX], [0u8; KEY_MAX]);
+        km.key_into(41, &mut a);
+        let mut digits = [0u8; 16];
+        db_key_into(41, &mut digits);
+        assert_eq!(&a[..LONG_PREFIX.len()], LONG_PREFIX);
+        assert_eq!(&a[LONG_PREFIX.len()..], &digits);
+        for n in [0u64, 9, 99, 12_345, 9_999_999] {
+            km.key_into(n, &mut a);
+            km.key_into(n + 1, &mut b);
+            assert!(a < b, "{n}");
+            let agree = a.iter().zip(b.iter()).take_while(|(x, y)| x == y).count();
+            assert!(agree > 16, "{n}: {agree}");
+        }
     }
 
     #[test]

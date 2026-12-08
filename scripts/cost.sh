@@ -136,6 +136,23 @@ probe() { # name -> "ops|toggle|binary|args"; the toggle one argument, spaces an
     commit_durable) echo "100000|$WB|load_only|supdb 100000 1" ;;
     commit_buffered) echo "100000|$WB|load_only|supdb-ingest 100000 1" ;;
     work) echo "300000||work_probe|100000 whole" ;;
+    # Two probes of keys behind a namespace of forty-eight bytes, whose
+    # partitions' names carry fences past what a directory takes: the point
+    # reads and counts of a settled store of them (`work_probe::reads`),
+    # and the suite's round on the writer's thread with a store of them
+    # opened beside it first, so that every call through the door is made
+    # in a process that has met a long name (`vault::LONG_NAMES`,
+    # `work_probe::round`). Each store of long keys is cut whole at its
+    # first partitioning (`cut`), and each probe counts under a toggle,
+    # since what the store's threads do around them follows the clock: of
+    # the whole process, two counts of one build read 12 instructions an
+    # operation apart. Named, never in the default set: a base from before
+    # fences past sixteen bytes (#79) holds such keys in one partition and
+    # makes no such names, so a count against it prices that change and
+    # not the one counted, and they are counted against a base that cuts
+    # such keys (`sh scripts/cost.sh a54478a work_long work_beside`).
+    work_long) echo "150000|work_probe::reads|work_probe|100000 cut long" ;;
+    work_beside) echo "300000|work_probe::round|work_probe|100000 whole beside" ;;
     merge) echo "200000||merge_walk|100000 4 1" ;;
     land) echo "100000|land_probe::rounds|land_probe|50000 8 4" ;;
     seal) echo "100000|seal_probe::seal|seal_probe|25000 4" ;;
@@ -400,7 +417,10 @@ run() { # side name
     # `-v` for valgrind's line that it read the binary's symbols, and
     # nothing of the program's: valgrind's own messages go to the .vg file.
     # shellcheck disable=SC2086
-    if ! TMPDIR="$t" valgrind -v --tool=callgrind --callgrind-out-file="$W/out/$side.$name.out" "$@" \
+    # Every seed the head's stores draw pinned, so that each count walks
+    # the same index (Options::hash_seed); a base from before seeds reads
+    # no such variable.
+    if ! TMPDIR="$t" SUPDB_HASH_SEED=1,2 valgrind -v --tool=callgrind --callgrind-out-file="$W/out/$side.$name.out" "$@" \
         "$BIN/$side/$bin" $args >"$W/out/$side.$name.stdout" 2>"$W/out/$side.$name.vg"; then
         echo "cost: $side $name exited non-zero; see $W/out/$side.$name.vg"
         exit 2

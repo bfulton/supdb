@@ -827,6 +827,9 @@ fn the_filter_asked_ahead_turns_away_what_the_filter_asked_first_does() {
                 o.partition_bytes = Some(160 << 10);
                 o.zpages_point_filter = filter;
                 o.zpages_filter_ahead = ahead;
+                // One seed for the three stores, whose filters turn the
+                // same absent keys away only where they are one filter.
+                o.hash_seed = Some([1, 2]);
             }),
         )
         .unwrap();
