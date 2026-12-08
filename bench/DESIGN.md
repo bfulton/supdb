@@ -1802,7 +1802,13 @@ runner of its own in CI, twenty rounds a sitting, and read as one family;
 the slices are held first to being the whole row, by the arms and rungs
 each build's own run plans (`bench run --print-plan`). The head's rounds,
 as one row, are then read against the banked rows by the series' gate, a
-report of drift, and the figures are drawn from them.
+report of drift, and the figures are drawn from them. On the hosted
+runners a round of a slice took from 1.7 minutes (`low-lmdb`, the lower
+rungs) to 4.8 (`top-rocksdb`, the top rung), one process of each build,
+so the longest slice's forty rounds are about three hours and a slice's
+limit is 250 minutes (the `quick-slice` jobs' logs of `ci` run
+48013774788, at `fb646733`, each sitting's `alternate: round N of 20`
+lines).
 
 A cell's interval is the signed-rank interval of the centre of its
 rounds' log ratios over both sittings, exact for the rounds it has: the

@@ -5182,11 +5182,11 @@ fn ci_steps(yaml: &str, on: &[(&str, &str, &str)]) -> CiRead {
             ["jobs", _, "strategy"] => ["fail-fast", "matrix"].contains(&key),
             ["jobs", _, "strategy", "matrix"] => key == "runner" || key == "slice",
             // A pull request's run superseded by its next push is cancelled
-            // whole, and a push's run is in a group of its own: the group
-            // and the cancel are held to these, which decide no check.
+            // whole, and every other run is a group of its own by its id: the
+            // group and the cancel are held to these, which decide no check.
             ["concurrency"] => (key == "group"
                 && v
-                    == "ci-${{ github.event_name == 'pull_request' && github.ref || github.sha }}")
+                    == "ci-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}")
                 || (key == "cancel-in-progress"
                     && v == "${{ github.event_name == 'pull_request' }}"),
             ["env"] | ["jobs", _, "env"] | ["jobs", _, "steps", "env"] => {
@@ -5589,10 +5589,254 @@ fn ci_check_files(
             ));
         }
     }
+    for (name, yaml) in files {
+        errs.extend(ci_jobs_check(name, yaml));
+    }
     if errs.is_empty() {
         Ok(())
     } else {
         Err(errs.join("\n"))
+    }
+}
+
+/// The jobs that wait on others, with whom and why: a job's `needs` is a
+/// job that runs only once those it names passed, and nothing else may
+/// carry one.
+const CI_NEEDS: &[(&str, &str, &[&str], &str)] = &[
+    (
+        CI_YML,
+        "quick-slice",
+        &["quick-build"],
+        "a slice pairs the two binaries the build job made",
+    ),
+    (
+        CI_YML,
+        "quick",
+        &["quick-build", "quick-slice"],
+        "the verdict reads the build's binaries and every slice's sittings",
+    ),
+    (
+        ".github/workflows/bank-row.yml",
+        "propose",
+        &["row"],
+        "the proposal is of the rows the runners measured",
+    ),
+    (
+        ".github/workflows/bank-row.yml",
+        "push",
+        &["propose"],
+        "the push is of what the proposal staged",
+    ),
+    (
+        ".github/workflows/quiet-bench.yml",
+        "pickup-watchdog",
+        &["check"],
+        "the watchdog runs where the check resolved a self-hosted runner",
+    ),
+    (
+        ".github/workflows/quiet-bench.yml",
+        "require-quiet-machine",
+        &["check"],
+        "the refusal runs where the check resolved a hosted runner",
+    ),
+    (
+        ".github/workflows/quiet-bench.yml",
+        "full",
+        &["check"],
+        "the sweep runs on the runner the check resolved",
+    ),
+    (
+        ".github/workflows/runner-smoke.yml",
+        "smoke",
+        &["check"],
+        "the smoke runs on the runner the check resolved",
+    ),
+];
+
+/// A workflow's jobs as the test reads them: by name, whether each has a
+/// `timeout-minutes`, its `needs`, its matrix's slices, and the values of
+/// `QUICK_PHASE` and the run commands its steps carry.
+#[derive(Default, Debug)]
+struct CiJob {
+    timeout: bool,
+    /// A call of a reusable workflow (`uses:` at the job), which GitHub
+    /// gives no `timeout-minutes`: its limit is the called jobs' own.
+    calls: bool,
+    needs: Vec<String>,
+    slices: Option<Vec<String>>,
+    phases: Vec<String>,
+    runs: Vec<String>,
+}
+
+fn ci_jobs(yaml: &str) -> BTreeMap<String, CiJob> {
+    let mut jobs = BTreeMap::new();
+    let mut in_jobs = false;
+    let mut job: Option<String> = None;
+    let list = |v: &str| -> Vec<String> {
+        v.trim()
+            .trim_start_matches('[')
+            .trim_end_matches(']')
+            .split(',')
+            .map(|x| x.trim().to_string())
+            .filter(|x| !x.is_empty())
+            .collect()
+    };
+    for l in yaml.lines() {
+        let t = l.trim_start();
+        if t.is_empty() || t.starts_with('#') {
+            continue;
+        }
+        let indent = l.len() - t.len();
+        if indent == 0 {
+            in_jobs = t == "jobs:";
+            job = None;
+            continue;
+        }
+        if !in_jobs {
+            continue;
+        }
+        if indent == 2 {
+            if let Some(n) = t.strip_suffix(':') {
+                job = Some(n.to_string());
+                jobs.insert(n.to_string(), CiJob::default());
+            }
+            continue;
+        }
+        let Some(j) = job.as_ref().and_then(|n| jobs.get_mut(n)) else {
+            continue;
+        };
+        let t = t.strip_prefix("- ").unwrap_or(t);
+        if indent == 4 {
+            if t.starts_with("timeout-minutes:") {
+                j.timeout = true;
+            }
+            if t.starts_with("uses:") {
+                j.calls = true;
+            }
+            if let Some(v) = t.strip_prefix("needs:") {
+                j.needs = list(v);
+            }
+        }
+        if let Some(v) = t.strip_prefix("slice:") {
+            j.slices = Some(list(v));
+        }
+        if let Some(v) = t.strip_prefix("QUICK_PHASE:") {
+            j.phases.push(v.trim().to_string());
+        }
+        if let Some(v) = t.strip_prefix("run:") {
+            j.runs.push(v.trim().to_string());
+        }
+    }
+    jobs
+}
+
+/// Every job of a workflow has a limit (the repository's rule: a job with
+/// none runs to GitHub's six hours), a `needs` only where CI_NEEDS names
+/// it, and ci.yml's quick jobs have the shape the gate is: a `quick` job
+/// that runs the group's read after the build and every slice, and a
+/// matrix of exactly the slices bench/scripts/quick-slices.txt names.
+fn ci_jobs_check(name: &str, yaml: &str) -> Vec<String> {
+    let mut errs = Vec::new();
+    let jobs = ci_jobs(yaml);
+    for (j, job) in &jobs {
+        if !job.timeout && !job.calls {
+            errs.push(format!("{name}: the job `{j}` has no timeout-minutes"));
+        }
+        let want: Vec<String> = CI_NEEDS
+            .iter()
+            .find(|(f, n, _, _)| *f == name && n == j)
+            .map(|(_, _, ns, _)| ns.iter().map(|s| s.to_string()).collect())
+            .unwrap_or_default();
+        let mut got = job.needs.clone();
+        got.sort();
+        let mut w = want.clone();
+        w.sort();
+        if got != w {
+            errs.push(format!(
+                "{name}: the job `{j}` needs {:?} where CI_NEEDS says {:?}",
+                job.needs, want
+            ));
+        }
+    }
+    for (f, n, _, why) in CI_NEEDS {
+        if *f == name && !jobs.contains_key(*n) {
+            errs.push(format!("{name}: no job `{n}`, which CI_NEEDS names: {why}"));
+        }
+    }
+    if name == CI_YML {
+        match jobs.get("quick") {
+            None => errs.push(format!("{name}: no `quick` job, the quick gate's verdict")),
+            Some(q) => {
+                if q.phases != ["read"] || !q.runs.iter().any(|r| r == "sh scripts/check.sh quick") {
+                    errs.push(format!(
+                        "{name}: the `quick` job runs {:?} under QUICK_PHASE {:?}, not the group's read",
+                        q.runs, q.phases
+                    ));
+                }
+            }
+        }
+        let file = std::fs::read_to_string(root().join("bench/scripts/quick-slices.txt"))
+            .expect("bench/scripts/quick-slices.txt");
+        let want: Vec<String> = file
+            .lines()
+            .filter(|l| !l.trim().is_empty() && !l.trim_start().starts_with('#'))
+            .filter_map(|l| l.split_whitespace().next().map(str::to_string))
+            .collect();
+        match jobs.get("quick-slice").and_then(|j| j.slices.clone()) {
+            Some(got) if got == want => {}
+            got => errs.push(format!(
+                "{name}: the quick-slice matrix is {got:?}, where bench/scripts/quick-slices.txt names {want:?}"
+            )),
+        }
+    }
+    errs
+}
+
+/// The quick jobs' shape and every job's limit and `needs`, each held red
+/// by an edit of ci.yml that breaks it.
+#[test]
+fn ci_jobs_have_limits_and_the_quick_gates_shape() {
+    let (yaml, sh) = ci_texts();
+    ci_check(&yaml, &sh).expect("the workflow as it stands is green");
+    // The `quick` job's text: from its name to the next job's.
+    let start = yaml.find("\n  quick:\n").expect("a quick job") + 1;
+    let rest = &yaml[start..];
+    let end = rest
+        .match_indices("\n  ")
+        .map(|(i, _)| i)
+        .find(|&i| rest.as_bytes().get(i + 3).is_some_and(|c| *c != b' ' && *c != b'#'))
+        .unwrap_or(rest.len());
+    let quick_job = &rest[..end + 1];
+    assert!(quick_job.contains("QUICK_PHASE: read"), "{quick_job}");
+    for (to, words) in [
+        (yaml.replacen(&quick_job, "", 1), "no `quick` job"),
+        (
+            yaml.replacen(
+                quick_job,
+                &quick_job.replacen("    timeout-minutes: 15\n", "", 1),
+                1,
+            ),
+            "the job `quick` has no timeout-minutes",
+        ),
+        (
+            ci_edit(&yaml, "  lists:\n", "  lists:\n    needs: quick-build\n"),
+            "the job `lists` needs",
+        ),
+        (
+            ci_edit(&yaml, "    needs: [quick-build, quick-slice]\n", "    needs: quick-build\n"),
+            "the job `quick` needs",
+        ),
+        (
+            ci_edit(
+                &yaml,
+                "        slice: [low-lmdb, low-rocksdb, low-buffered, top-lmdb, top-rocksdb, top-buffered]\n",
+                "        slice: [low-lmdb]\n",
+            ),
+            "the quick-slice matrix",
+        ),
+    ] {
+        let e = ci_check(&to, &sh).expect_err(words);
+        assert!(e.contains(words), "{words}: {e}");
     }
 }
 
@@ -6146,7 +6390,9 @@ fn ci_edit(yaml: &str, from: &str, to: &str) -> String {
 
 /// The run's concurrency is held to its group and its cancel: a group by
 /// the ref alone would queue a push to main behind the push before it and
-/// drop the one between, and a cancel of every run would cancel main's.
+/// drop the one between, a group by the commit would put a tag and a
+/// dispatch on main's head in its push's group, and a cancel of every run
+/// would cancel main's.
 #[test]
 fn ci_concurrency_is_held_to_its_group_and_its_cancel() {
     let (yaml, sh) = ci_texts();
@@ -6157,7 +6403,7 @@ fn ci_concurrency_is_held_to_its_group_and_its_cancel() {
             "  cancel-in-progress: true\n",
         ),
         (
-            "  group: ci-${{ github.event_name == 'pull_request' && github.ref || github.sha }}\n",
+            "  group: ci-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}\n",
             "  group: ci-${{ github.ref }}\n",
         ),
     ] {
