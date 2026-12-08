@@ -2179,6 +2179,85 @@ fn a_pieces_facts_in_another_pieces_index_are_not_taken() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// Checked at first read, a piece made of a run of ordered ingest carries
+/// its facts in its index wherever its finish runs -- an open's finish of
+/// a run a crash left and a drain's close on the writer
+/// (`Options::close_readable_inline`), as a seal's own finish does -- so
+/// the next open takes them and walks none of its pieces
+/// (`Db::level0_facts_walked`).
+#[test]
+fn a_runs_piece_carries_its_facts_wherever_it_is_finished() {
+    let key = |k: u32| format!("key-{k:06}").into_bytes();
+    let opts = Options {
+        key_check: supdb::KeyCheck::AtFirstRead,
+        ..common::files(common::options())
+    };
+    let reopened = |d: &std::path::Path, n: u32, what: &str| {
+        let db = Db::open(d, opts.clone()).unwrap();
+        let (walked, pieces) = db.level0_facts_walked();
+        assert!(pieces >= 1, "{what}: a piece: {:?}", db.levels());
+        assert_eq!(walked, 0, "{what}: the facts from the indexes");
+        assert_eq!(db.ord_rebuilt(), 0, "{what}");
+        for k in 0..n {
+            assert_eq!(
+                read_vec(&db, &key(k)),
+                vec![drain_value(&key(k))],
+                "{what}: {k}"
+            );
+        }
+        db.close().unwrap();
+    };
+
+    // A run a crash left, finished by the open.
+    let d = dir("run-facts-recovered");
+    let mut db = Db::create(&d, opts.clone()).unwrap();
+    let keys: Vec<Vec<u8>> = (0..300).map(key).collect();
+    drain_load(&mut db, &keys);
+    db.crash();
+    assert!(!direct_temps(&d).is_empty(), "a run left open");
+    let db = Db::open(&d, opts.clone()).unwrap();
+    assert!(direct_temps(&d).is_empty(), "the run finished");
+    assert_eq!(db.levels().1, 1, "the run a piece: {:?}", db.levels());
+    // Crashed again, so that nothing after the open moves the piece.
+    db.crash();
+    reopened(&d, 300, "recovered");
+    let _ = std::fs::remove_dir_all(&d);
+
+    // A drain closed on the writer, over a partition the run is above, the
+    // flush leaving its piece a piece (`Options::partition_on_flush`,
+    // `Options::promote`).
+    let d = dir("run-facts-inline");
+    let mut db = Db::create(
+        &d,
+        Options {
+            partition_on_flush: false,
+            promote: false,
+            ..opts.clone()
+        },
+    )
+    .unwrap();
+    let keys: Vec<Vec<u8>> = (0..3000).map(key).collect();
+    drain_load(&mut db, &keys[..1500]);
+    db.flush().unwrap();
+    db.settle().unwrap();
+    let inline = db.seal_waits().closes_inline;
+    drain_load(&mut db, &keys[1500..]);
+    db.flush().unwrap();
+    assert_eq!(
+        db.seal_waits().closes_inline,
+        inline + 1,
+        "{:?}",
+        db.seal_waits()
+    );
+    assert!(db.levels().1 >= 1, "the run a piece: {:?}", db.levels());
+    // Crashed once the piece is named durably, so that no close's work
+    // moves it.
+    wait_for("the seal's durable landing", || !db.in_flight().0);
+    db.crash();
+    reopened(&d, 3000, "closed inline");
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// A frozen table is probed by its own hash, whatever table is live over
 /// it. A hashed table folds a sixteen-byte key's two words where every
 /// other key takes its FNV word, and an ordered
