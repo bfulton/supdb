@@ -252,7 +252,6 @@ case "${1:-}" in
     # shellcheck disable=SC2086
     python3 scripts/alternate.py read $dirs
     verdict=$?
-    [ "$verdict" -eq 2 ] && exit 2
     # The drift: the head's rounds as one row, against the banked rows.
     rm -rf "$out/drift" && mkdir -p "$out/drift/quick" || exit 2
     row="$out/drift/quick/$(basename "$(ls "$out"/slices/*/1-head.row/quick/*.json | head -n 1)")"

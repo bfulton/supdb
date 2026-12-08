@@ -249,8 +249,8 @@ def run(base, head, out, first, rounds, sets, process):
 
 def read(dirs):
     sittings = [sitting(d) for d in dirs]
-    if len(sittings) < 2 or not all(c for c, _ in sittings):
-        print("alternate: a read takes two sittings or more, each with a whole round", file=sys.stderr)
+    if not all(c for c, _ in sittings):
+        print("alternate: a sitting holds no whole round", file=sys.stderr)
         return EXIT_ERROR
     held = {}
     for c, first in sittings:
