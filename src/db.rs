@@ -51341,7 +51341,9 @@ impl Db {
     /// the promotion, and a merge of the pieces left) is owed to that
     /// merge's landing, which the segment work makes and which schedules it
     /// then. The merge's work is paid after the flush, by `settle` where a
-    /// caller waits for it. A close before that landing joins the merge,
+    /// caller waits for it, and by `close`, which settles: the merge lands
+    /// and what was owed is scheduled and lands before it returns. A store
+    /// dropped before that landing, without its `close`, joins the merge,
     /// lands nothing of it and drops what was owed; the next open removes
     /// the merge's outputs, which no manifest names.
     ///

@@ -12014,7 +12014,9 @@ fn a_flush_that_does_not_partition_leaves_a_merge_in_flight_to_land() {
 /// A settle after a drain that owed leaves nothing owed: it joins the
 /// merge, whose landing schedules what the drain left, and the merge that
 /// starts, so the store it answers over is partitioned with nothing in
-/// flight, as the suite's reads after a held arm's load begin on.
+/// flight, as the suite's reads after a held arm's load begin on. A
+/// `close`, which settles, does the same before it returns: the store it
+/// leaves reopens with no piece standing.
 #[test]
 fn a_settle_after_a_drain_that_owed_leaves_nothing_owed() {
     for away in [true, false] {
@@ -12033,6 +12035,17 @@ fn a_settle_after_a_drain_that_owed_leaves_nothing_owed() {
             "away {away}: {parts} partitions, {pieces} pieces"
         );
         owed_every_key(&db, &format!("away {away}, settled"));
+        db.close().unwrap();
+        let (d, o, db) = owed_store(&format!("flush-owes-close-{away}"), away);
+        db.hold_merge_landing(false);
+        db.close().unwrap();
+        let db = Db::open(&d, o).unwrap();
+        let (parts, pieces) = db.levels();
+        assert!(
+            parts >= 1 && pieces == 0,
+            "away {away}: closed with {parts} partitions, {pieces} pieces"
+        );
+        owed_every_key(&db, &format!("away {away}, closed and reopened"));
         db.close().unwrap();
     }
 }

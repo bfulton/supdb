@@ -6455,14 +6455,16 @@ fn a_merge_a_close_joined_leaves_orphans_the_next_open_removes() {
 
 /// A flush that does not partition and finds a merge in flight answers at
 /// its seal's landing and leaves what it schedules owed to the merge's
-/// landing (`Maint::flush_owed`); a close before that landing joins the
-/// merge, lands nothing of it, and drops what was owed with it. The next
-/// open removes the merge's outputs as orphans, names nothing twice and
-/// reads every acknowledged write back. The merge is held at its landing,
-/// and the segment work inline, as in the close's test above.
+/// landing (`Maint::flush_owed`); a store dropped before that landing,
+/// without its `close`, joins the merge, lands nothing of it, and drops
+/// what was owed with it. The next open removes the merge's outputs as
+/// orphans, names nothing twice and reads every acknowledged write back.
+/// The merge is held at its landing, and the segment work inline, as in
+/// the test above. A `close` settles, and pays what was owed
+/// (`a_settle_after_a_drain_that_owed_leaves_nothing_owed`, tests/db.rs).
 #[test]
-fn a_close_between_a_flushs_drain_and_the_merges_landing_drops_what_was_owed() {
-    let d = dir("dur-close-owed-flush");
+fn a_drop_between_a_flushs_drain_and_the_merges_landing_drops_what_was_owed() {
+    let d = dir("dur-drop-owed-flush");
     let mut model = SsModel::new();
     let opts = Options {
         seal_bytes: 1 << 20,
@@ -6581,7 +6583,7 @@ fn a_close_between_a_flushs_drain_and_the_merges_landing_drops_what_was_owed() {
     ss_check(
         &db,
         &model,
-        "reopened after a close between the drain and the landing",
+        "reopened after a drop between the drain and the landing",
     );
     drop(db);
     let _ = std::fs::remove_dir_all(&d);
