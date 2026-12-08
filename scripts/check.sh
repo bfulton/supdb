@@ -90,7 +90,9 @@
 #            note cited under release/findings/ or scratch/ in the tree of
 #            the commit it is cited at (scripts/cited.py); and every link
 #            in the tracked Markdown resolving to a file of the tree, and
-#            to a heading where it names one (scripts/links.py). Needs the
+#            to a heading where it names one (scripts/links.py); and the
+#            glossary's and the design's names held to the source
+#            (scripts/named.py). Needs the
 #            history back to the base (no shallow clone), the pull
 #            requests' refs (git fetch origin
 #            '+refs/pull/*/head:refs/remotes/pull/*') and python3
@@ -383,6 +385,11 @@ for g in $groups; do
       # a heading of it where it names one (scripts/links.py).
       python3 scripts/links.py --red || exit 1
       python3 scripts/links.py || exit 1
+      # The glossary and the design name what the source holds, by path
+      # and by item, and the design keeps its length and its table of the
+      # source (scripts/named.py).
+      python3 scripts/named.py --red || exit 1
+      python3 scripts/named.py || exit 1
       ;;
     tsan)
       say "tsan"

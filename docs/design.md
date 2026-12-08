@@ -15,8 +15,8 @@ the tree as it stands once they are merged. Waiting on:
 # The design
 
 What supdb is and why it is shaped as it is, at a length to be read in one
-sitting. The words it uses are defined in [`glossary.md`](glossary.md).
-The measurements behind each decision are in [`engine.md`](engine.md),
+sitting. The words it uses are defined in [`docs/glossary.md`](glossary.md).
+The measurements behind each decision are in [`docs/engine.md`](engine.md),
 which records them in the order they were taken, and each section here ends
 by naming where its own are. How a quantity is measured is in
 [`bench/DESIGN.md`](../bench/DESIGN.md); what is still open is in
@@ -53,7 +53,7 @@ Three decisions carry most of the rest:
   the partitions' fences pick the one a key can be in, and only the few
   segments not yet merged need a filter.
 
-*Measurements:* `engine.md`, [Why start over](engine.md#why-start-over) and
+*Measurements:* `docs/engine.md`, [Why start over](engine.md#why-start-over) and
 [The promises, and what the build measured](engine.md#the-promises-and-what-the-build-measured).
 
 ## The data model and the API
@@ -92,6 +92,11 @@ written once and published.
 
 ## A store on disk
 
+A store is a manifest and a log. Every other file is a segment the
+manifest names, or is made from one and can be made again. That keeps an
+open to reading two small files and replaying a tail, and it means no
+file but the log is ever written twice.
+
 A store in the clear is a directory:
 
 | file | what it is |
@@ -105,7 +110,7 @@ A store in the clear is a directory:
 | `zpg-*.zpg` | a partition's form file |
 | `*.tmp` | a file being written, or a run of ordered ingest not yet named |
 
-The manifest and the log are the store. The manifest names the live
+The manifest names the live
 segments and the log sequence they cover; the log holds every commit past
 that sequence. A segment the manifest does not name is left over from an
 interrupted seal or merge, and the open removes it. An ordered index and a
@@ -124,7 +129,13 @@ rename or a removal is a change to a table in memory.
 
 ## The segment
 
-A segment is the unit every reader reads. It has four parts:
+A segment's index is stored in the shape a lookup uses, so a reader maps
+the file and decodes nothing. That buys an open whose cost does not grow
+with the number of keys, an index that processes share through the page
+cache, and one format for a server and a browser. It spends bytes: the
+index is not compressed, and by default neither are the values.
+
+A segment has four parts:
 
 - the **superblock**, the first 4,096 bytes: a header, and an extension
   that says where every other region lies;
@@ -161,17 +172,22 @@ fetches only the ranges a read plans, for a segment behind a network: the
 superblock's extension and the head reserve let it open in one round trip.
 The three are tested against each other.
 
-*Measurements:* `engine.md`, [What is inherited unchanged](engine.md#what-is-inherited-unchanged)
+*Measurements:* `docs/engine.md`, [What is inherited unchanged](engine.md#what-is-inherited-unchanged)
 and, under [The shape](engine.md#the-shape), the points from "A run of one
 width" to "A segment's key index is checksummed";
-[`index-theory.md`](index-theory.md) for the index layout.
+[`docs/index-theory.md`](index-theory.md) for the index layout.
 
 ## Writing
 
+A commit does the least a durable commit can, an append and one sync, and
+everything that makes the data fast to read is done afterwards on other
+threads. That puts a commit's cost near the device's own. It spends read
+work on recent data, which is found in memory tables and overlapping
+pieces until a merge has placed it.
+
 A commit appends its batch to the log as frames, ends it with a commit
-frame, and, where the policy syncs, makes one `fdatasync`. That is the
-whole durable path. The same writes go into the live table, a hash table
-in memory, where reads find them.
+frame, and, where the policy syncs, makes one `fdatasync`. The same writes
+go into the live table, a hash table in memory, where reads find them.
 
 The log is laid in 4,096-byte pages. Each page begins with a header that
 names the sequence a sync had made durable when the page was begun. At
@@ -199,7 +215,7 @@ Under `SyncPolicy::Explicit` a commit's frames are held in the process
 until a `sync`, a rotation or a size cap writes them; a held batch that a
 durable manifest comes to cover is never written.
 
-*Measurements:* `engine.md`, under [The shape](engine.md#the-shape), the
+*Measurements:* `docs/engine.md`, under [The shape](engine.md#the-shape), the
 points "Commit", "Ordered ingest", "Seal" and "Commit is a batch";
 [The seal wait](engine.md#the-seal-wait);
 [A seal lands in two phases](engine.md#a-seal-lands-in-two-phases);
@@ -207,6 +223,12 @@ points "Commit", "Ordered ingest", "Seal" and "Commit is a batch";
 and [A log held in the process](engine.md#a-log-held-in-the-process).
 
 ## Compaction and routing
+
+Compaction is what routes a read. It rewrites what seals leave into
+partitions that do not overlap, so a read goes to one of them by comparing
+its key with boundaries it already holds. That buys a point read of one
+segment with no filter in front of it. It spends write work: data is
+written once by its seal and again by each merge that moves it.
 
 A seal's segment is a level-0 piece. Pieces may overlap each other in key
 range, so a read must consider each one over its key, newest first; each
@@ -238,12 +260,15 @@ left is left out.
 Both writers of segments, the seal and the merge, go through
 `SegmentWriter` and emit the same shape.
 
-*Measurements:* `engine.md`, under [The shape](engine.md#the-shape), the
+*Measurements:* `docs/engine.md`, under [The shape](engine.md#the-shape), the
 points "Read", "Compact" and "Delete", and under
 [Open, and deliberately so](engine.md#open-and-deliberately-so), "The
 incremental merge" and "Partitioned compaction policy".
 
 ## Reading
+
+A read touches one partition and whatever has not yet been merged into
+it, and takes no lock to do so.
 
 A read takes the published state once and works from it. A key's values
 can be in the one partition whose fences take the key, in the level-0
@@ -268,16 +293,21 @@ structures make that cheap:
   kept current with each commit's writes, and that work is the writer's
   upkeep.
 
-*Measurements:* `engine.md`, [Where a scan's time goes](engine.md#where-a-scans-time-goes),
+*Measurements:* `docs/engine.md`, [Where a scan's time goes](engine.md#where-a-scans-time-goes),
 and under [Open, and deliberately so](engine.md#open-and-deliberately-so),
 "The block cache"; the header of `src/ordindex.rs` for what was tried in
 place of the ordered index.
 
 ## Forms
 
-The segment is a partition's raw form. Other representations of the same
-records may stand beside it, each built from it, each able to be dropped
-and built again:
+A partition's records may be kept in more than one representation, but
+only one of them serves a workload at a time. A second form can make a
+kind of read cheaper; reading two forms of the same records makes the
+memory they need the sum of both. So forms are derived, disposable, and
+chosen by what the store measures of itself.
+
+The segment is a partition's raw form. What may stand beside it, each
+built from it and each able to be dropped and built again:
 
 - the ordered index, above;
 - the block cache's built blocks, above;
@@ -289,11 +319,10 @@ and built again:
   and every value has one width, a form file holding the values alone,
   value `r` at `r * width`, read with no search.
 
-One rule governs them, and it was learned by measurement: a second form may
-accompany the records only if the other paths never touch it, and which
-form serves is chosen for the workload and never for the operation. Two
-forms that are both read make the working set their sum, and a store that
-fit in memory with either alone stops fitting with both.
+The rule was learned by measurement: a second form may accompany the
+records only if the other paths never touch it, and which form serves is
+chosen for the workload and never for the operation. A store that fits in
+memory with either of two forms alone stops fitting when both are read.
 
 So one store-level word, the gate, says which form reads are served from,
 and a controller sets it (`ZPages::Auto`). The controller is a state
@@ -307,12 +336,18 @@ page is checked before it is decoded. A page that fails takes the form
 file out of service and the read goes to the raw form; damage in a form is
 never an absent key.
 
-*Measurements:* `engine.md`,
+*Measurements:* `docs/engine.md`,
 [Out of core: the second form](engine.md#out-of-core-the-second-form);
-[`zpages-design.md`](zpages-design.md) for the compact form's design and
-[`runs-form-design.md`](runs-form-design.md) for the stride form's.
+[`docs/zpages-design.md`](zpages-design.md) for the compact form's design and
+[`docs/runs-form-design.md`](runs-form-design.md) for the stride form's.
 
 ## Threads and publishing
+
+Readers never take a lock and nobody waits for a reader. A reader follows
+one pointer to an immutable state and keeps what it found until its
+operation ends. That buys reads that scale with threads beside a writer
+at full speed. It spends memory: what a publish replaces stays until the
+readers that could hold it have moved on.
 
 Readers follow one pointer to the state: the live segments, the live table
 and the frozen tables as of one publish. Two parties publish, the writer
@@ -345,7 +380,7 @@ The threads of a store:
 first. A store is open in one place at a time: the `LOCK` is taken before
 the open reads the directory and given up last.
 
-*Measurements:* `engine.md`,
+*Measurements:* `docs/engine.md`,
 [The segment work on a thread of its own](engine.md#the-segment-work-on-a-thread-of-its-own),
 [The writer's upkeep on a thread of its own](engine.md#the-writers-upkeep-on-a-thread-of-its-own),
 [The pin's fence](engine.md#the-pins-fence-priced-against-a-sweep-that-fences-for-it)
@@ -354,7 +389,8 @@ and [Point gets and puts beside FASTER](engine.md#point-gets-and-puts-beside-fas
 ## Crashes
 
 Crash safety is an order of steps, chosen so that a crash between any two
-leaves a state the open understands.
+leaves a state the open understands. No step repairs another: a file is
+complete before anything names it, and what names it is written last.
 
 - **A commit** is a log append and one sync. The batch is durable whole,
   or its frames fail their check and replay stops before it.
@@ -383,17 +419,15 @@ marks the pages clean, so a second sync would answer `Ok` over bytes the
 device never took. The failure is kept and answered until the store is
 reopened, and the reopen reads what the device holds.
 
-What this is held to is process death: a test kills a child that commits
-without end and finds every acknowledged batch in the reopened store. The
-crash windows of each path are tested by building the state a crash there
-leaves. A device that acknowledges a sync it did not perform is outside
-what is promised.
+<!-- STUB: what the store is held to and what the design prices, written
+when wave 1 is merged: the power-cut layer and the log's recycling (#88),
+and the kept failure. Stated by the rule for a loss: a price paid for
+something, in bench/DESIGN.md, never a standing limitation. -->
 
-*Measurements:* `engine.md`, [Crash injection](engine.md#crash-injection),
-[The manifest in two slots](engine.md#the-manifest-in-two-slots),
+*Measurements:* `docs/engine.md`, [Crash injection](engine.md#crash-injection),
+[The manifest in two slots](engine.md#the-manifest-in-two-slots), and
 "P-E, crash semantics" under
-[The promises](engine.md#the-promises-and-what-the-build-measured), and
-[What this does not promise](engine.md#what-this-does-not-promise).
+[The promises](engine.md#the-promises-and-what-the-build-measured).
 
 ## Memory
 
@@ -414,14 +448,18 @@ A store larger than memory still reads at the rate of its page faults, and
 that is where the compact form earns its place: it trades CPU on each read
 for fewer pages touched. The controller described under Forms decides when.
 
-*Measurements:* `engine.md`,
+*Measurements:* `docs/engine.md`,
 [Out of core: what the process holds beside the page cache](engine.md#out-of-core-what-the-process-holds-beside-the-page-cache)
 and the passages beside it; `bench/DESIGN.md`,
 [Scale](../bench/DESIGN.md#scale), for how a bounded pass is run.
 
 ## Under a key
 
-There are three ways to keep data under a key, for three situations.
+Encryption is kept out of the read path. A store in the clear runs no
+instruction for it, and each way of keeping data under a key is placed
+where it leaves the readers as they are: around a finished file, under
+the filesystem, or behind the one module through which the store reaches
+its files.
 
 - **A finished segment, published.** `supdb::crypt` wraps the file in an
   envelope: a header, then the file in chunks, each encrypted and
@@ -504,8 +542,11 @@ each left by a defect.
 
 ## The source by file
 
+The browser reader is under `web/` and the suite under `bench/`.
+
 | file | what it holds |
 |---|---|
+| `src/lib.rs` | the crate's root: what is public, and on which target |
 | `src/format.rs` | the superblock's fixed quantities |
 | `src/bytes.rs` | the byte source a reader reads through |
 | `src/blob.rs` | the reader of a segment, over any byte source |
@@ -526,5 +567,3 @@ each left by a defect.
 | `src/db/dirkey.rs` | a store's directory under the kernel's key |
 | `src/db/onefile.rs` | a store's segments in one file |
 | `src/db/blocks.rs` | where the engine's large memory blocks come from |
-| `web/` | the browser reader and its byte sources |
-| `bench/` | the suite |
