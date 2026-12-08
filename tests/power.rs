@@ -536,6 +536,13 @@ fn every_step_under_a_cipher_reopens_to_what_returned() {
     every_step("cut-cipher-held", cipher(held()), 24, 1);
 }
 
+/// Under a cipher, a sync every few commits, beside `Always` and a held
+/// log.
+#[test]
+fn every_step_under_a_cipher_by_count_reopens_to_what_a_sync_promised() {
+    every_step("cut-cipher-every", cipher(every(3)), 24, 1);
+}
+
 #[test]
 fn every_step_in_one_file_reopens_to_what_returned() {
     every_step("cut-one", one(base()), 24, 2);
@@ -2070,4 +2077,70 @@ fn a_bare_log_file_begun_again_holds_the_store_at_every_cut() {
         counts.iter().all(|&c| c > 0),
         "cuts before the bare file's truncation and its header's write: {counts:?} of {cuts:#?}"
     );
+}
+
+/// A store handed from one of the caller's keys to another
+/// (`supdb::cipher_rewrap`) has its marker written again by a temp name, a
+/// sync, a rename and a sync of the directory. Once the call has returned
+/// the caller may destroy the old key, so the store opens under the new
+/// one after a power cut at any time from then on; and a cut before any
+/// step of the call leaves a store that opens under one key or the other,
+/// with every commit it held.
+#[test]
+fn a_rewrap_cut_at_every_step_opens_under_one_key_and_one_that_returned_under_the_new() {
+    let under = |seed: u8| Options {
+        encryption: supdb::Encryption::Cipher(supdb::StoreCipher::new(
+            common::Gcm::new(&[seed; 32]),
+            common::Gcm::new,
+        )),
+        ..base()
+    };
+    let key_of =
+        |seed: u8| supdb::StoreCipher::new(common::Gcm::new(&[seed; 32]), common::Gcm::new);
+    let (fix, found) = closed_store("cut-rewrap-made", &under(0x5a), 9);
+    let _ = std::fs::remove_dir_all(&fix);
+    let d = dir("cut-rewrap");
+    let s = cutfs::watch(&[&d]);
+    lay(&d, &found);
+    s.restore(Mode::Drop);
+    let before = s.steps();
+    supdb::cipher_rewrap(&d, &key_of(0x5a), &key_of(0x6b)).unwrap();
+    let total = s.steps() - before;
+    assert!(total >= 4, "the rewrap took {total} steps");
+    let (mut old, mut new) = (0u64, 0u64);
+    let mut fails = Vec::new();
+    // A cut before each step, and one past the last, after the call
+    // returned.
+    for at in 1..=total + 1 {
+        for mode in [Mode::Drop, Mode::Tear(at * 131), Mode::Tear(at * 131 + 1)] {
+            s.restore(Mode::Drop);
+            lay(&d, &found);
+            s.restore(Mode::Drop);
+            s.cut_at(at);
+            supdb::cipher_rewrap(&d, &key_of(0x5a), &key_of(0x6b)).unwrap();
+            let returned = !s.taken();
+            s.cut_now();
+            let cut = s.cut_step();
+            s.restore(mode);
+            let as_old = holds_a_prefix(&d, &under(0x5a), 9, 9);
+            let as_new = holds_a_prefix(&d, &under(0x6b), 9, 9);
+            old += u64::from(as_old.is_ok());
+            new += u64::from(as_new.is_ok());
+            match (&as_old, &as_new) {
+                (Ok(_), Err(_)) if !returned => {}
+                (Err(_), Ok(_)) => {}
+                _ => fails.push(format!(
+                    "cut before step {at} ({cut:?}), {mode:?}, the call returned: {returned}: \
+                     under the old key {as_old:?}, under the new {as_new:?}"
+                )),
+            }
+        }
+    }
+    drop(s);
+    let _ = std::fs::remove_dir_all(&d);
+    println!(
+        "cut-rewrap: {total} steps; {old} states opened under the old key, {new} under the new"
+    );
+    assert!(fails.is_empty(), "{}", fails.join("\n"));
+    assert!(old > 0 && new > 0, "states under each key: {old}, {new}");
 }
