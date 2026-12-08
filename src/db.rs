@@ -7587,7 +7587,7 @@ impl Wal {
     /// once what it replayed is durable. `done` holds the files this open
     /// has synced so, which are passed over; `synced` is the open's
     /// record of its syncs (`Db::open_synced_files`), and `traced` the
-    /// same with each file's length, for a test's trace
+    /// same by each file's id with its length, for a test's trace
     /// (`Db::trace_wal_syncs`). A sync that fails fails the open, in
     /// words that name the file.
     fn sync_replayed(
@@ -7595,7 +7595,7 @@ impl Wal {
         ids: &[u64],
         done: &mut Vec<u64>,
         synced: &mut Vec<String>,
-        traced: &mut Vec<(PathBuf, u64)>,
+        traced: &mut Vec<(u64, u64)>,
     ) -> Result<()> {
         let mut any = false;
         for &id in ids {
@@ -7616,7 +7616,7 @@ impl Wal {
                 })?;
             done.push(id);
             synced.push(format!("wal-{id:08}"));
-            traced.push((vault::real(&path), vault::len(&path)?));
+            traced.push((id, vault::len(&path)?));
             any = true;
         }
         if any {
@@ -46234,7 +46234,7 @@ impl Db {
         // Each sync of a log file this open makes, with the length it
         // covered, for a test's trace (`Db::trace_wal_syncs`): made before
         // any trace can be on.
-        let mut wal_opened: Vec<(PathBuf, u64)> = Vec::new();
+        let mut wal_opened: Vec<(u64, u64)> = Vec::new();
         Wal::sync_replayed(
             dir,
             &replays,
@@ -47001,7 +47001,7 @@ impl Db {
             if len > valid_len {
                 let f = vault::open_write(&wal_path)?;
                 f.set_len(valid_len)?;
-                wal_opened.push((vault::real(&wal_path), f.sync_data().map(|()| valid_len)?));
+                wal_opened.push((wal_id, f.sync_data().map(|()| valid_len)?));
                 cut = true;
                 if live_wal < applied.len() && unsynced(live_wal) {
                     vault::sync_dir(dir)?;
@@ -47427,7 +47427,10 @@ impl Db {
             log_sync_watch: None,
             fail_guard: 0,
             wal_trace: None,
-            wal_opened,
+            wal_opened: wal_opened
+                .into_iter()
+                .map(|(id, len)| (vault::real(&Db::wal_path(dir, id)), len))
+                .collect(),
             run_fault_open: 0,
             wal_dir_unsynced: replayed_dir_owed,
             upkeeper: None,

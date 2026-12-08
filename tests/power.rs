@@ -2381,6 +2381,11 @@ fn an_open_syncs_what_it_replays_where_its_policy_does_and_the_first_sync_where_
                     logs >= 1 && dirs == 1,
                     "{name}: at the open: {logs}, {dirs}"
                 );
+                // And nothing is owed after it.
+                let from = s.trail().len();
+                db.sync().unwrap();
+                let owed = log_and_dir_syncs(&s.trail().split_off(from), &d);
+                assert_eq!(owed, (0, 0), "{name}: a sync after the open");
             } else {
                 assert_eq!((logs, dirs), (0, 0), "{name}: at the open");
                 let sync = |db: &mut Db| {
@@ -2414,7 +2419,9 @@ fn an_open_syncs_what_it_replays_where_its_policy_does_and_the_first_sync_where_
 /// new file -- the premise: a cut at the kill finds the file gone -- commits
 /// into it and is killed; reopened, it commits, syncs, and goes on. A cut
 /// at every step from that sync's return on leaves a store that holds
-/// every commit before the sync.
+/// every commit before the sync. And the same with a torn batch behind the
+/// file's last commit, which the open cuts off: its sync of the file there
+/// covers the name too.
 #[test]
 fn a_sync_after_a_reopen_covers_the_name_of_a_log_file_no_barrier_had() {
     // A log that rotates by its size into a file made then, not one the
@@ -2429,8 +2436,8 @@ fn a_sync_after_a_reopen_covers_the_name_of_a_log_file_no_barrier_had() {
     // hold, for its envelope's name, on a thread of its own, and whether
     // that falls before the rotation or after it is the scheduler's. The
     // rotation, the mark and the sync are the same code under both.
-    {
-        let (name, opts) = ("kill-loose-name", rotating(no_runs(every(u32::MAX))));
+    for (name, torn) in [("kill-loose-name", false), ("kill-loose-name-torn", true)] {
+        let opts = rotating(no_runs(every(u32::MAX)));
         let d = dir(name);
         let s = cutfs::watch(&[&d]);
         let logs = |d: &Path| -> Vec<String> {
@@ -2458,6 +2465,18 @@ fn a_sync_after_a_reopen_covers_the_name_of_a_log_file_no_barrier_had() {
             }
             let live = logs(d).pop().unwrap();
             db.crash();
+            if torn {
+                // A batch the kill came in the middle of: the open cuts
+                // it off and syncs the file, which says the frames before
+                // it are durable.
+                use std::io::Write;
+                std::fs::OpenOptions::new()
+                    .append(true)
+                    .open(d.join(&live))
+                    .unwrap()
+                    .write_all(&[9, 0, 0, 0, 1, 2, 3])
+                    .unwrap();
+            }
             (c, live)
         };
         // The life after it: a commit, a sync, three commits more.
