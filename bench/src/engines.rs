@@ -6481,6 +6481,9 @@ impl Engine for Supdb {
             // Seeks that hinted their stride window's directory: see
             // `Db::dir_prefetches`.
             ("dir_prefetches", db.dir_prefetches() as f64),
+            // Puts that overwrote a value where it lay: see
+            // `Options::put_in_place`, nothing under any other arm.
+            ("puts_in_place", db.puts_in_place() as f64),
             // Where the writer's scans spent their time before walking,
             // in microseconds: see `Db::scan_phases`.
             ("scan_take_us", ph[0] as f64 / 1e3),

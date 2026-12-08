@@ -192,6 +192,68 @@ supdb::db::zlz4::
 ~land: std::thread::functions::park_timeout 0.03
 ~land: std::sys::pal::unix::time::Timespec::now 0.11
 ~commit_durable,commit_buffered: supdb::db::AlignedWriter::landed 0.002
+# The table full by its records (`MemTable::note_records`), read at a new
+# block of its log. Counted against 80ca119 at 8354fc1a's tree, its hook
+# run inline in the push cost two saved registers at every push; out of
+# the push's line (`Slab::grow`), `MemTable::log_write` is inlined into its
+# callers, and what it was moves to them: log_write 3,000,028 -> 0 in work
+# (-10 an op) and 3,000,112 -> 0 in land (-30), with Db::put_pinned
+# 23,640,984 -> 25,240,964 in work (+5.333) and 23,598,599 -> 25,198,503
+# in land (+15.999); 4,300,082 -> 0 in the merge (-21.5), with
+# MemTable::write 4,800,000 -> 6,400,016 (+8). Read by instruction, the
+# base's out-of-line log_write is a clone specialised to a new entry
+# (`or $0x80000000`), the others inlined into the callers, its hot path 30
+# instructions with four registers saved; the head's, made out of line by
+# `#[inline(never)]`, 29 with three, and the probes' totals rose with it
+# (work +1.73 an op, merge +3.12), so it is left to the compiler. The
+# probes' totals at the head: work -3.9 an op, merge -5.4, land -15.0.
+~work: supdb::db::Db::put_pinned 5.4
+~land: supdb::db::Db::put_pinned 16.1
+~merge: supdb::db::MemTable::write 8.1
+# And the block's allocation and the hook, out of the push's line: in land
+# Slab::grow 0 -> 328 over the run and note_records 0 -> 184, with
+# log_write's -30 an op beside them, where the push they left lost its
+# allocation's call.
+~land: supdb::db::Slab::grow 0.004
+~land: supdb::db::MemTable::note_records 0.002
+# What a fresh table and a creation buy, once a table and once a creation,
+# never a write: the table's start in the log and its records bound stored
+# where it is made (`Db::fresh_table`, inlined into Db::seal_table: +80 over
+# land's run, 0.0008 an op), and the listing a creation makes of its
+# directory to tell an unfinished creation's names from a store's
+# (`Db::create`: vault::names 10,112 -> 12,698 over the merge's run, 0.013
+# an op).
+~land: supdb::db::Db::seal_table 0.001
+~merge: supdb::db::vault::names 0.014
+# The ordered index bound to its segment's key section
+# (`ordindex::SOURCE_AT`), counted against 80ca119 at 945ffaf4's tree. Its
+# finishes and its open moved under new names, one function a caller where
+# the bound and the unbound share it: OrdIndex::open -> OrdIndex::over
+# (load 137,674 -> 137,672 over the run, merge 1,655,430 -> 1,655,368, land
+# 276,840 -> 276,820), Composer::finish -> Composer::finish_source (load
+# 137,582 -> 137,586, merge 550,762 -> 550,798) and Builder::finish ->
+# Builder::finish_source (merge 15,001,110 -> 15,001,128), the few
+# instructions past the move the header word's store.
+~load_durable,load_buffered: supdb::ordindex::OrdIndex::over 1.4
+~load_durable,load_buffered: supdb::ordindex::Composer::finish_source 1.4
+~merge: supdb::ordindex::OrdIndex::over 8.3
+~merge: supdb::ordindex::Composer::finish_source 2.8
+~merge: supdb::ordindex::Builder::finish_source 75.1
+~land: supdb::ordindex::OrdIndex::over 2.8
+# And what the binding reads: each segment's open takes its checksum row's
+# CRC (`Blob::z_source_facts`, its header parsed and the row hashed), once a
+# segment and never a read -- merge 0 -> 12,069 over the run for the facts,
+# crc32_from +3,661 and Header::parse +3,038 beside them; land 0 -> 2,464,
+# Header::parse +980, Seg::open_full +234 -- and the seal's writer hashes the
+# row it writes (crc32_from 0 -> 776, Header::parse 276 -> 392).
+~merge: supdb::blob::Blob::z_source_facts 0.07
+~merge: supdb::block::crc32_from 0.02
+~merge: supdb::flatindex::Header::parse 0.02
+~land: supdb::blob::Blob::z_source_facts 0.03
+~land: supdb::flatindex::Header::parse 0.011
+~land: supdb::db::Seg::open_full 0.003
+~seal: supdb::block::crc32_from 0.009
+~seal: supdb::flatindex::Header::parse 0.002
 # A library function a `~` line names, under a toggle, is held to its bound
 # in place of the library tests (scripts/cost-diff.py): here glibc's, whose
 # counts follow the heap the run has left and the addresses that gives its

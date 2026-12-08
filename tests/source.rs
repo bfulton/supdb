@@ -5311,6 +5311,10 @@ const CI_OTHER: &[(&str, &str)] = &[
         "a measurement of the comparators against their own tools, by hand and weekly: a finding about an arm, not about a change",
     ),
     (
+        ".github/workflows/kernel.yml",
+        "the tests' file layer beside a kernel's answer on a failing device, by hand: a finding about the layer, not about a change",
+    ),
+    (
         ".github/workflows/ooc-hosted.yml",
         "a bounded measurement, by hand: its row is an artifact for a person to bank",
     ),

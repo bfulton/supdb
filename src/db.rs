@@ -117,6 +117,17 @@ fn write_ord(dir: &Path, seg_name: &str, bytes: &[u8], durable: bool) -> Result<
     Ok(())
 }
 
+/// The CRC-32C of a segment's key-section checksum row, which its ordered
+/// index is bound to (`ordindex::SOURCE_AT`): read off the row, a few
+/// hundred kilobytes a gigabyte of keys, through whatever the reader holds
+/// of the section (`Blob::z_source_facts`). Every segment names a row; one
+/// that names none was refused as damage at its open (`blob::named_row`).
+fn key_row_crc(blob: &Blob<MmapBytes>) -> Result<u32> {
+    blob.z_source_facts().map(|f| f.row_crc).ok_or_else(|| {
+        err("segment: its key section names no checksum row to bind its ordered index to")
+    })
+}
+
 /// `write_ord` with the fsync left to the caller: the index is renamed
 /// into place unsynced and its file handed back, for a seal that publishes
 /// its segment to readers before it pays the fsyncs (`Db::seal`). The
@@ -1735,6 +1746,12 @@ pub struct Options {
     /// would, with that file made and the directory fsynced once before it.
     #[doc(hidden)]
     pub fail_open_dir_sync: bool,
+    /// A test's: a merge cuts its outputs by its count of keys alone, as
+    /// before the key section's limit was a cut of its own, so that the
+    /// writer's refusal behind the cut is reached and its answer held
+    /// (`SegmentOptions::max_recs`). Off but in a test.
+    #[doc(hidden)]
+    pub merge_past_recs: bool,
     /// A test's: the first manifest slot the open writes is torn, the
     /// first half of its image written and the write failed, and the open
     /// answers that failure (`Db::tear_next_slot_write` is the segment
@@ -3116,11 +3133,12 @@ pub struct Options {
     /// table's values beside the writer: the block cache and its upkeep
     /// thread (`scan_block_cache`, `Upkeep::Inline` alone), the run keeper
     /// and the kept merge snapshot. A batch with such a put holds no copy
-    /// of the value it overwrote, so it cannot be dropped: a commit of it
-    /// that fails, and a `Db::rollback` of it, is kept as a failed sync is,
-    /// and the store commits nothing more until it is reopened, which
-    /// finds none of the batch (`Db::drop_staged`). Off: `supdb-held`'s
-    /// shape, a put appending.
+    /// of the value it overwrote, so a commit of it that fails, and a
+    /// `Db::rollback` of it, makes the live table again from the log, as
+    /// an open's replay makes it (`Db::remake_live`). With no frames
+    /// (`held_frames` off) there is no log to make it from, and each
+    /// overwrite keeps the bytes it wrote over for the drop to put back
+    /// (`Undo`). Off: `supdb-held`'s shape, a put appending.
     #[doc(hidden)]
     pub put_in_place: bool,
     /// EXPERIMENT: the live table takes writes from handles on any thread
@@ -4409,6 +4427,19 @@ impl Options {
     /// the builds at a merge's output finish -- so that no site restates
     /// the option. A conversion's plan asks for the form its partition is
     /// not served in (`Maint::z_start`).
+    /// Whether a build whose file rides the data file's sync
+    /// (`BuildPlan::rides`) syncs it once named all the same
+    /// (`BuildPlan::sync`): a build that drops its output, whose pages are
+    /// written back as it goes, and every build where the partition's raw
+    /// pages are dropped behind the form (`zpages_drop_raw`). A page of the
+    /// data file still dirty at a drop is left in the cache by the advice,
+    /// and at the drop a second on too where nothing has synced the file
+    /// between (`zpages_drop_again`): the build's sync, before the attach
+    /// whose drop it is, is the one the drops stand on.
+    fn z_build_syncs(&self, drop_output: bool) -> bool {
+        drop_output || self.zpages_drop_raw
+    }
+
     fn z_stride_ask(&self) -> zfile::StrideAsk {
         match self.zpages_stride {
             ZStride::Off | ZStride::Chosen => zfile::StrideAsk::No,
@@ -4638,6 +4669,7 @@ impl Default for Options {
             fail_open_slot_sync: false,
             fail_open_other_slot_sync: false,
             fail_open_dir_sync: false,
+            merge_past_recs: false,
             tear_open_slot_write: false,
             fail_open_pending_sync: false,
             zpages_eager: true,
@@ -4853,7 +4885,25 @@ const DIRECT_MARK_LEN: usize = 24;
 const RUN_NOTE_OFF: usize = 2048;
 const RUN_NOTE_MAGIC: u64 = 0x5355_5044_5255_4e31;
 const RUN_NOTE_CHAINED: u64 = 0x5355_5044_5255_4e32;
-const RUN_NOTE_BYTES: usize = 24;
+/// The two kinds again, of a run whose note carries a seed: a random word
+/// drawn as the run begins, behind its start and under the note's CRC,
+/// from which every one of the run's markers' CRCs starts
+/// (`DIRECT_MARK_NAMED`). A value's writer does not know it, so the bytes
+/// of a marker inside a value, whatever CRC they carry, are no marker of
+/// the run's: the search past a walk's end (`RunWalk::named_from`) finds
+/// only the run's own. Version 6's runs, and 7's in one file; a run whose
+/// note is of the two kinds before is walked unseeded, as it was written.
+const RUN_NOTE_SEEDED: u64 = 0x5355_5044_5255_4e33;
+const RUN_NOTE_SEEDED_CHAINED: u64 = 0x5355_5044_5255_4e34;
+/// Bytes of the head a note takes: a seeded run's note, magic, start, seed
+/// and the CRC of the three; every other note's is the first 24 of them.
+const RUN_NOTE_BYTES: usize = 32;
+/// Where a seeded run's note stands a second time, in a sector of the
+/// superblock page of its own: a run whose note is lost has its markers
+/// read by the copy's seed, so that a sync the markers name still says the
+/// note was on the device (`Db::run_refusals`), and its start read by the
+/// copy's.
+const RUN_NOTE_COPY: usize = 3072;
 
 /// Where a merge's output says it is one: in the run note's place, under
 /// a magic of its own, with the sequence the output covers, which its
@@ -4876,20 +4926,91 @@ fn head_note(magic: u64, n: u64) -> [u8; RUN_NOTE_BYTES] {
     b[..8].copy_from_slice(&magic.to_le_bytes());
     b[8..16].copy_from_slice(&n.to_le_bytes());
     let c = crc32(&b[..16]) as u64;
-    b[16..].copy_from_slice(&c.to_le_bytes());
+    b[16..24].copy_from_slice(&c.to_le_bytes());
     b
+}
+
+/// A seeded run's note: its kind, its start, its seed, and the CRC of the
+/// three (`RUN_NOTE_SEEDED`).
+fn seeded_note(chained: bool, start: u64, seed: u64) -> [u8; RUN_NOTE_BYTES] {
+    let magic = if chained {
+        RUN_NOTE_SEEDED_CHAINED
+    } else {
+        RUN_NOTE_SEEDED
+    };
+    let mut b = [0u8; RUN_NOTE_BYTES];
+    b[..8].copy_from_slice(&magic.to_le_bytes());
+    b[8..16].copy_from_slice(&start.to_le_bytes());
+    b[16..24].copy_from_slice(&seed.to_le_bytes());
+    let c = crc32(&b[..24]) as u64;
+    b[24..32].copy_from_slice(&c.to_le_bytes());
+    b
+}
+
+/// A seeded run's note out of the first bytes of a file: its start,
+/// whether it began chained, and its seed; none for any other note, or
+/// one whose CRC does not hold.
+fn seeded_note_of(head: &[u8]) -> Option<(u64, bool, u64)> {
+    seeded_note_at(head, RUN_NOTE_OFF).or_else(|| seeded_note_at(head, RUN_NOTE_COPY))
+}
+
+/// A seeded run's note at `at` in the first bytes of a file.
+fn seeded_note_at(head: &[u8], at: usize) -> Option<(u64, bool, u64)> {
+    let n = head.get(at..at + RUN_NOTE_BYTES)?;
+    let w = |i: usize| u64::from_le_bytes(n[i * 8..i * 8 + 8].try_into().expect("eight"));
+    let chained = match w(0) {
+        RUN_NOTE_SEEDED => false,
+        RUN_NOTE_SEEDED_CHAINED => true,
+        _ => return None,
+    };
+    (w(3) == crc32(&n[..24]) as u64).then(|| (w(1), chained, w(2)))
+}
+
+/// The word a seeded run's every marker's CRC is xored with: its seed's
+/// CRC. Xored at the marker and not taken as the batch's starting CRC, so
+/// the batch's CRC is built from zero as before, which `crc32_combine`
+/// passes through, where a seeded start had it shift the CRC past every
+/// part's length: 1.8 instructions a key of the ordered load (`cost`).
+fn seed_crc(seed: u64) -> u32 {
+    crc32(&seed.to_le_bytes())
+}
+
+/// A seed for a run: a word no writer of a value can know, from the
+/// clock's nanoseconds, the run's start and where this process's stack
+/// and code were placed (ASLR), mixed twice by SplitMix64. Not a
+/// cryptographic draw, which the seed does not need: it is to make a
+/// value's bytes that look like a marker read as no marker of the run's.
+/// The process's random hash keys were the draw first, and their SipHash
+/// was 130 instructions a run of the ordered load (`cost`).
+fn draw_run_seed(start: u64) -> u64 {
+    fn mix(mut z: u64) -> u64 {
+        z = z.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^ (z >> 31)
+    }
+    let here = 0u8;
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos() as u64);
+    let place = (&here as *const u8 as u64)
+        ^ (draw_run_seed as fn(u64) -> u64 as usize as u64).rotate_left(32);
+    mix(mix(nanos ^ start.rotate_left(17)) ^ place)
 }
 
 /// The kind and number of the note in the first bytes of a file; none for
 /// a file too short to hold one, without one, or whose note's CRC does not
 /// hold.
 fn head_note_of(head: &[u8]) -> Option<(u64, u64)> {
-    let n = head.get(RUN_NOTE_OFF..RUN_NOTE_OFF + RUN_NOTE_BYTES)?;
+    let n = head.get(RUN_NOTE_OFF..RUN_NOTE_OFF + 24)?;
     let w = |i: usize| u64::from_le_bytes(n[i * 8..i * 8 + 8].try_into().expect("eight"));
     (w(2) == crc32(&n[..16]) as u64).then(|| (w(0), w(1)))
 }
 
-fn run_note(start: u64, chained: bool) -> [u8; RUN_NOTE_BYTES] {
+fn run_note(start: u64, chained: bool, seed: Option<u64>) -> [u8; RUN_NOTE_BYTES] {
+    if let Some(seed) = seed {
+        return seeded_note(chained, start, seed);
+    }
     let magic = if chained {
         RUN_NOTE_CHAINED
     } else {
@@ -4903,6 +5024,9 @@ fn run_note(start: u64, chained: bool) -> [u8; RUN_NOTE_BYTES] {
 /// for a file too short to hold a note, without one, or whose note's CRC
 /// does not hold.
 fn run_note_start(head: &[u8]) -> Option<(u64, bool)> {
+    if let Some((start, chained, _)) = seeded_note_of(head) {
+        return Some((start, chained));
+    }
     let (magic, start) = head_note_of(head)?;
     let chained = magic == RUN_NOTE_CHAINED;
     (chained || magic == RUN_NOTE_MAGIC).then_some((start, chained))
@@ -8883,6 +9007,11 @@ impl SegBlob {
         self.0.keys()
     }
 
+    /// The bytes of the segment's record region.
+    fn record_region_bytes(&self) -> usize {
+        self.0.record_region_bytes()
+    }
+
     /// The segment's blob id.
     fn id(&self) -> u64 {
         self.0.id()
@@ -11065,6 +11194,10 @@ pub(crate) struct RunWalk {
     /// none stands there. Past `end`, a commit a sync covered is not
     /// read (`RunWalk::whole`).
     named: u64,
+    /// The seed the run's note carries (`RUN_NOTE_SEEDED`), whose CRC its
+    /// markers' CRCs are xored with; none for a run whose note is of a
+    /// kind before.
+    seed: Option<u64>,
 }
 
 impl RunWalk {
@@ -11106,8 +11239,9 @@ impl RunWalk {
     /// `end` names as covered by a returned sync, zero for none: each
     /// place the marker's head and tag stand, held to the CRC of the
     /// batch its length says lies before it and of its own words.
-    fn named_from(buf: &[u8], end: usize) -> u64 {
+    fn named_from(buf: &[u8], end: usize, seed: Option<u64>) -> u64 {
         let base = RunWalk::BASE;
+        let start_crc = seed.map_or(0, seed_crc);
         let mut head = [0u8; 8];
         head[4..8].copy_from_slice(&DIRECT_MARK_NAMED);
         let head = u64::from_le_bytes(head);
@@ -11123,7 +11257,9 @@ impl RunWalk {
                 |at: usize| u32::from_le_bytes(buf[q + at..q + at + 4].try_into().expect("four"));
             let len = word(12) as usize;
             if len <= q - base
-                && word(8) == block::crc32_resume(crc32(&buf[q - len..q]), &buf[q + 12..q + 24])
+                && word(8)
+                    == block::crc32_resume(crc32(&buf[q - len..q]), &buf[q + 12..q + 24])
+                        ^ start_crc
             {
                 named = named.max(base as u64 + word(20) as u64);
                 q += DIRECT_MARK_LEN;
@@ -11132,6 +11268,115 @@ impl RunWalk {
             }
         }
         named
+    }
+
+    /// Whether the key section's header a close wrote stands, and the walk
+    /// ended where it says the record section does.
+    fn reads_whole_section(&self) -> bool {
+        let Some(map) = self.map.as_ref() else {
+            return false;
+        };
+        // SAFETY: as `names_a_sync`.
+        let buf: &[u8] = unsafe { std::slice::from_raw_parts(map.as_ptr(), map.len()) };
+        let at = crate::format::SUPER as usize;
+        let Some(head) = buf.get(at..).and_then(flatindex::Header::parse) else {
+            return false;
+        };
+        RunWalk::BASE as u64 + head.recs_len as u64 == self.end
+    }
+
+    /// A run's committed records found by their lengths from the record
+    /// section's start, each marker held to the batch length and the
+    /// record count before it and to no CRC: the records' offsets, where
+    /// the last whole marker ends, and their payload; none where no marker
+    /// stands.
+    fn by_lengths(buf: &[u8]) -> Option<(Vec<u32>, usize, u64)> {
+        let base = RunWalk::BASE;
+        let (mut p, mut batch) = (base, base);
+        let mut offs: Vec<u32> = Vec::new();
+        let (mut committed, mut end, mut payload, mut kept) = (0usize, None, 0u64, 0u64);
+        while p + 4 <= buf.len() {
+            let klen = u16::from_le_bytes([buf[p], buf[p + 1]]);
+            let n = u16::from_le_bytes([buf[p + 2], buf[p + 3]]);
+            if klen == 0 && n == 0 {
+                if p + DIRECT_MARK_LEN > buf.len() || buf[p + 4..p + 8] != DIRECT_MARK_NAMED {
+                    break;
+                }
+                let word = |at: usize| {
+                    u32::from_le_bytes(buf[p + at..p + at + 4].try_into().expect("four"))
+                };
+                if word(12) as usize != p - batch || word(16) as usize != offs.len() {
+                    break;
+                }
+                p += DIRECT_MARK_LEN;
+                committed = offs.len();
+                kept = payload;
+                end = Some(p);
+                batch = p;
+                continue;
+            }
+            let Some((key, value, len)) = RunWalk::parse(&buf[p..]) else {
+                break;
+            };
+            let Ok(off) = u32::try_from(p - base) else {
+                break;
+            };
+            offs.push(off);
+            payload += (key.len() + value.len()) as u64;
+            p += len;
+        }
+        offs.truncate(committed);
+        end.map(|e| (offs, e, kept))
+    }
+
+    /// Whether any marker standing whole in the file, inside the walk or
+    /// past it, names bytes a returned sync had covered
+    /// (`DIRECT_MARK_NAMED`): what says a run's file was synced once, and
+    /// with it the note in its first bytes.
+    fn names_a_sync(&self) -> bool {
+        let Some(map) = self.map.as_ref() else {
+            return false;
+        };
+        // SAFETY: the walk's own read-only mapping of the file, which
+        // nothing writes while the open that walked it decides.
+        let buf: &[u8] = unsafe { std::slice::from_raw_parts(map.as_ptr(), map.len()) };
+        if self.seed.is_some() {
+            return RunWalk::named_from(buf, RunWalk::BASE, self.seed) > RunWalk::BASE as u64;
+        }
+        // With no note to read there is no seed to hold a marker's CRC to:
+        // the markers are found by the records' lengths from the section's
+        // start, where a value's bytes are inside a record and stepped
+        // over, and a marker is one whose batch length and count agree with
+        // the records before it.
+        let base = RunWalk::BASE;
+        let (mut p, mut batch, mut records) = (base, base, 0u64);
+        while p + 4 <= buf.len() {
+            let klen = u16::from_le_bytes([buf[p], buf[p + 1]]);
+            let n = u16::from_le_bytes([buf[p + 2], buf[p + 3]]);
+            if klen == 0 && n == 0 {
+                if p + DIRECT_MARK_LEN > buf.len() || buf[p + 4..p + 8] != DIRECT_MARK_NAMED {
+                    break;
+                }
+                let word = |at: usize| {
+                    u32::from_le_bytes(buf[p + at..p + at + 4].try_into().expect("four"))
+                };
+                if word(12) as usize != p - batch || u64::from(word(16)) != records {
+                    break;
+                }
+                if word(20) > 0 {
+                    return true;
+                }
+                p += DIRECT_MARK_LEN;
+                batch = p;
+                continue;
+            }
+            let Some((_, _, len)) = RunWalk::parse(&buf[p..]) else {
+                break;
+            };
+            records += 1;
+            p += len;
+        }
+        false
     }
 
     /// One record of a run's stream at the start of `rest`: its key, its
@@ -11243,6 +11488,13 @@ pub struct SegmentWriter {
     marks: bool,
     /// The CRC of the records since the last marker, and where they start.
     mark_crc: u32,
+    /// A seeded run's seed (`RUN_NOTE_SEEDED`), written back with its note;
+    /// none for any other writer.
+    mark_seed: Option<u64>,
+    /// The word every marker's CRC is xored with: the seed's CRC
+    /// (`seed_crc`), taken once where the seed is set, and zero for a
+    /// writer with none.
+    mark_base: u32,
     mark_start: usize,
     /// Where the last marker a returned sync covered ends, in the record
     /// section, as of the last marker made: what a marker names
@@ -11291,6 +11543,9 @@ pub struct SegmentWriter {
     /// Records-first mode: the records streamed so far, their offsets, and
     /// each key's hash for the trailer's slots.
     recs_len: usize,
+    /// The most bytes `recs_len` may reach: `flatindex::MAX_RECS`, or what
+    /// a test lowered it to (`SegmentOptions::max_recs`).
+    recs_cap: usize,
     rec_offs: blocks::BigVec<u32>,
     hashes: blocks::BigVec<u64>,
     /// What the key index's hash is keyed by (`SegmentOptions::seed`).
@@ -11534,6 +11789,8 @@ impl SegmentWriter {
             max_extent: u32::MAX as usize,
             marks: false,
             mark_crc: 0,
+            mark_seed: None,
+            mark_base: 0,
             mark_start: 0,
             mark_synced: 0,
             compress: false,
@@ -11549,6 +11806,7 @@ impl SegmentWriter {
             tail_spans: Vec::new(),
             mode: None,
             recs_len: 0,
+            recs_cap: opts.max_recs.min(flatindex::MAX_RECS),
             rec_offs: blocks::BigVec::new(blocks::Site::WriterOffs, opts.maps()),
             hashes: blocks::BigVec::new(blocks::Site::WriterHashes, opts.maps()),
             seed: opts.seed.unwrap_or_else(flatindex::Seed::draw),
@@ -11659,7 +11917,7 @@ impl SegmentWriter {
         m[12..16].copy_from_slice(&((self.recs_len - self.mark_start) as u32).to_le_bytes());
         m[16..20].copy_from_slice(&(self.key_count() as u32).to_le_bytes());
         m[20..24].copy_from_slice(&self.mark_synced.to_le_bytes());
-        let crc = block::crc32_resume(self.mark_crc, &m[12..24]);
+        let crc = block::crc32_resume(self.mark_crc, &m[12..24]) ^ self.mark_base;
         m[8..12].copy_from_slice(&crc.to_le_bytes());
         m
     }
@@ -11731,9 +11989,7 @@ impl SegmentWriter {
         }
         self.recs_len += rec_len;
         if self.recs_len > flatindex::MAX_RECS {
-            return Err(err(
-                "segment writer: key section exceeds the flat index's limits",
-            ));
+            return Err(err(RECS_REFUSED));
         }
         Ok(())
     }
@@ -11804,9 +12060,7 @@ impl SegmentWriter {
         self.deferred = Some(had + n);
         self.recs_len += rec_bytes;
         if self.recs_len > flatindex::MAX_RECS {
-            return Err(err(
-                "segment writer: key section exceeds the flat index's limits",
-            ));
+            return Err(err(RECS_REFUSED));
         }
         Ok(())
     }
@@ -12042,6 +12296,7 @@ impl SegmentWriter {
                 end: base as u64,
                 payload: 0,
                 named: 0,
+                seed: None,
             });
         }
         // A raw mapping, which lends no slice of itself: the file is
@@ -12056,6 +12311,10 @@ impl SegmentWriter {
         // holds the store's lock over; nothing writes the file during the
         // walk, and the slice is dropped with this function.
         let buf: &[u8] = unsafe { std::slice::from_raw_parts(map.as_ptr(), map.len()) };
+        // A seeded run's markers take their CRC from its seed; one whose
+        // note is of a kind before, or does not read, was written unseeded.
+        let seed = seeded_note_of(buf).map(|(_, _, seed)| seed);
+        let start_crc = seed.map_or(0, seed_crc);
         let mut offs: Vec<u32> = Vec::new();
         let mut committed = 0usize;
         let mut end = base;
@@ -12086,7 +12345,7 @@ impl SegmentWriter {
                 };
                 if len as usize != p - batch
                     || count != offs.len() as u64
-                    || crc != block::crc32_resume(crc32(&buf[batch..p]), words)
+                    || crc != block::crc32_resume(crc32(&buf[batch..p]), words) ^ start_crc
                 {
                     break;
                 }
@@ -12108,10 +12367,34 @@ impl SegmentWriter {
             p += len;
         }
         offs.truncate(committed);
+        // A file with no note to read holds no seed, so a seeded run's
+        // markers do not hold under the walk's CRCs. Where it is a finished
+        // run -- its key section's header standing, as its close wrote it --
+        // the records are found by their lengths, each marker held to the
+        // batch length and the count before it, and taken only where that
+        // walk ends exactly where the header says the records do.
+        if seed.is_none() && head_note_of(buf).is_none() {
+            if let Some((o, e, pl)) = RunWalk::by_lengths(buf) {
+                let whole = buf
+                    .get(crate::format::SUPER as usize..)
+                    .and_then(flatindex::Header::parse)
+                    .is_some_and(|h| base + h.recs_len == e);
+                if whole {
+                    return Ok(RunWalk {
+                        map: Some(map),
+                        offs: o,
+                        end: e as u64,
+                        payload: pl,
+                        named: 0,
+                        seed,
+                    });
+                }
+            }
+        }
         // Where the walk stopped short of the file's end, what the
         // markers past that point name (`DIRECT_MARK`).
         let named = if end < buf.len() {
-            RunWalk::named_from(buf, end)
+            RunWalk::named_from(buf, end, seed)
         } else {
             0
         };
@@ -12121,6 +12404,7 @@ impl SegmentWriter {
             end: end as u64,
             payload: committed_payload,
             named,
+            seed,
         })
     }
 
@@ -12227,6 +12511,10 @@ impl SegmentWriter {
         w.last_key = run.key(run.len() - 1).to_vec();
         w.payload = run.payload;
         w.run_start = run_start;
+        // The seed the run's note carries, written back with it, and the
+        // CRC the next batch starts from where the run goes on.
+        w.mark_seed = run.seed;
+        w.mark_base = run.seed.map_or(0, seed_crc);
         Ok(w)
     }
 
@@ -12247,14 +12535,24 @@ impl SegmentWriter {
     /// The sequence number this segment's first record takes, for a run
     /// of ordered ingest (`run_note`): into the file's head, before the
     /// first key.
-    pub(crate) fn set_run_start(&mut self, seq: u64, chained: bool) -> Result<()> {
+    pub(crate) fn set_run_start(
+        &mut self,
+        seq: u64,
+        chained: bool,
+        seed: Option<u64>,
+    ) -> Result<()> {
         if self.pos != crate::format::SUPER {
             return Err(err(
                 "segment writer: a run's start is said before its first key",
             ));
         }
-        self.out.patch_head(RUN_NOTE_OFF, &run_note(seq, chained))?;
+        let seed = seed.unwrap_or_else(|| draw_run_seed(seq));
+        let note = run_note(seq, chained, Some(seed));
+        self.out.patch_head(RUN_NOTE_OFF, &note)?;
+        self.out.patch_head(RUN_NOTE_COPY, &note)?;
         self.run_start = Some((seq, chained));
+        self.mark_seed = Some(seed);
+        self.mark_base = seed_crc(seed);
         Ok(())
     }
 
@@ -12270,9 +12568,9 @@ impl SegmentWriter {
 
     /// The first bytes of the file at `path`, as far as its note.
     fn head_of(path: &Path) -> Result<Vec<u8>> {
-        let mut head = Vec::with_capacity(RUN_NOTE_OFF + RUN_NOTE_BYTES);
+        let mut head = Vec::with_capacity(RUN_NOTE_COPY + RUN_NOTE_BYTES);
         vault::open(path)?
-            .take((RUN_NOTE_OFF + RUN_NOTE_BYTES) as u64)
+            .take((RUN_NOTE_COPY + RUN_NOTE_BYTES) as u64)
             .read_to_end(&mut head)?;
         Ok(head)
     }
@@ -12559,9 +12857,7 @@ impl SegmentWriter {
                 self.recs_len += wrote;
                 self.hashes.push(self.seed.hash(key));
                 if self.recs_len > flatindex::MAX_RECS {
-                    return Err(err(
-                        "segment writer: key section exceeds the flat index's limits",
-                    ));
+                    return Err(err(RECS_REFUSED));
                 }
             }
             Layout::BlocksFirst => {
@@ -12704,9 +13000,7 @@ impl SegmentWriter {
                 self.recs_len += wrote;
                 self.hashes.push(self.seed.hash(key));
                 if self.recs_len > flatindex::MAX_RECS {
-                    return Err(err(
-                        "segment writer: key section exceeds the flat index's limits",
-                    ));
+                    return Err(err(RECS_REFUSED));
                 }
             }
             Layout::BlocksFirst => {
@@ -12793,9 +13087,7 @@ impl SegmentWriter {
         self.recs_len += wrote;
         self.hashes.push(self.seed.hash(key));
         if self.recs_len > flatindex::MAX_RECS {
-            return Err(err(
-                "segment writer: key section exceeds the flat index's limits",
-            ));
+            return Err(err(RECS_REFUSED));
         }
         self.spans.push((start, key.len()));
         Ok(())
@@ -13033,7 +13325,15 @@ impl SegmentWriter {
     /// fsync afterwards; a caller that wants the segment durable syncs the
     /// file it is handed.
     pub(crate) fn finish_unsynced(self, generation: u64) -> Result<vault::File> {
-        self.finish_unsynced_with(generation, None).map(|(f, _)| f)
+        self.finish_unsynced_with(generation, None)
+            .map(|(f, _, _)| f)
+    }
+
+    /// `finish_unsynced`, with the CRC-32C of the key section's checksum
+    /// row the segment's ordered index is bound to (`ordindex::SOURCE_AT`).
+    pub(crate) fn finish_unsynced_row(self, generation: u64) -> Result<(vault::File, u32)> {
+        self.finish_unsynced_with(generation, None)
+            .map(|(f, _, row)| (f, row))
     }
 
     /// The buffer a finish composes its trailer in, for `n` keys whose
@@ -13104,11 +13404,11 @@ impl SegmentWriter {
         src: &S,
         on_key: &mut impl FnMut(&[u8]),
         bloom: bool,
-    ) -> Result<(vault::File, Option<BlockedBloom>)> {
+    ) -> Result<(vault::File, Option<BlockedBloom>, u32)> {
         let mut compose = |w: &SegmentWriter| w.compose_from(src, on_key, generation, bloom);
-        let (file, made) = self.finish_unsynced_with(generation, Some(&mut compose))?;
+        let (file, made, row) = self.finish_unsynced_with(generation, Some(&mut compose))?;
         debug_assert_eq!(made.is_some(), bloom, "a Bloom where one was asked for");
-        Ok((file, made))
+        Ok((file, made, row))
     }
 
     /// The trailer of a writer whose keys were deferred, composed from
@@ -13158,9 +13458,16 @@ impl SegmentWriter {
         mut self,
         generation: u64,
         compose: Option<&mut ComposeFn<'_>>,
-    ) -> Result<(vault::File, Option<BlockedBloom>)> {
+    ) -> Result<(vault::File, Option<BlockedBloom>, u32)> {
         if self.open_key.is_some() {
             return Err(err("segment writer: finish with a key still open"));
+        }
+        // The limit a test lowered (`SegmentOptions::max_recs`), held here
+        // once: each record holds the section to the flat index's own,
+        // a constant, and a load of the cap there was an instruction a
+        // record of every merge and run.
+        if self.recs_len > self.recs_cap {
+            return Err(err(RECS_REFUSED));
         }
         if compose.is_none() && self.deferred.is_some() {
             return Err(err(
@@ -13184,6 +13491,10 @@ impl SegmentWriter {
             self.batch_buf.clear();
         }
 
+        // The CRC-32C of the key section's checksum row, as a reader takes
+        // it (`Blob::z_source_facts`): what the ordered index is bound to
+        // (`ordindex::SOURCE_AT`), taken here off the row as it is written.
+        let mut row_crc = 0u32;
         let (key_off, key_len, header): (u64, usize, Option<Vec<u8>>) = match layout {
             Layout::RecordsFirst => {
                 let key_off = self.key_start();
@@ -13236,6 +13547,7 @@ impl SegmentWriter {
                 let helped = self.out.join_helper()?;
                 t_marks[2] = t_finish.elapsed().as_micros();
                 let row = SegmentWriter::row_for(&self.out, &header, key_off, total, helped)?;
+                row_crc = block::crc32(&row);
                 self.out.write_all(&row)?;
                 self.pos += row.len() as u64;
                 let total = total + row.len();
@@ -13307,6 +13619,13 @@ impl SegmentWriter {
                 ));
             }
             let section = flatindex::with_checksums(section, key_off);
+            row_crc = flatindex::Header::parse(&section)
+                .and_then(|h| {
+                    let n = flatindex::checksum_row_len(h.crc_off, h.piece_shift, key_off);
+                    section.get(h.crc_off..h.crc_off.checked_add(n)?)
+                })
+                .map(block::crc32)
+                .ok_or_else(|| err("segment writer: the section it wrote names no checksum row"))?;
             self.out.write_all(&section)?;
             let key_len = reserve.max(section.len());
             if key_len > section.len() {
@@ -13428,8 +13747,11 @@ impl SegmentWriter {
         let x = crate::blob::encode_super_ext(&ext, generation);
         page[1024..1024 + x.len()].copy_from_slice(&x);
         if let Some((start, chained)) = self.run_start {
-            page[RUN_NOTE_OFF..RUN_NOTE_OFF + RUN_NOTE_BYTES]
-                .copy_from_slice(&run_note(start, chained));
+            let note = run_note(start, chained, self.mark_seed);
+            page[RUN_NOTE_OFF..RUN_NOTE_OFF + RUN_NOTE_BYTES].copy_from_slice(&note);
+            if self.mark_seed.is_some() {
+                page[RUN_NOTE_COPY..RUN_NOTE_COPY + RUN_NOTE_BYTES].copy_from_slice(&note);
+            }
         } else if let Some(end) = self.merge_end {
             page[RUN_NOTE_OFF..RUN_NOTE_OFF + RUN_NOTE_BYTES]
                 .copy_from_slice(&head_note(MERGE_NOTE_MAGIC, end));
@@ -13448,7 +13770,7 @@ impl SegmentWriter {
                 thread_minflt() - flt0
             );
         }
-        Ok((file, bloom))
+        Ok((file, bloom, row_crc))
     }
 }
 
@@ -13583,6 +13905,13 @@ pub struct SegmentOptions {
     /// Off.
     #[doc(hidden)]
     pub buffers_mapped: bool,
+    /// A test's: the most bytes a key section's records may take, past
+    /// which the writer refuses the file as it refuses one past the flat
+    /// index's limit (`flatindex::MAX_RECS`, the default, and the most
+    /// this can be), so that a test reaches the refusal with a few
+    /// kilobytes where the limit is four gigabytes.
+    #[doc(hidden)]
+    pub max_recs: usize,
     /// The seed the segment's key index is keyed by (`flatindex::Seed`),
     /// written in its header; `None` draws one where the writer is made.
     /// A store hands its seals and merges the one its open drew, so a read
@@ -13717,6 +14046,7 @@ impl Default for SegmentOptions {
             fail_helper_syncs: None,
             helper_fault: None,
             buffers_mapped: false,
+            max_recs: flatindex::MAX_RECS,
             seed: None,
         }
     }
@@ -13958,8 +14288,8 @@ impl PieceWriter {
         self.0.set_marks(on)
     }
 
-    fn set_run_start(&mut self, seq: u64, chained: bool) -> Result<()> {
-        self.0.set_run_start(seq, chained)
+    fn set_run_start(&mut self, seq: u64, chained: bool, seed: Option<u64>) -> Result<()> {
+        self.0.set_run_start(seq, chained, seed)
     }
 
     /// `SegmentWriter::set_merge_output`.
@@ -13978,15 +14308,17 @@ impl PieceWriter {
     /// beside it. Returning them rather than writing them keeps the naming
     /// with the two callers that know the segment's final name.
     fn finish(self) -> Result<Vec<u8>> {
-        (*self.0).finish(1)?;
-        Ok(self.1.finish())
+        let (file, ord) = self.finish_unsynced()?;
+        file.sync_all()?;
+        Ok(ord)
     }
 
     /// `finish` with the segment's fsync left to the caller: the segment's
-    /// file, complete and unsynced, and the ordered index's bytes.
+    /// file, complete and unsynced, and the ordered index's bytes, bound to
+    /// the segment's key section (`ordindex::SOURCE_AT`).
     fn finish_unsynced(self) -> Result<(vault::File, Vec<u8>)> {
-        let file = (*self.0).finish_unsynced(1)?;
-        Ok((file, self.1.finish()))
+        let (file, row) = (*self.0).finish_unsynced_row(1)?;
+        Ok((file, self.1.finish_bound(row)))
     }
 
     /// `finish_unsynced` for deferred keys (`set_deferred_keys`): the
@@ -14009,8 +14341,9 @@ impl PieceWriter {
         } else {
             crate::ordindex::Composer::new(n, src.key_at(0), src.key_at(n - 1))
         };
-        let (file, made) = (*self.0).finish_unsynced_from(1, src, &mut |k| ord.push(k), bloom)?;
-        Ok((file, ord.finish(), made.map(|b| (b, tombs))))
+        let (file, made, row) =
+            (*self.0).finish_unsynced_from(1, src, &mut |k| ord.push(k), bloom)?;
+        Ok((file, ord.finish_bound(row), made.map(|b| (b, tombs))))
     }
 
     /// `SegmentWriter::finished_len_bound`, the fence's keys from `src`
@@ -14568,7 +14901,8 @@ impl Seg {
         blob: &Blob<MmapBytes>,
     ) -> Result<(crate::ordindex::OrdIndex, bool)> {
         let path = dir.join(oname);
-        let first = match crate::ordindex::OrdIndex::open(&path, blob.keys()) {
+        let row = key_row_crc(blob)?;
+        let first = match crate::ordindex::OrdIndex::open_bound(&path, blob.keys(), row) {
             Ok(ord) => return Ok((ord, false)),
             Err(e) => e,
         };
@@ -14578,8 +14912,8 @@ impl Seg {
             blob.keys() * blob.key_at(0).map_or(0, |k| k.len()),
         );
         Seg::for_each_key(blob, |k| b.push(k))?;
-        write_ord(dir, name, &b.finish(), true)?;
-        let ord = crate::ordindex::OrdIndex::open(&path, blob.keys()).map_err(|e| {
+        write_ord(dir, name, &b.finish_bound(row), true)?;
+        let ord = crate::ordindex::OrdIndex::open_bound(&path, blob.keys(), row).map_err(|e| {
             err(&format!(
                 "ordered index rebuilt after `{first}` and refused again: {e}"
             ))
@@ -14805,6 +15139,38 @@ struct BlockShape {
     pool: Option<std::sync::Arc<blocks::BlockPool>>,
 }
 
+/// The bytes the overwrites of the batch being staged wrote over, under
+/// `Options::put_in_place` with a log that builds no frames, which has no
+/// log to make the table again from: each value's chunk and where its old
+/// bytes begin in `bytes`, for a drop to put back (`MemTable::put_back`).
+/// Kept as of the commit count `at` names (`Db::in_place_at`): the first
+/// overwrite under another finds a committed batch's, and clears it
+/// (`Undo::begin`). Every put hands it to the table, which reads `on`
+/// only where it overwrites: a put that appends pays nothing for it.
+#[derive(Default)]
+struct Undo {
+    /// Whether the store keeps it: `Options::put_in_place` with no frames.
+    on: bool,
+    at: (u64, u64),
+    heads: Vec<(u64, usize)>,
+    bytes: Vec<u8>,
+}
+
+impl Undo {
+    /// The overwrite just kept is the first of the batch `at` names: the
+    /// ones before it were a committed batch's, and go.
+    #[cold]
+    fn begin(&mut self, at: (u64, u64)) {
+        self.at = at;
+        let Some(&(head, from)) = self.heads.last() else {
+            return;
+        };
+        self.bytes.drain(..from);
+        self.heads.clear();
+        self.heads.push((head, 0));
+    }
+}
+
 struct MemTable {
     /// The seed the index hashes keys by (`MemTable::hash`), the store's,
     /// fixed for the table's life: every hash handed to it is under it.
@@ -14925,6 +15291,23 @@ struct MemTable {
     /// A test's: an overwrite in place waits inside the record's lock while
     /// bit 0 stands (`Reader::hold_rewrites`); bit 1 says one is waiting there.
     rewrite_hold: std::sync::atomic::AtomicU8,
+    /// The log's sequence where the table began: every record it holds
+    /// took a number at or past it, and every record the log took past it
+    /// is in it or staged. What a drop that cannot copy the table's
+    /// committed writes replays the log from (`Db::remake_live`).
+    /// Set by the writer before the table is published.
+    from: AtomicU64,
+    /// The table is full, and its owner freezes it at the next commit:
+    /// set once, by whoever filled it -- a shared table's writer that met
+    /// its cap (read by every put after it), and the one writer's append
+    /// that took its records to `recs_bound` (`MemTable::note_records`).
+    full: std::sync::atomic::AtomicBool,
+    /// The most this table's records may come to before it is full: a
+    /// quarter of the key section's limit (`SegmentOptions::max_recs`),
+    /// read at each new block of the table's log, so the seal lands
+    /// within a block's writes of it and below the limit. Unbounded until
+    /// the writer sets it, before the table is published.
+    recs_bound: AtomicUsize,
 }
 
 /// `Reader::merge_asks`: a scan the cache did not serve asks for the
@@ -15003,10 +15386,6 @@ struct SharedTable {
     uid: u64,
     /// Entry numbers claimed, at or past the slab's length.
     claimed: AtomicUsize,
-    /// A put found the table full: set once, by whichever writer met the
-    /// cap, and read by every put after it and by the owner, which freezes
-    /// the table.
-    full: std::sync::atomic::AtomicBool,
     /// Odd while a writer changes the chain of a key in the stripe.
     vers: Box<[AtomicU32]>,
     /// A put or a delete drops the chain it replaces, whose bytes its
@@ -16876,7 +17255,15 @@ impl<T> Slab<T> {
 
     /// Writer: `v` at the next number, published. The proof says no other
     /// thread pushes: the number is a plain load and store of the length.
-    fn push(&self, _: Writing<'_>, v: T) -> usize {
+    fn push(&self, w: Writing<'_>, v: T) -> usize {
+        self.push_then(w, v, || {})
+    }
+
+    /// `push`, with `grew` run where the push begins a block the slab had
+    /// not allocated: the branch every push already takes, at one push in
+    /// a block's.
+    #[inline(always)]
+    fn push_then(&self, _: Writing<'_>, v: T, grew: impl FnOnce()) -> usize {
         let id = self.len.load(AtomicOrdering::Relaxed);
         let (b, w) = (id >> SLAB_SHIFT, id & (SLAB_BLOCK - 1));
         assert!(
@@ -16885,11 +17272,7 @@ impl<T> Slab<T> {
         );
         let mut p = self.blocks[b].load(AtomicOrdering::Acquire);
         if p.is_null() {
-            // Not zeroed: an entry is read only below `len`, and each is
-            // written whole before `len` covers it. See the arena. Freed
-            // by `Drop`.
-            p = self.src.alloc(Self::block_bytes(), false) as *mut T;
-            self.blocks[b].store(p, AtomicOrdering::Release);
+            p = self.grow(b, grew);
         }
         // SAFETY: inside the block, at a number no reader has been given.
         unsafe { std::ptr::write(p.add(w), v) };
@@ -16904,6 +17287,21 @@ impl<T> Slab<T> {
         }
         self.len.store(id + 1, AtomicOrdering::Release);
         id
+    }
+
+    /// Writer: block `b` allocated and published, and `grew` run: out of
+    /// the push's line, which a hook run there took two registers more of
+    /// at every push (`MemTable::log_write`).
+    #[cold]
+    #[inline(never)]
+    fn grow(&self, b: usize, grew: impl FnOnce()) -> *mut T {
+        // Not zeroed: an entry is read only below `len`, and each is
+        // written whole before `len` covers it. See the arena. Freed by
+        // `Drop`.
+        let p = self.src.alloc(Self::block_bytes(), false) as *mut T;
+        self.blocks[b].store(p, AtomicOrdering::Release);
+        grew();
+        p
     }
 
     /// A published entry: below the length, or below the length a
@@ -17699,6 +18097,9 @@ impl MemTable {
             tombs: AtomicUsize::new(0),
             marks: Default::default(),
             mark: AtomicU64::new(0),
+            from: AtomicU64::new(0),
+            full: std::sync::atomic::AtomicBool::new(false),
+            recs_bound: AtomicUsize::new(usize::MAX),
             retired: WriterOnly::new(Vec::new()),
             log: Slab::new(src()),
             snaps: FrozenSnaps::new(),
@@ -17707,7 +18108,6 @@ impl MemTable {
                     cap_bytes,
                     uid: SHARED_UID.fetch_add(1, AtomicOrdering::Relaxed),
                     claimed: AtomicUsize::new(0),
-                    full: std::sync::atomic::AtomicBool::new(false),
                     vers: (0..SHARED_STRIPES).map(|_| AtomicU32::new(0)).collect(),
                     recycles: false,
                     head_ahead: false,
@@ -17930,6 +18330,9 @@ impl MemTable {
             tombs: AtomicUsize::new(0),
             marks: Default::default(),
             mark: AtomicU64::new(0),
+            from: AtomicU64::new(0),
+            full: std::sync::atomic::AtomicBool::new(false),
+            recs_bound: AtomicUsize::new(usize::MAX),
             retired: WriterOnly::new(Vec::new()),
             log: Slab::new(src()),
             snaps: FrozenSnaps::new(),
@@ -17977,7 +18380,8 @@ impl MemTable {
             );
             return;
         }
-        self.log.push(w, id as u32 | ((new as u32) << 31));
+        self.log
+            .push_then(w, id as u32 | ((new as u32) << 31), || self.note_records());
     }
 
     fn index(&self) -> Option<&Index> {
@@ -18334,8 +18738,26 @@ impl MemTable {
     /// Whether the put overwrote the key's value where it lies, which it
     /// tries where `overwrite` says it may (`Options::put_in_place`,
     /// `MemTable::overwrite`, `Db::put_pinned`), growing the table by its
-    /// log's entry alone.
+    /// log's entry alone. The writer's own call keeps what an overwrite
+    /// wrote over where it asks (`put_with`); the unit tests call this.
+    #[cfg(test)]
     fn put(
+        &self,
+        w: Writing<'_>,
+        hash: u64,
+        key: &[u8],
+        value: &[u8],
+        rd: &Readers,
+        overwrite: bool,
+    ) -> bool {
+        self.put_with(w, hash, key, value, rd, overwrite, &mut Undo::default())
+    }
+
+    /// `put`, with the bytes an overwrite writes over kept in `undo` where
+    /// it is on (`Undo`).
+    #[allow(clippy::too_many_arguments)]
+    #[inline(always)]
+    fn put_with(
         &self,
         mut w: Writing<'_>,
         hash: u64,
@@ -18343,13 +18765,14 @@ impl MemTable {
         value: &[u8],
         rd: &Readers,
         overwrite: bool,
+        undo: &mut Undo,
     ) -> bool {
         assert!(!self.ordered, "a put never reaches an ordered memtable");
         let vacant = match self.probe_or_vacant(hash, key) {
             Ok(id) => {
                 let e = self.fat(id);
                 let head = e.chain_head();
-                if overwrite && self.overwrite(w.by_ref(), head, value) {
+                if overwrite && self.overwrite(w.by_ref(), head, value, undo) {
                     self.log_write(w, id, false);
                     return true;
                 }
@@ -18376,7 +18799,7 @@ impl MemTable {
     /// over a tombstone. Sound only while no other thread reads the table's
     /// values: no handle live (`Db::put_pinned`), and none of the engine's
     /// threads that read a live table's values (`check_options`).
-    fn overwrite(&self, _: Writing<'_>, head: u64, value: &[u8]) -> bool {
+    fn overwrite(&self, _: Writing<'_>, head: u64, value: &[u8], undo: &mut Undo) -> bool {
         if head == NO_CHUNK || head < CHUNK_HDR as u64 {
             return false;
         }
@@ -18390,8 +18813,25 @@ impl MemTable {
         if self.vals.chunk(c.prev as usize).len != TOMB_LEN {
             return false;
         }
+        if undo.on {
+            undo.heads.push((head, undo.bytes.len()));
+            undo.bytes.extend_from_slice(self.value_at(head as usize));
+        }
         self.vals.write(head as usize + CHUNK_HDR, value);
         true
+    }
+
+    /// Writer: the bytes the overwrites `undo` kept wrote over, put back
+    /// where they lay, the last overwrite first, so that a value
+    /// overwritten twice in the batch ends as its commit left it.
+    #[cold]
+    fn put_back(&self, _: Writing<'_>, undo: &Undo) {
+        let mut end = undo.bytes.len();
+        for &(head, at) in undo.heads.iter().rev() {
+            self.vals
+                .write(head as usize + CHUNK_HDR, &undo.bytes[at..end]);
+            end = at;
+        }
     }
 
     /// End every value of `key` before this point: a tombstone chunk at the
@@ -18536,7 +18976,7 @@ impl MemTable {
             // A word where the record holds the key in place, the value
             // in place and short enough, and the record's offset fits.
             if let Some(word) = self.slim_pack(off, key_off, key.len()) {
-                return self.slim.push(w, word);
+                return self.slim.push_then(w, word, || self.note_entries());
             }
             let fat = self.entries.push(
                 w.by_ref(),
@@ -18548,9 +18988,11 @@ impl MemTable {
                     count: AtomicU32::new(count),
                 },
             );
-            return self.slim.push(w, SLIM_FAT | fat as u64);
+            return self
+                .slim
+                .push_then(w, SLIM_FAT | fat as u64, || self.note_entries());
         }
-        self.entries.push(
+        self.entries.push_then(
             w,
             MemEntry {
                 hash: (hash() >> 32) as u32,
@@ -18559,6 +19001,7 @@ impl MemTable {
                 head: AtomicU64::new(off + 1),
                 count: AtomicU32::new(count),
             },
+            || self.note_entries(),
         )
     }
 
@@ -19507,10 +19950,32 @@ impl MemTable {
 impl MemTable {
     /// Whether the table is shared (`SharedTable`) and a put found it full:
     /// the owner's cue to freeze it.
-    fn shared_full(&self) -> bool {
-        self.shared
-            .as_deref()
-            .is_some_and(|st| st.full.load(AtomicOrdering::Relaxed))
+    fn full(&self) -> bool {
+        self.full.load(AtomicOrdering::Relaxed)
+    }
+
+    /// Writer: at a new block of a table's entries, where they are its log
+    /// (`log_range`: an ordered table), what `note_records` does at a new
+    /// block of a hashed table's log.
+    #[cold]
+    #[inline(never)]
+    fn note_entries(&self) {
+        if self.log_range {
+            self.note_records();
+        }
+    }
+
+    /// Writer: at a new block of the table's log, the table marked full
+    /// where its records -- each write's key and value, as the table holds
+    /// them, and `RECORD_OVERHEAD` -- reach `recs_bound`. Never inline:
+    /// every write's push reaches it at one write in a block's.
+    #[cold]
+    #[inline(never)]
+    fn note_records(&self) {
+        let recs = self.key_bytes() + self.value_bytes() + RECORD_OVERHEAD * self.log_len();
+        if recs >= self.recs_bound.load(AtomicOrdering::Relaxed) {
+            self.full.store(true, AtomicOrdering::Relaxed);
+        }
     }
 
     /// Shared: `w` to `key` from the writer whose strides `l` holds, beside
@@ -20285,7 +20750,7 @@ impl MemTable {
         };
         let Some(off) = reused.or_else(|| self.vals.reserve_shared(&mut l.vals, len, st.cap_bytes))
         else {
-            st.full.store(true, AtomicOrdering::Relaxed);
+            self.full.store(true, AtomicOrdering::Relaxed);
             return None;
         };
         Some(self.fill_chunks(off, prev, w))
@@ -20342,7 +20807,7 @@ impl MemTable {
         key: &[u8],
         w: SharedWrite<'_>,
     ) -> SharedInsert {
-        if st.full.load(AtomicOrdering::Relaxed) {
+        if self.full.load(AtomicOrdering::Relaxed) {
             return SharedInsert::Full;
         }
         // Half load, as the one writer's index keeps, checked before the
@@ -20350,7 +20815,7 @@ impl MemTable {
         // the slab's length waits at a number nobody writes. Writers that
         // pass together take the load a few entries past half.
         if (st.claimed.load(AtomicOrdering::Relaxed) + 1) * 2 > idx.slots.len() {
-            st.full.store(true, AtomicOrdering::Relaxed);
+            self.full.store(true, AtomicOrdering::Relaxed);
             return SharedInsert::Full;
         }
         let tentative = (hash & !0xffff_ffff) | SLOT_TENTATIVE;
@@ -20375,7 +20840,7 @@ impl MemTable {
         let Some((key_off, chunk)) = reserved else {
             // No number claimed yet, so the slot goes back: a writer that
             // met the word reads it vacant, and a reader read past it.
-            st.full.store(true, AtomicOrdering::Relaxed);
+            self.full.store(true, AtomicOrdering::Relaxed);
             idx.slots[i].store(0, AtomicOrdering::Release);
             return SharedInsert::Full;
         };
@@ -20429,7 +20894,7 @@ impl MemTable {
                 .reserve_shared_aligned(&mut l.vals, at + shared_chunk_len(w), st.cap_bytes)
         else {
             // No number claimed yet, so the slot goes back.
-            st.full.store(true, AtomicOrdering::Relaxed);
+            self.full.store(true, AtomicOrdering::Relaxed);
             idx.slots[i].store(0, AtomicOrdering::Release);
             return SharedInsert::Full;
         };
@@ -20825,6 +21290,28 @@ fn cipher_controller(opts: &mut Options) {
 /// published snapshot, replaced a state and freed it under the writer's
 /// read, and the suite's unpinned arm faulted in a third of its runs once
 /// the segment work moved to a thread of its own.
+/// The most a write's record takes in a segment past its key's and its
+/// value's bytes: a record's header, its extent written whole, and a
+/// value's length.
+const RECORD_OVERHEAD: usize = 32;
+
+/// The seal's threshold held to a quarter of the key section's limit
+/// (`SegmentOptions::max_recs`), and a table full where its records reach
+/// another quarter (`MemTable::recs_bound`, `RECORD_OVERHEAD`), read at
+/// each new block of its log: past it by at most a block's writes, with
+/// their bytes under the threshold, a seal writes no key section past the
+/// limit and the seal queue never meets the writer's refusal of one. A
+/// batch larger than the limit in one commit is one table, and the
+/// refusal stands behind it.
+fn hold_seal_under_recs(opts: &mut Options) {
+    opts.seal_bytes = opts.seal_bytes.min(opts.segment.max_recs / 4);
+}
+
+/// The records a table may hold before it is full (`MemTable::recs_bound`).
+fn recs_bound(opts: &Options) -> usize {
+    opts.segment.max_recs / 4
+}
+
 fn check_options(opts: &Options) -> Result<()> {
     if !opts.held_frames && !matches!(opts.sync, SyncPolicy::Explicit) {
         return Err(err(
@@ -20965,14 +21452,22 @@ const MANIFEST_CLEAN: u32 = 1;
 /// front-coded and under a length a key's own fits (`MANIFEST_MAGIC`,
 /// `manifest_names_v4`), where a name was written whole in hex under a
 /// two-byte length, which held a fence to 1,024 bytes; a store kept in one
-/// file lists its files' names under four-byte lengths; and a segment's key
+/// file lists its files' names under four-byte lengths; a segment's key
 /// index hashes its keys under a seed its header carries (`format::MAGIC`,
-/// version 0008; `flatindex::Seed`). A release from before it refuses the
-/// slot's magic as a newer release's, and such a segment at its magic. A
-/// store of version 4, 2 or 1 reads as it did -- its segments of 0007 by
-/// FNV-1a, until a merge writes them again -- and is a version-6 store from
-/// the open on, both slots rewritten. Version 5 is a store's kept in one
-/// file beside version 4 (`STORE_FORMAT_ONE_V4`).
+/// version 0008; `flatindex::Seed`); and a run's note carries a seed drawn
+/// as the run begins, the note standing twice in the superblock page, and
+/// every marker's CRC xored with the seed's (`RUN_NOTE_SEEDED`): a marker's
+/// bytes inside a value, whatever CRC they carry, are no marker of the
+/// run's, so the open's search past a walk's end, which refuses where a
+/// marker names more than the walk read, finds the run's own alone. A
+/// release from before it refuses the slot's magic as a newer release's,
+/// and such a segment at its magic, and reads the seeded note's kind as no
+/// note. A store of version 4, 2 or 1 reads as it did -- its segments of
+/// 0007 by FNV-1a, until a merge writes them again, and a run it left, its
+/// note of the kinds before, walked unseeded -- and is a version-6 store
+/// from the open on, both slots rewritten. Version 5 is a store's kept in
+/// one file beside version 4 (`STORE_FORMAT_ONE_V4`), and 7 a version-6
+/// one.
 ///
 /// What a release promises: it opens a store of any version from
 /// `STORE_FORMAT_OLDEST` to its own, and refuses any other with an error
@@ -20991,9 +21486,9 @@ pub const STORE_FORMAT: u32 = 6;
 pub const STORE_FORMAT_ONE: u32 = 7;
 
 /// A store kept in one file as it was beside version 4, its names under
-/// two-byte lengths and its segments hashed by FNV-1a: read, and
-/// `STORE_FORMAT_ONE` from the open on, as a version-4 store of files is
-/// version 6.
+/// two-byte lengths, its segments hashed by FNV-1a and its runs' markers
+/// unseeded: read, and `STORE_FORMAT_ONE` from the open on, as a version-4
+/// store of files is version 6.
 const STORE_FORMAT_ONE_V4: u32 = 5;
 
 /// A store kept in one file as it was beside version 2, its runs of the
@@ -21052,6 +21547,38 @@ const MANIFEST_PENDING: u8 = 1;
 /// flight, and a slot written and not yet synced is written over again by
 /// the next publish rather than left as the only newer one (`Maint::slot`).
 const MANIFEST_SLOTS: [&str; 2] = ["manifest", "manifest.alt"];
+
+/// The name a creation writes its first slot under (`Db::create`): made
+/// empty and behind a barrier before anything else of the store, and
+/// renamed to the first slot once everything the slot says is made. Its
+/// name is a slot's prefix, so under a cipher it is a file of the
+/// directory's own as the slots are (`vault`).
+const CREATE_TEMP: &str = "manifest.tmp";
+
+/// Whether a directory's `names` are what a creation a crash ended before
+/// its first slot landed left, and nothing else: no slot, its temp name or
+/// a cipher's marker, and only names a creation writes before its slot --
+/// the lock, the temp name, the first log file and its spare, the first
+/// run's file made ahead, the data file of a store in one file, and a
+/// cipher's marker under its own temp name or its own.
+fn unfinished_create(names: &[String]) -> bool {
+    let marker = vault::MARKER;
+    let marker_tmp = format!("{marker}.tmp");
+    let ours = |n: &str| {
+        n == StoreLock::NAME
+            || n == CREATE_TEMP
+            || n == "wal-00000000"
+            || n == "spare-00000000"
+            || n == "direct-00000000.tmp"
+            || n == onefile::NAME
+            || n == marker
+            || n == marker_tmp
+    };
+    let begun = names
+        .iter()
+        .any(|n| n == CREATE_TEMP || n == marker || *n == marker_tmp);
+    begun && names.iter().all(|n| ours(n))
+}
 
 /// What an open's own manifest writes go through, taken together for the
 /// steps of the open that write one beside the open itself -- the runs it
@@ -22114,6 +22641,97 @@ mod store_format {
         MANIFEST_SLOTS[(m.slot + (seq.wrapping_sub(m.seq) % 2) as usize) % 2]
     }
 
+    /// A run with no note in a store from before runs took numbers
+    /// (version 1, whose slots carry no version) is taken as it stands, as
+    /// that release took it; in a store of any later version the same file
+    /// holds nothing a sync promised (`tests/runlog.rs`,
+    /// `a_run_with_no_note_holds_nothing_a_sync_promised`).
+    #[test]
+    fn a_run_with_no_note_in_a_version_one_store_is_taken_as_it_stands() {
+        let d = fresh("format-noteless-v1");
+        let opts = Options {
+            sync: SyncPolicy::EveryN(u32::MAX),
+            seal_bytes: 1 << 20,
+            zpages: ZPages::Off,
+            ..Options::default()
+        };
+        let mut db = Db::create(&d, opts.clone()).unwrap();
+        db.hold_seal_landing(true);
+        for i in 0..300u64 {
+            db.append(format!("{i:016}").as_bytes(), b"v");
+            if i % 100 == 99 {
+                db.commit().unwrap();
+            }
+        }
+        db.crash();
+        let run = d.join("direct-00000000.tmp");
+        // The run as that version wrote it -- its markers and note of the
+        // kinds before, no seed and no copy -- and its note lost.
+        assert!(markers_as_before(&run) > 0, "premise: markers");
+        {
+            use std::os::unix::fs::FileExt;
+            let f = std::fs::OpenOptions::new().write(true).open(&run).unwrap();
+            f.write_all_at(&[0u8; RUN_NOTE_BYTES], RUN_NOTE_OFF as u64)
+                .unwrap();
+        }
+        // The newest slot again with no version: a version-1 store.
+        let m = manifest_read_all(&d).unwrap().0.remove(0);
+        let old = manifest_encode_as(m.seq + 1, m.covered, &m.names, &[], None);
+        std::fs::write(d.join(slot_after(&m, m.seq + 1)), old).unwrap();
+        assert_eq!(manifest_read_all(&d).unwrap().0[0].format, 1);
+        let db = Db::open(&d, opts).unwrap();
+        for i in [0u64, 150, 299] {
+            let mut got = 0;
+            db.read_all(format!("{i:016}").as_bytes(), |_| got += 1)
+                .unwrap();
+            assert_eq!(got, 1, "key {i} of the run");
+        }
+        drop(db);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// In a store whose runs take numbers -- version 2, the first, its runs
+    /// of the markers and note before -- a run whose note is lost held
+    /// nothing a returned sync covered, and none of it is served.
+    #[test]
+    fn a_run_with_no_note_in_a_version_two_store_holds_nothing() {
+        let d = fresh("format-noteless-v2");
+        let opts = Options {
+            sync: SyncPolicy::EveryN(u32::MAX),
+            seal_bytes: 1 << 20,
+            zpages: ZPages::Off,
+            ..Options::default()
+        };
+        let mut db = Db::create(&d, opts.clone()).unwrap();
+        db.hold_seal_landing(true);
+        for i in 0..300u64 {
+            db.append(format!("{i:016}").as_bytes(), b"v");
+            if i % 100 == 99 {
+                db.commit().unwrap();
+            }
+        }
+        db.crash();
+        let run = d.join("direct-00000000.tmp");
+        assert!(markers_as_before(&run) > 0, "premise: markers");
+        {
+            use std::os::unix::fs::FileExt;
+            let f = std::fs::OpenOptions::new().write(true).open(&run).unwrap();
+            f.write_all_at(&[0u8; RUN_NOTE_BYTES], RUN_NOTE_OFF as u64)
+                .unwrap();
+        }
+        slots_as(&d, 2);
+        assert_eq!(manifest_read_all(&d).unwrap().0[0].format, 2);
+        let db = Db::open(&d, opts).unwrap();
+        for i in [0u64, 150, 299] {
+            let mut got = 0;
+            db.read_all(format!("{i:016}").as_bytes(), |_| got += 1)
+                .unwrap();
+            assert_eq!(got, 0, "key {i} of a run with no note");
+        }
+        drop(db);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
     fn a_store(name: &str) -> (PathBuf, Manifest) {
         let d = fresh(name);
         let mut db = Db::create(&d, Options::default()).unwrap();
@@ -22137,8 +22755,10 @@ mod store_format {
     /// its two kinds. Version 4 moves the tag of a run's commit marker,
     /// which names what a sync had covered; version 6 moves the manifest's,
     /// whose body writes a partition's name by its fields, and the
-    /// segment's, whose key index is keyed; version 3 is a version-2 store
-    /// kept in one file, 5 a version-4 one and 7 a version-6 one.
+    /// segment's, whose key index is keyed, and adds the note's two seeded
+    /// kinds, whose seed's CRC every marker's is xored with; version 3 is a
+    /// version-2 store kept in one file, 5 a version-4 one and 7 a
+    /// version-6 one.
     ///
     /// The form file's two magics are a pair because a form file holds one
     /// of two bodies, and the stride form's magic joined version 2 without
@@ -22146,17 +22766,34 @@ mod store_format {
     /// manifest names, and an engine from before it takes such a file's
     /// trailer at the block form's length, refuses it at the magic as
     /// damage and builds the form again, which a derived file is for -- a
-    /// refusal, never a misread, so nothing a release reads changed.
+    /// refusal, never a misread, so nothing a release reads changed. The
+    /// ordered index's magic moved inside version 6 on the same ground
+    /// (`ordindex::MAGIC`, "SUPDORD1" to "SUPDORD2", which binds the index
+    /// to its segment's key section): a derived file no manifest names,
+    /// which each release refuses at the other's magic and rebuilds from
+    /// its segment's keys, once.
     #[test]
     fn store_format_names_the_files_magics() {
-        let version_6 = (
-            0x5355_5044_4200_0008u64,
-            *b"SUPDBMAN\x04",
+        let version_4 = (
+            0x5355_5044_4200_0007u64,
+            *b"SUPDBMAN\x03",
             (*b"SUPDBWL", 4u8, 5u8, 6u8),
             0x3144_524f_4450_5553u64,
             (*b"SUPDZPG2", *b"SUPDZST1"),
             (0x5355_5044_5255_4e31u64, 0x5355_5044_5255_4e32u64),
             *b"SUPE",
+        );
+        let version_6 = (
+            0x5355_5044_4200_0008u64,
+            *b"SUPDBMAN\x04",
+            version_4.2,
+            0x3244_524f_4450_5553u64,
+            version_4.4,
+            (
+                version_4.5,
+                (0x5355_5044_5255_4e33u64, 0x5355_5044_5255_4e34u64),
+            ),
+            version_4.6,
         );
         let now = (
             crate::format::MAGIC,
@@ -22164,7 +22801,10 @@ mod store_format {
             (*WAL_HEAD, WAL_CHAINED, WAL_LOOSE, WAL_LOOSE_RUN),
             crate::ordindex::MAGIC,
             (zpages::ZMAGIC, zpages::STRIDE_MAGIC),
-            (RUN_NOTE_MAGIC, RUN_NOTE_CHAINED),
+            (
+                (RUN_NOTE_MAGIC, RUN_NOTE_CHAINED),
+                (RUN_NOTE_SEEDED, RUN_NOTE_SEEDED_CHAINED),
+            ),
             DIRECT_MARK_NAMED,
         );
         assert_eq!(
@@ -22303,7 +22943,8 @@ mod store_format {
 
     /// The run's file with every marker as a store before version 4 wrote
     /// it: the tag before, the CRC of the batch alone, the count in eight
-    /// bytes and nothing named. How many it rewrote.
+    /// bytes and nothing named; and its note of the kinds before, unseeded.
+    /// How many markers it rewrote.
     fn markers_as_before(run: &Path) -> usize {
         let mut f = std::fs::read(run).unwrap();
         let mut head = [0u8; 8];
@@ -22318,6 +22959,13 @@ mod store_format {
             f[q + 4..q + 8].copy_from_slice(&DIRECT_MARK);
             f[q + 8..q + 12].copy_from_slice(&crc.to_le_bytes());
             f[q + 16..q + 24].copy_from_slice(&(count as u64).to_le_bytes());
+        }
+        // And its note of the kinds before, with no seed and no copy, as a
+        // store of that version wrote it.
+        if let Some((start, chained, _)) = seeded_note_of(&f) {
+            f[RUN_NOTE_OFF..RUN_NOTE_OFF + RUN_NOTE_BYTES]
+                .copy_from_slice(&run_note(start, chained, None));
+            f[RUN_NOTE_COPY..RUN_NOTE_COPY + RUN_NOTE_BYTES].fill(0);
         }
         std::fs::write(run, &f).unwrap();
         at.len()
@@ -22426,6 +23074,90 @@ mod store_format {
         let walk = SegmentWriter::walk_run(&run).unwrap();
         assert_eq!((walk.len(), walk.named), (1950, 0));
         drop(walk);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// A value may hold a whole marker whose CRC holds over the bytes its
+    /// length names -- eight bytes of the same value before it, which its
+    /// writer chose -- and over its own words, unseeded: past where the
+    /// walk ends it names nothing still, since a seeded run's markers take
+    /// their CRCs from its seed (`RUN_NOTE_SEEDED`), which no value's
+    /// writer knows.
+    #[test]
+    fn a_value_that_holds_a_marker_with_its_crc_names_nothing() {
+        let d = fresh("format-run-forged-crc");
+        let opts = Options {
+            sync: SyncPolicy::EveryN(u32::MAX),
+            ..Options::default()
+        };
+        let mut value = b"eightbyt".to_vec();
+        let mut forged = [0u8; DIRECT_MARK_LEN];
+        forged[4..8].copy_from_slice(&DIRECT_MARK_NAMED);
+        forged[12..16].copy_from_slice(&8u32.to_le_bytes());
+        forged[16..20].copy_from_slice(&1u32.to_le_bytes());
+        forged[20..24].copy_from_slice(&(u32::MAX / 2).to_le_bytes());
+        let crc = block::crc32_resume(crc32(&value), &forged[12..24]);
+        forged[8..12].copy_from_slice(&crc.to_le_bytes());
+        value.extend_from_slice(&forged);
+        let key = |i: u32| format!("key-{i:08}");
+        let mut db = Db::create(&d, opts.clone()).unwrap();
+        for b in 0..8u32 {
+            for j in 0..200u32 {
+                let v: &[u8] = if b >= 4 { &value } else { b"value-of-sixteen" };
+                db.append(key(b * 200 + j).as_bytes(), v);
+            }
+            db.commit().unwrap();
+        }
+        db.crash();
+        let run = std::fs::read_dir(&d)
+            .unwrap()
+            .map(|e| e.unwrap())
+            .find(|e| {
+                e.file_name().to_string_lossy().starts_with("direct-")
+                    && e.metadata().unwrap().len() > 0
+            })
+            .expect("premise: a run under its temp name")
+            .path();
+        let mut file = std::fs::read(&run).unwrap();
+        let walk = SegmentWriter::walk_run(&run).unwrap();
+        assert_eq!(
+            (walk.len(), walk.named),
+            (1600, 0),
+            "premise: the run whole"
+        );
+        let end = walk.end as usize;
+        drop(walk);
+        assert!(seeded_note_of(&file).is_some(), "premise: a seeded run");
+        // Premise: unseeded, each forged marker holds where it lies.
+        let forged_at: Vec<usize> = (8..file.len() - DIRECT_MARK_LEN)
+            .filter(|&q| file[q..q + DIRECT_MARK_LEN] == forged)
+            .collect();
+        assert_eq!(
+            forged_at.len(),
+            800,
+            "premise: the values lie in the file as written"
+        );
+        assert!(forged_at.iter().all(|&q| {
+            block::crc32_resume(crc32(&file[q - 8..q]), &file[q + 12..q + 24])
+                == u32::from_le_bytes(file[q + 8..q + 12].try_into().unwrap())
+        }));
+        let hole = RunWalk::BASE + (end - RunWalk::BASE) / 5;
+        file[hole..hole + 512].fill(0);
+        std::fs::write(&run, &file).unwrap();
+        let walk = SegmentWriter::walk_run(&run).unwrap();
+        assert_eq!((walk.len(), walk.named), (200, RunWalk::BASE as u64));
+        assert!(walk.whole(&run).is_ok());
+        drop(walk);
+        let db = Db::open(&d, opts).expect("a tail with a value that holds a whole marker");
+        let held = (0..1600u32)
+            .filter(|&i| {
+                let mut got = 0;
+                db.read_all(key(i).as_bytes(), |_| got += 1).unwrap();
+                got == 1
+            })
+            .count();
+        assert_eq!(held, 200);
+        drop(db);
         let _ = std::fs::remove_dir_all(&d);
     }
 
@@ -22893,6 +23625,45 @@ mod store_format {
             )
         );
         let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
+/// The words a writer refuses a key section past its limit in
+/// (`SegmentWriter`'s `recs_cap`).
+const RECS_REFUSED: &str = "segment writer: key section exceeds the flat index's limits";
+
+/// Whether `e` is a writer's refusal of a key section past its limit.
+fn is_recs_refusal(e: &std::io::Error) -> bool {
+    e.to_string().contains(RECS_REFUSED)
+}
+
+/// What a failed merge wrote under the ids it was given, `n` from `first`
+/// on, removed: its temp names (`compact-`), the partitions it finished
+/// and their ordered indexes, and their form files. The ids are the
+/// merge's alone (`alloc_segs`), and a merge that failed is landed by
+/// nobody, so nothing under them is live.
+fn remove_merge_leavings(dir: &Path, first: u64, n: u64) {
+    let Ok(names) = vault::names(dir) else {
+        return;
+    };
+    for name in names {
+        let id = match name.strip_prefix("compact-") {
+            Some(rest) => rest
+                .strip_suffix(".tmp")
+                .and_then(|x| x.parse::<u64>().ok()),
+            None if name.starts_with("par-")
+                || name.starts_with("ord-")
+                || name.starts_with("zpg-") =>
+            {
+                name.get(4..)
+                    .and_then(|r| r.get(..r.find('-').unwrap_or(r.len())))
+                    .and_then(|x| x.parse::<u64>().ok())
+            }
+            None => None,
+        };
+        if id.is_some_and(|id| id >= first && id - first < n) {
+            let _ = vault::remove_file(dir.join(&name));
+        }
     }
 }
 
@@ -24048,7 +24819,9 @@ fn compact_run<R: MergeRest>(plan: MergePlan, rest: R) -> Result<MergeOut> {
         .zip(&blobs)
         .map(|(name, b)| {
             let oname = Db::ord_name_for(name)?;
-            let mut ord = crate::ordindex::OrdIndex::open(&dir.join(&oname), b.keys()).ok()?;
+            let row = key_row_crc(b).ok()?;
+            let mut ord =
+                crate::ordindex::OrdIndex::open_bound(&dir.join(&oname), b.keys(), row).ok()?;
             ord.learn_prefix(b.key_at(0)?);
             let mut buf = Vec::new();
             ord.whole_key_at(0, &mut buf)?;
@@ -29125,6 +29898,12 @@ pub struct Db {
     /// table at both holds a put no commit has covered over a value one
     /// had, which a rollback cannot give back (`Db::drop_staged`).
     in_place_at: (u64, u64),
+    /// What the overwrites of the batch being staged wrote over, where the
+    /// log builds no frames (`Undo`).
+    undo: Undo,
+    /// A test's: the seed every run takes in place of a drawn one
+    /// (`Db::fix_run_seed`).
+    run_seed: Option<u64>,
     /// The segment ordered ingest streams into, while one is open. The
     /// memtable is ordered exactly while a run is forming or open.
     direct: Option<Direct>,
@@ -44357,11 +45136,27 @@ impl Db {
     #[inline(never)]
     pub fn create(dir: &Path, mut opts: Options) -> Result<Db> {
         check_options(&opts)?;
+        hold_seal_under_recs(&mut opts);
         let starts_random = opts.read_advice.starts_random();
         // The door (tests/data/door.txt): the store's real directory, which holds the marker before
         // any vault exists.
         #[allow(clippy::disallowed_methods)]
         std::fs::create_dir_all(dir)?;
+        // What a creation a crash ended before its first slot landed left
+        // (`unfinished_create`) is swept, under the store's lock, which is
+        // held from here on: nothing of a store was made, and the
+        // directory is taken as an empty one.
+        let mut lock = None;
+        if let Ok(names) = vault::names(dir) {
+            if unfinished_create(&names) {
+                let held = StoreLock::take(dir)?;
+                for n in names.iter().filter(|n| *n != StoreLock::NAME) {
+                    vault::remove_file(dir.join(n))?;
+                }
+                vault::sync_dir(dir)?;
+                lock = Some(held);
+            }
+        }
         // The key or the cipher is taken out of the options here and is not
         // kept in them. Under the kernel's key the directory is encrypted
         // before anything is written into it, or nothing is: a store asked
@@ -44387,8 +45182,22 @@ impl Db {
         // The lock once the directory is what the store's encryption needs
         // it to be, since the kernel's policy is set on an empty directory
         // and a vault is made in one; and on the directory itself, before
-        // a cipher's stands in for it below.
-        let lock = StoreLock::take(dir)?;
+        // a cipher's stands in for it below. Taken already where an
+        // unfinished creation was swept.
+        let lock = match lock {
+            Some(l) => l,
+            None => StoreLock::take(dir)?,
+        };
+        // The creation's temp name, behind a barrier before anything else of
+        // the store is made: every state a crash leaves before the first
+        // slot lands holds it, and is read as no store (`Db::open`) and
+        // taken again (above).
+        let decoy = held.as_ref().map(vault::Held::dir);
+        {
+            let at = decoy.as_deref().unwrap_or(dir);
+            vault::create(at.join(CREATE_TEMP))?;
+            vault::sync_dir(at)?;
+        }
         // A store kept in one file (`Options::one_file`): its data file
         // made, and its table the door's from here, before the first
         // manifest is written, which says how the store is kept, and whose
@@ -44402,7 +45211,6 @@ impl Db {
                 None
             }
         };
-        let decoy = held.as_ref().map(vault::Held::dir);
         let dir = decoy.as_deref().unwrap_or(dir);
         let mut wal = Wal::create(
             &Db::wal_path(dir, 0),
@@ -44450,7 +45258,20 @@ impl Db {
         // syncs after (`Db::seal`), so a crash between leaves a `seg-`
         // file that may be torn, and the manifest is what says it is not
         // the store's. The scan stays for stores written before manifests.
-        manifest_write_slot(dir, 0, 0, 0, 0, true, &[], &[], false)?;
+        //
+        // Written under the creation's temp name, synced, and renamed into
+        // place, so that the store exists only once its first slot is
+        // whole; the directory's fsync after it, which the second slot's
+        // making issues, covers the rename and every name made before it.
+        {
+            let out = manifest_image(dir, 0, 0, 0, true, &[], &[])?;
+            let tmp = dir.join(CREATE_TEMP);
+            let f = vault::open_slot(&tmp)?;
+            f.plain().write_all_at(&out, 0)?;
+            f.sync_data()?;
+            drop(f);
+            vault::rename(&tmp, dir.join(MANIFEST_SLOTS[0]))?;
+        }
         manifest_make_slots(dir, false, false)?;
         let segs: Vec<std::sync::Arc<Seg>> = Vec::new();
         let block_pool = opts.block_pool();
@@ -44704,6 +45525,7 @@ impl Db {
         shared.writer_pin.store(writer_pin, AtomicOrdering::Release);
         let pin_slot = Some(writer_pin);
         let merge_asks = shared.merge_asks;
+        let undo_on = opts.put_in_place && !opts.held_frames;
         let r = Reader {
             shared,
             counted: false,
@@ -44782,6 +45604,11 @@ impl Db {
             mem_bytes: 0,
             puts_in_place: 0,
             in_place_at: (u64::MAX, u64::MAX),
+            undo: Undo {
+                on: undo_on,
+                ..Undo::default()
+            },
+            run_seed: None,
             direct: None,
             mem_handed: None,
             read_mode: (0, 0, true),
@@ -44912,6 +45739,32 @@ impl Db {
     /// before the open removes anything.
     pub fn open(dir: &Path, mut opts: Options) -> Result<Db> {
         check_options(&opts)?;
+        hold_seal_under_recs(&mut opts);
+        // A creation a crash ended before its first slot landed made no
+        // store: said so, with nothing changed, and not read as a store's
+        // damage (`Db::create`, which takes such a directory again). Decided
+        // under the store's lock, by a listing read under it: the `LOCK`
+        // stands in every unfinished creation's directory, so taking it
+        // makes no file, and a creation in flight in another process holds
+        // it, which is answered in the lock's own words; one that finished
+        // between the two listings is a store, opened with the lock held.
+        let mut lock_taken = None;
+        if vault::names(dir).is_ok_and(|names| unfinished_create(&names)) {
+            let lock = StoreLock::take(dir)?;
+            let names = vault::names(dir)?;
+            if unfinished_create(&names) {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    format!(
+                        "no store at {}: a creation that never finished left {}; Db::create \
+                         makes the store there",
+                        dir.display(),
+                        names.join(", ")
+                    ),
+                ));
+            }
+            lock_taken = Some(lock);
+        }
         // Before anything is read, the store held to the way it is asked
         // to open. Under the kernel's key, the directory held to the key.
         // With none, an encrypted directory whose key the kernel does not
@@ -44949,8 +45802,12 @@ impl Db {
         // is what makes its names readable -- and before anything else of
         // it is read or written: an open sweeps the files its manifest does
         // not name, which beside a live store are the seal and the merges
-        // it has in flight.
-        let lock = StoreLock::take(dir)?;
+        // it has in flight. Taken already where the directory read as an
+        // unfinished creation (above).
+        let lock = match lock_taken {
+            Some(l) => l,
+            None => StoreLock::take(dir)?,
+        };
         let decoy = held.as_ref().map(vault::Held::dir);
         let dir = decoy.as_deref().unwrap_or(dir);
         // Under a cipher nothing of a segment is decrypted by an open but
@@ -45194,6 +46051,10 @@ impl Db {
         // says what that one did, since it names those partitions before
         // they are walked below; a store with no slot has no partition.
         let clean = manifest.as_ref().is_none_or(|m| m.clean);
+        // Whether the store's runs take numbers (`RUN_NOTE_OFF`): every
+        // version from 2 on; a store with no slot is from before slots,
+        // and before them.
+        let numbered = manifest.as_ref().is_some_and(|m| m.format >= 2);
         let (sealed, mut live) = match manifest {
             Some(m) => (m.covered, m.names),
             None => {
@@ -45228,7 +46089,39 @@ impl Db {
         // And every run of ordered ingest the open will take, walked here
         // once for all that follows: one whose markers name a commit the
         // walk does not reach is refused with the others.
-        let mut run_walks = Db::run_refusals(dir, &listed, sealed, &live)?;
+        let mut run_walks = Db::run_refusals(dir, &listed, sealed, &live, numbered)?;
+        // What the replay below would refuse, decided here, before the
+        // open removes or writes anything: the log walked dry wherever
+        // something stands to go or to be written before the replay --
+        // a run to take, an orphan or a temp name to sweep, a slot to
+        // write -- so a refusal leaves the directory as found. Nothing in
+        // the walk reads what the sweeps take: the log's files, the runs'
+        // and the ranges' are none of theirs.
+        let acts = !had_manifest
+            || had_pending
+            || upgrade
+            || MANIFEST_SLOTS
+                .iter()
+                .any(|n| listed.binary_search_by(|l| l.as_str().cmp(n)).is_err())
+            || (held.is_none() && listed.iter().any(|n| n == DIR_LOST_MARK))
+            || on_disk.iter().any(|n| !live.contains(n))
+            || listed.iter().any(|n| {
+                (n.starts_with("compact-") || n.starts_with("seal-")) && n.ends_with(".tmp")
+            })
+            || (one.is_none()
+                && listed
+                    .binary_search_by(|n| n.as_str().cmp(onefile::NAME))
+                    .is_ok())
+            || held.as_ref().is_some_and(|h| h.vault().sweep_due());
+        let dry_walked = Db::log_named_past_runs(
+            dir,
+            &listed,
+            sealed,
+            &live,
+            &run_walks,
+            held.is_some(),
+            acts,
+        )?;
         // The last life kept a directory failure it could not guard
         // (`DIR_LOST_MARK`): its names, seen here in the kernel's cache, may
         // be ones the failed fsync dropped, which an fsync through this
@@ -45266,6 +46159,16 @@ impl Db {
         // anything else is unreachable and is removed rather than kept.
         for name in &on_disk {
             if !live.contains(name) {
+                let _ = vault::remove_file(dir.join(name));
+            }
+        }
+        // And the temp names of a seal or a merge a crash or a failure left:
+        // each is renamed into place when its file is whole, so one that
+        // stands under its temp name is nobody's.
+        for name in &listed {
+            let temp = (name.starts_with("compact-") || name.starts_with("seal-"))
+                && name.ends_with(".tmp");
+            if temp {
                 let _ = vault::remove_file(dir.join(name));
             }
         }
@@ -45366,7 +46269,6 @@ impl Db {
         // The page headers held to where the history ends before anything
         // below takes a run into a piece, writes the range it holds or
         // removes a file: a refusal leaves the directory as found.
-        let dry_walked = Db::log_named_past_runs(dir, &listed, sealed, &live, &run_walks)?;
         let mut direct_tmps: Vec<(u64, PathBuf)> = Vec::new();
         let mut covs: Vec<(u64, u64)> = Vec::new();
         // Each run this open takes, by its start and its first key
@@ -45419,17 +46321,36 @@ impl Db {
         // found them, and the next run's id is reserved past theirs, so
         // the file the segment work makes for it is not one of them.
         let mut empty_tmps: Vec<(u64, PathBuf)> = Vec::new();
+        let mut noteless: Vec<PathBuf> = Vec::new();
         for (id, tmp) in direct_tmps {
             if vault::len(&tmp).is_ok_and(|n| n == 0) {
                 empty_tmps.push((id, tmp));
                 continue;
             }
             let named = live.iter().any(|n| Db::name_id(n) == Some(id));
-            match SegmentWriter::run_start_of(&tmp)? {
+            // A run whose note does not read, in a store whose runs take
+            // numbers, is placed by the piece name its close linked to it
+            // where one stands -- the close rewrites the note's page -- and
+            // otherwise held nothing a returned sync covered
+            // (`run_refusals`): it stands past where the history ends, and
+            // goes with the runs that stand past it, once every run is
+            // asked.
+            let mut note = SegmentWriter::run_start_of(&tmp)?;
+            if note.is_none() && numbered && !named {
+                note = Db::run_start_by_name(&listed, id, run_walks.get(&id)).map(|s| (s, false));
+                if note.is_none() {
+                    noteless.push(tmp);
+                    continue;
+                }
+            }
+            match note {
+                // A temp file whose id the manifest names is a close that
+                // published and never unlinked it.
+                None if named => {
+                    let _ = vault::remove_file(&tmp);
+                }
                 // A run from before runs took numbers: taken as those
-                // were, wherever it stands. A temp file whose id the
-                // manifest already names is a close that published and
-                // never unlinked it.
+                // were, wherever it stands.
                 None => {
                     if !named {
                         let run = Db::run_walked(&mut run_walks, id, &tmp)?;
@@ -45571,18 +46492,26 @@ impl Db {
                     ));
                 }
             }
-            let cut = !runs.is_empty();
+            let cut = !runs.is_empty() || !noteless.is_empty();
             for (_, (_, tmp, _)) in std::mem::take(&mut runs) {
+                vault::remove_file(&tmp)?;
+            }
+            for tmp in std::mem::take(&mut noteless) {
                 vault::remove_file(&tmp)?;
             }
             if cut {
                 vault::sync_dir(dir)?;
             }
         }
+        if !noteless.is_empty() {
+            for tmp in std::mem::take(&mut noteless) {
+                vault::remove_file(&tmp)?;
+            }
+            vault::sync_dir(dir)?;
+        }
         (slot, synced) = (slots.slot, slots.synced);
         let mut wal_ids: Vec<u64> = Vec::new();
-        let mut spare_wals: Vec<PathBuf> = Vec::new();
-        // Spares beyond the one kept, and log files after the one the log
+        // Every spare the open finds, and log files after the one the log
         // ended at: removed once the open has decided the store is what
         // it reads, with everything else it removes.
         let mut spare_extra: Vec<PathBuf> = Vec::new();
@@ -45591,13 +46520,22 @@ impl Db {
             if let Some(id) = name.strip_prefix("wal-").filter(|r| !r.ends_with(".aside")) {
                 wal_ids.push(id.parse().map_err(|_| err("wal file name is malformed"))?);
             } else if name.starts_with("spare-") {
-                // A retired WAL kept for recycling. It holds nothing a
-                // segment does not, so it is either the pool or garbage.
-                if opts.recycle_wal && spare_wals.is_empty() {
-                    spare_wals.push(dir.join(name));
-                } else {
-                    spare_extra.push(dir.join(name));
-                }
+                // A retired log kept for recycling, by a life before this
+                // one: never this life's pool. Once an open has decided
+                // where history ends, nothing on the device that can later
+                // verify as history past that end may survive into this
+                // life's writes, and a spare can: a life a power cut took
+                // back may have rotated the log into it and written frames
+                // there, the cut keeping its bytes and losing the rename,
+                // and this life's rotation takes the same spare as the same
+                // log id, whose frames verify under that id's seed once a
+                // second cut loses the header the rotation wrote. So the
+                // pool starts empty, and a spare is recycled only in the
+                // life that retired it: a retired log of an id this life or
+                // a durable earlier one wrote, whose frames verify under no
+                // later id. A removal a cut loses leaves a spare the next
+                // open removes again.
+                spare_extra.push(dir.join(name));
             }
         }
         wal_ids.sort_unstable();
@@ -45609,6 +46547,9 @@ impl Db {
         // store is made, before any handle can write, and an empty one is
         // the shared table from the start (below).
         let mem = opts.table_of(false, &block_pool, opts.seal_bytes);
+        mem.from.store(sealed, AtomicOrdering::Relaxed);
+        mem.recs_bound
+            .store(recs_bound(&opts), AtomicOrdering::Relaxed);
         // Replay's own table, for the index resizes a replayed delete
         // frees through; nothing reads beside it.
         let readers = Readers::new(false);
@@ -45786,6 +46727,14 @@ impl Db {
         }
         for &later in &wal_later {
             vault::remove_file(Db::wal_path(dir, later))?;
+        }
+        // And behind a barrier before any frame of this life: a log past
+        // the end holds frames of a life a cut took back, at sequences this
+        // life's frames take, and a removal a cut loses would bring it back
+        // to be read after them once those frames are durable. A spare a
+        // cut brings back is removed by the next open again.
+        if !wal_later.is_empty() {
+            vault::sync_dir(dir)?;
         }
         // The same for ordered indexes, which outlive their segment by a
         // crash window at either end: written before a seal's rename, and
@@ -45974,10 +46923,8 @@ impl Db {
             spare_run = RunSpare::Wanted(next_seg);
             next_seg += 1;
         }
-        let spare_wal = spare_wals
-            .into_iter()
-            .next()
-            .map_or(std::ptr::null_mut(), |p| Box::into_raw(Box::new(p)));
+        // The pool starts empty (the spares, above).
+        let spare_wal: *mut PathBuf = std::ptr::null_mut();
         let mean_key_bytes = Db::mean_key_bytes_of(&segs);
         let store_bytes = Db::store_bytes_of(dir, &segs);
         let data_bytes = Db::data_bytes_of(&segs);
@@ -46233,6 +47180,7 @@ impl Db {
         shared.writer_pin.store(writer_pin, AtomicOrdering::Release);
         let pin_slot = Some(writer_pin);
         let merge_asks = shared.merge_asks;
+        let undo_on = opts.put_in_place && !opts.held_frames;
         let r = Reader {
             shared,
             counted: false,
@@ -46308,6 +47256,11 @@ impl Db {
             mem_bytes,
             puts_in_place: 0,
             in_place_at: (u64::MAX, u64::MAX),
+            undo: Undo {
+                on: undo_on,
+                ..Undo::default()
+            },
+            run_seed: None,
             direct: None,
             mem_handed: None,
             read_mode: (0, 0, true),
@@ -46467,6 +47420,9 @@ impl Db {
                         self.opts.block_shape(&self.shared.block_pool),
                         self.opts.segment.compact_records,
                     );
+                    table
+                        .recs_bound
+                        .store(recs_bound(&self.opts), AtomicOrdering::Relaxed);
                     // Under a cipher the run's file is a memory file, and
                     // what makes a commit of it durable is the log.
                     let table = if self.vault.is_some() {
@@ -47038,8 +47994,13 @@ impl Db {
         listed: &[String],
         sealed: u64,
         live: &[String],
+        numbered: bool,
     ) -> Result<RunWalks> {
         let mut walks = RunWalks::new();
+        // Each numbered run's start and its records, and the damaged runs
+        // by their starts, for the history's reach below.
+        let mut starts: std::collections::BTreeMap<u64, u64> = std::collections::BTreeMap::new();
+        let mut damaged: Vec<(u64, std::io::Error)> = Vec::new();
         for name in listed {
             let Some(id) = name
                 .strip_prefix("direct-")
@@ -47066,10 +48027,120 @@ impl Db {
                 _ => {}
             }
             let run = SegmentWriter::walk_run(&tmp)?;
-            run.whole(&tmp)?;
+            // A run whose markers name bytes the walk did not reach is
+            // damage where the history reaches it, and refused then; one
+            // the history does not reach stands past its end and is
+            // removed as it was. Decided below, before anything changes.
+            if let Err(e) = run.whole(&tmp) {
+                match SegmentWriter::run_start_of(&tmp)? {
+                    Some((start, _)) => damaged.push((start, e)),
+                    None => return Err(e),
+                }
+            }
+            if let Some((start, _)) = SegmentWriter::run_start_of(&tmp)? {
+                starts.insert(start, run.len() as u64);
+            }
+            // In a store whose runs take numbers, a run with no note to
+            // read had none written to the device: the note is the file's
+            // first bytes, and any sync of the file that returned covered
+            // it. One whose markers name a sync had its note on the
+            // device, and has lost it since.
+            if numbered
+                && SegmentWriter::run_start_of(&tmp)?.is_none()
+                && Db::run_start_by_name(listed, id, Some(&run)).is_none()
+                && run.names_a_sync()
+            {
+                return Err(err(&format!(
+                    "refused: the run of ordered ingest in {} has no note to read, and a \
+                     marker in it names a sync that covered its first bytes",
+                    tmp.display()
+                )));
+            }
             walks.insert(id, run);
         }
+        if !damaged.is_empty() {
+            let reach = Db::history_reach(dir, listed, sealed, &starts)?;
+            if let Some((_, e)) = damaged.into_iter().find(|(start, _)| *start <= reach) {
+                return Err(e);
+            }
+        }
         Ok(walks)
+    }
+
+    /// Where the history an open takes ends, worked out from what is read
+    /// and nothing written: the log's frames from `sealed` on, each gap in
+    /// their sequence filled from the ranges an earlier open noted and the
+    /// runs by their starts and their walks' records (`starts`), as the
+    /// open's own pass fills it (`fill_runs`).
+    fn history_reach(
+        dir: &Path,
+        listed: &[String],
+        sealed: u64,
+        starts: &std::collections::BTreeMap<u64, u64>,
+    ) -> Result<u64> {
+        let covs: Vec<(u64, u64)> = listed
+            .iter()
+            .filter_map(|n| Db::cov_range(n))
+            .filter(|&(_, b)| b > sealed)
+            .collect();
+        let mut fill = |mut next: u64, upto: u64| -> Result<u64> {
+            while next < upto {
+                if let Some(&(_, b)) = covs.iter().find(|&&(a, b)| a <= next && next < b) {
+                    next = b;
+                } else if let Some(&n) = starts.get(&next).filter(|&&n| n > 0) {
+                    next += n;
+                } else {
+                    break;
+                }
+            }
+            Ok(next)
+        };
+        let mut chain: Vec<u64> = Vec::new();
+        for name in listed {
+            if let Some(id) = name.strip_prefix("wal-").filter(|r| !r.ends_with(".aside")) {
+                chain.push(id.parse().map_err(|_| err("wal file name is malformed"))?);
+            }
+        }
+        chain.sort_unstable();
+        let mut at = sealed;
+        for (i, &id) in chain.iter().enumerate() {
+            let (next, _, ended) = Wal::replay(
+                &Db::wal_path(dir, id),
+                id,
+                at,
+                at,
+                i == 0,
+                None,
+                &mut None,
+                |_, _, _, _| {},
+                &mut fill,
+            )?;
+            at = next;
+            if ended {
+                return Ok(at);
+            }
+        }
+        fill(at, u64::MAX)
+    }
+
+    /// Where a run with no note to read starts, said by a piece name its
+    /// close linked to its file (`pcs-` or `seg-`, under its id), whose end
+    /// sequence is past its last record: that sequence less the records the
+    /// walk reads. None where no such name stands.
+    fn run_start_by_name(listed: &[String], id: u64, walk: Option<&RunWalk>) -> Option<u64> {
+        let walk = walk?;
+        // The walk read the record section whole: the section's header the
+        // close wrote says where it ends, and the walk ended there. A walk
+        // a tear cut short counts too few records to place the run by.
+        if !walk.reads_whole_section() {
+            return None;
+        }
+        let end = listed
+            .iter()
+            .filter(|n| (n.starts_with("pcs-") || n.starts_with("seg-")) && n.ends_with(".sup"))
+            .filter(|n| Db::name_id(n) == Some(id))
+            .find_map(|n| Db::name_end_seq(n))?;
+        end.checked_sub(walk.len() as u64)
     }
 
     /// The walk of run `id` the open made before it changed anything
@@ -47097,17 +48168,21 @@ impl Db {
     /// from its first open, and a walk made for it read the whole log
     /// twice at every open after a crash. Answers whether the walk was
     /// made (`SealWaits::log_dry_walks`).
+    #[allow(clippy::too_many_arguments)]
     fn log_named_past_runs(
         dir: &Path,
         listed: &[String],
         sealed: u64,
         live: &[String],
         walks: &RunWalks,
+        sealed_floor: bool,
+        acts: bool,
     ) -> Result<bool> {
-        let acted = listed.iter().any(|n| {
-            Db::cov_range(n).is_some()
-                || (n.starts_with("direct-") && !vault::len(dir.join(n)).is_ok_and(|l| l == 0))
-        });
+        let acted = acts
+            || listed.iter().any(|n| {
+                Db::cov_range(n).is_some()
+                    || (n.starts_with("direct-") && !vault::len(dir.join(n)).is_ok_and(|l| l == 0))
+            });
         if !acted {
             return Ok(false);
         }
@@ -47121,7 +48196,10 @@ impl Db {
         for &id in &chain {
             named = named.max(Wal::durable_named(&Db::wal_path(dir, id), id)?);
         }
-        if named <= sealed {
+        // With no header past the slot, nothing to refuse for a header;
+        // and nothing for two histories in the clear, where the replay
+        // asks no record of it (`Wal::overlap`).
+        if named <= sealed && !sealed_floor {
             return Ok(false);
         }
         let mut covs: Vec<(u64, u64)> = listed
@@ -47176,7 +48254,7 @@ impl Db {
                 &Db::wal_path(dir, id),
                 id,
                 at,
-                at,
+                if sealed_floor { sealed } else { at },
                 i == 0,
                 None,
                 &mut None,
@@ -47483,13 +48561,16 @@ impl Db {
         // what it is charged toward the seal.
         let overwrite =
             self.opts.put_in_place && self.shared.live_handles.load(AtomicOrdering::Acquire) == 0;
-        if self.r.mem().put(
+        // With no log to make the table again from, what an overwrite
+        // writes over is kept for a drop to put back (`Undo`).
+        if self.r.mem().put_with(
             self.wkey.writing(),
             hash,
             key,
             value,
             &self.r.shared.readers,
             overwrite,
+            &mut self.undo,
         ) {
             self.mem_bytes += std::mem::size_of::<u32>();
             self.puts_in_place += 1;
@@ -47497,6 +48578,9 @@ impl Db {
                 self.state().lives,
                 self.r.mem().mark.load(AtomicOrdering::Relaxed),
             );
+            if self.undo.on && self.undo.at != self.in_place_at {
+                self.undo.begin(self.in_place_at);
+            }
         } else {
             self.mem_bytes += key.len() + 16 + key.len() + value.len();
         }
@@ -47916,7 +49000,10 @@ impl Db {
             let threshold = self.threshold_for(self.opts.seal_idle && self.read_mode.2);
             // A shared table counts nothing toward the threshold, which is its
             // cap: it seals where a write found it full.
-            let due = self.mem_bytes >= threshold || self.mem().shared_full();
+            //
+            // And a table full by its records (`MemTable::note_records`),
+            // which the smallest outrun its count of bytes by.
+            let due = self.mem_bytes >= threshold || self.mem().full();
             // For a store that shares on demand as for one that always does:
             // a shared table made after this commit takes the threshold this
             // commit found. No test tells the two apart where the threshold is
@@ -47993,7 +49080,7 @@ impl Db {
             return false;
         }
         let threshold = self.threshold_for(self.opts.seal_idle && self.read_mode.2);
-        if self.mem_bytes < threshold && !self.mem().shared_full() {
+        if self.mem_bytes < threshold && !self.mem().full() {
             return false;
         }
         matches!(self.maint, MaintHome::Here(_)) || !self.frozen_room().1
@@ -48195,12 +49282,10 @@ impl Db {
     ///
     /// `Err` is a failure the store had kept for its next call, which
     /// this call answers as a commit would have; the batch is dropped all
-    /// the same. Two batches cannot be dropped, and the store keeps the
-    /// failure and answers no commit after it (`SyncPolicy`): one whose
-    /// puts overwrote values where they lay (`Options::put_in_place`),
-    /// which holds no copy of what it overwrote, and one of an ordered
-    /// run that cannot close for want of room behind a seal queue that
-    /// stopped.
+    /// the same. One batch cannot be dropped, and the store keeps the
+    /// failure and answers no commit after it (`SyncPolicy`): one of an
+    /// ordered run that cannot close for want of room behind a seal queue
+    /// that stopped.
     ///
     /// A store whose handles write its live table
     /// (`Options::shared_writers`, or a table shared on demand) stages
@@ -48257,15 +49342,32 @@ impl Db {
         if mem.log_len() == mem.committed_log() {
             return Ok(());
         }
-        if self.in_place_at == (self.state().lives, mem.mark.load(AtomicOrdering::Relaxed)) {
-            return Err(self.keep_lost(err(
-                "put_in_place: a staged put overwrote a committed value where it lay, and \
-                 the batch cannot be dropped; the store commits nothing more until it is \
-                 reopened",
-            )));
-        }
         let fresh = MemTable::new(self.opts.block_shape(&self.shared.block_pool));
-        let bytes = mem.copy_committed(self.wkey.writing(), &fresh, &self.r.shared.readers);
+        fresh.from.store(
+            mem.from.load(AtomicOrdering::Relaxed),
+            AtomicOrdering::Relaxed,
+        );
+        fresh
+            .recs_bound
+            .store(recs_bound(&self.opts), AtomicOrdering::Relaxed);
+        let bytes =
+            if self.in_place_at == (self.state().lives, mem.mark.load(AtomicOrdering::Relaxed)) {
+                if self.wal.frameless {
+                    debug_assert_eq!(
+                        self.undo.at, self.in_place_at,
+                        "the batch's overwrites kept"
+                    );
+                    mem.put_back(self.wkey.writing(), &self.undo);
+                    mem.copy_committed(self.wkey.writing(), &fresh, &self.r.shared.readers)
+                } else {
+                    match self.remake_live(&fresh) {
+                        Ok(bytes) => bytes,
+                        Err(e) => return Err(self.keep_lost(e)),
+                    }
+                }
+            } else {
+                mem.copy_committed(self.wkey.writing(), &fresh, &self.r.shared.readers)
+            };
         // The writer's own tables and snapshot name the table that goes,
         // and its scans may have filed the staged writes into them.
         *self.fs().scan_keys.borrow_mut() = None;
@@ -48277,6 +49379,89 @@ impl Db {
         self.recount_max_key();
         SealCounts::add(&self.shared.seal_counts.batches_dropped, 1);
         Ok(())
+    }
+
+    /// The live table's committed writes made again in `fresh` from the
+    /// log, as an open's replay makes them, for a batch whose puts
+    /// overwrote committed values where they lay (`Options::put_in_place`):
+    /// the table holds no copy of what they overwrote. The log's files,
+    /// oldest first, and then the batches it holds unwritten
+    /// (`SyncPolicy::Explicit`), each frame at or past where the table
+    /// began (`MemTable::from`) applied, and `fresh` left marked committed
+    /// to its end. A log that builds no frames (`Options::held_frames`
+    /// off) has the bytes the overwrites wrote over put back instead
+    /// (`Undo`). `Err` where the log does not reach the last commit.
+    #[cold]
+    #[inline(never)]
+    fn remake_live(&mut self, fresh: &MemTable) -> Result<usize> {
+        let from = fresh.from.load(AtomicOrdering::Relaxed);
+        let mut ids: Vec<u64> = vault::names(&self.dir)?
+            .iter()
+            .filter_map(|n| n.strip_prefix("wal-"))
+            .filter(|r| !r.ends_with(".aside"))
+            .filter_map(|r| r.parse().ok())
+            .filter(|&id| id <= self.wal_id)
+            .collect();
+        ids.sort_unstable();
+        let held = &self.wal.pending[self.wal.held_from..self.wal.batch_at];
+        let rd = &self.r.shared.readers;
+        let mut w = self.wkey.writing();
+        let mut bytes = 0usize;
+        let mut next = from;
+        {
+            let mut apply = |kind: u8, _: u64, k: &[u8], v: &[u8]| {
+                if kind == WAL_DEL {
+                    fresh.delete(w.by_ref(), fresh.hash(k), k, rd);
+                    bytes += k.len() + 16;
+                } else {
+                    fresh.append(w.by_ref(), fresh.hash(k), k, v, rd);
+                    bytes += k.len() + v.len();
+                }
+            };
+            for &id in &ids {
+                let path = Db::wal_path(&self.dir, id);
+                next = Wal::replay(
+                    &path,
+                    id,
+                    next,
+                    from,
+                    true,
+                    None,
+                    &mut None,
+                    &mut apply,
+                    |n, _| Ok(n),
+                )?
+                .0;
+            }
+            if !held.is_empty() {
+                let mut buf = wal_header(WAL_CHAINED).to_vec();
+                buf.extend_from_slice(held);
+                next = Wal::replay_frames(
+                    &buf,
+                    false,
+                    self.wal_id,
+                    next,
+                    from,
+                    true,
+                    &mut apply,
+                    |n, _| Ok(n),
+                )?
+                .0;
+            }
+        }
+        if next != self.wal.seq {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!(
+                    "put_in_place: a staged put overwrote a committed value where it lay, and \
+                     the log from where the live table began ({from}) reaches {next}, not the \
+                     last commit's {}; the store commits nothing more until it is reopened",
+                    self.wal.seq
+                ),
+            ));
+        }
+        fresh.commit(w);
+        Ok(bytes)
     }
 
     /// `max_key` counted again from what the store holds, after a batch
@@ -48506,7 +49691,7 @@ impl Db {
             // a sync by policy would find nothing to do for: the open
             // refuses a gap before a run that says so (`RUN_NOTE_CHAINED`).
             let chained = !self.owes_sync();
-            w.set_run_start(self.wal.seq, chained)?;
+            w.set_run_start(self.wal.seq, chained, self.run_seed)?;
             // The table keeps the keys; the writer counts them and the
             // close reads them from there.
             w.set_deferred_keys()?;
@@ -49520,6 +50705,11 @@ impl Db {
             &self.shared.block_pool,
             self.shared.shared_cap.load(AtomicOrdering::Relaxed),
         );
+        // Where it begins in the log: nothing is staged when a table is
+        // made, so every record past this number is the new table's.
+        t.from.store(self.wal.seq, AtomicOrdering::Relaxed);
+        t.recs_bound
+            .store(recs_bound(&self.opts), AtomicOrdering::Relaxed);
         // The table the writer installs for its handles, made whole here,
         // before anyone else has it.
         if shared && self.share_flip.take() {
@@ -51256,6 +52446,14 @@ impl Db {
     /// seal, the freeze or another reader had not sorted them first.
     pub fn frozen_sorts(&self) -> u64 {
         self.shared.frozen_sorts.load(AtomicOrdering::Relaxed)
+    }
+
+    /// A test's: every run this writer begins takes `seed` in place of
+    /// one drawn (`draw_run_seed`), so two stores given the same writes
+    /// write the same bytes.
+    #[doc(hidden)]
+    pub fn fix_run_seed(&mut self, seed: u64) {
+        self.run_seed = Some(seed);
     }
 
     /// PROTOTYPE: the puts this store's writer has made over the value a
@@ -53947,6 +55145,8 @@ impl Db {
             zfile::build(&self.dir.join(&seg.name), &out, id, end, &{
                 let mut plan =
                     zfile::BuildPlan::new(self.opts.zpages_min_bytes, self.opts.zpages_drop_behind);
+                plan.rides = self.opts.one_file;
+                plan.sync = self.opts.z_build_syncs(plan.drop_output);
                 plan.ahead = ZBUILD_AHEAD;
                 plan.group_bytes = zpages::ZGROUP_BYTES;
                 plan.coding = self.opts.z_coding();
@@ -60424,6 +61624,12 @@ struct Maint {
     /// names its outputs instead, which is what makes the swap atomic
     /// across a crash.
     compacting: Vec<Merging>,
+    /// The inputs of each merge whose job refused its output (a key
+    /// section past the flat index's limit, `SegmentOptions::max_recs`),
+    /// each sorted: a merge over the same inputs would meet the same
+    /// refusal, so none is planned again until its inputs change. Pruned
+    /// of a set an input of which is no longer live.
+    merges_refused: Vec<Vec<String>>,
     /// The seals in flight, landed in the order they were handed: a seal's
     /// WAL is retired only after its own manifest, and the manifest's
     /// covered sequence is a maximum, so a later seal landed first would
@@ -61457,6 +62663,7 @@ impl Maint {
             retiring_tmps: Vec::new(),
             spares: Vec::new(),
             compacting: Vec::new(),
+            merges_refused: Vec::new(),
             sealing: std::collections::VecDeque::new(),
             seals_stopped: false,
             collecting: false,
@@ -62341,6 +63548,7 @@ impl Maint {
         // partitioned from every key.
         let mut rounds = 0usize;
         while self.segs().iter().any(|s| s.level == 0) || self.bare_due() {
+            let before: Vec<String> = self.segs().iter().map(|s| s.name.clone()).collect();
             match self.merge_due(1) {
                 Some(fences) if !fences.is_empty() => {
                     let fences = if self.opts.promote {
@@ -62360,6 +63568,21 @@ impl Maint {
                 }
             }
             self.join_compact()?;
+            // A round that moved nothing beside a merge refused for its
+            // output's size (`merges_refused`) is the last: that merge was
+            // answered once, at its landing, and the pieces it would have
+            // merged stay as they are, durable and read, until its inputs
+            // change.
+            if self.refusals_standing()
+                && self.compacting.is_empty()
+                && self
+                    .segs()
+                    .iter()
+                    .map(|s| s.name.as_str())
+                    .eq(before.iter().map(|n| n.as_str()))
+            {
+                break;
+            }
             rounds += 1;
             if rounds > 64 {
                 return Err(err("flush: level 0 did not drain in 64 merge rounds"));
@@ -67053,8 +68276,9 @@ impl Maint {
             self.opts.zpages_min_bytes,
             self.opts.zpages_drop_behind && past,
         );
+        plan.rides = self.opts.one_file;
         plan.drop_output = !past;
-        plan.sync = plan.drop_output;
+        plan.sync = self.opts.z_build_syncs(plan.drop_output);
         (plan.stride_sparse, plan.stride_sparse_later) = self.z_sparse_now();
         plan.ahead = ZBUILD_AHEAD;
         plan.group_bytes = zpages::ZGROUP_BYTES;
@@ -68014,6 +69238,7 @@ impl Maint {
             self.opts.zpages_min_bytes,
             self.opts.zpages_drop_behind && (!dormant || past),
         );
+        plan.rides = self.opts.one_file;
         // A conversion's file goes the same way where the option says
         // (`Options::zpages_convert_drops_output`), and is asked back
         // where it is taken in: the pages a write leaves in the cache
@@ -68028,11 +69253,13 @@ impl Maint {
         } else {
             self.z_sparse_now()
         };
-        // Only a file written back as it was built: its pages are on the
-        // device and its sync asks for the flush alone; one kept dirty for
-        // the install wrote its pages in its sync, 50-160 ms each at five
-        // million keys on the thread racing the eviction front.
-        plan.sync = plan.drop_output;
+        // Where the file rides (`BuildPlan::rides`), only a file written
+        // back as it was built: its pages are on the device and its sync
+        // asks for the flush alone; one kept dirty for the install wrote
+        // its pages in its sync, 50-160 ms each at five million keys on the
+        // thread racing the eviction front. And every build where the raw
+        // pages are dropped behind the form (`Options::z_build_syncs`).
+        plan.sync = self.opts.z_build_syncs(plan.drop_output);
         plan.ahead = ZBUILD_AHEAD;
         plan.group_bytes = zpages::ZGROUP_BYTES;
         // The coding: the selector's pick where it chooses one, taken
@@ -68064,10 +69291,10 @@ impl Maint {
         // A partition's own build -- its first, a retry, a rebuild, a build
         // ahead -- asks what the options ask of the stride form.
         // A conversion's file is kept, serves at once and was written whole
-        // into the page cache beside the mixes it is bought under: synced
-        // here, on the builder's thread, where the builds sync theirs, or
-        // its pages reach the device at the kernel's choosing and their
-        // flush is the next commit's to pay.
+        // into the page cache beside the mixes it is bought under: where it
+        // rides, synced here, on the builder's thread, or its pages reach
+        // the device at the kernel's choosing and their flush is the next
+        // commit's to pay.
         if convert {
             plan.sync = true;
         }
@@ -68665,6 +69892,21 @@ impl Maint {
     /// partition and the pieces aligned to it, rewritten as one partition
     /// with the same fence. The second reads and writes O(range) where the
     /// first is O(store), which is what the merge measurements convicted.
+    /// Whether a refused merge stands (`merges_refused`), its sets read
+    /// against the partitions live now: a set with an input no longer live
+    /// is one whose inputs changed, and is dropped wherever the list is
+    /// read, since a plan that finds nothing to merge never reaches it.
+    fn refusals_standing(&mut self) -> bool {
+        if self.merges_refused.is_empty() {
+            return false;
+        }
+        let live: std::collections::HashSet<String> =
+            self.segs().iter().map(|s| s.name.clone()).collect();
+        self.merges_refused
+            .retain(|r| r.iter().all(|n| live.contains(n)));
+        !self.merges_refused.is_empty()
+    }
+
     fn start_compact(&mut self, fences: Option<Vec<Fence>>) -> Result<()> {
         if !self.compacting.is_empty() {
             let joins =
@@ -68739,6 +69981,15 @@ impl Maint {
         };
         if inputs.is_empty() {
             return Ok(());
+        }
+        // A merge over inputs whose merge refused its output meets the
+        // same refusal: it is not planned again until they change.
+        if self.refusals_standing() {
+            let mut asked = inputs.clone();
+            asked.sort_unstable();
+            if self.merges_refused.contains(&asked) {
+                return Ok(());
+            }
         }
         // Beside merges in flight, a merge over ranges they hold, or over
         // a piece one of them takes, waits: its partitions are their
@@ -68817,11 +70068,50 @@ impl Maint {
             .map(|s| s.blob.keys())
             .sum();
         let per_key = (bytes as f64 / live_keys.max(1) as f64).max(1.0);
-        let max_keys = ((pb as f64 / per_key) as usize).max(1_000);
+        // And no output's records past the key section's limit
+        // (`SegmentOptions::max_recs`): a quarter under it, by the inputs'
+        // records over the fewest distinct keys the output can hold -- the
+        // most keys of one input, or of its partitions together. An output
+        // key's record is at most its
+        // records in the inputs together, so that is no fewer bytes a key
+        // than the output's records take; and it reads the records alone,
+        // since a file's own overhead, its head, index and filter, is most
+        // of a small partition's bytes, and counted, it cut the partitions
+        // smaller at every merge. The same count the slicer cuts by.
+        // The partitions among the inputs are disjoint, so their keys
+        // together are distinct keys of the output too.
+        // Nothing to cut where the inputs' files together, which hold
+        // their records, are under the cut: every merge at the suite's
+        // sizes, for which the walk over the segments below was 758
+        // instructions a landing's merge (`cost`, land).
+        let recs_cut = self.opts.segment.max_recs / 4 * 3;
+        let recs_keys = if self.opts.merge_past_recs || bytes < recs_cut as u64 {
+            usize::MAX
+        } else {
+            let (most_keys, part_keys, recs_bytes) = self
+                .segs()
+                .iter()
+                .filter(|s| inputs.contains(&s.name))
+                .fold((0usize, 0usize, 0usize), |(k, p, r), s| {
+                    let part = if s.level > 0 { s.blob.keys() } else { 0 };
+                    (
+                        k.max(s.blob.keys()),
+                        p + part,
+                        r + s.blob.record_region_bytes(),
+                    )
+                });
+            let distinct = most_keys.max(part_keys).max(1);
+            let per_out_key = (recs_bytes as f64 / distinct as f64).max(1.0);
+            (recs_cut as f64 / per_out_key) as usize
+        };
+        let max_keys = ((pb as f64 / per_key) as usize)
+            .max(1_000)
+            .min(recs_keys.max(1));
         let end_seq = self.covered_seq;
         // A split can turn one fence into several, so ids are reserved
         // generously; gaps in the sequence cost nothing.
-        let first_id = self.alloc_segs((parts * 4).max(8) as u64);
+        let ids = (parts * 4).max(8) as u64;
+        let first_id = self.alloc_segs(ids);
         let dir = self.dir.clone();
         let opts = self.merge_opts();
         let cursors = self.opts.cursor_merge;
@@ -68855,6 +70145,7 @@ impl Maint {
                 });
                 std::thread::park_timeout(MAINT_LAND_POLL);
             }
+            let leavings = dir.clone();
             let out = compact_job(MergePlan {
                 dir,
                 inputs: job_inputs,
@@ -68874,6 +70165,13 @@ impl Maint {
                 ahead_shares,
                 zfinish,
             });
+            // A merge the key section's limit refused lands nothing, and
+            // what it wrote under its ids is nobody's: its temp name and the
+            // outputs it finished. One that failed otherwise -- a close's
+            // cancel among them -- leaves them to the open's sweep.
+            if out.as_ref().is_err_and(is_recs_refusal) {
+                remove_merge_leavings(&leavings, first_id, ids);
+            }
             // A test's hold before the landing (`Db::hold_merge_landing`),
             // the merge's outputs written and their directory fsynced.
             if held.merge_hold.load(AtomicOrdering::Acquire) & MERGE_HOLD_LANDING != 0 {
@@ -68952,13 +70250,26 @@ impl Maint {
             self.flush_merge = false;
         }
         let t = std::time::Instant::now();
+        let joined = self
+            .r
+            .unlent(|| handle.join())
+            .map_err(|_| err("compaction thread panicked"))?;
         let MergeOut {
             names: outputs,
             kept_keys,
-        } = self
-            .r
-            .unlent(|| handle.join())
-            .map_err(|_| err("compaction thread panicked"))??;
+        } = match joined {
+            Ok(out) => out,
+            Err(e) => {
+                // Answered once, here, and not planned again over the same
+                // inputs (`merges_refused`).
+                if is_recs_refusal(&e) {
+                    let mut refused = inputs;
+                    refused.sort_unstable();
+                    self.merges_refused.push(refused);
+                }
+                return Err(e);
+            }
+        };
         if self.merge_trace {
             let bytes: u64 = outputs
                 .iter()
@@ -71280,7 +72591,7 @@ mod shared_table {
                 assert!(uniform(&v) && v.len() == 100, "key {i}");
             }
         }
-        assert!(!m.shared_full());
+        assert!(!m.full());
     }
 
     /// A shared table's index has the slots it was asked for, rounded up
@@ -71322,7 +72633,7 @@ mod shared_table {
             assert!(made <= 8192, "the index took more entries than its slots");
         }
         assert_eq!(made, 4096, "the entries the index held before it was full");
-        assert!(asked.shared_full());
+        assert!(asked.full());
     }
 
     /// Two writers released together, round after round, each making one
@@ -71442,7 +72753,7 @@ mod shared_table {
             made += 1;
             assert!(made < 1 << 20, "the table never filled");
         }
-        assert!(m.shared_full());
+        assert!(m.full());
         assert_eq!(
             head_value(&m, &key(made)),
             None,
@@ -75191,6 +76502,76 @@ mod wakes {
             after.0 - before.0,
             after.1 - before.1
         );
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod merges_refused {
+    use super::*;
+
+    /// A refused merge's inputs are kept as refused only while each of
+    /// them is live: once a later merge retires them, the next plan drops
+    /// the set, so that the list holds no more than the refusals standing.
+    #[test]
+    fn a_refused_set_whose_inputs_retire_is_dropped_at_the_next_plan() {
+        let dir =
+            std::env::temp_dir().join(format!("supdb-next-refused-pruned-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut opts = Options {
+            seal_bytes: 8 << 10,
+            partition_bytes: Some(1 << 30),
+            l0_trigger: 2,
+            publish_in_background: false,
+            upkeep: Upkeep::Inline,
+            sync: SyncPolicy::Always,
+            ..Options::default()
+        };
+        opts.segment.max_recs = 24 << 10;
+        opts.merge_past_recs = true;
+        let mut db = Db::create(&dir, opts).unwrap();
+        let mut refused = false;
+        for round in 0..12u32 {
+            for i in 0..200u32 {
+                db.append(
+                    format!("k{i:05}").as_bytes(),
+                    format!("v{round}-{i:040}").as_bytes(),
+                );
+            }
+            db.commit().unwrap();
+            db.seal().unwrap();
+            if db.settle().is_err() {
+                refused = true;
+                break;
+            }
+        }
+        assert!(refused, "premise: a merge was refused");
+        let held = db.with_maint(|m| m.merges_refused.clone());
+        assert_eq!(held.len(), 1, "premise: the refusal is kept: {held:?}");
+        // Every key deleted: the merge over the refused inputs and the
+        // deletes fits, lands, and retires the refused set's inputs.
+        for i in 0..200u32 {
+            db.delete(format!("k{i:05}").as_bytes());
+        }
+        db.commit().unwrap();
+        db.seal().unwrap();
+        db.settle().unwrap();
+        db.flush().unwrap();
+        let live: Vec<String> =
+            db.with_maint(|m| m.segs().iter().map(|s| s.name.clone()).collect());
+        assert!(
+            held[0].iter().all(|n| !live.contains(n)),
+            "premise: the refused inputs retired: {held:?} live {live:?}"
+        );
+        db.append(b"z", b"z");
+        db.commit().unwrap();
+        db.seal().unwrap();
+        db.settle().unwrap();
+        db.flush().unwrap();
+        let left = db.with_maint(|m| m.merges_refused.clone());
+        assert!(left.is_empty(), "a set of retired inputs kept: {left:?}");
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);
     }

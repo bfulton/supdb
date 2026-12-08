@@ -2235,7 +2235,13 @@ impl Vault {
     /// store's key drawn, wrapped and written in the marker, and the marker
     /// durable, before anything else is written.
     pub(crate) fn create(real: &Path, cipher: &StoreCipher) -> Result<Held> {
-        if std::fs::read_dir(real)?.next().is_some() {
+        // The lock beside nothing else is the lock of a creation that a
+        // crash ended, whose leavings `Db::create` swept and whose lock it
+        // holds.
+        let others = std::fs::read_dir(real)?
+            .flatten()
+            .any(|e| e.file_name() != "LOCK");
+        if others {
             return Err(refused(
                 "a store under a cipher is made in an empty directory, and this one is not",
             ));
@@ -2270,6 +2276,21 @@ impl Vault {
         let bytes = match std::fs::read(real.join(MARKER)) {
             Ok(b) => b,
             Err(e) if e.kind() == ErrorKind::NotFound => {
+                // A directory with nothing of a store in it -- nothing, or a
+                // lock alone -- is no store, not one kept in the clear.
+                let bare = std::fs::read_dir(real)?
+                    .flatten()
+                    .all(|e| e.file_name() == "LOCK");
+                if bare {
+                    return Err(Error::new(
+                        ErrorKind::NotFound,
+                        format!(
+                            "no store at {}: the directory holds nothing of one; a store is \
+                             made there by a creation",
+                            real.display()
+                        ),
+                    ));
+                }
                 return Err(Error::new(
                     ErrorKind::PermissionDenied,
                     "a cipher was given to a store that is not kept under one: it would go on in \
@@ -3458,13 +3479,33 @@ impl Vault {
     /// can have its temp name removed under it, and fails at its rename
     /// with the marker as it was.
     pub(crate) fn sweep(&self) -> Result<usize> {
-        let _ = std::fs::remove_file(self.real.join(format!("{MARKER}.tmp")));
+        self.sweep_as(false)
+    }
+
+    /// Whether `sweep` would remove anything, read with nothing removed:
+    /// an open decides its refusals before it sweeps (`Db::open`).
+    pub(crate) fn sweep_due(&self) -> bool {
+        self.sweep_as(true).map_or(true, |n| n > 0)
+    }
+
+    /// `sweep`, or with `dry` the count of what it would remove.
+    fn sweep_as(&self, dry: bool) -> Result<usize> {
+        let gone = |p: &Path| {
+            if dry {
+                p.exists()
+            } else {
+                std::fs::remove_file(p).is_ok()
+            }
+        };
+        // The marker's temp name and a stray data file are counted only
+        // as due: `swept` counts the envelopes.
+        let mut due = usize::from(gone(&self.real.join(format!("{MARKER}.tmp"))));
         // A data file beside a store that is not kept in one is nobody's:
         // a creation's that never wrote its manifest. One that holds
         // anything beside no slot was refused before this
         // (`holds_segments`).
         if self.one().is_none() {
-            let _ = std::fs::remove_file(self.real.join(onefile::NAME));
+            due += usize::from(gone(&self.real.join(onefile::NAME)));
         }
         let files = lock(&self.files);
         let mut swept = 0;
@@ -3473,7 +3514,7 @@ impl Vault {
             if name.starts_with("x-") && name.ends_with(ENVELOPE_TMP) {
                 // An envelope a crash came while it was written under its
                 // temp name (`persist_form`): nobody's.
-                if std::fs::remove_file(self.real.join(&name)).is_ok() {
+                if gone(&self.real.join(&name)) {
                     swept += 1;
                 }
                 continue;
@@ -3490,9 +3531,12 @@ impl Vault {
                         && (d.kind == kind || (kind == Kind::Form && d.kind == Kind::Seg))
                 })
             });
-            if !held && std::fs::remove_file(self.real.join(&name)).is_ok() {
+            if !held && gone(&self.real.join(&name)) {
                 swept += 1;
             }
+        }
+        if dry {
+            return Ok(swept + due);
         }
         Counts::add(&self.counts.swept, swept as u64);
         Ok(swept)

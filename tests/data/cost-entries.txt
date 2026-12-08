@@ -380,6 +380,7 @@ Db::block_pool_counts	-	a test seam that reads the memtables' block pool's count
 Db::block_pool_misses	-	a test seam that reads the block pool's misses, read by tests, at no key, entry, block or step of an operation
 Db::block_pool_on	-	a test seam that reads whether the block pool is on, read by tests, at no key, entry, block or step of an operation
 Db::put_batch	-	a batch of puts pinned once for all of them (upstream dbc2a2a): each is Db::put's path less its pin, which work and land count through Db::put; no probe writes a batch of puts
+Db::fix_run_seed	-	a test seam that fixes the seed every run of the writer takes, so two stores given the same writes write the same bytes, at no key, entry, block or step of an operation
 Db::puts_in_place	-	a test seam that counts the puts that overwrote in place, read by tests, at no key, entry, block or step of an operation
 Db::reader	-	makes a handle, once a handle, the writer's refusal under Options::put_in_place before it
 Db::wal_held	-	a test seam that reads what a log that holds its commits dropped, spilled and holds, read by tests, at no key, entry, block or step of an operation
