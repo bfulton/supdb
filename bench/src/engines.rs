@@ -7359,6 +7359,14 @@ impl Rocks {
             o.set_write_buffer_size(wb as usize);
             o.set_max_write_buffer_number(n as i32);
             o.set_level_zero_file_num_compaction_trigger(ROCKS_L0_TRIGGER);
+            // PROBE: two buffers merged a flush (`SUPDB_ROCKS_MERGE=2`),
+            // for the pairing that decides it.
+            if let Some(m) = std::env::var("SUPDB_ROCKS_MERGE")
+                .ok()
+                .and_then(|v| v.parse().ok())
+            {
+                o.set_min_write_buffer_number_to_merge(m);
+            }
             // A test's seam: the flushes and compactions written slowly, so
             // that they run past the writes and the sync is what ends them.
             #[cfg(test)]

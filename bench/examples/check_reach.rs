@@ -66,7 +66,17 @@ fn main() {
             let d = base.join(arm);
             let _ = std::fs::remove_dir_all(&d);
             std::fs::create_dir_all(&d).unwrap();
-            let mut e = engines::open(arm, &d, &engines::Sizing::map(map_gb)).unwrap();
+            // Sized as a pass sizes its store: the keys, the values and
+            // the batches the suite writes.
+            let sizing = engines::Sizing {
+                map_gb,
+                keys: size,
+                bound: None,
+                value: value as u64,
+                batch: 1000,
+                key: 16,
+            };
+            let mut e = engines::open(arm, &d, &sizing).unwrap();
             let what = if shuffled { "load-shuffled" } else { "load" };
             load(
                 e.as_mut(),
