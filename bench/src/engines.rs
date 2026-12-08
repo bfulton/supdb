@@ -7023,6 +7023,9 @@ impl Engine for Supdb {
             })
             .collect())
     }
+    fn memtable_entries(&self) -> Option<u64> {
+        self.db.as_ref().map(|db| db.memtable_entries() as u64)
+    }
     fn sync(&mut self) -> Res<()> {
         if let Some(db) = self.db.as_mut() {
             // The default drains: commit AND seal AND partition, so the seal
@@ -7117,38 +7120,47 @@ pub struct Rocks {
     read: rocksdb::ReadOptions,
 }
 
-/// RocksDB's write side for a store of `bytes` of records: write buffers a
-/// thirty-second of the store, between 64 KiB and the 128 MB RocksDB's
-/// tuning guide gives a bulk load, so that a load flushes about thirty-two
-/// of them whatever the rung and level 0 reaches its trigger of eight
-/// files more than once, and a first level that holds the whole store
-/// (`max_bytes_for_level_base`, thirty-two buffers), so a compaction past
-/// it goes a level further down. A store of any rung is a tree of
-/// three levels, as a store larger than its memtable is in a deployment,
-/// where the guide's fixed 128 MB had every quick cell read its memtable
-/// and no banked row compact (`bench/DESIGN.md`, what the suite's shape
-/// reaches in each engine). Under a bound of `bound` bytes (zero: none),
-/// the four buffers together hold a third of it at most, beside the block
-/// cache's third (`rocks_block_cache`), as a deployment sizes its
-/// memtables to its budget. `None` where the pass said no size: the
-/// guide's 128 MB.
-fn rocks_write_buffer(bytes: u64, bound: u64, batch_bytes: u64) -> Option<u64> {
-    let most = if bound == 0 {
-        128 << 20
-    } else {
-        (bound / 12).clamp(64 << 10, 128 << 20)
-    };
-    let least = (rocks_wb_batches() * batch_bytes).clamp(64 << 10, most);
-    (bytes > 0).then(|| (bytes / 32).clamp(least, most))
-}
+/// The commits a RocksDB write buffer holds at least: the count at which
+/// RocksDB's own stall time read zero at every quick rung, both loads and
+/// both guarantees, with the buffers merged alone (`bench/DESIGN.md`).
+const ROCKS_WB_COMMITS: u64 = 4;
 
-/// PROBE: the commits a RocksDB write buffer holds at least
-/// (`SUPDB_ROCKS_WB_BATCHES`), zero by default.
-fn rocks_wb_batches() -> u64 {
-    std::env::var("SUPDB_ROCKS_WB_BATCHES")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(0)
+/// The buffers RocksDB is given where a buffer is small: enough that a
+/// load at the suite's rate never has a buffer to wait for while the ones
+/// before it flush (`bench/DESIGN.md`, the stall count).
+const ROCKS_BUFFERS: u64 = 16;
+
+/// The bytes RocksDB's buffers hold together at most in core: the four
+/// buffers of 128 MiB the base gave every store, which the full rows ran.
+const ROCKS_BUFFERS_TOTAL: u64 = 4 * (128 << 20);
+
+/// RocksDB's write side for a store of `bytes` of records, committed
+/// `batch_bytes` at a time, under a bound of `bound` bytes (zero: none):
+/// the write buffer's bytes and the count of buffers. The buffer is a
+/// thirty-second of the store, between `ROCKS_WB_COMMITS` commits (and
+/// 64 KiB) and 128 MiB, so a load flushes about thirty-two of them
+/// whatever the rung. The count is `ROCKS_BUFFERS` while their total
+/// stays within `ROCKS_BUFFERS_TOTAL`, and falls as the buffer rises:
+/// never under four, which is what a buffer at its cap gets, so the
+/// buffers together never hold more than the base's four of 128 MiB.
+/// Under a bound they hold a third of it at most (`bound / (3 n)` a
+/// buffer), beside the block cache's third (`rocks_block_cache`), as
+/// "Setup Options and Basic Tuning" budgets a block cache at "about 1/3 of
+/// your total memory budget". `None` where the pass said no size.
+fn rocks_write_side(bytes: u64, bound: u64, batch_bytes: u64) -> Option<(u64, u64)> {
+    if bytes == 0 {
+        return None;
+    }
+    let cap = 128 << 20;
+    let least = (ROCKS_WB_COMMITS * batch_bytes).clamp(64 << 10, cap);
+    let wb = (bytes / 32).clamp(least, cap);
+    let n = (ROCKS_BUFFERS_TOTAL / wb).clamp(4, ROCKS_BUFFERS);
+    let wb = if bound == 0 {
+        wb
+    } else {
+        wb.min(bound / (3 * n)).max(64 << 10)
+    };
+    Some((wb, n))
 }
 
 /// That every open of a RocksDB store at `dir` ran under one write buffer:
@@ -7314,31 +7326,38 @@ impl Rocks {
             bbo.set_bloom_filter(10.0, false);
             bbo.set_cache_index_and_filter_blocks(true);
             o.set_block_based_table_factory(&bbo);
-            o.increase_parallelism(4);
-            o.set_max_background_jobs(4);
-            // The write side, tuned for the load the suite runs, so the
-            // load comparison is against RocksDB tuned for the load too:
-            // write buffers sized to the store (`rocks_write_buffer`), four
-            // of them, merged two at a time, and level 0 allowed eight
-            // files before a compaction -- the shape RocksDB's own tuning
-            // guide gives a bulk load, against its two / four defaults.
-            // The first level holds what level 0 hands it at its trigger
-            // twice over, and a file is the size of a flush.
-            let (value, keys, batch) = (sizing().value, sizing().keys, sizing().batch);
-            let record = crate::run::KEY_SIZE as u64 + value;
-            let wb = rocks_write_buffer(keys * record, bound, batch * record).unwrap_or(128 << 20);
-            o.set_write_buffer_size(wb as usize);
-            let probe = |n: &str, d: i32| {
-                std::env::var(n)
-                    .ok()
-                    .and_then(|v| v.parse().ok())
-                    .unwrap_or(d)
+            // "Setup Options and Basic Tuning", Other General Options:
+            // `opts.max_background_jobs = 6;`. RocksDB widens its thread
+            // pools to the jobs at its open.
+            o.set_max_background_jobs(6);
+            // The write side (`rocks_write_side`): buffers sized to the
+            // store, as many as the buffers' total the base allowed holds,
+            // each merged alone (RocksDB's default), so a flush starts at
+            // the first full buffer. Every other setting of it is
+            // RocksDB's default but where a probe of the suite's own
+            // pairings says otherwise (`bench/DESIGN.md`).
+            let s = sizing();
+            let key = if s.key == 0 {
+                crate::run::KEY_SIZE as u64
+            } else {
+                s.key
             };
-            o.set_max_write_buffer_number(probe("SUPDB_ROCKS_WBN", 4));
-            o.set_min_write_buffer_number_to_merge(probe("SUPDB_ROCKS_MERGE", 2));
-            o.set_level_zero_file_num_compaction_trigger(8);
-            o.set_target_file_size_base(2 * wb);
-            o.set_max_bytes_for_level_base(2 * 2 * 8 * wb);
+            let record = key + s.value;
+            let (wb, n) = rocks_write_side(s.keys * record, bound, s.batch * record)
+                .unwrap_or((128 << 20, 4));
+            o.set_write_buffer_size(wb as usize);
+            o.set_max_write_buffer_number(n as i32);
+            let probe = |n: &str| std::env::var(n).ok().and_then(|v| v.parse::<i32>().ok());
+            if let Some(m) = probe("SUPDB_ROCKS_MERGE") {
+                o.set_min_write_buffer_number_to_merge(m);
+            }
+            if let Some(t) = probe("SUPDB_ROCKS_L0") {
+                o.set_level_zero_file_num_compaction_trigger(t);
+            }
+            if std::env::var_os("SUPDB_ROCKS_LEVELS").is_some() {
+                o.set_target_file_size_base(2 * wb);
+                o.set_max_bytes_for_level_base(2 * 2 * 8 * wb);
+            }
             // A test's seam: the flushes and compactions written slowly, so
             // that they run past the writes and the sync is what ends them.
             #[cfg(test)]
@@ -7517,14 +7536,13 @@ impl Engine for Rocks {
     }
     fn sync(&mut self) -> Res<()> {
         // Everything written reaches the device: the WAL is fsynced, which
-        // is what the nosync arm has been deferring. The memtable stays a
-        // memtable; RocksDB reads it, so nothing more is needed for
-        // "readable", and flushing it would charge this arm a flush the
-        // others do not pay at this point. What the flushes before it
-        // queued is waited for, as the engine's own sync joins the merges
-        // its seals handed on: a tuned store is read with its compactions
-        // done, a tree of levels (`rocks_write_buffer`), not one with them
-        // running beside its reads (`sst_levels` says it compacted).
+        // is what the nosync arm has been deferring. A tuned store's
+        // memtables are flushed and its compactions waited out, as the
+        // engine's default `sync` seals its own live table and lands it
+        // (`Supdb::sync`): the reads after a load are of each engine's
+        // files, never of its memory tables, and the row's
+        // `memtable_entries` says so for both. The flush is the load's, in
+        // its window, as the engine's seal is.
         if self.drain {
             self.db.flush().map_err(|e| e.to_string())?;
             self.db.compact_range::<&[u8], &[u8]>(None, None);
@@ -7532,9 +7550,9 @@ impl Engine for Rocks {
         }
         self.db.flush_wal(true).map_err(|e| e.to_string())?;
         if self.tuned {
-            self.db
-                .wait_for_compact(&rocksdb::WaitForCompactOptions::default())
-                .map_err(|e| e.to_string())?;
+            let mut w = rocksdb::WaitForCompactOptions::default();
+            w.set_flush(true);
+            self.db.wait_for_compact(&w).map_err(|e| e.to_string())?;
         }
         Ok(())
     }
@@ -7985,7 +8003,7 @@ impl Engine for Lmdb {
 /// that opens it: the LMDB map in gigabytes, the keys (zero: not said), the
 /// memory bound (none in core) and each value's bytes (zero with the keys
 /// unsaid). An engine that sizes itself up front reads it at its open:
-/// FASTER's hash index and log, RocksDB's write side (`rocks_write_buffer`)
+/// FASTER's hash index and log, RocksDB's write side (`rocks_write_side`)
 /// and block cache, the shared table's slots. It is the open's own value,
 /// so every open of a store, a crashed child's and the parent's that reopens
 /// it among them, runs under the sizing its pass handed it, and two opens
@@ -7998,6 +8016,8 @@ pub struct Sizing {
     pub value: u64,
     /// The records a commit of the pass carries (zero: not said).
     pub batch: u64,
+    /// The bytes of a key the pass writes (zero: the suite's sixteen).
+    pub key: u64,
 }
 
 impl Sizing {
@@ -10953,18 +10973,52 @@ mod tests {
     }
 
     /// RocksDB's write buffers follow the store and its block cache the
-    /// bound: a thirty-second of the records between 64 KiB and the
-    /// guide's 128 MB, and a third of the bound, 256 MB with none.
+    /// bound: a buffer a thirty-second of the records, between four
+    /// commits and 128 MiB; sixteen of them while their total stays within
+    /// the base's four of 128 MiB, fewer as the buffer rises and four at
+    /// its cap; under a bound, the buffers together a third of it; and the
+    /// block cache a third of the bound, 256 MB with none.
     #[test]
     fn rocksdb_is_sized_from_the_store_and_the_bound() {
-        assert_eq!(rocks_write_buffer(0, 0, 0), None);
-        assert_eq!(rocks_write_buffer(1 << 20, 0, 0), Some(64 << 10));
-        assert_eq!(rocks_write_buffer(64 << 20, 0, 0), Some(2 << 20));
-        assert_eq!(rocks_write_buffer(32 << 30, 0, 0), Some(128 << 20));
-        // Under a bound, four buffers in a third of it.
-        assert_eq!(rocks_write_buffer(32 << 30, 3 << 30, 0), Some(128 << 20));
-        assert_eq!(rocks_write_buffer(32 << 30, 384 << 20, 0), Some(32 << 20));
-        assert_eq!(rocks_write_buffer(64 << 20, 384 << 20, 0), Some(2 << 20));
+        let batch = 116_000;
+        assert_eq!(rocks_write_side(0, 0, batch), None);
+        // The quick rungs: four commits a buffer at ten and thirty
+        // thousand keys and at a hundred thousand, a thirty-second of the
+        // store at three hundred thousand; sixteen buffers.
+        assert_eq!(rocks_write_side(1_160_000, 0, batch), Some((464_000, 16)));
+        assert_eq!(rocks_write_side(11_600_000, 0, batch), Some((464_000, 16)));
+        assert_eq!(
+            rocks_write_side(34_800_000, 0, batch),
+            Some((1_087_500, 16))
+        );
+        // A commit of no size said: 64 KiB the least.
+        assert_eq!(rocks_write_side(1 << 20, 0, 0), Some((64 << 10, 16)));
+        // The count falls as the buffer rises, the total within four of
+        // 128 MiB, and four at the cap.
+        assert_eq!(rocks_write_side(1 << 30, 0, batch), Some((32 << 20, 16)));
+        assert_eq!(rocks_write_side(2 << 30, 0, batch), Some((64 << 20, 8)));
+        assert_eq!(rocks_write_side(32 << 30, 0, batch), Some((128 << 20, 4)));
+        for bytes in [1u64 << 20, 1 << 28, 1 << 30, 3 << 30, 1 << 40] {
+            let (wb, n) = rocks_write_side(bytes, 0, batch).unwrap();
+            assert!(wb * n <= 4 * (128 << 20), "{bytes}: {wb} x {n}");
+            // Under a bound the buffers hold a third of it at most.
+            for bound in [256u64 << 20, 1 << 30, 3 << 30] {
+                let (bwb, bn) = rocks_write_side(bytes, bound, batch).unwrap();
+                assert_eq!(bn, n);
+                assert!(
+                    bwb * bn <= bound / 3 || bwb == 64 << 10,
+                    "{bytes} under {bound}"
+                );
+            }
+        }
+        assert_eq!(
+            rocks_write_side(32 << 30, 3 << 30, batch),
+            Some((128 << 20, 4))
+        );
+        assert_eq!(
+            rocks_write_side(32 << 30, 384 << 20, batch),
+            Some((32 << 20, 4))
+        );
         assert_eq!(rocks_block_cache(0), 256 << 20);
         assert_eq!(rocks_block_cache(3 << 30), 1 << 30);
     }

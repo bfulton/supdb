@@ -33557,6 +33557,18 @@ impl Reader {
     /// the live table alone, and by the layered read of every source in
     /// its common shape; a read counted in neither took the general read. A
     /// handle's own count, as `ord_point_reads` is.
+    /// The suite's: the entries this handle's state holds in memory tables,
+    /// the live one and the frozen ones its seals have not landed, which a
+    /// read answers from before any segment. Read after a load's `sync`
+    /// beside a comparator's memtable count, to say which of the two each
+    /// engine's reads after it are of.
+    #[doc(hidden)]
+    pub fn memtable_entries(&self) -> usize {
+        let _e = self.enter();
+        let st = self.state();
+        st.mem.len() + st.frozen.iter().map(|t| t.len()).sum::<usize>()
+    }
+
     /// A test's: the length of the live table this handle reads as it was
     /// last carried, not carried here.
     #[doc(hidden)]

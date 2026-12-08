@@ -4419,10 +4419,16 @@ fn one_pass(
         // under an engine of one value a key, each is an entry of its own,
         // and LMDB's map holds the workload's records, not the plan's.
         let map_gb = workload_map_gb(map_gb, size, plan, &shape);
+        // Its keys are the workload's, with the four bytes of a value's
+        // round under an engine of one value a key.
+        let key = shape.keys.unwrap_or(plan.keys).key_len() as u64 + 4;
         let mut e = engines::open(
             arm,
             dir,
-            &pass_sizing(plan, size, map_gb, shape.mean_size()),
+            &engines::Sizing {
+                key,
+                ..pass_sizing(plan, size, map_gb, shape.mean_size())
+            },
         )?;
         let c0 = counting.begin();
         let reads = plan.divided(shape.keys_for(size));
@@ -4856,6 +4862,7 @@ fn pass_sizing(plan: &Plan, size: u64, map_gb: usize, value: u64) -> engines::Si
         bound: plan.bound_bytes(),
         value,
         batch: plan.batch as u64,
+        key: plan.keys.key_len() as u64,
     }
 }
 
