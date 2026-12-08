@@ -58,11 +58,14 @@ pub fn higher_is_better(quantity: &str) -> Option<bool> {
         // first read through it.
         // And a buffered arm's batches that went with its process.
         "open_ms" | "first_read_us" | "unrecovered_batches" => false,
-        // The recovered store's cold opens (`run::cold_open`): their time
-        // and their device reads, with the check and without.
-        "cold_open_ms" | "cold_open_read_bytes" => false,
+        // The recovered store's cold opens (`run::cold_open`): their time,
+        // their device reads and the first read after each, with the check
+        // and without.
+        "cold_open_ms" | "cold_open_read_bytes" | "cold_open_first_read_us" => false,
         "cold_open_noverify_ms" | "cold_open_noverify_read_bytes" => false,
+        "cold_open_noverify_first_read_us" => false,
         "cold_open_firstread_ms" | "cold_open_firstread_read_bytes" => false,
+        "cold_open_firstread_first_read_us" => false,
         // What a supdb recovery replayed, and the threshold its live table
         // is held to (`is_record`): named, and judged by nobody.
         "replayed_log_bytes" | "replayed_table_bytes" | "seal_threshold_bytes" => false,

@@ -1629,9 +1629,12 @@ fn pass_measurements(size: u64, arm: &str, g: Guarantee, one: &OnePass) -> Vec<M
             s.push(workload, sz, arm, g, q, n as f64);
         }
         for (q, c) in r.colds() {
-            let (ms, by) = cold_quantities(q);
+            let (ms, by, first) = cold_quantities(q);
             s.push(workload, sz, arm, g, (ms, "ms"), c.ms);
             s.push(workload, sz, arm, g, (by, "B"), c.read_bytes as f64);
+            if let Some(us) = c.first_read_us {
+                s.push(workload, sz, arm, g, (first, "µs"), us);
+            }
         }
         for (q, v) in r.replayed_quantities() {
             s.push(workload, sz, arm, g, (q, "B"), v as f64);
@@ -2332,12 +2335,18 @@ pub struct Recovered {
     replayed: Option<[u64; 3]>,
 }
 
-/// One cold open (`cold_open`): its wall, and the bytes the process read
-/// from the device while it ran.
+/// One cold open (`cold_open`): its wall, the bytes the process read
+/// from the device while it ran, and the first point read through the
+/// store it opened, timed on its own.
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 pub struct ColdOpen {
     ms: f64,
     read_bytes: u64,
+    /// Microseconds of the read of the last key committed, the first the
+    /// opened store serves, while whatever the open left to its upkeep
+    /// runs beside it. Absent from a ledger written before it.
+    #[serde(default)]
+    first_read_us: Option<f64>,
 }
 
 /// The quantities of what a recovery's open replayed (`Recovered::replayed`).
@@ -2368,16 +2377,26 @@ impl Recovered {
     }
 }
 
-/// The quantities of a cold open, its time and its bytes: under the arm's
-/// own options, with the check of the key sections off, or with it made
-/// at a piece's first read.
-fn cold_quantities(check: Option<supdb::KeyCheck>) -> (&'static str, &'static str) {
+/// The quantities of a cold open, its time, its bytes and its first read:
+/// under the arm's own options, with the check of the key sections off, or
+/// with it made at a piece's first read.
+fn cold_quantities(check: Option<supdb::KeyCheck>) -> (&'static str, &'static str, &'static str) {
     match check {
-        None | Some(supdb::KeyCheck::AtOpen) => ("cold_open_ms", "cold_open_read_bytes"),
-        Some(supdb::KeyCheck::Never) => ("cold_open_noverify_ms", "cold_open_noverify_read_bytes"),
-        Some(supdb::KeyCheck::AtFirstRead) => {
-            ("cold_open_firstread_ms", "cold_open_firstread_read_bytes")
-        }
+        None | Some(supdb::KeyCheck::AtOpen) => (
+            "cold_open_ms",
+            "cold_open_read_bytes",
+            "cold_open_first_read_us",
+        ),
+        Some(supdb::KeyCheck::Never) => (
+            "cold_open_noverify_ms",
+            "cold_open_noverify_read_bytes",
+            "cold_open_noverify_first_read_us",
+        ),
+        Some(supdb::KeyCheck::AtFirstRead) => (
+            "cold_open_firstread_ms",
+            "cold_open_firstread_read_bytes",
+            "cold_open_firstread_first_read_us",
+        ),
     }
 }
 
@@ -2456,9 +2475,12 @@ impl OnePass {
                 v.push((format!("{workload} unrecovered_batches"), n as f64));
             }
             for (q, c) in r.colds() {
-                let (ms, by) = cold_quantities(q);
+                let (ms, by, first) = cold_quantities(q);
                 v.push((format!("{workload} {ms}"), c.ms));
                 v.push((format!("{workload} {by}"), c.read_bytes as f64));
+                if let Some(us) = c.first_read_us {
+                    v.push((format!("{workload} {first}"), us));
+                }
             }
             for (q, x) in r.replayed_quantities() {
                 v.push((format!("{workload} {q}"), x as f64));
@@ -4365,7 +4387,9 @@ fn cold_open(
     let mut e = engines::reopen_with(arm, dir, map_gb, check)?;
     let ms = t.elapsed().as_secs_f64() * 1e3;
     let read_bytes = IoCounters::read_now().since(&io0).read_bytes;
+    let t = Instant::now();
     let got = e.get(key)?;
+    let first_read_us = t.elapsed().as_secs_f64() * 1e6;
     if got != want {
         return Err(format!(
             "{arm} at {}: the cold open (check {check:?}) read {got} bytes for the last key \
@@ -4376,7 +4400,11 @@ fn cold_open(
     drop(e);
     release_freed_memory();
     let _ = std::fs::remove_dir_all(dir);
-    Ok(Some(ColdOpen { ms, read_bytes }))
+    Ok(Some(ColdOpen {
+        ms,
+        read_bytes,
+        first_read_us: Some(first_read_us),
+    }))
 }
 
 /// A copy of the store at `dir`, every file read and written anew beside

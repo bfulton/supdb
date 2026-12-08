@@ -657,7 +657,11 @@ The recovered store is then opened twice more, cold, outside the timed
 recovery: closed, every file under it synced and dropped from the page
 cache, the drop held to `mincore`'s count of what stayed and asked again
 where it fell short, and opened under the arm's own options with the
-process's device reads counted around the open (`cold_open`). A supdb arm
+process's device reads counted around the open (`cold_open`), then read
+once, the last key committed, timed on its own: the first read a user of
+a restarted store waits for, beside whatever the open left to the
+store's upkeep. Each cold open opens a copy of the store of its own, so
+that none opens what another's open wrote. A supdb arm
 opens it twice more so, with the check of its key sections off
 (`Options::key_check` at `KeyCheck::Never`) and with it made at a piece's
 first read (`KeyCheck::AtFirstRead`): the three say what the check costs
