@@ -86,6 +86,32 @@ within() {
   echo "$1" | tr ',' '\n' | grep -x -F -f "$out/roster.txt" | paste -sd, -
 }
 
+# paired HEAD BASE: the arms the pairing runs, comma-separated: those of the
+# head's row the base's plan names too. An arm only the head names is new,
+# and one only the base names is removed (OUT/new.txt, OUT/removed.txt):
+# neither has a build to be paired with, and the pairing judges nothing of
+# either. A base that prints no plan was built before `--print-plan`, and
+# runs the head's plan; an arm of it the base refuses ends the sitting, which
+# did not run. That case is the base of the change that brings the flag,
+# and goes once the flag is on the base.
+paired() {
+  h=$(roster "$1") || return 2
+  : > "$out/new.txt"
+  : > "$out/removed.txt"
+  # shellcheck disable=SC2086
+  if ! "$2" run $common --print-plan --out "$out/plan-out" > "$out/base-plan.txt" ||
+    ! grep -q '^arms ' "$out/base-plan.txt"; then
+    echo "quick-gate: the base printed no plan, so it runs the head's" >&2
+    echo "$h"
+    return 0
+  fi
+  b=$(sed -n 's/^arms //p' "$out/base-plan.txt")
+  [ -n "${ARMS:-}" ] && b=$(within "$b" "$ARMS")
+  echo "$h" | tr ',' '\n' | grep -v -x -F -f "$(echo "$b" | tr ',' '\n' > "$out/b.txt" && echo "$out/b.txt")" > "$out/new.txt"
+  echo "$b" | tr ',' '\n' | grep -v -x -F -f "$(echo "$h" | tr ',' '\n' > "$out/h.txt" && echo "$out/h.txt")" > "$out/removed.txt"
+  within "$h" "$b"
+}
+
 if [ "${1:-}" = "--self-test" ]; then
   # Stand-ins for the two builds: `run --print-plan` prints the arms and
   # the rungs asked for, `run --out` writes a row whose point reads are its
@@ -103,7 +129,7 @@ cmd=$1
 shift
 case $cmd in
   run)
-    arms=a1,a2,c1 top=300000 bottom=0 out="" plan=0
+    arms=$(cat "$0.roster" 2>/dev/null || echo a1,a2,c1) top=300000 bottom=0 out="" plan=0
     while [ $# -gt 0 ]; do
       case $1 in
         --arms) arms=$2; shift ;;
@@ -164,7 +190,7 @@ STUB
     echo "$2" > "$o/bin/head.rate"
     for name in $(QUICK_SLICES="$3" QUICK_OUT="$o" sh "$self" slices); do
       [ "$name" = "${5:-}" ] && continue
-      QUICK_SLICES="$3" QUICK_OUT="$o" QUICK_ROUNDS=10 QUICK_SLICE=$name sh "$self" slice > /dev/null 2>&1 || exit 2
+      QUICK_SLICES="$3" QUICK_OUT="$o" QUICK_ROUNDS=10 QUICK_SLICE=$name sh "$self" slice > "$o/slice-$name.txt" 2>&1 || { echo "quick-gate self-test: $1: the slice $name did not run" >&2; sed "s/^/  /" "$o/slice-$name.txt" >&2; exit 2; }
     done
     QUICK_SLICES="$3" QUICK_OUT="$o" QUICK_ROUNDS=10 sh "$self" read > "$o/read.txt" 2>&1
     got=$?
@@ -190,13 +216,31 @@ STUB
   QUICK_UNRESOLVED_FAILS=1 QUICK_SLICES="$t/slices" QUICK_OUT="$t/out-swing" sh "$self" read > /dev/null 2>&1
   [ $? -eq 3 ] || { echo "quick-gate self-test: unresolved made to fail passed" >&2; fails=1; }
   rm "$t/bin/head.swing"
-  # A base that refuses an arm of the head's plan did not run.
+  # An arm both plans name that one build fails to run did not run.
   echo a2 > "$t/bin/base.refuse"
   o="$t/out-refused"
   mkdir -p "$o" && cp -r "$t/bin" "$o/bin" && echo 1000 > "$o/bin/head.rate" || exit 2
   QUICK_SLICES="$t/slices" QUICK_OUT="$o" QUICK_ROUNDS=2 QUICK_SLICE=s2 sh "$self" slice > /dev/null 2>&1
-  [ $? -eq 2 ] || { echo "quick-gate self-test: a base that refused an arm ran" >&2; fails=1; }
+  [ $? -eq 2 ] || { echo "quick-gate self-test: a base that failed an arm ran" >&2; fails=1; }
+  # A base built before `--print-plan` runs the head's plan, and the same
+  # refusal ends its sitting.
+  : > "$t/bin/base.stale"
+  o="$t/out-stale-base"
+  mkdir -p "$o" && cp -r "$t/bin" "$o/bin" && echo 1000 > "$o/bin/head.rate" || exit 2
+  QUICK_SLICES="$t/slices" QUICK_OUT="$o" QUICK_ROUNDS=2 QUICK_SLICE=s2 sh "$self" slice > /dev/null 2>&1
+  [ $? -eq 2 ] || { echo "quick-gate self-test: a base with no plan skipped the head's arm" >&2; fails=1; }
   rm "$t/bin/base.refuse"
+  check stale-plan 1000 "$t/slices" 0
+  rm "$t/bin/base.stale"
+  # An arm the base's plan lacks is new, and one the head's lacks removed:
+  # each printed and judged by nothing, the rest paired as before.
+  echo a1,c1,zz > "$t/bin/base.roster"
+  check new 1000 "$t/slices" 0
+  grep -q "a2 is new" "$t/out-new/read.txt" && grep -q "zz is removed" "$t/out-new/read.txt" \
+    || { echo "quick-gate self-test: the new and removed arms not named" >&2; fails=1; }
+  grep -q "^a2 " "$t/out-new/read.txt" && { echo "quick-gate self-test: a new arm was judged" >&2; fails=1; }
+  [ -d "$t/out-new/slices/s2-base-first" ] && { echo "quick-gate self-test: a new arm's slice ran" >&2; fails=1; }
+  rm "$t/bin/base.roster"
   printf 's1 10000 100000 a1,c1\ns3 300000 300000 a1,a2,c1\n' > "$t/missing"
   check missing 1000 "$t/missing" 2
   grep -q "in no slice: a2 10000" "$t/out-missing/read.txt" || { echo "quick-gate self-test: the missing pair not named" >&2; fails=1; }
@@ -254,7 +298,7 @@ case "${1:-}" in
     # shellcheck disable=SC2086
     set -- $line
     bottom=$2 top=$3
-    all=$(roster "$out/bin/head") || exit 2
+    all=$(paired "$out/bin/head" "$out/bin/base") || exit 2
     arms=$(within "$4" "$all")
     if [ -z "$arms" ]; then
       echo "quick-gate: $name holds no arm of this row"
@@ -270,13 +314,18 @@ case "${1:-}" in
     ;;
   read)
     head="$out/bin/head"
-    [ -x "$head" ] || { echo "quick-gate: no head binary at $head (the build phase)" >&2; exit 2; }
-    all=$(roster "$head") || exit 2
-    if [ -n "${ARMS:-}" ]; then
-      plan "$head" --arms "$ARMS" | sort > "$out/want.txt" || exit 2
-    else
-      plan "$head" | sort > "$out/want.txt" || exit 2
-    fi
+    for b in base head; do
+      [ -x "$out/bin/$b" ] || { echo "quick-gate: no $b binary at $out/bin/$b (the build phase)" >&2; exit 2; }
+    done
+    all=$(paired "$head" "$out/bin/base") || exit 2
+    while read -r a; do
+      [ -n "$a" ] && echo "quick-gate: $a is new, with no base to pair it with: judged by nothing"
+    done < "$out/new.txt"
+    while read -r a; do
+      [ -n "$a" ] && echo "quick-gate: $a is removed, with no head to pair it with: judged by nothing"
+    done < "$out/removed.txt"
+    [ -n "$all" ] || { echo "quick-gate: no arm of the row is in both builds" >&2; exit 2; }
+    plan "$head" --arms "$all" | sort > "$out/want.txt" || exit 2
     : > "$out/got.txt"
     dirs=""
     while read -r name bottom top list; do
