@@ -4370,9 +4370,11 @@ impl Drop for Counted {
 /// thread that touched a file with no count ran on past a crash's return,
 /// over a directory whoever opened the store next took for its own, and
 /// no test said so. The caller's threads have other names and are no
-/// business of the count.
+/// business of the count. The cache's two opens of an envelope ask too
+/// (`pager::Back::open`, its drop of a file's cached pages), which reach
+/// the kernel past every function here.
 #[inline(always)]
-fn door(_what: &'static str) {
+pub(super) fn door(_what: &'static str) {
     #[cfg(debug_assertions)]
     door_asked(_what);
 }
