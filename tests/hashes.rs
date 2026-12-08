@@ -103,6 +103,18 @@ fn minus(a: SlotSteps, b: SlotSteps) -> SlotSteps {
 
 /// The steps a load of `keys`, a flush of them into a segment and a read of
 /// each take, by phase: the load's, the flush's and the read's.
+///
+/// What answers the reads is decided before the first of them. A settle
+/// waits for the seal and not for the partition's form file, which the
+/// segment work builds after it where the compact form is forced (the
+/// stride group's switch, `common::options`), and a read the form file
+/// answers walks no key index. Left to land when it would, the form file
+/// landed before the reads, among them or after them, and the reads of one
+/// set walked the index where the other's did not. So the form file is
+/// waited for inside the flush's phase (`Db::zpages_settle`, which does
+/// nothing where no form is forced), and the reads are held to one
+/// answerer: the form file for every one of them under the switch, and for
+/// none without it.
 fn steps_of(name: &str, keys: &[Vec<u8>]) -> [SlotSteps; 3] {
     let d = scratch(name);
     let mut db = Db::create(
@@ -128,7 +140,9 @@ fn steps_of(name: &str, keys: &[Vec<u8>]) -> [SlotSteps; 3] {
     let t1 = slot_steps();
     db.flush().unwrap();
     db.settle().unwrap();
+    db.zpages_settle().unwrap();
     let t2 = slot_steps();
+    let form_before = db.reader().unwrap().zpage_counts().reads;
     for k in keys {
         let mut got = 0;
         db.read_all(
@@ -142,6 +156,13 @@ fn steps_of(name: &str, keys: &[Vec<u8>]) -> [SlotSteps; 3] {
         assert_eq!(got, 1, "every key found in the segment");
     }
     let t3 = slot_steps();
+    let form = db.reader().unwrap().zpage_counts().reads - form_before;
+    let all = keys.len() as u64;
+    let want = if common::stride_switch() { all } else { 0 };
+    assert_eq!(
+        form, want,
+        "{name}: the reads a form file answered, of {all}"
+    );
     drop(db);
     let _ = std::fs::remove_dir_all(&d);
     [minus(t1, t0), minus(t2, t1), minus(t3, t2)]
@@ -192,12 +213,12 @@ fn keys_chosen_against_the_hashes_walk_as_random_keys_do() {
     );
 
     // And the counts move: random keys take steps in every walk, so a
-    // walk that never counted would read as no walk at all.
+    // walk that never counted would read as no walk at all. The read's
+    // walk is the key index's, which a read walks where no form file
+    // answers it (`steps_of`).
     let r16 = steps_of("random16", &random(N, 16, 1));
-    assert!(
-        r16[0].live > 0 && r16[1].fill > 0 && r16[2].lookup > 0,
-        "{r16:?}"
-    );
+    assert!(r16[0].live > 0 && r16[1].fill > 0, "{r16:?}");
+    assert_eq!(r16[2].lookup > 0, !common::stride_switch(), "{r16:?}");
     held("live table", steps_of("fold", &fold), r16, N);
 
     let r12 = steps_of("random12", &random(N, 12, 2));
