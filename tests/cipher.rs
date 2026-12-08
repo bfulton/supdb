@@ -4384,17 +4384,18 @@ fn splice_after_a_cut_is_refused(how: Splice) {
         "was not written after the history the log holds before it"
     };
     assert!(e.contains(words), "{how:?}: refused as {e}");
-    // As found, but for what the open removes once its slot is checked
-    // and before it walks the log: an envelope no slot names, the paused
-    // seal's, which held nothing the log does not.
+    // As found: every name, every length, every byte.
     let after = snapshot(&dir);
-    let added: Vec<_> = after.iter().filter(|f| !before.contains(f)).collect();
-    let gone: Vec<_> = before.iter().filter(|f| !after.contains(f)).collect();
-    assert!(added.is_empty(), "the refused open wrote {added:?}");
+    let list = |s: &[(String, Vec<u8>)]| {
+        s.iter()
+            .map(|(n, b)| format!("{n} {}", b.len()))
+            .collect::<Vec<_>>()
+    };
     assert!(
-        gone.iter().all(|(n, _)| n.starts_with("x-")),
-        "the refused open removed {:?}",
-        gone.iter().map(|f| &f.0).collect::<Vec<_>>()
+        after == before,
+        "{how:?}: the refused open changed the directory\nbefore {:#?}\nafter {:#?}",
+        list(&before),
+        list(&after)
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -4587,7 +4588,14 @@ fn a_store_behind_the_mark_or_another_store_is_refused() {
         restore(&dir, &early);
         marker_as_v2(&dir, &Gcm::new(&[51; 32]));
         let before = snapshot(&dir);
-        assert!(Db::open(&dir, opts(cipher(51).expect(mark))).is_err());
+        let e = Db::open(&dir, opts(cipher(51).expect(mark)))
+            .err()
+            .unwrap_or_else(|| panic!("{policy:?}: v0.1.0's marker taken back opened"))
+            .to_string();
+        assert!(
+            e.contains("the mark the caller holds says every commit below"),
+            "{policy:?}: {e}"
+        );
         assert!(
             snapshot(&dir) == before,
             "{policy:?}: a refused open of v0.1.0's marker wrote it anew"
