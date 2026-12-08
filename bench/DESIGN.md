@@ -884,7 +884,9 @@ plain put of the next key in order is split the same way, the full page
 kept and the new key alone on the next (`mdb_page_split` biases a split
 at a page's last place: "This yields better packing during sequential
 inserts."). Every LMDB arm's ordered load takes
-it, and the row's audit says it fired (`appended_per_record`, one); a
+it, and the row's audit says it fired (`appended_per_record`, one), counted
+by LMDB's own answer to each append, which refuses a key not above its
+tree's last before it changes anything; a
 row whose audit has no such count loaded LMDB by plain puts, a definition
 step for its ordered loads. The buffered group ran
 RocksDB as it ships (`rocksdb-nosync`: its 32 MB default block cache and

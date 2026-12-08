@@ -436,7 +436,9 @@ pub trait Engine {
     }
 
     /// The count that says the ordered load took the engine's append verb:
-    /// the records it appended, for an engine that has one (LMDB).
+    /// the records the engine answered an append of with success, for an
+    /// engine that has one (LMDB, whose `MDB_APPEND` refuses a key that is
+    /// not above its tree's last).
     fn appended(&self) -> Option<u64> {
         None
     }
@@ -7658,18 +7660,17 @@ pub struct Lmdb {
     /// for that regime, beside the default a user gets. Durable as the
     /// default is: the flag touches the read path alone.
     nordahead: bool,
-    /// Inside the ordered load (`Engine::ordered_load`): each key above
-    /// `last` goes in with `MDB_APPEND`, which a user loading keys in order
-    /// sets, so LMDB writes it at the tree's end with no search and splits
-    /// a full page by starting the next rather than in half. A key at or
-    /// below `last` is put as any other: the verb is never asked of a key
-    /// it would refuse.
+    /// Inside the ordered load (`Engine::ordered_load`): each key goes in
+    /// with `MDB_APPEND`, which a user loading keys in order sets, so LMDB
+    /// writes it at the tree's end with no search. LMDB compares the key
+    /// with the tree's last itself and answers `MDB_KEYEXIST` for one at or
+    /// below it before it changes anything (`_mdb_cursor_put`), and that
+    /// key is put as any other: the adapter keeps no key of its own and
+    /// compares nothing.
     ordered: bool,
-    /// The greatest key the store holds while `ordered`, read from the
-    /// tree when the load begins and kept by every write after.
-    last: Option<Vec<u8>>,
-    /// Records the ordered loads appended: the count that says the verb
-    /// fired, read where the load ends (`Engine::appended`).
+    /// Records LMDB took by `MDB_APPEND` in the ordered loads, by its own
+    /// answer to each: the count that says the verb fired, read where the
+    /// load ends (`Engine::appended`).
     appended: u64,
 }
 
@@ -7720,7 +7721,6 @@ impl Lmdb {
             nosync: !sync,
             nordahead,
             ordered: false,
-            last: None,
             appended: 0,
         })
     }
@@ -7899,17 +7899,12 @@ impl Engine for Lmdb {
         }
         let mut appended = 0;
         for &(k, v) in items {
-            let above = self.last.as_deref().is_none_or(|l| k > l);
-            if above {
-                self.db
-                    .put_with_flags(&mut w, heed::PutFlags::APPEND, k, v)
-                    .map_err(|e| e.to_string())?;
-                appended += 1;
-                let last = self.last.get_or_insert_with(Vec::new);
-                last.clear();
-                last.extend_from_slice(k);
-            } else {
-                self.db.put(&mut w, k, v).map_err(|e| e.to_string())?;
+            match self.db.put_with_flags(&mut w, heed::PutFlags::APPEND, k, v) {
+                Ok(()) => appended += 1,
+                Err(heed::Error::Mdb(heed::MdbError::KeyExist)) => {
+                    self.db.put(&mut w, k, v).map_err(|e| e.to_string())?
+                }
+                Err(e) => return Err(e.to_string()),
             }
         }
         w.commit().map_err(|e| e.to_string())?;
@@ -7918,15 +7913,6 @@ impl Engine for Lmdb {
     }
     fn ordered_load(&mut self, on: bool) -> Res<()> {
         self.ordered = on;
-        self.last = None;
-        if on {
-            let r = self.env.read_txn().map_err(|e| e.to_string())?;
-            self.last = self
-                .db
-                .last(&r)
-                .map_err(|e| e.to_string())?
-                .map(|(k, _)| k.to_vec());
-        }
         Ok(())
     }
     fn appended(&self) -> Option<u64> {
@@ -10893,7 +10879,8 @@ mod tests {
         let mut e = Lmdb::create(&root.join("lmdb"), 1).unwrap();
         let key = |i: u64| format!("{i:016}").into_bytes();
         let val = [7u8; 100];
-        // A store that holds a key first: the load reads its greatest.
+        // A store that holds a key first: LMDB compares each appended key
+        // with it.
         e.write_batch(&[(&key(5000), &val)]).unwrap();
         assert_eq!(e.appended(), Some(0), "no append outside an ordered load");
         e.ordered_load(true).unwrap();
