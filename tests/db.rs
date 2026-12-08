@@ -24690,3 +24690,72 @@ fn a_reader_past_the_tables_first_slots_is_served_and_its_pin_holds() {
     drop(db);
     let _ = std::fs::remove_dir_all(&d);
 }
+
+/// A scan whose callback, at its first key, has the writer flush the
+/// store and then takes a snapshot, after which the writer's operation
+/// sweeps what is retired: the scan goes on to its last key in the state
+/// it took at its start, whose memtable holds the keys committed after the
+/// store's last flush. The scan's rows are the store as it was at the
+/// scan's start, every key once with its one value. A snapshot that pinned
+/// the slot again at the flush's epoch left the scan's state unpinned and
+/// the writer's next operation freed it, memtable and all, under the walk.
+#[test]
+fn a_snapshot_taken_inside_a_scan_keeps_the_scans_state_to_its_last_key() {
+    let d = dir("snap-inside-scan-state");
+    let mut db = Db::open(&d, common::options()).unwrap();
+    for i in 0..20_000u32 {
+        db.put(&i.to_be_bytes(), b"sealed");
+    }
+    db.commit().unwrap();
+    db.flush().unwrap();
+    // Committed after the flush: the scan's state holds these in its
+    // memtable, which the writer's flush below replaces.
+    for i in 20_000..40_000u32 {
+        db.put(&i.to_be_bytes(), b"in memory");
+    }
+    db.commit().unwrap();
+    let h = db.reader().unwrap();
+    let mut rows: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+    let mut held_in_scan = None;
+    let n = h
+        .scan(
+            &0u32.to_be_bytes(),
+            usize::MAX,
+            kv(&mut |k, v| {
+                rows.push((k.to_vec(), v.to_vec()));
+                if rows.len() > 1 {
+                    return;
+                }
+                let before = db.retired_states();
+                db.put(&40_000u32.to_be_bytes(), b"later");
+                db.commit().unwrap();
+                db.flush().unwrap();
+                assert!(
+                    db.retired_states() > before,
+                    "premise: the flush retired the scan's state"
+                );
+                h.snapshot();
+                // The writer's operation, whose end sweeps what is retired.
+                db.put(&40_001u32.to_be_bytes(), b"later");
+                db.commit().unwrap();
+                held_in_scan = Some(db.retired_states());
+            }),
+        )
+        .unwrap();
+    assert!(
+        held_in_scan.unwrap() > 0,
+        "the scan's state was freed under the scan, its slot pinned again at the snapshot"
+    );
+    assert_eq!(n, 40_000, "the scan handed over every key of its state");
+    assert_eq!(rows.len(), 40_000, "one value a key");
+    for (i, (k, v)) in rows.iter().enumerate() {
+        let i = i as u32;
+        assert_eq!(k.as_slice(), &i.to_be_bytes(), "the scan's key {i}");
+        let want: &[u8] = if i < 20_000 { b"sealed" } else { b"in memory" };
+        assert_eq!(v.as_slice(), want, "the scan's value at key {i}");
+    }
+    h.release();
+    drop(h);
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
