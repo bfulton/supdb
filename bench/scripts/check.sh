@@ -11,11 +11,15 @@
 # lint   clippy -D warnings, rustfmt --check, the shell inside the workflows
 # figures the committed figures under docs/figures/ are what `bench figures`
 #        draws from runs/ (scripts/figures.sh --check)
-# quick  a quick-scale run of every arm, written under runs-ci/ (ignored),
-#        then the gate against runs/ and the figures; proves the runner,
-#        the gate and the renderer work end to end on this host. A timing
-#        run: nothing else may be running on the machine. ARMS=a,b runs
-#        those arms alone, and KEYS=ids the row over random ids
+# quick  the suite at the head against the suite at its base (QUICK_BASE),
+#        a quick row of one rep from each build a round, alternated a
+#        process at a time in two sittings with the order flipped, the row
+#        split into slices read as one family (scripts/quick-gate.sh, which
+#        says what it fails); then the head's rounds as one row against
+#        runs/, a report of drift, and the figures from it. A timing run:
+#        nothing else may be running on the machine. QUICK_PHASE and
+#        QUICK_SLICE run one phase, as CI's jobs do; ARMS=a,b runs those
+#        arms alone, and KEYS=ids the row over random ids
 # enc    the encrypted comparators (Cargo.toml, feature `enc`): the binary
 #        built with LMDB's 1.0 line and RocksDB's encrypted Env in the
 #        released LMDB's place, linted, the arms' own tests run and each
@@ -57,6 +61,7 @@ for g in $groups; do
       python3 scripts/policy_defaults.py
       python3 scripts/bank_commit.py --self-test
       python3 scripts/alternate.py --self-test
+      sh scripts/quick-gate.sh --self-test
       python3 scripts/rocksdb_platform.py
       ;;
     figures)
@@ -101,32 +106,11 @@ for g in $groups; do
       ;;
     quick)
       say quick
-      cargo build --release --bin bench
-      rm -rf runs-ci
-      # `ARMS`, where set, names the arms to run (`ci`'s `arms` input): a
-      # reader reproducing a row runs two arms in a fraction of the time.
-      # `KEYS`, where set, names the keys' shape (`ci`'s `keys` input,
-      # `bench run --keys`): `ids` takes the row of random ids, a series
-      # of its own beside the numbered keys'. The loop above runs over
-      # `$groups`, so the positional parameters are free to hold the
-      # run's options.
-      arms="${ARMS:-}"
-      keys="${KEYS:-}"
-      set -- --scale quick --out runs-ci
-      if [ -n "$arms" ]; then
-        set -- "$@" --arms "$arms"
-      fi
-      if [ -n "$keys" ]; then
-        set -- "$@" --keys "$keys"
-      fi
-      ./target/release/bench run "$@"
-      # Then the gate against the committed series. With no rows yet for
-      # this class it says so and passes; the first regression it catches
-      # is the day the series earns its keep.
-      ./target/release/bench gate runs-ci/quick/*.json --runs runs
-      # And the figures, from the row just written, so the renderer is
-      # exercised on every host the checks run on.
-      ./target/release/bench figures --runs runs-ci --out runs-ci/figures --scale quick
+      # The head against its base, every arm of the quick row, its slices
+      # read as one family (scripts/quick-gate.sh); the phase and the slice
+      # from CI's jobs, every phase where none is named. The base is the
+      # engine's scripts/check.sh's to decide (QUICK_BASE).
+      sh scripts/quick-gate.sh "${QUICK_PHASE:-all}"
       ;;
     *)
       echo "unknown group: $g (build test lint figures quick)" >&2

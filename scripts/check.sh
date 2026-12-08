@@ -78,9 +78,15 @@
 #   bench    the benchmark suite in bench/: its build, tests and lint, through
 #            its own scripts/check.sh. Builds the comparators, which is a
 #            ten-minute C++ build the first time and cached after
-#   quick    one quick-scale measurement of every arm, the gate against
-#            bench/runs/, and the figures. Not in the default set: it is a
-#            timing run and needs the machine to itself
+#   quick    the suite at HEAD against the suite at the base scripts/base.sh
+#            decides, QUICK_BASE the explicit override: every arm of the
+#            quick row, a row of one rep from each build a round, alternated
+#            a process at a time in two sittings with the order flipped, the
+#            row split into slices that CI runs on runners of their own and
+#            reads as one family (bench/scripts/quick-gate.sh); then the
+#            head's rounds as one row against bench/runs/, a report of
+#            drift, and the figures from it. Not in the default set: it is
+#            a timing run and needs the machine to itself
 #   lists    the lists that only go down (tests/data's, registered in
 #            scripts/ratchet.py) held against the commit the change is made
 #            on: scripts/ratchet-red.sh (the check shown red and green on
@@ -356,7 +362,16 @@ for g in $groups; do
       ;;
     quick)
       say "quick"
-      sh bench/scripts/check.sh quick
+      # The base the head is paired against, decided here as the cost and
+      # pair groups' is; only the phases that build need it.
+      case "${QUICK_PHASE:-all}" in
+        all | build)
+          QUICK_BASE=$(SUPDB_BASE="${QUICK_BASE:-${SUPDB_BASE:-}}" sh scripts/base.sh) || exit 1
+          echo "quick: the base is $QUICK_BASE"
+          export QUICK_BASE
+          ;;
+      esac
+      sh bench/scripts/check.sh quick || exit $?
       ;;
     enc)
       say "enc"

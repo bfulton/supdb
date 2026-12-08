@@ -4775,7 +4775,11 @@ const CI_ACTIONS: &[(&str, &str)] = &[
     ),
     (
         "actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9",
-        "publishes the quick row",
+        "publishes the quick row, and hands the quick gate's binaries and sittings between its jobs",
+    ),
+    (
+        "actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333",
+        "fetches what the quick gate's jobs before handed on",
     ),
 ];
 
@@ -4817,6 +4821,26 @@ const CI_WITH: &[(&str, &str, &str)] = &[
         "path",
         "what is published",
     ),
+    (
+        "actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333",
+        "name",
+        "the artifact fetched",
+    ),
+    (
+        "actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333",
+        "pattern",
+        "the artifacts fetched, every slice's sittings",
+    ),
+    (
+        "actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333",
+        "merge-multiple",
+        "the slices' sittings in one directory, each under its own name",
+    ),
+    (
+        "actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333",
+        "path",
+        "where the fetched files go",
+    ),
 ];
 
 /// The environment a workflow, a job or a step may set, matched whole,
@@ -4838,6 +4862,26 @@ const CI_ENV: &[(&str, &str, &str)] = &[
         "KEYS",
         "${{ inputs.keys }}",
         "the quick group's keys, numbered or ids, as the person who dispatched the run named them",
+    ),
+    (
+        "QUICK_PHASE",
+        "build",
+        "the quick group's phase this job runs, its share of the one group: the two builds",
+    ),
+    (
+        "QUICK_PHASE",
+        "slice",
+        "the quick group's phase this job runs, its share of the one group: one slice's sittings",
+    ),
+    (
+        "QUICK_PHASE",
+        "read",
+        "the quick group's phase this job runs, its share of the one group: the verdict over every slice",
+    ),
+    (
+        "QUICK_SLICE",
+        "${{ matrix.slice }}",
+        "the slice of bench/scripts/quick-slices.txt this job of the matrix runs",
     ),
     (
         "SUPDB_PR_BASE",
@@ -5001,11 +5045,20 @@ type CiRead = (Vec<CiStep>, BTreeSet<String>, Vec<String>);
 /// A run's block is one command a line, a line ending in `\` going on in
 /// the next.
 fn ci_steps(yaml: &str, on: &[(&str, &str, &str)]) -> CiRead {
-    const TOP: &[&str] = &["name", "on", "permissions", "env", "jobs"];
+    const TOP: &[&str] = &["name", "on", "permissions", "concurrency", "env", "jobs"];
     const ON: &[&str] = &["push", "pull_request", "workflow_dispatch"];
-    const JOB: &[&str] = &["strategy", "runs-on", "steps", "timeout-minutes", "env"];
+    // `needs`: a job that reads what the jobs before it handed on (the
+    // quick gate's slices, its read), and runs on no verdict but theirs.
+    const JOB: &[&str] = &[
+        "strategy",
+        "runs-on",
+        "steps",
+        "timeout-minutes",
+        "env",
+        "needs",
+    ];
     const STEP: &[&str] = &["name", "uses", "run", "with", "env"];
-    const FLOW: &[&str] = &["branches", "tags", "runner"];
+    const FLOW: &[&str] = &["branches", "tags", "runner", "slice", "needs"];
     let lines: Vec<&str> = yaml.lines().collect();
     let (mut steps, mut cond_jobs, mut errs) = (Vec::<CiStep>::new(), BTreeSet::new(), Vec::new());
     let mut stack: Vec<(usize, String)> = Vec::new();
@@ -5127,7 +5180,15 @@ fn ci_steps(yaml: &str, on: &[(&str, &str, &str)]) -> CiRead {
                 }
             }
             ["jobs", _, "strategy"] => ["fail-fast", "matrix"].contains(&key),
-            ["jobs", _, "strategy", "matrix"] => key == "runner",
+            ["jobs", _, "strategy", "matrix"] => key == "runner" || key == "slice",
+            // A pull request's run superseded by its next push is cancelled
+            // whole, and a push's run is in a group of its own: the group
+            // and the cancel are held to these, which decide no check.
+            ["concurrency"] => (key == "group"
+                && v
+                    == "ci-${{ github.event_name == 'pull_request' && github.ref || github.sha }}")
+                || (key == "cancel-in-progress"
+                    && v == "${{ github.event_name == 'pull_request' }}"),
             ["env"] | ["jobs", _, "env"] | ["jobs", _, "steps", "env"] => {
                 if !CI_ENV.iter().any(|(n, x, _)| *n == key && *x == v) {
                     errs.push(format!(
@@ -6083,6 +6144,28 @@ fn ci_edit(yaml: &str, from: &str, to: &str) -> String {
     yaml.replacen(from, to, 1)
 }
 
+/// The run's concurrency is held to its group and its cancel: a group by
+/// the ref alone would queue a push to main behind the push before it and
+/// drop the one between, and a cancel of every run would cancel main's.
+#[test]
+fn ci_concurrency_is_held_to_its_group_and_its_cancel() {
+    let (yaml, sh) = ci_texts();
+    ci_check(&yaml, &sh).expect("the workflow as it stands is green");
+    for (from, to) in [
+        (
+            "  cancel-in-progress: ${{ github.event_name == 'pull_request' }}\n",
+            "  cancel-in-progress: true\n",
+        ),
+        (
+            "  group: ci-${{ github.event_name == 'pull_request' && github.ref || github.sha }}\n",
+            "  group: ci-${{ github.ref }}\n",
+        ),
+    ] {
+        let e = ci_check(&ci_edit(&yaml, from, to), &sh).expect_err(to);
+        assert!(e.contains("is on no list of the test"), "{to}: {e}");
+    }
+}
+
 #[test]
 fn a_ci_step_that_checks_outside_check_sh_fails() {
     let (yaml, sh) = ci_texts();
@@ -6250,12 +6333,12 @@ fn a_ci_step_that_checks_outside_check_sh_fails() {
             &ci_edit(
                 &yaml,
                 "  lists:\n",
-                &format!("  {name}:\n    needs: test\n"),
+                &format!("  {name}:\n    environment: test\n"),
             ),
             &sh,
         )
         .expect_err(name);
-        assert!(e.contains("the key `needs`"), "{name}: {e}");
+        assert!(e.contains("the key `environment`"), "{name}: {e}");
     }
     // An environment is read where an environment stands, and nowhere
     // else: under a strategy it is a key the test does not know.

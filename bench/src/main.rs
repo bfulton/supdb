@@ -16,7 +16,7 @@ const USAGE: &str = "\
 usage:
   bench run --scale quick|full [--out DIR] [--arms a,b,...] [--top KEYS] [--bottom KEYS] [--reps N]
             [--keys numbered|ids|long] [--value-size BYTES] [--compress FRACTION]
-            [--fresh-process|--one-process] [--passes a,b,...] [--release]
+            [--fresh-process|--one-process] [--passes a,b,...] [--release] [--print-plan]
   bench run --scale ooc --bound BYTES [--ops-div N] [the options above]
   bench run --resume DIR [--reps N] [--resume-passes]
   bench ab --arms A,B [--size KEYS] [--reps N] [--len ENTRIES] [--pairs TEXT] [--bound BYTES] [--passes a,b,...]
@@ -50,6 +50,7 @@ run    measures every arm over the size ladder and writes runs/<scale>/<utc>-<sh
        --release a release's row: every pass and the held-out workload, which no pairing and
                no other row reads, so a default chosen on the rest is read on a shape it was
                not chosen on
+       --print-plan print the arms and the rungs the run would measure, and measure nothing
        --bound the memory the run may use, in bytes, enforced by a cgroup: required at ooc,
                refused at quick and full. Under cgroup v1 the run makes a group of its own
                and moves into it before anything is measured; under v2 alone it attaches to
@@ -917,6 +918,18 @@ fn cmd_run(a: Args) -> i32 {
         }
         r => r,
     };
+    // What the run would measure, and nothing measured: the arms and the
+    // rungs as this run chose them, for a pairing that splits a row into
+    // slices and is held to covering it (`scripts/quick-gate.sh`).
+    if a.has("--print-plan") {
+        let rungs: Vec<String> = supdb_bench::ladder_from(bottom.unwrap_or(0), top)
+            .iter()
+            .map(u64::to_string)
+            .collect();
+        println!("arms {}", arms.join(","));
+        println!("rungs {}", rungs.join(","));
+        return 0;
+    }
     let out = PathBuf::from(a.get("--out").unwrap_or("runs"));
 
     // The root and, under a bound, the scan floor's file first: the file

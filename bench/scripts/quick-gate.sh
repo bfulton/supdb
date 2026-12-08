@@ -1,0 +1,280 @@
+#!/bin/sh
+# The quick gate: the suite built at the head against the suite built at
+# its base, each round a quick row of one rep from each build, alternated a
+# process at a time, in two sittings with the order flipped
+# (`scripts/alternate.py`), the row split into slices that each run on a
+# machine of their own (`scripts/quick-slices.txt`) and read as one family.
+# Called as `scripts/check.sh quick`, which decides the base; CI runs its
+# phases as jobs of their own.
+#
+#   QUICK_BASE=SHA sh scripts/quick-gate.sh build   # both binaries, to OUT/bin
+#   sh scripts/quick-gate.sh slices                 # the slices' names
+#   QUICK_SLICE=NAME sh scripts/quick-gate.sh slice # one slice's two sittings
+#   sh scripts/quick-gate.sh read                   # the verdict, the drift, the figures
+#   QUICK_BASE=SHA sh scripts/quick-gate.sh all     # every phase, on this machine
+#   sh scripts/quick-gate.sh --self-test            # the phases over stand-in binaries
+#
+# From the environment: QUICK_OUT (default quick-gate), QUICK_ROUNDS the
+# rounds a sitting (default 20), ARMS the arms (default the roster) and KEYS
+# the keys' shape, as the quick row takes them.
+#
+# `read` holds the slices to the row first: the arms and rungs each slice
+# ran, as `bench run --print-plan` gives them, are every pair of the row's
+# plan once, or it exits 2 naming what is missing or doubled. Then the read
+# of every slice's sittings is the verdict (`alternate.py read`). Then one
+# row of the head's rounds (`alternate.py rows`) is gated against the
+# banked rows (`bench gate`) as a report of drift, and the figures are drawn
+# from it. Gated on explicit tests and never on `set -e` (CLAUDE.md).
+# Itself by a path that holds after the `cd`: `all` and the self-test call
+# it again.
+self="$(cd "$(dirname "$0")" && pwd -P)/$(basename "$0")"
+cd "$(dirname "$0")/.." || exit 2
+out=${QUICK_OUT:-quick-gate}
+rounds=${QUICK_ROUNDS:-20}
+slices=${QUICK_SLICES:-scripts/quick-slices.txt}
+
+# The options every process of the pairing and every plan shares.
+common="--scale quick --reps 1"
+[ -n "${KEYS:-}" ] && common="$common --keys $KEYS"
+
+# plan BIN [OPTIONS]: the pairs `ARM RUNG` a run with OPTIONS would measure.
+plan() {
+  b=$1
+  shift
+  # shellcheck disable=SC2086
+  "$b" run $common --print-plan "$@" > "$out/plan.txt" || return 2
+  arms=$(sed -n 's/^arms //p' "$out/plan.txt" | tr ',' ' ')
+  rungs=$(sed -n 's/^rungs //p' "$out/plan.txt" | tr ',' ' ')
+  for a in $arms; do
+    for r in $rungs; do
+      echo "$a $r"
+    done
+  done
+}
+
+# roster BIN: the row's arms, comma-separated, as the run chooses them.
+roster() {
+  if [ -n "${ARMS:-}" ]; then
+    plan "$1" --arms "$ARMS" > /dev/null || return 2
+  else
+    plan "$1" > /dev/null || return 2
+  fi
+  sed -n 's/^arms //p' "$out/plan.txt"
+}
+
+# within LIST ROSTER: the arms of LIST that ROSTER holds, comma-separated.
+within() {
+  echo "$2" | tr ',' '\n' > "$out/roster.txt"
+  echo "$1" | tr ',' '\n' | grep -x -F -f "$out/roster.txt" | paste -sd, -
+}
+
+if [ "${1:-}" = "--self-test" ]; then
+  # Stand-ins for the two builds: `run --print-plan` prints the arms and
+  # the rungs asked for, `run --out` writes a row whose point reads are its
+  # rate file's, and `gate` reports drift (1) or cannot read (2) as its
+  # file says. Over them the phases are held to: a head the same as its
+  # base reads within with the drift reported and not failed; a head made
+  # slower by hand is worse; slices that leave a pair of the row out, or
+  # hold one twice, or lack a sitting, are no verdict; and a gate that
+  # cannot read the drift's row is no verdict either.
+  t=$(mktemp -d) || exit 2
+  mkdir -p "$t/bin" || exit 2
+  cat > "$t/stub" <<'STUB'
+#!/bin/sh
+cmd=$1
+shift
+case $cmd in
+  run)
+    arms=a1,a2,c1 top=300000 bottom=0 out="" plan=0
+    while [ $# -gt 0 ]; do
+      case $1 in
+        --arms) arms=$2; shift ;;
+        --top) top=$2; shift ;;
+        --bottom) bottom=$2; shift ;;
+        --out) out=$2; shift ;;
+        --print-plan) plan=1 ;;
+      esac
+      shift
+    done
+    rungs=""
+    for r in 10000 30000 100000 300000 1000000; do
+      [ "$r" -ge "$bottom" ] && [ "$r" -le "$top" ] && rungs="$rungs,$r"
+    done
+    rungs=${rungs#,}
+    if [ "$plan" = 1 ]; then
+      echo "arms $arms"
+      echo "rungs $rungs"
+      exit 0
+    fi
+    rate=$(cat "$0.rate")
+    mkdir -p "$out/quick" || exit 1
+    {
+      printf '{"sha": "s", "measurements": [{"workload": "mem-floor", "arm": "floor", "size": null, "quantity": "ops_per_s", "samples": [9.0]}'
+      for a in $(echo "$arms" | tr ',' ' '); do
+        for r in $(echo "$rungs" | tr ',' ' '); do
+          printf ', {"workload": "read", "arm": "%s", "size": %s, "quantity": "reads_per_s", "samples": [%s]}' "$a" "$r" "$rate"
+        done
+      done
+      printf ']}\n'
+    } > "$out/quick/20261208T000000Z-s.json"
+    ;;
+  gate) echo "gate: a report"; exit "$(cat "$0.gate")" ;;
+  figures) exit 0 ;;
+esac
+STUB
+  cp "$t/stub" "$t/bin/base" && cp "$t/stub" "$t/bin/head" && chmod +x "$t/bin/base" "$t/bin/head" || exit 2
+  echo 1000 > "$t/bin/base.rate"
+  echo 1 > "$t/bin/head.gate"
+  printf 's1 10000 100000 a1,c1\ns2 10000 100000 a2\n# a comment\ns3 300000 300000 a1,a2,c1,zz\n' > "$t/slices"
+  fails=0
+  # case NAME RATE SLICES WANT [SLICE TO SKIP]: the phases over the stand-ins.
+  check() {
+    o="$t/out-$1"
+    mkdir -p "$o" && cp -r "$t/bin" "$o/bin" || exit 2
+    echo "$2" > "$o/bin/head.rate"
+    for name in $(QUICK_SLICES="$3" QUICK_OUT="$o" sh "$self" slices); do
+      [ "$name" = "${5:-}" ] && continue
+      QUICK_SLICES="$3" QUICK_OUT="$o" QUICK_ROUNDS=10 QUICK_SLICE=$name sh "$self" slice > /dev/null 2>&1 || exit 2
+    done
+    QUICK_SLICES="$3" QUICK_OUT="$o" QUICK_ROUNDS=10 sh "$self" read > "$o/read.txt" 2>&1
+    got=$?
+    if [ "$got" -ne "$4" ]; then
+      echo "quick-gate self-test: $1 exited $got, not $4" >&2
+      sed 's/^/  /' "$o/read.txt" >&2
+      fails=1
+    fi
+  }
+  check same 1000 "$t/slices" 0
+  grep -q "^gate: a report" "$t/out-same/read.txt" || { echo "quick-gate self-test: no drift report" >&2; fails=1; }
+  n=$(python3 -c 'import json,sys; r=json.load(open(sys.argv[1])); print(sorted({len(m["samples"]) for m in r["measurements"]}))' "$t"/out-same/drift/quick/*.json)
+  # Every pair of the row in one slice, ten rounds a sitting; the floor in
+  # every slice's.
+  [ "$n" = "[20, 60]" ] || { echo "quick-gate self-test: the drift's row holds $n samples a cell" >&2; fails=1; }
+  check slower 850 "$t/slices" 1
+  printf 's1 10000 100000 a1,c1\ns3 300000 300000 a1,a2,c1\n' > "$t/missing"
+  check missing 1000 "$t/missing" 2
+  grep -q "in no slice: a2 10000" "$t/out-missing/read.txt" || { echo "quick-gate self-test: the missing pair not named" >&2; fails=1; }
+  printf 's1 10000 300000 a1,c1\ns2 10000 100000 a2\ns3 300000 300000 a1,a2,c1\n' > "$t/doubled"
+  check doubled 1000 "$t/doubled" 2
+  grep -q "in two: a1 300000" "$t/out-doubled/read.txt" || { echo "quick-gate self-test: the doubled pair not named" >&2; fails=1; }
+  check unrun 1000 "$t/slices" 2 s2
+  grep -q "the slice s2 has no sitting" "$t/out-unrun/read.txt" || { echo "quick-gate self-test: the unrun slice not named" >&2; fails=1; }
+  # A rung past the row's top is a pair outside the row.
+  printf 's1 10000 100000 a1,c1\ns2 10000 100000 a2\ns3 300000 1000000 a1,a2,c1\n' > "$t/outside"
+  check outside 1000 "$t/outside" 2
+  grep -q "not of the row: a1 1000000" "$t/out-outside/read.txt" || { echo "quick-gate self-test: the pair outside the row not named" >&2; fails=1; }
+  echo 2 > "$t/bin/head.gate"
+  check unread 1000 "$t/slices" 2
+  rm -rf "$t"
+  [ "$fails" -eq 0 ] || exit 1
+  echo "quick-gate self-test: ok"
+  exit 0
+fi
+
+mkdir -p "$out" || exit 2
+# A binary handed between CI's jobs as an artifact arrives without its
+# mode.
+for b in "$out/bin/base" "$out/bin/head"; do
+  [ -f "$b" ] && chmod +x "$b"
+done
+case "${1:-}" in
+  build)
+    [ -n "${QUICK_BASE:-}" ] || { echo "quick-gate: build needs QUICK_BASE" >&2; exit 2; }
+    mkdir -p "$out/bin" || exit 2
+    cargo build --release --bin bench || exit 2
+    base=$(sh scripts/pair-gate.sh --build-base "$QUICK_BASE") || exit 2
+    # Without their debug information, which nothing here reads: the
+    # binaries travel between the jobs of CI, at a few hundred megabytes
+    # each with it.
+    objcopy --strip-debug target/release/bench "$out/bin/head" || exit 2
+    objcopy --strip-debug "$base" "$out/bin/base" || exit 2
+    echo "quick-gate: head $(git rev-parse HEAD), base $QUICK_BASE"
+    ;;
+  slices)
+    sed -n 's/^\([a-z][a-z0-9-]*\) .*/\1/p' "$slices"
+    ;;
+  slice)
+    name=${QUICK_SLICE:-}
+    line=$(grep "^$name " "$slices") || { echo "quick-gate: no slice named '$name' in $slices" >&2; exit 2; }
+    for b in base head; do
+      [ -x "$out/bin/$b" ] || { echo "quick-gate: no $b binary at $out/bin/$b (the build phase)" >&2; exit 2; }
+    done
+    # shellcheck disable=SC2086
+    set -- $line
+    bottom=$2 top=$3
+    all=$(roster "$out/bin/head") || exit 2
+    arms=$(within "$4" "$all")
+    if [ -z "$arms" ]; then
+      echo "quick-gate: $name holds no arm of this row"
+      exit 0
+    fi
+    for first in base head; do
+      echo "quick-gate: $name, $first first, $(date -u +%T)" >&2
+      # shellcheck disable=SC2086
+      python3 scripts/alternate.py run "$out/bin/base" "$out/bin/head" "$out/slices/$name-$first-first" \
+        --first "$first" --rounds "$rounds" -- run $common --top "$top" --bottom "$bottom" --arms "$arms" \
+        || { echo "quick-gate: the sitting $name, $first first, did not run" >&2; exit 2; }
+    done
+    ;;
+  read)
+    head="$out/bin/head"
+    [ -x "$head" ] || { echo "quick-gate: no head binary at $head (the build phase)" >&2; exit 2; }
+    all=$(roster "$head") || exit 2
+    if [ -n "${ARMS:-}" ]; then
+      plan "$head" --arms "$ARMS" | sort > "$out/want.txt" || exit 2
+    else
+      plan "$head" | sort > "$out/want.txt" || exit 2
+    fi
+    : > "$out/got.txt"
+    dirs=""
+    while read -r name bottom top list; do
+      case "$name" in ''|'#'*) continue ;; esac
+      arms=$(within "$list" "$all")
+      [ -n "$arms" ] || continue
+      plan "$head" --top "$top" --bottom "$bottom" --arms "$arms" >> "$out/got.txt" || exit 2
+      for first in base head; do
+        d="$out/slices/$name-$first-first"
+        [ -d "$d" ] || { echo "quick-gate: the slice $name has no sitting $first first ($d)" >&2; exit 2; }
+        dirs="$dirs $d"
+      done
+    done < "$slices"
+    sort "$out/got.txt" > "$out/got-sorted.txt"
+    missing=$(comm -23 "$out/want.txt" "$out/got-sorted.txt")
+    outside=$(sort -u "$out/got-sorted.txt" | comm -13 "$out/want.txt" -)
+    doubled=$(uniq -d "$out/got-sorted.txt")
+    if [ -n "$missing" ] || [ -n "$outside" ] || [ -n "$doubled" ]; then
+      echo "quick-gate: the slices are not the row" >&2
+      [ -n "$missing" ] && echo "  in no slice: $(echo "$missing" | paste -sd, -)" >&2
+      [ -n "$outside" ] && echo "  not of the row: $(echo "$outside" | paste -sd, -)" >&2
+      [ -n "$doubled" ] && echo "  in two: $(echo "$doubled" | paste -sd, -)" >&2
+      exit 2
+    fi
+    # shellcheck disable=SC2086
+    python3 scripts/alternate.py read $dirs
+    verdict=$?
+    [ "$verdict" -eq 2 ] && exit 2
+    # The drift: the head's rounds as one row, against the banked rows.
+    rm -rf "$out/drift" && mkdir -p "$out/drift/quick" || exit 2
+    row="$out/drift/quick/$(basename "$(ls "$out"/slices/*/1-head.row/quick/*.json | head -n 1)")"
+    # shellcheck disable=SC2086
+    python3 scripts/alternate.py rows head $dirs > "$row" || exit 2
+    echo
+    echo "drift: the head's rounds against the banked rows, a report (bench gate)"
+    "$head" gate "$row" --runs runs
+    [ $? -eq 2 ] && exit 2
+    "$head" figures --runs "$out/drift" --out "$out/figures" --scale quick > /dev/null || exit 2
+    exit "$verdict"
+    ;;
+  all)
+    sh "$self" build || exit $?
+    for name in $(sh "$self" slices); do
+      QUICK_SLICE=$name sh "$self" slice || exit $?
+    done
+    sh "$self" read
+    exit $?
+    ;;
+  *)
+    echo "usage: quick-gate.sh build|slices|slice|read|all" >&2
+    exit 2
+    ;;
+esac

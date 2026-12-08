@@ -34,3 +34,7 @@ perf.data*
 /target-liar
 /target-pair-base
 /pair-gate
+
+# The quick gate's binaries, slices' sittings, drift row and figures
+# (scripts/quick-gate.sh).
+/quick-gate

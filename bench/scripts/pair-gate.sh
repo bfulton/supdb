@@ -6,36 +6,65 @@
 #
 #   sh bench/scripts/pair-gate.sh BASE
 #   sh bench/scripts/pair-gate.sh --red     # the gate held to its red input
+#   sh bench/scripts/pair-gate.sh --build-base BASE   # BASE's binary, its path printed
 #
 # What it pairs, from the environment, the same for both builds:
+#   PAIR_RUN    `bench run` options: where set, a round's process is a row
+#               of the series (`--scale quick --reps 1`), every arm and
+#               rung it runs in the pairing, and PAIR_AB and PAIR_SIZES are
+#               not read
 #   PAIR_AB     `bench ab` options: the arms, the passes, the bound, the
 #               reps a process (default: --arms supdb,lmdb --passes
 #               load,read,scan,mixes --reps 1). Where the two builds' default
 #               passes differ, name the passes both have: the engine's
 #               counters sum over the whole pass
-#   PAIR_SIZES  the rungs, one pairing each (default 10000 100000)
+#   PAIR_SIZES  the rungs of an `ab` pairing, a pair of sittings each
+#               (default 10000 100000)
 #   PAIR_SETS   VAR=VALUE words given to both builds' processes, as a
 #               count a pairing reads needs (`SUPDB_LOAD_PHASES=1`); every
 #               other SUPDB_ variable is scrubbed from both
-#   PAIR_MIN, PAIR_MAX  the rounds a sitting runs at least and at most
-#               (default 6 and 100): it stops once every cell resolves. The
-#               head against itself at a hundred thousand keys resolved
-#               every cell of the load and the reads by round 58 in one
-#               sitting and needed the hundred in the other
+#   PAIR_ROUNDS the rounds a sitting runs (default 12), fixed before the
+#               first: no verdict is read before the last
 #   PAIR_OUT    where the sittings' tables go (default bench/pair-gate)
 #   PAIR_HEAD_BIN, PAIR_BASE_BIN  binaries to pair instead of building
 #               HEAD's and BASE's; the red input names its liar so
 #
-# The verdict is the read's exit, the worst of the rungs': 0 every cell
-# within a tenth in both sittings; 1 a cell worse by a tenth or more in
-# both; 3 a cell the rounds could not resolve, printed with its interval
-# and count; 2 a sitting that did not run. A sitting under a bound makes
-# room above it first (`scripts/room.sh`), as `pair.sh` does. Gated on
-# explicit tests and never on `set -e` (CLAUDE.md).
+# The verdict is one read of every sitting, every rung's cells one family
+# (`scripts/alternate.py`): 0 every cell within a tenth in both sittings;
+# 1 a cell worse by a tenth or more in both; 3 a cell the rounds could not
+# resolve, printed with its interval and count; 2 a sitting that did not
+# run. A sitting under a bound makes room above it first
+# (`scripts/room.sh`), as `pair.sh` does. Gated on explicit tests and
+# never on `set -e` (CLAUDE.md).
+#
 # Itself by a path that holds after the `cd`: the red input calls it again.
 self="$(cd "$(dirname "$0")" && pwd -P)/$(basename "$0")"
 cd "$(dirname "$0")/.." || exit 2
 here=$(pwd -P)
+
+# build_base BASE: the base's suite built in a worktree of its own, with a
+# target of its own (CLAUDE.md), the head's tree and target untouched; the
+# binary's path on stdout. One definition, the quick gate's as well
+# (`pair-gate.sh --build-base BASE`).
+build_base() {
+  wt="$here/target-pair-base/tree"
+  rm -rf "$here/target-pair-base" && mkdir -p "$here/target-pair-base" || return 2
+  git worktree add --detach -f "$wt" "$1" >/dev/null 2>&1 || { echo "pair-gate: no worktree at $1" >&2; return 2; }
+  # FASTER's sources are fetched, not committed: the base's build needs
+  # them where its own tree has them.
+  if [ -d vendor/faster/src ]; then
+    cp -r vendor/faster/src vendor/faster/COMMIT vendor/faster/LICENSE "$wt/bench/vendor/faster/" 2>/dev/null
+  fi
+  (cd "$wt/bench" && CARGO_TARGET_DIR="$here/target-pair-base/target" cargo build --release --bin bench) >&2 || return 2
+  git worktree remove --force "$wt" >/dev/null 2>&1
+  echo "$here/target-pair-base/target/release/bench"
+}
+
+if [ "${1:-}" = "--build-base" ]; then
+  [ -n "${2:-}" ] || { echo "usage: pair-gate.sh --build-base BASE" >&2; exit 2; }
+  build_base "$2"
+  exit $?
+fi
 
 if [ "${1:-}" = "--red" ]; then
   # The red input: a build that reports its engine arms a tenth slower
@@ -91,56 +120,48 @@ if [ -z "$headbin" ]; then
   headbin="$here/target/release/bench"
 fi
 if [ -z "$basebin" ]; then
-  # The base's suite in a worktree of its own, with a target of its own
-  # (CLAUDE.md): the head's tree and target are not touched.
-  wt="$here/target-pair-base/tree"
-  rm -rf "$here/target-pair-base" && mkdir -p "$here/target-pair-base" || exit 2
-  git worktree add --detach -f "$wt" "$base" >/dev/null 2>&1 || { echo "pair-gate: no worktree at $base" >&2; exit 2; }
-  # FASTER's sources are fetched, not committed: the base's build needs
-  # them where its own tree has them.
-  if [ -d vendor/faster/src ]; then
-    cp -r vendor/faster/src vendor/faster/COMMIT vendor/faster/LICENSE "$wt/bench/vendor/faster/" 2>/dev/null
-  fi
-  (cd "$wt/bench" && CARGO_TARGET_DIR="$here/target-pair-base/target" cargo build --release --bin bench) || exit 2
-  basebin="$here/target-pair-base/target/release/bench"
-  git worktree remove --force "$wt" >/dev/null 2>&1
+  basebin=$(build_base "$base") || exit 2
 fi
 for b in "$headbin" "$basebin"; do
   [ -x "$b" ] || { echo "pair-gate: no binary at $b" >&2; exit 2; }
 done
 
-ab=${PAIR_AB:---arms supdb,lmdb --passes load,read,scan,mixes --reps 1}
 sets=""
 for s in ${PAIR_SETS:-}; do
   sets="$sets --set $s"
 done
-worst=0
-for size in ${PAIR_SIZES:-10000 100000}; do
-  dirs=""
+# sitting NAME BOUNDED PROCESS...: one sitting in each order, under OUT/NAME.
+dirs=""
+sitting() {
+  name=$1 bounded=$2
+  shift 2
   for first in base head; do
-    d="$out/$size-$first-first"
-    case " $ab " in
-      *" --bound "*) sh scripts/room.sh "$headbin" >&2 ;;
-    esac
-    echo "pair-gate: $size keys, $first first, $(date -u +%T)" >&2
+    d="$out/$name-$first-first"
+    [ "$bounded" = 1 ] && sh scripts/room.sh "$headbin" >&2
+    echo "pair-gate: $name, $first first, $(date -u +%T)" >&2
     # shellcheck disable=SC2086
     python3 scripts/alternate.py run "$basebin" "$headbin" "$d" --first "$first" \
-      --min-rounds "${PAIR_MIN:-6}" --max-rounds "${PAIR_MAX:-100}" $sets -- $ab --size "$size"
-    st=$?
-    if [ "$st" -eq 2 ]; then
-      echo "pair-gate: the sitting at $size keys, $first first, did not run" >&2
+      --rounds "${PAIR_ROUNDS:-12}" $sets -- "$@"
+    if [ $? -ne 0 ]; then
+      echo "pair-gate: the sitting $name, $first first, did not run" >&2
       exit 2
     fi
     dirs="$dirs $d"
   done
-  echo "pair-gate: $size keys"
+}
+if [ -n "${PAIR_RUN:-}" ]; then
+  bounded=0
+  case " $PAIR_RUN " in *" --bound "*) bounded=1 ;; esac
   # shellcheck disable=SC2086
-  python3 scripts/alternate.py read $dirs
-  st=$?
-  [ "$st" -eq 2 ] && exit 2
-  # The worst of the rungs: worse over unresolved over within.
-  if [ "$st" -eq 1 ] || { [ "$st" -eq 3 ] && [ "$worst" -eq 0 ]; }; then
-    worst=$st
-  fi
-done
-exit $worst
+  sitting row "$bounded" run $PAIR_RUN
+else
+  ab=${PAIR_AB:---arms supdb,lmdb --passes load,read,scan,mixes --reps 1}
+  bounded=0
+  case " $ab " in *" --bound "*) bounded=1 ;; esac
+  for size in ${PAIR_SIZES:-10000 100000}; do
+    # shellcheck disable=SC2086
+    sitting "$size" "$bounded" ab $ab --size "$size"
+  done
+fi
+# shellcheck disable=SC2086
+python3 scripts/alternate.py read $dirs
