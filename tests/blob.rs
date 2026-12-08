@@ -2214,3 +2214,25 @@ fn a_scan_hands_out_the_bytes_read_all_does() {
         );
     }
 }
+
+/// A reader opened to verify its key section as its reads touch it lends
+/// by the piece, and answers that its bytes are not all authenticated: its
+/// checks are of the key section alone (`Bytes::authenticated`,
+/// `Bytes::piecewise`, two questions).
+#[test]
+fn a_reader_checked_as_read_lends_by_the_piece_and_is_not_authenticated() {
+    let path = scratch("checked-not-authenticated");
+    build_opts(&path, 3000, false, 256, false);
+    let plain = Blob::open(MmapBytes::open(&path).unwrap()).unwrap();
+    assert!(!plain.source().piecewise() && !plain.source().authenticated());
+    let (blob, checks) =
+        Blob::open_checked_as_read(MmapBytes::open(&path).unwrap(), BlobOptions::default())
+            .unwrap();
+    assert!(
+        checks.is_some(),
+        "premise: the section checked as it is read"
+    );
+    assert!(blob.source().piecewise(), "lent by the piece");
+    assert!(!blob.source().authenticated(), "checks of one section");
+    let _ = std::fs::remove_dir_all(path.parent().unwrap());
+}

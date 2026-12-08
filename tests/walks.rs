@@ -297,11 +297,33 @@ fn an_opens_walk_of_an_old_stores_partitions_is_read_around_a_fault() {
 fn drop_cache(d: &Path) {
     use std::os::unix::io::AsRawFd;
     for f in std::fs::read_dir(d).unwrap() {
-        let f = std::fs::File::open(f.unwrap().path()).unwrap();
-        f.sync_all().unwrap();
-        // SAFETY: a hint on an open descriptor.
-        let rc = unsafe { libc::posix_fadvise(f.as_raw_fd(), 0, 0, libc::POSIX_FADV_DONTNEED) };
-        assert_eq!(rc, 0, "fadvise");
+        let path = f.unwrap().path();
+        let f = std::fs::File::open(&path).unwrap();
+        let len = f.metadata().unwrap().len() as usize;
+        // Held to the kernel's count after it, and asked again where it
+        // fell short: a page left resident is a read the test takes for
+        // cold and is not.
+        let mut left = 0;
+        for _ in 0..3 {
+            f.sync_all().unwrap();
+            // SAFETY: a hint on an open descriptor.
+            let rc = unsafe { libc::posix_fadvise(f.as_raw_fd(), 0, 0, libc::POSIX_FADV_DONTNEED) };
+            assert_eq!(rc, 0, "fadvise");
+            left = if len == 0 {
+                0
+            } else {
+                common::cached_pages(&path, 0, len)
+            };
+            if left == 0 {
+                break;
+            }
+        }
+        assert_eq!(
+            left,
+            0,
+            "{}: pages resident past three drops",
+            path.display()
+        );
     }
 }
 

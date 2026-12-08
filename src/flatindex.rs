@@ -1007,6 +1007,13 @@ impl PieceChecks {
         let _ = self.damage.set((damage, seg.to_string()));
     }
 
+    /// The store's damage, where a piece of these checks failed: what
+    /// every read of the store answers after it (`StoreChecks::damage`).
+    pub fn failed_damage(&self) -> Option<&str> {
+        self.failed()?;
+        self.damage.get()?.0.damage()
+    }
+
     /// Whether these checks are of a section of the shape given
     /// (`PieceChecks::new`): a reader of the same file under another name,
     /// a promotion's, takes the checks its old name's reader made.
@@ -1096,14 +1103,24 @@ impl PieceChecks {
         }
     }
 
+    /// The section's bytes of pieces `p..=p1`: the first piece cut at the
+    /// section's start, the last at the checksummed content's end. The one
+    /// place a piece's number is turned into bytes; `ensure` turns bytes
+    /// into numbers.
+    fn span(&self, p: usize, p1: usize) -> (usize, usize) {
+        let piece = 1usize << self.shift;
+        (
+            (p * piece).saturating_sub(self.lead),
+            ((p1 + 1) * piece - self.lead).min(self.crc_off),
+        )
+    }
+
     /// `ask` told the section's bytes of pieces `p..=p1` (`ensure`), and
     /// counted where it asked.
     #[cold]
     #[inline(never)]
     fn ask_ahead(&self, p: usize, p1: usize, ask: &mut impl FnMut(usize, usize) -> bool) {
-        let piece = 1usize << self.shift;
-        let start = (p * piece).saturating_sub(self.lead);
-        let end = ((p1 + 1) * piece - self.lead).min(self.crc_off);
+        let (start, end) = self.span(p, p1);
         if start < end && ask(start, end) {
             self.asks.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
@@ -1118,9 +1135,7 @@ impl PieceChecks {
         if self.bad[p / 64].load(Ordering::Acquire) & (1u64 << (p % 64)) != 0 {
             return false;
         }
-        let piece = 1usize << self.shift;
-        let start = (p * piece).saturating_sub(self.lead);
-        let end = ((p + 1) * piece - self.lead).min(self.crc_off);
+        let (start, end) = self.span(p, p);
         if let Some((store, _)) = self.damage.get() {
             store.hashed.fetch_add(1, Ordering::Relaxed);
         }

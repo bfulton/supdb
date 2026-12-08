@@ -6812,55 +6812,67 @@ fn a_store_that_shares_its_live_table_returns_its_segments_to_the_plain_mapping(
     let _ = std::fs::remove_dir_all(&d);
 }
 
-/// A read in flight across a segment's return to the plain mapping answers
-/// as written: a handle scanning the whole store over and over on a thread
-/// of its own, its state pinned for each scan, while the writer's settle
-/// verifies the pieces and publishes the returned segments under it.
+/// A read across a segment's return to the plain mapping answers as
+/// written: a handle pins the store while its segments are on their checks
+/// (`Reader::snapshot`), the writer's settle verifies the pieces and
+/// publishes the returned segments, and the handle's reads and scans after
+/// the publish go through the state it pinned -- the old segments, read
+/// through their checks -- until it lets the pin go and reads the new.
 #[test]
 fn a_read_across_the_return_to_the_plain_mapping_answers_as_written() {
     let (d, o) = first_read_store("first-read-across");
     // The return the settle's, on the writer: on its own thread the upkeep
-    // returned every segment before the premise was read, once in a run of
-    // the gate (`Options::publish_in_background`).
+    // returns segments whenever it runs (`Options::publish_in_background`).
     let o = Options {
         publish_in_background: false,
         ..o
     };
     let mut db = Db::open(&d, o).unwrap();
-    assert!(db.segments_checked_as_read() > 0);
+    let lazy = db.segments_checked_as_read();
+    assert!(lazy > 0, "premise: segments on their checks");
     let h = db.reader().unwrap();
-    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let scans = std::thread::scope(|sc| {
-        let stop2 = stop.clone();
-        let t = sc.spawn(move || {
-            let mut scans = 0u64;
-            while !stop2.load(std::sync::atomic::Ordering::Acquire) || scans < 2 {
-                let mut n = 0u32;
-                h.scan(
-                    b"",
-                    usize::MAX,
-                    kv(&mut |k, v| {
-                        assert_eq!(k, format!("key-{n:05}").as_bytes());
-                        assert_eq!(v, first_read_value(n).as_slice());
-                        n += 1;
-                    }),
-                )
-                .unwrap();
-                assert_eq!(n, 3000);
-                scans += 1;
-            }
-            scans
-        });
-        db.settle().unwrap();
-        stop.store(true, std::sync::atomic::Ordering::Release);
-        t.join().unwrap()
-    });
-    assert!(scans >= 2);
+    h.snapshot();
+    db.settle().unwrap();
     assert_eq!(
-        db.segments_checked_as_read(),
-        0,
-        "the return was made under the scans"
+        (db.segments_checked_as_read(), db.key_check_counts()[0]),
+        (0, lazy),
+        "premise: every segment returned under the pin"
     );
+    // Written after the pin: what tells the pinned state's reads from the
+    // published state's.
+    db.put(b"key-99999", b"after");
+    db.commit().unwrap();
+    let whole = |h: &Reader| {
+        let mut n = 0u32;
+        h.scan(
+            b"",
+            usize::MAX,
+            kv(&mut |k, v| {
+                if n < 3000 {
+                    assert_eq!(k, format!("key-{n:05}").as_bytes());
+                    assert_eq!(v, first_read_value(n).as_slice());
+                } else {
+                    assert_eq!((k, v), (&b"key-99999"[..], &b"after"[..]));
+                }
+                n += 1;
+            }),
+        )
+        .unwrap();
+        n
+    };
+    for k in (0..3000u32).step_by(7) {
+        let key = format!("key-{k:05}");
+        assert_eq!(read_vec(&h, key.as_bytes()), vec![first_read_value(k)]);
+    }
+    assert_eq!(whole(&h), 3000, "the pinned state's scan");
+    assert!(
+        read_vec(&h, b"key-99999").is_empty(),
+        "premise: the pinned state"
+    );
+    h.release();
+    assert_eq!(whole(&h), 3001, "the published state's scan");
+    assert_eq!(read_vec(&h, b"key-99999"), vec![b"after".to_vec()]);
+    drop(h);
     db.close().unwrap();
     let _ = std::fs::remove_dir_all(&d);
 }
@@ -7079,13 +7091,17 @@ fn damage_met_before_the_return_keeps_the_segment_checked_and_its_reads_refused(
 /// promotes the piece, the same file opened again under its new name. With
 /// `damage`, a byte of a key in a piece of keys between its first and its
 /// last changed on the device.
-fn lone_piece_store(name: &str, damage: bool) -> (std::path::PathBuf, Options) {
-    let d = dir(name);
-    let o = Options {
+fn lone_piece_options() -> Options {
+    Options {
         key_check: supdb::KeyCheck::AtFirstRead,
         zpages: supdb::ZPages::Off,
         ..common::options()
-    };
+    }
+}
+
+fn lone_piece_store(name: &str, damage: bool) -> (std::path::PathBuf, Options) {
+    let d = dir(name);
+    let o = lone_piece_options();
     let mut db = Db::create(&d, o.clone()).unwrap();
     for k in 0..3000u32 {
         db.append(
@@ -7199,10 +7215,19 @@ fn a_promotion_keeps_the_pieces_its_segment_verified() {
             vec![format!("value-{k:05}").into_bytes()]
         );
     }
-    assert!(db.pieces_hashed() > 0, "premise: the reads hashed pieces");
+    let read = db.pieces_hashed();
+    assert!(read > 0, "premise: the reads hashed pieces");
     assert_eq!(db.levels(), (0, 1), "premise: a piece");
     db.flush().unwrap();
     assert_eq!(db.levels(), (1, 0), "premise: the flush promoted the piece");
+    // Nothing hashed between the reads and the promotion: the segment
+    // work verified nothing ahead of it, so the promotion met the pieces
+    // the reads left.
+    assert_eq!(
+        (db.pieces_hashed(), db.key_check_counts()[1]),
+        (read, 0),
+        "premise: the promotion met pieces left to verify"
+    );
     db.settle().unwrap();
     let across = db.pieces_hashed();
     db.close().unwrap();
@@ -7213,7 +7238,231 @@ fn a_promotion_keeps_the_pieces_its_segment_verified() {
         db.pieces_hashed(),
         "pieces hashed across the promotion against every piece once"
     );
+    assert!(read < across, "premise: the reads left pieces to verify");
     db.close().unwrap();
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// A return to the plain mapping whose rank before its publish fails is
+/// kept, never tried again: the segment stays on its checks for the open's
+/// life, and its reads answer through them.
+#[test]
+fn a_return_whose_rank_fails_is_not_tried_again() {
+    let (d, o) = lone_piece_store("first-read-return-rank", false);
+    let mut db = Db::open(
+        &d,
+        Options {
+            publish_in_background: false,
+            ..o
+        },
+    )
+    .unwrap();
+    assert_eq!(db.segments_checked_as_read(), 1, "premise: on its checks");
+    db.fail_next_return_rank();
+    db.settle().unwrap();
+    assert!(
+        db.key_check_counts()[1] > 0,
+        "premise: the settle verified pieces"
+    );
+    assert_eq!(
+        (db.segments_checked_as_read(), db.key_check_counts()[0]),
+        (1, 0),
+        "the return refused"
+    );
+    // The seam fails one rank: a return tried again would land.
+    db.settle().unwrap();
+    assert_eq!(
+        (db.segments_checked_as_read(), db.key_check_counts()[0]),
+        (1, 0),
+        "the return not tried again"
+    );
+    assert!(db.key_checks_routed(), "the reads through the checks");
+    for k in (0..3000u32).step_by(97) {
+        assert_eq!(
+            read_vec(&db, format!("key-{k:05}").as_bytes()),
+            vec![format!("value-{k:05}").into_bytes()]
+        );
+    }
+    drop(db);
+    // A new open returns it as any other.
+    let mut db = Db::open(
+        &d,
+        Options {
+            publish_in_background: false,
+            ..lone_piece_options()
+        },
+    )
+    .unwrap();
+    db.settle().unwrap();
+    assert_eq!(
+        db.segments_checked_as_read(),
+        0,
+        "returned at the next open"
+    );
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// Checked at first read, a partition's form file stands across the
+/// segment's return to the plain mapping: the returned segment, opened
+/// again with an empty cell, has its file attached before the settle that
+/// returned it ends, and its reads go to the form.
+#[test]
+fn a_partitions_form_file_stands_across_its_return() {
+    let (d, o) = lone_piece_store("first-read-return-form", false);
+    let o = form_build_options(o, supdb::KeyCheck::AtFirstRead);
+    let mut db = Db::open(&d, o.clone()).unwrap();
+    db.flush().unwrap();
+    db.zpages_settle().unwrap();
+    assert_eq!(db.zpage_form_files().len(), 1, "premise: a form file");
+    drop(db);
+    let mut db = Db::open(&d, o).unwrap();
+    let before = db.zpage_form_files();
+    assert_eq!(
+        (before.len(), db.segments_checked_as_read()),
+        (1, 1),
+        "premise: the file attached to a segment on its checks"
+    );
+    db.settle().unwrap();
+    assert_eq!(
+        (db.segments_checked_as_read(), db.key_check_counts()[0]),
+        (0, 1),
+        "premise: the segment returned"
+    );
+    let after = db.zpage_form_files();
+    assert_eq!(after.len(), 1, "the file attached across the return");
+    assert_ne!(after[0].1, before[0].1, "attached to the returned segment");
+    let reads = db.zpage_counts().reads;
+    for k in (0..3000u32).step_by(97) {
+        assert_eq!(
+            read_vec(&db, format!("key-{k:05}").as_bytes()),
+            vec![format!("value-{k:05}").into_bytes()]
+        );
+    }
+    assert!(db.zpage_counts().reads > reads, "the reads go to the form");
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// The options of a lone piece's store reopened to build its partition's
+/// form file at the settle, under `key_check`.
+fn form_build_options(o: Options, key_check: supdb::KeyCheck) -> Options {
+    Options {
+        key_check,
+        zpages: supdb::ZPages::Always,
+        zpages_min_bytes: 0,
+        scan_block_cache: false,
+        publish_in_background: false,
+        ..o
+    }
+}
+
+/// Checked never (`KeyCheck::Never`), a form file's build verifies the key
+/// section it copies, each piece once: a partition whose key a byte
+/// changed is refused its build, the damage the store's to answer, and a
+/// build again hashes no piece; a sound one is built, every piece hashed
+/// once.
+#[test]
+fn a_form_build_unchecked_by_the_open_verifies_what_it_copies() {
+    for damage in [false, true] {
+        let name = format!("never-build-{damage}");
+        let (d, o) = lone_piece_store(&name, damage);
+        let mut db = Db::open(&d, form_build_options(o, supdb::KeyCheck::Never)).unwrap();
+        assert_eq!(db.pieces_hashed(), 0, "premise: the open verified nothing");
+        db.flush().unwrap();
+        assert_eq!(db.levels(), (1, 0), "premise: a partition");
+        let made = db.zpages_settle();
+        let z = db.zpage_counts();
+        let hashed = db.pieces_hashed();
+        assert!(
+            hashed > 0,
+            "{damage}: the build hashed pieces: {made:?} {:?}",
+            (z.builds, z.build_failed, z.build_starts, z.build_retries)
+        );
+        if damage {
+            let e = made.expect_err("the damage answered");
+            assert!(e.to_string().contains("key index checksum mismatch"), "{e}");
+            assert_eq!(
+                (z.builds, z.build_failed),
+                (0, 1),
+                "{damage}: the build refused"
+            );
+            let e = db.settle().expect_err("the damage answered again");
+            assert!(e.to_string().contains("key index checksum mismatch"), "{e}");
+        } else {
+            made.unwrap();
+            assert_eq!(
+                (z.builds, z.build_failed),
+                (1, 0),
+                "{damage}: the build made"
+            );
+        }
+        // A build again -- the form file retired as a check would retire
+        // it, or the failed build's retry -- hashes no piece.
+        let _ = db.zpages_settle();
+        assert_eq!(db.pieces_hashed(), hashed, "{damage}: a build again hashed");
+        drop(db);
+        if !damage {
+            // Every piece, against the pieces the partition's file holds.
+            let par: Vec<String> = common::store_names(&d)
+                .into_iter()
+                .filter(|n| n.starts_with("par-") && n.ends_with(".sup"))
+                .collect();
+            assert_eq!(
+                par.len(),
+                1,
+                "premise: one partition: {:?}",
+                common::store_names(&d)
+            );
+            let bytes = common::store_file(d.join(&par[0]));
+            let b = supdb::Blob::open(supdb::bytes::VecBytes(bytes.clone())).unwrap();
+            let off = b.index_offset() as usize;
+            let sec = &bytes[off..off + b.index_bytes()];
+            let hdr = supdb::flatindex::Header::parse(sec).expect("the section's header");
+            let pieces =
+                supdb::flatindex::PieceChecks::new(hdr.crc_off, hdr.piece_shift, off as u64)
+                    .pieces();
+            assert_eq!(hashed as usize, pieces, "every piece hashed once");
+        }
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
+/// Checked at its open, a promoted segment's form build verifies nothing:
+/// the promotion opens the same file again under its new name with no
+/// check, and the build takes the old segment's word that it was verified.
+#[test]
+fn a_form_build_of_a_promotion_of_a_verified_segment_hashes_none() {
+    let (d, o) = lone_piece_store("at-open-promoted-build", false);
+    let mut db = Db::open(&d, form_build_options(o, supdb::KeyCheck::AtOpen)).unwrap();
+    db.flush().unwrap();
+    assert_eq!(db.levels(), (1, 0), "premise: the piece promoted");
+    db.zpages_settle().unwrap();
+    assert_eq!(db.zpage_counts().builds, 1, "premise: a build");
+    assert_eq!(
+        db.pieces_hashed(),
+        0,
+        "the build hashed what the open verified"
+    );
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// Checked at first read, a form file's build after the segment work
+/// verified every piece hashes none again.
+#[test]
+fn a_form_build_after_the_pieces_are_verified_hashes_none() {
+    let (d, o) = lone_piece_store("first-read-build", false);
+    let mut db = Db::open(&d, form_build_options(o, supdb::KeyCheck::AtFirstRead)).unwrap();
+    db.flush().unwrap();
+    assert_eq!(db.levels(), (1, 0), "premise: a partition");
+    db.settle().unwrap();
+    let hashed = db.pieces_hashed();
+    assert!(hashed > 0, "premise: the settle verified the pieces");
+    db.zpages_settle().unwrap();
+    assert_eq!(db.zpage_counts().builds, 1, "premise: a build");
+    assert_eq!(db.pieces_hashed(), hashed, "the build hashed none again");
+    drop(db);
     let _ = std::fs::remove_dir_all(&d);
 }
 
@@ -24558,5 +24807,80 @@ fn nothing_but_a_landing_makes_room_in_the_frozen_list() {
     );
     assert!(db.frozen_bytes_held().0 < held, "the landing made the room");
     db.close().unwrap();
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// Checked at first read, damage the open's walk of an older release's
+/// partitions for a record with no value meets (`Seg::walk_bare`) refuses
+/// the open in the words a read meeting it answers -- the segment and the
+/// piece -- where it was answered as a rank the index did not have.
+#[test]
+fn damage_the_opens_walk_meets_is_answered_as_a_reads() {
+    let d = dir("first-read-bare-damage");
+    let o = Options {
+        seal_bytes: 1 << 30,
+        direct_ingest: false,
+        ..common::files(common::options())
+    };
+    let mut db = Db::create(&d, o.clone()).unwrap();
+    db.write_as_older_release(true);
+    // A partition of keys with values, walked whole, beside one whose
+    // deletes make it hold records with none.
+    for k in 0u32..3000 {
+        db.append(format!("key-{k:05}").as_bytes(), b"v");
+    }
+    db.commit().unwrap();
+    db.flush().unwrap();
+    for k in 3000u32..3_100 {
+        db.append(format!("key-{k:05}").as_bytes(), b"v");
+    }
+    for k in (3004u32..3020).step_by(2) {
+        db.delete(format!("key-{k:05}").as_bytes());
+    }
+    db.commit().unwrap();
+    db.flush().unwrap();
+    db.close().unwrap();
+    let mut damaged = 0;
+    for name in common::store_names(&d) {
+        if !name.starts_with("par-") || !name.ends_with(".sup") {
+            continue;
+        }
+        let p = d.join(&name);
+        let mut b = std::fs::read(&p).unwrap();
+        if let Some(at) = b.windows(9).position(|w| w == b"key-01501") {
+            b[at + 4] = b'9';
+            std::fs::write(&p, &b).unwrap();
+            damaged += 1;
+        }
+    }
+    assert_eq!(damaged, 1, "premise: a key changed");
+    let at_open = Db::open(
+        &d,
+        Options {
+            key_check: supdb::KeyCheck::AtOpen,
+            ..o.clone()
+        },
+    )
+    .err()
+    .expect("premise: the damage refused at an open that checks it")
+    .to_string();
+    let e = Db::open(
+        &d,
+        Options {
+            key_check: supdb::KeyCheck::AtFirstRead,
+            ..o
+        },
+    )
+    .err()
+    .expect("the damage the walk met refuses the open")
+    .to_string();
+    assert!(
+        e.starts_with("segment par-") && e.ends_with("key index checksum mismatch in piece 2"),
+        "{e}"
+    );
+    assert!(
+        at_open.ends_with("key index checksum mismatch in piece 2"),
+        "{at_open}"
+    );
     let _ = std::fs::remove_dir_all(&d);
 }

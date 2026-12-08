@@ -1462,8 +1462,14 @@ pub enum Encryption {
 /// three (`Bytes::authenticated`). A merge verifies its inputs' sections
 /// whatever this says: damage a read passed over is refused where a merge
 /// next takes the segment, that merge is not made, and nothing unverified
-/// is written again under a new checksum. A form file's build verifies
-/// the section it reads where the open did not.
+/// is written again under a new checksum. A `flush` whose merge is so
+/// refused answers the refusal (`ErrorKind::InvalidData`, the input named),
+/// and so does every flush after it that asks for the merge: the records
+/// it would have merged stay where they were, readable, and commits go on. So does a form file's build, of
+/// the pieces nothing has verified: every piece under `Never`, the pieces
+/// left to the reads under `AtFirstRead`, through the segment's own checks,
+/// and none where the open verified them; a piece that fails is the
+/// store's damage, answered as a read's meeting it is (`Db::settle`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum KeyCheck {
     /// Every piece at the open, which so reads every segment whole: the
@@ -8896,6 +8902,16 @@ struct Seg {
     /// them (`KeyCheck::AtFirstRead`); none where the open checked it, or
     /// nothing does.
     lazy: Option<Box<SegLazy>>,
+    /// Whether nothing holds the key section to its checksum row: an open
+    /// under `KeyCheck::Never` of a file this process did not write, or a
+    /// promotion of one. What a form build that copies the section's
+    /// records verifies first (`Seg::build_verify`).
+    unverified: bool,
+    /// The piece checks a form build of an `unverified` segment verifies
+    /// through, made at its first build and kept for the segment's life,
+    /// so that a build again -- a retry, a rebuild -- hashes no piece twice
+    /// and meets a failed piece as failed.
+    build_checks: std::sync::OnceLock<std::sync::Arc<crate::flatindex::PieceChecks>>,
     /// Whether any extent here carries the tombstone flag. A read consults
     /// it before paying the newest-first pass that tombstones require.
     ///
@@ -14337,15 +14353,48 @@ impl Seg {
             KeyCheck::AtFirstRead => {
                 Seg::open_first_read(dir, name, random, advise_ord, verify, damage, None)
             }
-            k => Seg::open_full(
-                dir,
-                name,
-                random,
-                advise_ord,
-                verify,
-                k == KeyCheck::AtOpen,
-                None,
-            ),
+            k => {
+                let mut seg = Seg::open_full(
+                    dir,
+                    name,
+                    random,
+                    advise_ord,
+                    verify,
+                    k == KeyCheck::AtOpen,
+                    None,
+                )?;
+                seg.unverified = k == KeyCheck::Never;
+                Ok(seg)
+            }
+        }
+    }
+
+    /// How a form build holds this segment's key section to its checksum
+    /// row before it copies the records (`zfile::KeyVerify`): through the
+    /// segment's own checks while pieces are left to them, and through the
+    /// ones it keeps for its builds where nothing else checks it, so that
+    /// what is verified is not hashed again; not at all where its open
+    /// verified it, its writer handed it, or its checks verified every
+    /// piece.
+    fn build_verify(
+        &self,
+        store: &std::sync::Arc<crate::flatindex::StoreChecks>,
+    ) -> zfile::KeyVerify {
+        match self.lazy.as_ref().and_then(|l| l.keys.as_ref()) {
+            Some(checks) if !checks.all() => zfile::KeyVerify::Through(checks.clone()),
+            Some(_) => zfile::KeyVerify::No,
+            None if self.unverified => {
+                let checks = self.build_checks.get_or_init(|| {
+                    let c = self.blob.for_zfile().key_piece_checks().unwrap_or_else(|| {
+                        // No checksum row: no piece to verify.
+                        crate::flatindex::PieceChecks::new(0, 0, 0)
+                    });
+                    c.keep_for(store.clone(), &self.name);
+                    std::sync::Arc::new(c)
+                });
+                zfile::KeyVerify::Through(checks.clone())
+            }
+            None => zfile::KeyVerify::No,
         }
     }
 
@@ -14496,6 +14545,8 @@ impl Seg {
                 ord,
                 ord_rebuilt,
                 lazy: None,
+                unverified: false,
+                build_checks: std::sync::OnceLock::new(),
                 tombs,
                 bare,
                 data,
@@ -14548,6 +14599,8 @@ impl Seg {
                 ord,
                 ord_rebuilt,
                 lazy: None,
+                unverified: false,
+                build_checks: std::sync::OnceLock::new(),
                 tombs: false,
                 bare: false,
                 data,
@@ -14593,6 +14646,8 @@ impl Seg {
             ord,
             ord_rebuilt,
             lazy: None,
+            unverified: false,
+            build_checks: std::sync::OnceLock::new(),
             tombs,
             bare,
             data,
@@ -14880,9 +14935,9 @@ impl Seg {
         let found = Seg::read_around(b, random, || -> Result<bool> {
             Walk::Bare.note(b);
             for rank in 0..b.keys() {
-                let (_, exts) = b
-                    .exts_at(rank)
-                    .ok_or_else(|| err("segment key walk: a rank the index does not have"))?;
+                let Some((_, exts)) = b.exts_at(rank) else {
+                    return Err(self.walk_refused());
+                };
                 if exts.iter().all(|e| e.records() == 0) {
                     return Ok(true);
                 }
@@ -14891,6 +14946,23 @@ impl Seg {
         })?;
         self.bare |= found;
         Ok(found)
+    }
+
+    /// What a walk of the key section answers where a rank is not there:
+    /// the store's damage where a piece the walk reached failed its check,
+    /// as a read meeting it answers (`PieceChecks::failed_damage`), and
+    /// otherwise the rank, of this segment, missing.
+    #[cold]
+    #[inline(never)]
+    fn walk_refused(&self) -> std::io::Error {
+        let checks = self.lazy.as_ref().and_then(|l| l.keys.as_ref());
+        match checks.and_then(|c| c.failed_damage()) {
+            Some(why) => err(why),
+            None => err(&format!(
+                "segment {}: key walk: a rank the index does not have",
+                self.name
+            )),
+        }
     }
 
     /// `walk`, a walk of `blob`'s key section in order, read around a
@@ -27181,6 +27253,9 @@ struct Shared {
     z_left_seals: std::sync::Mutex<std::collections::HashMap<String, u32>>,
     /// A test's: the next form file build fails as a write error would.
     fail_zbuild: std::sync::atomic::AtomicBool,
+    /// A test's: the next rank before a return to the plain mapping
+    /// fails as a key's read would (`Maint::key_check_return`).
+    fail_return_rank: std::sync::atomic::AtomicBool,
     /// A test's request that a served partition be converted between the
     /// block and the stride forms, the partition's place among the served
     /// ones plus one, zero for none (`Db::zpages_convert_ask`,
@@ -44901,6 +44976,7 @@ impl Db {
             z_finish_coded: std::sync::Mutex::new(Vec::new()),
             z_left_seals: std::sync::Mutex::new(std::collections::HashMap::new()),
             fail_zbuild: std::sync::atomic::AtomicBool::new(false),
+            fail_return_rank: std::sync::atomic::AtomicBool::new(false),
             z_convert_ask: AtomicU64::new(0),
             z_redrop_owe: std::sync::atomic::AtomicBool::new(false),
             zgate: ZGate::new(opts.zpages),
@@ -46383,6 +46459,7 @@ impl Db {
             z_finish_coded: std::sync::Mutex::new(Vec::new()),
             z_left_seals: std::sync::Mutex::new(std::collections::HashMap::new()),
             fail_zbuild: std::sync::atomic::AtomicBool::new(false),
+            fail_return_rank: std::sync::atomic::AtomicBool::new(false),
             z_convert_ask: AtomicU64::new(0),
             z_redrop_owe: std::sync::atomic::AtomicBool::new(false),
             zgate: ZGate::new(opts.zpages),
@@ -54296,7 +54373,7 @@ impl Db {
                 let mut plan =
                     zfile::BuildPlan::new(self.opts.zpages_min_bytes, self.opts.zpages_drop_behind);
                 plan.ahead = ZBUILD_AHEAD;
-                plan.verify_index = self.opts.key_check == KeyCheck::AtFirstRead;
+                plan.verify = seg.build_verify(&self.shared.store_checks);
                 plan.group_bytes = zpages::ZGROUP_BYTES;
                 plan.coding = self.opts.z_coding();
                 plan.raw_tails = self.opts.zpages_raw_tails;
@@ -54555,6 +54632,15 @@ impl Db {
             self.with_maint(|m| m.z_sweep_settled())?;
         }
         Ok(())
+    }
+
+    /// A test's: the next rank of the segments a return to the plain
+    /// mapping publishes fails, as a key's read failing would.
+    #[doc(hidden)]
+    pub fn fail_next_return_rank(&self) {
+        self.shared
+            .fail_return_rank
+            .store(true, AtomicOrdering::Release);
     }
 
     /// A test's: the next form file build fails as a write error would.
@@ -57106,9 +57192,9 @@ impl Db {
         [0, 1, 2].map(|i| c[i].load(AtomicOrdering::Relaxed))
     }
 
-    /// Under `KeyCheck::AtFirstRead`: the pieces of key sections this open
-    /// of the store has hashed, held or failed, however each was met
-    /// -- at a read's first touch, by the segment work's verify -- and
+    /// The pieces of key sections this open of the store has hashed after
+    /// its open, held or failed, however each was met -- at a read's first
+    /// touch, by the segment work's verify, by a form file's build -- and
     /// under whichever name its file stood (`flatindex::StoreChecks`): a
     /// piece checked once in the store's life is hashed once.
     #[doc(hidden)]
@@ -63484,6 +63570,14 @@ impl Maint {
             // value, its fence closed by the pieces promoted above it,
             // holds it still (`Seg::bare`).
             seg.bare = segs[si].bare;
+            // A file nothing verified is not verified by a new name, and a
+            // file verified is not unverified by one: the plain open above
+            // is `Never`'s for a segment whose checks were done or that
+            // nothing checks, so the old segment says which.
+            seg.unverified = segs[si].unverified;
+            if let Some(c) = segs[si].build_checks.get() {
+                let _ = seg.build_checks.set(c.clone());
+            }
             segs[si] = std::sync::Arc::new(seg);
             old_names.push(old);
         }
@@ -64089,7 +64183,10 @@ impl Maint {
     /// on the plain mapping with what their open found (the Bloom and the
     /// tombstone flags, a partition's record with no value) and published
     /// in their places. A segment whose open fails keeps its checks for
-    /// the open's life (`SegLazy::no_return`). Each is found in the list
+    /// the open's life (`SegLazy::no_return`), and so does every one of a
+    /// return whose rank before the publish fails: a failure is kept, and
+    /// a return tried again at every turn reopens its segments each time
+    /// for a rank that fails again. Each is found in the list
     /// as it stands now by its identity, never by the place it had when
     /// it was verified, and one no longer in it is left to whatever
     /// replaced it.
@@ -64124,6 +64221,27 @@ impl Maint {
                 Ok(mut seg) => {
                     seg.bare = old.bare;
                     seg.ord_rebuilt = old.ord_rebuilt;
+                    // The form file the old reader served is the same
+                    // file's, and is attached to the new one before it is
+                    // published: a cell left empty sends the partition's
+                    // reads to the raw form until something attaches the
+                    // file again, which under the controller is nothing
+                    // that the return asks for.
+                    if old.z.get().is_some() {
+                        Db::z_attach(
+                            &self.dir,
+                            &seg,
+                            Db::z_advise(&self.opts),
+                            self.opts.zpages_memo,
+                            self.opts.zpages_scan_prefetch,
+                            ZAttachLines {
+                                drop_raw: z_drop_now(&self.opts, &self.shared),
+                                time_decodes: self.opts.z_times_decodes(),
+                            },
+                            &self.opts.z_stride_attach(),
+                            &self.shared.z,
+                        );
+                    }
                     segs[si] = std::sync::Arc::new(seg);
                     returned += 1;
                 }
@@ -64136,11 +64254,23 @@ impl Maint {
         }
         // The rank reads the state (whether the store shares its live
         // table), which the upkeep reads inside an operation.
-        let ranked = returned > 0 && {
+        if returned == 0 {
+            return false;
+        }
+        let ranked = {
             let _op = self.op();
-            self.rank_before_publish(&segs).is_ok()
+            !self
+                .shared
+                .fail_return_rank
+                .swap(false, AtomicOrdering::AcqRel)
+                && self.rank_before_publish(&segs).is_ok()
         };
         if !ranked {
+            for r in ready {
+                if let Some(l) = r.lazy.as_deref() {
+                    l.no_return.store(true, AtomicOrdering::Relaxed);
+                }
+            }
             return false;
         }
         self.publish_segs(segs);
@@ -67645,7 +67775,6 @@ impl Maint {
             self.opts.zpages_drop_behind && past,
         );
         plan.drop_output = !past;
-        plan.verify_index = self.opts.key_check == KeyCheck::AtFirstRead;
         plan.sync = plan.drop_output;
         (plan.stride_sparse, plan.stride_sparse_later) = self.z_sparse_now();
         plan.ahead = ZBUILD_AHEAD;
@@ -68606,7 +68735,7 @@ impl Maint {
             self.opts.zpages_min_bytes,
             self.opts.zpages_drop_behind && (!dormant || past),
         );
-        plan.verify_index = self.opts.key_check == KeyCheck::AtFirstRead;
+        plan.verify = seg.build_verify(&self.shared.store_checks);
         // A conversion's file goes the same way where the option says
         // (`Options::zpages_convert_drops_output`), and is asked back
         // where it is taken in: the pages a write leaves in the cache
@@ -70099,6 +70228,76 @@ mod streaming_writes {
 #[cfg(test)]
 mod walk_count {
     use super::*;
+
+    /// A form build verifies through the segment's checks while pieces
+    /// are left to them, through checks the segment keeps for its builds
+    /// where nothing else checks it -- the same ones at every build -- and
+    /// not at all where the open verified it or the checks verified every
+    /// piece (`Seg::build_verify`).
+    #[test]
+    fn a_builds_verify_is_the_segments() {
+        let dir =
+            std::env::temp_dir().join(format!("supdb-next-build-verify-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let opts = Options {
+            zpages: ZPages::Off,
+            ..Options::default()
+        };
+        let mut db = Db::create(&dir, opts).unwrap();
+        for k in 0..3000u32 {
+            db.append(
+                format!("key-{k:05}").as_bytes(),
+                format!("value-{k:05}").as_bytes(),
+            );
+        }
+        db.commit().unwrap();
+        db.seal().unwrap();
+        db.close().unwrap();
+        // The close promotes the piece: the store's one segment, whichever
+        // level holds it.
+        let piece = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .find(|n| n.ends_with(".sup"))
+            .expect("a segment");
+        let store = std::sync::Arc::new(crate::flatindex::StoreChecks::default());
+        let open = |k: KeyCheck| Seg::open(&dir, &piece, false, false, true, k, &store).unwrap();
+
+        let seg = open(KeyCheck::AtOpen);
+        assert!(matches!(seg.build_verify(&store), zfile::KeyVerify::No));
+
+        let seg = open(KeyCheck::AtFirstRead);
+        let own = seg
+            .lazy
+            .as_ref()
+            .and_then(|l| l.keys.clone())
+            .expect("checks");
+        assert!(!own.all(), "premise: pieces left to the reads");
+        let zfile::KeyVerify::Through(c) = seg.build_verify(&store) else {
+            panic!("pieces left: through the segment's checks");
+        };
+        assert!(std::sync::Arc::ptr_eq(&c, &own), "the segment's own checks");
+        seg.blob.for_zfile().verify_through(&c).unwrap();
+        assert!(own.all());
+        assert!(matches!(seg.build_verify(&store), zfile::KeyVerify::No));
+
+        let seg = open(KeyCheck::Never);
+        let (zfile::KeyVerify::Through(a), zfile::KeyVerify::Through(b)) =
+            (seg.build_verify(&store), seg.build_verify(&store))
+        else {
+            panic!("unchecked: through the segment's build checks");
+        };
+        assert!(
+            std::sync::Arc::ptr_eq(&a, &b),
+            "the same checks at every build"
+        );
+        let before = store.hashed();
+        seg.blob.for_zfile().verify_through(&a).unwrap();
+        assert!(store.hashed() > before, "kept for the store");
+        drop(seg);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     /// A walk is counted under random advice where its reader was advised
     /// random last (`Walk::note`, `Blob::advised_random`), and not after

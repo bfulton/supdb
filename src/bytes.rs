@@ -479,11 +479,12 @@ unsafe impl Sync for MmapBytes {}
 /// this module alone makes (`BaseAddressToken`), so the one reader of it is
 /// `MmapBytes::paged`, which lends nothing of it unasked.
 ///
-/// A paged mapping answers `Bytes::authenticated` with yes, and the readers
-/// over it skip the checks of their own that would ask for a section whole
-/// (the key section's checksum row, the ordered index's checksum). So an
-/// implementor answers `ensure` and `piece_from` only for bytes it has
-/// checked: the pager does, by each chunk's tag. A stand-in that checks
+/// A paged mapping whose pager answers `authenticated` with yes answers
+/// `Bytes::authenticated` with yes, and the readers over it skip the checks
+/// of their own that would ask for a section whole (the key section's
+/// checksum row, the ordered index's checksum). So such an implementor
+/// answers `ensure` and `piece_from` only for bytes it has checked: the
+/// pager does, by each chunk's tag. A stand-in that checks
 /// nothing, as a test's does, leaves those bytes checked by nobody.
 #[cfg(not(target_family = "wasm"))]
 pub(crate) trait Paging: Send + Sync {
@@ -491,6 +492,12 @@ pub(crate) trait Paging: Send + Sync {
     fn base_address(&self, _: BaseAddressToken) -> *const u8;
     /// The file's length in bytes.
     fn size(&self) -> u64;
+    /// Whether every byte it lends has passed a check of every byte: a
+    /// cipher's tag over the chunk it lies in. What a paged mapping answers
+    /// `Bytes::authenticated` with. A mapping lent through checks of one
+    /// section (`CheckedMap`) lends by the piece and answers no: that it
+    /// lends by the piece is `Bytes::piecewise`, another question.
+    fn authenticated(&self) -> bool;
     /// `len` bytes at `off` made present; false where they cannot be (a
     /// range past the end, bytes that fail their check, a read that
     /// failed), in which case nothing of the range may be read.
@@ -596,6 +603,10 @@ impl Paging for CheckedMap {
     }
     fn size(&self) -> u64 {
         self.map.len
+    }
+    /// The key section's pieces alone are checked, as they are lent.
+    fn authenticated(&self) -> bool {
+        false
     }
     fn ensure(&self, off: u64, len: usize) -> bool {
         self.place(off, len).is_some()
@@ -720,15 +731,28 @@ impl MmapBytes {
     /// be, and left as it is where it cannot (`checked`'s `Err`); whether
     /// it was made so.
     pub(crate) fn check_in_place(&mut self, check: std::sync::Arc<dyn LendCheck>) -> bool {
-        // SAFETY: the value is read out of `self` and a value written back
-        // with nothing between that can unwind: `checked` tests the mapping
-        // and makes an `Arc`, whose failure to allocate aborts.
+        /// Ends the process if dropped: an unwind between the read out of
+        /// `self` and the write back would drop the mapping twice.
+        struct Abort;
+        impl Drop for Abort {
+            fn drop(&mut self) {
+                std::process::abort();
+            }
+        }
+        let armed = Abort;
+        // SAFETY: the value read out of `self` is written back before
+        // `self` is touched again; nothing between unwinds (`checked` tests
+        // the mapping and makes an `Arc`, whose failure to allocate aborts),
+        // and were it to, `armed` ends the process before `self` is dropped.
         let map = unsafe { std::ptr::read(self) };
         let (map, made) = match MmapBytes::checked(map, check) {
             Ok(m) => (m, true),
             Err(m) => (m, false),
         };
+        // SAFETY: `self` holds the value read above, moved out; this puts
+        // one back without dropping it.
         unsafe { std::ptr::write(self, map) };
+        std::mem::forget(armed);
         made
     }
 
@@ -954,11 +978,15 @@ impl Bytes for MmapBytes {
     fn piecewise(&self) -> bool {
         matches!(self.own, Own::Paged(_))
     }
-    /// A paged mapping lends what its pager has decrypted, and the pager
-    /// lends no chunk whose tag it has not checked; a mapped file checks
-    /// nothing.
+    /// A paged mapping lends what its pager has checked, which for the
+    /// pager of a store under a cipher is every byte, by its chunk's tag,
+    /// and for a mapping lent through a section's checks is that section's
+    /// alone (`Paging::authenticated`); a mapped file checks nothing.
     fn authenticated(&self) -> bool {
-        self.map().is_none()
+        match &self.own {
+            Own::Map(_) => false,
+            Own::Paged(p) => p.authenticated(),
+        }
     }
     const ASK_PIECES: bool = false;
     fn piece_end(&self, off: u64) -> u64 {

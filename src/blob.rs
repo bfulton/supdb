@@ -782,6 +782,100 @@ pub fn ahead_span(asked_to: u64, end: u64, off: u64, window: u64) -> Option<(u64
 }
 
 #[cfg(test)]
+mod build_verify_tests {
+    use super::{Blob, BlobOptions};
+    use crate::bytes::MmapBytes;
+    use crate::flatindex::{PieceChecks, StoreChecks};
+    use std::sync::Arc;
+
+    fn segment(name: &str) -> std::path::PathBuf {
+        let d = std::env::temp_dir().join(format!(
+            "supdb-next-verify-through-{name}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let path = d.join("seg");
+        let mut w = crate::SegmentWriter::create(&path, &crate::SegmentOptions::default()).unwrap();
+        for k in 0..3000u32 {
+            w.begin(format!("key-{k:05}").as_bytes()).unwrap();
+            w.value(format!("value-{k:05}").as_bytes());
+            w.end().unwrap();
+        }
+        w.finish(1).unwrap();
+        path
+    }
+
+    fn open(path: &std::path::Path) -> Blob<MmapBytes> {
+        Blob::open_with(
+            MmapBytes::open(path).unwrap(),
+            BlobOptions {
+                verify_index: false,
+                ..Default::default()
+            },
+        )
+        .unwrap()
+    }
+
+    /// A build's verify through a segment's checks (`Blob::verify_through`)
+    /// hashes the pieces they have not verified and no other, and a build
+    /// again hashes none; damage in a piece fails it, kept failed, and is
+    /// not hashed again.
+    #[test]
+    fn a_build_hashes_only_the_pieces_its_checks_left() {
+        let path = segment("sound");
+        let blob = open(&path);
+        let checks = blob.key_piece_checks().expect("a checksum row");
+        let store = Arc::new(StoreChecks::default());
+        checks.keep_for(store.clone(), "seg");
+        let n = checks.pieces();
+        assert!(n > 4, "premise: the section spans pieces: {n}");
+        let (off, len, crc_off, shift) = match &blob.index {
+            super::Index::Flat { key, idx } => (key.off(), key.len(), idx.crc_off, idx.piece_shift),
+            _ => unreachable!(),
+        };
+        let sec = crate::bytes::Bytes::slice_at(&blob.src, off, len).unwrap();
+        let ranges: Vec<_> = crate::flatindex::pieces(crc_off, shift, off).collect();
+        // The first half verified as reads would.
+        let half = ranges[n / 2 - 1].1;
+        assert!(checks.ensure(sec, 0, half, |_, _| false));
+        let read = store.hashed();
+        assert_eq!(read as usize, n / 2, "premise: half the pieces hashed");
+        blob.verify_through(&checks).unwrap();
+        assert_eq!(store.hashed() as usize, n, "every piece hashed once");
+        assert!(checks.all());
+        blob.verify_through(&checks).unwrap();
+        assert_eq!(store.hashed() as usize, n, "a build again hashes none");
+
+        // A key's byte changed: the build fails, and again without a hash.
+        let mut bytes = std::fs::read(&path).unwrap();
+        let at = bytes
+            .windows(9)
+            .position(|w| w == b"key-02001")
+            .expect("the key in the file");
+        bytes[at + 4] = b'9';
+        std::fs::write(&path, &bytes).unwrap();
+        let blob = open(&path);
+        let checks = blob.key_piece_checks().unwrap();
+        let store = Arc::new(StoreChecks::default());
+        checks.keep_for(store.clone(), "seg");
+        let e = blob
+            .verify_through(&checks)
+            .expect_err("the damage refused");
+        assert!(e.to_string().contains("key index checksum mismatch"), "{e}");
+        let met = store.hashed();
+        assert!(store.damage().is_some(), "the store's damage");
+        assert!(blob.verify_through(&checks).is_err(), "kept failed");
+        assert_eq!(store.hashed(), met, "a failed piece is not hashed again");
+        // Checks of another section's shape are not taken: the section is
+        // verified by checks of its own.
+        let other = PieceChecks::new(crc_off + 1, shift, off);
+        assert!(blob.verify_through(&other).is_err());
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+}
+
+#[cfg(test)]
 mod ahead_tests {
     use super::ahead_span;
 
@@ -4056,6 +4150,56 @@ impl Blob<crate::bytes::MmapBytes> {
             let _ = self.src.slice_at(off + a as u64, b - a);
         }
         (todo.len(), asked, asks)
+    }
+
+    /// Piece checks of this reader's key section, none verified: what a
+    /// form build verifies through where nothing else checks the section
+    /// (`KeyCheck::Never`, `db::zfile::KeyVerify`). `None` for a section with no
+    /// checksum row.
+    pub(crate) fn key_piece_checks(&self) -> Option<flatindex::PieceChecks> {
+        match &self.index {
+            Index::Flat { key, idx } if idx.crc_off != 0 => Some(flatindex::PieceChecks::new(
+                idx.crc_off,
+                idx.piece_shift,
+                key.off(),
+            )),
+            _ => None,
+        }
+    }
+
+    /// The key section held to its checksum row through `checks`, the
+    /// segment's own piece checks another reader of the same file made
+    /// (`db::zfile::KeyVerify::Through`): the pieces they have not verified
+    /// hashed, each verified one passed by a bit, and a failure theirs, kept
+    /// for the store as a read's would be. Checks of another section's shape
+    /// verify nothing here: the section is then verified whole.
+    pub(crate) fn verify_through(&self, checks: &flatindex::PieceChecks) -> Result<()> {
+        let Index::Flat { key, idx } = &self.index else {
+            return Ok(());
+        };
+        if idx.crc_off == 0 {
+            return Ok(());
+        }
+        let (off, len) = (key.off(), key.len());
+        let sec = self
+            .src
+            .slice_at(off, len)
+            .ok_or_else(|| short(off, len, self.src.len()))?;
+        let fresh;
+        let checks = if checks.is_of(idx.crc_off, idx.piece_shift, off) {
+            checks
+        } else {
+            fresh = flatindex::PieceChecks::new(idx.crc_off, idx.piece_shift, off);
+            &fresh
+        };
+        if checks.ensure(sec, 0, idx.crc_off, |_, _| false) {
+            Ok(())
+        } else {
+            let p = checks.failed().unwrap_or(0);
+            Err(corrupt(&format!(
+                "key index checksum mismatch in piece {p}"
+            )))
+        }
     }
 
     /// `open_checked_as_read` after the open, in place: a reader opened with

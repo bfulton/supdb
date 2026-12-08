@@ -4297,7 +4297,11 @@ fn recover_store_w<const N: usize>(
     // and, for a supdb arm, with the check of the key sections off and
     // with it made at a piece's first read, in an order that turns from
     // one recovery to the next; each reads back the key the timed read
-    // read, the same answer or the open is refused.
+    // read, the same answer or the open is refused. Each open is of a copy
+    // of the store as the recovery left it (`cold_open`): an open writes
+    // -- an index's facts, a partition walked clean said in a slot, a
+    // close's promotion -- and the next open timed over what the last one
+    // wrote reads another store than the one its column names.
     let turn = COLD_ORDER.fetch_add(1, std::sync::atomic::Ordering::Relaxed) as usize;
     let supdb_arm = arm.starts_with("supdb");
     let checks = [
@@ -4353,6 +4357,8 @@ fn cold_open(
     if !cfg!(target_os = "linux") {
         return Ok(None);
     }
+    let copy = cold_copy(dir)?;
+    let dir = copy.as_path();
     drop_from_cache(dir)?;
     let io0 = IoCounters::read_now();
     let t = Instant::now();
@@ -4369,7 +4375,38 @@ fn cold_open(
     }
     drop(e);
     release_freed_memory();
+    let _ = std::fs::remove_dir_all(dir);
     Ok(Some(ColdOpen { ms, read_bytes }))
+}
+
+/// A copy of the store at `dir`, every file read and written anew beside
+/// it, for one cold open (`cold_open`): the store the recovery left stays
+/// as it is for the next. Not a link: an open appends to its log and a
+/// store in one file writes its data file in place.
+#[cfg(target_os = "linux")]
+fn cold_copy(dir: &Path) -> Result<PathBuf, String> {
+    let mut name = dir.as_os_str().to_owned();
+    name.push(".cold");
+    let to = PathBuf::from(name);
+    let _ = std::fs::remove_dir_all(&to);
+    std::fs::create_dir_all(&to).map_err(|e| format!("{}: {e}", to.display()))?;
+    let mut files = Vec::new();
+    collect_files(dir, &mut files);
+    for from in files {
+        let rel = from.strip_prefix(dir).map_err(|e| e.to_string())?;
+        let at = to.join(rel);
+        if let Some(parent) = at.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
+        }
+        std::fs::copy(&from, &at)
+            .map_err(|e| format!("{} to {}: {e}", from.display(), at.display()))?;
+    }
+    Ok(to)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn cold_copy(dir: &Path) -> Result<PathBuf, String> {
+    Err(format!("{}: no cold open off Linux", dir.display()))
 }
 
 /// Every file under `dir` synced and dropped from the page cache

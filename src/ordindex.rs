@@ -2446,6 +2446,10 @@ mod tests {
         fn size(&self) -> u64 {
             self.0.len() as u64
         }
+        // The pager's stand-in: lent as the pager lends.
+        fn authenticated(&self) -> bool {
+            true
+        }
         fn ensure(&self, off: u64, len: usize) -> bool {
             self.3.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             off.checked_add(len as u64)
