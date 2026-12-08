@@ -706,7 +706,8 @@ stayed one size as the partitions grew would rewrite more of the store for
 each byte it took, and the threshold in step with the store is what holds
 the bytes written a byte stored to a bound at every size. A third level
 would let the seal stay one size and bound the replay with it, and the
-recovery at thirty million keys is the row that reads what the price is.
+recoveries at thirty million keys, after the ordered load and after the
+shuffled one, are the rows that read what the price is.
 Each cold open reads back the key the recovery's first read read, and an
 answer that differs fails the pass.
 
@@ -975,8 +976,9 @@ off:
   superblock carries a checksum, checked at every open of the segment,
   and its key section a checksum row whatever the switch says, checked
   whole at the open of a segment this process did not write -- a merge's
-  output, every segment of a reopened store (`Options::verify_at_open`)
-  -- and at no read; an ordered index's file carries a CRC, checked at
+  output, every segment of a reopened store (`Options::key_check` at
+  `KeyCheck::AtOpen`, every arm's but `supdb-keyfirstread`'s, which
+  checks a piece at the first read that touches it) -- and at no read; an ordered index's file carries a CRC, checked at
   its open. A form file's page carries a CRC, checked at the page's first
   decode in a process and not again, except in a stride file this process
   built and read back from the device, whose pages it trusts; only the

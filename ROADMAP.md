@@ -1309,8 +1309,8 @@ a tenth behind its comparator or behind a shape the engine already reaches.
   `Options::seal_bytes` is banked with its live table's bytes, its log's
   and its open after a kill beside its rates, and either the growth is
   bounded or `bench/DESIGN.md` names it as the price of two levels.
-- [ ] **An open that reads what it needs.** `Options::verify_at_open` is on
-  by default, so an open reads every segment whole. Done when an open's
+- [ ] **An open that reads what it needs.** `Options::key_check` is
+  `KeyCheck::AtOpen` by default, so an open reads every segment whole. Done when an open's
   time and the bytes it reads are quantities of a row at every rung, with
   the check on and off, and the default is chosen by them: verified at the
   open, or at a block's first read with the open's cost flat in the store's
