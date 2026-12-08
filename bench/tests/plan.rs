@@ -73,3 +73,71 @@ fn the_plan_follows_the_arms_the_rungs_and_the_keys_asked_for() {
         .collect();
     assert_eq!(arms, want);
 }
+
+/// What `run` refuses, `--print-plan` refuses alike, with nothing printed:
+/// a plan is the run's under every option.
+#[test]
+fn the_plan_is_refused_where_the_run_is() {
+    for args in [
+        &["--value-size", "0"][..],
+        &["--release", "--passes", "load"][..],
+        &["--arms", "faster", "--value-size", "1024"][..],
+        &["--compress", "2"][..],
+        &["--passes", "nothing-of-the-kind"][..],
+    ] {
+        let out = Command::new(env!("CARGO_BIN_EXE_bench"))
+            .args(["run", "--scale", "quick", "--print-plan"])
+            .args(args)
+            .output()
+            .unwrap();
+        // `faster` is named only where it is built.
+        if args.contains(&"faster") && !engines::ARMS.contains(&"faster") {
+            continue;
+        }
+        assert_eq!(out.status.code(), Some(2), "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        assert!(out.stdout.is_empty(), "{args:?} printed a plan");
+    }
+}
+
+/// The plan under `--value-size` is the run's: a real run at the smallest
+/// rung measures exactly the arms and rungs its plan printed, and no arm
+/// that cannot take the records.
+#[test]
+fn a_runs_rows_are_its_plan() {
+    let opts = ["--top", "10000", "--bottom", "10000", "--value-size", "1024"];
+    let (arms, rungs) = plan(&opts);
+    assert!(arms.iter().all(|a| engines::takes_record(a, 16, 1024)), "{arms:?}");
+    let dir = std::env::temp_dir().join(format!("supdb-next-plan-run-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let tmp = dir.join("tmp");
+    std::fs::create_dir_all(&tmp).unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_bench"))
+        .args(["run", "--scale", "quick", "--reps", "1", "--out"])
+        .arg(dir.join("runs"))
+        .args(opts)
+        .env("TMPDIR", &tmp)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let rows: Vec<_> = std::fs::read_dir(dir.join("runs/quick"))
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .collect();
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    let row = supdb_bench::row::Row::read(&rows[0]).unwrap();
+    let mut got: Vec<(String, u64)> = row
+        .measurements
+        .iter()
+        .filter(|m| m.size.is_some())
+        .map(|m| (m.arm.clone(), m.size.unwrap()))
+        .collect();
+    got.sort();
+    got.dedup();
+    let mut want: Vec<(String, u64)> = arms
+        .iter()
+        .flat_map(|a| rungs.iter().map(move |r| (a.clone(), *r)))
+        .collect();
+    want.sort();
+    assert_eq!(got, want, "the row's arms and rungs are its plan's");
+    let _ = std::fs::remove_dir_all(&dir);
+}

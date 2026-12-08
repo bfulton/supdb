@@ -918,6 +918,91 @@ fn cmd_run(a: Args) -> i32 {
         }
         r => r,
     };
+    // The values' length and compressibility, the passes and the process a
+    // pass runs in, each refused here, before anything is made: a refusal
+    // leaves no root and no group behind, and the plan printed below is
+    // the run's under every option. The suite's 100 bytes, half of each a
+    // phrase that compresses, unless named; a row of either named is a
+    // series of its own (`Row::class`).
+    let mut arms = arms;
+    let mut value_size = run::VALUE_SIZE;
+    if let Some(text) = a.get("--value-size") {
+        match a.num("--value-size") {
+            Some(v) if (1..=1 << 20).contains(&v) => value_size = v as usize,
+            _ => {
+                eprintln!(
+                    "--value-size takes a length in bytes from 1 to 1 MiB, not {text:?}\n\n{USAGE}"
+                );
+                return 2;
+            }
+        }
+    }
+    let mut compress = run::COMPRESS;
+    if let Some(text) = a.get("--compress") {
+        match text.parse::<f64>() {
+            Ok(c) if (0.0..=1.0).contains(&c) => compress = c,
+            _ => {
+                eprintln!("--compress takes a fraction from 0 to 1, not {text:?}\n\n{USAGE}");
+                return 2;
+            }
+        }
+    }
+    // A row of other values leaves out the arms that take only the
+    // suite's records, and refuses one named.
+    if value_size != run::VALUE_SIZE {
+        if a.get("--arms").is_some() {
+            if let Some(arm) = arms
+                .iter()
+                .find(|arm| !engines::takes_record(arm, keys.key_len(), value_size))
+            {
+                eprintln!(
+                    "--arms names {arm}, which takes {}-byte values alone, not {value_size}\n\n{USAGE}",
+                    run::VALUE_SIZE,
+                );
+                return 2;
+            }
+        }
+        arms.retain(|arm| engines::takes_record(arm, keys.key_len(), value_size));
+    }
+    // A release's row: every pass of the series and the held-out workload,
+    // which no pairing and no other row reads (`Passes::heldout`).
+    let mut passes = None;
+    if a.has("--release") {
+        if a.get("--passes").is_some() {
+            eprintln!("--release is a row of every pass, and takes no --passes\n\n{USAGE}");
+            return 2;
+        }
+        passes = Some(run::Passes::release());
+    }
+    // A row of some passes is not a row of the series: the gate's window
+    // and the figures read `<out>/<scale>/`, and a row there that lacks most
+    // of its quantities would stand in both as one of the last ten. It is
+    // written under `<out>/passes/<scale>/`, its ledger beside it.
+    let some_passes = a.get("--passes").is_some();
+    if let Some(list) = a.get("--passes") {
+        match run::Passes::parse(list) {
+            Ok(p) => passes = Some(p),
+            Err(e) => {
+                eprintln!("{e}\n\n{USAGE}");
+                return 2;
+            }
+        }
+    }
+    let fresh = if a.has("--fresh-process") {
+        Some(true)
+    } else if a.has("--one-process") {
+        Some(false)
+    } else {
+        None
+    };
+    if bounded && fresh == Some(false) {
+        eprintln!("bench run: {ONE_PROCESS_BOUND}");
+        return 2;
+    }
+    if arms.is_empty() {
+        eprintln!("bench run: no arm of the roster takes these records\n\n{USAGE}");
+        return 2;
+    }
     // What the run would measure, and nothing measured: the arms and the
     // rungs as this run chose them, for a pairing that splits a row into
     // slices and is held to covering it (`scripts/quick-gate.sh`).
@@ -988,83 +1073,14 @@ fn cmd_run(a: Args) -> i32 {
         plan.reps = r as usize;
     }
     plan.keys = keys;
-    // The values' length and compressibility: the suite's 100 bytes, half
-    // of each a phrase that compresses, unless named. A row of either
-    // named is a series of its own (`Row::class`).
-    if let Some(text) = a.get("--value-size") {
-        match a.num("--value-size") {
-            Some(v) if (1..=1 << 20).contains(&v) => plan.value_size = v as usize,
-            _ => {
-                eprintln!(
-                    "--value-size takes a length in bytes from 1 to 1 MiB, not {text:?}\n\n{USAGE}"
-                );
-                return 2;
-            }
-        }
+    plan.value_size = value_size;
+    plan.compress = compress;
+    if let Some(p) = passes {
+        plan.passes = p;
     }
-    if let Some(text) = a.get("--compress") {
-        match text.parse::<f64>() {
-            Ok(c) if (0.0..=1.0).contains(&c) => plan.compress = c,
-            _ => {
-                eprintln!("--compress takes a fraction from 0 to 1, not {text:?}\n\n{USAGE}");
-                return 2;
-            }
-        }
-    }
-    // A row of other values leaves out the arms that take only the
-    // suite's records, and refuses one named.
-    if plan.value_size != run::VALUE_SIZE {
-        if a.get("--arms").is_some() {
-            if let Some(arm) = plan
-                .arms
-                .iter()
-                .find(|arm| !engines::takes_record(arm, plan.keys.key_len(), plan.value_size))
-            {
-                eprintln!(
-                    "--arms names {arm}, which takes {}-byte values alone, not {}\n\n{USAGE}",
-                    run::VALUE_SIZE,
-                    plan.value_size
-                );
-                return 2;
-            }
-        }
-        let v = plan.value_size;
-        plan.arms
-            .retain(|arm| engines::takes_record(arm, plan.keys.key_len(), v));
-    }
-    // A release's row: every pass of the series and the held-out workload,
-    // which no pairing and no other row reads (`Passes::heldout`).
-    if a.has("--release") {
-        if a.get("--passes").is_some() {
-            eprintln!("--release is a row of every pass, and takes no --passes\n\n{USAGE}");
-            return 2;
-        }
-        plan.passes = run::Passes::release();
-    }
-    // A row of some passes is not a row of the series: the gate's window
-    // and the figures read `<out>/<scale>/`, and a row there that lacks most
-    // of its quantities would stand in both as one of the last ten. It is
-    // written under `<out>/passes/<scale>/`, its ledger beside it.
-    let out = if let Some(list) = a.get("--passes") {
-        match run::Passes::parse(list) {
-            Ok(p) => plan.passes = p,
-            Err(e) => {
-                eprintln!("{e}\n\n{USAGE}");
-                return 2;
-            }
-        }
-        out.join("passes")
-    } else {
-        out
-    };
-    if a.has("--fresh-process") {
-        plan.fresh_process = true;
-    } else if a.has("--one-process") {
-        plan.fresh_process = false;
-    }
-    if plan.bound.is_some() && !plan.fresh_process {
-        eprintln!("bench run: {ONE_PROCESS_BOUND}");
-        return 2;
+    let out = if some_passes { out.join("passes") } else { out };
+    if let Some(f) = fresh {
+        plan.fresh_process = f;
     }
 
     // The rungs, not just the top: with a bottom set, the top alone does not
