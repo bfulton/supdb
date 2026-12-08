@@ -1090,6 +1090,48 @@ and the commits of A, B and F 5-25% faster; by both orders' mean the rates
 of A, B and F read 0.90-0.93x for FNV, the load 0.93x, D 1.02x, and the
 scan passes, which hash nothing, 0.99-1.01x.
 
+#### Hashes keyed against chosen keys
+
+Neither structure that probes linearly was keyed: the live table's index
+took a sixteen-byte key by the fold above, against two fixed constants,
+and a segment's key index took FNV-1a's low bits. So a key's slot was
+anyone's to compute, and keys chosen to share one laid a single run that
+every insert and every read of them walked whole: 60,000 sixteen-byte
+keys whose first word was the fold's first constant took 13.8 s to put,
+and 80,000 twelve-byte keys sharing FNV-1a's low sixteen bits 4.8 s to
+flush and 60 µs a read, against 0.013 s, 0.07 s and 0.2 µs for random
+keys of the same shape.
+
+Every hash of a key is keyed now (`flatindex::Seed`). A live table draws
+its seed when it is made and is never written while it takes keys, and
+each segment draws its own as it is written -- a seal's, a merge's and a
+run's alike -- and carries it in its key section's header, its index
+version 4 under the superblock's magic 0008. A seed is public once a file
+holds it, so the one a table hashes under is never a file's: a seal hashes
+every key again, which it did before (the table keeps only the high half
+of a key's word, and a segment's index takes the low bits and the top
+byte). A read takes the key's word once under the live table's seed and
+each other source hashes the key under its own, which a segment from
+before seeds does by FNV-1a; the compact form's filter and the memo's key
+table take the segment's word (`BLOOM_SIG` 2).
+
+A segment's hash folds the key's words, each moved by a secret, and folds
+the result again under the other two, so that its spread is a random
+function's at every draw. A table's sixteen-byte key takes one fold,
+spread by two rotations of itself into the bits a slot is cut from: the
+fold alone follows the draw over a run of numbers, its longest walk over a
+big-endian counter at 100,000 keys 1,014 slots, and multiply-shift over
+the two words walks hundreds of slots a key on numbered keys, the shape
+linear probing is known to fail for it. Over 128 draws at 10,000 and
+100,000 keys, numbered and a big-endian counter, the walk past a key's own
+slot is held to a reference family of a splitmix word a key by the mean
+and by the Kolmogorov-Smirnov statistic of the draws' mean and longest
+walks, and the reference to linear probing's (1/(1-a) - 1)/2 at load a:
+0.2196 and 0.3084 by the model, the table 0.2194 and 0.3085 on numbered
+keys (`put_index::the_walk_over_numbered_keys_is_a_random_functions`).
+Chosen keys walk as random keys do through a load, a flush and a read
+(`tests/hashes.rs`).
+
 #### Updates in place
 
 An update under the held log lays a tombstone and the new value at the end

@@ -2081,6 +2081,9 @@ fn a_run_an_open_takes_is_finished_where_it_lies() {
     for sync in [SyncPolicy::EveryN(u32::MAX), SyncPolicy::Always] {
         let opts = || Options {
             sync,
+            // One seed for the run finished at the open and the one the
+            // close finishes, which are compared byte for byte.
+            hash_seed: Some([1, 2]),
             ..common::options()
         };
         let tag = format!("{sync:?}").replace(['(', ')'], "-");
@@ -2150,6 +2153,9 @@ fn a_run_an_open_takes_is_finished_where_it_lies() {
 fn an_open_cut_short_in_a_runs_finish_is_made_again() {
     let opts = || Options {
         seal_bytes: 1 << 30,
+        // One seed for every finish of the run, which are compared byte
+        // for byte.
+        hash_seed: Some([1, 2]),
         ..buffered()
     };
     let left = dir("refinish-left");

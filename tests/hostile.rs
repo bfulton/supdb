@@ -326,6 +326,44 @@ fn every_reader_answers_every_pristine_shape() {
     }
 }
 
+/// A key index's hash and its superblock's magic are written together: a
+/// keyed index (version 4) under the magic 0008, an index by FNV-1a
+/// (version 3) under 0007. A segment of this writer with its magic set back
+/// to 0007, and one with its key index's version set back to 3, each forged
+/// whole -- the superblock's FNV, the extension's copy of the header and
+/// the section's row -- would be read with a hash its writer never used and
+/// find no key, so every reader refuses both.
+#[test]
+fn a_key_index_of_another_hash_than_its_magic_names_is_refused() {
+    let (b, m) = &shapes()[0];
+    let mut old_magic = b.clone();
+    for slot in [0usize, 512] {
+        old_magic[slot + 128..slot + 136].copy_from_slice(&0x5355_5044_4200_0007u64.to_ne_bytes());
+    }
+    forge_super(&mut old_magic);
+    hold("a keyed index under the magic 0007", 0, &old_magic, m, true);
+
+    let mut old_index = b.clone();
+    let (ko, _) = key_section(&old_index);
+    assert_eq!(
+        &old_index[ko + 4..ko + 8],
+        &4u32.to_le_bytes(),
+        "the premise: a keyed index"
+    );
+    old_index[ko + 4..ko + 8].copy_from_slice(&3u32.to_le_bytes());
+    forge_ext_header(&mut old_index, |h| {
+        h[4..8].copy_from_slice(&3u32.to_le_bytes())
+    });
+    forge_row(&mut old_index);
+    hold(
+        "an index by FNV-1a under the magic 0008",
+        0,
+        &old_index,
+        m,
+        true,
+    );
+}
+
 /// HI-1. A key section's `crc_off` word zeroed, in the section and in the
 /// extension's copy of its header, and one bit flipped behind the header:
 /// a row named as absent turned verification off and the flip was answered
