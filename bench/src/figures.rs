@@ -804,21 +804,14 @@ fn figure(
     let y = |v: f64| TOP + plot_h - (v / ytop) * plot_h;
 
     let (title, context) = message(workload, guarantee, quantity, curves, smax, up);
-    let reps = row
-        .measurements
-        .iter()
-        .find(|m| m.workload == workload && m.quantity == quantity)
-        .map(|m| m.samples.len())
-        .unwrap_or(0);
     let provenance = format!(
-        "{} · {} · {}-{}-{} · median and its {:.0}% interval over {} reps",
+        "{} · {} · {}-{}-{} · {}",
         row.class(),
         &row.sha[..row.sha.len().min(7)],
         &row.utc[..4],
         &row.utc[4..6],
         &row.utc[6..8],
-        crate::stats::coverage(reps, CI_CONF) * 100.0,
-        reps,
+        reps_said(row, workload, quantity, curves),
     );
 
     let mut s = String::new();
@@ -1209,9 +1202,88 @@ fn write_index(out: &Path, written: &[Rendered]) -> io::Result<()> {
     std::fs::write(out.join("index.html"), h)
 }
 
+/// What a figure's caption says of its reps: the median and its interval
+/// over the reps every drawn arm's every point has, or, where the arms or
+/// the rungs hold different counts, the range of counts and the range of
+/// the intervals' coverage, so no caption names one arm's count for all.
+fn reps_said(row: &Row, workload: &str, quantity: &str, curves: &[Curve]) -> String {
+    let counts: std::collections::BTreeSet<usize> = row
+        .measurements
+        .iter()
+        .filter(|m| m.workload == workload && m.quantity == quantity)
+        .filter(|m| curves.iter().any(|c| c.arm == m.arm))
+        .map(|m| m.samples.len())
+        .collect();
+    let cov = |n: usize| crate::stats::coverage(n, CI_CONF) * 100.0;
+    match (counts.first(), counts.last()) {
+        (Some(&a), Some(&b)) if a == b => {
+            format!("median and its {:.0}% interval over {a} reps", cov(a))
+        }
+        (Some(&a), Some(&b)) => format!(
+            "median and its {:.0}% to {:.0}% interval over {a} to {b} reps by arm and rung",
+            cov(a),
+            cov(b)
+        ),
+        _ => "no reps".to_string(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A caption names the reps every drawn arm holds, and the range where
+    /// the arms differ: a figure whose first arm held one sample read "0%
+    /// interval over 1 reps" over arms of five.
+    #[test]
+    fn a_captions_reps_are_every_drawn_arms() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("runs/quick");
+        let mut paths: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .collect();
+        paths.sort();
+        let mut row = Row::read(&paths[0]).unwrap();
+        let (w, q) = ("read".to_string(), "reads_per_s".to_string());
+        let arms: Vec<String> = row
+            .measurements
+            .iter()
+            .filter(|m| m.workload == w && m.quantity == q)
+            .map(|m| m.arm.clone())
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        assert!(arms.len() >= 2, "{arms:?}");
+        let curves: Vec<Curve> = arms
+            .iter()
+            .map(|a| Curve {
+                arm: a.clone(),
+                points: vec![],
+            })
+            .collect();
+        let n = row
+            .measurements
+            .iter()
+            .find(|m| m.workload == w && m.quantity == q)
+            .unwrap()
+            .samples
+            .len();
+        let said = reps_said(&row, &w, &q, &curves);
+        assert!(said.ends_with(&format!(" over {n} reps")), "{said}");
+        // One arm's first cell cut to a sample: the caption says the range,
+        // whichever arm comes first.
+        let m = row
+            .measurements
+            .iter_mut()
+            .find(|m| m.workload == w && m.quantity == q && m.arm == arms[0])
+            .unwrap();
+        m.samples.truncate(1);
+        let said = reps_said(&row, &w, &q, &curves);
+        assert!(said.contains(&format!("over 1 to {n} reps")), "{said}");
+        // An arm not drawn is not counted.
+        let said = reps_said(&row, &w, &q, &curves[1..]);
+        assert!(said.ends_with(&format!(" over {n} reps")), "{said}");
+    }
 
     /// Every arm a roster names has its name in a legend: `supdb-nozpages`
     /// joined both rosters and was drawn as "?" in every figure after.
