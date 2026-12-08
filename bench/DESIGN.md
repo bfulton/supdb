@@ -672,20 +672,21 @@ are the price of that, accepted: a record lies inline in its key section, so
 the section is most of the store, and the open reads all of it, where an open
 checked at first read reads the ordered indexes' bytes (about eight a key,
 checked at every open) and the sections' headers. What the price buys is the
-reads after it. Checked at first read, a store's first reads fault its key
-sections in a page at a time and hash each piece as they meet it, and its
+reads after it. Checked at first read, a store's first reads ask for each
+key-section piece they meet and hash it, and its
 time to warm, the open to the settle that has verified every piece and
 returned the segments to the plain mapping, is longer than the open that
 read everything at once; the warm rate after the return is the same. Paired
 in two sittings, the arms' order flipped, at three and ten million keys,
 ordered and shuffled, cold, the open checked at the open read 455-462 MB in
-188-245 ms at three million against 28 MB in 22-29 ms, and 1.51-1.57 GB in
-679-773 ms at ten million against 89-91 MB in 61-73 ms; the first thousand
-point reads after it took 0.6-1.0 ms at three million and 0.8-2.9 at ten
-million against 330-430 ms and 450-640 ms, and the time to warm 0.36-0.44 s
-against 2.8-3.2 s, and 1.30-1.42 s against 1.81-2.11 s
+181-280 ms at three million against 28-29 MB in 23-32 ms, and 1.51-1.57 GB
+in 759-993 ms at ten million against 89-91 MB in 59-84 ms; the first
+thousand point reads after it took 0.6-1.2 ms at three million and 0.8-1.3
+at ten million against 190-232 ms (one of eight 583) and 234-313 ms, and
+the time to warm 0.33-0.49 s against 0.52-0.60 s (one of eight 0.95), and
+1.38-1.83 s against 1.88-2.26 s
 (`RESTART_SHUFFLED=0|1 cargo run --release --example restart -- DIR SIZE 4
-supdb:open supdb:first`, and the arms the other way, at `b103833c`). An
+supdb:open supdb:first`, and the arms the other way, at `94af66bb`). An
 open checked at first read is the store's for a restart whose reads are few
 or late, and the default is the one whose reads come first.
 
