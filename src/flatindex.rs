@@ -926,7 +926,9 @@ impl StoreChecks {
         self.first.get().map(String::as_str)
     }
 
-    /// The pieces hashed through the store's checks, that held their word.
+    /// The pieces hashed through the store's checks, whether they held
+    /// their word or failed it: a piece that failed is refused at every
+    /// touch after by a bit and not hashed again.
     pub fn hashed(&self) -> u64 {
         self.hashed.load(std::sync::atomic::Ordering::Relaxed)
     }
@@ -1119,6 +1121,9 @@ impl PieceChecks {
         let piece = 1usize << self.shift;
         let start = (p * piece).saturating_sub(self.lead);
         let end = ((p + 1) * piece - self.lead).min(self.crc_off);
+        if let Some((store, _)) = self.damage.get() {
+            store.hashed.fetch_add(1, Ordering::Relaxed);
+        }
         let ok = start < end
             && whole
                 .get(start..end)
@@ -1133,9 +1138,6 @@ impl PieceChecks {
                 damage.record(seg, p);
             }
             return false;
-        }
-        if let Some((store, _)) = self.damage.get() {
-            store.hashed.fetch_add(1, Ordering::Relaxed);
         }
         let prev = self.bits[p / 64].fetch_or(1u64 << (p % 64), Ordering::AcqRel);
         if prev & (1u64 << (p % 64)) == 0

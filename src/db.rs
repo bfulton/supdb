@@ -57107,7 +57107,7 @@ impl Db {
     }
 
     /// Under `KeyCheck::AtFirstRead`: the pieces of key sections this open
-    /// of the store has hashed that held their word, however each was met
+    /// of the store has hashed, held or failed, however each was met
     /// -- at a read's first touch, by the segment work's verify -- and
     /// under whichever name its file stood (`flatindex::StoreChecks`): a
     /// piece checked once in the store's life is hashed once.

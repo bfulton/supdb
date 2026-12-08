@@ -7158,6 +7158,11 @@ fn damage_met_before_a_promotion_is_answered_after_it() {
         );
     };
     refused(&db, b"key-01501", "the damaged key");
+    // A failed piece is refused at its next touch by a bit, not hashed
+    // again (`Db::pieces_hashed`).
+    let hashed = db.pieces_hashed();
+    refused(&db, b"key-01501", "the damaged key again");
+    assert_eq!(db.pieces_hashed(), hashed, "the failed piece hashed again");
     refused(&db, b"key-00011", "a sound key after it");
     assert_eq!(db.levels(), (0, 1), "premise: a piece");
     let _ = db.flush();
