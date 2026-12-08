@@ -205,7 +205,18 @@ supdb::db::zlz4::
 # at the last place.
 ~land: supdb::db::Readers::oldest_walk 0.0032
 ~land: supdb::db::Db::seal_table 0.0013
-~land,merge: supdb::db::Reader::patch_block 0.13
+# `Reader::patch_block`: one instruction a call, 12,459 over the run in
+# land and in no other probe, the key's length (its sixth argument) spilled
+# at the function's entry where 80ca119 spilled it on a path the run takes
+# three times. Its source and every accessor it inlines are as they were;
+# the move is the allocator's, bisected to 5b2e4ed, which made the reader
+# table and `Shared::write_counts` tables that grow (`Grown`, 16 bytes to
+# some 184 inside `Shared`) and so moved the offsets of the `Shared` fields
+# the function reads, and touched nothing in its call tree (counted at
+# 5b2e4ed and at its parent a54478a: 12,459 and none). Land's total is
+# lower with it (357,102,527 at the merged head against 359,760,687 at
+# 076aa7e4).
+~land: supdb::db::Reader::patch_block 0.1247
 # The same field in the writer's round: `Reader::scan` one instruction a
 # scan more there, 9,995 over the run (`sh scripts/cost.sh 80ca119 work`),
 # where the scan probes read it seven fewer a scan, the round sixteen fewer
