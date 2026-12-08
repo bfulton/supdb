@@ -3,7 +3,7 @@
 #   list    a list of the registry, by its path
 #   key     the key as the check prints it (couplings.txt: file token
 #           region; door.txt: kind file scope; door-libc.txt: the name;
-#           cost-entries.txt: Type::fn)
+#           cost-entries.txt: Type::fn; unreached.txt: file function)
 #   from    its number at the base
 #   to      its number in the tree
 #   reason

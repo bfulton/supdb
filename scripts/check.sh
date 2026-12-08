@@ -154,17 +154,21 @@
 #            .github/workflows/apple-silicon.yml runs it on a macOS runner
 #            where a pull request changes the capture
 #   cover    the engine's lines no test reaches (scripts/cover.sh): the test
-#            group's cargo lines built with rustc's coverage instrumentation
-#            in a target directory of its own, the counts every process left
-#            merged and read against every test binary, and the lines counted
-#            zero written by file and function to target/cover/unreached.txt.
-#            Its verdict tells a run that did not run (a failed test, a
-#            binary cargo did not start) and counts it could not read (none
-#            left, one that does not merge, counts of another build) from
-#            lines unreached, and fails on the first two. Not in the default
-#            set: it is the test group again, built a second time and run at
-#            the instrumentation's price, and needs the toolchain's
-#            llvm-tools (`sh scripts/deps.sh cover`)
+#            group's cargo lines, but tests/source.rs, built with rustc's
+#            coverage instrumentation in a target directory of its own, the
+#            counts every process left merged and read against every test
+#            binary, and the lines counted zero written by file and function
+#            to target/cover/unreached.txt and held to
+#            tests/data/unreached.txt: a function with more lines unreached
+#            than its row, or with some and no row, fails. Its verdict tells
+#            a run that did not run (a failed test, a binary cargo did not
+#            start) and counts it could not read (none left, one that does
+#            not merge, a binary's missing, counts of another build) from
+#            lines unreached, and each fails by its own words. Not in the
+#            default set: it is the test group again, built a second time
+#            and run at the instrumentation's price, and needs the
+#            toolchain's llvm-tools (`sh scripts/deps.sh cover`). CI runs it
+#            on every change
 #   fuzz     the differential fuzz past the gate's seeds (scripts/fuzz.sh):
 #            range after range of one set of the fuzz's switches (FUZZ_SET,
 #            or every set in turn) from the seed FUZZ_FROM names for

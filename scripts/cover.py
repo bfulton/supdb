@@ -1,15 +1,17 @@
 #!/usr/bin/env python3
 """The engine's lines no test reached, by file and function (scripts/cover.sh).
 
-    python3 scripts/cover.py ROOT LCOV OUT
+    python3 scripts/cover.py ROOT LCOV OUT [LIST]
+    python3 scripts/cover.py --relist ROOT LCOV OUT LIST
 
 ROOT is the repository, LCOV what `llvm-cov export -format=lcov` wrote of
 the instrumented test binaries after their run, and OUT the report this
-writes. A line is the engine's when it is under ROOT/src and outside every
+writes. A line is the engine's when it is under ROOT/src, outside every
 item that only a test build compiles (`#[cfg(test)]`, `#[cfg(all(test,
-...))]`); it is unreached when the profile counts it and counts it zero. A
-line the compiler made no code for on this host (another platform's `cfg`,
-a declaration) is in no profile and is neither.
+...))]`), and more than closing braces; it is unreached when the profile
+counts it and counts it zero. A line the compiler made no code for on this
+host (another platform's `cfg`, a declaration) is in no profile and is
+neither.
 
 A function is named from the source, not from its symbol: the modules,
 impls and functions a line lies inside, so that a closure's lines are its
@@ -20,14 +22,22 @@ OUT holds one row a function with unreached lines, tab separated:
     file  function  unreached  of  lines
 
 where `of` is the function's counted lines and `lines` the unreached ones
-as ranges, then one `#` line a file and a total. The last line printed is
-the verdict, and the exit is:
+as ranges, then one `#` line a file and a total.
 
-    0  `cover: N lines unreached ...`: the profile was read whole
+LIST is the list the counts are held to (tests/data/unreached.txt: file,
+function, count, kind, reason). A function with more unreached lines than
+its row, or with some and no row, is red; a row a run counts fewer for is
+printed as one that can go down, and fails nothing. `--relist` writes LIST
+again from the run, each row's kind and reason kept.
+
+The last line printed is the verdict, and the exit is:
+
+    0  `cover: N lines unreached ...` with no LIST, or `cover: green: ...`
+    1  `cover: RED: ...`: unreached lines the list does not hold
     2  `cover: could not read the profile: ...`: no record of the engine's
        sources, a source the profile names that is not in the tree or a
-       line past its end, a file in which no line was reached, or a source
-       this cannot parse
+       line past its end, a file in which no line was reached, a source
+       this cannot parse, or a LIST that does not read
 """
 
 import os
@@ -116,10 +126,11 @@ QUALIFIERS = re.compile(r'^\s*(?:(?:pub(?:\([^)]*\))?|unsafe|const|async|default
 TEST_CFG = re.compile(r"cfg\(\s*(?:test\s*\)|all\(\s*test\b)")
 
 
-def scan(src):
+def scan(src, code=None):
     """For each line of `src` (1-based): (names, test), the named scopes the
-    line's first code lies in and whether a test build alone compiles it."""
-    code = blank(src)
+    line's first code lies in and whether a test build alone compiles it.
+    `code` is `blank(src)` where the caller has it."""
+    code = blank(src) if code is None else code
     line_at = [0]
     for m in re.finditer("\n", code):
         line_at.append(m.end())
@@ -302,16 +313,21 @@ def report(root, lcov):
         except OSError as e:
             raise Unreadable(f"the profile names {rel}, which does not read: {e}")
         try:
-            where = scan(src)
+            code = blank(src)
+            where = scan(src, code)
         except Unreadable as e:
             raise Unreadable(f"{rel}: {e}")
+        text = code.split("\n")
         funcs = {}
         counted = missed = 0
         for ln, cnt in sorted(files[path].items()):
             if ln >= len(where):
                 raise Unreadable(f"the profile counts line {ln} of {rel}, past its end: the tree is not the one that ran")
             names, test = where[ln]
-            if test:
+            # A line of closing braces alone is the way out of a block and
+            # no code of its own: counted zero where the block's every
+            # path leaves it before its end, which is no line to test.
+            if test or NO_CODE.fullmatch(text[ln - 1]):
                 continue
             counted += 1
             f = funcs.setdefault("::".join(names) or "(no item)", [0, []])
@@ -325,20 +341,77 @@ def report(root, lcov):
         for name, (of, miss) in funcs.items():
             if miss:
                 rows.append((rel, name, len(miss), of, ranges(miss)))
+    rows.sort(key=lambda r: (r[0], -r[2], r[1]))
     return rows, per_file
 
 
+NO_CODE = re.compile(r"[\s{}()\[\];,]*")
+
+LIST_HEAD = """\
+# The engine's lines no test reaches, a row a function (scripts/check.sh
+# cover measures them; scripts/ratchet.py holds every count to going down).
+# Columns, tab-separated:
+#   file  function  count  kind  reason
+# function: the modules, impls and functions the lines lie in, as the source
+#           names them (scripts/cover.py).
+# count:    the function's lines the test group's run counts zero. The cover
+#           group fails where a run counts more, or counts any in a function
+#           with no row, and says which rows a run counts fewer for.
+# kind:     untested    no test yet; the one kind that needs no reason
+#           failure     a failure's path no test's seam or input reaches
+#           defect      a check against a state the code cannot produce
+#           platform    another platform's, or a group's outside the test
+#                       group, named
+#           switch      reached under a switch's group alone, named
+#           arm         an option's arm, or a count only the suite reads
+#           diagnostic  a trace or a dump a person asks for
+#           compiler    run by the compiler, not by the program
+#           race        a branch only some schedules reach, at its larger
+#                       count
+"""
+
+
+def read_list(path):
+    """{(file, function): [count, kind, reason]} of a list as LIST_HEAD
+    describes it; scripts/ratchet.py holds its form."""
+    out = {}
+    with open(path, encoding="utf-8") as f:
+        for n, line in enumerate(f, 1):
+            line = line.rstrip("\n")
+            if not line.strip() or line.startswith("#"):
+                continue
+            c = line.split("\t")
+            if len(c) < 4 or not c[2].isdigit() or (c[0], c[1]) in out:
+                raise Unreadable(f"{path} line {n}: not a row of the list, or one twice: {line}")
+            out[(c[0], c[1])] = [int(c[2]), c[3], c[4] if len(c) > 4 else ""]
+    return out
+
+
+def write_list(path, rows, old):
+    """The list made again from a run's rows, a row's kind and reason kept
+    where the list had the function."""
+    with open(path, "w", encoding="utf-8") as f:
+        f.write(LIST_HEAD)
+        for rel, name, miss, _, _ in rows:
+            _, kind, reason = old.get((rel, name), [0, "untested", ""])
+            f.write("\t".join([rel, name, str(miss), kind, reason]).rstrip("\t") + "\n")
+
+
 def main(argv):
-    if len(argv) != 4:
+    relist = len(argv) > 1 and argv[1] == "--relist"
+    if relist:
+        del argv[1]
+    if len(argv) not in (4, 5) or (relist and len(argv) != 5):
         print(__doc__, file=sys.stderr)
         return 2
-    root, lcov, out = argv[1:]
+    root, lcov, out = argv[1:4]
+    held = argv[4] if len(argv) == 5 else None
     try:
         rows, per_file = report(root, lcov)
-    except Unreadable as e:
+        listed = read_list(held) if held and (os.path.exists(held) or not relist) else {}
+    except (Unreadable, OSError) as e:
         print(f"cover: could not read the profile: {e}")
         return 2
-    rows.sort(key=lambda r: (r[0], -r[2], r[1]))
     counted = sum(c for _, c, _ in per_file)
     missed = sum(m for _, _, m in per_file)
     with open(out, "w", encoding="utf-8") as f:
@@ -352,7 +425,38 @@ def main(argv):
     width = max(len(rel) for rel, _, _ in per_file)
     for rel, c, m in per_file:
         print(f"  {rel:<{width}}  {m:>6} of {c:>6}")
-    print(f"cover: {missed} lines unreached of {counted}, in {len(rows)} functions ({out})")
+    total = f"{missed} lines unreached of {counted}, in {len(rows)} functions ({out})"
+    if relist:
+        write_list(held, rows, listed)
+        print(f"cover: {held} made again from this run")
+        print(f"cover: {total}")
+        return 0
+    if held is None:
+        print(f"cover: {total}")
+        return 0
+    over, under = [], 0
+    seen = set()
+    for rel, name, miss, _, lines in rows:
+        seen.add((rel, name))
+        have = listed.get((rel, name))
+        if have is None:
+            over.append(f"  {rel}\t{name}: {miss} unreached and no row: lines {lines}")
+        elif miss > have[0]:
+            over.append(f"  {rel}\t{name}: {miss} unreached, its row says {have[0]}: lines {lines}")
+        elif miss < have[0]:
+            under += 1
+            print(f"  can go down: {rel}\t{name}: {have[0]} -> {miss}")
+    for (rel, name), have in sorted(listed.items()):
+        if (rel, name) not in seen and have[0] > 0:
+            under += 1
+            print(f"  can go down: {rel}\t{name}: {have[0]} -> 0 (the row can go)")
+    if over:
+        print(f"cover: lines unreached past {held}:")
+        for o in over:
+            print(o)
+        print(f"cover: RED: {len(over)} functions have unreached lines their rows do not hold; {total}")
+        return 1
+    print(f"cover: green: {total}, every one in a row of {held}; {under} rows can go down")
     return 0
 
 

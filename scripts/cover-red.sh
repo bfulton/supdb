@@ -23,7 +23,11 @@
 #   another tree       an lcov file counting a line past a source's end
 # and the reader of the source held to a fixture: a test attribute's item,
 # statement and module are no lines of the engine's, and a line is named by
-# the items it lies in.
+# the items it lies in; and the list's hold, over counts made by hand: a
+# function with more lines unreached than its row, or with some and no row,
+# is exit 1 and `cover: RED`, the same counts with their rows are green, a
+# row a run counts fewer for is said and green, a line of closing braces is
+# no line, and a list that does not read is exit 2.
 set -eu
 cd "$(dirname "$0")/.."
 
@@ -191,6 +195,81 @@ for broken in ("fn a() {", "fn a() { } }", 'fn a() { "'):
     print(f"cover-red: the source reader read {broken!r} as whole", file=sys.stderr)
     sys.exit(1)
 print("cover-red: the source reader: held to its fixture")
+
+# The list's hold. Two lines of code in one function of src/index.rs, a
+# line of closing braces after them, and counts for them made by hand.
+import contextlib, io, os, re, tempfile
+
+rel = "src/index.rs"
+src = open(rel, encoding="utf-8").read()
+code = cover.blank(src).split("\n")
+where = cover.scan(src)
+by_fn = {}
+for ln in range(1, len(code) + 1):
+    names, test = where[ln]
+    if names and names[-1].startswith("fn ") and not test and not cover.NO_CODE.fullmatch(code[ln - 1]):
+        by_fn.setdefault(names, []).append(ln)
+names, lines = next((n, l) for n, l in sorted(by_fn.items(), key=lambda kv: kv[1][0]) if len(l) >= 3)
+a, b, c = lines[:3]
+brace = next(ln for ln in range(c, len(code) + 1) if where[ln][0] == names and re.fullmatch(r"\s*}\s*", code[ln - 1]))
+fn = "::".join(names)
+work = tempfile.mkdtemp()
+
+
+def run(counts, rows, relist=False):
+    """cover.py's exit and last line over `counts` (line: count) and a list
+    of `rows` (None: no list)."""
+    lcov = os.path.join(work, "in.lcov")
+    with open(lcov, "w") as f:
+        f.write(f"SF:{os.path.abspath(rel)}\n")
+        for ln, n in counts.items():
+            f.write(f"DA:{ln},{n}\n")
+        f.write("end_of_record\n")
+    argv = ["cover.py"] + (["--relist"] if relist else []) + [".", lcov, os.path.join(work, "out.txt")]
+    if rows is not None:
+        held = os.path.join(work, "list.txt")
+        if not relist:
+            with open(held, "w") as f:
+                f.write("# a list\n" + "".join(r + "\n" for r in rows))
+        argv.append(held)
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out):
+        status = cover.main(argv)
+    return status, out.getvalue().strip().split("\n")
+
+
+def hold(name, got, status, words, also=None):
+    if got[0] != status or words not in got[1][-1] or (also and not any(also in l for l in got[1])):
+        print(f"cover-red: the list: {name}: exit {got[0]} and {got[1][-3:]}, not exit {status} and `{words}`", file=sys.stderr)
+        sys.exit(1)
+    print(f"cover-red: the list: {name}: held")
+
+
+two = {a: 0, b: 0, c: 7}
+row = lambda n, kind="untested", why="": "\t".join([rel, fn, str(n), kind, why]).rstrip("\t")
+hold("its rows", run(two, [row(2)]), 0, "cover: green: 2 lines unreached of 3")
+hold("a count past its row", run(two, [row(1)]), 1, "cover: RED: 1 functions", f"{fn}: 2 unreached, its row says 1")
+hold("no row", run(two, []), 1, "cover: RED: 1 functions", f"{fn}: 2 unreached and no row")
+hold("a row past its count", run(two, [row(3)]), 0, "1 rows can go down", f"can go down: {rel}\t{fn}: 3 -> 2")
+hold("a row of nothing unreached", run({a: 1, b: 1, c: 1}, [row(3)]), 0, "1 rows can go down", "3 -> 0 (the row can go)")
+hold("closing braces", run({a: 0, b: 0, c: 7, brace: 0}, [row(2)]), 0, "cover: green: 2 lines unreached of 3")
+hold("a row twice", run(two, [row(2), row(2)]), 2, "could not read the profile")
+hold("a count that is none", run(two, [row(2).replace("\t2\t", "\tmany\t")]), 2, "could not read the profile")
+with contextlib.redirect_stdout(io.StringIO()) as said:
+    st = cover.main(["cover.py", ".", os.path.join(work, "in.lcov"), os.path.join(work, "out.txt"), os.path.join(work, "none.txt")])
+hold("a list that is not there", (st, said.getvalue().strip().split("\n")), 2, "could not read the profile")
+# The list made again keeps a row's kind and reason, and is then held.
+with open(os.path.join(work, "list.txt"), "w") as f:
+    f.write(row(9, "failure", "a reason kept") + "\n")
+st, _ = run(two, [], relist=True)
+kept = open(os.path.join(work, "list.txt")).read()
+if st != 0 or row(2, "failure", "a reason kept") + "\n" not in kept:
+    print(f"cover-red: the list: made again: exit {st} and {kept[-200:]!r}", file=sys.stderr)
+    sys.exit(1)
+print("cover-red: the list: made again: held")
+import shutil
+
+shutil.rmtree(work)
 EOF
 
 echo "cover-red: every case red"

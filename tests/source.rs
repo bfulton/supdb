@@ -4736,6 +4736,11 @@ const CI_SETUP: &[(&str, &str)] = &[
         "the pinned toolchain and the target the cross-arm group builds for",
     ),
     (
+        "sh scripts/deps.sh cover",
+        "adds the pinned toolchain's llvm-tools component, which the cover group reads its counts with; \
+         checks nothing and writes nothing to the job's environment",
+    ),
+    (
         "sh scripts/tsan.sh --install",
         "installs the dated nightly scripts/tsan.sh names, with its sources, for the tsan group; \
          checks nothing and writes nothing to the job's environment",
@@ -4886,10 +4891,6 @@ const CI_NOT_RUN: &[(&str, &str)] = &[
     (
         "cost",
         "most of an hour under valgrind, and red by function against a line the branch has grown apart from: run by hand, cost.yml",
-    ),
-    (
-        "cover",
-        "the test group again under coverage instrumentation, for a report a person reads: lines unreached fail nothing",
     ),
     (
         "fuzz",

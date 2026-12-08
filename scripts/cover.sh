@@ -2,33 +2,46 @@
 # The engine's lines no test reaches: scripts/check.sh's `cover` group.
 #
 #   sh scripts/check.sh cover
-#   sh scripts/cover.sh report DIR    # the report alone, over a run's DIR
+#   COVER_RELIST=1 sh scripts/check.sh cover   # and the list made again
+#   sh scripts/cover.sh report DIR [LIST]      # the report alone, over a run's DIR
 #
-# The test group's three cargo lines (scripts/check.sh test: every test
-# binary, then the fuzz's two bounded ranges), built with rustc's coverage
-# instrumentation into a target directory of the group's own (target/cover,
-# COVER_TARGET), so that the gate's build is neither read nor disturbed;
-# then the counts each process left are merged (llvm-profdata) and read
-# against every test binary (llvm-cov), and scripts/cover.py writes the
-# engine's lines counted zero, by file and function, to
-# COVER_TARGET/unreached.txt. The tools are the pinned toolchain's own
-# `llvm-tools` component, which `sh scripts/deps.sh cover` installs: a
-# profile is read only by the LLVM that wrote it.
+# The test group's cargo lines (scripts/check.sh test: the library's unit
+# tests and the integration tests, then the fuzz's two bounded ranges),
+# built with rustc's coverage instrumentation into a target directory of
+# the group's own (target/cover, COVER_TARGET), so that the gate's build is
+# neither read nor disturbed; then the counts each process left are merged
+# (llvm-profdata) and read against every test binary (llvm-cov), and
+# scripts/cover.py writes the engine's lines counted zero, by file and
+# function, to COVER_TARGET/unreached.txt and holds them to
+# tests/data/unreached.txt: a function with more unreached lines than its
+# row, or with some and no row, fails the group. The tools are the pinned
+# toolchain's own `llvm-tools` component, which `sh scripts/deps.sh cover`
+# installs: a profile is read only by the LLVM that wrote it.
+#
+# Every test binary the test group runs but tests/source.rs, which reads
+# the tree's text and reaches no line of the engine, and builds copies of
+# the tree to do it, instrumented here as the rest is: a fifth of the
+# group's time for no count. Its binary is built, since cargo builds every
+# target, and is left out of the run and of the binaries read.
 #
 # The test group's binaries and not the stride and onefile groups' runs of
 # them: those run the same binaries under a switch, twice the group's time
-# again, and a line only a switch reaches is a line the tests as written do
-# not. COVER_SWITCH names one (SUPDB_TEST_STRIDE or SUPDB_TEST_ONEFILE) for
-# a run with it set, whose report is that run's.
+# again. A line only a switch's group reaches is a row of the list that
+# says so. COVER_SWITCH names one (SUPDB_TEST_STRIDE or SUPDB_TEST_ONEFILE)
+# for a run with it set, whose report is that run's and is held to no list.
 #
 # The verdict is the last line, and the exit:
-#   0  `cover: N lines unreached of M, in F functions (FILE)`
-#   1  `cover: did not run: ...`: a test failed, a binary ran no test, or
-#      the instrumented build did not build; the tools are missing (2)
+#   0  `cover: green: N lines unreached of M ..., every one in a row of
+#      tests/data/unreached.txt` (under COVER_SWITCH or COVER_RELIST,
+#      `cover: N lines unreached ...`)
+#   1  `cover: RED: ...`: lines unreached that the list does not hold
+#   1  `cover: did not run: ...`: a test failed, a binary cargo did not
+#      start, or the instrumented build did not build; the tools are
+#      missing (2)
 #   1  `cover: could not read the profile: ...`: no counts were left, a
-#      process's counts do not merge, the counts are not those of the
-#      binaries read, or the report cannot place them in the tree
-# Lines unreached are the report, and no failure of the run.
+#      process's counts do not merge, a binary left none, the counts are
+#      not those of the binaries read, or the report cannot place them in
+#      the tree
 set -eu
 cd "$(dirname "$0")/.."
 
@@ -46,10 +59,12 @@ command -v python3 >/dev/null || {
 }
 
 # The report over a run's directory: its counts (raw/), the binaries they
-# are of (objects.txt), and the tree. Apart from the run, so that the red
-# inputs (scripts/cover-red.sh) hand it counts that are missing or wrong.
+# are of (objects.txt), and the tree, held to the list where one is given.
+# Apart from the run, so that the red inputs (scripts/cover-red.sh) hand it
+# counts that are missing or wrong.
 report() {
   dir=$1
+  held=${2:-}
   [ -s "$dir/objects.txt" ] || {
     echo "cover: could not read the profile: $dir/objects.txt names no binary"
     return 1
@@ -125,11 +140,12 @@ report() {
     return 1
   fi
   rm -f "$err"
-  python3 scripts/cover.py . "$dir/cover.lcov" "$dir/unreached.txt" || return 1
+  # shellcheck disable=SC2086
+  python3 scripts/cover.py ${COVER_RELIST:+--relist} . "$dir/cover.lcov" "$dir/unreached.txt" $held || return 1
 }
 
 if [ "${1:-}" = report ]; then
-  report "$2"
+  report "$2" "${3:-}"
   exit $?
 fi
 
@@ -139,11 +155,17 @@ target=$(cd "$target" && pwd -P)
 rm -rf "$target/raw" "$target/build-raw" "$target/objects.txt" "$target/cover.profdata" "$target/cover.lcov" "$target/unreached.txt"
 mkdir -p "$target/raw"
 
+list=tests/data/unreached.txt
 case "${COVER_SWITCH:-}" in
   '') ;;
   SUPDB_TEST_STRIDE | SUPDB_TEST_ONEFILE)
     export "$COVER_SWITCH=1"
-    echo "cover: under $COVER_SWITCH=1"
+    echo "cover: under $COVER_SWITCH=1, held to no list"
+    list=
+    [ -z "${COVER_RELIST:-}" ] || {
+      echo "cover: did not run: the list is the test group's run's, and COVER_SWITCH is set"
+      exit 2
+    }
     ;;
   *)
     echo "cover: did not run: COVER_SWITCH is SUPDB_TEST_STRIDE or SUPDB_TEST_ONEFILE, not '$COVER_SWITCH'"
@@ -172,9 +194,21 @@ for line in open(sys.argv[1], encoding="utf-8"):
     if not line.startswith("{"):
         continue
     m = json.loads(line)
-    if m.get("reason") == "compiler-artifact" and m.get("profile", {}).get("test") and m.get("executable"):
+    if (
+        m.get("reason") == "compiler-artifact"
+        and m.get("profile", {}).get("test")
+        and m.get("executable")
+        and m.get("target", {}).get("name") != "source"
+    ):
         print(m["executable"])
 EOF
+# The targets run: the library's unit tests and every integration test but
+# tests/source.rs, by the files cargo finds them by.
+targets="--lib"
+for f in tests/*.rs; do
+  t=$(basename "$f" .rs)
+  [ "$t" = source ] || targets="$targets --test $t"
+done
 nobj=$(wc -l <"$target/objects.txt")
 [ "$nobj" -gt 0 ] || {
   echo "cover: did not run: cargo built no test binary"
@@ -190,7 +224,8 @@ run() {
   }
   grep "^test result" "$target/run.log" | sort | uniq -c
 }
-run cargo test --profile checked --no-fail-fast
+# shellcheck disable=SC2086
+run cargo test --profile checked --no-fail-fast $targets
 # Every binary of the list ran: cargo names each as it starts it, and a
 # binary's tests may all be ignored ones (tests/alloc_peaks.rs).
 ran=$(grep -c "^     Running " "$target/run.log" || true)
@@ -207,4 +242,4 @@ ZFUZZ_ROLLBACK=1 ZFUZZ_CACHE=all ZFUZZ_OPTVARY=1 ZFUZZ_SYNCVARY=1 \
 # The red inputs first: a report that has not failed where it must has
 # earned no verdict on the run.
 sh scripts/cover-red.sh "$target" || exit 1
-report "$target"
+report "$target" "$list"
