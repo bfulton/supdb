@@ -32446,11 +32446,15 @@ impl Reader {
 
     /// The fences a range merge should rewrite now, or `None` when the store
     /// is not partitioned yet (the first partitioning takes every key). A
-    /// piece that is not aligned to a live range -- sealed during the first
-    /// partitioning against fences that no longer exist -- selects every
-    /// range it overlaps; otherwise a range is selected when it holds at
-    /// least `threshold` pieces. `maybe_compact` uses the trigger as the
-    /// threshold; a flush uses one.
+    /// piece that is not aligned to a live range selects every range it
+    /// overlaps: one whose seal cut it at the fences it found, where a
+    /// merge that landed before the seal did has since split a partition
+    /// under it -- at the first partitioning, and at every split under a
+    /// load after it. The first such piece alone: a call names one piece's
+    /// ranges, so a store with many of them is merged about a piece a
+    /// call (`Maint::drain_rounds`). Otherwise a range is selected when it
+    /// holds at least `threshold` pieces. `maybe_compact` uses the trigger
+    /// as the threshold; a flush uses one.
     fn merge_due(&self, threshold: usize) -> Option<Vec<Fence>> {
         let parts: Vec<Fence> = self
             .segs()
@@ -62249,37 +62253,69 @@ impl Maint {
             }
             return Ok(());
         }
-        // Each round merges only the ranges that hold pieces, under the
-        // live fences -- one piece is enough to be due here, where the
-        // background trigger waits for several -- so a flush after an
-        // ordered or skewed load rewrites the partitions it touched and not
-        // the store. Before the first partitioning everything is
-        // partitioned from every key.
-        let mut rounds = 0usize;
-        while self.segs().iter().any(|s| s.level == 0) || self.bare_due() {
-            match self.merge_due(1) {
-                Some(fences) if !fences.is_empty() => {
-                    let fences = if self.opts.promote {
-                        self.promote_ranges(fences)?
-                    } else {
-                        fences
-                    };
-                    if !fences.is_empty() {
-                        self.start_compact(Some(fences))?;
-                    }
-                }
-                Some(_) => {}
-                None => {
-                    if !(self.opts.promote && self.promote_unpartitioned()?) {
-                        self.start_compact(None)?;
-                    }
+        self.drain_rounds(&mut Maint::drain_round)
+    }
+
+    /// One round of a flush's drain: the ranges that hold pieces merged,
+    /// under the live fences -- one piece is enough to be due here, where
+    /// the background trigger waits for several -- so a flush after an
+    /// ordered or skewed load rewrites the partitions it touched and not
+    /// the store. Before the first partitioning everything is partitioned
+    /// from every key.
+    fn drain_round(&mut self) -> Result<()> {
+        match self.merge_due(1) {
+            Some(fences) if !fences.is_empty() => {
+                let fences = if self.opts.promote {
+                    self.promote_ranges(fences)?
+                } else {
+                    fences
+                };
+                if !fences.is_empty() {
+                    self.start_compact(Some(fences))?;
                 }
             }
-            self.join_compact()?;
-            rounds += 1;
-            if rounds > 64 {
-                return Err(err("flush: level 0 did not drain in 64 merge rounds"));
+            Some(_) => {}
+            None => {
+                if !(self.opts.promote && self.promote_unpartitioned()?) {
+                    self.start_compact(None)?;
+                }
             }
+        }
+        self.join_compact()
+    }
+
+    /// What a flush's drain has left to do: the pieces at level 0 and the
+    /// partitions due a merge by themselves (`bare_due`, `Seg::bare`).
+    fn drain_left(&self) -> usize {
+        let bare = self.bare_due();
+        self.segs()
+            .iter()
+            .filter(|s| s.level == 0 || (bare && s.bare))
+            .count()
+    }
+
+    /// `round` made until the drain has nothing left (`drain_left`), each
+    /// round held to leaving less than it found: the count falls or the
+    /// flush answers, so the loop ends by what it drained and not by how
+    /// many turns it took. A store whose pieces were cut at fences a merge
+    /// has since replaced drains about a piece a round (`merge_due`), as
+    /// many rounds as it has such pieces; the first version answered an
+    /// error at the sixty-fifth, whatever the rounds had drained, and a
+    /// flush of a healthy store was refused for work that was going well.
+    /// A round that drains nothing is a planner that named nothing it
+    /// could merge, which no number of turns mends.
+    fn drain_rounds(&mut self, round: &mut dyn FnMut(&mut Maint) -> Result<()>) -> Result<()> {
+        let mut left = self.drain_left();
+        while left > 0 {
+            round(self)?;
+            let now = self.drain_left();
+            if now >= left {
+                return Err(err(&format!(
+                    "flush: a merge round drained nothing: {now} pieces and partitions were due \
+                     after it and {left} before"
+                )));
+            }
+            left = now;
         }
         Ok(())
     }
@@ -74661,6 +74697,68 @@ mod wal_frames {
         assert_eq!(replayed(&path, ends[1].0).unwrap().len(), 1);
         assert_eq!(w.pending.as_ptr(), at, "the buffer never reallocated");
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+}
+
+#[cfg(test)]
+mod drain_rounds {
+    use super::*;
+
+    /// A flush's drain is bound by what its rounds drain (`drain_rounds`):
+    /// handed a round that merges nothing, it answers at once and in its
+    /// own words, where a drain bound by nothing would ask for ever. The
+    /// liar counts its turns and gives up at a thousand, so that the loop
+    /// with its bound taken out ends too, in the liar's words. Then the
+    /// drain's own round, over the same store, drains it.
+    #[test]
+    fn a_drain_whose_round_drains_nothing_answers_at_once() {
+        let d = std::env::temp_dir().join(format!("supdb-next-drain-liar-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let opts = Options {
+            publish_in_background: false,
+            l0_trigger: 1000,
+            ..Options::default()
+        };
+        let mut db = Db::create(&d, opts).unwrap();
+        for round in 0..3u32 {
+            for i in 0..50u32 {
+                // Below the keys before them, so no round is a run that a
+                // promotion takes whole.
+                db.put(format!("k{:02}-{i:03}", 9 - round).as_bytes(), b"v");
+            }
+            db.commit().unwrap();
+            db.seal().unwrap();
+            db.settle().unwrap();
+        }
+        let mut asked = 0u32;
+        let e = db
+            .with_maint(|m| {
+                assert!(m.drain_left() >= 2, "premise: pieces to drain");
+                m.drain_rounds(&mut |_| {
+                    asked += 1;
+                    if asked >= 1000 {
+                        return Err(err("the liar was asked a thousand rounds"));
+                    }
+                    Ok(())
+                })
+            })
+            .expect_err("a round that drains nothing");
+        assert!(
+            e.to_string().contains("a merge round drained nothing"),
+            "the drain's own answer: {e}"
+        );
+        assert_eq!(asked, 1, "answered at the first round that drained nothing");
+        db.with_maint(|m| {
+            m.drain_rounds(&mut Maint::drain_round)?;
+            assert_eq!(m.drain_left(), 0, "the drain's own round drains the store");
+            Ok(())
+        })
+        .unwrap();
+        db.flush().unwrap();
+        assert_eq!(db.count(b"k09-000").unwrap(), 1);
+        drop(db);
+        let _ = std::fs::remove_dir_all(&d);
     }
 }
 

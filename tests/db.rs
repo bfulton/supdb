@@ -23433,3 +23433,123 @@ fn nothing_but_a_landing_makes_room_in_the_frozen_list() {
     db.close().unwrap();
     let _ = std::fs::remove_dir_all(&d);
 }
+
+/// The level-0 pieces standing in `d` whose fences are no live
+/// partition's, the pieces, and the partitions, by their names.
+fn unaligned_pieces(d: &std::path::Path) -> (usize, usize, usize) {
+    let names = common::seg_names(d);
+    let fences = |n: &str| n.splitn(4, '-').nth(3).map(str::to_string);
+    let parts: Vec<String> = names
+        .iter()
+        .filter(|n| n.starts_with("par-"))
+        .filter_map(|n| fences(n))
+        .collect();
+    let pieces: Vec<&String> = names
+        .iter()
+        .filter(|n| n.starts_with("pcs-") || n.starts_with("seg-"))
+        .collect();
+    let unaligned = pieces
+        .iter()
+        .filter(|n| fences(n).is_none_or(|f| !parts.contains(&f)))
+        .count();
+    (unaligned, pieces.len(), parts.len())
+}
+
+/// A flush drains a store whose pieces were cut at fences a merge has
+/// since replaced, however many rounds that takes. A seal cuts its pieces
+/// at the partitions' fences as it found them; here a seal is held before
+/// it writes while a merge splits every partition under it, so each of its
+/// pieces lands over two partitions and aligned to neither, more than a
+/// hundred of them. The drain's planner takes the ranges of one such piece
+/// a round (`merge_due`), so the flush is as many rounds as there are
+/// pieces. The first version bound the drain at sixty-four rounds whatever
+/// they had drained, and answered this flush, and the one after it, with
+/// an error: of a store with nothing wrong and a drain that was going
+/// well.
+#[test]
+fn a_flush_drains_pieces_cut_at_fences_a_merge_replaced_whatever_the_rounds() {
+    let d = dir("flush-rounds");
+    let opts = Options {
+        seal_bytes: 64 << 20,
+        partition_bytes: Some(32 << 10),
+        // A piece over a range is due a merge at the seal's landing.
+        l0_trigger: 1,
+        ..common::files(common::options())
+    };
+    let mut db = Db::create(&d, opts).unwrap();
+    const KEYS: u32 = 60_000;
+    let wait = |what: &str, done: &dyn Fn() -> bool| {
+        let t = std::time::Instant::now();
+        while !done() {
+            assert!(t.elapsed().as_secs() < 120, "{what}: not reached");
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    };
+    for i in 0..KEYS {
+        db.append(format!("k{i:06}").as_bytes(), &[b'a'; 40]);
+    }
+    db.commit().unwrap();
+    db.flush().unwrap();
+    let (_, pieces, parts) = unaligned_pieces(&d);
+    assert!(
+        pieces == 0 && parts > 64,
+        "premise: more than sixty-four partitions and no piece: {parts}, {pieces}"
+    );
+    // Three times the keys again, in every partition: the merge that
+    // takes them splits each. It is held before it reads.
+    db.hold_merge_start(true);
+    for i in 0..KEYS {
+        for s in ["b", "bb", "bc"] {
+            db.append(format!("k{i:06}{s}").as_bytes(), &[b'b'; 40]);
+        }
+    }
+    db.commit().unwrap();
+    db.seal().unwrap();
+    wait("the first seal's landing", &|| db.frozen_tables() == 0);
+    wait("the merge its landing plans", &|| db.merges_in_flight() > 0);
+    // The second seal, held before it writes: its pieces are cut at the
+    // fences that stand now.
+    for i in (0..KEYS).step_by(20) {
+        db.append(format!("k{i:06}c").as_bytes(), &[b'c'; 40]);
+    }
+    db.commit().unwrap();
+    db.hold_seal_landing(true);
+    db.seal().unwrap();
+    let merged = db.seal_waits().merges;
+    db.hold_merge_start(false);
+    wait("the merge's landing", &|| {
+        db.seal_waits().merges > merged && db.merges_in_flight() == 0
+    });
+    assert!(
+        unaligned_pieces(&d).2 >= 2 * parts - 2,
+        "premise: the merge split the partitions: {} of {parts}",
+        unaligned_pieces(&d).2
+    );
+    // No merge takes the pieces before the flush does.
+    db.hold_merge_start(true);
+    db.hold_seal_landing(false);
+    wait("the held seal's landing", &|| db.frozen_tables() == 0);
+    let (unaligned, pieces, _) = unaligned_pieces(&d);
+    assert!(
+        unaligned > 64 && !db.pieces_aligned(),
+        "premise: more than sixty-four pieces aligned to no partition: {unaligned} of {pieces}"
+    );
+    db.hold_merge_start(false);
+    let merged = db.seal_waits().merges;
+    db.flush()
+        .unwrap_or_else(|e| panic!("the flush over {unaligned} unaligned pieces: {e}"));
+    let rounds = db.seal_waits().merges - merged;
+    assert!(
+        rounds > 64,
+        "premise: the drain took more rounds than the old bound: {rounds}"
+    );
+    let (unaligned, pieces, _) = unaligned_pieces(&d);
+    assert_eq!((unaligned, pieces), (0, 0), "the flush left no piece");
+    for i in (0..KEYS).step_by(997) {
+        assert_eq!(db.count(format!("k{i:06}").as_bytes()).unwrap(), 1);
+        assert_eq!(db.count(format!("k{i:06}bb").as_bytes()).unwrap(), 1);
+    }
+    assert_eq!(db.count(b"k000000c").unwrap(), 1);
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
