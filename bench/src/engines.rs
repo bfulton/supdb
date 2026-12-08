@@ -4786,6 +4786,15 @@ impl Supdb {
                 merge_stream: cipher_merge_stream,
             },
         );
+        // PROBE: `SUPDB_PROBE_FROZEN_BYTES` sets the frozen tables' bytes,
+        // and with them the seal's top, so a store in core takes the seal
+        // a bound would give it at a larger rung; never set for a row.
+        if let Some(b) = std::env::var("SUPDB_PROBE_FROZEN_BYTES")
+            .ok()
+            .and_then(|v| v.parse().ok())
+        {
+            opts.frozen_bytes = b;
+        }
         let db = if REOPEN.with(|r| r.get()) {
             supdb::Db::open(path, opts)
         } else {
