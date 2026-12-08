@@ -32,7 +32,7 @@
 //! host's number would reach taken modulo 2^32.
 
 use crate::blob::{Blob, SparseBlob};
-use crate::bytes::{short, Bytes, SliceBytes};
+use crate::bytes::{short, Bytes, VecBytes};
 use std::cell::RefCell;
 use std::io::Result;
 
@@ -127,7 +127,7 @@ impl Bytes for HostBytes {
 }
 
 enum AnyBlob {
-    Mem(Blob<MemBytes>),
+    Mem(Blob<VecBytes>),
     Host(Blob<HostBytes>),
     /// A reader that holds the index header and fence only and reads the
     /// dictionary by range. Point reads are not on it, on purpose.
@@ -216,28 +216,14 @@ fn put(state_blob: AnyBlob) -> u32 {
 /// same pointer and length.
 #[no_mangle]
 pub extern "C" fn supdb_alloc(len: u32) -> *mut u8 {
-    match mem_layout(len) {
-        Some(l) => {
-            // SAFETY: a layout of non-zero size.
-            let p = unsafe { std::alloc::alloc_zeroed(l) };
-            if p.is_null() {
-                std::alloc::handle_alloc_error(l);
-            }
-            p
-        }
-        None => std::ptr::NonNull::<u64>::dangling().as_ptr() as *mut u8,
-    }
-}
-
-/// The one layout `supdb_alloc` gives out, `supdb_free` and `MemBytes`
-/// give back: `len` bytes aligned as an opened object's sections are read
-/// in place (8), so that an object the host copies in opens without a copy
-/// of its own. `None` for no bytes, which allocate nothing.
-fn mem_layout(len: u32) -> Option<std::alloc::Layout> {
-    if len == 0 {
-        return None;
-    }
-    std::alloc::Layout::from_size_align(len as usize, 8).ok()
+    // `vec![0u8; n]` allocates exactly `n`, where `with_capacity` may
+    // allocate more. `supdb_free` and `supdb_open_mem` both reconstruct the
+    // `Vec` with capacity `len`, and handing the allocator back a capacity it
+    // did not give out is undefined behaviour rather than a leak.
+    let mut v = vec![0u8; len as usize];
+    let p = v.as_mut_ptr();
+    std::mem::forget(v);
+    p
 }
 
 /// Release memory from `supdb_alloc`.
@@ -246,49 +232,9 @@ fn mem_layout(len: u32) -> Option<std::alloc::Layout> {
 /// `ptr` and `len` must be exactly what `supdb_alloc` returned and was given.
 #[no_mangle]
 pub unsafe extern "C" fn supdb_free(ptr: *mut u8, len: u32) {
-    if let (false, Some(l)) = (ptr.is_null(), mem_layout(len)) {
-        // SAFETY: the pointer and length this function's `# Safety` asks
-        // for, given out under this layout.
-        unsafe { std::alloc::dealloc(ptr, l) };
-    }
-}
-
-/// An object in this module's memory from `supdb_alloc`, owned: lent in
-/// place, and given back under the layout it was allocated with.
-struct MemBytes {
-    ptr: *mut u8,
-    len: u32,
-}
-
-impl MemBytes {
-    fn bytes(&self) -> &[u8] {
-        // SAFETY: `len` initialised bytes from `supdb_alloc` (zeroed there,
-        // written by the host since), owned by this value; a dangling,
-        // aligned pointer where `len` is zero.
-        unsafe { std::slice::from_raw_parts(self.ptr, self.len as usize) }
-    }
-}
-
-impl Drop for MemBytes {
-    fn drop(&mut self) {
-        // SAFETY: the pointer and length `supdb_alloc` gave out.
-        unsafe { supdb_free(self.ptr, self.len) };
-    }
-}
-
-impl Bytes for MemBytes {
-    fn len(&self) -> u64 {
-        u64::from(self.len)
-    }
-    fn read_at(&self, off: u64, dst: &mut [u8]) -> Result<()> {
-        SliceBytes(self.bytes()).read_at(off, dst)
-    }
-    fn slice_at(&self, off: u64, len: usize) -> Option<&[u8]> {
-        let end = off.checked_add(len as u64)?;
-        if end > self.len() {
-            return None;
-        }
-        self.bytes().get(off as usize..end as usize)
+    if !ptr.is_null() {
+        // SAFETY: the pointer and length this function's `# Safety` asks for.
+        drop(unsafe { Vec::from_raw_parts(ptr, 0, len as usize) });
     }
 }
 
@@ -381,9 +327,9 @@ pub unsafe extern "C" fn supdb_open_plan(ptr: *const u8, len: u32, object_len: f
 /// `ptr` must point at `len` initialised bytes from `supdb_alloc`.
 #[no_mangle]
 pub unsafe extern "C" fn supdb_open_mem(ptr: *mut u8, len: u32) -> u32 {
-    // The bytes are this value's from here, freed with it on either arm.
-    let v = MemBytes { ptr, len };
-    match Blob::open(v) {
+    // SAFETY: the pointer and length this function's `# Safety` asks for.
+    let v = unsafe { Vec::from_raw_parts(ptr, len as usize, len as usize) };
+    match Blob::open(VecBytes(v)) {
         Ok(b) => put(AnyBlob::Mem(b)),
         Err(e) => fail(e.to_string(), u32::MAX),
     }
