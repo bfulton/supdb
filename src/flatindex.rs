@@ -933,6 +933,15 @@ impl StoreChecks {
         self.hashed.load(std::sync::atomic::Ordering::Relaxed)
     }
 
+    /// A failure of a key section met outside the pieces' checks, in its
+    /// finder's words: a merge's verify of an input the store's open left
+    /// unchecked. Kept as a piece's failure is, the first one standing.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn keep(&self, why: String) {
+        let _ = self.first.set(why);
+    }
+
     #[cold]
     #[inline(never)]
     fn record(&self, seg: &str, piece: usize) {

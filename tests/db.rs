@@ -24927,3 +24927,74 @@ fn damage_the_opens_walk_meets_is_answered_as_a_reads() {
     );
     let _ = std::fs::remove_dir_all(&d);
 }
+
+/// Checked never (`KeyCheck::Never`), a merge that takes a piece whose key
+/// a byte changed refuses it as its own open verifies it, and the refusal
+/// is kept: the flush that asked for the merge answers it, by the input's
+/// name and the checksum's words, and so do the settle after it and every
+/// flush after that, from the refusal kept and not from a merge tried
+/// again, since one tried again over the byte put back would be made.
+/// Commits go on, and the records stay where they were, readable.
+#[test]
+fn a_merges_refusal_under_never_is_kept_and_answered_by_the_settle() {
+    let (d, o) = lone_piece_store("never-merge-refused", true);
+    let mut db = Db::open(
+        &d,
+        Options {
+            key_check: supdb::KeyCheck::Never,
+            publish_in_background: false,
+            ..o
+        },
+    )
+    .unwrap();
+    for k in (0..3000u32).step_by(3) {
+        db.append(format!("key-{k:05}").as_bytes(), b"again");
+    }
+    db.commit().unwrap();
+    db.seal().unwrap();
+    let piece = common::store_names(&d)
+        .into_iter()
+        .find(|n| {
+            n.ends_with(".sup")
+                && std::fs::read(d.join(n))
+                    .unwrap()
+                    .windows(9)
+                    .any(|w| w == b"key-11501")
+        })
+        .expect("premise: the damaged piece");
+    let words = |what: &str, r: std::io::Result<()>| {
+        let e = r.expect_err(what).to_string();
+        assert!(
+            e.contains(&format!("compact input {piece}"))
+                && e.contains("key index checksum mismatch"),
+            "{what}: the input named and the checksum's words: {e}"
+        );
+    };
+    words("the flush whose merge is refused", db.flush());
+    // The byte put back: a merge tried again would read a sound input.
+    {
+        let path = d.join(&piece);
+        let bytes = std::fs::read(&path).unwrap();
+        let at = bytes
+            .windows(9)
+            .position(|w| w == b"key-11501")
+            .expect("the changed key");
+        use std::io::{Seek, Write};
+        let mut f = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+        f.seek(std::io::SeekFrom::Start(at as u64 + 4)).unwrap();
+        f.write_all(b"0").unwrap();
+    }
+    words("the settle after it", db.settle());
+    db.append(b"key-99999", b"after");
+    db.commit().expect("commits go on");
+    words("a flush after it", db.flush());
+    words("the settle after that", db.settle());
+    assert_eq!(
+        read_vec(&db, b"key-00003"),
+        vec![b"value-00003".to_vec(), b"again".to_vec()]
+    );
+    assert_eq!(read_vec(&db, b"key-00004"), vec![b"value-00004".to_vec()]);
+    assert_eq!(read_vec(&db, b"key-99999"), vec![b"after".to_vec()]);
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}

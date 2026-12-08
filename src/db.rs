@@ -1476,8 +1476,11 @@ pub enum Encryption {
 /// next takes the segment, that merge is not made, and nothing unverified
 /// is written again under a new checksum. A `flush` whose merge is so
 /// refused answers the refusal (`ErrorKind::InvalidData`, the input named),
-/// and so does every flush after it that asks for the merge: the records
-/// it would have merged stay where they were, readable, and commits go on. So does a form file's build, of
+/// and the refusal is kept, the store's damage: every flush after it that
+/// asks for a merge of the input answers it without reading the input
+/// again, and so does every `Db::settle`, until the store is opened again.
+/// The records it would have merged stay where they were, readable, and
+/// commits go on. So does a form file's build, of
 /// the pieces nothing has verified: every piece under `Never`, the pieces
 /// left to the reads under `AtFirstRead`, through the segment's own checks,
 /// and none where the open verified them; a piece that fails is the
@@ -24633,6 +24636,42 @@ fn compact_run<R: MergeRest>(plan: MergePlan, rest: R) -> Result<MergeOut> {
     Ok(out)
 }
 
+/// A merge's input refused by its own open as damaged (`ErrorKind::
+/// InvalidData`): its name and the refusal's words, carried in the merge's
+/// error so that its landing keeps the damage for the store
+/// (`Maint::join_merge`) and no merge reads the input again.
+#[derive(Debug)]
+struct InputDamage {
+    name: String,
+    why: String,
+}
+
+impl InputDamage {
+    #[cold]
+    fn error(name: &str, why: String) -> std::io::Error {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            InputDamage {
+                name: name.to_string(),
+                why,
+            },
+        )
+    }
+
+    /// The damage `e` carries, if it is a merge input's.
+    fn of(e: &std::io::Error) -> Option<&InputDamage> {
+        e.get_ref()?.downcast_ref::<InputDamage>()
+    }
+}
+
+impl std::fmt::Display for InputDamage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.why)
+    }
+}
+
+impl std::error::Error for InputDamage {}
+
 /// A merge's inputs, each mapped by name for the merge's own walk and its
 /// key section verified against its checksum row as it opens, which reads
 /// the whole section. Each open's verification asks the kernel
@@ -24664,7 +24703,14 @@ fn merge_open_inputs<R: MergeRest>(
                 ..Default::default()
             },
         )
-        .map_err(|e| err(&format!("{what} input {}: {e}", vault::shown(dir, name))))?;
+        .map_err(|e| {
+            let why = format!("{what} input {}: {e}", vault::shown(dir, name));
+            if e.kind() == std::io::ErrorKind::InvalidData {
+                InputDamage::error(name, why)
+            } else {
+                err(&why)
+            }
+        })?;
         if let Some(c) = counts {
             let (asks, bytes) = b.open_ahead();
             c.merge_ahead_asks.fetch_add(asks, AtomicOrdering::Relaxed);
@@ -61122,6 +61168,11 @@ struct Maint {
     /// names its outputs instead, which is what makes the swap atomic
     /// across a crash.
     compacting: Vec<Merging>,
+    /// The inputs a merge's own open refused as damaged, with the
+    /// refusal's words (`InputDamage`): the failure is kept, the store's
+    /// damage (`StoreChecks::keep`), and a merge planned over one of them
+    /// answers it without reading the input again (`start_compact`).
+    refused: Vec<(String, String)>,
     /// The seals in flight, landed in the order they were handed: a seal's
     /// WAL is retired only after its own manifest, and the manifest's
     /// covered sequence is a maximum, so a later seal landed first would
@@ -62166,6 +62217,7 @@ impl Maint {
             retiring_tmps: Vec::new(),
             spares: Vec::new(),
             compacting: Vec::new(),
+            refused: Vec::new(),
             sealing: std::collections::VecDeque::new(),
             seals_stopped: false,
             collecting: false,
@@ -69707,6 +69759,12 @@ impl Maint {
         if inputs.is_empty() {
             return Ok(());
         }
+        // A merge over an input a merge's open refused answers that
+        // refusal, kept, and reads nothing: a failure is kept, never tried
+        // again.
+        if let Some((_, why)) = self.refused.iter().find(|(n, _)| inputs.contains(n)) {
+            return Err(err(why));
+        }
         // Beside merges in flight, a merge over ranges they hold, or over
         // a piece one of them takes, waits: its partitions are their
         // inputs, which their landings retire, and a piece over both is
@@ -69924,13 +69982,20 @@ impl Maint {
             self.flush_merge = false;
         }
         let t = std::time::Instant::now();
+        let joined = self
+            .r
+            .unlent(|| handle.join())
+            .map_err(|_| err("compaction thread panicked"))?;
+        if let Err(e) = &joined {
+            if let Some(d) = InputDamage::of(e) {
+                self.shared.store_checks.keep(d.why.clone());
+                self.refused.push((d.name.clone(), d.why.clone()));
+            }
+        }
         let MergeOut {
             names: outputs,
             kept_keys,
-        } = self
-            .r
-            .unlent(|| handle.join())
-            .map_err(|_| err("compaction thread panicked"))??;
+        } = joined?;
         if self.merge_trace {
             let bytes: u64 = outputs
                 .iter()
