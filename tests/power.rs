@@ -2207,19 +2207,52 @@ fn spilling(o: Options) -> Options {
     }
 }
 
-/// The process's limit of open descriptors raised to the most it may be:
-/// a crashed store's descriptors are forgotten open (`Db::crash`), and a
-/// matrix of kills at every step holds thousands -- seven thousand for
-/// the twelve shapes below at eight commits a life, counted in
-/// `/proc/self/fd`.
-fn room_for_the_crashed() {
-    // SAFETY: the two calls read and write a struct of this frame.
-    unsafe {
-        let mut lim: libc::rlimit = std::mem::zeroed();
-        assert_eq!(libc::getrlimit(libc::RLIMIT_NOFILE, &mut lim), 0);
-        lim.rlim_cur = lim.rlim_max;
-        assert_eq!(libc::setrlimit(libc::RLIMIT_NOFILE, &lim), 0);
+/// The shapes of `test`, each in a process of its own: this binary run
+/// again for that one test with the shape's name in the environment, where
+/// the test runs `one` of it and nothing else. A crashed store's
+/// descriptors are forgotten open (`Db::crash`), and a matrix of kills at
+/// every step holds a thousand of them a shape: twelve shapes in this
+/// process, beside the binary's other kills, stood at 19,884 of the 20,000
+/// a process is given here, counted in `/proc/<pid>/fd`, and a test beside
+/// them met "Too many open files".
+fn each_in_a_process_of_its_own(test: &str, shapes: &[String], one: impl Fn(&str)) {
+    const SHAPE: &str = "SUPDB_POWER_SHAPE";
+    if let Ok(shape) = std::env::var(SHAPE) {
+        assert!(shapes.contains(&shape), "{test}: no shape {shape}");
+        return one(&shape);
     }
+    for shape in shapes {
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([test, "--exact", "--nocapture", "--test-threads=1"])
+            .env(SHAPE, shape)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{test}, {shape}:\n{}\n{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        // The premise: the process ran the test, and that shape of it.
+        let said = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            said.contains("1 passed") && said.contains(&format!("shape {shape} held")),
+            "{test}, {shape}: the process ran something else:\n{said}"
+        );
+    }
+}
+
+/// The shapes of a store written under a policy that promises a commit at
+/// a sync, each reopened under that policy and under `Always`.
+fn kill_shapes(of: &[(&str, Options)]) -> Vec<(String, Options, bool)> {
+    of.iter()
+        .flat_map(|(name, opts)| {
+            [false, true].map(|always| {
+                let name = format!("{name}{}", if always { "-always" } else { "" });
+                (name, opts.clone(), always)
+            })
+        })
+        .collect()
 }
 
 /// What an open replayed is promised as the policy promises a commit. The
@@ -2235,30 +2268,34 @@ fn room_for_the_crashed() {
 /// reopened under the same policy and under `Always`.
 #[test]
 fn a_reopen_past_a_kill_with_no_run_to_take_holds_what_its_policy_promised() {
-    room_for_the_crashed();
-    for (name, opts) in [
+    let shapes = kill_shapes(&[
         ("kill-log-every", no_runs(every(u32::MAX))),
         ("kill-log-held", no_runs(spilling(held()))),
         ("kill-log-one", one(no_runs(every(u32::MAX)))),
         ("kill-cipher-every", cipher(every(u32::MAX))),
         ("kill-cipher-held", cipher(spilling(held()))),
         ("kill-cipher-one", one(cipher(every(u32::MAX)))),
-    ] {
-        for always in [false, true] {
-            let name = format!("{name}{}", if always { "-always" } else { "" });
+    ]);
+    let names: Vec<String> = shapes.iter().map(|s| s.0.clone()).collect();
+    each_in_a_process_of_its_own(
+        "a_reopen_past_a_kill_with_no_run_to_take_holds_what_its_policy_promised",
+        &names,
+        |shape| {
+            let (name, opts, always) = shapes.iter().find(|s| s.0 == shape).unwrap().clone();
             REOPEN_AS.with(|r| {
                 *r.borrow_mut() = always.then(|| Options {
                     sync: SyncPolicy::Always,
                     ..opts.clone()
                 })
             });
-            let fails = every_step_past_a_kill(&name, opts.clone(), 8, None);
+            let fails = every_step_past_a_kill(&name, opts, 12, None);
             REOPEN_AS.with(|r| *r.borrow_mut() = None);
             assert!(fails.is_empty(), "{}", fails.join("\n"));
             let replayed = REPLAYED.with(|r| r.get());
             assert!(replayed > 0, "{name}: premise: the reopen replayed commits");
-        }
-    }
+            println!("shape {name} held");
+        },
+    );
 }
 
 /// The controls, each at the place the policy puts the sync: under
@@ -2267,13 +2304,16 @@ fn a_reopen_past_a_kill_with_no_run_to_take_holds_what_its_policy_promised() {
 /// what was promised at a cut, in the clear and under a cipher.
 #[test]
 fn a_reopen_past_a_kill_without_the_logs_sync_where_its_policy_puts_it_fails_the_cut() {
-    room_for_the_crashed();
-    for (name, opts) in [
+    let shapes = kill_shapes(&[
         ("kill-log-nosync", no_runs(every(u32::MAX))),
         ("kill-cipher-nosync", cipher(every(u32::MAX))),
-    ] {
-        for always in [false, true] {
-            let name = format!("{name}{}", if always { "-always" } else { "" });
+    ]);
+    let names: Vec<String> = shapes.iter().map(|s| s.0.clone()).collect();
+    each_in_a_process_of_its_own(
+        "a_reopen_past_a_kill_without_the_logs_sync_where_its_policy_puts_it_fails_the_cut",
+        &names,
+        |shape| {
+            let (name, opts, always) = shapes.iter().find(|s| s.0 == shape).unwrap().clone();
             REOPEN_AS.with(|r| {
                 *r.borrow_mut() = always.then(|| Options {
                     sync: SyncPolicy::Always,
@@ -2281,15 +2321,16 @@ fn a_reopen_past_a_kill_without_the_logs_sync_where_its_policy_puts_it_fails_the
                 })
             });
             SKIP_AFTER.with(|a| a.set(!always));
-            let fails = every_step_past_a_kill(&name, opts.clone(), 8, Some(a_log_sync));
+            let fails = every_step_past_a_kill(&name, opts, 12, Some(a_log_sync));
             REOPEN_AS.with(|r| *r.borrow_mut() = None);
             SKIP_AFTER.with(|a| a.set(false));
             assert!(
                 !fails.is_empty(),
                 "{name}: the log's sync taken out lost nothing"
             );
-        }
-    }
+            println!("shape {name} held");
+        },
+    );
 }
 
 /// The syncs of the log's files and of the directory in `trail` that
