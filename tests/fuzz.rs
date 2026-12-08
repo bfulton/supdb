@@ -3745,8 +3745,18 @@ fn run_seed_inner(seed: u64, want_cache: bool, verbose: bool) -> Result<Stats, S
                     // in one (below), and otherwise half of the reopens are a
                     // crash, under every policy: what a cut loses is what no
                     // returned call promised.
+                    // In a seed that holds its log, a drawn drop waits for a
+                    // reopen that finds commits held, closing cleanly till
+                    // then (a close arms nothing): a drop over nothing held
+                    // tests nothing of writing them out.
+                    let held_now = z.wal_held().held > 0 || r.wal_held().held > 0;
+                    let drop_ready = power_drop_drawn()
+                        && (!matches!(cfg.sync, SyncPolicy::Explicit) || held_now);
+                    let drop_waits = exact && power_drop_drawn() && !drop_ready;
                     let clean = if power {
-                        !(power_taken() || (exact && power_drop_drawn()) || power_chance(50))
+                        !(power_taken()
+                            || (exact && drop_ready)
+                            || (!drop_waits && power_chance(50)))
                     } else {
                         clean
                     };
@@ -3757,7 +3767,7 @@ fn run_seed_inner(seed: u64, want_cache: bool, verbose: bool) -> Result<Stats, S
                     // commits) is held there. Elsewhere a cut answers what
                     // the device keeps, taken at the reopen where none was
                     // armed.
-                    let dropped = power && !clean && exact && power_drop_drawn();
+                    let dropped = power && !clean && exact && drop_ready;
                     assert!(
                         !dropped || !power_taken(),
                         "premise: a segment drawn to drop took no cut"
