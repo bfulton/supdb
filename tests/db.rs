@@ -24026,8 +24026,8 @@ fn a_read_in_flight_across_a_quiet_sweep_is_looked_past_at_the_floor() {
         "premise: a state the read holds"
     );
     let a = idle(&h);
-    wait_for("quiet sweeps that found the read", || {
-        idle(&h).quiet_sweeps >= a.quiet_sweeps + 2
+    wait_for("the loop's looks again at the floor past the read", || {
+        idle(&h).floor_looks >= a.floor_looks + 2
     });
     let b = idle(&h);
     assert_eq!(

@@ -25217,6 +25217,10 @@ pub struct IdleWakes {
     /// Its looks a test's hold stopped on the way to a sleep
     /// (`Db::hold_idle_sleep`).
     pub held: u64,
+    /// Its looks again at the floor in place of a sleep, a read in flight
+    /// holding what its quiet sweep left (`QuietEnd::Floor`): its own,
+    /// where `quiet_sweeps` counts the upkeep thread's as well.
+    pub floor_looks: u64,
     /// The jobs it found handed when it read its channel again past the
     /// idle flag, where it would otherwise have slept (`Maint::second_look_due`).
     pub late_jobs: u64,
@@ -25245,6 +25249,7 @@ struct IdleCounts {
     owed: AtomicU64,
     quiet_sweeps: AtomicU64,
     held: AtomicU64,
+    floor_looks: AtomicU64,
     late_jobs: AtomicU64,
 }
 
@@ -25263,6 +25268,7 @@ impl IdleCounts {
             owed: g(&self.owed),
             quiet_sweeps: g(&self.quiet_sweeps),
             held: g(&self.held),
+            floor_looks: g(&self.floor_looks),
             late_jobs: g(&self.late_jobs),
             upkeep_parks: g(&lend.parks),
             upkeep_sleeps: g(&lend.sleeps),
@@ -61764,6 +61770,12 @@ fn sweep_quiet_lists(
         return QuietEnd::Sleep;
     }
     hold();
+    // Under fenced pins (`asym`) a pin is a plain store the sweeper's
+    // barrier makes seen, and the sweeps above may have issued none (a
+    // remembered pin, or one seen below every tag, answers without it):
+    // the look issues its own, so that a read's pin it would miss is no
+    // sleep on what that read holds. Nothing without `asym`.
+    rd.sync_pins();
     if rd.read_in_flight(below, snapshot) {
         return QuietEnd::Floor;
     }
@@ -62356,6 +62368,7 @@ impl Maint {
             // length, at a poll of the floor, and only where a read held
             // something retired as the loop went quiet.
             QuietEnd::Floor => {
+                IdleCounts::add(&self.shared.idle.floor_looks);
                 self.relook();
                 self.floor_look = true;
                 return Some(MAINT_POLL);
