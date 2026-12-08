@@ -272,6 +272,16 @@ fn a_cold_stores_piece_checks_ask_for_their_pieces() {
     // The open's own read of each segment's first key through its checks
     // asked already.
     let opened = db.key_piece_asks();
+    // The reads' major faults, on this thread: a piece asked for comes in
+    // whole, where its four pages came in a fault each.
+    let faults = || {
+        // SAFETY: a plain struct the call fills.
+        let mut r: libc::rusage = unsafe { std::mem::zeroed() };
+        // SAFETY: the calling thread's usage, into `r`.
+        assert_eq!(unsafe { libc::getrusage(libc::RUSAGE_THREAD, &mut r) }, 0);
+        r.ru_majflt
+    };
+    let (before, mut reads) = (faults(), 0i64);
     for k in (0..n).step_by(997) {
         let mut got = 0usize;
         db.read_all(
@@ -280,10 +290,16 @@ fn a_cold_stores_piece_checks_ask_for_their_pieces() {
         )
         .unwrap();
         assert_eq!(got, 1, "key {k}");
+        reads += 1;
     }
+    let faulted = faults() - before;
     assert!(
         db.key_piece_asks() > opened,
         "a cold read's piece checks asked for nothing: {opened} at the open"
+    );
+    assert!(
+        faulted < reads,
+        "{reads} cold reads took {faulted} major faults: the pieces came in a page at a time"
     );
     assert_eq!(
         db.key_check_counts(),
