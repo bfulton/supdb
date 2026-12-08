@@ -5890,6 +5890,13 @@ fn load(
     let (mut tc, mut tfirst, mut tmax, mut nc) = (0f64, 0f64, 0f64, 0usize);
     let flt0 = minflt_self();
     let cpu0 = thread_cpu_us();
+    // PROBE: with `SUPDB_LOAD_CENSUS=N`, the engine's census by owner
+    // every N commits of the load (`loadcensus`), inside its timed region;
+    // never set for a row.
+    let load_census: usize = std::env::var("SUPDB_LOAD_CENSUS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0);
     phase_mark(e.name(), "load", "start");
     for i in 0..size {
         km.key_into(order(i), &mut kb);
@@ -5904,6 +5911,9 @@ fn load(
             tmax = tmax.max(d);
             tc += d;
             nc += 1;
+            if load_census > 0 && nc.is_multiple_of(load_census) {
+                census_line("loadcensus", e.name(), &nc.to_string(), &*e, false);
+            }
         }
     }
     let t0 = Instant::now();

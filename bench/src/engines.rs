@@ -6941,10 +6941,50 @@ impl Engine for Supdb {
             // reads go through its memtable and level 0, so against it the
             // drain is a residual the engine pays alone. `supdb-nodrain`
             // is the arm matched to that; both are measured.
+            // PROBE: with `SUPDB_SYNC_CENSUS` set, the census by owner and
+            // the allocator's totals before the flush, after it, after a
+            // settle and after the form files (`synccensus`); never set
+            // for a row.
+            let census = std::env::var_os("SUPDB_SYNC_CENSUS").is_some();
+            let line = |db: &supdb::Db, at: &str| {
+                if !census {
+                    return;
+                }
+                #[cfg(all(target_os = "linux", target_env = "gnu"))]
+                // SAFETY: mallinfo2 reads the allocator's own totals.
+                let mi = unsafe { libc::mallinfo2() };
+                #[cfg(all(target_os = "linux", target_env = "gnu"))]
+                let (inuse, free) = (mi.uordblks as u64 >> 20, mi.fordblks as u64 >> 20);
+                #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+                let (inuse, free) = (0u64, 0u64);
+                let fields: Vec<String> = db
+                    .memory_census()
+                    .iter()
+                    .filter(|(_, v)| *v > 0)
+                    .map(|(k, v)| {
+                        if k.ends_with("_n") {
+                            format!("{k} {v}")
+                        } else {
+                            format!("{k} {:.1}", *v as f64 / (1u64 << 20) as f64)
+                        }
+                    })
+                    .collect();
+                eprintln!(
+                    "synccensus {at} inuse_mb {inuse} free_mb {free} mapped_mb {} | {}",
+                    supdb::Db::mapped_bytes() >> 20,
+                    fields.join(" ")
+                );
+            };
+            line(db, "before");
             if self.drain {
                 db.flush().map_err(|e| e.to_string())?;
             } else {
                 db.sync().map_err(|e| e.to_string())?;
+            }
+            line(db, "flushed");
+            if census {
+                db.settle().map_err(|e| e.to_string())?;
+                line(db, "settled");
             }
             // The second form, forced: a flush is answered before the
             // segment work's later steps, and the arm would read the raw
@@ -6952,6 +6992,7 @@ impl Engine for Supdb {
             // Their build is in the load window, and so is the arm's.
             if self.zpages {
                 db.zpages_settle().map_err(|e| e.to_string())?;
+                line(db, "zsettled");
             }
         }
         Ok(())
