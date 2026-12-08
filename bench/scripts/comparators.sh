@@ -112,7 +112,8 @@ fi
 
 # The suite's two comparator arms over the quick ladder.
 cargo build --release --bin bench || exit 2
-./target/release/bench run --scale quick --out "$out" --arms rocksdb-tuned,lmdb || exit 2
+t=$(sh scripts/target.sh) || exit 2
+"$t/release/bench" run --scale quick --out "$out" --arms rocksdb-tuned,lmdb || exit 2
 
 # The tools at the quick ladder's rungs. db_bench: the tuned arm's options
 # (compression off, a 256 MB block cache with the index and filter blocks

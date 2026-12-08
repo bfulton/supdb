@@ -78,7 +78,8 @@ if [ "${1:-}" = "--red" ]; then
   cargo build --release --bin bench >/dev/null 2>&1 || { echo "pair-gate red: the head would not build" >&2; exit 2; }
   CARGO_TARGET_DIR="$here/target-liar" cargo build --release --bin bench --features liar >/dev/null 2>&1 \
     || { echo "pair-gate red: the liar would not build" >&2; exit 2; }
-  head="$here/target/release/bench"
+  t=$(sh "$here/scripts/target.sh" "$here") || exit 2
+  head="$t/release/bench"
   liar="$here/target-liar/release/bench"
   ab=${PAIR_RED_AB:---arms supdb,lmdb --passes read --reps 1}
   PAIR_AB="$ab" PAIR_SIZES=100000 PAIR_OUT="${PAIR_OUT:-pair-gate}/red-liar" \
@@ -114,7 +115,8 @@ headbin=${PAIR_HEAD_BIN:-}
 basebin=${PAIR_BASE_BIN:-}
 if [ -z "$headbin" ]; then
   cargo build --release --bin bench || exit 2
-  headbin="$here/target/release/bench"
+  t=$(sh "$here/scripts/target.sh" "$here") || exit 2
+  headbin="$t/release/bench"
 fi
 if [ -z "$basebin" ]; then
   basebin=$(build_base "$base") || exit 2

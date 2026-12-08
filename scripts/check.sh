@@ -449,7 +449,8 @@ for g in $groups; do
         exit 2
       }
       (cd bench && cargo build --release --bin bench) || exit 1
-      m=$(./bench/target/release/bench machine) || {
+      t=$(sh bench/scripts/target.sh bench) || exit 2
+      m=$("$t/release/bench" machine) || {
         printf '%s\n' "$m"
         exit 1
       }

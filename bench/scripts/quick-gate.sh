@@ -393,7 +393,8 @@ case "${1:-}" in
     # Without their debug information, which nothing here reads: the
     # binaries travel between the jobs of CI, at a few hundred megabytes
     # each with it.
-    objcopy --strip-debug target/release/bench "$out/bin/head" || exit 2
+    t=$(sh scripts/target.sh) || exit 2
+    objcopy --strip-debug "$t/release/bench" "$out/bin/head" || exit 2
     objcopy --strip-debug target-liar/release/bench "$out/bin/liar" || exit 2
     objcopy --strip-debug "$base" "$out/bin/base" || exit 2
     # Whether the base can give its plan, read from its source and never
