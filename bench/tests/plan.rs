@@ -94,7 +94,12 @@ fn the_plan_is_refused_where_the_run_is() {
         if args.contains(&"faster") && !engines::ARMS.contains(&"faster") {
             continue;
         }
-        assert_eq!(out.status.code(), Some(2), "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
         assert!(out.stdout.is_empty(), "{args:?} printed a plan");
     }
 }
@@ -104,9 +109,19 @@ fn the_plan_is_refused_where_the_run_is() {
 /// that cannot take the records.
 #[test]
 fn a_runs_rows_are_its_plan() {
-    let opts = ["--top", "10000", "--bottom", "10000", "--value-size", "1024"];
+    let opts = [
+        "--top",
+        "10000",
+        "--bottom",
+        "10000",
+        "--value-size",
+        "1024",
+    ];
     let (arms, rungs) = plan(&opts);
-    assert!(arms.iter().all(|a| engines::takes_record(a, 16, 1024)), "{arms:?}");
+    assert!(
+        arms.iter().all(|a| engines::takes_record(a, 16, 1024)),
+        "{arms:?}"
+    );
     let dir = std::env::temp_dir().join(format!("supdb-next-plan-run-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let tmp = dir.join("tmp");
@@ -118,7 +133,11 @@ fn a_runs_rows_are_its_plan() {
         .env("TMPDIR", &tmp)
         .output()
         .unwrap();
-    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     let rows: Vec<_> = std::fs::read_dir(dir.join("runs/quick"))
         .unwrap()
         .map(|e| e.unwrap().path())

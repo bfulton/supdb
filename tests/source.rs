@@ -5767,7 +5767,8 @@ fn ci_jobs_check(name: &str, yaml: &str) -> Vec<String> {
         match jobs.get("quick") {
             None => errs.push(format!("{name}: no `quick` job, the quick gate's verdict")),
             Some(q) => {
-                if q.phases != ["read"] || !q.runs.iter().any(|r| r == "sh scripts/check.sh quick") {
+                if q.phases != ["read"] || !q.runs.iter().any(|r| r == "sh scripts/check.sh quick")
+                {
                     errs.push(format!(
                         "{name}: the `quick` job runs {:?} under QUICK_PHASE {:?}, not the group's read",
                         q.runs, q.phases
@@ -5804,7 +5805,11 @@ fn ci_jobs_have_limits_and_the_quick_gates_shape() {
     let end = rest
         .match_indices("\n  ")
         .map(|(i, _)| i)
-        .find(|&i| rest.as_bytes().get(i + 3).is_some_and(|c| *c != b' ' && *c != b'#'))
+        .find(|&i| {
+            rest.as_bytes()
+                .get(i + 3)
+                .is_some_and(|c| *c != b' ' && *c != b'#')
+        })
         .unwrap_or(rest.len());
     let quick_job = &rest[..end + 1];
     assert!(quick_job.contains("QUICK_PHASE: read"), "{quick_job}");
