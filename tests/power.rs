@@ -2421,7 +2421,8 @@ fn an_open_syncs_what_it_replays_where_its_policy_does_and_the_first_sync_where_
 /// at every step from that sync's return on leaves a store that holds
 /// every commit before the sync. And the same with a torn batch behind the
 /// file's last commit, which the open cuts off: its sync of the file there
-/// covers the name too.
+/// covers the name too, which is all that covers it where that file is the
+/// only one the open replays.
 #[test]
 fn a_sync_after_a_reopen_covers_the_name_of_a_log_file_no_barrier_had() {
     // A log that rotates by its size into a file made then, not one the
@@ -2436,7 +2437,11 @@ fn a_sync_after_a_reopen_covers_the_name_of_a_log_file_no_barrier_had() {
     // hold, for its envelope's name, on a thread of its own, and whether
     // that falls before the rotation or after it is the scheduler's. The
     // rotation, the mark and the sync are the same code under both.
-    for (name, torn) in [("kill-loose-name", false), ("kill-loose-name-torn", true)] {
+    for (name, torn, alone) in [
+        ("kill-loose-name", false, false),
+        ("kill-loose-name-torn", true, false),
+        ("kill-loose-name-torn-alone", true, true),
+    ] {
         let opts = rotating(no_runs(every(u32::MAX)));
         let d = dir(name);
         let s = cutfs::watch(&[&d]);
@@ -2450,18 +2455,34 @@ fn a_sync_after_a_reopen_covers_the_name_of_a_log_file_no_barrier_had() {
         // the log file it was writing.
         let first_life = |d: &Path| {
             let mut db = Db::create(d, opts.clone()).unwrap();
-            // No seal's landing syncs the directory behind the rotation.
-            db.hold_seal_durable(true);
-            let mut c = 0;
-            let mut past = 0;
-            while past < 3 {
-                assert!(c < 4000, "{name}: premise: a rotation");
+            let mut made = 0;
+            let mut commit = |db: &mut Db| {
                 for j in 0..3 {
-                    db.append(&key(c * 3 + j), &val(c * 3 + j));
+                    db.append(&key(made * 3 + j), &val(made * 3 + j));
                 }
                 db.commit().unwrap();
-                c += 1;
-                past += usize::from(logs(d).len() >= 2);
+                made += 1;
+                made
+            };
+            if alone {
+                // Everything before the rotation in segments a slot on
+                // the device names: the file the log rotates into is the
+                // one file the reopen replays.
+                for _ in 0..4 {
+                    commit(&mut db);
+                }
+                db.flush().unwrap();
+                db.settle().unwrap();
+            }
+            // No seal's landing syncs the directory behind the rotation.
+            db.hold_seal_durable(true);
+            let start = logs(d).pop().unwrap();
+            let mut past = 0;
+            let mut c = 0;
+            while past < 3 {
+                c = commit(&mut db);
+                assert!(c < 4000, "{name}: premise: a rotation");
+                past += usize::from(logs(d).pop().unwrap() != start);
             }
             let live = logs(d).pop().unwrap();
             db.crash();
@@ -2505,7 +2526,7 @@ fn a_sync_after_a_reopen_covers_the_name_of_a_log_file_no_barrier_had() {
         // The premise: the kill's own cut loses the newest log's name.
         let (made, live) = first_life(&d);
         assert!(
-            logs(&d).len() >= 2,
+            live != "wal-00000000",
             "{name}: premise: a rotation: {:?}",
             names(&d)
         );
