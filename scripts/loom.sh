@@ -49,6 +49,16 @@
 # before the unpin, a fence under the mapping and on x86-64. The pair is
 # held on the processors by db::quiet_litmus, whose release case the
 # test group's native ARM legs run, where neither fence is there.
+# A third survives the grown table's model and is no red input either:
+# `Grown::grew`'s read weakened to an acquire. The chunk's publish is a
+# sequentially consistent store and the walk reads `grew` after its bump's
+# read-modify-write, and under the mapping below each of those is followed
+# by a sequentially consistent fence, so the acquire reads the chunk
+# whatever its own ordering; on x86-64 a load is the same instruction, and
+# on ARMv8 an acquire load is not moved before an earlier release (RCsc).
+# The language model needs the read sequentially consistent, and it stays
+# so; the walk past the array taken away is the mutant that holds the
+# model (`walk`).
 # The copies stand under target/loom-red, so cargo reads the configuration
 # the tree's builds read, and are removed at the end.
 #
@@ -83,6 +93,7 @@ db::loom_models::a_retirement_beside_a_thread_going_quiet_leaves_nothing_behind
 db::loom_models::a_handles_read_ending_beside_a_quiet_sweep_leaves_nothing_behind
 db::loom_models::a_snapshots_release_beside_a_quiet_sweep_leaves_nothing_behind
 db::loom_models::a_retirement_no_leave_sweeps_beside_a_quiet_sweep_leaves_nothing_behind
+db::loom_models::a_pin_in_a_chunk_made_beside_a_sweep_holds_what_it_read
 "
 
 # run DIR TARGET LOG [FILTER...]: the models of DIR, the log to LOG; the
@@ -230,6 +241,15 @@ red release src/db.rs db::loom_models::a_snapshots_release_beside_a_quiet_sweep_
 =>
     rd.unpin_snapshot(s);
     let _ = lists;
+EOF
+
+red walk src/db.rs db::loom_models::a_pin_in_a_chunk_made_beside_a_sweep_holds_what_it_read \
+  "Causality violation" <<'EOF'
+        if self.slots.grew() {
+            let past = self.walk_past();
+=>
+        if !self.slots.grew() && self.slots.grew() {
+            let past = self.walk_past();
 EOF
 
 red relook src/db.rs db::loom_models::a_handles_read_ending_beside_a_quiet_sweep_leaves_nothing_behind \

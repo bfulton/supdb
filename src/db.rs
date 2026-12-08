@@ -17261,7 +17261,9 @@ struct Grown<T> {
     /// was compiled another way, 130 instructions more a walk
     /// (`scripts/cost.sh`, the load's `MemTable::recycle_stream`).
     fixed: Box<[T]>,
-    more: [AtomicPtr<T>; GROWN_CHUNKS],
+    /// The crate's atomics (`crate::sync`): `std`'s, and loom's under the
+    /// model checker, which sees a chunk's publish and a walk's `grew`.
+    more: [crate::sync::AtomicPtr<T>; GROWN_CHUNKS],
     /// Held by whoever makes a chunk, so that two do not make one each.
     grow: std::sync::Mutex<()>,
     make: fn() -> T,
@@ -17295,10 +17297,19 @@ mod grown_tests {
 }
 
 /// The chunk an index past the first array lies in, and its place there:
-/// chunk `k` starts `READER_SLOTS * (2^k - 1)` past the array.
-#[inline(always)]
+/// chunk `k` starts `READER_SLOTS * (2^k - 1)` past the array. The
+/// reader table's; its paths take the first array's length from the array
+/// (`grown_at_past`).
+#[cfg(test)]
 fn grown_at(i: usize) -> (usize, usize) {
-    let j = i - TABLE_FIXED;
+    grown_at_past(TABLE_FIXED, i)
+}
+
+/// `grown_at` for a table whose first array holds `first`: the reader
+/// table's `TABLE_FIXED`, or a model's few (`Readers::with_slots`).
+#[inline(always)]
+fn grown_at_past(first: usize, i: usize) -> (usize, usize) {
+    let j = i - first;
     let q = j / READER_SLOTS + 1;
     let k = (usize::BITS - 1 - q.leading_zeros()) as usize;
     (k, j - READER_SLOTS * ((1 << k) - 1))
@@ -17316,7 +17327,7 @@ impl<T> Grown<T> {
         let fixed: Box<[T]> = (0..first).map(|_| make()).collect();
         Grown {
             fixed,
-            more: std::array::from_fn(|_| AtomicPtr::new(std::ptr::null_mut())),
+            more: std::array::from_fn(|_| crate::sync::AtomicPtr::new(std::ptr::null_mut())),
             grow: std::sync::Mutex::new(()),
             make,
         }
@@ -17355,8 +17366,8 @@ impl<T> Grown<T> {
     /// chunk not made, and a slot handed out past a chunk this table was
     /// never asked to reach would be past the walk's end.
     fn reach(&self, i: usize) {
-        if i >= TABLE_FIXED {
-            for k in 0..=grown_at(i).0 {
+        if i >= self.fixed.len() {
+            for k in 0..=grown_at_past(self.fixed.len(), i).0 {
                 self.chunk_made(k);
             }
         }
@@ -17380,7 +17391,7 @@ impl<T> Grown<T> {
     #[cold]
     #[inline(never)]
     fn get_past(&self, i: usize) -> Option<&T> {
-        let (k, at) = grown_at(i);
+        let (k, at) = grown_at_past(self.fixed.len(), i);
         if k >= GROWN_CHUNKS {
             return None;
         }
@@ -17743,7 +17754,7 @@ impl Readers {
     #[inline(never)]
     fn walk_past(&self) -> (u64, usize) {
         let mut low = (u64::MAX, usize::MAX);
-        for (i, s) in self.slots.iter().enumerate().skip(TABLE_FIXED) {
+        for (i, s) in self.slots.iter().enumerate().skip(self.slots.first().len()) {
             let v = s.epoch.load(AtomicOrdering::SeqCst);
             if v != 0 && v < low.0 {
                 low = (v, i);
@@ -17765,7 +17776,7 @@ impl Readers {
     /// is published, so a sweep that misses the chunk misses no pin.
     #[cold]
     fn claim_past(&self) -> Option<usize> {
-        let mut base = TABLE_FIXED;
+        let mut base = self.slots.first().len();
         for k in 0..GROWN_CHUNKS {
             let c = self.slots.chunk_made(k);
             if let Some(at) = c.iter().position(|s| {

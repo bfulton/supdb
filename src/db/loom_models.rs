@@ -199,7 +199,9 @@ impl World {
     fn quiet(&self) {
         loop {
             let lists: [&dyn QuietList; 2] = [&*self.retired, &*self.forms];
-            let snapshot = |i: usize| self.snapshots[i].load(SeqCst);
+            // A slot past the model's flags, in a chunk the table made, is
+            // no snapshot's.
+            let snapshot = |i: usize| self.snapshots.get(i).is_some_and(|f| f.load(SeqCst));
             match sweep_quiet_lists(&self.readers, &lists, snapshot, || {}) {
                 QuietEnd::Nothing | QuietEnd::Sleep => return,
                 QuietEnd::Floor => crate::sync::spin_loop(),
@@ -375,6 +377,30 @@ fn a_retirement_no_leave_sweeps_beside_a_quiet_sweep_leaves_nothing_behind() {
         let r = w.clone();
         let reader = loom::thread::spawn(move || r.handle_read(rs));
         w.publish_form(ws);
+        w.quiet();
+        reader.join().unwrap();
+        w.settled(1);
+    });
+}
+
+/// A reader table grown past its first array: a reader claims a slot in
+/// a chunk the table makes for it (`Readers::claim_past`), the chunk
+/// published before the slot is claimed (`Grown::chunk_made`), and pins
+/// and reads, while a publisher retires the state and sweeps, its walk
+/// asking whether the table grew (`Grown::grew`) and walking the chunk
+/// where it did. The reader's pin holds the state whichever way the two
+/// cross. A model's first array of one slot, which the publisher takes.
+#[test]
+fn a_pin_in_a_chunk_made_beside_a_sweep_holds_what_it_read() {
+    model(2, || {
+        let w = World::new(1);
+        let ws = w.claim();
+        let r = w.clone();
+        let reader = loom::thread::spawn(move || {
+            let slot = r.readers.claim_past().expect("a slot of the first chunk");
+            r.read_once(slot);
+        });
+        w.publish(ws);
         w.quiet();
         reader.join().unwrap();
         w.settled(1);
