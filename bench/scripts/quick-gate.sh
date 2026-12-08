@@ -41,8 +41,14 @@ common="--scale quick --reps 1"
 plan() {
   b=$1
   shift
+  # Its --out a directory of its own: a binary that took the flag for
+  # nothing would measure a row, and write it nowhere the series reads.
   # shellcheck disable=SC2086
-  "$b" run $common --print-plan "$@" > "$out/plan.txt" || return 2
+  "$b" run $common --print-plan --out "$out/plan-out" "$@" > "$out/plan.txt" || return 2
+  grep -q '^arms ' "$out/plan.txt" || {
+    echo "quick-gate: $b printed no plan (built before \`bench run --print-plan\`?)" >&2
+    return 2
+  }
   arms=$(sed -n 's/^arms //p' "$out/plan.txt" | tr ',' ' ')
   rungs=$(sed -n 's/^rungs //p' "$out/plan.txt" | tr ',' ' ')
   for a in $arms; do
@@ -102,6 +108,8 @@ case $cmd in
     done
     rungs=${rungs#,}
     if [ "$plan" = 1 ]; then
+      # A binary from before the flag prints no plan.
+      [ -e "$0.stale" ] && exit 0
       echo "arms $arms"
       echo "rungs $rungs"
       exit 0
@@ -165,6 +173,12 @@ STUB
   grep -q "not of the row: a1 1000000" "$t/out-outside/read.txt" || { echo "quick-gate self-test: the pair outside the row not named" >&2; fails=1; }
   echo 2 > "$t/bin/head.gate"
   check unread 1000 "$t/slices" 2
+  echo 1 > "$t/bin/head.gate"
+  # A head built before `--print-plan` is no plan, and no verdict.
+  check same-again 1000 "$t/slices" 0
+  : > "$t/out-same-again/bin/head.stale"
+  QUICK_SLICES="$t/slices" QUICK_OUT="$t/out-same-again" sh "$self" read > "$t/stale.txt" 2>&1
+  [ $? -eq 2 ] && grep -q "printed no plan" "$t/stale.txt" || { echo "quick-gate self-test: a binary with no plan was read" >&2; fails=1; }
   rm -rf "$t"
   [ "$fails" -eq 0 ] || exit 1
   echo "quick-gate self-test: ok"
