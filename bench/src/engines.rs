@@ -7690,11 +7690,22 @@ impl Lmdb {
         Lmdb::with_flags(path, map_gb, true, true)
     }
 
+    /// The durable arm with a map of `bytes`, for a test that holds a map
+    /// to a store smaller than the gigabytes an arm is given.
+    #[cfg(test)]
+    pub(crate) fn create_bytes(path: &Path, bytes: usize) -> Res<Lmdb> {
+        Lmdb::with_map(path, bytes, true, false)
+    }
+
     fn with_flags(path: &Path, map_gb: usize, sync: bool, nordahead: bool) -> Res<Lmdb> {
+        Lmdb::with_map(path, map_gb << 30, sync, nordahead)
+    }
+
+    fn with_map(path: &Path, map_bytes: usize, sync: bool, nordahead: bool) -> Res<Lmdb> {
         std::fs::create_dir_all(path).map_err(|e| e.to_string())?;
         let env = unsafe {
             let mut o = heed::EnvOpenOptions::new();
-            o.map_size(map_gb * 1024 * 1024 * 1024).max_dbs(4);
+            o.map_size(map_bytes).max_dbs(4);
             let mut flags = heed::EnvFlags::empty();
             if !sync {
                 flags |= heed::EnvFlags::NO_SYNC;

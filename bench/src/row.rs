@@ -337,7 +337,7 @@ impl Row {
     /// from, so two shapes are two series, and a row of numbered keys
     /// keeps the class it had before the shape was a parameter. A row of
     /// values of another length (`/v1024`) or another compressibility
-    /// (`/c0`, in hundredths) is a series of its own the same way, and the
+    /// (`/c0`, the fraction as given) is a series of its own the same way, and the
     /// suite's own values add nothing.
     pub fn class(&self) -> String {
         self.shape_of(self.machine.class())
@@ -366,7 +366,9 @@ impl Row {
             class = format!("{class}/v{}", self.value_size);
         }
         if !is_default_compress(&self.compress) {
-            class = format!("{class}/c{}", (self.compress * 100.0).round() as u32);
+            // As given: a fraction rounded to hundredths would put two
+            // compressibilities in one series.
+            class = format!("{class}/c{}", self.compress);
         }
         class
     }
@@ -577,6 +579,10 @@ mod tests {
         row.keys = KeyShape::Numbered;
         row.value_size = crate::run::VALUE_SIZE;
         assert_eq!(row.class(), format!("{base}/b1536m/c0"));
+        row.compress = 0.333;
+        assert_eq!(row.class(), format!("{base}/b1536m/c0.333"));
+        row.compress = 0.334;
+        assert_eq!(row.class(), format!("{base}/b1536m/c0.334"));
         // Every shape of the enum, numbered or not: a shape the match below
         // does not name does not compile, and every one but the numbered
         // keys is a class of its own, never the numbered series'.

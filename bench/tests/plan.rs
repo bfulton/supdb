@@ -160,3 +160,62 @@ fn a_runs_rows_are_its_plan() {
     assert_eq!(got, want, "the row's arms and rungs are its plan's");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// The value a line of `bench run ARGS --print-plan` names.
+fn plan_value(args: &[&str], name: &str) -> u64 {
+    let out = Command::new(env!("CARGO_BIN_EXE_bench"))
+        .arg("run")
+        .args(args)
+        .arg("--print-plan")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let text = String::from_utf8(out.stdout).unwrap();
+    text.lines()
+        .find_map(|l| l.strip_prefix(&format!("{name} ")))
+        .unwrap_or_else(|| panic!("no {name} line in {text:?}"))
+        .parse()
+        .unwrap()
+}
+
+/// The full scale's top and the scan floor's file are sized by the records
+/// the run writes: the values `--value-size` names and the keys `--keys`
+/// names, never the suite's hundred bytes and sixteen.
+#[test]
+fn the_top_and_the_floor_follow_the_records_asked_for() {
+    use supdb_bench::run::{full_top, scan_floor_bytes};
+    use supdb_bench::workload::KeyShape;
+    let long = KeyShape::parse("long").unwrap().key_len();
+    let mem = supdb_bench::env::capture().mem_total_kb;
+    assert_eq!(
+        plan_value(&["--scale", "full"], "top"),
+        full_top(mem, 16 + 100)
+    );
+    assert_eq!(
+        plan_value(&["--scale", "full", "--value-size", "1000"], "top"),
+        full_top(mem, 16 + 1000)
+    );
+    assert_eq!(
+        plan_value(
+            &["--scale", "full", "--keys", "long", "--value-size", "1000"],
+            "top"
+        ),
+        full_top(mem, long + 1000)
+    );
+    for (args, record) in [
+        (&["--scale", "quick"][..], 16 + 100),
+        (&["--scale", "quick", "--value-size", "1000"][..], 16 + 1000),
+        (
+            &["--scale", "quick", "--keys", "long", "--value-size", "40"][..],
+            long + 40,
+        ),
+    ] {
+        let floor = plan_value(args, "floor");
+        assert_eq!(floor, 300_000 * record as u64, "{args:?}");
+        assert_eq!(floor, scan_floor_bytes(300_000, record), "{args:?}");
+    }
+}

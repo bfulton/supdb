@@ -707,7 +707,10 @@ fn cmd_resume(dir: &Path, a: Args) -> i32 {
         }
     };
     if bound_bytes.is_some() {
-        let bytes = run::scan_floor_bytes(head.plan.top, head.plan.value_size);
+        let bytes = run::scan_floor_bytes(
+            head.plan.top,
+            head.plan.keys.key_len() + head.plan.value_size,
+        );
         let path = match run::write_scan_floor(&root, bytes) {
             Ok(p) => p,
             Err(e) => {
@@ -879,6 +882,18 @@ fn cmd_run(a: Args) -> i32 {
         );
         return 2;
     }
+    let mut value_size = run::VALUE_SIZE;
+    if let Some(text) = a.get("--value-size") {
+        match a.num("--value-size") {
+            Some(v) if (1..=1 << 20).contains(&v) => value_size = v as usize,
+            _ => {
+                eprintln!(
+                    "--value-size takes a length in bytes from 1 to 1 MiB, not {text:?}\n\n{USAGE}"
+                );
+                return 2;
+            }
+        }
+    }
     // The top before the bound, since the scan floor's file is sized by
     // it and written before the bound is entered; the full scale's top is
     // sized from the machine, read here once and again under the bound
@@ -888,7 +903,7 @@ fn cmd_run(a: Args) -> i32 {
         // the floors and five reps on a 4-core VM; about three minutes on a
         // GitHub runner.
         Scale::Quick => 300_000,
-        Scale::Full => run::full_top(env::capture().mem_total_kb, 100),
+        Scale::Full => run::full_top(env::capture().mem_total_kb, keys.key_len() + value_size),
         // The two rungs either side of a bound of a gigabyte or two at
         // the suite's hundred-and-sixteen bytes a record.
         Scale::Ooc => 10_000_000,
@@ -925,18 +940,6 @@ fn cmd_run(a: Args) -> i32 {
     // phrase that compresses, unless named; a row of either named is a
     // series of its own (`Row::class`).
     let mut arms = arms;
-    let mut value_size = run::VALUE_SIZE;
-    if let Some(text) = a.get("--value-size") {
-        match a.num("--value-size") {
-            Some(v) if (1..=1 << 20).contains(&v) => value_size = v as usize,
-            _ => {
-                eprintln!(
-                    "--value-size takes a length in bytes from 1 to 1 MiB, not {text:?}\n\n{USAGE}"
-                );
-                return 2;
-            }
-        }
-    }
     let mut compress = run::COMPRESS;
     if let Some(text) = a.get("--compress") {
         match text.parse::<f64>() {
@@ -1006,6 +1009,9 @@ fn cmd_run(a: Args) -> i32 {
     // What the run would measure, and nothing measured: the arms and the
     // rungs as this run chose them, for a pairing that splits a row into
     // slices and is held to covering it (`scripts/quick-gate.sh`).
+    // The scan floor's file: the top rung's records as this run writes
+    // them, the one figure the plan prints and the file is written to.
+    let floor_bytes = run::scan_floor_bytes(top, keys.key_len() + value_size);
     if a.has("--print-plan") {
         let rungs: Vec<String> = supdb_bench::ladder_from(bottom.unwrap_or(0), top)
             .iter()
@@ -1013,6 +1019,10 @@ fn cmd_run(a: Args) -> i32 {
             .collect();
         println!("arms {}", arms.join(","));
         println!("rungs {}", rungs.join(","));
+        // The top the scale chose and the bytes of the scan floor's file,
+        // each from the records this run writes.
+        println!("top {top}");
+        println!("floor {floor_bytes}");
         return 0;
     }
     let out = PathBuf::from(a.get("--out").unwrap_or("runs"));
@@ -1030,8 +1040,7 @@ fn cmd_run(a: Args) -> i32 {
         }
     };
     if bounded {
-        let bytes = run::scan_floor_bytes(top, run::VALUE_SIZE);
-        let path = match run::write_scan_floor(&root, bytes) {
+        let path = match run::write_scan_floor(&root, floor_bytes) {
             Ok(p) => p,
             Err(e) => {
                 eprintln!("bench run: the scan floor's file: {e}");

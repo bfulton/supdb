@@ -265,6 +265,43 @@ mod tests {
     use super::*;
 
     /// A plan of the suite's keys and values, in batches of a hundred.
+    /// LMDB's map for a workload's store holds the workload's records:
+    /// the held-out store of hundreds of bytes a value fits the map its
+    /// records size, at a scale where no gigabyte's floor hides it, and
+    /// does not fit one sized for the plan's hundred-byte values.
+    #[cfg(feature = "lmdb")]
+    #[test]
+    fn lmdbs_map_holds_the_workloads_records() {
+        use crate::run::{lmdb_map_bytes, shape_record};
+        let root =
+            std::env::temp_dir().join(format!("supdb-bench-multimap-{}", std::process::id()));
+        let p = plan();
+        let size = 4_000;
+        let record = shape_record(&p, &HELDOUT);
+        assert!(record > 600, "{record}");
+        for (map, fits) in [
+            (lmdb_map_bytes(size, record), true),
+            (lmdb_map_bytes(size, p.keys.key_len() + p.value_size), false),
+        ] {
+            let _ = std::fs::remove_dir_all(&root);
+            let mut e =
+                crate::engines::Lmdb::create_bytes(&root, map.next_multiple_of(4096) as usize)
+                    .unwrap();
+            let got = run(&mut e, "lmdb", size, 300, &p, &HELDOUT);
+            assert_eq!(got.is_ok(), fits, "a map of {map} bytes: {got:?}");
+        }
+        // At the scale a row runs, the held-out map's bytes a value are
+        // more than the 1,078 its store was measured at, where the plan's
+        // records gave 859.
+        let at = 10_000_000;
+        let pass = crate::run::lmdb_map_gb(at, p.keys.key_len() + p.value_size);
+        let gb = crate::run::workload_map_gb(pass, at, &p, &HELDOUT);
+        assert!((gb << 30) as u64 / at > 1_078, "{gb} GiB");
+        assert_eq!(crate::run::workload_map_gb(pass, at, &p, &multi(100)), pass);
+        assert!((crate::run::lmdb_map_gb(at, 116) << 30) as u64 / at < 1_078);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     fn plan() -> crate::run::Plan {
         let mut p = crate::run::Plan::new(crate::Scale::Quick, vec![], 4_000, 4);
         p.batch = 100;

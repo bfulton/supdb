@@ -1413,10 +1413,11 @@ pub fn prepare_root() -> Result<PathBuf, String> {
 }
 
 /// The scan floor's file size for a ladder topping at `top`: the top
-/// rung's records, capped (`SCAN_FLOOR_CAP`).
-pub fn scan_floor_bytes(top: u64, value_size: usize) -> u64 {
+/// rung's records of `record` bytes each, key and value, capped
+/// (`SCAN_FLOOR_CAP`).
+pub fn scan_floor_bytes(top: u64, record: usize) -> u64 {
     let rung = crate::ladder(top).last().copied().unwrap_or(0);
-    (rung * (KEY_SIZE + value_size) as u64).min(SCAN_FLOOR_CAP)
+    (rung * record as u64).min(SCAN_FLOOR_CAP)
 }
 
 /// The binary's stamp of the engine it was built from, `-dirty` and all
@@ -1990,7 +1991,10 @@ pub fn run(
     // The floors first, for a sitting that runs anything: what the
     // device does with no engine in the way, taken again at every
     // sitting since the host may have moved between them.
-    let floor_bytes = scan_floor_bytes(*rungs.last().unwrap_or(&0), plan.value_size);
+    let floor_bytes = scan_floor_bytes(
+        *rungs.last().unwrap_or(&0),
+        plan.keys.key_len() + plan.value_size,
+    );
     let floor = root.join("scan-floor.dat");
     // The page floor's mappings, held to the row's end (`FreshPages`).
     let mut fresh: Vec<FreshPages> = Vec::new();
@@ -2091,7 +2095,7 @@ pub fn run(
                 }
             }
         }
-        let map_gb = lmdb_map_gb(size, plan.value_size);
+        let map_gb = lmdb_map_gb(size, plan.keys.key_len() + plan.value_size);
         for rep in first..=plan.reps {
             // The kills of the rep's earlier takes, cut and taken again
             // (`Ledger::forget_rep`): the row's whatever this take does.
@@ -4412,7 +4416,9 @@ fn one_pass(
         let _ = std::fs::remove_dir_all(dir);
         std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
         // An engine sized to its store is told the values it will hold:
-        // under an engine of one value a key, each is an entry of its own.
+        // under an engine of one value a key, each is an entry of its own,
+        // and LMDB's map holds the workload's records, not the plan's.
+        let map_gb = workload_map_gb(map_gb, size, plan, &shape);
         let mut e = engines::open(
             arm,
             dir,
@@ -5569,7 +5575,7 @@ pub fn ab(
     log: &mut dyn std::io::Write,
 ) -> Result<(Vec<AbQuantity>, Vec<Kill>), String> {
     let payload = Payload::new(plan.value_size, plan.compress, 0xE1);
-    let map_gb = lmdb_map_gb(size, plan.value_size);
+    let map_gb = lmdb_map_gb(size, plan.keys.key_len() + plan.value_size);
     let root = std::env::temp_dir().join(format!("supdb-ab-{}", std::process::id()));
     let _ = std::fs::create_dir_all(&root);
     let mut pairs: std::collections::BTreeMap<String, Vec<(f64, f64)>> = Default::default();
@@ -7971,9 +7977,34 @@ fn mem_floor() -> f64 {
 
 /// LMDB needs its map sized up front. Three times the raw payload, at least
 /// 8 GB: sparse until used, so generosity costs nothing.
-pub fn lmdb_map_gb(size: u64, value_size: usize) -> usize {
-    let raw = size as f64 * (KEY_SIZE + value_size) as f64;
-    ((raw * 3.0 / 1073741824.0).ceil() as usize).max(8)
+pub fn lmdb_map_gb(size: u64, record: usize) -> usize {
+    (lmdb_map_bytes(size, record).div_ceil(1 << 30) as usize).max(8)
+}
+
+/// The map LMDB is given for `size` records of `record` bytes each, key and
+/// value, before it is rounded up to gigabytes and floored: three times the
+/// records, for the tree's pages, its free pages and what a write
+/// transaction copies.
+pub fn lmdb_map_bytes(size: u64, record: usize) -> u64 {
+    size * record as u64 * 3
+}
+
+/// LMDB's map for a pass's store of `shape`'s workload: the pass's own,
+/// or larger where the workload's records are.
+pub fn workload_map_gb(
+    pass_gb: usize,
+    size: u64,
+    plan: &Plan,
+    shape: &crate::multi::Shape,
+) -> usize {
+    pass_gb.max(lmdb_map_gb(size, shape_record(plan, shape)))
+}
+
+/// The bytes a record of `shape`'s store holds on average under an engine
+/// of one value a key, key and value: the key of the plan's shape, or the
+/// workload's own, with its four bytes of round, and the value's mean.
+pub fn shape_record(plan: &Plan, shape: &crate::multi::Shape) -> usize {
+    shape.keys.unwrap_or(plan.keys).key_len() + 4 + shape.mean_size() as usize
 }
 
 /// Hand back to the system what the store just dropped had freed, so the
@@ -8155,10 +8186,11 @@ fn free_bytes(dir: &Path) -> Option<u64> {
     u64::try_from(u128::from(st.f_bavail) * u128::from(st.f_frsize)).ok()
 }
 
-/// The top rung for `full` on this machine: the store at least 1.5x memory.
-pub fn full_top(mem_total_kb: u64, value_size: usize) -> u64 {
+/// The top rung for `full` on this machine: the store of `record`-byte
+/// records (key and value) at least 1.5x memory.
+pub fn full_top(mem_total_kb: u64, record: usize) -> u64 {
     let need = mem_total_kb as f64 * 1024.0 * 1.5;
-    (need / (KEY_SIZE + value_size) as f64).ceil() as u64
+    (need / record as f64).ceil() as u64
 }
 
 #[cfg(test)]
