@@ -555,8 +555,8 @@ refused at the open, where without the headers it read as a torn tail and
 the open dropped that commit and every one after it; the last synced commit
 alone still reads as a tear. Counted against the log before the headers
 (`valgrind --tool=callgrind` over the commit probe of
-`release/findings/wal-pages/commitprobe`, `Db::log_commit` inclusive, at
-`b3a043dc` and `ee0ae5fc`), a synced commit of one 128-byte record pays 676
+`release/findings/wal-pages/commitprobe` at `ee0ae5fc`, `Db::log_commit`
+inclusive, the engine at `b3a043dc` and `ee0ae5fc`), a synced commit of one 128-byte record pays 676
 instructions against 432 (`probe DIR vda 128 1 3000`), and one of sixteen
 1,578 against 1,612 (`128 16 500`); against the engine without the pages
 (`COST_BASE=40c70e4d sh scripts/check.sh cost` at `ee0ae5fc`) the commit

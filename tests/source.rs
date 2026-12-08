@@ -4754,6 +4754,11 @@ const CI_SETUP: &[(&str, &str)] = &[
         "makes the filesystem the fscrypt group runs on, and names it in the job's environment",
     ),
     (
+        "git fetch --no-tags origin '+refs/pull/*/head:refs/remotes/pull/*'",
+        "fetches the pull requests' refs, by which the lists group reads the commits notes are \
+         cited at (scripts/cited.py); checks nothing and writes nothing to the job's environment",
+    ),
+    (
         "./bench/target/release/bench machine | tee -a \"$GITHUB_STEP_SUMMARY\"",
         "prints the runner as a row records it, after the checks: it decides nothing",
     ),

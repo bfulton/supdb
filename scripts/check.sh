@@ -85,8 +85,13 @@
 #            scripts/ratchet.py) held against the commit the change is made
 #            on: scripts/ratchet-red.sh (the check shown red and green on
 #            scratch repositories), then scripts/ratchet.sh, which fails a
-#            list grown past what scripts/raises.txt declares. Needs the
-#            history back to the base (no shallow clone) and python3
+#            list grown past what scripts/raises.txt declares; a signature
+#            on every commit after the base (scripts/signed.sh); and every
+#            note cited under release/findings/ or scratch/ in the tree of
+#            the commit it is cited at (scripts/cited.py). Needs the
+#            history back to the base (no shallow clone), the pull
+#            requests' refs (git fetch origin
+#            '+refs/pull/*/head:refs/remotes/pull/*') and python3
 #   cost     what a store in the clear pays an operation, by function:
 #            scripts/cost-red.sh (the count shown red on a known-red input,
 #            green on the tree against itself and on a probe-only change),
@@ -367,6 +372,11 @@ for g in $groups; do
       # (scripts/signed.sh), its red input first.
       sh scripts/signed.sh --red || exit 1
       sh scripts/signed.sh || exit 1
+      # Every note cited under release/findings/ or scratch/ is in the
+      # tree of the commit it is cited at (scripts/cited.py), its red
+      # inputs first. Needs the pull requests' refs, and exits 2 without.
+      python3 scripts/cited.py --red || exit $?
+      python3 scripts/cited.py || exit $?
       ;;
     tsan)
       say "tsan"

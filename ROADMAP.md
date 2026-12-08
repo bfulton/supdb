@@ -6,6 +6,12 @@ is a wrong answer, an API or format that is harder to change later, a
 number not yet fair to publish, an arm the bound kills, or a cell more than
 a tenth behind its comparator or behind a shape the engine already reaches.
 
+A note cited under `release/findings/` or `scratch/` at a commit is in that
+commit's tree and in no tree of `main`: the commit is in its pull request's
+history, which `git fetch origin '+refs/pull/*/head:refs/remotes/pull/*'`
+brings to a clone. `scripts/cited.py`, in the `lists` group, holds every
+such citation to its commit.
+
 ## High priority
 
 - [ ] **A form builder under a cipher out of the foreground's cores.** The
@@ -1353,11 +1359,9 @@ a tenth behind its comparator or behind a shape the engine already reaches.
 - [ ] **A design a newcomer can read.** `docs/engine.md` is the record of
   the measurements each decision cites, and the words the code, the tests
   and the errors share (form, stride, landing, settle, look, door) are
-  defined nowhere. This file cites notes under `release/findings/` and
-  `scratch/` that no tree of `main` holds. Done when a glossary defines
-  each word once, a design of a length to be read in a sitting says what
-  the store is and why, the measurements kept beside it, and every note
-  this file cites is at a path and a commit a clone of `main` reaches.
+  defined nowhere. Done when a glossary defines each word once and a
+  design of a length to be read in a sitting says what the store is and
+  why, the measurements kept beside it.
 - [ ] **An API a caller can program against.** An error is an `io::Error`
   with words, which the tests match on; a `Txn`'s read of its own writes
   searches them in order; a scan is given to a callback and there is no

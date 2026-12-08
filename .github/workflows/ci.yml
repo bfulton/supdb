@@ -163,7 +163,8 @@ jobs:
     # scripts/ratchet.py) against the commit the change is made on: a list
     # grown past what scripts/raises.txt declares fails. The tests in the
     # test job see one tree; this job sees the base as well, so it needs
-    # the whole history.
+    # the whole history, and the pull requests' refs for the notes cited at
+    # commits no tree of main holds (scripts/cited.py).
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
@@ -171,6 +172,8 @@ jobs:
         with:
           persist-credentials: false
           fetch-depth: 0
+      - name: The pull requests' refs
+        run: git fetch --no-tags origin '+refs/pull/*/head:refs/remotes/pull/*'
       - name: The lists, against the base
         env:
           SUPDB_PR_BASE: ${{ github.event.pull_request.base.sha }}
