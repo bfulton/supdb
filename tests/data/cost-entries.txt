@@ -324,6 +324,7 @@ Blob::advise_normal	-	advice, once a mode change
 Blob::advise_default	-	advice, once a segment's open
 Blob::advise_dontneed	-	advice, once a drop
 Blob::zero_copy	-	whether the source lends, read once an open
+Blob::advised_random	-	the reader's record of the advice it last gave, read once a walk of a key section outside the reads
 Blob::lookup	-	the engine's reader of a segment: reached through Reader::read_all and Reader::scan, whose probes count what the engine inlines of it
 Blob::lookup_full	-	the engine's reader of a segment: reached through Reader::read_all and Reader::scan, whose probes count what the engine inlines of it
 Blob::with_lookup	-	the engine's reader of a segment: reached through Reader::read_all and Reader::scan, whose probes count what the engine inlines of it
@@ -447,6 +448,9 @@ Db::level0_facts_walked	-	a test seam that counts the level-0 pieces an open wal
 Db::segments_checked_as_read	-	a test seam that counts the segments whose open left their key sections' checks to their reads, read by tests/fuzz.rs under ZFUZZ_KEYCHECK, at no key, entry, block or step of an operation
 Blob::verify_key_pieces	-	the segment work's verify ahead of the reads under KeyCheck::AtFirstRead, a batch at a time off every read's path, at no key, entry, block or step of an operation
 Db::key_check_counts	-	a test seam that counts the segments returned to the plain mapping and the pieces verified ahead of the reads, at no key, entry, block or step of an operation
+Db::key_piece_asks	-	a test seam that counts the kernel asks a read made ahead of its first touch of pieces not yet verified, at no key, entry, block or step of an operation
+Db::hold_key_checks	-	a test seam that holds the segment work's verify of the pieces no read touched, at no key, entry, block or step of an operation
+Db::in_order_walks	-	a test seam that counts the walks of a key section in order outside the reads, at no key, entry, block or step of an operation
 Db::key_checks_routed	-	a test seam that says whether the store's handles still end their reads through the pieces' checks, at no key, entry, block or step of an operation
 Reader::reads_end_through_checks	-	a test seam that says whether a handle still ends its reads through the pieces' checks, at no key, entry, block or step of an operation
 Db::live_table_bytes	-	a probe's reading of the live table's bytes, at no key, entry, block or step of an operation

@@ -1449,11 +1449,6 @@ impl<B: Bytes> Blob<B> {
     /// phase of point reads.
     pub fn advise_default(&self) {
         self.src.advise_default();
-        // A mapped file keeps whatever it was advised; a paged mapping is
-        // given the kernel's default (`Bytes::advise_default`).
-        if self.src.piecewise() {
-            self.advised_random.store(false, AtomicOrdering::Relaxed);
-        }
     }
 
     /// Whether this reader last advised its source for reads far apart

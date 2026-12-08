@@ -255,7 +255,16 @@ fn a_cold_stores_piece_checks_ask_for_their_pieces() {
     db.settle().unwrap();
     db.close().unwrap();
     drop_cache(&d);
-    let mut db = Db::open(&d, opts(KeyCheck::AtFirstRead)).unwrap();
+    // The segment work's verify held, so that the reads meet pieces nothing
+    // has verified (`Options::key_checks_held`).
+    let mut db = Db::open(
+        &d,
+        Options {
+            key_checks_held: true,
+            ..opts(KeyCheck::AtFirstRead)
+        },
+    )
+    .unwrap();
     assert!(
         db.segments_checked_as_read() > 0,
         "premise: segments on their checks"
@@ -276,11 +285,16 @@ fn a_cold_stores_piece_checks_ask_for_their_pieces() {
         db.key_piece_asks() > opened,
         "a cold read's piece checks asked for nothing: {opened} at the open"
     );
-    let [_, verified_before, _] = db.key_check_counts();
+    assert_eq!(
+        db.key_check_counts(),
+        [0, 0, 0],
+        "premise: the segment work held"
+    );
+    db.hold_key_checks(false);
     db.settle().unwrap();
     let [returned, verified, asks] = db.key_check_counts();
     assert!(
-        returned > 0 && verified > verified_before,
+        returned > 0 && verified > 0,
         "premise: the segment work verified and returned: {:?}",
         db.key_check_counts()
     );
