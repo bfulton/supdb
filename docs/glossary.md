@@ -123,8 +123,7 @@ where the word is defined in the source, by the item's name;
 
 ## The log
 
-- **log, WAL.** The files, `wal-<n>`, a commit appends to: the only thing
-  in a store that is written in place (`Wal`).
+- **log, WAL.** The files, `wal-<n>`, a commit appends to (`Wal`).
 - **frame.** One record of the log: a put, a delete or a commit. A batch is
   the frames up to a commit frame (`WAL_PUT`, `WAL_DEL`, `WAL_COMMIT`).
 - **sequence.** The number each logged record takes, continuous across the

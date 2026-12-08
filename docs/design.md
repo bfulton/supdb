@@ -32,25 +32,24 @@ writer, and any number of readers on other threads that take no lock.
 The design buys reads. A point read and an ordered scan are what it is
 built to answer fast, from a file mapped on a server and from a browser
 fetching byte ranges of the same file out of object storage. It pays for
-them in bytes on disk, since nothing a reader touches is compressed by
-default, and it does not lead on a durable ordered load. Each quantity it
-is willing to lose is stated as one in `bench/DESIGN.md`, with what the
-loss buys.
+them first in bytes on disk, since nothing a reader touches is compressed
+by default. Each quantity the design is willing to lose is stated as one
+in `bench/DESIGN.md`, with what the loss buys.
 
 Three decisions carry most of the rest:
 
 - **The index is read where it lies.** A segment's key index is a hash
   table over records in the file, laid out so that a lookup is arithmetic
   on mapped bytes. Nothing is decoded at open and nothing is rebuilt in
-  memory, so an open does not grow with the number of keys and readers in
+  memory, so an open builds no structure of its own and readers in
   different processes share one copy.
-- **Only the log is written in place.** Everything else a store names is an
-  immutable file written once under a temporary name and renamed. A commit
-  is an append to the log and one sync; making the data readable in its
-  final shape happens off the commit path.
+- **Only the log and the manifest are written in place.** Every file the
+  manifest names is immutable, written once under a temporary name and
+  renamed. A commit is an append to the log and one sync; making the data
+  readable in its final shape happens off the commit path.
 - **Routing is done by compaction.** A read should probe one segment.
-  Compaction partitions segments by key range, so two comparisons against
-  the partitions' fences pick the one a key can be in, and only the few
+  Compaction partitions segments by key range, so a search of the
+  partitions' fences picks the one a key can be in, and only the few
   segments not yet merged need a filter.
 
 *Measurements:* `docs/engine.md`, [Why start over](engine.md#why-start-over) and
@@ -93,9 +92,10 @@ written once and published.
 ## A store on disk
 
 A store is a manifest and a log. Every other file is a segment the
-manifest names, or is made from one and can be made again. That keeps an
-open to reading two small files and replaying a tail, and it means no
-file but the log is ever written twice.
+manifest names, or is made from one and can be made again. That keeps
+what an open must decide to two small files and the log's tail, and it
+means no file but the log and the manifest's two slots is written in
+place.
 
 A store in the clear is a directory:
 
@@ -110,9 +110,8 @@ A store in the clear is a directory:
 | `zpg-*.zpg` | a partition's form file |
 | `*.tmp` | a file being written, or a run of ordered ingest not yet named |
 
-The manifest names the live
-segments and the log sequence they cover; the log holds every commit past
-that sequence. A segment the manifest does not name is left over from an
+The manifest names the live segments and the log sequence they cover; the
+log holds every commit past that sequence. A segment the manifest does not name is left over from an
 interrupted seal or merge, and the open removes it. An ordered index and a
 form file are each a function of their segment: no manifest names them,
 each is checked against its segment where it is opened, and each is made
@@ -130,9 +129,9 @@ rename or a removal is a change to a table in memory.
 ## The segment
 
 A segment's index is stored in the shape a lookup uses, so a reader maps
-the file and decodes nothing. That buys an open whose cost does not grow
-with the number of keys, an index that processes share through the page
-cache, and one format for a server and a browser. It spends bytes: the
+the file and decodes nothing. That buys an open that builds nothing in
+memory, an index that processes share through the page cache, and one
+format for a server and a browser. It spends bytes: the
 index is not compressed, and by default neither are the values.
 
 A segment has four parts:
@@ -300,17 +299,15 @@ place of the ordered index.
 
 ## Forms
 
-A partition's records may be kept in more than one representation, but
-only one of them serves a workload at a time. A second form can make a
-kind of read cheaper; reading two forms of the same records makes the
-memory they need the sum of both. So forms are derived, disposable, and
-chosen by what the store measures of itself.
+A partition's records may be kept in a second representation, but only
+one of the two serves a workload at a time. A second form can make a kind
+of read cheaper; reading two forms of the same records makes the memory
+they need the sum of both. So a form is derived, disposable, and chosen
+by what the store measures of itself.
 
-The segment is a partition's raw form. What may stand beside it, each
-built from it and each able to be dropped and built again:
+The segment is a partition's raw form. A second form holds the same
+records, is built from the segment, and can be dropped and built again:
 
-- the ordered index, above;
-- the block cache's built blocks, above;
 - the **compact form**: the partition's records in groups that each
   compress into one 4,096-byte page, in a form file. A read of it costs a
   decompression and saves page faults, so it pays when the raw form does
@@ -345,8 +342,8 @@ never an absent key.
 
 Readers never take a lock and nobody waits for a reader. A reader follows
 one pointer to an immutable state and keeps what it found until its
-operation ends. That buys reads that scale with threads beside a writer
-at full speed. It spends memory: what a publish replaces stays until the
+operation ends. That buys reads on other threads that neither slow the
+writer nor wait for it. It spends memory: what a publish replaces stays until the
 readers that could hold it have moved on.
 
 Readers follow one pointer to the state: the live segments, the live table
@@ -389,8 +386,8 @@ and [Point gets and puts beside FASTER](engine.md#point-gets-and-puts-beside-fas
 ## Crashes
 
 Crash safety is an order of steps, chosen so that a crash between any two
-leaves a state the open understands. No step repairs another: a file is
-complete before anything names it, and what names it is written last.
+leaves a state the open understands. No step repairs another: a segment
+is synced before a manifest names it, and the manifest is written last.
 
 - **A commit** is a log append and one sync. The batch is durable whole,
   or its frames fail their check and replay stops before it.
