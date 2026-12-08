@@ -7541,6 +7541,40 @@ impl Wal {
         Ok((next, file_end(valid), ended))
     }
 
+    /// What log file `id` must follow, by the slot the open took, as a
+    /// walk of the log comes to it. The file the slot hands on to follows
+    /// what the slot says; any other follows the file before it, which
+    /// `link` holds already. A file the slot covers is held to nothing by
+    /// this: its records are all below what the slot covers, it applies
+    /// none, and a file that applies none is not held to its link
+    /// (`replay_view`).
+    fn link_from_slot<L>(slot: Option<(u64, L)>, id: u64, link: &mut Option<L>) {
+        if let Some((l, p)) = slot {
+            if id == l {
+                *link = Some(p);
+            }
+        }
+    }
+
+    /// A store whose history ends at `at`, behind the mark the caller
+    /// holds, refused: taken back to an earlier copy of itself, or its log
+    /// cut at a record's end, past commits a sync had made durable and the
+    /// caller was told were. Nothing in the directory says a newer one
+    /// existed; the mark does.
+    fn behind_mark(at: u64, mark: Option<u64>) -> Result<()> {
+        match mark {
+            Some(seq) if at < seq => Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!(
+                    "refused: the store's history ends at sequence {at}, and the mark the \
+                     caller holds says every commit below {seq} was durable: the store was \
+                     taken back, or its log cut; nothing was removed"
+                ),
+            )),
+            _ => Ok(()),
+        }
+    }
+
     /// The greatest sequence a page header of the log file of id `id`
     /// names (`wal_page_header`): zero for a file that is not there, and
     /// for an unpaged one, in whose bytes a caller's value can stand where
@@ -46121,6 +46155,8 @@ impl Db {
             &run_walks,
             held.is_some(),
             acts,
+            slot_link,
+            expect.map(|m| m.seq()),
         )?;
         // The last life kept a directory failure it could not guard
         // (`DIR_LOST_MARK`): its names, seen here in the kernel's cache, may
@@ -46593,18 +46629,10 @@ impl Db {
         // Each file's link held to the history walked before it, and where
         // the walk leaves the history after each file: the live file's,
         // where the writer goes on after it.
-        let mut link: Option<vault::Link> = None;
+        let mut link = None;
         let mut links: Vec<Option<vault::Link>> = Vec::with_capacity(wal_ids.len());
         for (i, &id) in wal_ids.iter().enumerate() {
-            // The file the slot hands on to follows what the slot says, and
-            // a file the slot covers follows nothing it can be held to: its
-            // records are all below what the slot covers, and the history
-            // they ended is the slot's.
-            match slot_link {
-                Some((l, p)) if id == l => link = Some(p),
-                Some((l, _)) if id < l => link = None,
-                _ => {}
-            }
+            Wal::link_from_slot(slot_link, id, &mut link);
             let (next, valid, ended) = Wal::replay(
                 &Db::wal_path(dir, id),
                 id,
@@ -46668,23 +46696,9 @@ impl Db {
         if named > from {
             return Err(Wal::named_past(named, from));
         }
-        // A store behind the mark the caller holds: taken back to an earlier
-        // copy of itself, or its log cut at a record's end, past commits a
-        // sync had made durable and the caller was told were. Nothing in
-        // the directory says a newer one existed; the mark does.
-        if let Some(mark) = expect {
-            if from < mark.seq() {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    format!(
-                        "refused: the store's history ends at sequence {from}, and the mark the \
-                         caller holds says every commit below {} was durable: the store was \
-                         taken back, or its log cut; nothing was removed",
-                        mark.seq()
-                    ),
-                ));
-            }
-        }
+        // A store behind the mark the caller holds, where no walk ahead of
+        // the replay was made to say so (`log_named_past_runs`).
+        Wal::behind_mark(from, expect.map(|m| m.seq()))?;
         // The open has decided the store is what it reads: a marker of
         // v0.1.0's layout is written anew as of this one's, before anything
         // is removed and before the store writes a file of this layout's
@@ -48177,6 +48191,8 @@ impl Db {
         walks: &RunWalks,
         sealed_floor: bool,
         acts: bool,
+        slot_link: Option<(u64, vault::Link)>,
+        mark: Option<u64>,
     ) -> Result<bool> {
         let acted = acts
             || listed.iter().any(|n| {
@@ -48249,7 +48265,12 @@ impl Db {
         };
         let mut at = sealed;
         let mut ended = false;
+        // Each file's link held to the history walked before it, as the
+        // replay holds it: a file of another history is refused here,
+        // before anything is removed.
+        let mut link = None;
         for (i, &id) in chain.iter().enumerate() {
+            Wal::link_from_slot(slot_link, id, &mut link);
             let (next, _, e) = Wal::replay(
                 &Db::wal_path(dir, id),
                 id,
@@ -48257,7 +48278,7 @@ impl Db {
                 if sealed_floor { sealed } else { at },
                 i == 0,
                 None,
-                &mut None,
+                &mut link,
                 |_, _, _, _| {},
                 &mut fill,
             )?;
@@ -48273,6 +48294,7 @@ impl Db {
         if named > at {
             return Err(Wal::named_past(named, at));
         }
+        Wal::behind_mark(at, mark)?;
         Ok(true)
     }
 

@@ -293,6 +293,127 @@ fn restore(dir: &Path, files: &[(String, Vec<u8>)]) {
     }
 }
 
+/// What an open removes or writes between its walk of the log and its
+/// replay, each of which is planted alone before an open that the log or
+/// the caller's mark refuses: nothing; the marker's temp name, an envelope
+/// no slot names, an envelope's temp name and a stray data file, which the
+/// vault sweeps; and a slot's file gone, which the open makes. A seal's
+/// or a merge's temp name and a segment no slot names are files of the
+/// directory in a store in the clear alone: under a cipher they are
+/// memory files, and what a crash leaves of them is the envelope here.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Due {
+    Nothing,
+    MarkerTemp,
+    Envelope,
+    EnvelopeTemp,
+    DataFile,
+    Slot,
+}
+
+const DUES: [Due; 6] = [
+    Due::Nothing,
+    Due::MarkerTemp,
+    Due::Envelope,
+    Due::EnvelopeTemp,
+    Due::DataFile,
+    Due::Slot,
+];
+
+/// `due` planted in `dir`, by the name the open is to act on: none where
+/// nothing is planted, or where a store kept in one file has no such file
+/// in its directory.
+fn plant(dir: &Path, due: Due) -> Option<&'static str> {
+    let files = !common::one_file_switch();
+    let put = |name: &'static str, bytes: &[u8]| {
+        std::fs::write(dir.join(name), bytes).unwrap();
+        Some(name)
+    };
+    match due {
+        Due::Nothing => None,
+        Due::MarkerTemp => put(
+            "supdb.cipher.tmp",
+            &std::fs::read(dir.join("supdb.cipher")).unwrap(),
+        ),
+        Due::Envelope if files => put("x-000102030405060708090a0b0c0d0e0f", &[7; 300]),
+        Due::EnvelopeTemp if files => put("x-000102030405060708090a0b0c0d0e0f.tmp", &[7; 300]),
+        Due::DataFile if files => put("store.one", b""),
+        Due::Envelope | Due::EnvelopeTemp | Due::DataFile => None,
+        Due::Slot => {
+            // The slot the open does not take: the older, or the empty one.
+            let seq = |n: &str| {
+                let b = std::fs::read(dir.join(n)).unwrap();
+                (b.len() >= 17).then(|| u64::from_le_bytes(b[9..17].try_into().unwrap()))
+            };
+            let name = if seq("manifest") < seq("manifest.alt") {
+                "manifest"
+            } else {
+                "manifest.alt"
+            };
+            std::fs::remove_file(dir.join(name)).unwrap();
+            Some(name)
+        }
+    }
+}
+
+/// An open the log or the caller's mark refuses leaves the directory as
+/// found -- every name, every length, every byte -- whatever the open had
+/// to remove or to write before its replay. `bad` is the store refused,
+/// by `refused`, in `words`; `good` is the store it was made from, which
+/// `opens`. Each of `DUES` is planted alone in both: in `good`, where the
+/// open must act on it, which is the premise; and in `bad`, where the
+/// refused open must not.
+fn refused_as_found(
+    what: &str,
+    dir: &Path,
+    good: &[(String, Vec<u8>)],
+    bad: &[(String, Vec<u8>)],
+    opens: &dyn Fn() -> std::io::Result<Db>,
+    refused: &dyn Fn() -> std::io::Result<Db>,
+    words: &str,
+) {
+    let list = |s: &[(String, Vec<u8>)]| {
+        s.iter()
+            .map(|(n, b)| format!("{n} {}", b.len()))
+            .collect::<Vec<_>>()
+    };
+    let mut planted = 0;
+    for due in DUES {
+        restore(dir, good);
+        let name = plant(dir, due);
+        if let Some(name) = name {
+            planted += 1;
+            drop(opens().unwrap_or_else(|e| panic!("{what}, {due:?}: the premise's open: {e}")));
+            assert_eq!(
+                dir.join(name).exists(),
+                due == Due::Slot,
+                "{what}, {due:?}: the premise: an open acts on {name}"
+            );
+        } else if due != Due::Nothing {
+            continue;
+        }
+        restore(dir, bad);
+        assert_eq!(plant(dir, due), name);
+        let before = snapshot(dir);
+        let e = match refused() {
+            Ok(_) => panic!("{what}, {due:?}: opened"),
+            Err(e) => e.to_string(),
+        };
+        assert!(e.contains(words), "{what}, {due:?}: refused as {e}");
+        let after = snapshot(dir);
+        assert!(
+            after == before,
+            "{what}, {due:?}: the refused open changed the directory\nbefore {:#?}\nafter {:#?}",
+            list(&before),
+            list(&after)
+        );
+    }
+    // Every one that has a file in this store's directory.
+    let all = if common::one_file_switch() { 2 } else { 5 };
+    assert_eq!(planted, all, "{what}: the cases planted");
+    restore(dir, bad);
+}
+
 /// A store under a cipher opens under that cipher and no other way, and a
 /// cipher opens no store that is not under it; each refusal leaves the
 /// directory as it found it, byte for byte, and the store opens after
@@ -4443,34 +4564,24 @@ fn splice_after_a_cut_is_refused(how: Splice) {
         drop(db);
     }
     // The second history, its newest file the first's.
-    restore(&dir, &second);
-    std::fs::write(dir.join(&name), &from_first).unwrap();
-    let before = snapshot(&dir);
-    let e = match Db::open(&dir, opts()) {
-        Ok(db) => panic!(
-            "opened as a splice: key 0 {:?}",
-            at(&db, 0).map(|x| String::from_utf8_lossy(&x).into_owned())
-        ),
-        Err(e) => e.to_string(),
-    };
+    let mut spliced = second.clone();
+    spliced.retain(|(n, _)| *n != name);
+    spliced.push((name, from_first));
+    spliced.sort();
     let words = if how == Splice::Forged {
         "does not open under the store's key as what it says"
     } else {
         "was not written after the history the log holds before it"
     };
-    assert!(e.contains(words), "{how:?}: refused as {e}");
-    // As found: every name, every length, every byte.
-    let after = snapshot(&dir);
-    let list = |s: &[(String, Vec<u8>)]| {
-        s.iter()
-            .map(|(n, b)| format!("{n} {}", b.len()))
-            .collect::<Vec<_>>()
-    };
-    assert!(
-        after == before,
-        "{how:?}: the refused open changed the directory\nbefore {:#?}\nafter {:#?}",
-        list(&before),
-        list(&after)
+    let open = || Db::open(&dir, opts());
+    refused_as_found(
+        &format!("{how:?}"),
+        &dir,
+        &second,
+        &spliced,
+        &open,
+        &open,
+        words,
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -4619,19 +4730,14 @@ fn a_store_behind_the_mark_or_another_store_is_refused() {
             );
         }
         // The store taken back, before the mark: refused, as found.
-        restore(&dir, &early);
-        let before = snapshot(&dir);
-        let e = Db::open(&dir, opts(cipher(51).expect(mark)))
-            .err()
-            .unwrap_or_else(|| panic!("{policy:?}: a store taken back opened under the mark"))
-            .to_string();
-        assert!(
-            e.contains("the mark the caller holds says every commit below"),
-            "{policy:?}: {e}"
-        );
-        assert!(
-            snapshot(&dir) == before,
-            "{policy:?}: the directory was changed"
+        refused_as_found(
+            &format!("{policy:?}, taken back"),
+            &dir,
+            &early,
+            &early,
+            &|| Db::open(&dir, opts(cipher(51).expect(first))),
+            &|| Db::open(&dir, opts(cipher(51).expect(mark))),
+            "the mark the caller holds says every commit below",
         );
         // Under the mark taken then, it opens.
         holds_rounds(&Db::open(&dir, opts(cipher(51).expect(first))).unwrap(), 0);
@@ -4643,18 +4749,15 @@ fn a_store_behind_the_mark_or_another_store_is_refused() {
             round(&mut db, 9);
             db.sync().unwrap();
         }
-        let before = snapshot(&other);
-        let e = Db::open(&other, opts(cipher(51).expect(mark)))
-            .err()
-            .unwrap_or_else(|| panic!("{policy:?}: another store opened under the mark"))
-            .to_string();
-        assert!(
-            e.contains("and the mark the caller holds is of the store"),
-            "{policy:?}: {e}"
-        );
-        assert!(
-            snapshot(&other) == before,
-            "{policy:?}: the directory was changed"
+        let another = snapshot(&other);
+        refused_as_found(
+            &format!("{policy:?}, another store"),
+            &other,
+            &another,
+            &another,
+            &|| Db::open(&other, opts(cipher(51))),
+            &|| Db::open(&other, opts(cipher(51).expect(mark))),
+            "and the mark the caller holds is of the store",
         );
         // A store of v0.1.0's marker: as any.
         restore(&dir, &cut);
@@ -4662,18 +4765,15 @@ fn a_store_behind_the_mark_or_another_store_is_refused() {
         drop(Db::open(&dir, opts(cipher(51).expect(mark))).unwrap());
         restore(&dir, &early);
         marker_as_v2(&dir, &Gcm::new(&[51; 32]));
-        let before = snapshot(&dir);
-        let e = Db::open(&dir, opts(cipher(51).expect(mark)))
-            .err()
-            .unwrap_or_else(|| panic!("{policy:?}: v0.1.0's marker taken back opened"))
-            .to_string();
-        assert!(
-            e.contains("the mark the caller holds says every commit below"),
-            "{policy:?}: {e}"
-        );
-        assert!(
-            snapshot(&dir) == before,
-            "{policy:?}: a refused open of v0.1.0's marker wrote it anew"
+        let old = snapshot(&dir);
+        refused_as_found(
+            &format!("{policy:?}, v0.1.0's marker taken back"),
+            &dir,
+            &old,
+            &old,
+            &|| Db::open(&dir, opts(cipher(51).expect(first))),
+            &|| Db::open(&dir, opts(cipher(51).expect(mark))),
+            "the mark the caller holds says every commit below",
         );
         let _ = std::fs::remove_dir_all(&other);
         let _ = std::fs::remove_dir_all(&dir);
@@ -4784,13 +4884,19 @@ fn a_log_of_the_old_form_past_the_bound_is_refused() {
     )
     .unwrap();
     let before = snapshot(&dir);
-    let e = Db::open(&dir, opts())
-        .err()
-        .expect("an old file past the bound opened")
-        .to_string();
-    assert!(e.contains("is a log file of v0.1.0's form"), "{e}");
-    assert!(snapshot(&dir) == before, "the directory was changed");
     std::fs::write(dir.join("supdb.cipher"), good).unwrap();
+    let whole = snapshot(&dir);
+    let open = || Db::open(&dir, opts());
+    refused_as_found(
+        "an old file past the bound",
+        &dir,
+        &whole,
+        &before,
+        &open,
+        &open,
+        "is a log file of v0.1.0's form",
+    );
+    restore(&dir, &whole);
     drop(Db::open(&dir, opts()).unwrap());
     let _ = std::fs::remove_dir_all(&dir);
 }
