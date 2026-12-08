@@ -60,7 +60,7 @@ fn main() {
         let mut e: Box<dyn Engine> = if arm == "rocksdb-tuned-drain" {
             Box::new(Rocks::create_tuned_drain(&d).unwrap())
         } else {
-            engines::open(arm, &d, map_gb).unwrap()
+            engines::open(arm, &d, &engines::Sizing::map(map_gb)).unwrap()
         };
         let mut b = Batch::with_capacity(1000, 100);
         let mut vr = Rng::new(0xE2);

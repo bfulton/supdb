@@ -269,7 +269,7 @@ fn main() {
     std::fs::create_dir_all(&root).unwrap();
     {
         let payload = Payload::new(100, 0.5, 0xE1);
-        let mut e = engines::open("supdb-nocachezpages", &root, 1).unwrap();
+        let mut e = engines::open("supdb-nocachezpages", &root, &engines::Sizing::map(1)).unwrap();
         let mut vrng = Rng::new(0xE1);
         let mut buf = Batch::with_capacity(1000, payload.value_size());
         let mut kb = [0u8; 16];

@@ -208,14 +208,18 @@ fn by_turns(arms: &[String], size: u64, dist: KeyDist, rounds: usize) {
     let ops = ((size / 6).max(1_000)) as usize;
     let payload = Payload::new(100, 0.5, 0xE1);
     let root = std::env::temp_dir().join(format!("supdb-pointops-{}", std::process::id()));
-    engines::set_store_keys(size);
-    engines::set_store_bound(None);
+    let sizing = engines::Sizing {
+        map_gb: 1,
+        keys: size,
+        bound: None,
+        value: payload.value_size() as u64,
+    };
     let mut es: Vec<Box<dyn Engine>> = Vec::new();
     for (i, arm) in arms.iter().enumerate() {
         let dir = root.join(format!("a{i}"));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let mut e = engines::open(arm, &dir, 1).unwrap();
+        let mut e = engines::open(arm, &dir, &sizing).unwrap();
         let mut vrng = Rng::new(0xE1);
         let mut kb = [0u8; 16];
         let mut buf = engines::Batch::with_capacity(1000, payload.value_size());
@@ -426,16 +430,18 @@ fn main() {
         let dir = root.join(format!("r{rep}"));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        engines::set_store_keys(size);
         // A bound the engine sizes itself for, without one being entered
         // (`POINT_OPS_BOUND=BYTES`): FASTER divides it between its index and
         // its log (`engines::faster_sizes`), so its peak memory under that
         // division can be read off a run nothing kills.
-        engines::set_store_bound(
-            std::env::var("POINT_OPS_BOUND")
+        let sizing = engines::Sizing {
+            map_gb: 1,
+            keys: size,
+            bound: std::env::var("POINT_OPS_BOUND")
                 .ok()
                 .and_then(|s| s.parse().ok()),
-        );
+            value: payload.value_size() as u64,
+        };
         // `proto` is the probe's own table (`supdb_bench::proto`), driven as
         // the suite's arms are.
         let mut e: Box<dyn Engine> = if arm == "proto" {
@@ -443,7 +449,7 @@ fn main() {
         } else if arm == "proto-log" {
             Box::new(supdb_bench::proto::Logged::create(size))
         } else {
-            engines::open(&arm, &dir, 1).unwrap()
+            engines::open(&arm, &dir, &sizing).unwrap()
         };
         let mut vrng = Rng::new(0xE1);
         let mut kb = [0u8; 16];

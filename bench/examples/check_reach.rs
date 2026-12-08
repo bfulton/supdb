@@ -66,7 +66,7 @@ fn main() {
             let d = base.join(arm);
             let _ = std::fs::remove_dir_all(&d);
             std::fs::create_dir_all(&d).unwrap();
-            let mut e = engines::open(arm, &d, map_gb).unwrap();
+            let mut e = engines::open(arm, &d, &engines::Sizing::map(map_gb)).unwrap();
             let what = if shuffled { "load-shuffled" } else { "load" };
             load(
                 e.as_mut(),

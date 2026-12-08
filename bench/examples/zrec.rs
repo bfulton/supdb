@@ -821,7 +821,7 @@ fn main() {
                 let bytes = z.map.len() as u64;
                 (Arm::Z(z), bytes)
             } else {
-                let mut e = engines::open(arm, &d, 3).unwrap();
+                let mut e = engines::open(arm, &d, &engines::Sizing::map(3)).unwrap();
                 let mut b = Batch::with_capacity(1000, VALUE);
                 let mut g = Gen::new(size, payload);
                 while let Some((k, v)) = g.next() {

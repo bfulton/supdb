@@ -108,14 +108,18 @@ fn main() {
     let _ = std::fs::remove_dir_all(&root);
     let plan = Plan::new(Scale::Quick, vec![], size, 4);
     let payload = Payload::new(plan.value_size, plan.compress, 0xE1);
-    engines::set_store_keys(size);
-    engines::set_store_bound(None);
+    let sizing = engines::Sizing {
+        map_gb: 1,
+        keys: size,
+        bound: None,
+        value: plan.value_size as u64,
+    };
     let km = plan.keymap(size);
     let mut es = Vec::new();
     for (i, arm) in arms.iter().enumerate() {
         let dir = root.join(format!("a{i}"));
         std::fs::create_dir_all(&dir).unwrap();
-        let mut e = engines::open(arm, &dir, 1).unwrap();
+        let mut e = engines::open(arm, &dir, &sizing).unwrap();
         let mut vrng = Rng::new(0xE1);
         let mut kb = [0u8; KEY_SIZE];
         let mut batch = Batch::with_capacity(1000, plan.value_size);

@@ -156,7 +156,7 @@ fn main() {
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let payload = Payload::new(100, 0.5, 0xE1);
-    let mut e = engines::open(&arm, &dir, 3).unwrap();
+    let mut e = engines::open(&arm, &dir, &engines::Sizing::map(3)).unwrap();
     let mut b = Batch::with_capacity(1000, 100);
     let mut vr = Rng::new(0xE2);
     let mut kb = [0u8; 16];

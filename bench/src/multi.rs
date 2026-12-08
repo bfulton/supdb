@@ -128,7 +128,7 @@ impl Shape {
     }
 
     /// The mean length of a value, for an engine that sizes itself to the
-    /// store it is about to hold (`engines::set_store_value`).
+    /// store it is about to hold (`engines::Sizing`).
     pub fn mean_size(&self) -> u64 {
         match self.sizes {
             Sizes::Each(n) => n as u64,
@@ -288,7 +288,8 @@ mod tests {
                 let dir = root.join(arm);
                 let _ = std::fs::remove_dir_all(&dir);
                 std::fs::create_dir_all(&dir).unwrap();
-                let mut e = crate::engines::open(arm, &dir, 1).unwrap();
+                let mut e =
+                    crate::engines::open(arm, &dir, &crate::engines::Sizing::map(1)).unwrap();
                 assert_eq!(e.appends(), arm == "supdb", "{arm}");
                 let got = run(e.as_mut(), arm, 4_000, 300, &plan(), &shape)
                     .unwrap_or_else(|e| panic!("{arm}: {e}"));
@@ -341,7 +342,8 @@ mod tests {
                 self.0.thread_reader()
             }
         }
-        let mut e = OneValue(crate::engines::open("lmdb", &root, 1).unwrap());
+        let mut e =
+            OneValue(crate::engines::open("lmdb", &root, &crate::engines::Sizing::map(1)).unwrap());
         let why = run(&mut e, "one-value", 800, 50, &plan(), &multi(100)).unwrap_err();
         assert!(
             why.contains("handed back 5000 bytes where the keys were given 40000"),

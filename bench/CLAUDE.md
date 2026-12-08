@@ -907,7 +907,7 @@ index and in-memory log for the store alone, a log of at least 1 GiB, so
 no bound the bounded rows use could hold it. FASTER allocates both at open,
 reads its log's files with `O_DIRECT` and reads nothing of the group it
 runs in, so the pass tells it the bound beside the key count
-(`engines::set_store_bound`) and it divides the bound
+(`engines::Sizing`) and it divides the bound
 (`engines::faster_sizes`). The first division left an eighth of the bound
 for the process and was killed seven seconds into the load at ten million
 keys under 1 GiB; the process's mappings mid-load, read beside FASTER's

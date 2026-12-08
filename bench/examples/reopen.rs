@@ -42,7 +42,7 @@ fn main() {
     let map_gb: usize = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(4);
     let before = usage();
     let t = Instant::now();
-    let e = match engines::reopen(arm, Path::new(dir), map_gb) {
+    let e = match engines::reopen(arm, Path::new(dir), &engines::Sizing::map(map_gb)) {
         Ok(e) => e,
         Err(e) => {
             eprintln!("reopen: {e}");

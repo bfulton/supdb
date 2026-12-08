@@ -3838,10 +3838,11 @@ fn one_pass(
     // The directory first, since the counting finds the device through it.
     let mut counting = Counting::new(plan.bound.as_ref(), dir, trace)?;
     let prime_a = prime_fresh_pool(prime_bytes_for(size, plan.bound_bytes()))?;
-    engines::set_store_keys(size);
-    engines::set_store_bound(plan.bound_bytes());
-    engines::set_store_value(plan.value_size as u64);
-    let mut e = engines::open(arm, dir, map_gb)?;
+    let mut e = engines::open(
+        arm,
+        dir,
+        &pass_sizing(plan, size, map_gb, plan.value_size as u64),
+    )?;
     // An engine with no ordered scan (FASTER's hash store) runs every
     // workload made of point operations and none of the scans: the scan
     // passes, the scan-bearing mix (YCSB E) and the scans after each burst
@@ -4225,10 +4226,11 @@ fn one_pass(
     if (passes.load && !engines::write_once(arm)) || passes.lag || passes.beside {
         prime_b = prime_fresh_pool(prime_bytes_for(size, plan.bound_bytes()))?;
         std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-        engines::set_store_keys(size);
-        engines::set_store_bound(plan.bound_bytes());
-        engines::set_store_value(plan.value_size as u64);
-        let mut e = engines::open(arm, dir, map_gb)?;
+        let mut e = engines::open(
+            arm,
+            dir,
+            &pass_sizing(plan, size, map_gb, plan.value_size as u64),
+        )?;
         (shuf_s, shuffled_commit_p99_us) =
             shuffled_load(e.as_mut(), arm, size, plan, payload, &mut counting)?;
         // What the shuffled load freed, returned before the sweep: its
@@ -4288,10 +4290,11 @@ fn one_pass(
         // The lag store's files are still here where that store was built.
         let _ = std::fs::remove_dir_all(dir);
         std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-        engines::set_store_keys(size);
-        engines::set_store_bound(plan.bound_bytes());
-        engines::set_store_value(plan.value_size as u64);
-        let mut e = engines::open(arm, dir, map_gb)?;
+        let mut e = engines::open(
+            arm,
+            dir,
+            &pass_sizing(plan, size, map_gb, plan.value_size as u64),
+        )?;
         load(e.as_mut(), size, plan, payload, |i| i)?;
         release_freed_memory();
         let per_thread = plan.divided(size);
@@ -4362,10 +4365,11 @@ fn one_pass(
         std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
         // An engine sized to its store is told the values it will hold:
         // under an engine of one value a key, each is an entry of its own.
-        engines::set_store_keys(size);
-        engines::set_store_bound(plan.bound_bytes());
-        engines::set_store_value(shape.mean_size());
-        let mut e = engines::open(arm, dir, map_gb)?;
+        let mut e = engines::open(
+            arm,
+            dir,
+            &pass_sizing(plan, size, map_gb, shape.mean_size()),
+        )?;
         let c0 = counting.begin();
         let reads = plan.divided(shape.keys_for(size));
         let got = multi::run(e.as_mut(), arm, size, reads, plan, &shape)?;
@@ -4481,7 +4485,7 @@ struct CrashSpecRef<'a> {
     arm: &'a str,
     dir: &'a Path,
     size: u64,
-    map_gb: usize,
+    sizing: engines::Sizing,
     batch: usize,
     value_size: usize,
     compress: f64,
@@ -4494,7 +4498,7 @@ struct CrashSpec {
     arm: String,
     dir: PathBuf,
     size: u64,
-    map_gb: usize,
+    sizing: engines::Sizing,
     batch: usize,
     value_size: usize,
     compress: f64,
@@ -4524,7 +4528,7 @@ pub fn crash_load_child(spec_path: &Path) -> Result<(), String> {
         serde_json::from_str(&text).map_err(|e| format!("the crash load's spec: {e}"))?;
     let payload = Payload::new(spec.value_size, spec.compress, 0xE1);
     std::fs::create_dir_all(&spec.dir).map_err(|e| e.to_string())?;
-    let mut e = engines::open(&spec.arm, &spec.dir, spec.map_gb)?;
+    let mut e = engines::open(&spec.arm, &spec.dir, &spec.sizing)?;
     let perm = spec.shuffled.then(|| Permutation::new(spec.size, 0x5EED));
     let km = KeyMap::new(spec.keys, spec.size);
     by_width!(
@@ -4585,7 +4589,7 @@ fn crash_load(
         arm,
         dir,
         size,
-        map_gb,
+        sizing: pass_sizing(plan, size, map_gb, plan.value_size as u64),
         batch: plan.batch,
         value_size: plan.value_size,
         compress: plan.compress,
@@ -4759,7 +4763,11 @@ fn recover_store_w<const N: usize>(
     prime_fresh_pool(prime_bytes_for(size, plan.bound_bytes()))?;
     phase_mark(arm, workload, "start");
     let t = Instant::now();
-    let mut e = engines::reopen(arm, dir, map_gb)?;
+    let mut e = engines::reopen(
+        arm,
+        dir,
+        &pass_sizing(plan, size, map_gb, plan.value_size as u64),
+    )?;
     let open_s = t.elapsed().as_secs_f64();
     let t = Instant::now();
     let got = e.get(&kb)?;
@@ -4770,12 +4778,26 @@ fn recover_store_w<const N: usize>(
     let hit = got == plan.value_size;
     drop(e);
     release_freed_memory();
+    // The crashed writer's open and this one ran under the pass's sizing
+    // both, as the opens of every other workload do.
+    engines::opened_alike(arm, dir)?;
     let _ = std::fs::remove_dir_all(dir);
     Ok(Recovered {
         open_ms: open_s * 1e3,
         first_read_us: hit.then_some(first_s * 1e6),
         unrecovered_batches: (!durable).then_some(lost),
     })
+}
+
+/// The sizing a pass of `plan` opens its store of `size` keys of `value`
+/// bytes under: every open of the pass's, the crashed writer's among them.
+fn pass_sizing(plan: &Plan, size: u64, map_gb: usize, value: u64) -> engines::Sizing {
+    engines::Sizing {
+        map_gb,
+        keys: size,
+        bound: plan.bound_bytes(),
+        value,
+    }
 }
 
 /// `recover_store_w` at the keys' width, chosen once.
@@ -8353,9 +8375,11 @@ mod tests {
                 std::env::temp_dir().join(format!("supdb-next-nosplit-{}", std::process::id()));
             let _ = std::fs::remove_dir_all(&root);
             std::fs::create_dir_all(&root).unwrap();
-            crate::engines::set_store_keys(1_000);
-            crate::engines::set_store_bound(None);
-            let e = crate::engines::open("faster", &root, 1).unwrap();
+            let sizing = crate::engines::Sizing {
+                keys: 1_000,
+                ..crate::engines::Sizing::map(1)
+            };
+            let e = crate::engines::open("faster", &root, &sizing).unwrap();
             assert!(!e.features().write_calls, "FASTER writes by libaio");
             drop(e);
             let _ = std::fs::remove_dir_all(&root);
@@ -8505,7 +8529,7 @@ mod tests {
             };
             let dir = root.join(arm);
             std::fs::create_dir_all(&dir).unwrap();
-            let mut e = engines::open(arm, &dir, 1).unwrap();
+            let mut e = engines::open(arm, &dir, &crate::engines::Sizing::map(1)).unwrap();
             load(e.as_mut(), size, &plan, &payload, |i| i).unwrap();
             // The threads' own counters are Linux's `/proc` files, read by
             // the runner only for a bounded pass, whose bound is a
@@ -9061,7 +9085,8 @@ mod tests {
         let state = |dir: &str, step: u64| {
             let d = root.join(dir);
             std::fs::create_dir_all(&d).unwrap();
-            let mut e = engines::open("supdb-nocachezstride", &d, 1).unwrap();
+            let mut e =
+                engines::open("supdb-nocachezstride", &d, &crate::engines::Sizing::map(1)).unwrap();
             let value = [7u8; 100];
             let mut keys = Vec::new();
             for i in 0..30_000u64 {
@@ -9724,8 +9749,11 @@ mod tests {
         assert!(places.lag);
         // The lag sweep's bursts, read through where asked: those that write.
         std::fs::create_dir_all(root.join("lag")).unwrap();
-        crate::engines::set_store_keys(2_000);
-        let mut e = crate::engines::open("supdb", &root.join("lag"), 1).unwrap();
+        let sizing = crate::engines::Sizing {
+            keys: 2_000,
+            ..crate::engines::Sizing::map(1)
+        };
+        let mut e = crate::engines::open("supdb", &root.join("lag"), &sizing).unwrap();
         load(e.as_mut(), 2_000, &plan, &payload, |i| i).unwrap();
         let (mut scan_lag, mut burst_lag) = (Vec::new(), Vec::new());
         let mut counting = Counting::new(None, &root.join("lag"), None).unwrap();

@@ -90,7 +90,7 @@ fn main() {
         for p in peaks.iter() {
             p.store(0, Ordering::Relaxed);
         }
-        let mut e = engines::open(&arm, &dir, 1).unwrap();
+        let mut e = engines::open(&arm, &dir, &engines::Sizing::map(1)).unwrap();
         let perm = Permutation::new(size, 0x5EED);
         let mut vrng = Rng::new(0xE1);
         let mut buf = Batch::with_capacity(1000, payload.value_size());

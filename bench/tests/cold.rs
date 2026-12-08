@@ -55,9 +55,13 @@ fn cold_reads_whose_churn_did_not_take_are_refused() {
     let plan = Plan::new(Scale::Quick, vec![], 30_000, 4);
     let payload = Payload::new(plan.value_size, plan.compress, 0xE1);
     let size = 20_000;
-    engines::set_store_keys(size);
-    engines::set_store_bound(None);
-    let mut e = engines::open("lmdb-nosync", &root, 1).unwrap();
+    let sizing = engines::Sizing {
+        map_gb: 1,
+        keys: size,
+        bound: None,
+        value: plan.value_size as u64,
+    };
+    let mut e = engines::open("lmdb-nosync", &root, &sizing).unwrap();
     let km = plan.keymap(size);
     let mut vrng = Rng::new(0xE1);
     let mut kb = [0u8; 16];

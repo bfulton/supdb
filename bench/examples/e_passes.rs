@@ -101,7 +101,7 @@ fn main() {
             let d = dir.join(arm);
             let _ = std::fs::remove_dir_all(&d);
             std::fs::create_dir_all(&d).unwrap();
-            let mut e = engines::open(arm, &d, 3).unwrap();
+            let mut e = engines::open(arm, &d, &engines::Sizing::map(3)).unwrap();
             // The load, then the mixes in the suite's order, then E twice.
             let mut b = Batch::with_capacity(1000, 100);
             let mut vr = Rng::new(0xE2);

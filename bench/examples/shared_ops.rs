@@ -201,14 +201,18 @@ fn main() {
     let ops = ((size / 6).max(1_000)) as usize;
     let payload = Payload::new(100, 0.5, 0xE1);
     let root = std::env::temp_dir().join(format!("supdb-sharedops-{}", std::process::id()));
-    engines::set_store_keys(size);
-    engines::set_store_bound(None);
+    let sizing = engines::Sizing {
+        map_gb: 1,
+        keys: size,
+        bound: None,
+        value: payload.value_size() as u64,
+    };
     let mut es: Vec<Box<dyn Engine>> = Vec::new();
     for arm in &arms {
         let dir = root.join(arm);
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let mut e: Box<dyn Engine> = engines::open(arm, &dir, 1).unwrap();
+        let mut e: Box<dyn Engine> = engines::open(arm, &dir, &sizing).unwrap();
         let mut vrng = Rng::new(0xE1);
         let mut kb = [0u8; 16];
         let mut buf = engines::Batch::with_capacity(1000, payload.value_size());
