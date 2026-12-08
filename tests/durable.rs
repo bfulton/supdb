@@ -6365,6 +6365,94 @@ fn a_seal_whose_directory_fsync_failed_is_named_by_no_manifest() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// A close joins a merge in flight and lands nothing of it (`Maint::stop`):
+/// the merge's outputs, renamed under their final names, are named by no
+/// manifest when the store is closed, and the next open removes each of
+/// them as an orphan, and nothing a manifest names, with every
+/// acknowledged write read back. The merge is held at its landing, its
+/// outputs written and their directory fsynced, and the drop lifts the
+/// hold. The segment work inline, where the drop's own thread runs the
+/// stop: no turn of the loop can land the merge between the hold's lift
+/// and the stop.
+#[test]
+fn a_merge_a_close_joined_leaves_orphans_the_next_open_removes() {
+    let d = dir("dur-close-merge-orphans");
+    let mut model = SsModel::new();
+    let opts = Options {
+        seal_bytes: 1 << 20,
+        partition_bytes: Some(64 << 20),
+        l0_trigger: 2,
+        publish_in_background: false,
+        ..common::files(base())
+    };
+    let mut db = Db::create(&d, opts.clone()).unwrap();
+    for k in 0..400_000 {
+        ss_put(&mut db, &mut model, &ss_key(k), "p");
+    }
+    db.commit().unwrap();
+    db.flush().unwrap();
+    assert_eq!(db.levels(), (1, 0), "one partition over every key");
+    db.hold_merge_landing(true);
+    for (tag, base) in [("a", 1000u32), ("b", 2000u32)] {
+        for i in 0..10 {
+            ss_put(&mut db, &mut model, &ss_key(base + i), tag);
+            ss_put(&mut db, &mut model, &ss_between(base, i), tag);
+        }
+        db.commit().unwrap();
+        // A seal, not a flush: a flush's drain joins the held merge.
+        db.seal().unwrap();
+        let t = std::time::Instant::now();
+        while db.in_flight().0 {
+            assert!(
+                t.elapsed() < std::time::Duration::from_secs(60),
+                "the seal's landing: the case was not reached"
+            );
+            // Inline, the segment work lands and plans at a commit.
+            db.commit().unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
+    let t = std::time::Instant::now();
+    while !db.merge_waits_at_landing() {
+        assert!(
+            t.elapsed() < std::time::Duration::from_secs(60),
+            "the merge at its landing hold: the case was not reached"
+        );
+        db.commit().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    assert_eq!(db.levels(), (1, 2), "premise: the two pieces unmerged");
+    drop(db);
+    // The close joined the merge and landed nothing of it.
+    let (_, _, named) = ss_newest(&d).expect("a manifest");
+    let named: Vec<String> = named.into_iter().map(|(n, _)| n).collect();
+    let on_disk = seg_names(&d);
+    let orphans: Vec<&String> = on_disk.iter().filter(|n| !named.contains(n)).collect();
+    assert!(
+        !orphans.is_empty(),
+        "premise: the merge's outputs on disk, named by no manifest: {on_disk:?} named {named:?}"
+    );
+    assert!(
+        named.iter().all(|n| on_disk.contains(n)),
+        "every name the manifest holds on disk: {on_disk:?} named {named:?}"
+    );
+    let db = Db::open(&d, opts).expect("the store opens after the close");
+    let after = seg_names(&d);
+    let removed = on_disk.iter().filter(|n| !after.contains(n)).count();
+    assert_eq!(
+        removed,
+        orphans.len(),
+        "the open removed the merge's outputs and nothing else: before {on_disk:?}, after {after:?}"
+    );
+    assert!(
+        orphans.iter().all(|n| !after.contains(n)),
+        "an orphan the open kept: {after:?}"
+    );
+    ss_check(&db, &model, "reopened after a close that joined a merge");
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// A seal whose step that makes its data durable fails after its readable
 /// landing has published segments whose bytes may not be on the device.
 /// The store writes no manifest that names them or covers their sequence
