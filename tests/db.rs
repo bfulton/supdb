@@ -24120,6 +24120,47 @@ fn a_store_with_pieces_keeps_the_idle_plans_clock() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// A scan of a store asleep with a piece over its partitions wakes
+/// nothing (a scan asks nothing of the segment work), and the idle plan
+/// still takes it: the work's sleep has the plan's deadline
+/// (`Maint::clock_due`), and the look at that deadline finds the scan and
+/// plans (`SealWaits::plans`), with no flush or write to start it. Asleep,
+/// nothing lands, so the plan counted after the scan is the idle plan's.
+#[test]
+fn a_scan_of_a_store_asleep_is_planned_for_at_the_plans_deadline() {
+    let opts = Options {
+        zpages: supdb::ZPages::Off,
+        forms_fit_when_short: false,
+        ..common::options()
+    };
+    let (d, mut db, h) = store_at_rest("idle-plan-scan", opts);
+    let a = idle(&h);
+    for i in 0..100u32 {
+        db.put(&i.to_be_bytes(), b"piece");
+    }
+    db.commit().unwrap();
+    db.seal().unwrap();
+    wait_for("the piece landed", || db.levels().1 > 0);
+    wait_for("a sleep with the plan's deadline", || {
+        idle(&h).clock_sleeps > a.clock_sleeps
+    });
+    let plans = db.seal_waits().plans;
+    let mut n = 0;
+    h.scan(&0u32.to_be_bytes(), 50, kv(&mut |_, _| n += 1))
+        .unwrap();
+    assert_eq!(n, 50, "premise: the scan read the store");
+    wait_for("the idle plan at the plan's deadline", || {
+        db.seal_waits().plans > plans
+    });
+    assert!(
+        db.levels().1 > 0,
+        "premise: the piece still stands, planned for"
+    );
+    drop(h);
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// A commit wakes the upkeep thread asleep (`LEND_ASLEEP`): the lend that
 /// finds the thread's bit, and the post, which reads it after its own
 /// write. A store no scan has read, with the alert off and batches under
