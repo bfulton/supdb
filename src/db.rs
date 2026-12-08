@@ -32450,11 +32450,12 @@ impl Reader {
     /// overlaps: one whose seal cut it at the fences it found, where a
     /// merge that landed before the seal did has since split a partition
     /// under it -- at the first partitioning, and at every split under a
-    /// load after it. The first such piece alone: a call names one piece's
-    /// ranges, so a store with many of them is merged about a piece a
-    /// call (`Maint::drain_rounds`). Otherwise a range is selected when it
-    /// holds at least `threshold` pieces. `maybe_compact` uses the trigger
-    /// as the threshold; a flush uses one.
+    /// load after it. Every such piece's ranges at once: the first version
+    /// named the first one's alone, so a store with many was merged about
+    /// a piece a call, each call a merge and a landing, and a flush over
+    /// three thousand of them ran rounds by the thousand. Otherwise a
+    /// range is selected when it holds at least `threshold` pieces.
+    /// `maybe_compact` uses the trigger as the threshold; a flush uses one.
     fn merge_due(&self, threshold: usize) -> Option<Vec<Fence>> {
         let parts: Vec<Fence> = self
             .segs()
@@ -32465,20 +32466,16 @@ impl Reader {
         if parts.is_empty() {
             return None;
         }
-        if let Some(wide) = self
+        let wide: Vec<&std::sync::Arc<Seg>> = self
             .segs()
             .iter()
-            .find(|s| s.level == 0 && !parts.iter().any(|f| (s.lo.clone(), s.hi.clone()) == *f))
-        {
-            let (wlo, whi) = (wide.lo.clone(), wide.hi.clone());
+            .filter(|s| s.level == 0 && !parts.iter().any(|f| s.lo == f.0 && s.hi == f.1))
+            .collect();
+        if !wide.is_empty() {
             return Some(
                 parts
                     .into_iter()
-                    .filter(|(lo, hi)| {
-                        let below = hi.as_ref().is_some_and(|h| &wlo >= h);
-                        let above = whi.as_ref().is_some_and(|h| h <= lo);
-                        !below && !above
-                    })
+                    .filter(|(lo, hi)| wide.iter().any(|w| fences_overlap(&w.lo, &w.hi, lo, hi)))
                     .collect(),
             );
         }
@@ -62297,11 +62294,11 @@ impl Maint {
     /// `round` made until the drain has nothing left (`drain_left`), each
     /// round held to leaving less than it found: the count falls or the
     /// flush answers, so the loop ends by what it drained and not by how
-    /// many turns it took. A store whose pieces were cut at fences a merge
-    /// has since replaced drains about a piece a round (`merge_due`), as
-    /// many rounds as it has such pieces; the first version answered an
-    /// error at the sixty-fifth, whatever the rounds had drained, and a
-    /// flush of a healthy store was refused for work that was going well.
+    /// many turns it took. The first version answered an error at the
+    /// sixty-fifth round, whatever the rounds had drained, and a store
+    /// whose pieces were cut at fences a merge had since replaced, which
+    /// the planner then took a piece a round (`merge_due`), had its flush
+    /// refused for work that was going well.
     /// A round that drains nothing is a planner that named nothing it
     /// could merge, which no number of turns mends.
     fn drain_rounds(&mut self, round: &mut dyn FnMut(&mut Maint) -> Result<()>) -> Result<()> {
@@ -74757,6 +74754,60 @@ mod drain_rounds {
         .unwrap();
         db.flush().unwrap();
         assert_eq!(db.count(b"k09-000").unwrap(), 1);
+        drop(db);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// And a drain whose rounds each drain a little goes on for as many as
+    /// that takes: a round here merges the first range that holds a piece
+    /// and no other, over more than a hundred partitions with a piece
+    /// each, so the drain is a round a partition. The first version
+    /// answered an error at the sixty-fifth.
+    #[test]
+    fn a_drain_whose_rounds_each_drain_a_little_takes_as_many_as_it_needs() {
+        let d = std::env::temp_dir().join(format!("supdb-next-drain-slow-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let opts = Options {
+            publish_in_background: false,
+            seal_bytes: 64 << 20,
+            partition_bytes: Some(32 << 10),
+            l0_trigger: 1000,
+            ..Options::default()
+        };
+        let mut db = Db::create(&d, opts).unwrap();
+        for i in 0..60_000u32 {
+            db.append(format!("k{i:06}").as_bytes(), &[b'a'; 40]);
+        }
+        db.commit().unwrap();
+        db.flush().unwrap();
+        // A key in every partition, sealed: a piece over each, aligned.
+        for i in (0..60_000u32).step_by(50) {
+            db.append(format!("k{i:06}b").as_bytes(), b"b");
+        }
+        db.commit().unwrap();
+        db.seal().unwrap();
+        db.settle().unwrap();
+        let mut rounds = 0usize;
+        db.with_maint(|m| {
+            let pieces = m.drain_left();
+            assert!(
+                pieces > 64 && m.pieces_aligned(),
+                "premise: more than sixty-four pieces, each over a partition: {pieces}"
+            );
+            m.drain_rounds(&mut |m| {
+                rounds += 1;
+                let one: Vec<Fence> = m.merge_due(1).into_iter().flatten().take(1).collect();
+                m.start_compact(Some(one))?;
+                m.join_compact()
+            })?;
+            assert_eq!(m.drain_left(), 0);
+            assert_eq!(rounds, pieces, "a round a piece");
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(db.count(b"k000000b").unwrap(), 1);
+        assert_eq!(db.count(b"k059950b").unwrap(), 1);
         drop(db);
         let _ = std::fs::remove_dir_all(&d);
     }

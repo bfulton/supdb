@@ -23456,18 +23456,17 @@ fn unaligned_pieces(d: &std::path::Path) -> (usize, usize, usize) {
 }
 
 /// A flush drains a store whose pieces were cut at fences a merge has
-/// since replaced, however many rounds that takes. A seal cuts its pieces
-/// at the partitions' fences as it found them; here a seal is held before
-/// it writes while a merge splits every partition under it, so each of its
-/// pieces lands over two partitions and aligned to neither, more than a
-/// hundred of them. The drain's planner takes the ranges of one such piece
-/// a round (`merge_due`), so the flush is as many rounds as there are
-/// pieces. The first version bound the drain at sixty-four rounds whatever
-/// they had drained, and answered this flush, and the one after it, with
-/// an error: of a store with nothing wrong and a drain that was going
-/// well.
+/// since replaced, in a round. A seal cuts its pieces at the partitions'
+/// fences as it found them; here a seal is held before it writes while a
+/// merge splits every partition under it, so each of its pieces lands
+/// over two partitions and aligned to neither, more than a hundred of
+/// them. The drain's planner names the ranges of every such piece at once
+/// (`merge_due`). The first version named the first piece's alone, a
+/// round a piece, and bound the drain at sixty-four rounds whatever they
+/// had drained: this flush, and the one after it, answered an error, of a
+/// store with nothing wrong and a drain that was going well.
 #[test]
-fn a_flush_drains_pieces_cut_at_fences_a_merge_replaced_whatever_the_rounds() {
+fn a_flush_drains_pieces_cut_at_fences_a_merge_replaced_in_a_round() {
     let d = dir("flush-rounds");
     let opts = Options {
         seal_bytes: 64 << 20,
@@ -23540,8 +23539,8 @@ fn a_flush_drains_pieces_cut_at_fences_a_merge_replaced_whatever_the_rounds() {
         .unwrap_or_else(|e| panic!("the flush over {unaligned} unaligned pieces: {e}"));
     let rounds = db.seal_waits().merges - merged;
     assert!(
-        rounds > 64,
-        "premise: the drain took more rounds than the old bound: {rounds}"
+        (1..=2).contains(&rounds),
+        "the drain took the unaligned pieces' ranges together: {rounds} merges"
     );
     let (unaligned, pieces, _) = unaligned_pieces(&d);
     assert_eq!((unaligned, pieces), (0, 0), "the flush left no piece");
