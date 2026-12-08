@@ -6653,6 +6653,14 @@ fn first_read_value(k: u32) -> Vec<u8> {
 #[test]
 fn a_store_checked_at_first_read_returns_to_the_plain_mapping_once_verified() {
     let (d, o) = first_read_store("first-read-return");
+    // The segment work run by the writer's calls alone, so that nothing
+    // returns a segment before the settle (`Options::publish_in_background`):
+    // on its own thread the upkeep returns a store this size a millisecond
+    // after its open.
+    let o = Options {
+        publish_in_background: false,
+        ..o
+    };
     let db = Db::open(&d, o).unwrap();
     let lazy = db.segments_checked_as_read();
     assert!(lazy > 0, "segments left to their reads");
@@ -6706,7 +6714,16 @@ fn a_store_that_shares_its_live_table_returns_its_segments_to_the_plain_mapping(
     };
     let mut db = Db::open(&d, o).unwrap();
     assert!(db.shares(), "the premise: the store shares on demand");
-    let lazy = db.segments_checked_as_read();
+    // The segments the open left to their reads: those still checked and
+    // those the upkeep's turns have returned since, read with no return
+    // between, since a return a millisecond after the open is one of them.
+    let lazy = loop {
+        let returned = db.key_check_counts()[0];
+        let checked = db.segments_checked_as_read();
+        if db.key_check_counts()[0] == returned {
+            break checked + returned;
+        }
+    };
     assert!(lazy > 0);
     // The return made by the upkeep's own turns, not inside the settle.
     let until = std::time::Instant::now() + std::time::Duration::from_secs(20);
@@ -6736,6 +6753,13 @@ fn a_store_that_shares_its_live_table_returns_its_segments_to_the_plain_mapping(
 #[test]
 fn a_read_across_the_return_to_the_plain_mapping_answers_as_written() {
     let (d, o) = first_read_store("first-read-across");
+    // The return the settle's, on the writer: on its own thread the upkeep
+    // returned every segment before the premise was read, once in a run of
+    // the gate (`Options::publish_in_background`).
+    let o = Options {
+        publish_in_background: false,
+        ..o
+    };
     let mut db = Db::open(&d, o).unwrap();
     assert!(db.segments_checked_as_read() > 0);
     let h = db.reader().unwrap();
