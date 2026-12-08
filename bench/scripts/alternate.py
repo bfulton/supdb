@@ -343,10 +343,14 @@ class Sitting:
         # reads refused there (`cold_refused`), the one absence a row
         # records.
         self.excused = {}
+        # Of those, the rounds each build's row named the cell's arm and
+        # rung in: a head that made its cold reads harder to take cold
+        # shows as its count beside the base's.
+        self.excused_by = {}
         self.whole = 0
         for r in nums:
             got = {}
-            cold = set()
+            cold = {"base": set(), "head": set()}
             for name in ("base", "head"):
                 stem = os.path.join(out, f"{r}-{name}")
                 cells = cells_of(stem, rec["kind"], size)
@@ -363,7 +367,7 @@ class Sitting:
                     for c in row.get("cold_refused") or []:
                         k = (c["arm"], c["size"])
                         self.refused[name][k] = self.refused[name].get(k, 0) + 1
-                        cold.add(k)
+                        cold[name].add(k)
                 got[name] = cells
             if len(got) < 2:
                 continue
@@ -374,8 +378,12 @@ class Sitting:
             for k in sorted(b.keys() & h.keys()):
                 up = higher_is_better(k[1])
                 if up is None or not valid(b[k]) or not valid(h[k]):
-                    if up is not None and k[1].startswith(COLD_WORKLOAD + " ") and (k[0], k[2]) in cold:
+                    named = [n for n in ("base", "head") if (k[0], k[2]) in cold[n]]
+                    if up is not None and k[1].startswith(COLD_WORKLOAD + " ") and named:
                         self.excused[k] = self.excused.get(k, 0) + 1
+                        by = self.excused_by.setdefault(k, {"base": 0, "head": 0})
+                        for n in named:
+                            by[n] += 1
                     continue
                 self.ratios.setdefault(k, []).append(h[k] / b[k] if up else b[k] / h[k])
         if self.whole != self.rounds:
@@ -569,9 +577,18 @@ def held_cells(dirs, removed=None):
             every = sorted(k for k, n in ref.items() if n >= s.whole)
             if every:
                 raise Refused(f"{s.out}: {name}'s cold cells refused in every round: {every}")
+    excused = {}
+    for s in sittings:
+        for k, by in s.excused_by.items():
+            e = excused.setdefault(k, {"base": 0, "head": 0, "of": 0})
+            e["base"] += by["base"]
+            e["head"] += by["head"]
+    for k, e in excused.items():
+        e["of"] = sum(s.whole for s in sittings)
     notes = {
         "new": sorted(head - base),
         "removed": sorted(k for k in base - head),
+        "excused": excused,
     }
     return held, notes
 
@@ -619,6 +636,11 @@ def read(dirs, removed_path=None):
             print(f"\n{len(ks)} cells {word}: judged by nothing")
             for k in ks:
                 print(f"  {k[0]:<22} {k[1]:<40} {k[2]:>8}")
+    if notes["excused"]:
+        print(f"\n{len(notes['excused'])} cold cells judged on the rounds their reads were taken cold in; "
+              f"the rounds each build's row refused them in:")
+        for k, e in sorted(notes["excused"].items()):
+            print(f"  {k[0]:<22} {k[1]:<40} {k[2]:>8}  base {e['base']}, head {e['head']} of {e['of']}")
     print()
     print(f"{len(family)} engine cells: {tally.get('worse', 0)} worse, {tally.get('better', 0)} better by more than a tenth, "
           f"{tally.get('within', 0)} within a tenth, {tally.get('unresolved', 0)} unresolved, printed and judged by "
@@ -960,6 +982,8 @@ def self_test():
     cold_h = lambda r: {**head(r), cold: [None] if r == 3 else 900.0}
     refused3 = lambda r: {"cold_refused": [{"arm": "supdb", "size": 10000, "rep": 1}]} if r == 3 else {}
     assert quiet(read, row_sittings({**both, cold: 900.0}, cold_h, plan=False, extra=refused3)) == 0
+    said = said_by(read, row_sittings({**both, cold: 900.0}, cold_h, plan=False, extra=refused3))
+    assert "read-cold reads_per_s" in said and "base 0, head 2 of 20" in said, said
     assert quiet(read, row_sittings({**both, cold: 900.0}, cold_h, plan=False)) == EXIT_ERROR
     # Anything that is not a verdict is exit 2 in words, never the 1 of a
     # traceback, which is the code of a cell worse: a measurement with no
