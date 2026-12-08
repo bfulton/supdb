@@ -48111,6 +48111,21 @@ impl Db {
         self.max_key_stale = false;
     }
 
+    /// The open run's table takes no write from here on: no value goes
+    /// into a run under an inline bound of nothing (`goes_direct`, on the
+    /// test every write of a run already makes), so the next write leaves
+    /// the run as a write below its greatest does (`leave_direct`), which
+    /// freezes the table where the frozen list has room and drops the
+    /// write where it has none. For a store that has kept a failure
+    /// (`Db::lost`), which opens no run again: a store's bound is its
+    /// options', read where it opens.
+    #[cold]
+    #[inline(never)]
+    fn run_takes_no_write(&mut self) {
+        debug_assert!(self.lost.is_some(), "a kept store's run alone");
+        self.direct_inline = 0;
+    }
+
     /// `drop_staged` for an ordered run's table: its entries past the
     /// run's last commit cut off, and the run closed over the rest, the
     /// table frozen for its seal -- or, with nothing committed, replaced
@@ -48121,7 +48136,10 @@ impl Db {
     /// it may hold part of a batch (`run_commit_failed`), which no commit
     /// marker covers and no later call writes. The table drops what is
     /// staged all the same, so that a commit the kept failure refuses
-    /// leaves nothing of its batch read, by the writer's own reads either.
+    /// leaves nothing of its batch read, by the writer's own reads either,
+    /// and is written no more (`run_takes_no_write`): it stays live, and a
+    /// push would go over an entry the cut left to a handle that reads
+    /// what is staged (`Slab::truncate`).
     #[cold]
     #[inline(never)]
     fn drop_staged_run(&mut self) -> Result<()> {
@@ -48131,6 +48149,7 @@ impl Db {
         }
         if self.direct.is_some() {
             if self.lost.is_some() {
+                self.run_takes_no_write();
                 self.r
                     .mem()
                     .truncate_entries(self.wkey.writing(), committed);

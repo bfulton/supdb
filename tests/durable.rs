@@ -3012,6 +3012,81 @@ fn a_failed_run_fdatasync_is_kept_until_the_store_is_reopened() {
     }
 }
 
+/// A commit the kept failure refuses cuts its batch out of the run's table
+/// (`Db::drop_staged_run`), and a handle under `Isolation::Dirty` may hold
+/// an entry of the batch still, so the table is written no more
+/// (`Db::run_takes_no_write`): the next write, above the run's greatest
+/// too, leaves the run for a table of its own, where the first version
+/// pushed it over the cut entry. Under the checked profile the slab's own
+/// check answers a push below what a reader may hold. The writes after
+/// the refusal are staged and dropped by their commit, as any are.
+#[test]
+fn a_write_after_a_refused_commit_of_a_run_is_written_over_no_entry_a_reader_holds() {
+    for (tag, o) in run_arms() {
+        let d = dir(&format!("dur-runsync-cut-{tag}"));
+        let mut db = Db::create(&d, o.clone()).unwrap();
+        db.append(b"k1", b"v1");
+        db.commit().unwrap();
+        db.fail_next_run_sync();
+        db.append(b"k2", b"v2");
+        assert!(db.commit().is_err(), "{tag}: the failed fdatasync");
+        let dirty = db.reader().unwrap();
+        dirty.set_isolation(supdb::Isolation::Dirty);
+        // Staged past the failure, read by the handle, refused and cut.
+        db.append(b"k3", b"v3");
+        db.append(b"k4", b"v4");
+        reads(&dirty, "k3", "v3", &format!("{tag}: premise, staged and read"));
+        let dropped = db.seal_waits().batches_dropped;
+        kept(db.commit(), &format!("{tag}: the commit after the failure"));
+        assert!(
+            read_vec(&db, b"k3").is_empty() && read_vec(&db, b"k4").is_empty(),
+            "{tag}: the refused batch is read by nothing"
+        );
+        assert!(
+            db.run_synced_bytes().is_some(),
+            "{tag}: premise, the run is open and its table live behind the cut"
+        );
+        // Above the run's greatest: the write the cut table would have
+        // taken over the entry the handle read.
+        db.append(b"k5", b"v5");
+        assert!(
+            db.run_synced_bytes().is_none(),
+            "{tag}: the write left the run, whose table is written no more"
+        );
+        db.append(b"a", b"A");
+        db.put(b"k6", b"v6");
+        db.delete(b"k1");
+        kept(db.commit(), &format!("{tag}: the commit of the writes after"));
+        assert!(
+            db.seal_waits().batches_dropped > dropped,
+            "{tag}: premise, the refused commits dropped their batches"
+        );
+        for k in [&b"k3"[..], b"k4", b"k5", b"a", b"k6"] {
+            assert!(
+                read_vec(&db, k).is_empty(),
+                "{tag}: a write a refused commit carried is read by nothing: {}",
+                String::from_utf8_lossy(k)
+            );
+        }
+        reads(&db, "k1", "v1", &format!("{tag}: the delete is dropped"));
+        // And once more, over the table the writes went to.
+        db.append(b"k7", b"v7");
+        kept(db.commit(), &format!("{tag}: a commit after that"));
+        kept(db.flush(), &format!("{tag}: a flush after"));
+        assert!(read_vec(&db, b"k7").is_empty(), "{tag}: dropped again");
+        reads(&db, "k1", "v1", &format!("{tag}: reads go on"));
+        drop(dirty);
+        drop(db);
+        let db = Db::open(&d, o).unwrap_or_else(|e| panic!("{tag}: reopens: {e}"));
+        reads(&db, "k1", "v1", &format!("{tag}: reopened"));
+        for k in [&b"k3"[..], b"k4", b"k5", b"a", b"k6", b"k7"] {
+            assert!(read_vec(&db, k).is_empty(), "{tag}: reopened, refused");
+        }
+        drop(db);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
 /// A run whose fdatasync failed is not closed into a segment a manifest
 /// names: a write below the greatest leaves the run, and its close would
 /// finish the file and fsync it -- a retry of the failed sync, which Linux
