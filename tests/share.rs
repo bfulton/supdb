@@ -2258,6 +2258,9 @@ fn a_shared_tables_seal_lays_the_record_at_a_times_bytes() {
             // plan could start one before the hold is set, and its output
             // would land among the files compared.
             merge_plan_idle: false,
+            // One seed for both stores, whose pieces are compared byte for
+            // byte.
+            hash_seed: Some([1, 2]),
             ..common::files(options())
         };
         let mut db = Db::create(&d, o).unwrap();

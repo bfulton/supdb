@@ -443,29 +443,6 @@ a tenth behind its comparator or behind a shape the engine already reaches.
   read 0.06x to 0.31x of its own and the engine's 0.04x to 0.38x. Done when
   a hosted macOS row taken after the change is banked with RocksDB's
   durable-to-unsynced ratios in line with the other two engines'.
-- [ ] **Hashes under keys chosen against them.** No hash in the store is
-  keyed. A segment's index hashes a key by FNV-1a, takes a slot from the
-  hash's low bits and walks a run of taken slots with no bound
-  (`flatindex`): keys chosen to share those bits lay one run, which the
-  flush that builds the index and every read of one of them walks whole.
-  The live table hashes a sixteen-byte key by a fold of its two words
-  against two constants (`fold_hash16`), so every key whose first word is
-  the first constant has one hash, and any other key by a finish of the
-  same FNV word (`mem_hash_of`), so a slot is anyone's to compute. A seed
-  in a segment is a field of the file, decided before the layout is
-  settled ("A settled layout on record", above). A seed in the live table
-  alone is not free either: the fold is a multiplicative hash of a key's
-  second word among keys that share their first, so its spread over a run
-  of numbers, the suite's keys, follows the multiplier, and a drawn one
-  makes the suite's cells a property of the draw; and `cost` holds two
-  builds to one walk of the index, which a drawn seed does not give it.
-  Done when a segment carries a seed drawn where the file is written and
-  the live table one drawn for the process, a reader of the layout before
-  it refuses the file by its magic, a test builds the keys that collide
-  today and holds a load, a flush and a read of them to the counts random
-  keys take, the walk past a key's own slot over numbered keys is counted
-  over many draws and its worst is no longer than today's, and no cell of
-  the suite reads slower in two sittings.
 - [ ] **The bounded figure across what it turns on.** Under the bound the
   default arm reads the compact form, a compressed second copy of each
   partition which the bound nearly holds at the suite's values, half of
