@@ -47905,9 +47905,10 @@ impl Db {
     /// the run (`leave_direct`) -- keeps nothing of the batch: a frozen
     /// table is read to its end. The table is written no more
     /// (`run_takes_no_write`), since it stays live behind the cut. The
-    /// sequence numbers the batch took are given back, as
-    /// `unwrite_run_batch` gives them; the file and its writer are left
-    /// alone, which under a kept failure no seal finishes.
+    /// file and its writer are left alone, which under a kept failure no
+    /// seal finishes, and the sequence numbers the batch took stay taken,
+    /// as the file holds them: a kept store writes no frame and names no
+    /// segment after, so nothing reads them in this life.
     #[cold]
     #[inline(never)]
     fn cut_run_at_mark(&mut self) {
@@ -47917,11 +47918,7 @@ impl Db {
         let mem = self.r.mem().clone();
         let n = mem.committed_len();
         if let Some(d) = self.direct.as_mut() {
-            if mem.after & RUN_LOGGED == 0 {
-                self.wal.seq -= d.committed.saturating_sub(n) as u64;
-            }
             d.committed = d.committed.min(n);
-            d.logged = d.logged.min(n);
         }
         self.run_takes_no_write();
         mem.truncate_entries(self.wkey.writing(), n);
