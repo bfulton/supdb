@@ -7586,13 +7586,16 @@ impl Wal {
     /// that names them: read back is not synced, and an open returns only
     /// once what it replayed is durable. `done` holds the files this open
     /// has synced so, which are passed over; `synced` is the open's
-    /// record of its syncs (`Db::open_synced_files`). A sync that fails
-    /// fails the open, in words that name the file.
+    /// record of its syncs (`Db::open_synced_files`), and `traced` the
+    /// same with each file's length, for a test's trace
+    /// (`Db::trace_wal_syncs`). A sync that fails fails the open, in
+    /// words that name the file.
     fn sync_replayed(
         dir: &Path,
         ids: &[u64],
         done: &mut Vec<u64>,
         synced: &mut Vec<String>,
+        traced: &mut Vec<(PathBuf, u64)>,
     ) -> Result<()> {
         let mut any = false;
         for &id in ids {
@@ -7613,6 +7616,7 @@ impl Wal {
                 })?;
             done.push(id);
             synced.push(format!("wal-{id:08}"));
+            traced.push((vault::real(&path), vault::len(&path)?));
             any = true;
         }
         if any {
@@ -30107,7 +30111,7 @@ pub struct Db {
     /// The fdatasync the open's cut of a torn tail made of the live log,
     /// with the length it covered, which a trace begins with
     /// (`Db::trace_wal_syncs`); `None` where the open cut nothing.
-    wal_opened: Option<(PathBuf, u64)>,
+    wal_opened: Vec<(PathBuf, u64)>,
     /// A test's failure (`RUN_FAULT_*`) for the next direct run to open,
     /// handed to its writer where it opens: `Db::fail_next_run_write`
     /// with no run open.
@@ -45720,7 +45724,7 @@ impl Db {
             log_sync_watch: None,
             fail_guard: 0,
             wal_trace: None,
-            wal_opened: None,
+            wal_opened: Vec::new(),
             run_fault_open: 0,
             wal_dir_unsynced: false,
             upkeeper: None,
@@ -46227,7 +46231,17 @@ impl Db {
         // before the open removes or writes anything: a sync that fails
         // leaves the directory as found.
         let mut log_synced: Vec<u64> = Vec::new();
-        Wal::sync_replayed(dir, &replays, &mut log_synced, &mut open_synced)?;
+        // Each sync of a log file this open makes, with the length it
+        // covered, for a test's trace (`Db::trace_wal_syncs`): made before
+        // any trace can be on.
+        let mut wal_opened: Vec<(PathBuf, u64)> = Vec::new();
+        Wal::sync_replayed(
+            dir,
+            &replays,
+            &mut log_synced,
+            &mut open_synced,
+            &mut wal_opened,
+        )?;
         // The last life kept a directory failure it could not guard
         // (`DIR_LOST_MARK`): its names, seen here in the kernel's cache, may
         // be ones the failed fsync dropped, which an fsync through this
@@ -46526,7 +46540,13 @@ impl Db {
             // and frames that a killed process left in the page cache
             // alone would otherwise stand behind it unsynced, for the
             // next crash to take from under it.
-            Wal::sync_replayed(dir, &chain, &mut log_synced, &mut open_synced)?;
+            Wal::sync_replayed(
+                dir,
+                &chain,
+                &mut log_synced,
+                &mut open_synced,
+                &mut wal_opened,
+            )?;
             let mut at = sealed;
             let mut ended = false;
             {
@@ -46773,15 +46793,27 @@ impl Db {
         // it returns: a reader of the store this open returns reads those
         // commits as committed, and the life after a power cut must too.
         // Nothing where the walk ahead of the replay synced them already,
-        // or where nothing was applied.
+        // or where nothing was applied; and not the file the log ends in
+        // where a torn tail stands behind its last commit, which is cut
+        // off below and synced there, once.
         if sync_replays {
+            let torn = wal_ids
+                .get(live_wal)
+                .copied()
+                .filter(|&id| vault::len(Db::wal_path(dir, id)).is_ok_and(|len| len > valid_len));
             let replayed: Vec<u64> = wal_ids
                 .iter()
                 .zip(&applied)
-                .filter(|&(_, &a)| a)
+                .filter(|&(&id, &a)| a && Some(id) != torn)
                 .map(|(&id, _)| id)
                 .collect();
-            Wal::sync_replayed(dir, &replayed, &mut log_synced, &mut open_synced)?;
+            Wal::sync_replayed(
+                dir,
+                &replayed,
+                &mut log_synced,
+                &mut open_synced,
+                &mut wal_opened,
+            )?;
         }
         // The open has decided the store is what it reads: a marker of
         // v0.1.0's layout is written anew as of this one's, before anything
@@ -46959,16 +46991,23 @@ impl Db {
         // appended behind it: left in place, its records would sit in front
         // of the next batch's commit frame and be adopted by it.
         let mut cut = false;
-        // The cut's fdatasync, with the length it covered, for a test's
-        // trace (`Db::trace_wal_syncs`): the one sync of the log an open
-        // makes, made before any trace can be on.
-        let mut wal_opened = None;
+        // The cut's fdatasync, which makes what the live file keeps
+        // durable, and with it the directory's where the replay applied
+        // frames of the file and nothing has synced its name: a file a
+        // killed process rotated into has its name behind no barrier
+        // (`rotate_wal`), and the cut's sync says its frames are durable.
+        let mut cut_named = false;
         if let Ok(len) = vault::len(&wal_path) {
             if len > valid_len {
                 let f = vault::open_write(&wal_path)?;
                 f.set_len(valid_len)?;
-                wal_opened = Some((vault::real(&wal_path), f.sync_data().map(|()| valid_len)?));
+                wal_opened.push((vault::real(&wal_path), f.sync_data().map(|()| valid_len)?));
                 cut = true;
+                if live_wal < applied.len() && unsynced(live_wal) {
+                    vault::sync_dir(dir)?;
+                    open_synced.push(".".into());
+                    cut_named = true;
+                }
             }
         }
         // A header written now, over a file replay found without one, says
@@ -46986,7 +47025,8 @@ impl Db {
         // sync: a file a killed process rotated into had its name behind
         // no barrier (`rotate_wal`), and the first sync by policy, which
         // makes its frames durable, owes its name the same (`sync_wal`).
-        let replayed_dir_owed = (0..applied.len()).any(unsynced);
+        let replayed_dir_owed =
+            (0..applied.len()).any(|i| unsynced(i) && !(cut_named && i == live_wal));
         // The live file goes on after the last record its walk kept, unless
         // the log ended at it, where it is cut to its header; a file with
         // no header yet takes the link the history before it ends at.
@@ -54275,9 +54315,10 @@ impl Db {
     /// nothing and forget what was recorded. What a power cut keeps of
     /// a log file this life is at least what its last recorded sync
     /// covered, and a header rewritten after its file's last sync may be
-    /// lost (`wal_syncs_traced`). A trace begins with the fdatasync the
-    /// open made of the live file where it cut a torn tail off it, the
-    /// one sync of the log an open makes.
+    /// lost (`wal_syncs_traced`). A trace begins with the fdatasyncs the
+    /// open made of the log: of each file it replayed, where the policy
+    /// has it sync them or it took a run, and of the live file where it
+    /// cut a torn tail off it.
     #[doc(hidden)]
     pub fn trace_wal_syncs(&mut self, on: bool) {
         self.wal_trace = on.then(|| {

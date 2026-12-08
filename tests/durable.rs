@@ -13013,7 +13013,9 @@ fn a_due_commit_beside_a_log_that_owes(
         }
         LogOwes::Reopen => {
             let one = life_one(&d, buffered());
-            let opts = sr_opts(SyncPolicy::Always, arm);
+            // A sync at every commit by count: under `Always` the open
+            // itself syncs what it replayed, and nothing is owed after it.
+            let opts = sr_opts(SyncPolicy::EveryN(1), arm);
             let mut db = life_two(&d, opts.clone());
             db.trace_wal_syncs(true);
             let logged = (0..100)
@@ -13109,7 +13111,7 @@ fn a_runs_due_commit_syncs_a_log_file_a_rotation_left_loose_before_it() {
 }
 
 #[test]
-fn a_runs_commit_under_always_after_a_reopen_syncs_the_replayed_log_first() {
+fn a_runs_commit_due_after_a_reopen_syncs_the_replayed_log_first() {
     for (tag, arm) in run_arms() {
         a_due_commit_beside_a_log_that_owes(&format!("reopen-{tag}"), arm, LogOwes::Reopen, false);
     }
@@ -13746,12 +13748,18 @@ fn dl_synced_of(db: &Db, files: &[PathBuf]) -> usize {
         .count()
 }
 
-/// The store `Db::open` makes under `Always` of a buffered life that
-/// rotated its log by size and was killed: the older file loose, its frames
-/// replayed and unsynced. Returns the store, its options, life one's syncs
-/// and the keys life one committed.
+/// The store `Db::open` makes, under a policy that syncs at every commit
+/// by count, of a buffered life that rotated its log by size and was
+/// killed: the older file loose, its frames replayed and unsynced, since
+/// an open under such a policy syncs nothing it only replays (under
+/// `Always` it syncs them, and no file is loose after it). Returns the
+/// store, its options, life one's syncs and the keys life one committed.
 fn dl_reopened_loose(d: &Path) -> (Db, Options, Traced, Vec<Vec<u8>>) {
-    dl_reopened_loose_with(d, SegmentOptions::default().write_piece, SyncPolicy::Always)
+    dl_reopened_loose_with(
+        d,
+        SegmentOptions::default().write_piece,
+        SyncPolicy::EveryN(1),
+    )
 }
 
 /// `dl_reopened_loose`, the segments' write piece `piece` bytes and the
@@ -13794,15 +13802,16 @@ fn dl_reopened_loose_with(
     (db, opts, one, logged)
 }
 
-/// Under `Always` after a reopen of a buffered life whose log rotated, a
-/// run's first commit is due and syncs the log first; where that sync
+/// Under a sync at every commit after a reopen of a buffered life whose
+/// log rotated, a run's first commit is due and syncs the log first; where
+/// that sync
 /// cannot open the loose file -- an error of the open, which nothing keeps
 /// -- the commit answers it with nothing of the run synced and its batch
 /// dropped, the run gone with it; the next batch in order commits, its
 /// due commit syncing the log first, and a power cut after it keeps every
 /// key of that batch and of the log before it and none of the dropped one.
 #[test]
-fn a_runs_due_commit_under_always_whose_log_sync_could_not_open_a_loose_file_drops_its_batch() {
+fn a_runs_due_commit_whose_log_sync_could_not_open_a_loose_file_after_a_reopen_drops_its_batch() {
     let d = dir("dur-duelog-unopened-always");
     let crash = dir("dur-duelog-unopened-always-crash");
     let (mut db, opts, one, logged) = dl_reopened_loose(&d);
@@ -14048,7 +14057,7 @@ fn dw_whole_batch_cut(tag: &str, sync: SyncPolicy, before: u32) {
 
 #[test]
 fn a_runs_first_batch_on_the_file_whole_is_cut_before_its_name_goes() {
-    dw_whole_batch_cut("first", SyncPolicy::Always, 0);
+    dw_whole_batch_cut("first", SyncPolicy::EveryN(1), 0);
 }
 
 #[test]
