@@ -126,6 +126,84 @@ fn an_opens_walk_for_a_pieces_facts_is_read_around_a_fault() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// The same over partitions: a level-0 piece aligned to the partitions'
+/// fences (`pcs-`), as a recovery seals a log over them, is walked for its
+/// facts around a fault too, and a partition, which its open walks nothing
+/// of, stands advised random after the open as the pieces do.
+#[test]
+fn an_aligned_pieces_walk_is_read_around_a_fault_and_a_partition_advised_random() {
+    let d = dir("walks-aligned");
+    // Partitions, then keys over them in the log a crash leaves, which
+    // the open after it seals into pieces aligned to the partitions'
+    // fences, as a recovery does.
+    let o = Options {
+        key_check: KeyCheck::AtOpen,
+        seal_bytes: 64 << 10,
+        partition_bytes: Some(64 << 10),
+        ..common::files(common::options())
+    };
+    let mut db = Db::create(&d, o.clone()).unwrap();
+    let n = 6_000u32;
+    for i in 0..n {
+        db.append(format!("key-{:05}", i * 7919 % n).as_bytes(), b"v");
+        if i % 500 == 499 {
+            db.commit().unwrap();
+        }
+    }
+    db.commit().unwrap();
+    db.flush().unwrap();
+    db.settle().unwrap();
+    for i in 0..n {
+        db.append(format!("key-{:05}", i * 7919 % n).as_bytes(), &[b'w'; 64]);
+        if i % 500 == 499 {
+            db.commit().unwrap();
+        }
+    }
+    db.commit().unwrap();
+    db.crash();
+    let db = Db::open(&d, o.clone()).unwrap();
+    db.crash();
+    let names = common::store_names(&d);
+    assert!(
+        names
+            .iter()
+            .any(|n| n.starts_with("par-") && n.ends_with(".sup"))
+            && names
+                .iter()
+                .any(|n| n.starts_with("pcs-") && n.ends_with(".sup")),
+        "premise: a partition and a piece aligned to it: {names:?}"
+    );
+    let before = Db::in_order_walks();
+    let db = Db::open(
+        &d,
+        Options {
+            key_check: KeyCheck::Never,
+            ..o
+        },
+    )
+    .unwrap();
+    let [walks, random] = walked(&before, FACTS);
+    assert!(
+        walks >= 1,
+        "premise: the aligned piece walked for its facts"
+    );
+    assert_eq!(random, 0, "a walk under random advice");
+    all_random(&d, "a partition and an aligned piece");
+    let mut seen = 0usize;
+    db.scan(
+        b"",
+        usize::MAX,
+        kv(&mut |_, v| {
+            assert!(v == b"v" || v == [b'w'; 64]);
+            seen += 1;
+        }),
+    )
+    .unwrap();
+    assert_eq!(seen, 12_000);
+    db.close().unwrap();
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// An ordered index missing at an open is rebuilt from its segment's keys,
 /// a walk in order, read around a fault, under every check; and checked at
 /// first read, a piece whose index carries no facts is opened verifying its
