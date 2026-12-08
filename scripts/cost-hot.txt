@@ -152,20 +152,6 @@ supdb::db::zlz4::
 ~merge: supdb::db::Reader::sweep_retired_states 35
 ~merge: supdb::db::Readers::oldest_walk 0.15
 ~merge: supdb::db::WriterOp::drop 1.2
-# And the segment work's quiet sweep (`Shared::sweep_quiet`, its lists'
-# sweeps `RetireList::sweep_past`), the price of the fix for a state left
-# retired past every pin: made where the loop's once-a-second look finds
-# it at rest with something retired that the probe's background pin
-# holds, and again at the floor while that pin stands, so how many it
-# makes follows the clock, as the loop's other looks do. Neither is at
-# 80ca119; the sweeping they do is what the loop's poll did at its
-# operations' ends (`sweep_retired_states` above), and the probe's total
-# fell 1.33 an op in the first count. Two counts of the tree against
-# 80ca119: sweep_past 6,453 and 6,715 over the run (0.032 and 0.034 an
-# op), sweep_quiet 3,626 and 3,803 (0.018 and 0.019); each bound the most
-# of the two three times over, rounded up.
-~merge: supdb::db::RetireList::sweep_past 0.11
-~merge: supdb::db::Shared::sweep_quiet 0.06
 # And the engine's free of its mapped blocks, as many as the seals and the
 # merges leave (`blocks::free`): 11,324 to 14,510 over the run in sixteen
 # one-path listings, 0.016 an op; the loads read it at 568 in every one.
@@ -206,18 +192,19 @@ supdb::db::zlz4::
 ~land: std::thread::functions::park_timeout 0.03
 ~land: std::sys::pal::unix::time::Timespec::now 0.11
 ~commit_durable,commit_buffered: supdb::db::AlignedWriter::landed 0.002
-# The reader table grown past its first 256 slots (the commit that made
-# it): each walk of the table asks whether a chunk was made, a load and a
-# branch, which the land probe's walks read at 312 instructions over the
-# run in `oldest_walk` and 112 and 120 in `seal_table` and `index_insert`,
-# where a walk is inlined; and the handle carries its slot's address, a
-# field that moved the handle's layout and left `patch_block` one spilled
-# register a call, 12,459 over the run in land and in the merge
-# (`sh scripts/cost.sh 80ca119 land merge`). Each bound is its count over
-# the run's operations, rounded up.
-~land: supdb::db::Readers::oldest_walk 0.004
-~land: supdb::db::Db::seal_table 0.002
-~land: supdb::db::MemTable::index_insert 0.002
+# The reader table grown past its first 256 slots (a858520, d42e310,
+# c4e69e6): each walk of the table asks whether a chunk was made, a load,
+# a test and a branch (`Grown::grew`), 312 instructions over the land
+# probe's run in `oldest_walk`, a walk a sweep makes; and the seal's
+# handle resolves its slot's address once as it is made, sixteen
+# instructions a seal, 128 over the run in `seal_table` (eight seals).
+# Counted by instruction against 076aa7e4, the base with keyed hashes
+# (callgrind --dump-instr on cost.sh's land probe). The probe's total is
+# lower with them: 357,111,195 at the merged head against 359,864,213 at
+# 076aa7e4. Each bound is its count over the run's operations, rounded up
+# at the last place.
+~land: supdb::db::Readers::oldest_walk 0.0032
+~land: supdb::db::Db::seal_table 0.0013
 ~land,merge: supdb::db::Reader::patch_block 0.13
 # The same field in the writer's round: `Reader::scan` one instruction a
 # scan more there, 9,995 over the run (`sh scripts/cost.sh 80ca119 work`),
@@ -419,7 +406,12 @@ scan_at_probe::scans
 # settle inlines the table's hash (`settle_each` +0.875, `put_pinned`
 # -1.547).
 ~land: supdb::db::Reader::settle_each 0.9
-~land: supdb::db::MemTable::index_insert 0.06
+# `index_insert`: the keyed hash's price on the base, 5,894 over the run
+# (accepted by the owner with keyed hashes, 076aa7e4), and the reader
+# table's walk inlined through `rebuild_index`'s retire, three
+# instructions an index growth (`Grown::grew`), 120 over the run in forty
+# growths (a858520): 6,014 together, 0.0601 an op.
+~land: supdb::db::MemTable::index_insert 0.061
 ~land,seal: supdb::flatindex::Seed::draw 0.015
 ~land: supdb::db::BuildCtx::materialize 0.01
 ~land: supdb::db::Reader::build_settled 0.01
