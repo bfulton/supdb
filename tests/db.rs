@@ -6708,6 +6708,43 @@ fn first_read_value(k: u32) -> Vec<u8> {
     }
 }
 
+/// The route a store checked at first read keeps while it keeps damage,
+/// whatever became of the segments: damage kept with no piece failed
+/// (`Db::keep_damage`, a liar, since a real failure keeps its segment on
+/// its checks), the settle verifies and returns every segment, and the
+/// route stays, every read's end answering the damage, until the store is
+/// opened again.
+#[test]
+fn the_route_stays_over_kept_damage_once_every_segment_is_returned() {
+    let (d, o) = first_read_store("first-read-kept-damage");
+    let mut db = Db::open(
+        &d,
+        Options {
+            publish_in_background: false,
+            ..o
+        },
+    )
+    .unwrap();
+    let lazy = db.segments_checked_as_read();
+    assert!(lazy > 0, "premise: segments left to their reads");
+    db.keep_damage("segment liar: key index checksum mismatch in piece 0");
+    let e = db.settle().expect_err("the settle answers the damage kept");
+    assert!(e.to_string().contains("segment liar"), "{e}");
+    let [returned, _, _, _] = db.key_check_counts();
+    assert_eq!(
+        (returned, db.segments_checked_as_read()),
+        (lazy, 0),
+        "premise: every segment returned"
+    );
+    assert!(db.key_checks_routed(), "the store keeps its route");
+    let e = db
+        .read_all(b"key-00010", vf(&mut |_| {}))
+        .expect_err("a read answers the damage kept");
+    assert!(e.to_string().contains("segment liar"), "{e}");
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// Checked at first read (`KeyCheck::AtFirstRead`), a store's segments
 /// return to the plain mapping once every piece of each is verified: the
 /// segment work verifies the pieces no read touched (`Db::settle` waits for

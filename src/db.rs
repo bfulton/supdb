@@ -54795,6 +54795,15 @@ impl Db {
         Ok(())
     }
 
+    /// A test's: `why` kept as the store's damage (`StoreChecks::keep`)
+    /// with no piece failed: a liar for the sites that read the damage
+    /// apart from the pieces' checks, which a real failure reaches only
+    /// with a piece that keeps its segment on its checks for life.
+    #[doc(hidden)]
+    pub fn keep_damage(&self, why: &str) {
+        self.shared.store_checks.keep(why.to_string());
+    }
+
     /// A test's: the next rank of the segments a return to the plain
     /// mapping publishes fails, as a key's read failing would.
     #[doc(hidden)]
