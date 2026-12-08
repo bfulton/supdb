@@ -5814,7 +5814,7 @@ fn ci_jobs_have_limits_and_the_quick_gates_shape() {
     let quick_job = &rest[..end + 1];
     assert!(quick_job.contains("QUICK_PHASE: read"), "{quick_job}");
     for (to, words) in [
-        (yaml.replacen(&quick_job, "", 1), "no `quick` job"),
+        (yaml.replacen(quick_job, "", 1), "no `quick` job"),
         (
             yaml.replacen(
                 quick_job,
