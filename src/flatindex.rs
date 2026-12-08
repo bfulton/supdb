@@ -860,6 +860,9 @@ pub struct PieceChecks {
     /// Pieces verified through this reader, for the counts a test and a
     /// row read (`PieceChecks::verified`).
     done: std::sync::atomic::AtomicU64,
+    /// The kernel asks made ahead of a read's first touch of its pieces
+    /// (`ensure`'s `ask`), for the count a test reads (`PieceChecks::asks`).
+    asks: std::sync::atomic::AtomicU64,
 }
 
 impl PieceChecks {
@@ -877,7 +880,14 @@ impl PieceChecks {
             failed: std::sync::atomic::AtomicU64::new(0),
             all: std::sync::atomic::AtomicBool::new(n == 0),
             done: std::sync::atomic::AtomicU64::new(0),
+            asks: std::sync::atomic::AtomicU64::new(0),
         }
+    }
+
+    /// The kernel asks made ahead of a read's first touch of pieces not yet
+    /// verified (`ensure`).
+    pub fn asks(&self) -> u64 {
+        self.asks.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// How many pieces the section has.
@@ -914,9 +924,20 @@ impl PieceChecks {
     /// Whether the section's bytes `a..b` lie in pieces that hold their
     /// words, verifying each piece not yet verified against the row in
     /// `whole`, the section as it lies. Bytes at or past the row's start
-    /// are no piece's and are passed: the row is read only here.
+    /// are no piece's and are passed: the row is read only here. Before
+    /// the first piece it verifies, `ask` is told the section's bytes from
+    /// that piece to the last one the range touches, which the verify will
+    /// read in order, and answers whether it asked the kernel for them; a
+    /// mapping advised for reads far apart reads a piece of four pages in
+    /// four faults one after another unless they are asked for together.
     #[inline(always)]
-    pub fn ensure(&self, whole: &[u8], a: usize, b: usize) -> bool {
+    pub fn ensure(
+        &self,
+        whole: &[u8],
+        a: usize,
+        b: usize,
+        mut ask: impl FnMut(usize, usize) -> bool,
+    ) -> bool {
         let b = b.min(self.crc_off);
         if a >= b {
             return true;
@@ -924,15 +945,35 @@ impl PieceChecks {
         let p0 = (self.lead + a) >> self.shift;
         let p1 = (self.lead + b - 1) >> self.shift;
         let mut p = p0;
+        let mut asked = false;
         loop {
             let w = self.bits[p / 64].load(std::sync::atomic::Ordering::Acquire);
-            if w & (1u64 << (p % 64)) == 0 && !self.verify(whole, p) {
-                return false;
+            if w & (1u64 << (p % 64)) == 0 {
+                if !asked {
+                    asked = true;
+                    self.ask_ahead(p, p1, &mut ask);
+                }
+                if !self.verify(whole, p) {
+                    return false;
+                }
             }
             if p == p1 {
                 return true;
             }
             p += 1;
+        }
+    }
+
+    /// `ask` told the section's bytes of pieces `p..=p1` (`ensure`), and
+    /// counted where it asked.
+    #[cold]
+    #[inline(never)]
+    fn ask_ahead(&self, p: usize, p1: usize, ask: &mut impl FnMut(usize, usize) -> bool) {
+        let piece = 1usize << self.shift;
+        let start = (p * piece).saturating_sub(self.lead);
+        let end = ((p1 + 1) * piece - self.lead).min(self.crc_off);
+        if start < end && ask(start, end) {
+            self.asks.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
     }
 

@@ -515,7 +515,10 @@ fn a_sections_checks_say_all_only_once_its_last_piece_is_verified() {
     assert!(ranges.len() > 4, "the fixture spans several pieces");
     for (i, &(a, b)) in ranges.iter().enumerate() {
         assert!(!checks.all(), "every piece said verified before piece {i}");
-        assert!(checks.ensure(sec, a, b), "piece {i} holds its word");
+        assert!(
+            checks.ensure(sec, a, b, |_, _| false),
+            "piece {i} holds its word"
+        );
         assert_eq!(checks.verified(), i as u64 + 1);
     }
     assert!(checks.all(), "every piece verified");

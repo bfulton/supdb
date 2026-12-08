@@ -13609,6 +13609,41 @@ struct Tombs {
     bare: bool,
 }
 
+/// A walk of a segment's key section in order that the store makes outside
+/// its reads, by where it is made. Each is read around a fault, under the
+/// kernel's default advice: one given random advice first reads its section
+/// a page a fault, as a recovered store's open under `KeyCheck::Never` read
+/// its level-0 pieces' (`Seg::open_full`). Counted, each with the walks made
+/// under random advice (`Db::in_order_walks`), which no walk makes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Walk {
+    /// A level-0 piece's walk for its Bloom and tombstone flags at its open.
+    Facts,
+    /// An ordered index rebuilt at its segment's open (`Seg::open_ord`).
+    OrdRebuild,
+    /// A piece's index written again with its facts (`Seg::write_facts`).
+    WriteFacts,
+    /// A partition walked for a record with no value (`Seg::walk_bare`).
+    Bare,
+    /// A merge's walk of its inputs' keys, over mappings of its own.
+    MergeKeys,
+}
+
+/// `Walk`'s count: the walks of each kind, and of those the ones made
+/// under random advice.
+static IN_ORDER_WALKS: [[AtomicU64; 2]; 5] = [const { [AtomicU64::new(0), AtomicU64::new(0)] }; 5];
+
+impl Walk {
+    /// This walk, over `blob`, counted.
+    fn note(self, blob: &Blob<MmapBytes>) {
+        let c = &IN_ORDER_WALKS[self as usize];
+        c[0].fetch_add(1, AtomicOrdering::Relaxed);
+        if blob.advised_random() {
+            c[1].fetch_add(1, AtomicOrdering::Relaxed);
+        }
+    }
+}
+
 /// A finished piece's ordered index with its facts carried in it, where
 /// the store checks its sections as they are read (`KeyCheck::AtFirstRead`) and the
 /// landing has them (`PieceWriter::landing_facts`): so that an open of the
@@ -14228,7 +14263,8 @@ impl Seg {
     /// of it -- an ordered index, a merge's slicing -- is built of the
     /// segment's records (`Blob::for_each_record_key`); a scan's count
     /// passes such a record over.
-    fn for_each_key(blob: &Blob<MmapBytes>, f: impl FnMut(&[u8])) -> Result<()> {
+    fn for_each_key(blob: &Blob<MmapBytes>, walk: Walk, f: impl FnMut(&[u8])) -> Result<()> {
+        walk.note(blob);
         blob.for_each_record_key(f)
             .map_err(|e| err(&format!("segment key walk: {e}")))?;
         Ok(())
@@ -14332,28 +14368,44 @@ impl Seg {
             },
         )
         .map_err(|e| Seg::refused(dir, name, e))?;
-        if random {
-            blob.advise_random();
-        } else {
-            // A plain segment opened outside a phase of point reads keeps
-            // the kernel's default advice, which reads around a fault; a
-            // paged mapping's envelope is opened advised for reads far
-            // apart (`pager::Back::open`), so it is given the default here
-            // (`Bytes::advise_default`, nothing for a mapped file), as
-            // `Db::advise` gives it every segment at a switch, and kept for
-            // the envelope where a seal's segment lands readable before it
-            // has one (`pager::Paged::advise`). Left random, a segment
-            // landed in a phase of long scans was read a page a fault where
-            // the plain store's was read a window a fault, until the next
-            // switch.
-            blob.advise_default();
-        }
+        // A plain segment opened outside a phase of point reads keeps
+        // the kernel's default advice, which reads around a fault; a
+        // paged mapping's envelope is opened advised for reads far
+        // apart (`pager::Back::open`), so it is given the default here
+        // (`Bytes::advise_default`, nothing for a mapped file), as
+        // `Db::advise` gives it every segment at a switch, and kept for
+        // the envelope where a seal's segment lands readable before it
+        // has one (`pager::Paged::advise`). Left random, a segment
+        // landed in a phase of long scans was read a page a fault where
+        // the plain store's was read a window a fault, until the next
+        // switch. A segment opened in a phase of point reads is advised
+        // random only once the open's own walks of its key section are
+        // done -- an ordered index's rebuild, a level-0 piece's walk for
+        // its facts -- since each reads the section in order: advised
+        // first, a recovered store's open under `KeyCheck::Never` read its
+        // pieces a page a fault, 135,666 faults for 750 MB where read
+        // around a fault it took 1,164 (`Walk`).
+        blob.advise_default();
         let data = blob
             .payload_bytes()
             .unwrap_or(file_len / DATA_PER_FILE.1 * DATA_PER_FILE.0);
         let oname = Db::ord_name_for(name).ok_or_else(|| err("segment name is malformed"))?;
         let (mut ord, ord_rebuilt) =
             Seg::open_ord(dir, name, &oname, &blob).map_err(|e| Seg::refused(dir, name, e))?;
+        // A level-0 piece's Bloom and tombstone flags: from the writer
+        // where it had the keys' hashes, and otherwise by walking the
+        // segment's keys. That walk is O(keys) and it is affordable for
+        // exactly one reason -- L0 is bounded at `l0_trigger` segments of
+        // at most `seal_bytes` each, so this cost is bounded where the
+        // level below it is not. A partition walks nothing.
+        let level0 = match (name.starts_with("par-"), facts) {
+            (true, _) => None,
+            (false, Some(f)) => Some(f),
+            (false, None) => Some(Seg::bloom_and_tombs(&blob, Walk::Facts)?),
+        };
+        if random {
+            blob.advise_random();
+        }
         // The common prefix, once, off the first key, so a seek's prefix
         // check reads no record.
         let mut key0_len = 0u32;
@@ -14389,10 +14441,7 @@ impl Seg {
             } else {
                 Some(unhex(f[3]).ok_or_else(|| err("segment fence is malformed"))?)
             };
-            let (bloom, tombs) = match facts {
-                Some(f) => f,
-                None => Seg::bloom_and_tombs(&blob)?,
-            };
+            let (bloom, tombs) = level0.ok_or_else(|| err("aligned piece without its facts"))?;
             let Tombs { any: tombs, bare } = tombs;
             return Ok(Seg {
                 keyseq: KeySeq(blob.id()),
@@ -14479,15 +14528,8 @@ impl Seg {
                 heads: std::sync::Mutex::new(None),
             });
         }
-        // L0: the Bloom from the writer where it had the keys' hashes, and
-        // otherwise by walking the segment's keys. That walk is O(keys)
-        // and it is affordable for exactly one reason -- L0 is bounded at
-        // `l0_trigger` segments of at most `seal_bytes` each, so this cost
-        // is bounded where the level below it is not.
-        let (bloom, tombs) = match facts {
-            Some(f) => f,
-            None => Seg::bloom_and_tombs(&blob)?,
-        };
+        // L0: its facts, taken above.
+        let (bloom, tombs) = level0.ok_or_else(|| err("level-0 piece without its facts"))?;
         let Tombs { any: tombs, bare } = tombs;
         Ok(Seg {
             keyseq: KeySeq(blob.id()),
@@ -14570,7 +14612,7 @@ impl Seg {
             blob.keys(),
             blob.keys() * blob.key_at(0).map_or(0, |k| k.len()),
         );
-        Seg::for_each_key(blob, |k| b.push(k))?;
+        Seg::for_each_key(blob, Walk::OrdRebuild, |k| b.push(k))?;
         write_ord(dir, name, &b.finish(), true)?;
         let ord = crate::ordindex::OrdIndex::open(&path, blob.keys()).map_err(|e| {
             err(&format!(
@@ -14598,7 +14640,7 @@ impl Seg {
             blob.keys(),
             blob.keys() * blob.key_at(0).map_or(0, |k| k.len()),
         );
-        Seg::for_each_key(blob, |k| b.push(k))?;
+        Seg::for_each_key(blob, Walk::WriteFacts, |k| b.push(k))?;
         let tombs = Tombs {
             any: seg.tombs,
             bare: seg.bare,
@@ -14651,8 +14693,11 @@ impl Seg {
         // `misbound`: the index is another piece's, its heads with its
         // facts, and is written again from this piece's keys and taken
         // again, counted as rebuilt.
+        // Opened as a segment outside a phase of point reads, and advised
+        // random once the index's writing again has walked its keys in
+        // order (`Walk`).
         let checked = |walked: bool, rebuilt: bool, misbound: bool| -> Result<Seg> {
-            let mut seg = Seg::open_full(dir, name, random, advise_ord, verify, true, None)?;
+            let mut seg = Seg::open_full(dir, name, false, advise_ord, verify, true, None)?;
             seg.ord_rebuilt |= rebuilt;
             if walked {
                 Seg::write_facts(dir, name, &seg).map_err(|e| Seg::refused(dir, name, e))?;
@@ -14660,6 +14705,9 @@ impl Seg {
             if misbound && !seg.ord_rebuilt {
                 seg.retake_ord(dir, name, advise_ord)
                     .map_err(|e| Seg::refused(dir, name, e))?;
+            }
+            if random {
+                seg.blob.advise_random();
             }
             seg.lazy = Some(Box::new(SegLazy {
                 keys: None,
@@ -14732,7 +14780,8 @@ impl Seg {
         Ok(seg)
     }
 
-    fn bloom_and_tombs(blob: &Blob<MmapBytes>) -> Result<(BlockedBloom, Tombs)> {
+    fn bloom_and_tombs(blob: &Blob<MmapBytes>, walk: Walk) -> Result<(BlockedBloom, Tombs)> {
+        walk.note(blob);
         let mut bloom = BlockedBloom::with_capacity(blob.keys());
         let mut tombs = Tombs::default();
         for rank in 0..blob.keys() {
@@ -14755,8 +14804,25 @@ impl Seg {
     /// without saying it holds none (`MANIFEST_CLEAN`), which a release
     /// from before the rule may have promoted from a piece holding a delete
     /// with nothing written after it.
-    fn walk_bare(&mut self) -> Result<bool> {
+    ///
+    /// The walk reads the key section in order, so a segment opened in a
+    /// phase of point reads (`random`) is read around a fault for it and
+    /// advised random again after it, as its open's own walks are
+    /// (`Seg::open_full`).
+    fn walk_bare(&mut self, random: bool) -> Result<bool> {
+        if random {
+            self.blob.advise_normal();
+        }
+        let found = self.walk_bare_in();
+        if random {
+            self.blob.advise_random();
+        }
+        found
+    }
+
+    fn walk_bare_in(&mut self) -> Result<bool> {
         let b = self.raw();
+        Walk::Bare.note(b);
         for rank in 0..b.keys() {
             let (_, exts) = b
                 .exts_at(rank)
@@ -24147,7 +24213,7 @@ fn compact_run<R: MergeRest>(plan: MergePlan, rest: R) -> Result<MergeOut> {
     } else {
         let mut all: Vec<Vec<u8>> = Vec::new();
         for b in &blobs {
-            Seg::for_each_key(b, |k| all.push(k.to_vec()))?;
+            Seg::for_each_key(b, Walk::MergeKeys, |k| all.push(k.to_vec()))?;
         }
         all.sort_unstable();
         all.dedup();
@@ -45963,7 +46029,7 @@ impl Db {
             // after it (`MANIFEST_CLEAN`): its records walked once, here.
             if let Some(seg) = segs.last_mut().filter(|s| !clean && s.level > 0) {
                 bare_walked += 1;
-                bare_found += u64::from(seg.walk_bare()?);
+                bare_found += u64::from(seg.walk_bare(starts_random)?);
             }
             // Nothing lent by that open is read again.
             if let Some(h) = &opening {
@@ -56893,11 +56959,40 @@ impl Db {
         [0, 1, 2].map(|i| c[i].load(AtomicOrdering::Relaxed))
     }
 
+    /// Under `KeyCheck::AtFirstRead`: the kernel asks the reads made ahead
+    /// of their first touch of pieces not yet verified, over the segments
+    /// still on their checks (`flatindex::PieceChecks::asks`).
+    #[doc(hidden)]
+    pub fn key_piece_asks(&self) -> u64 {
+        let _entered = self.enter();
+        self.segs()
+            .iter()
+            .filter_map(|s| s.lazy.as_ref().and_then(|l| l.keys.as_ref()))
+            .map(|c| c.asks())
+            .sum()
+    }
+
     /// Whether this store's handles still end their reads through the
     /// checks of pieces left to them (`ATTN_LAZY`).
     #[doc(hidden)]
     pub fn key_checks_routed(&self) -> bool {
         self.shared.attn_bits.load(AtomicOrdering::Acquire) & ATTN_LAZY != 0
+    }
+
+    /// The process's walks of a segment's key section in order outside the
+    /// reads, by kind (`Walk`: a level-0 piece's walk for its facts at its
+    /// open, an ordered index's rebuild, a piece's index written again with
+    /// its facts, a partition's walk for a record with no value, a merge's
+    /// walk of its inputs' keys), each with the ones made under random
+    /// advice, which no walk makes. The process's, every store's in it.
+    #[doc(hidden)]
+    pub fn in_order_walks() -> [[u64; 2]; 5] {
+        std::array::from_fn(|i| {
+            [
+                IN_ORDER_WALKS[i][0].load(AtomicOrdering::Relaxed),
+                IN_ORDER_WALKS[i][1].load(AtomicOrdering::Relaxed),
+            ]
+        })
     }
 
     /// Ordered indexes this open found missing, torn or describing another
@@ -63760,7 +63855,7 @@ impl Maint {
     /// Under `KeyCheck::AtFirstRead`, a turn of the segment work's: up to
     /// `budget` pieces no read has touched verified, on the segments in
     /// order (`Blob::verify_key_pieces`), the kernel asked for their span
-    /// first where the store fits in memory (`Shared::raw_ahead`); then
+    /// first where it is not resident; then
     /// every segment whose pieces are all verified opened again on the
     /// plain mapping and published, the old state freed past every pin as
     /// any other (`publish_segs`), so that its reads take the code of a
@@ -63771,7 +63866,6 @@ impl Maint {
     #[cold]
     #[inline(never)]
     fn key_check_step(&mut self, budget: std::time::Duration) -> bool {
-        let ahead = self.shared.raw_ahead.load(AtomicOrdering::Relaxed);
         let until = std::time::Instant::now() + budget;
         let mut verified = 0u64;
         let (ready, left) = {
@@ -63792,7 +63886,7 @@ impl Maint {
                     && checks.failed().is_none()
                     && std::time::Instant::now() < until
                 {
-                    let (n, _, asks) = seg.blob.0.verify_key_pieces(checks, KEY_CHECK_BATCH, ahead);
+                    let (n, _, asks) = seg.blob.0.verify_key_pieces(checks, KEY_CHECK_BATCH);
                     let c = &self.shared.key_returns;
                     c[1].fetch_add(n as u64, AtomicOrdering::Relaxed);
                     c[2].fetch_add(u64::from(asks), AtomicOrdering::Relaxed);

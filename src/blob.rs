@@ -915,6 +915,10 @@ pub struct Blob<B: Bytes> {
     /// invisible to any correctness check -- the bytes are identical either
     /// way -- so a test needs to be able to count the work instead.
     decodes: AtomicU64,
+    /// Whether the source was last advised for reads far apart
+    /// (`advise_random`), as this reader asked it: what a walk of the key
+    /// section in order asks before it walks (`Blob::advised_random`).
+    advised_random: std::sync::atomic::AtomicBool,
 }
 
 /// The thread's reused buffers for a source that cannot lend and for
@@ -1297,6 +1301,7 @@ impl<B: Bytes> Blob<B> {
             verified: verified.into_iter().map(AtomicU64::new).collect(),
             id: NEXT_BLOB_ID.fetch_add(1, AtomicOrdering::Relaxed),
             decodes: AtomicU64::new(0),
+            advised_random: std::sync::atomic::AtomicBool::new(false),
         })
     }
 
@@ -1428,6 +1433,7 @@ impl<B: Bytes> Blob<B> {
     /// ordered scan the readahead it wanted; both are measured.
     pub fn advise_random(&self) {
         self.src.advise_random();
+        self.advised_random.store(true, AtomicOrdering::Relaxed);
     }
 
     /// Back to the kernel's default readahead. The other half of the pair a
@@ -1435,6 +1441,7 @@ impl<B: Bytes> Blob<B> {
     /// side once.
     pub fn advise_normal(&self) {
         self.src.advise_normal();
+        self.advised_random.store(false, AtomicOrdering::Relaxed);
     }
 
     /// The kernel's default advice, where the source's own default is
@@ -1442,6 +1449,20 @@ impl<B: Bytes> Blob<B> {
     /// phase of point reads.
     pub fn advise_default(&self) {
         self.src.advise_default();
+        // A mapped file keeps whatever it was advised; a paged mapping is
+        // given the kernel's default (`Bytes::advise_default`).
+        if self.src.piecewise() {
+            self.advised_random.store(false, AtomicOrdering::Relaxed);
+        }
+    }
+
+    /// Whether this reader last advised its source for reads far apart
+    /// (`advise_random`), by its own record of what it asked: a walk of the
+    /// key section in order is read around a fault, so the store asks this
+    /// before one (`db::Walk`).
+    #[doc(hidden)]
+    pub fn advised_random(&self) -> bool {
+        self.advised_random.load(AtomicOrdering::Relaxed)
     }
 
     /// This source's pages unmapped from the process
@@ -3607,6 +3628,7 @@ impl<B: Bytes> SparseBlob<B> {
                 open_ahead: (0, 0),
                 id: NEXT_BLOB_ID.fetch_add(1, AtomicOrdering::Relaxed),
                 decodes: AtomicU64::new(0),
+                advised_random: std::sync::atomic::AtomicBool::new(false),
             },
         };
         // What was read out of the section is verified before it is trusted:
@@ -3910,7 +3932,13 @@ struct KeyPieces {
 
 #[cfg(not(target_family = "wasm"))]
 impl crate::bytes::LendCheck for KeyPieces {
-    fn source<'a>(&'a self, whole: &'a [u8], off: u64, len: usize) -> Option<&'a [u8]> {
+    fn source<'a>(
+        &'a self,
+        whole: &'a [u8],
+        off: u64,
+        len: usize,
+        ask: &dyn Fn(u64, usize) -> bool,
+    ) -> Option<&'a [u8]> {
         let end = off.saturating_add(len as u64);
         let sec_end = self.off.saturating_add(self.len as u64);
         if end <= self.off || off >= sec_end {
@@ -3919,7 +3947,9 @@ impl crate::bytes::LendCheck for KeyPieces {
         let sec = whole.get(self.off as usize..sec_end as usize)?;
         let a = off.saturating_sub(self.off) as usize;
         let b = (end.min(sec_end) - self.off) as usize;
-        self.checks.ensure(sec, a, b).then_some(whole)
+        self.checks
+            .ensure(sec, a, b, |x, y| ask(self.off + x as u64, y - x))
+            .then_some(whole)
     }
 }
 
@@ -3964,16 +3994,19 @@ impl Blob<crate::bytes::MmapBytes> {
     /// verified, each lent through the source (`check_as_read`), which
     /// verifies a piece before it lends it: what a background verify does
     /// so that a reader returns to the plain mapping without waiting for
-    /// reads to touch every piece. Where `ahead` says so, the span of the
-    /// pieces is asked of the kernel first (`WILLNEED`), and asked again
-    /// where its pages are not then resident, once. The pieces taken, the
-    /// bytes asked for, and the asks made.
+    /// reads to touch every piece. The span of the pieces is asked of the
+    /// kernel first (`WILLNEED`) where its pages are not resident, and asked
+    /// again where they are not then, once: the walk reads every page of
+    /// it in order, and a segment in a phase of point reads is advised
+    /// random, under which the walk read its span a page a fault -- 30,138
+    /// faults for 123 MB of a store of a million keys, every one 4,096
+    /// bytes, where the asks were made only past the last-level cache. The
+    /// pieces taken, the bytes asked for, and the asks made.
     #[doc(hidden)]
     pub fn verify_key_pieces(
         &self,
         checks: &flatindex::PieceChecks,
         max: usize,
-        ahead: bool,
     ) -> (usize, u64, u32) {
         let Index::Flat { key, idx } = &self.index else {
             return (0, 0, 0);
@@ -3989,15 +4022,13 @@ impl Blob<crate::bytes::MmapBytes> {
             return (0, 0, 0);
         };
         let (mut asked, mut asks) = (0u64, 0u32);
-        if ahead {
-            let (from, len) = (off + a as u64, b - a);
-            for _ in 0..2 {
-                if self.src.resident_share(from, len).unwrap_or(0.0) >= 1.0 {
-                    break;
-                }
-                asked += self.src.advise_willneed(from, len) as u64;
-                asks += 1;
+        let (from, len) = (off + a as u64, b - a);
+        for _ in 0..2 {
+            if self.src.resident_share(from, len).unwrap_or(0.0) >= 1.0 {
+                break;
             }
+            asked += self.src.advise_willneed(from, len) as u64;
+            asks += 1;
         }
         for &(a, b) in &todo {
             let _ = self.src.slice_at(off + a as u64, b - a);
@@ -4043,7 +4074,7 @@ impl Blob<crate::bytes::MmapBytes> {
             .slice_at(off, len)
             .ok_or_else(|| short(off, len, self.src.len()))?;
         for (a, b) in ranges {
-            if !checks.ensure(sec, a, b) {
+            if !checks.ensure(sec, a, b, |_, _| false) {
                 return Err(mismatch(&checks));
             }
         }
@@ -4058,7 +4089,7 @@ impl Blob<crate::bytes::MmapBytes> {
                 .src
                 .slice_at(off, len)
                 .ok_or_else(|| short(off, len, self.src.len()))?;
-            if !checks.ensure(sec, 0, crc_off) {
+            if !checks.ensure(sec, 0, crc_off, |_, _| false) {
                 return Err(mismatch(&checks));
             }
             return Ok(None);

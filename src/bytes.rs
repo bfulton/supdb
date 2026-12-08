@@ -545,7 +545,15 @@ pub(crate) trait Paging: Send + Sync {
 /// made one, at the same offsets -- and none where it may not be lent.
 #[cfg(not(target_family = "wasm"))]
 pub(crate) trait LendCheck: Send + Sync {
-    fn source<'a>(&'a self, whole: &'a [u8], off: u64, len: usize) -> Option<&'a [u8]>;
+    /// `ask` is told the file's bytes a check is about to read in order,
+    /// and answers whether it asked the kernel for them (`CheckedMap::ask`).
+    fn source<'a>(
+        &'a self,
+        whole: &'a [u8],
+        off: u64,
+        len: usize,
+        ask: &dyn Fn(u64, usize) -> bool,
+    ) -> Option<&'a [u8]>;
 }
 
 /// A mapped file lent as a paged mapping lends, a range at a time and each
@@ -565,6 +573,20 @@ impl CheckedMap {
         // SAFETY: the whole of a mapped file, which `map` keeps.
         unsafe { std::slice::from_raw_parts(self.map.ptr, self.map.lend as usize) }
     }
+
+    /// The `len` bytes at `off` that a check is about to read in order,
+    /// asked of the kernel where they are not resident, and whether they
+    /// were: the mapping is advised for reads far apart in a phase of point
+    /// reads, under which a piece's four pages came in four faults one
+    /// after another, 7.9 a cold first read of a store of a million keys.
+    #[cold]
+    #[inline(never)]
+    fn ask(&self, off: u64, len: usize) -> bool {
+        if self.map.resident_share(off, len).unwrap_or(0.0) >= 1.0 {
+            return false;
+        }
+        self.map.advise_willneed(off, len) > 0
+    }
 }
 
 #[cfg(not(target_family = "wasm"))]
@@ -580,7 +602,9 @@ impl Paging for CheckedMap {
     }
     fn place(&self, off: u64, len: usize) -> Option<*const u8> {
         let end = off.checked_add(len as u64)?;
-        let from = self.check.source(self.whole(), off, len)?;
+        let from = self
+            .check
+            .source(self.whole(), off, len, &|at, n| self.ask(at, n))?;
         from.get(off as usize..end as usize).map(<[u8]>::as_ptr)
     }
     fn place_piece(&self, off: u64) -> Option<(*const u8, usize)> {
