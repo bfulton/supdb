@@ -64,7 +64,7 @@ pub fn higher_is_better(quantity: &str) -> Option<bool> {
         "cold_open_noverify_ms" | "cold_open_noverify_read_bytes" => false,
         "cold_open_firstread_ms" | "cold_open_firstread_read_bytes" => false,
         // What a supdb recovery replayed, and the threshold its live table
-        // is held to: bytes an open pays for, so fewer is better.
+        // is held to (`is_record`): named, and judged by nobody.
         "replayed_log_bytes" | "replayed_table_bytes" | "seal_threshold_bytes" => false,
         // The audit's (`is_audit`): named, and judged by nobody.
         "group_bytes" | "process_bytes" => false,
@@ -94,6 +94,26 @@ pub fn is_floor(workload: &str) -> bool {
 /// figures draw none.
 pub fn is_audit(workload: &str) -> bool {
     workload == crate::run::AUDIT_WORKLOAD
+}
+
+/// The quantities a row carries as a record of what a measured cell met and
+/// not a measurement of it: what a recovery's open replayed of the log and
+/// the live table, which turn on where the kill landed against the seals,
+/// and the threshold the live table was held to, which is the seal
+/// policy's arithmetic on the store's size. What they cost is the open's
+/// time, judged as `open_ms`; judged themselves, a kill that landed a
+/// commit later fails a row that changed nothing. The gate judges none
+/// of them; the row shows them beside the open they explain.
+pub fn is_record(quantity: &str) -> bool {
+    matches!(
+        quantity,
+        "replayed_log_bytes" | "replayed_table_bytes" | "seal_threshold_bytes"
+    )
+}
+
+/// Whether the gate judges `m`: neither an audit's nor a record.
+fn judged(m: &crate::row::Measurement) -> bool {
+    !is_audit(&m.workload) && !is_record(&m.quantity)
 }
 
 /// The floors a bounded row carries for the device's random read, which
@@ -521,7 +541,7 @@ pub fn gate(row: &Row, runs: &Path) -> io::Result<Report> {
     let mut prior_med: HashMap<Key, Vec<f64>> = HashMap::new();
     let mut prior_samples: HashMap<Key, Vec<f64>> = HashMap::new();
     for r in &window {
-        for m in r.measurements.iter().filter(|m| !is_audit(&m.workload)) {
+        for m in r.measurements.iter().filter(|m| judged(m)) {
             let k = (
                 m.workload.clone(),
                 m.arm.clone(),
@@ -542,7 +562,7 @@ pub fn gate(row: &Row, runs: &Path) -> io::Result<Report> {
     }
 
     let mut findings = Vec::with_capacity(row.measurements.len());
-    for m in row.measurements.iter().filter(|m| !is_audit(&m.workload)) {
+    for m in row.measurements.iter().filter(|m| judged(m)) {
         let Some(up) = higher_is_better(&m.quantity) else {
             return Err(io::Error::other(format!(
                 "quantity {:?} has no recorded direction; add it to gate::higher_is_better",
@@ -1471,6 +1491,48 @@ mod tests {
             "{}",
             rep.render()
         );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A recovery's record (`is_record`) is shown and judged by nobody:
+    /// ten times what every prior row replayed, the row passes, and no
+    /// finding names it.
+    #[test]
+    fn a_recoverys_record_is_judged_by_nobody() {
+        let recorded = |mut r: Row, v: f64| {
+            for q in [
+                "replayed_log_bytes",
+                "replayed_table_bytes",
+                "seal_threshold_bytes",
+            ] {
+                r.measurements.push(Measurement {
+                    workload: "recover".into(),
+                    arm: "supdb".into(),
+                    guarantee: Guarantee::Durable,
+                    size: Some(10_000),
+                    quantity: q.into(),
+                    unit: "B".into(),
+                    samples: vec![v, v * 1.01, v * 0.99, v, v * 1.005],
+                });
+            }
+            r
+        };
+        let (dir, priors) = fixture(6);
+        for p in priors {
+            recorded(p, 100.0).write(&dir).unwrap();
+        }
+        let new = recorded(
+            row(
+                "20260201T000000Z",
+                4,
+                [100.0, 101.0, 99.5, 100.2, 100.8],
+                [5.0, 5.1, 5.0, 5.2, 4.9],
+            ),
+            1000.0,
+        );
+        let rep = gate(&new, &dir).unwrap();
+        assert!(!rep.regressed(), "{}", rep.render());
+        assert_eq!(rep.findings.len(), 2, "the two judged quantities alone");
         let _ = std::fs::remove_dir_all(dir);
     }
 

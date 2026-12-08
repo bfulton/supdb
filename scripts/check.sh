@@ -37,7 +37,10 @@
 #            shared table and back, and one with batches dropped by a
 #            rollback, a failed commit and a refused write
 #            (ZFUZZ_ROLLBACK), failing a range that dropped none out of a
-#            table
+#            table, and one with the `z` store's key sections checked as
+#            they are read (ZFUZZ_KEYCHECK), failing a range whose reopens
+#            left no segment on its checks or returned none to the plain
+#            mapping
 #   stride   the tests again with the stride form forced (an EXPERIMENT,
 #            `Options::zpages_stride`): every test that forces the compact
 #            form or names no form, under SUPDB_TEST_STRIDE (tests/common),
@@ -60,9 +63,11 @@
 #            which say so (`common::files`); and bounded seed ranges of
 #            the differential fuzz and of its readers on threads with the
 #            `z` store in one file beside `r` in files (ZFUZZ_ONEFILE),
-#            in the clear, with the block cache's paths, and with the
-#            compact form forced, each failing a range in which no store
-#            kept a file in its data file. The test group's binaries. Its
+#            in the clear, with the block cache's paths, with the compact
+#            form forced, and with the key sections checked as they are
+#            read (ZFUZZ_KEYCHECK), each failing a range in which no store
+#            kept a file in its data file, the last also one that left no
+#            segment on its checks. The test group's binaries. Its
 #            own group for the stride group's reason: a switch only a
 #            hand ran holds nothing between two hand runs
 #   lint     clippy at -D warnings, for this host and for the macOS target
@@ -202,6 +207,13 @@ for g in $groups; do
       ZFUZZ_ROLLBACK=1 ZFUZZ_CACHE=all ZFUZZ_OPTVARY=1 ZFUZZ_SYNCVARY=1 \
         ZFUZZ_FROM=0 ZFUZZ_TO=24 \
         cargo test --profile checked --test fuzz fuzz_range -- --exact
+      # The differential fuzz with the `z` store's key sections checked as
+      # they are read (`KeyCheck::AtFirstRead`) against `r` checking them
+      # at its open, with the block cache on and the options varied. A
+      # range whose reopens left no segment on its checks, or returned
+      # none to the plain mapping, fails.
+      ZFUZZ_KEYCHECK=1 ZFUZZ_CACHE=all ZFUZZ_OPTVARY=1 ZFUZZ_FROM=0 ZFUZZ_TO=24 \
+        cargo test --profile checked --test fuzz fuzz_range -- --exact
       ;;
     stride)
       say "stride"
@@ -252,6 +264,8 @@ for g in $groups; do
         ZFUZZ_FROM=0 ZFUZZ_TO=24 \
         cargo test --profile checked --test fuzz fuzz_range -- --exact
       TMPDIR="$one_tmp" ZFUZZ_ONEFILE=1 ZFUZZ_ZPAGES=1 ZFUZZ_FROM=0 ZFUZZ_TO=24 \
+        cargo test --profile checked --test fuzz fuzz_range -- --exact
+      TMPDIR="$one_tmp" ZFUZZ_ONEFILE=1 ZFUZZ_KEYCHECK=1 ZFUZZ_FROM=0 ZFUZZ_TO=24 \
         cargo test --profile checked --test fuzz fuzz_range -- --exact
       rm -rf "$one_tmp"
       ;;
