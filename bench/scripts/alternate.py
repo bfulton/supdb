@@ -504,6 +504,16 @@ def self_test():
         sys.stdout = old
     assert said.startswith(f"2 engine cells, each interval at {1 - ALPHA / 2:.7f}"), said
     assert "control within" in said
+    old, sys.stdout = sys.stdout, io.StringIO()
+    try:
+        read(sittings(1.0, 0.01), "signed-rank")
+        said = sys.stdout.getvalue()
+    finally:
+        sys.stdout = old
+    assert "(family-wise 0.05, signed-rank)" in said, said
+    # The two estimators differ where the rounds are skewed.
+    skew = [0.90, 0.97, 0.98, 0.985, 0.99, 0.995, 1.0, 1.005, 1.01, 1.02, 1.03, 1.2]
+    assert interval(skew) != signed_rank_interval(skew)
     # The family's size sets the level: eight rounds over both sittings
     # give a cell of four an interval and a cell of eight none.
     held, _ = held_cells(sittings(1.0, 0.0, rounds=4))
