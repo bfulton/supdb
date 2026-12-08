@@ -13614,7 +13614,9 @@ struct Tombs {
 /// kernel's default advice: one given random advice first reads its section
 /// a page a fault, as a recovered store's open under `KeyCheck::Never` read
 /// its level-0 pieces' (`Seg::open_full`). Counted, each with the walks made
-/// under random advice (`Db::in_order_walks`), which no walk makes.
+/// under random advice (`Db::in_order_walks`), which no walk makes; a build
+/// without debug assertions keeps no record of the advice and counts none
+/// under it (`Blob::advised_random`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Walk {
     /// A level-0 piece's walk for its Bloom and tombstone flags at its open.
@@ -14378,34 +14380,21 @@ impl Seg {
         // has one (`pager::Paged::advise`). Left random, a segment
         // landed in a phase of long scans was read a page a fault where
         // the plain store's was read a window a fault, until the next
-        // switch. A segment opened in a phase of point reads is advised
-        // random only once the open's own walks of its key section are
-        // done -- an ordered index's rebuild, a level-0 piece's walk for
-        // its facts -- since each reads the section in order: advised
-        // first, a recovered store's open under `KeyCheck::Never` read its
-        // pieces a page a fault, 135,666 faults for 750 MB where read
-        // around a fault it took 1,164 (`Walk`).
-        blob.advise_default();
+        // switch. The open's own walks of the key section -- an ordered
+        // index's rebuild, a level-0 piece's walk for its facts -- read it
+        // in order, and are read around a fault whatever the advice
+        // (`Seg::read_around`).
+        if random {
+            blob.advise_random();
+        } else {
+            blob.advise_default();
+        }
         let data = blob
             .payload_bytes()
             .unwrap_or(file_len / DATA_PER_FILE.1 * DATA_PER_FILE.0);
         let oname = Db::ord_name_for(name).ok_or_else(|| err("segment name is malformed"))?;
-        let (mut ord, ord_rebuilt) =
-            Seg::open_ord(dir, name, &oname, &blob).map_err(|e| Seg::refused(dir, name, e))?;
-        // A level-0 piece's Bloom and tombstone flags: from the writer
-        // where it had the keys' hashes, and otherwise by walking the
-        // segment's keys. That walk is O(keys) and it is affordable for
-        // exactly one reason -- L0 is bounded at `l0_trigger` segments of
-        // at most `seal_bytes` each, so this cost is bounded where the
-        // level below it is not. A partition walks nothing.
-        let level0 = match (name.starts_with("par-"), facts) {
-            (true, _) => None,
-            (false, Some(f)) => Some(f),
-            (false, None) => Some(Seg::bloom_and_tombs(&blob, Walk::Facts)?),
-        };
-        if random {
-            blob.advise_random();
-        }
+        let (mut ord, ord_rebuilt) = Seg::open_ord(dir, name, &oname, &blob, random)
+            .map_err(|e| Seg::refused(dir, name, e))?;
         // The common prefix, once, off the first key, so a seek's prefix
         // check reads no record.
         let mut key0_len = 0u32;
@@ -14441,7 +14430,12 @@ impl Seg {
             } else {
                 Some(unhex(f[3]).ok_or_else(|| err("segment fence is malformed"))?)
             };
-            let (bloom, tombs) = level0.ok_or_else(|| err("aligned piece without its facts"))?;
+            let (bloom, tombs) = match facts {
+                Some(f) => f,
+                None => {
+                    Seg::read_around(&blob, random, || Seg::bloom_and_tombs(&blob, Walk::Facts))?
+                }
+            };
             let Tombs { any: tombs, bare } = tombs;
             return Ok(Seg {
                 keyseq: KeySeq(blob.id()),
@@ -14528,8 +14522,15 @@ impl Seg {
                 heads: std::sync::Mutex::new(None),
             });
         }
-        // L0: its facts, taken above.
-        let (bloom, tombs) = level0.ok_or_else(|| err("level-0 piece without its facts"))?;
+        // L0: the Bloom from the writer where it had the keys' hashes, and
+        // otherwise by walking the segment's keys. That walk is O(keys)
+        // and it is affordable for exactly one reason -- L0 is bounded at
+        // `l0_trigger` segments of at most `seal_bytes` each, so this cost
+        // is bounded where the level below it is not.
+        let (bloom, tombs) = match facts {
+            Some(f) => f,
+            None => Seg::read_around(&blob, random, || Seg::bloom_and_tombs(&blob, Walk::Facts))?,
+        };
         let Tombs { any: tombs, bare } = tombs;
         Ok(Seg {
             keyseq: KeySeq(blob.id()),
@@ -14601,6 +14602,7 @@ impl Seg {
         name: &str,
         oname: &str,
         blob: &Blob<MmapBytes>,
+        random: bool,
     ) -> Result<(crate::ordindex::OrdIndex, bool)> {
         let path = dir.join(oname);
         let first = match crate::ordindex::OrdIndex::open(&path, blob.keys()) {
@@ -14612,7 +14614,9 @@ impl Seg {
             blob.keys(),
             blob.keys() * blob.key_at(0).map_or(0, |k| k.len()),
         );
-        Seg::for_each_key(blob, Walk::OrdRebuild, |k| b.push(k))?;
+        Seg::read_around(blob, random, || {
+            Seg::for_each_key(blob, Walk::OrdRebuild, |k| b.push(k))
+        })?;
         write_ord(dir, name, &b.finish(), true)?;
         let ord = crate::ordindex::OrdIndex::open(&path, blob.keys()).map_err(|e| {
             err(&format!(
@@ -14810,29 +14814,41 @@ impl Seg {
     /// advised random again after it, as its open's own walks are
     /// (`Seg::open_full`).
     fn walk_bare(&mut self, random: bool) -> Result<bool> {
-        if random {
-            self.blob.advise_normal();
-        }
-        let found = self.walk_bare_in();
-        if random {
-            self.blob.advise_random();
-        }
-        found
+        let b = self.raw();
+        let found = Seg::read_around(b, random, || -> Result<bool> {
+            Walk::Bare.note(b);
+            for rank in 0..b.keys() {
+                let (_, exts) = b
+                    .exts_at(rank)
+                    .ok_or_else(|| err("segment key walk: a rank the index does not have"))?;
+                if exts.iter().all(|e| e.records() == 0) {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        })?;
+        self.bare |= found;
+        Ok(found)
     }
 
-    fn walk_bare_in(&mut self) -> Result<bool> {
-        let b = self.raw();
-        Walk::Bare.note(b);
-        for rank in 0..b.keys() {
-            let (_, exts) = b
-                .exts_at(rank)
-                .ok_or_else(|| err("segment key walk: a rank the index does not have"))?;
-            if exts.iter().all(|e| e.records() == 0) {
-                self.bare = true;
-                return Ok(true);
-            }
+    /// `walk`, a walk of `blob`'s key section in order, read around a
+    /// fault: a segment advised for reads far apart (`random`) is advised
+    /// normal for it and random again after. Under the random advice a
+    /// recovered store's open under `KeyCheck::Never` read its level-0
+    /// pieces for their facts a page a fault, 135,666 faults for 750 MB,
+    /// where read around a fault it took 1,164 (`Walk`). Out of line of
+    /// the open of a segment that walks nothing.
+    #[cold]
+    #[inline(never)]
+    fn read_around<T>(blob: &Blob<MmapBytes>, random: bool, walk: impl FnOnce() -> T) -> T {
+        if random {
+            blob.advise_normal();
         }
-        Ok(false)
+        let out = walk();
+        if random {
+            blob.advise_random();
+        }
+        out
     }
 
     /// Whether `key` sorts below this segment's lower fence. An open fence
@@ -56984,7 +57000,8 @@ impl Db {
     /// open, an ordered index's rebuild, a piece's index written again with
     /// its facts, a partition's walk for a record with no value, a merge's
     /// walk of its inputs' keys), each with the ones made under random
-    /// advice, which no walk makes. The process's, every store's in it.
+    /// advice, which no walk makes, and which a build without debug
+    /// assertions does not count. The process's, every store's in it.
     #[doc(hidden)]
     pub fn in_order_walks() -> [[u64; 2]; 5] {
         std::array::from_fn(|i| {

@@ -917,7 +917,10 @@ pub struct Blob<B: Bytes> {
     decodes: AtomicU64,
     /// Whether the source was last advised for reads far apart
     /// (`advise_random`), as this reader asked it: what a walk of the key
-    /// section in order asks before it walks (`Blob::advised_random`).
+    /// section in order asks before it walks (`Blob::advised_random`). A
+    /// build without debug assertions keeps none, so that an advice is the
+    /// source's call alone.
+    #[cfg(debug_assertions)]
     advised_random: std::sync::atomic::AtomicBool,
 }
 
@@ -1301,6 +1304,7 @@ impl<B: Bytes> Blob<B> {
             verified: verified.into_iter().map(AtomicU64::new).collect(),
             id: NEXT_BLOB_ID.fetch_add(1, AtomicOrdering::Relaxed),
             decodes: AtomicU64::new(0),
+            #[cfg(debug_assertions)]
             advised_random: std::sync::atomic::AtomicBool::new(false),
         })
     }
@@ -1433,6 +1437,7 @@ impl<B: Bytes> Blob<B> {
     /// ordered scan the readahead it wanted; both are measured.
     pub fn advise_random(&self) {
         self.src.advise_random();
+        #[cfg(debug_assertions)]
         self.advised_random.store(true, AtomicOrdering::Relaxed);
     }
 
@@ -1441,6 +1446,7 @@ impl<B: Bytes> Blob<B> {
     /// side once.
     pub fn advise_normal(&self) {
         self.src.advise_normal();
+        #[cfg(debug_assertions)]
         self.advised_random.store(false, AtomicOrdering::Relaxed);
     }
 
@@ -1454,10 +1460,14 @@ impl<B: Bytes> Blob<B> {
     /// Whether this reader last advised its source for reads far apart
     /// (`advise_random`), by its own record of what it asked: a walk of the
     /// key section in order is read around a fault, so the store asks this
-    /// before one (`db::Walk`).
+    /// before one (`db::Walk`). Always `false` in a build without debug
+    /// assertions, which keeps no record.
     #[doc(hidden)]
     pub fn advised_random(&self) -> bool {
-        self.advised_random.load(AtomicOrdering::Relaxed)
+        #[cfg(debug_assertions)]
+        return self.advised_random.load(AtomicOrdering::Relaxed);
+        #[cfg(not(debug_assertions))]
+        false
     }
 
     /// This source's pages unmapped from the process
@@ -3623,6 +3633,7 @@ impl<B: Bytes> SparseBlob<B> {
                 open_ahead: (0, 0),
                 id: NEXT_BLOB_ID.fetch_add(1, AtomicOrdering::Relaxed),
                 decodes: AtomicU64::new(0),
+                #[cfg(debug_assertions)]
                 advised_random: std::sync::atomic::AtomicBool::new(false),
             },
         };
