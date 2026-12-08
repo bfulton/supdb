@@ -456,6 +456,29 @@ pub trait Engine {
         None
     }
 
+    /// The microseconds the engine has held writes back since its store
+    /// opened, for an engine that throttles its writers (RocksDB's write
+    /// stalls): read around a load, the count that says no timed write
+    /// waited on the engine's own flushes and compactions.
+    fn write_stall_us(&self) -> Option<u64> {
+        None
+    }
+
+    /// The write buffer the engine's store was opened under, as the engine
+    /// records it (RocksDB's newest `OPTIONS` file): the count that says
+    /// the buffer was sized as the pass asked.
+    fn write_buffer_bytes(&self) -> Option<u64> {
+        None
+    }
+
+    /// The entries the engine holds in its in-memory write buffers rather
+    /// than in its table files (RocksDB's active and immutable memtables):
+    /// read after the load, the count that says the reads after it are
+    /// answered by the tables.
+    fn memtable_entries(&self) -> Option<u64> {
+        None
+    }
+
     /// PROBE: writes lent to the engine's upkeep thread and not yet filed,
     /// by its last report, read without taking anything back from it.
     fn trail(&self) -> Option<u64> {
@@ -7107,13 +7130,23 @@ pub struct Rocks {
 /// cache's third (`rocks_block_cache`), as a deployment sizes its
 /// memtables to its budget. `None` where the pass said no size: the
 /// guide's 128 MB.
-fn rocks_write_buffer(bytes: u64, bound: u64) -> Option<u64> {
+fn rocks_write_buffer(bytes: u64, bound: u64, batch_bytes: u64) -> Option<u64> {
     let most = if bound == 0 {
         128 << 20
     } else {
         (bound / 12).clamp(64 << 10, 128 << 20)
     };
-    (bytes > 0).then(|| (bytes / 32).clamp(64 << 10, most))
+    let least = (rocks_wb_batches() * batch_bytes).clamp(64 << 10, most);
+    (bytes > 0).then(|| (bytes / 32).clamp(least, most))
+}
+
+/// PROBE: the commits a RocksDB write buffer holds at least
+/// (`SUPDB_ROCKS_WB_BATCHES`), zero by default.
+fn rocks_wb_batches() -> u64 {
+    std::env::var("SUPDB_ROCKS_WB_BATCHES")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0)
 }
 
 /// That every open of a RocksDB store at `dir` ran under one write buffer:
@@ -7126,6 +7159,27 @@ pub fn opened_alike(arm: &str, dir: &Path) -> Res<()> {
     if !arm.starts_with("rocksdb") {
         return Ok(());
     }
+    let sizes = options_write_buffers(dir)?;
+    if sizes.len() < 2 {
+        return Err(format!(
+            "{arm} at {}: {} options files, where a crashed store and its reopen leave two",
+            dir.display(),
+            sizes.len()
+        ));
+    }
+    if sizes.windows(2).any(|w| w[0].1 != w[1].1) {
+        return Err(format!(
+            "{arm} at {}: its opens ran under different write buffers: {sizes:?}",
+            dir.display()
+        ));
+    }
+    Ok(())
+}
+
+/// The write buffer each `OPTIONS-*` file in a RocksDB store's `dir`
+/// names, by file, oldest first: RocksDB writes one at each open and keeps
+/// the newest two.
+fn options_write_buffers(dir: &Path) -> Res<Vec<(String, String)>> {
     let mut sizes = Vec::new();
     for entry in std::fs::read_dir(dir).map_err(|e| format!("{}: {e}", dir.display()))? {
         let path = entry.map_err(|e| e.to_string())?.path();
@@ -7149,21 +7203,13 @@ pub fn opened_alike(arm: &str, dir: &Path) -> Res<()> {
             }
         }
     }
-    sizes.sort();
-    if sizes.len() < 2 {
-        return Err(format!(
-            "{arm} at {}: {} options files, where a crashed store and its reopen leave two",
-            dir.display(),
-            sizes.len()
-        ));
-    }
-    if sizes.windows(2).any(|w| w[0].1 != w[1].1) {
-        return Err(format!(
-            "{arm} at {}: its opens ran under different write buffers: {sizes:?}",
-            dir.display()
-        ));
-    }
-    Ok(())
+    // By the file's number, which RocksDB takes from the manifest's
+    // counter: zero-padded to six places, longer past them.
+    sizes.sort_by_key(|(n, _)| {
+        let num: u64 = n.trim_start_matches("OPTIONS-").parse().unwrap_or(0);
+        num
+    });
+    Ok(sizes)
 }
 
 #[cfg(test)]
@@ -7276,12 +7322,18 @@ impl Rocks {
             // guide gives a bulk load, against its two / four defaults.
             // The first level holds what level 0 hands it at its trigger
             // twice over, and a file is the size of a flush.
-            let (value, keys) = (sizing().value, sizing().keys);
-            let wb = rocks_write_buffer(keys * (crate::run::KEY_SIZE as u64 + value), bound)
-                .unwrap_or(128 << 20);
+            let (value, keys, batch) = (sizing().value, sizing().keys, sizing().batch);
+            let record = crate::run::KEY_SIZE as u64 + value;
+            let wb = rocks_write_buffer(keys * record, bound, batch * record).unwrap_or(128 << 20);
             o.set_write_buffer_size(wb as usize);
-            o.set_max_write_buffer_number(4);
-            o.set_min_write_buffer_number_to_merge(2);
+            let probe = |n: &str, d: i32| {
+                std::env::var(n)
+                    .ok()
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(d)
+            };
+            o.set_max_write_buffer_number(probe("SUPDB_ROCKS_WBN", 4));
+            o.set_min_write_buffer_number_to_merge(probe("SUPDB_ROCKS_MERGE", 2));
             o.set_level_zero_file_num_compaction_trigger(8);
             o.set_target_file_size_base(2 * wb);
             o.set_max_bytes_for_level_base(2 * 2 * 8 * wb);
@@ -7516,6 +7568,55 @@ impl Engine for Rocks {
             .ok()
             .flatten()
     }
+    fn write_stall_us(&self) -> Option<u64> {
+        // The DB's own count of the time `DelayWrite` held a writer
+        // (`kIntStatsWriteStallMicros`), kept with no statistics object,
+        // printed in the DB stats as hours, minutes and seconds to the
+        // millisecond: the one place the C API hands it out.
+        let text = self.db.property_value("rocksdb.dbstats").ok().flatten()?;
+        // PROBE: the stalls by cause beside the time (`SUPDB_ROCKS_STALLS`).
+        if std::env::var_os("SUPDB_ROCKS_STALLS").is_some() {
+            if let Ok(Some(c)) = self.db.property_value("rocksdb.cf-write-stall-stats") {
+                eprintln!("rocksstalls {} {}", self.path.display(), c.trim());
+            }
+        }
+        rocks_cumulative_stall_us(&text)
+    }
+    fn write_buffer_bytes(&self) -> Option<u64> {
+        options_write_buffers(&self.path)
+            .ok()?
+            .last()
+            .and_then(|(_, b)| b.parse().ok())
+    }
+    fn memtable_entries(&self) -> Option<u64> {
+        let int = |p: &str| self.db.property_int_value(p).ok().flatten();
+        Some(
+            int("rocksdb.num-entries-active-mem-table")?
+                + int("rocksdb.num-entries-imm-mem-tables")?,
+        )
+    }
+}
+
+/// The microseconds of the `Cumulative stall:` line of RocksDB's DB stats,
+/// `H:M:S` with the seconds to the millisecond (`AppendHumanMicros`, fixed
+/// format), or none where the text holds no such line.
+fn rocks_cumulative_stall_us(text: &str) -> Option<u64> {
+    let line = text
+        .lines()
+        .find_map(|l| l.trim().strip_prefix("Cumulative stall: "))?;
+    let hms = line.split_whitespace().next()?;
+    let mut parts = hms.split(':');
+    let (h, m, sec) = (parts.next()?, parts.next()?, parts.next()?);
+    if parts.next().is_some() {
+        return None;
+    }
+    let (h, m): (u64, u64) = (h.parse().ok()?, m.parse().ok()?);
+    let (whole, frac) = sec.split_once('.')?;
+    let (whole, frac): (u64, u64) = (whole.parse().ok()?, frac.parse().ok()?);
+    if frac >= 1000 || sec.split_once('.')?.1.len() != 3 {
+        return None;
+    }
+    Some(((h * 60 + m) * 60 + whole) * 1_000_000 + frac * 1_000)
 }
 
 // ------------------------------------------------------------------- lmdb --
@@ -7898,6 +7999,8 @@ pub struct Sizing {
     pub keys: u64,
     pub bound: Option<u64>,
     pub value: u64,
+    /// The records a commit of the pass carries (zero: not said).
+    pub batch: u64,
 }
 
 impl Sizing {
@@ -10856,16 +10959,45 @@ mod tests {
     /// guide's 128 MB, and a third of the bound, 256 MB with none.
     #[test]
     fn rocksdb_is_sized_from_the_store_and_the_bound() {
-        assert_eq!(rocks_write_buffer(0, 0), None);
-        assert_eq!(rocks_write_buffer(1 << 20, 0), Some(64 << 10));
-        assert_eq!(rocks_write_buffer(64 << 20, 0), Some(2 << 20));
-        assert_eq!(rocks_write_buffer(32 << 30, 0), Some(128 << 20));
+        assert_eq!(rocks_write_buffer(0, 0, 0), None);
+        assert_eq!(rocks_write_buffer(1 << 20, 0, 0), Some(64 << 10));
+        assert_eq!(rocks_write_buffer(64 << 20, 0, 0), Some(2 << 20));
+        assert_eq!(rocks_write_buffer(32 << 30, 0, 0), Some(128 << 20));
         // Under a bound, four buffers in a third of it.
-        assert_eq!(rocks_write_buffer(32 << 30, 3 << 30), Some(128 << 20));
-        assert_eq!(rocks_write_buffer(32 << 30, 384 << 20), Some(32 << 20));
-        assert_eq!(rocks_write_buffer(64 << 20, 384 << 20), Some(2 << 20));
+        assert_eq!(rocks_write_buffer(32 << 30, 3 << 30, 0), Some(128 << 20));
+        assert_eq!(rocks_write_buffer(32 << 30, 384 << 20, 0), Some(32 << 20));
+        assert_eq!(rocks_write_buffer(64 << 20, 384 << 20, 0), Some(2 << 20));
         assert_eq!(rocks_block_cache(0), 256 << 20);
         assert_eq!(rocks_block_cache(3 << 30), 1 << 30);
+    }
+
+    /// The DB stats' stall line, as RocksDB prints it, read to the
+    /// microsecond it carries, and anything else refused.
+    #[test]
+    fn rocksdbs_stall_line_is_read_to_its_millisecond() {
+        let at = |l: &str| {
+            rocks_cumulative_stall_us(&format!(
+                "** DB Stats **\n{l}\nInterval stall: 00:00:0.000 H:M:S, 0.0 percent\n"
+            ))
+        };
+        assert_eq!(
+            at("Cumulative stall: 00:00:0.000 H:M:S, 0.0 percent"),
+            Some(0)
+        );
+        assert_eq!(
+            at("Cumulative stall: 00:00:0.004 H:M:S, 0.1 percent"),
+            Some(4_000)
+        );
+        assert_eq!(
+            at("Cumulative stall: 01:02:13.456 H:M:S, 9.0 percent"),
+            Some(3_733_456_000)
+        );
+        assert_eq!(at("Cumulative writes: 1 writes"), None);
+        assert_eq!(at("Cumulative stall: 00:0.004 M:S, 0.1 percent"), None);
+        assert_eq!(
+            at("Cumulative stall: 00:00:0.0045 H:M:S, 0.1 percent"),
+            None
+        );
     }
 
     /// The tuned RocksDB's loaded store has compacted when its sync

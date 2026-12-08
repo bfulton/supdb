@@ -1659,6 +1659,16 @@ fn pass_measurements(size: u64, arm: &str, g: Guarantee, one: &OnePass) -> Vec<M
     if let Some(r) = one.store_to_bound {
         s.push(AUDIT_WORKLOAD, sz, arm, g, ("store_to_bound", "B/B"), r);
     }
+    for (q, unit, x) in [
+        ("load_stall_us", "µs", one.load_stall_us),
+        ("shuffled_stall_us", "µs", one.shuffled_stall_us),
+        ("write_buffer_bytes", "B", one.write_buffer),
+        ("memtable_entries", "entries", one.memtable_entries),
+    ] {
+        if let Some(x) = x {
+            s.push(AUDIT_WORKLOAD, sz, arm, g, (q, unit), x as f64);
+        }
+    }
     if let Some(d) = one.ops_div {
         s.push(AUDIT_WORKLOAD, sz, arm, g, ("ops_div", "1"), d as f64);
     }
@@ -2536,6 +2546,23 @@ pub struct OnePass {
     /// count that says it was sized from the bound.
     #[serde(default)]
     block_cache: Option<u64>,
+    /// The microseconds the engine held the ordered load's writes back,
+    /// and the shuffled load's, for an engine that throttles its writers
+    /// (`Engine::write_stall_us`, RocksDB): recorded in the row's audit,
+    /// the count that says no timed write waited on the engine's flushes.
+    #[serde(default)]
+    load_stall_us: Option<u64>,
+    #[serde(default)]
+    shuffled_stall_us: Option<u64>,
+    /// The write buffer the ordered load's store was opened under, as the
+    /// engine records it (`Engine::write_buffer_bytes`, RocksDB).
+    #[serde(default)]
+    write_buffer: Option<u64>,
+    /// The entries the loaded store holds in memory rather than in its
+    /// table files once its `sync` returns (`Engine::memtable_entries`,
+    /// RocksDB): the count that says its reads are answered by the tables.
+    #[serde(default)]
+    memtable_entries: Option<u64>,
     /// The tails of a commit through each load, microseconds: the p99 of
     /// the ordered load's commits and of the shuffled load's, NaN where
     /// the load did not run. Absent from a pass taken before them.
@@ -2656,6 +2683,16 @@ impl OnePass {
         }
         if let Some(r) = self.store_to_bound {
             v.push((format!("{AUDIT_WORKLOAD} store_to_bound"), r));
+        }
+        for (q, x) in [
+            ("load_stall_us", self.load_stall_us),
+            ("shuffled_stall_us", self.shuffled_stall_us),
+            ("write_buffer_bytes", self.write_buffer),
+            ("memtable_entries", self.memtable_entries),
+        ] {
+            if let Some(x) = x {
+                v.push((format!("{AUDIT_WORKLOAD} {q}"), x as f64));
+            }
         }
         if let Some(d) = self.ops_div {
             v.push((format!("{AUDIT_WORKLOAD} ops_div"), d as f64));
@@ -3852,8 +3889,14 @@ fn one_pass(
     // which does not recover from its checkpoint here) runs no recovery
     // workload, which is a store reopened after its writer was killed.
     let can_reopen = e.features().reopen_for_write;
+    let stall0 = e.write_stall_us();
     let (load_s, wrote, load_commit_p99_us) =
         ordered_load(e.as_mut(), arm, size, plan, payload, &mut counting)?;
+    let load_stall_us = stall0
+        .zip(e.write_stall_us())
+        .map(|(a, b)| b.saturating_sub(a));
+    let write_buffer = e.write_buffer_bytes();
+    let memtable_entries = e.memtable_entries();
     let stored = size as f64 * (plan.keys.key_len() + plan.value_size) as f64;
     // Read here so that this and the device bytes describe one moment: what
     // the engine wrote to get there, and what it occupies having got there.
@@ -4223,6 +4266,7 @@ fn one_pass(
     // load is left the NaN a phase not run leaves, and a sweep asked of it
     // is refused by its first update.
     let mut beside = None;
+    let mut shuffled_stall_us = None;
     if (passes.load && !engines::write_once(arm)) || passes.lag || passes.beside {
         prime_b = prime_fresh_pool(prime_bytes_for(size, plan.bound_bytes()))?;
         std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
@@ -4231,8 +4275,12 @@ fn one_pass(
             dir,
             &pass_sizing(plan, size, map_gb, plan.value_size as u64),
         )?;
+        let stall0 = e.write_stall_us();
         (shuf_s, shuffled_commit_p99_us) =
             shuffled_load(e.as_mut(), arm, size, plan, payload, &mut counting)?;
+        shuffled_stall_us = stall0
+            .zip(e.write_stall_us())
+            .map(|(a, b)| b.saturating_sub(a));
         // What the shuffled load freed, returned before the sweep: its
         // merges at ten million keys left 742 MB of freed memory in the
         // allocator's arenas, the engine holding 11 of it, and under a
@@ -4400,6 +4448,10 @@ fn one_pass(
         appended_per_record: appended.filter(|_| passes.load),
         sst_levels: sst_levels.filter(|_| passes.load),
         block_cache,
+        load_stall_us: load_stall_us.filter(|_| passes.load),
+        shuffled_stall_us: shuffled_stall_us.filter(|_| passes.load),
+        write_buffer: write_buffer.filter(|_| passes.load),
+        memtable_entries: memtable_entries.filter(|_| passes.load),
         load_commit_p99_us: if passes.load {
             load_commit_p99_us
         } else {
@@ -4797,6 +4849,7 @@ fn pass_sizing(plan: &Plan, size: u64, map_gb: usize, value: u64) -> engines::Si
         keys: size,
         bound: plan.bound_bytes(),
         value,
+        batch: plan.batch as u64,
     }
 }
 
@@ -8428,6 +8481,10 @@ mod tests {
             "block_cache_bytes",
             "store_to_bound",
             "ops_div",
+            "load_stall_us",
+            "shuffled_stall_us",
+            "write_buffer_bytes",
+            "memtable_entries",
         ] {
             assert!(gate::higher_is_better(q).is_some(), "{q}");
         }

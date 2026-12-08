@@ -206,6 +206,7 @@ fn main() {
         keys: size,
         bound: None,
         value: payload.value_size() as u64,
+        batch: 1000,
     };
     let mut es: Vec<Box<dyn Engine>> = Vec::new();
     for arm in &arms {

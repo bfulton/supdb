@@ -81,7 +81,9 @@ pub fn higher_is_better(quantity: &str) -> Option<bool> {
         | "sst_files_below_l0"
         | "store_to_bound"
         | "block_cache_bytes"
+        | "write_buffer_bytes"
         | "ops_div" => true,
+        "load_stall_us" | "shuffled_stall_us" | "memtable_entries" => false,
         _ => return None,
     })
 }

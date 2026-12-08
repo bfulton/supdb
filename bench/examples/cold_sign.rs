@@ -113,6 +113,7 @@ fn main() {
         keys: size,
         bound: None,
         value: plan.value_size as u64,
+        batch: plan.batch as u64,
     };
     let km = plan.keymap(size);
     let mut es = Vec::new();
