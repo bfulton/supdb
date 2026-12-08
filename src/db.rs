@@ -63779,7 +63779,13 @@ impl Maint {
                 }
             }
         }
-        if returned == 0 || self.rank_before_publish(&segs).is_err() {
+        // The rank reads the state (whether the store shares its live
+        // table), which the upkeep reads inside an operation.
+        let ranked = returned > 0 && {
+            let _op = self.op();
+            self.rank_before_publish(&segs).is_ok()
+        };
+        if !ranked {
             return false;
         }
         self.publish_segs(segs);
