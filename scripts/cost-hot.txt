@@ -192,6 +192,18 @@ supdb::db::zlz4::
 ~land: std::thread::functions::park_timeout 0.03
 ~land: std::sys::pal::unix::time::Timespec::now 0.11
 ~commit_durable,commit_buffered: supdb::db::AlignedWriter::landed 0.002
+# In `land`, the open of each segment a landing publishes holds both its
+# sections to where the source lends them (`blob::Sec::read`): a lend that
+# would misalign the block table's entries or the records' extents is
+# copied into `flatindex::Aligned`, a few instructions a section, which
+# `Sec::read` counted +100 over the run at 9401ab02 against 80ca119, 42
+# calls of it. And `Maint::publish_segs_with`, into which `Sec::len` and
+# `Blob::index_bytes` are inlined, matches on the copy's arm, whose bytes
+# carry their length beside their words: +116 over the run there. A layout
+# of the arm in a vector's own size moved the reads' and scans' lent arm
+# instead (`read` +0.69 an op, `scan` +1 to +201).
+~land: supdb::blob::Sec::read 0.0015
+~land: supdb::db::Maint::publish_segs_with 0.0015
 # The reader table grown past its first 256 slots (a858520, d42e310,
 # c4e69e6): each walk of the table asks whether a chunk was made, a load,
 # a test and a branch (`Grown::grew`), 312 instructions over the land

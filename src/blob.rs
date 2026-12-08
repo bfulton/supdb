@@ -3413,6 +3413,108 @@ mod tests {
             assert_eq!(walk(&sparse), reference, "lent sparse at {at}");
         }
     }
+
+    /// A source that lends its key section from one buffer and every other
+    /// range from another, each placed where the test says: a source need
+    /// not lend its sections as one image, and the open holds each section
+    /// to its own address. The key section lent off eight and the rest at
+    /// it, and the reverse, read as the segment lent whole at eight does.
+    #[test]
+    fn each_section_is_held_to_where_it_is_lent() {
+        struct Split {
+            key: (u64, u64),
+            key_room: flatindex::Aligned,
+            key_at: usize,
+            rest_room: flatindex::Aligned,
+            rest_at: usize,
+            len: usize,
+        }
+        impl Split {
+            fn new(raw: &[u8], key: (u64, u64), key_at: usize, rest_at: usize) -> Split {
+                let room = |at: usize| {
+                    let mut r = flatindex::Aligned::zeroed(raw.len() + 8);
+                    r[at..at + raw.len()].copy_from_slice(raw);
+                    r
+                };
+                Split {
+                    key,
+                    key_room: room(key_at),
+                    key_at,
+                    rest_room: room(rest_at),
+                    rest_at,
+                    len: raw.len(),
+                }
+            }
+        }
+        impl Bytes for Split {
+            fn len(&self) -> u64 {
+                self.len as u64
+            }
+            fn read_at(&self, off: u64, dst: &mut [u8]) -> Result<()> {
+                let b = self
+                    .slice_at(off, dst.len())
+                    .ok_or_else(|| short(off, dst.len(), self.len()))?;
+                dst.copy_from_slice(b);
+                Ok(())
+            }
+            fn slice_at(&self, off: u64, len: usize) -> Option<&[u8]> {
+                let end = off
+                    .checked_add(len as u64)
+                    .filter(|&e| e <= self.len as u64)?;
+                let (room, at) = if off >= self.key.0 && end <= self.key.0 + self.key.1 {
+                    (&self.key_room, self.key_at)
+                } else {
+                    (&self.rest_room, self.rest_at)
+                };
+                room.get(at + off as usize..at + end as usize)
+            }
+        }
+        let (raw, want) = segment("split");
+        let reference = read_keys(
+            &Blob::open(SliceBytes(&raw[..])).expect("lent whole"),
+            &want,
+        );
+        let home = flatindex::as_in_file(&raw);
+        let lent = Blob::open(SliceBytes(&home[..])).expect("lent at eight");
+        assert!(lent.zero_copy(), "the reference borrows its sections");
+        assert_eq!(
+            read_keys(&lent, &want),
+            want,
+            "the reference reads what was written"
+        );
+        assert_eq!(reference, want);
+        let sb = open_head(&SliceBytes(&home[..])).expect("the superblock");
+        let key = (sb.key_off, sb.key_stored);
+        for (key_at, rest_at) in [(3usize, 0usize), (0, 5), (4, 4)] {
+            let split = Split::new(&raw, key, key_at, rest_at);
+            let ks = split
+                .slice_at(key.0, key.1 as usize)
+                .expect("the key section lent");
+            assert_eq!(
+                flatindex::placed_as_in_file(ks, key.0),
+                key_at == 0,
+                "the key section lent {key_at} past eight"
+            );
+            let blob = Blob::open(split).unwrap_or_else(|e| panic!("key at {key_at}: {e}"));
+            assert_eq!(
+                blob.zero_copy(),
+                key_at == 0,
+                "key at {key_at}: the key section borrowed only where it lies aligned"
+            );
+            assert_eq!(
+                read_keys(&blob, &want),
+                want,
+                "key at {key_at}, the rest at {rest_at}"
+            );
+            let sparse = SparseBlob::open(Split::new(&raw, key, key_at, rest_at))
+                .unwrap_or_else(|e| panic!("sparse, key at {key_at}: {e}"));
+            assert_eq!(
+                walk(&sparse),
+                want,
+                "sparse, key at {key_at}, the rest at {rest_at}"
+            );
+        }
+    }
 }
 
 // ------------------------------------------------------------ sparse index --
