@@ -1120,6 +1120,12 @@ pub struct ZCounts {
     /// found the store past its line by then:
     /// one a store at most.
     pub buy_crosses: u64,
+    /// The land look's readings of the platform's budget
+    /// (`Options::zpages_land_pct`): one at a turn where the partitions
+    /// changed since the last reading, and otherwise one a model's period
+    /// (`zselect::S1_PERIOD`) at most. None where a test injects the
+    /// budget.
+    pub land_budget_reads: u64,
     /// Served partitions whose ordered index was dropped a second time
     /// (`Options::zpages_drop_again`), and the bytes of those indexes the
     /// page cache held before the second drop and after it.
@@ -34454,6 +34460,7 @@ impl Reader {
             job_end_drives: get(&ev.job_end_drives),
             cross_raw_asks: get(&ev.cross_raw_asks),
             buy_crosses: get(&ev.buy_crosses),
+            land_budget_reads: get(&ev.land_budget_reads),
             raw_redrops: get(&ev.raw_redrops),
             raw_redrop_before: get(&ev.raw_redrop_before),
             raw_redrop_after: get(&ev.raw_redrop_after),
@@ -61580,6 +61587,12 @@ struct Maint {
     /// tick (`Options::zpages_land_pct`, `z_land_look`).
     z_past_budget: bool,
     z_land_due: bool,
+    /// The partitions the land look last read the platform's budget for,
+    /// by their names (`Maint::z_land_look`), and when on the tick's
+    /// clock: a population that did not move is read again a model's
+    /// period after, and not at every tick.
+    z_land_names: Option<u64>,
+    z_land_read: Option<std::time::Duration>,
     /// Whether the raw form's faults a read, by the model at the last tick,
     /// reach the selector's line to enter (`zselect::ZSelect::theta_enter`)
     /// under the builds at landing: the bet on the form is the
@@ -63080,6 +63093,8 @@ impl Maint {
             z_crossed: false,
             z_ask_pending: false,
             z_land_due: false,
+            z_land_names: None,
+            z_land_read: None,
             z_ahead_coding: std::collections::HashMap::new(),
             z_finish_stride: std::collections::HashMap::new(),
             z_conv_last: None,
@@ -67031,7 +67046,7 @@ impl Maint {
         }
         self.z_last_step = Some(now);
         self.z_rewarm_look(now);
-        self.z_land_look();
+        self.z_land_look(now);
         self.z_redrop_look();
         let model = if self
             .z_last_s1
@@ -68870,29 +68885,52 @@ impl Maint {
 
     /// The line the builds ahead at landing start past
     /// (`Options::zpages_land_pct`): the raw populations against the
-    /// percent of the budget, read at every tick until the first install
-    /// and not with the model once a second, since an ordered load of five
-    /// million keys lands a partition every quarter second and, a second
-    /// late, its oldest partitions were leaving the page cache before the
-    /// builder reached them.
-    fn z_land_look(&mut self) {
+    /// percent of the budget, until the first install, taken at the tick
+    /// of a landing or a retire and not with the model once a second, since
+    /// an ordered load of five million keys lands a partition every quarter
+    /// second and, a second late, its oldest partitions were leaving the
+    /// page cache before the builder reached them. A tick whose partitions
+    /// are those of the last reading reads the platform's budget a model's
+    /// period after it (`zselect::S1_PERIOD`) and not before: a store at
+    /// rest ticks ten times a second, and each look read the group's files
+    /// for a population that had not moved. An injected budget is read at
+    /// every tick, which reads no file.
+    fn z_land_look(&mut self, now: std::time::Duration) {
         let pct = u128::from(self.opts.zpages_land_pct);
         if pct == 0 || self.zsel.counts().installs > 0 {
             return;
         }
-        let Some(budget) = self.z_budget() else {
+        let (hash, records, names) = {
+            let _op = self.op();
+            self.segs().iter().filter(|s| s.level > 0).fold(
+                (0u64, 0u64, 0xcbf2_9ce4_8422_2325u64),
+                |(h, r, n), s| {
+                    let (sh, sr) = s.foot();
+                    let n = s
+                        .name
+                        .bytes()
+                        .chain([0])
+                        .fold(n, |n, b| (n ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3));
+                    (h.saturating_add(sh), r.saturating_add(sr), n)
+                },
+            )
+        };
+        let injected = self.opts.zpages_inject.as_ref().and_then(|i| i.budget());
+        if injected.is_none() {
+            let moved = self.z_land_names != Some(names);
+            let due = self
+                .z_land_read
+                .is_none_or(|t| now.saturating_sub(t) >= zselect::S1_PERIOD);
+            if !moved && !due {
+                return;
+            }
+            self.z_land_names = Some(names);
+            self.z_land_read = Some(now);
+            zfile::ZEvents::add(&self.shared.z.land_budget_reads, 1);
+        }
+        let Some(budget) = injected.or_else(|| zfile::read_budget().map(|b| b.budget)) else {
             self.z_land_due = false;
             return;
-        };
-        let (hash, records) = {
-            let _op = self.op();
-            self.segs()
-                .iter()
-                .filter(|s| s.level > 0)
-                .fold((0u64, 0u64), |(h, r), s| {
-                    let (sh, sr) = s.foot();
-                    (h.saturating_add(sh), r.saturating_add(sr))
-                })
         };
         let raw = hash.saturating_add(records);
         self.z_land_due =

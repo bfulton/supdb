@@ -6927,6 +6927,107 @@ fn the_models_populations_are_the_hash_region_and_the_record_region() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// The land look reads the platform's budget once a model's period at
+/// most where its partitions have not moved, and at once at the tick after
+/// a landing that moved them (`Options::zpages_land_pct`,
+/// `ZCounts::land_budget_reads`). A store at rest ticks ten times a
+/// second, and each look read the group's files for a population that had
+/// not moved. The budget is the platform's, which the look reads; the
+/// clock the injected one, which the tick reads.
+#[test]
+#[cfg(target_os = "linux")]
+fn the_land_look_reads_the_budget_once_a_period_at_rest_and_at_once_after_a_landing() {
+    let dir = scratch("land-look-reads");
+    let inject = std::sync::Arc::new(supdb::ZInject::new());
+    inject.set_refault_rate(0.0);
+    inject.advance(std::time::Duration::from_millis(1));
+    let mut db = Db::create(
+        &dir,
+        Options {
+            zpages: ZPages::Auto,
+            zpages_min_bytes: 0,
+            zpages_inject: Some(inject.clone()),
+            ..Options::default()
+        },
+    )
+    .unwrap();
+    assert!(
+        db.options().zpages_land_pct > 0,
+        "premise: the land look is on"
+    );
+    let _model = ordered_load(&mut db, 20_000, 0x5AC);
+    db.settle().unwrap();
+    let step = supdb::db::zselect::CENSUS_INTERVAL;
+    let period = supdb::db::zselect::S1_PERIOD;
+    let per = u32::try_from(period.as_nanos() / step.as_nanos()).unwrap();
+    assert_eq!(
+        period,
+        step * per,
+        "premise: a period is a whole count of steps"
+    );
+    // The step after the load reads: its partitions are not those of the
+    // reading the store's first step made, before the load.
+    let was = db.zpage_counts().land_budget_reads;
+    advance_tick(&db, step);
+    let first = db.zpage_counts();
+    assert!(
+        first.partitions >= 1,
+        "premise: partitions to look at: {first:?}"
+    );
+    assert_eq!(
+        first.land_budget_reads,
+        was + 1,
+        "premise: the look ran and read the platform: {first:?}"
+    );
+    // At rest: no reading until a period after the last, then one.
+    let mut reads = first.land_budget_reads;
+    for _ in 0..2 {
+        for _ in 1..per {
+            advance_tick(&db, step);
+            assert_eq!(
+                db.zpage_counts().land_budget_reads,
+                reads,
+                "a step at rest within the period read the budget again"
+            );
+        }
+        advance_tick(&db, step);
+        assert_eq!(
+            db.zpage_counts().land_budget_reads,
+            reads + 1,
+            "the step a period after the last reading read it once"
+        );
+        reads += 1;
+    }
+    // A landing moves the partitions: the next step reads at once.
+    let partitions = |d: &Path| -> Vec<String> {
+        common::store_names(d)
+            .into_iter()
+            .filter(|n| n.starts_with("par-"))
+            .collect()
+    };
+    let names_before = partitions(&dir);
+    for i in 20_000..40_000usize {
+        db.append(&spaced_key(i), b"later");
+    }
+    db.commit().unwrap();
+    db.flush().unwrap();
+    db.settle().unwrap();
+    assert_ne!(
+        partitions(&dir),
+        names_before,
+        "premise: the landing moved the partitions"
+    );
+    let read = db.zpage_counts().land_budget_reads;
+    advance_tick(&db, step);
+    assert_eq!(
+        db.zpage_counts().land_budget_reads,
+        read + 1,
+        "the step after a landing read the budget at once"
+    );
+    db.close().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 #[cfg(target_os = "linux")]
 fn a_store_whose_hash_and_records_fit_the_budget_is_fits() {
