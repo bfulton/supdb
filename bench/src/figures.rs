@@ -17,7 +17,7 @@
 
 use crate::gate::higher_is_better;
 use crate::row::{Guarantee, Row};
-use crate::run::{FLOOR_ARM, KEY_SIZE, VALUE_SIZE};
+use crate::run::{FLOOR_ARM, VALUE_SIZE};
 use crate::stats::{Samples, CI_CONF};
 use crate::Scale;
 use std::collections::BTreeMap;
@@ -128,12 +128,14 @@ struct Floors {
 
 /// Which floor a figure is read against, in the figure's own unit, and
 /// its label. The one-barrier floor bounds a durable load; the mmap floor
-/// bounds a scan, converted from bytes to the suite's fixed entry size.
+/// bounds a scan, converted from bytes to entries of the row's `record`
+/// bytes, key and value.
 fn floor_for(
     workload: &str,
     quantity: &str,
     guarantee: Guarantee,
     floors: Floors,
+    record: usize,
 ) -> Option<(f64, &'static str)> {
     match (workload, quantity, guarantee) {
         ("load" | "load-shuffled", "ops_per_s", Guarantee::Durable) => {
@@ -141,7 +143,7 @@ fn floor_for(
         }
         ("scan", "entries_per_s", _) => floors
             .scan_bytes_s
-            .map(|f| (f / (KEY_SIZE + VALUE_SIZE) as f64, "mmap floor")),
+            .map(|f| (f / record as f64, "mmap floor")),
         _ => None,
     }
 }
@@ -282,6 +284,13 @@ pub const RATIO_FIGURE: &str = "ooc-read-reads_per_s-by-ratio";
 /// killed an arm in (`runs/killed/`) is read as the others are: its arms
 /// that ran are points, and each kill is drawn at its ratio, marked and
 /// named, so the figure never drops the point that most needs reading.
+/// A store of `size` records of `r`'s shape over `r`'s bound: the
+/// records' bytes, key and value, as the ratio figure's x.
+fn store_to_bound(r: &Row, size: u64) -> f64 {
+    let bound = r.machine.mem_limit_bytes.expect("a bounded row") as f64;
+    size as f64 * (r.keys.key_len() + r.value_size) as f64 / bound
+}
+
 fn render_ratios(latest: &BTreeMap<String, Row>, out: &Path) -> io::Result<Vec<Rendered>> {
     let mut groups: BTreeMap<String, Vec<&Row>> = BTreeMap::new();
     for r in latest.values() {
@@ -304,9 +313,8 @@ fn render_ratios(latest: &BTreeMap<String, Row>, out: &Path) -> io::Result<Vec<R
         let mut arms: BTreeMap<String, Vec<(f64, Point)>> = BTreeMap::new();
         let mut kills: Vec<(String, f64, String)> = Vec::new();
         for r in rows {
-            let bound = r.machine.mem_limit_bytes.expect("filtered above") as f64;
             for k in &r.killed {
-                let ratio = k.size as f64 * (KEY_SIZE + r.value_size) as f64 / bound;
+                let ratio = store_to_bound(r, k.size);
                 if !kills
                     .iter()
                     .any(|(a, x, _)| *a == k.arm && (x - ratio).abs() < 1e-9)
@@ -322,7 +330,7 @@ fn render_ratios(latest: &BTreeMap<String, Row>, out: &Path) -> io::Result<Vec<R
                 let Some(size) = m.size else { continue };
                 let s = Samples::new(m.samples.clone());
                 let (lo, hi) = s.median_ci(CI_CONF);
-                let ratio = size as f64 * (KEY_SIZE + r.value_size) as f64 / bound;
+                let ratio = store_to_bound(r, size);
                 arms.entry(m.arm.clone()).or_default().push((
                     ratio,
                     Point {
@@ -367,7 +375,7 @@ fn render_ratios(latest: &BTreeMap<String, Row>, out: &Path) -> io::Result<Vec<R
                 .unwrap_or(std::cmp::Ordering::Equal)
                 .then(a.0.cmp(&b.0))
         });
-        let (svg, title) = ratio_figure(newest, group, rows.len(), &curves, &kills);
+        let (svg, title) = ratio_figure(newest, group, rows, &curves, &kills);
         let sub = out.join(group.replace('/', "_"));
         std::fs::create_dir_all(&sub)?;
         let path = sub.join(format!("{RATIO_FIGURE}.svg"));
@@ -410,7 +418,7 @@ fn render_ratios(latest: &BTreeMap<String, Row>, out: &Path) -> io::Result<Vec<R
 fn ratio_figure(
     newest: &Row,
     group: &str,
-    rows: usize,
+    drawn_rows: &[&Row],
     curves: &[(String, Vec<(f64, Point)>)],
     kills: &[(String, f64, String)],
 ) -> (String, String) {
@@ -442,7 +450,7 @@ fn ratio_figure(
     };
     let mut parts = Vec::new();
     if let Some(m) = at("supdb") {
-        for comp in ["lmdb-nordahead", "rocksdb-tuned", "faster"] {
+        for comp in ["lmdb-nordahead", "rocksdb-tuned"] {
             if let Some(c) = at(comp).filter(|c| *c > 0.0) {
                 let adv = m / c;
                 parts.push(if (adv - 1.0).abs() < 0.05 {
@@ -469,13 +477,39 @@ fn ratio_figure(
         (true, false) => format!("At {xmax:.1}× its bound supdb reads {}", parts.join(", ")),
     };
     let context = "Point reads under a memory bound, throughput against the store's records over the bound, durable per batch";
+    // The bounds the rows ran under and the divisors their counts were
+    // divided by (`Plan::at_rung`), each as the rows record it.
+    let rows = drawn_rows.len();
+    let bounds: std::collections::BTreeSet<u64> = drawn_rows
+        .iter()
+        .filter_map(|r| r.machine.mem_limit_bytes)
+        .map(|b| b >> 20)
+        .collect();
+    let divisors: std::collections::BTreeSet<u64> = drawn_rows
+        .iter()
+        .flat_map(|r| &r.measurements)
+        .filter(|m| m.workload == crate::run::AUDIT_WORKLOAD && m.quantity == "ops_div")
+        .flat_map(|m| m.samples.iter().map(|d| *d as u64))
+        .collect();
+    let list = |set: &std::collections::BTreeSet<u64>| {
+        set.iter()
+            .map(u64::to_string)
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let divided = if divisors.is_empty() {
+        String::new()
+    } else {
+        format!(" · counts divided by {}", list(&divisors))
+    };
     let provenance = format!(
-        "{group} · {} · {} · {}-{}-{} · median and its order statistics' interval",
+        "{group} · {} · bounds {} MiB{divided} · {} · {}-{}-{} · median and its order statistics' interval",
         if rows == 1 {
             "1 row".to_string()
         } else {
             format!("{rows} rows")
         },
+        list(&bounds),
         &newest.sha[..newest.sha.len().min(7)],
         &newest.utc[..4],
         &newest.utc[4..6],
@@ -777,7 +811,8 @@ fn figure(
     floors: Floors,
 ) -> (String, String) {
     let up = higher_is_better(quantity).unwrap_or(true);
-    let floor = floor_for(workload, quantity, guarantee, floors);
+    let record = row.keys.key_len() + row.value_size;
+    let floor = floor_for(workload, quantity, guarantee, floors, record);
     let sizes: Vec<u64> = curves
         .iter()
         .flat_map(|c| c.points.iter().map(|p| p.size))
@@ -890,8 +925,7 @@ fn figure(
     );
 
     // The memory line: where the raw payload crosses the machine's memory.
-    let mem_keys =
-        (row.machine.mem_total_kb as f64 * 1024.0 / (KEY_SIZE + VALUE_SIZE) as f64) as u64;
+    let mem_keys = (row.machine.mem_total_kb as f64 * 1024.0 / record as f64) as u64;
     if mem_keys > smin && mem_keys < smax * 2 {
         let xx = x(mem_keys.min(smax));
         let _ = writeln!(
@@ -1540,6 +1574,21 @@ mod tests {
     /// over its row's bound, and takes a copy under `LATEST`, and one
     /// suffixed `-c0` from the same machine's rows of values that do not
     /// compress; a row of another commit is in neither.
+    /// Every file under `dir`, at any depth.
+    fn walk(dir: &Path) -> Vec<std::path::PathBuf> {
+        let mut out = Vec::new();
+        for e in std::fs::read_dir(dir).unwrap() {
+            let p = e.unwrap().path();
+            if p.is_dir() {
+                out.extend(walk(&p));
+            } else {
+                out.push(p);
+            }
+        }
+        out.sort();
+        out
+    }
+
     #[test]
     fn the_ratio_figure_is_drawn_from_one_commits_rows_under_several_bounds() {
         let root = std::env::temp_dir().join(format!("supdb-next-figratio-{}", std::process::id()));
@@ -1586,6 +1635,24 @@ mod tests {
         ] {
             row(utc, sha, mib, c, v).write(&runs).unwrap();
         }
+        // The divisors each row's audit records, and a buffered arm the
+        // durable figure leaves out.
+        for (utc, d) in [("20260102T000000Z", 10.0), ("20260102T010000Z", 18.0)] {
+            let path = runs.join("ooc").join(format!("{utc}-bbbbbbb.json"));
+            let mut r: Row =
+                serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+            let mut m = r.measurements[0].clone();
+            m.workload = crate::run::AUDIT_WORKLOAD.to_string();
+            m.quantity = "ops_div".to_string();
+            m.samples = vec![d];
+            r.measurements.push(m);
+            let mut b = r.measurements[0].clone();
+            b.arm = "lmdb-nosync".to_string();
+            b.guarantee = Guarantee::Buffered;
+            b.samples = vec![9.0e9; 3];
+            r.measurements.push(b);
+            std::fs::write(&path, serde_json::to_string(&r).unwrap()).unwrap();
+        }
         // Ten times the bound at the same commit, where the bound killed
         // supdb after its scans and LMDB ran: a row under `runs/killed/`.
         let mut killed = row("20260102T040000Z", "bbbbbbb", 110, 0.5, 1.0e5);
@@ -1611,7 +1678,15 @@ mod tests {
         let latest = out.join(LATEST).join(format!("{RATIO_FIGURE}.svg"));
         let c0 = out.join(LATEST).join(format!("{RATIO_FIGURE}-c0.svg"));
         let text = std::fs::read_to_string(&latest).unwrap();
-        assert!(text.contains("3 rows · bbbbbbb"), "{text}");
+        assert!(
+            text.contains(
+                "3 rows · bounds 110, 553, 1106 MiB · counts divided by 10, 18 · bbbbbbb"
+            ),
+            "{text}"
+        );
+        // A durable figure: the buffered arm beside it in the rows is not
+        // drawn.
+        assert!(!text.contains(pretty("lmdb-nosync")), "{text}");
         assert!(
             text.contains("supdb was killed under its bound at 10.1×"),
             "{text}"
@@ -1620,6 +1695,26 @@ mod tests {
         assert!(text.contains(">10×<"), "{text}");
         assert!(text.contains(">1×<") && text.contains(">2×<"), "{text}");
         assert!(std::fs::read_to_string(&c0).unwrap().contains("/c0"));
+        // Of long keys, the ratio is of the records' bytes, the key's 64
+        // with the value's hundred: 10,000,000 records of 164 bytes over
+        // 110 MiB.
+        let long_runs = root.join("long-runs");
+        for entry in walk(&runs) {
+            let mut r: Row =
+                serde_json::from_str(&std::fs::read_to_string(&entry).unwrap()).unwrap();
+            r.keys = crate::workload::KeyShape::Long;
+            r.write(&long_runs).unwrap();
+        }
+        let long_out = root.join("long-figs");
+        render_all(&long_runs, &long_out, Scale::Ooc).unwrap();
+        let class = walk(&long_out)
+            .into_iter()
+            .find(|p| {
+                p.ends_with(format!("{RATIO_FIGURE}.svg")) && !p.starts_with(long_out.join(LATEST))
+            })
+            .expect("a long-keyed ratio figure");
+        let text = std::fs::read_to_string(&class).unwrap();
+        assert!(text.contains("killed under its bound at 14.2×"), "{text}");
         // Drawn again from the same rows, the same bytes.
         let again = root.join("again");
         render_all(&runs, &again, Scale::Ooc).unwrap();
