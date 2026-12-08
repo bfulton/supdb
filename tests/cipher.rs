@@ -1182,6 +1182,7 @@ fn a_poisoned_store_answers_every_operation(tag: &str, sync: supdb::SyncPolicy) 
     let dir = scratch(&format!("poisoned-{tag}"));
     let _ = with_a_history(&dir, 3);
     let pristine = snapshot(&dir);
+    let mut walked: Vec<String> = Vec::new();
     let mut found = None;
     'walk: for (name, bytes) in &pristine {
         let stride = (bytes.len() / 24).max(1);
@@ -1199,16 +1200,32 @@ fn a_poisoned_store_answers_every_operation(tag: &str, sync: supdb::SyncPolicy) 
             let mut bad = bytes.clone();
             bad[at] ^= 1;
             std::fs::write(dir.join(name), &bad).unwrap();
-            let Ok(db) = Db::open(&dir, opts()) else {
-                continue;
+            let db = match Db::open(&dir, opts()) {
+                Ok(db) => db,
+                Err(e) => {
+                    walked.push(format!(
+                        "{name}, byte {at} of {}: refused: {e}",
+                        bytes.len()
+                    ));
+                    continue;
+                }
             };
             if read_digest(&db).is_err() {
                 found = Some((name.clone(), at, db));
                 break 'walk;
             }
+            walked.push(format!("{name}, byte {at} of {}: read whole", bytes.len()));
         }
     }
-    let (name, at, mut db) = found.expect("no changed byte left the store open and unread");
+    // The walk's own account where it found none: a store that refused
+    // every open for a reason of the process's and not the byte's reads
+    // here as what it is.
+    let (name, at, mut db) = found.unwrap_or_else(|| {
+        panic!(
+            "{tag}: no changed byte left the store open and unread:\n{}",
+            walked.join("\n")
+        )
+    });
     // Every answer an error, and the poison's: the segment work's own
     // failure, where a pass of it read the changed byte, is answered once
     // by whichever call comes first.
