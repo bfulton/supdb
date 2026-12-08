@@ -18,6 +18,14 @@
 # rounds a sitting (default 20), ARMS the arms (default the roster) and KEYS
 # the keys' shape, as the quick row takes them.
 #
+# The verdict: a cell worse by a tenth in every sitting fails (1); a sitting
+# that did not run, or slices that are not the row, fail (2); a cell the
+# rounds could not resolve is printed with its interval and its rounds, and
+# fails (3) only where QUICK_UNRESOLVED_FAILS is 1. Both builds run the
+# head's plan: the base's binary may predate `--print-plan`, and a base
+# that refuses an arm of the head's plan ends its sitting, which did not
+# run.
+#
 # `read` holds the slices to the row first: the arms and rungs each slice
 # ran, as `bench run --print-plan` gives them, are every pair of the row's
 # plan once, or it exits 2 naming what is missing or doubled. Then the read
@@ -30,6 +38,10 @@
 self="$(cd "$(dirname "$0")" && pwd -P)/$(basename "$0")"
 cd "$(dirname "$0")/.." || exit 2
 out=${QUICK_OUT:-quick-gate}
+# Whether a cell the rounds could not resolve fails the gate (1) or is
+# printed with its interval and its rounds and fails nothing (0). Worse and
+# did-not-run fail either way.
+unresolved_fails=${QUICK_UNRESOLVED_FAILS:-0}
 rounds=${QUICK_ROUNDS:-20}
 slices=${QUICK_SLICES:-scripts/quick-slices.txt}
 
@@ -114,7 +126,17 @@ case $cmd in
       echo "rungs $rungs"
       exit 0
     fi
+    if [ -e "$0.refuse" ] && echo ",$arms," | grep -q ",$(cat "$0.refuse"),"; then
+      echo "no arm named $(cat "$0.refuse")" >&2
+      exit 2
+    fi
     rate=$(cat "$0.rate")
+    # A head whose rate swings a sixth either way, round by round.
+    if [ -e "$0.swing" ]; then
+      n=$(cat "$0.n" 2>/dev/null || echo 0)
+      echo $((n + 1)) > "$0.n"
+      rate=$((rate + (n % 2) * rate / 3 - rate / 6))
+    fi
     mkdir -p "$out/quick" || exit 1
     {
       printf '{"sha": "s", "measurements": [{"workload": "mem-floor", "arm": "floor", "size": null, "quantity": "ops_per_s", "samples": [9.0]}'
@@ -159,6 +181,22 @@ STUB
   # every slice's.
   [ "$n" = "[20, 60]" ] || { echo "quick-gate self-test: the drift's row holds $n samples a cell" >&2; fails=1; }
   check slower 850 "$t/slices" 1
+  # A head the rounds cannot resolve is printed and passes, and fails
+  # where unresolved is made to fail.
+  : > "$t/bin/head.swing"
+  check swing 1000 "$t/slices" 0
+  grep -q "UNRESOLVED" "$t/out-swing/read.txt" && grep -q "fail nothing" "$t/out-swing/read.txt" \
+    || { echo "quick-gate self-test: the unresolved cells not printed" >&2; fails=1; }
+  QUICK_UNRESOLVED_FAILS=1 QUICK_SLICES="$t/slices" QUICK_OUT="$t/out-swing" sh "$self" read > /dev/null 2>&1
+  [ $? -eq 3 ] || { echo "quick-gate self-test: unresolved made to fail passed" >&2; fails=1; }
+  rm "$t/bin/head.swing"
+  # A base that refuses an arm of the head's plan did not run.
+  echo a2 > "$t/bin/base.refuse"
+  o="$t/out-refused"
+  mkdir -p "$o" && cp -r "$t/bin" "$o/bin" && echo 1000 > "$o/bin/head.rate" || exit 2
+  QUICK_SLICES="$t/slices" QUICK_OUT="$o" QUICK_ROUNDS=2 QUICK_SLICE=s2 sh "$self" slice > /dev/null 2>&1
+  [ $? -eq 2 ] || { echo "quick-gate self-test: a base that refused an arm ran" >&2; fails=1; }
+  rm "$t/bin/base.refuse"
   printf 's1 10000 100000 a1,c1\ns3 300000 300000 a1,a2,c1\n' > "$t/missing"
   check missing 1000 "$t/missing" 2
   grep -q "in no slice: a2 10000" "$t/out-missing/read.txt" || { echo "quick-gate self-test: the missing pair not named" >&2; fails=1; }
@@ -276,6 +314,10 @@ case "${1:-}" in
     "$head" gate "$row" --runs runs
     [ $? -eq 2 ] && exit 2
     "$head" figures --runs "$out/drift" --out "$out/figures" --scale quick > /dev/null || exit 2
+    if [ "$verdict" -eq 3 ] && [ "$unresolved_fails" != 1 ]; then
+      echo "quick-gate: the unresolved cells are printed above with their intervals and rounds, and fail nothing"
+      exit 0
+    fi
     exit "$verdict"
     ;;
   all)
