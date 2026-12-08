@@ -28869,8 +28869,15 @@ const ATTN_LAZY: u8 = 8;
 const KEY_CHECK_STEP: std::time::Duration = std::time::Duration::from_millis(20);
 
 /// The pieces of a batch of `Maint::key_check_step`'s: four mebibytes at
-/// 16 KiB a piece, one kernel ask.
+/// 16 KiB a piece, between two looks at the turn's clock.
 const KEY_CHECK_BATCH: usize = 256;
+
+/// The pieces of one kernel ask of `Maint::key_check_step`'s, made just
+/// before the verify touches them (`Blob::verify_key_pieces`): 128 KiB at
+/// 16 KiB a piece, the kernel's readahead window by default, so that a
+/// read issued while the verify runs queues behind no more than a fault's
+/// own readahead would put ahead of it.
+const KEY_CHECK_ASK: usize = 8;
 
 /// `Reader::looks`: a handle whose fills look for no ask; the upkeep
 /// thread's understudy; the writer's own handle in a store under a
@@ -64190,7 +64197,10 @@ impl Maint {
                     && checks.failed().is_none()
                     && std::time::Instant::now() < until
                 {
-                    let (n, _, asks) = seg.blob.0.verify_key_pieces(checks, KEY_CHECK_BATCH);
+                    let (n, _, asks) =
+                        seg.blob
+                            .0
+                            .verify_key_pieces(checks, KEY_CHECK_BATCH, KEY_CHECK_ASK);
                     let c = &self.shared.key_returns;
                     c[1].fetch_add(n as u64, AtomicOrdering::Relaxed);
                     c[2].fetch_add(u64::from(asks), AtomicOrdering::Relaxed);

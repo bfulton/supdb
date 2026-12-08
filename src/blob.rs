@@ -4111,19 +4111,23 @@ impl Blob<crate::bytes::MmapBytes> {
     /// verified, each lent through the source (`check_as_read`), which
     /// verifies a piece before it lends it: what a background verify does
     /// so that a reader returns to the plain mapping without waiting for
-    /// reads to touch every piece. The span of the pieces is asked of the
-    /// kernel first (`WILLNEED`) where its pages are not resident, and asked
-    /// again where they are not then, once: the walk reads every page of
+    /// reads to touch every piece. The pieces are taken `per_ask` at a
+    /// time, each run's span asked of the kernel (`WILLNEED`) where its
+    /// pages are not resident, and asked again where they are not then,
+    /// once, just before the walk touches it: the walk reads every page of
     /// it in order, and a segment in a phase of point reads is advised
     /// random, under which the walk read its span a page a fault -- 30,138
     /// faults for 123 MB of a store of a million keys, every one 4,096
-    /// bytes, where the asks were made only past the last-level cache. The
+    /// bytes, where the asks were made only past the last-level cache. No
+    /// run is asked before the one ahead of it is touched, so a read issued
+    /// while the verify runs queues behind one run's span at most. The
     /// pieces taken, the bytes asked for, and the asks made.
     #[doc(hidden)]
     pub fn verify_key_pieces(
         &self,
         checks: &flatindex::PieceChecks,
         max: usize,
+        per_ask: usize,
     ) -> (usize, u64, u32) {
         let Index::Flat { key, idx } = &self.index else {
             return (0, 0, 0);
@@ -4135,20 +4139,22 @@ impl Blob<crate::bytes::MmapBytes> {
             .take(max)
             .map(|(_, r)| r)
             .collect();
-        let (Some(&(a, _)), Some(&(_, b))) = (todo.first(), todo.last()) else {
-            return (0, 0, 0);
-        };
         let (mut asked, mut asks) = (0u64, 0u32);
-        let (from, len) = (off + a as u64, b - a);
-        for _ in 0..2 {
-            if self.src.resident_share(from, len).unwrap_or(0.0) >= 1.0 {
-                break;
+        for run in todo.chunks(per_ask.max(1)) {
+            let (Some(&(a, _)), Some(&(_, b))) = (run.first(), run.last()) else {
+                continue;
+            };
+            let (from, len) = (off + a as u64, b - a);
+            for _ in 0..2 {
+                if self.src.resident_share(from, len).unwrap_or(0.0) >= 1.0 {
+                    break;
+                }
+                asked += self.src.advise_willneed(from, len) as u64;
+                asks += 1;
             }
-            asked += self.src.advise_willneed(from, len) as u64;
-            asks += 1;
-        }
-        for &(a, b) in &todo {
-            let _ = self.src.slice_at(off + a as u64, b - a);
+            for &(a, b) in run {
+                let _ = self.src.slice_at(off + a as u64, b - a);
+            }
         }
         (todo.len(), asked, asks)
     }

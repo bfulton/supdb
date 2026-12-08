@@ -414,6 +414,13 @@ fn a_cold_stores_piece_checks_ask_for_their_pieces() {
         db.key_check_counts()
     );
     assert!(asks > 0, "the return's verify asked for nothing");
+    // Each ask a run of a few pieces just before the verify touches them,
+    // never a whole batch at once: a read issued while the verify runs
+    // queues behind one run's span at most.
+    assert!(
+        asks * 16 >= verified,
+        "{verified} pieces verified in {asks} asks: the verify asked ahead of what it touched"
+    );
     reads_whole_n(&db, n as usize);
     db.close().unwrap();
     let _ = std::fs::remove_dir_all(&d);
