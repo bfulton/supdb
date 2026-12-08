@@ -574,9 +574,15 @@ pub(crate) mod lend_seal {
 /// source for the bytes it wants through `flatindex::Pieces`. Borrowed
 /// whole, such a section would be asked for whole at every lookup, and a
 /// source that lends by the piece makes present what it is asked for.
+///
+/// Lent only where the source lends it as the file lays it out, to
+/// [`flatindex::SECTION_ALIGN`]: the table's entries and the records'
+/// extents are read where they lie, and a section lent at another address
+/// is copied as one a source does not lend is, into bytes aligned by their
+/// type ([`flatindex::Aligned`]).
 enum Sec {
     Lent { off: u64, len: usize },
-    Owned(Vec<u8>, u64),
+    Owned(flatindex::Aligned, u64),
 }
 
 impl Sec {
@@ -590,7 +596,10 @@ impl Sec {
                 _ => Err(short(off, len, src.len())),
             };
         }
-        if src.slice_at(off, len).is_some() {
+        if src
+            .slice_at(off, len)
+            .is_some_and(|sl| flatindex::placed_as_in_file(sl, off))
+        {
             return Ok(Sec::Lent { off, len });
         }
         // The superblock's length, held to the object before it sizes
@@ -601,7 +610,7 @@ impl Sec {
         {
             return Err(short(off, len, src.len()));
         }
-        let mut v = vec![0u8; len];
+        let mut v = flatindex::Aligned::zeroed(len);
         src.read_at(off, &mut v)?;
         Ok(Sec::Owned(v, off))
     }
@@ -611,7 +620,7 @@ impl Sec {
             Sec::Lent { off, len } => src
                 .lend_at(*off, *len, lend_seal::Token::new())
                 .ok_or_else(|| not_lent(src, *off, *len)),
-            Sec::Owned(v, _) => Ok(v),
+            Sec::Owned(v, _) => Ok(&v[..]),
         }
     }
 
@@ -622,7 +631,7 @@ impl Sec {
     fn lend<'a, B: Bytes>(&'a self, src: &'a B) -> Option<&'a [u8]> {
         match self {
             Sec::Lent { off, len } => src.lend_at(*off, *len, lend_seal::Token::new()),
-            Sec::Owned(v, _) => Some(v),
+            Sec::Owned(v, _) => Some(&v[..]),
         }
     }
 
@@ -3271,6 +3280,139 @@ mod tests {
         };
         assert_eq!(e.kind(), ErrorKind::InvalidData);
     }
+
+    type Want = Vec<(Vec<u8>, Vec<Vec<u8>>)>;
+
+    /// A segment's bytes as its writer leaves them in a file, in the full
+    /// record form, whose extents a reader borrows where they lie, and
+    /// every key's values.
+    fn segment(name: &str) -> (Vec<u8>, Want) {
+        let dir = std::env::temp_dir().join(format!("supdb-next-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("a scratch directory");
+        let path = dir.join("segment.supdb");
+        let opts = crate::SegmentOptions {
+            compact_records: false,
+            ..crate::SegmentOptions::default()
+        };
+        let mut w = crate::SegmentWriter::create(&path, &opts).expect("create");
+        w.set_inline_max(64);
+        let mut want = Vec::new();
+        for k in 0..48usize {
+            let key = format!("term={k:08}").into_bytes();
+            let n = [1, 2, 17, 90, 3, 40][k % 6];
+            w.begin(&key).expect("begin");
+            let vals: Vec<Vec<u8>> = (0..n).map(|i| format!("{k}:{i}").into_bytes()).collect();
+            for v in &vals {
+                w.value(v);
+            }
+            w.end().expect("end");
+            want.push((key, vals));
+        }
+        w.finish(1).expect("finish");
+        let raw = std::fs::read(&path).expect("the segment");
+        let _ = std::fs::remove_dir_all(&dir);
+        (raw, want)
+    }
+
+    /// Every key of `want`'s values through `Blob`, and a key not there.
+    fn read_keys<B: Bytes>(blob: &Blob<B>, want: &Want) -> Want {
+        assert_eq!(blob.keys(), want.len());
+        assert_eq!(blob.read_all(b"term=nosuch", |_| {}).expect("absent"), 0);
+        want.iter()
+            .map(|(key, _)| {
+                let mut got = Vec::new();
+                blob.read_all(key, |v| got.push(v.to_vec()))
+                    .expect("a read");
+                (key.clone(), got)
+            })
+            .collect()
+    }
+
+    /// Every key and its values through `SparseBlob`'s dictionary walk.
+    fn walk<B: Bytes>(sparse: &SparseBlob<B>) -> Want {
+        let mut walked: Want = Vec::new();
+        sparse
+            .dictionary_walk(b"", None, |key, exts, tail| {
+                let mut vals = Vec::new();
+                sparse
+                    .read_exts(exts, tail, |v| vals.push(v.to_vec()))
+                    .expect("the values");
+                walked.push((key.to_vec(), vals));
+                true
+            })
+            .expect("the walk");
+        walked
+    }
+
+    /// A segment reads the same wherever its bytes lie in memory: lent from
+    /// every offset of eight, from a `Vec<u8>` at its allocator's address,
+    /// and through a source that copies. Its block table's entries and its
+    /// records' extents are read where they lie, and where a source lends
+    /// them at an address that would misalign them the reader copies the
+    /// section into bytes aligned by their type, as it does for a source
+    /// that lends nothing. The readers are held to the lent `Blob` at
+    /// eight, whose sections lie as in the file, and it to what was
+    /// written. A copy into a `Vec<u8>` was aligned only by its allocator:
+    /// Miri, which gives one no more than a byte's alignment, refused the
+    /// copying arm's block table, and the lent arms off eight were refused
+    /// at open natively.
+    #[test]
+    fn a_segment_reads_wherever_its_bytes_lie() {
+        struct Copying(Vec<u8>);
+        impl Bytes for Copying {
+            fn len(&self) -> u64 {
+                self.0.len() as u64
+            }
+            fn read_at(&self, off: u64, dst: &mut [u8]) -> Result<()> {
+                SliceBytes(&self.0).read_at(off, dst)
+            }
+        }
+        let (raw, want) = segment("aligned");
+        let lent_at = |at: usize| {
+            let mut room = flatindex::Aligned::zeroed(raw.len() + 8);
+            room[at..at + raw.len()].copy_from_slice(&raw);
+            room
+        };
+        let home = lent_at(0);
+        let home = &home[..raw.len()];
+        let lent = Blob::open(SliceBytes(home)).expect("lent at eight");
+        assert!(lent.zero_copy(), "the reference borrows its sections");
+        let reference = read_keys(&lent, &want);
+        assert_eq!(reference, want, "the lent reader reads what was written");
+        let lent_walk = walk(&SparseBlob::open(SliceBytes(home)).expect("sparse at eight"));
+        assert_eq!(lent_walk, reference, "the sparse reader lent at eight");
+
+        let copying = Blob::open(Copying(raw.clone())).expect("a copying source");
+        assert!(
+            !copying.zero_copy(),
+            "a source that lends nothing is copied"
+        );
+        assert_eq!(read_keys(&copying, &want), reference, "the copying reader");
+        let sparse = SparseBlob::open(Copying(raw.clone())).expect("a sparse copying source");
+        assert_eq!(walk(&sparse), reference, "the sparse copying reader");
+
+        let vec = Blob::open(VecBytes(raw.clone())).expect("a vector");
+        assert_eq!(read_keys(&vec, &want), reference, "a vector's reader");
+        let sparse = SparseBlob::open(VecBytes(raw.clone())).expect("a sparse vector");
+        assert_eq!(walk(&sparse), reference, "a vector's sparse reader");
+
+        for at in 1..8usize {
+            let room = lent_at(at);
+            let lent = &room[at..at + raw.len()];
+            assert_eq!(
+                (lent.as_ptr() as usize) % 8,
+                at,
+                "the fixture lends from {at} past eight"
+            );
+            let blob = Blob::open(SliceBytes(lent)).unwrap_or_else(|e| panic!("lent at {at}: {e}"));
+            assert!(!blob.zero_copy(), "lent at {at}: the sections are copied");
+            assert_eq!(read_keys(&blob, &want), reference, "lent at {at}");
+            let sparse = SparseBlob::open(SliceBytes(lent))
+                .unwrap_or_else(|e| panic!("lent sparse at {at}: {e}"));
+            assert_eq!(walk(&sparse), reference, "lent sparse at {at}");
+        }
+    }
 }
 
 // ------------------------------------------------------------ sparse index --
@@ -3846,20 +3988,17 @@ impl<B: Bytes> SparseBlob<B> {
         let d = self.dir_slice(r0, r1)?;
         let (abs, len, base) = self.record_span(r0, r1, &d)?;
         self.verify_span((abs - self.sp().off) as usize, len)?;
-        // The records: lent when the source can, else copied into an aligned
-        // buffer, because extents are borrowed in place and want 4-byte
-        // alignment, which a byte vector does not promise.
-        let mut words: Vec<u64> = Vec::new();
+        // The records: lent when the source lends them as the file lays
+        // them out, else copied into bytes aligned by their type, because
+        // extents are borrowed in place (`Sec`). The copy starts at a
+        // record, which the file aligns for its extents.
+        let mut copy: flatindex::Aligned;
         let buf: &[u8] = match self.blob.src.slice_at(abs, len) {
-            Some(sl) => sl,
-            None => {
-                words.resize(len.div_ceil(8), 0);
-                // SAFETY: `words` owns at least `len` initialised bytes and
-                // is not touched again while `bytes` lives.
-                let bytes =
-                    unsafe { std::slice::from_raw_parts_mut(words.as_mut_ptr() as *mut u8, len) };
-                self.blob.src.read_at(abs, bytes)?;
-                bytes
+            Some(sl) if flatindex::placed_as_in_file(sl, abs) => sl,
+            _ => {
+                copy = flatindex::Aligned::zeroed(len);
+                self.blob.src.read_at(abs, &mut copy)?;
+                &copy
             }
         };
         let mut out = 0usize;

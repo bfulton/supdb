@@ -1089,13 +1089,6 @@ a tenth behind its comparator or behind a shape the engine already reaches.
   (`Db::ord_rebuilt`): the cache takes only a form file as one it can do
   without (`pager.rs`, `regenerable`). Done when a failed tag on an ordered
   index is answered by a rebuild, held by a test with a changed byte.
-- [ ] **A segment lent from an unaligned buffer.** The block table's parse
-  and a record tail's refuse bytes not aligned for `BlockRec` or `Ext`
-  (`src/flatindex.rs`), so a valid segment lent from a buffer at an odd
-  address is refused at open ("the block table is not readable"), and six
-  `flatindex` tests fail under Miri for it. Done when the table is read
-  unaligned, or copied where it is not aligned, and a segment opens at every
-  offset of eight.
 - [ ] **`Db::crash` gives back the store's memory.** The tests' crash keeps
   mappings of each store it ends, for good, and a process that crashes
   stores by the thousand runs out of them

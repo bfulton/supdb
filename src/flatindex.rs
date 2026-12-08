@@ -159,6 +159,87 @@ const REC_ALIGN: usize = 4;
 /// Bytes per extent record: five little-endian u32s, `Ext`'s layout.
 const EXT_BYTES: usize = std::mem::size_of::<Ext>();
 
+/// The alignment a section's bytes are read at in place: the block table's
+/// entries (`BlockRec`) and a record's extents (`Ext`) are viewed where they
+/// lie, and a view of bytes not aligned for them is refused
+/// (`MappedBlocks::parse`, `parse_record_tail`). The writer places every
+/// section at a multiple of it in the file, so a mapping lends them
+/// aligned; a reader holds a section it copies, or one lent at another
+/// address, in [`Aligned`].
+pub(crate) const SECTION_ALIGN: usize = {
+    let (b, e) = (
+        std::mem::align_of::<BlockRec>(),
+        std::mem::align_of::<Ext>(),
+    );
+    if b > e {
+        b
+    } else {
+        e
+    }
+};
+
+/// Whether `bytes`, the file's from offset `off`, lie in memory as the file
+/// lays them out to [`SECTION_ALIGN`]: where they do, every entry and extent
+/// the writer aligned in the file is aligned where it is read.
+#[inline]
+pub(crate) fn placed_as_in_file(bytes: &[u8], off: u64) -> bool {
+    (bytes.as_ptr() as usize)
+        .wrapping_sub(off as usize)
+        .is_multiple_of(SECTION_ALIGN)
+}
+
+/// Bytes at [`SECTION_ALIGN`] by their type: words, read as bytes. A
+/// `Vec<u8>` is aligned as its allocator chooses, which is sixteen under a
+/// native `malloc` and one under Miri, and a section read from one would
+/// have its block table refused and its extents read as no record.
+#[derive(Clone)]
+pub(crate) struct Aligned {
+    words: Vec<u64>,
+    len: usize,
+}
+
+const _: () = assert!(std::mem::align_of::<u64>() >= SECTION_ALIGN);
+
+/// A test's section, laid in memory as a file lays it out: the fixture's
+/// premise, which a `Vec<u8>` holds only by its allocator's choice, held by
+/// type and asserted here.
+#[cfg(test)]
+pub(crate) fn as_in_file(bytes: &[u8]) -> Aligned {
+    let mut a = Aligned::zeroed(bytes.len());
+    a.copy_from_slice(bytes);
+    assert!(
+        placed_as_in_file(&a, 0),
+        "a fixture's section lies in memory as in the file"
+    );
+    a
+}
+
+impl Aligned {
+    /// `len` zeroed bytes.
+    pub(crate) fn zeroed(len: usize) -> Aligned {
+        Aligned {
+            words: vec![0u64; len.div_ceil(8)],
+            len,
+        }
+    }
+}
+
+impl std::ops::Deref for Aligned {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        // SAFETY: `words` holds at least `len` initialised bytes, any bit
+        // pattern is a byte, and the borrow is `self`'s.
+        unsafe { std::slice::from_raw_parts(self.words.as_ptr().cast::<u8>(), self.len) }
+    }
+}
+
+impl std::ops::DerefMut for Aligned {
+    fn deref_mut(&mut self) -> &mut [u8] {
+        // SAFETY: as `deref`, borrowed uniquely through `&mut self`.
+        unsafe { std::slice::from_raw_parts_mut(self.words.as_mut_ptr().cast::<u8>(), self.len) }
+    }
+}
+
 /// Hash slots for `keys`: the smallest power of two that keeps the table at
 /// or under `HASH_MAX_LOAD`.
 ///
@@ -3659,6 +3740,7 @@ mod compact_tests {
                 let mut out = Vec::new();
                 let wrote = stream_record(&mut out, key, &[e], &run).expect("a record");
                 assert_eq!(wrote, out.len());
+                let out = as_in_file(&out);
                 assert_eq!(
                     wrote,
                     segment_record_len(key.len(), run.len(), true, true),
@@ -3746,10 +3828,10 @@ mod tests {
         all.iter().map(|(k, e)| (k.as_slice(), e)).collect()
     }
 
-    fn padded(x: (Vec<u8>, usize)) -> Vec<u8> {
+    fn padded(x: (Vec<u8>, usize)) -> Aligned {
         let (mut v, reserve) = x;
         v.resize(reserve, 0);
-        v
+        as_in_file(&v)
     }
 
     /// The seed the tests' sections are keyed by.
@@ -4299,7 +4381,7 @@ mod block_tests {
             })
             .collect();
         let rows = crc_rows(blocks.len());
-        let sec = encode_blocks(&blocks, &rows);
+        let sec = as_in_file(&encode_blocks(&blocks, &rows));
         let meta = MappedBlocks::parse(&sec).expect("parse");
         assert_eq!(meta.len(), blocks.len());
         for (i, row) in rows.iter().enumerate() {
@@ -4350,7 +4432,7 @@ mod block_tests {
     #[test]
     fn every_block_round_trips() {
         let blocks = corpus(5000);
-        let sec = encode_blocks(&blocks, &crc_rows(blocks.len()));
+        let sec = as_in_file(&encode_blocks(&blocks, &crc_rows(blocks.len())));
         let m = MappedBlocks::parse(&sec).expect("parse");
         assert_eq!(m.len(), blocks.len());
         for (i, b) in blocks.iter().enumerate() {
@@ -4386,7 +4468,7 @@ mod block_tests {
     #[test]
     fn damage_never_produces_an_invalid_bool() {
         let blocks = corpus(200);
-        let sec = encode_blocks(&blocks, &crc_rows(blocks.len()));
+        let sec = as_in_file(&encode_blocks(&blocks, &crc_rows(blocks.len())));
         for i in 0..sec.len() {
             let mut d = sec.clone();
             d[i] ^= 0xff;
@@ -4403,7 +4485,7 @@ mod block_tests {
     #[test]
     fn truncation_is_rejected_not_misread() {
         let blocks = corpus(100);
-        let sec = encode_blocks(&blocks, &crc_rows(blocks.len()));
+        let sec = as_in_file(&encode_blocks(&blocks, &crc_rows(blocks.len())));
         for cut in 0..sec.len() {
             if let Some(m) = MappedBlocks::parse(&sec[..cut]) {
                 for j in 0..m.len() {
