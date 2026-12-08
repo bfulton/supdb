@@ -766,6 +766,56 @@ fn a_form_file_is_named_only_after_its_bytes_are_synced() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// A form build's sync in a store kept in one file, where the file rides
+/// the data file's and the plan asks for the build's own, is made through
+/// the handle the build wrote by and answers the build: failed by the
+/// device, the build fails, its file named nowhere.
+#[test]
+fn a_form_builds_failed_sync_in_one_file_fails_the_build() {
+    let d = dir("form-sync-fails-one");
+    let s = cutfs::watch(&[&d]);
+    let opts = Options {
+        zpages: supdb::ZPages::Always,
+        zpages_min_bytes: 0,
+        ..one(base())
+    };
+    let mut db = Db::create(&d, opts).unwrap();
+    for i in 0..3000u32 {
+        let k = i.wrapping_mul(2_654_435_761) % 100_000;
+        db.append(format!("k{k:06}").as_bytes(), &[b'v'; 40]);
+        if i % 100 == 99 {
+            db.commit().unwrap();
+        }
+    }
+    db.commit().unwrap();
+    db.flush().unwrap();
+    db.settle().unwrap();
+    // The build's sync of the data file, failed once on the builder's
+    // thread.
+    let failed = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let f = failed.clone();
+    s.fault(Box::new(move |w: &str, p: &Path| {
+        let builder = std::thread::current()
+            .name()
+            .is_some_and(|n| n.starts_with("supdb-zbuild"));
+        (builder
+            && w == "fdatasync"
+            && p.ends_with("store.one")
+            && f.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0)
+            .then_some(libc::EIO)
+    }));
+    db.zpages_settle().unwrap();
+    let c = db.zpage_counts();
+    assert!(
+        failed.load(std::sync::atomic::Ordering::SeqCst) >= 1,
+        "premise: a build synced the data file on its thread: {c:?}"
+    );
+    assert!(c.build_failed >= 1, "the failed sync failed its build: {c:?}");
+    drop(db);
+    drop(s);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// What a creation a crash ended before its first slot landed leaves --
 /// the lock, the temp name, the first log file, the data file of a store
 /// in one file -- is no store: the open says so and changes nothing, and

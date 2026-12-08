@@ -47692,8 +47692,10 @@ impl Db {
         // A piece, whose open takes the Bloom the finish composes.
         let (seg, ord, fact) = w.finish_unsynced_from(run, true)?;
         let fact = fact.expect("a Bloom asked for");
+        // Synced through the handle the finish wrote by: an open made after
+        // the writes is a description the kernel owes no error of theirs to.
+        seg.sync_all()?;
         drop(seg);
-        vault::sync_file(tmp)?;
         write_ord(dir, &name, &ord, true)?;
         // A link and not a rename: the temp name stays for the open after
         // a crash here. Nothing stands under the piece's name -- one an

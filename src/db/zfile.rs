@@ -7200,6 +7200,11 @@ trait PieceSink {
 /// file are cached at once: a build ahead beside a raw form that fits, whose
 /// dirty pages pushed the raw form's out until the file was dropped whole
 /// at its end, and the raw form's refaults read as the group's pressure.
+/// The file a build's writer makes under the temporary name, kept for the
+/// build's syncs through it (`name_built`); made again where a stride
+/// writer's late decline hands the name to the block body's.
+type WriterFile = std::cell::RefCell<Option<super::vault::File>>;
+
 struct FileSink<'a> {
     file: &'a super::vault::File,
     drop: bool,
@@ -7758,7 +7763,10 @@ fn build_file_seen(
         verify_index: false,
         ..Default::default()
     };
-    let made = match src {
+    // The file the writer makes under the temporary name, kept to be synced
+    // through before its name (`name_built`).
+    let made: WriterFile = std::cell::RefCell::new(None);
+    let built = match src {
         SegSrc::File(file) => {
             // The segment mapped through the handle the walk drops it
             // behind by: a file of its own, or its extent of the store's
@@ -7811,7 +7819,7 @@ fn build_file_seen(
                     seen,
                 };
                 write_pages(
-                    &images, &mut by, nkeys, bind, &tmp, &facts, id, end_seq, plan,
+                    &images, &mut by, nkeys, bind, &tmp, &made, &facts, id, end_seq, plan,
                 )
             };
             match stride_asked(plan, blob.key_at(0)) {
@@ -7835,6 +7843,7 @@ fn build_file_seen(
                             nkeys,
                             bind,
                             &tmp,
+                            &made,
                             &facts,
                             id,
                             end_seq,
@@ -7928,6 +7937,7 @@ fn build_file_seen(
                     nkeys,
                     bind,
                     &tmp,
+                    &made,
                     &facts,
                     id,
                     end_seq,
@@ -7944,6 +7954,7 @@ fn build_file_seen(
                             nkeys,
                             bind,
                             &tmp,
+                            &made,
                             &facts,
                             id,
                             end_seq,
@@ -7971,8 +7982,8 @@ fn build_file_seen(
             }
         }
     };
-    match made {
-        Ok(Outcome::Built(b)) => name_built(&tmp, out, seg_path, plan, b),
+    match built {
+        Ok(Outcome::Built(b)) => name_built(&tmp, out, seg_path, plan, b, made.into_inner()),
         other => {
             let _ = super::vault::remove_file(&tmp);
             other
@@ -7995,7 +8006,17 @@ fn name_built(
     seg_path: &Path,
     plan: &BuildPlan,
     mut b: Built,
+    written: Option<super::vault::File>,
 ) -> Result<Outcome> {
+    // Every sync of the file through the handle its writer wrote it by,
+    // its result the build's: an open made after the writes is a
+    // description the kernel owes no error of theirs to.
+    let sync_written = || {
+        written
+            .as_ref()
+            .ok_or_else(|| super::err("z build: the writer's file is not kept"))
+            .and_then(|f| f.sync_data())
+    };
     // The cancel's last look, before the file gets its name; a build past
     // it renames whatever landed meanwhile, and the collect finds the
     // target gone and the file an orphan.
@@ -8016,11 +8037,9 @@ fn name_built(
     let rides = plan.rides;
     if !rides {
         let t = std::time::Instant::now();
-        super::vault::open(tmp)
-            .and_then(|f| f.sync_data())
-            .inspect_err(|_| {
-                let _ = super::vault::remove_file(tmp);
-            })?;
+        sync_written().inspect_err(|_| {
+            let _ = super::vault::remove_file(tmp);
+        })?;
         b.sync_us = (t.elapsed().as_micros() as u64).max(1);
     }
     super::vault::rename(tmp, out).inspect_err(|_| {
@@ -8049,9 +8068,9 @@ fn name_built(
     // and otherwise the store's next (`vault::ride`).
     if rides && plan.sync {
         let t = std::time::Instant::now();
-        if let Ok(f) = super::vault::open(out) {
-            let _ = f.sync_data();
-        }
+        sync_written().inspect_err(|_| {
+            let _ = super::vault::remove_file(out);
+        })?;
         b.sync_us = (t.elapsed().as_micros() as u64).max(1);
     } else {
         super::vault::ride(out);
@@ -8432,12 +8451,15 @@ fn write_pages<I: Images, W: Walked>(
     nkeys: usize,
     bind: u32,
     tmp: &Path,
+    made: &WriterFile,
     facts: &ZSource,
     id: u64,
     end_seq: u64,
     plan: &BuildPlan,
 ) -> Result<Outcome> {
-    let out = super::vault::create(tmp)?;
+    *made.borrow_mut() = Some(super::vault::create(tmp)?);
+    let held_out = made.borrow();
+    let out = held_out.as_ref().expect("the file just made");
     // What the file is to hold, said where it is made: under a cipher it is
     // a memory file until its envelope, which no count of the store's cache
     // has and the room learns of a page at a time, and two of them built
@@ -8831,6 +8853,7 @@ fn write_stride<I: Images, W: StrideWalked>(
     nkeys: usize,
     bind: u32,
     tmp: &Path,
+    made: &WriterFile,
     facts: &ZSource,
     id: u64,
     end_seq: u64,
@@ -8838,7 +8861,9 @@ fn write_stride<I: Images, W: StrideWalked>(
     plan: &BuildPlan,
 ) -> Result<Outcome> {
     let recs_len = by.recs_len();
-    let out = super::vault::create(tmp)?;
+    *made.borrow_mut() = Some(super::vault::create(tmp)?);
+    let held_out = made.borrow();
+    let out = held_out.as_ref().expect("the file just made");
     // What the file is to hold, to the byte, said where it is made, as a
     // block body's is (`write_pages`).
     super::vault::expect(tmp, sf.layout.file_len);
