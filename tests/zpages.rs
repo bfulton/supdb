@@ -19228,6 +19228,96 @@ fn a_conversion_in_flight_is_priced_as_made() {
     }
 }
 
+/// A settle of the form takes a test's request for a conversion and waits
+/// for its build, whichever home the segment work has
+/// (`Db::zpages_convert_ask`, `Db::zpages_settle`): on a thread of its own
+/// at a turn of its loop or of its answer (`Maint::z_step`), and inline,
+/// where the segment work has no turn of its own, at the end of the
+/// settle's rounds. Three settled asks of the first partition move it out
+/// of the stride form, into it and out again, each by a build of its own,
+/// and the handle claimed before them reads every key as the model has it
+/// in each form. Inline nothing read the request: it stood through every
+/// settle with nothing built and nothing counted, the partition in the
+/// stride form throughout, and every seed of the differential fuzz's range
+/// beside the readers that draws the segment work inline failed its three
+/// settled asks so (`ZFUZZ_ZPAGES=1 ZFUZZ_STRIDE=1 ZFUZZ_CONVERT=1
+/// ZFUZZ_FROM=0 ZFUZZ_TO=30 cargo test --profile checked --test fuzz
+/// concurrent_range -- --exact` at `076aa7e4`: seeds 7, 9, 18, 22, 25 and
+/// 29), none of them in the gate's four.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_settle_of_the_form_takes_a_conversion_asked_in_either_home() {
+    for bg in [true, false] {
+        let what = if bg {
+            "the segment work on its thread"
+        } else {
+            "the segment work inline"
+        };
+        let dir = scratch(if bg {
+            "convert-settled-away"
+        } else {
+            "convert-settled-here"
+        });
+        let mut db = Db::create(&dir, stride_forced(|o| o.publish_in_background = bg)).unwrap();
+        // The home the option names: a thread to pause only where the
+        // segment work has one.
+        assert_eq!(
+            db.pause_segment_work().is_some(),
+            bg,
+            "{what}: the segment work's home"
+        );
+        let model = numbered_load(&mut db, 3000, 100, 0x5E77);
+        let keys: Vec<Vec<u8>> = model.keys().cloned().collect();
+        db.zpages_settle().unwrap();
+        let c0 = db.zpage_counts();
+        assert!(
+            c0.partitions >= 1
+                && c0.form_files == c0.partitions
+                && c0.stride_files == c0.partitions,
+            "{what}: every partition served by a stride file: {c0:?}"
+        );
+        let r = db.reader().unwrap();
+        check(&r, &model, &keys, what);
+        // Out, in, out: the moves counted into the stride form and out of
+        // it, and the partitions it serves, after each settled ask.
+        for (i, want) in [(0, 1, 1), (1, 1, 0), (1, 2, 1)].into_iter().enumerate() {
+            db.zpages_convert_ask(0);
+            db.zpages_settle().unwrap();
+            let c = db.zpage_counts();
+            assert_eq!(
+                (
+                    c.stride_converts - c0.stride_converts,
+                    c.stride_converts_back - c0.stride_converts_back,
+                    c0.stride_files - c.stride_files,
+                    c.recode_failed,
+                ),
+                (want.0, want.1, want.2, 0),
+                "{what}: settled ask {i} moved the first partition to the form it was not in: {c:?}"
+            );
+            assert_eq!(
+                (c.partitions, c.form_files),
+                (c0.partitions, c0.form_files),
+                "{what}: every partition served after settled ask {i}: {c:?}"
+            );
+            check(&r, &model, &keys, &format!("{what}, after settled ask {i}"));
+        }
+        // And a settle with nothing asked moves nothing.
+        db.zpages_settle().unwrap();
+        let c = db.zpage_counts();
+        assert_eq!(
+            (
+                c.stride_converts - c0.stride_converts,
+                c.stride_converts_back - c0.stride_converts_back
+            ),
+            (1, 2),
+            "{what}: a settle with no request standing converts nothing: {c:?}"
+        );
+        drop(r);
+        db.close().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
 /// Readers on threads of their own read through a store's partitions while
 /// the conversion moves them between the two forms under them
 /// (`Options::zpages_stride_convert`): point reads, counts and scans across

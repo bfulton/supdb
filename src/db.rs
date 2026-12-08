@@ -54612,6 +54612,13 @@ impl Db {
     /// the live segments' form files and no other, whatever a crash or a
     /// store that ran without the option left. Nothing under `Off`.
     ///
+    /// A test's request for a conversion (`zpages_convert_ask`) is taken
+    /// inside this where the segment work is inline, once the rounds are
+    /// done, and its build waited for and taken in before this returns:
+    /// there nothing else takes one. On a thread of its own the segment
+    /// work takes one at a turn of its loop or of its answer to this
+    /// (`Maint::z_step`).
+    ///
     /// What the suite's `sync` calls after a flush under the arm: without
     /// it a flush returns before the segment work's later steps, and the
     /// arm would measure the raw form.
@@ -54733,6 +54740,15 @@ impl Db {
                 }
             }
         }
+        // A test's request for a conversion (`Db::zpages_convert_ask`),
+        // taken here with every partition given its file, as the segment
+        // work's own thread takes one at the end of its turn
+        // (`Maint::z_step`): inline no turn of the segment work reads the
+        // request, so one made of a store opened so stood for the store's
+        // life, taken by nothing and counted by nothing, through every
+        // settle of the form after it. Its build is on the builder's
+        // thread, and the sweep below waits for it and takes it in.
+        self.with_maint(|m| m.z_convert_asked());
         // A build that finished after the landing that retired its segment
         // wrote a file nothing claims, and so did a build the rounds ran
         // out before.
@@ -54777,7 +54793,10 @@ impl Db {
     /// served ones, is converted to the form it is not served in at the
     /// segment work's next turn with the builder free -- a stride file's to
     /// the block form, a block file's to the stride form where the form has
-    /// kept no reason against it (`Maint::z_convert`). The seam the differential fuzz moves a
+    /// kept no reason against it (`Maint::z_convert`). Where the segment
+    /// work is inline (`Options::publish_in_background` off) it has no turn
+    /// of its own, and the request is taken by the next settle of the form
+    /// (`zpages_settle`). The seam the differential fuzz moves a
     /// store's partitions between the forms by, under the forced form,
     /// where no policy would (`Options::zpages_stride_convert` is the
     /// controller's); a request not yet taken is replaced.
@@ -69150,8 +69169,16 @@ impl Maint {
             }
         }
         let _collected = Collected(&ev.build_collected);
-        let outcome = handle
-            .join()
+        // A turn takes in a build that has ended, and the join returns at
+        // once. The sweep at the end of a settle of the form takes in a
+        // build still in flight -- inline, the conversion that settle has
+        // just started for a test's request (`Db::zpages_settle_with`) --
+        // and waits here for its length under the segment work's pin, so
+        // the wait says it holds nothing: pinned and silent, it holds the
+        // evictor of a store under a cipher for as long.
+        let outcome = self
+            .r
+            .unlent(|| handle.join())
             .unwrap_or_else(|_| Err(err("the form file's build panicked")));
         // A build's own wall, CPU and major faults beside the time from its
         // spawn to this collect, and the time since the last collect: what
