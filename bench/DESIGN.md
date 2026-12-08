@@ -1002,7 +1002,15 @@ read: supdb's default drains, sealing and landing its live table, and
 RocksDB's flushes its memtables and waits out the compactions they queue,
 so the reads at every rung are of each engine's files and neither's
 memory tables (`memtable_entries` in the audit, zero for both after every
-load of those rows). The audit counts RocksDB's tree as well: the levels
+load of those rows). A load's cell ends where the engine's `sync`
+returns, and what the engine still runs there is recorded and not waited
+for, for every engine alike: supdb's seal and merge in flight, RocksDB's
+compactions and flushes running and the compaction bytes it estimates
+pending, by load (`load_merge_in_flight`, `shuffled_running_compactions`
+and the rest of the audit's `load_` and `shuffled_` names, read after the
+`sync` and outside the clock, `Engine::background`); LMDB's commit does
+all its work and FASTER's adapter starts none its writes do not finish,
+so neither has any. The gate judges none of it. The audit counts RocksDB's tree as well: the levels
 holding a file and the files below level 0 (`sst_levels`,
 `sst_files_below_l0`). A row without these counts ran RocksDB under
 another write side -- a fixed 128 MB buffer, or a thirty-second of the
@@ -1067,10 +1075,12 @@ off:
   tag: a changed byte decrypts to a changed byte, and the block checksums
   over the plaintext, which would see it, are the ones its reads leave
   unchecked (`shim/rocks_enc.cc`). The arm authenticates nothing. Its
-  tables are the plain arm's: none at three hundred thousand keys, one
-  and seven at three million (the same example in the encrypted build,
-  `cargo run --release --no-default-features --features enc --target-dir
-  target-enc --example check_reach -- 3000000 rocksdb-tuned-enc`).
+  tables are the plain arm's: thirty-eight after the ordered load at three
+  hundred thousand keys and eight after the shuffled, forty-three and eight
+  at three million (the same example in the encrypted build, `cargo run
+  --release --no-default-features --features enc --target-dir target-enc
+  --example check_reach -- SIZE rocksdb-tuned-enc`, at the commit that
+  wrote this sentence).
 - LMDB. Nothing: its pages carry no checksum. `lmdb3-enc` checks a page's
   GCM tag at every decryption LMDB asks of its hook, and refuses a page
   whose tag does not match (`shim/lmdb_enc.c`); LMDB decrypts a page, and

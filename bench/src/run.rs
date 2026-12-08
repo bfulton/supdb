@@ -1660,6 +1660,15 @@ fn pass_measurements(size: u64, arm: &str, g: Guarantee, one: &OnePass) -> Vec<M
     if let Some(r) = one.store_to_bound {
         s.push(AUDIT_WORKLOAD, sz, arm, g, ("store_to_bound", "B/B"), r);
     }
+    for (prefix, bg) in [
+        ("load", &one.load_background),
+        ("shuffled", &one.shuffled_background),
+    ] {
+        for (name, x) in bg {
+            let q = format!("{prefix}_{name}");
+            s.push(AUDIT_WORKLOAD, sz, arm, g, (q.as_str(), "1"), *x as f64);
+        }
+    }
     for (q, unit, x) in [
         ("load_stall_us", "µs", one.load_stall_us),
         ("shuffled_stall_us", "µs", one.shuffled_stall_us),
@@ -2567,6 +2576,14 @@ pub struct OnePass {
     /// RocksDB): the count that says its reads are answered by the tables.
     #[serde(default)]
     memtable_entries: Option<u64>,
+    /// The engine's background work still running where each load's
+    /// `sync` returned (`Engine::background`), the ordered load's and the
+    /// shuffled load's: recorded in the row's audit, a record of what the
+    /// load's cell did not wait for, which the gate judges none of.
+    #[serde(default)]
+    load_background: Vec<(String, u64)>,
+    #[serde(default)]
+    shuffled_background: Vec<(String, u64)>,
     /// The tails of a commit through each load, microseconds: the p99 of
     /// the ordered load's commits and of the shuffled load's, NaN where
     /// the load did not run. Absent from a pass taken before them.
@@ -2687,6 +2704,14 @@ impl OnePass {
         }
         if let Some(r) = self.store_to_bound {
             v.push((format!("{AUDIT_WORKLOAD} store_to_bound"), r));
+        }
+        for (prefix, bg) in [
+            ("load", &self.load_background),
+            ("shuffled", &self.shuffled_background),
+        ] {
+            for (name, x) in bg {
+                v.push((format!("{AUDIT_WORKLOAD} {prefix}_{name}"), *x as f64));
+            }
         }
         for (q, x) in [
             ("load_stall_us", self.load_stall_us),
@@ -3899,6 +3924,7 @@ fn one_pass(
     let load_stall_us = stall0
         .zip(e.write_stall_us())
         .map(|(a, b)| b.saturating_sub(a));
+    let load_background = owned(e.background());
     let write_buffer = e.write_buffer_bytes();
     let memtable_entries = e.memtable_entries();
     let stored = size as f64 * (plan.keys.key_len() + plan.value_size) as f64;
@@ -4271,6 +4297,7 @@ fn one_pass(
     // is refused by its first update.
     let mut beside = None;
     let mut shuffled_stall_us = None;
+    let mut shuffled_background = Vec::new();
     if (passes.load && !engines::write_once(arm)) || passes.lag || passes.beside {
         prime_b = prime_fresh_pool(prime_bytes_for(size, plan.bound_bytes()))?;
         std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
@@ -4285,6 +4312,7 @@ fn one_pass(
         shuffled_stall_us = stall0
             .zip(e.write_stall_us())
             .map(|(a, b)| b.saturating_sub(a));
+        shuffled_background = owned(e.background());
         // What the shuffled load freed, returned before the sweep: its
         // merges at ten million keys left 742 MB of freed memory in the
         // allocator's arenas, the engine holding 11 of it, and under a
@@ -4464,6 +4492,16 @@ fn one_pass(
         shuffled_stall_us: shuffled_stall_us.filter(|_| passes.load),
         write_buffer: write_buffer.filter(|_| passes.load),
         memtable_entries: memtable_entries.filter(|_| passes.load),
+        load_background: if passes.load {
+            load_background
+        } else {
+            Vec::new()
+        },
+        shuffled_background: if passes.load {
+            shuffled_background
+        } else {
+            Vec::new()
+        },
         load_commit_p99_us: if passes.load {
             load_commit_p99_us
         } else {
@@ -4851,6 +4889,11 @@ fn recover_store_w<const N: usize>(
         first_read_us: hit.then_some(first_s * 1e6),
         unrecovered_batches: (!durable).then_some(lost),
     })
+}
+
+/// An engine's named counts as the row keeps them.
+fn owned(v: Vec<(&'static str, u64)>) -> Vec<(String, u64)> {
+    v.into_iter().map(|(n, x)| (n.to_string(), x)).collect()
 }
 
 /// The sizing a pass of `plan` opens its store of `size` keys of `value`
@@ -8524,6 +8567,11 @@ mod tests {
             "shuffled_stall_us",
             "write_buffer_bytes",
             "memtable_entries",
+            "load_seal_in_flight",
+            "shuffled_merge_in_flight",
+            "load_running_compactions",
+            "shuffled_running_flushes",
+            "load_pending_compaction_bytes",
         ] {
             assert!(gate::higher_is_better(q).is_some(), "{q}");
         }

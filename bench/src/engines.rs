@@ -473,6 +473,17 @@ pub trait Engine {
         None
     }
 
+    /// The engine's own work still running in the background, by name, read
+    /// where a load's `sync` has returned and outside its clock: what the
+    /// load's cell ends before and did not pay. supdb's seal and merge in
+    /// flight (`Db::in_flight`), RocksDB's compactions and flushes running
+    /// and the compaction bytes it estimates pending; nothing for LMDB,
+    /// whose commit does all its work, nor for FASTER, whose adapter
+    /// starts no work its writes do not finish.
+    fn background(&self) -> Vec<(&'static str, u64)> {
+        Vec::new()
+    }
+
     /// The entries the engine holds in its in-memory write buffers rather
     /// than in its table files (RocksDB's active and immutable memtables):
     /// read after the load, the count that says the reads after it are
@@ -7026,6 +7037,15 @@ impl Engine for Supdb {
     fn memtable_entries(&self) -> Option<u64> {
         self.db.as_ref().map(|db| db.memtable_entries() as u64)
     }
+    fn background(&self) -> Vec<(&'static str, u64)> {
+        self.db.as_ref().map_or_else(Vec::new, |db| {
+            let (seal, merge) = db.in_flight();
+            vec![
+                ("seal_in_flight", u64::from(seal)),
+                ("merge_in_flight", u64::from(merge)),
+            ]
+        })
+    }
     fn sync(&mut self) -> Res<()> {
         if let Some(db) = self.db.as_mut() {
             // The default drains: commit AND seal AND partition, so the seal
@@ -7599,6 +7619,20 @@ impl Engine for Rocks {
             .ok()?
             .last()
             .and_then(|(_, b)| b.parse().ok())
+    }
+    fn background(&self) -> Vec<(&'static str, u64)> {
+        let int = |p: &str| self.db.property_int_value(p).ok().flatten().unwrap_or(0);
+        vec![
+            (
+                "running_compactions",
+                int("rocksdb.num-running-compactions"),
+            ),
+            ("running_flushes", int("rocksdb.num-running-flushes")),
+            (
+                "pending_compaction_bytes",
+                int("rocksdb.estimate-pending-compaction-bytes"),
+            ),
+        ]
     }
     fn memtable_entries(&self) -> Option<u64> {
         let int = |p: &str| self.db.property_int_value(p).ok().flatten();
@@ -11013,6 +11047,68 @@ mod tests {
         );
         assert_eq!(rocks_block_cache(0), 256 << 20);
         assert_eq!(rocks_block_cache(3 << 30), 1 << 30);
+    }
+
+    /// A load's background work still running is read off the engine as
+    /// it stands: a supdb store whose merge is held at its start reads one
+    /// merge in flight, and none once it is let go and settled; a
+    /// RocksDB store reads its running work and pending bytes by name.
+    #[test]
+    fn the_background_a_load_leaves_is_read_as_it_stands() {
+        let root =
+            std::env::temp_dir().join(format!("supdb-bench-background-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let mut e = Supdb::create(&root.join("supdb")).unwrap();
+        let named = |e: &Supdb, n: &str| {
+            e.background()
+                .into_iter()
+                .find(|(k, _)| *k == n)
+                .map(|(_, v)| v)
+        };
+        assert_eq!(named(&e, "merge_in_flight"), Some(0));
+        e.db.as_ref().unwrap().hold_merge_start(true);
+        let val = [5u8; 100];
+        let mut seals = 0;
+        while e.db.as_ref().unwrap().merges_in_flight() == 0 {
+            assert!(seals < 64, "no merge started after {seals} seals");
+            let keys: Vec<Vec<u8>> = (0..200u64)
+                .map(|i| format!("{:016}", i * 64 + seals).into_bytes())
+                .collect();
+            let items: Vec<(&[u8], &[u8])> =
+                keys.iter().map(|k| (k.as_slice(), &val[..])).collect();
+            e.write_batch(&items).unwrap();
+            e.db.as_mut().unwrap().seal().unwrap();
+            seals += 1;
+        }
+        // The seals landed, the merge alone in flight.
+        let t = std::time::Instant::now();
+        while e.db.as_ref().unwrap().in_flight().0 {
+            assert!(t.elapsed().as_secs() < 30, "a seal still in flight");
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert_eq!(named(&e, "seal_in_flight"), Some(0), "the seals landed");
+        assert_eq!(
+            named(&e, "merge_in_flight"),
+            Some(1),
+            "a merge held in flight"
+        );
+        e.db.as_ref().unwrap().hold_merge_start(false);
+        e.db.as_mut().unwrap().settle().unwrap();
+        assert_eq!(named(&e, "merge_in_flight"), Some(0), "settled");
+        assert_eq!(named(&e, "seal_in_flight"), Some(0));
+        drop(e);
+        let r = Rocks::create_tuned(&root.join("rocks")).unwrap();
+        let names: Vec<&str> = r.background().into_iter().map(|(k, _)| k).collect();
+        assert_eq!(
+            names,
+            [
+                "running_compactions",
+                "running_flushes",
+                "pending_compaction_bytes"
+            ]
+        );
+        drop(r);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// The DB stats' stall line, as RocksDB prints it, read to the

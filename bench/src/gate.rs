@@ -84,6 +84,17 @@ pub fn higher_is_better(quantity: &str) -> Option<bool> {
         | "write_buffer_bytes"
         | "ops_div" => true,
         "load_stall_us" | "shuffled_stall_us" | "memtable_entries" => false,
+        // The background work a load's `sync` left running: a record.
+        "load_seal_in_flight"
+        | "load_merge_in_flight"
+        | "load_running_compactions"
+        | "load_running_flushes"
+        | "load_pending_compaction_bytes"
+        | "shuffled_seal_in_flight"
+        | "shuffled_merge_in_flight"
+        | "shuffled_running_compactions"
+        | "shuffled_running_flushes"
+        | "shuffled_pending_compaction_bytes" => false,
         _ => return None,
     })
 }
