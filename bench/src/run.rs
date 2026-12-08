@@ -1683,6 +1683,7 @@ fn pass_measurements(size: u64, arm: &str, g: Guarantee, one: &OnePass) -> Vec<M
     for (prefix, bg) in [
         ("load", &one.load_background),
         ("shuffled", &one.shuffled_background),
+        ("read", &one.read_background),
     ] {
         for (name, x) in bg {
             let q = format!("{prefix}_{name}");
@@ -2638,6 +2639,10 @@ pub struct OnePass {
     load_background: Vec<(String, u64)>,
     #[serde(default)]
     shuffled_background: Vec<(String, u64)>,
+    /// The background work standing where the store's bytes on disk are
+    /// read, after the read pass (`Engine::background`).
+    #[serde(default)]
+    read_background: Vec<(String, u64)>,
     /// The tails of a commit through each load, microseconds: the p99 of
     /// the ordered load's commits and of the shuffled load's, NaN where
     /// the load did not run. Absent from a pass taken before them.
@@ -2776,6 +2781,7 @@ impl OnePass {
         for (prefix, bg) in [
             ("load", &self.load_background),
             ("shuffled", &self.shuffled_background),
+            ("read", &self.read_background),
         ] {
             for (name, x) in bg {
                 v.push((format!("{AUDIT_WORKLOAD} {prefix}_{name}"), *x as f64));
@@ -4026,23 +4032,6 @@ fn one_pass(
     let write_buffer = e.write_buffer_bytes();
     let memtable_entries = e.memtable_entries();
     let stored = size as f64 * (plan.keys.key_len() + plan.value_size) as f64;
-    // Read here so that this and the device bytes describe one moment: what
-    // the engine wrote to get there, and what it occupies having got there.
-    // Neither follows from the other -- ordered ingest cut supdb's device
-    // bytes from 2.63 to 1.48 per byte stored and left its 1.44 on disk
-    // exactly where it was.
-    //
-    // Through the engine rather than over its directory, because
-    // `Engine::size_bytes` is already the trait's answer to this and every
-    // adapter implements it; a second walk here would be a second
-    // definition of what a store weighs, and an engine that one day keeps
-    // a file somewhere else would have to be taught twice.
-    //
-    // It is what the arm has on disk when it says the load is durable, not
-    // what it settles to: `rocksdb-tuned` holds its last memtable rather
-    // than flushing it, as the engine holds its live table, with the
-    // compactions its earlier flushes queued waited out.
-    let on_disk = e.size_bytes();
     // The counts that say the comparators' shapes are the ones claimed:
     // LMDB's ordered load appended, and RocksDB's store is a tree that
     // compacted (`Engine::appended`, `Engine::sst_levels`).
@@ -4058,6 +4047,23 @@ fn one_pass(
     if passes.read {
         read_s = read_phase(e.as_mut(), arm, size, &km, reads, &mut h, &mut counting)?;
     }
+    // What the loaded store occupies, read after the read pass and outside
+    // every clock: reads write nothing, so it is the load's store, and the
+    // work the load's `sync` left standing -- supdb's seal answered at its
+    // readable landing, its fsyncs and manifest slot to come -- has had the
+    // pass to land, where read straight after the `sync` it was read before
+    // the slot and with the log the slot retires. Whether any stood still
+    // is recorded beside it (`read_seal_in_flight` and the rest).
+    //
+    // Through the engine rather than over its directory, because
+    // `Engine::size_bytes` is already the trait's answer to this and every
+    // adapter implements it; a second walk here would be a second
+    // definition of what a store weighs. Neither it nor the device bytes
+    // follows from the other -- ordered ingest cut supdb's device bytes
+    // from 2.63 to 1.48 per byte stored and left its 1.44 on disk exactly
+    // where it was.
+    let on_disk = e.size_bytes();
+    let read_background = owned(e.background());
 
     // The same reads over each thread count, on the store as loaded and
     // with the writer idle: the single-threaded pass's operations on every
@@ -4615,6 +4621,11 @@ fn one_pass(
         },
         shuffled_background: if passes.load {
             shuffled_background
+        } else {
+            Vec::new()
+        },
+        read_background: if passes.load {
+            read_background
         } else {
             Vec::new()
         },
@@ -8718,6 +8729,7 @@ mod tests {
             "load_pending_compaction_bytes",
             "load_stalls_l0_delays",
             "shuffled_stalls_memtable_stops",
+            "read_seal_in_flight",
             "ops",
             "ops_3t",
             "ops_lag10pct",

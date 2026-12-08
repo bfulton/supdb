@@ -96,7 +96,12 @@ pub fn higher_is_better(quantity: &str) -> Option<bool> {
         | "shuffled_merge_in_flight"
         | "shuffled_running_compactions"
         | "shuffled_running_flushes"
-        | "shuffled_pending_compaction_bytes" => false,
+        | "shuffled_pending_compaction_bytes"
+        | "read_seal_in_flight"
+        | "read_merge_in_flight"
+        | "read_running_compactions"
+        | "read_running_flushes"
+        | "read_pending_compaction_bytes" => false,
         // And the stalls a load met, by condition (`Engine::stall_counts`).
         q if q
             .strip_prefix("load_stalls_")

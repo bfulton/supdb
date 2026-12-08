@@ -1062,7 +1062,18 @@ pending, by load (`load_merge_in_flight`, `shuffled_running_compactions`
 and the rest of the audit's `load_` and `shuffled_` names, read after the
 `sync` and outside the clock, `Engine::background`); LMDB's commit does
 all its work and FASTER's adapter starts none its writes do not finish,
-so neither has any. The gate judges none of it. The audit counts RocksDB's tree as well: the levels
+so neither has any. The gate judges none of it. A load's bytes on disk are read after
+the read pass, outside every clock: reads write nothing, so it is the
+load's store, and the work its `sync` left standing has had the pass to
+land (`read_seal_in_flight`, read with it, says whether any stood still).
+Read straight after the `sync`, supdb's store at ten thousand keys read
+1.31 in six reps of six with its seal in flight, and 1.3135, as
+`supdb-ingest`'s does, once settled (`SUPDB_LOAD_SETTLE=1 bench run
+--scale quick --top 10000 --bottom 10000 --reps 6 --passes load --arms
+supdb,supdb-ingest` against the same without it, at `e215820a`); the first
+row after the move is a definition step for that quantity alone. Its
+device bytes are read where they were, after the `sync`, with the
+journal's spread at ten thousand keys. The audit counts RocksDB's tree as well: the levels
 holding a file and the files below level 0 (`sst_levels`,
 `sst_files_below_l0`). A row without these counts ran RocksDB under
 another write side -- a fixed 128 MB buffer, or a thirty-second of the
