@@ -69923,6 +69923,50 @@ mod streaming_writes {
 }
 
 #[cfg(test)]
+mod walk_count {
+    use super::*;
+
+    /// A walk is counted under random advice where its reader was advised
+    /// random last (`Walk::note`, `Blob::advised_random`), and not after
+    /// the reader was advised normal again: what `tests/walks.rs` holds at
+    /// none is a count that fires.
+    #[test]
+    fn a_walk_under_random_advice_is_counted() {
+        let dir =
+            std::env::temp_dir().join(format!("supdb-next-walk-count-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let opts = Options::default();
+        let tmp = dir.join("seal-00000003.tmp");
+        let mut w =
+            PieceWriter::create(&tmp, &Db::segment_opts(&opts), 0, opts.inline_bytes).unwrap();
+        for i in 0..100u32 {
+            w.begin(format!("key-{i:04}").as_bytes()).unwrap();
+            w.value(b"v");
+            w.end_with(false).unwrap();
+        }
+        drop(w.finish_unsynced().unwrap());
+        let blob = Blob::open_with(vault::map(&tmp).unwrap(), Default::default()).unwrap();
+        let random = |w: Walk| Db::in_order_walks()[w as usize][1];
+        let before = random(Walk::MergeKeys);
+        Seg::for_each_key(&blob, Walk::MergeKeys, |_| {}).unwrap();
+        assert_eq!(random(Walk::MergeKeys), before, "a walk unadvised");
+        blob.advise_random();
+        Seg::for_each_key(&blob, Walk::MergeKeys, |_| {}).unwrap();
+        assert_eq!(random(Walk::MergeKeys), before + 1, "a walk advised random");
+        blob.advise_normal();
+        Seg::for_each_key(&blob, Walk::MergeKeys, |_| {}).unwrap();
+        assert_eq!(
+            random(Walk::MergeKeys),
+            before + 1,
+            "a walk advised normal again"
+        );
+        drop(blob);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
 mod landing_facts {
     use super::*;
 
