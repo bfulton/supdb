@@ -4104,7 +4104,7 @@ fn the_injected_clock_waits_for_a_sample_on_its_thread() {
         1_000_000.0,
         FAULT_40US,
         |_| {},
-        |db| db.hold_zpage_thread(supdb::db::ZThread::Sample, true),
+        |db| db.hold_zpage_thread(supdb::db::ZThread::Sample, true, std::time::Duration::ZERO),
     );
     let parts = db.zpage_counts().partitions;
     wait_for_job("the sample at its hold", || {
@@ -4117,7 +4117,7 @@ fn the_injected_clock_waits_for_a_sample_on_its_thread() {
         "the sample is on its thread: {held:?}"
     );
     assert!(!running(&db, &held), "held, it takes no time on the clock");
-    db.hold_zpage_thread(supdb::db::ZThread::Sample, false);
+    db.hold_zpage_thread(supdb::db::ZThread::Sample, false, std::time::Duration::ZERO);
     assert!(
         running(&db, &held),
         "a sample on its thread, not held, is a job the clock waits for: {held:?}"
@@ -4160,10 +4160,16 @@ fn the_injected_clock_waits_for_a_sample_on_its_thread() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// A sample held on its thread when the store is crashed ends there, and
-/// counts its end as one that ran does (`ZCounts::sample_ends`): the
-/// crash waits for the thread, and a handle claimed before it reads no
-/// sample still running in the dead store.
+/// `Db::crash` returns only once nothing of the store runs, and the count
+/// it waits on (`Life`) is what says so. A sample held on its thread when
+/// the store is crashed ends there and counts its end as one that ran does
+/// (`ZCounts::sample_ends`), and it is slow to leave: the hold keeps it
+/// fifty milliseconds past the store's death before it ends. A handle
+/// claimed before the crash reads the thread's end at the crash's return,
+/// which it can only where the crash waited for the thread: held without
+/// the delay the thread was gone a tenth of a millisecond after the
+/// store's death, the crash took longer than that whatever it waited for,
+/// and a thread taken out of the count failed no test.
 #[cfg(target_os = "linux")]
 #[test]
 fn a_sample_held_at_a_crash_ends_and_says_so() {
@@ -4173,7 +4179,13 @@ fn a_sample_held_at_a_crash_ends_and_says_so() {
         1_000_000.0,
         FAULT_40US,
         |_| {},
-        |db| db.hold_zpage_thread(supdb::db::ZThread::Sample, true),
+        |db| {
+            db.hold_zpage_thread(
+                supdb::db::ZThread::Sample,
+                true,
+                std::time::Duration::from_millis(50),
+            )
+        },
     );
     wait_for_job("the sample at its hold", || {
         db.zpage_thread_held(supdb::db::ZThread::Sample)
@@ -4186,7 +4198,7 @@ fn a_sample_held_at_a_crash_ends_and_says_so() {
     assert_eq!(
         (c.samples, c.sample_ends, c.sampled),
         (1, 1, 0),
-        "ended at its hold, nothing sampled: {c:?}"
+        "the crash returned past the thread's end, nothing sampled: {c:?}"
     );
     drop(r);
     let _ = std::fs::remove_dir_all(&dir);
@@ -4243,7 +4255,7 @@ fn the_injected_clock_waits_for_a_rewarm_on_its_thread() {
         cold * 10 < size,
         "the form files out of the cache: {cold} of {size}"
     );
-    db.hold_zpage_thread(supdb::db::ZThread::Rewarm, true);
+    db.hold_zpage_thread(supdb::db::ZThread::Rewarm, true, std::time::Duration::ZERO);
     for _ in 0..5 {
         advance_tick(&db, std::time::Duration::from_millis(300));
     }
@@ -4267,7 +4279,7 @@ fn the_injected_clock_waits_for_a_rewarm_on_its_thread() {
         still * 10 < size,
         "and has asked for nothing: {still} of {size}"
     );
-    db.hold_zpage_thread(supdb::db::ZThread::Rewarm, false);
+    db.hold_zpage_thread(supdb::db::ZThread::Rewarm, false, std::time::Duration::ZERO);
     assert!(
         running(&db, &held),
         "a rewarm on its thread, not held, is a job the clock waits for: {held:?}"
@@ -4332,7 +4344,7 @@ fn a_rewarm_held_at_a_crash_ends_and_says_so() {
         cold * 10 < size,
         "the form files out of the cache: {cold} of {size}"
     );
-    db.hold_zpage_thread(supdb::db::ZThread::Rewarm, true);
+    db.hold_zpage_thread(supdb::db::ZThread::Rewarm, true, std::time::Duration::ZERO);
     for _ in 0..5 {
         advance_tick(&db, std::time::Duration::from_millis(300));
     }

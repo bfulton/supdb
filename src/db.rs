@@ -8456,7 +8456,7 @@ impl ZFinish {
             builder
         };
         let spawned = builder.spawn(move || {
-                let _live = live;
+                let _live = live.on_thread();
                 let _ended = ended;
                 #[cfg(test)]
                 if shared.panic_finish.swap(false, AtomicOrdering::AcqRel) {
@@ -10691,6 +10691,10 @@ impl WriterHelper {
                         m.start(&s);
                     }
                 }
+                // Covered, not counted: its writer's finish joins it, and
+                // its writer is on a seal's or a merge's thread, which a
+                // crash waits for.
+                let _covered = vault::counted("joined by its writer's finish, on a counted thread");
                 WriterHelper::run(&s, &dup, ahead, seams.as_ref())
             })?;
         Ok(WriterHelper {
@@ -26683,6 +26687,9 @@ struct Shared {
     /// A test's holds on the sampler's thread and the rewarm's
     /// (`ZThread`).
     zthread_hold: std::sync::Arc<std::sync::atomic::AtomicU8>,
+    /// How long a thread held so stays, once a crash has ended its hold,
+    /// before it leaves, in microseconds (`Reader::hold_zpage_thread`).
+    zthread_leave: AtomicU64,
     /// Whether the tests' crash has ended the store, and the count of its
     /// threads that write its files or read them through a mapping
     /// (`Life`), shared with a build's plan.
@@ -27297,12 +27304,19 @@ fn raw_rewarm_ask(
             // A test's: the first file asked late (`ZInject::ask_first_late`).
             Some(d) => {
                 let p = p.clone();
-                std::thread::spawn(move || {
-                    std::thread::sleep(d);
-                    if let Ok(m) = vault::map(&p) {
-                        let _ = crate::bytes::Bytes::advise_willneed(&m, 0, map_len(&m));
-                    }
-                });
+                // Counted and named as the store's: it maps a file of the
+                // store's after its delay, which a crash inside the delay
+                // would otherwise return before.
+                let live = shared.life.job();
+                let _ = std::thread::Builder::new()
+                    .name("supdb-zask-late".into())
+                    .spawn(move || {
+                        let _live = live.on_thread();
+                        std::thread::sleep(d);
+                        if let Ok(m) = vault::map(&p) {
+                            let _ = crate::bytes::Bytes::advise_willneed(&m, 0, map_len(&m));
+                        }
+                    });
             }
             None => {
                 let _ = crate::bytes::Bytes::advise_willneed(&map, 0, len);
@@ -43252,9 +43266,15 @@ impl Reader {
     /// anything -- a sample of the live partitions before it reads one, a
     /// rewarm before it trims or asks -- as `hold_zpage_build` holds a
     /// build: a job of the controller's in flight for as long as the test
-    /// says. Set and lifted from any handle.
+    /// says. Set and lifted from any handle. A thread a crash finds held
+    /// stays `leave` longer before it ends, so that a test can read
+    /// whether the crash waited for it (`Life`): nothing, for a test that
+    /// asks no such thing.
     #[doc(hidden)]
-    pub fn hold_zpage_thread(&self, which: ZThread, on: bool) {
+    pub fn hold_zpage_thread(&self, which: ZThread, on: bool, leave: std::time::Duration) {
+        self.shared
+            .zthread_leave
+            .store(leave.as_micros() as u64, AtomicOrdering::Release);
         Db::set_zhold(&self.shared.zthread_hold, which.bit(), on);
     }
 
@@ -44387,6 +44407,7 @@ impl Db {
             next_dead: AtomicU64::new(1),
             zbuild_hold: std::sync::Arc::new(std::sync::atomic::AtomicU8::new(zhold_of(&opts))),
             zthread_hold: std::sync::Arc::new(std::sync::atomic::AtomicU8::new(0)),
+            zthread_leave: AtomicU64::new(0),
             life: Life::new(),
             z_finish_live: std::sync::atomic::AtomicUsize::new(0),
             z_finish_wakers: Wakers::new(),
@@ -45850,6 +45871,7 @@ impl Db {
             next_dead: AtomicU64::new(1),
             zbuild_hold: std::sync::Arc::new(std::sync::atomic::AtomicU8::new(zhold_of(&opts))),
             zthread_hold: std::sync::Arc::new(std::sync::atomic::AtomicU8::new(0)),
+            zthread_leave: AtomicU64::new(0),
             life: Life::new(),
             z_finish_live: std::sync::atomic::AtomicUsize::new(0),
             z_finish_wakers: Wakers::new(),
@@ -51885,18 +51907,23 @@ impl Reader {
         let flag = stop.clone();
         let post = posted.clone();
         let live = self.shared.life.job();
-        let handle = std::thread::spawn(move || {
-            let _live = live;
-            let at = AtCommit {
-                gen,
-                wm,
-                log: from,
-                len: live_len,
-            };
-            let _ = r.build_ahead_job(at, &flag, &tx, &post, &held);
-            drop(tx);
-            post.store(true, std::sync::atomic::Ordering::Release);
-        });
+        // Named, so that the door knows the thread for the store's
+        // (`vault::counted`).
+        let handle = std::thread::Builder::new()
+            .name("supdb-ahead".into())
+            .spawn(move || {
+                let _live = live.on_thread();
+                let at = AtCommit {
+                    gen,
+                    wm,
+                    log: from,
+                    len: live_len,
+                };
+                let _ = r.build_ahead_job(at, &flag, &tx, &post, &held);
+                drop(tx);
+                post.store(true, std::sync::atomic::Ordering::Release);
+            })
+            .expect("a thread of the store's");
         self.shared.forms_events[1].fetch_add(1, AtomicOrdering::Relaxed);
         *self.fs().ahead.borrow_mut() = Some(Ahead {
             gen,
@@ -51994,7 +52021,7 @@ impl Db {
         let handle = std::thread::Builder::new()
             .name("supdb-maint".into())
             .spawn(move || {
-                let _live = live;
+                let _live = live.on_thread();
                 // A panic here leaves nothing to land a seal or write a
                 // manifest for the rest of the open, which is the seal
                 // queue stopped: the writer's waits for room and for a
@@ -52179,12 +52206,18 @@ impl Db {
             readable: readable.clone(),
             shared: self.shared.clone(),
         };
-        let handle = std::thread::spawn(move || {
-            let _live = live;
-            // Dropped after the job's return or through its unwind.
-            let _end = end;
-            job(&signal)
-        });
+        // Named, so that the door knows the thread for the store's
+        // (`vault::counted`); a thread the system will not make is the
+        // panic `thread::spawn` made of it.
+        let handle = std::thread::Builder::new()
+            .name("supdb-seal".into())
+            .spawn(move || {
+                let _live = live.on_thread();
+                // Dropped after the job's return or through its unwind.
+                let _end = end;
+                job(&signal)
+            })
+            .expect("a seal's thread");
         let job = SealJob {
             handle,
             readable,
@@ -55983,7 +56016,7 @@ impl Db {
         let spawned = std::thread::Builder::new()
             .name("supdb-upkeep".into())
             .spawn(move || {
-                let _live = live;
+                let _live = live.on_thread();
                 r.keep_upkeep(&flag);
                 // Ended by the tests' crash: nothing of the understudy's
                 // freed, as nothing of the store's is.
@@ -59447,6 +59480,17 @@ impl Drop for LifeJob {
     }
 }
 
+impl LifeJob {
+    /// The count on the thread it is of, said at the thread's start and
+    /// held to its end: the door asks every thread of a store's that
+    /// touches a file for this (`vault::counted`), so a count dropped
+    /// early, or never taken, is an assertion in whatever test runs the
+    /// thread.
+    fn on_thread(self) -> (LifeJob, vault::Counted) {
+        (self, vault::counted("a thread `Db::crash` waits for"))
+    }
+}
+
 impl Life {
     fn new() -> std::sync::Arc<Life> {
         std::sync::Arc::new(Life {
@@ -59529,6 +59573,15 @@ impl Life {
 /// they did not end: a build at the idle CPU class beside a loaded host
 /// has taken tens of seconds of wall for milliseconds of work.
 const LIFE_END_WALL: std::time::Duration = std::time::Duration::from_secs(300);
+
+/// A held thread's stay after a crash has ended its hold, where a test
+/// asked for one (`Reader::hold_zpage_thread`).
+fn zthread_leave(shared: &Shared) {
+    let us = shared.zthread_leave.load(AtomicOrdering::Acquire);
+    if us > 0 {
+        std::thread::sleep(std::time::Duration::from_micros(us));
+    }
+}
 
 /// The builder thread's wait under a test's hold bit, if it is set. In a
 /// store that was crashed the hold stands for good (`Life`): answered
@@ -60051,19 +60104,30 @@ fn stands_in(have: u64, of: u64) -> bool {
 /// the seal's fsync it was to overlap, where a wake takes tens of
 /// microseconds.
 struct SyncHelper {
-    jobs: Option<std::sync::mpsc::Sender<(vault::File, vault::HeldDir, bool)>>,
+    jobs: Option<std::sync::mpsc::Sender<SyncJob>>,
     done: std::sync::mpsc::Receiver<std::io::Result<()>>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
+/// A slot's sync handed to the manifest's thread: the slot, the
+/// directory, a test's failure, and the count a crash waits on while the
+/// sync runs (`Life`), taken by whoever hands it over.
+type SyncJob = (vault::File, vault::HeldDir, bool, LifeJob);
+
 impl SyncHelper {
     fn spawn() -> std::io::Result<SyncHelper> {
-        let (jobs, rx) = std::sync::mpsc::channel::<(vault::File, vault::HeldDir, bool)>();
+        let (jobs, rx) = std::sync::mpsc::channel::<SyncJob>();
         let (tx, done) = std::sync::mpsc::channel();
         let thread = std::thread::Builder::new()
             .name("supdb-manifest".into())
             .spawn(move || {
-                while let Ok((slot, mut dir, fail)) = rx.recv() {
+                // Counted for as long as it holds a slot's sync, by the
+                // count its job brings: a sync handed over was still
+                // running here when a crash returned. Parked between
+                // jobs it holds nothing of the store's, and is counted by
+                // nothing: a crash does not drop the sender it parks on.
+                while let Ok((slot, mut dir, fail, live)) = rx.recv() {
+                    let _live = live.on_thread();
                     let r = if fail {
                         Err(err("a test failed this manifest slot's fdatasync"))
                     } else {
@@ -60085,10 +60149,16 @@ impl SyncHelper {
     /// with `fail`, a test's (`Db::fail_next_slot_sync`), neither, and the
     /// outcome is the failure a device would answer. `dir` is the segment
     /// work's own description (`Maint::dir_held`), a second handle on it.
-    fn start(&self, slot: vault::File, dir: vault::HeldDir, fail: bool) -> std::io::Result<()> {
+    fn start(
+        &self,
+        slot: vault::File,
+        dir: vault::HeldDir,
+        fail: bool,
+        live: LifeJob,
+    ) -> std::io::Result<()> {
         self.jobs
             .as_ref()
-            .and_then(|j| j.send((slot, dir, fail)).ok())
+            .and_then(|j| j.send((slot, dir, fail, live)).ok())
             .ok_or_else(|| std::io::Error::other("the manifest's sync thread is gone"))
     }
 
@@ -61727,7 +61797,7 @@ impl Maint {
                     .shared
                     .fail_slot_sync
                     .swap(false, AtomicOrdering::AcqRel);
-            helper.start(slot, dir, fail)?;
+            helper.start(slot, dir, fail, self.shared.life.job())?;
             Some(to)
         } else {
             None
@@ -64841,7 +64911,7 @@ impl Maint {
         self.z_rewarm = std::thread::Builder::new()
             .name("supdb-zrewarm".into())
             .spawn(move || {
-                let _live = live;
+                let _live = live.on_thread();
                 // A test's hold before the rewarm trims or asks; in a
                 // store that was crashed it ends there, nothing asked,
                 // and counted ended as one that asked is: the crash waits
@@ -64851,6 +64921,7 @@ impl Maint {
                     ZThread::Rewarm.bit(),
                     Some(&shared.life),
                 ) {
+                    zthread_leave(&shared);
                     zfile::ZEvents::add(&shared.z.rewarm_ends, 1);
                     return;
                 }
@@ -65558,7 +65629,7 @@ impl Maint {
         let spawned = std::thread::Builder::new()
             .name("supdb-zsample".into())
             .spawn(move || {
-                let _live = live;
+                let _live = live.on_thread();
                 // A test's hold before the sample reads anything; in a
                 // store that was crashed the sample ends there, unmade,
                 // and its thread says so as one that ran does: a count of
@@ -65568,6 +65639,7 @@ impl Maint {
                     ZThread::Sample.bit(),
                     Some(&shared.life),
                 ) {
+                    zthread_leave(&shared);
                     zfile::ZEvents::add(&shared.z.sample_ends, 1);
                     return Vec::new();
                 }
@@ -67966,7 +68038,7 @@ impl Maint {
         let spawned = std::thread::Builder::new()
             .name("supdb-zbuild".into())
             .spawn(move || {
-                let _live = live;
+                let _live = live.on_thread();
                 // Derived data, built when the store is short of memory
                 // and the readers are faulting: the readers' cores first,
                 // and the device's queue too; the class the kernel reports
@@ -68371,7 +68443,7 @@ impl Maint {
         let spawned = std::thread::Builder::new()
             .name("supdb-zwarm".into())
             .spawn(move || {
-                let _live = live;
+                let _live = live.on_thread();
                 idle_io_priority();
                 idle_cpu_priority();
                 // A test's hold before the warm reads anything; in a store
@@ -68714,54 +68786,59 @@ impl Maint {
         };
         let held = self.shared.clone();
         let live = self.shared.life.job();
-        let handle = std::thread::spawn(move || {
-            let _live = live;
-            // Dropped after the job's return or through its unwind.
-            let _end = end;
-            // A test's hold before the merge reads anything
-            // (`Db::hold_merge_start`): its inputs are named already. In
-            // a store that was crashed the hold stands (`Life::held`).
-            while held.merge_hold.load(AtomicOrdering::Acquire) & MERGE_HOLD_START != 0 {
-                held.life.held_while(|| {
-                    held.merge_hold.load(AtomicOrdering::Acquire) & MERGE_HOLD_START != 0
-                });
-                std::thread::park_timeout(MAINT_LAND_POLL);
-            }
-            let out = compact_job(MergePlan {
-                dir,
-                inputs: job_inputs,
-                first_id,
-                end_seq,
-                parts,
-                fences,
-                max_keys,
-                opts,
-                cursors,
-                background_io,
-                sync_every,
-                inline_max,
-                ord_durable,
-                counts: Some(held.clone()),
-                read_ahead,
-                ahead_shares,
-                zfinish,
-            });
-            // A test's hold before the landing (`Db::hold_merge_landing`),
-            // the merge's outputs written and their directory fsynced.
-            if held.merge_hold.load(AtomicOrdering::Acquire) & MERGE_HOLD_LANDING != 0 {
-                held.merge_hold
-                    .fetch_or(MERGE_HOLD_WAITING, AtomicOrdering::AcqRel);
-                while held.merge_hold.load(AtomicOrdering::Acquire) & MERGE_HOLD_LANDING != 0 {
+        // Named, so that the door knows the thread for the store's
+        // (`vault::counted`).
+        let handle = std::thread::Builder::new()
+            .name("supdb-merge".into())
+            .spawn(move || {
+                let _live = live.on_thread();
+                // Dropped after the job's return or through its unwind.
+                let _end = end;
+                // A test's hold before the merge reads anything
+                // (`Db::hold_merge_start`): its inputs are named already. In
+                // a store that was crashed the hold stands (`Life::held`).
+                while held.merge_hold.load(AtomicOrdering::Acquire) & MERGE_HOLD_START != 0 {
                     held.life.held_while(|| {
-                        held.merge_hold.load(AtomicOrdering::Acquire) & MERGE_HOLD_LANDING != 0
+                        held.merge_hold.load(AtomicOrdering::Acquire) & MERGE_HOLD_START != 0
                     });
                     std::thread::park_timeout(MAINT_LAND_POLL);
                 }
-                held.merge_hold
-                    .fetch_and(!MERGE_HOLD_WAITING, AtomicOrdering::AcqRel);
-            }
-            out
-        });
+                let out = compact_job(MergePlan {
+                    dir,
+                    inputs: job_inputs,
+                    first_id,
+                    end_seq,
+                    parts,
+                    fences,
+                    max_keys,
+                    opts,
+                    cursors,
+                    background_io,
+                    sync_every,
+                    inline_max,
+                    ord_durable,
+                    counts: Some(held.clone()),
+                    read_ahead,
+                    ahead_shares,
+                    zfinish,
+                });
+                // A test's hold before the landing (`Db::hold_merge_landing`),
+                // the merge's outputs written and their directory fsynced.
+                if held.merge_hold.load(AtomicOrdering::Acquire) & MERGE_HOLD_LANDING != 0 {
+                    held.merge_hold
+                        .fetch_or(MERGE_HOLD_WAITING, AtomicOrdering::AcqRel);
+                    while held.merge_hold.load(AtomicOrdering::Acquire) & MERGE_HOLD_LANDING != 0 {
+                        held.life.held_while(|| {
+                            held.merge_hold.load(AtomicOrdering::Acquire) & MERGE_HOLD_LANDING != 0
+                        });
+                        std::thread::park_timeout(MAINT_LAND_POLL);
+                    }
+                    held.merge_hold
+                        .fetch_and(!MERGE_HOLD_WAITING, AtomicOrdering::AcqRel);
+                }
+                out
+            })
+            .expect("a thread of the store's");
         if !self.compacting.is_empty() {
             SealCounts::add(&self.shared.seal_counts.merges_beside, 1);
         }
