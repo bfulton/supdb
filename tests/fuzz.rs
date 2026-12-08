@@ -1416,7 +1416,13 @@ fn power_lay(z: Db, r: Db) -> (String, Vec<String>) {
         let p = x.as_mut().expect("a seed with power cuts");
         p.s.cut_now();
         let at = p.s.cut_step();
-        let trail = p.s.trail();
+        // The trail to the cut, whose state is the one laid, however far
+        // the stores ran past it.
+        let mut trail = p.s.cut_trail().expect("the cut is taken");
+        trail.push(format!(
+            "(the cut; the stores ran on to step {})",
+            p.s.steps()
+        ));
         drop(z);
         drop(r);
         let mode = if p.rng.chance(50) {

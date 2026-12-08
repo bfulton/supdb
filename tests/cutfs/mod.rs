@@ -99,6 +99,10 @@ pub struct Cut {
     /// The step the cut was taken before, and its call.
     pub step: u64,
     pub what: String,
+    /// The trail as it stood at the cut: what a failure of the state it
+    /// lays is read by, which a store run on past the cut would push out
+    /// of the session's own.
+    trail: Vec<String>,
 }
 
 /// How a restore reads a cut.
@@ -382,6 +386,7 @@ fn take(sid: usize, n: u64, what: String) {
         data: HashMap::new(),
         step: n,
         what,
+        trail: s.trail.clone(),
     };
     // The trees as they stand.
     let mut now: BTreeMap<PathBuf, Listing> = BTreeMap::new();
@@ -1047,6 +1052,11 @@ impl Session {
     /// The trail of steps kept, oldest first.
     pub fn trail(&self) -> Vec<String> {
         self.with(|s| s.trail.clone())
+    }
+
+    /// The trail as it stood when the cut was taken, where one is.
+    pub fn cut_trail(&self) -> Option<Vec<String>> {
+        self.with(|s| s.cut.as_ref().map(|c| c.trail.clone()))
     }
 
     /// A rule naming syncs to take as not made, for a control.
