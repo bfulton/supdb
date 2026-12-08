@@ -27234,6 +27234,10 @@ struct Shared {
     /// it took saying nothing of them (`MANIFEST_CLEAN`), and of those the
     /// ones that held one (`Seg::walk_bare`); see `Db::bare_walks`.
     bare_walks: [AtomicU64; 2],
+    /// The pending segments the open read back whole before it took their
+    /// slot (`Db::pending_whole`), and of those the ones it opened under
+    /// its own check after; see `Db::pending_checks`.
+    pending_checks: [u64; 2],
     /// A test's: the store writes as a release from before `Seg::bare`
     /// did (`Db::write_as_older_release`).
     as_older: std::sync::atomic::AtomicBool,
@@ -45078,6 +45082,7 @@ impl Db {
                 0
             }),
             bare_walks: [AtomicU64::new(0), AtomicU64::new(0)],
+            pending_checks: [0, 0],
             as_older: std::sync::atomic::AtomicBool::new(false),
             cond_hold: std::sync::atomic::AtomicU8::new(0),
             z: zfile::ZEvents::default(),
@@ -45546,9 +45551,15 @@ impl Db {
         // Only the newest slot's pending names are in doubt: the slot
         // before it was written by a publish that waited for that seal's
         // durable landing.
-        let skipped = match slots.first() {
-            Some(m) if !m.pending.is_empty() => !Db::pending_whole(dir, &opts, &m.pending)?,
-            _ => false,
+        // A pending name read back whole has had its key section verified
+        // by that read, which the open's own check does not do again
+        // (`pending_read`).
+        let (skipped, pending_read) = match slots.first() {
+            Some(m) if !m.pending.is_empty() => match Db::pending_whole(dir, &opts, &m.pending)? {
+                true => (false, m.pending.clone()),
+                false => (true, Vec::new()),
+            },
+            _ => (false, Vec::new()),
         };
         if skipped {
             slots.remove(0);
@@ -46339,6 +46350,7 @@ impl Db {
         let store_checks = std::sync::Arc::new(crate::flatindex::StoreChecks::default());
         let mut segs = Vec::with_capacity(live.len());
         let (mut bare_walked, mut bare_found) = (0u64, 0u64);
+        let mut pending_again = 0u64;
         for name in &live {
             let advise_ord = opts.read_advice != ReadAdvice::Normal;
             let made = run_facts
@@ -46355,15 +46367,31 @@ impl Db {
                     opts.segment.checksums,
                     Some(fact),
                 )?,
-                None => Seg::open(
+                // A pending segment the open read back whole a moment ago,
+                // its key section verified by that read: opened as one this
+                // process has read, under every check (`Seg::open`'s
+                // `verify_index`), so that nothing checks it again.
+                None if pending_read.contains(name) => Seg::open_full(
                     dir,
                     name,
                     starts_random,
                     advise_ord,
                     opts.segment.checksums,
-                    opts.key_check,
-                    &store_checks,
+                    false,
+                    None,
                 )?,
+                None => {
+                    pending_again += u64::from(pending_read.contains(name));
+                    Seg::open(
+                        dir,
+                        name,
+                        starts_random,
+                        advise_ord,
+                        opts.segment.checksums,
+                        opts.key_check,
+                        &store_checks,
+                    )?
+                }
             });
             // A partition the slot says nothing of may be one an older
             // release promoted from a piece holding a delete with no value
@@ -46563,6 +46591,7 @@ impl Db {
                 if held.is_some() { ATTN_PAGED } else { 0 } | if lazy_keys { ATTN_LAZY } else { 0 },
             ),
             bare_walks: [AtomicU64::new(bare_walked), AtomicU64::new(bare_found)],
+            pending_checks: [pending_read.len() as u64, pending_again],
             as_older: std::sync::atomic::AtomicBool::new(false),
             cond_hold: std::sync::atomic::AtomicU8::new(0),
             z: zev,
@@ -57430,6 +57459,17 @@ impl Db {
             w[0].load(AtomicOrdering::Relaxed),
             w[1].load(AtomicOrdering::Relaxed),
         )
+    }
+
+    /// A test's: the pending segments the open read back whole before it
+    /// took the slot naming them (`Options::manifest_pending`), and of
+    /// those the ones it opened under its own check (`Options::key_check`)
+    /// after -- hashed again at the open, left to the reads, or left to a
+    /// form file's build -- which verify again what the read back had.
+    #[doc(hidden)]
+    pub fn pending_checks(&self) -> (u64, u64) {
+        let [read, again] = self.shared.pending_checks;
+        (read, again)
     }
 
     /// Partitions' ordered-index heads copied into anonymous memory over

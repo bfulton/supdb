@@ -20697,6 +20697,76 @@ fn a_commit_that_freezes_leaves_the_carry_to_the_upkeep_thread() {
 /// is the store and the WAL, which retires only behind a slot naming the
 /// segment durable, replays the writes. The windows, emulated on the files
 /// a seal held before its fsync leaves.
+/// A pending segment the open reads back whole (`Options::manifest_pending`)
+/// has had its key section verified by that read, and the open carries the
+/// verdict under every check (`Options::key_check`): it opens the segment
+/// as one it has read and checks nothing of it again -- not at the open,
+/// not at the reads, not at a settle's verify -- and every key reads.
+#[test]
+fn a_pending_segment_read_back_whole_is_not_checked_again() {
+    for check in [
+        supdb::KeyCheck::AtOpen,
+        supdb::KeyCheck::AtFirstRead,
+        supdb::KeyCheck::Never,
+    ] {
+        let d = dir(&format!("manifest-pending-carried-{check:?}"));
+        // Written checked at first read, so that its piece's ordered index
+        // carries the facts an open checked so leaves the piece to its
+        // reads by, where one without them is opened verified.
+        let opts = Options {
+            key_check: supdb::KeyCheck::AtFirstRead,
+            seal_bytes: 1 << 20,
+            manifest_pending: true,
+            // A store in one file keeps no pending name.
+            ..common::files(common::options())
+        };
+        let mut db = Db::create(&d, opts.clone()).unwrap();
+        let mut m = ScanModel::default();
+        // Written high to low, so the seal is the memtable's.
+        for k in (0..3000u32).rev() {
+            m.append(&mut db, &format!("key-{k:05}"), "v");
+        }
+        db.commit().unwrap();
+        db.hold_seal_durable(true);
+        db.seal().unwrap();
+        wait_for("the piece's publish and its pending slot", || {
+            db.levels().1 == 1
+                && manifest_names_v4(&newest_manifest(&d).1)
+                    .iter()
+                    .any(|(_, p)| *p)
+        });
+        db.crash();
+        let mut db = Db::open(
+            &d,
+            Options {
+                key_check: check,
+                ..opts
+            },
+        )
+        .unwrap();
+        assert_eq!(db.levels(), (0, 1), "{check:?}: premise: the piece taken");
+        assert_eq!(
+            db.pending_checks(),
+            (1, 0),
+            "{check:?}: read back whole once, and not checked again"
+        );
+        assert_eq!(
+            db.segments_checked_as_read(),
+            0,
+            "{check:?}: nothing left to the reads"
+        );
+        m.check(&db, &format!("{check:?}: every key"));
+        db.settle().unwrap();
+        assert_eq!(
+            (db.pieces_hashed(), db.key_check_counts()[1]),
+            (0, 0),
+            "{check:?}: no piece hashed after the open"
+        );
+        drop(db);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
 #[test]
 fn a_pending_manifest_is_the_store_only_once_its_segment_reads_back_whole() {
     // Torn or whole, with block checksums; and whole without them, which
