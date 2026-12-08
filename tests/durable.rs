@@ -3035,7 +3035,12 @@ fn a_write_after_a_refused_commit_of_a_run_is_written_over_no_entry_a_reader_hol
         // Staged past the failure, read by the handle, refused and cut.
         db.append(b"k3", b"v3");
         db.append(b"k4", b"v4");
-        reads(&dirty, "k3", "v3", &format!("{tag}: premise, staged and read"));
+        reads(
+            &dirty,
+            "k3",
+            "v3",
+            &format!("{tag}: premise, staged and read"),
+        );
         let dropped = db.seal_waits().batches_dropped;
         kept(db.commit(), &format!("{tag}: the commit after the failure"));
         assert!(
@@ -3056,7 +3061,10 @@ fn a_write_after_a_refused_commit_of_a_run_is_written_over_no_entry_a_reader_hol
         db.append(b"a", b"A");
         db.put(b"k6", b"v6");
         db.delete(b"k1");
-        kept(db.commit(), &format!("{tag}: the commit of the writes after"));
+        kept(
+            db.commit(),
+            &format!("{tag}: the commit of the writes after"),
+        );
         assert!(
             db.seal_waits().batches_dropped > dropped,
             "{tag}: premise, the refused commits dropped their batches"
