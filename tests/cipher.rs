@@ -1071,6 +1071,52 @@ fn builders_build_through_a_small_cache(
     assert_eq!(seen, n);
 }
 
+/// Whether an open's failure is the store's refusal of what its files
+/// hold -- a changed byte's -- and not the process's or the device's: the
+/// kinds the engine refuses a file's bytes by, and none of the system's
+/// own errors under them. A walk of changed bytes that took every failed
+/// open for the byte's read a process out of descriptors, whose every open
+/// failed, as "no changed byte left the store open and unread".
+fn refused_for_its_bytes(e: &std::io::Error) -> bool {
+    use std::io::ErrorKind::{InvalidData, PermissionDenied};
+    matches!(e.kind(), InvalidData | PermissionDenied)
+        && e.raw_os_error().is_none()
+        && !e.to_string().contains("os error")
+}
+
+/// `refused_for_its_bytes` takes the cipher's refusals and none of the
+/// system's, bare or carried in a refusal's words.
+#[test]
+fn a_walk_of_changed_bytes_takes_no_failure_of_the_process_for_a_refusal() {
+    use std::io::{Error, ErrorKind};
+    for words in [
+        "a file of the store under its cipher did not read, and nothing read from the store since",
+        "refused: the log's history ends at sequence 5, and a page of the log says",
+        "not the marker of a store under a cipher",
+    ] {
+        assert!(refused_for_its_bytes(&Error::new(
+            ErrorKind::InvalidData,
+            words
+        )));
+    }
+    assert!(refused_for_its_bytes(&Error::new(
+        ErrorKind::PermissionDenied,
+        "the cipher given does not open the store: the key is wrong, or the marker was changed"
+    )));
+    // Out of descriptors, and out of room: the system's, as the open
+    // answers them and as a step of the engine's carries them.
+    for os in [libc::EMFILE, libc::ENOSPC, libc::ENOMEM, libc::EACCES] {
+        let e = Error::from_raw_os_error(os);
+        assert!(!refused_for_its_bytes(&e), "{e}");
+        let carried = Error::new(ErrorKind::InvalidData, format!("seal create: {e}"));
+        assert!(!refused_for_its_bytes(&carried), "{carried}");
+    }
+    assert!(!refused_for_its_bytes(&Error::new(
+        ErrorKind::AlreadyExists,
+        "the store under a cipher is open in this process already"
+    )));
+}
+
 /// A byte changed anywhere in the directory is refused, or is where the
 /// log ends: what the store answers afterwards is a state it
 /// acknowledged, the last or one before it, and never anything else.
@@ -1109,10 +1155,11 @@ fn a_changed_byte_is_refused_or_is_where_the_log_ends() {
             bad[at] ^= 1;
             std::fs::write(dir.join(name), &bad).unwrap();
             let db = match Db::open(&dir, tiny(3)) {
-                Err(_) => {
+                Err(e) if refused_for_its_bytes(&e) => {
                     refused += 1;
                     continue;
                 }
+                Err(e) => panic!("{name}, byte {at}: an open failed, and not for the byte: {e}"),
                 Ok(db) => db,
             };
             match read_digest(&db) {
@@ -1202,12 +1249,15 @@ fn a_poisoned_store_answers_every_operation(tag: &str, sync: supdb::SyncPolicy) 
             std::fs::write(dir.join(name), &bad).unwrap();
             let db = match Db::open(&dir, opts()) {
                 Ok(db) => db,
-                Err(e) => {
+                Err(e) if refused_for_its_bytes(&e) => {
                     walked.push(format!(
                         "{name}, byte {at} of {}: refused: {e}",
                         bytes.len()
                     ));
                     continue;
+                }
+                Err(e) => {
+                    panic!("{tag}: {name}, byte {at}: an open failed, and not for the byte: {e}")
                 }
             };
             if read_digest(&db).is_err() {
@@ -1217,9 +1267,7 @@ fn a_poisoned_store_answers_every_operation(tag: &str, sync: supdb::SyncPolicy) 
             walked.push(format!("{name}, byte {at} of {}: read whole", bytes.len()));
         }
     }
-    // The walk's own account where it found none: a store that refused
-    // every open for a reason of the process's and not the byte's reads
-    // here as what it is.
+    // The walk's own account where it found none.
     let (name, at, mut db) = found.unwrap_or_else(|| {
         panic!(
             "{tag}: no changed byte left the store open and unread:\n{}",
