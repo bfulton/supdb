@@ -770,7 +770,8 @@ fn a_form_file_is_named_only_after_its_bytes_are_synced() {
 /// the lock, the temp name, the first log file, the data file of a store
 /// in one file -- is no store: the open says so and changes nothing, and
 /// the creation takes the directory again, in the clear and under a
-/// cipher with its marker.
+/// cipher with its marker. The open decides it under the store's lock, so
+/// a creation in flight, which holds it, is answered in the lock's words.
 #[test]
 fn a_creation_cut_before_its_slot_is_no_store_and_is_made_again() {
     for (name, opts, left) in [
@@ -795,6 +796,16 @@ fn a_creation_cut_before_its_slot_is_no_store_and_is_made_again() {
             std::fs::write(d.join(n), b"").unwrap();
         }
         let before = names(&d);
+        // A creation in flight holds the lock: answered in the lock's own
+        // words, the open deciding under it.
+        {
+            let held = std::fs::File::open(d.join("LOCK")).unwrap();
+            held.try_lock().unwrap();
+            let e = Db::open(&d, opts.clone()).err().expect("held");
+            assert_eq!(e.kind(), std::io::ErrorKind::WouldBlock, "{name}: {e}");
+            assert!(e.to_string().contains("LOCK is held"), "{name}: {e}");
+            assert_eq!(names(&d), before, "{name}: the open changed the directory");
+        }
         let e = Db::open(&d, opts.clone()).err().expect("no store");
         assert_eq!(e.kind(), std::io::ErrorKind::NotFound, "{name}: {e}");
         assert!(e.to_string().contains("no store at"), "{name}: {e}");

@@ -45556,8 +45556,16 @@ impl Db {
         hold_seal_under_recs(&mut opts);
         // A creation a crash ended before its first slot landed made no
         // store: said so, with nothing changed, and not read as a store's
-        // damage (`Db::create`, which takes such a directory again).
-        if let Ok(names) = vault::names(dir) {
+        // damage (`Db::create`, which takes such a directory again). Decided
+        // under the store's lock, by a listing read under it: the `LOCK`
+        // stands in every unfinished creation's directory, so taking it
+        // makes no file, and a creation in flight in another process holds
+        // it, which is answered in the lock's own words; one that finished
+        // between the two listings is a store, opened with the lock held.
+        let mut lock_taken = None;
+        if vault::names(dir).is_ok_and(|names| unfinished_create(&names)) {
+            let lock = StoreLock::take(dir)?;
+            let names = vault::names(dir)?;
             if unfinished_create(&names) {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::NotFound,
@@ -45569,6 +45577,7 @@ impl Db {
                     ),
                 ));
             }
+            lock_taken = Some(lock);
         }
         // Before anything is read, the store held to the way it is asked
         // to open. Under the kernel's key, the directory held to the key.
@@ -45601,8 +45610,12 @@ impl Db {
         // is what makes its names readable -- and before anything else of
         // it is read or written: an open sweeps the files its manifest does
         // not name, which beside a live store are the seal and the merges
-        // it has in flight.
-        let lock = StoreLock::take(dir)?;
+        // it has in flight. Taken already where the directory read as an
+        // unfinished creation (above).
+        let lock = match lock_taken {
+            Some(l) => l,
+            None => StoreLock::take(dir)?,
+        };
         let decoy = held.as_ref().map(vault::Held::dir);
         let dir = decoy.as_deref().unwrap_or(dir);
         // Under a cipher nothing of a segment is decrypted by an open but
