@@ -1019,8 +1019,15 @@ least (`Options::seal_bytes`), so at every quick rung its shuffled load
 never seals before the `sync` that ends it, and its ordered load goes to a
 run's file directly. LMDB has nothing to scale but its map, sized at three
 times the records. Each engine's `sync` makes the store the reads after it
-read: supdb's default drains, sealing and landing its live table, and
-RocksDB's flushes its memtables and waits out the compactions they queue,
+read: supdb's default drains, sealing its live table, and answers once
+the seal's segments are published (`Options::drain_answers_readable`),
+with the seal's fsyncs, the directory's sync of their names and the
+manifest slot still to come in the segment work, durability resting on
+the log until that slot retires it (`load_seal_in_flight` and
+`shuffled_seal_in_flight` record whether that work was standing; the arm
+that waits for it, `supdb-drainstrict`, is in no roster); and RocksDB's
+flushes its memtables, returning behind its tables' fsyncs, and waits out
+the compactions they queue,
 so the reads at every rung are of each engine's files and neither's
 memory tables (`memtable_entries` in the audit, zero for both after every
 load of those rows). A load's cell ends where the engine's `sync`
