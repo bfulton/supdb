@@ -355,8 +355,12 @@ impl Row {
 
     fn shape_of(&self, machine: String) -> String {
         let mut class = machine;
-        if let k @ KeyShape::Ids = self.keys {
-            class = format!("{class}/k{}", k.name());
+        // Every shape but the numbered keys is a series of its own, named
+        // by its suffix; a shape added to the enum does not compile here
+        // until it is classed.
+        match self.keys {
+            KeyShape::Numbered => {}
+            k @ (KeyShape::Ids | KeyShape::Long) => class = format!("{class}/k{}", k.name()),
         }
         if !is_default_value_size(&self.value_size) {
             class = format!("{class}/v{}", self.value_size);
@@ -573,6 +577,19 @@ mod tests {
         row.keys = KeyShape::Numbered;
         row.value_size = crate::run::VALUE_SIZE;
         assert_eq!(row.class(), format!("{base}/b1536m/c0"));
+        // Every shape of the enum, numbered or not: a shape the match below
+        // does not name does not compile, and every one but the numbered
+        // keys is a class of its own, never the numbered series'.
+        row.compress = crate::run::COMPRESS;
+        for k in [KeyShape::Numbered, KeyShape::Ids, KeyShape::Long] {
+            row.keys = k;
+            let want = match k {
+                KeyShape::Numbered => format!("{base}/b1536m"),
+                KeyShape::Ids => format!("{base}/b1536m/kids"),
+                KeyShape::Long => format!("{base}/b1536m/klong"),
+            };
+            assert_eq!(row.class(), want, "{k:?}");
+        }
     }
 
     /// A row from before the build was recorded reads with none and writes
