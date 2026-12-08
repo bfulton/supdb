@@ -1,7 +1,8 @@
 #!/bin/sh
 # The pairing gate: the suite at HEAD against the suite at BASE, two
 # builds alternated a process at a time, two sittings with the order
-# flipped, every cell read for a tenth (`scripts/alternate.py`). Called as
+# flipped, every engine cell read for a loss the rounds can see
+# (`scripts/alternate.py`). Called as
 # `scripts/check.sh pair`, which decides the base; nothing else defines it.
 #
 #   sh bench/scripts/pair-gate.sh BASE
@@ -29,11 +30,11 @@
 #   PAIR_HEAD_BIN, PAIR_BASE_BIN  binaries to pair instead of building
 #               HEAD's and BASE's; the red input names its liar so
 #
-# The verdict is one read of every sitting, every rung's cells one family
-# (`scripts/alternate.py`): 0 every cell within a tenth in both sittings;
-# 1 a cell worse by a tenth or more in both; 3 a cell the rounds could not
-# resolve, printed with its interval and count; 2 a sitting that did not
-# run. A sitting under a bound makes room above it first
+# The verdict is one read of every sitting, every rung's engine cells one
+# family (`scripts/alternate.py`): 1 an engine cell whose interval lies
+# wholly on the worse side; 0 none, every cell printed with its interval,
+# its rounds and its half-width, within a tenth or unresolved; 2 a sitting
+# that did not run. A sitting under a bound makes room above it first
 # (`scripts/room.sh`), as `pair.sh` does. Gated on explicit tests and
 # never on `set -e` (CLAUDE.md).
 #
@@ -68,16 +69,12 @@ fi
 
 if [ "${1:-}" = "--red" ]; then
   # The red input: a build that reports its engine arms a tenth slower
-  # (feature `liar`, `run::LIAR_SCALE`) against the head fails, worse or
-  # unresolved, with not one of its engine cells within a tenth, and the
-  # head against itself passes, at a hundred thousand keys over the point
-  # reads. A cell slowed by exactly a tenth sits on the line, so its
-  # verdict is worse where the rounds' median falls at or under it and
-  # unresolved where they cannot tell; either fails, and within never.
-  # Not over the loads: the p99 of a load's hundred commits there is its
-  # second slowest, and the head against itself read it at [0.85, 1.04]
-  # after a hundred rounds, a cell no count here resolves; a pairing that
-  # times it names it unresolved with its count.
+  # (feature `liar`, `run::LIAR_SCALE`) against the head fails, worse,
+  # with not one of its engine cells within a tenth, and the head against
+  # itself passes, at a hundred thousand keys over the point reads. Not
+  # over the loads: the p99 of a load's hundred commits there is its second
+  # slowest, and the head against itself read it at [0.85, 1.04] after a
+  # hundred rounds, a cell no count here resolves.
   cargo build --release --bin bench >/dev/null 2>&1 || { echo "pair-gate red: the head would not build" >&2; exit 2; }
   CARGO_TARGET_DIR="$here/target-liar" cargo build --release --bin bench --features liar >/dev/null 2>&1 \
     || { echo "pair-gate red: the liar would not build" >&2; exit 2; }
@@ -87,8 +84,8 @@ if [ "${1:-}" = "--red" ]; then
   PAIR_AB="$ab" PAIR_SIZES=100000 PAIR_OUT="${PAIR_OUT:-pair-gate}/red-liar" \
     PAIR_BASE_BIN="$head" PAIR_HEAD_BIN="$liar" sh "$self" red-liar
   st=$?
-  if [ "$st" -ne 1 ] && [ "$st" -ne 3 ]; then
-    echo "pair-gate red: a head a tenth slower by hand exited $st, not 1 (worse) or 3 (unresolved)" >&2
+  if [ "$st" -ne 1 ]; then
+    echo "pair-gate red: a head a tenth slower by hand exited $st, not 1 (worse)" >&2
     exit 1
   fi
   d="${PAIR_OUT:-pair-gate}/red-liar"

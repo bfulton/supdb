@@ -18,10 +18,11 @@
 # rounds a sitting (default 20), ARMS the arms (default the roster) and KEYS
 # the keys' shape, as the quick row takes them.
 #
-# The verdict: a cell worse by a tenth in every sitting fails (1); a sitting
-# that did not run, or slices that are not the row, fail (2); a cell the
-# rounds could not resolve is printed with its interval and its rounds, and
-# fails (3) only where QUICK_UNRESOLVED_FAILS is 1. Both builds run the
+# The verdict is `alternate.py read`'s over the engine arms' cells: a cell
+# whose interval lies wholly on the worse side fails (1); every other cell
+# is printed with its interval, its rounds and its half-width, and fails
+# nothing; a sitting that did not run, or slices that are not the row,
+# fail (2). Both builds run the
 # head's plan: the base's binary may predate `--print-plan`, and a base
 # that refuses an arm of the head's plan ends its sitting, which did not
 # run.
@@ -38,10 +39,6 @@
 self="$(cd "$(dirname "$0")" && pwd -P)/$(basename "$0")"
 cd "$(dirname "$0")/.." || exit 2
 out=${QUICK_OUT:-quick-gate}
-# Whether a cell the rounds could not resolve fails the gate (1) or is
-# printed with its interval and its rounds and fails nothing (0). Worse and
-# did-not-run fail either way.
-unresolved_fails=${QUICK_UNRESOLVED_FAILS:-0}
 rounds=${QUICK_ROUNDS:-20}
 slices=${QUICK_SLICES:-scripts/quick-slices.txt}
 
@@ -129,7 +126,7 @@ cmd=$1
 shift
 case $cmd in
   run)
-    arms=$(cat "$0.roster" 2>/dev/null || echo a1,a2,c1) top=300000 bottom=0 out="" plan=0
+    arms=$(cat "$0.roster" 2>/dev/null || echo supdb-a,supdb-b,lmdb-c) top=300000 bottom=0 out="" plan=0
     while [ $# -gt 0 ]; do
       case $1 in
         --arms) arms=$2; shift ;;
@@ -181,7 +178,7 @@ STUB
   cp "$t/stub" "$t/bin/base" && cp "$t/stub" "$t/bin/head" && chmod +x "$t/bin/base" "$t/bin/head" || exit 2
   echo 1000 > "$t/bin/base.rate"
   echo 1 > "$t/bin/head.gate"
-  printf 's1 10000 100000 a1,c1\ns2 10000 100000 a2\n# a comment\ns3 300000 300000 a1,a2,c1,zz\n' > "$t/slices"
+  printf 's1 10000 100000 supdb-a,lmdb-c\ns2 10000 100000 supdb-b\n# a comment\ns3 300000 300000 supdb-a,supdb-b,lmdb-c,zz\n' > "$t/slices"
   fails=0
   # case NAME RATE SLICES WANT [SLICE TO SKIP]: the phases over the stand-ins.
   check() {
@@ -207,17 +204,13 @@ STUB
   # every slice's.
   [ "$n" = "[20, 60]" ] || { echo "quick-gate self-test: the drift's row holds $n samples a cell" >&2; fails=1; }
   check slower 850 "$t/slices" 1
-  # A head the rounds cannot resolve is printed and passes, and fails
-  # where unresolved is made to fail.
+  # A head the rounds cannot resolve is printed and passes.
   : > "$t/bin/head.swing"
   check swing 1000 "$t/slices" 0
-  grep -q "UNRESOLVED" "$t/out-swing/read.txt" && grep -q "fail nothing" "$t/out-swing/read.txt" \
-    || { echo "quick-gate self-test: the unresolved cells not printed" >&2; fails=1; }
-  QUICK_UNRESOLVED_FAILS=1 QUICK_SLICES="$t/slices" QUICK_OUT="$t/out-swing" sh "$self" read > /dev/null 2>&1
-  [ $? -eq 3 ] || { echo "quick-gate self-test: unresolved made to fail passed" >&2; fails=1; }
+  grep -q " unresolved$" "$t/out-swing/read.txt" || { echo "quick-gate self-test: the unresolved cells not printed" >&2; fails=1; }
   rm "$t/bin/head.swing"
   # An arm both plans name that one build fails to run did not run.
-  echo a2 > "$t/bin/base.refuse"
+  echo supdb-b > "$t/bin/base.refuse"
   o="$t/out-refused"
   mkdir -p "$o" && cp -r "$t/bin" "$o/bin" && echo 1000 > "$o/bin/head.rate" || exit 2
   QUICK_SLICES="$t/slices" QUICK_OUT="$o" QUICK_ROUNDS=2 QUICK_SLICE=s2 sh "$self" slice > /dev/null 2>&1
@@ -234,11 +227,11 @@ STUB
   rm "$t/bin/base.stale"
   # An arm the base's plan lacks is new, and one the head's lacks removed:
   # each printed and judged by nothing, the rest paired as before.
-  echo a1,c1,zz > "$t/bin/base.roster"
+  echo supdb-a,lmdb-c,zz > "$t/bin/base.roster"
   check new 1000 "$t/slices" 0
-  grep -q "a2 is new" "$t/out-new/read.txt" && grep -q "zz is removed" "$t/out-new/read.txt" \
+  grep -q "supdb-b is new" "$t/out-new/read.txt" && grep -q "zz is removed" "$t/out-new/read.txt" \
     || { echo "quick-gate self-test: the new and removed arms not named" >&2; fails=1; }
-  grep -q "^a2 " "$t/out-new/read.txt" && { echo "quick-gate self-test: a new arm was judged" >&2; fails=1; }
+  grep -q "^supdb-b " "$t/out-new/read.txt" && { echo "quick-gate self-test: a new arm was judged" >&2; fails=1; }
   [ -d "$t/out-new/slices/s2-base-first" ] && { echo "quick-gate self-test: a new arm's slice ran" >&2; fails=1; }
   rm "$t/bin/base.roster"
   # Arms named by ARMS: the base's other arms are not of the row, and no
@@ -246,22 +239,22 @@ STUB
   o="$t/out-armed"
   mkdir -p "$o" && cp -r "$t/bin" "$o/bin" && echo 1000 > "$o/bin/head.rate" || exit 2
   for name in s1 s3; do
-    ARMS=a1,c1 QUICK_SLICES="$t/slices" QUICK_OUT="$o" QUICK_ROUNDS=10 QUICK_SLICE=$name sh "$self" slice > /dev/null 2>&1 || exit 2
+    ARMS=supdb-a,lmdb-c QUICK_SLICES="$t/slices" QUICK_OUT="$o" QUICK_ROUNDS=10 QUICK_SLICE=$name sh "$self" slice > /dev/null 2>&1 || exit 2
   done
-  ARMS=a1,c1 QUICK_SLICES="$t/slices" QUICK_OUT="$o" sh "$self" read > "$o/read.txt" 2>&1
+  ARMS=supdb-a,lmdb-c QUICK_SLICES="$t/slices" QUICK_OUT="$o" sh "$self" read > "$o/read.txt" 2>&1
   [ $? -eq 0 ] && ! grep -q "removed" "$o/read.txt" || { echo "quick-gate self-test: an arm outside ARMS read as removed" >&2; fails=1; }
-  printf 's1 10000 100000 a1,c1\ns3 300000 300000 a1,a2,c1\n' > "$t/missing"
+  printf 's1 10000 100000 supdb-a,lmdb-c\ns3 300000 300000 supdb-a,supdb-b,lmdb-c\n' > "$t/missing"
   check missing 1000 "$t/missing" 2
-  grep -q "in no slice: a2 10000" "$t/out-missing/read.txt" || { echo "quick-gate self-test: the missing pair not named" >&2; fails=1; }
-  printf 's1 10000 300000 a1,c1\ns2 10000 100000 a2\ns3 300000 300000 a1,a2,c1\n' > "$t/doubled"
+  grep -q "in no slice: supdb-b 10000" "$t/out-missing/read.txt" || { echo "quick-gate self-test: the missing pair not named" >&2; fails=1; }
+  printf 's1 10000 300000 supdb-a,lmdb-c\ns2 10000 100000 supdb-b\ns3 300000 300000 supdb-a,supdb-b,lmdb-c\n' > "$t/doubled"
   check doubled 1000 "$t/doubled" 2
-  grep -q "in two: a1 300000" "$t/out-doubled/read.txt" || { echo "quick-gate self-test: the doubled pair not named" >&2; fails=1; }
+  grep -q "in two: .*supdb-a 300000" "$t/out-doubled/read.txt" || { echo "quick-gate self-test: the doubled pair not named" >&2; fails=1; }
   check unrun 1000 "$t/slices" 2 s2
   grep -q "the slice s2 has no sitting" "$t/out-unrun/read.txt" || { echo "quick-gate self-test: the unrun slice not named" >&2; fails=1; }
   # A rung past the row's top is a pair outside the row.
-  printf 's1 10000 100000 a1,c1\ns2 10000 100000 a2\ns3 300000 1000000 a1,a2,c1\n' > "$t/outside"
+  printf 's1 10000 100000 supdb-a,lmdb-c\ns2 10000 100000 supdb-b\ns3 300000 1000000 supdb-a,supdb-b,lmdb-c\n' > "$t/outside"
   check outside 1000 "$t/outside" 2
-  grep -q "not of the row: a1 1000000" "$t/out-outside/read.txt" || { echo "quick-gate self-test: the pair outside the row not named" >&2; fails=1; }
+  grep -q "not of the row: .*supdb-a 1000000" "$t/out-outside/read.txt" || { echo "quick-gate self-test: the pair outside the row not named" >&2; fails=1; }
   echo 2 > "$t/bin/head.gate"
   check unread 1000 "$t/slices" 2
   echo 1 > "$t/bin/head.gate"
@@ -372,10 +365,6 @@ case "${1:-}" in
     "$head" gate "$row" --runs runs
     [ $? -eq 2 ] && exit 2
     "$head" figures --runs "$out/drift" --out "$out/figures" --scale quick > /dev/null || exit 2
-    if [ "$verdict" -eq 3 ] && [ "$unresolved_fails" != 1 ]; then
-      echo "quick-gate: the unresolved cells are printed above with their intervals and rounds, and fail nothing"
-      exit 0
-    fi
     exit "$verdict"
     ;;
   all)

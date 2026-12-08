@@ -69,7 +69,7 @@ import shutil
 
 ROW = re.compile(r"^(\S+ \S+)\s+(-?[\d.]+|NaN|nan)\s+(-?[\d.]+|NaN|nan)\s+")
 TENTH = 0.9
-EXIT_WORSE, EXIT_ERROR, EXIT_UNRESOLVED = 1, 2, 3
+EXIT_WORSE, EXIT_ERROR = 1, 2
 ALPHA = 0.05
 
 
@@ -163,17 +163,65 @@ def interval(xs, conf=0.95):
     return s[k - 1], s[n - k]
 
 
-def verdict(ratios, conf=0.95):
-    """A sitting's verdict on a cell from its rounds' ratios, its interval
-    at `conf`."""
-    iv = interval(ratios, conf)
+def signed_rank_interval(xs, conf=0.95):
+    """The interval of the centre of a symmetric distribution, from the
+    signed-rank test inverted over the logs (the Walsh averages' order
+    statistics, Hodges and Lehmann), exact for n rounds: (k, N+1-k) of the
+    n(n+1)/2 averages, k the largest with P(T < k) at most half of 1 -
+    conf under the null. None where no k reaches it."""
+    n = len(xs)
+    if n == 0:
+        return None
+    logs = [math.log(x) for x in xs]
+    walsh = sorted((logs[i] + logs[j]) / 2 for i in range(n) for j in range(i, n))
+    big = n * (n + 1) // 2
+    # The null distribution of T, the sum of the ranks with a sign of +.
+    counts = [1] + [0] * big
+    for r in range(1, n + 1):
+        for t in range(big, r - 1, -1):
+            counts[t] += counts[t - r]
+    total = 2**n
+    tail = (1 - conf) / 2
+    k, cdf = 0, 0
+    for t in range(big + 1):
+        if (cdf + counts[t]) / total > tail:
+            break
+        cdf += counts[t]
+        k = t + 1
+    if k < 1:
+        return None
+    return math.exp(walsh[k - 1]), math.exp(walsh[big - k])
+
+
+ESTIMATORS = {"order": interval, "signed-rank": signed_rank_interval}
+
+
+def verdict(by_sitting, conf=0.95, estimator="order"):
+    """A cell's verdict from its rounds' ratios, a list a sitting: the
+    interval over every round of every sitting at `conf`; worse where it
+    lies wholly below one and every sitting's median leans below one too;
+    within a tenth where it lies above 0.9; unresolved otherwise."""
+    pooled = [x for rs in by_sitting for x in rs]
+    iv = ESTIMATORS[estimator](pooled, conf)
     if iv is None:
         return "unresolved", None
+    if iv[1] < 1.0 and all(median(rs) < 1.0 for rs in by_sitting):
+        return "worse", iv
     if iv[0] > TENTH:
         return "within", iv
-    if iv[1] < 1.0 and median(ratios) <= TENTH:
-        return "worse", iv
     return "unresolved", iv
+
+
+def half_width(iv):
+    """The interval's half-width as a fraction: the smallest change the
+    rounds could have told from none there."""
+    return math.exp((math.log(iv[1]) - math.log(iv[0])) / 2) - 1 if iv else math.inf
+
+
+def engine(arm):
+    """An arm of the engine's, the family the verdict is on; the rest, the
+    comparators and the floors, run beside it as its control."""
+    return arm.startswith("supdb")
 
 
 def recorded(out):
@@ -247,11 +295,11 @@ def run(base, head, out, first, rounds, sets, process):
     return 0
 
 
-def read(dirs):
+def held_cells(dirs):
+    """{cell: [(first, ratios) a sitting]}, or an error's words."""
     sittings = [sitting(d) for d in dirs]
     if not all(c for c, _ in sittings):
-        print("alternate: a sitting holds no whole round", file=sys.stderr)
-        return EXIT_ERROR
+        return None, "a sitting holds no whole round"
     held = {}
     for c, first in sittings:
         for k, v in c.items():
@@ -260,29 +308,75 @@ def read(dirs):
     # read is the order's as much as the change's.
     lone = [k for k, v in held.items() if {f for f, _ in v} != {"base", "head"}]
     if lone:
-        print(f"alternate: {len(lone)} cells are not in a sitting of each order, as {lone[0]}", file=sys.stderr)
+        return None, f"{len(lone)} cells are not in a sitting of each order, as {lone[0]}"
+    return held, None
+
+
+def read(dirs, estimator="order"):
+    held, err = held_cells(dirs)
+    if err:
+        print(f"alternate: {err}", file=sys.stderr)
         return EXIT_ERROR
-    keys = sorted(held, key=lambda k: (k[2], k[0], k[1]))
-    conf = 1 - ALPHA / len(keys)
-    tally = {"within": 0, "worse": 0, "unresolved": 0}
-    print(f"{len(keys)} cells, each interval at {conf:.7f} (family-wise {ALPHA})")
-    print(f"{'arm':<22} {'quantity':<40} {'size':>8}  " + "  ".join(f"{'sitting ' + str(i + 1):>38}" for i in range(max(len(v) for v in held.values()))) + "  verdict")
-    for k in keys:
-        parts, vs = [], []
-        for _, rs in held[k]:
-            v, iv = verdict(rs, conf)
-            vs.append(v)
-            ivs = f"[{iv[0]:.3f}, {iv[1]:.3f}]" if iv else "[none]"
-            parts.append(f"{median(rs):7.3f}x {ivs:>17} n={len(rs):<3}")
-        final = vs[0] if all(v == vs[0] for v in vs) and vs[0] != "unresolved" else "unresolved"
-        tally[final] += 1
-        mark = {"within": "", "worse": "  WORSE BY A TENTH", "unresolved": "  UNRESOLVED"}[final]
-        print(f"{k[0]:<22} {k[1]:<40} {k[2]:>8}  " + "  ".join(f"{p:>38}" for p in parts) + f"  {final}{mark}")
-    print(f"\n{len(keys)} cells: {tally['within']} within a tenth, {tally['worse']} worse by a tenth or more, {tally['unresolved']} unresolved")
-    if tally["worse"]:
-        return EXIT_WORSE
-    if tally["unresolved"]:
-        return EXIT_UNRESOLVED
+    family = [k for k in held if engine(k[0])]
+    if not family:
+        print("alternate: no cell of an engine arm", file=sys.stderr)
+        return EXIT_ERROR
+    conf = 1 - ALPHA / len(family)
+    rows_out = []
+    for k, v in held.items():
+        rs = [r for _, r in v]
+        verd, iv = verdict(rs, conf, estimator)
+        if not engine(k[0]):
+            verd = "control " + verd
+        rows_out.append((median([x for r in rs for x in r]), k, verd, iv, sum(len(r) for r in rs)))
+    rows_out.sort(key=lambda r: (r[0], r[1]))
+    print(f"{len(family)} engine cells, each interval at {conf:.7f} (family-wise {ALPHA}, {estimator}); "
+          f"{len(held) - len(family)} control cells beside them at the same level")
+    print(f"{'arm':<22} {'quantity':<40} {'size':>8} {'median':>8} {'interval':>17} {'half':>7} {'n':>4}  verdict")
+    tally = {}
+    for med, k, verd, iv, n in rows_out:
+        tally[verd] = tally.get(verd, 0) + 1
+        ivs = f"[{iv[0]:.3f}, {iv[1]:.3f}]" if iv else "[none]"
+        hw = f"{100 * half_width(iv):6.1f}%" if iv else "   none"
+        mark = "  WORSE" if verd == "worse" else ""
+        print(f"{k[0]:<22} {k[1]:<40} {k[2]:>8} {med:7.3f}x {ivs:>17} {hw:>7} {n:>4}  {verd}{mark}")
+    print()
+    print(f"{len(family)} engine cells: {tally.get('worse', 0)} worse, {tally.get('within', 0)} within a tenth, "
+          f"{tally.get('unresolved', 0)} unresolved, printed and judged by nothing")
+    return EXIT_WORSE if tally.get("worse") else 0
+
+
+def widths(dirs):
+    """The half-widths each estimator gives the engine cells, by quantity:
+    the count an estimator is chosen by."""
+    held, err = held_cells(dirs)
+    if err:
+        print(f"alternate: {err}", file=sys.stderr)
+        return EXIT_ERROR
+    family = [k for k in held if engine(k[0])]
+    conf = 1 - ALPHA / len(family)
+
+    def kind(q):
+        w, name = q.split(" ", 1)
+        if "p99" in name or "p50" in name:
+            return "latency"
+        if w == "scan-lag":
+            return "lag"
+        if "_3t" in name or "threads" in w or "threaded" in name:
+            return "threaded"
+        return "rate"
+
+    print(f"{len(family)} engine cells at {conf:.7f}")
+    print(f"{'kind':<10} {'cells':>6}  " + "  ".join(f"{e + ' p50/p90/none':>28}" for e in ESTIMATORS))
+    for kd in sorted({kind(k[1]) for k in family}) + ["all"]:
+        ks = [k for k in family if kd == "all" or kind(k[1]) == kd]
+        parts = []
+        for e, f in ESTIMATORS.items():
+            hs = sorted(half_width(f([x for _, r in held[k] for x in r], conf)) for k in ks)
+            fin = [h for h in hs if h != math.inf]
+            p = lambda q: f"{100 * fin[int(q * (len(fin) - 1))]:.1f}%" if fin else "-"
+            parts.append(f"{p(0.5):>8} {p(0.9):>8} {len(hs) - len(fin):>8}")
+        print(f"{kd:<10} {len(ks):>6}  " + "  ".join(f"{x:>28}" for x in parts))
     return 0
 
 
@@ -338,12 +432,27 @@ def self_test():
     assert higher_is_better("read p99_us") is False
     assert higher_is_better("prime us_per_page") is None
     assert higher_is_better("load device_bytes_per_byte") is None
-    # The verdicts at their edges.
-    assert verdict([0.95, 0.96, 0.97, 0.98, 0.99, 1.0])[0] == "within"
-    assert verdict([0.80, 0.82, 0.85, 0.86, 0.88, 0.89])[0] == "worse"
-    assert verdict([0.80, 0.85, 0.92, 0.95, 0.97, 0.99])[0] == "unresolved"
-    assert verdict([0.88, 0.89, 0.91, 0.93, 0.95, 0.99])[0] == "unresolved"
-    assert verdict([0.95, 0.99])[0] == "unresolved"
+    # The signed-rank interval: none at five rounds at 95%, the extremes at
+    # six, and the centre of a symmetric sample inside it.
+    assert signed_rank_interval([math.exp(i) for i in range(1, 6)]) is None
+    lo, hi = signed_rank_interval([math.exp(i) for i in range(1, 7)])
+    assert abs(lo - math.e) < 1e-9 and abs(hi - math.exp(6)) < 1e-9
+    lo, hi = signed_rank_interval([math.exp(i) for i in range(1, 21)])
+    assert math.exp(5) < lo < math.exp(10.5) < hi < math.exp(16)
+    assert signed_rank_interval([1.0] * 17, 1 - ALPHA / 1000) == (1.0, 1.0)
+    # The verdicts at their edges, over every round of both sittings.
+    up = [0.97, 0.98, 0.99, 1.01, 1.02, 1.03]
+    down = [0.80, 0.82, 0.85, 0.86, 0.88, 0.89]
+    assert verdict([up, up])[0] == "within"
+    assert verdict([down, down])[0] == "worse"
+    assert verdict([down, down], estimator="signed-rank")[0] == "worse"
+    # Worse at any size the interval clears, not only past a tenth.
+    assert verdict([[0.97] * 6, [0.98] * 6])[0] == "worse"
+    assert verdict([[0.80, 0.85, 0.97, 1.02, 1.05, 1.10]] * 2)[0] == "unresolved"
+    assert verdict([[0.95, 0.99]])[0] == "unresolved"
+    # A sitting that leans the other way is no worse, whatever the pool.
+    assert verdict([[0.8] * 20, [1.0, 1.0, 1.0, 1.01, 1.01, 1.01]])[0] == "unresolved"
+    assert half_width((0.9, 1.0 / 0.9)) - 1 / 0.9 + 1 < 1e-9
     assert ab_size(["--arms", "a,b", "--size", "30000"]) == 30000
     tbl = lambda a, b: (
         "quantity      supdb   lmdb   B/A B above A sign p\n"
@@ -352,7 +461,7 @@ def self_test():
         "2 quantities: 0 marked *\n"
     )
 
-    def sittings(slow, jit, rounds=12, orders=("base", "head")):
+    def sittings(slow, jit, rounds=12, orders=("base", "head"), control=1.0):
         dirs = []
         for first in orders:
             d = tempfile.mkdtemp()
@@ -360,7 +469,7 @@ def self_test():
             for r in range(1, rounds + 1):
                 j = 1 + jit * ((r * 7) % 5 - 2)
                 open(os.path.join(d, f"{r}-base.out"), "w").write(tbl(1000, 500))
-                open(os.path.join(d, f"{r}-head.out"), "w").write(tbl(1000 * j * slow, 500 * j))
+                open(os.path.join(d, f"{r}-head.out"), "w").write(tbl(1000 * j * slow, 500 * j * control))
             dirs.append(d)
         return dirs
 
@@ -372,17 +481,46 @@ def self_test():
         finally:
             sys.stdout, sys.stderr = old, olde
 
-    # A head made a tenth slower by hand is worse; the head against itself
-    # is within; one a twentieth slower with a wide spread is unresolved.
+    # A head made slower by hand is worse, by either estimator, a twentieth
+    # as well as a sixth; the head against itself passes; a head as fast
+    # with a spread past a tenth is unresolved, printed and judged by
+    # nothing.
     assert quiet(read, sittings(0.85, 0.01)) == EXIT_WORSE
+    assert quiet(read, sittings(0.85, 0.01), "signed-rank") == EXIT_WORSE
     assert quiet(read, sittings(1.0, 0.01)) == 0
-    assert quiet(read, sittings(0.95, 0.05)) == EXIT_UNRESOLVED
-    # Too few rounds for the family's level is unresolved, never within:
-    # seven rounds give a cell alone an interval at 95% and give none to
-    # four cells read together.
-    assert quiet(read, sittings(1.0, 0.0, rounds=7)) == EXIT_UNRESOLVED
-    one = sittings(1.0, 0.0, rounds=7)
-    assert verdict(sitting(one[0])[0][("supdb", "read reads_per_s", 10000)])[0] == "within"
+    assert quiet(read, sittings(0.95, 0.05)) == EXIT_WORSE
+    assert quiet(read, sittings(1.0, 0.1)) == 0
+    held, _ = held_cells(sittings(1.0, 0.1))
+    assert verdict([r for _, r in held[("supdb", "read reads_per_s", 10000)]], 1 - ALPHA / 2)[0] == "unresolved"
+    # The comparators are the control and not the family: a control slower
+    # by hand is printed and fails nothing.
+    assert quiet(read, sittings(1.0, 0.0, control=0.8)) == 0
+    import io
+    old, sys.stdout = sys.stdout, io.StringIO()
+    try:
+        read(sittings(1.0, 0.01))
+        said = sys.stdout.getvalue()
+    finally:
+        sys.stdout = old
+    assert said.startswith(f"2 engine cells, each interval at {1 - ALPHA / 2:.7f}"), said
+    assert "control within" in said
+    # The family's size sets the level: eight rounds over both sittings
+    # give a cell of four an interval and a cell of eight none.
+    held, _ = held_cells(sittings(1.0, 0.0, rounds=4))
+    cell = [r for _, r in held[("supdb", "read reads_per_s", 10000)]]
+    assert verdict(cell, 1 - ALPHA / 4)[1] is not None
+    assert verdict(cell, 1 - ALPHA / 8)[1] is None
+    # A read with no engine arm's cell has no family, and no verdict.
+    only = tempfile.mkdtemp()
+    for first in ("base", "head"):
+        d = os.path.join(only, first)
+        os.makedirs(d)
+        open(os.path.join(d, "sitting.txt"), "w").write(f"first {first}\nprocess ab --size 10000\n")
+        for r in range(1, 7):
+            for name in ("base", "head"):
+                open(os.path.join(d, f"{r}-{name}.out"), "w").write(tbl(1000, 500).replace("supdb", "lmdbx"))
+    assert quiet(read, [os.path.join(only, f) for f in ("base", "head")]) == EXIT_ERROR
+    assert quiet(widths, sittings(1.0, 0.01)) == 0
     # A read of one sitting, or of two in one order, is no verdict.
     assert quiet(read, sittings(1.0, 0.01)[:1]) == EXIT_ERROR
     assert quiet(read, sittings(1.0, 0.01, orders=("base", "base"))) == EXIT_ERROR
@@ -492,7 +630,13 @@ def main(argv):
     if argv[1:2] == ["--self-test"]:
         return self_test()
     if argv[1:2] == ["read"] and len(argv) >= 3:
-        return read(argv[2:])
+        rest = argv[2:]
+        est = "order"
+        if rest[:1] == ["--estimator"] and len(rest) > 2 and rest[1] in ESTIMATORS:
+            est, rest = rest[1], rest[2:]
+        return read(rest, est)
+    if argv[1:2] == ["widths"] and len(argv) >= 3:
+        return widths(argv[2:])
     if argv[1:2] == ["rows"] and len(argv) >= 4 and argv[2] in ("base", "head"):
         return rows(argv[2], argv[3:])
     if argv[1:2] == ["run"] and "--" in argv:

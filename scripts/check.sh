@@ -113,18 +113,18 @@
 #   pair     the suite at HEAD against the suite at the base scripts/base.sh
 #            decides, PAIR_BASE the explicit override: two builds of the
 #            bench alternated a process at a time, two sittings with the
-#            order flipped, each running rounds until every cell resolves or
-#            PAIR_MAX rounds, every cell read for a tenth
-#            (bench/scripts/pair-gate.sh, bench/scripts/alternate.py): exit 1
-#            for a cell slower by a tenth or more in both sittings, 3 for one
-#            the rounds could not resolve, printed with its interval and its
-#            count. Its red input first: a build that reports its engine
+#            order flipped, PAIR_ROUNDS rounds a sitting read once, the
+#            engine arms' cells one family (bench/scripts/pair-gate.sh,
+#            bench/scripts/alternate.py): exit 1 for a cell whose interval
+#            lies wholly on the worse side, every cell printed with its
+#            interval, its rounds and its half-width, and 2 for a sitting
+#            that did not run. Its red input first: a build that reports its engine
 #            arms a tenth slower (feature `liar`) fails, and the head
 #            against itself passes. What it pairs is PAIR_AB (`bench ab`'s
 #            options: arms, passes, --bound), PAIR_SIZES and PAIR_SETS
 #            (variables given to both builds). Not in the default set: it is
 #            a timing run and needs the machine to itself, and the series'
-#            own gate (`bench gate`) catches drift, not a tenth
+#            own gate (`bench gate`) catches drift
 #   fscrypt  a store under a key, on a filesystem that can encrypt: the
 #            ignored half of tests/dirkey.rs, each test named and required
 #            to have run. Not in the default set: it needs that filesystem,
@@ -394,7 +394,7 @@ for g in $groups; do
       sh bench/scripts/pair-gate.sh --red || exit 1
       base=$(SUPDB_BASE="${PAIR_BASE:-${SUPDB_BASE:-}}" sh scripts/base.sh) || exit 1
       echo "pair: the base is $base"
-      # Worse (1) and unresolved (3) are told apart, as did-not-run (2) is.
+      # Worse (1) and did-not-run (2) are told apart.
       sh bench/scripts/pair-gate.sh "$base" || exit $?
       ;;
     lists)
