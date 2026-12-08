@@ -47429,7 +47429,7 @@ impl Db {
             wal_trace: None,
             wal_opened: wal_opened
                 .into_iter()
-                .map(|(id, len)| (vault::real(&Db::wal_path(dir, id)), len))
+                .map(|(id, len)| (vault::real(Db::wal_path(dir, id)), len))
                 .collect(),
             run_fault_open: 0,
             wal_dir_unsynced: replayed_dir_owed,

@@ -252,7 +252,7 @@ tests/data/couplings.txt	src/db.rs cipher code	26	31	Db::cipher_mark names the m
 tests/data/couplings.txt	src/db.rs crypt code	14	16	Db::open checks the caller's mark (StoreCipher::expect) against the history it walked, beside the cipher it names already
 tests/data/couplings.txt	src/db.rs pager code	40	41	Wal::replay_view reads a sealed log into pager::PlainBuf, a buffer kept out of a core file and freed whole, in place of a Vec
 tests/data/couplings.txt	src/db.rs vault (field or module word) code	8	9	Db::cipher_mark reads the store's id from its vault
-tests/data/couplings.txt	src/db.rs vault/pager method code	26	27	the same call, Vault::store_id
+tests/data/couplings.txt	src/db.rs vault/pager method code	27	28	the same call, Vault::store_id
 tests/data/couplings.txt	src/db.rs vault::CipherMark code	0	2	Db::cipher_mark makes the mark of the store's id and the sequence below which every commit was durable
 tests/data/couplings.txt	src/db.rs vault::Link code	0	11	a log under a cipher bound to its history: each log file's header holds the tag of the record sealed before it, carried through the log's begin, create, recycle and replay, its slot's link read at the open, and the live file begun again after the history the walk ends at
 tests/data/couplings.txt	src/db.rs vault::LogCipher code	3	4	wal_sealed_len reads a log header's length by the form its cipher was opened from
