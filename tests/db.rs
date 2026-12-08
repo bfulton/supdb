@@ -7462,7 +7462,11 @@ fn a_conversion_under_never_hashes_no_piece_its_first_build_did() {
         (1, 0),
         "premise: the conversion made: {c:?}"
     );
-    assert_eq!(db.pieces_hashed(), built, "the conversion hashed pieces again");
+    assert_eq!(
+        db.pieces_hashed(),
+        built,
+        "the conversion hashed pieces again"
+    );
     drop(db);
     let _ = std::fs::remove_dir_all(&d);
 }
