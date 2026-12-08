@@ -62,6 +62,7 @@ fn cold_reads_whose_churn_did_not_take_are_refused() {
         value: plan.value_size as u64,
         batch: plan.batch as u64,
         key: 16,
+        prefix: 0,
     };
     let mut e = engines::open("lmdb-nosync", &root, &sizing).unwrap();
     let km = plan.keymap(size);

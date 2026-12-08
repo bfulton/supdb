@@ -186,10 +186,22 @@ pub fn run(
     reads: u64,
     plan: &crate::run::Plan,
     shape: &Shape,
+    own_form: bool,
 ) -> Result<Multi, String> {
     let (batch, plan_keys, compress) = (plan.batch, plan.keys, plan.compress);
     let native = e.appends();
     let can_scan = e.features().ordered_scan;
+    // A comparator's own form for keys of several values, where the
+    // suite chose it for the arm (`own_form`, `engines::multimap_form`):
+    // LMDB's duplicates, RocksDB's prefix seek.
+    let own = !native && own_form && e.multimap(shape.longest())?;
+    let rounds = !native && (!own || e.multimap_rounds());
+    if !native && !own && !can_scan {
+        return Err(format!(
+            "{arm}: an engine of one value a key with no ordered scan and no form of its own \
+             cannot read a key's several values"
+        ));
+    }
     let keys = shape.keys_for(size);
     let km = KeyMap::new(shape.keys.unwrap_or(plan_keys), keys);
     let payload = Payload::new(shape.longest(), compress, shape.salt);
@@ -205,7 +217,7 @@ pub fn run(
             if shape.count(k) <= r {
                 continue;
             }
-            let n = key_of(&km, k, (!native).then_some(r), &mut kb);
+            let n = key_of(&km, k, rounds.then_some(r), &mut kb);
             buf.push(&kb[..n], &payload.get(&mut vrng)[..shape.size(k, r)]);
             values += 1;
             if buf.len() == batch {
@@ -228,16 +240,12 @@ pub fn run(
         let bytes = if native {
             let n = key_of(&km, k, None, &mut kb);
             e.get(&kb[..n])?
-        } else if can_scan {
+        } else if own {
+            let n = key_of(&km, k, None, &mut kb);
+            e.read_all(&kb[..n])?
+        } else {
             let n = key_of(&km, k, Some(0), &mut kb);
             e.range(&kb[..n], shape.count(k) as usize)?
-        } else {
-            let mut b = 0;
-            for r in 0..shape.count(k) {
-                let n = key_of(&km, k, Some(r), &mut kb);
-                b += e.get(&kb[..n])?;
-            }
-            b
         };
         h.record(t0.elapsed().as_nanos() as u64);
         got += bytes as u64;
@@ -287,7 +295,7 @@ mod tests {
             let mut e =
                 crate::engines::Lmdb::create_bytes(&root, map.next_multiple_of(4096) as usize)
                     .unwrap();
-            let got = run(&mut e, "lmdb", size, 300, &p, &HELDOUT);
+            let got = run(&mut e, "lmdb", size, 300, &p, &HELDOUT, false);
             assert_eq!(got.is_ok(), fits, "a map of {map} bytes: {got:?}");
         }
         // At the scale a row runs, the held-out map's bytes a value are
@@ -322,16 +330,29 @@ mod tests {
         };
         for &arm in arms {
             for shape in [multi(100), HELDOUT] {
-                let dir = root.join(arm);
-                let _ = std::fs::remove_dir_all(&dir);
-                std::fs::create_dir_all(&dir).unwrap();
-                let mut e =
-                    crate::engines::open(arm, &dir, &crate::engines::Sizing::map(1)).unwrap();
-                assert_eq!(e.appends(), arm == "supdb", "{arm}");
-                let got = run(e.as_mut(), arm, 4_000, 300, &plan(), &shape)
-                    .unwrap_or_else(|e| panic!("{arm}: {e}"));
-                assert!(got.appends_s > 0.0 && got.reads_s > 0.0 && got.read_p99_us > 0.0);
-                drop(e);
+                // Each comparator in its own form for these keys and in the
+                // composite one.
+                for own in [false, arm != "supdb"] {
+                    let dir = root.join(arm);
+                    let _ = std::fs::remove_dir_all(&dir);
+                    std::fs::create_dir_all(&dir).unwrap();
+                    let sizing = crate::engines::Sizing {
+                        prefix: if own { 16 } else { 0 },
+                        ..crate::engines::Sizing::map(1)
+                    };
+                    let mut e = crate::engines::open(arm, &dir, &sizing).unwrap();
+                    assert_eq!(e.appends(), arm == "supdb", "{arm}");
+                    let got = run(e.as_mut(), arm, 4_000, 300, &plan(), &shape, own)
+                        .unwrap_or_else(|e| panic!("{arm} own {own}: {e}"));
+                    assert!(got.appends_s > 0.0 && got.reads_s > 0.0 && got.read_p99_us > 0.0);
+                    // The form taken: LMDB's duplicates hold the hundred
+                    // bytes and not the held-out values' 4 KiB.
+                    if own {
+                        let took = e.multimap(shape.longest()).unwrap();
+                        assert_eq!(took, arm != "lmdb" || shape == multi(100), "{arm}");
+                    }
+                    drop(e);
+                }
             }
         }
         let _ = std::fs::remove_dir_all(&root);
@@ -381,7 +402,7 @@ mod tests {
         }
         let mut e =
             OneValue(crate::engines::open("lmdb", &root, &crate::engines::Sizing::map(1)).unwrap());
-        let why = run(&mut e, "one-value", 800, 50, &plan(), &multi(100)).unwrap_err();
+        let why = run(&mut e, "one-value", 800, 50, &plan(), &multi(100), false).unwrap_err();
         assert!(
             why.contains("handed back 5000 bytes where the keys were given 40000"),
             "{why}"

@@ -4546,17 +4546,31 @@ fn one_pass(
         // Its keys are the workload's, with the four bytes of a value's
         // round under an engine of one value a key.
         let key = shape.keys.unwrap_or(plan.keys).key_len() as u64 + 4;
+        let prefix = if engines::multimap_form(arm) {
+            key - 4
+        } else {
+            0
+        };
         let mut e = engines::open(
             arm,
             dir,
             &engines::Sizing {
                 key,
+                prefix,
                 ..pass_sizing(plan, size, map_gb, shape.mean_size())
             },
         )?;
         let c0 = counting.begin();
         let reads = plan.divided(shape.keys_for(size));
-        let got = multi::run(e.as_mut(), arm, size, reads, plan, &shape)?;
+        let got = multi::run(
+            e.as_mut(),
+            arm,
+            size,
+            reads,
+            plan,
+            &shape,
+            engines::multimap_form(arm),
+        )?;
         counting.end(c0, workload, "", None, reads);
         *slot = Some(got);
         drop(e);
@@ -5014,6 +5028,7 @@ fn pass_sizing(plan: &Plan, size: u64, map_gb: usize, value: u64) -> engines::Si
         value,
         batch: plan.batch as u64,
         key: plan.keys.key_len() as u64,
+        prefix: 0,
     }
 }
 

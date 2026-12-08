@@ -95,6 +95,7 @@ fn main() {
                 value: value as u64,
                 batch: 1000,
                 key: 16,
+                prefix: 0,
             };
             let mut e = engines::open(arm, &d, &sizing).unwrap();
             let what = if shuffled { "load-shuffled" } else { "load" };

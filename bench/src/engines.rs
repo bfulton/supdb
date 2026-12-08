@@ -427,6 +427,31 @@ pub trait Engine {
         Ok(())
     }
 
+    /// Turn a fresh store to the engine's own form for keys of several
+    /// values, where it has one, before anything is written: LMDB's
+    /// `MDB_DUPSORT`, a key's values its sorted duplicates, and RocksDB's
+    /// prefix seek, which the store was opened for (`Sizing::prefix`). True
+    /// where the store is in that form now and `read_all` reads it;
+    /// `multimap_rounds` says whether its keys still carry the round.
+    /// False too where the form cannot hold a value of `longest` bytes.
+    fn multimap(&mut self, _longest: usize) -> Res<bool> {
+        Ok(false)
+    }
+
+    /// Whether a store in its multimap form (`multimap`) is given each
+    /// value under its key and round, as RocksDB's prefix seek is, rather
+    /// than under its key alone, as LMDB's duplicates are.
+    fn multimap_rounds(&self) -> bool {
+        false
+    }
+
+    /// Every value of a key of several values in a store in its multimap
+    /// form (`multimap`), their bytes summed as `get`'s are: under `key`
+    /// alone, or every key of which `key` is the prefix.
+    fn read_all(&mut self, _key: &[u8]) -> Res<usize> {
+        Err("no multimap form".to_string())
+    }
+
     /// Whether `write_batch` appends a value to its key rather than
     /// replacing what the key holds, so a key read back hands back every
     /// value it was given: supdb's, the store of several values a key
@@ -7164,6 +7189,24 @@ pub struct Rocks {
     /// differs from in the Env alone.
     enc: bool,
     read: rocksdb::ReadOptions,
+    /// The bytes of the fixed prefix the store was opened to seek by
+    /// (`Sizing::prefix`), zero for none.
+    prefix: usize,
+}
+
+/// Whether `arm`'s keys of several values are kept in its engine's own form
+/// for them (`Engine::multimap`) rather than under composite keys read by
+/// an ordered scan. PROBE: `SUPDB_MULTI_FORM=own` or `composite` sets it
+/// for every arm, for the pairing that decides it.
+pub fn multimap_form(arm: &str) -> bool {
+    match std::env::var("SUPDB_MULTI_FORM").as_deref() {
+        Ok("own") => true,
+        Ok("composite") => false,
+        _ => {
+            let _ = arm;
+            false
+        }
+    }
 }
 
 /// The commits a RocksDB write buffer holds at least: the count at which
@@ -7369,12 +7412,24 @@ impl Rocks {
         } else {
             rocksdb::DBCompressionType::None
         });
+        // A store of keys of several values in RocksDB's own form for them
+        // (`Sizing::prefix`), as its "Prefix Seek" page configures one: a
+        // fixed prefix extractor, the key before its round
+        // (`NewFixedPrefixTransform(prefix_len)`); the tables' Bloom
+        // filters of prefixes alone (`whole_key_filtering = false`, "If you
+        // also need Get() to use whole key filters, leave it to true", and
+        // the store's reads are by prefix); and a prefix Bloom filter over
+        // the memtable (`memtable_prefix_bloom_size_ratio = 0.1`).
+        let prefix = if tuned { sizing().prefix as usize } else { 0 };
         if tuned {
             let mut bbo = rocksdb::BlockBasedOptions::default();
             let bound = sizing().bound.unwrap_or(0);
             let cache = rocksdb::Cache::new_lru_cache(rocks_block_cache(bound) as usize);
             bbo.set_block_cache(&cache);
             bbo.set_bloom_filter(10.0, false);
+            if prefix > 0 {
+                bbo.set_whole_key_filtering(false);
+            }
             bbo.set_cache_index_and_filter_blocks(true);
             // "Setup Options and Basic Tuning", Other General Options:
             // `table_options.pin_l0_filter_and_index_blocks_in_cache = true;`.
@@ -7409,9 +7464,14 @@ impl Rocks {
                 o.set_ratelimiter(rate, 10_000, 10);
             }
         }
+        if prefix > 0 {
+            o.set_prefix_extractor(rocksdb::SliceTransform::create_fixed_prefix(prefix));
+            o.set_memtable_prefix_bloom_ratio(0.1);
+        }
         let db = rocksdb::DB::open(&o, path).map_err(|e| e.to_string())?;
         let read = rocks_read();
         Ok(Rocks {
+            prefix,
             db: std::sync::Arc::new(db),
             path: path.to_path_buf(),
             sync,
@@ -7554,6 +7614,28 @@ impl Engine for Rocks {
     }
     fn range(&mut self, from: &[u8], n: usize) -> Res<usize> {
         rocks_range(&self.db, from, n)
+    }
+    fn multimap(&mut self, _longest: usize) -> Res<bool> {
+        Ok(self.prefix > 0)
+    }
+    fn multimap_rounds(&self) -> bool {
+        true
+    }
+    fn read_all(&mut self, key: &[u8]) -> Res<usize> {
+        // RocksDB's Prefix Seek: an iterator bounded to the seek key's
+        // prefix (`prefix_same_as_start`), its seek answered through the
+        // prefix Bloom filters of the memtable and the tables.
+        let mut read = rocks_read();
+        read.set_prefix_same_as_start(true);
+        let mut it = self.db.raw_iterator_opt(read);
+        it.seek(key);
+        let mut bytes = 0usize;
+        while it.valid() {
+            bytes += it.value().map(consume).unwrap_or(0);
+            it.next();
+        }
+        it.status().map_err(|e| e.to_string())?;
+        Ok(bytes)
     }
     fn thread_reader(&self) -> Res<ReaderOpener> {
         // The handle is shared; what a thread gets of its own is read
@@ -8066,6 +8148,44 @@ impl Engine for Lmdb {
         let r = self.snapshot()?;
         lmdb_get(db, r, key)
     }
+    fn multimap(&mut self, longest: usize) -> Res<bool> {
+        // A duplicate is held as a key is, so no longer than LMDB's key
+        // size (511 bytes as built): a store of longer values keeps them
+        // under composite keys.
+        if longest > self.env.max_key_size() {
+            return Ok(false);
+        }
+        // A database of its own in the environment, its keys' values
+        // sorted duplicates, and every write and read of the arm goes to it
+        // from here: the store is fresh, so nothing stands in the other.
+        self.txn = None;
+        let mut w = self.env.write_txn().map_err(|e| e.to_string())?;
+        let dup: LmdbDb = self
+            .env
+            .database_options()
+            .types::<heed::types::Bytes, heed::types::Bytes>()
+            .name("multi")
+            .flags(heed::DatabaseFlags::DUP_SORT)
+            .create(&mut w)
+            .map_err(|e| e.to_string())?;
+        w.commit().map_err(|e| e.to_string())?;
+        self.db = dup;
+        Ok(true)
+    }
+    fn read_all(&mut self, key: &[u8]) -> Res<usize> {
+        // `MDB_SET` and `MDB_NEXT_DUP` (heed's `get_duplicates`), each
+        // value lent from the mapping and copied out as `get`'s is.
+        let db = self.db;
+        let r = self.snapshot()?;
+        let mut bytes = 0usize;
+        if let Some(dups) = db.get_duplicates(r, key).map_err(|e| e.to_string())? {
+            for row in dups {
+                let (_, v) = row.map_err(|e| e.to_string())?;
+                bytes += consume(v);
+            }
+        }
+        Ok(bytes)
+    }
     fn range(&mut self, from: &[u8], n: usize) -> Res<usize> {
         let db = self.db;
         let r = self.snapshot()?;
@@ -8132,6 +8252,11 @@ pub struct Sizing {
     pub batch: u64,
     /// The bytes of a key the pass writes (zero: the suite's sixteen).
     pub key: u64,
+    /// The prefix a store of keys of several values is to seek by, the key
+    /// before its round (zero: none), where the engine's own multimap form
+    /// is chosen for it (`multimap_form`): RocksDB opens with a fixed
+    /// prefix extractor of that length and prefix Bloom filters.
+    pub prefix: u64,
 }
 
 impl Sizing {

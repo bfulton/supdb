@@ -215,6 +215,7 @@ fn by_turns(arms: &[String], size: u64, dist: KeyDist, rounds: usize) {
         value: payload.value_size() as u64,
         batch: 1000,
         key: 16,
+        prefix: 0,
     };
     let mut es: Vec<Box<dyn Engine>> = Vec::new();
     for (i, arm) in arms.iter().enumerate() {
@@ -445,6 +446,7 @@ fn main() {
             value: payload.value_size() as u64,
             batch: 1000,
             key: 16,
+            prefix: 0,
         };
         // `proto` is the probe's own table (`supdb_bench::proto`), driven as
         // the suite's arms are.
