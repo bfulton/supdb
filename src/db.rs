@@ -8829,6 +8829,30 @@ struct SegLazy {
     /// Set where its return to the plain mapping failed: kept, never
     /// retried, the segment read through its checks for the open's life.
     no_return: std::sync::atomic::AtomicBool,
+    /// Whether nothing holds the key section to its checksum row: an open
+    /// under `KeyCheck::Never` of a file this process did not write, or a
+    /// promotion of one. What a form build that copies the section's
+    /// records verifies first (`Seg::build_verify`). Kept here, where a
+    /// segment that needs none of it pays nothing to drop it.
+    unverified: bool,
+    /// The piece checks a form build of an `unverified` segment verifies
+    /// through, made at its first build and kept for the segment's life,
+    /// so that a build again -- a retry, a rebuild -- hashes no piece twice
+    /// and meets a failed piece as failed.
+    build_checks: std::sync::OnceLock<std::sync::Arc<crate::flatindex::PieceChecks>>,
+}
+
+impl SegLazy {
+    /// What a segment nothing checks keeps (`SegLazy::unverified`).
+    fn unverified() -> SegLazy {
+        SegLazy {
+            keys: None,
+            facts_walked: false,
+            no_return: Default::default(),
+            unverified: true,
+            build_checks: Default::default(),
+        }
+    }
 }
 
 struct Seg {
@@ -8899,19 +8923,10 @@ struct Seg {
     /// Whether `open` rebuilt the index, for `Db::ord_rebuilt`.
     ord_rebuilt: bool,
     /// What an open that left the segment's checks to its reads keeps of
-    /// them (`KeyCheck::AtFirstRead`); none where the open checked it, or
-    /// nothing does.
+    /// them (`KeyCheck::AtFirstRead`), and what a segment nothing checks
+    /// keeps for its form builds (`KeyCheck::Never`, `SegLazy::unverified`);
+    /// none where the open checked it.
     lazy: Option<Box<SegLazy>>,
-    /// Whether nothing holds the key section to its checksum row: an open
-    /// under `KeyCheck::Never` of a file this process did not write, or a
-    /// promotion of one. What a form build that copies the section's
-    /// records verifies first (`Seg::build_verify`).
-    unverified: bool,
-    /// The piece checks a form build of an `unverified` segment verifies
-    /// through, made at its first build and kept for the segment's life,
-    /// so that a build again -- a retry, a rebuild -- hashes no piece twice
-    /// and meets a failed piece as failed.
-    build_checks: std::sync::OnceLock<std::sync::Arc<crate::flatindex::PieceChecks>>,
     /// Whether any extent here carries the tombstone flag. A read consults
     /// it before paying the newest-first pass that tombstones require.
     ///
@@ -14363,7 +14378,9 @@ impl Seg {
                     k == KeyCheck::AtOpen,
                     None,
                 )?;
-                seg.unverified = k == KeyCheck::Never;
+                if k == KeyCheck::Never {
+                    seg.lazy = Some(Box::new(SegLazy::unverified()));
+                }
                 Ok(seg)
             }
         }
@@ -14383,18 +14400,20 @@ impl Seg {
         match self.lazy.as_ref().and_then(|l| l.keys.as_ref()) {
             Some(checks) if !checks.all() => zfile::KeyVerify::Through(checks.clone()),
             Some(_) => zfile::KeyVerify::No,
-            None if self.unverified => {
-                let checks = self.build_checks.get_or_init(|| {
-                    let c = self.blob.for_zfile().key_piece_checks().unwrap_or_else(|| {
-                        // No checksum row: no piece to verify.
-                        crate::flatindex::PieceChecks::new(0, 0, 0)
+            None => match self.lazy.as_deref() {
+                Some(l) if l.unverified => {
+                    let checks = l.build_checks.get_or_init(|| {
+                        let c = self.blob.for_zfile().key_piece_checks().unwrap_or_else(|| {
+                            // No checksum row: no piece to verify.
+                            crate::flatindex::PieceChecks::new(0, 0, 0)
+                        });
+                        c.keep_for(store.clone(), &self.name);
+                        std::sync::Arc::new(c)
                     });
-                    c.keep_for(store.clone(), &self.name);
-                    std::sync::Arc::new(c)
-                });
-                zfile::KeyVerify::Through(checks.clone())
-            }
-            None => zfile::KeyVerify::No,
+                    zfile::KeyVerify::Through(checks.clone())
+                }
+                _ => zfile::KeyVerify::No,
+            },
         }
     }
 
@@ -14545,8 +14564,6 @@ impl Seg {
                 ord,
                 ord_rebuilt,
                 lazy: None,
-                unverified: false,
-                build_checks: std::sync::OnceLock::new(),
                 tombs,
                 bare,
                 data,
@@ -14599,8 +14616,6 @@ impl Seg {
                 ord,
                 ord_rebuilt,
                 lazy: None,
-                unverified: false,
-                build_checks: std::sync::OnceLock::new(),
                 tombs: false,
                 bare: false,
                 data,
@@ -14646,8 +14661,6 @@ impl Seg {
             ord,
             ord_rebuilt,
             lazy: None,
-            unverified: false,
-            build_checks: std::sync::OnceLock::new(),
             tombs,
             bare,
             data,
@@ -14826,6 +14839,8 @@ impl Seg {
                 keys: None,
                 facts_walked: walked,
                 no_return: Default::default(),
+                unverified: false,
+                build_checks: Default::default(),
             }));
             Ok(seg)
         };
@@ -14895,6 +14910,8 @@ impl Seg {
             keys: checks,
             facts_walked: false,
             no_return: Default::default(),
+            unverified: false,
+            build_checks: Default::default(),
         }));
         Ok(seg)
     }
@@ -63574,9 +63591,15 @@ impl Maint {
             // file verified is not unverified by one: the plain open above
             // is `Never`'s for a segment whose checks were done or that
             // nothing checks, so the old segment says which.
-            seg.unverified = segs[si].unverified;
-            if let Some(c) = segs[si].build_checks.get() {
-                let _ = seg.build_checks.set(c.clone());
+            match segs[si].lazy.as_deref() {
+                Some(old) if old.unverified => {
+                    if let (Some(c), Some(new)) = (old.build_checks.get(), seg.lazy.as_deref()) {
+                        let _ = new.build_checks.set(c.clone());
+                    }
+                }
+                // Verified, or checked as read and opened so above.
+                _ if seg.lazy.as_deref().is_some_and(|l| l.unverified) => seg.lazy = None,
+                _ => {}
             }
             segs[si] = std::sync::Arc::new(seg);
             old_names.push(old);
