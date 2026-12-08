@@ -3982,13 +3982,6 @@ impl crate::bytes::LendCheck for KeyPieces {
     }
 }
 
-/// Failures of key-section pieces found at a read's first touch, in this
-/// process: zero while none has been, which is all a read's end asks.
-#[cfg(not(target_family = "wasm"))]
-pub fn key_damage_seen() -> u64 {
-    flatindex::KEY_DAMAGE_SEEN.load(AtomicOrdering::Relaxed)
-}
-
 #[cfg(not(target_family = "wasm"))]
 impl Blob<crate::bytes::MmapBytes> {
     /// A segment's reader whose key section is verified a piece at the
@@ -4015,7 +4008,7 @@ impl Blob<crate::bytes::MmapBytes> {
                 ..opts
             },
         )?;
-        let checks = blob.check_as_read(opts)?;
+        let checks = blob.check_as_read(opts, None)?;
         Ok((blob, checks))
     }
 
@@ -4073,10 +4066,14 @@ impl Blob<crate::bytes::MmapBytes> {
     /// (`Bytes::authenticated`) and a reader not asked to verify are left
     /// as they are, with no checks; a source that cannot be made the
     /// checked one has every piece verified here, as `open_with` would.
+    /// `carried` is the checks another reader of the same file made, a
+    /// promotion's old name's: taken where they are of this section, so
+    /// that what it verified and what failed under them stands.
     #[doc(hidden)]
     pub fn check_as_read(
         &mut self,
         opts: BlobOptions,
+        carried: Option<std::sync::Arc<flatindex::PieceChecks>>,
     ) -> Result<Option<std::sync::Arc<flatindex::PieceChecks>>> {
         let (off, len, idx) = match &self.index {
             Index::Flat { key, idx } if idx.crc_off != 0 && opts.verify_index => {
@@ -4087,11 +4084,14 @@ impl Blob<crate::bytes::MmapBytes> {
         if self.src.authenticated() {
             return Ok(None);
         }
-        let checks = std::sync::Arc::new(flatindex::PieceChecks::new(
-            idx.crc_off,
-            idx.piece_shift,
-            off,
-        ));
+        let checks = match carried {
+            Some(c) if c.is_of(idx.crc_off, idx.piece_shift, off) => c,
+            _ => std::sync::Arc::new(flatindex::PieceChecks::new(
+                idx.crc_off,
+                idx.piece_shift,
+                off,
+            )),
+        };
         let mismatch = |checks: &flatindex::PieceChecks| {
             let p = checks.failed().unwrap_or(0);
             corrupt(&format!("key index checksum mismatch in piece {p}"))

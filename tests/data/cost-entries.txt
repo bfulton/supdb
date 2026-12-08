@@ -450,6 +450,7 @@ Db::segments_checked_as_read	-	a test seam that counts the segments whose open l
 Blob::verify_key_pieces	-	the segment work's verify ahead of the reads under KeyCheck::AtFirstRead, a batch at a time off every read's path, at no key, entry, block or step of an operation
 Db::key_check_counts	-	a test seam that counts the segments returned to the plain mapping and the pieces verified ahead of the reads, at no key, entry, block or step of an operation
 Db::key_piece_asks	-	a test seam that counts the kernel asks a read made ahead of its first touch of pieces not yet verified, at no key, entry, block or step of an operation
+Db::pieces_hashed	-	a test seam that counts the pieces of key sections the store's checks hashed, at no key, entry, block or step of an operation
 Db::in_order_walks	-	a test seam that counts the walks of a key section in order outside the reads, at no key, entry, block or step of an operation
 Db::key_checks_routed	-	a test seam that says whether the store's handles still end their reads through the pieces' checks, at no key, entry, block or step of an operation
 Reader::reads_end_through_checks	-	a test seam that says whether a handle still ends its reads through the pieces' checks, at no key, entry, block or step of an operation

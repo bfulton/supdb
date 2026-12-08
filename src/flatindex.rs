@@ -903,8 +903,42 @@ impl<'a> Sect<'a> for &'a [u8] {
     }
 }
 
-/// Failures of pieces read lazily, in this process (`blob::key_damage_seen`).
-pub static KEY_DAMAGE_SEEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// What a store keeps of its segments' piece checks (`PieceChecks`) for
+/// itself, every check of the store carrying it from its open
+/// (`PieceChecks::keep_for`): the first piece of a key section that failed
+/// its word, kept by whoever met it and read at a read's end by one load
+/// (`StoreChecks::damage`), so that the failure stands for the store
+/// whatever becomes of the segment's reader -- a promotion that opens the
+/// file again, a merge that drops it -- until the store is opened again;
+/// and the pieces hashed, which a piece checked once in a store's life is
+/// hashed once (`StoreChecks::hashed`).
+#[derive(Default)]
+pub struct StoreChecks {
+    first: std::sync::OnceLock<String>,
+    hashed: std::sync::atomic::AtomicU64,
+}
+
+impl StoreChecks {
+    /// The first failure: the segment's name and the piece's number in the
+    /// checksum's words.
+    #[inline(always)]
+    pub fn damage(&self) -> Option<&str> {
+        self.first.get().map(String::as_str)
+    }
+
+    /// The pieces hashed through the store's checks, that held their word.
+    pub fn hashed(&self) -> u64 {
+        self.hashed.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn record(&self, seg: &str, piece: usize) {
+        let _ = self.first.set(format!(
+            "segment {seg}: key index checksum mismatch in piece {piece}"
+        ));
+    }
+}
 
 /// The pieces of a section that its source verifies as a read first
 /// touches them, where the open verified none
@@ -924,6 +958,12 @@ pub struct PieceChecks {
     bits: Box<[std::sync::atomic::AtomicU64]>,
     /// The first piece that failed, plus one; zero while none has.
     failed: std::sync::atomic::AtomicU64,
+    /// A bit a piece that failed, so that a touch of it after is refused
+    /// by a load and not hashed again.
+    bad: Box<[std::sync::atomic::AtomicU64]>,
+    /// Where a failure is kept for the store, with the segment's name
+    /// (`StoreChecks`), set by the store as it opens the segment.
+    damage: std::sync::OnceLock<(std::sync::Arc<StoreChecks>, String)>,
     /// Whether every piece is verified: set by whoever verified the last
     /// one: nothing of the section is left to a read's first touch.
     all: std::sync::atomic::AtomicBool,
@@ -948,10 +988,30 @@ impl PieceChecks {
                 .map(|_| std::sync::atomic::AtomicU64::new(0))
                 .collect(),
             failed: std::sync::atomic::AtomicU64::new(0),
+            bad: (0..n.div_ceil(64))
+                .map(|_| std::sync::atomic::AtomicU64::new(0))
+                .collect(),
+            damage: std::sync::OnceLock::new(),
             all: std::sync::atomic::AtomicBool::new(n == 0),
             done: std::sync::atomic::AtomicU64::new(0),
             asks: std::sync::atomic::AtomicU64::new(0),
         }
+    }
+
+    /// Where a failure of a piece of these checks is kept for the store,
+    /// under the segment's name (`StoreChecks`): set once, as the store opens
+    /// the segment, before any read can touch a piece.
+    pub fn keep_for(&self, damage: std::sync::Arc<StoreChecks>, seg: &str) {
+        let _ = self.damage.set((damage, seg.to_string()));
+    }
+
+    /// Whether these checks are of a section of the shape given
+    /// (`PieceChecks::new`): a reader of the same file under another name,
+    /// a promotion's, takes the checks its old name's reader made.
+    pub fn is_of(&self, crc_off: usize, shift: u32, base: u64) -> bool {
+        self.crc_off == crc_off
+            && self.shift == shift
+            && self.lead == (base % (1u64 << shift)) as usize
     }
 
     /// The kernel asks made ahead of a read's first touch of pieces not yet
@@ -1053,6 +1113,9 @@ impl PieceChecks {
     #[inline(never)]
     fn verify(&self, whole: &[u8], p: usize) -> bool {
         use std::sync::atomic::Ordering;
+        if self.bad[p / 64].load(Ordering::Acquire) & (1u64 << (p % 64)) != 0 {
+            return false;
+        }
         let piece = 1usize << self.shift;
         let start = (p * piece).saturating_sub(self.lead);
         let end = ((p + 1) * piece - self.lead).min(self.crc_off);
@@ -1062,11 +1125,17 @@ impl PieceChecks {
                 .zip(whole.get(self.crc_off..))
                 .is_some_and(|(bytes, row)| piece_crc(row, p) == Some(crate::block::crc32(bytes)));
         if !ok {
-            KEY_DAMAGE_SEEN.fetch_add(1, Ordering::Relaxed);
+            self.bad[p / 64].fetch_or(1u64 << (p % 64), Ordering::AcqRel);
             let _ =
                 self.failed
                     .compare_exchange(0, p as u64 + 1, Ordering::AcqRel, Ordering::Acquire);
+            if let Some((damage, seg)) = self.damage.get() {
+                damage.record(seg, p);
+            }
             return false;
+        }
+        if let Some((store, _)) = self.damage.get() {
+            store.hashed.fetch_add(1, Ordering::Relaxed);
         }
         let prev = self.bits[p / 64].fetch_or(1u64 << (p % 64), Ordering::AcqRel);
         if prev & (1u64 << (p % 64)) == 0

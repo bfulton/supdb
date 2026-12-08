@@ -7046,7 +7046,11 @@ fn damage_met_before_the_return_keeps_the_segment_checked_and_its_reads_refused(
     };
     refused(&h, b"key-01501");
     refused(&h, b"key-00011");
-    db.settle().unwrap();
+    // The settle's `Ok` is every piece verified: it answers the damage.
+    let e = db
+        .settle()
+        .expect_err("a settle over a failed piece answers it");
+    assert!(e.to_string().contains("key index checksum mismatch"), "{e}");
     let [returned, _, _] = db.key_check_counts();
     assert_eq!(
         db.segments_checked_as_read(),
@@ -7069,15 +7073,176 @@ fn damage_met_before_the_return_keeps_the_segment_checked_and_its_reads_refused(
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// A store whose one segment is a level-0 piece, written under
+/// `AtFirstRead` and dropped unclosed after its seal (a close flushes, and
+/// a flush would promote it): the next flush of a store reopened over it
+/// promotes the piece, the same file opened again under its new name. With
+/// `damage`, a byte of a key in a piece of keys between its first and its
+/// last changed on the device.
+fn lone_piece_store(name: &str, damage: bool) -> (std::path::PathBuf, Options) {
+    let d = dir(name);
+    let o = Options {
+        key_check: supdb::KeyCheck::AtFirstRead,
+        zpages: supdb::ZPages::Off,
+        ..common::options()
+    };
+    let mut db = Db::create(&d, o.clone()).unwrap();
+    for k in 0..3000u32 {
+        db.append(
+            format!("key-{k:05}").as_bytes(),
+            format!("value-{k:05}").as_bytes(),
+        );
+        if k % 500 == 499 {
+            db.commit().unwrap();
+        }
+    }
+    db.commit().unwrap();
+    db.seal().unwrap();
+    db.settle().unwrap();
+    assert_eq!(db.levels(), (0, 1), "premise: a seal leaves a piece");
+    drop(db);
+    if damage {
+        let mut damaged = 0;
+        for n in common::store_names(&d) {
+            if n.starts_with("wal") || n.starts_with("manifest") || n == "LOCK" {
+                continue;
+            }
+            let path = d.join(&n);
+            if !path.is_file() {
+                continue;
+            }
+            let bytes = std::fs::read(&path).unwrap();
+            let Some(value) = bytes.windows(11).position(|w| w == b"value-01501") else {
+                continue;
+            };
+            let near = &bytes[value.saturating_sub(64)..value];
+            if let Some(at) = near
+                .windows(9)
+                .rposition(|w| w == b"key-01501")
+                .map(|i| value.saturating_sub(64) + i)
+            {
+                use std::io::{Seek, Write};
+                let mut f = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+                f.seek(std::io::SeekFrom::Start(at as u64 + 4)).unwrap();
+                f.write_all(b"1").unwrap();
+                damaged += 1;
+            }
+        }
+        assert_eq!(damaged, 1, "the piece's key found and changed");
+    }
+    (d, o)
+}
+
+/// A failed piece is the store's to answer, whatever becomes of the
+/// segment's reader: a level-0 piece whose damaged piece a read met is
+/// promoted by a flush -- the same file opened again under its new name --
+/// and every read of the store answers the damage after it as before, a
+/// sound key's and a handle's claimed after it included, until the store is
+/// opened again.
+#[test]
+fn damage_met_before_a_promotion_is_answered_after_it() {
+    let (d, o) = lone_piece_store("first-read-promoted-damage", true);
+    let mut db = Db::open(
+        &d,
+        Options {
+            publish_in_background: false,
+            ..o
+        },
+    )
+    .unwrap();
+    let refused = |r: &Reader, k: &[u8], what: &str| {
+        let e = r.read_all(k, vf(&mut |_| {})).expect_err(what);
+        assert!(
+            e.to_string().contains("key index checksum mismatch"),
+            "{what}: {e}"
+        );
+    };
+    refused(&db, b"key-01501", "the damaged key");
+    refused(&db, b"key-00011", "a sound key after it");
+    assert_eq!(db.levels(), (0, 1), "premise: a piece");
+    let _ = db.flush();
+    assert_eq!(db.levels(), (1, 0), "premise: the flush promoted the piece");
+    assert!(
+        common::seg_names(&d).iter().all(|n| n.starts_with("par-")),
+        "premise: promoted by a link, not merged: {:?}",
+        common::seg_names(&d)
+    );
+    refused(&db, b"key-00011", "a sound key after the promotion");
+    let h = db.reader().unwrap();
+    refused(&h, b"key-00011", "a handle claimed after the promotion");
+    drop(h);
+    let _ = db.close();
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// A promotion opens the same file again under its new name with the checks
+/// its old name's reader made, so a piece verified under the old name is not
+/// hashed again under the new one: a store whose piece is read, promoted and
+/// settled hashes each piece once (`Db::pieces_hashed`), as many as a store
+/// opened over the promoted file and settled hashes.
+#[test]
+fn a_promotion_keeps_the_pieces_its_segment_verified() {
+    let (d, o) = lone_piece_store("first-read-promoted-verified", false);
+    let writer = Options {
+        publish_in_background: false,
+        ..o
+    };
+    let mut db = Db::open(&d, writer.clone()).unwrap();
+    for k in (0..3000u32).step_by(101) {
+        assert_eq!(
+            read_vec(&db, format!("key-{k:05}").as_bytes()),
+            vec![format!("value-{k:05}").into_bytes()]
+        );
+    }
+    assert!(db.pieces_hashed() > 0, "premise: the reads hashed pieces");
+    assert_eq!(db.levels(), (0, 1), "premise: a piece");
+    db.flush().unwrap();
+    assert_eq!(db.levels(), (1, 0), "premise: the flush promoted the piece");
+    db.settle().unwrap();
+    let across = db.pieces_hashed();
+    db.close().unwrap();
+    let mut db = Db::open(&d, writer).unwrap();
+    db.settle().unwrap();
+    assert_eq!(
+        across,
+        db.pieces_hashed(),
+        "pieces hashed across the promotion against every piece once"
+    );
+    db.close().unwrap();
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// Damage one store met is answered by that store alone: a store opened
+/// beside it in the same process, checked at first read, reads as written.
+#[test]
+fn one_stores_damage_is_not_another_stores() {
+    let (d, db) = damaged_first_read_store("first-read-damage-own");
+    let e = db
+        .read_all(b"key-01501", vf(&mut |_| {}))
+        .expect_err("the damage answered");
+    assert!(e.to_string().contains("key index checksum mismatch"), "{e}");
+    let (d2, o2) = first_read_store("first-read-damage-other");
+    let other = Db::open(&d2, o2).unwrap();
+    assert_eq!(read_vec(&other, b"key-00010"), vec![first_read_value(10)]);
+    other.close().unwrap();
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+    let _ = std::fs::remove_dir_all(&d2);
+}
+
 /// Damage the segment work's verify meets first, with no read before it,
 /// keeps the damaged segment off the plain mapping as a read's meeting it
 /// does: the settle returns what verified and not the damaged segment, and
-/// the store's reads end through the checks and are refused.
+/// answers the damage, and the store's reads end through the checks and are
+/// refused.
 #[test]
 fn damage_the_verify_meets_first_keeps_the_segment_checked() {
     let (d, mut db) = damaged_first_read_store("first-read-verify");
     let lazy = db.segments_checked_as_read();
-    db.settle().unwrap();
+    let e = db
+        .settle()
+        .expect_err("a settle whose verify met damage answers it");
+    assert!(e.to_string().contains("key index checksum mismatch"), "{e}");
     let [returned, verified, _] = db.key_check_counts();
     assert!(verified > 0, "the verify ran");
     assert_eq!(db.segments_checked_as_read(), lazy - returned);

@@ -14331,9 +14331,12 @@ impl Seg {
         advise_ord: bool,
         verify: bool,
         key_check: KeyCheck,
+        damage: &std::sync::Arc<crate::flatindex::StoreChecks>,
     ) -> Result<Seg> {
         match key_check {
-            KeyCheck::AtFirstRead => Seg::open_first_read(dir, name, random, advise_ord, verify),
+            KeyCheck::AtFirstRead => {
+                Seg::open_first_read(dir, name, random, advise_ord, verify, damage, None)
+            }
             k => Seg::open_full(
                 dir,
                 name,
@@ -14731,12 +14734,19 @@ impl Seg {
     /// again so. The ordered index itself is checked at the open, as every
     /// open checks it. Out of line of every other open.
     #[inline(never)]
+    /// `damage` is where a failure of one of its pieces is kept for the
+    /// store (`StoreChecks`), and `carried` the checks the same file's reader
+    /// under another name made, a promotion's: taken over, what was
+    /// verified and what failed under them stands.
+    #[allow(clippy::too_many_arguments)]
     fn open_first_read(
         dir: &Path,
         name: &str,
         random: bool,
         advise_ord: bool,
         verify: bool,
+        damage: &std::sync::Arc<crate::flatindex::StoreChecks>,
+        carried: Option<std::sync::Arc<crate::flatindex::PieceChecks>>,
     ) -> Result<Seg> {
         // `misbound`: the index is another piece's, its heads with its
         // facts, and is written again from this piece's keys and taken
@@ -14801,11 +14811,17 @@ impl Seg {
         let checks = seg
             .blob
             .0
-            .check_as_read(crate::blob::BlobOptions {
-                verify_checksums: verify,
-                ..Default::default()
-            })
+            .check_as_read(
+                crate::blob::BlobOptions {
+                    verify_checksums: verify,
+                    ..Default::default()
+                },
+                carried,
+            )
             .map_err(|e| Seg::refused(dir, name, e))?;
+        if let Some(c) = &checks {
+            c.keep_for(damage.clone(), name);
+        }
         if seg.blob.0.keys() > 0 {
             match seg.blob.0.key_at(0) {
                 Some(first) if first.len() as u32 == seg.key0_len => {
@@ -27049,6 +27065,10 @@ struct Shared {
     /// verified ahead of the reads, and the kernel asks it made for them
     /// (`Maint::key_check_step`, `Db::key_check_counts`).
     key_returns: [AtomicU64; 3],
+    /// The first piece of a key section that failed its word, kept for the
+    /// store until it is opened again (`StoreChecks`): every read's end
+    /// through the checks answers it (`Reader::lazy_end`).
+    store_checks: std::sync::Arc<crate::flatindex::StoreChecks>,
     /// The bits every handle's two bytes take at its constructor's end
     /// (`Reader::paged_bits`): `ATTN_PAGED` where the store is under a
     /// cipher (`pager`), and `ATTN_LAZY` where its open left pieces of its
@@ -28745,7 +28765,7 @@ const ATTN_COUNTING: u8 = 4;
 /// A store whose open left pieces of its key sections to its reads
 /// (`KeyCheck::AtFirstRead`), in both: its reads end through `end_slow`,
 /// as a store under a cipher's do, which answers a piece that failed its
-/// word as the damage it is (`Reader::key_damage_answer`). A store whose
+/// word as the damage it is (`Reader::lazy_end`). A store whose
 /// open verified every section, or that was created, has neither bit, and
 /// pays nothing for the check at first read.
 const ATTN_LAZY: u8 = 8;
@@ -35056,21 +35076,19 @@ impl Reader {
         self.read_all_in::<F, false>(key, f)
     }
 
-    /// A read's answer where a piece of a key section has failed its word
-    /// at a read's first touch in this process (`blob::key_damage_seen`):
-    /// the damage, where a segment of the state this read holds is the one
-    /// that failed, and the answer as it was where none of them is. A failed
-    /// piece reads as bytes its section does not hold, so a read that met
-    /// it answered from the sources around it; and a piece that failed
-    /// stays failed, so every read of the store after it answers the damage
-    /// too, until the store is opened again.
+    /// A read's answer where a piece of a key section of the store has
+    /// failed its word (`Shared::store_checks`): the damage. A failed piece
+    /// reads as bytes its section does not hold, so a read that met it
+    /// answered from the sources around it; and the failure is the store's,
+    /// kept by whoever met it, so every read of the store after it answers
+    /// the damage too, whatever has become of the segment's reader since,
+    /// until the store is opened again.
     #[cold]
     #[inline(never)]
     fn lazy_end<T>(&self, r: Result<T>) -> Result<T> {
-        let r = if crate::blob::key_damage_seen() != 0 {
-            self.key_damage_answer(r)
-        } else {
-            r
+        let r = match self.shared.store_checks.damage() {
+            Some(why) => Err(err(why)),
+            None => r,
         };
         // Every segment's pieces verified and its reader returned to the
         // plain mapping: this handle's reads are a store's that verified
@@ -35078,21 +35096,6 @@ impl Reader {
         if self.shared.attn_bits.load(AtomicOrdering::Acquire) & ATTN_LAZY == 0 {
             self.attn.set(self.attn.get() & !ATTN_LAZY);
             self.attn_open.set(self.attn_open.get() & !ATTN_LAZY);
-        }
-        r
-    }
-
-    #[cold]
-    #[inline(never)]
-    fn key_damage_answer<T>(&self, r: Result<T>) -> Result<T> {
-        for seg in self.state().segs.iter() {
-            let lazy = seg.lazy.as_deref();
-            if let Some(p) = lazy.and_then(|l| l.keys.as_ref()).and_then(|c| c.failed()) {
-                return Err(err(&format!(
-                    "segment {}: key index checksum mismatch in piece {p}",
-                    seg.name
-                )));
-            }
         }
         r
     }
@@ -44863,6 +44866,7 @@ impl Db {
             ahead_cold: AtomicU64::new(0),
             ord_rebuilt: AtomicU64::new(0),
             key_returns: Default::default(),
+            store_checks: Default::default(),
             attn_bits: std::sync::atomic::AtomicU8::new(if held.is_some() {
                 ATTN_PAGED
             } else {
@@ -46122,6 +46126,9 @@ impl Db {
         );
         // Where the store starts. `Random` starts advised and never moves;
         let starts_random = opts.read_advice.starts_random();
+        // Where a failure of a piece a read meets is kept for the store
+        // (`StoreChecks`), handed to every segment the open leaves checks to.
+        let store_checks = std::sync::Arc::new(crate::flatindex::StoreChecks::default());
         let mut segs = Vec::with_capacity(live.len());
         let (mut bare_walked, mut bare_found) = (0u64, 0u64);
         for name in &live {
@@ -46147,6 +46154,7 @@ impl Db {
                     advise_ord,
                     opts.segment.checksums,
                     opts.key_check,
+                    &store_checks,
                 )?,
             });
             // A partition the slot says nothing of may be one an older
@@ -46342,6 +46350,7 @@ impl Db {
             ahead_cold: AtomicU64::new(0),
             ord_rebuilt: AtomicU64::new(ord_rebuilt),
             key_returns: Default::default(),
+            store_checks,
             attn_bits: std::sync::atomic::AtomicU8::new(
                 if held.is_some() { ATTN_PAGED } else { 0 } | if lazy_keys { ATTN_LAZY } else { 0 },
             ),
@@ -47173,7 +47182,15 @@ impl Db {
     fn pending_whole(dir: &Path, opts: &Options, names: &[String]) -> Result<bool> {
         let mut whole = true;
         for name in names {
-            let seg = match Seg::open(dir, name, false, false, true, KeyCheck::AtOpen) {
+            let seg = match Seg::open(
+                dir,
+                name,
+                false,
+                false,
+                true,
+                KeyCheck::AtOpen,
+                &Default::default(),
+            ) {
                 Ok(seg) => seg,
                 // A segment a newer writer made, of flags this reader does
                 // not know: not a torn seal, and not this release's to
@@ -50534,6 +50551,11 @@ impl Db {
         // one read (`Pager::check`).
         if let Some(p) = &self.shared.pager {
             p.check()?;
+        }
+        // Checked at first read, a settle's `Ok` is every piece verified
+        // (`bench/DESIGN.md`): a store that kept a failed piece answers it.
+        if let Some(why) = self.shared.store_checks.damage() {
+            return Err(err(why));
         }
         Ok(())
     }
@@ -57084,6 +57106,16 @@ impl Db {
         [0, 1, 2].map(|i| c[i].load(AtomicOrdering::Relaxed))
     }
 
+    /// Under `KeyCheck::AtFirstRead`: the pieces of key sections this open
+    /// of the store has hashed that held their word, however each was met
+    /// -- at a read's first touch, by the segment work's verify -- and
+    /// under whichever name its file stood (`flatindex::StoreChecks`): a
+    /// piece checked once in the store's life is hashed once.
+    #[doc(hidden)]
+    pub fn pieces_hashed(&self) -> u64 {
+        self.shared.store_checks.hashed()
+    }
+
     /// Under `KeyCheck::AtFirstRead`: the kernel asks the reads made ahead
     /// of their first touch of pieces not yet verified, over the segments
     /// still on their checks (`flatindex::PieceChecks::asks`).
@@ -63421,22 +63453,32 @@ impl Maint {
             // old name read it, and reading it again was most of the
             // promotion a drain waits for, 6-7 ms for a run of three
             // hundred thousand keys.
-            let mut seg = Seg::open(
-                &self.dir,
-                &new,
-                self.advice_random(),
-                self.opts.read_advice != ReadAdvice::Normal,
-                self.opts.segment.checksums,
-                // Read as the old name's reader read it: checked as it is
-                // read where that reader had pieces left to its reads, an
-                // open's under `AtFirstRead`, and unchecked where it had
-                // none, the open having verified it or its writer handed it.
-                if segs[si].key_checks_pending() {
-                    KeyCheck::AtFirstRead
-                } else {
-                    KeyCheck::Never
-                },
-            )?;
+            // Read as the old name's reader read it: checked as it is read
+            // where that reader had pieces left to its reads, an open's
+            // under `AtFirstRead`, through the checks it made, so that what
+            // it verified is not hashed again and a piece that failed under
+            // it stays failed; and unchecked where it had none, the open
+            // having verified it or its writer handed it.
+            let mut seg = match segs[si].lazy.as_ref().and_then(|l| l.keys.clone()) {
+                Some(checks) if !checks.all() => Seg::open_first_read(
+                    &self.dir,
+                    &new,
+                    self.advice_random(),
+                    self.opts.read_advice != ReadAdvice::Normal,
+                    self.opts.segment.checksums,
+                    &self.shared.store_checks,
+                    Some(checks),
+                )?,
+                _ => Seg::open(
+                    &self.dir,
+                    &new,
+                    self.advice_random(),
+                    self.opts.read_advice != ReadAdvice::Normal,
+                    self.opts.segment.checksums,
+                    KeyCheck::Never,
+                    &self.shared.store_checks,
+                )?,
+            };
             // What the old name's open found of its records goes with the
             // file: a partition the open found holding a record with no
             // value, its fence closed by the pieces promoted above it,
@@ -64032,7 +64074,10 @@ impl Maint {
             (ready, left)
         };
         let returned = !ready.is_empty() && self.key_check_return(&ready);
-        if !left && ready.is_empty() {
+        // The route stays while the store keeps a failed piece: every
+        // read's end answers it (`Reader::lazy_end`), whatever became of
+        // the segment that failed.
+        if !left && ready.is_empty() && self.shared.store_checks.damage().is_none() {
             self.shared
                 .attn_bits
                 .fetch_and(!ATTN_LAZY, AtomicOrdering::AcqRel);
@@ -69547,6 +69592,7 @@ impl Maint {
                 // reps of four (`pair.sh supdb supdb-keyfirstread 3000000
                 // --reps 4`, at `7f08d09`).
                 KeyCheck::AtOpen,
+                &self.shared.store_checks,
             )?;
             // The key sequence of the partition this output rewrote, where
             // the merge wrote it no key that partition did not hold and it
@@ -70138,7 +70184,16 @@ mod landing_facts {
         drop(seg);
         write_ord_unsynced(&dir, &name, &ord).unwrap();
         std::fs::rename(&tmp, dir.join(&name)).unwrap();
-        let walked = Seg::open(&dir, &name, false, false, true, KeyCheck::AtOpen).unwrap();
+        let walked = Seg::open(
+            &dir,
+            &name,
+            false,
+            false,
+            true,
+            KeyCheck::AtOpen,
+            &Default::default(),
+        )
+        .unwrap();
         let handed = Seg::open_landed(&dir, &name, false, false, true, Some(facts)).unwrap();
         // The slot a read asks for by the table the open took is the one
         // the blob finds, for keys it holds and keys it does not: a hint
