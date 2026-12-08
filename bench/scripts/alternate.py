@@ -391,6 +391,9 @@ def self_test():
     open(os.path.join(d, "sitting.txt"), "w").write("first head\nprocess ab\n")
     open(os.path.join(d, "1-base.out"), "w").write("quantity a b\n")
     assert quiet(read, [sittings(1.0, 0.01)[0], d]) == EXIT_ERROR
+    e = tempfile.mkdtemp()
+    open(os.path.join(e, "sitting.txt"), "w").write("first base\nprocess ab\n")
+    assert quiet(read, [e, d]) == EXIT_ERROR
 
     # `run` runs the rounds it was given and no fewer, though every cell
     # resolved before the last: a stand-in for the binaries prints a table
