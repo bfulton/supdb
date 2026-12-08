@@ -1095,6 +1095,13 @@ pub struct ZCounts {
     /// written and asked back where it was taken in
     /// (`Options::zpages_convert_drops_output`).
     pub convert_dropped: u64,
+    /// A test's requests for a conversion (`Db::zpages_convert_ask`)
+    /// dropped where the segment work took them: with no partition a form
+    /// file serves free of a merge, a finish and a build ahead; and at a
+    /// partition that may not move, a block file's the stride form has
+    /// kept a reason against.
+    pub convert_ask_unserved: u64,
+    pub convert_ask_unmoved: u64,
     /// Turns of the builder taken at a job's end between two of the
     /// controller's steps (`Options::zpages_drive_at_job_end`).
     pub job_end_drives: u64,
@@ -1220,6 +1227,9 @@ pub struct ZCounts {
     /// The sampler's jobs taken in by the controller's tick, whatever came
     /// of them: `samples` less this is the job in flight.
     pub samples_collected: u64,
+    /// The sampler's jobs ended on their thread: `samples` less this is
+    /// the job still running, where one ended and not yet taken in is not.
+    pub sample_ends: u64,
     /// Readings refreshed from the last sample in place of a sample
     /// (`Options::zpages_build_at_finish`).
     pub sample_refreshed: u64,
@@ -1292,6 +1302,8 @@ pub struct ZCounts {
     /// that asked, and the files.
     pub rewarms: u64,
     pub rewarm_files: u64,
+    /// The rewarms' threads ended: `rewarms` less this is one still asking.
+    pub rewarm_ends: u64,
     /// A settle's waits for the form files the store asked the kernel for, their looks at the files'
     /// residency, the asks they made again for files the kernel had left
     /// short, and their milliseconds.
@@ -8591,7 +8603,7 @@ impl ZFinish {
             builder
         };
         let spawned = builder.spawn(move || {
-                let _live = live;
+                let _live = live.on_thread();
                 let _ended = ended;
                 #[cfg(test)]
                 if shared.panic_finish.swap(false, AtomicOrdering::AcqRel) {
@@ -10838,6 +10850,10 @@ impl WriterHelper {
                         m.start(&s);
                     }
                 }
+                // Covered, not counted: its writer's finish joins it, and
+                // its writer is on a seal's or a merge's thread, which a
+                // crash waits for.
+                let _covered = vault::counted("joined by its writer's finish, on a counted thread");
                 WriterHelper::run(&s, &dup, ahead, seams.as_ref())
             })?;
         Ok(WriterHelper {
@@ -27961,6 +27977,12 @@ struct Shared {
     /// A test's holds on the builder's thread (`ZHOLD_START`,
     /// `ZHOLD_RENAME`), shared with the build's plan.
     zbuild_hold: std::sync::Arc<std::sync::atomic::AtomicU8>,
+    /// A test's holds on the sampler's thread and the rewarm's
+    /// (`ZThread`).
+    zthread_hold: std::sync::Arc<std::sync::atomic::AtomicU8>,
+    /// How long a thread held so stays, once a crash has ended its hold,
+    /// before it leaves, in microseconds (`Reader::hold_zpage_thread`).
+    zthread_leave: AtomicU64,
     /// Whether the tests' crash has ended the store, and the count of its
     /// threads that write its files or read them through a mapping
     /// (`Life`), shared with a build's plan.
@@ -28589,12 +28611,19 @@ fn raw_rewarm_ask(
             // A test's: the first file asked late (`ZInject::ask_first_late`).
             Some(d) => {
                 let p = p.clone();
-                std::thread::spawn(move || {
-                    std::thread::sleep(d);
-                    if let Ok(m) = vault::map(&p) {
-                        let _ = crate::bytes::Bytes::advise_willneed(&m, 0, map_len(&m));
-                    }
-                });
+                // Counted and named as the store's: it maps a file of the
+                // store's after its delay, which a crash inside the delay
+                // would otherwise return before.
+                let live = shared.life.job();
+                let _ = std::thread::Builder::new()
+                    .name("supdb-zask-late".into())
+                    .spawn(move || {
+                        let _live = live.on_thread();
+                        std::thread::sleep(d);
+                        if let Ok(m) = vault::map(&p) {
+                            let _ = crate::bytes::Bytes::advise_willneed(&m, 0, map_len(&m));
+                        }
+                    });
             }
             None => {
                 let _ = crate::bytes::Bytes::advise_willneed(&map, 0, len);
@@ -34752,6 +34781,8 @@ impl Reader {
             dropped_asks: get(&ev.dropped_asks),
             dropped_ask_bytes: get(&ev.dropped_ask_bytes),
             convert_dropped: get(&ev.convert_dropped),
+            convert_ask_unserved: get(&ev.convert_ask_unserved),
+            convert_ask_unmoved: get(&ev.convert_ask_unmoved),
             job_end_drives: get(&ev.job_end_drives),
             cross_raw_asks: get(&ev.cross_raw_asks),
             buy_crosses: get(&ev.buy_crosses),
@@ -34812,6 +34843,7 @@ impl Reader {
             sample_declined: get(&ev.sample_declined),
             sample_us: get(&ev.sample_us),
             samples_collected: get(&ev.samples_collected),
+            sample_ends: get(&ev.sample_ends),
             sample_refreshed: get(&ev.sample_refreshed),
             sample_from_files: get(&ev.sample_from_files),
             sample_t_f_ns: get(&ev.sample_t_f_ns),
@@ -34839,6 +34871,7 @@ impl Reader {
             hot_back_asks: get(&ev.hot_back_asks),
             hot_back_waited: get(&ev.hot_back_waited),
             rewarms: get(&ev.rewarms),
+            rewarm_ends: get(&ev.rewarm_ends),
             rewarm_files: get(&ev.rewarm_files),
             ask_joins: get(&ev.ask_joins),
             ask_join_polls: get(&ev.ask_join_polls),
@@ -44591,6 +44624,30 @@ impl Reader {
         Db::set_zhold(&self.shared.zbuild_hold, ZHOLD_WARM, on);
     }
 
+    /// A test's: while `on`, the thread named waits before it does
+    /// anything -- a sample of the live partitions before it reads one, a
+    /// rewarm before it trims or asks -- as `hold_zpage_build` holds a
+    /// build: a job of the controller's in flight for as long as the test
+    /// says. Set and lifted from any handle. A thread a crash finds held
+    /// stays `leave` longer before it ends, so that a test can read
+    /// whether the crash waited for it (`Life`): nothing, for a test that
+    /// asks no such thing.
+    #[doc(hidden)]
+    pub fn hold_zpage_thread(&self, which: ZThread, on: bool, leave: std::time::Duration) {
+        self.shared
+            .zthread_leave
+            .store(leave.as_micros() as u64, AtomicOrdering::Release);
+        Db::set_zhold(&self.shared.zthread_hold, which.bit(), on);
+    }
+
+    /// Whether the thread named is parked at its hold with the hold still
+    /// set, as `zpage_build_held` says of a build.
+    #[doc(hidden)]
+    pub fn zpage_thread_held(&self, which: ZThread) -> bool {
+        let h = self.shared.zthread_hold.load(AtomicOrdering::Acquire);
+        (h >> ZHOLD_WAITING) & h & which.bit() != 0
+    }
+
     /// A test's: the floor every wait that a wake ends parks on
     /// (`Wakers`), `MAINT_POLL` unless set. A test that asks whether a
     /// wake fires sets it past its deadline before it causes the wait, so
@@ -45808,6 +45865,8 @@ impl Db {
             ],
             next_dead: AtomicU64::new(1),
             zbuild_hold: std::sync::Arc::new(std::sync::atomic::AtomicU8::new(zhold_of(&opts))),
+            zthread_hold: std::sync::Arc::new(std::sync::atomic::AtomicU8::new(0)),
+            zthread_leave: AtomicU64::new(0),
             life: Life::new(),
             z_finish_live: std::sync::atomic::AtomicUsize::new(0),
             z_finish_wakers: Wakers::new(),
@@ -47424,6 +47483,8 @@ impl Db {
             ],
             next_dead: AtomicU64::new(1),
             zbuild_hold: std::sync::Arc::new(std::sync::atomic::AtomicU8::new(zhold_of(&opts))),
+            zthread_hold: std::sync::Arc::new(std::sync::atomic::AtomicU8::new(0)),
+            zthread_leave: AtomicU64::new(0),
             life: Life::new(),
             z_finish_live: std::sync::atomic::AtomicUsize::new(0),
             z_finish_wakers: Wakers::new(),
@@ -53728,18 +53789,23 @@ impl Reader {
         let flag = stop.clone();
         let post = posted.clone();
         let live = self.shared.life.job();
-        let handle = std::thread::spawn(move || {
-            let _live = live;
-            let at = AtCommit {
-                gen,
-                wm,
-                log: from,
-                len: live_len,
-            };
-            let _ = r.build_ahead_job(at, &flag, &tx, &post, &held);
-            drop(tx);
-            post.store(true, std::sync::atomic::Ordering::Release);
-        });
+        // Named, so that the door knows the thread for the store's
+        // (`vault::counted`).
+        let handle = std::thread::Builder::new()
+            .name("supdb-ahead".into())
+            .spawn(move || {
+                let _live = live.on_thread();
+                let at = AtCommit {
+                    gen,
+                    wm,
+                    log: from,
+                    len: live_len,
+                };
+                let _ = r.build_ahead_job(at, &flag, &tx, &post, &held);
+                drop(tx);
+                post.store(true, std::sync::atomic::Ordering::Release);
+            })
+            .expect("a thread of the store's");
         self.shared.forms_events[1].fetch_add(1, AtomicOrdering::Relaxed);
         *self.fs().ahead.borrow_mut() = Some(Ahead {
             gen,
@@ -53837,7 +53903,7 @@ impl Db {
         let handle = std::thread::Builder::new()
             .name("supdb-maint".into())
             .spawn(move || {
-                let _live = live;
+                let _live = live.on_thread();
                 // A panic here leaves nothing to land a seal or write a
                 // manifest for the rest of the open, which is the seal
                 // queue stopped: the writer's waits for room and for a
@@ -54022,12 +54088,18 @@ impl Db {
             readable: readable.clone(),
             shared: self.shared.clone(),
         };
-        let handle = std::thread::spawn(move || {
-            let _live = live;
-            // Dropped after the job's return or through its unwind.
-            let _end = end;
-            job(&signal)
-        });
+        // Named, so that the door knows the thread for the store's
+        // (`vault::counted`); a thread the system will not make is the
+        // panic `thread::spawn` made of it.
+        let handle = std::thread::Builder::new()
+            .name("supdb-seal".into())
+            .spawn(move || {
+                let _live = live.on_thread();
+                // Dropped after the job's return or through its unwind.
+                let _end = end;
+                job(&signal)
+            })
+            .expect("a seal's thread");
         let job = SealJob {
             handle,
             readable,
@@ -57828,7 +57900,7 @@ impl Db {
         let spawned = std::thread::Builder::new()
             .name("supdb-upkeep".into())
             .spawn(move || {
-                let _live = live;
+                let _live = live.on_thread();
                 r.keep_upkeep(&flag);
                 // Ended by the tests' crash: nothing of the understudy's
                 // freed, as nothing of the store's is.
@@ -61221,6 +61293,27 @@ const ZHOLD_WAITING: u8 = 2;
 /// build's are.
 const ZHOLD_WARM: u8 = 16;
 
+/// A thread of the controller's that a test can hold before it does
+/// anything (`Reader::hold_zpage_thread`): the sampler's before it reads a
+/// partition, the rewarm's before it trims or asks. Held on a word of
+/// their own (`Shared::zthread_hold`), each thread's bit and its waiting
+/// bit beside it as the builder's are.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ZThread {
+    Sample,
+    Rewarm,
+}
+
+impl ZThread {
+    fn bit(self) -> u8 {
+        match self {
+            ZThread::Sample => 1,
+            ZThread::Rewarm => 2,
+        }
+    }
+}
+
 /// The holds a store opens with (`Options::zpages_hold_build`,
 /// `Options::zpages_hold_rename`).
 fn zhold_of(opts: &Options) -> u8 {
@@ -61239,7 +61332,8 @@ fn zhold_of(opts: &Options) -> u8 {
 /// whether the store is dead, and the count of its threads that write its
 /// files or read them through a mapping -- the segment work's own, a
 /// seal's, a merge's, a form file's builder and its warm, the sampler, the
-/// upkeep thread, the builder ahead and the keeper -- each counted by
+/// rewarm, the upkeep thread, the builder ahead and the keeper -- each
+/// counted by
 /// whoever spawns it, before it exists, to its end. A crash marks the
 /// store dead and returns once the count is nothing, so that nothing of
 /// the store moves in the directory under whoever opens it next, and
@@ -61267,6 +61361,17 @@ pub(crate) struct LifeJob(std::sync::Arc<Life>);
 impl Drop for LifeJob {
     fn drop(&mut self) {
         self.0.jobs.fetch_sub(1, AtomicOrdering::SeqCst);
+    }
+}
+
+impl LifeJob {
+    /// The count on the thread it is of, said at the thread's start and
+    /// held to its end: the door asks every thread of a store's that
+    /// touches a file for this (`vault::counted`), so a count dropped
+    /// early, or never taken, is an assertion in whatever test runs the
+    /// thread.
+    fn on_thread(self) -> (LifeJob, vault::Counted) {
+        (self, vault::counted("a thread `Db::crash` waits for"))
     }
 }
 
@@ -61352,6 +61457,15 @@ impl Life {
 /// they did not end: a build at the idle CPU class beside a loaded host
 /// has taken tens of seconds of wall for milliseconds of work.
 const LIFE_END_WALL: std::time::Duration = std::time::Duration::from_secs(300);
+
+/// A held thread's stay after a crash has ended its hold, where a test
+/// asked for one (`Reader::hold_zpage_thread`).
+fn zthread_leave(shared: &Shared) {
+    let us = shared.zthread_leave.load(AtomicOrdering::Acquire);
+    if us > 0 {
+        std::thread::sleep(std::time::Duration::from_micros(us));
+    }
+}
 
 /// The builder thread's wait under a test's hold bit, if it is set. In a
 /// store that was crashed the hold stands for good (`Life`): answered
@@ -61874,10 +61988,15 @@ fn stands_in(have: u64, of: u64) -> bool {
 /// the seal's fsync it was to overlap, where a wake takes tens of
 /// microseconds.
 struct SyncHelper {
-    jobs: Option<std::sync::mpsc::Sender<(vault::File, bool)>>,
+    jobs: Option<std::sync::mpsc::Sender<SyncJob>>,
     done: std::sync::mpsc::Receiver<std::io::Result<()>>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
+
+/// A slot's sync handed to the manifest's thread: the slot, a test's
+/// failure, and the count a crash waits on while the sync runs (`Life`),
+/// taken by whoever hands it over; the directory is the thread's own.
+type SyncJob = (vault::File, bool, LifeJob);
 
 impl SyncHelper {
     /// The thread, with `dir`, its own description of the store's
@@ -61886,12 +62005,18 @@ impl SyncHelper {
     /// another syncs too holds an open of its own, since the kernel tells a
     /// writeback error once to a description.
     fn spawn(mut dir: vault::HeldDir) -> std::io::Result<SyncHelper> {
-        let (jobs, rx) = std::sync::mpsc::channel::<(vault::File, bool)>();
+        let (jobs, rx) = std::sync::mpsc::channel::<SyncJob>();
         let (tx, done) = std::sync::mpsc::channel();
         let thread = std::thread::Builder::new()
             .name("supdb-manifest".into())
             .spawn(move || {
-                while let Ok((slot, fail)) = rx.recv() {
+                // Counted for as long as it holds a slot's sync, by the
+                // count its job brings: a sync handed over was still
+                // running here when a crash returned. Parked between
+                // jobs it holds nothing of the store's, and is counted by
+                // nothing: a crash does not drop the sender it parks on.
+                while let Ok((slot, fail, live)) = rx.recv() {
+                    let _live = live.on_thread();
                     let r = if fail {
                         Err(err("a test failed this manifest slot's fdatasync"))
                     } else {
@@ -61912,11 +62037,11 @@ impl SyncHelper {
     /// `slot` fdatasynced and the thread's directory fsynced, in that
     /// order, on the thread; with `fail`, a test's
     /// (`Db::fail_next_slot_sync`), neither, and the outcome is the failure
-    /// a device would answer.
-    fn start(&self, slot: vault::File, fail: bool) -> std::io::Result<()> {
+    /// a device would answer. `live` counts the job for a crash's wait.
+    fn start(&self, slot: vault::File, fail: bool, live: LifeJob) -> std::io::Result<()> {
         self.jobs
             .as_ref()
-            .and_then(|j| j.send((slot, fail)).ok())
+            .and_then(|j| j.send((slot, fail, live)).ok())
             .ok_or_else(|| std::io::Error::other("the manifest's sync thread is gone"))
     }
 
@@ -63570,7 +63695,7 @@ impl Maint {
                     .shared
                     .fail_slot_sync
                     .swap(false, AtomicOrdering::AcqRel);
-            helper.start(slot, fail)?;
+            helper.start(slot, fail, self.shared.life.job())?;
             Some(to)
         } else {
             None
@@ -65783,7 +65908,9 @@ impl Maint {
     /// other form where it may be -- always out of the stride form, and
     /// into it where the form has kept no reason against the partition, by
     /// a build that asks for it alone. A request stays until the builder is
-    /// free, and one for a partition that may not move is dropped. Unlike
+    /// free, and one for a partition that may not move is dropped, as is
+    /// one that finds no such partition, each counted
+    /// (`ZCounts::convert_ask_unmoved`, `convert_ask_unserved`). Unlike
     /// the policy it asks beside a seal or a merge in flight, which is the
     /// point of it: the build is then cancelled at the landing that retires
     /// its partition, or collected against whatever stands.
@@ -65809,6 +65936,7 @@ impl Maint {
                 })
                 .collect();
             if served.is_empty() {
+                zfile::ZEvents::add(&self.shared.z.convert_ask_unserved, 1);
                 return;
             }
             served[(n - 1) as usize % served.len()].clone()
@@ -65816,6 +65944,8 @@ impl Maint {
         let stride = seg.z.get().is_some_and(|z| z.is_stride());
         if stride || zfile::StrideNo::askable(seg.z_stride_no.load(AtomicOrdering::Relaxed)) {
             self.z_convert(seg);
+        } else {
+            zfile::ZEvents::add(&self.shared.z.convert_ask_unmoved, 1);
         }
     }
 
@@ -66694,9 +66824,27 @@ impl Maint {
             self.shared.clone(),
             self.z_trace,
         );
+        // One of the store's threads a crash waits for (`Life`): it maps
+        // the store's form files by their paths and asks for their pages,
+        // which a test may cut once the crash returns.
+        let live = self.shared.life.job();
         self.z_rewarm = std::thread::Builder::new()
             .name("supdb-zrewarm".into())
             .spawn(move || {
+                let _live = live.on_thread();
+                // A test's hold before the rewarm trims or asks; in a
+                // store that was crashed it ends there, nothing asked,
+                // and counted ended as one that asked is: the crash waits
+                // for it, and reads no rewarm still asking after.
+                if zbuild_hold_wait(
+                    &shared.zthread_hold,
+                    ZThread::Rewarm.bit(),
+                    Some(&shared.life),
+                ) {
+                    zthread_leave(&shared);
+                    zfile::ZEvents::add(&shared.z.rewarm_ends, 1);
+                    return;
+                }
                 // The allocator's free pages back first, so the pages
                 // asked for below have the room they held
                 // (`Options::zpages_rewarm_trims`).
@@ -66723,8 +66871,13 @@ impl Maint {
                         let _ = crate::bytes::Bytes::advise_willneed(&map, 0, map_len(&map));
                     }
                 }
+                zfile::ZEvents::add(&shared.z.rewarm_ends, 1);
             })
             .ok();
+        // A thread that never ran is ended at once: nothing is asking.
+        if self.z_rewarm.is_none() {
+            zfile::ZEvents::add(&self.shared.z.rewarm_ends, 1);
+        }
     }
 
     /// Whether the misfit the model reads under `budget` is the block
@@ -67387,13 +67540,29 @@ impl Maint {
             own_decode: true,
         });
         let wake = self.wake.clone();
+        // Counted started before the thread exists, and ended by the thread
+        // before its wake, as a build is (`ZCounts::sample_ends`).
         zfile::ZEvents::add(&self.shared.z.samples, 1);
         let dir = self.dir.clone();
+        let shared = self.shared.clone();
         let live = self.shared.life.job();
         let spawned = std::thread::Builder::new()
             .name("supdb-zsample".into())
             .spawn(move || {
-                let _live = live;
+                let _live = live.on_thread();
+                // A test's hold before the sample reads anything; in a
+                // store that was crashed the sample ends there, unmade,
+                // and its thread says so as one that ran does: a count of
+                // samples still running reads none in a dead store.
+                if zbuild_hold_wait(
+                    &shared.zthread_hold,
+                    ZThread::Sample.bit(),
+                    Some(&shared.life),
+                ) {
+                    zthread_leave(&shared);
+                    zfile::ZEvents::add(&shared.z.sample_ends, 1);
+                    return Vec::new();
+                }
                 // Under a cipher the records a sample fills its pages from
                 // are read through the store's cache, by a thread with no
                 // slot of the reader table: under a hold, rested between
@@ -67425,6 +67594,7 @@ impl Maint {
                         (s, r, r2)
                     })
                     .collect();
+                zfile::ZEvents::add(&shared.z.sample_ends, 1);
                 if let Some(t) = wake {
                     t.unpark();
                 }
@@ -67438,8 +67608,12 @@ impl Maint {
                     started: std::time::Instant::now(),
                 });
             }
-            // A job that never ran is taken in at once: nothing is in flight.
-            Err(_) => zfile::ZEvents::add(&self.shared.z.samples_collected, 1),
+            // A job that never ran is ended and taken in at once: nothing
+            // is in flight.
+            Err(_) => {
+                zfile::ZEvents::add(&self.shared.z.sample_ends, 1);
+                zfile::ZEvents::add(&self.shared.z.samples_collected, 1);
+            }
         }
     }
 
@@ -69788,7 +69962,7 @@ impl Maint {
         let spawned = std::thread::Builder::new()
             .name("supdb-zbuild".into())
             .spawn(move || {
-                let _live = live;
+                let _live = live.on_thread();
                 // Derived data, built when the store is short of memory
                 // and the readers are faulting: the readers' cores first,
                 // and the device's queue too; the class the kernel reports
@@ -70193,7 +70367,7 @@ impl Maint {
         let spawned = std::thread::Builder::new()
             .name("supdb-zwarm".into())
             .spawn(move || {
-                let _live = live;
+                let _live = live.on_thread();
                 idle_io_priority();
                 idle_cpu_priority();
                 // A test's hold before the warm reads anything; in a store
@@ -70617,67 +70791,72 @@ impl Maint {
         };
         let held = self.shared.clone();
         let live = self.shared.life.job();
-        let handle = std::thread::spawn(move || {
-            let _live = live;
-            // Dropped after the job's return or through its unwind.
-            let _end = end;
-            // A test's hold before the merge reads anything
-            // (`Db::hold_merge_start`): its inputs are named already. In
-            // a store that was crashed the hold stands (`Life::held`).
-            while held.merge_hold.load(AtomicOrdering::Acquire) & MERGE_HOLD_START != 0 {
-                held.life.held_while(|| {
-                    held.merge_hold.load(AtomicOrdering::Acquire) & MERGE_HOLD_START != 0
-                });
-                std::thread::park_timeout(MAINT_LAND_POLL);
-            }
-            let leavings = dir.clone();
-            let out = compact_job(MergePlan {
-                dir,
-                inputs: job_inputs,
-                ids: held.clone(),
-                taken: job_taken,
-                cut_on,
-                cut_at,
-                end_seq,
-                parts,
-                fences,
-                max_keys,
-                opts,
-                cursors,
-                background_io,
-                sync_every,
-                inline_max,
-                ord_durable,
-                counts: Some(held.clone()),
-                read_ahead,
-                ahead_shares,
-                zfinish,
-            });
-            // A merge the key section's limit refused lands nothing, and
-            // what it wrote under its ids is nobody's: its temp name and the
-            // outputs it finished. One that failed otherwise -- a close's
-            // cancel among them -- leaves them to the open's sweep.
-            if out.as_ref().is_err_and(is_recs_refusal) {
-                if let Some(taken) = taken.as_ref().and_then(|t| t.lock().ok()) {
-                    remove_merge_leavings(&leavings, &taken);
-                }
-            }
-            // A test's hold before the landing (`Db::hold_merge_landing`),
-            // the merge's outputs written and their directory fsynced.
-            if held.merge_hold.load(AtomicOrdering::Acquire) & MERGE_HOLD_LANDING != 0 {
-                held.merge_hold
-                    .fetch_or(MERGE_HOLD_WAITING, AtomicOrdering::AcqRel);
-                while held.merge_hold.load(AtomicOrdering::Acquire) & MERGE_HOLD_LANDING != 0 {
+        // Named, so that the door knows the thread for the store's
+        // (`vault::counted`).
+        let handle = std::thread::Builder::new()
+            .name("supdb-merge".into())
+            .spawn(move || {
+                let _live = live.on_thread();
+                // Dropped after the job's return or through its unwind.
+                let _end = end;
+                // A test's hold before the merge reads anything
+                // (`Db::hold_merge_start`): its inputs are named already. In
+                // a store that was crashed the hold stands (`Life::held`).
+                while held.merge_hold.load(AtomicOrdering::Acquire) & MERGE_HOLD_START != 0 {
                     held.life.held_while(|| {
-                        held.merge_hold.load(AtomicOrdering::Acquire) & MERGE_HOLD_LANDING != 0
+                        held.merge_hold.load(AtomicOrdering::Acquire) & MERGE_HOLD_START != 0
                     });
                     std::thread::park_timeout(MAINT_LAND_POLL);
                 }
-                held.merge_hold
-                    .fetch_and(!MERGE_HOLD_WAITING, AtomicOrdering::AcqRel);
-            }
-            out
-        });
+                let leavings = dir.clone();
+                let out = compact_job(MergePlan {
+                    dir,
+                    inputs: job_inputs,
+                    ids: held.clone(),
+                    taken: job_taken,
+                    cut_on,
+                    cut_at,
+                    end_seq,
+                    parts,
+                    fences,
+                    max_keys,
+                    opts,
+                    cursors,
+                    background_io,
+                    sync_every,
+                    inline_max,
+                    ord_durable,
+                    counts: Some(held.clone()),
+                    read_ahead,
+                    ahead_shares,
+                    zfinish,
+                });
+                // A merge the key section's limit refused lands nothing, and
+                // what it wrote under its ids is nobody's: its temp name and the
+                // outputs it finished. One that failed otherwise -- a close's
+                // cancel among them -- leaves them to the open's sweep.
+                if out.as_ref().is_err_and(is_recs_refusal) {
+                    if let Some(taken) = taken.as_ref().and_then(|t| t.lock().ok()) {
+                        remove_merge_leavings(&leavings, &taken);
+                    }
+                }
+                // A test's hold before the landing (`Db::hold_merge_landing`),
+                // the merge's outputs written and their directory fsynced.
+                if held.merge_hold.load(AtomicOrdering::Acquire) & MERGE_HOLD_LANDING != 0 {
+                    held.merge_hold
+                        .fetch_or(MERGE_HOLD_WAITING, AtomicOrdering::AcqRel);
+                    while held.merge_hold.load(AtomicOrdering::Acquire) & MERGE_HOLD_LANDING != 0 {
+                        held.life.held_while(|| {
+                            held.merge_hold.load(AtomicOrdering::Acquire) & MERGE_HOLD_LANDING != 0
+                        });
+                        std::thread::park_timeout(MAINT_LAND_POLL);
+                    }
+                    held.merge_hold
+                        .fetch_and(!MERGE_HOLD_WAITING, AtomicOrdering::AcqRel);
+                }
+                out
+            })
+            .expect("a thread of the store's");
         if !self.compacting.is_empty() {
             SealCounts::add(&self.shared.seal_counts.merges_beside, 1);
         }
