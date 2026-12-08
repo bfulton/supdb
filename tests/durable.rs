@@ -6530,6 +6530,20 @@ fn a_close_between_a_flushs_drain_and_the_merges_landing_drops_what_was_owed() {
         "nothing paid yet"
     );
     assert!(db.merge_waits_at_landing(), "premise: the merge still held");
+    // What the store leaves the background to merge, as the suite reads it
+    // at a load's sync: the one merge, and its inputs' bytes, which are
+    // files the manifest names.
+    assert_eq!(db.merges_in_flight(), 1, "one merge in flight");
+    let (_, _, named) = ss_newest(&d).expect("a manifest");
+    let named_bytes: u64 = named
+        .iter()
+        .map(|(n, _)| std::fs::metadata(d.join(n)).map_or(0, |m| m.len()))
+        .sum();
+    let in_flight = db.merge_in_flight_bytes();
+    assert!(
+        in_flight > 0 && in_flight <= named_bytes,
+        "the merge's inputs' bytes {in_flight} within the named files' {named_bytes}"
+    );
     drop(db);
     let (_, _, named) = ss_newest(&d).expect("a manifest");
     let named: Vec<String> = named.into_iter().map(|(n, _)| n).collect();

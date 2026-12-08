@@ -6347,10 +6347,25 @@ fn load_w<const N: usize>(
     let flt_c = minflt_self().saturating_sub(flt0);
     let cpu_c = thread_cpu_us().saturating_sub(cpu0);
     phase_mark(e.name(), "load", "sync");
+    // What the background still has to merge at the sync's start, which a
+    // sync that does not join a merge leaves past the cell
+    // (`Db::merge_in_flight_bytes`): read under the phases line alone, and
+    // its read taken off the load's clock.
+    let (at_sync, tread) = if phases {
+        let tr = Instant::now();
+        let c = e.counters();
+        let get = |n: &str| c.iter().find(|x| x.0 == n).map_or(0.0, |x| x.1);
+        (
+            (get("merges_in_flight"), get("merge_in_flight_mb")),
+            tr.elapsed().as_secs_f64(),
+        )
+    } else {
+        ((0.0, 0.0), 0.0)
+    };
     let ts = Instant::now();
     e.sync()?;
     let tsync = ts.elapsed().as_secs_f64();
-    let secs = t.elapsed().as_secs_f64();
+    let secs = t.elapsed().as_secs_f64() - tread;
     phase_mark(e.name(), "load", "end");
     let flt_s = minflt_self().saturating_sub(flt0 + flt_c);
     let cpu_s = thread_cpu_us().saturating_sub(cpu0 + cpu_c);
@@ -6363,9 +6378,10 @@ fn load_w<const N: usize>(
     // and two to four times the CPU in some.
     if phases {
         eprintln!(
-            "loadphases {} size {} commits {} ms {:.2} first {:.2} max {:.2} sync {:.2} total {:.2} | commits cpu {:.1} flt {} | sync cpu {:.1} flt {} | drains_owed {}",
+            "loadphases {} size {} commits {} ms {:.2} first {:.2} max {:.2} sync {:.2} total {:.2} | commits cpu {:.1} flt {} | sync cpu {:.1} flt {} | drains_owed {} | in_flight_at_sync {} mb {:.0}",
             e.name(), size, nc, tc * 1e3, tfirst * 1e3, tmax * 1e3, tsync * 1e3, secs * 1e3,
-            cpu_c as f64 / 1e3, flt_c, cpu_s as f64 / 1e3, flt_s, owed(&*e) - owed0
+            cpu_c as f64 / 1e3, flt_c, cpu_s as f64 / 1e3, flt_s, owed(&*e) - owed0,
+            at_sync.0, at_sync.1
         );
     }
     let dirtied = IoCounters::read_now().since(&io0).write_bytes;

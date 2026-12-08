@@ -8269,6 +8269,8 @@ impl BlockedBloom {
 /// when.
 struct Merging {
     inputs: Vec<String>,
+    /// The inputs' bytes at the merge's start (`Shared::in_merge_bytes`).
+    bytes: u64,
     fences: Option<Vec<Fence>>,
     handle: std::thread::JoinHandle<Result<MergeOut>>,
     why: (usize, bool),
@@ -27869,6 +27871,10 @@ struct Shared {
     in_seal: AtomicUsize,
     /// The partition merges in flight (`Maint::compacting`).
     in_merge: AtomicUsize,
+    /// Their inputs' bytes, as each merge's start summed them: what is
+    /// still to be merged, read beside `in_merge`
+    /// (`Db::merge_in_flight_bytes`).
+    in_merge_bytes: AtomicU64,
     /// Whether the store is short of memory: its partitions' raw bytes
     /// over the budget, as the segment work last looked
     /// (`Options::forms_fit_when_short`).
@@ -45555,6 +45561,7 @@ impl Db {
             drain_steps: DrainSteps::new(),
             in_seal: AtomicUsize::new(0),
             in_merge: AtomicUsize::new(0),
+            in_merge_bytes: AtomicU64::new(0),
             forms_short: std::sync::atomic::AtomicBool::new(false),
             seal_hold: std::sync::atomic::AtomicU8::new(0),
             owed_slots_held: AtomicU64::new(0),
@@ -47025,6 +47032,7 @@ impl Db {
             drain_steps: DrainSteps::new(),
             in_seal: AtomicUsize::new(0),
             in_merge: AtomicUsize::new(0),
+            in_merge_bytes: AtomicU64::new(0),
             forms_short: std::sync::atomic::AtomicBool::new(false),
             seal_hold: std::sync::atomic::AtomicU8::new(0),
             owed_slots_held: AtomicU64::new(0),
@@ -54410,6 +54418,14 @@ impl Db {
     #[doc(hidden)]
     pub fn merges_in_flight(&self) -> usize {
         self.shared.in_merge.load(AtomicOrdering::Acquire)
+    }
+
+    /// The bytes of the merges in flight now, their inputs as each merge's
+    /// start summed them: what a caller that stops here leaves the
+    /// background to merge, which the suite reports at a load's sync.
+    #[doc(hidden)]
+    pub fn merge_in_flight_bytes(&self) -> u64 {
+        self.shared.in_merge_bytes.load(AtomicOrdering::Acquire)
     }
 
     /// A test's: whether the segment work last found the store short of
@@ -70539,16 +70555,27 @@ impl Maint {
         }
         self.compacting.push(Merging {
             inputs,
+            bytes,
             fences: kept_fences,
             handle,
             why: self.merge_why,
             began,
             ended,
         });
+        self.publish_in_merge();
+        Ok(())
+    }
+
+    /// The merges in flight and their inputs' bytes, published for a
+    /// reader of either (`Shared::in_merge`, `Shared::in_merge_bytes`).
+    fn publish_in_merge(&self) {
+        let bytes = self.compacting.iter().map(|m| m.bytes).sum();
+        self.shared
+            .in_merge_bytes
+            .store(bytes, AtomicOrdering::Release);
         self.shared
             .in_merge
             .store(self.compacting.len(), AtomicOrdering::Release);
-        Ok(())
     }
 
     /// Every merge in flight collected, oldest first, and the merges what
@@ -70613,9 +70640,7 @@ impl Maint {
             ..
         } = self.compacting.remove(i);
         self.z_cancel_inputs(&inputs);
-        self.shared
-            .in_merge
-            .store(self.compacting.len(), AtomicOrdering::Release);
+        self.publish_in_merge();
         if self.compacting.is_empty() {
             self.flush_merge = false;
         }

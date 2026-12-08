@@ -6408,6 +6408,14 @@ impl Engine for Supdb {
             // such a drain left (`SealWaits::drains_owed`).
             ("drains_owed", db.seal_waits().drains_owed as f64),
             ("flush_owed_paid", db.seal_waits().flush_owed_paid as f64),
+            // The merges in flight now and their inputs' megabytes: read at
+            // a load's sync, what the cell leaves the background to merge
+            // (`Db::merge_in_flight_bytes`).
+            ("merges_in_flight", db.merges_in_flight() as f64),
+            (
+                "merge_in_flight_mb",
+                db.merge_in_flight_bytes() as f64 / (1u64 << 20) as f64,
+            ),
             ("wal_rotations", db.seal_waits().wal_rotations as f64),
             ("freeze_ms", db.seal_waits().freeze_ns as f64 / 1e6),
             ("join_wait_ms", db.seal_waits().join_wait_ns as f64 / 1e6),

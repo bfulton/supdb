@@ -38,6 +38,17 @@ the reading thread's own buffer, on every arm, in the workloads above and in
 the mixes. A caller gets a value to use it, and a read that only measured the
 length of what it was lent priced the lookup and nothing after it.
 
+A load's cell ends where the arm's guarantee is met, at the engine's sync,
+and what the engine still has running in the background then is not waited
+for, as a comparator's compaction after its last write is not. For an arm
+whose flush leaves partitioning to the background
+(`Options::partition_on_flush` off), a merge in flight at the sync runs on
+past the cell: the load's phases line says whether one was and its inputs'
+size (`in_flight_at_sync`), and the lag sweep's first point, which syncs and
+settles outside every timed window, pays it. The first row after the sync
+stopped joining such a merge is a definition step for those arms' shuffled
+load, banked on its controls.
+
 The keys are a stated parameter, as their distribution is, and a row is of
 one shape of them (`bench run --keys`, `bench ab --keys`,
 `workload::KeyShape`):
