@@ -88,7 +88,9 @@
 #            list grown past what scripts/raises.txt declares; a signature
 #            on every commit after the base (scripts/signed.sh); and every
 #            note cited under release/findings/ or scratch/ in the tree of
-#            the commit it is cited at (scripts/cited.py). Needs the
+#            the commit it is cited at (scripts/cited.py); and every link
+#            in the tracked Markdown resolving to a file of the tree, and
+#            to a heading where it names one (scripts/links.py). Needs the
 #            history back to the base (no shallow clone), the pull
 #            requests' refs (git fetch origin
 #            '+refs/pull/*/head:refs/remotes/pull/*') and python3
@@ -377,6 +379,10 @@ for g in $groups; do
       # inputs first. Needs the pull requests' refs, and exits 2 without.
       python3 scripts/cited.py --red || exit $?
       python3 scripts/cited.py || exit $?
+      # Every link in the tracked Markdown names a file of the tree, and
+      # a heading of it where it names one (scripts/links.py).
+      python3 scripts/links.py --red || exit 1
+      python3 scripts/links.py || exit 1
       ;;
     tsan)
       say "tsan"
