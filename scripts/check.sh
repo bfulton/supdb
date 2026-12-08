@@ -153,6 +153,27 @@
 #            set: it is that host's alone, and refuses any other.
 #            .github/workflows/apple-silicon.yml runs it on a macOS runner
 #            where a pull request changes the capture
+#   cover    the engine's lines no test reaches (scripts/cover.sh): the test
+#            group's cargo lines built with rustc's coverage instrumentation
+#            in a target directory of its own, the counts every process left
+#            merged and read against every test binary, and the lines counted
+#            zero written by file and function to target/cover/unreached.txt.
+#            Its verdict tells a run that did not run (a failed test, a
+#            binary cargo did not start) and counts it could not read (none
+#            left, one that does not merge, counts of another build) from
+#            lines unreached, and fails on the first two. Not in the default
+#            set: it is the test group again, built a second time and run at
+#            the instrumentation's price, and needs the toolchain's
+#            llvm-tools (`sh scripts/deps.sh cover`)
+#   fuzz     the differential fuzz past the gate's seeds (scripts/fuzz.sh):
+#            range after range of one set of the fuzz's switches (FUZZ_SET,
+#            or every set in turn) from the seed FUZZ_FROM names for
+#            FUZZ_MINUTES, each range a process in a TMPDIR of its own under
+#            a timeout, held by the fuzz's own counts that the switch's
+#            mechanism fired; a failing range's seeds, switches, commit, log
+#            and stores are kept under target/fuzz and the group is red. Not
+#            in the default set: it runs for as long as it is given.
+#            .github/workflows/fuzz.yml runs it on a schedule, a job a set
 #
 # A check that compares the tree with the commit the change is made on (the
 # lists, the cost) takes that commit from scripts/base.sh alone, which
@@ -368,6 +389,14 @@ for g in $groups; do
       sh scripts/signed.sh --red || exit 1
       sh scripts/signed.sh || exit 1
       ;;
+    cover)
+      say "cover"
+      sh scripts/cover.sh || exit 1
+      ;;
+    fuzz)
+      say "fuzz"
+      sh scripts/fuzz.sh || exit 1
+      ;;
     tsan)
       say "tsan"
       sh scripts/tsan.sh || exit 1
@@ -450,7 +479,7 @@ for g in $groups; do
       ;;
     *)
       echo "unknown group: $g" >&2
-      echo "groups: $ALL (the default), quick cost fscrypt cross-arm tsan machine enc" >&2
+      echo "groups: $ALL (the default), quick cost fscrypt cross-arm tsan machine enc cover fuzz" >&2
       exit 2
       ;;
   esac
