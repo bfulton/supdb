@@ -1076,6 +1076,13 @@ pub struct ZCounts {
     /// written and asked back where it was taken in
     /// (`Options::zpages_convert_drops_output`).
     pub convert_dropped: u64,
+    /// A test's requests for a conversion (`Db::zpages_convert_ask`)
+    /// dropped where the segment work took them: with no partition a form
+    /// file serves free of a merge, a finish and a build ahead; and at a
+    /// partition that may not move, a block file's the stride form has
+    /// kept a reason against.
+    pub convert_ask_unserved: u64,
+    pub convert_ask_unmoved: u64,
     /// Turns of the builder taken at a job's end between two of the
     /// controller's steps (`Options::zpages_drive_at_job_end`).
     pub job_end_drives: u64,
@@ -26673,6 +26680,9 @@ struct Shared {
     /// A test's holds on the builder's thread (`ZHOLD_START`,
     /// `ZHOLD_RENAME`), shared with the build's plan.
     zbuild_hold: std::sync::Arc<std::sync::atomic::AtomicU8>,
+    /// A test's holds on the sampler's thread and the rewarm's
+    /// (`ZThread`).
+    zthread_hold: std::sync::Arc<std::sync::atomic::AtomicU8>,
     /// Whether the tests' crash has ended the store, and the count of its
     /// threads that write its files or read them through a mapping
     /// (`Life`), shared with a build's plan.
@@ -33395,6 +33405,8 @@ impl Reader {
             dropped_asks: get(&ev.dropped_asks),
             dropped_ask_bytes: get(&ev.dropped_ask_bytes),
             convert_dropped: get(&ev.convert_dropped),
+            convert_ask_unserved: get(&ev.convert_ask_unserved),
+            convert_ask_unmoved: get(&ev.convert_ask_unmoved),
             job_end_drives: get(&ev.job_end_drives),
             cross_raw_asks: get(&ev.cross_raw_asks),
             buy_crosses: get(&ev.buy_crosses),
@@ -43236,21 +43248,22 @@ impl Reader {
         Db::set_zhold(&self.shared.zbuild_hold, ZHOLD_WARM, on);
     }
 
-    /// A test's: while `on`, a sample of the live partitions waits on its
-    /// thread before it reads anything, as `hold_zpage_build` holds a
-    /// build: a sample in flight for as long as the test says. Set and
-    /// lifted from any handle.
+    /// A test's: while `on`, the thread named waits before it does
+    /// anything -- a sample of the live partitions before it reads one, a
+    /// rewarm before it trims or asks -- as `hold_zpage_build` holds a
+    /// build: a job of the controller's in flight for as long as the test
+    /// says. Set and lifted from any handle.
     #[doc(hidden)]
-    pub fn hold_zpage_sample(&self, on: bool) {
-        Db::set_zhold(&self.shared.zbuild_hold, ZHOLD_SAMPLE, on);
+    pub fn hold_zpage_thread(&self, which: ZThread, on: bool) {
+        Db::set_zhold(&self.shared.zthread_hold, which.bit(), on);
     }
 
-    /// Whether a sample's thread is parked at its hold with the hold still
+    /// Whether the thread named is parked at its hold with the hold still
     /// set, as `zpage_build_held` says of a build.
     #[doc(hidden)]
-    pub fn zpage_sample_held(&self) -> bool {
-        let h = self.shared.zbuild_hold.load(AtomicOrdering::Acquire);
-        (h >> ZHOLD_WAITING) & h & ZHOLD_SAMPLE != 0
+    pub fn zpage_thread_held(&self, which: ZThread) -> bool {
+        let h = self.shared.zthread_hold.load(AtomicOrdering::Acquire);
+        (h >> ZHOLD_WAITING) & h & which.bit() != 0
     }
 
     /// A test's: the floor every wait that a wake ends parks on
@@ -44373,6 +44386,7 @@ impl Db {
             ],
             next_dead: AtomicU64::new(1),
             zbuild_hold: std::sync::Arc::new(std::sync::atomic::AtomicU8::new(zhold_of(&opts))),
+            zthread_hold: std::sync::Arc::new(std::sync::atomic::AtomicU8::new(0)),
             life: Life::new(),
             z_finish_live: std::sync::atomic::AtomicUsize::new(0),
             z_finish_wakers: Wakers::new(),
@@ -45835,6 +45849,7 @@ impl Db {
             ],
             next_dead: AtomicU64::new(1),
             zbuild_hold: std::sync::Arc::new(std::sync::atomic::AtomicU8::new(zhold_of(&opts))),
+            zthread_hold: std::sync::Arc::new(std::sync::atomic::AtomicU8::new(0)),
             life: Life::new(),
             z_finish_live: std::sync::atomic::AtomicUsize::new(0),
             z_finish_wakers: Wakers::new(),
@@ -59360,9 +59375,27 @@ const ZHOLD_WAITING: u8 = 2;
 /// anything (`Reader::hold_zpage_warm`), its waiting bit beside it as the
 /// build's are.
 const ZHOLD_WARM: u8 = 16;
-/// A test's hold on a sample before it reads anything
-/// (`Reader::hold_zpage_sample`), its waiting bit beside it.
-const ZHOLD_SAMPLE: u8 = 32;
+
+/// A thread of the controller's that a test can hold before it does
+/// anything (`Reader::hold_zpage_thread`): the sampler's before it reads a
+/// partition, the rewarm's before it trims or asks. Held on a word of
+/// their own (`Shared::zthread_hold`), each thread's bit and its waiting
+/// bit beside it as the builder's are.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ZThread {
+    Sample,
+    Rewarm,
+}
+
+impl ZThread {
+    fn bit(self) -> u8 {
+        match self {
+            ZThread::Sample => 1,
+            ZThread::Rewarm => 2,
+        }
+    }
+}
 
 /// The holds a store opens with (`Options::zpages_hold_build`,
 /// `Options::zpages_hold_rename`).
@@ -63884,7 +63917,9 @@ impl Maint {
     /// other form where it may be -- always out of the stride form, and
     /// into it where the form has kept no reason against the partition, by
     /// a build that asks for it alone. A request stays until the builder is
-    /// free, and one for a partition that may not move is dropped. Unlike
+    /// free, and one for a partition that may not move is dropped, as is
+    /// one that finds no such partition, each counted
+    /// (`ZCounts::convert_ask_unmoved`, `convert_ask_unserved`). Unlike
     /// the policy it asks beside a seal or a merge in flight, which is the
     /// point of it: the build is then cancelled at the landing that retires
     /// its partition, or collected against whatever stands.
@@ -63910,6 +63945,7 @@ impl Maint {
                 })
                 .collect();
             if served.is_empty() {
+                zfile::ZEvents::add(&self.shared.z.convert_ask_unserved, 1);
                 return;
             }
             served[(n - 1) as usize % served.len()].clone()
@@ -63917,6 +63953,8 @@ impl Maint {
         let stride = seg.z.get().is_some_and(|z| z.is_stride());
         if stride || zfile::StrideNo::askable(seg.z_stride_no.load(AtomicOrdering::Relaxed)) {
             self.z_convert(seg);
+        } else {
+            zfile::ZEvents::add(&self.shared.z.convert_ask_unmoved, 1);
         }
     }
 
@@ -64798,6 +64836,15 @@ impl Maint {
         self.z_rewarm = std::thread::Builder::new()
             .name("supdb-zrewarm".into())
             .spawn(move || {
+                // A test's hold before the rewarm trims or asks; in a
+                // store that was crashed it ends there, nothing asked.
+                if zbuild_hold_wait(
+                    &shared.zthread_hold,
+                    ZThread::Rewarm.bit(),
+                    Some(&shared.life),
+                ) {
+                    return;
+                }
                 // The allocator's free pages back first, so the pages
                 // asked for below have the room they held
                 // (`Options::zpages_rewarm_trims`).
@@ -65498,7 +65545,6 @@ impl Maint {
         zfile::ZEvents::add(&self.shared.z.samples, 1);
         let dir = self.dir.clone();
         let shared = self.shared.clone();
-        let hold = self.shared.zbuild_hold.clone();
         let live = self.shared.life.job();
         let spawned = std::thread::Builder::new()
             .name("supdb-zsample".into())
@@ -65506,7 +65552,11 @@ impl Maint {
                 let _live = live;
                 // A test's hold before the sample reads anything; in a
                 // store that was crashed the sample ends there, unmade.
-                if zbuild_hold_wait(&hold, ZHOLD_SAMPLE, Some(&shared.life)) {
+                if zbuild_hold_wait(
+                    &shared.zthread_hold,
+                    ZThread::Sample.bit(),
+                    Some(&shared.life),
+                ) {
                     return Vec::new();
                 }
                 // Under a cipher the records a sample fills its pages from

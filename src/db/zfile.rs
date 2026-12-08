@@ -6523,6 +6523,12 @@ pub(super) struct ZEvents {
     /// Conversions whose file its build dropped and the collect asked back
     /// (`ZCounts::convert_dropped`).
     pub convert_dropped: AtomicU64,
+    /// A test's requests for a conversion dropped where they were taken
+    /// (`Maint::z_convert_asked`): with no partition a form file serves
+    /// free of a merge, a finish and a build ahead, and at a partition
+    /// that may not move (`ZCounts::convert_ask_unserved`).
+    pub convert_ask_unserved: AtomicU64,
+    pub convert_ask_unmoved: AtomicU64,
     /// The builder's turns taken at a job's end between two steps
     /// (`ZCounts::job_end_drives`).
     pub job_end_drives: AtomicU64,
