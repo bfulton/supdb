@@ -208,6 +208,30 @@ fn retire_bumped<T>(readers: &Readers, list: &RetireList<T>, item: T) {
 }
 EOF
 
+red oldest src/db.rs db::loom_models::a_pin_holds_what_it_read_beside_another_reader \
+  "Causality violation" <<'EOF'
+        for (i, s) in self.slots.first().iter().enumerate() {
+            let v = s.epoch.load(AtomicOrdering::SeqCst);
+            if v != 0 && v < low.0 {
+=>
+        for (i, s) in self.slots.first().iter().enumerate() {
+            let v = s.epoch.load(AtomicOrdering::SeqCst);
+            if v != 0 && low.0 == u64::MAX {
+EOF
+
+red release src/db.rs db::loom_models::a_snapshots_release_beside_a_quiet_sweep_leaves_nothing_behind \
+  "a retired state left behind past every pin" <<'EOF'
+    rd.unpin_snapshot(s);
+    for l in lists {
+        if l.len_quiet() > 0 {
+            l.sweep_past(rd);
+        }
+    }
+=>
+    rd.unpin_snapshot(s);
+    let _ = lists;
+EOF
+
 red relook src/db.rs db::loom_models::a_handles_read_ending_beside_a_quiet_sweep_leaves_nothing_behind \
   "a retired state left behind past every pin" <<'EOF'
     if rd.read_in_flight(below, snapshot) {
