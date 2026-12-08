@@ -87,8 +87,26 @@ fn segments_random(_: &Path) -> Vec<(String, bool)> {
     Vec::new()
 }
 
-fn all_random(d: &Path, what: &str) {
+/// `o` opened with every form file build held before it maps its segment
+/// (`Options::zpages_hold_build`), for an open whose advice `all_random`
+/// reads: a build maps the segment it builds from afresh and walks it in
+/// order under the kernel's default advice, so a build in flight at the
+/// read is a mapping of a segment that no read serves and no random advice
+/// is for. Under the stride switch every partition's open asks for a form
+/// file, and the read found a build's mapping in two tests of seven.
+fn held(o: Options) -> Options {
+    Options {
+        zpages_hold_build: true,
+        ..o
+    }
+}
+
+/// Every segment of the store at `d` advised random, read while `db`'s
+/// builds are held (`held`), and the hold lifted after the read, before
+/// anything waits for a build.
+fn all_random(db: &Db, d: &Path, what: &str) {
     let segs = segments_random(d);
+    db.hold_zpage_build(false);
     if cfg!(all(target_os = "linux", not(supdb_emulated))) {
         assert!(
             !segs.is_empty() && segs.iter().all(|(_, rr)| *rr),
@@ -113,14 +131,14 @@ fn an_opens_walk_for_a_pieces_facts_is_read_around_a_fault() {
         "premise: a store that starts in a phase of point reads"
     );
     let before = Db::in_order_walks();
-    let db = Db::open(&d, o).unwrap();
+    let db = Db::open(&d, held(o)).unwrap();
     let [walks, random] = walked(&before, FACTS);
     assert!(
         walks >= 2,
         "premise: both pieces walked for their facts: {walks}"
     );
     assert_eq!(random, 0, "a walk under random advice");
-    all_random(&d, "Never");
+    all_random(&db, &d, "Never");
     reads_whole(&db);
     db.close().unwrap();
     let _ = std::fs::remove_dir_all(&d);
@@ -176,10 +194,10 @@ fn an_aligned_pieces_walk_is_read_around_a_fault_and_a_partition_advised_random(
     let before = Db::in_order_walks();
     let db = Db::open(
         &d,
-        Options {
+        held(Options {
             key_check: KeyCheck::Never,
             ..o
-        },
+        }),
     )
     .unwrap();
     let [walks, random] = walked(&before, FACTS);
@@ -188,7 +206,7 @@ fn an_aligned_pieces_walk_is_read_around_a_fault_and_a_partition_advised_random(
         "premise: the aligned piece walked for its facts"
     );
     assert_eq!(random, 0, "a walk under random advice");
-    all_random(&d, "a partition and an aligned piece");
+    all_random(&db, &d, "a partition and an aligned piece");
     let mut seen = 0usize;
     db.scan(
         b"",
@@ -221,7 +239,7 @@ fn an_opens_rebuild_of_an_index_is_read_around_a_fault() {
             std::fs::remove_file(d.join(n)).unwrap();
         }
         let before = Db::in_order_walks();
-        let db = Db::open(&d, opts(check)).unwrap();
+        let db = Db::open(&d, held(opts(check))).unwrap();
         assert_eq!(db.ord_rebuilt(), 2, "{what}: premise: both indexes rebuilt");
         let [walks, random] = walked(&before, ORD_REBUILD);
         assert!(
@@ -239,7 +257,7 @@ fn an_opens_rebuild_of_an_index_is_read_around_a_fault() {
         );
         let [_, random] = walked(&before, FACTS);
         assert_eq!(random, 0, "{what}: a walk for facts under random advice");
-        all_random(&d, what);
+        all_random(&db, &d, what);
         reads_whole(&db);
         db.close().unwrap();
         let _ = std::fs::remove_dir_all(&d);
@@ -278,7 +296,7 @@ fn an_opens_walk_of_an_old_stores_partitions_is_read_around_a_fault() {
     db.flush().unwrap();
     db.close().unwrap();
     let before = Db::in_order_walks();
-    let db = Db::open(&d, o).unwrap();
+    let db = Db::open(&d, held(o)).unwrap();
     assert!(
         db.bare_walks().0 > 0,
         "premise: partitions walked: {:?}",
@@ -287,7 +305,7 @@ fn an_opens_walk_of_an_old_stores_partitions_is_read_around_a_fault() {
     let [walks, random] = walked(&before, BARE);
     assert!(walks > 0, "premise: the walks counted");
     assert_eq!(random, 0, "a partition walked under random advice");
-    all_random(&d, "an older release's store");
+    all_random(&db, &d, "an older release's store");
     drop(db);
     let _ = std::fs::remove_dir_all(&d);
 }
