@@ -9364,13 +9364,25 @@ mod tests {
             .into_iter()
             .map(|m| (m.arm, m.quantity, m.samples[0]))
             .collect();
-        let want = |arm: &str, q: &str, v: f64| got.iter().any(|(a, gq, x)| a == arm && gq == q && (x - v).abs() < 1e-9);
+        let want = |arm: &str, q: &str, v: f64| {
+            got.iter()
+                .any(|(a, gq, x)| a == arm && gq == q && (x - v).abs() < 1e-9)
+        };
         if cfg!(feature = "liar") {
-            assert!(want("supdb", "reads_per_s", 90.0) && want("supdb", "p99_us", 10.0), "{got:?}");
+            assert!(
+                want("supdb", "reads_per_s", 90.0) && want("supdb", "p99_us", 10.0),
+                "{got:?}"
+            );
         } else {
-            assert!(want("supdb", "reads_per_s", 100.0) && want("supdb", "p99_us", 9.0), "{got:?}");
+            assert!(
+                want("supdb", "reads_per_s", 100.0) && want("supdb", "p99_us", 9.0),
+                "{got:?}"
+            );
         }
-        assert!(want("lmdb", "reads_per_s", 100.0) && want(FLOOR_ARM, "ops_per_s", 5.0), "{got:?}");
+        assert!(
+            want("lmdb", "reads_per_s", 100.0) && want(FLOOR_ARM, "ops_per_s", 5.0),
+            "{got:?}"
+        );
     }
 
     /// A load's commits are each timed, the short last batch with them:
