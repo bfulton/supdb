@@ -443,29 +443,6 @@ a tenth behind its comparator or behind a shape the engine already reaches.
   read 0.06x to 0.31x of its own and the engine's 0.04x to 0.38x. Done when
   a hosted macOS row taken after the change is banked with RocksDB's
   durable-to-unsynced ratios in line with the other two engines'.
-- [ ] **Hashes under keys chosen against them.** No hash in the store is
-  keyed. A segment's index hashes a key by FNV-1a, takes a slot from the
-  hash's low bits and walks a run of taken slots with no bound
-  (`flatindex`): keys chosen to share those bits lay one run, which the
-  flush that builds the index and every read of one of them walks whole.
-  The live table hashes a sixteen-byte key by a fold of its two words
-  against two constants (`fold_hash16`), so every key whose first word is
-  the first constant has one hash, and any other key by a finish of the
-  same FNV word (`mem_hash_of`), so a slot is anyone's to compute. A seed
-  in a segment is a field of the file, decided before the layout is
-  settled ("A settled layout on record", above). A seed in the live table
-  alone is not free either: the fold is a multiplicative hash of a key's
-  second word among keys that share their first, so its spread over a run
-  of numbers, the suite's keys, follows the multiplier, and a drawn one
-  makes the suite's cells a property of the draw; and `cost` holds two
-  builds to one walk of the index, which a drawn seed does not give it.
-  Done when a segment carries a seed drawn where the file is written and
-  the live table one drawn for the process, a reader of the layout before
-  it refuses the file by its magic, a test builds the keys that collide
-  today and holds a load, a flush and a read of them to the counts random
-  keys take, the walk past a key's own slot over numbered keys is counted
-  over many draws and its worst is no longer than today's, and no cell of
-  the suite reads slower in two sittings.
 - [ ] **The bounded figure across what it turns on.** Under the bound the
   default arm reads the compact form, a compressed second copy of each
   partition which the bound nearly holds at the suite's values, half of
@@ -534,61 +511,7 @@ a tenth behind its comparator or behind a shape the engine already reaches.
   a build without it has none of them and `cost` reads it no dearer, and
   the options a finished or a refuted experiment left are gone or are the
   suite's own.
-- [ ] **A state with a fence past sixteen bytes is searched by bytes.**
-  `State::part_of` takes the fences' words only where every upper fence
-  fits one (`fence_words_of`), so a store whose keys agree past sixteen
-  bytes is routed by a binary search of its partitions' fences, a pointer
-  and a compare a step, where a store of short fences compares two
-  integers a step. It is held correct (`cargo test --profile checked
-  --test fences`, and the fuzz's long-prefix shapes) and its rate was never
-  measured: no key of the suite reaches it. A search by the words and then
-  the bytes past them was built and taken out, since wherever it stood it
-  moved an instruction among the read's functions (`Reader::read_sources`
-  one an operation in `work`: `sh scripts/cost.sh 80ca119 work read read_z
-  read_s shared_read` at `403eeef`). Done when the suite has a row of keys
-  that agree past sixteen bytes, the point read and the scan of such a
-  store are paired against the byte search, and a search that wins stands
-  where `sh scripts/check.sh cost` reads every read probe at the base's
-  count.
-- [ ] **A long name met once slows the door for the process's life.**
-  `vault::LONG_NAMES`, a bit of the word the door already loads, is set
-  where a fence that could take a name past 200 bytes is written
-  (`vault::fence_named`) or such a name is read off a slot
-  (`vault::fitted`), and is never cleared. From then on every door call in
-  the process, for every store in it, leaves `behind`'s one load for
-  `behind_slow`, which takes the registries' two locks to answer a plain
-  path. Not measured: no probe of `cost` and no row of the suite holds a
-  long name. Done when the door's calls are counted in a process that has
-  set the bit (a `cost` probe over a store of long-prefix keys, and a
-  store of short keys opened beside one), and the count is either stated
-  in `bench/DESIGN.md` as a price or gone, the bit kept by directory.
-- [ ] **Keys that agree for 1,024 bytes stay in one partition.**
-  `FENCE_CAP` is 1,024: no fence is made past it (`fence_len_above`), the
-  slicer holds such a key in the run of the key before it, and the run is
-  one partition whatever its size, as keys that agreed in sixteen bytes
-  were. The cap is there because a name carries its fences in hex and a
-  manifest holds a name under a sixteen-bit length. No store of such keys
-  was loaded to a size, so what one partition of them costs a merge is not
-  measured. Done when a fence of any length a key can have (`MAX_KEY_LEN`)
-  has a home, or the cap is stated in `bench/DESIGN.md` as an acceptable
-  loss with the key shapes it gives up.
-- [ ] **A slot grows with its fences.** A manifest names each partition by
-  a name that carries both fences in hex, four bytes of slot a byte of
-  fence, written at every publish. Neither the slot's bytes nor a
-  publish's time was measured for a store of long fences at any size. Done
-  when both are read for a store of long-prefix keys at a few thousand
-  partitions (the two slots' lengths, the landing's phases) and the names
-  are either kept or given a denser form.
-- [ ] **A fence past sixteen bytes, and what came with it, paired under a
-  bound.** The base was paired against the tree with it at 300,000 and
-  3,000,000 keys in core, the suite's keys, two binaries alternated over two
-  sittings, and no cell leaned one way past a tenth in both. The bounded
-  rung was not run. For the suite's sixteen-byte keys the fences, the names
-  and `cost`'s counts are the base's; what a bound could show that the runs
-  in core do not is the door's and the slicer's memory, which nothing has
-  read. Done when `bench ab --arms supdb,supdb --size 10000000 --bound
-  1342177280 --ops-div 10 --passes load,read,scan,mixes,lag` has been run
-  with the two binaries alternated, two sittings, and its cells read.
+
 ## Low priority
 
 - [ ] **The ARM Linux runners' class names no CPU.** The suite reads the

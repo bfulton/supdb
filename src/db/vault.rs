@@ -1169,7 +1169,7 @@ pub(crate) fn hold_one(one: Arc<One>) -> OneHeld {
 /// files are its vault's, and its vault's table holds their envelopes
 /// (`one_of`).
 pub(crate) fn one_under(dir: &Path) -> Option<Arc<One>> {
-    if VAULTS.load(Ordering::Acquire) == 0 {
+    if none_held() {
         return None;
     }
     lock(&ONES).iter().find(|o| o.dir == dir).cloned()
@@ -1183,7 +1183,7 @@ pub(crate) fn one_under(dir: &Path) -> Option<Arc<One>> {
 /// at what no manifest lists, and a test's reading of its names and
 /// places.
 pub(crate) fn one_of(dir: &Path) -> Option<Arc<One>> {
-    if VAULTS.load(Ordering::Acquire) == 0 {
+    if none_held() {
         return None;
     }
     if let Some(o) = lock(&ONES).iter().find(|o| o.dir == dir) {
@@ -1231,7 +1231,7 @@ pub(crate) fn kill_one(dir: &Path) {
 }
 
 /// The longest name of the engine's that a directory is given as it is.
-/// A partition's name carries its fences in hex (`db::FENCE_CAP`), and a
+/// A partition's name carries its fences in hex, each as long as a key, and a
 /// directory holds a name of 255 bytes at most; a guard's suffix and a
 /// temp name's ride on it.
 const NAME_FITS: usize = 200;
@@ -1260,6 +1260,15 @@ pub(crate) fn fitted(name: &str) -> std::borrow::Cow<'_, str> {
 /// met no such name asks nothing of a path but that load, as before a
 /// name could be so long.
 const LONG_NAMES: usize = 1 << (usize::BITS - 1);
+
+/// Whether no store under a cipher and none kept in one file is open in
+/// the process, whatever `LONG_NAMES` says: what every lookup of such a
+/// store asks first, so that a process that has met a long name and holds
+/// no such store answers it on the one load, as before it met one.
+#[inline(always)]
+fn none_held() -> bool {
+    VAULTS.load(Ordering::Acquire) & !LONG_NAMES == 0
+}
 
 /// A name past `NAME_FITS` may reach the door from here on.
 #[cold]
@@ -1341,7 +1350,7 @@ pub(crate) enum Stored {
 /// `Stored` for the store in `dir`.
 #[inline]
 pub(crate) fn stored(dir: &Path) -> Stored {
-    if VAULTS.load(Ordering::Acquire) == 0 {
+    if none_held() {
         return Stored::Files;
     }
     stored_slow(dir)
@@ -1379,7 +1388,8 @@ enum Behind {
 /// says so first (`fence_named`, `fitted`), which the assertion holds.
 #[inline]
 fn behind(path: &Path) -> Behind {
-    if VAULTS.load(Ordering::Acquire) == 0 {
+    let v = VAULTS.load(Ordering::Acquire);
+    if v == 0 {
         debug_assert!(
             path.file_name().is_none_or(|n| n.len() <= NAME_FITS),
             "a name past what a directory takes reached the door unannounced: {}",
@@ -1387,11 +1397,20 @@ fn behind(path: &Path) -> Behind {
         );
         return Behind::Plain;
     }
+    // With no store under a cipher or in one file open, a path whose
+    // whole is within what a name may be has a name within it: a plain
+    // path on a compare, where a call out of line took the path apart into
+    // its directory and its name, in every store of a process that had met
+    // a long name once.
+    if v == LONG_NAMES && path.as_os_str().len() <= NAME_FITS {
+        return Behind::Plain;
+    }
     behind_slow(path)
 }
 
 #[cold]
 fn behind_slow(path: &Path) -> Behind {
+    let only_long = VAULTS.load(Ordering::Acquire) == LONG_NAMES;
     let (Some(dir), Some(name)) = (path.parent(), path.file_name().and_then(|n| n.to_str())) else {
         return Behind::Plain;
     };
@@ -1399,7 +1418,7 @@ fn behind_slow(path: &Path) -> Behind {
         true => Behind::Fitted(path.with_file_name(fitted_slow(name))),
         false => Behind::Plain,
     };
-    if VAULTS.load(Ordering::Acquire) == LONG_NAMES {
+    if only_long {
         return fitted();
     }
     if let Some(o) = lock(&ONES).iter().find(|o| o.dir == dir) {
@@ -1443,7 +1462,7 @@ fn own(path: &Path) -> std::borrow::Cow<'_, Path> {
 
 /// The store under a cipher whose engine was given `dir`, if `dir` is one.
 pub(crate) fn under(dir: &Path) -> Option<Arc<Vault>> {
-    if VAULTS.load(Ordering::Acquire) == 0 {
+    if none_held() {
         return None;
     }
     lock(&REGISTRY).iter().find(|v| v.decoy == dir).cloned()
@@ -1451,7 +1470,7 @@ pub(crate) fn under(dir: &Path) -> Option<Arc<Vault>> {
 
 /// The store and the name for a path the engine made in its directory.
 fn locate(path: &Path) -> Option<(Arc<Vault>, String)> {
-    if VAULTS.load(Ordering::Acquire) == 0 {
+    if none_held() {
         return None;
     }
     let vault = under(path.parent()?)?;
@@ -5441,7 +5460,7 @@ pub(crate) fn kept(path: impl AsRef<Path>) -> bool {
 /// would have to add its inputs up to say asks first, so a plain store
 /// adds nothing up.
 pub(crate) fn announces(dir: impl AsRef<Path>) -> bool {
-    if VAULTS.load(Ordering::Acquire) == 0 {
+    if none_held() {
         return false;
     }
     let dir = dir.as_ref();

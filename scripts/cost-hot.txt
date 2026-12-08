@@ -37,7 +37,8 @@ supdb::db::Reader::leave
 supdb::db::Reader::leave_looked
 supdb::db::Reader::advise
 supdb::db::State::pieces_over
-supdb::db::Seg::may_hold_fnv
+supdb::db::Seg::may_hold_kw
+supdb::flatindex::Seed::hash
 supdb::db::key_cmp
 supdb::blob::Blob::read_exts
 supdb::blob::Blob::read_exts_inline
@@ -359,6 +360,22 @@ supdb::blob::Blob::values_at_pieces
 supdb::flatindex::stream_record_tail_at
 supdb::ordindex::Builder::
 supdb::ordindex::OrdIndex::whole_key_at
+# A manifest's version-4 body (`db::manifest_names_v4`) reads each name's
+# fields at every publish -- its kind, id and sequence, and its fences
+# against the fence before -- where a version-3 body copied each name whole
+# in hex: in `land`, manifest_encode_body +8,020 over the run, the number
+# reader in fenced_fields +2,830, manifest_names_v4::fence +520 and
+# fence_shared +300; in `merge`, manifest_encode_body +8,456 and
+# fenced_fields +3,113 (COST_BASE=80ca119, the tree at 0f45a0f3's
+# successor). Each probe's whole count falls with it, land 5.16 an op and
+# merge 11.36, the body that the slot's checksum and write take being a
+# third of the bytes. Bounds of three times the move, rounded up.
+~land: supdb::db::manifest_encode_body 0.25
+~land: supdb::db::fenced_fields 0.09
+~land: supdb::db::manifest_names_v4::fence 0.02
+~land: supdb::db::fence_shared 0.01
+~merge: supdb::db::manifest_encode_body 0.13
+~merge: supdb::db::fenced_fields 0.05
 # The probes' own toggled functions: their sources are the head's on both
 # sides, so what they gain is engine code inlined into them.
 <supdb_bench::engines::Supdb as supdb_bench::engines::Engine>::get
@@ -366,3 +383,101 @@ supdb_bench::engines::supdb_get
 supdb_bench::engines::supdb_range
 seal_probe::seal
 scan_at_probe::scans
+# Keyed hashes: every hash of a key is under a seed (`flatindex::Seed`), the
+# key's word taken where FNV-1a's was a call of its own (`flatindex::key_hash`,
+# `BlockedBloom::hash`, `mem_hash`), so the callers that inline it gain what
+# the calls lose. Each bound is the move as counted against 80ca119 at
+# 4a61938, the probe's total down: a key's FNV word -55.0 an op in `read`
+# (total -29.3); in `read_z` and `read_s` `read_sources` -38.0 and
+# `BlockedBloom::hash` -37.0 (totals -74.3, -38.0), the compact form's walk
+# inlined a call deeper in `read_z`; in the loads the trailer's hash
+# closure -41.0 (totals -40.5, -39.6).
+# The read's word under the live table's seed and each segment's under its
+# own are calls of their own (`KeyWord::of`, `Seg::word`), as FNV-1a's was
+# (`flatindex::key_hash`, -55.0 an op in `read`): inlined, they moved into
+# every caller of the point read, where a bound would hide the red input
+# of scripts/cost-red.sh (B). Each bound is its count in the run.
+~read,read_z,read_s,work: supdb::db::KeyWord::of 24
+~read,read_z,read_s,work: supdb::db::Seg::word 19
+~read_z,read_s: supdb::db::Reader::part_read_z 2.6
+~read_z,read_s: supdb::db::Reader::read_placed 2
+~read_z: supdb::db::zpages::group_seek 0.45
+~read_z: supdb::db::zpages::ZFence::entry_of 0.15
+~read_z: supdb::db::zfile::ZFile::open_group_with 0.12
+~read_z: supdb::db::zpages::view_with 0.11
+~read_z: supdb::db::zpages::PageView::group_of_key 0.07
+~read_z: supdb::db::zfile::ZMemo::holds 0.04
+~read_z: supdb::db::zfile::ZMemo::key_put 0.04
+~read_z: supdb::db::zfile::Opened::bytes 0.01
+# A form file's filter is asked by its one tag, which says the hash too
+# (`ZFilter::holds_not`, inlined into the ask's closure): the closure that
+# asked the filter -48.8 an op, `locate` -15.2, the total down 8.7 against
+# the filter apart from its hash, at 013eae6c.
+~read_z: supdb::db::zfile::ZFile::locate::{closure#0} 55
+~load_durable,load_buffered: supdb::db::Db::append_pinned 2
+# In `work` (total -20.2) the live table's hash inlined into the put and
+# the delete where `mem_hash` took FNV-1a's word as a call of its own.
+~work: supdb::db::Db::append_pinned 0.67
+~work: supdb::db::Db::delete 0.04
+# In `merge` (total -122.8) the filter's fill takes the segment's word
+# (`add_word`, +84.0) where it took the key by `BlockedBloom::hash`,
+# `insert` and `add_fnv` (-148.0), the writer's `end_with` -37.8 and
+# `flatindex::key_hash` -27.5; the open's filter, the run's compaction and
+# the table's hint inline the key's hash (`bloom_and_tombs` +16.0,
+# `compact_run` +13.0, `put_one` +4.5); the hint, inlined always, takes it
+# into the append (`append_pinned`, below).
+~merge: supdb::db::BlockedBloom::add_word 84.1
+~merge: supdb::db::Seg::bloom_and_tombs 16.1
+~merge: supdb::db::compact_run 13.1
+~merge: supdb::db::SegmentWriter::put_one 4.6
+~merge: supdb::db::MemTable::probe_entry 0.25
+~merge,land: supdb::flatindex::verify_pieces_with 0.12
+# In `land` (total -1.6) and `seal` (total -43.6, `seal_probe::seal`
+# -42.0): a table's or a file's seed drawn, under the count's pin read
+# once from the environment (`Seed::draw`), and the header's seed parsed
+# (`key_hash_of`, `Header::parse`, `FlatIndex::parse`); the landing's
+# settle inlines the table's hash (`settle_each` +0.875, `put_pinned`
+# -1.547).
+~land: supdb::db::Reader::settle_each 0.9
+~land: supdb::db::MemTable::index_insert 0.06
+~land,seal: supdb::flatindex::Seed::draw 0.015
+~land: supdb::db::BuildCtx::materialize 0.01
+~land: supdb::db::Reader::build_settled 0.01
+~land: supdb::db::SnapBounds::cuts_of 0.01
+~land: supdb::db::Db::segment_opts 0.01
+~land: supdb::flatindex::key_hash_of 0.01
+~land: supdb::db::Seg::open_full 0.005
+~land,seal: supdb::flatindex::FlatIndex::parse 0.005
+~land: supdb::db::Options::block_shape 0.005
+~land: supdb::db::Options::clone 0.005
+~land: supdb::blob::Super::decode 0.005
+~seal: std::sync::once::Once::call_once_force 0.005
+~seal: std::sys::env::unix::getenv 0.005
+~seal: str::trim_matches 0.005
+~seal: supdb::db::SegmentWriter::create 0.005
+~seal: supdb::flatindex::Header::parse 0.005
+# The shared table's mixed reads and updates (totals -64.6, -68.2): the
+# table's hash of every length inlined where `mem_hash` took FNV-1a's word
+# (-90.9 in each).
+~shared_read_mixed: supdb::db::Reader::read_shared_records 27.3
+~shared_read_mixed: shared_copy::reads 2
+~shared_update_mixed: supdb::db::Reader::write_shared 22.7
+# The prices of per-store keyed hashes, accepted by the owner, 2026-12-07:
+# where FNV-1a's word was inlined, the seeded hash of a key takes a few
+# more instructions (the appends of `commit_*` +2.0 an op, `merge` +1.5;
+# a shared table's read +5.0, a scan's blocks +5.2), and the open draws a
+# seed and notes the read mode once. Each bound is its count against
+# 80ca119 on the merge of long keys and keyed hashes.
+~commit_durable,commit_buffered: supdb::db::Db::append_pinned 2
+~merge: supdb::db::Db::append_pinned 1.51
+~shared_read: supdb::db::Reader::read_shared_records 5.1
+~scan,scan_long: supdb::db::Reader::scan_blocks 5.2
+~commit_durable,commit_buffered: supdb::db::MemTable::append_ordered::{closure#0} 0.002
+~commit_durable,commit_buffered: supdb::flatindex::Seed::draw 0.002
+~commit_durable,commit_buffered: supdb::db::Db::note_read_mode 0.001
+# The probe's own read loop (`work_probe::reads`), into which the build
+# inlines the start and end of each read: +1 instruction a read (+149,999
+# over the run, in the inlined pin's leave and the loop's own lines) while
+# the read behind it went down by 25 (`read_sources` -25.3 a read,
+# `count` -30 a count), the probe's total -11.6.
+~work: work_probe::reads 0.51
