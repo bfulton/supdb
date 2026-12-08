@@ -527,10 +527,13 @@ fn get_uvarint(buf: &[u8], p: &mut usize) -> Option<u64> {
 /// `flush` answers the failure until the store is reopened.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SyncPolicy {
-    /// One fdatasync per commit. Durable per batch, LMDB's boundary.
+    /// One fdatasync per commit. Durable per batch, LMDB's boundary. An
+    /// open returns with what it replayed durable: it syncs each log file
+    /// it replayed a commit from, and the directory, before it returns.
     Always,
     /// One sync per `n` commits, of everything committed so far, and
-    /// always at `sync`, flush and close.
+    /// always at `sync`, flush and close. What an open replayed after a
+    /// process's death is promised by the next of those, as a commit is.
     EveryN(u32),
     /// Nothing at a commit: the commit's frames stay in the process, and
     /// nothing is promised of it until a `sync`, a `flush` or the close,
@@ -539,7 +542,9 @@ pub enum SyncPolicy {
     /// takes at most the commits since the last of those, the newest
     /// first and each whole, never in part, so what reopens is a prefix
     /// of what was committed: what FASTER promises between two
-    /// checkpoints, for the caller who would otherwise pick it.
+    /// checkpoints, for the caller who would otherwise pick it. What an
+    /// open replayed after a process's death is promised by the next
+    /// `sync`, `flush` or close, as a commit is.
     ///
     /// The frames the log holds (`Options::wal_hold_bytes` of them at
     /// most) are written to its file by a `sync`, which syncs them, and
@@ -6302,11 +6307,12 @@ impl Wal {
     ///
     /// `settled` says that what the file holds needs no sync: replay
     /// applied none of its frames, every one of them covered by the
-    /// manifest's sequence, or the open's cut of its torn tail synced it.
-    /// Otherwise its frames are unsynced, whatever replay read: after a
-    /// process kill an open reads them out of the page cache, where a
-    /// power cut can still take them, and the first sync by policy is what
-    /// makes them durable.
+    /// manifest's sequence, or the open synced it, at its torn tail's cut
+    /// or as the policy has an open sync what it replayed
+    /// (`SyncPolicy::Always`). Otherwise its frames are unsynced, whatever
+    /// replay read: after a process kill an open reads them out of the
+    /// page cache, where a power cut can still take them, and the first
+    /// sync by policy is what makes them durable.
     fn open_append(
         path: &Path,
         id: u64,
@@ -7573,6 +7579,55 @@ impl Wal {
             )),
             _ => Ok(()),
         }
+    }
+
+    /// The log files `ids`, which an open replays frames of, made durable
+    /// by a sync of each that this open issues and one of the directory
+    /// that names them: read back is not synced, and an open returns only
+    /// once what it replayed is durable. `done` holds the files this open
+    /// has synced so, which are passed over; `synced` is the open's
+    /// record of its syncs (`Db::open_synced_files`). A sync that fails
+    /// fails the open, in words that name the file.
+    fn sync_replayed(
+        dir: &Path,
+        ids: &[u64],
+        done: &mut Vec<u64>,
+        synced: &mut Vec<String>,
+    ) -> Result<()> {
+        let mut any = false;
+        for &id in ids {
+            if done.contains(&id) {
+                continue;
+            }
+            let path = Db::wal_path(dir, id);
+            vault::open(&path)
+                .and_then(|f| f.sync_data_at(&path))
+                .map_err(|e| {
+                    std::io::Error::new(
+                        e.kind(),
+                        format!(
+                            "the open could not make durable wal-{id:08}, whose commits it \
+                             read back: {e}"
+                        ),
+                    )
+                })?;
+            done.push(id);
+            synced.push(format!("wal-{id:08}"));
+            any = true;
+        }
+        if any {
+            vault::sync_dir(dir).map_err(|e| {
+                std::io::Error::new(
+                    e.kind(),
+                    format!(
+                        "the open could not make durable the directory that names the log \
+                         it read back: {e}"
+                    ),
+                )
+            })?;
+            synced.push(".".into());
+        }
+        Ok(())
     }
 
     /// The greatest sequence a page header of the log file of id `id`
@@ -46147,6 +46202,15 @@ impl Db {
                     .binary_search_by(|n| n.as_str().cmp(onefile::NAME))
                     .is_ok())
             || held.as_ref().is_some_and(|h| h.vault().sweep_due());
+        // An open's sync of what it replays is the policy's: under
+        // `SyncPolicy::Always` a handle reads as committed only what is
+        // durable, so the open returns with what it replayed durable;
+        // under the others a commit is promised by the next sync, flush or
+        // close, and so is what an open replayed after a process's death,
+        // which stays unsynced until then (`loose_wals`).
+        let sync_replays = matches!(opts.sync, SyncPolicy::Always);
+        // The log files the walk below finds frames to apply in.
+        let mut replays: Vec<u64> = Vec::new();
         let dry_walked = Db::log_named_past_runs(
             dir,
             &listed,
@@ -46157,7 +46221,13 @@ impl Db {
             acts,
             slot_link,
             expect.map(|m| m.seq()),
+            sync_replays.then_some(&mut replays),
         )?;
+        // What the walk found the replay will apply is made durable here,
+        // before the open removes or writes anything: a sync that fails
+        // leaves the directory as found.
+        let mut log_synced: Vec<u64> = Vec::new();
+        Wal::sync_replayed(dir, &replays, &mut log_synced, &mut open_synced)?;
         // The last life kept a directory failure it could not guard
         // (`DIR_LOST_MARK`): its names, seen here in the kernel's cache, may
         // be ones the failed fsync dropped, which an fsync through this
@@ -46456,10 +46526,7 @@ impl Db {
             // and frames that a killed process left in the page cache
             // alone would otherwise stand behind it unsynced, for the
             // next crash to take from under it.
-            for &id in &chain {
-                vault::open(Db::wal_path(dir, id))?.sync_data()?;
-            }
-            vault::sync_dir(dir)?;
+            Wal::sync_replayed(dir, &chain, &mut log_synced, &mut open_synced)?;
             let mut at = sealed;
             let mut ended = false;
             {
@@ -46699,6 +46766,23 @@ impl Db {
         // A store behind the mark the caller holds, where no walk ahead of
         // the replay was made to say so (`log_named_past_runs`).
         Wal::behind_mark(from, expect.map(|m| m.seq()))?;
+        // What the replay applied it read back, out of the page cache as
+        // readily as off the device. Under `SyncPolicy::Always` it is made
+        // durable here, each file it applied a frame of and the directory
+        // that names them, before the open rests anything on it and before
+        // it returns: a reader of the store this open returns reads those
+        // commits as committed, and the life after a power cut must too.
+        // Nothing where the walk ahead of the replay synced them already,
+        // or where nothing was applied.
+        if sync_replays {
+            let replayed: Vec<u64> = wal_ids
+                .iter()
+                .zip(&applied)
+                .filter(|&(_, &a)| a)
+                .map(|(&id, _)| id)
+                .collect();
+            Wal::sync_replayed(dir, &replayed, &mut log_synced, &mut open_synced)?;
+        }
         // The open has decided the store is what it reads: a marker of
         // v0.1.0's layout is written anew as of this one's, before anything
         // is removed and before the store writes a file of this layout's
@@ -46712,18 +46796,16 @@ impl Db {
         let set_aside = wal_set_aside(dir, &wal_ids)?;
         wal_ids.truncate(live_wal + 1);
         // The older files whose frames replay applied are loose, as a
-        // rotation that left them unsynced would have left them: the first
-        // sync by policy syncs each before the live file's header can say
-        // chained over it (`Db::sync_wal`). Synced alone, the live file's
-        // header would be rewritten chained over files a power cut can
-        // still cut, and the open after that cut would read the gap as a
-        // record lost.
-        let loose_wals: Vec<PathBuf> = wal_ids
-            .iter()
-            .zip(&applied)
-            .take(live_wal)
-            .filter(|&(_, &a)| a)
-            .map(|(&id, _)| Db::wal_path(dir, id))
+        // rotation that left them unsynced would have left them, unless
+        // the open synced them (`sync_replayed`): the first sync by policy
+        // syncs each before the live file's header can say chained over it
+        // (`Db::sync_wal`). Synced alone, the live file's header would be
+        // rewritten chained over files a power cut can still cut, and the
+        // open after that cut would read the gap as a record lost.
+        let unsynced = |i: usize| applied[i] && !log_synced.contains(&wal_ids[i]);
+        let loose_wals: Vec<PathBuf> = (0..live_wal.min(applied.len()))
+            .filter(|&i| unsynced(i))
+            .map(|i| Db::wal_path(dir, wal_ids[i]))
             .collect();
         // What replayed is what the WAL had committed: a reader under
         // `Latest` sees it from the open on, not from the first commit
@@ -46896,7 +46978,15 @@ impl Db {
         } else {
             WAL_LOOSE
         };
-        let settled = cut || !applied.get(live_wal).copied().unwrap_or(false);
+        // What the live file holds needs no sync where the replay applied
+        // none of its frames, or the open synced it: above, or at its torn
+        // tail's cut just now.
+        let settled = cut || live_wal >= applied.len() || !unsynced(live_wal);
+        // And the directory that names the files it replayed and did not
+        // sync: a file a killed process rotated into had its name behind
+        // no barrier (`rotate_wal`), and the first sync by policy, which
+        // makes its frames durable, owes its name the same (`sync_wal`).
+        let replayed_dir_owed = (0..applied.len()).any(unsynced);
         // The live file goes on after the last record its walk kept, unless
         // the log ended at it, where it is cut to its header; a file with
         // no header yet takes the link the history before it ends at.
@@ -47299,7 +47389,7 @@ impl Db {
             wal_trace: None,
             wal_opened,
             run_fault_open: 0,
-            wal_dir_unsynced: false,
+            wal_dir_unsynced: replayed_dir_owed,
             upkeeper: None,
             upkeep_log: (0, 0),
             points_log: (0, 0),
@@ -48193,6 +48283,7 @@ impl Db {
         acts: bool,
         slot_link: Option<(u64, vault::Link)>,
         mark: Option<u64>,
+        mut replays: Option<&mut Vec<u64>>,
     ) -> Result<bool> {
         let acted = acts
             || listed.iter().any(|n| {
@@ -48214,8 +48305,12 @@ impl Db {
         }
         // With no header past the slot, nothing to refuse for a header;
         // and nothing for two histories in the clear, where the replay
-        // asks no record of it (`Wal::overlap`).
-        if named <= sealed && !sealed_floor {
+        // asks no record of it (`Wal::overlap`). But where the open has
+        // something to remove or to write (`acts`) and syncs what it
+        // replays (`replays`), the walk is made for what it finds the
+        // replay will apply, which is synced before that
+        // (`Wal::sync_replayed`).
+        if named <= sealed && !sealed_floor && !(acts && replays.is_some()) {
             return Ok(false);
         }
         let mut covs: Vec<(u64, u64)> = listed
@@ -48282,6 +48377,12 @@ impl Db {
                 |_, _, _, _| {},
                 &mut fill,
             )?;
+            // As the replay answers it (`applied`).
+            if next != at && !e {
+                if let Some(r) = replays.as_deref_mut() {
+                    r.push(id);
+                }
+            }
             at = next;
             if e {
                 ended = true;

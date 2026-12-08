@@ -1727,28 +1727,45 @@ pub(crate) fn one_of(dir: &Path) -> Option<Arc<One>> {
         .and_then(|v| v.one().cloned())
 }
 
-/// A test's crash of the store under a cipher in `dir` (`Db::crash`),
-/// whose registration stays with the forgotten store as a dead process's
-/// would not: the cache's evictor stopped, since a dead process's cache
-/// gives nothing back after it. Left running, every crashed store's
-/// evictor read its room every twenty milliseconds for the rest of the
-/// process, a `mincore` over every mapped block alive in it, the forgotten
-/// stores' among them: at the end of a test binary under
-/// `SUPDB_TEST_ONEFILE` fifty-eight of them held the process's map lock
-/// between them, and the store a test had open crawled through every
-/// `mmap` it made. Nothing for a store in the clear.
+/// A test's crash of the store under a cipher in `dir` (`Db::crash`): its
+/// registration given up, as a dead process's is, so that the store opens
+/// again in this process -- a crash returns only once nothing of the store
+/// runs, and a registration left behind refused that open as a second one
+/// -- and the cache's evictor stopped, since a dead process's cache gives
+/// nothing back after it. Left running, every crashed store's evictor read
+/// its room every twenty milliseconds for the rest of the process, a
+/// `mincore` over every mapped block alive in it, the forgotten stores'
+/// among them: at the end of a test binary under `SUPDB_TEST_ONEFILE`
+/// fifty-eight of them held the process's map lock between them, and the
+/// store a test had open crawled through every `mmap` it made. The
+/// forgotten store keeps its vault, its memory files with it, which no
+/// open after it finds: what they held and no envelope did is lost, as a
+/// dead process's is. Nothing for a store in the clear.
 pub(crate) fn crash(dir: &Path) {
     if let Some(v) = under(dir) {
         v.pager.stop();
+        {
+            let mut reg = lock(&REGISTRY);
+            if let Some(i) = reg.iter().position(|r| Arc::ptr_eq(r, &v)) {
+                reg.swap_remove(i);
+                VAULTS.fetch_sub(1, Ordering::AcqRel);
+            }
+        }
+        // Its table, where it is kept in one file, killed as a plain
+        // store's is (`kill_one`): a merge the forgotten store left
+        // running writes nothing into room the store opened after it has
+        // given to something else.
+        if let Some(one) = v.one() {
+            one.kill();
+        }
     }
 }
 
 /// A test's crash of the plain store kept in one file in `dir`
 /// (`Db::crash`): its table taken out of the door's reach and killed
 /// (`One::kill`), so the store opened in its place is the only one that
-/// writes the file. A store under a cipher stays held open in the process
-/// past the forget, its vault's registration being the forgotten store's,
-/// and its table with it: the tests kill one by a copy of its directory.
+/// writes the file. A store under a cipher has its table in its vault,
+/// which `crash` takes out of the door's reach.
 pub(crate) fn kill_one(dir: &Path) {
     let gone = {
         let mut reg = lock(&ONES);
