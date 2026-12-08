@@ -6980,8 +6980,7 @@ fn the_land_look_reads_the_budget_once_a_period_at_rest_and_at_once_after_a_land
         "premise: the look ran and read the platform: {first:?}"
     );
     // At rest: no reading until a period after the last, then one.
-    let mut reads = first.land_budget_reads;
-    for _ in 0..2 {
+    for reads in (first.land_budget_reads..).take(2) {
         for _ in 1..per {
             advance_tick(&db, step);
             assert_eq!(
@@ -6996,7 +6995,6 @@ fn the_land_look_reads_the_budget_once_a_period_at_rest_and_at_once_after_a_land
             reads + 1,
             "the step a period after the last reading read it once"
         );
-        reads += 1;
     }
     // A landing moves the partitions: the next step reads at once.
     let partitions = |d: &Path| -> Vec<String> {
