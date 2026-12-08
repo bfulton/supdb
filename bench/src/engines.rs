@@ -6974,6 +6974,8 @@ impl Engine for Supdb {
                     supdb::Db::mapped_bytes() >> 20,
                     fields.join(" ")
                 );
+                #[cfg(feature = "alloc-census")]
+                crate::alloc_census::report("syncthreads", "supdb", at);
             };
             line(db, "before");
             if self.drain {
