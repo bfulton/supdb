@@ -35,6 +35,10 @@ from either source.
 - Data lives in immutable sealed segments behind a flat hash index. Compaction
   partitions by key range, so a read routes to one partition and the recent
   pieces over it.
+- Every hash of a key is keyed: each live table draws a seed when it is made,
+  and each segment carries the seed its index was built under, the sealed
+  table's or one its merge drew. A key's slot is nobody's to compute until
+  its keys are all in, so keys chosen to share one cost what random keys do.
 - Deletes are tombstones the merge collects. Small runs are stored inline in
   the index record, so reading them touches no data block; a run of one width
   is stored without prefixes and read as a memcpy.

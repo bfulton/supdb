@@ -15,11 +15,11 @@ static ALLOC: supdb_bench::alloc_census::Counting = supdb_bench::alloc_census::C
 const USAGE: &str = "\
 usage:
   bench run --scale quick|full [--out DIR] [--arms a,b,...] [--top KEYS] [--bottom KEYS] [--reps N]
-            [--keys numbered|ids] [--fresh-process|--one-process] [--passes a,b,...]
+            [--keys numbered|ids|long] [--fresh-process|--one-process] [--passes a,b,...]
   bench run --scale ooc --bound BYTES [--ops-div N] [the options above]
   bench run --resume DIR [--reps N] [--resume-passes]
   bench ab --arms A,B [--size KEYS] [--reps N] [--len ENTRIES] [--pairs TEXT] [--bound BYTES] [--passes a,b,...]
-           [--ops-div N] [--compress FRACTION] [--keys numbered|ids] [--fresh-process|--one-process]
+           [--ops-div N] [--compress FRACTION] [--keys numbered|ids|long] [--fresh-process|--one-process]
   bench gate ROW.json [--runs DIR]
   bench figures [--runs DIR] [--out DIR] [--scale quick|full|ooc]
   bench machine
@@ -37,9 +37,11 @@ run    measures every arm over the size ladder and writes runs/<scale>/<utc>-<sh
        --bottom the ladder's bottom rung in keys (default: the whole ladder from 10000; ooc 3000000)
        --reps  repetitions per size and arm (default: quick 5, full 7, ooc 3)
        --keys  what the stores' keys are (default numbered: sixteen digits of the key's index,
-               a dense run of numbers; ids: sixteen hex digits of a random 64-bit id). A row
-               of ids is a series of its own: its class ends in /kids, and the gate and the
-               figures read it beside the numbered rows of the same machine, never with them
+               a dense run of numbers; ids: sixteen hex digits of a random 64-bit id; long:
+               a namespace of 48 bytes every key shares, then the sixteen digits). A row of
+               ids or long keys is a series of its own: its class ends in /kids or /klong,
+               and the gate and the figures read it beside the numbered rows of the same
+               machine, never with them
        --bound the memory the run may use, in bytes, enforced by a cgroup: required at ooc,
                refused at quick and full. Under cgroup v1 the run makes a group of its own
                and moves into it before anything is measured; under v2 alone it attaches to
@@ -81,7 +83,9 @@ ab     two arms in one process, alternating and paired rep by rep, for choosing
        --keys  what the stores' keys are: numbered, db_bench's sixteen decimal digits of the
                key's index and every row's (the default), or ids, sixteen hex digits of a
                random 64-bit id that ascends with the index, so no key is the next number
-               after another and a key inserted later falls among the loaded ones.
+               after another and a key inserted later falls among the loaded ones, or long,
+               a namespace of 48 bytes every key shares and then the sixteen digits, so
+               neighbouring keys agree past sixteen bytes.
        --fresh-process each pass in a process of its own, --one-process both arms in this one
                (default: fresh under a bound, one in core); a pass killed under the bound
                loses its rep's pair, the pairing goes on, and the command exits 137.
@@ -265,6 +269,7 @@ fn cmd_machine() -> i32 {
         resumptions: vec![],
         keys: Default::default(),
         build: String::new(),
+        left_out: Vec::new(),
         measurements: vec![],
     };
     println!("class: {}", probe.class());
@@ -444,10 +449,21 @@ fn cmd_ab(a: Args) -> i32 {
         match supdb_bench::workload::KeyShape::parse(text) {
             Some(k) => plan.keys = k,
             None => {
-                eprintln!("--keys takes numbered or ids\n\n{USAGE}");
+                eprintln!("--keys takes numbered, ids or long\n\n{USAGE}");
                 return 2;
             }
         }
+    }
+    if let Some(arm) = [&a0, &b0]
+        .into_iter()
+        .find(|a| !engines::takes_key_len(a, plan.keys.key_len()))
+    {
+        eprintln!(
+            "bench ab: {arm} takes sixteen-byte keys, and the {} keys are {} bytes",
+            plan.keys.name(),
+            plan.keys.key_len()
+        );
+        return 2;
     }
     eprintln!(
         "bench ab: {a0} against {b0} at {size} keys{}, scans of {}, {reps} pairs{}{}{}{}{}",
@@ -794,7 +810,7 @@ fn cmd_run(a: Args) -> i32 {
         Some(text) => match supdb_bench::workload::KeyShape::parse(text) {
             Some(k) => k,
             None => {
-                eprintln!("--keys takes numbered or ids\n\n{USAGE}");
+                eprintln!("--keys takes numbered, ids or long\n\n{USAGE}");
                 return 2;
             }
         },
@@ -826,10 +842,27 @@ fn cmd_run(a: Args) -> i32 {
             .map(str::to_string)
             .collect(),
         None if bounded => engines::OOC_ARMS.iter().map(|s| s.to_string()).collect(),
-        None => engines::ARMS.iter().map(|s| s.to_string()).collect(),
+        // The roster, less an arm that cannot take the keys' shape: a row
+        // of that shape is a series of its own, without it.
+        None => engines::ARMS
+            .iter()
+            .filter(|a| engines::takes_key_len(a, keys.key_len()))
+            .map(|s| s.to_string())
+            .collect(),
     };
     if arms.is_empty() {
         eprintln!("--arms names no arm\n\n{USAGE}");
+        return 2;
+    }
+    if let Some(a) = arms
+        .iter()
+        .find(|a| !engines::takes_key_len(a, keys.key_len()))
+    {
+        eprintln!(
+            "bench run: {a} takes sixteen-byte keys, and the {} keys are {} bytes",
+            keys.name(),
+            keys.key_len()
+        );
         return 2;
     }
     // The top before the bound, since the scan floor's file is sized by
@@ -973,7 +1006,14 @@ fn cmd_run(a: Args) -> i32 {
         },
         match plan.keys {
             supdb_bench::workload::KeyShape::Numbered => String::new(),
-            k => format!(", {} for keys", k.name()),
+            k => format!(
+                ", {} for keys{}",
+                k.name(),
+                engines::left_out(k.key_len())
+                    .iter()
+                    .map(|(a, why)| format!("; {a} left out: {why}"))
+                    .collect::<String>()
+            ),
         }
     );
     let mut log = |s: &str| eprintln!("{s}");
