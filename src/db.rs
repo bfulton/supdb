@@ -51326,6 +51326,17 @@ impl Db {
     /// replayed ones among them, the flush answers only once the slot that
     /// names the segment is synced.
     ///
+    /// Where the store does not partition on a flush
+    /// (`Options::partition_on_flush` off), a merge in flight is not the
+    /// flush's to wait for: a flush that finds one answers once its seal
+    /// has landed, and what it would schedule (`Options::flush_schedules`:
+    /// the promotion, and a merge of the pieces left) is owed to that
+    /// merge's landing, which the segment work makes and which schedules it
+    /// then. The merge's work is paid after the flush, by `settle` where a
+    /// caller waits for it. A close before that landing joins the merge,
+    /// lands nothing of it and drops what was owed; the next open removes
+    /// the merge's outputs, which no manifest names.
+    ///
     /// After a failed sync of the log or of an ordered run's file a flush
     /// seals nothing and answers that error, as every flush does until the
     /// store is reopened (`SyncPolicy`). A flush whose seal fails to make
