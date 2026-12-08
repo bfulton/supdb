@@ -484,6 +484,15 @@ pub trait Engine {
         Vec::new()
     }
 
+    /// The engine's writes held back since its store opened, by the
+    /// condition that held them (RocksDB's `cf-write-stall-stats`: its
+    /// memtable limit, level 0's file count, the compaction bytes pending,
+    /// each as delays and as stops). Read at a load's end beside the time
+    /// they cost (`write_stall_us`), so a stalled rep names its cause.
+    fn stall_counts(&self) -> Vec<(&'static str, u64)> {
+        Vec::new()
+    }
+
     /// The engine's own rewrites of its store so far, a count that only
     /// grows: supdb's seals joined and partition merges landed
     /// (`Db::seal_waits`), RocksDB's flushes and compactions (the `Sum`
@@ -7651,6 +7660,15 @@ impl Engine for Rocks {
             ),
         ]
     }
+    fn stall_counts(&self) -> Vec<(&'static str, u64)> {
+        let text = self
+            .db
+            .property_value("rocksdb.cf-write-stall-stats")
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+        rocks_stall_counts(&text)
+    }
     fn rewrites(&self) -> Option<u64> {
         let text = self
             .db
@@ -7666,6 +7684,41 @@ impl Engine for Rocks {
                 + int("rocksdb.num-entries-imm-mem-tables")?,
         )
     }
+}
+
+/// The conditions RocksDB counts a stall under, as its stats name them,
+/// and as the row names them.
+const ROCKS_STALLS: [(&str, &str); 6] = [
+    ("memtable-limit-delays", "memtable_delays"),
+    ("memtable-limit-stops", "memtable_stops"),
+    ("l0-file-count-limit-delays", "l0_delays"),
+    ("l0-file-count-limit-stops", "l0_stops"),
+    ("pending-compaction-bytes-delays", "pending_bytes_delays"),
+    ("pending-compaction-bytes-stops", "pending_bytes_stops"),
+];
+
+/// Each condition of `ROCKS_STALLS` with its count in RocksDB's
+/// `Write Stall (count): name: n, ...` line, zero for one it does not name.
+fn rocks_stall_counts(text: &str) -> Vec<(&'static str, u64)> {
+    let said: Vec<(&str, u64)> = text
+        .split_once(':')
+        .map_or("", |(_, rest)| rest)
+        .split(',')
+        .filter_map(|kv| {
+            let (k, v) = kv.split_once(':')?;
+            Some((k.trim(), v.trim().parse().ok()?))
+        })
+        .collect();
+    ROCKS_STALLS
+        .iter()
+        .map(|(theirs, ours)| {
+            let n = said
+                .iter()
+                .find(|(k, _)| k == theirs)
+                .map_or(0, |(_, n)| *n);
+            (*ours, n)
+        })
+        .collect()
 }
 
 /// The `Comp(cnt)` of the first `Sum` row of RocksDB's compaction stats:
@@ -11138,6 +11191,11 @@ mod tests {
         assert_eq!(named(&e, "seal_in_flight"), Some(0));
         drop(e);
         let r = Rocks::create_tuned(&root.join("rocks")).unwrap();
+        assert_eq!(
+            r.stall_counts(),
+            ROCKS_STALLS.map(|(_, ours)| (ours, 0)).to_vec(),
+            "a fresh store held nothing back"
+        );
         // RocksDB's count of its own jobs, read from its stats: none on a
         // fresh store, one a flush.
         assert_eq!(r.rewrites(), Some(0));
@@ -11158,6 +11216,61 @@ mod tests {
         );
         drop(r);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A store whose flushes are held to 2 MB a second, sized for ten
+    /// thousand keys and given sixty thousand, fills its 64 KiB buffers
+    /// faster than it flushes them and stalls its writer: the time it held
+    /// writes back reads more than none, and so does a condition's count.
+    #[test]
+    fn a_rocksdb_store_that_stalls_says_so_and_why() {
+        let root = std::env::temp_dir().join(format!("supdb-bench-stalls-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let n = 60_000u64;
+        let sizing = Sizing {
+            keys: 10_000,
+            value: 100,
+            ..Sizing::map(1)
+        };
+        ROCKS_TEST_RATE.with(|r| r.set(Some(2 << 20)));
+        let mut e = sized(&sizing, || Rocks::create_tuned_nosync(&root.join("rocks"))).unwrap();
+        ROCKS_TEST_RATE.with(|r| r.set(None));
+        assert_eq!(e.write_stall_us(), Some(0));
+        let val = [9u8; 100];
+        let keys: Vec<Vec<u8>> = (0..n).map(|i| format!("{i:016}").into_bytes()).collect();
+        for chunk in keys.chunks(1000) {
+            let items: Vec<(&[u8], &[u8])> =
+                chunk.iter().map(|k| (k.as_slice(), &val[..])).collect();
+            e.write_batch(&items).unwrap();
+        }
+        let us = e.write_stall_us().unwrap();
+        let held: u64 = e.stall_counts().iter().map(|(_, c)| c).sum();
+        assert!(us > 0 && held > 0, "{us} µs held, {:?}", e.stall_counts());
+        drop(e);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// RocksDB's stall counts by condition, read from its own line.
+    #[test]
+    fn rocksdbs_stall_counts_are_read_by_condition() {
+        let line =
+            "Write Stall (count): cf-l0-file-count-limit-delays-with-ongoing-compaction: 2, \
+                    cf-l0-file-count-limit-stops-with-ongoing-compaction: 0, \
+                    l0-file-count-limit-delays: 3, l0-file-count-limit-stops: 1, \
+                    memtable-limit-delays: 16, memtable-limit-stops: 0, \
+                    pending-compaction-bytes-delays: 0, pending-compaction-bytes-stops: 0, \
+                    total-delays: 19, total-stops: 1\n";
+        assert_eq!(
+            rocks_stall_counts(line),
+            vec![
+                ("memtable_delays", 16),
+                ("memtable_stops", 0),
+                ("l0_delays", 3),
+                ("l0_stops", 1),
+                ("pending_bytes_delays", 0),
+                ("pending_bytes_stops", 0),
+            ]
+        );
     }
 
     /// The DB stats' stall line, as RocksDB prints it, read to the

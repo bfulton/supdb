@@ -4015,7 +4015,8 @@ fn one_pass(
     let load_stall_us = stall0
         .zip(e.write_stall_us())
         .map(|(a, b)| b.saturating_sub(a));
-    let load_background = owned(e.background());
+    let mut load_background = owned(e.background());
+    load_background.extend(stalls_of(e.as_ref()));
     let write_buffer = e.write_buffer_bytes();
     let memtable_entries = e.memtable_entries();
     let stored = size as f64 * (plan.keys.key_len() + plan.value_size) as f64;
@@ -4407,6 +4408,7 @@ fn one_pass(
             .zip(e.write_stall_us())
             .map(|(a, b)| b.saturating_sub(a));
         shuffled_background = owned(e.background());
+        shuffled_background.extend(stalls_of(e.as_ref()));
         // What the shuffled load freed, returned before the sweep: its
         // merges at ten million keys left 742 MB of freed memory in the
         // allocator's arenas, the engine holding 11 of it, and under a
@@ -4986,6 +4988,15 @@ fn recover_store_w<const N: usize>(
         first_read_us: hit.then_some(first_s * 1e6),
         unrecovered_batches: (!durable).then_some(lost),
     })
+}
+
+/// An engine's stalls by condition as the row keeps them, `stalls_` before
+/// each (`Engine::stall_counts`).
+fn stalls_of(e: &dyn Engine) -> Vec<(String, u64)> {
+    e.stall_counts()
+        .into_iter()
+        .map(|(n, x)| (format!("stalls_{n}"), x))
+        .collect()
 }
 
 /// An engine's named counts as the row keeps them.
@@ -8684,6 +8695,8 @@ mod tests {
             "load_running_compactions",
             "shuffled_running_flushes",
             "load_pending_compaction_bytes",
+            "load_stalls_l0_delays",
+            "shuffled_stalls_memtable_stops",
             "ops",
             "ops_3t",
             "ops_lag10pct",

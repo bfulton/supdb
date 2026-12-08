@@ -97,6 +97,24 @@ pub fn higher_is_better(quantity: &str) -> Option<bool> {
         | "shuffled_running_compactions"
         | "shuffled_running_flushes"
         | "shuffled_pending_compaction_bytes" => false,
+        // And the stalls a load met, by condition (`Engine::stall_counts`).
+        q if q
+            .strip_prefix("load_stalls_")
+            .or_else(|| q.strip_prefix("shuffled_stalls_"))
+            .is_some_and(|c| {
+                matches!(
+                    c,
+                    "memtable_delays"
+                        | "memtable_stops"
+                        | "l0_delays"
+                        | "l0_stops"
+                        | "pending_bytes_delays"
+                        | "pending_bytes_stops"
+                )
+            }) =>
+        {
+            false
+        }
         _ => return None,
     })
 }
