@@ -2223,6 +2223,61 @@ fn a_segment_whose_ordered_index_is_missing_or_damaged_rebuilds_it_at_open() {
     db.close().unwrap();
 }
 
+/// The blocks-first layout (`inline_bytes` 0) binds its segments' ordered
+/// indexes to the checksum row the writer took from the section it
+/// encoded at the finish: each index the seal wrote opens as it stands,
+/// and the open rebuilds none.
+#[test]
+fn a_blocks_first_segments_ordered_index_is_bound_to_the_row_it_wrote() {
+    let opts = || Options {
+        compact: false,
+        inline_bytes: 0,
+        ..common::files(common::options())
+    };
+    let d = dir("ord-blocks-first");
+    let mut db = Db::create(&d, opts()).unwrap();
+    for k in 0u32..2_000 {
+        db.append(
+            format!("key-{k:05}").as_bytes(),
+            format!("v-{k}").as_bytes(),
+        );
+    }
+    db.commit().unwrap();
+    db.flush().unwrap();
+    // A piece beside the run, sealed by the piece writer: the deletes'
+    // tombstones, kept apart with no merge.
+    for k in (0u32..2_000).step_by(7) {
+        db.delete(format!("key-{k:05}").as_bytes());
+    }
+    db.commit().unwrap();
+    db.flush().unwrap();
+    let (segs, ords) = (seg_names(&d), ord_names(&d));
+    assert!(ords.len() >= 2, "premise: a piece beside the run: {segs:?}");
+    assert!(
+        !ords.is_empty(),
+        "premise: a segment with its index: {segs:?}"
+    );
+    assert_eq!(
+        ords.len(),
+        segs.len(),
+        "one index a segment: {segs:?} {ords:?}"
+    );
+    // `ord_rebuilt` counts what an open rebuilt; the seal's install opens
+    // each index against its segment's row too, and a rebuild there is not
+    // counted yet, so a writer that bound another row is not seen here.
+    assert_eq!(db.ord_rebuilt(), 0);
+    db.close().unwrap();
+
+    let db = Db::open(&d, opts()).unwrap();
+    assert_eq!(read_vec(&db, b"key-00500"), vec![b"v-500".to_vec()]);
+    assert_eq!(
+        db.ord_rebuilt(),
+        0,
+        "every index bound to its segment's row"
+    );
+    db.close().unwrap();
+}
+
 // ------------------------------------- point reads through the ordered index --
 //
 // `Options::point_via_ord` changes the path of a point read of a partition
