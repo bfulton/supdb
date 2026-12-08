@@ -3071,6 +3071,25 @@ fn a_cut_run(tag: &str, opts: Options, how: RunCut, cipher: bool) {
     db.append(b"k1", b"v1");
     db.commit().unwrap();
     assert!(db.run_synced_bytes().is_some(), "{tag}: premise, a run");
+    if how == RunCut::Refused {
+        // The queue stopped and its failure answered once, by a commit of
+        // nothing, before the batch is staged: the segment work raises the
+        // stop's flag and then leaves its answer for the writer, and a
+        // commit that looks between the two is one made before the
+        // failure, which would commit the batch.
+        db.fail_next_landing();
+        db.hold_seal_landing(false);
+        wait_for("the failed landing", || db.seals_wedged());
+        ss_wedged(
+            Err(ss_commit_answer(&mut db)),
+            cause,
+            &format!("{tag}: the commit that hears the stop"),
+        );
+        assert!(
+            db.run_synced_bytes().is_some(),
+            "{tag}: premise, the run stands behind the stop"
+        );
+    }
     for (k, v) in &batch {
         db.append(k, v);
     }
@@ -3110,9 +3129,6 @@ fn a_cut_run(tag: &str, opts: Options, how: RunCut, cipher: bool) {
             assert!(e.to_string().contains(KEPT), "{tag}: kept: {e}");
         }
         RunCut::Refused => {
-            db.fail_next_landing();
-            db.hold_seal_landing(false);
-            wait_for("the failed landing", || db.seals_wedged());
             ss_wedged(db.commit(), cause, &format!("{tag}: the batch's commit"));
         }
     }
