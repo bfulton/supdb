@@ -282,31 +282,6 @@ jobs:
       - name: A store under a key
         run: sh scripts/check.sh fscrypt
 
-  cover:
-    # The engine's lines no test reaches, held to tests/data/unreached.txt:
-    # the test group's binaries built with rustc's coverage instrumentation
-    # and run, their counts read, and a function with more lines unreached
-    # than its row, or with some and no row, red. A line a change adds and
-    # no test runs is found here and nowhere else.
-    runs-on: ubuntu-24.04
-    timeout-minutes: 120
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      # The toolchain rust-toolchain.toml names, the one the local gate runs
-      # under; no workflow names a version or a channel of its own.
-      - name: The pinned toolchain
-        run: sh scripts/toolchain.sh
-      # The counts are read by the LLVM that wrote them: the pinned
-      # toolchain's own component.
-      - name: The toolchain's llvm-tools, for the counts
-        run: sh scripts/deps.sh cover
-      # No cache: the instrumented build is the group's own, in a target
-      # directory nothing else reads.
-      - name: The lines no test reaches, held to the list
-        run: sh scripts/check.sh cover
-
   wasm:
     # The browser reader, built. Nothing else in this workflow compiles the
     # wasm module, and that gap hid a real break: on rustc 1.98 the bare

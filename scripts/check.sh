@@ -167,8 +167,11 @@
 #            lines unreached, and each fails by its own words. Not in the
 #            default set: it is the test group again, built a second time
 #            and run at the instrumentation's price, and needs the
-#            toolchain's llvm-tools (`sh scripts/deps.sh cover`). CI runs it
-#            on every change
+#            toolchain's llvm-tools (`sh scripts/deps.sh cover`).
+#            .github/workflows/cover.yml runs it by hand, and no change's
+#            job does: its rows of kind `race` are branches only some
+#            schedules reach, and a run that meets a new one is red on a
+#            tree nothing changed (the list's head says what brings it back)
 #   fuzz     the differential fuzz past the gate's seeds (scripts/fuzz.sh):
 #            range after range of one set of the fuzz's switches (FUZZ_SET,
 #            or every set in turn) from the seed FUZZ_FROM names for

@@ -14,7 +14,8 @@
 # scripts/cover.py writes the engine's lines counted zero, by file and
 # function, to COVER_TARGET/unreached.txt and holds them to
 # tests/data/unreached.txt: a function with more unreached lines than its
-# row, or with some and no row, fails the group. The tools are the pinned
+# row, or with some and no row, fails the group, and every row of kind
+# `race` is printed with the run's count beside it. The tools are the pinned
 # toolchain's own `llvm-tools` component, which `sh scripts/deps.sh cover`
 # installs: a profile is read only by the LLVM that wrote it.
 #

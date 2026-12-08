@@ -27,7 +27,8 @@ as ranges, then one `#` line a file and a total.
 LIST is the list the counts are held to (tests/data/unreached.txt: file,
 function, count, kind, reason). A function with more unreached lines than
 its row, or with some and no row, is red; a row a run counts fewer for is
-printed as one that can go down, and fails nothing. `--relist` writes LIST
+printed as one that can go down, and fails nothing; and every row of kind
+`race` is printed with what the run read beside it. `--relist` writes LIST
 again from the run, each row's kind and reason kept.
 
 The last line printed is the verdict, and the exit is:
@@ -366,8 +367,17 @@ LIST_HEAD = """\
 #           arm         an option's arm, or a count only the suite reads
 #           diagnostic  a trace or a dump a person asks for
 #           compiler    run by the compiler, not by the program
-#           race        a branch only some schedules reach, at its larger
-#                       count
+#           race        a branch only some schedules reach, at the largest
+#                       count a run has read, its reason naming the runs.
+#                       A line reached by luck is an untested state: each
+#                       such row is owed a test that holds the state
+#                       through a seam, and loses the kind with it. A
+#                       function a run newly moves is a race row added
+#                       with its raise declared (scripts/raises.txt),
+#                       naming the two runs.
+# The group runs by hand (.github/workflows/cover.yml) while a race row
+# stands. It goes back to every change once three whole runs in a row on an
+# unchanged tree agree on every row.
 """
 
 
@@ -436,6 +446,11 @@ def main(argv):
         return 0
     over, under = [], 0
     seen = set()
+    got = {(rel, name): miss for rel, name, miss, _, _ in rows}
+    # Every row a schedule moves, with what this run read beside it.
+    for (rel, name), have in sorted(listed.items()):
+        if have[1] == "race":
+            print(f"  race: {rel}\t{name}: {got.get((rel, name), 0)} this run, its row {have[0]}")
     for rel, name, miss, _, lines in rows:
         seen.add((rel, name))
         have = listed.get((rel, name))

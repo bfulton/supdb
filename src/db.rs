@@ -59415,7 +59415,8 @@ fn zhold_of(opts: &Options) -> u8 {
 /// whether the store is dead, and the count of its threads that write its
 /// files or read them through a mapping -- the segment work's own, a
 /// seal's, a merge's, a form file's builder and its warm, the sampler, the
-/// upkeep thread, the builder ahead and the keeper -- each counted by
+/// rewarm, the upkeep thread, the builder ahead and the keeper -- each
+/// counted by
 /// whoever spawns it, before it exists, to its end. A crash marks the
 /// store dead and returns once the count is nothing, so that nothing of
 /// the store moves in the directory under whoever opens it next, and
@@ -64833,12 +64834,18 @@ impl Maint {
             self.shared.clone(),
             self.z_trace,
         );
+        // One of the store's threads a crash waits for (`Life`): it maps
+        // the store's form files by their paths and asks for their pages,
+        // which a test may cut once the crash returns.
+        let live = self.shared.life.job();
         self.z_rewarm = std::thread::Builder::new()
             .name("supdb-zrewarm".into())
             .spawn(move || {
+                let _live = live;
                 // A test's hold before the rewarm trims or asks; in a
                 // store that was crashed it ends there, nothing asked,
-                // and counted ended as one that asked is.
+                // and counted ended as one that asked is: the crash waits
+                // for it, and reads no rewarm still asking after.
                 if zbuild_hold_wait(
                     &shared.zthread_hold,
                     ZThread::Rewarm.bit(),

@@ -4288,6 +4288,80 @@ fn the_injected_clock_waits_for_a_rewarm_on_its_thread() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A rewarm held on its thread when the store is crashed ends there with
+/// nothing asked, and counts its end (`ZCounts::rewarm_ends`): its thread
+/// is one the crash waits for, since it maps the store's form files, and a
+/// handle claimed before the crash reads no rewarm still asking. The store
+/// and the stretch of `the_injected_clock_waits_for_a_rewarm_on_its_thread`.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_rewarm_held_at_a_crash_ends_and_says_so() {
+    let (dir, db, model, inject) = auto_store_with(
+        "rewarm-held-crash",
+        1 << 20,
+        1_000_000.0,
+        FAULT_1MS,
+        |o| {
+            o.zpages_rewarm_trims = false;
+            o.zpages_hot_raw = false;
+            o.zpages_memo = false;
+            o.partition_bytes = Some(400 << 10);
+        },
+        |_| {},
+    );
+    inject.set_slack(1 << 30);
+    let keys: Vec<Vec<u8>> = model.keys().cloned().collect();
+    let r = db.reader().unwrap();
+    let mut at = 0usize;
+    assert!(
+        drive_to(&db, &r, &keys, &inject, &mut at, 640, 1, 3, 400),
+        "COMPACT: {:?}",
+        db.zpage_counts()
+    );
+    assert!(
+        tick_until_built(&db, |c| all_served(c) && c.warms >= c.partitions),
+        "every file attached and warmed: {:?}",
+        db.zpage_counts()
+    );
+    for p in form_files(&dir) {
+        unmap_pages(&p);
+        evict(&p);
+    }
+    let (size, cold) = resident_under(&dir, "zpg-");
+    assert!(
+        cold * 10 < size,
+        "the form files out of the cache: {cold} of {size}"
+    );
+    db.hold_zpage_thread(supdb::db::ZThread::Rewarm, true);
+    for _ in 0..5 {
+        advance_tick(&db, std::time::Duration::from_millis(300));
+    }
+    let mut one = 0usize;
+    db.scan(b"", 1, kv(&mut |_, _| one += 1)).unwrap();
+    assert_eq!(one, 1, "the scan");
+    advance_tick(&db, std::time::Duration::from_millis(200));
+    advance_tick(&db, std::time::Duration::from_millis(200));
+    wait_for_job("the rewarm at its hold", || {
+        db.zpage_thread_held(supdb::db::ZThread::Rewarm)
+    });
+    let c = r.zpage_counts();
+    assert_eq!((c.rewarms, c.rewarm_ends), (1, 0), "held: {c:?}");
+    db.crash();
+    let c = r.zpage_counts();
+    assert_eq!(
+        (c.rewarms, c.rewarm_ends),
+        (1, 1),
+        "ended at its hold by the crash's return: {c:?}"
+    );
+    let still = resident_under(&dir, "zpg-").1;
+    assert!(
+        still * 10 < size,
+        "and asked for nothing: {still} of {size}"
+    );
+    drop(r);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// The prefetch arm (`Options::zpages_scan_prefetch`): the scans agree
 /// with the model as without it, every walk that wants more than its
 /// first page asks once, and a walk of one key asks for nothing.

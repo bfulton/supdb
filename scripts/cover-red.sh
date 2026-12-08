@@ -267,6 +267,8 @@ hold("no row", run(two, []), 1, "cover: RED: 1 functions", f"{fn}: 2 unreached a
 hold("a row past its count", run(two, [row(3)]), 0, "1 rows can go down", f"can go down: {rel}\t{fn}: 3 -> 2")
 hold("a row of nothing unreached", run({a: 1, b: 1, c: 1}, [row(3)]), 0, "1 rows can go down", "3 -> 0 (the row can go)")
 hold("closing braces", run({a: 0, b: 0, c: 7, brace: 0}, [row(2)]), 0, "cover: green: 2 lines unreached of 3")
+hold("a race row's count beside it", run(two, [row(3, "race", "two runs")]), 0, "1 rows can go down", f"race: {rel}\t{fn}: 2 this run, its row 3")
+hold("a race row past its largest", run(two, [row(1, "race", "two runs")]), 1, "cover: RED: 1 functions", f"race: {rel}\t{fn}: 2 this run, its row 1")
 hold("a row twice", run(two, [row(2), row(2)]), 2, "could not read the profile")
 hold("a count that is none", run(two, [row(2).replace("\t2\t", "\tmany\t")]), 2, "could not read the profile")
 with contextlib.redirect_stdout(io.StringIO()) as said:

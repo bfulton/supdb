@@ -16,8 +16,17 @@
 #           arm         an option's arm, or a count only the suite reads
 #           diagnostic  a trace or a dump a person asks for
 #           compiler    run by the compiler, not by the program
-#           race        a branch only some schedules reach, at its larger
-#                       count
+#           race        a branch only some schedules reach, at the largest
+#                       count a run has read, its reason naming the runs.
+#                       A line reached by luck is an untested state: each
+#                       such row is owed a test that holds the state
+#                       through a seam, and loses the kind with it. A
+#                       function a run newly moves is a race row added
+#                       with its raise declared (scripts/raises.txt),
+#                       naming the two runs.
+# The group runs by hand (.github/workflows/cover.yml) while a race row
+# stands. It goes back to every change once three whole runs in a row on an
+# unchanged tree agree on every row.
 src/blob.rs	impl<B:Bytes>Blob<B>::fn prefetch_scan	16	untested
 src/blob.rs	impl<B:Bytes>Blob<B>::fn intersect_fixed	15	untested
 src/blob.rs	impl<B:Bytes>Blob<B>::fn prefetch_ranks	10	untested
