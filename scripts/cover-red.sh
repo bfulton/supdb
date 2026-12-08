@@ -36,6 +36,8 @@ dir=${1:?the run directory}
   echo "cover-red: $dir is no run's directory" >&2
   exit 2
 }
+# By its whole path: the cases link to its files from elsewhere.
+dir=$(cd "$dir" && pwd -P)
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 
@@ -113,9 +115,21 @@ py() {
 }
 printf 'SF:%s/tests/db.rs\nDA:1,1\nend_of_record\n' "$PWD" >"$work/in.lcov"
 py "no source" "has no record of a source under"
-printf 'SF:%s/src/index.rs\nDA:1,0\nDA:2,0\nend_of_record\n' "$PWD" >"$work/in.lcov"
+# Two lines of src/index.rs that are code: a comment's line or a closing
+# brace's is no line of the count.
+lines=$(python3 -c '
+import sys
+sys.path.insert(0, "scripts")
+import cover
+src = open("src/index.rs", encoding="utf-8").read()
+code = cover.blank(src).split("\n")
+where = cover.scan(src)
+got = [n for n in range(1, len(code) + 1) if where[n][0] and not where[n][1] and not cover.NO_CODE.fullmatch(code[n - 1])]
+print(got[0], got[1])')
+a=${lines% *} b=${lines#* }
+printf 'SF:%s/src/index.rs\nDA:%s,0\nDA:%s,0\nend_of_record\n' "$PWD" "$a" "$b" >"$work/in.lcov"
 py "a file never run" "no line of src/index.rs was reached"
-printf 'SF:%s/src/index.rs\nDA:1,1\nDA:999999,0\nend_of_record\n' "$PWD" >"$work/in.lcov"
+printf 'SF:%s/src/index.rs\nDA:%s,1\nDA:999999,0\nend_of_record\n' "$PWD" "$a" >"$work/in.lcov"
 py "another tree" "past its end"
 
 python3 - <<'EOF'
