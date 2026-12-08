@@ -7332,10 +7332,7 @@ impl Rocks {
             bbo.set_cache_index_and_filter_blocks(true);
             // "Setup Options and Basic Tuning", Other General Options:
             // `table_options.pin_l0_filter_and_index_blocks_in_cache = true;`.
-            // PROBE: off under `SUPDB_ROCKS_NOPIN`, to price it once.
-            bbo.set_pin_l0_filter_and_index_blocks_in_cache(
-                std::env::var_os("SUPDB_ROCKS_NOPIN").is_none(),
-            );
+            bbo.set_pin_l0_filter_and_index_blocks_in_cache(true);
             o.set_block_based_table_factory(&bbo);
             // "Setup Options and Basic Tuning", Other General Options:
             // `opts.max_background_jobs = 6;`. RocksDB widens its thread
@@ -7359,14 +7356,6 @@ impl Rocks {
             o.set_write_buffer_size(wb as usize);
             o.set_max_write_buffer_number(n as i32);
             o.set_level_zero_file_num_compaction_trigger(ROCKS_L0_TRIGGER);
-            // PROBE: two buffers merged a flush (`SUPDB_ROCKS_MERGE=2`),
-            // for the pairing that decides it.
-            if let Some(m) = std::env::var("SUPDB_ROCKS_MERGE")
-                .ok()
-                .and_then(|v| v.parse().ok())
-            {
-                o.set_min_write_buffer_number_to_merge(m);
-            }
             // A test's seam: the flushes and compactions written slowly, so
             // that they run past the writes and the sync is what ends them.
             #[cfg(test)]
@@ -11055,12 +11044,12 @@ mod tests {
         );
     }
 
-    /// The tuned RocksDB's loaded store has compacted when its sync
-    /// returns: files below level 0, with its write buffers sized to the
-    /// store, where the guide's fixed 128 MB held the whole of it in the
-    /// memtable. Every key reads back through the tree.
+    /// The tuned RocksDB's loaded store is its table files when its sync
+    /// returns: its memtables flushed, as the engine's default sync seals
+    /// its live table, and nothing its writes queued, flush or compaction,
+    /// pending or running. Every key reads back through its tables.
     #[test]
-    fn the_tuned_rocksdb_store_compacts_before_its_reads() {
+    fn the_tuned_rocksdb_store_is_its_tables_before_its_reads() {
         let root = std::env::temp_dir().join(format!("supdb-bench-levels-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         // A store whose one flush wrote level 0 alone: one level, and no
@@ -11100,13 +11089,10 @@ mod tests {
         ] {
             assert_eq!(e.db.property_int_value(p).unwrap(), Some(0), "{p}");
         }
-        let (levels, below) = e.sst_levels().unwrap();
+        assert_eq!(e.memtable_entries(), Some(0), "the memtables flushed");
+        let (levels, _) = e.sst_levels().unwrap();
         assert_eq!(e.block_cache_bytes(), Some(256 << 20), "no bound: 256 MB");
-        assert!(
-            below > 0,
-            "no file below level 0: the store never compacted"
-        );
-        assert!(levels >= 1);
+        assert!(levels >= 1, "no table file");
         for i in (0..n).step_by(997) {
             assert_eq!(e.get(&key(i)).unwrap(), 100, "key {i}");
         }

@@ -34,6 +34,26 @@ fn census(dir: &Path) -> (usize, usize, usize, usize) {
     (segs, keys, blocks, tables)
 }
 
+/// Every file under `dir` but its tables, with the bytes the device gives
+/// it, and the tables' bytes together.
+fn allocated(dir: &Path) -> String {
+    use std::os::unix::fs::MetadataExt;
+    let mut tables = 0u64;
+    let mut out = Vec::new();
+    for e in std::fs::read_dir(dir).unwrap().flatten() {
+        let name = e.file_name().to_string_lossy().into_owned();
+        let m = e.metadata().unwrap();
+        let bytes = m.blocks() * 512;
+        if name.ends_with(".sst") {
+            tables += bytes;
+        } else if bytes > 0 {
+            out.push(format!("{name} {bytes} (length {})", m.len()));
+        }
+    }
+    out.sort();
+    format!("tables {tables}; {}", out.join(", "))
+}
+
 /// The suite's batches of a thousand, in the order `key` gives.
 fn load(e: &mut dyn Engine, size: u64, value: usize, key: impl Fn(u64) -> u64, seed: u64) {
     let payload = Payload::new(value, 0.5, seed);
@@ -86,6 +106,12 @@ fn main() {
                 0xE1,
             );
             println!("{arm} {what}: {:?}", census(&d));
+            // What the store's files take on the device beside its tables,
+            // by file, with the store open: a log or a manifest a store
+            // preallocates is its allocation, not its length.
+            if !shuffled {
+                println!("{arm} {what}: {}", allocated(&d));
+            }
             load(e.as_mut(), size, value, |i| perm.at(i), 0xE3);
             println!("{arm} {what} and a full rewrite: {:?}", census(&d));
             drop(e);

@@ -495,12 +495,14 @@ and its filter beside the records, and out of core the compact form's
 files stand beside the raw ones: that is the price of the reads those
 structures serve.
 
-The durable ordered load at the smallest rung is a margin supdb is
-willing to lose for the same reason. Its `sync` drains: the run's
-trailer, ordered index and landing are made before it answers, so the
-read passes after it answer from a routed segment, where RocksDB's
-`sync` is an fsync of a log already synced and its reads go through its
-memtable. At ten thousand keys supdb's commits are 1.2-2.3 ms shorter
+The durable ordered load at the smallest rung was a margin supdb was
+willing to lose for the same reason, measured while RocksDB's `sync` was an
+fsync of a log already synced and its reads went through its memtable;
+both engines' `sync` now make their files before it answers (the tuned
+RocksDB arms, below), and the figures here are of that earlier shape. Its
+`sync` drains: the run's trailer, ordered index and landing are made
+before it answers, so the read passes after it answer from a routed
+segment. At ten thousand keys supdb's commits are 1.2-2.3 ms shorter
 than RocksDB's and the drain gives back 1.2-1.4 ms against RocksDB's
 0.08-0.12: the load reads 0.99x-1.09x of RocksDB over the six orders of
 three sittings, and 1.09x-1.22x with the drain priced at RocksDB's sync
@@ -870,12 +872,9 @@ alone, the one platform the store supports that the suite runs on, and a
 row from an ARM or macOS host has no `faster` cells.
 
 A comparator runs one stated configuration in both groups, the two
-differing in the sync alone: RocksDB as its tuning guide sets it for this
-load (`rocksdb-tuned`, `rocksdb-tuned-nosync`: a 256 MB block cache, a
-third of the bound under one as RocksDB's tuning guide sizes a block cache
-against a memory budget, a 10-bit Bloom filter with index and filter
-blocks cached, write buffers sized to the store and four background jobs,
-below), and LMDB as it opens, which in memory is how its documentation
+differing in the sync alone: RocksDB at its defaults but where a quote of
+its own pages or a pairing in the suite's shape says otherwise
+(`rocksdb-tuned`, `rocksdb-tuned-nosync`, below), and LMDB as it opens, which in memory is how its documentation
 configures it (past memory the bounded roster's LMDB has its readahead
 off, below), loading in order with `MDB_APPEND`, the verb LMDB has for
 keys that come in order, as a user who knows they do would set it: each
@@ -932,22 +931,83 @@ block; a row of ids is one too (`--keys ids`), and the figures copy the
 newest ids set beside the newest numbered one (`latest-ids/` beside
 `latest/`), so every figure of numbered keys has its figure of ids at the
 same name. The held-out workload reads both shapes at once, once a
-release. The tuned RocksDB
-arms size their write buffers to the store, a thirty-second of its
-records between 64 KiB and the 128 MB RocksDB's tuning guide gives a bulk
-load, four deep and merged two at a time, with files of two buffers, a
-first level of thirty-two and level 0 compacting at eight files, the four
-buffers within a third of the bound under one (`engines::rocks_write_buffer`),
-and their `sync` fsyncs the WAL and waits
-for the compactions the flushes queued. So a loaded store is a tree of
-levels at every rung its load fills level 0 past its trigger, thirty
-thousand keys and up, and its reads go through the memtable, level 0 and
-the levels below; the row's audit counts the levels holding a file and the
-files below level 0 (`sst_levels`, `sst_files_below_l0`), a compaction's
-alone since a flush writes level 0. In a row whose audit has no such
-counts the buffers were the guide's fixed 128 MB: every `quick` cell read a memtable,
-the `full` top rung one SST beside about 140 MB of memtable, and no row
-compacted; those rows are a definition step for every RocksDB cell.
+release.
+
+The tuned RocksDB arms (`Rocks::with`). A departure from RocksDB's
+defaults stays on a quote from a named RocksDB page or on a pairing in the
+suite's shape read by its rounds -- worse where most rounds go against it
+in both sittings, level otherwise -- that shows RocksDB better with it on a
+load and worse on none; anything else is RocksDB's default. Quoted, from
+"Setup Options and Basic Tuning" (the wiki page as edited on 1 November
+2022): a Bloom filter of `10` bits a key ("a good value is `10`"),
+`cache_index_and_filter_blocks = true` and
+`pin_l0_filter_and_index_blocks_in_cache = true` from its suggested
+general options, `max_background_jobs = 6`, and a block cache of "about
+1/3 of your total memory budget", which is a third of the bound under one
+and 256 MB in core (`rocks_block_cache`). The pin was priced once: it read
+RocksDB's single-threaded point reads 1.08x, its threaded reads
+1.19x-1.27x and YCSB B, C and D 1.10x-1.17x, its loads 0.93x-0.94x in
+one sitting and level in the other (`bench run --scale quick --reps 1
+--passes load,read,read-threaded,mixes --arms
+rocksdb-tuned,rocksdb-tuned-nosync` with and without a probe that turned
+it off, six alternated rounds in each of two sittings, at `f9449a3c`).
+Compression is off, which is RocksDB's default as the suite builds it,
+with no Snappy linked; the page recommends LZ4, which `rocksdb-tuned-lz4`
+runs. Paired: level 0 compacts at eight files where RocksDB's default is
+four -- at three million keys, ordered and shuffled loads of both arms,
+six rounds a sitting in two sittings of opposite orders, eight files read
+1.06x-1.33x on six of the eight cells by most rounds and level on the
+durable ordered load (0.984 with three rounds of six, then 1.063); the
+level sizes scaled to the buffer (files of two buffers, a first level of
+thirty-two) read the durable shuffled load 0.901 and 0.952 by most rounds
+of both sittings and are RocksDB's defaults again (each with
+`SUPDB_ROCKS_L0=8`, `SUPDB_ROCKS_MERGE=2` and `SUPDB_ROCKS_LEVELS=1`
+against none, `bench run --scale quick --top 3000000 --bottom 3000000
+--reps 1 --passes load --arms rocksdb-tuned,rocksdb-tuned-nosync`, the
+options rotated within each round, at `b5213446`).
+Two buffers merged at a flush, where RocksDB merges one, were paired again
+beside level 0's eight: they read the durable shuffled load faster by most
+rounds of both sittings and the buffered shuffled load slower by most
+rounds of both (two rounds of six favouring them, then one), so RocksDB
+merges one (`SUPDB_ROCKS_MERGE=2` against none, the same command, at
+`d73932bc`).
+
+The scale model. The suite's stores at quick are 1.16 to 34.8 MB, far below
+the memory any engine is configured for in a deployment, and each engine
+meets that as its own settings make it. RocksDB's write buffer is scaled by
+the store: a thirty-second of its records, so a load flushes about
+thirty-two of them whatever the rung, between four commits and 128 MiB
+(`rocks_write_side`). Four commits is the floor because a buffer smaller
+than one commit, the store's thirty-second at ten and thirty thousand
+keys, had RocksDB stall its own writers inside the timed loads. The
+batch is not scaled: a commit is a thousand records at every rung, for
+every engine. RocksDB is given thirty-two buffers while they are small,
+since every stall it took was its memtable limit -- a writer is delayed
+once all but one buffer wait to flush -- and fewer as a buffer rises, so
+their total never passes the four buffers of 128 MiB the rows before this
+model ran, four at the cap and a third of the bound under one. With the
+buffers merged alone, RocksDB's own stall time read zero in every rep of
+both loads of both arms at every quick rung, in two sittings
+(`load_stall_us` and `shuffled_stall_us` in the row's audit, RocksDB's own
+count of the time `DelayWrite` held a writer; `bench run --scale quick
+--reps 3 --passes load --arms supdb,rocksdb-tuned,rocksdb-tuned-nosync`,
+at `b5213446`), where sixteen buffers left 12 to 26 ms in five reps of six
+of the buffered ordered load at three hundred thousand keys (at
+`8e4f869d`). supdb's seal is not scaled: its live table seals at 32 MiB at
+least (`Options::seal_bytes`), so at every quick rung its shuffled load
+never seals before the `sync` that ends it, and its ordered load goes to a
+run's file directly. LMDB has nothing to scale but its map, sized at three
+times the records. Each engine's `sync` makes the store the reads after it
+read: supdb's default drains, sealing and landing its live table, and
+RocksDB's flushes its memtables and waits out the compactions they queue,
+so the reads at every rung are of each engine's files and neither's
+memory tables (`memtable_entries` in the audit, zero for both after every
+load of those rows). The audit counts RocksDB's tree as well: the levels
+holding a file and the files below level 0 (`sst_levels`,
+`sst_files_below_l0`). A row without these counts ran RocksDB under
+another write side -- a fixed 128 MB buffer, or a thirty-second of the
+store merged two at a time with no floor -- and is a definition step for
+every RocksDB cell.
 
 What each engine verifies. The checksum axis is matched downward: LMDB has
 no checksum to turn on, so every arm that can leave one off at a read does
@@ -995,11 +1055,14 @@ off:
   checked (`BlockFetcher::ProcessTrailerIfPresent`); a block found in the
   block cache is checked by no read, whatever the option says; and the
   memtable carries no protection (`memtable_protection_bytes_per_key` is
-  0). At the quick scale no RocksDB arm holds a table file after any
-  load or a full rewrite, so the option reaches no cell there; at three
-  million keys the ordered load leaves one and a full rewrite seven (the
-  same command), and out of core every block-cache miss is a read the
-  option leaves unchecked.
+  0). A load's `sync` flushes, so every RocksDB store a quick pass reads
+  is of table files: three after either load at ten thousand keys,
+  thirty-eight after the ordered load at three hundred thousand and seven
+  after the shuffled, forty-three and eight at three million
+  (`check_reach SIZE rocksdb-tuned`, at the commit of this sentence); a
+  block a read fetches from them past the block cache is one the option
+  leaves unchecked, and out of core every block-cache miss is such a
+  read.
 - `rocksdb-tuned-enc`. The same, under an Env whose AES-256-CTR has no
   tag: a changed byte decrypts to a changed byte, and the block checksums
   over the plaintext, which would see it, are the ones its reads leave
@@ -1182,20 +1245,24 @@ and `quick/20261203T061025Z-8047cc6`, hold RocksDB's durable cells with
 `fsync`: those cells are not the durable group's, and its unsynced cells and
 LMDB's are unaffected. The first macOS row after the change is a definition
 step for RocksDB's durable cells. On Linux the preallocation moves one
-quantity: RocksDB gives its live log 1.1 times the write buffer ahead
-(`fallocate` with `FALLOC_FL_KEEP_SIZE`, 147,639,500 bytes for the arm's
-128 MiB) and gives back what it did not write when it closes the file, so
-the store's blocks after the load, read while it is open, count the log's
-whole allocation. RocksDB's `bytes_on_disk_per_byte` at three hundred
-thousand keys read 4.36 after the change and 1.03 before, falling toward
-the stored bytes as the store grows past one write buffer, and the first
-Linux row after it is a definition step for that quantity. The hosted x86
-runners' class had banked no row since: its three rows before it read
-RocksDB at 1.04-1.07, and the three quick rows after it at 130.93 at ten
-thousand keys and 4.36 at three hundred thousand, 151.88 MB at every rung,
-which the base's own binary reads here to the kilobyte (`bench run --scale
-quick --top 300000 --reps 1 --arms rocksdb-tuned --passes load`, at
-`a54478a`: 151,883,776 bytes at each rung).
+quantity: RocksDB allocates its files ahead (`fallocate` with
+`FALLOC_FL_KEEP_SIZE`) and gives back what it did not write when it closes
+one, so the store's blocks after the load, read while it is open, count
+the whole allocation. Under a fixed 128 MiB buffer that was the live log's
+1.1 times the buffer, 147,639,500 bytes at every rung. With the buffer
+sized to the store and the memtables flushed at `sync`, the log after the
+load holds nothing and the MANIFEST's 4 MiB is the allocation: at ten
+thousand keys the store is 1,167,360 bytes of tables beside a MANIFEST of
+4,194,304 bytes allocated and 511 written and an info log of 45,056, the
+row's 4.67 bytes on disk a byte stored, and at three hundred thousand
+34,869,248 of tables beside the same MANIFEST and 204,800 of info log,
+1.13 (`check_reach SIZE rocksdb-tuned`, its list of the files beside the
+tables, at the commit that wrote this sentence; the rows of `bench run
+--scale quick --reps 1 --passes load,read,read-threaded,mixes --arms
+rocksdb-tuned,rocksdb-tuned-nosync` at `f9449a3c` read 4.67-4.68, 2.23,
+1.37-1.38 and 1.12-1.13 by rung). The quantity is the store as RocksDB
+holds it open, preallocation and all, and falls toward the stored bytes
+as the store grows past the MANIFEST's allocation.
 
 ## Scale
 
