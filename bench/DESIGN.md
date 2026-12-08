@@ -879,8 +879,11 @@ below), and LMDB as it opens, which in memory is how its documentation
 configures it (past memory the bounded roster's LMDB has its readahead
 off, below), loading in order with `MDB_APPEND`, the verb LMDB has for
 keys that come in order, as a user who knows they do would set it: each
-key goes at the tree's end with no search and a full page is followed by
-a new one rather than split in half. Every LMDB arm's ordered load takes
+key goes at the tree's end with no search. What it saves is the search: a
+plain put of the next key in order is split the same way, the full page
+kept and the new key alone on the next (`mdb_page_split` biases a split
+at a page's last place: "This yields better packing during sequential
+inserts."). Every LMDB arm's ordered load takes
 it, and the row's audit says it fired (`appended_per_record`, one); a
 row whose audit has no such count loaded LMDB by plain puts, a definition
 step for its ordered loads. The buffered group ran

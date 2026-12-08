@@ -9979,8 +9979,9 @@ mod tests {
     /// all.
     /// A rung's divisor is the base times its store's ratio to the bound,
     /// rounded up, and the base for a store the bound holds: ten at three
-    /// million keys under a gibibyte, eleven at ten million, a hundred
-    /// and one at thirty million under 332 MiB; and a plan that does not
+    /// million keys under a gibibyte, eleven at ten million, eighteen at
+    /// ten million under 640 MiB, and a hundred at thirty million under
+    /// 332 MiB, whose ratio is 9.996; and a plan that does not
     /// follow the ratio, or has no bound, keeps its own.
     #[test]
     fn a_rungs_divisor_follows_its_stores_ratio_to_the_bound() {
