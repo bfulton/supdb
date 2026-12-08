@@ -71,6 +71,7 @@ import subprocess
 import sys
 import json
 import glob
+import hashlib
 import shutil
 
 ROW = re.compile(r"^(\S+ \S+)\s+(-?[\d.]+|NaN|nan)\s+(-?[\d.]+|NaN|nan)\s+")
@@ -105,11 +106,40 @@ def ab_size(args):
     return int(args[args.index("--size") + 1]) if "--size" in args else 100_000
 
 
+class Refused(Exception):
+    """A sitting the read cannot take, with the words that say why: it
+    exits 2, the verdict of a check that did not run."""
+
+
+def valid(x):
+    """A value a ratio can be taken of: none, zero, a negative and NaN
+    are no measurement."""
+    return x is not None and not math.isnan(x) and x > 0
+
+
+def row_of(stem):
+    """The one row of a `run` process under STEM.row, read whole, or a
+    refusal that says what is wrong with it."""
+    found = glob.glob(os.path.join(stem + ".row", "*", "*.json"))
+    if len(found) != 1:
+        raise Refused(f"{stem}.row holds {len(found)} rows, not one")
+    try:
+        with open(found[0]) as f:
+            row = json.load(f)
+    except (OSError, ValueError) as e:
+        raise Refused(f"{found[0]} is no whole row: {e}")
+    if not isinstance(row, dict) or not isinstance(row.get("measurements"), list):
+        raise Refused(f"{found[0]} holds no measurements")
+    return row
+
+
 def cells_of(stem, kind, size):
-    """{(arm, quantity, size): value} of one whole process, or none: an
-    `ab` table read whole at STEM.out, or the row under STEM.row of a `run`
-    the sitting recorded as ended (STEM.ok), its value a cell's median over
-    the reps the row holds."""
+    """{(arm, quantity, size): value} of one whole process, or none for a
+    process that did not end well: an `ab` table read whole at STEM.out, or
+    the row under STEM.row of a `run` the sitting recorded as ended
+    (STEM.ok), its value a cell's median over the reps the row holds, none
+    where the row holds no sample of it. A row that ended well but cannot
+    be read, or names one cell twice, is refused (`Refused`)."""
     if kind == "ab":
         arms, got = parse(stem + ".out")
         if got is None:
@@ -117,18 +147,22 @@ def cells_of(stem, kind, size):
         return {(arms[i], q, size): v[i] for q, v in got.items() for i in (0, 1)}
     if not os.path.exists(stem + ".ok"):
         return None
-    rows = glob.glob(os.path.join(stem + ".row", "*", "*.json"))
-    if len(rows) != 1:
-        return None
-    with open(rows[0]) as f:
-        row = json.load(f)
+    row = row_of(stem)
     got = {}
     for m in row["measurements"]:
-        xs = [x for x in m["samples"] if x is not None]
-        if xs:
-            # A floor has no rung: its cells are at size 0.
-            got[(m["arm"], f"{m['workload']} {m['quantity']}", m.get("size") or 0)] = median(xs)
+        # A floor has no rung: its cells are at size 0.
+        k = (m["arm"], f"{m['workload']} {m['quantity']}", m.get("size") or 0)
+        if k in got:
+            raise Refused(f"{stem}.row names {k} twice")
+        xs = [x for x in m.get("samples") or [] if x is not None]
+        got[k] = median(xs) if xs else None
     return got
+
+
+def plan_of(row):
+    """The arms and rungs a row measured: (arm, size) of every cell with a
+    rung."""
+    return {(m["arm"], m["size"]) for m in row["measurements"] if m.get("size")}
 
 
 def higher_is_better(quantity):
@@ -213,6 +247,8 @@ def verdict(by_sitting, conf=0.95, estimator="signed-rank"):
         return "unresolved", None
     if iv[1] < 1.0 and all(median(rs) < 1.0 for rs in by_sitting):
         return "worse", iv
+    if iv[0] > 1 / TENTH and all(median(rs) > 1.0 for rs in by_sitting):
+        return "better", iv
     if iv[0] > TENTH:
         return "within", iv
     return "unresolved", iv
@@ -230,35 +266,101 @@ def engine(arm):
     return arm.startswith("supdb")
 
 
+def digest(path):
+    """A binary's content, by its SHA-256: the sitting's record of what it
+    paired."""
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for block in iter(lambda: f.read(1 << 20), b""):
+            h.update(block)
+    return h.hexdigest()
+
+
 def recorded(out):
-    """What a sitting recorded of itself: {first, kind, args}."""
-    with open(os.path.join(out, "sitting.txt")) as f:
-        lines = dict(l.split(" ", 1) if " " in l else (l, "") for l in f.read().splitlines())
+    """What a sitting recorded of itself: {first, kind, args, rounds, ...}."""
+    path = os.path.join(out, "sitting.txt")
+    if not os.path.isdir(out):
+        raise Refused(f"no sitting at {out}")
+    try:
+        with open(path) as f:
+            lines = dict(l.split(" ", 1) if " " in l else (l, "") for l in f.read().splitlines())
+    except OSError:
+        raise Refused(f"{out} holds no sitting.txt")
     words = lines.get("process", "").split()
-    return {"first": lines.get("first", ""), "kind": words[0] if words else "", "args": words[1:]}
+    try:
+        rounds = int(lines.get("rounds", ""))
+    except ValueError:
+        raise Refused(f"{path} records no count of rounds")
+    plan = None
+    if "plan" in lines:
+        plan = {(a, int(z)) for a, z in (p.split(":") for p in lines["plan"].split())}
+    return {
+        "first": lines.get("first", ""),
+        "kind": words[0] if words else "",
+        "args": words[1:],
+        "rounds": rounds,
+        "plan": plan,
+        "key": (lines.get("base_sha256"), lines.get("head_sha256"), lines.get("set"), lines.get("process"), lines.get("plan")),
+    }
+
+
+class Sitting:
+    """A sitting read: its rounds' ratios a cell, and what each build's
+    rounds held."""
+
+    def __init__(self, out):
+        rec = recorded(out)
+        self.out, self.first, self.rounds = out, rec["first"], rec["rounds"]
+        size = ab_size(rec["args"]) if rec["kind"] == "ab" else None
+        nums = sorted({int(f.split("-")[0]) for f in os.listdir(out) if re.match(r"^\d+-(base|head)\.(out|ok)$", f)})
+        self.ratios = {}
+        # Every cell a build's rounds held a value of, and the rounds of
+        # each cell a build's row refused its cold reads in.
+        self.seen = {"base": set(), "head": set()}
+        self.refused = {"base": {}, "head": {}}
+        self.whole = 0
+        for r in nums:
+            got = {}
+            for name in ("base", "head"):
+                stem = os.path.join(out, f"{r}-{name}")
+                cells = cells_of(stem, rec["kind"], size)
+                if cells is None:
+                    break
+                if rec["kind"] == "run":
+                    row = row_of(stem)
+                    if row.get("killed"):
+                        raise Refused(f"round {r} of {out}: {name}'s row holds a pass the bound killed")
+                    if rec["plan"] is not None and plan_of(row) != rec["plan"]:
+                        miss = sorted(rec["plan"] - plan_of(row))
+                        more = sorted(plan_of(row) - rec["plan"])
+                        raise Refused(f"round {r} of {out}: {name}'s row is not the plan (missing {miss}, beyond it {more})")
+                    for c in row.get("cold_refused") or []:
+                        k = (c["arm"], c["size"])
+                        self.refused[name][k] = self.refused[name].get(k, 0) + 1
+                got[name] = cells
+            if len(got) < 2:
+                continue
+            self.whole += 1
+            b, h = got["base"], got["head"]
+            for name, cells in got.items():
+                self.seen[name] |= {k for k, v in cells.items() if valid(v)}
+            for k in sorted(b.keys() & h.keys()):
+                up = higher_is_better(k[1])
+                if up is None or not valid(b[k]) or not valid(h[k]):
+                    continue
+                self.ratios.setdefault(k, []).append(h[k] / b[k] if up else b[k] / h[k])
+        if self.whole != self.rounds:
+            raise Refused(f"{out} holds {self.whole} whole rounds of the {self.rounds} it recorded")
 
 
 def sitting(out):
     """{(arm, quantity, size): [ratio a round]} of a sitting's whole
     rounds, and the order it ran in."""
-    rec = recorded(out)
-    size = ab_size(rec["args"]) if rec["kind"] == "ab" else None
-    rounds = sorted({int(f.split("-")[0]) for f in os.listdir(out) if re.match(r"^\d+-(base|head)\.(out|ok)$", f)})
-    cells = {}
-    for r in rounds:
-        got = [cells_of(os.path.join(out, f"{r}-{name}"), rec["kind"], size) for name in ("base", "head")]
-        if None in got:
-            continue
-        b, h = got
-        for k in sorted(b.keys() & h.keys()):
-            up = higher_is_better(k[1])
-            if up is None or any(math.isnan(x) for x in (b[k], h[k])) or b[k] <= 0 or h[k] <= 0:
-                continue
-            cells.setdefault(k, []).append(h[k] / b[k] if up else b[k] / h[k])
-    return cells, rec["first"]
+    st = Sitting(out)
+    return st.ratios, st.first
 
 
-def run(base, head, out, first, rounds, sets, process):
+def run(base, head, out, first, rounds, sets, process, plan=None):
     os.makedirs(out, exist_ok=True)
     env = {k: v for k, v in os.environ.items() if not k.startswith("SUPDB_") and k not in ("GLIBC_TUNABLES", "MALLOC_ARENA_MAX")}
     for s in sets:
@@ -272,13 +374,44 @@ def run(base, head, out, first, rounds, sets, process):
     order = [("base", base), ("head", head)]
     if first == "head":
         order.reverse()
+    record = {
+        "first": first,
+        "base": base,
+        "head": head,
+        "base_sha256": digest(base),
+        "head_sha256": digest(head),
+        "set": " ".join(sets),
+        "rounds": str(rounds),
+        "process": " ".join(process),
+    }
+    if plan is not None:
+        record["plan"] = " ".join(f"{a}:{z}" for a, z in sorted(plan))
+    # A round is kept only where the sitting before was of the same two
+    # binaries, the same variables, the same process and the same plan:
+    # anything else under OUT is another pairing's, and goes.
+    try:
+        before = recorded(out)["key"]
+    except Refused:
+        before = None
+    now = (record["base_sha256"], record["head_sha256"], record["set"], record["process"], record.get("plan"))
+    if before != now:
+        stale = [f for f in os.listdir(out) if re.match(r"^\d+-(base|head)\.", f)]
+        if stale:
+            n = len({f.split("-")[0] for f in stale})
+            print(f"alternate: {out} held {n} rounds of another pairing; removed", file=sys.stderr)
+            for f in stale:
+                p = os.path.join(out, f)
+                shutil.rmtree(p) if os.path.isdir(p) else os.remove(p)
     with open(os.path.join(out, "sitting.txt"), "w") as f:
-        f.write(f"first {first}\nbase {base}\nhead {head}\nset {' '.join(sets)}\nrounds {rounds}\nprocess {' '.join(process)}\n")
+        f.write("".join(f"{k} {v}\n" for k, v in record.items()))
     for r in range(1, rounds + 1):
         for name, binary in order:
             stem = os.path.join(out, f"{r}-{name}")
-            if cells_of(stem, kind, size) is not None:
-                continue
+            try:
+                if cells_of(stem, kind, size) is not None:
+                    continue
+            except Refused:
+                pass
             cmd = [binary, kind] + args
             if kind == "run":
                 shutil.rmtree(stem + ".row", ignore_errors=True)
@@ -294,41 +427,109 @@ def run(base, head, out, first, rounds, sets, process):
                 rc = subprocess.call(cmd, stdout=o, stderr=e, env=env)
             if rc == 0 and kind == "run":
                 open(stem + ".ok", "w").close()
-            if rc != 0 or cells_of(stem, kind, size) is None:
+            try:
+                whole = rc == 0 and cells_of(stem, kind, size) is not None
+            except Refused as err:
+                print(f"alternate: round {r}, {name}: {err}", file=sys.stderr)
+                whole = False
+            if not whole:
                 print(f"alternate: round {r}, {name}: exit {rc}; see {stem}.err", file=sys.stderr)
                 return EXIT_ERROR
         print(f"alternate: round {r} of {rounds}", file=sys.stderr, flush=True)
     return 0
 
 
-def held_cells(dirs):
-    """{cell: [(first, ratios) a sitting]}, or an error's words."""
-    sittings = [sitting(d) for d in dirs]
-    if not all(c for c, _ in sittings):
-        return None, "a sitting holds no whole round"
+def removed_of(path):
+    """The quantities a change removes on purpose, `workload quantity` a
+    line with its reason after a `#`: none where no file is named."""
+    if path is None:
+        return {}
+    out = {}
+    try:
+        with open(path) as f:
+            for line in f:
+                body, _, why = line.partition("#")
+                if body.strip():
+                    if not why.strip():
+                        raise Refused(f"{path}: `{body.strip()}` is declared removed with no reason")
+                    out[" ".join(body.split())] = why.strip()
+    except OSError as e:
+        raise Refused(f"{path}: {e}")
+    return out
+
+
+def least_rounds(conf):
+    """The fewest rounds a sitting can run for two sittings' pooled rounds
+    to give a cell an interval at `conf`: the signed-rank test's smallest
+    tail, 2^-n, at most half of 1 - conf."""
+    n = 1
+    while 2.0 ** -n > (1 - conf) / 2:
+        n += 1
+    return (n + 1) // 2
+
+
+def held_cells(dirs, removed=None):
+    """{cell: [(first, ratios) a sitting]} and what the read says beside
+    it (`notes`), or a refusal (`Refused`)."""
+    sittings = [Sitting(d) for d in dirs]
+    if not sittings or not all(s.whole for s in sittings):
+        raise Refused("a sitting holds no whole round")
+    counts = {s.rounds for s in sittings}
+    if len(counts) > 1:
+        raise Refused("the sittings ran different counts of rounds: " + ", ".join(f"{s.out} {s.rounds}" for s in sittings))
     held = {}
-    for c, first in sittings:
-        for k, v in c.items():
-            held.setdefault(k, []).append((first, v))
+    for s in sittings:
+        for k, v in s.ratios.items():
+            held.setdefault(k, []).append((s.first, v))
     # Every cell in a sitting of each order: a cell one order alone has
     # read is the order's as much as the change's.
     lone = [k for k, v in held.items() if {f for f, _ in v} != {"base", "head"}]
     if lone:
-        return None, f"{len(lone)} cells are not in a sitting of each order, as {lone[0]}"
-    return held, None
+        raise Refused(f"{len(lone)} cells are not in a sitting of each order, as {lone[0]}")
+    # A cell the base's rows hold and the head's hold in no round did not
+    # run in the head, unless the change declares it removed; one only the
+    # head's hold is new. A declared removal the head still holds is no
+    # removal.
+    removed = removed or {}
+    base = set().union(*(s.seen["base"] for s in sittings))
+    head = set().union(*(s.seen["head"] for s in sittings))
+    missing = sorted(k for k in base - head if k[1] not in removed)
+    if missing:
+        raise Refused(f"{len(missing)} cells the base measured the head never did: " + ", ".join(map(str, missing[:8])))
+    kept = sorted(q for q in removed if any(k[1] == q for k in head))
+    if kept:
+        raise Refused(f"declared removed and still measured by the head: {', '.join(kept)}")
+    # A cold cell a build's rows refused in every round has no measure of
+    # that build.
+    for s in sittings:
+        for name, ref in s.refused.items():
+            every = sorted(k for k, n in ref.items() if n >= s.whole)
+            if every:
+                raise Refused(f"{s.out}: {name}'s cold cells refused in every round: {every}")
+    notes = {
+        "new": sorted(head - base),
+        "removed": sorted(k for k in base - head),
+    }
+    return held, notes
 
 
-def read(dirs):
+def read(dirs, removed_path=None):
     estimator = "signed-rank"
-    held, err = held_cells(dirs)
-    if err:
-        print(f"alternate: {err}", file=sys.stderr)
+    try:
+        held, notes = held_cells(dirs, removed_of(removed_path))
+    except Refused as e:
+        print(f"alternate: {e}", file=sys.stderr)
         return EXIT_ERROR
     family = [k for k in held if engine(k[0])]
     if not family:
         print("alternate: no cell of an engine arm", file=sys.stderr)
         return EXIT_ERROR
     conf = 1 - ALPHA / len(family)
+    pooled = min(sum(len(r) for _, r in held[k]) for k in family)
+    if signed_rank_interval([1.0] * pooled, conf) is None:
+        print(f"alternate: {pooled} rounds give no interval at {conf:.7f}, the level of {len(family)} cells; "
+              f"a sitting needs at least {least_rounds(conf)}", file=sys.stderr)
+        return EXIT_ERROR
     rows_out = []
     for k, v in held.items():
         rs = [r for _, r in v]
@@ -341,24 +542,34 @@ def read(dirs):
           f"{len(held) - len(family)} control cells beside them at the same level")
     print(f"{'arm':<22} {'quantity':<40} {'size':>8} {'median':>8} {'interval':>17} {'half':>7} {'n':>4}  verdict")
     tally = {}
+    narrow = 0
     for med, k, verd, iv, n in rows_out:
         tally[verd] = tally.get(verd, 0) + 1
+        if engine(k[0]) and iv and half_width(iv) < 1 / TENTH - 1:
+            narrow += 1
         ivs = f"[{iv[0]:.3f}, {iv[1]:.3f}]" if iv else "[none]"
         hw = f"{100 * half_width(iv):6.1f}%" if iv else "   none"
-        mark = "  WORSE" if verd == "worse" else ""
+        mark = {"worse": "  WORSE", "better": "  BETTER BY A TENTH"}.get(verd, "")
         print(f"{k[0]:<22} {k[1]:<40} {k[2]:>8} {med:7.3f}x {ivs:>17} {hw:>7} {n:>4}  {verd}{mark}")
+    for word, ks in (("new, with no base to pair it with", notes["new"]), ("removed, declared", notes["removed"])):
+        if ks:
+            print(f"\n{len(ks)} cells {word}: judged by nothing")
+            for k in ks:
+                print(f"  {k[0]:<22} {k[1]:<40} {k[2]:>8}")
     print()
-    print(f"{len(family)} engine cells: {tally.get('worse', 0)} worse, {tally.get('within', 0)} within a tenth, "
-          f"{tally.get('unresolved', 0)} unresolved, printed and judged by nothing")
+    print(f"{len(family)} engine cells: {tally.get('worse', 0)} worse, {tally.get('better', 0)} better by more than a tenth, "
+          f"{tally.get('within', 0)} within a tenth, {tally.get('unresolved', 0)} unresolved, printed and judged by "
+          f"nothing; {narrow} with an interval narrower than a tenth")
     return EXIT_WORSE if tally.get("worse") else 0
 
 
 def widths(dirs):
     """The half-widths each estimator gives the engine cells, by quantity:
     the count an estimator is chosen by."""
-    held, err = held_cells(dirs)
-    if err:
-        print(f"alternate: {err}", file=sys.stderr)
+    try:
+        held, _ = held_cells(dirs)
+    except Refused as e:
+        print(f"alternate: {e}", file=sys.stderr)
         return EXIT_ERROR
     family = [k for k in held if engine(k[0])]
     conf = 1 - ALPHA / len(family)
@@ -387,44 +598,55 @@ def widths(dirs):
     return 0
 
 
-def rows(name, dirs):
-    merged = None
-    for d in dirs:
-        rounds = sorted(int(f.split("-")[0]) for f in os.listdir(d) if re.match(rf"^\d+-{name}\.ok$", f))
-        if not rounds:
-            print(f"alternate: {d} holds no whole round of {name}", file=sys.stderr)
-            return EXIT_ERROR
-        for r in rounds:
-            found = glob.glob(os.path.join(d, f"{r}-{name}.row", "*", "*.json"))
-            if len(found) != 1:
-                print(f"alternate: round {r} of {d} holds {len(found)} rows", file=sys.stderr)
-                return EXIT_ERROR
-            with open(found[0]) as f:
-                row = json.load(f)
-            if merged is None:
-                merged, at = row, {}
-                for m in merged["measurements"]:
-                    at[(m["workload"], m["arm"], m.get("size"), m["quantity"])] = m
-                continue
-            if row["sha"] != merged["sha"]:
-                print(f"alternate: rows of {merged['sha']} and {row['sha']}", file=sys.stderr)
-                return EXIT_ERROR
-            for k, v in row.items():
-                if isinstance(v, list) and k != "measurements":
-                    merged[k] = merged.get(k, []) + v
-            for m in row["measurements"]:
-                key = (m["workload"], m["arm"], m.get("size"), m["quantity"])
-                if key in at:
-                    at[key]["samples"] += m["samples"]
-                else:
-                    at[key] = m
-                    merged["measurements"].append(m)
-    json.dump(merged, sys.stdout, indent=1, ensure_ascii=False)
-    print()
+def rows(name, outdir, dirs):
+    """One build's rounds as rows under OUTDIR/quick/: one row a machine,
+    since a row's class is its machine's and the series reads a row against
+    its own class's window."""
+    by_machine = {}
+    try:
+        for d in dirs:
+            rounds = sorted(int(f.split("-")[0]) for f in os.listdir(d) if re.match(rf"^\d+-{name}\.ok$", f))
+            if not rounds:
+                raise Refused(f"{d} holds no whole round of {name}")
+            for r in rounds:
+                row = row_of(os.path.join(d, f"{r}-{name}"))
+                mkey = json.dumps(row.get("machine"), sort_keys=True)
+                if mkey not in by_machine:
+                    by_machine[mkey] = (row, {})
+                    for m in row["measurements"]:
+                        by_machine[mkey][1][(m["workload"], m["arm"], m.get("size"), m["quantity"])] = m
+                    continue
+                merged, at = by_machine[mkey]
+                if row.get("sha") != merged.get("sha"):
+                    raise Refused(f"rows of {merged.get('sha')} and {row.get('sha')}")
+                for k, v in row.items():
+                    if isinstance(v, list) and k != "measurements":
+                        merged[k] = merged.get(k, []) + v
+                for m in row["measurements"]:
+                    key = (m["workload"], m["arm"], m.get("size"), m["quantity"])
+                    if key in at:
+                        at[key]["samples"] += m["samples"]
+                    else:
+                        at[key] = m
+                        merged["measurements"].append(m)
+    except Refused as e:
+        print(f"alternate: {e}", file=sys.stderr)
+        return EXIT_ERROR
+    os.makedirs(os.path.join(outdir, "quick"), exist_ok=True)
+    for i, (merged, _) in enumerate(by_machine.values()):
+        sha = str(merged.get("sha", ""))[:7]
+        path = os.path.join(outdir, "quick", f"{merged.get('utc', '00000000T000000Z')}-{sha}.json")
+        if os.path.exists(path):
+            path = path[:-5] + f"-{i}.json"
+        with open(path, "w") as f:
+            json.dump(merged, f, indent=1, ensure_ascii=False)
+            f.write("\n")
+        print(path)
     return 0
 
 
 def self_test():
+    import io
     import tempfile
 
     # The interval: none under six at 95%, the extremes at six to eight,
@@ -472,13 +694,22 @@ def self_test():
         dirs = []
         for first in orders:
             d = tempfile.mkdtemp()
-            open(os.path.join(d, "sitting.txt"), "w").write(f"first {first}\nprocess ab --size 10000\n")
+            open(os.path.join(d, "sitting.txt"), "w").write(f"first {first}\nrounds {rounds}\nprocess ab --size 10000\n")
             for r in range(1, rounds + 1):
                 j = 1 + jit * ((r * 7) % 5 - 2)
                 open(os.path.join(d, f"{r}-base.out"), "w").write(tbl(1000, 500))
                 open(os.path.join(d, f"{r}-head.out"), "w").write(tbl(1000 * j * slow, 500 * j * control))
             dirs.append(d)
         return dirs
+
+    def said_by(f, *a):
+        old, sys.stdout = sys.stdout, io.StringIO()
+        olde, sys.stderr = sys.stderr, io.StringIO()
+        try:
+            f(*a)
+            return sys.stdout.getvalue() + sys.stderr.getvalue()
+        finally:
+            sys.stdout, sys.stderr = old, olde
 
     def quiet(f, *a):
         old, sys.stdout = sys.stdout, open(os.devnull, "w")
@@ -517,17 +748,28 @@ def self_test():
     assert verdict([skew[:6], skew[6:]])[1] == signed_rank_interval(skew)
     assert verdict([skew[:6], skew[6:]], estimator="order")[1] == interval(skew)
     # The family's size sets the level: eight rounds over both sittings
-    # give a cell of four an interval and a cell of eight none.
+    # give a cell of four an interval and a cell of eight none; a read whose
+    # family's rounds give none is no verdict, and says the fewest that do.
     held, _ = held_cells(sittings(1.0, 0.0, rounds=4))
     cell = [r for _, r in held[("supdb", "read reads_per_s", 10000)]]
     assert verdict(cell, 1 - ALPHA / 4)[1] is not None
     assert verdict(cell, 1 - ALPHA / 8)[1] is None
+    assert least_rounds(1 - ALPHA / 2) == 4 and least_rounds(1 - ALPHA / 8) == 5
+    # 1,444 cells: a tail of 1.73e-5, which 2^-16 is the first power under.
+    assert least_rounds(1 - ALPHA / 1444) == 8
+    assert quiet(read, sittings(1.0, 0.0, rounds=3)) == EXIT_ERROR
+    said = said_by(read, sittings(1.0, 0.0, rounds=3))
+    assert "a sitting needs at least 4" in said, said
+    # Better by more than a tenth has its own word, and fails nothing.
+    said = said_by(read, sittings(1.25, 0.01))
+    assert " better  BETTER BY A TENTH" in said and "2 better by more than a tenth" in said, said
+    assert quiet(read, sittings(1.25, 0.01)) == 0
     # A read with no engine arm's cell has no family, and no verdict.
     only = tempfile.mkdtemp()
     for first in ("base", "head"):
         d = os.path.join(only, first)
         os.makedirs(d)
-        open(os.path.join(d, "sitting.txt"), "w").write(f"first {first}\nprocess ab --size 10000\n")
+        open(os.path.join(d, "sitting.txt"), "w").write(f"first {first}\nrounds 6\nprocess ab --size 10000\n")
         for r in range(1, 7):
             for name in ("base", "head"):
                 open(os.path.join(d, f"{r}-{name}.out"), "w").write(tbl(1000, 500).replace("supdb", "lmdbx"))
@@ -538,12 +780,114 @@ def self_test():
     assert quiet(read, sittings(1.0, 0.01, orders=("base", "base"))) == EXIT_ERROR
     # A sitting with no whole round is no verdict.
     d = tempfile.mkdtemp()
-    open(os.path.join(d, "sitting.txt"), "w").write("first head\nprocess ab\n")
+    open(os.path.join(d, "sitting.txt"), "w").write("first head\nrounds 1\nprocess ab\n")
     open(os.path.join(d, "1-base.out"), "w").write("quantity a b\n")
     assert quiet(read, [sittings(1.0, 0.01)[0], d]) == EXIT_ERROR
     e = tempfile.mkdtemp()
-    open(os.path.join(e, "sitting.txt"), "w").write("first base\nprocess ab\n")
+    open(os.path.join(e, "sitting.txt"), "w").write("first base\nrounds 1\nprocess ab\n")
     assert quiet(read, [e, d]) == EXIT_ERROR
+    # A sitting cut short of the rounds it recorded, and two sittings of
+    # different counts, are no verdict.
+    cut = sittings(1.0, 0.01)
+    os.remove(os.path.join(cut[0], "12-head.out"))
+    assert "holds 11 whole rounds of the 12 it recorded" in said_by(read, cut)
+    assert quiet(read, [sittings(1.0, 0.01)[0], sittings(1.0, 0.01, rounds=13)[1]]) == EXIT_ERROR
+    # No sitting.txt, or no sitting at all, is no verdict and no traceback.
+    bare = sittings(1.0, 0.01)
+    os.remove(os.path.join(bare[1], "sitting.txt"))
+    assert "holds no sitting.txt" in said_by(read, bare)
+    assert "no sitting at" in said_by(read, [bare[0], os.path.join(bare[0], "nowhere")])
+
+    # Sittings of rows, written here as a `run` would leave them: a cell's
+    # head and base values a round each, a plan, and a row's other fields.
+    def row_sittings(base, head, rounds=10, plan=True, extra=None, text=None):
+        """BASE and HEAD: {(workload, arm, size, quantity): value} or a
+        function of the round to it; EXTRA: fields of the head's row;
+        TEXT: a function (name, round) -> raw text in place of a row."""
+        dirs = []
+        for first in ("base", "head"):
+            d = tempfile.mkdtemp()
+            cells = {**(base if isinstance(base, dict) else base(1)), **(head if isinstance(head, dict) else head(1))}
+            pl = sorted({(k[1], k[2]) for k in cells if k[2]})
+            rec = f"first {first}\nrounds {rounds}\nprocess run --scale quick\n"
+            if plan:
+                rec += "plan " + " ".join(f"{a}:{z}" for a, z in pl) + "\n"
+            open(os.path.join(d, "sitting.txt"), "w").write(rec)
+            for r in range(1, rounds + 1):
+                for name, src in (("base", base), ("head", head)):
+                    vals = src if isinstance(src, dict) else src(r)
+                    row = {"sha": "s", "machine": {"cpu_model": "m"}, "utc": "20261208T000000Z", "measurements": [
+                        {"workload": k[0], "arm": k[1], "size": k[2] or None, "quantity": k[3],
+                         "samples": v if isinstance(v, list) else [v]}
+                        for k, v in vals.items()]}
+                    if name == "head" and extra:
+                        row.update(extra(r) if callable(extra) else extra)
+                    os.makedirs(os.path.join(d, f"{r}-{name}.row", "quick"))
+                    body = text(name, r) if text else None
+                    open(os.path.join(d, f"{r}-{name}.row", "quick", "row.json"), "w").write(
+                        body if body is not None else json.dumps(row))
+                    open(os.path.join(d, f"{r}-{name}.ok"), "w").close()
+            dirs.append(d)
+        return dirs
+
+    jit = lambda r: 1 + 0.01 * ((r * 7) % 5 - 2)
+    cell = ("read", "supdb", 10000, "reads_per_s")
+    ctl = ("read", "lmdb", 10000, "reads_per_s")
+    both = {cell: 1000.0, ctl: 500.0}
+    head = lambda r: {cell: 1000.0 * jit(r), ctl: 500.0 * jit(r)}
+    assert quiet(read, row_sittings(both, head)) == 0
+    # A cell the base measured and the head never did: absent, zero, null,
+    # NaN, or the head's rows holding nothing of the arm. Each is a check
+    # that did not run, the cell named.
+    for h in (
+        {ctl: 500.0},
+        {cell: 0.0, ctl: 500.0},
+        {cell: [None], ctl: 500.0},
+        {cell: float("nan"), ctl: 500.0},
+    ):
+        said = said_by(read, row_sittings(both, h, plan=False))
+        assert "the head never did" in said and "supdb" in said, (h, said)
+        assert quiet(read, row_sittings(both, h, plan=False)) == EXIT_ERROR
+    # Against the plan the sitting recorded, a row without the arm is not
+    # the plan, in either build.
+    said = said_by(read, row_sittings(both, {ctl: 500.0}))
+    assert "is not the plan" in said, said
+    # A cell only the head measured is new: printed, judged by nothing.
+    new = ("multi", "supdb", 10000, "ops_per_s")
+    said = said_by(read, row_sittings(both, lambda r: {**head(r), new: 7.0}, plan=False))
+    assert "1 cells new, with no base to pair it with" in said and "multi ops_per_s" in said, said
+    assert quiet(read, row_sittings(both, lambda r: {**head(r), new: 7.0}, plan=False)) == 0
+    # A quantity declared removed, with its reason, may leave the head; one
+    # declared and still measured is no removal; one with no reason is no
+    # declaration.
+    gone = ("load", "supdb", 10000, "commit_p50_us")
+    decl = os.path.join(tempfile.mkdtemp(), "removed.txt")
+    open(decl, "w").write("# the quantities a change removes\nload commit_p50_us  # folded into the p99\n")
+    with_gone = {**both, gone: 3.0}
+    assert quiet(read, row_sittings(with_gone, head, plan=False)) == EXIT_ERROR
+    assert quiet(read, row_sittings(with_gone, head, plan=False), decl) == 0
+    assert "still measured by the head: load commit_p50_us" in said_by(
+        read, row_sittings(with_gone, lambda r: {**head(r), gone: 3.0}, plan=False), decl)
+    open(decl, "w").write("load commit_p50_us\n")
+    assert "with no reason" in said_by(read, row_sittings(with_gone, head, plan=False), decl)
+    # A pass the bound killed, and a cold cell refused in every round, are
+    # no verdict; a cold cell refused in some rounds is.
+    killed = {"killed": [{"arm": "supdb", "size": 10000, "rep": 1}]}
+    assert "killed" in said_by(read, row_sittings(both, head, extra=killed))
+    refuse = {"cold_refused": [{"arm": "supdb", "size": 10000, "rep": 1}]}
+    assert "refused in every round" in said_by(read, row_sittings(both, head, extra=refuse))
+    assert quiet(read, row_sittings(both, head, extra=lambda r: refuse if r % 2 else {})) == 0
+    # A row cut mid-line, a row with no measurements and a row that names
+    # one cell twice are each no verdict, with words, never a traceback.
+    for text, words in (
+        (lambda n, r: '{"measurements": [{"workl' if (n, r) == ("head", 3) else None, "is no whole row"),
+        (lambda n, r: '{"sha": "s"}' if (n, r) == ("base", 2) else None, "holds no measurements"),
+        (lambda n, r: json.dumps({"measurements": [
+            {"workload": "read", "arm": "supdb", "size": 10000, "quantity": "reads_per_s", "samples": [1.0]}] * 2})
+            if (n, r) == ("head", 1) else None, "twice"),
+    ):
+        said = said_by(read, row_sittings(both, head, plan=False, text=text))
+        assert words in said and "Traceback" not in said, said
 
     # `run` runs the rounds it was given and no fewer, though every cell
     # resolved before the last: a stand-in for the binaries prints a table
@@ -558,7 +902,10 @@ def self_test():
     os.chmod(stub, 0o755)
     open(stub + ".x", "w").write("1000\n")
     os.environ["STUB_WHO"] = "x"
+    # The sitting records each binary's content and its arguments.
     out = tempfile.mkdtemp()
+    assert quiet(run, stub, stub, out, "base", 1, [], ["ab"]) == 0
+    assert f"head_sha256 {digest(stub)}" in open(os.path.join(out, "sitting.txt")).read()
     assert quiet(run, stub, stub, out, "base", 9, [], ["ab"]) == 0
     assert len([f for f in os.listdir(out) if f.endswith("-head.out")]) == 9
     # A round already whole is kept: a sitting taken up again runs only
@@ -568,6 +915,23 @@ def self_test():
     assert quiet(run, stub, stub, out, "base", 9, [], ["ab"]) == 0
     assert os.path.getmtime(os.path.join(out, "8-head.out")) == stamp
     assert os.path.exists(os.path.join(out, "9-head.out"))
+    # A round of another pairing is not kept: a slower head run again on a
+    # used OUT reads as the slower head, the rounds before removed and
+    # counted, and so do other arguments.
+    slow = os.path.join(work, "slow.sh")
+    open(slow, "w").write(open(stub).read().replace('v=$(cat "$0.$STUB_WHO")', 'v=$(cat "$0.$STUB_WHO" | sed s/1000/800/)'))
+    os.chmod(slow, 0o755)
+    open(slow + ".x", "w").write("1000\n")
+    other = tempfile.mkdtemp()
+    for first in ("base", "head"):
+        o = os.path.join(other, first)
+        assert quiet(run, stub, stub, o, first, 9, [], ["ab"]) == 0
+    assert quiet(read, [os.path.join(other, f) for f in ("base", "head")]) == 0
+    assert "held 9 rounds of another pairing; removed" in said_by(
+        run, stub, slow, os.path.join(other, "base"), "base", 9, [], ["ab"])
+    assert quiet(run, stub, slow, os.path.join(other, "head"), "head", 9, [], ["ab"]) == 0
+    assert quiet(read, [os.path.join(other, f) for f in ("base", "head")]) == EXIT_WORSE
+    assert "removed" in said_by(run, stub, slow, os.path.join(other, "head"), "head", 9, [], ["ab", "--size", "30000"])
     # A --set reaches both processes: here it names the rate file both
     # read, the one the environment names being gone, so without it the
     # sitting fails and with it both read one rate.
@@ -585,7 +949,7 @@ def self_test():
         'out=""; while [ $# -gt 0 ]; do [ "$1" = --out ] && out=$2; shift; done\n'
         'mkdir -p "$out/quick" || exit 1\n'
         'r=$(cat "$0.rate")\n'
-        'printf \'{"sha": "abc", "cold_refused": ["c"], "measurements": [\'"\n"\'{"workload": "read", "arm": "supdb", "size": 10000, "quantity": "reads_per_s", "samples": [%s]},\'"\n"\'{"workload": "read", "arm": "lmdb", "size": 30000, "quantity": "p99_us", "samples": [3.0, 5.0, 4.0]},\'"\n"\'{"workload": "load", "arm": "supdb", "size": 10000, "quantity": "device_bytes_per_byte", "samples": [2.0]},\'"\n"\'{"workload": "mem-floor", "arm": "floor", "size": null, "quantity": "ops_per_s", "samples": [9.0]}]}\' "$r" > "$out/quick/row.json"\n'
+        'printf \'{"sha": "abc", "resumptions": ["c"], "measurements": [\'"\n"\'{"workload": "read", "arm": "supdb", "size": 10000, "quantity": "reads_per_s", "samples": [%s]},\'"\n"\'{"workload": "read", "arm": "lmdb", "size": 30000, "quantity": "p99_us", "samples": [3.0, 5.0, 4.0]},\'"\n"\'{"workload": "load", "arm": "supdb", "size": 10000, "quantity": "device_bytes_per_byte", "samples": [2.0]},\'"\n"\'{"workload": "mem-floor", "arm": "floor", "size": null, "quantity": "ops_per_s", "samples": [9.0]}]}\' "$r" > "$out/quick/row.json"\n'
         '[ "$(cat "$0.fail" 2>/dev/null)" = 1 ] && exit 1\n'
         "exit 0\n"
     )
@@ -611,23 +975,30 @@ def self_test():
     assert quiet(read, dirs) == 0
     # One build's rows as one row: a cell's samples the rounds', both
     # sittings', in order, and a cell one process alone had kept.
-    import io
-    old, sys.stdout = sys.stdout, io.StringIO()
-    try:
-        assert rows("head", dirs) == 0
-        merged = json.loads(sys.stdout.getvalue())
-    finally:
-        sys.stdout = old
+    drift = tempfile.mkdtemp()
+    assert quiet(rows, "head", drift, dirs) == 0
+    written = glob.glob(os.path.join(drift, "quick", "*.json"))
+    assert len(written) == 1, written
+    merged = json.load(open(written[0]))
     by = {(m["arm"], m["quantity"]): m["samples"] for m in merged["measurements"]}
     assert by[("supdb", "reads_per_s")] == [1000.0] * 16, by
     assert by[("lmdb", "p99_us")] == [3.0, 5.0, 4.0] * 16
     assert len(merged["measurements"]) == 4
-    assert merged["cold_refused"] == ["c"] * 16
-    assert quiet(rows, "head", [tempfile.mkdtemp()]) == EXIT_ERROR
+    assert merged["resumptions"] == ["c"] * 16
+    assert quiet(rows, "head", tempfile.mkdtemp(), [tempfile.mkdtemp()]) == EXIT_ERROR
+    # A row a machine: rounds from two machines are two rows, each of its
+    # own machine, and two commits are no row.
     other = glob.glob(os.path.join(dirs[1], "3-head.row", "*", "*.json"))[0]
-    text = open(other).read().replace('"abc"', '"abd"')
-    open(other, "w").write(text)
-    assert quiet(rows, "head", dirs) == EXIT_ERROR
+    text = open(other).read()
+    open(other, "w").write(text.replace('"sha": "abc"', '"sha": "abc", "machine": {"cpu_model": "other"}, "utc": "20261208T010101Z"'))
+    drift = tempfile.mkdtemp()
+    assert quiet(rows, "head", drift, dirs) == 0
+    two = sorted(glob.glob(os.path.join(drift, "quick", "*.json")))
+    assert len(two) == 2, two
+    one = [json.load(open(f)) for f in two]
+    assert sorted(len(r["measurements"][0]["samples"]) for r in one) == [1, 15], one
+    open(other, "w").write(text.replace('"abc"', '"abd"'))
+    assert quiet(rows, "head", tempfile.mkdtemp(), dirs) == EXIT_ERROR
     # A process that wrote its row and failed is no round.
     open(rowstub + ".fail", "w").write("1\n")
     d = tempfile.mkdtemp()
@@ -642,11 +1013,15 @@ def main(argv):
     if argv[1:2] == ["--self-test"]:
         return self_test()
     if argv[1:2] == ["read"] and len(argv) >= 3:
-        return read(argv[2:])
+        rest = argv[2:]
+        removed = None
+        if rest[:1] == ["--removed"] and len(rest) >= 2:
+            removed, rest = rest[1], rest[2:]
+        return read(rest, removed)
     if argv[1:2] == ["widths"] and len(argv) >= 3:
         return widths(argv[2:])
-    if argv[1:2] == ["rows"] and len(argv) >= 4 and argv[2] in ("base", "head"):
-        return rows(argv[2], argv[3:])
+    if argv[1:2] == ["rows"] and len(argv) >= 5 and argv[2] in ("base", "head"):
+        return rows(argv[2], argv[3], argv[4:])
     if argv[1:2] == ["run"] and "--" in argv:
         cut = argv.index("--")
         head, process = argv[2:cut], argv[cut + 1 :]
@@ -661,7 +1036,11 @@ def main(argv):
             print("--first takes base or head", file=sys.stderr)
             return EXIT_ERROR
         sets = [rest[i + 1] for i, a in enumerate(rest) if a == "--set"]
-        return run(base, headbin, out, first, int(opt("--rounds", "12")), sets, process)
+        plan = None
+        if "--plan" in rest:
+            with open(opt("--plan", "")) as f:
+                plan = {(a, int(z)) for a, z in (l.split() for l in f if l.strip())}
+        return run(base, headbin, out, first, int(opt("--rounds", "12")), sets, process, plan)
     print(__doc__, file=sys.stderr)
     return EXIT_ERROR
 

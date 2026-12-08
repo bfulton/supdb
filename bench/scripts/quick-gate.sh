@@ -22,10 +22,12 @@
 # whose interval lies wholly on the worse side fails (1); every other cell
 # is printed with its interval, its rounds and its half-width, and fails
 # nothing; a sitting that did not run, or slices that are not the row,
-# fail (2). Both builds run the
-# head's plan: the base's binary may predate `--print-plan`, and a base
-# that refuses an arm of the head's plan ends its sitting, which did not
-# run.
+# fail (2). The pairing runs the arms both builds' plans name; an arm one
+# names alone is new or removed, printed and judged by nothing. Whether the
+# base's binary has `--print-plan` is read from its source at the build,
+# never by running it: a binary from before the flag takes it for nothing
+# and measures a whole row. Such a base runs the head's plan, and an arm of
+# it the base refuses ends the sitting, which did not run.
 #
 # `read` holds the slices to the row first: the arms and rungs each slice
 # ran, as `bench run --print-plan` gives them, are every pair of the row's
@@ -41,6 +43,8 @@ cd "$(dirname "$0")/.." || exit 2
 out=${QUICK_OUT:-quick-gate}
 rounds=${QUICK_ROUNDS:-20}
 slices=${QUICK_SLICES:-scripts/quick-slices.txt}
+# The quantities a change removes on purpose, each with its reason.
+removed=${QUICK_REMOVED:-scripts/quick-removed.txt}
 
 # The options every process of the pairing and every plan shares.
 common="--scale quick --reps 1"
@@ -87,21 +91,33 @@ within() {
 # head's row the base's plan names too. An arm only the head names is new,
 # and one only the base names is removed (OUT/new.txt, OUT/removed.txt):
 # neither has a build to be paired with, and the pairing judges nothing of
-# either. A base that prints no plan was built before `--print-plan`, and
-# runs the head's plan; an arm of it the base refuses ends the sitting, which
-# did not run. That case is the base of the change that brings the flag,
-# and goes once the flag is on the base.
+# either. Whether the base has a plan to give is what the build phase read
+# from its source (OUT/bin/base.plans). A base from before `--print-plan`
+# runs the head's plan; an arm of it the base refuses ends the sitting,
+# which did not run. That case is the base of the change that brings the
+# flag, and goes once the flag is on the base.
 paired() {
   h=$(roster "$1") || return 2
   : > "$out/new.txt"
   : > "$out/removed.txt"
+  case "$(cat "$out/bin/base.plans" 2>/dev/null)" in
+    yes) ;;
+    no)
+      echo "quick-gate: the base was built before \`bench run --print-plan\`, so it runs the head's plan" >&2
+      echo "$h"
+      return 0
+      ;;
+    *)
+      echo "quick-gate: $out/bin/base.plans does not say whether the base has a plan (the build phase)" >&2
+      return 2
+      ;;
+  esac
   # shellcheck disable=SC2086
-  if ! "$2" run $common --print-plan --out "$out/plan-out" > "$out/base-plan.txt" ||
-    ! grep -q '^arms ' "$out/base-plan.txt"; then
-    echo "quick-gate: the base printed no plan, so it runs the head's" >&2
-    echo "$h"
-    return 0
-  fi
+  "$2" run $common --print-plan --out "$out/plan-out" > "$out/base-plan.txt" || return 2
+  grep -q '^arms ' "$out/base-plan.txt" || {
+    echo "quick-gate: the base printed no plan, where its source has the flag" >&2
+    return 2
+  }
   b=$(sed -n 's/^arms //p' "$out/base-plan.txt")
   [ -n "${ARMS:-}" ] && b=$(within "$b" "$ARMS")
   echo "$h" | tr ',' '\n' | grep -v -x -F -f "$(echo "$b" | tr ',' '\n' > "$out/b.txt" && echo "$out/b.txt")" > "$out/new.txt"
@@ -143,7 +159,9 @@ case $cmd in
     done
     rungs=${rungs#,}
     if [ "$plan" = 1 ]; then
-      # A binary from before the flag prints no plan.
+      # A binary from before the flag prints no plan; the test counts
+      # whether the gate asked one.
+      : > "$0.asked"
       [ -e "$0.stale" ] && exit 0
       echo "arms $arms"
       echo "rungs $rungs"
@@ -178,6 +196,7 @@ STUB
   cp "$t/stub" "$t/bin/base" && cp "$t/stub" "$t/bin/head" && chmod +x "$t/bin/base" "$t/bin/head" || exit 2
   echo 1000 > "$t/bin/base.rate"
   echo 1 > "$t/bin/head.gate"
+  echo yes > "$t/bin/base.plans"
   printf 's1 10000 100000 supdb-a,lmdb-c\ns2 10000 100000 supdb-b\n# a comment\ns3 300000 300000 supdb-a,supdb-b,lmdb-c,zz\n' > "$t/slices"
   fails=0
   # case NAME RATE SLICES WANT [SLICE TO SKIP]: the phases over the stand-ins.
@@ -215,16 +234,24 @@ STUB
   mkdir -p "$o" && cp -r "$t/bin" "$o/bin" && echo 1000 > "$o/bin/head.rate" || exit 2
   QUICK_SLICES="$t/slices" QUICK_OUT="$o" QUICK_ROUNDS=2 QUICK_SLICE=s2 sh "$self" slice > /dev/null 2>&1
   [ $? -eq 2 ] || { echo "quick-gate self-test: a base that failed an arm ran" >&2; fails=1; }
-  # A base built before `--print-plan` runs the head's plan, and the same
-  # refusal ends its sitting.
+  # A base whose source has no `--print-plan` is never asked for one, and
+  # runs the head's plan: the same refusal ends its sitting.
   : > "$t/bin/base.stale"
+  echo no > "$t/bin/base.plans"
   o="$t/out-stale-base"
   mkdir -p "$o" && cp -r "$t/bin" "$o/bin" && echo 1000 > "$o/bin/head.rate" || exit 2
   QUICK_SLICES="$t/slices" QUICK_OUT="$o" QUICK_ROUNDS=2 QUICK_SLICE=s2 sh "$self" slice > /dev/null 2>&1
   [ $? -eq 2 ] || { echo "quick-gate self-test: a base with no plan skipped the head's arm" >&2; fails=1; }
   rm "$t/bin/base.refuse"
   check stale-plan 1000 "$t/slices" 0
+  [ -e "$t/out-stale-plan/bin/base.asked" ] && { echo "quick-gate self-test: a base with no plan was run for one" >&2; fails=1; }
   rm "$t/bin/base.stale"
+  echo yes > "$t/bin/base.plans"
+  # No word of the base's plan is no verdict.
+  cp -r "$t/out-same" "$t/out-unplanned" && rm "$t/out-unplanned/bin/base.plans" || exit 2
+  QUICK_SLICES="$t/slices" QUICK_OUT="$t/out-unplanned" sh "$self" read > "$t/unplanned.txt" 2>&1
+  [ $? -eq 2 ] && grep -q "does not say whether the base has a plan" "$t/unplanned.txt" \
+    || { echo "quick-gate self-test: a base with no word of its plan was read" >&2; fails=1; }
   # An arm the base's plan lacks is new, and one the head's lacks removed:
   # each printed and judged by nothing, the rest paired as before.
   echo supdb-a,lmdb-c,zz > "$t/bin/base.roster"
@@ -257,13 +284,18 @@ STUB
   grep -q "not of the row: .*supdb-a 1000000" "$t/out-outside/read.txt" || { echo "quick-gate self-test: the pair outside the row not named" >&2; fails=1; }
   echo 2 > "$t/bin/head.gate"
   check unread 1000 "$t/slices" 2
+  # A gate that ended any other way, as a kill's 137 or a panic's 101, did
+  # not run either.
+  echo 137 > "$t/bin/head.gate"
+  check killed-gate 1000 "$t/slices" 2
+  grep -q "the series' gate exited 137" "$t/out-killed-gate/read.txt" || { echo "quick-gate self-test: a gate's 137 read" >&2; fails=1; }
   echo 1 > "$t/bin/head.gate"
   # A head built before `--print-plan` is no plan, and no verdict.
   check same-again 1000 "$t/slices" 0
   : > "$t/out-same-again/bin/head.stale"
   QUICK_SLICES="$t/slices" QUICK_OUT="$t/out-same-again" sh "$self" read > "$t/stale.txt" 2>&1
   [ $? -eq 2 ] && grep -q "printed no plan" "$t/stale.txt" || { echo "quick-gate self-test: a binary with no plan was read" >&2; fails=1; }
-  rm -rf "$t"
+  [ -n "${QUICK_KEEP:-}" ] && echo "kept $t" >&2 || rm -rf "$t"
   [ "$fails" -eq 0 ] || exit 1
   echo "quick-gate self-test: ok"
   exit 0
@@ -286,7 +318,16 @@ case "${1:-}" in
     # each with it.
     objcopy --strip-debug target/release/bench "$out/bin/head" || exit 2
     objcopy --strip-debug "$base" "$out/bin/base" || exit 2
-    echo "quick-gate: head $(git rev-parse HEAD), base $QUICK_BASE"
+    # Whether the base can give its plan, read from its source and never
+    # by running it: a binary from before `--print-plan` takes the flag for
+    # nothing and measures a whole row.
+    src=$(git show "$QUICK_BASE:bench/src/main.rs") || exit 2
+    if printf '%s\n' "$src" | grep -q -- '--print-plan'; then
+      echo yes > "$out/bin/base.plans"
+    else
+      echo no > "$out/bin/base.plans"
+    fi
+    echo "quick-gate: head $(git rev-parse HEAD), base $QUICK_BASE, base's plan: $(cat "$out/bin/base.plans")"
     ;;
   slices)
     sed -n 's/^\([a-z][a-z0-9-]*\) .*/\1/p' "$slices"
@@ -306,11 +347,15 @@ case "${1:-}" in
       echo "quick-gate: $name holds no arm of this row"
       exit 0
     fi
+    # The pairs every round's rows are held to: the slice's plan.
+    mkdir -p "$out/plans" || exit 2
+    plan "$out/bin/head" --top "$top" --bottom "$bottom" --arms "$arms" > "$out/plans/$name.txt" || exit 2
     for first in base head; do
       echo "quick-gate: $name, $first first, $(date -u +%T)" >&2
       # shellcheck disable=SC2086
       python3 scripts/alternate.py run "$out/bin/base" "$out/bin/head" "$out/slices/$name-$first-first" \
-        --first "$first" --rounds "$rounds" -- run $common --top "$top" --bottom "$bottom" --arms "$arms" \
+        --first "$first" --rounds "$rounds" --plan "$out/plans/$name.txt" \
+        -- run $common --top "$top" --bottom "$bottom" --arms "$arms" \
         || { echo "quick-gate: the sitting $name, $first first, did not run" >&2; exit 2; }
     done
     ;;
@@ -327,7 +372,8 @@ case "${1:-}" in
       [ -n "$a" ] && echo "quick-gate: $a is removed, with no head to pair it with: judged by nothing"
     done < "$out/removed.txt"
     [ -n "$all" ] || { echo "quick-gate: no arm of the row is in both builds" >&2; exit 2; }
-    plan "$head" --arms "$all" | sort > "$out/want.txt" || exit 2
+    plan "$head" --arms "$all" > "$out/want-plan.txt" || exit 2
+    sort "$out/want-plan.txt" > "$out/want.txt" || exit 2
     : > "$out/got.txt"
     dirs=""
     while read -r name bottom top list; do
@@ -353,17 +399,27 @@ case "${1:-}" in
       exit 2
     fi
     # shellcheck disable=SC2086
-    python3 scripts/alternate.py read $dirs
+    python3 scripts/alternate.py read --removed "$removed" $dirs
     verdict=$?
-    # The drift: the head's rounds as one row, against the banked rows.
-    rm -rf "$out/drift" && mkdir -p "$out/drift/quick" || exit 2
-    row="$out/drift/quick/$(basename "$(ls "$out"/slices/*/1-head.row/quick/*.json | head -n 1)")"
+    # The drift: the head's rounds as rows, one a machine, each against
+    # the banked rows of its own class. The gate's 1 is its regression,
+    # a report here; its 2, or any other exit, is a gate that did not run.
+    rm -rf "$out/drift" || exit 2
     # shellcheck disable=SC2086
-    python3 scripts/alternate.py rows head $dirs > "$row" || exit 2
-    echo
-    echo "drift: the head's rounds against the banked rows, a report (bench gate)"
-    "$head" gate "$row" --runs runs
-    [ $? -eq 2 ] && exit 2
+    python3 scripts/alternate.py rows head "$out/drift" $dirs > "$out/drift.txt" || exit 2
+    while read -r row; do
+      echo
+      echo "drift: the head's rounds on $(basename "$row") against the banked rows of its class, a report (bench gate)"
+      "$head" gate "$row" --runs runs
+      g=$?
+      case $g in
+        0 | 1) ;;
+        *)
+          echo "quick-gate: the series' gate exited $g on $row" >&2
+          exit 2
+          ;;
+      esac
+    done < "$out/drift.txt"
     "$head" figures --runs "$out/drift" --out "$out/figures" --scale quick > /dev/null || exit 2
     exit "$verdict"
     ;;
