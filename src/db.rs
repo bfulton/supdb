@@ -20876,6 +20876,19 @@ fn rmw_handle_refusal() -> std::io::Error {
     std::io::Error::new(std::io::ErrorKind::Deadlock, RMW_HANDLE_HELD)
 }
 
+/// A shared write that did not land: the stripe's refusal of a write
+/// under a read-modify-write's hold where there is one, else `false`, a
+/// full table's answer. Out of line, so that a write that lands returns
+/// `Ok(true)` with nothing of either on its path.
+#[cold]
+#[inline(never)]
+fn not_written() -> Result<bool> {
+    match stripe_refusal() {
+        Some(e) => Err(e),
+        None => Ok(false),
+    }
+}
+
 /// The refusal a write under this thread's own hold left
 /// (`STRIPE_REFUSED`), taken: asked only where a write answered as a full
 /// table answers.
@@ -30724,13 +30737,10 @@ impl Reader {
                 return Ok(true);
             }
         }
-        let done = mem.write_shared(&mut l, Some(&self.shared.readers), hash, key, w);
-        if !done {
-            if let Some(e) = stripe_refusal() {
-                return Err(e);
-            }
+        if mem.write_shared(&mut l, Some(&self.shared.readers), hash, key, w) {
+            return Ok(true);
         }
-        Ok(done)
+        not_written()
     }
 
     /// This handle's table-local state for a write, or the refusal of a
