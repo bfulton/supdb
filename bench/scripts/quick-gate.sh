@@ -10,7 +10,8 @@
 #   QUICK_BASE=SHA sh scripts/quick-gate.sh build   # both binaries, to OUT/bin
 #   sh scripts/quick-gate.sh slices                 # the slices' names
 #   QUICK_SLICE=NAME sh scripts/quick-gate.sh slice # one slice's two sittings
-#   sh scripts/quick-gate.sh read                   # the verdict, the drift, the figures
+#   sh scripts/quick-gate.sh red                    # the red input: the liar worse, the head against itself not
+#   sh scripts/quick-gate.sh read                   # the red input, then the verdict, the drift, the figures
 #   QUICK_BASE=SHA sh scripts/quick-gate.sh all     # every phase, on this machine
 #   sh scripts/quick-gate.sh --self-test            # the phases over stand-in binaries
 #
@@ -172,8 +173,15 @@ case $cmd in
       exit 2
     fi
     rate=$(cat "$0.rate")
-    # A head whose rate swings a sixth either way, round by round.
-    if [ -e "$0.swing" ]; then
+    # The liar: the head's rate a tenth lower.
+    if [ "$(basename "$0")" = liar ] && [ ! -e "$0.honest" ]; then
+      rate=$(( $(cat "$(dirname "$0")/head.rate") * 9 / 10 ))
+    elif [ "$(basename "$0")" = liar ]; then
+      rate=$(cat "$(dirname "$0")/head.rate")
+    fi
+    # A head whose rate swings a sixth either way, round by round, on
+    # every arm but the red input's.
+    if [ -e "$0.swing" ] && [ "$arms" != supdb ]; then
       n=$(cat "$0.n" 2>/dev/null || echo 0)
       echo $((n + 1)) > "$0.n"
       rate=$((rate + (n % 2) * rate / 3 - rate / 6))
@@ -193,7 +201,8 @@ case $cmd in
   figures) exit 0 ;;
 esac
 STUB
-  cp "$t/stub" "$t/bin/base" && cp "$t/stub" "$t/bin/head" && chmod +x "$t/bin/base" "$t/bin/head" || exit 2
+  cp "$t/stub" "$t/bin/base" && cp "$t/stub" "$t/bin/head" && cp "$t/stub" "$t/bin/liar" \
+    && chmod +x "$t/bin/base" "$t/bin/head" "$t/bin/liar" || exit 2
   echo 1000 > "$t/bin/base.rate"
   echo 1 > "$t/bin/head.gate"
   echo yes > "$t/bin/base.plans"
@@ -290,6 +299,16 @@ STUB
   check killed-gate 1000 "$t/slices" 2
   grep -q "the series' gate exited 137" "$t/out-killed-gate/read.txt" || { echo "quick-gate self-test: a gate's 137 read" >&2; fails=1; }
   echo 1 > "$t/bin/head.gate"
+  # The red input holds the read: a liar no slower than the head fails the
+  # gate before any verdict, and no liar is no verdict.
+  cp -r "$t/out-same" "$t/out-honest" && : > "$t/out-honest/bin/liar.honest" || exit 2
+  QUICK_SLICES="$t/slices" QUICK_OUT="$t/out-honest" sh "$self" read > "$t/honest.txt" 2>&1
+  [ $? -eq 1 ] && grep -q "a head a tenth slower by hand exited 0" "$t/honest.txt" && ! grep -q "^drift" "$t/honest.txt" \
+    || { echo "quick-gate self-test: a liar no slower than the head passed the red input" >&2; sed 's/^/  /' "$t/honest.txt" >&2; fails=1; }
+  cp -r "$t/out-same" "$t/out-noliar" && rm "$t/out-noliar/bin/liar" || exit 2
+  QUICK_SLICES="$t/slices" QUICK_OUT="$t/out-noliar" sh "$self" read > "$t/noliar.txt" 2>&1
+  [ $? -eq 2 ] && grep -q "no liar binary" "$t/noliar.txt" || { echo "quick-gate self-test: a read with no liar ran" >&2; fails=1; }
+  grep -q "quick-gate red: 3 rounds a sitting" "$t/out-same/read.txt" || { echo "quick-gate self-test: the red input's rounds not its family's" >&2; fails=1; }
   # A head built before `--print-plan` is no plan, and no verdict.
   check same-again 1000 "$t/slices" 0
   : > "$t/out-same-again/bin/head.stale"
@@ -304,7 +323,7 @@ fi
 mkdir -p "$out" || exit 2
 # A binary handed between CI's jobs as an artifact arrives without its
 # mode.
-for b in "$out/bin/base" "$out/bin/head"; do
+for b in "$out/bin/base" "$out/bin/head" "$out/bin/liar"; do
   [ -f "$b" ] && chmod +x "$b"
 done
 case "${1:-}" in
@@ -312,11 +331,15 @@ case "${1:-}" in
     [ -n "${QUICK_BASE:-}" ] || { echo "quick-gate: build needs QUICK_BASE" >&2; exit 2; }
     mkdir -p "$out/bin" || exit 2
     cargo build --release --bin bench || exit 2
+    # The red input's build: the head's suite reporting its engine arms a
+    # tenth slower (feature `liar`), in a target of its own.
+    CARGO_TARGET_DIR="$(pwd -P)/target-liar" cargo build --release --bin bench --features liar || exit 2
     base=$(sh scripts/pair-gate.sh --build-base "$QUICK_BASE") || exit 2
     # Without their debug information, which nothing here reads: the
     # binaries travel between the jobs of CI, at a few hundred megabytes
     # each with it.
     objcopy --strip-debug target/release/bench "$out/bin/head" || exit 2
+    objcopy --strip-debug target-liar/release/bench "$out/bin/liar" || exit 2
     objcopy --strip-debug "$base" "$out/bin/base" || exit 2
     # Whether the base can give its plan, read from its source and never
     # by running it: a binary from before `--print-plan` takes the flag for
@@ -359,7 +382,56 @@ case "${1:-}" in
         || { echo "quick-gate: the sitting $name, $first first, did not run" >&2; exit 2; }
     done
     ;;
+  red)
+    # The red input, before the verdict as the pair group's is: the head's
+    # suite against itself made a tenth slower by hand (`liar`), at the
+    # smallest rung over one engine arm, reads worse with not one engine
+    # cell within a tenth, and the head against itself passes. Its rounds
+    # are the fewest its family can resolve at all (`alternate.py least`,
+    # over a probe of the head's own row), so a red that passes is one
+    # the read's own count let through.
+    for b in head liar; do
+      [ -x "$out/bin/$b" ] || { echo "quick-gate: no $b binary at $out/bin/$b (the build phase)" >&2; exit 2; }
+    done
+    red="$out/red"
+    rm -rf "$red" && mkdir -p "$red" || exit 2
+    opts="--top 10000 --bottom 10000 --arms supdb"
+    # shellcheck disable=SC2086
+    "$out/bin/head" run $common $opts --out "$red/probe.row" > "$red/probe.out" 2> "$red/probe.err" \
+      || { echo "quick-gate red: the probe did not run; see $red/probe.err" >&2; exit 2; }
+    n=$(python3 scripts/alternate.py least "$red/probe.row") || exit 2
+    # shellcheck disable=SC2086
+    plan "$out/bin/head" $opts > "$red/plan.txt" || exit 2
+    for pair in liar self; do
+      if [ "$pair" = liar ]; then b="$out/bin/liar"; else b="$out/bin/head"; fi
+      for first in base head; do
+        # shellcheck disable=SC2086
+        python3 scripts/alternate.py run "$out/bin/head" "$b" "$red/$pair-$first-first" --first "$first" \
+          --rounds "$n" --plan "$red/plan.txt" -- run $common $opts \
+          || { echo "quick-gate red: the $pair sitting, $first first, did not run" >&2; exit 2; }
+      done
+      python3 scripts/alternate.py read "$red/$pair-base-first" "$red/$pair-head-first" > "$red/$pair.txt"
+      eval "${pair}_st=\$?"
+    done
+    within=$(awk '$1 ~ /^supdb/ && ($NF == "within" || $NF == "better" || $NF == "TENTH")' "$red/liar.txt" | wc -l)
+    # shellcheck disable=SC2154
+    if [ "$liar_st" -ne 1 ] || [ "$within" -ne 0 ]; then
+      echo "quick-gate red: a head a tenth slower by hand exited $liar_st with $within engine cells within a tenth or better, not 1 and none" >&2
+      sed 's/^/  /' "$red/liar.txt" >&2
+      exit 1
+    fi
+    # shellcheck disable=SC2154
+    if [ "$self_st" -ne 0 ]; then
+      echo "quick-gate red: the head against itself exited $self_st, not 0" >&2
+      sed 's/^/  /' "$red/self.txt" >&2
+      exit 1
+    fi
+    echo "quick-gate red: $n rounds a sitting; a tenth slower by hand is worse, the head against itself passes"
+    ;;
   read)
+    # The red input first: a verdict the gate has not been shown to give
+    # where it must is one it has not earned.
+    sh "$self" red || exit $?
     head="$out/bin/head"
     for b in base head; do
       [ -x "$out/bin/$b" ] || { echo "quick-gate: no $b binary at $out/bin/$b (the build phase)" >&2; exit 2; }
@@ -432,7 +504,7 @@ case "${1:-}" in
     exit $?
     ;;
   *)
-    echo "usage: quick-gate.sh build|slices|slice|read|all" >&2
+    echo "usage: quick-gate.sh build|slices|slice|red|read|all" >&2
     exit 2
     ;;
 esac

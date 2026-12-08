@@ -524,26 +524,32 @@ pub fn rung_div(base: u64, ratio: f64) -> u64 {
 /// --red`), made in the harness, so that the engine reads nothing of it.
 pub const LIAR_SCALE: f64 = 0.9;
 
-/// A pass's quantities as `ab` pairs them: as measured, and in the liar
-/// build an engine arm's rates and latencies made a tenth worse
-/// (`LIAR_SCALE`); a comparator's are as measured in either, being the
-/// control no change reaches.
-fn reported(arm: &str, flat: Vec<(String, f64)>) -> Vec<(String, f64)> {
-    if !cfg!(feature = "liar") || gate::is_comparator(arm) {
-        return flat;
+/// A quantity as the build reports it: as measured, and in the liar build
+/// an engine arm's rates a tenth slower and its latencies a tenth longer
+/// (`LIAR_SCALE`); a comparator's and a floor's are as measured in either,
+/// being the control no change reaches. The one place the liar lies, for
+/// `ab`'s tables (`reported`) and a row's samples (`Samples::push`) alike.
+pub fn lied(arm: &str, quantity: &str, v: f64) -> f64 {
+    if !cfg!(feature = "liar") || gate::is_comparator(arm) || arm == FLOOR_ARM {
+        return v;
     }
+    let rate = quantity.ends_with("_per_s") || quantity.contains("_per_s_");
+    let latency = quantity.ends_with("_us") || quantity.ends_with("_ms");
+    if rate {
+        v * LIAR_SCALE
+    } else if latency {
+        v / LIAR_SCALE
+    } else {
+        v
+    }
+}
+
+/// A pass's quantities as `ab` pairs them (`lied`).
+fn reported(arm: &str, flat: Vec<(String, f64)>) -> Vec<(String, f64)> {
     flat.into_iter()
         .map(|(name, v)| {
             let q = name.split_once(' ').map_or(name.as_str(), |(_, q)| q);
-            let rate = q.ends_with("_per_s") || q.contains("_per_s_");
-            let latency = q.ends_with("_us") || q.ends_with("_ms");
-            let v = if rate {
-                v * LIAR_SCALE
-            } else if latency {
-                v / LIAR_SCALE
-            } else {
-                v
-            };
+            let v = lied(arm, q, v);
             (name, v)
         })
         .collect()
@@ -1363,6 +1369,8 @@ impl Samples {
         if v.is_nan() {
             return;
         }
+        // The liar build's red input reaches a row as it reaches `ab`.
+        let v = lied(arm, quantity, v);
         self.map
             .entry((
                 workload.to_string(),
@@ -9339,6 +9347,30 @@ mod tests {
         } else {
             assert_eq!(eng, flat);
         }
+        // A floor is the machine's, and no build lies about it.
+        assert_eq!(lied(FLOOR_ARM, "ops_per_s", 5.0), 5.0);
+        // A row's samples are what `ab` reports: the liar reaches `run`.
+        let mut s = Samples::new();
+        for (arm, q, v) in [
+            ("supdb", ("reads_per_s", "reads/s"), 100.0),
+            ("supdb", ("p99_us", "µs"), 9.0),
+            ("lmdb", ("reads_per_s", "reads/s"), 100.0),
+            (FLOOR_ARM, ("ops_per_s", "ops/s"), 5.0),
+        ] {
+            s.push("read", Some(10_000), arm, Guarantee::Durable, q, v);
+        }
+        let got: Vec<(String, String, f64)> = s
+            .measurements()
+            .into_iter()
+            .map(|m| (m.arm, m.quantity, m.samples[0]))
+            .collect();
+        let want = |arm: &str, q: &str, v: f64| got.iter().any(|(a, gq, x)| a == arm && gq == q && (x - v).abs() < 1e-9);
+        if cfg!(feature = "liar") {
+            assert!(want("supdb", "reads_per_s", 90.0) && want("supdb", "p99_us", 10.0), "{got:?}");
+        } else {
+            assert!(want("supdb", "reads_per_s", 100.0) && want("supdb", "p99_us", 9.0), "{got:?}");
+        }
+        assert!(want("lmdb", "reads_per_s", 100.0) && want(FLOOR_ARM, "ops_per_s", 5.0), "{got:?}");
     }
 
     /// A load's commits are each timed, the short last batch with them:

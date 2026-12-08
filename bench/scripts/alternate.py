@@ -7,6 +7,7 @@ process at a time. The pairing gate's one implementation
                      [--rounds N] [--set VAR=VALUE ...] -- ab|run ARGS...
     alternate.py read OUT1 OUT2 [...]
     alternate.py widths OUT1 OUT2 [...]
+    alternate.py least ROWDIR
     alternate.py rows base|head OUT1 [...]
     alternate.py --self-test
 
@@ -466,6 +467,22 @@ def least_rounds(conf):
     while 2.0 ** -n > (1 - conf) / 2:
         n += 1
     return (n + 1) // 2
+
+
+def least(rowdir):
+    """The fewest rounds a sitting needs for a pairing of the rows a `run`
+    wrote under ROWDIR: its engine cells' family, at `least_rounds`."""
+    if not rowdir.endswith(".row"):
+        raise Refused(f"{rowdir} is no process's rows (STEM.row)")
+    row = row_of(rowdir[: -len(".row")])
+    m = sum(
+        1
+        for x in row.get("measurements", [])
+        if engine(x["arm"]) and higher_is_better(f"{x['workload']} {x['quantity']}") is not None
+    )
+    if m == 0:
+        raise Refused(f"{rowdir} holds no engine cell")
+    return least_rounds(1 - ALPHA / m)
 
 
 def held_cells(dirs, removed=None):
@@ -999,6 +1016,14 @@ def self_test():
     assert sorted(len(r["measurements"][0]["samples"]) for r in one) == [1, 15], one
     open(other, "w").write(text.replace('"abc"', '"abd"'))
     assert quiet(rows, "head", tempfile.mkdtemp(), dirs) == EXIT_ERROR
+    # The fewest rounds for the engine cells of a row: here the row's one
+    # cell with a direction of an engine arm, so a family of one.
+    assert least(os.path.join(dirs[0], "1-head.row")) == least_rounds(1 - ALPHA / 1) == 3
+    try:
+        least(tempfile.mkdtemp() + ".row")
+        raise AssertionError("an empty directory gave a count")
+    except Refused:
+        pass
     # A process that wrote its row and failed is no round.
     open(rowstub + ".fail", "w").write("1\n")
     d = tempfile.mkdtemp()
@@ -1018,6 +1043,13 @@ def main(argv):
         if rest[:1] == ["--removed"] and len(rest) >= 2:
             removed, rest = rest[1], rest[2:]
         return read(rest, removed)
+    if argv[1:2] == ["least"] and len(argv) == 3:
+        try:
+            print(least(argv[2]))
+            return 0
+        except Refused as e:
+            print(f"alternate: {e}", file=sys.stderr)
+            return EXIT_ERROR
     if argv[1:2] == ["widths"] and len(argv) >= 3:
         return widths(argv[2:])
     if argv[1:2] == ["rows"] and len(argv) >= 5 and argv[2] in ("base", "head"):
