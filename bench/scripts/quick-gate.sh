@@ -241,6 +241,15 @@ STUB
   grep -q "^a2 " "$t/out-new/read.txt" && { echo "quick-gate self-test: a new arm was judged" >&2; fails=1; }
   [ -d "$t/out-new/slices/s2-base-first" ] && { echo "quick-gate self-test: a new arm's slice ran" >&2; fails=1; }
   rm "$t/bin/base.roster"
+  # Arms named by ARMS: the base's other arms are not of the row, and no
+  # arm is removed.
+  o="$t/out-armed"
+  mkdir -p "$o" && cp -r "$t/bin" "$o/bin" && echo 1000 > "$o/bin/head.rate" || exit 2
+  for name in s1 s3; do
+    ARMS=a1,c1 QUICK_SLICES="$t/slices" QUICK_OUT="$o" QUICK_ROUNDS=10 QUICK_SLICE=$name sh "$self" slice > /dev/null 2>&1 || exit 2
+  done
+  ARMS=a1,c1 QUICK_SLICES="$t/slices" QUICK_OUT="$o" sh "$self" read > "$o/read.txt" 2>&1
+  [ $? -eq 0 ] && ! grep -q "removed" "$o/read.txt" || { echo "quick-gate self-test: an arm outside ARMS read as removed" >&2; fails=1; }
   printf 's1 10000 100000 a1,c1\ns3 300000 300000 a1,a2,c1\n' > "$t/missing"
   check missing 1000 "$t/missing" 2
   grep -q "in no slice: a2 10000" "$t/out-missing/read.txt" || { echo "quick-gate self-test: the missing pair not named" >&2; fails=1; }
