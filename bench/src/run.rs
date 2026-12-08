@@ -132,6 +132,26 @@ pub const COUNTS: [(&str, &str); 5] = [
     ("read_us_per_io", "us/io"),
 ];
 
+/// Whether a quantity is the count of samples a tail was taken over: a
+/// load's or the rewrite's commits, the rewrite's reads. A read pass's
+/// tail is over its operations (`is_ops`).
+pub fn is_tail_count(quantity: &str) -> bool {
+    matches!(quantity, "commits" | "reads" | "rewrites")
+}
+
+/// Whether a quantity is a phase's operations (`Counting::ops`): `ops`
+/// under the phase's thread or lag suffix, or none.
+pub fn is_ops(quantity: &str) -> bool {
+    quantity == "ops"
+        || quantity.strip_prefix("ops_").is_some_and(|s| {
+            s.strip_suffix('t')
+                .is_some_and(|n| n.parse::<usize>().is_ok())
+                || s.strip_prefix("lag")
+                    .and_then(|s| s.strip_suffix("pct"))
+                    .is_some_and(|n| n.parse::<u64>().is_ok())
+        })
+}
+
 /// The count a quantity's name is, under a thread suffix (`_3t`) or a lag
 /// suffix (`_lag10pct`) or none, or `None` for a quantity that is not one
 /// of the five. The suffixes are the ones the rates on the same workloads
@@ -1698,9 +1718,34 @@ fn pass_measurements(size: u64, arm: &str, g: Guarantee, one: &OnePass) -> Vec<M
         ("commit_p99_us", "µs"),
         one.shuffled_commit_p99_us,
     );
+    // The commits each load's tail was taken over.
+    for (w, n) in [
+        ("load", one.load_commits),
+        ("load-shuffled", one.shuffled_commits),
+    ] {
+        if let Some(n) = n {
+            s.push(w, sz, arm, g, ("commits", "commits"), n as f64);
+        }
+    }
+    if let Some(n) = one.beside.as_ref().and_then(|b| b.rewrites) {
+        s.push(
+            BESIDE_WORKLOAD,
+            sz,
+            arm,
+            g,
+            ("rewrites", "rewrites"),
+            n as f64,
+        );
+    }
     if let Some(b) = &one.beside {
         for (q, x) in b.quantities() {
-            let unit = if q.ends_with("_us") { "µs" } else { "ops/s" };
+            let unit = if q.ends_with("_us") {
+                "µs"
+            } else if is_tail_count(q) {
+                q
+            } else {
+                "ops/s"
+            };
             s.push(BESIDE_WORKLOAD, sz, arm, g, (q, unit), x);
         }
     }
@@ -1845,6 +1890,11 @@ fn pass_measurements(size: u64, arm: &str, g: Guarantee, one: &OnePass) -> Vec<M
             let q = ("unrecovered_batches", "batches");
             s.push(workload, sz, arm, g, q, n as f64);
         }
+    }
+    // Each phase's operations.
+    for (workload, suffix, n) in &one.phase_ops {
+        let q = format!("ops{suffix}");
+        s.push(workload, sz, arm, g, (q.as_str(), "ops"), *n as f64);
     }
     // The counts around each phase, a bounded row's only.
     for (workload, suffix, c) in &one.phase_counts {
@@ -2521,6 +2571,10 @@ pub struct OnePass {
     /// the phase's workload, the suffix its quantities carry (`_3t`,
     /// `_lag10pct`, or none), and the counts. Empty unbounded.
     phase_counts: Vec<(String, String, PhaseCounts)>,
+    /// Every timed phase's operations (`Counting::ops`), in the row under
+    /// the phase's workload as `ops` with the phase's suffix.
+    #[serde(default)]
+    phase_ops: Vec<(String, String, u64)>,
     /// Under a bound, what the pass's group held at its start and the
     /// pass's own resident bytes then, read by its process before anything
     /// else (`one_pass_child`): the audit that the pass was given its bound
@@ -2589,6 +2643,12 @@ pub struct OnePass {
     /// the load did not run. Absent from a pass taken before them.
     #[serde(with = "nan_null", default = "nan")]
     load_commit_p99_us: f64,
+    /// The commits each load's tail was taken over (`Tail::n`), in the
+    /// row as the load's `commits`: what quantile the tail can hold.
+    #[serde(default)]
+    load_commits: Option<u64>,
+    #[serde(default)]
+    shuffled_commits: Option<u64>,
     #[serde(with = "nan_null", default = "nan")]
     shuffled_commit_p99_us: f64,
     /// The tails beside the segment work (`beside_rewrite`), none where the
@@ -2615,6 +2675,12 @@ pub struct OnePass {
 /// updates' rate.
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 pub struct Beside {
+    /// The store's own rewrites inside the window (`Engine::rewrites`):
+    /// supdb's seals and merges, RocksDB's flushes and compactions; none
+    /// for an engine that rewrites nothing in the background. Zero says
+    /// the tails were of a store that did not rewrite itself.
+    #[serde(default)]
+    rewrites: Option<u64>,
     reads: u64,
     commits: u64,
     reads_s: f64,
@@ -2628,8 +2694,10 @@ pub struct Beside {
 
 impl Beside {
     /// The quantities as the row names them, under `BESIDE_WORKLOAD`.
-    fn quantities(&self) -> [(&'static str, f64); 7] {
+    fn quantities(&self) -> [(&'static str, f64); 9] {
         [
+            ("reads", self.reads as f64),
+            ("commits", self.commits as f64),
             ("reads_per_s", self.reads_s),
             ("p50_us", self.read_p50_us),
             ("p99_us", self.read_p99_us),
@@ -2733,6 +2801,14 @@ impl OnePass {
         for (q, x) in [
             ("load commit_p99_us", self.load_commit_p99_us),
             ("load-shuffled commit_p99_us", self.shuffled_commit_p99_us),
+            (
+                "load commits",
+                self.load_commits.map_or(f64::NAN, |n| n as f64),
+            ),
+            (
+                "load-shuffled commits",
+                self.shuffled_commits.map_or(f64::NAN, |n| n as f64),
+            ),
         ] {
             if !x.is_nan() {
                 v.push((q.into(), x));
@@ -2799,6 +2875,9 @@ impl OnePass {
                     v.push((format!("{workload} {base}{suffix}"), x));
                 }
             }
+        }
+        for (workload, suffix, n) in &self.phase_ops {
+            v.push((format!("{workload} ops{suffix}"), *n as f64));
         }
         v
     }
@@ -2957,6 +3036,9 @@ struct Counting<'a> {
     /// counts.
     dev_stat: Option<PathBuf>,
     out: Vec<(String, String, PhaseCounts)>,
+    /// Every timed phase's operations, bounded or not: what the phase did,
+    /// so a cell of a phase that did nothing is told from a fast one.
+    ops: Vec<(String, String, u64)>,
     trace: Option<PhaseTrace>,
 }
 
@@ -2984,6 +3066,7 @@ impl<'a> Counting<'a> {
             store_dev,
             dev_stat,
             out: Vec::new(),
+            ops: Vec::new(),
             trace,
         })
     }
@@ -3035,6 +3118,8 @@ impl<'a> Counting<'a> {
         ops: u64,
     ) {
         self.mark(workload, suffix);
+        self.ops
+            .push((workload.to_string(), suffix.to_string(), ops));
         let (Some(b), Some(bound)) = (begun, self.bound) else {
             return;
         };
@@ -3351,7 +3436,7 @@ fn ordered_load(
     plan: &Plan,
     payload: &Payload,
     counting: &mut Counting<'_>,
-) -> Result<(f64, Option<LoadBytes>, f64), String> {
+) -> Result<(f64, Option<LoadBytes>, Tail), String> {
     // The device's writes across the load (`bench/DESIGN.md`): the
     // filesystem synced before the first batch, so that the window holds
     // nothing an earlier pass left the kernel to write, and again after
@@ -3371,7 +3456,7 @@ fn ordered_load(
     let h0 = env::IoCounters::read_now();
     let c0 = counting.begin();
     e.ordered_load(true)?;
-    let (secs, process, commit_p99_us) = load(e, size, plan, payload, |i| i)?;
+    let (secs, process, tail) = load(e, size, plan, payload, |i| i)?;
     e.ordered_load(false)?;
     let d1 = dev();
     env::sync_filesystem(&counting.store_dir)?;
@@ -3405,7 +3490,7 @@ fn ordered_load(
         );
     }
     zpages_refusal(arm, size, ZStage::Loaded, e.zpages_state())?;
-    Ok((secs, device, commit_p99_us))
+    Ok((secs, device, tail))
 }
 
 /// The ordered load's bytes at the device and what the process handed the
@@ -3447,13 +3532,13 @@ fn shuffled_load(
     plan: &Plan,
     payload: &Payload,
     counting: &mut Counting<'_>,
-) -> Result<(f64, f64), String> {
+) -> Result<(f64, Tail), String> {
     let perm = Permutation::new(size, 0x5EED);
     let c0 = counting.begin();
-    let (secs, _, commit_p99_us) = load(e, size, plan, payload, |i| perm.at(i))?;
+    let (secs, _, tail) = load(e, size, plan, payload, |i| perm.at(i))?;
     counting.end(c0, "load-shuffled", "", None, size);
     zpages_refusal(arm, size, ZStage::Shuffled, e.zpages_state())?;
-    Ok((secs, commit_p99_us))
+    Ok((secs, tail))
 }
 
 /// The workload of the tails beside the segment work (`beside_rewrite`).
@@ -3549,6 +3634,7 @@ fn beside_rewrite_w<const N: usize>(
     let mut buf = Batch::with_capacity(plan.batch, payload.value_size());
     let mut kb = [0u8; N];
     let mut ch = Hist::new();
+    let rewrites0 = e.rewrites();
     phase_mark(arm, BESIDE_WORKLOAD, "start");
     let t = Instant::now();
     let wrote = (|| -> Result<(), String> {
@@ -3572,8 +3658,12 @@ fn beside_rewrite_w<const N: usize>(
         .map_err(|_| format!("{arm} at {size}: the reader beside the rewrite panicked"))?;
     wrote?;
     let (h, reads, read_secs) = read.map_err(|e| format!("{arm} at {size}: {e}"))?;
+    let rewrites = rewrites0
+        .zip(e.rewrites())
+        .map(|(a, b)| b.saturating_sub(a));
     let us = |h: &Hist, p: f64| h.percentile(p) as f64 / 1e3;
     Ok(Beside {
+        rewrites,
         reads,
         commits: ch.len(),
         reads_s: reads as f64 / read_secs,
@@ -3919,8 +4009,9 @@ fn one_pass(
     // workload, which is a store reopened after its writer was killed.
     let can_reopen = e.features().reopen_for_write;
     let stall0 = e.write_stall_us();
-    let (load_s, wrote, load_commit_p99_us) =
+    let (load_s, wrote, load_tail) =
         ordered_load(e.as_mut(), arm, size, plan, payload, &mut counting)?;
+    let load_commit_p99_us = load_tail.p99_us;
     let load_stall_us = stall0
         .zip(e.write_stall_us())
         .map(|(a, b)| b.saturating_sub(a));
@@ -4292,6 +4383,7 @@ fn one_pass(
     let mut prime_b = f64::NAN;
     let mut shuf_s = f64::NAN;
     let mut shuffled_commit_p99_us = f64::NAN;
+    let mut shuffled_commits = None;
     // An arm that writes once and in order takes neither: its shuffled
     // load is left the NaN a phase not run leaves, and a sweep asked of it
     // is refused by its first update.
@@ -4307,8 +4399,10 @@ fn one_pass(
             &pass_sizing(plan, size, map_gb, plan.value_size as u64),
         )?;
         let stall0 = e.write_stall_us();
-        (shuf_s, shuffled_commit_p99_us) =
-            shuffled_load(e.as_mut(), arm, size, plan, payload, &mut counting)?;
+        let tail;
+        (shuf_s, tail) = shuffled_load(e.as_mut(), arm, size, plan, payload, &mut counting)?;
+        shuffled_commit_p99_us = tail.p99_us;
+        shuffled_commits = Some(tail.n);
         shuffled_stall_us = stall0
             .zip(e.write_stall_us())
             .map(|(a, b)| b.saturating_sub(a));
@@ -4502,6 +4596,8 @@ fn one_pass(
         } else {
             Vec::new()
         },
+        load_commits: passes.load.then_some(load_tail.n),
+        shuffled_commits: shuffled_commits.filter(|_| passes.load),
         load_commit_p99_us: if passes.load {
             load_commit_p99_us
         } else {
@@ -4568,6 +4664,7 @@ fn one_pass(
             .map(|(n, v)| (n.to_string(), v))
             .collect(),
         phase_counts: counting.out,
+        phase_ops: counting.ops,
     })
 }
 
@@ -6809,7 +6906,7 @@ fn load_w<const N: usize>(
     plan: &Plan,
     payload: &Payload,
     order: impl Fn(u64) -> u64,
-) -> Result<(f64, u64, f64), String> {
+) -> Result<(f64, u64, Tail), String> {
     let mut vrng = Rng::new(0xE1);
     let mut buf = Batch::with_capacity(plan.batch, payload.value_size());
     let mut kb = [0u8; N];
@@ -6871,7 +6968,22 @@ fn load_w<const N: usize>(
         );
     }
     let dirtied = IoCounters::read_now().since(&io0).write_bytes;
-    Ok((secs, dirtied, commits.percentile(99.0) as f64 / 1e3))
+    Ok((
+        secs,
+        dirtied,
+        Tail {
+            p99_us: commits.percentile(99.0) as f64 / 1e3,
+            n: commits.len(),
+        },
+    ))
+}
+
+/// A tail of a timed loop's operations: its p99 in microseconds and the
+/// samples it was taken over, which say what quantile it can hold.
+#[derive(Clone, Copy, Debug)]
+pub struct Tail {
+    pub p99_us: f64,
+    pub n: u64,
 }
 
 /// `load_w` at the keys' width, chosen once.
@@ -6881,7 +6993,7 @@ fn load(
     plan: &Plan,
     payload: &Payload,
     order: impl Fn(u64) -> u64,
-) -> Result<(f64, u64, f64), String> {
+) -> Result<(f64, u64, Tail), String> {
     by_width!(
         plan.keys.key_len(),
         load_w::<N>(e, size, plan, payload, order)
@@ -8572,10 +8684,17 @@ mod tests {
             "load_running_compactions",
             "shuffled_running_flushes",
             "load_pending_compaction_bytes",
+            "ops",
+            "ops_3t",
+            "ops_lag10pct",
+            "commits",
+            "reads",
+            "rewrites",
         ] {
             assert!(gate::higher_is_better(q).is_some(), "{q}");
         }
         let b = Beside {
+            rewrites: Some(1),
             reads: 1,
             commits: 1,
             reads_s: 1.0,
@@ -9562,16 +9681,16 @@ mod tests {
         let plan = Plan::new(Scale::Quick, vec![], 2_500, 4);
         let payload = Payload::new(100, 0.5, 0xE1);
         let mut e = rewriting(100, false);
-        let (_, _, p99) = load(&mut e, 2_500, &plan, &payload, |i| i).unwrap();
+        let (_, _, Tail { p99_us: p99, .. }) = load(&mut e, 2_500, &plan, &payload, |i| i).unwrap();
         assert_eq!(e.batches, 3);
         assert!(p99 >= 2_000.0, "{p99}");
         // Full batches alone.
         let mut e = rewriting(100, false);
-        let (_, _, p99) = load(&mut e, 2_000, &plan, &payload, |i| i).unwrap();
+        let (_, _, Tail { p99_us: p99, .. }) = load(&mut e, 2_000, &plan, &payload, |i| i).unwrap();
         assert_eq!(e.batches, 2);
         assert!(p99 >= 2_000.0, "{p99}");
         let mut e = rewriting(100, false);
-        let (_, _, p99) = load(&mut e, 10, &plan, &payload, |i| i).unwrap();
+        let (_, _, Tail { p99_us: p99, .. }) = load(&mut e, 10, &plan, &payload, |i| i).unwrap();
         assert_eq!(e.batches, 1);
         assert!(p99 >= 2_000.0, "a load of one short batch times it: {p99}");
     }

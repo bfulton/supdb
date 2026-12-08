@@ -484,6 +484,17 @@ pub trait Engine {
         Vec::new()
     }
 
+    /// The engine's own rewrites of its store so far, a count that only
+    /// grows: supdb's seals joined and partition merges landed
+    /// (`Db::seal_waits`), RocksDB's flushes and compactions (the `Sum`
+    /// row's `Comp(cnt)` of its compaction stats, where a flush is a job
+    /// of level 0's). Read around the rewrite's window (`beside`), so a
+    /// tail of it says whether the store rewrote itself under it. None for
+    /// an engine with no rewrite of its own (LMDB, FASTER).
+    fn rewrites(&self) -> Option<u64> {
+        None
+    }
+
     /// The entries the engine holds in its in-memory write buffers rather
     /// than in its table files (RocksDB's active and immutable memtables):
     /// read after the load, the count that says the reads after it are
@@ -7035,7 +7046,13 @@ impl Engine for Supdb {
             .collect())
     }
     fn memtable_entries(&self) -> Option<u64> {
-        self.db.as_ref().map(|db| db.memtable_entries() as u64)
+        self.db.as_ref().map(|db| db.unsealed_keys() as u64)
+    }
+    fn rewrites(&self) -> Option<u64> {
+        self.db.as_ref().map(|db| {
+            let w = db.seal_waits();
+            w.joins + w.merges
+        })
     }
     fn background(&self) -> Vec<(&'static str, u64)> {
         self.db.as_ref().map_or_else(Vec::new, |db| {
@@ -7634,6 +7651,14 @@ impl Engine for Rocks {
             ),
         ]
     }
+    fn rewrites(&self) -> Option<u64> {
+        let text = self
+            .db
+            .property_value("rocksdb.cfstats-no-file-histogram")
+            .ok()
+            .flatten()?;
+        rocks_comp_count(&text)
+    }
     fn memtable_entries(&self) -> Option<u64> {
         let int = |p: &str| self.db.property_int_value(p).ok().flatten();
         Some(
@@ -7641,6 +7666,16 @@ impl Engine for Rocks {
                 + int("rocksdb.num-entries-imm-mem-tables")?,
         )
     }
+}
+
+/// The `Comp(cnt)` of the first `Sum` row of RocksDB's compaction stats:
+/// the sixth field from the row's end (`PrintLevelStats`: `Comp(cnt)`,
+/// then the average, the keys in and dropped and the blob reads and
+/// writes, none with a space in it), or none where there is no such row.
+fn rocks_comp_count(text: &str) -> Option<u64> {
+    let row = text.lines().find(|l| l.trim_start().starts_with("Sum "))?;
+    let f: Vec<&str> = row.split_whitespace().collect();
+    f.len().checked_sub(6).and_then(|i| f[i].parse().ok())
 }
 
 /// The microseconds of the `Cumulative stall:` line of RocksDB's DB stats,
@@ -11095,9 +11130,23 @@ mod tests {
         e.db.as_ref().unwrap().hold_merge_start(false);
         e.db.as_mut().unwrap().settle().unwrap();
         assert_eq!(named(&e, "merge_in_flight"), Some(0), "settled");
+        // Its rewrites: every seal joined and the merge landed.
+        let w = e.db.as_ref().unwrap().seal_waits();
+        assert!(w.merges >= 1, "the merge landed: {}", w.merges);
+        assert_eq!(e.rewrites(), Some(w.joins + w.merges));
+        assert!(w.joins >= seals, "{} joins of {seals} seals", w.joins);
         assert_eq!(named(&e, "seal_in_flight"), Some(0));
         drop(e);
         let r = Rocks::create_tuned(&root.join("rocks")).unwrap();
+        // RocksDB's count of its own jobs, read from its stats: none on a
+        // fresh store, one a flush.
+        assert_eq!(r.rewrites(), Some(0));
+        for round in 0..3u64 {
+            let key = format!("{round:016}").into_bytes();
+            r.db.put(&key, [1u8; 100]).unwrap();
+            r.db.flush().unwrap();
+        }
+        assert_eq!(r.rewrites(), Some(3), "three flushes");
         let names: Vec<&str> = r.background().into_iter().map(|(k, _)| k).collect();
         assert_eq!(
             names,

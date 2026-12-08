@@ -60,6 +60,8 @@ pub fn higher_is_better(quantity: &str) -> Option<bool> {
         "ops_per_s" | "reads_per_s" | "entries_per_s" | "bytes_per_s" | "pages_per_s" => true,
         q if crate::run::threads_of(q).is_some() => true,
         q if crate::run::count_of(q).is_some() => false,
+        // A phase's operations: a record, judged by nothing.
+        q if crate::run::is_ops(q) || crate::run::is_tail_count(q) => true,
         "entries_per_s_lag0pct" | "entries_per_s_lag1pct" => true,
         "entries_per_s_lag10pct" | "entries_per_s_lag100pct" => true,
         "updates_per_s_lag1pct" | "updates_per_s_lag10pct" | "updates_per_s_lag100pct" => true,
@@ -174,7 +176,8 @@ pub fn judged_by_nothing(quantity: &str) -> bool {
             | "handed_bytes_per_byte"
             | "fs_bytes_per_byte"
             | "bytes_on_disk_per_byte"
-    )
+    ) || crate::run::is_ops(quantity)
+        || crate::run::is_tail_count(quantity)
 }
 
 /// Whether a quantity moves with the machine. The disk-byte quantities
@@ -243,6 +246,10 @@ pub struct Report {
     /// The arms and rungs whose cold cell was refused in every rep, which
     /// fail the row (`every_rep_refused`).
     pub cold_refused_every_rep: Vec<(String, u64)>,
+    /// The phases that did no operation in some rep (`empty_phases`):
+    /// each fails the row as a kill does, since a cell of a phase that did
+    /// nothing reads as a measurement of one that did.
+    pub empty: Vec<String>,
 }
 
 impl Report {
@@ -251,7 +258,10 @@ impl Report {
     /// the row can answer for, or a cold cell refused in every rep of an
     /// arm's rung (`every_rep_refused`).
     pub fn failed(&self) -> bool {
-        self.regressed() || !self.killed.is_empty() || !self.cold_refused_every_rep.is_empty()
+        self.regressed()
+            || !self.killed.is_empty()
+            || !self.cold_refused_every_rep.is_empty()
+            || !self.empty.is_empty()
     }
 
     /// A floor or a comparator below its window is the machine, never the
@@ -440,6 +450,14 @@ impl Report {
                 which.join("; ")
             ));
         }
+        if !self.empty.is_empty() {
+            out.push_str(&format!(
+                "EMPTY: {} phase{} did no operation ({}); the row is not the series'\n",
+                self.empty.len(),
+                if self.empty.len() == 1 { "" } else { "s" },
+                self.empty.join("; ")
+            ));
+        }
         if !self.cold_refused.is_empty() {
             let which: Vec<String> = self
                 .cold_refused
@@ -475,6 +493,7 @@ pub fn every_rep_refused(row: &Row) -> Vec<(String, u64)> {
             m.workload == crate::run::COLD_WORKLOAD
                 && m.arm == r.arm
                 && m.size == Some(r.size)
+                && !crate::run::is_ops(&m.quantity)
                 && !m.samples.is_empty()
         });
         if !sampled && !out.iter().any(|(a, z)| *a == r.arm && *z == r.size) {
@@ -667,7 +686,26 @@ pub fn gate(row: &Row, runs: &Path) -> io::Result<Report> {
         killed: row.killed.clone(),
         cold_refused: row.cold_refused.clone(),
         cold_refused_every_rep: every_rep_refused(row),
+        empty: empty_phases(row),
     })
+}
+
+/// Each phase a row records doing no operation in some rep, by workload,
+/// quantity, arm and rung (`run::is_ops`).
+pub fn empty_phases(row: &Row) -> Vec<String> {
+    row.measurements
+        .iter()
+        .filter(|m| crate::run::is_ops(&m.quantity) && m.samples.contains(&0.0))
+        .map(|m| {
+            format!(
+                "{} {} of {} at {}",
+                m.workload,
+                m.quantity,
+                m.arm,
+                m.size.map_or("no rung".to_string(), |s| s.to_string())
+            )
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -951,6 +989,49 @@ mod tests {
     /// cut and taken again as much as one of the rep that stood, however
     /// its cells read against a window they are within; each kill is
     /// named, and the same row without its kills passes.
+    /// A row with a phase that did no operation in a rep fails the gate as
+    /// a killed one does, named; the same phase that did some passes, and
+    /// its count is judged by nothing.
+    #[test]
+    fn a_row_with_a_phase_of_no_operation_fails_the_gate() {
+        let dir = fixture_with_control(6);
+        let clean = with_control(
+            row(
+                "20260201T000000Z",
+                4,
+                [100.0, 101.0, 99.5, 100.2, 100.8],
+                [5.0, 5.1, 5.0, 5.2, 4.9],
+            ),
+            1_000_000.0,
+            9.0e9,
+            3_000_000.0,
+            1.44,
+        );
+        let ops = |samples: Vec<f64>| Measurement {
+            workload: "read".into(),
+            arm: "supdb".into(),
+            guarantee: Guarantee::Durable,
+            size: Some(10_000),
+            quantity: "ops_3t".into(),
+            unit: "ops".into(),
+            samples,
+        };
+        let mut did = clean.clone();
+        did.measurements.push(ops(vec![10_000.0; 5]));
+        let rep = gate(&did, &dir).unwrap();
+        assert!(!rep.failed(), "{}", rep.render());
+        let mut none = clean.clone();
+        none.measurements
+            .push(ops(vec![10_000.0, 10_000.0, 0.0, 10_000.0, 10_000.0]));
+        let rep = gate(&none, &dir).unwrap();
+        let text = rep.render();
+        assert!(rep.failed(), "{text}");
+        assert!(
+            text.contains("EMPTY: 1 phase did no operation (read ops_3t of supdb at 10000)"),
+            "{text}"
+        );
+    }
+
     #[test]
     fn a_row_with_a_kill_fails_the_gate_a_retaken_reps_included() {
         let dir = fixture_with_control(6);

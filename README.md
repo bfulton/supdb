@@ -80,13 +80,14 @@ compress (`--compress 0`) is a series of its own, as a row of ids is
 (`--keys ids`). The `ycsb-*` mixes take YCSB's proportions and draw their
 keys from a Zipfian over the key space itself, whose hot keys lie together,
 and `ycsbs-*` from YCSB's own distributions. RocksDB's write buffers are
-sized to the store, so a loaded store from thirty thousand keys up is a
-tree of levels its `sync` waited to compact, and LMDB loads keys in order
-with `MDB_APPEND`. Every banked row, the figures' below among them, was run
-before both: in the `quick` and `full` rows RocksDB's cells read its
-memtable and at most one file beside it, no banked row being known to have
-compacted its levels, and LMDB's loads are of plain puts. Each load records the p99 of a commit, and `beside`
-the tails of a read and of a commit while the store rewrites itself. A
+sized to the store and its `sync` flushes them, so its reads after a load
+are of its table files as supdb's are of its segments, and LMDB loads keys
+in order with `MDB_APPEND`. Every banked row, the figures' below among
+them, was run before both: in the `quick` and `full` rows RocksDB's cells
+read its memtable and at most one file beside it, and LMDB's loads are of
+plain puts. Each load records the p99 of a commit, and `beside` the tails
+of a read and of a commit beside the store's own rewrites, which the row
+counts; a figure draws a tail only where its samples hold its quantile. A
 held-out workload of ids, one to sixteen values a key and values of 8
 bytes to 4 KiB runs in a release's row alone, so no default is chosen on
 it.

@@ -397,7 +397,28 @@ for every rung instead, as a pairing does. The rewrite beside the reads
 (`beside`) makes a thousand commits at the least where the store holds
 that many batches (`run::BESIDE_COMMITS`), so its p99.9 is of a
 thousand; below that floor, at the quick rungs and a divided store of
-under a million keys, the divided count binds. Ten and not thirty
+under a million keys, the divided count binds. A tail is a quantile of
+the samples it was taken over, and the row records the count of each:
+every timed phase's operations (`ops`, with the phase's thread or lag
+suffix), the loads' commits (`commits`), and the rewrite's reads and
+commits (`reads`, `commits`). A figure draws a p99 only over a hundred
+samples or more and a p99.9 over a thousand, in every rep, and a tail
+whose row records no count is not drawn (`figures::tail_holds`); at ten
+and thirty thousand keys a load's ten and thirty commits hold no p99, and
+the rewrite's p99.9 is drawn where it made a thousand. The gate pairs every
+cell as it stands; a count is judged by nothing. A phase that did no
+operation in a rep refuses the row as a kill does (`gate::empty_phases`),
+since its cell reads as one that did. Both loops of the rewrite are
+closed: the writer times each commit as it makes it and makes the next
+when it returns, and the reader times each read and reads again when it
+returns, so a tail is of the operations that ran, and a stall shows as
+the one operation it held up and never as the queue that would have
+formed behind it in an open system with arrivals of its own. The row
+says whether the store rewrote itself under those tails: the engine's own
+rewrites inside the window (`rewrites`, supdb's seals and merges and
+RocksDB's flushes and compactions, `Engine::rewrites`), where zero says
+the tails were of a store that did not; LMDB and FASTER rewrite nothing in
+the background, and record none. Ten and not thirty
 because a divided pass has to outlast the engine's own adaptation: at
 ten million keys a pass divided by thirty was some two seconds, and the
 arm whose controller reads its faults to choose a form reached SUSPECT

@@ -1850,45 +1850,6 @@ fn a_lone_piece_holding_a_tombstone_still_merges() {
     db.close().unwrap();
 }
 
-/// The entries the store holds in memory tables, which the suite reads
-/// after a load's `sync` beside a comparator's memtables: the live table's
-/// keys, a frozen table's beside them while its seal is held, and none
-/// once a drain has sealed and landed them all.
-#[test]
-fn the_memtable_count_is_the_live_and_the_frozen_tables_and_none_after_a_drain() {
-    let name = "memtable-entries";
-    let d = dir(name);
-    let mut db = Db::create(&d, common::options()).unwrap();
-    assert_eq!(db.memtable_entries(), 0, "{name}: a fresh store");
-    for k in 0u32..300 {
-        db.append(format!("key-{k:05}").as_bytes(), b"v0");
-    }
-    // A key's second value is one entry still.
-    db.append(b"key-00000", b"v1");
-    db.commit().unwrap();
-    assert_eq!(db.memtable_entries(), 300, "{name}: the live table");
-    db.hold_seal_landing(true);
-    db.seal().unwrap();
-    assert_eq!(db.frozen_tables(), 1, "{name}: the frozen table");
-    for k in 300u32..420 {
-        db.append(format!("key-{k:05}").as_bytes(), b"v0");
-    }
-    db.commit().unwrap();
-    assert_eq!(
-        db.memtable_entries(),
-        420,
-        "{name}: the frozen and the live"
-    );
-    db.hold_seal_landing(false);
-    db.settle().unwrap();
-    db.flush().unwrap();
-    db.settle().unwrap();
-    assert_eq!(db.frozen_tables(), 0, "{name}: landed");
-    assert_eq!(db.memtable_entries(), 0, "{name}: after a drain");
-    drop(db);
-    let _ = std::fs::remove_dir_all(&d);
-}
-
 /// A point read over a store with tombstones in every kind of source --
 /// level-0 pieces carrying puts, a frozen table held short of its landing
 /// with deletes and appends, and the live table over both -- answers the

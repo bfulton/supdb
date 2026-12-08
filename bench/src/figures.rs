@@ -187,6 +187,11 @@ pub fn render_all(runs: &Path, out: &Path, scale: Scale) -> io::Result<Vec<Rende
                 continue;
             }
             let r = Row::read(&p)?;
+            // A row with a phase that did no operation is refused as a
+            // killed one is (`gate::empty_phases`): none of it is drawn.
+            if !crate::gate::empty_phases(&r).is_empty() {
+                continue;
+            }
             let c = r.class();
             match latest.get(&c) {
                 Some(have) if have.utc >= r.utc => {}
@@ -721,14 +726,48 @@ fn arm_order<'a>(present: impl Iterator<Item = &'a String>) -> Vec<String> {
     order
 }
 
+/// The samples a quantile needs before a figure draws it: a hundred for a
+/// p99, a thousand for a p99.9, and none for any other quantity.
+pub fn samples_needed(quantity: &str) -> Option<u64> {
+    match quantity {
+        "p99_us" | "commit_p99_us" => Some(100),
+        "p999_us" | "commit_p999_us" => Some(1000),
+        _ => None,
+    }
+}
+
+/// Whether `m`, where it is a tail, was taken over samples enough to hold
+/// its quantile in every rep, by the count its row records beside it: a
+/// commit tail's `commits`, the rewrite's read tail's `reads`, any other
+/// read tail's phase `ops`. A tail whose row records no count is not drawn.
+pub fn tail_holds(row: &Row, m: &crate::row::Measurement) -> bool {
+    let Some(need) = samples_needed(&m.quantity) else {
+        return true;
+    };
+    let count = if m.quantity.starts_with("commit_") {
+        "commits"
+    } else if m.workload == crate::run::BESIDE_WORKLOAD {
+        "reads"
+    } else {
+        "ops"
+    };
+    row.measurements
+        .iter()
+        .find(|c| {
+            c.workload == m.workload && c.arm == m.arm && c.size == m.size && c.quantity == count
+        })
+        .is_some_and(|c| !c.samples.is_empty() && c.samples.iter().all(|n| *n >= need as f64))
+}
+
 fn render_row(row: &Row, out: &Path) -> io::Result<Vec<Rendered>> {
     let mut groups: Groups = BTreeMap::new();
     let mut floors = Floors::default();
-    for m in row
-        .measurements
-        .iter()
-        .filter(|m| !crate::gate::is_audit(&m.workload))
-    {
+    for m in row.measurements.iter().filter(|m| {
+        !crate::gate::is_audit(&m.workload)
+            && !crate::run::is_ops(&m.quantity)
+            && !crate::run::is_tail_count(&m.quantity)
+            && tail_holds(row, m)
+    }) {
         let Some(size) = m.size else {
             if m.arm == FLOOR_ARM {
                 let med = Samples::new(m.samples.clone()).median();
@@ -1730,6 +1769,101 @@ mod tests {
     /// in the headline and FASTER named, and not drawn where one of them
     /// stands alone -- the held arm's scans, and every cell of a row from
     /// before the held arm.
+    #[test]
+    fn a_tail_is_drawn_only_where_its_count_holds_its_quantile() {
+        let root = std::env::temp_dir().join(format!("supdb-next-figtail-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let m = |workload: &str, quantity: &str, size: u64, v: f64| crate::row::Measurement {
+            workload: workload.to_string(),
+            arm: "supdb".to_string(),
+            guarantee: Guarantee::Durable,
+            size: Some(size),
+            quantity: quantity.to_string(),
+            unit: "x".to_string(),
+            samples: vec![v, v, v],
+        };
+        // At ten thousand keys every count holds its quantile; at thirty
+        // thousand none does: 99 reads under a p99, 99 commits under a
+        // load's, the rewrite's 99 reads under its p99 and p99.9, and its
+        // 999 commits under its commits' p99.9.
+        let mut ms = Vec::new();
+        for (size, n) in [(10_000u64, 0.0), (30_000, 1.0)] {
+            ms.extend([
+                m("read", "p99_us", size, 5.0),
+                m("read", "ops", size, 100.0 - n),
+                m("load", "commit_p99_us", size, 9.0),
+                m("load", "commits", size, 100.0 - n),
+                m("beside", "p99_us", size, 7.0),
+                m("beside", "p999_us", size, 8.0),
+                m(
+                    "beside",
+                    "reads",
+                    size,
+                    if n == 0.0 { 1000.0 } else { 99.0 },
+                ),
+                m("beside", "commit_p999_us", size, 9.0),
+                m("beside", "commits", size, 1000.0 - n),
+            ]);
+        }
+        let mut machine = crate::env::capture();
+        machine.mem_limit_bytes = None;
+        let row = Row {
+            utc: "20260101T000000Z".to_string(),
+            sha: "0123456".to_string(),
+            rustc: "test".to_string(),
+            scale: Scale::Quick,
+            machine,
+            killed: vec![],
+            cold_refused: vec![],
+            resumptions: vec![],
+            keys: Default::default(),
+            value_size: crate::run::VALUE_SIZE,
+            compress: crate::run::COMPRESS,
+            build: String::new(),
+            left_out: Vec::new(),
+            measurements: ms,
+        };
+        for q in &row.measurements {
+            let holds = tail_holds(&row, q);
+            let counted = crate::run::is_ops(&q.quantity) || crate::run::is_tail_count(&q.quantity);
+            if !counted {
+                assert_eq!(
+                    holds,
+                    q.size == Some(10_000),
+                    "{} {} at {:?}",
+                    q.workload,
+                    q.quantity,
+                    q.size
+                );
+            }
+        }
+        // A tail whose row records no count beside it is not drawn.
+        let mut bare = row.clone();
+        bare.measurements.retain(|q| {
+            !crate::run::is_ops(&q.quantity) && !crate::run::is_tail_count(&q.quantity)
+        });
+        assert!(bare.measurements.iter().all(|q| !tail_holds(&bare, q)));
+        // Drawn: the tails' figures hold the one rung, the counts no figure.
+        std::fs::create_dir_all(&root).unwrap();
+        let drawn = render_row(&row, &root).unwrap();
+        let names: Vec<String> = drawn
+            .iter()
+            .map(|r| r.path.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            names.iter().all(|n| !n.contains("-ops-")
+                && !n.contains("-commits-")
+                && !n.contains("-reads-")),
+            "{names:?}"
+        );
+        let fig = std::fs::read_to_string(root.join("quick-read-p99_us-durable.svg")).unwrap();
+        assert!(
+            !fig.contains("3×10⁴"),
+            "the rung whose count cannot hold it"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     #[test]
     fn the_memory_groups_figures_are_the_pairs_and_no_arms_alone() {
         let root =
