@@ -1733,11 +1733,6 @@ pub struct Options {
     /// open's landings start is held before a test can call them.
     #[doc(hidden)]
     pub zpages_hold_build: bool,
-    /// A test's: the store opens with the segment work's verify of the
-    /// pieces no read has touched held (`Db::hold_key_checks`), so that a
-    /// test's first reads meet pieces nothing has verified yet.
-    #[doc(hidden)]
-    pub key_checks_held: bool,
     #[doc(hidden)]
     pub zpages_hold_rename: bool,
     /// A test's: the open's fdatasync of the manifest slot it takes fails,
@@ -4642,7 +4637,6 @@ impl Default for Options {
             zpages_drop_behind: true,
             zpages_retry_ms: 60_000,
             zpages_hold_build: false,
-            key_checks_held: false,
             zpages_hold_rename: false,
             fail_open_slot_sync: false,
             fail_open_other_slot_sync: false,
@@ -26932,9 +26926,6 @@ struct Shared {
     /// verified ahead of the reads, and the kernel asks it made for them
     /// (`Maint::key_check_step`, `Db::key_check_counts`).
     key_returns: [AtomicU64; 3],
-    /// A test's hold on the segment work's verify of the pieces no read has
-    /// touched (`Db::hold_key_checks`, `Options::key_checks_held`).
-    key_checks_held: std::sync::atomic::AtomicBool,
     /// The bits every handle's two bytes take at its constructor's end
     /// (`Reader::paged_bits`): `ATTN_PAGED` where the store is under a
     /// cipher (`pager`), and `ATTN_LAZY` where its open left pieces of its
@@ -44747,7 +44738,6 @@ impl Db {
             ahead_cold: AtomicU64::new(0),
             ord_rebuilt: AtomicU64::new(0),
             key_returns: Default::default(),
-            key_checks_held: std::sync::atomic::AtomicBool::new(opts.key_checks_held),
             attn_bits: std::sync::atomic::AtomicU8::new(if held.is_some() {
                 ATTN_PAGED
             } else {
@@ -46227,7 +46217,6 @@ impl Db {
             ahead_cold: AtomicU64::new(0),
             ord_rebuilt: AtomicU64::new(ord_rebuilt),
             key_returns: Default::default(),
-            key_checks_held: std::sync::atomic::AtomicBool::new(opts.key_checks_held),
             attn_bits: std::sync::atomic::AtomicU8::new(
                 if held.is_some() { ATTN_PAGED } else { 0 } | if lazy_keys { ATTN_LAZY } else { 0 },
             ),
@@ -56970,16 +56959,6 @@ impl Db {
         [0, 1, 2].map(|i| c[i].load(AtomicOrdering::Relaxed))
     }
 
-    /// A test's: while `on`, the segment work verifies no piece ahead of the
-    /// reads (`Maint::key_check_step`); a settle waits for it, so a test
-    /// lets it go before one.
-    #[doc(hidden)]
-    pub fn hold_key_checks(&self, on: bool) {
-        self.shared
-            .key_checks_held
-            .store(on, AtomicOrdering::Release);
-    }
-
     /// Under `KeyCheck::AtFirstRead`: the kernel asks the reads made ahead
     /// of their first touch of pieces not yet verified, over the segments
     /// still on their checks (`flatindex::PieceChecks::asks`).
@@ -63887,9 +63866,6 @@ impl Maint {
     #[cold]
     #[inline(never)]
     fn key_check_step(&mut self, budget: std::time::Duration) -> bool {
-        if self.shared.key_checks_held.load(AtomicOrdering::Acquire) {
-            return false;
-        }
         let until = std::time::Instant::now() + budget;
         let mut verified = 0u64;
         let (ready, left) = {

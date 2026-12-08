@@ -255,12 +255,12 @@ fn a_cold_stores_piece_checks_ask_for_their_pieces() {
     db.settle().unwrap();
     db.close().unwrap();
     drop_cache(&d);
-    // The segment work's verify held, so that the reads meet pieces nothing
-    // has verified (`Options::key_checks_held`).
+    // The segment work run by the writer's calls alone, so that the reads
+    // meet pieces nothing has verified (`Options::publish_in_background`).
     let mut db = Db::open(
         &d,
         Options {
-            key_checks_held: true,
+            publish_in_background: false,
             ..opts(KeyCheck::AtFirstRead)
         },
     )
@@ -304,9 +304,8 @@ fn a_cold_stores_piece_checks_ask_for_their_pieces() {
     assert_eq!(
         db.key_check_counts(),
         [0, 0, 0],
-        "premise: the segment work held"
+        "premise: nothing verified ahead of the reads"
     );
-    db.hold_key_checks(false);
     db.settle().unwrap();
     let [returned, verified, asks] = db.key_check_counts();
     assert!(

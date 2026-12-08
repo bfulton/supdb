@@ -6477,8 +6477,14 @@ fn an_open_verifies_the_key_sections_unless_told_not_to() {
 fn a_store_checked_at_first_read_refuses_the_read_that_meets_damage() {
     let (d, o) = damaged_partition_store("check-at-first-read");
     let before = common::store_names(&d);
+    // The segment work run by the writer's calls alone, so that nothing
+    // verifies the damaged piece before the reads below
+    // (`Options::publish_in_background`): run on its own thread, its verify
+    // met the damage first in one run of the gate, and the store answered
+    // it to the sound key's read.
     let lazy = Options {
         key_check: supdb::KeyCheck::AtFirstRead,
+        publish_in_background: false,
         ..o
     };
     let db = Db::open(&d, lazy.clone()).expect("the open reads no damaged piece");
