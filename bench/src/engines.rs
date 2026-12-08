@@ -12503,8 +12503,12 @@ mod tests {
         let root =
             std::env::temp_dir().join(format!("supdb-bench-cacherawarm-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
+        // Each arm made in a directory of its own: one arm is made twice
+        // here, and a store is created only where none stands.
+        let made = std::cell::Cell::new(0);
         let new = |name: &str, make: fn(&Path) -> Res<Supdb>| {
-            let d = root.join(name);
+            let d = root.join(format!("{name}-{}", made.get()));
+            made.set(made.get() + 1);
             std::fs::create_dir_all(&d).unwrap();
             make(&d).unwrap()
         };

@@ -443,3 +443,6 @@ Reader::own_seal_held	-	a test seam or a counter: reads or sets the store's book
 Reader::release_own_seal	-	a test seam that lets the writer's own write go from that hold, at no key, entry, block or step of an operation
 Db::put_if	-	a write on condition: a point read, which the read probes count through read_all, and Db::put's path past its pin, which work and land count through Db::put; no probe writes on condition
 Db::delete_if	-	the same write's delete: the point read, and Db::delete's path, which work counts
+Blob::key_row_crc	-	the row an ordered index is bound to, read at a segment's open and a merge input's, once a segment, at no key or step of an operation
+Reader::merge_cap_cuts	-	a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
+Reader::set_merge_cut_bytes	-	a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation

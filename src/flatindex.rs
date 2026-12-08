@@ -430,7 +430,7 @@ pub fn with_checksums(mut sec: Vec<u8>, base: u64) -> Vec<u8> {
 /// named with a piece shift no writer produces -- a damaged word, which
 /// must refuse the section rather than read it unverified (a flip of that
 /// one byte was the first thing the reproducer found).
-fn checksum_words(sec: &[u8]) -> std::result::Result<Option<(usize, u32)>, ()> {
+pub(crate) fn checksum_words(sec: &[u8]) -> std::result::Result<Option<(usize, u32)>, ()> {
     let crc_off = rd_usize(sec, W_CRC_OFF).ok_or(())?;
     if crc_off == 0 {
         return Ok(None);

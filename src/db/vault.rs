@@ -4594,21 +4594,33 @@ pub(crate) fn read(path: impl AsRef<Path>) -> Result<Vec<u8>> {
     }
 }
 
-/// `std::fs::copy`, for a copy out of a store in the clear (a checkpoint's
-/// files where a link is refused); a store under a cipher has no file to
-/// copy as it lies, so a path under one is refused.
-pub(crate) fn copy(from: impl AsRef<Path>, to: impl AsRef<Path>) -> Result<u64> {
+/// A plain file copied and synced through the handle that wrote it
+/// (`copy_synced`).
+fn plain_copy_synced(from: &Path, to: &Path) -> Result<u64> {
+    let mut src = OsFile::open(from)?;
+    let mut out = OsFile::create(to)?;
+    let n = std::io::copy(&mut src, &mut out)?;
+    out.sync_all()?;
+    Ok(n)
+}
+
+/// A copy of `from` made at `to`, synced through the handle that wrote it:
+/// a description opened after the copy's writes would not be told of a
+/// writeback error recorded before it was opened, and would answer `Ok`
+/// over what the device lost. The bytes copied.
+pub(crate) fn copy_synced(from: impl AsRef<Path>, to: impl AsRef<Path>) -> Result<u64> {
     let (from, to) = (from.as_ref(), to.as_ref());
     match (behind(from), behind(to)) {
-        (Behind::Fitted(f), _) => copy(f, to),
-        (_, Behind::Fitted(t)) => copy(from, t),
-        (Behind::Plain, Behind::Plain) => std::fs::copy(from, to),
+        (Behind::Fitted(f), _) => copy_synced(f, to),
+        (_, Behind::Fitted(t)) => copy_synced(from, t),
+        (Behind::Plain, Behind::Plain) => plain_copy_synced(from, to),
         // A file of a store's data file is copied out of it, into a file
-        // of its own (`One::copy_out`); any other file of that store's
-        // directory is the directory's.
+        // of its own, synced through the handle that wrote it
+        // (`One::copy_out`); any other file of that store's directory is
+        // the directory's.
         (Behind::One(o, name), Behind::Plain) => match o.copy_out(&name, to) {
             Some(r) => r,
-            None => std::fs::copy(from, to),
+            None => plain_copy_synced(from, to),
         },
         _ => Err(Error::new(
             ErrorKind::Unsupported,
@@ -5074,20 +5086,6 @@ impl HeldDir {
         self.heard = mark_at(self.key);
     }
 
-    /// A second handle on this party's description, for a thread that
-    /// syncs the directory on the party's behalf and whose answer the
-    /// party waits for (`Maint`'s sync helper): one description, so a
-    /// failure is reported to whichever of the two syncs first, and the
-    /// party's wait answers it.
-    pub(crate) fn try_clone(&self) -> Result<HeldDir> {
-        Ok(HeldDir {
-            dir: self.dir.clone(),
-            os: self.os.try_clone()?,
-            key: self.key,
-            heard: self.heard,
-        })
-    }
-
     /// `sync` with a test's seam set: the fsync recorded where `trace_io`
     /// is on, and a failure another party's fsync was made to report since
     /// this party last heard (`mark_failed_dir`), reported here once as the
@@ -5140,6 +5138,23 @@ impl Watch {
             return heard(file_key(&self.f)?, &mut self.heard, "file");
         }
         Ok(())
+    }
+
+    /// The watched file's inode number.
+    pub(crate) fn ino(&self) -> Result<u64> {
+        self.f.ino()
+    }
+
+    /// A test's: a sync through this watch failed in a real one's place,
+    /// marked as the kernel would have recorded it (`mark_failed`) and
+    /// taken as told to this description, which the failure was made
+    /// through: every other description opened before hears it once.
+    #[cold]
+    pub(crate) fn mark_failed_here(&mut self) {
+        mark_failed(&self.f);
+        if let Ok(key) = file_key(&self.f) {
+            self.heard = self.heard.max(mark_at(key));
+        }
     }
 }
 

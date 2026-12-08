@@ -493,3 +493,69 @@ fn a_store_under_a_key_left_by_a_crash_reopens_with_every_acknowledged_commit() 
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+
+/// Every file of `dir`: its name, its length, and its bytes where they
+/// can be read (a locked directory's files cannot be, without the key).
+fn listing(dir: &Path) -> Vec<(String, u64, Option<Vec<u8>>)> {
+    names(dir)
+        .into_iter()
+        .map(|n| {
+            let p = dir.join(&n);
+            let len = std::fs::symlink_metadata(&p).unwrap().len();
+            (n, len, std::fs::read(&p).ok())
+        })
+        .collect()
+}
+
+/// A store is created only in an empty directory or over a creation that
+/// never finished, under the kernel's key as in the clear: over a finished
+/// store under its key -- unlocked, locked, and given another key -- the
+/// creation is refused by its words, `AlreadyExists`, with the directory as
+/// found, name for name and byte for byte, and the key's state as it was;
+/// the store then opens under its key whole.
+#[test]
+#[ignore = "needs a filesystem that can encrypt: scripts/check.sh fscrypt"]
+fn a_creation_over_a_store_under_a_key_is_refused_and_changes_nothing() {
+    let (dir, key, other) = (on_the_filesystem("create-over"), key(17), key(18));
+    let n = 2_000;
+    let mut db = Db::create(&dir, under(&key)).unwrap();
+    fill(&mut db, n);
+    db.close().unwrap();
+    let refused = |opts: Options, what: &str| {
+        let before = listing(&dir);
+        let state = dirkey::state(&dir).unwrap();
+        let e = Db::create(&dir, opts).err().expect(what);
+        assert_eq!(e.kind(), std::io::ErrorKind::AlreadyExists, "{what}: {e}");
+        assert!(
+            e.to_string()
+                .contains("a store is created only in an empty directory"),
+            "{what}: {e}"
+        );
+        assert_eq!(listing(&dir), before, "{what}: the directory changed");
+        assert!(
+            before.iter().any(|(_, _, b)| b.is_some()) == (state == DirState::Unlocked),
+            "{what}: premise: the bytes compared where the directory is unlocked"
+        );
+        assert_eq!(
+            dirkey::state(&dir).unwrap(),
+            state,
+            "{what}: the key's state"
+        );
+    };
+    refused(under(&key), "its own key, unlocked");
+    refused(under(&other), "another key, unlocked");
+    refused(small(), "no key, unlocked");
+    // Locked, the names are the kernel's ciphertext: a directory of files
+    // of another to the listing, refused as such before any key is asked.
+    assert!(dirkey::lock(&dir, &key).unwrap());
+    assert_eq!(dirkey::state(&dir).unwrap(), DirState::Locked);
+    refused(under(&key), "its own key, locked");
+    refused(under(&other), "another key, locked");
+    // The other key was never handed to the kernel, or was given back.
+    assert!(dirkey::lock(&dir, &other).unwrap());
+    let db = Db::open(&dir, under(&key)).expect("open under its key");
+    holds(&db, n);
+    drop(db);
+    assert!(dirkey::lock(&dir, &key).unwrap());
+    let _ = std::fs::remove_dir_all(&dir);
+}

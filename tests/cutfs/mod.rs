@@ -86,6 +86,10 @@ struct DirLog {
     /// The names after each change since, oldest first, each with the
     /// session's ticket when they were read.
     since: Vec<(u64, Listing)>,
+    /// The names as they stand, kept by each call that changes them from
+    /// the names it gave (`on_names`), not read from the directory: none
+    /// until a call or a full listing first reads them.
+    now: Option<Listing>,
 }
 
 /// What a cut took.
@@ -130,11 +134,43 @@ pub type Skip = Box<dyn FnMut(&str, &Path) -> bool + Send>;
 /// opened after.
 pub type Fault = Box<dyn FnMut(&str, &Path) -> Option<i32> + Send>;
 
+/// A rule naming writes whose writeback fails (`Session::fail_writeback`),
+/// as Linux's errseq has it (`errseq_sample`,
+/// `file_check_and_advance_wb_err`):
+///
+/// 1. The write answers `Ok`; the error is recorded on the file and the
+///    pages it wrote are lost unless written again.
+/// 2. Every description open on the file at that moment is told the error
+///    once, at its next sync.
+/// 3. A description opened after the record is told it once only while no
+///    description has been told yet; once one has, later opens answer `Ok`.
+/// 4. The record lives with the file in memory, which only an open
+///    description pins: when the last description on the file closes, the
+///    layer drops the record -- the worst case, where the kernel drops the
+///    inode and its error with it.
+pub type WbFault = Box<dyn FnMut(&str, &Path) -> bool + Send>;
+
+/// A writeback error recorded on a file: the descriptors open when it was
+/// recorded, and whether any description has been told.
+struct WbRecord {
+    open_at: Vec<c_int>,
+    told: bool,
+}
+
 /// A seam a sync passes once its step is taken and before it takes its
 /// ticket and reads what it is owed (`Session::before_ticket`), called
 /// with the call's name and path outside every lock of the layer: a test
 /// parks a sync there to widen a race with another's.
 pub type Hook = Arc<dyn Fn(&str, &Path) + Send + Sync>;
+
+/// A seam a sync passes with its answer, the errno it fails with or none,
+/// and the descriptor it was made through (`same_description` says which
+/// share one),
+/// once the layer has given it and before the call returns to its caller
+/// (`Session::after_sync`), outside every lock of the layer: a test parks
+/// the thread there, between the kernel's verdict and what the caller
+/// does with it.
+pub type AfterHook = Arc<dyn Fn(&str, &Path, Option<i32>, c_int) + Send + Sync>;
 
 struct Sess {
     roots: Vec<PathBuf>,
@@ -150,6 +186,18 @@ struct Sess {
     fault: Option<Fault>,
     faults: u64,
     before_ticket: Option<Hook>,
+    /// Called outside the layer's lock as a sync begins, before its step
+    /// is counted or its fault asked (`Session::before_sync`).
+    before_sync: Option<Hook>,
+    /// The writes whose writeback fails, and the errors recorded on files.
+    writeback: Option<WbFault>,
+    wb: HashMap<Id, WbRecord>,
+    /// Called outside the layer's lock with a sync's answer, before it
+    /// returns to its caller (`Session::after_sync`).
+    after_sync: Option<AfterHook>,
+    /// The names the last restore laid torn: bytes neither what a sync
+    /// covered nor all of what was written, relative to their root.
+    torn: Vec<String>,
     /// Each file a failed sync lost pages of: its synced bytes and its
     /// bytes when the sync failed, the pages that differ between them lost
     /// unless written again since.
@@ -165,6 +213,13 @@ struct Sess {
     /// recorded.
     tick: u64,
     ticks: HashMap<Key, u64>,
+    /// The calls that change names begun and not yet applied to `now`:
+    /// a full listing is held to the kept names only while there are none.
+    naming: u64,
+    /// The full listings held to the kept names, and each that differed,
+    /// with both, for the session's next call from the test to raise.
+    compared: u64,
+    differed: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -178,6 +233,10 @@ struct State {
 }
 
 static ACTIVE: AtomicUsize = AtomicUsize::new(0);
+
+/// The writeback errors recorded on files and not yet dropped, across
+/// sessions: what `close` asks before anything else.
+static WB_LIVE: AtomicUsize = AtomicUsize::new(0);
 static STATE: Mutex<State> = Mutex::new(State {
     sessions: Vec::new(),
 });
@@ -243,6 +302,16 @@ fn id_of(path: &Path) -> Option<Id> {
     statx_id(libc::AT_FDCWD, &c, libc::AT_SYMLINK_NOFOLLOW)
 }
 
+/// Whether two descriptors of this process share one open file
+/// description (`kcmp`), as a `dup` does and a second `open` does not.
+pub fn same_description(a: c_int, b: c_int) -> bool {
+    // SAFETY: kcmp of this process with itself, two descriptor numbers.
+    unsafe {
+        let p = libc::getpid();
+        libc::syscall(libc::SYS_kcmp, p, p, 0 /* KCMP_FILE */, a, b) == 0
+    }
+}
+
 /// The file a descriptor holds open, whatever its names.
 fn id_of_fd(fd: c_int) -> Option<Id> {
     statx_id(fd, c"", libc::AT_EMPTY_PATH)
@@ -274,10 +343,24 @@ fn statx_id(dirfd: c_int, c: &CStr, flags: c_int) -> Option<Id> {
     Some((st.stx_ino, s, n))
 }
 
+/// The names in `dir` as it stands. A directory that is gone has none; a
+/// listing that fails otherwise ends the test, naming it, as the layer's
+/// reads of bytes do (`own_read`): taken as empty, the names a cut lays
+/// were none.
 fn list(dir: &Path) -> Listing {
     let mut out = Listing::new();
-    let Ok(rd) = std::fs::read_dir(dir) else {
-        return out;
+    let rd = if lied_to("the listing") {
+        Err(std::io::Error::other("the liar's error"))
+    } else {
+        std::fs::read_dir(dir)
+    };
+    let rd = match rd {
+        Ok(rd) => rd,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return out,
+        Err(e) => panic!(
+            "cutfs: the layer's own read for the listing of {} failed: {e}; the names are not taken",
+            dir.display()
+        ),
     };
     for e in rd.flatten() {
         let p = e.path();
@@ -286,6 +369,45 @@ fn list(dir: &Path) -> Listing {
         out.insert(e.file_name(), Entry { id, dir });
     }
     out
+}
+
+/// A full listing of `d`, read as the directory stands, held to the names
+/// the session keeps for it, where no call that changes names is between
+/// its call and its update: a difference is kept, with both, for the test
+/// to raise (`Session::check_names`). The kept names then follow the
+/// directory, so one difference is told once.
+fn hold_names(s: &mut Sess, d: &Path, full: &Listing) {
+    if s.naming > 0 {
+        return;
+    }
+    let Some(l) = s.dirs.get_mut(d) else { return };
+    let Some(kept) = l.now.as_mut() else {
+        l.now = Some(full.clone());
+        return;
+    };
+    s.compared += 1;
+    if kept != full {
+        let show = |x: &Listing| {
+            x.iter()
+                .map(|(n, e)| {
+                    format!(
+                        "{} {:?}{}",
+                        n.to_string_lossy(),
+                        e.id,
+                        if e.dir { "/" } else { "" }
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        s.differed.push(format!(
+            "{}: the names kept [{}], the directory [{}]",
+            d.display(),
+            show(kept),
+            show(full)
+        ));
+        *kept = full.clone();
+    }
 }
 
 fn session_of(st: &State, p: &Path) -> Option<usize> {
@@ -364,6 +486,44 @@ fn past_loss(synced: &[u8], at: &[u8], now: Vec<u8>) -> Vec<u8> {
     out
 }
 
+/// The layer's own read of a file's bytes, for the image a step records:
+/// a read that fails ends the test, naming the call, since an image not
+/// taken laid the file as of an older one and a test read a value the
+/// engine had synced as lost. A path that names no file any more
+/// (`absent`, for a read by name) is an absence, not a failure.
+fn own_read(call: &str, p: &Path, absent: bool) -> Option<Vec<u8>> {
+    let read = if lied_to(call) {
+        Err(std::io::Error::other("the liar's error"))
+    } else {
+        std::fs::read(p)
+    };
+    match read {
+        Ok(b) => Some(b),
+        Err(e) if absent && e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => panic!(
+            "cutfs: the layer's own read for {call} of {} failed: {e}; the image is not taken",
+            p.display()
+        ),
+    }
+}
+
+/// A test's liar (`CUTFS_LIAR`, in a child process of its own): the
+/// layer's own read for the call it names fails, so that a read no real
+/// failure reaches first is held to ending the test.
+fn lied_to(call: &str) -> bool {
+    static LIAR: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    LIAR.get_or_init(|| std::env::var("CUTFS_LIAR").ok())
+        .as_deref()
+        .is_some_and(|l| l == call)
+}
+
+/// `own_read` of what descriptor `fd` names: it is open, so nothing is
+/// absent.
+fn own_read_fd(call: &str, fd: c_int) -> Vec<u8> {
+    let p = format!("/proc/self/fd/{fd}");
+    own_read(call, Path::new(&p), false).unwrap_or_default()
+}
+
 /// `-1` with `errno` set to `e`, as a failed call answers.
 fn failed(e: i32) -> c_long {
     // SAFETY: this thread's own errno.
@@ -394,6 +554,9 @@ fn take(sid: usize, n: u64, what: String) {
     for r in s.roots.clone() {
         walk(&r, &mut now, &mut paths);
     }
+    for (d, l) in &now {
+        hold_names(s, d, l);
+    }
     let mut keys: Vec<PathBuf> = s.dirs.keys().cloned().collect();
     keys.extend(now.keys().cloned());
     keys.sort();
@@ -412,7 +575,7 @@ fn take(sid: usize, n: u64, what: String) {
             for e in l.values().filter(|e| !e.dir) {
                 cut.data.entry(e.id).or_insert_with(|| {
                     let synced = s.images.get(&e.id).cloned().unwrap_or_default();
-                    let present = paths.get(&e.id).and_then(|p| std::fs::read(p).ok());
+                    let present = paths.get(&e.id).and_then(|p| own_read("the cut", p, true));
                     (synced, present)
                 });
             }
@@ -451,9 +614,119 @@ fn on_fd(fd: c_int, what: &str, real: impl FnOnce() -> c_long) -> c_long {
         Some(Some(e)) => failed(e),
         Some(None) => {
             let _g = GATE.read().unwrap_or_else(|e| e.into_inner());
-            real()
+            let r = real();
+            if r >= 0 && writes(what) {
+                // What the call left in `errno`, which the record below
+                // would move.
+                // SAFETY: this thread's own errno.
+                let errno = unsafe { *libc::__errno_location() };
+                enter(|| writeback_failed(fd, what));
+                // SAFETY: as above.
+                unsafe { *libc::__errno_location() = errno };
+            }
+            r
         }
         None => real(),
+    }
+}
+
+/// Whether a call writes a file's bytes: the writes, and the kernel's own
+/// copies into a file (`copy_file_range`, `sendfile`), each a write of the
+/// file it copies into.
+fn writes(what: &str) -> bool {
+    what.contains("write") || what == "copy_file_range" || what == "sendfile"
+}
+
+/// A name change of `name` the session's rule names: its directory's
+/// writeback fails, recorded on the directory as `WbFault` says. No bytes
+/// are taken: what a directory's sync covers is its names, which the layer
+/// keeps by its listings (`DirLog`).
+fn dir_writeback_failed(s: &mut Sess, name: &Path, what: &str) {
+    let Some(rule) = s.writeback.as_mut() else {
+        return;
+    };
+    if !rule(what, name) {
+        return;
+    }
+    let Some(dir) = name.parent() else {
+        return;
+    };
+    let Some(id) = id_of(dir) else { return };
+    let open_at: Vec<c_int> = std::fs::read_dir("/proc/self/fd")
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| e.file_name().to_str()?.parse::<c_int>().ok())
+        .filter(|&o| id_of_fd(o) == Some(id))
+        .collect();
+    for &o in &open_at {
+        s.owed.push((o, id, libc::EIO));
+    }
+    s.trail.push(format!(
+        "   (the layer fails the writeback of {} at this {what}: told to the descriptors {open_at:?})",
+        dir.display()
+    ));
+    if s.wb
+        .insert(
+            id,
+            WbRecord {
+                open_at,
+                told: false,
+            },
+        )
+        .is_none()
+    {
+        WB_LIVE.fetch_add(1, Ordering::AcqRel);
+    }
+}
+
+/// A write the session's rule names: its writeback fails, recorded on the
+/// file as `WbFault` says.
+fn writeback_failed(fd: c_int, what: &str) {
+    let Some(p) = fd_path(fd) else { return };
+    let Some(id) = id_of_fd(fd) else { return };
+    let mut st = state();
+    let Some(sid) = session_of(&st, &p) else {
+        return;
+    };
+    let Some(s) = st.sessions.get_mut(sid).and_then(|s| s.as_mut()) else {
+        return;
+    };
+    let Some(rule) = s.writeback.as_mut() else {
+        return;
+    };
+    if !rule(what, &p) {
+        return;
+    }
+    let now = own_read_fd(what, fd);
+    let open_at: Vec<c_int> = std::fs::read_dir("/proc/self/fd")
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| e.file_name().to_str()?.parse::<c_int>().ok())
+        .filter(|&o| id_of_fd(o) == Some(id))
+        .collect();
+    let synced = s.images.get(&id).cloned().unwrap_or_default();
+    s.tick += 1;
+    let t = s.tick;
+    s.lossy.entry(id).or_insert((t, synced, now));
+    for &o in &open_at {
+        s.owed.push((o, id, libc::EIO));
+    }
+    s.trail.push(format!(
+        "   (the layer fails the writeback of this {what}: told to the descriptors {open_at:?})"
+    ));
+    if s.wb
+        .insert(
+            id,
+            WbRecord {
+                open_at,
+                told: false,
+            },
+        )
+        .is_none()
+    {
+        WB_LIVE.fetch_add(1, Ordering::AcqRel);
     }
 }
 
@@ -462,6 +735,39 @@ fn on_fd(fd: c_int, what: &str, real: impl FnOnce() -> c_long) -> c_long {
 fn on_sync(fd: c_int, what: &str, real: impl FnOnce() -> c_long) -> c_long {
     if ACTIVE.load(Ordering::Acquire) == 0 {
         return real();
+    }
+    let after = enter(|| {
+        let p = fd_path(fd)?;
+        let sid = find(&p)?;
+        let st = state();
+        let h = st.sessions.get(sid)?.as_ref()?.after_sync.clone()?;
+        Some((h, p))
+    })
+    .flatten();
+    let r = on_sync_answered(fd, what, real);
+    if let Some((h, p)) = after {
+        // What the call left in `errno`, which the hook may move.
+        // SAFETY: this thread's own errno.
+        let errno = unsafe { *libc::__errno_location() };
+        h(what, &p, (r != 0).then_some(errno), fd);
+        // SAFETY: as above.
+        unsafe { *libc::__errno_location() = errno };
+    }
+    r
+}
+
+/// `on_sync` up to the answer the call returns with.
+fn on_sync_answered(fd: c_int, what: &str, real: impl FnOnce() -> c_long) -> c_long {
+    let early = enter(|| {
+        let p = fd_path(fd)?;
+        let sid = find(&p)?;
+        let st = state();
+        let h = st.sessions.get(sid)?.as_ref()?.before_sync.clone()?;
+        Some((h, p))
+    })
+    .flatten();
+    if let Some((h, p)) = early {
+        h(what, &p);
     }
     let at = enter(|| {
         let p = fd_path(fd)?;
@@ -478,13 +784,23 @@ fn on_sync(fd: c_int, what: &str, real: impl FnOnce() -> c_long) -> c_long {
         // the file is owed the error.
         enter(|| {
             let Some(id) = id_of_fd(fd) else { return };
-            let now = std::fs::read(format!("/proc/self/fd/{fd}")).unwrap_or_default();
+            // A directory has no bytes of its own to lose here: its names
+            // are the listing's (`hold_names`).
+            let dir = std::fs::metadata(format!("/proc/self/fd/{fd}")).is_ok_and(|m| m.is_dir());
+            let now = if dir {
+                Vec::new()
+            } else {
+                own_read_fd("a sync's fault", fd)
+            };
             let others: Vec<c_int> = std::fs::read_dir("/proc/self/fd")
                 .into_iter()
                 .flatten()
                 .flatten()
                 .filter_map(|e| e.file_name().to_str()?.parse::<c_int>().ok())
-                .filter(|&o| o != fd && id_of_fd(o) == Some(id))
+                // Another description, not a duplicate of this one: the
+                // kernel reports the error once to a description, and this
+                // call is its report to the one `fd` shares with its dups.
+                .filter(|&o| o != fd && id_of_fd(o) == Some(id) && !same_description(o, fd))
                 .collect();
             let mut st = state();
             if let Some(s) = st.sessions.get_mut(sid).and_then(|s| s.as_mut()) {
@@ -536,10 +852,28 @@ fn on_sync(fd: c_int, what: &str, real: impl FnOnce() -> c_long) -> c_long {
                     id.and_then(|id| s.owed.iter().position(|&(o, x, _)| o == fd && x == id));
                 if let Some(i) = owed {
                     let (_, _, e) = s.owed.remove(i);
+                    // Told once to the description: its dups are told by
+                    // this report too.
+                    s.owed
+                        .retain(|&(o, x, _)| !(x == id.unwrap_or(x) && same_description(o, fd)));
+                    if let Some(r) = id.and_then(|id| s.wb.get_mut(&id)) {
+                        r.told = true;
+                    }
                     s.trail.push(format!(
                         "   (this {what} is owed errno {e} by a failed sync of the file)"
                     ));
                     return Err(e);
+                }
+                // A description opened after a writeback error no
+                // description has been told of is told it, once.
+                if let Some(r) = id.and_then(|id| s.wb.get_mut(&id)) {
+                    if !r.told && !r.open_at.contains(&fd) {
+                        r.told = true;
+                        s.trail.push(format!(
+                            "   (this {what}, of a description opened after a writeback error no one was told of, is told it)"
+                        ));
+                        return Err(libc::EIO);
+                    }
                 }
                 s.tick += 1;
                 s.tick
@@ -550,9 +884,13 @@ fn on_sync(fd: c_int, what: &str, real: impl FnOnce() -> c_long) -> c_long {
             .map(|m| m.is_dir())
             .unwrap_or(false);
         let seen = if is_dir {
-            (true, None, Some(list(&p)))
+            let full = list(&p);
+            if let Some(s) = st.sessions.get_mut(sid).and_then(|s| s.as_mut()) {
+                hold_names(s, &p, &full);
+            }
+            (true, None, Some(full))
         } else {
-            let bytes = std::fs::read(format!("/proc/self/fd/{fd}")).ok();
+            let bytes = Some(own_read_fd(what, fd));
             if let (Some(id), Some(b), Some(s)) = (
                 id,
                 bytes.as_ref(),
@@ -678,29 +1016,120 @@ fn on_names(what: &str, paths: &[Option<PathBuf>], real: impl FnOnce() -> c_long
     if hit.is_empty() {
         return real();
     }
+    let mut sids: Vec<usize> = hit.iter().map(|(sid, _)| *sid).collect();
+    sids.sort_unstable();
+    sids.dedup();
+    enter(|| {
+        let mut st = state();
+        for sid in &sids {
+            if let Some(s) = st.sessions.get_mut(*sid).and_then(|s| s.as_mut()) {
+                s.naming += 1;
+            }
+        }
+    });
     let _g = GATE.read().unwrap_or_else(|e| e.into_inner());
     let r = real();
-    // What the call left in `errno`, which the listing below would move.
+    // What the call left in `errno`, which the reads below would move.
     // SAFETY: this thread's own errno.
     let errno = unsafe { *libc::__errno_location() };
     enter(|| {
         let mut st = state();
+        // Each name the call gave, as it stands now, applied to its
+        // directory's kept names -- every name of the call before any
+        // directory's names are recorded, so that a rename within one
+        // directory is recorded as one change.
+        let mut parents: Vec<(usize, PathBuf)> = Vec::new();
         for (sid, p) in &hit {
-            let Some(parent) = p.parent() else { continue };
-            let names = list(parent);
+            let (Some(parent), Some(name)) = (p.parent(), p.file_name()) else {
+                continue;
+            };
+            let entry = std::fs::symlink_metadata(p).ok().map(|m| Entry {
+                id: id_of(p).unwrap_or((std::os::unix::fs::MetadataExt::ino(&m), 0, 0)),
+                dir: m.is_dir(),
+            });
+            if let Some(s) = st.sessions.get_mut(*sid).and_then(|s| s.as_mut()) {
+                let l = s.dirs.entry(parent.to_path_buf()).or_default();
+                match l.now.as_mut() {
+                    None => l.now = Some(list(parent)),
+                    Some(kept) => match entry {
+                        Some(e) => {
+                            kept.insert(name.to_os_string(), e);
+                        }
+                        None => {
+                            kept.remove(name);
+                        }
+                    },
+                }
+            }
+            if !parents.contains(&(*sid, parent.to_path_buf())) {
+                parents.push((*sid, parent.to_path_buf()));
+            }
+        }
+        for (sid, parent) in &parents {
             if let Some(s) = st.sessions.get_mut(*sid).and_then(|s| s.as_mut()) {
                 s.tick += 1;
                 let t = s.tick;
-                let l = s.dirs.entry(parent.to_path_buf()).or_default();
+                let l = s.dirs.entry(parent.clone()).or_default();
+                let names = l.now.clone().unwrap_or_default();
                 if l.since.last().map(|(_, x)| x) != Some(&names) {
                     l.since.push((t, names));
                 }
+            }
+        }
+        // A name change whose directory entry's writeback the session's
+        // rule fails (`WbFault`): recorded on the directory, told once to
+        // each description of it open now, as a file's is.
+        for (sid, p) in &hit {
+            if let Some(s) = st.sessions.get_mut(*sid).and_then(|s| s.as_mut()) {
+                dir_writeback_failed(s, p, what);
+            }
+        }
+        for sid in &sids {
+            if let Some(s) = st.sessions.get_mut(*sid).and_then(|s| s.as_mut()) {
+                s.naming -= 1;
             }
         }
     });
     // SAFETY: as above.
     unsafe { *libc::__errno_location() = errno };
     r
+}
+
+/// # Safety
+/// libc's `close`. Where a writeback error is recorded on the file and this
+/// is its last description, the record goes with it (`WbFault`, line 4).
+#[no_mangle]
+pub unsafe extern "C" fn close(fd: c_int) -> c_int {
+    if WB_LIVE.load(Ordering::Acquire) != 0 {
+        enter(|| {
+            let id = id_of_fd(fd)?;
+            let p = fd_path(fd)?;
+            let mut st = state();
+            let sid = session_of(&st, &p)?;
+            let s = st.sessions.get_mut(sid).and_then(|s| s.as_mut())?;
+            if !s.wb.contains_key(&id) {
+                return Some(());
+            }
+            let others = std::fs::read_dir("/proc/self/fd")
+                .into_iter()
+                .flatten()
+                .flatten()
+                .filter_map(|e| e.file_name().to_str()?.parse::<c_int>().ok())
+                .any(|o| o != fd && id_of_fd(o) == Some(id));
+            if !others {
+                s.wb.remove(&id);
+                s.owed.retain(|&(_, x, _)| x != id);
+                WB_LIVE.fetch_sub(1, Ordering::AcqRel);
+                s.trail.push(format!(
+                    "   (the last description of {} closed: its writeback error is dropped with it)",
+                    p.display()
+                ));
+            }
+            Some(())
+        });
+    }
+    // SAFETY: the call's own argument.
+    ret_int(unsafe { libc::syscall(libc::SYS_close, fd) })
 }
 
 fn ret_int(r: c_long) -> c_int {
@@ -758,6 +1187,41 @@ pub unsafe extern "C" fn pwrite64(fd: c_int, buf: *const c_void, n: usize, at: i
     // SAFETY: as `fsync`.
     on_fd(fd, "pwrite", || unsafe {
         libc::syscall(libc::SYS_pwrite64, fd, buf, n, at)
+    }) as isize
+}
+
+/// # Safety
+/// libc's `copy_file_range`: a write of the file it copies into.
+#[no_mangle]
+pub unsafe extern "C" fn copy_file_range(
+    fd_in: c_int,
+    off_in: *mut i64,
+    fd_out: c_int,
+    off_out: *mut i64,
+    len: usize,
+    flags: u32,
+) -> isize {
+    // SAFETY: as `fsync`.
+    on_fd(fd_out, "copy_file_range", || unsafe {
+        libc::syscall(
+            libc::SYS_copy_file_range,
+            fd_in,
+            off_in,
+            fd_out,
+            off_out,
+            len,
+            flags,
+        )
+    }) as isize
+}
+
+/// # Safety
+/// libc's `sendfile64`: a write of the file it sends into.
+#[no_mangle]
+pub unsafe extern "C" fn sendfile64(out_fd: c_int, in_fd: c_int, off: *mut i64, n: usize) -> isize {
+    // SAFETY: as `fsync`.
+    on_fd(out_fd, "sendfile", || unsafe {
+        libc::syscall(libc::SYS_sendfile, out_fd, in_fd, off, n)
     }) as isize
 }
 
@@ -940,12 +1404,20 @@ pub fn watch(roots: &[&Path]) -> Session {
             fault: None,
             faults: 0,
             before_ticket: None,
+            before_sync: None,
+            writeback: None,
+            wb: HashMap::new(),
+            after_sync: None,
+            torn: Vec::new(),
             lossy: HashMap::new(),
             inflight: HashMap::new(),
             owed: Vec::new(),
             syncs: 0,
             tick: 0,
             ticks: HashMap::new(),
+            naming: 0,
+            compared: 0,
+            differed: Vec::new(),
         };
         baseline(&mut s);
         s
@@ -989,13 +1461,14 @@ fn baseline(s: &mut Sess) {
         s.dirs.insert(
             d,
             DirLog {
-                durable: l,
+                durable: l.clone(),
                 since: Vec::new(),
+                now: Some(l),
             },
         );
     }
     for (id, p) in paths {
-        if let Ok(b) = std::fs::read(&p) {
+        if let Some(b) = own_read("the watch's start", &p, true) {
             s.images.insert(id, b);
         }
     }
@@ -1029,7 +1502,9 @@ impl Session {
     pub fn cut_now(&self) {
         let (n, taken) = self.with(|s| (s.steps, s.cut.is_some()));
         if !taken {
-            take(self.sid, n + 1, "the cut asked for".into());
+            // Inside the layer, as a step's cut is: the reads the cut makes
+            // close what they open, and nothing of the layer is theirs.
+            enter(|| take(self.sid, n + 1, "the cut asked for".into()));
         }
     }
 
@@ -1042,6 +1517,26 @@ impl Session {
     /// The flag `taken` reads, for another thread.
     pub fn flag(&self) -> Arc<AtomicBool> {
         self.taken.clone()
+    }
+
+    /// Raises, with both, every full listing of a directory that differed
+    /// from the names the session kept for it by the calls it binds: a
+    /// name changed by a call the layer does not see, or a change it saw
+    /// and did not keep. The count of listings held to the kept names.
+    pub fn check_names(&self) -> u64 {
+        let (compared, differed) = self.with(|s| (s.compared, std::mem::take(&mut s.differed)));
+        assert!(
+            differed.is_empty(),
+            "the layer's names differ from the directory's:\n  {}",
+            differed.join("\n  ")
+        );
+        compared
+    }
+
+    /// The names the last restore laid torn, each a file's bytes that are
+    /// neither what a sync covered nor everything written to it.
+    pub fn torn(&self) -> Vec<String> {
+        self.with(|s| s.torn.clone())
     }
 
     /// The step the cut was taken before and its call.
@@ -1075,6 +1570,27 @@ impl Session {
         self.with(|s| s.before_ticket = Some(h));
     }
 
+    /// Calls `h` with each sync's call and path as it begins, outside the
+    /// layer's lock and before its step is counted or its fault asked: a
+    /// test may hold one thread's sync there while another thread's call is
+    /// made and failed, and may hold the failing call there until the first
+    /// is held, each by a count of its own.
+    pub fn before_sync(&self, h: Hook) {
+        self.with(|s| s.before_sync = Some(h));
+    }
+
+    /// Calls `h` with each sync's call, path and answer once the layer has
+    /// given it, before the call returns to its caller, outside the
+    /// layer's lock (`AfterHook`).
+    pub fn after_sync(&self, h: AfterHook) {
+        self.with(|s| s.after_sync = Some(h));
+    }
+
+    /// A rule naming writes whose writeback fails (`WbFault`).
+    pub fn fail_writeback(&self, f: WbFault) {
+        self.with(|s| s.writeback = Some(f));
+    }
+
     /// The calls the rule failed.
     pub fn faults(&self) -> u64 {
         self.with(|s| s.faults)
@@ -1092,6 +1608,7 @@ impl Session {
     /// watched directories the cut found and the state laid lacks.
     pub fn restore(&self, mode: Mode) -> Vec<String> {
         self.cut_now();
+        self.check_names();
         enter(|| {
             let mut st = state();
             let s = st.sessions[self.sid].as_mut().expect("the session is open");
@@ -1101,10 +1618,11 @@ impl Session {
                 Mode::Tear(seed) => Some(Rng(seed | 1)),
             };
             let mut lost = Vec::new();
+            let mut torn = Vec::new();
             for r in s.roots.clone() {
                 clear(&r);
                 let mut done: HashMap<Id, PathBuf> = HashMap::new();
-                lay(&cut, &r, &mut rng, &mut done);
+                lay(&cut, &r, &mut rng, &mut done, &mut torn);
                 // The names the cut found that the laid state lacks.
                 if let Some(present) = cut.dirs.get(&r).and_then(|v| v.last()) {
                     let laid = list(&r);
@@ -1117,9 +1635,12 @@ impl Session {
                 }
             }
             baseline(s);
+            s.torn = torn;
             s.lossy.clear();
             s.inflight.clear();
             s.owed.clear();
+            WB_LIVE.fetch_sub(s.wb.len(), Ordering::AcqRel);
+            s.wb.clear();
             s.fault = None;
             s.steps = 0;
             s.cut_at = None;
@@ -1133,9 +1654,27 @@ impl Session {
 
 impl Drop for Session {
     fn drop(&mut self) {
-        let mut st = state();
-        st.sessions[self.sid] = None;
-        ACTIVE.fetch_sub(1, Ordering::AcqRel);
+        let differed = {
+            let mut st = state();
+            let differed = st.sessions[self.sid]
+                .take()
+                .map(|s| {
+                    WB_LIVE.fetch_sub(s.wb.len(), Ordering::AcqRel);
+                    s.differed
+                })
+                .unwrap_or_default();
+            ACTIVE.fetch_sub(1, Ordering::AcqRel);
+            differed
+        };
+        // What no restore raised since: raised here, once the session is
+        // gone, unless the test is failing already.
+        if !std::thread::panicking() {
+            assert!(
+                differed.is_empty(),
+                "the layer's names differ from the directory's:\n  {}",
+                differed.join("\n  ")
+            );
+        }
     }
 }
 
@@ -1171,7 +1710,13 @@ fn clear(d: &Path) {
     }
 }
 
-fn lay(cut: &Cut, d: &Path, rng: &mut Option<Rng>, done: &mut HashMap<Id, PathBuf>) {
+fn lay(
+    cut: &Cut,
+    d: &Path,
+    rng: &mut Option<Rng>,
+    done: &mut HashMap<Id, PathBuf>,
+    torn: &mut Vec<String>,
+) {
     let Some(states) = cut.dirs.get(d) else {
         return;
     };
@@ -1183,7 +1728,7 @@ fn lay(cut: &Cut, d: &Path, rng: &mut Option<Rng>, done: &mut HashMap<Id, PathBu
         let p = d.join(name);
         if e.dir {
             std::fs::create_dir(&p).expect("a directory made");
-            lay(cut, &p, rng, done);
+            lay(cut, &p, rng, done, torn);
             continue;
         }
         if let Some(first) = done.get(&e.id) {
@@ -1192,7 +1737,13 @@ fn lay(cut: &Cut, d: &Path, rng: &mut Option<Rng>, done: &mut HashMap<Id, PathBu
         }
         let (synced, present) = cut.data.get(&e.id).cloned().unwrap_or_default();
         let bytes = match (rng.as_mut(), present) {
-            (Some(r), Some(present)) if present != synced => tear(&synced, &present, r),
+            (Some(r), Some(present)) if present != synced => {
+                let b = tear(&synced, &present, r);
+                if b != synced && b != present {
+                    torn.push(name.to_string_lossy().into_owned());
+                }
+                b
+            }
             _ => synced,
         };
         std::fs::write(&p, &bytes).expect("a file written");

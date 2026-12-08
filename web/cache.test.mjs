@@ -435,6 +435,127 @@ powered.push(await poweredAnywhere(1001, 9 * 1001 + 1, 16));
   powered.push(await poweredAnywhere(1001, 40 * 1001 + 5, 4, 16, script));
 }
 
+// ---- a session that ended with no close -----------------------------------
+
+// A reload, a killed tab or worker: no close runs. Thirty-three one-page
+// plans under a budget of the whole object, the session left open, and the
+// next one resumes every page and asks the server nothing for them.
+{
+  const ps = 4096;
+  const n = 33;
+  const o = new Obj(0, n * ps, ps);
+  const st = new Storage();
+  const c = await o.open(st, [], n);
+  for (let p = 0; p < n; p++) await c.ensure([[p * ps, ps]]);
+  const log = [];
+  const c2 = await o.open(st.after(), log, n);
+  assert.equal(unasked(c2, o, "no close"), n, "every page resumed with no close");
+  for (let p = 0; p < n; p++) await c2.ensure([[p * ps, ps]]);
+  assert.equal(c2.stats.fetchCalls, 0, "the session after no close fetched");
+  assert.equal(log.length, 0);
+  c2.close();
+}
+
+// And killed just after each plan's end: the next session resumes exactly
+// the pages that plan left resident, the map its end wrote.
+{
+  const ps = 1024;
+  const o = new Obj(0, 9 * ps + 77, ps);
+  const whole = new Storage();
+  const ends = [];
+  const c = await o.open(whole, [], 3);
+  for (const plan of SCRIPT) {
+    await c.ensure(plan.map(([p, n]) => [p * o.ps, Math.min(n * o.ps, o.len - p * o.ps)]));
+    ends.push({ calls: whole.calls, resident: [...c.slotOf.keys()].sort((a, b) => a - b) });
+  }
+  c.close();
+  for (const [j, end] of ends.entries()) {
+    const st = new Storage();
+    st.killAt = end.calls + 1;
+    try {
+      (await session(st, o, [])).close();
+    } catch (e) {
+      assert.ok(e instanceof Killed, `plan ${j}: ${e.stack}`);
+    }
+    assert.ok(st.dead, `plan ${j}: the kill never came`);
+    const c2 = await o.open(st.after(), [], 3);
+    const served = [];
+    for (let p = 0; p * o.ps < o.len; p++) {
+      const want = o.page(p);
+      const out = new Uint8Array(want.length);
+      try {
+        c2.readInto(p * o.ps, out);
+      } catch (e) {
+        assert.equal(e.name, "SupdbCacheMiss", `plan ${j}: page ${p}: ${e}`);
+        continue;
+      }
+      same(out, want, `plan ${j}: page ${p}`);
+      served.push(p);
+    }
+    assert.deepEqual(served, end.resident, `killed after plan ${j}: resumed what its end named`);
+    c2.close();
+  }
+}
+
+// ---- a plan that failed part way ------------------------------------------
+
+// Every slot full, then a plan of two runs whose second fetch fails after
+// the first filled its slot: the page is written and not flushed, the
+// plan's end did not come. The next plan evicts, and the map that forgets
+// the evicted page names that one, so it is written behind the data's
+// flush; the machine failing at every call after, under seeds, leaves no
+// map that names a slot its page never reached.
+{
+  const ps = 1024;
+  const o = new Obj(0, 9 * ps, ps);
+  const run = async (st) => {
+    mount(st);
+    let fail = false;
+    const c = await CachedBytes.open({
+      name: "obj",
+      fetcher: async (off, n) => {
+        if (st.dead) throw new Killed("dead");
+        if (fail && off === 5 * ps) {
+          fail = false;
+          throw new Error("the server failed");
+        }
+        return { bytes: o.bytes(off, n), total: o.len };
+      },
+      budgetBytes: 3 * ps,
+      pageSize: ps,
+    });
+    for (const p of [0, 1, 2]) await c.ensure([[p * ps, ps]]);
+    fail = true;
+    try {
+      await c.ensure([[3 * ps, ps], [5 * ps, ps]]);
+      assert.fail("the plan's second fetch did not fail");
+    } catch (e) {
+      if (e instanceof Killed) throw e;
+      assert.match(String(e), /the server failed/);
+    }
+    // Two slots wanted, one free: an eviction, whose map names page 3.
+    await c.ensure([[6 * ps, ps], [7 * ps, ps]]);
+    return c;
+  };
+  const whole = new Storage();
+  (await run(whole)).close();
+  let states = 0;
+  for (let k = 1; k <= whole.calls + 1; k++) {
+    const st = new Storage();
+    st.killAt = k;
+    try {
+      (await run(st)).close();
+    } catch (e) {
+      assert.ok(e instanceof Killed, `kill ${k}: ${e.stack}`);
+    }
+    for (let seed = 0; seed < 8; seed++) {
+      await reread(st.afterPower(seed * 7919 + k), o, `a failed plan, the machine failed at call ${k}, seed ${seed}`);
+      states += 1;
+    }
+  }
+  assert.ok(states > 8, `${states} states`);
+}
+
 // ---- a session that ended whole -------------------------------------------
 
 {

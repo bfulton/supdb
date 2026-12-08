@@ -8469,7 +8469,7 @@ fn write_pages<I: Images, W: Walked>(
     // and a little less than it where they do not, the rest a reading's to
     // see. Nothing for a plain store.
     super::vault::expect(tmp, facts.recs_len);
-    let mut w = Pieces::new(FileSink::new(&out, plan.drop_output), plan.piece);
+    let mut w = Pieces::new(FileSink::new(out, plan.drop_output), plan.piece);
     let mut scratch = FillScratch::new();
     scratch.group_bytes = plan.group_bytes;
     scratch.coding = plan.coding;
@@ -8573,7 +8573,7 @@ fn write_pages<I: Images, W: Walked>(
     w.push(&t.encode())?;
     w.flush()?;
     if plan.drop_output {
-        drop_written(&out)?;
+        drop_written(out)?;
     }
     let file_bytes = w.at;
     debug_assert_eq!(Some(file_bytes), t.expected_file_len());
@@ -8867,7 +8867,7 @@ fn write_stride<I: Images, W: StrideWalked>(
     // What the file is to hold, to the byte, said where it is made, as a
     // block body's is (`write_pages`).
     super::vault::expect(tmp, sf.layout.file_len);
-    let mut w = Pieces::new(FileSink::new(&out, plan.drop_output), plan.piece);
+    let mut w = Pieces::new(FileSink::new(out, plan.drop_output), plan.piece);
     let lay = sf.layout;
     let codec = sf.codec;
     let width = sf.w as usize;
@@ -9021,12 +9021,12 @@ fn write_stride<I: Images, W: StrideWalked>(
     if let Some(damage) = plan.damage {
         damage(tmp);
     }
-    read_writeback(&out)?;
+    read_writeback(out)?;
     // The drop before the read-back, which the read-back holds to the
     // kernel's count (`reads_device`); a test's seam keeps it from being
     // asked, as a drop that takes nothing (`ZInject::skip_drops`).
     if plan.drop_output && !plan.drop_skipped() {
-        drop_written(&out)?;
+        drop_written(out)?;
     }
     let mut dropped = 0usize;
     let checked = check_stride(
@@ -9053,7 +9053,7 @@ fn write_stride<I: Images, W: StrideWalked>(
     by.forget(dropped, recs_len, plan);
     by.forget_dir(plan);
     if plan.drop_output {
-        drop_written(&out)?;
+        drop_written(out)?;
     }
     Ok(Outcome::Built(Built {
         fill: FillStats {

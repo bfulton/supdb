@@ -61,7 +61,7 @@ src/db.rs	Db::cipher_counts	cipher	code	2	stays	public counters
 src/db.rs	Db::cipher_counts	vault (field or module word)	code	1	stays	public counters
 src/db.rs	Db::cipher_counts	vault/pager method	code	1	stays	public counters
 src/db.rs	Db::cipher_counts	vault::CipherCounts	code	1	stays	public counters
-src/db.rs	Db::close_run	run logged	code	4	S4 (conditional; else stays)	RUN_LOGGED: the logged run; and the close readable on the writer (Options::close_readable_inline, main #33) is never a logged run's, whose envelope is the seal thread's to write
+src/db.rs	Db::close_run	run logged	code	5	S4 (conditional; else stays)	RUN_LOGGED: the logged run; and the close readable on the writer (Options::close_readable_inline, main #33) is never a logged run's, whose envelope is the seal thread's to write; and a logged run takes no presync through the run's own description, its commits being the log's
 src/db.rs	Db::close_run	vault::persist	code	1	S6	vault::persist
 src/db.rs	Db::commit_run_batch	run logged	code	6	S4 (conditional; else stays)	log_run, and the run's own sync where the log carries its commits
 src/db.rs	Db::crash	vault::crash	code	1	stays	a test's crash stops the threads of an encrypted store's registration, which outlives the forget where a dead process's threads do not (the cache's evictor, whose reading of its room every twenty milliseconds was a mincore over every block mapped in the process, fifty-eight of them at a binary's end holding its map lock); one call by the directory, nothing for a store in the clear
@@ -444,3 +444,5 @@ src/ordindex.rs	OrdIndex::over	piecewise/ASK_PIECES	code	1	stays	the CRC skip an
 src/ordindex.rs	a_top_level_read_late_is_asked_for_a_run_at_a_time	paged	test	1	stays	a test of the reader over the seam's Paging: a source that counts its asks
 src/ordindex.rs	an_index_read_by_the_piece_seeks_as_the_mapped_one	piecewise/ASK_PIECES	test	1	stays	a test of the reader over the seam's Paging
 src/ordindex.rs	in_memory	paged	test	1	stays	a test of the reader over the seam's Paging
+src/db.rs	checkpoint_file	vault::copy_synced	code	1	stays	a checkpoint's copy of a file the store renames, its bytes and its sync through the one description that wrote them (vault::copy_synced), where a copy then a sync by name answered Ok over a writeback the copy's own description was told
+src/db.rs	the_output_a_cut_opens_keeps_the_mark_of_the_key_it_is_cut_ahead_of	MergeRest/NoRest	test	1	R4	the test drives a merge's emitter directly over a store in the clear, whose walk rests on nothing (NoRest)

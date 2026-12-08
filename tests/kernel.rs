@@ -6,7 +6,9 @@
 //! leaves in `SUPDB_KERNEL_CTL`, a directory off the device.
 //!
 //! Two cases under `SyncPolicy::Always`: the log's fdatasync failed (`wal`),
-//! and a seal's fsync failed (`seal`). The same history runs under the layer,
+//! and a seal's fsync failed (`seal`); and a third of the layer's errseq
+//! rule alone (`wb`, `cutfs::WbFault`): which descriptions a failed
+//! writeback is told to, and when the error goes with the file. The same history runs under the layer,
 //! with the call failed by its rule (phase `layer`), and on the device in
 //! `SUPDB_KERNEL_DIR`, with every write failed for the call's length (phase
 //! `write-CASE`). The device then drops every write, the filesystem is
@@ -196,6 +198,113 @@ fn write(ctl: &Path, dev: &Path, case: &str) {
     std::mem::forget(db);
 }
 
+/// The writeback case (`wb`), the layer's errseq rule held to the kernel's
+/// (`cutfs::WbFault`): a file written and synced through `a`, `b` opened
+/// on it, a write through `a` whose writeback fails -- by the layer's rule
+/// in phase `layer`, and on the device, written back by a `syncfs` of the
+/// filesystem while the device fails every write, so that no description
+/// of the file is told by the call that wrote it back. Then, in order: a
+/// description opened before anyone was told syncs (told: line 3), a
+/// second opened after syncs (not told: line 3), `a` and `b` sync (each
+/// told once: line 2) and sync again (`Ok`), every description closes,
+/// the caches are dropped where the kernel's are, and a description opened
+/// then syncs (`Ok`: line 4). The answers, in that order.
+fn layer_wb(ctl: &Path) {
+    let d = std::env::temp_dir().join(format!("supdb-kernel-wb-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).unwrap();
+    let s = cutfs::watch(&[&d]);
+    let armed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let at = armed.clone();
+    s.fail_writeback(Box::new(move |w, _p| {
+        w.contains("write") && at.swap(false, std::sync::atomic::Ordering::SeqCst)
+    }));
+    // The rule armed for the dirty write alone: the layer records the
+    // error at that write, as the device does at its writeback.
+    let line = wb_sequence_armed(&d, move || {
+        armed.store(true, std::sync::atomic::Ordering::SeqCst)
+    });
+    drop(s);
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::write(ctl.join("layer-wb"), &line).unwrap();
+}
+
+/// The writeback case under the layer: `arm` called before the write
+/// whose writeback fails.
+fn wb_sequence_armed(d: &Path, arm: impl FnOnce()) -> String {
+    use std::io::Write;
+    let f = d.join("wb");
+    let mut a = std::fs::File::create(&f).unwrap();
+    a.write_all(&[b'k'; 4096]).unwrap();
+    a.sync_data().unwrap();
+    let b = std::fs::OpenOptions::new().write(true).open(&f).unwrap();
+    arm();
+    a.write_all(&[b'l'; 4096]).unwrap();
+    wb_tail(&f, a, b, || {})
+}
+
+/// The sequence after the failed writeback, shared by both phases.
+fn wb_tail(f: &Path, a: std::fs::File, b: std::fs::File, dropped: impl FnOnce()) -> String {
+    let open = || std::fs::OpenOptions::new().write(true).open(f).unwrap();
+    let told = |x: &std::fs::File| x.sync_data().is_err();
+    let c = open();
+    let c_told = told(&c);
+    let e = open();
+    let e_told = told(&e);
+    let (a1, b1) = (told(&a), told(&b));
+    let (a2, b2) = (told(&a), told(&b));
+    drop((a, b, c, e));
+    dropped();
+    let last = open();
+    let last_told = told(&last);
+    format!(
+        "opened before any was told: {c_told}, opened after: {e_told}, open at the error: {a1} {b1}, \
+         again: {a2} {b2}, opened after every close: {last_told}"
+    )
+}
+
+/// The writeback case on the device: the dirty write written back by a
+/// `syncfs` of the filesystem while the driver has the device failing
+/// every write, then the device healed, then the same sequence, with the
+/// driver dropping the kernel's caches once every description is closed.
+fn write_wb(ctl: &Path, dev: &Path) {
+    use std::io::Write;
+    use std::os::fd::AsRawFd;
+    let k = dev.join("wbcase");
+    let _ = std::fs::remove_dir_all(&k);
+    std::fs::create_dir_all(&k).unwrap();
+    let f = k.join("wb");
+    let mut a = std::fs::File::create(&f).unwrap();
+    a.write_all(&[b'k'; 4096]).unwrap();
+    a.sync_data().unwrap();
+    let b = std::fs::OpenOptions::new().write(true).open(&f).unwrap();
+    a.write_all(&[b'l'; 4096]).unwrap();
+    mark(ctl, "wb-fail");
+    wait_for(ctl, "wb-failing");
+    // Written back by the filesystem's sync, through a description of the
+    // directory: the file's own descriptions are told nothing by it.
+    let dir = std::fs::File::open(&k).unwrap();
+    // SAFETY: syncfs of a descriptor this function holds.
+    let _ = unsafe { libc::syncfs(dir.as_raw_fd()) };
+    drop(dir);
+    mark(ctl, "wb-heal");
+    wait_for(ctl, "wb-healed");
+    let line = wb_tail(&f, a, b, || {
+        mark(ctl, "wb-drop");
+        wait_for(ctl, "wb-dropped");
+    });
+    std::fs::write(ctl.join("kernel-wb"), &line).unwrap();
+}
+
+fn read_wb(ctl: &Path) {
+    let layer = std::fs::read_to_string(ctl.join("layer-wb")).unwrap();
+    let kernel = std::fs::read_to_string(ctl.join("kernel-wb")).unwrap();
+    println!("case wb: the layer:  {layer}");
+    println!("case wb: the kernel: {kernel}");
+    assert_eq!(layer, kernel, "case wb: the layer and the kernel differ");
+    println!("case wb: the layer agrees");
+}
+
 fn read(ctl: &Path, dev: &Path, case: &str) {
     let wrote = std::fs::read_to_string(ctl.join(format!("kernel-{case}"))).unwrap();
     let (answers, other) = wrote.rsplit_once(' ').unwrap();
@@ -221,9 +330,17 @@ fn the_layer_answers_as_the_kernel_does() {
     };
     let ctl = env_dir("SUPDB_KERNEL_CTL");
     match phase.split_once('-') {
-        None if phase == "layer" => layer(&ctl),
+        None if phase == "layer" => {
+            layer(&ctl);
+            layer_wb(&ctl);
+        }
+        Some(("write", "wb")) => write_wb(&ctl, &env_dir("SUPDB_KERNEL_DIR")),
+        Some(("read", "wb")) => read_wb(&ctl),
         Some(("write", case)) => write(&ctl, &env_dir("SUPDB_KERNEL_DIR"), case),
         Some(("read", case)) => read(&ctl, &env_dir("SUPDB_KERNEL_DIR"), case),
         _ => panic!("no phase {phase}"),
     }
+    // The driver's evidence that the phase ran to its end: a phase it asked
+    // for that prints nothing (filtered, returned early) fails there.
+    println!("kernel phase {phase}: ran");
 }

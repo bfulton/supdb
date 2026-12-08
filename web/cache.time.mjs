@@ -1,5 +1,6 @@
 // A timing of the range cache's two paths a flush could slow: a plan's
-// fill, and a reloaded session's first reads. Over an in-memory OPFS, whose
+// fill, and the first reads of a session reloaded after one that ended
+// with no close. Over an in-memory OPFS, whose
 // flush costs nothing here: what a flush costs is the device's, so each
 // path's flushes are counted beside its time. The module timed is the one
 // named, so that two commits' are read side by side.
@@ -93,7 +94,8 @@ for (let r = 0; r < reps; r++) {
   fill.push(performance.now() - t0);
   fillFlushes = flushes;
   const resident = [...c.slotOf.keys()];
-  c.close();
+  // The session ends with no close, as a tab does when it is killed: what
+  // the reload finds is what the plans' ends wrote.
   const out = new Uint8Array(PS);
   flushes = 0;
   const t1 = performance.now();
