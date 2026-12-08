@@ -1458,3 +1458,158 @@ fn a_run_cut_beside_its_log_and_its_name_lost_reopens_to_what_returned() {
     let lost = LOST_RUNS.with(|c| c.get());
     assert!(lost > 0, "no cut lost a run's name");
 }
+
+/// A spare log that a cut left holding a lost life of the log it becomes is
+/// not read as that log. A life a cut takes back rotated the log into a
+/// spare and wrote frames there, and the cut kept the spare's bytes and
+/// lost its new name; the store reopened at the same point rotated the same
+/// spare into the same log again, and a cut after the seal's barrier and
+/// before the log's first sync lost the header the rotation wrote, laying
+/// the lost life's frames under the log's own id. Where the lost life's
+/// first frame was the next sequence they replayed as this history's, and
+/// where it lay past it the open refused a gap. The store reopens holding
+/// the commits of the life that returned, and none of the lost life's: in
+/// the clear and under a cipher, of files and in one file, both ways.
+#[test]
+fn a_spare_holding_a_lost_lifes_log_is_not_read_as_the_log_it_becomes() {
+    for (name, opts) in [
+        ("spare-life", every(64)),
+        ("spare-life-cipher", cipher(every(64))),
+        ("spare-life-one", one(every(64))),
+        ("spare-life-one-cipher", cipher(one(every(64)))),
+    ] {
+        for past in [false, true] {
+            lost_life_in_a_spare(&format!("{name}-{past}"), &opts, past);
+        }
+    }
+}
+
+/// The two cuts of `a_spare_holding_a_lost_lifes_log_is_not_read_as_the_log_it_becomes`,
+/// built by hand: the lost life's frames at the next sequence, or `past` it
+/// (its values shorter, so that its log rotates commits later).
+fn lost_life_in_a_spare(name: &str, opts: &Options, past: bool) {
+    let copy = |from: &Path, to: &str| {
+        let to = dir(&format!("{name}-{to}"));
+        for n in names(from) {
+            std::fs::copy(from.join(&n), to.join(&n)).unwrap();
+        }
+        to
+    };
+    // Life 0: committed, synced and sealed until a spare stands, keys out
+    // of order so that every commit takes the log and none a run of
+    // ordered ingest; ended as a crash ends it, since a close gives the
+    // spares back. Each life after in a copy of its own, since a store
+    // under a cipher that a crash ended stays held in the process.
+    let start = dir(name);
+    let mut db = Db::create(&start, opts.clone()).unwrap();
+    let mut i = 0usize;
+    while !names(&start).iter().any(|n| n.starts_with("spare-")) {
+        for _ in 0..8 {
+            db.put(&key(i * 17 % 37), &val(i));
+            db.commit().unwrap();
+            i += 1;
+        }
+        db.sync().unwrap();
+        db.seal().unwrap();
+        assert!(i < 4000, "{name}: no spare after {i} commits");
+    }
+    db.crash();
+    let life0 = copy(&start, "life0");
+    let _ = std::fs::remove_dir_all(&start);
+    let spares: Vec<String> = names(&life0)
+        .into_iter()
+        .filter(|n| n.starts_with("spare-"))
+        .collect();
+    let born = |d: &Path| -> Vec<String> {
+        names(d)
+            .into_iter()
+            .filter(|n| n.starts_with("wal-") && !life0.join(n).exists())
+            .collect()
+    };
+    // The lost life: commits until the log rotates, and frames after in
+    // the log it made, marked `L` where life 1's have `v`; as long as life
+    // 1's, so that the log rotates at the same commit, or shorter.
+    let lost = |i: usize| {
+        let mut v = if past {
+            format!("v{i:06}-").into_bytes()
+        } else {
+            val(i)
+        };
+        v[0] = b'L';
+        v
+    };
+    let lost_life = copy(&life0, "lost");
+    let mut db = Db::open(&lost_life, opts.clone()).unwrap();
+    let mut j = i;
+    while born(&lost_life).is_empty() {
+        db.put(&key(j * 17 % 37), &lost(j));
+        db.commit().unwrap();
+        j += 1;
+        assert!(j < i + 4000, "{name}: no rotation");
+    }
+    for j in j..j + 8 {
+        db.put(&key(j * 17 % 37), &lost(j));
+        db.commit().unwrap();
+    }
+    db.sync().unwrap();
+    db.crash();
+    let log = born(&lost_life);
+    assert_eq!(
+        log.len(),
+        1,
+        "{name}: one log made: {:?}",
+        names(&lost_life)
+    );
+    let log = log[0].clone();
+    let future = std::fs::read(lost_life.join(&log)).unwrap();
+    // The cut's state: life 0, its spare holding the lost life's log, as a
+    // life that recycled the spare left it.
+    let d = copy(&life0, "cut");
+    let spare = d.join(&spares[0]);
+    std::fs::write(&spare, &future).unwrap();
+    std::fs::File::open(&spare).unwrap().sync_all().unwrap();
+    sync_dir(&d);
+    // Life 1, other values, to its own rotation into the same log; then a
+    // seal, whose barrier makes the log's name durable and whose manifest
+    // covers every commit before it, and a cut before any sync of the new
+    // log.
+    let s = cutfs::watch(&[&d]);
+    let mut db = Db::open(&d, opts.clone()).unwrap();
+    let mut j = i;
+    while !names(&d).contains(&log) {
+        db.put(&key(j * 17 % 37), &val(j));
+        db.commit().unwrap();
+        j += 1;
+        assert!(j < i + 4000, "{name}: no rotation in life 1");
+    }
+    assert!(
+        born(&d) == vec![log.clone()],
+        "{name}: premise: the rotation made the same log again: {:?}",
+        names(&d)
+    );
+    db.seal().unwrap();
+    db.settle().unwrap();
+    s.cut_now();
+    drop(db);
+    s.restore(Mode::Drop);
+    let db = Db::open(&d, opts.clone()).unwrap_or_else(|e| panic!("{name}: the open refused: {e}"));
+    let r = db.reader().unwrap();
+    // Every commit of life 1 a seal covered, and nothing of the lost life.
+    let mut want: Vec<Vec<Vec<u8>>> = vec![Vec::new(); 37];
+    for k in 0..j {
+        want[k * 17 % 37] = vec![val(k)];
+    }
+    for k in 0..37 {
+        assert_eq!(
+            read_vec(&r, &key(k)),
+            want[k],
+            "{name}: key {k} holds life 1's last value"
+        );
+    }
+    drop(r);
+    db.close().unwrap();
+    drop(s);
+    for p in [&d, &life0, &lost_life] {
+        let _ = std::fs::remove_dir_all(p);
+    }
+}

@@ -1506,7 +1506,8 @@ fn a_crash_and_a_copy_open_as_what_was_committed() {
 /// where the new log ends: nothing of a file's last life is read back.
 /// The spare is in the directory, holds nothing in the clear, and is the
 /// file the next rotation's log is, by its inode. Across crashes the store
-/// holds what it committed, each value once; closed, it leaves no spare.
+/// holds what it committed, each value once; an open takes no spare it
+/// finds, and closed, a store leaves none.
 #[test]
 fn a_recycled_log_under_a_cipher_holds_what_was_committed_and_no_more() {
     use std::os::unix::fs::MetadataExt;
@@ -1621,8 +1622,13 @@ fn a_recycled_log_under_a_cipher_holds_what_was_committed_and_no_more() {
         );
     }
     drop(db);
-    let db = Db::open(&dir, opts()).unwrap();
+    let mut db = Db::open(&dir, opts()).unwrap();
     holds_model(&db, &model, "after the crash behind a recycled log");
+    // A spare of this life's: the open takes none it finds, so a rotation
+    // and a durable landing retire a log of this life into one.
+    rotate(&mut db, &mut model);
+    db.flush().unwrap();
+    db.settle().unwrap();
     drop(db);
     // A crash at a rotation, as it leaves the directory: the spare under
     // the next log's name, and its new header not on the device, so the

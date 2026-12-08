@@ -46302,8 +46302,7 @@ impl Db {
         }
         (slot, synced) = (slots.slot, slots.synced);
         let mut wal_ids: Vec<u64> = Vec::new();
-        let mut spare_wals: Vec<PathBuf> = Vec::new();
-        // Spares beyond the one kept, and log files after the one the log
+        // Every spare the open finds, and log files after the one the log
         // ended at: removed once the open has decided the store is what
         // it reads, with everything else it removes.
         let mut spare_extra: Vec<PathBuf> = Vec::new();
@@ -46312,13 +46311,22 @@ impl Db {
             if let Some(id) = name.strip_prefix("wal-").filter(|r| !r.ends_with(".aside")) {
                 wal_ids.push(id.parse().map_err(|_| err("wal file name is malformed"))?);
             } else if name.starts_with("spare-") {
-                // A retired WAL kept for recycling. It holds nothing a
-                // segment does not, so it is either the pool or garbage.
-                if opts.recycle_wal && spare_wals.is_empty() {
-                    spare_wals.push(dir.join(name));
-                } else {
-                    spare_extra.push(dir.join(name));
-                }
+                // A retired log kept for recycling, by a life before this
+                // one: never this life's pool. Once an open has decided
+                // where history ends, nothing on the device that can later
+                // verify as history past that end may survive into this
+                // life's writes, and a spare can: a life a power cut took
+                // back may have rotated the log into it and written frames
+                // there, the cut keeping its bytes and losing the rename,
+                // and this life's rotation takes the same spare as the same
+                // log id, whose frames verify under that id's seed once a
+                // second cut loses the header the rotation wrote. So the
+                // pool starts empty, and a spare is recycled only in the
+                // life that retired it: a retired log of an id this life or
+                // a durable earlier one wrote, whose frames verify under no
+                // later id. A removal a cut loses leaves a spare the next
+                // open removes again.
+                spare_extra.push(dir.join(name));
             }
         }
         wal_ids.sort_unstable();
@@ -46642,10 +46650,8 @@ impl Db {
             spare_run = RunSpare::Wanted(next_seg);
             next_seg += 1;
         }
-        let spare_wal = spare_wals
-            .into_iter()
-            .next()
-            .map_or(std::ptr::null_mut(), |p| Box::into_raw(Box::new(p)));
+        // The pool starts empty (the spares, above).
+        let spare_wal: *mut PathBuf = std::ptr::null_mut();
         let mean_key_bytes = Db::mean_key_bytes_of(&segs);
         let store_bytes = Db::store_bytes_of(dir, &segs);
         let data_bytes = Db::data_bytes_of(&segs);
