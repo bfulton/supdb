@@ -1114,9 +1114,12 @@ a tenth behind its comparator or behind a shape the engine already reaches.
   data races, so nothing fails. Done when `close` and `Drop` join both, or
   each is said detached where it is spawned.
 - [ ] **Miri in a gate.** Miri found the memtable's index freed under a live
-  borrow, fixed since, and runs in no gate. Four tests need their case counts
-  cut under `cfg(miri)`, eight ran out of their ten minutes and were not run
-  again, and two tests of the put index have no verdict
+  borrow, fixed since, and runs in no gate. Every `flatindex` test and
+  `blob::tests::a_segment_reads_wherever_its_bytes_lie` read ok under it, one
+  process a test with `-Zmiri-disable-isolation`, four of them over smaller
+  cases under `cfg(miri)`. The tests of `db::zlz4`, `reserve`, `db::radix`,
+  `db::lockfree`, `db::put_index` and `crypt` that ran out of their ten
+  minutes were not run again, and two tests of the put index have no verdict
   (`release/findings/unsafe/miri.sh` and `release/findings/unsafe.md` at
   `07dec03b`). Done when a group of `scripts/check.sh` outside the default set
   runs the lib's tests under Miri and is green.

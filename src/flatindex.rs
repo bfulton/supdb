@@ -3558,9 +3558,12 @@ mod fill_tests {
     /// alignment.
     #[test]
     fn the_sections_length_is_the_composers() {
-        for n in [
-            0usize, 1, 2, 3, 15, 16, 17, 47, 48, 49, 255, 256, 257, 4097, 20_000,
-        ] {
+        // Miri stops short of the two largest, which it would take more
+        // than half an hour to compose.
+        let sizes: &[usize] = &[
+            0, 1, 2, 3, 15, 16, 17, 47, 48, 49, 255, 256, 257, 4097, 20_000,
+        ];
+        for &n in &sizes[..sizes.len() - if cfg!(miri) { 2 } else { 0 }] {
             for (spread, recs_pad) in [(1usize, 0usize), (41, 1), (13, 3), (7, 6)] {
                 let keys: Vec<Vec<u8>> = (0..n)
                     .map(|i| (0..(i * 7 + n) % spread).map(|b| b as u8).collect())
@@ -4080,13 +4083,17 @@ mod tests {
     /// a damaged section must cost the caller an answer, never the process.
     #[test]
     fn damage_never_panics() {
-        let all = corpus(300);
+        // Under Miri a section of twenty keys: every byte of its header,
+        // records, hash, directory and fence is still damaged in turn.
+        let all = corpus(if cfg!(miri) { 20 } else { 300 });
         let sec = padded(encode(&refs(&all), 1, None, H, 0, false).unwrap());
+        let mut d = sec.clone();
         for i in 0..sec.len() {
             for bit in [0x01u8, 0x80] {
-                let mut d = sec.clone();
                 d[i] ^= bit;
-                if let Some(ix) = FlatIndex::parse(&d) {
+                let parsed = FlatIndex::parse(&d);
+                d[i] ^= bit;
+                if let Some(ix) = parsed {
                     for (k, _) in all.iter().take(40) {
                         let _ = ix.lookup(&sec[..], k);
                     }
@@ -4467,10 +4474,12 @@ mod block_tests {
     /// the compiler is entitled to assume impossible.
     #[test]
     fn damage_never_produces_an_invalid_bool() {
-        let blocks = corpus(200);
-        let sec = as_in_file(&encode_blocks(&blocks, &crc_rows(blocks.len())));
-        for i in 0..sec.len() {
-            let mut d = sec.clone();
+        // Under Miri, which interprets every byte compare, a table of six
+        // blocks: every byte of the header, of an entry and of a row is
+        // still damaged in turn.
+        let blocks = corpus(if cfg!(miri) { 6 } else { 200 });
+        let mut d = as_in_file(&encode_blocks(&blocks, &crc_rows(blocks.len())));
+        for i in 0..d.len() {
             d[i] ^= 0xff;
             if let Some(m) = MappedBlocks::parse(&d) {
                 for j in 0..m.len().min(200) {
@@ -4479,12 +4488,14 @@ mod block_tests {
                     }
                 }
             }
+            d[i] ^= 0xff;
         }
     }
 
     #[test]
     fn truncation_is_rejected_not_misread() {
-        let blocks = corpus(100);
+        // Every cut of a smaller table under Miri, as above.
+        let blocks = corpus(if cfg!(miri) { 6 } else { 100 });
         let sec = as_in_file(&encode_blocks(&blocks, &crc_rows(blocks.len())));
         for cut in 0..sec.len() {
             if let Some(m) = MappedBlocks::parse(&sec[..cut]) {
