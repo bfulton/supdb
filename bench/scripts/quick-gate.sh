@@ -63,11 +63,13 @@ plan() {
     echo "quick-gate: $b printed no plan (built before \`bench run --print-plan\`?)" >&2
     return 2
   }
-  arms=$(sed -n 's/^arms //p' "$out/plan.txt" | tr ',' ' ')
-  rungs=$(sed -n 's/^rungs //p' "$out/plan.txt" | tr ',' ' ')
-  for a in $arms; do
-    for r in $rungs; do
-      echo "$a $r"
+  # Names of its own: a POSIX shell has no locals, and the caller's
+  # `arms` is a comma-separated list it hands to `bench run`.
+  plan_arms=$(sed -n 's/^arms //p' "$out/plan.txt" | tr ',' ' ')
+  plan_rungs=$(sed -n 's/^rungs //p' "$out/plan.txt" | tr ',' ' ')
+  for plan_a in $plan_arms; do
+    for plan_r in $plan_rungs; do
+      echo "$plan_a $plan_r"
     done
   done
 }
@@ -154,6 +156,8 @@ case $cmd in
       esac
       shift
     done
+    # As `bench run` does: an arm's name has no space in it.
+    case "$arms" in *" "*) echo "no arm named $arms" >&2; exit 2 ;; esac
     rungs=""
     for r in 10000 30000 100000 300000 1000000; do
       [ "$r" -ge "$bottom" ] && [ "$r" -le "$top" ] && rungs="$rungs,$r"
@@ -187,8 +191,16 @@ case $cmd in
       rate=$((rate + (n % 2) * rate / 3 - rate / 6))
     fi
     mkdir -p "$out/quick" || exit 1
+    # A head's self-pairing in the red input that does not run: its rows
+    # there hold a pass the bound killed.
+    killed=""
+    case "$out" in */self-*) [ -e "$0.selfbad" ] && killed=', "killed": [{"arm": "supdb", "size": 10000, "rep": 1}]' ;; esac
     {
-      printf '{"sha": "s", "measurements": [{"workload": "mem-floor", "arm": "floor", "size": null, "quantity": "ops_per_s", "samples": [9.0]}'
+      printf '{"sha": "s"%s, "measurements": [{"workload": "mem-floor", "arm": "floor", "size": null, "quantity": "ops_per_s", "samples": [9.0]}' "$killed"
+      # A cell the base measures and the head does not: a removal.
+      [ -e "$0.gone" ] && printf ', {"workload": "load", "arm": "%s", "size": %s, "quantity": "commit_p50_us", "samples": [3.0]}' "${arms%%,*}" "${rungs%%,*}"
+      # A rung no plan names.
+      [ -e "$0.extra" ] && [ "$arms" != supdb ] && printf ', {"workload": "read", "arm": "supdb-a", "size": 1000000, "quantity": "reads_per_s", "samples": [5.0]}'
       for a in $(echo "$arms" | tr ',' ' '); do
         for r in $(echo "$rungs" | tr ',' ' '); do
           printf ', {"workload": "read", "arm": "%s", "size": %s, "quantity": "reads_per_s", "samples": [%s]}' "$a" "$r" "$rate"
@@ -309,6 +321,25 @@ STUB
   QUICK_SLICES="$t/slices" QUICK_OUT="$t/out-noliar" sh "$self" read > "$t/noliar.txt" 2>&1
   [ $? -eq 2 ] && grep -q "no liar binary" "$t/noliar.txt" || { echo "quick-gate self-test: a read with no liar ran" >&2; fails=1; }
   grep -q "quick-gate red: 3 rounds a sitting" "$t/out-same/read.txt" || { echo "quick-gate self-test: the red input's rounds not its family's" >&2; fails=1; }
+  # The red input's self-pairing that does not run fails the red input.
+  cp -r "$t/out-same" "$t/out-selfbad" && : > "$t/out-selfbad/bin/head.selfbad" || exit 2
+  QUICK_SLICES="$t/slices" QUICK_OUT="$t/out-selfbad" sh "$self" read > "$t/selfbad.txt" 2>&1
+  [ $? -eq 1 ] && grep -q "the head against itself exited 2" "$t/selfbad.txt" \
+    || { echo "quick-gate self-test: a red input whose self-pairing did not run passed" >&2; sed 's/^/  /' "$t/selfbad.txt" >&2; fails=1; }
+  # A quantity the base measures and the head does not: did not run, but
+  # where the change declares it removed with its reason.
+  : > "$t/bin/base.gone"
+  check gone 1000 "$t/slices" 2
+  grep -q "the head never did" "$t/out-gone/read.txt" || { echo "quick-gate self-test: a cell the head lost was read" >&2; fails=1; }
+  printf 'load commit_p50_us  # folded into the p99\n' > "$t/removed"
+  QUICK_REMOVED="$t/removed" QUICK_SLICES="$t/slices" QUICK_OUT="$t/out-gone" sh "$self" read > "$t/gone.txt" 2>&1
+  [ $? -eq 0 ] || { echo "quick-gate self-test: a declared removal was refused" >&2; sed 's/^/  /' "$t/gone.txt" >&2; fails=1; }
+  rm "$t/bin/base.gone"
+  # A row beyond its slice's plan is no verdict.
+  : > "$t/bin/head.extra"
+  check extra 1000 "$t/slices" 2
+  grep -q "is not the plan" "$t/out-extra/read.txt" || { echo "quick-gate self-test: a row beyond its plan was read" >&2; fails=1; }
+  rm "$t/bin/head.extra"
   # A head built before `--print-plan` is no plan, and no verdict.
   check same-again 1000 "$t/slices" 0
   : > "$t/out-same-again/bin/head.stale"

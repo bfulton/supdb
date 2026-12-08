@@ -1019,6 +1019,13 @@ def self_test():
     # The fewest rounds for the engine cells of a row: here the row's one
     # cell with a direction of an engine arm, so a family of one.
     assert least(os.path.join(dirs[0], "1-head.row")) == least_rounds(1 - ALPHA / 1) == 3
+    # A row of eight engine cells: their family's level, not one cell's.
+    eight = tempfile.mkdtemp() + "/1-head.row"
+    os.makedirs(os.path.join(eight, "quick"))
+    json.dump({"measurements": [
+        {"workload": "read", "arm": "supdb", "size": 10000 * (i + 1), "quantity": "reads_per_s", "samples": [1.0]}
+        for i in range(8)]}, open(os.path.join(eight, "quick", "r.json"), "w"))
+    assert least(eight) == least_rounds(1 - ALPHA / 8) == 5
     try:
         least(tempfile.mkdtemp() + ".row")
         raise AssertionError("an empty directory gave a count")
