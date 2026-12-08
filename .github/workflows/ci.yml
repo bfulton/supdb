@@ -304,3 +304,32 @@ jobs:
       # writer to.
       - name: Build the reader and the floor, and test the decrypter
         run: sh scripts/check.sh wasm
+
+  msrv:
+    # The crates built with the oldest toolchain the manifests say they
+    # support (`rust-version`): the library with its tests and examples,
+    # the library for the browser, and the suite. Every other job compiles
+    # with the toolchain rust-toolchain.toml names, and clippy's reading of
+    # the floor is of the standard library's record, not a build: it reads
+    # no dependency and no build script.
+    runs-on: ubuntu-24.04
+    # A build of the comparators with no cache to start from, since no
+    # other job builds with this toolchain or in this profile.
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # The toolchain rust-toolchain.toml names, which the group's own
+      # scripts run under; the oldest one is the group's to install, through
+      # scripts/toolchain.sh, so that no workflow names a version.
+      - name: The pinned toolchain
+        run: sh scripts/toolchain.sh
+      - name: libclang, for bindgen
+        run: sh bench/scripts/libclang.sh
+      # FASTER is a comparator too, and not a crate: the suite's build needs
+      # its sources, which the script fetches at the pinned commit.
+      - name: FASTER, for the `faster` arm
+        run: sh bench/scripts/faster.sh
+      - name: The crates, built at their rust-version
+        run: sh scripts/check.sh msrv

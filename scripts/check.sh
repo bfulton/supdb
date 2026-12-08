@@ -153,6 +153,19 @@
 #            set: it is that host's alone, and refuses any other.
 #            .github/workflows/apple-silicon.yml runs it on a macOS runner
 #            where a pull request changes the capture
+#   msrv     the crates built with the oldest toolchain they say they
+#            support, the manifests' `rust-version`: the library with its
+#            binaries, tests and examples, the library for the browser
+#            (wasm32-unknown-unknown), and the suite with its tests and
+#            examples, each from the lock file as it stands (`--locked`).
+#            Clippy holds the code to that floor by the standard library's
+#            own record of what each version has (`incompatible_msrv`),
+#            which is no build: it reads no dependency and no build script.
+#            The group installs the toolchain it builds with, through
+#            scripts/toolchain.sh (`--oldest`), beside the pinned one, and
+#            builds into target directories of its own. Not in the default
+#            set: it is a second toolchain and a second build of the
+#            comparators, ten minutes of C++ the first time
 #
 # A check that compares the tree with the commit the change is made on (the
 # lists, the cost) takes that commit from scripts/base.sh alone, which
@@ -368,6 +381,32 @@ for g in $groups; do
       sh scripts/signed.sh --red || exit 1
       sh scripts/signed.sh || exit 1
       ;;
+    msrv)
+      say "msrv"
+      # The manifests' `rust-version`, installed beside the pinned
+      # toolchain; the script refuses manifests that name two or none, and
+      # an install that is not that version.
+      old=$(sh scripts/toolchain.sh --oldest) || exit 1
+      # `cargo +NAME` and not the environment: a `+` rustup has no
+      # toolchain for installs one unasked, so the builds below would be
+      # of whatever that fetched, and this is the one the script held to
+      # its version.
+      have=$(RUSTUP_AUTO_INSTALL=0 cargo +"$old" --version) || exit 1
+      case "$have" in
+        "cargo $old."* | "cargo $old "*) ;;
+        *)
+          echo "msrv: the manifests name $old and cargo +$old is: $have" >&2
+          exit 1
+          ;;
+      esac
+      echo "msrv: building with $have"
+      RUSTUP_AUTO_INSTALL=0 cargo +"$old" build --locked --all-targets \
+        --target-dir target/msrv
+      RUSTUP_AUTO_INSTALL=0 cargo +"$old" build --locked --lib \
+        --target wasm32-unknown-unknown --target-dir target/msrv
+      (cd bench && RUSTUP_AUTO_INSTALL=0 cargo +"$old" build --locked \
+        --all-targets --target-dir target/msrv)
+      ;;
     tsan)
       say "tsan"
       sh scripts/tsan.sh || exit 1
@@ -450,7 +489,7 @@ for g in $groups; do
       ;;
     *)
       echo "unknown group: $g" >&2
-      echo "groups: $ALL (the default), quick cost fscrypt cross-arm tsan machine enc" >&2
+      echo "groups: $ALL (the default), quick cost fscrypt cross-arm tsan machine enc msrv" >&2
       exit 2
       ;;
   esac
