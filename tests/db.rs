@@ -23958,8 +23958,23 @@ fn a_store_asleep_with_a_state_held_frees_it_at_the_holders_leave() {
         "premise: the snapshot holds the state"
     );
     let slept = idle(&h);
+    let taken = db.retired_found_taken();
     held.set_isolation(Isolation::Latest);
-    assert_eq!(db.retired_states(), 0, "the release swept what it held");
+    let left = db.retired_states();
+    if left != 0 {
+        // The release's sweep found the list in another sweep's hands --
+        // the loop's quiet sweep, at its look once a second -- and left its
+        // part to that sweep's look again past the unpin
+        // (`RetireList::sweep`, held by
+        // `a_sweep_looks_again_where_another_came_while_it_held_the_list`):
+        // freed by that sweep, the count waited for, its deadline the
+        // bound on a leak. A release that swept nothing is neither.
+        assert!(
+            db.retired_found_taken() > taken,
+            "the release swept what it held: {left} left with no sweep holding the list"
+        );
+        wait_for("the sweep that held the list", || db.retired_states() == 0);
+    }
     assert_eq!(
         idle(&h).wakes,
         slept.wakes,
@@ -23998,8 +24013,23 @@ fn a_store_asleep_with_a_state_held_frees_it_at_the_holders_drop() {
         "premise: the snapshot holds the state"
     );
     let slept = idle(&h);
+    let taken = db.retired_found_taken();
     drop(held);
-    assert_eq!(db.retired_states(), 0, "the drop swept what it held");
+    let left = db.retired_states();
+    if left != 0 {
+        // The release's sweep found the list in another sweep's hands --
+        // the loop's quiet sweep, at its look once a second -- and left its
+        // part to that sweep's look again past the unpin
+        // (`RetireList::sweep`, held by
+        // `a_sweep_looks_again_where_another_came_while_it_held_the_list`):
+        // freed by that sweep, the count waited for, its deadline the
+        // bound on a leak. A release that swept nothing is neither.
+        assert!(
+            db.retired_found_taken() > taken,
+            "the drop swept what it held: {left} left with no sweep holding the list"
+        );
+        wait_for("the sweep that held the list", || db.retired_states() == 0);
+    }
     assert_eq!(
         idle(&h).wakes,
         slept.wakes,
@@ -24051,8 +24081,23 @@ fn a_snapshot_taken_inside_a_read_lets_the_store_sleep() {
         "premise: the snapshot holds the state"
     );
     let slept = idle(&h);
+    let taken = db.retired_found_taken();
     held.set_isolation(Isolation::Latest);
-    assert_eq!(db.retired_states(), 0, "the release swept what it held");
+    let left = db.retired_states();
+    if left != 0 {
+        // The release's sweep found the list in another sweep's hands --
+        // the loop's quiet sweep, at its look once a second -- and left its
+        // part to that sweep's look again past the unpin
+        // (`RetireList::sweep`, held by
+        // `a_sweep_looks_again_where_another_came_while_it_held_the_list`):
+        // freed by that sweep, the count waited for, its deadline the
+        // bound on a leak. A release that swept nothing is neither.
+        assert!(
+            db.retired_found_taken() > taken,
+            "the release swept what it held: {left} left with no sweep holding the list"
+        );
+        wait_for("the sweep that held the list", || db.retired_states() == 0);
+    }
     assert_eq!(
         idle(&h).wakes,
         slept.wakes,

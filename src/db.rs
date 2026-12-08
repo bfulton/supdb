@@ -28615,6 +28615,11 @@ const HEADS_A_LOOK: usize = 4;
 /// what the others said after it puts back what it kept (`asks`).
 struct RetireList<T> {
     head: crate::sync::AtomicPtr<RetireNode<T>>,
+    /// The sweeps that found the list in another sweep's hands, with
+    /// something retired, and left their part to that sweep's look again
+    /// (`asks`): what a test reads to tell a release whose sweep handed
+    /// off from one that swept nothing (`Db::retired_found_taken`).
+    found_taken: crate::sync::AtomicU64,
     /// Items in the list or in a sweep's hands: for a caller to tell
     /// there is nothing to sweep without taking the list.
     len: crate::sync::AtomicUsize,
@@ -28648,6 +28653,7 @@ impl<T> RetireList<T> {
     fn new() -> RetireList<T> {
         RetireList {
             head: crate::sync::AtomicPtr::new(std::ptr::null_mut()),
+            found_taken: crate::sync::AtomicU64::new(0),
             len: crate::sync::AtomicUsize::new(0),
             asks: crate::sync::AtomicU64::new(0),
         }
@@ -28759,6 +28765,7 @@ impl<T> RetireList<T> {
                 // In the hands of a sweep that reads `asks` once it has
                 // put back what it keeps, or being pushed by a thread
                 // that sweeps after.
+                self.found_taken.fetch_add(1, AtomicOrdering::Relaxed);
                 return;
             }
             let mut lowest = u64::MAX;
@@ -52495,6 +52502,17 @@ impl Db {
     pub fn retired_states(&self) -> usize {
         self.shared.retired.len()
     }
+
+    /// A test's: the sweeps of the retired states' list that found it in
+    /// another sweep's hands and left their part to that sweep
+    /// (`RetireList::sweep`).
+    #[doc(hidden)]
+    pub fn retired_found_taken(&self) -> u64 {
+        self.shared
+            .retired
+            .found_taken
+            .load(AtomicOrdering::Relaxed)
+    }
 }
 
 impl Reader {
@@ -75627,6 +75645,11 @@ mod lockfree {
             (list.len(), drops[0].load(SeqCst)),
             (1, 0),
             "premise: the item is in the first sweep's hands, and the reader's own sweep freed nothing"
+        );
+        assert_eq!(
+            list.found_taken.load(SeqCst),
+            1,
+            "the reader's sweep counted that it found the list taken"
         );
         go.send(()).unwrap();
         first.join().unwrap();
