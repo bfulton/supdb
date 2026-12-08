@@ -4601,7 +4601,16 @@ fn plain_copy_synced(from: &Path, to: &Path) -> Result<u64> {
     let mut out = OsFile::create(to)?;
     let n = std::io::copy(&mut src, &mut out)?;
     out.sync_all()?;
+    trace_file_synced(to);
     Ok(n)
+}
+
+/// A file synced through a handle of its own, written to the trace as
+/// `sync_file` is: the trace names a file's sync wherever it is issued.
+fn trace_file_synced(path: &Path) {
+    if IO_SEAMS.load(Ordering::Relaxed) & SEAM_TRACE != 0 {
+        io_trace("sync_file", path);
+    }
 }
 
 /// A copy of `from` made at `to`, synced through the handle that wrote it:
@@ -4619,7 +4628,7 @@ pub(crate) fn copy_synced(from: impl AsRef<Path>, to: impl AsRef<Path>) -> Resul
         // (`One::copy_out`); any other file of that store's directory is
         // the directory's.
         (Behind::One(o, name), Behind::Plain) => match o.copy_out(&name, to) {
-            Some(r) => r,
+            Some(r) => r.inspect(|_| trace_file_synced(to)),
             None => plain_copy_synced(from, to),
         },
         _ => Err(Error::new(
