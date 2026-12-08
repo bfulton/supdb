@@ -5644,6 +5644,12 @@ const CI_NEEDS: &[(&str, &str, &[&str], &str)] = &[
         "the push is of what the proposal staged",
     ),
     (
+        ".github/workflows/fuzz.yml",
+        "fuzz",
+        &["sets"],
+        "the matrix is the sets scripts/fuzz.sh defines, which the first job lists",
+    ),
+    (
         ".github/workflows/quiet-bench.yml",
         "pickup-watchdog",
         &["check"],
