@@ -4300,7 +4300,24 @@ fn run_concurrent(seed: u64, secs_ops: usize, snapshots: bool) -> Result<(u64, u
                 db.flush().map_err(|e| format!("flush: {e}"))?;
             }
             6..=14 => db.settle().map_err(|e| format!("settle: {e}"))?,
-            15..=18 => db.settle().map_err(|e| format!("settle: {e}"))?,
+            15..=18 => {
+                db.settle().map_err(|e| format!("settle: {e}"))?;
+                // With the segment work inline nothing but a settle of the
+                // form starts a form file's build or takes a request for a
+                // conversion (`Db::zpages_settle`): on a thread of its own
+                // the segment work does both at the turns of its loop
+                // (`Maint::z_step`). So under `ZFUZZ_STRIDE` an inline
+                // seed settles the form here, beside the readers, as the
+                // sequential range's does; without it such a seed's
+                // partitions had no stride file until the settled asks at
+                // its end, every request above was replaced untaken, and
+                // its readers read no form a build or a conversion had
+                // just swapped in.
+                if stride && !cfg.bg {
+                    db.zpages_settle()
+                        .map_err(|e| format!("zpages settle: {e}"))?;
+                }
+            }
             _ => {}
         }
         if step % 64 == 0 && !errs.lock().unwrap().is_empty() {
@@ -4353,7 +4370,10 @@ fn run_concurrent(seed: u64, secs_ops: usize, snapshots: bool) -> Result<(u64, u
         );
         if moved.0 + moved.1 != 3 || moved.0.abs_diff(moved.1) != 1 {
             return Err(format!(
-                "seed {seed} ({cfg:?}): three settled asks of the first partition moved it in and out {moved:?} times"
+                "seed {seed} ({cfg:?}): three settled asks of the first partition moved it in and out {moved:?} times; \
+                 of the asks the segment work took, {} found no served partition free and {} one that may not move",
+                after.convert_ask_unserved - before.convert_ask_unserved,
+                after.convert_ask_unmoved - before.convert_ask_unmoved,
             ));
         }
     }

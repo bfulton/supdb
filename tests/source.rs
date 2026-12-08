@@ -4882,10 +4882,20 @@ const CI_ON: &[(&str, &str, &str)] = &[
 ];
 
 /// Groups of scripts/check.sh no CI job runs, each with why.
-const CI_NOT_RUN: &[(&str, &str)] = &[(
-    "cost",
-    "most of an hour under valgrind, and red by function against a line the branch has grown apart from: run by hand, cost.yml",
-)];
+const CI_NOT_RUN: &[(&str, &str)] = &[
+    (
+        "cost",
+        "most of an hour under valgrind, and red by function against a line the branch has grown apart from: run by hand, cost.yml",
+    ),
+    (
+        "cover",
+        "its rows of kind race are branches only some schedules reach, so a run is red on a tree nothing changed until each is held by a seam: by hand, cover.yml",
+    ),
+    (
+        "fuzz",
+        "hours of seeds past the gate's, a finding about the engine and not about a change: on a schedule and by hand, fuzz.yml",
+    ),
+];
 
 /// The groups scripts/check.sh's loop knows, by its case's labels (`a)` or
 /// `a | b)`, at the first label's indent, a case inside a group read past
@@ -5309,6 +5319,14 @@ const CI_OTHER: &[(&str, &str)] = &[
     (
         ".github/workflows/comparators.yml",
         "a measurement of the comparators against their own tools, by hand and weekly: a finding about an arm, not about a change",
+    ),
+    (
+        ".github/workflows/cover.yml",
+        "the engine's lines no test reaches held to their list, by hand: red on an unchanged tree where a run meets a branch a schedule reaches, until the list's race rows are closed",
+    ),
+    (
+        ".github/workflows/fuzz.yml",
+        "the fuzz past the gate's seeds for hours under each set of its switches, weekly and by hand: a failing seed is a finding about the engine, banked as an artifact",
     ),
     (
         ".github/workflows/ooc-hosted.yml",
