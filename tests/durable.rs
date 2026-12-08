@@ -2975,14 +2975,20 @@ fn a_failed_run_sync_is_kept(tag: &str, opts: Options) {
         Some(before),
         "{tag}: nothing counts as synced over the failed fdatasync"
     );
+    assert!(
+        read_vec(&db, b"k2").is_empty(),
+        "{tag}: the batch whose commit failed is read by nothing"
+    );
     kept(db.commit(), &format!("{tag}: a commit of nothing after"));
     let synced = db.sync();
+    // Before the next write, which leaves the run: its table was cut at
+    // the failed commit and is written no more.
+    let ino = run_ino(&db, &d);
+    let covered = db.run_synced_bytes().expect("the run is still open");
     db.append(b"k3", b"v3");
     kept(db.commit(), &format!("{tag}: a commit after"));
     kept(db.flush(), &format!("{tag}: a flush after"));
     reads(&db, "k1", "v1", &format!("{tag}: reads go on"));
-    let ino = run_ino(&db, &d);
-    let covered = db.run_synced_bytes().expect("the run is still open");
     power_cut(&db, &d, &crash, ino, covered);
     db.crash();
     let db = Db::open(&crash, opts).unwrap_or_else(|e| panic!("{tag}: the cut opens: {e}"));
@@ -3012,87 +3018,248 @@ fn a_failed_run_fdatasync_is_kept_until_the_store_is_reopened() {
     }
 }
 
-/// A commit the kept failure refuses cuts its batch out of the run's table
-/// (`Db::drop_staged_run`), and a handle under `Isolation::Dirty` may hold
-/// an entry of the batch still, so the table is written no more
-/// (`Db::run_takes_no_write`): the next write, above the run's greatest
-/// too, leaves the run for a table of its own, where the first version
-/// pushed it over the cut entry. Under the checked profile the slab's own
-/// check answers a push below what a reader may hold. The writes after
-/// the refusal are staged and dropped by their commit, as any are.
-#[test]
-fn a_write_after_a_refused_commit_of_a_run_is_written_over_no_entry_a_reader_holds() {
-    for (tag, o) in run_arms() {
-        let d = dir(&format!("dur-runsync-cut-{tag}"));
-        let mut db = Db::create(&d, o.clone()).unwrap();
-        db.append(b"k1", b"v1");
+/// How `a_cut_run` brings a run's table to a cut under a kept failure.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum RunCut {
+    /// The commit of the batch fails at the run's fdatasync -- under a
+    /// cipher at the log's, which is the run's durability there -- with
+    /// the run's count past the batch: cut at the table's mark
+    /// (`Db::cut_run_at_mark`).
+    FailedSync,
+    /// A seal's landing failed and the queue stopped with the run open:
+    /// the commit of the batch is refused by the kept failure and cut at
+    /// the run's count (`Db::drop_staged_run`).
+    Refused,
+}
+
+/// A batch of an open run cut out of the run's table by a commit that
+/// answers a kept failure, with a handle under `Isolation::Dirty` on
+/// another thread parked inside a scan of the batch across the cut and
+/// across the writes after it. A table is never written below what a
+/// reader may hold (`Slab::truncate`), so the cut table takes no write
+/// (`Db::run_takes_no_write`): the scan reads every entry it held whole,
+/// where the first version pushed the next write over the cut entries
+/// (under the checked profile the slab's own check answers that push).
+/// After the cut the batch is read by nothing: not a handle, not a Dirty
+/// one, not the writer; the writes after it are dropped by their commits;
+/// and a reopen holds the commits before the failure.
+fn a_cut_run(tag: &str, opts: Options, how: RunCut, cipher: bool) {
+    let d = dir(&format!("dur-runcut-{tag}"));
+    let cause = "a test failed this landing";
+    let opts = Options {
+        seal_bytes: 64 << 20,
+        l0_trigger: 1000,
+        ..opts
+    };
+    let mut db = Db::create(&d, opts.clone()).unwrap();
+    if how == RunCut::Refused {
+        // A hashed table's seal held before it writes, to fail under the
+        // run.
+        db.put(b"a0", b"h");
         db.commit().unwrap();
-        db.fail_next_run_sync();
-        db.append(b"k2", b"v2");
-        assert!(db.commit().is_err(), "{tag}: the failed fdatasync");
-        let dirty = db.reader().unwrap();
-        dirty.set_isolation(supdb::Isolation::Dirty);
-        // Staged past the failure, read by the handle, refused and cut.
-        db.append(b"k3", b"v3");
-        db.append(b"k4", b"v4");
-        reads(
-            &dirty,
-            "k3",
-            "v3",
-            &format!("{tag}: premise, staged and read"),
-        );
-        let dropped = db.seal_waits().batches_dropped;
-        kept(db.commit(), &format!("{tag}: the commit after the failure"));
-        assert!(
-            read_vec(&db, b"k3").is_empty() && read_vec(&db, b"k4").is_empty(),
-            "{tag}: the refused batch is read by nothing"
-        );
-        assert!(
-            db.run_synced_bytes().is_some(),
-            "{tag}: premise, the run is open and its table live behind the cut"
-        );
-        // Above the run's greatest: the write the cut table would have
-        // taken over the entry the handle read.
-        db.append(b"k5", b"v5");
-        assert!(
-            db.run_synced_bytes().is_none(),
-            "{tag}: the write left the run, whose table is written no more"
-        );
-        db.append(b"a", b"A");
-        db.put(b"k6", b"v6");
-        db.delete(b"k1");
-        kept(
-            db.commit(),
-            &format!("{tag}: the commit of the writes after"),
-        );
-        assert!(
-            db.seal_waits().batches_dropped > dropped,
-            "{tag}: premise, the refused commits dropped their batches"
-        );
-        for k in [&b"k3"[..], b"k4", b"k5", b"a", b"k6"] {
+        db.hold_seal_landing(true);
+        db.seal().unwrap();
+    }
+    let batch: Vec<(Vec<u8>, Vec<u8>)> = (0..40u32)
+        .map(|i| {
+            (
+                format!("k2-{i:03}").into_bytes(),
+                format!("staged-{i:03}-").repeat(3).into_bytes(),
+            )
+        })
+        .collect();
+    db.append(b"k1", b"v1");
+    db.commit().unwrap();
+    assert!(db.run_synced_bytes().is_some(), "{tag}: premise, a run");
+    for (k, v) in &batch {
+        db.append(k, v);
+    }
+    // The scan parks at the batch's first entry and is let go once the
+    // writer has cut the batch and written after it.
+    let dirty = db.reader().unwrap();
+    dirty.set_isolation(supdb::Isolation::Dirty);
+    let (parked_tx, parked_rx) = std::sync::mpsc::channel::<()>();
+    let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
+    let scan = std::thread::spawn(move || {
+        let mut got: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+        let mut first = true;
+        dirty
+            .scan(
+                b"k2-",
+                usize::MAX,
+                kv(&mut |k, v| {
+                    if std::mem::take(&mut first) {
+                        parked_tx.send(()).unwrap();
+                        go_rx.recv().unwrap();
+                    }
+                    got.push((k.to_vec(), v.to_vec()));
+                }),
+            )
+            .unwrap();
+        (got, dirty)
+    });
+    parked_rx.recv().unwrap();
+    match how {
+        RunCut::FailedSync => {
+            if cipher {
+                db.fail_next_wal_sync();
+            } else {
+                db.fail_next_run_sync();
+            }
+            let e = db.commit().expect_err("the commit's sync fails");
+            assert!(e.to_string().contains(KEPT), "{tag}: kept: {e}");
+        }
+        RunCut::Refused => {
+            db.fail_next_landing();
+            db.hold_seal_landing(false);
+            wait_for("the failed landing", || db.seals_wedged());
+            ss_wedged(db.commit(), cause, &format!("{tag}: the batch's commit"));
+        }
+    }
+    assert!(
+        db.run_synced_bytes().is_some(),
+        "{tag}: premise, the run stands and its table is live behind the cut"
+    );
+    let unread = |r: &Reader, what: &str| {
+        for (k, _) in &batch {
             assert!(
-                read_vec(&db, k).is_empty(),
-                "{tag}: a write a refused commit carried is read by nothing: {}",
+                read_vec(r, k).is_empty(),
+                "{tag}: {what} reads {} of the batch whose commit failed",
                 String::from_utf8_lossy(k)
             );
         }
-        reads(&db, "k1", "v1", &format!("{tag}: the delete is dropped"));
-        // And once more, over the table the writes went to.
-        db.append(b"k7", b"v7");
-        kept(db.commit(), &format!("{tag}: a commit after that"));
-        kept(db.flush(), &format!("{tag}: a flush after"));
-        assert!(read_vec(&db, b"k7").is_empty(), "{tag}: dropped again");
-        reads(&db, "k1", "v1", &format!("{tag}: reads go on"));
-        drop(dirty);
-        drop(db);
-        let db = Db::open(&d, o).unwrap_or_else(|e| panic!("{tag}: reopens: {e}"));
-        reads(&db, "k1", "v1", &format!("{tag}: reopened"));
-        for k in [&b"k3"[..], b"k4", b"k5", b"a", b"k6", b"k7"] {
-            assert!(read_vec(&db, k).is_empty(), "{tag}: reopened, refused");
-        }
-        drop(db);
-        let _ = std::fs::remove_dir_all(&d);
+        let mut seen = 0;
+        r.scan(
+            b"k2-",
+            usize::MAX,
+            kv(&mut |k, _| seen += usize::from(k.starts_with(b"k2-"))),
+        )
+        .unwrap();
+        assert_eq!(seen, 0, "{tag}: {what} scans none of the batch");
+    };
+    let fresh = db.reader().unwrap();
+    fresh.set_isolation(supdb::Isolation::Dirty);
+    let h = db.reader().unwrap();
+    unread(&db, "the writer, behind the cut");
+    unread(&h, "a handle, behind the cut");
+    unread(&fresh, "a Dirty handle, behind the cut");
+    // The writes after the cut, with the scan still parked: above the
+    // run's greatest, which the cut table would have taken over an entry
+    // the scan holds, then below it, a put and a delete.
+    db.append(b"k5", b"v5");
+    assert!(
+        db.run_synced_bytes().is_none(),
+        "{tag}: the write left the run, whose table is written no more"
+    );
+    db.append(b"a", b"A");
+    db.put(b"k6", b"v6");
+    db.delete(b"k1");
+    go_tx.send(()).unwrap();
+    let (got, dirty) = scan.join().unwrap();
+    assert!(!got.is_empty(), "{tag}: premise, the scan held the batch");
+    for (k, v) in &got {
+        let want = batch.iter().find(|(bk, _)| bk == k);
+        assert_eq!(
+            want.map(|(_, bv)| bv),
+            Some(v),
+            "{tag}: the scan read {} whole across the cut and the writes after",
+            String::from_utf8_lossy(k)
+        );
     }
+    unread(
+        &dirty,
+        "the handle that held the batch, in a read begun after",
+    );
+    kept(
+        db.commit(),
+        &format!("{tag}: the commit of the writes after"),
+    );
+    for k in [&b"k5"[..], b"a", b"k6"] {
+        assert!(
+            read_vec(&db, k).is_empty(),
+            "{tag}: a write a refused commit carried is read by nothing: {}",
+            String::from_utf8_lossy(k)
+        );
+    }
+    reads(&db, "k1", "v1", &format!("{tag}: the delete is dropped"));
+    unread(&db, "the writer, once the run closed");
+    unread(&h, "a handle, once the run closed");
+    unread(&fresh, "a Dirty handle, once the run closed");
+    db.append(b"k7", b"v7");
+    kept(db.commit(), &format!("{tag}: a commit after that"));
+    kept(db.flush(), &format!("{tag}: a flush after"));
+    assert!(read_vec(&db, b"k7").is_empty(), "{tag}: dropped again");
+    reads(&h, "k1", "v1", &format!("{tag}: reads go on"));
+    drop((dirty, fresh, h));
+    drop(db);
+    let db = Db::open(&d, opts).unwrap_or_else(|e| panic!("{tag}: reopens: {e}"));
+    reads(&db, "k1", "v1", &format!("{tag}: reopened"));
+    for k in [&b"k5"[..], b"a", b"k6", b"k7"] {
+        assert!(read_vec(&db, k).is_empty(), "{tag}: reopened, refused");
+    }
+    // The batch: a refused one was never written; one whose sync failed
+    // is the device's to say, whole or not at all.
+    let held = batch
+        .iter()
+        .filter(|(k, v)| read_vec(&db, k) == vec![v.clone()])
+        .count();
+    let none = batch.iter().all(|(k, _)| read_vec(&db, k).is_empty());
+    match how {
+        RunCut::Refused => assert!(none, "{tag}: reopened, the refused batch"),
+        RunCut::FailedSync => assert!(
+            none || held == batch.len(),
+            "{tag}: reopened, the batch whose sync failed is held whole or not at all: {held}"
+        ),
+    }
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn a_run_cut_at_its_failed_sync_is_written_over_no_entry_a_reader_holds() {
+    a_cut_run("sync", base(), RunCut::FailedSync, false);
+    a_cut_run(
+        "sync-files",
+        common::files(base()),
+        RunCut::FailedSync,
+        false,
+    );
+    a_cut_run(
+        "sync-one",
+        Options {
+            one_file: true,
+            ..base()
+        },
+        RunCut::FailedSync,
+        false,
+    );
+}
+
+#[test]
+fn a_run_cut_by_a_refused_commit_is_written_over_no_entry_a_reader_holds() {
+    a_cut_run("refused", base(), RunCut::Refused, false);
+    a_cut_run(
+        "refused-files",
+        common::files(base()),
+        RunCut::Refused,
+        false,
+    );
+    a_cut_run(
+        "refused-one",
+        Options {
+            one_file: true,
+            ..base()
+        },
+        RunCut::Refused,
+        false,
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_run_cut_under_a_cipher_is_written_over_no_entry_a_reader_holds() {
+    a_cut_run("sync-cipher", under_cipher(), RunCut::FailedSync, true);
+    a_cut_run("refused-cipher", under_cipher(), RunCut::Refused, true);
 }
 
 /// A run whose fdatasync failed is not closed into a segment a manifest
@@ -7801,16 +7968,23 @@ fn a_seal_whose_fsync_failed_is_not_named_durable_by_the_close() {
     ss_pending_close("inline", true);
 }
 
-/// A run's fdatasync whose failure is kept (`Db::lost`), then a write the
-/// run cannot take: the run closes into a seal that refuses to finish the
-/// file and stops the queue. Nothing panics, every call that answers the
-/// caller says the device's error, reads go on, and a reopen after a kill
-/// reads every commit acknowledged before the failure.
-#[test]
-fn a_run_closed_after_its_kept_sync_failure_answers_the_device_and_reads_on() {
-    let d = dir("dur-ss-runlost");
-    let crash = dir("dur-ss-runlost-crash");
-    let opts = base();
+/// A run's commit whose sync fails and is kept (`Db::lost`) -- the run's
+/// fdatasync, or under a cipher the log's, which is the run's durability
+/// there -- then a write the run cannot take: the run closes into a seal
+/// that refuses to finish the file and stops the queue. Nothing panics,
+/// every call that answers the caller says the device's error, reads go
+/// on, and the batch whose commit failed is read by nothing in this life:
+/// not a handle, not one under `Isolation::Dirty`, not the writer, while
+/// the run stands and once it has closed, whose frozen table is read to
+/// its end. The first version left the batch in the table under the
+/// run's count, hidden by the mark alone, and the close froze it into
+/// every handle's reads. A reopen after a kill reads every commit
+/// acknowledged before the failure, and of the failed batch what the
+/// device holds, whole or not at all: this fixture's kill keeps the
+/// files as written, so in the clear the run's file holds it whole.
+fn ss_run_lost(tag: &str, opts: Options, cipher: bool) {
+    let d = dir(&format!("dur-ss-runlost-{tag}"));
+    let crash = dir(&format!("dur-ss-runlost-{tag}-crash"));
     let mut model = SsModel::new();
     let mut db = Db::create(&d, opts.clone()).unwrap();
     for k in 0..900u32 {
@@ -7819,19 +7993,53 @@ fn a_run_closed_after_its_kept_sync_failure_answers_the_device_and_reads_on() {
             db.commit().unwrap();
         }
     }
-    db.fail_next_run_sync();
-    // The batch whose sync fails: visible from its commit on, as a run's
-    // batch is before its sync, and on the file a kill keeps.
+    assert!(db.run_synced_bytes().is_some(), "{tag}: premise, a run");
+    if cipher {
+        db.fail_next_wal_sync();
+    } else {
+        db.fail_next_run_sync();
+    }
+    // The batch whose sync fails, kept out of the model: on the file
+    // behind its marker, and read by nothing.
+    let mut failed = SsModel::new();
     for k in 900..1200u32 {
-        ss_put(&mut db, &mut model, &ss_key(k + 100_000), "r");
+        ss_put(&mut db, &mut failed, &ss_key(k + 100_000), "r");
     }
     let device = "injected";
     match db.commit() {
-        Ok(()) => panic!("the commit answered Ok over the run's failed fdatasync"),
-        Err(e) => assert!(e.to_string().contains(device), "the device's error: {e}"),
+        Ok(()) => panic!("{tag}: the commit answered Ok over its failed sync"),
+        Err(e) => assert!(
+            e.to_string().contains(device),
+            "{tag}: the device's error: {e}"
+        ),
     }
+    let h = db.reader().unwrap();
+    let dirty = db.reader().unwrap();
+    dirty.set_isolation(supdb::Isolation::Dirty);
+    let unread = |db: &Db, state: &str| {
+        for (who, r) in [
+            ("the writer", &**db),
+            ("a handle", &h),
+            ("a Dirty handle", &dirty),
+        ] {
+            ss_check(r, &model, &format!("{tag}: {who}, {state}"));
+            for k in failed.keys() {
+                assert!(
+                    read_vec(r, k).is_empty(),
+                    "{tag}: {who}, {state}, reads {} of the batch whose commit failed",
+                    String::from_utf8_lossy(k)
+                );
+            }
+        }
+    };
+    assert!(
+        db.run_synced_bytes().is_some(),
+        "{tag}: premise, the run stands"
+    );
+    unread(&db, "with the run standing");
     // Below the run's keys: the run closes.
     db.append(&ss_key(7), b"low");
+    assert!(db.run_synced_bytes().is_none(), "{tag}: the run closed");
     for (what, r) in [
         ("a commit", db.commit()),
         ("a sync", db.sync()),
@@ -7839,25 +8047,41 @@ fn a_run_closed_after_its_kept_sync_failure_answers_the_device_and_reads_on() {
         ("a seal", db.seal()),
     ] {
         match r {
-            Ok(()) => panic!("{what} after the run's failed fdatasync answered Ok"),
+            Ok(()) => panic!("{tag}: {what} after the failed sync answered Ok"),
             Err(e) => assert!(
                 e.to_string().contains(device),
-                "{what} answers with the device's error: {e}"
+                "{tag}: {what} answers with the device's error: {e}"
             ),
         }
     }
-    // Through a handle, which reads what was committed: the writer's own
-    // reads see the write staged after the failure too.
-    let h = db.reader().unwrap();
-    ss_check(&h, &model, "after the failure");
-    drop(h);
+    unread(&db, "once the run closed");
+    drop((h, dirty));
     copy_live(&db, &d, &crash);
     drop(db);
     let db = Db::open(&crash, opts).expect("the store opens after a kill");
-    ss_check(&db, &model, "reopened after a kill");
+    // The device's answer for the failed batch, whole or not at all. In
+    // the clear the kill kept the run's file as it was written, the batch
+    // behind its marker.
+    let held = !read_vec(&db, failed.keys().next().unwrap()).is_empty();
+    assert!(held || cipher, "{tag}: reopened, the file held the batch");
+    if held {
+        model.extend(failed);
+    }
+    ss_check(&db, &model, &format!("{tag}: reopened after a kill"));
     drop(db);
     let _ = std::fs::remove_dir_all(&d);
     let _ = std::fs::remove_dir_all(&crash);
+}
+
+#[test]
+fn a_run_closed_after_its_kept_sync_failure_answers_the_device_and_reads_on() {
+    ss_run_lost("clear", base(), false);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_run_closed_after_its_kept_sync_failure_under_a_cipher_answers_the_device_and_reads_on() {
+    ss_run_lost("cipher", under_cipher(), true);
 }
 
 /// A run's close that cannot be made -- the seal queue stopped by a seal

@@ -467,7 +467,12 @@ fn get_uvarint(buf: &[u8], p: &mut usize) -> Option<u64> {
 /// kept as a failed sync is.
 /// A failed fdatasync of the run's file, the commit's own or the one a
 /// thread makes behind the writer, is kept as the log's is, and the run is
-/// never closed into a segment over it.
+/// never closed into a segment over it. The batch of the commit that
+/// answers it is cut out of the run's table at the table's mark
+/// (`Db::cut_run_at_mark`), which stands until the store is reopened: no
+/// handle reads the batch, a handle that reads what is staged included,
+/// nor the writer, while the run stands or once a write has left it. What
+/// a reopened store holds of it is the device's to say.
 ///
 /// A seal that fails to make its segments durable -- a failed fsync of
 /// their data or of the directory that names them, a failed envelope
@@ -47864,24 +47869,62 @@ impl Db {
     /// run's file could not be made -- and the batch is dropped as any
     /// is. With one open, its writer has taken some of the batch, and the
     /// batch is taken back out of the run (`unwrite_run_batch`); where
-    /// that cannot be done the failure is kept (`Db::lost`), the run is
-    /// left as it stands, and the batch, which no mark covers, is read by
-    /// no handle and written by no later call.
+    /// that cannot be done the failure is kept (`Db::lost`). Under a kept
+    /// failure, that one or the one the commit met (the run's failed
+    /// fdatasync, the log's under a cipher), the run's file and its writer
+    /// are left as they stand, and the batch is cut out of the table
+    /// (`cut_run_at_mark`): read by no handle and by no read of the
+    /// writer's, and written by no later call. What a reopened store
+    /// holds of it is the device's to say.
     #[cold]
     #[inline(never)]
     fn run_commit_failed(&mut self, e: std::io::Error) -> std::io::Error {
-        if self.lost.is_some() {
-            return e;
-        }
         if self.direct.is_none() {
             return self.fail_staged(e);
         }
-        // Kept where the batch cannot be taken back, as the device's
-        // own failure: that is the one a caller acts on.
-        match self.unwrite_run_batch() {
-            Ok(()) => e,
-            Err(_) => self.keep_lost(e),
+        let e = if self.lost.is_some() {
+            e
+        } else {
+            // Kept where the batch cannot be taken back, as the device's
+            // own failure: that is the one a caller acts on.
+            match self.unwrite_run_batch() {
+                Ok(()) => return e,
+                Err(_) => self.keep_lost(e),
+            }
+        };
+        self.cut_run_at_mark();
+        e
+    }
+
+    /// The open run's table cut at its mark, under a kept failure
+    /// (`Db::lost`): every entry of a batch whose commit failed after the
+    /// run had counted it (`commit_run_batch` counts a batch before its
+    /// sync, and the mark follows the sync) goes, and the run's count
+    /// goes back with it, so that whatever cuts or freezes the table
+    /// after -- a refused commit (`drop_staged_run`), a write that leaves
+    /// the run (`leave_direct`) -- keeps nothing of the batch: a frozen
+    /// table is read to its end. The table is written no more
+    /// (`run_takes_no_write`), since it stays live behind the cut. The
+    /// sequence numbers the batch took are given back, as
+    /// `unwrite_run_batch` gives them; the file and its writer are left
+    /// alone, which under a kept failure no seal finishes.
+    #[cold]
+    #[inline(never)]
+    fn cut_run_at_mark(&mut self) {
+        debug_assert!(self.lost.is_some(), "a kept store's run alone");
+        // Under a cipher the batch's frames, staged for the log.
+        self.wal.unstage();
+        let mem = self.r.mem().clone();
+        let n = mem.committed_len();
+        if let Some(d) = self.direct.as_mut() {
+            if mem.after & RUN_LOGGED == 0 {
+                self.wal.seq -= d.committed.saturating_sub(n) as u64;
+            }
+            d.committed = d.committed.min(n);
+            d.logged = d.logged.min(n);
         }
+        self.run_takes_no_write();
+        mem.truncate_entries(self.wkey.writing(), n);
     }
 
     /// The batch a run's commit failed on taken back out of the run, and
@@ -48134,7 +48177,8 @@ impl Db {
     /// none to come, and the failure is kept with the run left as it is.
     /// A store that has kept a failure leaves an open run's writer alone:
     /// it may hold part of a batch (`run_commit_failed`), which no commit
-    /// marker covers and no later call writes. The table drops what is
+    /// marker covers and no later call writes, and whose entries are gone
+    /// from the table already (`cut_run_at_mark`). The table drops what is
     /// staged all the same, so that a commit the kept failure refuses
     /// leaves nothing of its batch read, by the writer's own reads either,
     /// and is written no more (`run_takes_no_write`): it stays live, and a
@@ -50543,6 +50587,14 @@ impl Db {
     /// (`take_fresh_mem`) may have been replaced by the landing since.
     /// The forms go with it as `freeze` says.
     fn freeze_table(&mut self, table: &std::sync::Arc<MemTable>) -> bool {
+        // A frozen table is read to its end, by every handle: nothing in
+        // one the writer alone wrote is past its last commit's mark.
+        debug_assert!(
+            table.shared.is_some() || table.committed_at().1 == table.len(),
+            "a table is frozen at its mark: {} entries, {} committed",
+            table.len(),
+            table.committed_at().1
+        );
         if !self.opts.freeze_settles {
             return self.freeze_swap(table);
         }
