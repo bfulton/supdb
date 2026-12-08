@@ -64837,12 +64837,14 @@ impl Maint {
             .name("supdb-zrewarm".into())
             .spawn(move || {
                 // A test's hold before the rewarm trims or asks; in a
-                // store that was crashed it ends there, nothing asked.
+                // store that was crashed it ends there, nothing asked,
+                // and counted ended as one that asked is.
                 if zbuild_hold_wait(
                     &shared.zthread_hold,
                     ZThread::Rewarm.bit(),
                     Some(&shared.life),
                 ) {
+                    zfile::ZEvents::add(&shared.z.rewarm_ends, 1);
                     return;
                 }
                 // The allocator's free pages back first, so the pages
@@ -65551,12 +65553,15 @@ impl Maint {
             .spawn(move || {
                 let _live = live;
                 // A test's hold before the sample reads anything; in a
-                // store that was crashed the sample ends there, unmade.
+                // store that was crashed the sample ends there, unmade,
+                // and its thread says so as one that ran does: a count of
+                // samples still running reads none in a dead store.
                 if zbuild_hold_wait(
                     &shared.zthread_hold,
                     ZThread::Sample.bit(),
                     Some(&shared.life),
                 ) {
+                    zfile::ZEvents::add(&shared.z.sample_ends, 1);
                     return Vec::new();
                 }
                 // Under a cipher the records a sample fills its pages from

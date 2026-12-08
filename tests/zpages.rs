@@ -4160,6 +4160,38 @@ fn the_injected_clock_waits_for_a_sample_on_its_thread() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A sample held on its thread when the store is crashed ends there, and
+/// counts its end as one that ran does (`ZCounts::sample_ends`): the
+/// crash waits for the thread, and a handle claimed before it reads no
+/// sample still running in the dead store.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_sample_held_at_a_crash_ends_and_says_so() {
+    let (dir, db, _model, _inject) = auto_store_with(
+        "sample-held-crash",
+        1 << 40,
+        1_000_000.0,
+        FAULT_40US,
+        |_| {},
+        |db| db.hold_zpage_thread(supdb::db::ZThread::Sample, true),
+    );
+    wait_for_job("the sample at its hold", || {
+        db.zpage_thread_held(supdb::db::ZThread::Sample)
+    });
+    let r = db.reader().unwrap();
+    let c = r.zpage_counts();
+    assert_eq!((c.samples, c.sample_ends), (1, 0), "held: {c:?}");
+    db.crash();
+    let c = r.zpage_counts();
+    assert_eq!(
+        (c.samples, c.sample_ends, c.sampled),
+        (1, 1, 0),
+        "ended at its hold, nothing sampled: {c:?}"
+    );
+    drop(r);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A rewarm on its thread is a job the injected clock waits for, as a
 /// sample is (`running`): a rewarm that comes due while the last one's
 /// thread has not ended is put off to a later look, so how many rewarms a
