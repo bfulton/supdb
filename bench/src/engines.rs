@@ -7130,6 +7130,11 @@ const ROCKS_WB_COMMITS: u64 = 4;
 /// before it flush (`bench/DESIGN.md`, the stall count).
 const ROCKS_BUFFERS: u64 = 32;
 
+/// The files level 0 holds before RocksDB compacts it, where its default is
+/// four: paired at three million keys, both loads of both arms read faster
+/// or level at eight in two sittings (`bench/DESIGN.md`).
+const ROCKS_L0_TRIGGER: i32 = 8;
+
 /// The bytes RocksDB's buffers hold together at most in core: the four
 /// buffers of 128 MiB the base gave every store, which the full rows ran.
 const ROCKS_BUFFERS_TOTAL: u64 = 4 * (128 << 20);
@@ -7256,10 +7261,10 @@ impl Rocks {
     /// a read wants is in memory after the first touch, as it is for the
     /// mapped engines, and a third of the bound under one
     /// (`rocks_block_cache`), a 10-bit Bloom filter per SST with index and
-    /// filter blocks cached, four background threads, and the write side
-    /// set as RocksDB's tuning guide sets it for a bulk load with buffers
-    /// sized to the store, so the store is a tree of levels whose
-    /// compactions its `sync` waits out (see `with`). Not a tuning contest:
+    /// filter blocks cached and level 0's pinned, six background jobs, each
+    /// as "Setup Options and Basic Tuning" sets it, and write buffers sized
+    /// to the store (`rocks_write_side`), its memtables flushed and its
+    /// compactions waited out at `sync` (see `with`). Not a tuning contest:
     /// one stated configuration a reader can recognise as a deployment.
     pub fn create_tuned(path: &Path) -> Res<Rocks> {
         Rocks::with(path, true, true, false, false, false)
@@ -7325,6 +7330,12 @@ impl Rocks {
             bbo.set_block_cache(&cache);
             bbo.set_bloom_filter(10.0, false);
             bbo.set_cache_index_and_filter_blocks(true);
+            // "Setup Options and Basic Tuning", Other General Options:
+            // `table_options.pin_l0_filter_and_index_blocks_in_cache = true;`.
+            // PROBE: off under `SUPDB_ROCKS_NOPIN`, to price it once.
+            bbo.set_pin_l0_filter_and_index_blocks_in_cache(
+                std::env::var_os("SUPDB_ROCKS_NOPIN").is_none(),
+            );
             o.set_block_based_table_factory(&bbo);
             // "Setup Options and Basic Tuning", Other General Options:
             // `opts.max_background_jobs = 6;`. RocksDB widens its thread
@@ -7334,8 +7345,8 @@ impl Rocks {
             // store, as many as the buffers' total the base allowed holds,
             // each merged alone (RocksDB's default), so a flush starts at
             // the first full buffer. Every other setting of it is
-            // RocksDB's default but where a probe of the suite's own
-            // pairings says otherwise (`bench/DESIGN.md`).
+            // RocksDB's default but level 0's trigger, which a pairing in
+            // the suite's shape read faster at eight (`bench/DESIGN.md`).
             let s = sizing();
             let key = if s.key == 0 {
                 crate::run::KEY_SIZE as u64
@@ -7347,17 +7358,7 @@ impl Rocks {
                 .unwrap_or((128 << 20, 4));
             o.set_write_buffer_size(wb as usize);
             o.set_max_write_buffer_number(n as i32);
-            let probe = |n: &str| std::env::var(n).ok().and_then(|v| v.parse::<i32>().ok());
-            if let Some(m) = probe("SUPDB_ROCKS_MERGE") {
-                o.set_min_write_buffer_number_to_merge(m);
-            }
-            if let Some(t) = probe("SUPDB_ROCKS_L0") {
-                o.set_level_zero_file_num_compaction_trigger(t);
-            }
-            if std::env::var_os("SUPDB_ROCKS_LEVELS").is_some() {
-                o.set_target_file_size_base(2 * wb);
-                o.set_max_bytes_for_level_base(2 * 2 * 8 * wb);
-            }
+            o.set_level_zero_file_num_compaction_trigger(ROCKS_L0_TRIGGER);
             // A test's seam: the flushes and compactions written slowly, so
             // that they run past the writes and the sync is what ends them.
             #[cfg(test)]
@@ -7594,12 +7595,6 @@ impl Engine for Rocks {
         // printed in the DB stats as hours, minutes and seconds to the
         // millisecond: the one place the C API hands it out.
         let text = self.db.property_value("rocksdb.dbstats").ok().flatten()?;
-        // PROBE: the stalls by cause beside the time (`SUPDB_ROCKS_STALLS`).
-        if std::env::var_os("SUPDB_ROCKS_STALLS").is_some() {
-            if let Ok(Some(c)) = self.db.property_value("rocksdb.cf-write-stall-stats") {
-                eprintln!("rocksstalls {} {}", self.path.display(), c.trim());
-            }
-        }
         rocks_cumulative_stall_us(&text)
     }
     fn write_buffer_bytes(&self) -> Option<u64> {
