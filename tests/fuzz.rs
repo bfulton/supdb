@@ -4290,13 +4290,13 @@ fn run_range() {
         // log (`ZFUZZ_OPTVARY`), one that dropped none over commits held
         // unwritten held no drop to writing them out.
         let held_drops = !env_flag("ZFUZZ_OPTVARY") || power[4] > 0;
+        // A drop is drawn only where a store's log has frames
+        // (`Cfg::held_frames`), which `ZFUZZ_SHARE=all` turns off in every
+        // seed: no drop can come there, and none is asked for.
+        let drops = share_mode() == 2 || power[3] > 0;
         if bad.is_empty()
             && ran >= 24
-            && (power[1] == 0
-                || power[0] == power[1]
-                || power[2] == 0
-                || power[3] == 0
-                || !held_drops)
+            && (power[1] == 0 || power[0] == power[1] || power[2] == 0 || !drops || !held_drops)
         {
             bad.push(format!(
                 "the power cuts were none, all of one way, or lost nothing, in {ran} seeds: {power:?}"
