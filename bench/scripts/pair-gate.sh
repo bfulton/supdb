@@ -91,7 +91,7 @@ if [ "${1:-}" = "--red" ]; then
   fi
   d="${PAIR_OUT:-pair-gate}/red-liar"
   passed=$(python3 scripts/alternate.py read "$d/100000-base-first" "$d/100000-head-first" \
-    | awk '$1 ~ /^supdb/ && $NF == "within"' | wc -l)
+    | awk '$1 ~ /^supdb/ && $NF == "within" {n++} END {print n + 0}')
   if [ "$passed" -ne 0 ]; then
     echo "pair-gate red: $passed of the liar's engine cells read within a tenth" >&2
     exit 1

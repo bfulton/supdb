@@ -481,10 +481,11 @@ print(sum(1 for x in row["measurements"] if A.engine(x["arm"]) and A.higher_is_b
     # Its table's engine cells, by their verdict, read from the table: a
     # read that died with 1 and printed nothing names no cell worse. At the
     # fewest rounds most cells are ones the rounds cannot tell from none,
-    # and the line says how many.
-    worse=$(awk '$1 ~ /^supdb/ && $NF == "WORSE"' "$red/liar.txt" | wc -l)
-    within=$(awk '$1 ~ /^supdb/ && ($NF == "within" || $NF == "TENTH")' "$red/liar.txt" | wc -l)
-    open=$(awk '$1 ~ /^supdb/ && $NF == "unresolved"' "$red/liar.txt" | wc -l)
+    # and the line says how many. Counted by awk, whose number has no
+    # padding on any platform, where BSD's `wc -l` pads its.
+    worse=$(awk '$1 ~ /^supdb/ && $NF == "WORSE" {n++} END {print n + 0}' "$red/liar.txt")
+    within=$(awk '$1 ~ /^supdb/ && ($NF == "within" || $NF == "TENTH") {n++} END {print n + 0}' "$red/liar.txt")
+    open=$(awk '$1 ~ /^supdb/ && $NF == "unresolved" {n++} END {print n + 0}' "$red/liar.txt")
     # shellcheck disable=SC2154
     if [ "$liar_st" -ne 1 ] || [ "$within" -ne 0 ] || [ "$worse" -eq 0 ]; then
       echo "quick-gate red: a head a tenth slower by hand exited $liar_st with $worse of $m engine cells worse and $within within a tenth or better, where it must exit 1 with some worse and none within" >&2
