@@ -6685,8 +6685,8 @@ pub(crate) mod tests {
         let d = held.dir();
         let one = One::create(&real).unwrap();
         held.vault().keep_in(one.clone());
-        let f = one.make("compact-1.tmp").unwrap();
-        one.expect("compact-1.tmp", 1 << 20);
+        let f = one.make("a file of the store").unwrap();
+        one.expect("a file of the store", 1 << 20);
         f.write_all_at(&[1u8; 1000], 0).unwrap();
         assert!(under(&d).is_some(), "the premise: registered");
         crash(&d);
