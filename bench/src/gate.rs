@@ -6,9 +6,10 @@
 //! the ten rows before it, the median banked quick row had a seventh of
 //! its engine cells under 0.9 of their window, after its comparators'
 //! factor was taken out, and the worst more than half
-//! (`bench/scripts/window_spread.py`). A tenth is the pairing gate's,
-//! which alternates the two builds a process at a time until each cell's
-//! interval says (`scripts/check.sh pair`).
+//! (`bench/scripts/window_spread.py`). A change is the pairing's to
+//! judge, which alternates the two builds a process at a time
+//! (`scripts/check.sh quick` and `pair`); in CI this gate is a report of
+//! drift.
 //!
 //! For each (class, workload, arm, size, quantity), take the last `WINDOW`
 //! rows at the same scale in `runs/` for that class. The new row regresses

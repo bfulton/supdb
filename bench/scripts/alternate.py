@@ -6,6 +6,7 @@ process at a time. The pairing gate's one implementation
     alternate.py run BASE_BIN HEAD_BIN OUT [--first base|head]
                      [--rounds N] [--set VAR=VALUE ...] -- ab|run ARGS...
     alternate.py read OUT1 OUT2 [...]
+    alternate.py widths OUT1 OUT2 [...]
     alternate.py rows base|head OUT1 [...]
     alternate.py --self-test
 
@@ -29,27 +30,32 @@ Its exit is 0 when every round ran, 2 when a process failed.
 `read` reads sittings, at least two, with the order flipped between them.
 A cell is an arm, a quantity whose direction is known, and a size; its
 ratio is head's over base's in the direction the quantity is good (above
-one: head is better), taken a round at a time, and its interval is the
-order statistics' interval of those ratios' median (`interval`), no
-bootstrap. The intervals are family-wise: every cell the read holds is a
-test, so each interval is taken at 1 - 0.05/m for m cells, and a pairing
-that calls no cell wrong when nothing changed is wrong about one of its
-cells at most one time in twenty. A sitting's verdict on a cell:
+one: head is better), taken a round at a time, and its interval is taken
+over every round of every sitting: the signed-rank interval of the centre
+of the logs (`signed_rank_interval`), whose premise, a distribution
+symmetric about its centre, the two sittings make under the null: the
+second is the first with the order flipped, so a round's log ratio in one
+is the mirror of the other's. Paired head against itself at the quick
+gate's shape, it gave the engine's cells half-widths a fifth to a third
+narrower than the order statistics' interval of the median (`widths`).
+The family is the engine arms' cells, and each interval is at 1 - 0.05/m
+for its m cells, so a pairing of two builds that differ in nothing calls
+one of them worse at most one time in twenty; the comparators and the
+floors run in the same rounds as the control and are printed at the same
+level. A cell is
 
-    within a tenth   the interval lies above 0.9;
-    worse            the interval lies below one and the median is 0.9
-                     or less: slower, by a tenth or more;
-    unresolved       anything else: the rounds cannot tell, including a
-                     cell slower by less than a tenth whose interval still
-                     reaches 0.9, and a cell with too few rounds for any
-                     interval at the family's level.
+    worse            its interval lies wholly below one, and the median of
+                     every sitting leans below one too;
+    within a tenth   its interval lies above 0.9;
+    unresolved       anything else, printed with its half-width, the
+                     smallest change the rounds could have seen there.
 
-Across sittings a cell is within a tenth or worse only where every
-sitting says so, and unresolved otherwise. The exit is 1 where any cell
-is worse, else 3 where any is unresolved, else 0; 2 where a sitting
-could not be read, or a cell is not in two sittings of both orders.
-Every cell is of the change, the comparators' and the floors' included:
-the cells the change cannot reach are the pairing's control (CLAUDE.md).
+Every cell is printed, worst median first. The exit is 1 where an engine
+cell is worse, else 0; 2 where a sitting could not be read, a cell is not
+in sittings of both orders, or no cell is an engine arm's. `widths` prints
+the half-widths the signed-rank and the order statistics' intervals give
+the engine cells, by kind of quantity: the count the estimator was chosen
+by.
 
 `rows` prints one build's rows of `run` sittings as one row on stdout,
 each cell's samples the rounds' in the order they ran, and every list a
@@ -196,7 +202,7 @@ def signed_rank_interval(xs, conf=0.95):
 ESTIMATORS = {"order": interval, "signed-rank": signed_rank_interval}
 
 
-def verdict(by_sitting, conf=0.95, estimator="order"):
+def verdict(by_sitting, conf=0.95, estimator="signed-rank"):
     """A cell's verdict from its rounds' ratios, a list a sitting: the
     interval over every round of every sitting at `conf`; worse where it
     lies wholly below one and every sitting's median leans below one too;
@@ -312,7 +318,8 @@ def held_cells(dirs):
     return held, None
 
 
-def read(dirs, estimator="order"):
+def read(dirs):
+    estimator = "signed-rank"
     held, err = held_cells(dirs)
     if err:
         print(f"alternate: {err}", file=sys.stderr)
@@ -445,7 +452,7 @@ def self_test():
     down = [0.80, 0.82, 0.85, 0.86, 0.88, 0.89]
     assert verdict([up, up])[0] == "within"
     assert verdict([down, down])[0] == "worse"
-    assert verdict([down, down], estimator="signed-rank")[0] == "worse"
+    assert verdict([down, down], estimator="order")[0] == "worse"
     # Worse at any size the interval clears, not only past a tenth.
     assert verdict([[0.97] * 6, [0.98] * 6])[0] == "worse"
     assert verdict([[0.80, 0.85, 0.97, 1.02, 1.05, 1.10]] * 2)[0] == "unresolved"
@@ -486,11 +493,10 @@ def self_test():
     # with a spread past a tenth is unresolved, printed and judged by
     # nothing.
     assert quiet(read, sittings(0.85, 0.01)) == EXIT_WORSE
-    assert quiet(read, sittings(0.85, 0.01), "signed-rank") == EXIT_WORSE
     assert quiet(read, sittings(1.0, 0.01)) == 0
     assert quiet(read, sittings(0.95, 0.05)) == EXIT_WORSE
-    assert quiet(read, sittings(1.0, 0.1)) == 0
-    held, _ = held_cells(sittings(1.0, 0.1))
+    assert quiet(read, sittings(1.0, 0.2)) == 0
+    held, _ = held_cells(sittings(1.0, 0.2))
     assert verdict([r for _, r in held[("supdb", "read reads_per_s", 10000)]], 1 - ALPHA / 2)[0] == "unresolved"
     # The comparators are the control and not the family: a control slower
     # by hand is printed and fails nothing.
@@ -504,18 +510,12 @@ def self_test():
         sys.stdout = old
     assert said.startswith(f"2 engine cells, each interval at {1 - ALPHA / 2:.7f}"), said
     assert "control within" in said
-    old, sys.stdout = sys.stdout, io.StringIO()
-    try:
-        read(sittings(1.0, 0.01), "signed-rank")
-        said = sys.stdout.getvalue()
-    finally:
-        sys.stdout = old
     assert "(family-wise 0.05, signed-rank)" in said, said
     # The two estimators differ where the rounds are skewed.
     skew = [0.90, 0.97, 0.98, 0.985, 0.99, 0.995, 1.0, 1.005, 1.01, 1.02, 1.03, 1.2]
     assert interval(skew) != signed_rank_interval(skew)
-    assert verdict([skew[:6], skew[6:]], estimator="signed-rank")[1] == signed_rank_interval(skew)
-    assert verdict([skew[:6], skew[6:]])[1] == interval(skew)
+    assert verdict([skew[:6], skew[6:]])[1] == signed_rank_interval(skew)
+    assert verdict([skew[:6], skew[6:]], estimator="order")[1] == interval(skew)
     # The family's size sets the level: eight rounds over both sittings
     # give a cell of four an interval and a cell of eight none.
     held, _ = held_cells(sittings(1.0, 0.0, rounds=4))
@@ -642,11 +642,7 @@ def main(argv):
     if argv[1:2] == ["--self-test"]:
         return self_test()
     if argv[1:2] == ["read"] and len(argv) >= 3:
-        rest = argv[2:]
-        est = "order"
-        if rest[:1] == ["--estimator"] and len(rest) > 2 and rest[1] in ESTIMATORS:
-            est, rest = rest[1], rest[2:]
-        return read(rest, est)
+        return read(argv[2:])
     if argv[1:2] == ["widths"] and len(argv) >= 3:
         return widths(argv[2:])
     if argv[1:2] == ["rows"] and len(argv) >= 4 and argv[2] in ("base", "head"):

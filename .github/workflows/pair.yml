@@ -2,13 +2,13 @@ name: pair
 
 # The suite at the run's head against the suite at a base, two builds
 # alternated a process at a time in two sittings with the order flipped,
-# every cell read for a tenth (scripts/check.sh pair: bench/scripts/
-# pair-gate.sh, after the gate has been shown to fail a build made a tenth
-# slower by hand and to pass the head against itself). Run by hand: a
-# hosted runner is a shared machine whose speed moves between processes,
-# so a cell there may stay unresolved where the guest the series is
-# measured on resolves it, and every run costs hosted hours. The base left
-# empty is the merge-base of the run's head and main (scripts/base.sh).
+# over the arms, passes and rungs a person names (scripts/check.sh pair:
+# bench/scripts/pair-gate.sh, after the gate has been shown to fail a build
+# made a tenth slower by hand and to pass the head against itself). Run by
+# hand: every pull request's run pairs the whole quick row already (the
+# quick jobs of ci.yml), and this is for a shape that row does not take.
+# The base left empty is the merge-base of the run's head and main
+# (scripts/base.sh).
 
 on:
   workflow_dispatch:

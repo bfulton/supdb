@@ -74,7 +74,7 @@ impl Scale {
     /// interval of the median is the sample range (`Samples::median_ci`),
     /// three quarters sure at three reps, fifteen sixteenths at five and
     /// sixty-three sixty-fourths at seven: coarse, and too coarse to see a
-    /// tenth, which is the pairing gate's (`scripts/check.sh pair`).
+    /// tenth, which is the pairing's (`scripts/check.sh quick` and `pair`).
     pub fn reps(&self) -> usize {
         match self {
             Scale::Quick => 5,

@@ -59,10 +59,11 @@ engine in the way (a durable framed append, a mapped sequential read, a
 dependent load, a fresh page). Every comparison is
 guarantee-matched, durable against durable and buffered against buffered.
 A run writes one row of raw samples; `bench figures` draws every figure
-from the committed rows, and `bench gate` fails a row whose cells fall
-clear of the last ten of its machine class, which catches large drift; a
-change is held to a tenth by `sh scripts/check.sh pair`, which runs the
-suite built at the change and at its base a process at a time. [`bench/DESIGN.md`](bench/DESIGN.md)
+from the committed rows, and `bench gate` reads a row against the last ten
+of its machine class, which catches large drift. A change is gated by
+`sh scripts/check.sh quick`, which runs every arm of the quick row in the
+suite built at the change and at its base, a process at a time, and fails
+a cell of the engine that reads worse at a family-wise five percent. [`bench/DESIGN.md`](bench/DESIGN.md)
 is the specification.
 
 What the suite's shape reaches in each engine is said there, and a row is
@@ -115,17 +116,17 @@ installed anywhere:
 2. Under Actions, choose the `ci` workflow and run it by hand. Its `arms`
    input takes a comma-separated list, `supdb,lmdb` for instance, and runs
    those arms alone in a fraction of the time; empty, it runs every arm.
-3. When the `quick` job ends, download its `quick-row` artifact: one JSON
-   row under `quick/` holding the raw per-rep samples of every quantity and
-   the machine as the row records it, with the gate's verdict in the job's
-   log. [`bench/DESIGN.md`](bench/DESIGN.md) names every quantity and says
-   how it is measured.
+3. When the `quick` job ends, download its `quick-row` artifact: the
+   change's rounds as one JSON row under `drift/quick/`, holding the raw
+   samples of every quantity and the machine as the row records it, and
+   the figures drawn from it, with the pairing's verdict and the series'
+   report of drift in the job's log. [`bench/DESIGN.md`](bench/DESIGN.md)
+   names every quantity and says how it is measured.
 
-A run of every arm takes twenty to thirty minutes on `ubuntu-latest`. The
-row's class is the runner's CPU model, and the hosted runners rotate between
-several, so the gate has a band for a class only once three rows of it are
-committed; the `bank-row` workflow proposes the hosted rows as a pull
-request after each merge that changes more than rows and figures, and
+The row's class is the runner's CPU model, and the hosted runners rotate
+between several, so the series has a band for a class only once three rows
+of it are committed; the `bank-row` workflow proposes the hosted rows as a
+pull request after each merge that changes more than rows and figures, and
 merging one is a person's decision.
 
 ## Usage
@@ -470,7 +471,7 @@ sh scripts/deps.sh             # the pinned toolchain and what else the checks n
 cargo build --release
 cargo test --profile checked  # the release profile with overflow checks and debug assertions on
 sh scripts/check.sh            # build, test, stride, lint, wasm, bench, lists -- the default set
-sh scripts/check.sh quick      # one quick-scale measurement, on an otherwise idle machine
+sh scripts/check.sh quick      # the change paired against its base over the quick row, on an otherwise idle machine
 sh scripts/check.sh fscrypt    # a store under a key, on a filesystem scripts/fscrypt.sh makes
 sh scripts/check.sh cost       # what a store in the clear pays an operation, against the base
 sh scripts/check.sh cross-arm  # the library's tests for aarch64, under qemu-user

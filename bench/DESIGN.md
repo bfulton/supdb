@@ -1644,14 +1644,14 @@ and true; it cannot see a tenth.
 
 ## The gate
 
-The series' gate catches large drift; it is not a gate of a tenth. Its
+A change is gated by pairing, below; the series' gate reads a row against
+the rows before it and catches large drift, and in CI it is a report. Its
 intervals are a few reps' ranges and its history is other runs: gated
 against the ten rows before it, the median banked quick row had a seventh
 of its engine cells below 0.9 of their window's median, after the row's
 comparators' factor was taken out, from a fiftieth to more than half
 across the 65 rows of the three largest classes (`python3
-bench/scripts/window_spread.py quick`, at `a54478a`). A tenth is the
-pairing gate's, below.
+bench/scripts/window_spread.py quick`, at `a54478a`).
 
 For each (class, workload, arm, size, quantity), take the last 10 rows at
 the same scale in `runs/` for that class. The new row **regresses** if its CI lies
@@ -1723,43 +1723,78 @@ once, here.
 
 ### The pairing gate
 
-A change is held to a tenth by pairing the suite built at its head with the
-suite built at its base (`scripts/check.sh pair`): two binaries alternated
-a process at a time, each process one `bench ab` of the same arms, passes
-and sizes, in two sittings with the order flipped, as CLAUDE.md holds a
-pairing (`bench/scripts/pair-gate.sh`, `bench/scripts/alternate.py`). A
-cell's ratio is head's rate over base's in the direction it is good, taken
-a round at a time, and its interval is the order statistics' interval of
-those ratios' median at 95%. A sitting runs rounds until every cell is
-resolved, six at the least and a hundred at the most, which the head
-against itself needed at a hundred thousand keys: within a tenth where
-the interval lies above 0.9; worse where it lies below one and the median
-is 0.9 or less; unresolved otherwise. A cell is within or worse only where
-both sittings say so. The exit is 1 for a cell worse, 3 for one still
-unresolved, printed with its interval and its rounds, and 2 for a sitting
-that did not run, and each fails. Variables the suite reads from the
-environment are given to both builds alike (`PAIR_SETS`), every other
-`SUPDB_` one scrubbed from both, and a bound to both (`PAIR_AB`). The two
-builds run the same passes, named (`--passes`), wherever one has a pass
-the other lacks: the engine's counters a pairing reads (`count ...`) sum
-over the whole pass, and a head whose default passes added `beside` and
-`multi` read them up to ten times its base's with nothing changed.
+A change is held to the suite built at its base by pairing the two builds
+on one machine: two binaries alternated a process at a time, in two
+sittings with the order flipped, as CLAUDE.md holds a pairing
+(`bench/scripts/alternate.py`). A cell is an arm, a quantity and a rung;
+its ratio is the head's over the base's in the direction the quantity is
+good, a round at a time, and its interval is taken over every round of
+both sittings. The family is the engine arms' cells, each interval at
+1 - 0.05/m for its m cells, so two builds that differ in nothing are
+called worse in some cell at most one time in twenty; the comparators and
+the floors run in the same rounds as the control and are printed at the
+same level. The rounds are fixed before the first and read once: a sitting
+that stopped where its cells first resolved would have looked once a round,
+and its intervals would cover less than they say.
 
-Its red input runs first: a build that reports its engine arms a tenth
-slower and its comparators as measured (feature `liar`, `run::LIAR_SCALE`,
-in the harness, so the engine reads nothing of it) has to fail with not
-one engine cell within a tenth, and the head against itself has to pass,
-at a hundred thousand keys over the point reads. A cell slowed by exactly
-a tenth sits on the line, so its verdict is worse or unresolved by where
-the rounds fall, and within never. Not every cell resolves at any count:
-the p99 of a load's hundred commits at a hundred thousand keys is its
-second slowest, and the head against itself read supdb's at [0.85, 1.04]
-after a hundred rounds; a pairing that times it names it unresolved, with
-its interval and its rounds, and fails. Every cell of the
-pairing is of the change, the comparators' included: the cells a change
-cannot reach are its control. It is a timing run and is outside the
-default set; CI runs it by hand (`pair.yml`), and a shared runner may
-leave a cell unresolved that the guest resolves.
+- **Worse**, and the change fails: the interval lies wholly below one, and
+  every sitting's median leans below one too. A loss of any size the
+  rounds can see is worse.
+- **Within a tenth**: the interval lies above 0.9.
+- **Unresolved**: anything else, printed with its half-width, the smallest
+  loss the rounds could have seen there.
+
+Every cell is printed, worst median first, with its interval, its rounds
+and its half-width. A sitting that did not run fails, as a verdict the
+check has not earned. An arm only the head names is new and an arm only
+the base names is removed: each is printed and judged by nothing, having
+no build to be paired with.
+
+A cell's half-width says what judges it. A loss wider than the half-width
+reads worse here. What is narrower than it is held by the cost gate's
+count of what a store in the clear pays an operation, by function
+(`scripts/check.sh cost`), and by the two-sitting pairing of the change on
+a quiet machine before it merges (`scripts/check.sh pair`), which is this
+gate's statistics on a machine whose cells resolve further.
+
+The quick gate (`scripts/check.sh quick`, `bench/scripts/quick-gate.sh`) is
+this pairing over the quick row: each round's process is a quick row of
+one rep of every arm, `bench run --scale quick --reps 1`, so the pairing
+holds every arm and every rung the row does. The row is split into slices
+of arms and rungs (`bench/scripts/quick-slices.txt`), each paired on a
+runner of its own in CI, twenty rounds a sitting, and read as one family;
+the slices are held first to being the whole row, by the arms and rungs
+each build's own run plans (`bench run --print-plan`). The head's rounds,
+as one row, are then read against the banked rows by the series' gate, a
+report of drift, and the figures are drawn from them.
+
+A cell's interval is the signed-rank interval of the centre of its
+rounds' log ratios over both sittings, exact for the rounds it has: the
+second sitting is the first with the order flipped, so with nothing
+changed the pooled ratios are symmetric about one, which is the test's
+premise. Paired head against itself on this guest at the quick gate's
+shape, the slice `low-lmdb` at twenty rounds a sitting, its half-widths
+over the 423 engine cells were 21.8% at the median and 44.1% at the
+ninetieth percentile, where the order statistics' interval of the median
+gave 27.6% and 57.4%, and no cell read worse (`QUICK_SLICE=low-lmdb sh
+bench/scripts/quick-gate.sh slice`, with the head's binary as both builds
+under `quick-gate/bin`, then `python3 bench/scripts/alternate.py widths`
+over its two sittings, at `133b9e32`).
+
+The pair group (`scripts/check.sh pair`, `bench/scripts/pair-gate.sh`)
+is the same read over `bench ab` tables, for the arms, passes, rungs and
+bound a change names. Its red input runs first: a build that reports its
+engine arms a tenth slower and its comparators as measured (feature
+`liar`, `run::LIAR_SCALE`, in the harness, so the engine reads nothing of
+it) has to read worse with not one engine cell within a tenth, and the
+head against itself has to pass, at a hundred thousand keys over the
+point reads. Variables the suite reads from the environment are given to
+both builds alike (`PAIR_SETS`), every other `SUPDB_` one scrubbed from
+both, and a bound to both (`PAIR_AB`). The two builds run the same
+passes, named (`--passes`), wherever one has a pass the other lacks: the
+engine's counters a pairing reads (`count ...`) sum over the whole pass,
+and a head whose default passes added `beside` and `multi` read them up
+to ten times its base's with nothing changed.
 
 ## Figures
 
