@@ -30241,6 +30241,11 @@ impl Drop for Entered<'_> {
 
 impl Drop for Reader {
     fn drop(&mut self) {
+        // A snapshot held to the drop is released as `release` releases
+        // it: unpinned, and what it held swept by its end, since the
+        // segment work, gone quiet with only snapshots' pins holding what
+        // waits, sleeps with no deadline on that sweep.
+        self.release();
         if let Some(slot) = self.pin_slot {
             self.shared.readers.release(slot);
         }
@@ -30267,8 +30272,8 @@ impl Drop for Reader {
                     .live_handles
                     .fetch_sub(1, AtomicOrdering::Release);
             }
-            // A handle dropped with its snapshot held: the slot's next
-            // handle holds none.
+            // The slot's next handle holds no snapshot (`release` above
+            // cleared it where one was held).
             self.shared.write_counts[slot]
                 .1
                 .store(false, AtomicOrdering::SeqCst);

@@ -23945,6 +23945,36 @@ fn a_store_asleep_with_a_state_held_frees_it_at_the_holders_leave() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// As `a_store_asleep_with_a_state_held_frees_it_at_the_holders_leave`, the
+/// holder dropped with its snapshot held in place of a release: the drop
+/// releases as the release does, so what the snapshot held is swept as the
+/// handle goes, with the loop still asleep.
+#[test]
+fn a_store_asleep_with_a_state_held_frees_it_at_the_holders_drop() {
+    let (d, mut db, h) = store_at_rest("idle-dropped", common::options());
+    let held = retire_under_a_snapshot(&mut db, &h);
+    let a = idle(&h);
+    wait_for("a quiet sweep, and a sleep after it", || {
+        let c = idle(&h);
+        c.quiet_sweeps > a.quiet_sweeps && c.sleeps + c.clock_sleeps > a.sleeps + a.clock_sleeps
+    });
+    assert!(
+        db.retired_states() > 0,
+        "premise: the snapshot holds the state"
+    );
+    let slept = idle(&h);
+    drop(held);
+    assert_eq!(db.retired_states(), 0, "the drop swept what it held");
+    assert_eq!(
+        idle(&h).wakes,
+        slept.wakes,
+        "the loop woke between its sleep and the drop"
+    );
+    drop(h);
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// A handle's read in flight, whose leave sweeps nothing, holding a state
 /// across the segment work's quiet sweep: the read is a callback the test
 /// holds open, and the state the writer retires under it.
