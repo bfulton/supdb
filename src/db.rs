@@ -21062,8 +21062,37 @@ fn seq_begin<W: crate::sync::LockWord>(lock: &W) -> u32 {
         if v & 1 == 0 || stripe_marked(lock) {
             return v;
         }
+        stripe_waited();
         crate::sync::spin_loop();
     }
+}
+
+thread_local! {
+    /// A test's: the count this thread's reads add to each time they find
+    /// a stripe held by another and wait (`count_stripe_waits`).
+    static STRIPE_WAITS: std::cell::RefCell<Option<std::sync::Arc<AtomicU64>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// A test's seam: each wait of this thread's reads at a stripe another
+/// thread holds adds one to `count`, so that a test sees the read waiting
+/// rather than giving it a stretch of wall to come to the wait in; `None`
+/// stops the count. Asked only on the waiting path.
+#[doc(hidden)]
+pub fn count_stripe_waits(count: Option<std::sync::Arc<AtomicU64>>) {
+    STRIPE_WAITS.with(|w| *w.borrow_mut() = count);
+}
+
+/// `seq_begin`'s wait, counted where a test asked (`count_stripe_waits`).
+/// Out of line: no read that does not wait pays for it.
+#[cold]
+#[inline(never)]
+fn stripe_waited() {
+    STRIPE_WAITS.with(|w| {
+        if let Some(c) = w.borrow().as_ref() {
+            c.fetch_add(1, AtomicOrdering::Relaxed);
+        }
+    });
 }
 
 /// The sequence lock's reader, its second half: whether what was read
@@ -27553,6 +27582,11 @@ struct Shared {
     /// slot's give-back while this holds.
     #[cfg(test)]
     linger_finish: std::sync::atomic::AtomicBool,
+    /// A test's: raised by the close as it joins a build at a merge's
+    /// finish (`Maint::stop`), so that a test sees the close at its join
+    /// and not only not returned yet.
+    #[cfg(test)]
+    finish_joining: std::sync::atomic::AtomicBool,
     /// The outputs those builds are of, by the name each had at its finish,
     /// from its slot taken to its thread's end: an output being built at
     /// its finish is a build in flight -- not built ahead again, and in
@@ -45374,6 +45408,8 @@ impl Db {
             fail_finish_spawn: std::sync::atomic::AtomicBool::new(false),
             #[cfg(test)]
             linger_finish: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(test)]
+            finish_joining: std::sync::atomic::AtomicBool::new(false),
             z_finish_names: std::sync::Mutex::new(Vec::new()),
             z_finish_coded: std::sync::Mutex::new(Vec::new()),
             z_left_seals: std::sync::Mutex::new(std::collections::HashMap::new()),
@@ -46841,6 +46877,8 @@ impl Db {
             fail_finish_spawn: std::sync::atomic::AtomicBool::new(false),
             #[cfg(test)]
             linger_finish: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(test)]
+            finish_joining: std::sync::atomic::AtomicBool::new(false),
             z_finish_names: std::sync::Mutex::new(Vec::new()),
             z_finish_coded: std::sync::Mutex::new(Vec::new()),
             z_left_seals: std::sync::Mutex::new(std::collections::HashMap::new()),
@@ -62731,6 +62769,10 @@ impl Maint {
                 .unwrap_or_else(|e| e.into_inner()),
         );
         for h in threads {
+            #[cfg(test)]
+            self.shared
+                .finish_joining
+                .store(true, AtomicOrdering::Release);
             let _ = h.join();
         }
         if self.pending_on()
@@ -75840,14 +75882,23 @@ mod finish_coding {
             db.close().unwrap();
             let _ = tx.send(());
         });
-        // The close is to wait for the thread: the stretch it is given to
-        // return early is wall, since what is tested is that it does not.
-        let early = rx
-            .recv_timeout(std::time::Duration::from_millis(300))
-            .is_ok();
+        // The close at its join of the build's thread, which lingers: a
+        // close that only waited for the count never comes to it.
+        let t = std::time::Instant::now();
+        while !shared.finish_joining.load(AtomicOrdering::Acquire) {
+            assert!(
+                t.elapsed() < std::time::Duration::from_secs(60),
+                "the close never joined the build's thread"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert!(
+            rx.try_recv().is_err(),
+            "the close returned with a build's thread running"
+        );
         shared.linger_finish.store(false, AtomicOrdering::Release);
         closing.join().unwrap();
-        assert!(!early, "the close returned with a build's thread running");
+        assert!(rx.try_recv().is_ok(), "the close returned once joined");
         let _ = std::fs::remove_dir_all(&base);
     }
 

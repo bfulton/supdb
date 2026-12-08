@@ -64,6 +64,16 @@ impl<F: FnMut()> Drop for OnDrop<F> {
 }
 
 /// Every value of `k`, oldest first, through the handle `r`.
+/// Until `count` is past nothing, a minute at most: a state a test waits
+/// for by the count it leaves.
+fn wait_for_count(count: &std::sync::atomic::AtomicU64, what: &str) {
+    let t = std::time::Instant::now();
+    while count.load(std::sync::atomic::Ordering::Relaxed) == 0 {
+        assert!(t.elapsed() < std::time::Duration::from_secs(60), "{what}");
+        std::thread::yield_now();
+    }
+}
+
 fn handle_values(r: &supdb::Reader, k: &[u8]) -> Vec<Vec<u8>> {
     let mut got = Vec::new();
     r.read_all(k, vf(&mut |v| got.push(v.to_vec())))
@@ -2176,20 +2186,23 @@ fn another_threads_read_of_a_held_key_waits_for_the_rmw() {
     assert!(r.put(key, b"aaaa").unwrap());
     for second in [&b"bbbb"[..], b"a longer value"] {
         let other = db.reader().unwrap();
-        let (asked_tx, asked) = std::sync::mpsc::channel();
         let (go_tx, go) = std::sync::mpsc::channel::<()>();
+        let waits = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let seen = waits.clone();
         let reader = std::thread::spawn(move || {
             go.recv().unwrap();
-            asked_tx.send(()).unwrap();
-            handle_values(&other, key)
+            supdb::db::count_stripe_waits(Some(seen));
+            let got = handle_values(&other, key);
+            supdb::db::count_stripe_waits(None);
+            got
         });
         let mut before = Vec::new();
         assert!(r
             .rmw(key, second, |old| {
                 before = old.to_vec();
                 go_tx.send(()).unwrap();
-                asked.recv().unwrap();
-                std::thread::sleep(std::time::Duration::from_millis(100));
+                // Held until the other thread's read waits at the stripe.
+                wait_for_count(&waits, "the other thread's read waiting at the hold");
             })
             .unwrap());
         assert_eq!(reader.join().unwrap(), vec![second.to_vec()]);
@@ -2242,19 +2255,21 @@ fn a_closure_that_panics_leaves_no_mark_of_its_hold_on_its_thread() {
         assert!(caught.is_err());
         let holder = db.reader().unwrap();
         let (held_tx, held) = std::sync::mpsc::channel();
-        let (go_tx, go) = std::sync::mpsc::channel::<()>();
+        let waits = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let seen = waits.clone();
         let t = std::thread::spawn(move || {
             assert!(holder
                 .rmw(key, second, |_| {
                     held_tx.send(()).unwrap();
-                    go.recv().unwrap();
-                    std::thread::sleep(std::time::Duration::from_millis(100));
+                    // Held until this thread's read waits at the stripe.
+                    wait_for_count(&seen, "the first thread's read waiting at the hold");
                 })
                 .unwrap());
         });
         held.recv().unwrap();
-        go_tx.send(()).unwrap();
+        supdb::db::count_stripe_waits(Some(waits));
         assert_eq!(handle_values(&r, key), vec![second.to_vec()]);
+        supdb::db::count_stripe_waits(None);
         t.join().unwrap();
     }
     drop(r);
