@@ -2156,10 +2156,6 @@ impl Paging for Paged {
     fn size(&self) -> u64 {
         self.len
     }
-    /// Every chunk lent has passed its tag.
-    fn authenticated(&self) -> bool {
-        true
-    }
 
     #[inline]
     fn place(&self, off: u64, len: usize) -> Option<*const u8> {
@@ -2822,10 +2818,6 @@ impl Paging for Stream {
 
     fn size(&self) -> u64 {
         self.len
-    }
-    /// Every chunk lent has passed its tag.
-    fn authenticated(&self) -> bool {
-        true
     }
 
     /// Nothing is made present where the mapping is: a stream lends from

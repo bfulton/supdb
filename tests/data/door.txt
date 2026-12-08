@@ -66,6 +66,7 @@ thread	src/flatindex.rs	*	3	the writer's helper thread (S1: pin::)
 cfgout	src/block.rs	crc32_from	1	aarch64: the CRC instructions' dispatch
 cfgout	src/block.rs	crc32c_hw	1	aarch64: the CRC instructions
 cfgout	src/block.rs	crc32c_hw_x4	1	aarch64: the CRC instructions, four inputs at once
+cfgout	src/blob.rs	Blob::advised_random	1	not debug_assertions: no record of the advice is kept, and the answer is no
 cfgout	src/db.rs	Reader::convert_walked	1	not debug_assertions: a binding the check below uses
 cfgout	src/db.rs	io_priority_class	1	not Linux: no I/O class
 cfgout	src/db.rs	cpu_class_idle	1	not Linux: no scheduling class to read

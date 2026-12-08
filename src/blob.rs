@@ -1581,9 +1581,10 @@ impl<B: Bytes> Blob<B> {
     #[doc(hidden)]
     pub fn advised_random(&self) -> bool {
         #[cfg(debug_assertions)]
-        return self.advised_random.load(AtomicOrdering::Relaxed);
+        let advised = self.advised_random.load(AtomicOrdering::Relaxed);
         #[cfg(not(debug_assertions))]
-        false
+        let advised = false;
+        advised
     }
 
     /// This source's pages unmapped from the process
