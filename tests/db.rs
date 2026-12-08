@@ -6600,6 +6600,50 @@ fn a_store_checked_at_first_read_returns_to_the_plain_mapping_once_verified() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// The return ranks the returned segments before it publishes them, and
+/// the rank asks whether the store shares its live table, which the
+/// upkeep reads inside an operation: a store that shares on demand,
+/// checked at first read, has every segment returned by the upkeep's own
+/// turns on its thread, and reads as written after.
+#[test]
+fn a_store_that_shares_its_live_table_returns_its_segments_to_the_plain_mapping() {
+    let (d, o) = first_read_store("first-read-shares");
+    let o = Options {
+        share_on_write: true,
+        // Sharing is a held log's with no frames.
+        sync: supdb::SyncPolicy::Explicit,
+        held_frames: false,
+        adaptive_shape: false,
+        scan_block_cache: true,
+        // The upkeep on a thread of its own, outside the writer's calls.
+        publish_in_background: true,
+        ..o
+    };
+    let mut db = Db::open(&d, o).unwrap();
+    assert!(db.shares(), "the premise: the store shares on demand");
+    let lazy = db.segments_checked_as_read();
+    assert!(lazy > 0);
+    // The return made by the upkeep's own turns, not inside the settle.
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while db.key_check_counts()[0] < lazy && std::time::Instant::now() < until {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert_eq!(
+        db.key_check_counts()[0],
+        lazy,
+        "the upkeep's turns returned every segment"
+    );
+    db.settle().unwrap();
+    assert_eq!(db.key_check_counts()[0], lazy, "every segment returned");
+    assert_eq!(db.segments_checked_as_read(), 0);
+    for k in (0..3000u32).step_by(7) {
+        let key = format!("key-{k:05}");
+        assert_eq!(read_vec(&db, key.as_bytes()), vec![first_read_value(k)]);
+    }
+    db.close().unwrap();
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// A read in flight across a segment's return to the plain mapping answers
 /// as written: a handle scanning the whole store over and over on a thread
 /// of its own, its state pinned for each scan, while the writer's settle
