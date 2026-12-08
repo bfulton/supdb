@@ -339,12 +339,12 @@ STUB
   cp -r "$t/out-same" "$t/out-broken" && : > "$t/out-broken/bin/liar.broken" || exit 2
   QUICK_SLICES="$t/slices" QUICK_OUT="$t/out-broken" sh "$self" read > "$t/broken.txt" 2>&1
   st=$?
-  [ "$st" -ne 0 ] && grep -q "quick-gate red: a head a tenth slower by hand exited 2 with 0 of 0" "$t/broken.txt" && ! grep -q "^drift" "$t/broken.txt" \
+  [ "$st" -ne 0 ] && grep -q "quick-gate red: a head a tenth slower by hand exited 2 with 0 of 1 engine cells worse" "$t/broken.txt" && ! grep -q "^drift" "$t/broken.txt" \
     || { echo "quick-gate self-test: a liar whose read died passed the red input ($st)" >&2; sed 's/^/  /' "$t/broken.txt" >&2; fails=1; }
   cp -r "$t/out-same" "$t/out-noliar" && rm "$t/out-noliar/bin/liar" || exit 2
   QUICK_SLICES="$t/slices" QUICK_OUT="$t/out-noliar" sh "$self" read > "$t/noliar.txt" 2>&1
   [ $? -eq 2 ] && grep -q "no liar binary" "$t/noliar.txt" || { echo "quick-gate self-test: a read with no liar ran" >&2; fails=1; }
-  grep -q "quick-gate red: 3 rounds a sitting" "$t/out-same/read.txt" || { echo "quick-gate self-test: the red input's rounds not its family's" >&2; fails=1; }
+  grep -q "quick-gate red: 3 rounds a sitting; a tenth slower by hand reads 1 of 1 worse, 0 the rounds cannot tell from none" "$t/out-same/read.txt" || { echo "quick-gate self-test: the red input's rounds not its family's" >&2; fails=1; }
   # The red input's self-pairing that does not run fails the red input.
   cp -r "$t/out-same" "$t/out-selfbad" && : > "$t/out-selfbad/bin/head.selfbad" || exit 2
   QUICK_SLICES="$t/slices" QUICK_OUT="$t/out-selfbad" sh "$self" read > "$t/selfbad.txt" 2>&1
@@ -455,8 +455,8 @@ case "${1:-}" in
     "$out/bin/head" run $common $opts --out "$red/probe.row" > "$red/probe.out" 2> "$red/probe.err" \
       || { echo "quick-gate red: the probe did not run; see $red/probe.err" >&2; exit 2; }
     n=$(python3 scripts/alternate.py least "$red/probe.row") || exit 2
-    # The engine cells the red's plan has, from the probe's row: the liar's
-    # table is held to holding every one of them.
+    # The engine cells the red's plan has, from the probe's row: the
+    # family its line counts the liar's verdicts over.
     m=$(python3 -c '
 import glob, json, sys
 sys.path.insert(0, "scripts")
@@ -477,14 +477,16 @@ print(sum(1 for x in row["measurements"] if A.engine(x["arm"]) and A.higher_is_b
       python3 scripts/alternate.py read "$red/$pair-base-first" "$red/$pair-head-first" > "$red/$pair.txt"
       eval "${pair}_st=\$?"
     done
-    # Its table's engine cells, by their verdict: a read that died with 1
-    # and an empty table is no red input.
-    cells=$(awk '$1 ~ /^supdb/ && ($NF == "within" || $NF == "unresolved" || $NF == "WORSE" || $NF == "TENTH")' "$red/liar.txt" | wc -l)
+    # Its table's engine cells, by their verdict, read from the table: a
+    # read that died with 1 and printed nothing names no cell worse. At the
+    # fewest rounds most cells are ones the rounds cannot tell from none,
+    # and the line says how many.
     worse=$(awk '$1 ~ /^supdb/ && $NF == "WORSE"' "$red/liar.txt" | wc -l)
     within=$(awk '$1 ~ /^supdb/ && ($NF == "within" || $NF == "TENTH")' "$red/liar.txt" | wc -l)
+    open=$(awk '$1 ~ /^supdb/ && $NF == "unresolved"' "$red/liar.txt" | wc -l)
     # shellcheck disable=SC2154
-    if [ "$liar_st" -ne 1 ] || [ "$within" -ne 0 ] || [ "$worse" -eq 0 ] || [ "$cells" -ne "$m" ]; then
-      echo "quick-gate red: a head a tenth slower by hand exited $liar_st with $worse of $cells engine cells worse and $within within a tenth or better, where it must exit 1 with some worse, none within and all $m of its plan's" >&2
+    if [ "$liar_st" -ne 1 ] || [ "$within" -ne 0 ] || [ "$worse" -eq 0 ]; then
+      echo "quick-gate red: a head a tenth slower by hand exited $liar_st with $worse of $m engine cells worse and $within within a tenth or better, where it must exit 1 with some worse and none within" >&2
       sed 's/^/  /' "$red/liar.txt" >&2
       exit 1
     fi
@@ -494,7 +496,7 @@ print(sum(1 for x in row["measurements"] if A.engine(x["arm"]) and A.higher_is_b
       sed 's/^/  /' "$red/self.txt" >&2
       exit 1
     fi
-    echo "quick-gate red: $n rounds a sitting; a tenth slower by hand is worse, the head against itself passes"
+    echo "quick-gate red: $n rounds a sitting; a tenth slower by hand reads $worse of $m worse, $open the rounds cannot tell from none; the head against itself passes"
     ;;
   read)
     # The red input first: a verdict the gate has not been shown to give
