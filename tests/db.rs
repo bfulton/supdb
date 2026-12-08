@@ -7431,6 +7431,42 @@ fn a_form_build_unchecked_by_the_open_verifies_what_it_copies() {
     }
 }
 
+/// Checked never, a conversion of a partition's form file asked where the
+/// segment work is inline, and taken by the settle of the form, verifies
+/// through the checks the partition's first build filled: it hashes no
+/// piece again (`Seg::build_verify`, `Db::zpages_convert_ask`).
+#[test]
+fn a_conversion_under_never_hashes_no_piece_its_first_build_did() {
+    let (d, o) = lone_piece_store("never-convert", false);
+    let o = Options {
+        zpages_stride: supdb::ZStride::Forced,
+        ..form_build_options(o, supdb::KeyCheck::Never)
+    };
+    let mut db = Db::open(&d, o).unwrap();
+    db.flush().unwrap();
+    assert_eq!(db.levels(), (1, 0), "premise: a partition");
+    db.zpages_settle().unwrap();
+    let built = db.pieces_hashed();
+    assert!(built > 0, "premise: the first build hashed the pieces");
+    let c0 = db.zpage_counts();
+    db.zpages_convert_ask(0);
+    db.zpages_settle().unwrap();
+    let c = db.zpage_counts();
+    assert_eq!(
+        (
+            c.stride_converts + c.stride_converts_back
+                - c0.stride_converts
+                - c0.stride_converts_back,
+            c.recode_failed
+        ),
+        (1, 0),
+        "premise: the conversion made: {c:?}"
+    );
+    assert_eq!(db.pieces_hashed(), built, "the conversion hashed pieces again");
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// Checked at its open, a promoted segment's form build verifies nothing:
 /// the promotion opens the same file again under its new name with no
 /// check, and the build takes the old segment's word that it was verified.
