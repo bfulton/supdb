@@ -6580,11 +6580,16 @@ fn damage_after_the_return_is_read_as_a_store_checked_at_its_open_reads_it() {
     )
     .unwrap();
     let damage = |dir: &std::path::Path| {
+        // A segment's file, or the one file under `SUPDB_TEST_ONEFILE`.
         for n in common::store_names(dir) {
-            if !n.ends_with(".sup") {
+            if n.starts_with("wal") || n.starts_with("manifest") || n == "LOCK" {
                 continue;
             }
+            // A name the one file holds is no file of the directory's.
             let path = dir.join(&n);
+            if !path.is_file() {
+                continue;
+            }
             let mut bytes = std::fs::read(&path).unwrap();
             if let Some(at) = bytes.windows(11).position(|w| w == b"value-01001") {
                 bytes[at] = b'w';
@@ -6644,16 +6649,27 @@ fn damaged_first_read_store(name: &str) -> (std::path::PathBuf, Db) {
     // A key of the piece, in a piece of keys between its first and its
     // last, which the open reads.
     let mut damaged = 0;
+    // The record of the level-0 piece's is the key beside its value, in a
+    // segment's file or in the one file under `SUPDB_TEST_ONEFILE`.
     for n in common::store_names(&d) {
-        if !n.ends_with(".sup") {
+        if n.starts_with("wal") || n.starts_with("manifest") || n == "LOCK" {
             continue;
         }
+        // A name the one file holds is no file of the directory's.
         let path = d.join(&n);
-        let bytes = std::fs::read(&path).unwrap();
-        if bytes.windows(6).all(|w| w != b"again-") {
+        if !path.is_file() {
             continue;
         }
-        if let Some(at) = bytes.windows(9).position(|w| w == b"key-01501") {
+        let bytes = std::fs::read(&path).unwrap();
+        let Some(value) = bytes.windows(11).position(|w| w == b"again-01501") else {
+            continue;
+        };
+        let near = &bytes[value.saturating_sub(64)..value];
+        if let Some(at) = near
+            .windows(9)
+            .rposition(|w| w == b"key-01501")
+            .map(|i| value.saturating_sub(64) + i)
+        {
             use std::io::{Seek, Write};
             let mut f = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
             f.seek(std::io::SeekFrom::Start(at as u64 + 4)).unwrap();
