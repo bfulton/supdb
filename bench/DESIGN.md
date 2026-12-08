@@ -392,9 +392,7 @@ up, and the base itself for a store the bound holds (`Plan::at_rung`), the
 same for every arm of the rung, and the row's audit records it beside the
 ratio (`ops_div`, `store_to_bound`). A store ten times its bound waits on
 the device at nearly every read, so its passes divide by a hundred and
-run as long as a store at the bound's do by ten: thirty million keys
-under 332 MiB scanned seventy times a second, and its threaded scans,
-three million a thread at ten, were days. `--ops-div` names a divisor
+run as long as a store at the bound's do by ten. `--ops-div` names a divisor
 for every rung instead, as a pairing does. The rewrite beside the reads
 (`beside`) makes a thousand commits at the least where the store holds
 that many batches (`run::BESIDE_COMMITS`), so its p99.9 is of a
@@ -883,9 +881,9 @@ off, below), loading in order with `MDB_APPEND`, the verb LMDB has for
 keys that come in order, as a user who knows they do would set it: each
 key goes at the tree's end with no search and a full page is followed by
 a new one rather than split in half. Every LMDB arm's ordered load takes
-it from the rows after `a54478a`, and the row's audit says it fired
-(`appended_per_record`, one); the rows before load LMDB by plain puts, a
-definition step for its ordered loads. The buffered group ran
+it, and the row's audit says it fired (`appended_per_record`, one); a
+row whose audit has no such count loaded LMDB by plain puts, a definition
+step for its ordered loads. The buffered group ran
 RocksDB as it ships (`rocksdb-nosync`: its 32 MB default block cache and
 no Bloom filter) beside the tuned durable arm until the rows banked at
 `b1bd544` on 31 October 2026, so every buffered cell against RocksDB in the
@@ -941,8 +939,8 @@ levels at every rung its load fills level 0 past its trigger, thirty
 thousand keys and up, and its reads go through the memtable, level 0 and
 the levels below; the row's audit counts the levels holding a file and the
 files below level 0 (`sst_levels`, `sst_files_below_l0`), a compaction's
-alone since a flush writes level 0. In the rows up to `a54478a` the
-buffers were the guide's fixed 128 MB: every `quick` cell read a memtable,
+alone since a flush writes level 0. In a row whose audit has no such
+counts the buffers were the guide's fixed 128 MB: every `quick` cell read a memtable,
 the `full` top rung one SST beside about 140 MB of memtable, and no row
 compacted; those rows are a definition step for every RocksDB cell.
 
@@ -1811,10 +1809,14 @@ limit is 250 minutes (the `quick-slice` jobs' logs of `ci` run
 lines).
 
 A cell's interval is the signed-rank interval of the centre of its
-rounds' log ratios over both sittings, exact for the rounds it has: the
-second sitting is the first with the order flipped, so with nothing
-changed the pooled ratios are symmetric about one, which is the test's
-premise. Paired head against itself on this guest at the quick gate's
+rounds' log ratios over both sittings. Its level is exact for the rounds
+it has where its premise holds, a distribution symmetric about one with
+nothing changed, and the pairing makes that premise from two assumptions:
+that the rounds are independent of one another, and that whatever going
+first does to a build it does the same in either order, so that the
+second sitting, the first with the order flipped, mirrors it. An order
+effect that differs between the orders, or rounds that drift together,
+is not covered, and a cell it moved reads as the change's. Paired head against itself on this guest at the quick gate's
 shape, the slice `low-lmdb` at twenty rounds a sitting, its half-widths
 over the 423 engine cells were 21.8% at the median and 44.1% at the
 ninetieth percentile, where the order statistics' interval of the median
@@ -1895,10 +1897,11 @@ curve per arm, from the rows of one machine and one shape of keys and
 values at the newest row's commit, a point at every rung of each row's
 bound (`figures::render_ratios`). A row's bound is its class, so the
 rungs of one row reach a ratio or two and the bounds of a set of rows
-reach the rest: the set the README's bounded figure is drawn from is
-rows at twice, five and ten times their bounds, at values half
-compressible and at values that do not compress (`--compress 0`), the
-second copied under `latest/` with the suffix `-c0`.
+reach the rest. The README's is drawn from the two rows of numbered keys
+at `5488cd3`, under 1 GiB and 1.25 GiB, the store at 0.26 to 1.08 times
+its bound; no row of values that do not compress is banked, so no `-c0`
+figure is drawn beside it. Rows at two, five and ten times their bounds,
+at the suite's values and at `--compress 0`, are open work (`ROADMAP.md`).
 
 ## Machines
 

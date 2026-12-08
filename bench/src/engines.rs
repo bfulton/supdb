@@ -7096,8 +7096,9 @@ pub struct Rocks {
 /// thirty-second of the store, between 64 KiB and the 128 MB RocksDB's
 /// tuning guide gives a bulk load, so that a load flushes about thirty-two
 /// of them whatever the rung and level 0 reaches its trigger of eight
-/// files more than once, and a first level that holds half the store, so
-/// the rest goes a level further down. A store of any rung is a tree of
+/// files more than once, and a first level that holds the whole store
+/// (`max_bytes_for_level_base`, thirty-two buffers), so a compaction past
+/// it goes a level further down. A store of any rung is a tree of
 /// three levels, as a store larger than its memtable is in a deployment,
 /// where the guide's fixed 128 MB had every quick cell read its memtable
 /// and no banked row compact (`bench/DESIGN.md`, what the suite's shape

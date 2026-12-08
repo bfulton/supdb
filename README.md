@@ -67,8 +67,10 @@ from the committed rows, and `bench gate` reads a row against the last ten
 of its machine class, which catches large drift. A change is gated by
 `sh scripts/check.sh quick`, which runs every arm of the quick row in the
 suite built at the change and at its base, a process at a time, and fails
-a cell of the engine that reads worse at a family-wise five percent. [`bench/DESIGN.md`](bench/DESIGN.md)
-is the specification.
+a cell of the engine that reads worse at a family-wise five percent; a cell
+the pairing cannot resolve is printed with what it could have seen and
+judged by nothing. [`bench/DESIGN.md`](bench/DESIGN.md) is the
+specification.
 
 What the suite's shape reaches in each engine is said there, and a row is
 read with it. Every key of a row holds one 100-byte value, half of it
@@ -80,7 +82,10 @@ keys from a Zipfian over the key space itself, whose hot keys lie together,
 and `ycsbs-*` from YCSB's own distributions. RocksDB's write buffers are
 sized to the store, so a loaded store from thirty thousand keys up is a
 tree of levels its `sync` waited to compact, and LMDB loads keys in order
-with `MDB_APPEND`. Each load records the p99 of a commit, and `beside`
+with `MDB_APPEND`. Every banked row, the figures' below among them, was run
+before both: in the `quick` and `full` rows RocksDB's cells read its
+memtable and at most one file beside it, no banked row being known to have
+compacted its levels, and LMDB's loads are of plain puts. Each load records the p99 of a commit, and `beside`
 the tails of a read and of a commit while the store rewrites itself. A
 held-out workload of ids, one to sixteen values a key and values of 8
 bytes to 4 KiB runs in a release's row alone, so no default is chosen on
@@ -92,6 +97,8 @@ in words goes stale with the next row. Three of them, from the newest row of
 each scale, on the host class each figure names:
 
 ![Point reads across the ladder, durable](docs/figures/full/latest/full-read-reads_per_s-durable.svg)
+
+![Ordered loads across the ladder, durable](docs/figures/full/latest/full-load-ops_per_s-durable.svg)
 
 ![Shuffled loads across the ladder, durable](docs/figures/full/latest/full-load-shuffled-ops_per_s-durable.svg)
 
@@ -117,15 +124,20 @@ The quick ladder runs on a hosted runner from a fork, with no toolchain
 installed anywhere:
 
 1. Fork the repository.
-2. Under Actions, choose the `ci` workflow and run it by hand. Its `arms`
-   input takes a comma-separated list, `supdb,lmdb` for instance, and runs
-   those arms alone in a fraction of the time; empty, it runs every arm.
-3. When the `quick` job ends, download its `quick-row` artifact: the
-   change's rounds as one JSON row under `drift/quick/`, holding the raw
-   samples of every quantity and the machine as the row records it, and
-   the figures drawn from it, with the pairing's verdict and the series'
-   report of drift in the job's log. [`bench/DESIGN.md`](bench/DESIGN.md)
-   names every quantity and says how it is measured.
+2. Under Actions, choose the `ci` workflow and run it by hand on a branch.
+   A run by hand has no pull request's base and no push's before, so
+   `scripts/base.sh` gives the merge-base of the branch's head and the
+   fork's `main`, and the quick jobs pair the suite built at the head
+   against the suite built there. Its `arms` input takes a comma-separated
+   list, `supdb,lmdb` for instance, and pairs those arms alone; empty, it
+   pairs every arm.
+3. When the `quick` job ends, download its `quick-row` artifact: the head's
+   rounds as rows under `drift/quick/`, one a runner's machine, holding the
+   raw samples of every quantity and the machine as the row records it,
+   and the figures drawn from them, with the pairing's verdict and the
+   series' report of drift in the job's log.
+   [`bench/DESIGN.md`](bench/DESIGN.md) names every quantity and says how
+   it is measured.
 
 The row's class is the runner's CPU model, and the hosted runners rotate
 between several, so the series has a band for a class only once three rows

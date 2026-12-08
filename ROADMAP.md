@@ -457,7 +457,7 @@ a tenth behind its comparator or behind a shape the engine already reaches.
   bound (`Plan::at_rung`) and draws a point read against that ratio
   across rows (`figures::render_ratios`), README's bounded figure. At ten
   times its bound supdb was killed, its own anonymous memory at 282 MB of
-  a 331 MiB bound at thirty million keys (`sh bench/scripts/ooc.sh
+  a 332 MiB bound at thirty million keys (`sh bench/scripts/ooc.sh
   348127232 --arms supdb,lmdb-nordahead --top 30000000 --bottom 30000000
   --reps 1`, at `77e9cd88`), the engine's to fix before that row is
   banked. Done when
