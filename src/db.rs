@@ -1201,6 +1201,9 @@ pub struct ZCounts {
     /// The sampler's jobs taken in by the controller's tick, whatever came
     /// of them: `samples` less this is the job in flight.
     pub samples_collected: u64,
+    /// The sampler's jobs ended on their thread: `samples` less this is
+    /// the job still running, where one ended and not yet taken in is not.
+    pub sample_ends: u64,
     /// Readings refreshed from the last sample in place of a sample
     /// (`Options::zpages_build_at_finish`).
     pub sample_refreshed: u64,
@@ -1273,6 +1276,8 @@ pub struct ZCounts {
     /// that asked, and the files.
     pub rewarms: u64,
     pub rewarm_files: u64,
+    /// The rewarms' threads ended: `rewarms` less this is one still asking.
+    pub rewarm_ends: u64,
     /// A settle's waits for the form files the store asked the kernel for, their looks at the files'
     /// residency, the asks they made again for files the kernel had left
     /// short, and their milliseconds.
@@ -33450,6 +33455,7 @@ impl Reader {
             sample_declined: get(&ev.sample_declined),
             sample_us: get(&ev.sample_us),
             samples_collected: get(&ev.samples_collected),
+            sample_ends: get(&ev.sample_ends),
             sample_refreshed: get(&ev.sample_refreshed),
             sample_from_files: get(&ev.sample_from_files),
             sample_t_f_ns: get(&ev.sample_t_f_ns),
@@ -33477,6 +33483,7 @@ impl Reader {
             hot_back_asks: get(&ev.hot_back_asks),
             hot_back_waited: get(&ev.hot_back_waited),
             rewarms: get(&ev.rewarms),
+            rewarm_ends: get(&ev.rewarm_ends),
             rewarm_files: get(&ev.rewarm_files),
             ask_joins: get(&ev.ask_joins),
             ask_join_polls: get(&ev.ask_join_polls),
@@ -43227,6 +43234,23 @@ impl Reader {
     #[doc(hidden)]
     pub fn hold_zpage_warm(&self, on: bool) {
         Db::set_zhold(&self.shared.zbuild_hold, ZHOLD_WARM, on);
+    }
+
+    /// A test's: while `on`, a sample of the live partitions waits on its
+    /// thread before it reads anything, as `hold_zpage_build` holds a
+    /// build: a sample in flight for as long as the test says. Set and
+    /// lifted from any handle.
+    #[doc(hidden)]
+    pub fn hold_zpage_sample(&self, on: bool) {
+        Db::set_zhold(&self.shared.zbuild_hold, ZHOLD_SAMPLE, on);
+    }
+
+    /// Whether a sample's thread is parked at its hold with the hold still
+    /// set, as `zpage_build_held` says of a build.
+    #[doc(hidden)]
+    pub fn zpage_sample_held(&self) -> bool {
+        let h = self.shared.zbuild_hold.load(AtomicOrdering::Acquire);
+        (h >> ZHOLD_WAITING) & h & ZHOLD_SAMPLE != 0
     }
 
     /// A test's: the floor every wait that a wake ends parks on
@@ -59317,6 +59341,9 @@ const ZHOLD_WAITING: u8 = 2;
 /// anything (`Reader::hold_zpage_warm`), its waiting bit beside it as the
 /// build's are.
 const ZHOLD_WARM: u8 = 16;
+/// A test's hold on a sample before it reads anything
+/// (`Reader::hold_zpage_sample`), its waiting bit beside it.
+const ZHOLD_SAMPLE: u8 = 32;
 
 /// The holds a store opens with (`Options::zpages_hold_build`,
 /// `Options::zpages_hold_rename`).
@@ -64778,8 +64805,13 @@ impl Maint {
                         let _ = crate::bytes::Bytes::advise_willneed(&map, 0, map_len(&map));
                     }
                 }
+                zfile::ZEvents::add(&shared.z.rewarm_ends, 1);
             })
             .ok();
+        // A thread that never ran is ended at once: nothing is asking.
+        if self.z_rewarm.is_none() {
+            zfile::ZEvents::add(&self.shared.z.rewarm_ends, 1);
+        }
     }
 
     /// Whether the misfit the model reads under `budget` is the block
@@ -65442,13 +65474,22 @@ impl Maint {
             own_decode: true,
         });
         let wake = self.wake.clone();
+        // Counted started before the thread exists, and ended by the thread
+        // before its wake, as a build is (`ZCounts::sample_ends`).
         zfile::ZEvents::add(&self.shared.z.samples, 1);
         let dir = self.dir.clone();
+        let shared = self.shared.clone();
+        let hold = self.shared.zbuild_hold.clone();
         let live = self.shared.life.job();
         let spawned = std::thread::Builder::new()
             .name("supdb-zsample".into())
             .spawn(move || {
                 let _live = live;
+                // A test's hold before the sample reads anything; in a
+                // store that was crashed the sample ends there, unmade.
+                if zbuild_hold_wait(&hold, ZHOLD_SAMPLE, Some(&shared.life)) {
+                    return Vec::new();
+                }
                 // Under a cipher the records a sample fills its pages from
                 // are read through the store's cache, by a thread with no
                 // slot of the reader table: under a hold, rested between
@@ -65480,6 +65521,7 @@ impl Maint {
                         (s, r, r2)
                     })
                     .collect();
+                zfile::ZEvents::add(&shared.z.sample_ends, 1);
                 if let Some(t) = wake {
                     t.unpark();
                 }
@@ -65493,8 +65535,12 @@ impl Maint {
                     started: std::time::Instant::now(),
                 });
             }
-            // A job that never ran is taken in at once: nothing is in flight.
-            Err(_) => zfile::ZEvents::add(&self.shared.z.samples_collected, 1),
+            // A job that never ran is ended and taken in at once: nothing
+            // is in flight.
+            Err(_) => {
+                zfile::ZEvents::add(&self.shared.z.sample_ends, 1);
+                zfile::ZEvents::add(&self.shared.z.samples_collected, 1);
+            }
         }
     }
 

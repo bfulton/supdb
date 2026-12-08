@@ -6450,6 +6450,9 @@ pub(super) struct ZEvents {
     /// that asked, and the files.
     pub rewarms: AtomicU64,
     pub rewarm_files: AtomicU64,
+    /// The rewarms' threads ended, counted by the thread as a build's end
+    /// is: `rewarms` less this is the one still asking.
+    pub rewarm_ends: AtomicU64,
     /// A settle's waits for the form files the store asked the kernel for: the waits, their looks at the
     /// files' residency, the asks made again, and their milliseconds.
     pub ask_joins: AtomicU64,
@@ -6614,6 +6617,11 @@ pub(super) struct ZEvents {
     /// The sampler's jobs taken in by the tick (`Maint::z_sample_collect`),
     /// whatever came of them: `samples` less this is the job in flight.
     pub samples_collected: AtomicU64,
+    /// The sampler's jobs ended, counted by the job's thread before its
+    /// wake as a build's end is (`job_ends`): `samples` less this is the
+    /// job still on its thread. One ended waits for a tick to take it in
+    /// (`samples_collected`), so only this says no sample is running.
+    pub sample_ends: AtomicU64,
     /// Readings refreshed from the last sample's costs and a count of the
     /// form files on disk, in place of a sample (`Maint::z_sample_refresh`).
     pub sample_refreshed: AtomicU64,

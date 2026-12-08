@@ -4080,6 +4080,84 @@ fn at_the_census_the_controller_copies_heads_only_where_the_model_says_the_store
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A sample on its thread is a job of the controller's the injected clock
+/// waits for (`running`). The sampler's thread is of the idle class, and a
+/// sample asked at a store's first step came back two ticks later on a
+/// quiet host and not in six on a slow one: the clock had moved under it,
+/// the controller asked for it again at every step, said nothing of
+/// leaving the store raw while it asked, and the test above read a copy
+/// made beside (five runs in six of this binary built with coverage
+/// instrumentation). Here the sample is held on its thread from the
+/// store's first step (`Reader::hold_zpage_sample`), which takes no time
+/// on the clock as a held build takes none, and the hold is then lifted:
+/// by the counts read under the hold the sample is on its thread and has
+/// not ended, with no hold set, which is the race made as wide as it goes,
+/// and the wait says a job is running. The first move of the clock after
+/// it waits for the sample's end, its tick takes the sample in, and no
+/// copy is then made beside.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_injected_clock_waits_for_a_sample_on_its_thread() {
+    let (dir, db, model, _inject) = auto_store_with(
+        "sample-in-flight",
+        1 << 40,
+        1_000_000.0,
+        FAULT_40US,
+        |_| {},
+        |db| db.hold_zpage_sample(true),
+    );
+    let parts = db.zpage_counts().partitions;
+    wait_for_job("the sample at its hold", || db.zpage_sample_held());
+    let held = db.zpage_counts();
+    assert_eq!(
+        (held.samples, held.sample_ends, held.samples_collected),
+        (1, 0, 0),
+        "the sample is on its thread: {held:?}"
+    );
+    assert!(!running(&db, &held), "held, it takes no time on the clock");
+    db.hold_zpage_sample(false);
+    assert!(
+        running(&db, &held),
+        "a sample on its thread, not held, is a job the clock waits for: {held:?}"
+    );
+    advance_tick(&db, std::time::Duration::from_secs(1));
+    let c = db.zpage_counts();
+    assert!(
+        c.sample_ends >= 1 && c.samples_collected == 1,
+        "the move waited for the sample's end, and its tick took it in: {c:?}"
+    );
+    // That sample was of the store before its load, and the controller
+    // asks again: each move waits for the one in flight, so the store is
+    // scanned with every sample asked for taken in.
+    wait_secs(&db, 3, 1);
+    let c = db.zpage_counts();
+    assert_eq!((c.phase, c.gate), (1, 1), "SUSPECT on the pressure: {c:?}");
+    assert_eq!(c.samples, c.samples_collected, "no sample in flight: {c:?}");
+    assert!(c.sampled >= parts, "and the partitions sampled: {c:?}");
+    let first = model.keys().next().unwrap().clone();
+    same_window(
+        &scanned(&db, &first, 50),
+        &window(&model, &first, 50),
+        "the census, scanned",
+    );
+    let t = std::time::Instant::now();
+    while db.heads_owned_counts().0 < parts && t.elapsed().as_secs() < 20 {
+        wait_secs(&db, 1, 1);
+    }
+    assert_eq!(
+        db.heads_owned_counts().0,
+        parts,
+        "every partition's heads copied"
+    );
+    assert_eq!(
+        db.heads_beside_copies(),
+        0,
+        "by the model's word, none for a grant of the records' place"
+    );
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// The prefetch arm (`Options::zpages_scan_prefetch`): the scans agree
 /// with the model as without it, every walk that wants more than its
 /// first page asks once, and a walk of one key asks for nothing.
@@ -7371,7 +7449,11 @@ const JOB_WALL: std::time::Duration = std::time::Duration::from_secs(300);
 /// in where the turn its thread wakes takes it in
 /// (`Options::zpages_drive_at_job_end`, once a tick has ended and left a
 /// decision for that turn to drive by). Elsewhere a returned job waits for
-/// a tick, and a wait for it ticks.
+/// a tick, and a wait for it ticks. And a sample on its thread
+/// (`ZCounts::sample_ends`) and not parked at a test's hold that is still
+/// set (`Db::zpage_sample_held`): one ended is taken in by a tick alone.
+/// And a rewarm's thread still asking (`ZCounts::rewarm_ends`), which the
+/// next look joins and no second rewarm starts beside.
 #[cfg(target_os = "linux")]
 fn running(db: &Db, c: &supdb::db::ZCounts) -> bool {
     if db.zpage_build_held() {
@@ -7380,6 +7462,8 @@ fn running(db: &Db, c: &supdb::db::ZCounts) -> bool {
     let taken = db.options().zpages_drive_at_job_end && c.tick_ends > 0;
     c.build_starts + c.warm_starts > c.job_ends
         || c.finish_live > 0
+        || (c.samples > c.sample_ends && !db.zpage_sample_held())
+        || c.rewarms > c.rewarm_ends
         || (taken && c.job_ends > c.build_collected + c.warm_collected)
 }
 
