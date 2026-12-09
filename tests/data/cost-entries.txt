@@ -454,6 +454,8 @@ Db::key_check_counts	-	a test seam that counts the segments returned to the plai
 Db::key_piece_asks	-	a test seam that counts the kernel asks a read made ahead of its first touch of pieces not yet verified, at no key, entry, block or step of an operation
 Db::pieces_hashed	-	a test seam that counts the pieces of key sections the store's checks hashed, at no key, entry, block or step of an operation
 Db::fail_next_return_rank	-	a test seam that fails the rank before the next return of a segment to the plain mapping, at no key, entry, block or step of an operation
+Db::keep_damage	-	a test seam that keeps damage for the store with no piece failed, at no key, entry, block or step of an operation
+Db::pending_checks	-	a test seam that counts the pending segments the open read back whole and those it checked again, at no key, entry, block or step of an operation
 Db::in_order_walks	-	a test seam that counts the walks of a key section in order outside the reads, at no key, entry, block or step of an operation
 Db::key_checks_routed	-	a test seam that says whether the store's handles still end their reads through the pieces' checks, at no key, entry, block or step of an operation
 Reader::reads_end_through_checks	-	a test seam that says whether a handle still ends its reads through the pieces' checks, at no key, entry, block or step of an operation
