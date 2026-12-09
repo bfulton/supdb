@@ -812,6 +812,13 @@ pub(crate) struct Counts {
     pub(crate) forms_paid: AtomicU64,
 }
 
+/// A segment's identity, which a promotion's rename keeps: the id and the
+/// covered sequence its name carries, as its ordered index's name is made
+/// of them (`Db::ord_name_for`).
+fn seg_ident(name: &str) -> Option<String> {
+    crate::db::Db::ord_name_for(name)
+}
+
 /// A form file owed its envelope by its segment's persist: the segment's
 /// identity (`Db::ord_name_for`, which a promotion's rename keeps), the
 /// form's name, and the sync and the drop its build asked for.
@@ -2656,11 +2663,10 @@ impl Vault {
             return disk(e);
         }
         Counts::add(&self.counts.forms_renamed, 1);
-        let ident = |n: &str| crate::db::Db::ord_name_for(n);
-        let of = ident(name)?;
+        let of = seg_ident(name)?;
         files
             .iter()
-            .filter(|(n, _)| ident(n).as_ref() == Some(&of))
+            .filter(|(n, _)| seg_ident(n).as_ref() == Some(&of))
             .find_map(|(_, e)| disk(e))
     }
 
@@ -2668,19 +2674,19 @@ impl Vault {
     /// another a promotion gave it, as a memory file with no envelope yet:
     /// a segment whose persist is still to come.
     fn waiting_segment(&self, files: &HashMap<String, Entry>, seg: &str) -> Option<String> {
-        let ident = crate::db::Db::ord_name_for(seg)?;
+        let ident = seg_ident(seg)?;
         let waits = |e: &Entry| e.disk.is_none() && e.mem.is_some();
         let held = files.get(seg).is_some_and(waits)
-            || files.iter().any(|(n, e)| {
-                waits(e) && crate::db::Db::ord_name_for(n).as_deref() == Some(ident.as_str())
-            });
+            || files
+                .iter()
+                .any(|(n, e)| waits(e) && seg_ident(n).as_deref() == Some(ident.as_str()));
         held.then_some(ident)
     }
 
     /// The forms owed to `seg`'s persist, taken: the segment has its
     /// envelope, or is gone.
     fn take_owed(&self, seg: &str) -> Vec<OwedForm> {
-        let Some(ident) = crate::db::Db::ord_name_for(seg) else {
+        let Some(ident) = seg_ident(seg) else {
             return Vec::new();
         };
         let mut owed = lock(&self.forms_owed);
