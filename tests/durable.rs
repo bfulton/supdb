@@ -20112,11 +20112,10 @@ fn a_merge_over_records_of_two_sizes_is_cut_below_the_limit() {
                 .collect()
         };
         let value = [b'v'; 200];
-        // The narrow form one round: its first flush is where a fence's
-        // slices outnumbered the ids reserved ahead, and its second meets
-        // the flush's bound on merge rounds (224 partitions under pieces
-        // over all of them), which is not this test's.
-        let rounds = if name == "narrow" { 1 } else { 4u32 };
+        // The narrow form's first flush is where a fence's slices
+        // outnumbered the ids reserved ahead, and its second drains pieces
+        // over all of its partitions.
+        let rounds = 4u32;
         let mut want: BTreeMap<Vec<u8>, u64> = BTreeMap::new();
         for round in 0..rounds {
             let big = large(round);
@@ -20383,16 +20382,14 @@ fn a_cut_under_a_cipher_whose_cache_holds_little_writes_the_key_it_cut_ahead_of(
     opts.encryption = supdb::Encryption::Cipher(
         supdb::StoreCipher::new(Gcm::new(&[0x5a; 32]), Gcm::new).cache_bytes(16 << 10),
     );
-    opts.seal_bytes = 64 << 10;
+    opts.seal_bytes = 8 << 10;
     opts.partition_bytes = Some(16 << 10);
     opts.l0_trigger = 2;
     opts.sync = SyncPolicy::EveryN(u32::MAX);
-    // Seals a few a round: each seal's pieces are cut at the fences that
+    // Seals many a round: each seal's pieces are cut at the fences that
     // stood as its table froze, a merge's cuts replace those fences two
-    // kibibytes at a time, and a flush drains a piece left over ranges it
-    // was not cut at a round each, past its bound of rounds where a round
-    // sealed eight kibibytes at a time (the flush's bound, not this
-    // test's).
+    // kibibytes at a time, and a flush drains the pieces left over ranges
+    // they were not cut at.
     let d = dir("dur-cut-cipher-cache");
     let mut db = Db::create(&d, opts).unwrap();
     db.set_merge_cut_bytes(Some(2 << 10));
