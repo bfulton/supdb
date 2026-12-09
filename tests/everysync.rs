@@ -88,7 +88,7 @@ impl Shape {
         match (c * 3) / self.commits {
             0 => format!("m{c:05}-{j}"),
             1 => format!("b{:05}-{c:05}-{j}", (c * 7919) % 10007),
-            _ if c % 2 == 0 => format!("z{c:05}-{j}"),
+            _ if c.is_multiple_of(2) => format!("z{c:05}-{j}"),
             _ => format!("c{:05}-{c:05}-{j}", (c * 7919) % 10007),
         }
         .into_bytes()
@@ -598,7 +598,7 @@ fn every_sync_of(arm: &Arm) {
         for i in 1..=count + 1 {
             // A power cut that drops what no sync covered, and one that
             // tears it, by turns.
-            let mode = if runs % 2 == 0 {
+            let mode = if runs.is_multiple_of(2) {
                 cutfs::Mode::Drop
             } else {
                 cutfs::Mode::Tear(runs * 977 + 1)
