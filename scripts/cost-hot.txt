@@ -426,3 +426,8 @@ scan_at_probe::scans
 # the read behind it went down by 25 (`read_sources` -25.3 a read,
 # `count` -30 a count), the probe's total -11.6.
 ~work: work_probe::reads 0.51
+# The seek's source is the same with the first read's line fix as without
+# it (8ad3c6a3 against its revert): the one instruction between the two
+# builds, read by objdump, is a `nopl` the compiler pads a loop to its
+# alignment with, run once a seek (+1.0 an op in `scan` and `scan_long`).
+~scan,scan_long: supdb::db::Reader::scan_seek 1

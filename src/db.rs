@@ -13038,23 +13038,41 @@ impl SegmentWriter {
         }
         let mut b = want_bloom.then(|| BloomFill::new(BlockedBloom::with_capacity(n)));
         let fence = flatindex::fence_blob_len(n, |i| src.key_at(i).len());
-        let (header, trailer, total) = flatindex::stream_trailer_in(
-            self.trailer_buf(n, fence),
-            n,
-            self.recs_len,
-            |i| src.key_at(i),
-            |i| {
-                let (key, off) = src.at(i);
-                let h = self.seed.hash(key);
-                if let Some(b) = b.as_mut() {
+        // Whether the segment has a filter is the same for every key, so it
+        // is asked once here and not in the walk: a test of the filter's
+        // presence a key, which the filter's boxed blocks made a load and a
+        // test where a vector's capacity had been one compare (`cost`).
+        let (header, trailer, total) = match b.as_mut() {
+            Some(b) => flatindex::stream_trailer_in(
+                self.trailer_buf(n, fence),
+                n,
+                self.recs_len,
+                |i| src.key_at(i),
+                |i| {
+                    let (key, off) = src.at(i);
+                    let h = self.seed.hash(key);
                     b.add(h);
-                }
-                on_key(key);
-                (off, h)
-            },
-            generation,
-            self.seed,
-        )
+                    on_key(key);
+                    (off, h)
+                },
+                generation,
+                self.seed,
+            ),
+            None => flatindex::stream_trailer_in(
+                self.trailer_buf(n, fence),
+                n,
+                self.recs_len,
+                |i| src.key_at(i),
+                |i| {
+                    let (key, off) = src.at(i);
+                    let h = self.seed.hash(key);
+                    on_key(key);
+                    (off, h)
+                },
+                generation,
+                self.seed,
+            ),
+        }
         .ok_or_else(|| err("segment writer: key section exceeds the flat index's limits"))?;
         Ok((header, trailer, total, b.map(BloomFill::finish)))
     }
