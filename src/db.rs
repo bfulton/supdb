@@ -46318,6 +46318,30 @@ impl Db {
         }
     }
 
+    /// The empty live table replaced by an ordered one at a direct run's
+    /// first key (`append_pinned`). Out of line: a table is aligned to a
+    /// line (`TableHead`), and built inside the append it had every append
+    /// realign its stack for a value only a run's first key makes, three
+    /// instructions an append by `cost`.
+    #[cold]
+    #[inline(never)]
+    fn open_direct_table(&mut self) {
+        let old = self.mem().clone();
+        let table = MemTable::new_ordered(
+            self.opts.block_shape(&self.shared.block_pool),
+            self.opts.segment.compact_records,
+        );
+        // Under a cipher the run's file is a memory file, and what makes a
+        // commit of it durable is the log.
+        let table = if self.vault.is_some() {
+            table.logged()
+        } else {
+            table
+        };
+        self.set_mem_with(std::sync::Arc::new(table), true);
+        self.carry_switch(&old);
+    }
+
     fn append_pinned(&mut self, key: &[u8], value: &[u8]) {
         if !self.writes_go() {
             return;
@@ -46331,20 +46355,7 @@ impl Db {
             }
             if self.goes_direct(key, value) {
                 if !self.mem().ordered {
-                    let old = self.mem().clone();
-                    let table = MemTable::new_ordered(
-                        self.opts.block_shape(&self.shared.block_pool),
-                        self.opts.segment.compact_records,
-                    );
-                    // Under a cipher the run's file is a memory file, and
-                    // what makes a commit of it durable is the log.
-                    let table = if self.vault.is_some() {
-                        table.logged()
-                    } else {
-                        table
-                    };
-                    self.set_mem_with(std::sync::Arc::new(table), true);
-                    self.carry_switch(&old);
+                    self.open_direct_table();
                 }
                 self.max_key.clear();
                 self.max_key.extend_from_slice(key);
