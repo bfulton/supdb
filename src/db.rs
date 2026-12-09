@@ -9057,8 +9057,28 @@ impl SegLazy {
     }
 }
 
+/// Laid out in this order (`repr(C)`): the blob first, where a scan's
+/// walk takes the segment's address for the blob's, then the line a point
+/// read asks first (`SegProbe`), then the fences and the slot a read takes
+/// next. Left to the compiler, the probe's line went first and the blob
+/// off the segment's address, and a scan carried both (`raw_scan`, two
+/// instructions a scan by `cost`).
+#[repr(C)]
 struct Seg {
     blob: SegBlob,
+    /// The segment's filter and the hash it and the key index take, on
+    /// the one line a read of the segment asks of both.
+    probe: SegProbe,
+    lo: Vec<u8>,
+    hi: Option<Vec<u8>>,
+    /// The key index's slot table, the address of its first slot and the
+    /// mask a hash takes a slot by (`Blob::slot_table`), or zeros for an
+    /// index without one: taken at the open, so a read's ask for its slot
+    /// (`Seg::prefetch_slot`) is an add and a mask where finding the
+    /// section through the blob at every read was thirty-two instructions
+    /// of a get. An address and not a pointer: the mapping lives as long
+    /// as the segment, and a hint faults on no address anyway.
+    slot_ask: [usize; 2],
     /// The identity of this partition's key sequence: its own blob's id,
     /// or the key sequence of the partition a merge rewrote it from where
     /// the merge wrote that partition's keys and no others
@@ -9110,11 +9130,6 @@ struct Seg {
     /// a reader thread saw a version go backwards, and the writer's own
     /// reads would have too.
     seq: u64,
-    lo: Vec<u8>,
-    hi: Option<Vec<u8>>,
-    /// The segment's filter and the hash it and the key index take, on
-    /// the one line a read of the segment asks of both.
-    probe: SegProbe,
     /// The segment's ordered index, mapped. Not optional: it is written
     /// before its segment is renamed into place, so a segment a reader can
     /// see always has one, and one missing or damaged at open is rebuilt
@@ -9201,14 +9216,6 @@ struct Seg {
     /// values alone come to where its keys are one width, as the stride
     /// form asks (`Seg::stride_bytes`).
     key0_len: u32,
-    /// The key index's slot table, the address of its first slot and the
-    /// mask a hash takes a slot by (`Blob::slot_table`), or zeros for an
-    /// index without one: taken at the open, so a read's ask for its slot
-    /// (`Seg::prefetch_slot`) is an add and a mask where finding the
-    /// section through the blob at every read was thirty-two instructions
-    /// of a get. An address and not a pointer: the mapping lives as long
-    /// as the segment, and a hint faults on no address anyway.
-    slot_ask: [usize; 2],
     /// Reads of the raw form while the hot-raw policy holds this partition
     /// there (`zfile::DECLINED_HOT_RAW`), one in sixteen per thread
     /// (`Seg::hot_read`): the partition's heat, as a form file's opens are
