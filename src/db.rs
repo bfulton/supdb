@@ -52950,7 +52950,7 @@ impl Db {
     /// where it is built: taken by value, a spawn out of line copied its
     /// captures at every seal.
     #[inline(never)]
-    fn spawn_seal(job: SealThread) -> std::thread::JoinHandle<Result<Vec<String>>> {
+    fn spawn_seal(job: SealThread) -> SealHandle {
         std::thread::Builder::new()
             .name("supdb-seal".into())
             .spawn(job)
@@ -60238,6 +60238,9 @@ impl SealReadable {
 /// A seal's job as its thread runs it (`Db::spawn_seal`).
 type SealThread = Box<dyn FnOnce() -> Result<Vec<String>> + Send + 'static>;
 
+/// A seal's thread, as `Db::spawn_seal` starts it and the landing joins it.
+type SealHandle = std::thread::JoinHandle<Result<Vec<String>>>;
+
 /// A seal thread's end, returned or unwound, said where it is dropped:
 /// `SealReadable::ended` set, then the segment work's thread and the
 /// seal's waiters woken.
@@ -60577,7 +60580,7 @@ enum MaintJob {
 /// slot, whichever holds it; and the WAL and the temp name the durable
 /// landing retires. `draining` books the wait as a flush's.
 struct SealJob {
-    handle: std::thread::JoinHandle<Result<Vec<String>>>,
+    handle: SealHandle,
     readable: std::sync::Arc<SealReadable>,
     landed: bool,
     table: std::sync::Arc<MemTable>,
