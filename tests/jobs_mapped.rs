@@ -97,7 +97,7 @@ fn life(name: &str) -> Life {
     (files, made, read)
 }
 
-/// The seal's sort, the writers' per-key arrays, the ordered index
+/// The seal's sort, the writers' per-key arrays and buffers, the ordered index
 /// builders' keys, the merge's key list and the finishes' trailers are
 /// mappings once they are large -- counted as each becomes one -- every
 /// key reads back with its last value, and nothing stays mapped past the
@@ -108,10 +108,11 @@ fn a_jobs_large_arrays_are_mapped_and_go_with_the_job() {
     let mapped_before = Db::mapped_bytes();
     let (files, made, read) = life("mapped");
     // Every array the store maps, each large at sixty thousand keys: the
-    // seal's sort and its order, the writer's four and the builder's two
-    // for the piece it writes and for the merge's output, the merge's key
-    // list, and a trailer at every finish.
-    assert_eq!(made.len(), 12, "the sites the jobs map");
+    // seal's sort and its order, the writer's four and its buffer of the
+    // piece it writes next, the builder's two for the piece it writes and
+    // for the merge's output, the merge's key list, and a trailer at every
+    // finish.
+    assert_eq!(made.len(), 13, "the sites the jobs map");
     for &(site, n) in &made {
         assert!(n > 0, "no {site} array became a mapping: {made:?}");
     }

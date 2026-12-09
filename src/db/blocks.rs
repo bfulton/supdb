@@ -60,6 +60,8 @@ pub(crate) enum Site {
     WriterSpans,
     WriterOffs,
     WriterHashes,
+    /// A segment writer's buffer of the piece it writes next.
+    WriterBuf,
     /// The trailer a finish composes: the directory and the hash slots.
     Trailer,
     /// An ordered index builder's copy of the keys and where each starts.
@@ -75,7 +77,7 @@ pub(crate) enum Site {
 
 impl Site {
     /// The sites a store's jobs have, in the order `big_maps` answers.
-    pub(crate) const ALL: [(Site, &'static str); 12] = [
+    pub(crate) const ALL: [(Site, &'static str); 13] = [
         (Site::SortRecs, "sort records"),
         (Site::SortScratch, "sort scratch"),
         (Site::SortOrder, "sort order"),
@@ -83,6 +85,7 @@ impl Site {
         (Site::WriterSpans, "writer spans"),
         (Site::WriterOffs, "writer offsets"),
         (Site::WriterHashes, "writer hashes"),
+        (Site::WriterBuf, "writer buffer"),
         (Site::Trailer, "trailer"),
         (Site::IndexKeys, "index keys"),
         (Site::IndexStarts, "index starts"),
@@ -93,7 +96,7 @@ impl Site {
 
 /// The `BigVec` buffers that became mappings, by site, process-wide,
 /// ever: what a test holds a store's jobs to having done.
-static BIG_MAPS: [AtomicUsize; 13] = [const { AtomicUsize::new(0) }; 13];
+static BIG_MAPS: [AtomicUsize; 14] = [const { AtomicUsize::new(0) }; 14];
 
 /// The count of `BigVec` buffers that have become mappings, by site, as
 /// `Site::ALL` names them.

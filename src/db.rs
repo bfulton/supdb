@@ -9913,7 +9913,13 @@ fn refused(e: std::io::Error) -> std::io::Error {
 /// after it (`CLAUDE.md`).
 struct AlignedWriter {
     file: vault::File,
-    buf: Vec<u8>,
+    /// A piece of the file's bytes, a mapping of its own where the store
+    /// maps its jobs' arrays (`blocks::BigVec`): a megabyte a writer, which
+    /// a seal's threads took from their arenas a piece writer at a time and
+    /// left there free and resident -- at thirty million keys under
+    /// 332 MiB, 560 of them freed between the shuffled load's end and the
+    /// kill, the most of the 77 MB the allocator held free at it.
+    buf: blocks::BigVec<u8>,
     /// Bytes on the file so far: where the buffer's contents land.
     written: u64,
     /// The record stream a table keeps as the file's record section
@@ -10007,7 +10013,7 @@ struct HelperRow {
 }
 
 impl AlignedWriter {
-    fn new(file: vault::File, piece: usize, ahead: u64) -> AlignedWriter {
+    fn new(file: vault::File, piece: usize, ahead: u64, maps: blocks::Maps) -> AlignedWriter {
         let piece = piece.max(4096);
         // A file of a store's data file says so in the byte every write
         // and sync of the writer asks (`RUN_FILE_PLACED`), and hands its
@@ -10019,7 +10025,7 @@ impl AlignedWriter {
         }
         AlignedWriter {
             file,
-            buf: Vec::with_capacity(piece),
+            buf: blocks::BigVec::with_capacity(piece, blocks::Site::WriterBuf, maps),
             written: 0,
             stream_src: None,
             held_from: 0,
@@ -11777,7 +11783,7 @@ impl SegmentWriter {
         // Read as well as write: `finish` reads the streamed records back to
         // compute the key section's checksum row.
         let file = vault::create_rw(path)?;
-        let mut out = AlignedWriter::new(file, opts.write_piece, opts.sync_ahead);
+        let mut out = AlignedWriter::new(file, opts.write_piece, opts.sync_ahead, opts.maps());
         // The writer hashes the section's pieces itself until the helper
         // runs, as their bytes are buffered and hot.
         out.own_on = true;
@@ -12537,7 +12543,7 @@ impl SegmentWriter {
         // No helper thread and no row kept as the bytes land: the records
         // were written by another process, so the finish reads the
         // section back for its checksum row (`row_for`).
-        let mut out = AlignedWriter::new(file, opts.write_piece, 0);
+        let mut out = AlignedWriter::new(file, opts.write_piece, 0, opts.maps());
         out.written = run.end;
         let mut w = SegmentWriter::over(out, opts);
         w.pos = run.end;
