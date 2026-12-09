@@ -75655,10 +75655,18 @@ mod quiet_litmus {
         assert_eq!(missed, 0, "a fenced pin and a look that missed each other");
     }
 
-    /// The same pair without the look's barrier: the processors show the
-    /// outcome the barrier is for. Rounds of a million until one shows it,
-    /// twenty at most, as the leave's test runs; under qemu-user the
-    /// outcome is not asked for (`supdb_emulated`).
+    /// The same pair without the look's barrier: where a load after the
+    /// pin's store can pass it, the processors show the outcome the barrier
+    /// is for. Rounds of a million until one shows it, twenty at most, as
+    /// the leave's test runs; under qemu-user the outcome is not asked for
+    /// (`supdb_emulated`). A load can pass the pin on x86-64, where the pin
+    /// and the reads after it are plain moves, and on aarch64 with RCpc,
+    /// where an acquiring load is `ldapr`. On aarch64 without it the pin's
+    /// release store (`stlr`) is followed by its recheck's acquiring load
+    /// (`ldar`), which ARMv8 orders after it: the read's pin is seen before
+    /// its next load with or without the look's barrier, and twenty
+    /// million rounds of hosted ARM Linux showed no miss. There the pair is
+    /// held to never missing, the order the barrier is not what gives.
     #[test]
     fn a_fenced_reads_pin_and_a_look_without_its_barrier_can_miss_each_other() {
         if !super::register_membarrier() {
@@ -75671,8 +75679,23 @@ mod quiet_litmus {
             ran += 1_000_000;
         }
         println!("rounds whose fenced pin and bare look missed each other: {missed} of {ran}");
-        #[cfg(not(supdb_emulated))]
+        #[cfg(all(
+            not(supdb_emulated),
+            any(
+                target_arch = "x86_64",
+                all(target_arch = "aarch64", target_feature = "rcpc")
+            )
+        ))]
         assert!(missed > 0, "the processors never showed the pair's outcome");
+        #[cfg(all(
+            not(supdb_emulated),
+            target_arch = "aarch64",
+            not(target_feature = "rcpc")
+        ))]
+        assert_eq!(
+            missed, 0,
+            "a pin a release store and its recheck an acquiring load, which ARMv8 orders"
+        );
     }
 
     #[test]
