@@ -21921,6 +21921,59 @@ fn dir_found(names: &[String]) -> String {
     }
 }
 
+/// What a creation found that it did not make: the directory, and a
+/// `LOCK` in it (an unfinished creation's).
+struct Found {
+    dir: bool,
+    lock: bool,
+}
+
+/// What a creation made from its lock to its temp name's barrier, put
+/// back where a step of it failed with `e`, its vault let go: the names
+/// it made removed -- every name but the lock, since the directory held
+/// nothing else of anyone's under it (`dir_verdict`) -- the `LOCK` unlinked
+/// while it is still held where the creation made it (`StoreLock::give_back`),
+/// the directory synced, and the directory itself removed and its parent
+/// synced where the creation made it. Under the kernel's key the
+/// directory's policy stays: the kernel sets one on an empty directory and
+/// takes none back. With no lock, nothing was decided under one and nothing
+/// of the store's was made but the directory. `e` is answered; a put back
+/// that fails is said beside it.
+fn put_back(
+    dir: &Path,
+    found: Found,
+    lock: Option<StoreLock>,
+    e: std::io::Error,
+) -> std::io::Error {
+    let back = (|| -> Result<()> {
+        if let Some(lock) = lock {
+            for n in vault::names(dir)? {
+                if n != StoreLock::NAME {
+                    vault::remove_file(dir.join(&n))?;
+                }
+            }
+            if !found.lock {
+                lock.give_back(dir)?;
+            }
+            vault::sync_dir(dir)?;
+        }
+        if !found.dir && vault::names(dir)?.is_empty() {
+            vault::remove_dir(dir)?;
+            if let Some(parent) = dir.parent() {
+                vault::sync_dir(parent)?;
+            }
+        }
+        Ok(())
+    })();
+    match back {
+        Ok(()) => e,
+        Err(b) => std::io::Error::new(
+            e.kind(),
+            format!("{e}; and what the creation made was not all put back: {b}"),
+        ),
+    }
+}
+
 /// A creation's refusal of a directory that is not empty and holds no
 /// creation a crash ended: nothing was removed.
 fn create_refused(dir: &Path, names: &[String], verdict: &DirVerdict) -> std::io::Error {
@@ -30851,23 +30904,51 @@ impl StoreLock {
     /// constructors read or write anything else in the directory: an open
     /// sweeps the files its manifest does not name, which beside a live
     /// store are the seal and the merges it has in flight.
+    ///
+    /// A lock is the lock of the file its name names once it is held: a
+    /// refused creation unlinks the `LOCK` it made while it holds it
+    /// (`give_back`), and a taker that opened the file before the unlink
+    /// and took its `flock` after holds a file no name reaches, beside a
+    /// third taker's new `LOCK` -- two opens of one store at once. So the
+    /// file held is held to the name's, and taken again where it is not.
     fn take(dir: &Path) -> Result<StoreLock> {
-        let f = vault::open_lock(dir.join(StoreLock::NAME))?;
-        match f.try_lock() {
-            Ok(()) => Ok(StoreLock {
-                file: f,
-                pid: std::process::id(),
-            }),
-            Err(std::fs::TryLockError::WouldBlock) => Err(std::io::Error::new(
+        let path = dir.join(StoreLock::NAME);
+        loop {
+            let f = vault::open_lock(&path)?;
+            #[cfg(test)]
+            store_lock_tests::between_open_and_lock(dir);
+            match f.try_lock() {
+                Ok(()) if !vault::is_at(&f, &path)? => continue,
+                Ok(()) => {
+                    return Ok(StoreLock {
+                        file: f,
+                        pid: std::process::id(),
+                    })
+                }
+                Err(e) => return Err(StoreLock::refusal(dir, e)),
+            }
+        }
+    }
+
+    fn refusal(dir: &Path, e: std::fs::TryLockError) -> std::io::Error {
+        match e {
+            std::fs::TryLockError::WouldBlock => std::io::Error::new(
                 std::io::ErrorKind::WouldBlock,
                 format!(
                     "the store at {} is open elsewhere: its LOCK is held, by another \
                      process or by another open of it in this one",
                     dir.display()
                 ),
-            )),
-            Err(std::fs::TryLockError::Error(e)) => Err(e),
+            ),
+            std::fs::TryLockError::Error(e) => e,
         }
+    }
+
+    /// The `LOCK` a refused creation made, unlinked while it is still held
+    /// and then given up: a taker waiting to lock the unlinked file finds
+    /// it is no longer the name's and takes the name's (`take`).
+    fn give_back(self, dir: &Path) -> Result<()> {
+        vault::remove_file(dir.join(StoreLock::NAME))
     }
 
     /// The lock given up with its descriptor left open, as a process's
@@ -30887,14 +30968,96 @@ impl Drop for StoreLock {
     }
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod store_lock_tests {
     use super::StoreLock;
+    use std::path::{Path, PathBuf};
+    use std::sync::{Arc, Mutex};
+
+    type Seam = (PathBuf, Arc<dyn Fn() + Send + Sync>);
+
+    /// A test's hook between a take's open of `LOCK` and its `flock`, for
+    /// one directory: the window a refused creation's unlink falls in.
+    static SEAM: Mutex<Option<Seam>> = Mutex::new(None);
+
+    pub(super) fn between_open_and_lock(dir: &Path) {
+        let hook = SEAM
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .filter(|(d, _)| d == dir)
+            .map(|(_, f)| f.clone());
+        if let Some(f) = hook {
+            f();
+        }
+    }
+
+    /// A taker that opened `LOCK` before a refused creation unlinked it
+    /// (`give_back`) and took its `flock` after holds a file no name
+    /// reaches: it takes the name's file instead, and a third taker is
+    /// refused, as one open of a store refuses another.
+    #[test]
+    fn a_lock_taken_on_a_file_unlinked_before_its_flock_is_taken_again() {
+        let dir =
+            std::env::temp_dir().join(format!("supdb-next-lock-unlinked-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (opened, at_seam) = std::sync::mpsc::channel::<()>();
+        let (go, gone) = std::sync::mpsc::channel::<()>();
+        let gone = Mutex::new(gone);
+        let passes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = passes.clone();
+        *SEAM.lock().unwrap() = Some((
+            dir.clone(),
+            Arc::new(move || {
+                if std::thread::current().name() != Some("taker-b") {
+                    return;
+                }
+                // B's first pass parks here, open and not yet locked.
+                if counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                    opened.send(()).unwrap();
+                    gone.lock().unwrap().recv().unwrap();
+                }
+            }),
+        ));
+        let at = dir.clone();
+        let b = std::thread::Builder::new()
+            .name("taker-b".into())
+            .spawn(move || StoreLock::take(&at))
+            .unwrap();
+        at_seam.recv().unwrap();
+        // A: the lock of a creation that is refused, given back.
+        let a = StoreLock::take(&dir).unwrap();
+        a.give_back(&dir).unwrap();
+        assert!(
+            !dir.join(StoreLock::NAME).exists(),
+            "the premise: the name unlinked"
+        );
+        go.send(()).unwrap();
+        let b = b.join().unwrap().expect("B's take");
+        *SEAM.lock().unwrap() = None;
+        assert_eq!(
+            passes.load(std::sync::atomic::Ordering::SeqCst),
+            2,
+            "B took the lock again, once"
+        );
+        assert!(
+            super::vault::is_at(&b.file, dir.join(StoreLock::NAME)).unwrap(),
+            "B holds the file the name names"
+        );
+        let e = StoreLock::take(&dir)
+            .err()
+            .expect("a third take beside B's lock");
+        assert_eq!(e.kind(), std::io::ErrorKind::WouldBlock, "{e}");
+        drop(b);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     /// A forked child that drops its copy of the lock leaves it its
     /// parent's: the drop's unlock reaches every copy of the descriptor,
     /// the parent's with the store still open among them, so it is the
     /// taking process's alone. And the parent's own drop gives it up.
+    #[cfg(unix)]
     #[test]
     fn a_forked_childs_drop_leaves_its_parents_lock() {
         let dir =
@@ -45895,6 +46058,9 @@ impl Db {
         check_options(&opts)?;
         hold_seal_under_recs(&mut opts);
         let starts_random = opts.read_advice.starts_random();
+        // Whether the creation makes the directory itself, which a refusal
+        // then takes back (`put_back`).
+        let made_dir = !vault::exists(dir);
         // The door (tests/data/door.txt): the store's real directory, which holds the marker before
         // any vault exists.
         #[allow(clippy::disallowed_methods)]
@@ -45936,52 +46102,65 @@ impl Db {
             }
             Ok(held)
         };
+        // Everything from the lock to the creation's temp name behind its
+        // barrier is put back if any step of it fails (`put_back`):
+        // the directory is left as the creation found it.
         let mut lock = None;
-        // The key or the cipher is taken out of the options here and is not
-        // kept in them. Under the kernel's key the directory is encrypted
-        // before anything is written into it, or nothing is: a store asked
-        // for a key writes no plaintext, and the key is the kernel's from
-        // here. Under a cipher the marker is written before anything else,
-        // and from here the engine names its files in a directory only the
-        // vault's door finds (`vault`).
-        let held = match std::mem::take(&mut opts.encryption) {
-            Encryption::None => {
-                lock = Some(go_ahead(dir)?);
-                vault::refuse_marked(dir)?;
-                None
-            }
-            Encryption::Kernel(key) => {
-                // An unfinished creation is swept under the lock first; an
-                // empty directory has its policy set while it is empty.
-                if first == DirVerdict::Unfinished {
+        let mut held = None;
+        let made = (|| -> Result<()> {
+            // The key or the cipher is taken out of the options here and
+            // is not kept in them. Under the kernel's key the directory is
+            // encrypted before anything is written into it, or nothing is:
+            // a store asked for a key writes no plaintext, and the key is
+            // the kernel's from here. Under a cipher the marker is written
+            // before anything else, and from here the engine names its
+            // files in a directory only the vault's door finds (`vault`).
+            match std::mem::take(&mut opts.encryption) {
+                Encryption::None => {
                     lock = Some(go_ahead(dir)?);
+                    vault::refuse_marked(dir)?;
                 }
-                vault::refuse_marked(dir)?;
-                dirkey::protect(dir, &key)?;
-                None
+                Encryption::Kernel(key) => {
+                    // An unfinished creation is swept under the lock first;
+                    // an empty directory has its policy set while it is
+                    // empty.
+                    if first == DirVerdict::Unfinished {
+                        lock = Some(go_ahead(dir)?);
+                    }
+                    vault::refuse_marked(dir)?;
+                    dirkey::protect(dir, &key)?;
+                }
+                Encryption::Cipher(cipher) => {
+                    lock = Some(go_ahead(dir)?);
+                    cipher_controller(&mut opts);
+                    held = Some(vault::Vault::create(dir, &cipher)?);
+                }
             }
-            Encryption::Cipher(cipher) => {
+            // Under the kernel's key the lock once its policy is set, and
+            // the go-ahead under it; taken already everywhere else (above).
+            if lock.is_none() {
                 lock = Some(go_ahead(dir)?);
-                cipher_controller(&mut opts);
-                Some(vault::Vault::create(dir, &cipher)?)
             }
-        };
-        // Under the kernel's key the lock once its policy is set, and the
-        // go-ahead under it; taken already everywhere else (above).
-        let lock = match lock {
-            Some(l) => l,
-            None => go_ahead(dir)?,
-        };
-        // The creation's temp name, behind a barrier before anything else of
-        // the store is made: every state a crash leaves before the first
-        // slot lands holds it, and is read as no store (`Db::open`) and
-        // taken again (above).
-        let decoy = held.as_ref().map(vault::Held::dir);
-        {
+            // The creation's temp name, behind a barrier before anything
+            // else of the store is made: every state a crash leaves before
+            // the first slot lands holds it, and is read as no store
+            // (`Db::open`) and taken again (above).
+            let decoy = held.as_ref().map(|h| h.dir());
             let at = decoy.as_deref().unwrap_or(dir);
             vault::create(at.join(CREATE_TEMP))?;
-            vault::sync_dir(at)?;
+            vault::sync_dir(at)
+        })();
+        if let Err(e) = made {
+            let found = Found {
+                dir: !made_dir,
+                lock: names.iter().any(|n| n == StoreLock::NAME),
+            };
+            // The vault let go first: its directory is the real one again.
+            drop(held);
+            return Err(put_back(dir, found, lock, e));
         }
+        let lock = lock.expect("the creation's lock, taken above");
+        let decoy = held.as_ref().map(vault::Held::dir);
         // A store kept in one file (`Options::one_file`): its data file
         // made, and its table the door's from here, before the first
         // manifest is written, which says how the store is kept, and whose

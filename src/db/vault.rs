@@ -5823,6 +5823,30 @@ pub(crate) fn remove_file(path: impl AsRef<Path>) -> Result<()> {
     }
 }
 
+/// `std::fs::remove_dir`: a directory a creation made, given back empty
+/// when the creation is refused (`Db::create`).
+pub(crate) fn remove_dir(path: impl AsRef<Path>) -> Result<()> {
+    door("removes a directory");
+    std::fs::remove_dir(path)
+}
+
+/// Whether `f`, a lock's file (`open_lock`), is the file `path` names now:
+/// the same device and inode. A lock taken on a file unlinked between its
+/// open and its `flock` excludes nothing, since the next open makes a new
+/// file under the name. False where the name is gone.
+pub(crate) fn is_at(f: &File, path: impl AsRef<Path>) -> Result<bool> {
+    use std::os::unix::fs::MetadataExt;
+    let Kept::Os(held) = f.kept() else {
+        return Ok(false);
+    };
+    let held = held.metadata()?;
+    match std::fs::metadata(path) {
+        Ok(m) => Ok(m.dev() == held.dev() && m.ino() == held.ino()),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
 /// `Path::exists`.
 pub(crate) fn exists(path: impl AsRef<Path>) -> bool {
     let path = path.as_ref();

@@ -3577,6 +3577,83 @@ fn a_creation_over_anything_but_nothing_or_an_unfinished_creation_is_refused() {
     }
 }
 
+/// A creation refused at a step after its lock puts back what it made:
+/// the vault's marker, its temp name, the `LOCK`, and the directory itself
+/// where the creation made it. Each sync from the lock to the creation's
+/// temp name behind its barrier is failed in turn, in the clear and under
+/// a cipher: the refusal says the failure, and the directory is as it was
+/// found. (A directory the creation made, taken back, is
+/// `tests/cipher.rs`'s: the layer keeps no `rmdir`.)
+#[test]
+fn a_creation_failed_after_its_lock_leaves_the_directory_as_found() {
+    // The syncs of a creation from its lock to its barrier, by the path
+    // each syncs: the marker's file and the directory under a cipher, then
+    // the directory for the creation's temp name.
+    let steps = |under: bool, d: &Path| -> Vec<PathBuf> {
+        let mut v = Vec::new();
+        if under {
+            v.push(d.join("supdb.cipher.tmp"));
+            v.push(d.to_path_buf());
+        }
+        v.push(d.to_path_buf());
+        v
+    };
+    for (name, opts) in [("lockfail", base()), ("lockfail-cipher", cipher(base()))] {
+        let under = name.ends_with("cipher");
+        let n = steps(under, Path::new("/")).len();
+        for k in 0..n {
+            let root = dir(&format!("{name}-{k}"));
+            let d = root.join("store");
+            std::fs::create_dir(&d).unwrap();
+            let before = root_names(&root);
+            let s = cutfs::watch(&[&root]);
+            let syncs = std::sync::Arc::new(std::sync::Mutex::new(Vec::<PathBuf>::new()));
+            let seen = syncs.clone();
+            s.fault(Box::new(move |w: &str, p: &Path| {
+                if w != "fsync" && w != "fdatasync" {
+                    return None;
+                }
+                let mut v = seen.lock().unwrap();
+                v.push(p.to_path_buf());
+                (v.len() == k + 1).then_some(libc::EIO)
+            }));
+            let e = Db::create(&d, opts.clone()).err().expect("refused");
+            drop(s);
+            let failed = syncs.lock().unwrap().get(k).cloned();
+            assert_eq!(
+                failed.as_ref(),
+                steps(under, &d).get(k),
+                "{name} {k}: the premise: the sync failed is the step's"
+            );
+            assert_eq!(e.raw_os_error(), Some(libc::EIO), "{name} {k}: {e}");
+            assert!(
+                e.to_string().contains("Input/output error")
+                    && !e.to_string().contains("not all put back"),
+                "{name} {k}: {e}"
+            );
+            assert_eq!(
+                root_names(&root),
+                before,
+                "{name} {k}: the creation changed the directory"
+            );
+            let _ = std::fs::remove_dir_all(&root);
+        }
+    }
+}
+
+/// Every name under `root`, a directory's own beside its parent's.
+fn root_names(root: &Path) -> Vec<String> {
+    let mut v = Vec::new();
+    for n in names(root) {
+        let p = root.join(&n);
+        v.push(n.clone());
+        if p.is_dir() {
+            v.extend(names(&p).into_iter().map(|m| format!("{n}/{m}")));
+        }
+    }
+    v
+}
+
 /// The creation's go-ahead is read under the store's lock. A store made,
 /// committed to and closed between the creation's first listing and its
 /// lock is refused, and reads back whole; held open there, the creation

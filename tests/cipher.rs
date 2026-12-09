@@ -4383,6 +4383,17 @@ fn a_key_service_that_fails_is_answered_at_each_step_and_changes_nothing() {
         "a refused create wrote {:?}",
         dir_names(&dir)
     );
+    // And into a directory that is not there: the creation made it, and
+    // takes it back.
+    let absent = dir.join("made");
+    let e = Db::create(&absent, opts(svc.failing(true, false)))
+        .err()
+        .unwrap();
+    assert!(
+        e.to_string().contains("the key service is unreachable") && !absent.exists(),
+        "{e}: a refused create left {}",
+        absent.display()
+    );
 
     {
         let mut db = Db::create(&dir, opts(svc.failing(false, false))).unwrap();
