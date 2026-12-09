@@ -3315,7 +3315,20 @@ fn pass_in_child(
     let text = serde_json::to_vec(&spec).map_err(|e| format!("the pass's spec: {e}"))?;
     std::fs::write(&spec_path, text).map_err(|e| format!("writing the pass's spec: {e}"))?;
     let exe = std::env::current_exe().map_err(|e| format!("this binary's own path: {e}"))?;
-    let mut cmd = std::process::Command::new(&exe);
+    // PROBE: `SUPDB_PASS_WRAP` names a command the pass's process is
+    // started under, its words split at spaces (a heap profiler's, say),
+    // inside the pass's group; never set for a row.
+    let wrap: Vec<String> = std::env::var("SUPDB_PASS_WRAP")
+        .map(|w| w.split_whitespace().map(str::to_string).collect())
+        .unwrap_or_default();
+    let mut cmd = match wrap.split_first() {
+        Some((first, rest)) => {
+            let mut c = std::process::Command::new(first);
+            c.args(rest).arg(&exe);
+            c
+        }
+        None => std::process::Command::new(&exe),
+    };
     cmd.arg("one-pass")
         .arg(&spec_path)
         .stdin(std::process::Stdio::null());
