@@ -19763,7 +19763,23 @@ fn a_settle_waiting_for_a_conversions_build_holds_nothing_of_the_cache() {
     let r = db.reader().unwrap();
     db.hold_zpage_build(true);
     db.zpages_convert_ask(0);
+    // The window opens on a cache at its budget. The load's files are
+    // taken whole as they are written, tens of megabytes of them, and the
+    // evictor gives them back behind the load: beside seven other
+    // processes it was still giving back when the peak was started, and
+    // the peak the window read was the 24 megabytes the cache held at its
+    // start, one run in eighty, with nothing in the window past the line
+    // the build breathes at.
+    wait_for_job(
+        "the cache given back to its budget before the window",
+        || db.cipher_counts().unwrap().cache.held <= cache,
+    );
     db.restart_cipher_peak();
+    let p0 = db.cipher_counts().unwrap().cache;
+    assert!(
+        p0.peak <= cache,
+        "the premise: the window opens on a cache at its budget: {p0:?}"
+    );
     let read = std::thread::scope(|s| {
         let reads = s.spawn(move || {
             // Lifted whatever becomes of this thread: the writer waits for

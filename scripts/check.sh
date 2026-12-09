@@ -11,8 +11,9 @@
 # its other steps install or prepare, and tests/source.rs holds each such
 # workflow to that and all of them to running every group below or saying
 # why not; every other workflow under .github/workflows is one it lists as
-# checking no change, held to triggers that are no change's, and a file it
-# does not list is red. It reads every key of such a workflow by the whole
+# checking no change, held to triggers that are no change's (and one that
+# deletes, prune.yml, held line for line besides to the text the test
+# keeps), and a file it does not list is red. It reads every key of such a workflow by the whole
 # path to it, not the commands alone (a job named
 # `inputs` is a job): the triggers are the ones it lists, by value, so no
 # change goes unchecked for want of an event; an environment entry is one it
@@ -37,7 +38,10 @@
 #            shared table and back, and one with batches dropped by a
 #            rollback, a failed commit and a refused write
 #            (ZFUZZ_ROLLBACK), failing a range that dropped none out of a
-#            table
+#            table, and one with the `z` store's key sections checked as
+#            they are read (ZFUZZ_KEYCHECK), failing a range whose reopens
+#            left no segment on its checks or returned none to the plain
+#            mapping
 #   stride   the tests again with the stride form forced (an EXPERIMENT,
 #            `Options::zpages_stride`): every test that forces the compact
 #            form or names no form, under SUPDB_TEST_STRIDE (tests/common),
@@ -60,9 +64,11 @@
 #            which say so (`common::files`); and bounded seed ranges of
 #            the differential fuzz and of its readers on threads with the
 #            `z` store in one file beside `r` in files (ZFUZZ_ONEFILE),
-#            in the clear, with the block cache's paths, and with the
-#            compact form forced, each failing a range in which no store
-#            kept a file in its data file. The test group's binaries. Its
+#            in the clear, with the block cache's paths, with the compact
+#            form forced, and with the key sections checked as they are
+#            read (ZFUZZ_KEYCHECK), each failing a range in which no store
+#            kept a file in its data file, the last also one that left no
+#            segment on its checks. The test group's binaries. Its
 #            own group for the stride group's reason: a switch only a
 #            hand ran holds nothing between two hand runs
 #   lint     clippy at -D warnings, for this host and for the macOS target
@@ -85,8 +91,13 @@
 #            scripts/ratchet.py) held against the commit the change is made
 #            on: scripts/ratchet-red.sh (the check shown red and green on
 #            scratch repositories), then scripts/ratchet.sh, which fails a
-#            list grown past what scripts/raises.txt declares. Needs the
-#            history back to the base (no shallow clone) and python3
+#            list grown past what scripts/raises.txt declares; then
+#            scripts/signed.sh, its red input first (every commit after the
+#            base carries a signature), and the red input of scripts/prune.sh,
+#            which the prune workflow runs by hand: on a remote made for it,
+#            a branch for each of its rules and refusals, and exactly the
+#            branches its rules name deleted. Needs the history back to the
+#            base (no shallow clone) and python3
 #   cost     what a store in the clear pays an operation, by function:
 #            scripts/cost-red.sh (the count shown red on a known-red input,
 #            green on the tree against itself and on a probe-only change),
@@ -230,6 +241,13 @@ for g in $groups; do
       ZFUZZ_ROLLBACK=1 ZFUZZ_CACHE=all ZFUZZ_OPTVARY=1 ZFUZZ_SYNCVARY=1 \
         ZFUZZ_FROM=0 ZFUZZ_TO=24 \
         cargo test --profile checked --test fuzz fuzz_range -- --exact
+      # The differential fuzz with the `z` store's key sections checked as
+      # they are read (`KeyCheck::AtFirstRead`) against `r` checking them
+      # at its open, with the block cache on and the options varied. A
+      # range whose reopens left no segment on its checks, or returned
+      # none to the plain mapping, fails.
+      ZFUZZ_KEYCHECK=1 ZFUZZ_CACHE=all ZFUZZ_OPTVARY=1 ZFUZZ_FROM=0 ZFUZZ_TO=24 \
+        cargo test --profile checked --test fuzz fuzz_range -- --exact
       ;;
     stride)
       say "stride"
@@ -280,6 +298,8 @@ for g in $groups; do
         ZFUZZ_FROM=0 ZFUZZ_TO=24 \
         cargo test --profile checked --test fuzz fuzz_range -- --exact
       TMPDIR="$one_tmp" ZFUZZ_ONEFILE=1 ZFUZZ_ZPAGES=1 ZFUZZ_FROM=0 ZFUZZ_TO=24 \
+        cargo test --profile checked --test fuzz fuzz_range -- --exact
+      TMPDIR="$one_tmp" ZFUZZ_ONEFILE=1 ZFUZZ_KEYCHECK=1 ZFUZZ_FROM=0 ZFUZZ_TO=24 \
         cargo test --profile checked --test fuzz fuzz_range -- --exact
       rm -rf "$one_tmp"
       ;;
@@ -395,6 +415,11 @@ for g in $groups; do
       # (scripts/signed.sh), its red input first.
       sh scripts/signed.sh --red || exit 1
       sh scripts/signed.sh || exit 1
+      # The script the prune workflow runs (.github/workflows/prune.yml)
+      # deletes branches, and no change's check runs it: its red input, a
+      # remote with a branch for each rule and each refusal, is its only
+      # run before a person's.
+      sh scripts/prune.sh --red || exit 1
       ;;
     cover)
       say "cover"
