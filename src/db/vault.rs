@@ -332,7 +332,6 @@ type DynWrap = dyn KeyWrap + Send + Sync;
 /// let opts = Options { encryption: Encryption::Cipher(cipher), ..Options::default() };
 /// let db = Db::create(dir, opts)?;
 /// ```
-#[derive(Clone)]
 pub struct StoreCipher {
     /// The caller's cipher where it was placed, or why it could not be:
     /// answered where the store is made or opened (`StoreCipher::master`).
@@ -341,8 +340,10 @@ pub struct StoreCipher {
     key_id: u64,
     cache: Option<u64>,
     /// The mark the caller holds of the store, which an open holds it to
-    /// (`StoreCipher::expect`).
-    expect: Option<CipherMark>,
+    /// (`StoreCipher::expect`). Behind an `Arc`, so that a cipher's options
+    /// take no more room for it: they are a variant of `Encryption`, whose
+    /// size is `Options`' in a store in the clear as well.
+    expect: Option<Arc<CipherMark>>,
     beside: bool,
     drops_keep: bool,
     room: Option<Arc<RoomFn>>,
@@ -476,7 +477,7 @@ impl StoreCipher {
     /// it, does. A `create` given one is refused: a new store is no store
     /// a mark was taken of.
     pub fn expect(mut self, mark: CipherMark) -> StoreCipher {
-        self.expect = Some(mark);
+        self.expect = Some(Arc::new(mark));
         self
     }
 
@@ -489,10 +490,33 @@ impl StoreCipher {
     }
 }
 
+/// A cipher's options cloned out of line: they are a variant of
+/// `Encryption`, and a clone of `Options` -- a store in the clear's too, at
+/// each table sealed (`Db::seal_table`) and each upkeep handed over
+/// (`Db::hand_over_upkeep`) -- carried their clone inline, whose registers
+/// moved the clear store's path by five instructions a clone when a field
+/// of a cipher's was added. Here what a cipher holds costs a store in the
+/// clear nothing (`CLAUDE.md`, the clear pays nothing for encryption).
+impl Clone for StoreCipher {
+    #[inline(never)]
+    fn clone(&self) -> StoreCipher {
+        StoreCipher {
+            master: self.master.clone(),
+            data: self.data.clone(),
+            key_id: self.key_id,
+            cache: self.cache,
+            expect: self.expect.clone(),
+            beside: self.beside,
+            drops_keep: self.drops_keep,
+            room: self.room.clone(),
+        }
+    }
+}
+
 impl StoreCipher {
     /// The mark the caller holds, if it gave one.
     pub(crate) fn expected(&self) -> Option<CipherMark> {
-        self.expect
+        self.expect.as_deref().copied()
     }
 
     /// The caller's cipher, or the failure to place it.
@@ -2363,7 +2387,7 @@ impl Vault {
         let m = marker_read(&bytes)?;
         // Another store under the same key, put in this one's place whole,
         // is refused by its id before the caller's key is asked of it.
-        if let Some(mark) = cipher.expect {
+        if let Some(&mark) = cipher.expect.as_deref() {
             if mark.store != m.store_id {
                 return Err(Error::new(
                     ErrorKind::InvalidData,
