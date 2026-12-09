@@ -172,6 +172,20 @@ impl Batch {
     }
 
     pub fn push(&mut self, key: &[u8], value: &[u8]) {
+        self.put(key, value);
+    }
+
+    /// `push` of a key of a pass's width: each width's copy of the key is
+    /// of a length the compiler knows, as it was while the suite's keys
+    /// had one width. Out of line, as the one-width `push` was, so the
+    /// passes take the instructions they took then.
+    #[inline(never)]
+    pub fn push_key<const N: usize>(&mut self, key: &[u8; N], value: &[u8]) {
+        self.put(key, value);
+    }
+
+    #[inline(always)]
+    fn put(&mut self, key: &[u8], value: &[u8]) {
         self.keys.extend_from_slice(key);
         self.vals.extend_from_slice(value);
         self.ends
@@ -6479,6 +6493,9 @@ impl Engine for Supdb {
             // Seeks that hinted their stride window's directory: see
             // `Db::dir_prefetches`.
             ("dir_prefetches", db.dir_prefetches() as f64),
+            // Puts that overwrote a value where it lay: see
+            // `Options::put_in_place`, nothing under any other arm.
+            ("puts_in_place", db.puts_in_place() as f64),
             // Where the writer's scans spent their time before walking,
             // in microseconds: see `Db::scan_phases`.
             ("scan_take_us", ph[0] as f64 / 1e3),
@@ -8807,6 +8824,29 @@ pub fn reopen(arm: &str, dir: &Path, map_gb: usize) -> Res<Box<dyn Engine>> {
     open(arm, dir, map_gb)
 }
 
+/// Whether `arm` takes keys of `len` bytes: FASTER's takes the sixteen of
+/// the numbered keys and the ids alone (`faster_get`), so a row of longer
+/// keys runs without it, and a run that names it with them is refused
+/// before anything is measured. A cell an arm cannot have is no sample.
+pub fn takes_key_len(arm: &str, len: usize) -> bool {
+    arm != "faster" || len == 16
+}
+
+/// The roster's arms a row of keys of `len` bytes runs without, each with
+/// why (`takes_key_len`): what a row of such keys and the run's header say,
+/// so that a reader of either sees why a column is missing.
+pub fn left_out(len: usize) -> Vec<(String, String)> {
+    ARMS.iter()
+        .filter(|a| !takes_key_len(a, len))
+        .map(|a| {
+            (
+                a.to_string(),
+                format!("its binding takes sixteen-byte keys, and these are {len}"),
+            )
+        })
+        .collect()
+}
+
 pub fn open(arm: &str, dir: &Path, map_gb: usize) -> Res<Box<dyn Engine>> {
     Ok(match arm {
         "supdb" => supdb_arm(Supdb::create, dir)?,
@@ -11046,6 +11086,30 @@ mod tests {
         );
     }
 
+    /// FASTER's arm takes sixteen-byte keys alone: a roster over the long
+    /// keys leaves it out and nothing else, and the keys of sixteen bytes
+    /// leave the roster whole.
+    #[test]
+    fn only_fasters_arm_refuses_the_long_keys() {
+        use crate::workload::KeyShape;
+        for shape in [KeyShape::Numbered, KeyShape::Ids] {
+            assert!(ARMS.iter().all(|a| takes_key_len(a, shape.key_len())));
+        }
+        let refused: Vec<&str> = ARMS
+            .iter()
+            .copied()
+            .filter(|a| !takes_key_len(a, KeyShape::Long.key_len()))
+            .collect();
+        assert!(refused.iter().all(|a| *a == "faster"), "{refused:?}");
+        let said: Vec<String> = left_out(KeyShape::Long.key_len())
+            .into_iter()
+            .map(|(a, _)| a)
+            .collect();
+        assert_eq!(said, refused, "the row says what the roster left out");
+        assert!(left_out(16).is_empty());
+        assert!(!takes_key_len("faster", KeyShape::Long.key_len()));
+    }
+
     /// `supdb-nocacheordread` is the nocache policy with `ordread` alone
     /// set over `supdb-nocache`: named, durable like it, opened under its
     /// name by the dispatch, and opened on options that differ from
@@ -12515,8 +12579,12 @@ mod tests {
         let root =
             std::env::temp_dir().join(format!("supdb-bench-cacherawarm-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
+        // Each arm made in a directory of its own: one arm is made twice
+        // here, and a store is created only where none stands.
+        let made = std::cell::Cell::new(0);
         let new = |name: &str, make: fn(&Path) -> Res<Supdb>| {
-            let d = root.join(name);
+            let d = root.join(format!("{name}-{}", made.get()));
+            made.set(made.get() + 1);
             std::fs::create_dir_all(&d).unwrap();
             make(&d).unwrap()
         };

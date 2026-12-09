@@ -32,6 +32,10 @@ from either source.
 - Data lives in immutable sealed segments behind a flat hash index. Compaction
   partitions by key range, so a read routes to one partition and the recent
   pieces over it.
+- Every hash of a key is keyed: each live table draws a seed when it is made,
+  and each segment carries the seed its index was built under, the sealed
+  table's or one its merge drew. A key's slot is nobody's to compute until
+  its keys are all in, so keys chosen to share one cost what random keys do.
 - Deletes are tombstones the merge collects. Small runs are stored inline in
   the index record, so reading them touches no data block; a run of one width
   is stored without prefixes and read as a memcpy.
@@ -122,7 +126,9 @@ merging one is a person's decision.
 supdb = { git = "https://github.com/bfulton/supdb" }
 ```
 
-A store: append values to keys, commit, read them back.
+A store: append values to keys, commit, read them back. `Db::create` makes a
+store in a directory that is absent or empty and refuses any other;
+`Db::open` opens a store and refuses a directory that holds none.
 
 ```rust
 use supdb::{Db, Options};
@@ -340,7 +346,7 @@ bytes of keys. Your cipher wraps one key, the
 store's own, at `create` and at each `open`, so your key can be slow to
 reach or kept elsewhere; the store draws a key for each file and makes
 their ciphers with your constructor. It needs no filesystem feature and no
-privilege. `create` wants an empty directory; `open` refuses a store that
+privilege. `open` refuses a store that
 is not under the cipher it was given, and a store under a cipher is refused
 where none is given. `supdb::cipher_key_id` reads back the `key_id` of a
 directory without the key, and `supdb::cipher_rewrap` hands a store from

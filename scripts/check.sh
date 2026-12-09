@@ -153,6 +153,34 @@
 #            set: it is that host's alone, and refuses any other.
 #            .github/workflows/apple-silicon.yml runs it on a macOS runner
 #            where a pull request changes the capture
+#   cover    the engine's lines no test reaches (scripts/cover.sh): the test
+#            group's cargo lines, but tests/source.rs, built with rustc's
+#            coverage instrumentation in a target directory of its own, the
+#            counts every process left merged and read against every test
+#            binary, and the lines counted zero written by file and function
+#            to target/cover/unreached.txt and held to
+#            tests/data/unreached.txt: a function with more lines unreached
+#            than its row, or with some and no row, fails. Its verdict tells
+#            a run that did not run (a failed test, a binary cargo did not
+#            start) and counts it could not read (none left, one that does
+#            not merge, a binary's missing, counts of another build) from
+#            lines unreached, and each fails by its own words. Not in the
+#            default set: it is the test group again, built a second time
+#            and run at the instrumentation's price, and needs the
+#            toolchain's llvm-tools (`sh scripts/deps.sh cover`).
+#            .github/workflows/cover.yml runs it by hand, and no change's
+#            job does: its rows of kind `race` are branches only some
+#            schedules reach, and a run that meets a new one is red on a
+#            tree nothing changed (the list's head says what brings it back)
+#   fuzz     the differential fuzz past the gate's seeds (scripts/fuzz.sh):
+#            range after range of one set of the fuzz's switches (FUZZ_SET,
+#            or every set in turn) from the seed FUZZ_FROM names for
+#            FUZZ_MINUTES, each range a process in a TMPDIR of its own under
+#            a timeout, held by the fuzz's own counts that the switch's
+#            mechanism fired; a failing range's seeds, switches, commit, log
+#            and stores are kept under target/fuzz and the group is red. Not
+#            in the default set: it runs for as long as it is given.
+#            .github/workflows/fuzz.yml runs it on a schedule, a job a set
 #
 # A check that compares the tree with the commit the change is made on (the
 # lists, the cost) takes that commit from scripts/base.sh alone, which
@@ -368,6 +396,14 @@ for g in $groups; do
       sh scripts/signed.sh --red || exit 1
       sh scripts/signed.sh || exit 1
       ;;
+    cover)
+      say "cover"
+      sh scripts/cover.sh || exit 1
+      ;;
+    fuzz)
+      say "fuzz"
+      sh scripts/fuzz.sh || exit 1
+      ;;
     tsan)
       say "tsan"
       sh scripts/tsan.sh || exit 1
@@ -441,7 +477,8 @@ for g in $groups; do
         a_locked_store_is_refused_by_name_and_opens_under_its_key \
         a_directory_under_one_key_refuses_a_store_under_another \
         a_store_kept_one_way_is_refused_the_other \
-        a_store_under_a_key_left_by_a_crash_reopens_with_every_acknowledged_commit; do
+        a_store_under_a_key_left_by_a_crash_reopens_with_every_acknowledged_commit \
+        a_creation_over_a_store_under_a_key_is_refused_and_changes_nothing; do
         printf '%s\n' "$out" | grep -q "^test $t \.\.\. ok" || {
           echo "fscrypt: $t did not run" >&2
           exit 1
@@ -450,7 +487,7 @@ for g in $groups; do
       ;;
     *)
       echo "unknown group: $g" >&2
-      echo "groups: $ALL (the default), quick cost fscrypt cross-arm tsan machine enc" >&2
+      echo "groups: $ALL (the default), quick cost fscrypt cross-arm tsan machine enc cover fuzz" >&2
       exit 2
       ;;
   esac

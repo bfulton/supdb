@@ -1,0 +1,30 @@
+name: kernel
+
+# The tests' file layer (tests/cutfs) held to a kernel's own answer, by hand:
+# a failed fdatasync of the log and a failed fsync of a seal under
+# SyncPolicy::Always, on an ext4 over dm-flakey, failed and then cut, beside
+# the same history under the layer (scripts/kernel.sh, tests/kernel.rs).
+# The job prints both answers; it is a finding about the layer, not a check
+# of a change.
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  kernel:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: The pinned toolchain
+        run: sh scripts/toolchain.sh
+      - name: The layer beside the kernel
+        run: sh scripts/kernel.sh

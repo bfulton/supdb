@@ -1031,6 +1031,48 @@ and the commits of A, B and F 5-25% faster; by both orders' mean the rates
 of A, B and F read 0.90-0.93x for FNV, the load 0.93x, D 1.02x, and the
 scan passes, which hash nothing, 0.99-1.01x.
 
+#### Hashes keyed against chosen keys
+
+Neither structure that probes linearly was keyed: the live table's index
+took a sixteen-byte key by the fold above, against two fixed constants,
+and a segment's key index took FNV-1a's low bits. So a key's slot was
+anyone's to compute, and keys chosen to share one laid a single run that
+every insert and every read of them walked whole: 60,000 sixteen-byte
+keys whose first word was the fold's first constant took 13.8 s to put,
+and 80,000 twelve-byte keys sharing FNV-1a's low sixteen bits 4.8 s to
+flush and 60 µs a read, against 0.013 s, 0.07 s and 0.2 µs for random
+keys of the same shape.
+
+Every hash of a key is keyed now (`flatindex::Seed`). A live table draws
+its seed when it is made and is never written while it takes keys, and
+each segment draws its own as it is written -- a seal's, a merge's and a
+run's alike -- and carries it in its key section's header, its index
+version 4 under the superblock's magic 0008. A seed is public once a file
+holds it, so the one a table hashes under is never a file's: a seal hashes
+every key again, which it did before (the table keeps only the high half
+of a key's word, and a segment's index takes the low bits and the top
+byte). A read takes the key's word once under the live table's seed and
+each other source hashes the key under its own, which a segment from
+before seeds does by FNV-1a; the compact form's filter and the memo's key
+table take the segment's word (`BLOOM_SIG` 2).
+
+A segment's hash folds the key's words, each moved by a secret, and folds
+the result again under the other two, so that its spread is a random
+function's at every draw. A table's sixteen-byte key takes one fold,
+spread by two rotations of itself into the bits a slot is cut from: the
+fold alone follows the draw over a run of numbers, its longest walk over a
+big-endian counter at 100,000 keys 1,014 slots, and multiply-shift over
+the two words walks hundreds of slots a key on numbered keys, the shape
+linear probing is known to fail for it. Over 128 draws at 10,000 and
+100,000 keys, numbered and a big-endian counter, the walk past a key's own
+slot is held to a reference family of a splitmix word a key by the mean
+and by the Kolmogorov-Smirnov statistic of the draws' mean and longest
+walks, and the reference to linear probing's (1/(1-a) - 1)/2 at load a:
+0.2196 and 0.3084 by the model, the table 0.2194 and 0.3085 on numbered
+keys (`put_index::the_walk_over_numbered_keys_is_a_random_functions`).
+Chosen keys walk as random keys do through a load, a flush and a read
+(`tests/hashes.rs`).
+
 #### Updates in place
 
 An update under the held log lays a tombstone and the new value at the end
@@ -1521,14 +1563,15 @@ sittings. Three changes to that read:
 - **A fence past a word.** A boundary between two partitions is a prefix
   of the first key above it that sorts above the last key below it:
   sixteen bytes where the two keys part within them, and otherwise one
-  byte past what they share (`db::fence_above`), up to `db::FENCE_CAP`.
+  byte past what they share (`db::fence_above`), as long as a key can be.
   The slicer holds each key as that fence, so a cut lands between any two
   keys a fence parts. A state with such a fence holds no words and is
   searched by its fences' bytes, as one always was, so the search by
   words and the read around it are the source they were. A segment's
-  name carries its fences whole, the manifest holds the name, and a
-  directory holds a name too long for it under a short form
-  (`vault::fitted`).
+  name carries its fences whole; the manifest writes a partition's name
+  by its fields, each fence once and front-coded against the one before
+  it (`db::manifest_names_v4`), and a directory holds a name too long for
+  it under a short form (`vault::fitted`).
 - **The partition asked for ahead.** The read waits on three lines in
   turn, the table's slot, the partition's slot and its record, where
   FASTER's waits on two, and the partition's slot is a function of the key
@@ -7137,7 +7180,14 @@ and renamed into place unsynced now, and an open that finds it missing,
 torn, or describing another segment composes it again from the
 segment's keys, writes it synced and counts the rebuild
 (`Options::ord_durable`, `Db::ord_rebuilt`; the fsync is `supdb-oidxsync`
-and `supdb-ingestoidxsync`). The contract test flips a byte in every
+and `supdb-ingestoidxsync`). An index describes its segment by the key
+count and by what it is bound to: the CRC-32C of the segment's key-section
+checksum row, in its header (`ordindex::SOURCE_AT`). Segment ids are
+handed out again after a crash, so an index a swept orphan left can stand
+under the name a later segment takes. Bound to the content, the outcome
+does not hang on the order a filesystem lands the renames inside one
+directory sync's window: a cut that keeps a segment's name and the
+orphan's index, its own index's rename lost, opens to a rebuild. The contract test flips a byte in every
 index of a store with a tombstone piece and deletes one, and requires the
 rebuilt files to equal the written ones byte for byte. Priced by the
 load's own phase print, the drain's median moved 0.4 ms in every cell
@@ -10010,6 +10060,26 @@ The test's check on itself is four of those rounds torn below the synced
 length of the newest log file: in one of them at least the oracle must
 see an acknowledged, synced commit lost, which is how it is known to be
 able to see one.
+
+Both read what a test chose to tear. The file layer of the tests
+(`tests/cutfs`) reads what the engine synced instead, whatever path made
+the call: the binary that names it defines the libc calls that write,
+sync or change a directory, and the static link binds every call in the
+binary to them, the library's included, so a store pays nothing for it and
+a sync no one thought to route anywhere is seen as well. Each `fsync` or
+`fdatasync` records what it covered -- a file's bytes, by inode and birth
+time, or a directory's names -- and a cut before any step lays in the
+store's directory only what those covered: dropped, or torn by 512-byte
+sector, each directory at one of the states its renames, links and unlinks
+passed through since its last sync. It fails a call as a device does too:
+a failed sync loses the pages dirty at it for good, and the error is owed
+to each other description open on the file. `tests/power.rs` cuts a
+store's history at every step from its creation's first, under each sync
+policy, in the clear, under a cipher and in one file, and holds each
+reopen to a prefix of what was committed that holds every commit a
+returned call promised; with the log's fdatasync or the directory's fsync
+taken out, the same histories fail. The fuzz's crash is such a cut, at a
+drawn step (`tests/fuzz.rs`, `ZFUZZ_POWER`).
 
 The crash-injection test these replaced, a child that aborted at a chosen operation and a parent that tore the live log's unsynced tail, found one thing before it held. A seal then rotated to a fresh WAL (seals keep the WAL now and the log rotates by size; `Options::seal_rotates_wal` is the arm that rotates at every seal) whose
 eight-byte header is written and not synced until the first commit into

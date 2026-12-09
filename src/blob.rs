@@ -112,7 +112,7 @@ fn fixed_count(exts: &[Ext], stride: u64, width: u64) -> Option<u64> {
 /// at compile time on native builds. With the constants in `format`, the
 /// copy was the only reason `format`'s own were unread on wasm; the reader
 /// names them now, and the assertion left is the superblock's arithmetic.
-use crate::format::{MAGIC, SLOT, SUPER, SUPER_BYTES as SB_BYTES};
+use crate::format::{MAGIC, MAGIC_FNV, SLOT, SUPER, SUPER_BYTES as SB_BYTES};
 const SB_FIELDS: usize = 16;
 
 /// The superblock page's extension: what a write-once segment adds after
@@ -250,6 +250,8 @@ const _: () = assert!(SB_BYTES == SB_FIELDS * 8 + 16, "field count disagrees");
 
 #[derive(Clone, Copy, Debug)]
 struct Super {
+    /// `MAGIC`, or `MAGIC_FNV` for a file whose key index hashes by FNV-1a.
+    magic: u64,
     generation: u64,
     timestamp: u64,
     key_off: u64,
@@ -293,13 +295,14 @@ impl Super {
         let f: Vec<u64> = (0..SB_FIELDS)
             .map(|i| u64::from_le_bytes(buf[i * 8..i * 8 + 8].try_into().unwrap()))
             .collect();
-        if u64::from_le_bytes(buf[SB_FIELDS * 8..SB_FIELDS * 8 + 8].try_into().unwrap()) != MAGIC {
+        let magic = u64::from_le_bytes(buf[SB_FIELDS * 8..SB_FIELDS * 8 + 8].try_into().unwrap());
+        if magic != MAGIC && magic != MAGIC_FNV {
             return None;
         }
         // FNV-1a over the fields and the magic, exactly as the writer computes
         // it. Enough to reject a torn or never-written slot.
         let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-        for v in f.iter().chain(std::iter::once(&MAGIC)) {
+        for v in f.iter().chain(std::iter::once(&magic)) {
             for b in v.to_le_bytes() {
                 h ^= b as u64;
                 h = h.wrapping_mul(0x1000_0000_01b3);
@@ -316,6 +319,7 @@ impl Super {
         }
         Some(Super {
             generation: f[0],
+            magic,
             timestamp: f[2],
             key_off: f[3],
             key_stored: f[4],
@@ -328,6 +332,20 @@ impl Super {
             log_len: f[14],
             flags: f[crate::format::SB_FLAGS],
         })
+    }
+}
+
+/// A key index of the hash its superblock's magic names: a keyed one under
+/// `MAGIC`, FNV-1a's under `MAGIC_FNV`. The two are written together, so
+/// any other pairing is damage, refused rather than read with a hash the
+/// writer did not use.
+fn index_of_magic(sb: &Super, kh: flatindex::KeyHash) -> Result<()> {
+    if (sb.magic == MAGIC) == matches!(kh, flatindex::KeyHash::Seeded(_)) {
+        Ok(())
+    } else {
+        Err(corrupt(
+            "the key index's hash is not the one the superblock's magic names",
+        ))
     }
 }
 
@@ -992,6 +1010,9 @@ pub struct ZSource {
     /// engine that lays them out otherwise must not attach it.
     pub rec_version: u32,
     pub rec_magic: u64,
+    /// How the segment's key index hashes a key (`Blob::key_hash`), which a
+    /// form file's filter of its keys hashes by.
+    pub key_hash: flatindex::KeyHash,
 }
 
 /// The walk of the common record -- one extent, inline, fixed width -- for
@@ -1224,6 +1245,7 @@ impl<B: Bytes> Blob<B> {
                  index, or damage in its header)",
             )
         })?;
+        index_of_magic(&sb, idx.key_hash())?;
         // The whole section is resident, so the whole row is checked here,
         // once, and no read path pays anything after.
         let mut open_ahead = (0u64, 0u64);
@@ -1475,32 +1497,20 @@ impl<B: Bytes> Blob<B> {
     /// decode -- this is the borrow `flatindex` exists to make possible, and
     /// it survives the byte-source abstraction on any source that can lend.
     pub fn lookup(&self, key: &[u8]) -> Option<Exts<'_>> {
-        indexed!(
-            self,
-            |sec, idx| idx.lookup(sec, key, flatindex::key_hash),
-            None
-        )
+        indexed!(self, |sec, idx| idx.lookup(sec, key), None)
     }
 
     /// `lookup`, with the record's tail: the bytes of any inline runs, which
     /// `read_exts` needs to serve an extent that names `Ext::INLINE`.
     pub fn lookup_full(&self, key: &[u8]) -> Option<(Exts<'_>, &[u8])> {
-        indexed!(
-            self,
-            |sec, idx| idx.lookup_full(sec, key, flatindex::key_hash),
-            None
-        )
+        indexed!(self, |sec, idx| idx.lookup_full(sec, key), None)
     }
 
     /// `lookup_full` with the extents and tail lent to `f` on the index's
     /// frame rather than returned by value; see `FlatIndex::with_lookup`.
     #[inline]
     pub fn with_lookup<R>(&self, key: &[u8], f: impl FnOnce(&[Ext], &[u8]) -> R) -> Option<R> {
-        indexed!(
-            self,
-            |sec, idx| idx.with_lookup(sec, key, flatindex::key_hash, f),
-            None
-        )
+        indexed!(self, |sec, idx| idx.with_lookup(sec, key, f), None)
     }
 
     /// `exts_at`, with the record's tail of inline runs.
@@ -1910,6 +1920,31 @@ impl<B: Bytes> Blob<B> {
         indexed!(self, |sec, idx| self.z_facts_in(sec, idx), None)
     }
 
+    /// The CRC-32C of the key section's checksum row, which a segment's
+    /// ordered index is bound to (`ordindex::SOURCE_AT`): what
+    /// `z_source_facts` says as `row_crc`, read alone. The binding asks it
+    /// at every segment's open and every merge input's, and the facts
+    /// around it (the key hash among them) are a form file's, which the
+    /// binding never reads. `None` where `z_source_facts` is.
+    #[cfg(not(target_family = "wasm"))]
+    #[doc(hidden)]
+    #[inline(never)]
+    pub fn key_row_crc(&self) -> Option<u32> {
+        indexed!(self, |sec, _idx| self.row_crc_in(sec), None)
+    }
+
+    /// `key_row_crc` over the key section however this reader holds it.
+    #[cfg(not(target_family = "wasm"))]
+    fn row_crc_in<'a, S: Sect<'a>>(&self, sec: S) -> Option<u32> {
+        // The two words that place the row, and nothing else of the header:
+        // the index the caller holds already parsed the section.
+        let words = sec.range(0, flatindex::HEADER.min(sec.size()))?;
+        let (crc_off, shift) = flatindex::checksum_words(words).ok()??;
+        let n = flatindex::checksum_row_len(crc_off, shift, self.index_offset());
+        let row = sec.range(crc_off, crc_off.checked_add(n)?)?;
+        Some(block::crc32(row))
+    }
+
     /// `z_source_facts` over the key section however this reader holds it:
     /// the header's words and the checksum row's bytes, asked for.
     #[cfg(not(target_family = "wasm"))]
@@ -1932,7 +1967,11 @@ impl<B: Bytes> Blob<B> {
             generation: self.generation,
             row_crc: block::crc32(row),
             rec_version: flatindex::REC_VERSION,
-            rec_magic: crate::format::MAGIC,
+            // The records' layout, which a form file that copies records
+            // verbatim names: 0007's, which 0008 did not change, so a form
+            // file of a segment of either attaches to the other's records.
+            rec_magic: crate::format::MAGIC_FNV,
+            key_hash: idx.key_hash(),
         })
     }
 
@@ -2387,7 +2426,7 @@ impl<B: Bytes> Blob<B> {
             .unwrap_or(Ok(0))
     }
 
-    /// `read_all` for a key whose index hash (`flatindex::key_hash`) the
+    /// `read_all` for a key whose index hash (`Blob::key_hash`) the
     /// caller has taken: a point read over a partition and its pieces
     /// hashes the key once for all of them.
     pub fn read_all_hashed<F: FnMut(&[u8])>(&self, key: &[u8], h: u64, f: F) -> Result<u64> {
@@ -2439,6 +2478,14 @@ impl<B: Bytes> Blob<B> {
     #[inline(never)]
     fn read_all_hashed_apart<F: FnMut(&[u8])>(&self, key: &[u8], h: u64, f: &mut F) -> Result<u64> {
         self.read_all_hashed(key, h, f)
+    }
+
+    /// How the key index hashes a key (`flatindex::KeyHash`): the hash a
+    /// caller of the `_hashed` reads takes, under this file's seed. `None`
+    /// for a file with no key index.
+    #[inline]
+    pub fn key_hash(&self) -> Option<flatindex::KeyHash> {
+        indexed!(self, |_sec, idx| Some(idx.key_hash()), None)
     }
 
     /// `lookup` for a key whose index hash the caller has taken.
@@ -2682,7 +2729,7 @@ impl<B: Bytes> Blob<B> {
         Ok(exts.iter().map(|e| u64::from(e.records())).sum())
     }
 
-    /// `count` for a key whose index hash (`flatindex::key_hash`) the
+    /// `count` for a key whose index hash (`Blob::key_hash`) the
     /// caller has taken.
     pub fn count_hashed(&self, key: &[u8], h: u64) -> Result<u64> {
         let Some(exts) = self.lookup_hashed(key, h) else {
@@ -3502,6 +3549,7 @@ impl<B: Bytes> SparseBlob<B> {
                  index, or damage in its header)",
             )
         })?;
+        index_of_magic(&sb, hdr.key_hash)?;
         // Every region a walk will address, checked against the section now,
         // so a damaged offset fails the open rather than a read.
         let fits = |a: usize, len: usize| {

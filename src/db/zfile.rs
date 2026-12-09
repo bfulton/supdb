@@ -186,11 +186,58 @@ pub(super) enum Reject {
 /// engine builds for `nkeys`, and every key of `fence` tests present. Each
 /// failure is an identity refusal, since the file is whole and of something
 /// this engine does not compute.
+/// A form file's filter, with the hash its words were taken by
+/// (`Blob::key_hash`) settled where the file opens: a read's ask of it
+/// tests the one tag that says the filter is there and how a key reaches
+/// it, where a filter and a hash kind apart were a test each.
+pub(super) enum ZFilter {
+    None,
+    Seeded(super::BlockedBloom, crate::flatindex::Seed),
+    Fnv(super::BlockedBloom),
+}
+
+impl ZFilter {
+    fn of(f: super::BlockedBloom, key_hash: &crate::flatindex::KeyHash) -> ZFilter {
+        match key_hash {
+            crate::flatindex::KeyHash::Seeded(s) => ZFilter::Seeded(f, *s),
+            crate::flatindex::KeyHash::Fnv => ZFilter::Fnv(f),
+        }
+    }
+
+    #[inline]
+    fn bloom(&self) -> Option<&super::BlockedBloom> {
+        match self {
+            ZFilter::Seeded(f, _) | ZFilter::Fnv(f) => Some(f),
+            ZFilter::None => None,
+        }
+    }
+
+    /// Whether the filter says `key` is not in the partition: never where
+    /// there is no filter. `kh` is the key's filter hash where `hashed`
+    /// says the caller has it (`BlockedBloom::hash`).
+    #[inline(always)]
+    fn holds_not(&self, key: &[u8], hashed: bool, kh: u64) -> bool {
+        let fin = super::BlockedBloom::finalize;
+        match self {
+            ZFilter::Seeded(f, s) => {
+                !f.maybe_contains_hash(if hashed { kh } else { fin(s.hash(key)) })
+            }
+            ZFilter::Fnv(f) => !f.maybe_contains_hash(if hashed {
+                kh
+            } else {
+                fin(crate::flatindex::key_hash(key))
+            }),
+            ZFilter::None => false,
+        }
+    }
+}
+
 fn engine_filter(
     t: &Trailer,
     words: &[u8],
     fence: &ZFence,
     nkeys: usize,
+    key_hash: &crate::flatindex::KeyHash,
 ) -> std::result::Result<super::BlockedBloom, Reject> {
     if !t.filter_matches_engine() {
         return Err(Reject::Identity(
@@ -205,7 +252,7 @@ fn engine_filter(
     let f = super::BlockedBloom::from_words(words)
         .ok_or_else(|| Reject::Identity("the filter is not whole blocks".into()))?;
     for i in 0..fence.len() {
-        if fence.key(i).is_some_and(|k| !f.maybe_contains(k)) {
+        if fence.key(i).is_some_and(|k| !f.maybe_contains(key_hash, k)) {
             return Err(Reject::Identity(
                 "a key of the fence is not in the filter".into(),
             ));
@@ -3493,8 +3540,13 @@ pub(super) struct ZFile {
     fence: ZFence,
     /// The filter the file stores, over every key of the partition: a
     /// read of a key it does not hold is answered absent from the heap,
-    /// with no page touched. `None` for a form file built without one.
-    filter: Option<super::BlockedBloom>,
+    /// with no page touched. `ZFilter::None` for a form file built
+    /// without one.
+    filter: ZFilter,
+    /// How the source segment's key index hashes a key
+    /// (`Blob::key_hash`): the word the filter and the memo's key table
+    /// take a key by.
+    key_hash: crate::flatindex::KeyHash,
     nkeys: usize,
     n_pages: usize,
     /// The pages `verified` and `bad` hold a bit for: `n_pages`, and with
@@ -3666,7 +3718,8 @@ struct Assembly {
     file: Option<super::vault::File>,
     advise: bool,
     fence: ZFence,
-    filter: Option<super::BlockedBloom>,
+    filter: ZFilter,
+    key_hash: crate::flatindex::KeyHash,
     nkeys: usize,
     n_pages: usize,
     bind: u32,
@@ -3815,7 +3868,8 @@ impl ZFile {
                     file,
                     advise,
                     fence: ZFence::new(),
-                    filter: None,
+                    filter: ZFilter::None,
+                    key_hash: blob.key_hash().unwrap_or(crate::flatindex::KeyHash::Fnv),
                     nkeys,
                     n_pages,
                     bind: body.trailer().bind32(),
@@ -3872,10 +3926,14 @@ impl ZFile {
             FenceSearch::Keys => {}
             FenceSearch::Words => fence.index_words(),
         }
+        let key_hash = blob.key_hash().unwrap_or(crate::flatindex::KeyHash::Fnv);
         let filter = if t.filter {
-            Some(engine_filter(&t, filter, &fence, nkeys)?)
+            ZFilter::of(
+                engine_filter(&t, filter, &fence, nkeys, &key_hash)?,
+                &key_hash,
+            )
         } else {
-            None
+            ZFilter::None
         };
         let bind = bind32(id, end_seq, facts.nkeys, facts.row_crc);
         let mut zfile = ZFile::assemble(
@@ -3886,6 +3944,7 @@ impl ZFile {
                 advise,
                 fence,
                 filter,
+                key_hash,
                 nkeys,
                 n_pages,
                 bind,
@@ -3929,6 +3988,7 @@ impl ZFile {
             advised: a.advise,
             fence: a.fence,
             filter: a.filter,
+            key_hash: a.key_hash,
             nkeys: a.nkeys,
             n_pages: a.n_pages,
             checked,
@@ -4538,16 +4598,20 @@ impl ZFile {
         // The filter's block asked for now and the fence searched while it
         // comes in (`Options::zpages_filter_ahead`): the probe was a line
         // the core's cache did not hold for a cold key, waited for alone.
-        let filter = self.filter.as_ref().filter(|_| memo.point_filter);
-        let ahead = memo.filter_ahead && filter.is_some();
+        let filter = if memo.point_filter {
+            &self.filter
+        } else {
+            &ZFilter::None
+        };
+        let ahead = memo.filter_ahead && filter.bloom().is_some();
         let hashed = keyed || ahead;
         let kh = if hashed {
-            super::BlockedBloom::hash(key)
+            super::BlockedBloom::hash(&self.key_hash, key)
         } else {
             0
         };
         if ahead {
-            if let Some(f) = filter {
+            if let Some(f) = filter.bloom() {
                 f.prefetch_hash(kh);
             }
         }
@@ -4570,21 +4634,15 @@ impl ZFile {
         // A key the filter does not hold is not in the partition: answered
         // from the heap, no page touched. Asked ahead, the fence is searched
         // first and the filter after it, the same answers in another order.
-        let filtered_out = |f: &super::BlockedBloom| {
-            if hashed {
-                !f.maybe_contains_hash(kh)
-            } else {
-                !f.maybe_contains(key)
-            }
-        };
-        if !ahead && filter.is_some_and(filtered_out) {
+        let filtered_out = || filter.holds_not(key, hashed, kh);
+        if !ahead && filtered_out() {
             return Locate::Absent { decoded: false };
         }
         // A key below the first key is not in the partition.
         let Some(e) = self.fence.entry_of(key) else {
             return Locate::Absent { decoded: false };
         };
-        if ahead && filter.is_some_and(filtered_out) {
+        if ahead && filtered_out() {
             return Locate::Absent { decoded: false };
         }
         let Some(p) = self.fence.page(e) else {
@@ -5552,7 +5610,7 @@ impl ZFile {
     /// (`Db::zpage_counts`).
     pub(super) fn resident_bytes(&self) -> usize {
         self.fence.heap_bytes()
-            + self.filter.as_ref().map_or(0, |f| f.blocks.len() * 64)
+            + self.filter.bloom().map_or(0, |f| f.blocks.len() * 64)
             + self.stride().map_or(0, StrideBody::heap_bytes)
     }
 
@@ -6392,6 +6450,9 @@ pub(super) struct ZEvents {
     /// that asked, and the files.
     pub rewarms: AtomicU64,
     pub rewarm_files: AtomicU64,
+    /// The rewarms' threads ended, counted by the thread as a build's end
+    /// is: `rewarms` less this is the one still asking.
+    pub rewarm_ends: AtomicU64,
     /// A settle's waits for the form files the store asked the kernel for: the waits, their looks at the
     /// files' residency, the asks made again, and their milliseconds.
     pub ask_joins: AtomicU64,
@@ -6462,6 +6523,12 @@ pub(super) struct ZEvents {
     /// Conversions whose file its build dropped and the collect asked back
     /// (`ZCounts::convert_dropped`).
     pub convert_dropped: AtomicU64,
+    /// A test's requests for a conversion dropped where they were taken
+    /// (`Maint::z_convert_asked`): with no partition a form file serves
+    /// free of a merge, a finish and a build ahead, and at a partition
+    /// that may not move (`ZCounts::convert_ask_unserved`).
+    pub convert_ask_unserved: AtomicU64,
+    pub convert_ask_unmoved: AtomicU64,
     /// The builder's turns taken at a job's end between two steps
     /// (`ZCounts::job_end_drives`).
     pub job_end_drives: AtomicU64,
@@ -6556,6 +6623,11 @@ pub(super) struct ZEvents {
     /// The sampler's jobs taken in by the tick (`Maint::z_sample_collect`),
     /// whatever came of them: `samples` less this is the job in flight.
     pub samples_collected: AtomicU64,
+    /// The sampler's jobs ended, counted by the job's thread before its
+    /// wake as a build's end is (`job_ends`): `samples` less this is the
+    /// job still on its thread. One ended waits for a tick to take it in
+    /// (`samples_collected`), so only this says no sample is running.
+    pub sample_ends: AtomicU64,
     /// Readings refreshed from the last sample's costs and a count of the
     /// form files on disk, in place of a sample (`Maint::z_sample_refresh`).
     pub sample_refreshed: AtomicU64,
@@ -7142,6 +7214,11 @@ trait PieceSink {
 /// file are cached at once: a build ahead beside a raw form that fits, whose
 /// dirty pages pushed the raw form's out until the file was dropped whole
 /// at its end, and the raw form's refaults read as the group's pressure.
+/// The file a build's writer makes under the temporary name, kept for the
+/// build's syncs through it (`name_built`); made again where a stride
+/// writer's late decline hands the name to the block body's.
+type WriterFile = std::cell::RefCell<Option<super::vault::File>>;
+
 struct FileSink<'a> {
     file: &'a super::vault::File,
     drop: bool,
@@ -7443,20 +7520,27 @@ pub(super) struct BuildPlan {
     /// controller has not bought, beside a raw form that fits its budget,
     /// whose reads want the cache the file would take.
     pub drop_output: bool,
-    /// The store's test seams (`Options::zpages_inject`), of which a build
-    /// reads the drops it is not to ask (`ZInject::skip_drops`).
-    pub inject: Option<std::sync::Arc<ZInject>>,
-    /// The form file synced (`fdatasync`) once it has its name, on the
-    /// build's own thread: its pages reach
-    /// the device by `sync_file_range`, which asks for no flush of the
-    /// device's write-back cache, and the next fsync anyone issues pays
+    /// The store is kept in one file, whose manifest lists a file only
+    /// once a sync of the data file has covered it: the build's file rides
+    /// that sync (`vault::ride`) and syncs nothing of its own before its
+    /// name, which a store of files makes durable at the directory's next
+    /// sync (`name_built`).
+    pub rides: bool,
+    /// Where the file rides (`rides`), it is synced (`fdatasync`) once it
+    /// has its name all the same, on the build's own thread: its pages
+    /// reach the device by `sync_file_range`, which asks for no flush of
+    /// the device's write-back cache, and the next fsync anyone issues pays
     /// that flush. The sync asks for that flush alone, and its error is the
     /// file's: a build that drops its output read every writeback error as
     /// it dropped each piece (`drop_written_range`), so a flush that fails
     /// is one a crash may tear the file over, and a file a crash tore is a
     /// file found on disk, checked page by page as its reads first touch it
-    /// and built again where a page is refused.
+    /// and built again where a page is refused. A file that does not ride
+    /// is synced before its name whatever this says.
     pub sync: bool,
+    /// The store's test seams (`Options::zpages_inject`), of which a build
+    /// reads the drops it is not to ask (`ZInject::skip_drops`).
+    pub inject: Option<std::sync::Arc<ZInject>>,
     /// Whether the build asks for the stride form, and what it builds
     /// where the partition does not qualify.
     pub stride: StrideAsk,
@@ -7526,8 +7610,9 @@ impl BuildPlan {
             hold: None,
             life: None,
             drop_output: false,
-            inject: None,
+            rides: false,
             sync: false,
+            inject: None,
             stride: StrideAsk::No,
             stride_spans: None,
             stride_sparse: false,
@@ -7692,7 +7777,10 @@ fn build_file_seen(
         verify_index: false,
         ..Default::default()
     };
-    let made = match src {
+    // The file the writer makes under the temporary name, kept to be synced
+    // through before its name (`name_built`).
+    let made: WriterFile = std::cell::RefCell::new(None);
+    let built = match src {
         SegSrc::File(file) => {
             // The segment mapped through the handle the walk drops it
             // behind by: a file of its own, or its extent of the store's
@@ -7745,7 +7833,7 @@ fn build_file_seen(
                     seen,
                 };
                 write_pages(
-                    &images, &mut by, nkeys, bind, &tmp, &facts, id, end_seq, plan,
+                    &images, &mut by, nkeys, bind, &tmp, &made, &facts, id, end_seq, plan,
                 )
             };
             match stride_asked(plan, blob.key_at(0)) {
@@ -7769,6 +7857,7 @@ fn build_file_seen(
                             nkeys,
                             bind,
                             &tmp,
+                            &made,
                             &facts,
                             id,
                             end_seq,
@@ -7862,6 +7951,7 @@ fn build_file_seen(
                     nkeys,
                     bind,
                     &tmp,
+                    &made,
                     &facts,
                     id,
                     end_seq,
@@ -7878,6 +7968,7 @@ fn build_file_seen(
                             nkeys,
                             bind,
                             &tmp,
+                            &made,
                             &facts,
                             id,
                             end_seq,
@@ -7905,8 +7996,8 @@ fn build_file_seen(
             }
         }
     };
-    match made {
-        Ok(Outcome::Built(b)) => name_built(&tmp, out, seg_path, plan, b),
+    match built {
+        Ok(Outcome::Built(b)) => name_built(&tmp, out, seg_path, plan, b, made.into_inner()),
         other => {
             let _ = super::vault::remove_file(&tmp);
             other
@@ -7915,16 +8006,31 @@ fn build_file_seen(
 }
 
 /// A file either body's writer built, given its name: the cancel's last
-/// look, the test's hold, the rename, under a cipher the file's envelope,
-/// and the sync where the plan asks for it -- the one tail both writers
-/// end in, so that what a name promises is promised once.
+/// look, the test's hold, the file's bytes synced, the rename, and under a
+/// cipher the file's envelope, written and synced before its own name --
+/// the one tail both writers end in, so that what a name promises is
+/// promised once. A form file is named only once its bytes are durable,
+/// as a segment is before a manifest names it, under every policy: named
+/// first, a power cut after the directory's next sync kept the name over
+/// bytes no sync had covered, and the next open refused the file as
+/// damaged.
 fn name_built(
     tmp: &Path,
     out: &Path,
     seg_path: &Path,
     plan: &BuildPlan,
     mut b: Built,
+    written: Option<super::vault::File>,
 ) -> Result<Outcome> {
+    // Every sync of the file through the handle its writer wrote it by,
+    // its result the build's: an open made after the writes is a
+    // description the kernel owes no error of theirs to.
+    let sync_written = || {
+        written
+            .as_ref()
+            .ok_or_else(|| super::err("z build: the writer's file is not kept"))
+            .and_then(|f| f.sync_data())
+    };
     // The cancel's last look, before the file gets its name; a build past
     // it renames whatever landed meanwhile, and the collect finds the
     // target gone and the file an orphan.
@@ -7937,10 +8043,22 @@ fn name_built(
         // the open after to find as a crash before the rename leaves it.
         return Ok(Outcome::Cancelled);
     }
+    // The bytes before the name, the sync's result checked here: a build
+    // whose sync failed is a build that failed, its file removed, and no
+    // name of it is made. A store kept in one file names a file only once
+    // a sync of its data file has covered it, and the file rides that
+    // sync (`vault::ride`), as an ordered index does.
+    let rides = plan.rides;
+    if !rides {
+        let t = std::time::Instant::now();
+        sync_written().inspect_err(|_| {
+            let _ = super::vault::remove_file(tmp);
+        })?;
+        b.sync_us = (t.elapsed().as_micros() as u64).max(1);
+    }
     super::vault::rename(tmp, out).inspect_err(|_| {
         let _ = super::vault::remove_file(tmp);
     })?;
-    let t = std::time::Instant::now();
     // Under a cipher the file is a memory file until it has its envelope,
     // which is written here, on the build's thread, beside its segment's:
     // from there the store's cache can give its pages back, which is what
@@ -7952,20 +8070,23 @@ fn name_built(
     ) {
         let skip = || plan.drop_skipped();
         let cold: Option<&dyn Fn() -> bool> = plan.drop_output.then_some(&skip);
-        let d = super::vault::persist_form(dir, seg, form, plan.sync, cold).inspect_err(|_| {
-            let _ = super::vault::remove_file(out);
-        })?;
+        let d = super::vault::persist_form(dir, seg, form, !rides || plan.sync, cold).inspect_err(
+            |_| {
+                let _ = super::vault::remove_file(out);
+            },
+        )?;
         b.drops.add(d.asks, d.left);
     }
-    if plan.sync {
-        if let Ok(f) = super::vault::open(out) {
-            let _ = f.sync_data();
-        }
+    // In a store kept in one file a manifest lists the form file only once
+    // a sync has covered it: the build's own, where the plan asks for one,
+    // and otherwise the store's next (`vault::ride`).
+    if rides && plan.sync {
+        let t = std::time::Instant::now();
+        sync_written().inspect_err(|_| {
+            let _ = super::vault::remove_file(out);
+        })?;
         b.sync_us = (t.elapsed().as_micros() as u64).max(1);
     } else {
-        // In a store kept in one file a manifest lists the form file only
-        // once a sync has covered it, and a build that asks for none is
-        // covered by the store's next (`vault::ride`).
         super::vault::ride(out);
     }
     Ok(Outcome::Built(b))
@@ -8344,12 +8465,15 @@ fn write_pages<I: Images, W: Walked>(
     nkeys: usize,
     bind: u32,
     tmp: &Path,
+    made: &WriterFile,
     facts: &ZSource,
     id: u64,
     end_seq: u64,
     plan: &BuildPlan,
 ) -> Result<Outcome> {
-    let out = super::vault::create(tmp)?;
+    *made.borrow_mut() = Some(super::vault::create(tmp)?);
+    let held_out = made.borrow();
+    let out = held_out.as_ref().expect("the file just made");
     // What the file is to hold, said where it is made: under a cipher it is
     // a memory file until its envelope, which no count of the store's cache
     // has and the room learns of a page at a time, and two of them built
@@ -8359,7 +8483,7 @@ fn write_pages<I: Images, W: Walked>(
     // and a little less than it where they do not, the rest a reading's to
     // see. Nothing for a plain store.
     super::vault::expect(tmp, facts.recs_len);
-    let mut w = Pieces::new(FileSink::new(&out, plan.drop_output), plan.piece);
+    let mut w = Pieces::new(FileSink::new(out, plan.drop_output), plan.piece);
     let mut scratch = FillScratch::new();
     scratch.group_bytes = plan.group_bytes;
     scratch.coding = plan.coding;
@@ -8404,7 +8528,7 @@ fn write_pages<I: Images, W: Walked>(
                 for r in rank..rank + g.count {
                     let k = record_key(images.image(r), 0)
                         .ok_or_else(|| super::err("z build: a record has no key"))?;
-                    bloom.insert(k);
+                    bloom.insert(&facts.key_hash, k);
                 }
                 w.push(&page)?;
                 total_ulen += g.ulen as u64;
@@ -8423,7 +8547,7 @@ fn write_pages<I: Images, W: Walked>(
                 let first_rank = u32::try_from(rank)
                     .map_err(|_| super::err("z build: a rank past four billion"))?;
                 fence.push(first_rank, ZNOPAGE, key)?;
-                bloom.insert(key);
+                bloom.insert(&facts.key_hash, key);
                 last_nopage = Some(why);
                 rank += 1;
             }
@@ -8463,7 +8587,7 @@ fn write_pages<I: Images, W: Walked>(
     w.push(&t.encode())?;
     w.flush()?;
     if plan.drop_output {
-        drop_written(&out)?;
+        drop_written(out)?;
     }
     let file_bytes = w.at;
     debug_assert_eq!(Some(file_bytes), t.expected_file_len());
@@ -8743,6 +8867,7 @@ fn write_stride<I: Images, W: StrideWalked>(
     nkeys: usize,
     bind: u32,
     tmp: &Path,
+    made: &WriterFile,
     facts: &ZSource,
     id: u64,
     end_seq: u64,
@@ -8750,11 +8875,13 @@ fn write_stride<I: Images, W: StrideWalked>(
     plan: &BuildPlan,
 ) -> Result<Outcome> {
     let recs_len = by.recs_len();
-    let out = super::vault::create(tmp)?;
+    *made.borrow_mut() = Some(super::vault::create(tmp)?);
+    let held_out = made.borrow();
+    let out = held_out.as_ref().expect("the file just made");
     // What the file is to hold, to the byte, said where it is made, as a
     // block body's is (`write_pages`).
     super::vault::expect(tmp, sf.layout.file_len);
-    let mut w = Pieces::new(FileSink::new(&out, plan.drop_output), plan.piece);
+    let mut w = Pieces::new(FileSink::new(out, plan.drop_output), plan.piece);
     let lay = sf.layout;
     let codec = sf.codec;
     let width = sf.w as usize;
@@ -8908,12 +9035,12 @@ fn write_stride<I: Images, W: StrideWalked>(
     if let Some(damage) = plan.damage {
         damage(tmp);
     }
-    read_writeback(&out)?;
+    read_writeback(out)?;
     // The drop before the read-back, which the read-back holds to the
     // kernel's count (`reads_device`); a test's seam keeps it from being
     // asked, as a drop that takes nothing (`ZInject::skip_drops`).
     if plan.drop_output && !plan.drop_skipped() {
-        drop_written(&out)?;
+        drop_written(out)?;
     }
     let mut dropped = 0usize;
     let checked = check_stride(
@@ -8940,7 +9067,7 @@ fn write_stride<I: Images, W: StrideWalked>(
     by.forget(dropped, recs_len, plan);
     by.forget_dir(plan);
     if plan.drop_output {
-        drop_written(&out)?;
+        drop_written(out)?;
     }
     Ok(Outcome::Built(Built {
         fill: FillStats {
@@ -12835,9 +12962,15 @@ mod tests {
 
         // A place that names another key's record, forged: the compare
         // there refuses it and the search answers.
-        let (k0, k1) = (&keys[10], &keys[11]);
-        let h0 = crate::db::BlockedBloom::hash(k0);
-        let h1 = crate::db::BlockedBloom::hash(k1);
+        // The key table is direct-mapped and the segment's seed is drawn,
+        // so a later key may have taken a key's slot: the pair is a key
+        // whose place stands and the key before it.
+        let word = |k: &[u8]| crate::db::BlockedBloom::hash(&zfile.key_hash, k);
+        let i1 = (11..keys.len())
+            .find(|&i| memo.key_at(zfile.id, word(&keys[i])).is_some())
+            .expect("a key whose place stands after every read");
+        let (k0, k1) = (&keys[i1 - 1], &keys[i1]);
+        let (h0, h1) = (word(k0), word(k1));
         let at1 = memo.key_at(zfile.id, h1).expect("a key just read");
         memo.key_put(zfile.id, h0, at1.0, at1.1, at1.2);
         memo.take_point();
@@ -12861,13 +12994,19 @@ mod tests {
         // A memo of one slot: a key's place outlives the group it names,
         // and a place whose group the memo let go is the search.
         let small = ZMemo::with(1, 1 << 20).point(false, true);
-        let (ka, kb) = (&keys[0], &keys[keys.len() - 1]);
+        // The first key and the last whose slot is not the first's, so
+        // that the second read displaces the first's group and not its
+        // place, under any draw of the seed.
+        let ka = &keys[0];
+        let kb = keys
+            .iter()
+            .rev()
+            .find(|k| Memo::key_slot(word(k)).0 != Memo::key_slot(word(ka)).0)
+            .expect("a key of another slot");
         assert!(z_values(&small, &zfile, &fx.blob, ka).is_some());
         assert!(z_values(&small, &zfile, &fx.blob, kb).is_some());
         assert!(
-            small
-                .key_at(zfile.id, crate::db::BlockedBloom::hash(ka))
-                .is_some(),
+            small.key_at(zfile.id, word(ka)).is_some(),
             "the first key's place stands"
         );
         small.take_point();
@@ -12887,7 +13026,10 @@ mod tests {
         memo.take_point();
         for k in keys.iter().step_by(13) {
             assert!(memo
-                .key_at(second.id, crate::db::BlockedBloom::hash(k))
+                .key_at(
+                    second.id,
+                    crate::db::BlockedBloom::hash(&second.key_hash, k)
+                )
                 .is_none());
         }
         // Both options together answer every probe, twice over.
@@ -13391,6 +13533,7 @@ mod tests {
             row_crc: 0x1357_9BDF,
             rec_version: 3,
             rec_magic: 0x5355_5044_4200_0007,
+            key_hash: crate::flatindex::KeyHash::Fnv,
         };
         let (id, end_seq) = (17, 4_000);
         let block = Trailer {
@@ -15639,7 +15782,7 @@ mod tests {
             "{answer:?}"
         );
         let mut zfile = zfile;
-        zfile.filter = None;
+        zfile.filter = ZFilter::None;
         assert_eq!(
             zfile.count(&fx.memo, &inside),
             ZRead::NoPage,
