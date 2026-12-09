@@ -14553,7 +14553,7 @@ impl Seg {
     /// passes such a record over.
     fn for_each_key(blob: &Blob<MmapBytes>, f: impl FnMut(&[u8])) -> Result<()> {
         blob.for_each_record_key(f)
-            .map_err(|e| err(&format!("segment key walk: {e}")))?;
+            .map_err(|e| vault::context(e, "segment key walk"))?;
         Ok(())
     }
 
@@ -14629,10 +14629,13 @@ impl Seg {
             // A manifest naming a segment that is not on disk is a damaged
             // store, not a missing file, and saying so is the difference
             // between a diagnosis and an ENOENT.
-            err(&format!(
-                "the manifest names segment {}, which is not in the store: {e}",
-                vault::shown(dir, name)
-            ))
+            vault::context(
+                e,
+                &format!(
+                    "the manifest names segment {}, which is not in the store",
+                    vault::shown(dir, name)
+                ),
+            )
         })?;
         let file_len = crate::bytes::Bytes::len(&src);
         let blob = Blob::open_with(
@@ -14887,9 +14890,10 @@ impl Seg {
         Seg::for_each_key(blob, |k| b.push(k))?;
         write_ord(dir, name, &b.finish_bound(row), true)?;
         let ord = crate::ordindex::OrdIndex::open_bound(&path, blob.keys(), row).map_err(|e| {
-            err(&format!(
-                "ordered index rebuilt after `{first}` and refused again: {e}"
-            ))
+            vault::context(
+                e,
+                &format!("ordered index rebuilt after `{first}` and refused again"),
+            )
         })?;
         Ok((ord, true))
     }
@@ -24872,7 +24876,7 @@ impl<R: MergeRest> Emitter<'_, R> {
             let tmp = merge_output_tmp(self.dir, id);
             let _ = vault::remove_file(&tmp);
             let mut w = PieceWriter::create(&tmp, self.opts, self.sync_every, self.inline_max)
-                .map_err(|e| err(&format!("compact create: {e}")))?;
+                .map_err(|e| vault::context(e, "compact create"))?;
             if self.cut_on {
                 let c = recs_cut_of(w.0.recs_cap, self.inline_max);
                 w.0.recs_cut = self.cut_at.map_or(c, |a| c.min(a));
@@ -25265,7 +25269,7 @@ fn compact_run<R: MergeRest>(plan: MergePlan, rest: R) -> Result<MergeOut> {
             // around a slice whose every key is dead.
             let _ = vault::remove_file(&tmp);
             let w = PieceWriter::create(&tmp, &opts, sync_every, inline_max)
-                .map_err(|e| err(&format!("compact create: {e}")))?;
+                .map_err(|e| vault::context(e, "compact create"))?;
             let ord = w
                 .finish()
                 .map_err(|e| vault::context(e, "compact finish"))?;
@@ -25346,7 +25350,7 @@ fn compact_run<R: MergeRest>(plan: MergePlan, rest: R) -> Result<MergeOut> {
                 for &(i, rank) in &tied[start..] {
                     blobs[i]
                         .values_at(rank, |v| w.value(v))
-                        .map_err(|e| err(&format!("compact read: {e}")))?;
+                        .map_err(|e| vault::context(e, "compact read"))?;
                 }
                 Ok(())
             })
@@ -25381,7 +25385,7 @@ fn compact_run<R: MergeRest>(plan: MergePlan, rest: R) -> Result<MergeOut> {
                 for &(i, exts, tail) in &found[start..] {
                     blobs[i]
                         .read_exts(&exts, tail, |v| w.value(v))
-                        .map_err(|e| err(&format!("compact read: {e}")))?;
+                        .map_err(|e| vault::context(e, "compact read"))?;
                 }
                 Ok(())
             })?;
@@ -25447,7 +25451,7 @@ fn merge_open_inputs<R: MergeRest>(
                 ..Default::default()
             },
         )
-        .map_err(|e| err(&format!("{what} input {}: {e}", vault::shown(dir, name))))?;
+        .map_err(|e| vault::context(e, &format!("{what} input {}", vault::shown(dir, name))))?;
         if let Some(c) = counts {
             let (asks, bytes) = b.open_ahead();
             c.merge_ahead_asks.fetch_add(asks, AtomicOrdering::Relaxed);
@@ -35111,7 +35115,7 @@ impl Reader {
             Some(true) if seg.raw().key_at(rank) == Some(key) => Some(
                 seg.raw()
                     .values_at(rank, &mut *f)
-                    .map_err(|e| err(&format!("segment read: {e}")))?,
+                    .map_err(|e| vault::context(e, "segment read"))?,
             ),
             _ => None,
         };
@@ -35268,7 +35272,7 @@ impl Reader {
         };
         let served = z
             .read_all(&self.zmemo, seg.blob.for_zfile(), key, f)
-            .map_err(|e| err(&format!("segment read: {e}")))?;
+            .map_err(|e| vault::context(e, "segment read"))?;
         self.zmemo_take();
         match served {
             zfile::ZRead::Served { n, decoded } => {
@@ -35299,7 +35303,7 @@ impl Reader {
         let raw = || {
             seg.raw()
                 .count(key)
-                .map_err(|e| err(&format!("segment count: {e}")))
+                .map_err(|e| vault::context(e, "segment count"))
         };
         if !self.z_on() {
             return raw();
@@ -35370,7 +35374,7 @@ impl Reader {
         };
         let r = z
             .scan_at(&self.zmemo, seg.blob.for_zfile(), rank, n, f)
-            .map_err(|e| err(&format!("segment scan: {e}")))?;
+            .map_err(|e| vault::context(e, "segment scan"))?;
         self.zmemo_take();
         self.zbump_by(|s| &s.zscangroups, r.decoded);
         self.zbump_by(|s| &s.zinplace, r.inplace);
@@ -35412,7 +35416,7 @@ impl Reader {
     ) -> Result<usize> {
         seg.raw()
             .scan_either(rank, n, f)
-            .map_err(|e| err(&format!("segment scan: {e}")))
+            .map_err(|e| vault::context(e, "segment scan"))
     }
 
     /// A scan's seek of a partition: the rank of the first key at or after
@@ -35481,7 +35485,7 @@ impl Reader {
         let raw = |f: &mut F| {
             seg.raw()
                 .values_at(rank, &mut *f)
-                .map_err(|e| err(&format!("segment scan read: {e}")))
+                .map_err(|e| vault::context(e, "segment scan read"))
         };
         if !self.z_on() {
             return raw(f);
@@ -35491,7 +35495,7 @@ impl Reader {
         };
         let served = z
             .values_at(&self.zmemo, seg.blob.for_zfile(), rank, f)
-            .map_err(|e| err(&format!("segment scan read: {e}")))?;
+            .map_err(|e| vault::context(e, "segment scan read"))?;
         self.zmemo_take();
         match served {
             zfile::ZRead::Served { n, decoded } => {
@@ -35578,7 +35582,7 @@ impl Reader {
         } else {
             blob.scan_either(rank, n, &mut *f)
         };
-        r.map_err(|e| err(&format!("segment scan: {e}")))
+        r.map_err(|e| vault::context(e, "segment scan"))
     }
 
     /// `Blob::values_at` for the block cache: the values of the record at
@@ -35590,7 +35594,7 @@ impl Reader {
         } else {
             seg.raw()
                 .values_at(rank, &mut *f)
-                .map_err(|e| err(&format!("block cache read: {e}")))
+                .map_err(|e| vault::context(e, "block cache read"))
         }
     }
 
@@ -36337,7 +36341,7 @@ impl Reader {
                     .read_all_fixed_hashed(key, self.placed_word(seg, key), f)
                 {
                     Ok(k) => n += k,
-                    Err(e) => return Some(Err(err(&format!("segment read: {e}")))),
+                    Err(e) => return Some(Err(vault::context(e, "segment read"))),
                 }
             }
         }
@@ -36460,7 +36464,7 @@ impl Reader {
                     .read_all_fixed_hashed(key, self.placed_word(seg, key), f)
                 {
                     Ok(k) => n += k,
-                    Err(e) => return Some(Err(err(&format!("segment read: {e}")))),
+                    Err(e) => return Some(Err(vault::context(e, "segment read"))),
                 }
             }
         }
@@ -36550,7 +36554,7 @@ impl Reader {
                     .read_all_fixed_hashed(key, self.placed_word(seg, key), f)
                 {
                     Ok(k) => below = k,
-                    Err(e) => return Some(Err(err(&format!("segment read: {e}")))),
+                    Err(e) => return Some(Err(vault::context(e, "segment read"))),
                 }
             }
         }
@@ -36674,7 +36678,7 @@ impl Reader {
         let seg_read = |seg: &Seg, f: &mut F| {
             seg.raw()
                 .read_all_fixed_hashed(key, seg.word(key), f)
-                .map_err(|e| err(&format!("segment read: {e}")))
+                .map_err(|e| vault::context(e, "segment read"))
         };
         if start == 0 {
             if let Some(seg) = part {
@@ -44373,7 +44377,7 @@ impl Reader {
                         c.seg
                             .raw()
                             .values_at(c.rank, &mut emit)
-                            .map_err(|e| err(&format!("segment scan read: {e}")))?;
+                            .map_err(|e| vault::context(e, "segment scan read"))?;
                     }
                     c.rank += 1;
                     c.key = c.seg.raw().key_at(c.rank);
@@ -44439,7 +44443,7 @@ impl Reader {
         let raw_count = |s: &Seg| {
             s.raw()
                 .count_hashed(key, s.word(key))
-                .map_err(|e| err(&format!("segment count: {e}")))
+                .map_err(|e| vault::context(e, "segment count"))
         };
         let part = segs[..np].get(at).filter(|s| holds(s));
         let l0 = st.pieces_over(np, at);
@@ -50824,7 +50828,7 @@ impl Db {
                 let (ahead, bound) = partition_ahead(&w, Some(&src), tombs);
                 let (seg, ord, fact) = w
                     .finish_unsynced_from(&src, !ahead)
-                    .map_err(|e| err(&format!("direct finish: {e}")))?;
+                    .map_err(|e| vault::context(e, "direct finish"))?;
                 shared.drain_steps.stamp(3);
                 debug_assert!(
                     bound.is_none_or(|b| vault::len(&tmp).is_ok_and(|n| n <= b)),
@@ -50870,12 +50874,12 @@ impl Db {
                 let (ahead, bound) = partition_ahead(&w, w.3.then_some(&src), tombs);
                 let (seg, ord, fact) = if w.3 {
                     w.finish_unsynced_from(&src, !ahead)
-                        .map_err(|e| err(&format!("direct finish: {e}")))?
+                        .map_err(|e| vault::context(e, "direct finish"))?
                 } else {
                     let fact = if ahead { None } else { w.landing_facts() };
                     let (seg, ord) = w
                         .finish_unsynced()
-                        .map_err(|e| err(&format!("direct finish: {e}")))?;
+                        .map_err(|e| vault::context(e, "direct finish"))?;
                     (seg, ord, fact)
                 };
                 shared.drain_steps.stamp(3);
@@ -51828,7 +51832,7 @@ impl Db {
                 let ahead;
                 {
                     let mut w = PieceWriter::create(&tmp, &opts, sync_every, inline_max)
-                        .map_err(|e| err(&format!("seal create: {e}")))?;
+                        .map_err(|e| vault::context(e, "seal create"))?;
                     if said != 0 {
                         let keys = (at - start) as u64;
                         let share = said / order.len().max(1) as u64 * keys;
@@ -51951,14 +51955,14 @@ impl Db {
                             let made;
                             (seg, ord, made) = w
                                 .finish_unsynced_from(k, !ahead)
-                                .map_err(|e| err(&format!("seal finish: {e}")))?;
+                                .map_err(|e| vault::context(e, "seal finish"))?;
                             fact = made;
                         }
                         None => {
                             fact = if ahead { None } else { w.landing_facts() };
                             (seg, ord) = w
                                 .finish_unsynced()
-                                .map_err(|e| err(&format!("seal finish: {e}")))?;
+                                .map_err(|e| vault::context(e, "seal finish"))?;
                         }
                     }
                     debug_assert!(
@@ -60308,7 +60312,7 @@ impl<'s> BuildCtx<'s> {
         let held = &ov.held[o.pieces.start as usize..o.pieces.end as usize];
         let nc = src.l0.len();
         let key = o.key;
-        let read = |e: std::io::Error| err(&format!("block cache read: {e}"));
+        let read = |e: std::io::Error| vault::context(e, "block cache read");
         // A key no partition record of its own and one source holds emits
         // that source whatever the search finds: the search names the
         // oldest source to emit, and a lone source is at or past it. The
@@ -61145,7 +61149,7 @@ impl<'a> PartReader<'a> {
         };
         let (got, _) = c
             .walk_run_ahead(None, n, want - n, f)
-            .map_err(|e| err(&format!("segment scan: {e}")))?;
+            .map_err(|e| vault::context(e, "segment scan"))?;
         self.at = rank + got;
         self.took(got);
         if got < n {
@@ -61181,7 +61185,7 @@ impl<'a> PartReader<'a> {
         };
         let (got, at) = c
             .walk_run_ahead(Some(key), end - rank, want - (end - rank), f)
-            .map_err(|e| err(&format!("segment scan: {e}")))?;
+            .map_err(|e| vault::context(e, "segment scan"))?;
         self.at = rank + got;
         self.took(got);
         Ok(if got >= end - rank {
@@ -61250,7 +61254,7 @@ impl<'a> PartReader<'a> {
                 c.resume();
                 return c
                     .values(f)
-                    .map_err(|e| err(&format!("block cache read: {e}")));
+                    .map_err(|e| vault::context(e, "block cache read"));
             }
         }
         self.rd.cache_values(self.seg, rank, f)
@@ -61312,7 +61316,7 @@ impl PWalk<'_> {
             PWalk::Raw { seg, rank, .. } => seg.raw().values_at(*rank, &mut *f),
             PWalk::Z(c) => c.values(f),
         }
-        .map_err(|e| err(&format!("segment scan read: {e}")))
+        .map_err(|e| vault::context(e, "segment scan read"))
     }
 
     /// One key on.

@@ -5353,15 +5353,16 @@ pub(crate) fn unmarked(e: Error) -> Error {
 
 /// `e` reworded as `what: e`, of `e`'s kind where it is a failed sync,
 /// and marked so still (`SyncFailed`); any other error as the plain error
-/// the callers made of it before (`ErrorKind::Other`).
+/// every caller made of it with the crate's `err` before
+/// (`ErrorKind::InvalidData`). The one way the library words an error
+/// from a caught one (`tests/source.rs`).
 #[cold]
 #[inline(never)]
 pub(crate) fn context(e: Error, what: &str) -> Error {
-    let worded = Error::other(format!("{what}: {e}"));
     if is_sync_failure(&e) {
-        Error::new(e.kind(), SyncFailed(worded))
+        Error::new(e.kind(), SyncFailed(Error::other(format!("{what}: {e}"))))
     } else {
-        worded
+        Error::new(std::io::ErrorKind::InvalidData, format!("{what}: {e}"))
     }
 }
 

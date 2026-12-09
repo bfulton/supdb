@@ -8299,3 +8299,180 @@ fn a_read_that_does_not_end_in_the_caches_check_fails() {
         "{e}"
     );
 }
+
+/// A site of the library that words a new `io::Error` from a caught one's
+/// words: a `format!` whose literal shows the caught error (`{e}`) as the
+/// argument of the crate's `err`, of `Error::other` or of `Error::new`, in
+/// code outside the tests, by (file, line, literal). Such a site drops the
+/// mark a failed sync carries (`vault::SyncFailed`), and with it the
+/// store's keeping of the failure: every one goes through `vault::context`,
+/// which keeps the mark, or is named in `REWORDED_EXEMPT` with its reason.
+fn rewordings(src: &BTreeMap<String, String>) -> Vec<(String, usize, String)> {
+    let mut out = Vec::new();
+    for (file, text) in src.iter().filter(|(f, _)| f.ends_with(".rs")) {
+        let lines = regions(text);
+        let mut s: Vec<char> = Vec::new();
+        let mut line_of: Vec<usize> = Vec::new();
+        for (ln, l) in lines.iter().enumerate() {
+            let code = if l.test { "" } else { l.code.as_str() };
+            for c in code.chars().chain(std::iter::once('\n')) {
+                s.push(c);
+                line_of.push(ln);
+            }
+        }
+        let mut i = 0;
+        while i < s.len() {
+            if !starts(&s, i, "format!(") || (i > 0 && is_word(s[i - 1])) {
+                i += 1;
+                continue;
+            }
+            let at = i;
+            let mut k = skip_ws(&s, i + "format!(".len());
+            i = k;
+            if s.get(k) != Some(&'"') {
+                continue;
+            }
+            k += 1;
+            let mut literal = String::new();
+            while k < s.len() && s[k] != '"' {
+                if s[k] == '\\' && k + 1 < s.len() {
+                    literal.push(s[k]);
+                    k += 1;
+                }
+                literal.push(s[k]);
+                k += 1;
+            }
+            i = k;
+            if !(literal.contains("{e}") || literal.contains("{e:")) {
+                continue;
+            }
+            // What the `format!` is an argument of: the code before it,
+            // without its whitespace.
+            let before: String = s[at.saturating_sub(120)..at]
+                .iter()
+                .filter(|c| !c.is_whitespace())
+                .collect();
+            let before = before.strip_suffix('&').unwrap_or(&before);
+            let new_kind = before.rfind("Error::new(").is_some_and(|p| {
+                let arg = &before[p + "Error::new(".len()..];
+                arg.ends_with(',') && !arg.contains('(') && !arg.contains(')')
+            });
+            let err_call = before.ends_with("err(")
+                && !before[..before.len() - "err(".len()].ends_with(|c: char| is_word(c));
+            if err_call || before.ends_with("Error::other(") || new_kind {
+                out.push((file.clone(), line_of[at] + 1, literal));
+            }
+        }
+    }
+    out
+}
+
+/// The sites that word a new error from a caught one and are not to keep
+/// its mark, by file and the start of the literal, each with its reason.
+const REWORDED_EXEMPT: &[(&str, &str, &str)] = &[
+    (
+        "src/db/vault.rs",
+        "{what}: {e}",
+        "`context` itself, which marks what it words where the caught error was marked",
+    ),
+    (
+        "src/db/zfile.rs",
+        "z build: a page fails the reader's checks: {e}",
+        "a page's check: the caught error is a ZError, never a sync's",
+    ),
+    (
+        "src/db/zfile.rs",
+        "z build: the stride trailer: {e}",
+        "the trailer's encoding: a ZError, never a sync's",
+    ),
+    (
+        "src/db/zfile.rs",
+        "z sample: a page fails its own parse: {e}",
+        "a page's parse: a ZError, never a sync's",
+    ),
+    (
+        "src/db/zfile.rs",
+        "z sample: a page fails its own decode: {e}",
+        "a group's decode: a ZError, never a sync's",
+    ),
+    (
+        "src/db/zfile.rs",
+        "z sample: a group fails its own walk: {e}",
+        "a group's walk: a ZError, never a sync's",
+    ),
+];
+
+/// Every error the library words from a caught one keeps the mark a
+/// failed sync carries: through `vault::context`, or named exempt with its
+/// reason. A site written straight with `err(&format!(".. {e}"))` would
+/// answer a failed sync once, as a plain error, where the store keeps it.
+#[test]
+fn every_error_the_library_rewords_keeps_the_sync_mark() {
+    let src = sources(&root());
+    let hits = rewordings(&src);
+    let exempt = |f: &str, lit: &str| {
+        REWORDED_EXEMPT
+            .iter()
+            .any(|(ef, el, _)| *ef == f && lit.starts_with(el))
+    };
+    let bare: Vec<String> = hits
+        .iter()
+        .filter(|(f, _, lit)| !exempt(f, lit))
+        .map(|(f, ln, lit)| format!("{f}:{ln}: \"{lit}\""))
+        .collect();
+    assert!(
+        bare.is_empty(),
+        "an error worded from a caught one outside vault::context, which drops a failed \
+         sync's mark:\n  {}",
+        bare.join("\n  ")
+    );
+    for (ef, el, why) in REWORDED_EXEMPT {
+        assert!(
+            hits.iter()
+                .any(|(f, _, lit)| f == ef && lit.starts_with(el)),
+            "an exemption names no site ({ef}, \"{el}\": {why})"
+        );
+    }
+}
+
+/// The check finds a site planted in each of the shapes it reads, on one
+/// line and across lines, and none in a test module or through `context`.
+#[test]
+fn a_planted_rewording_is_found() {
+    let planted = r#"
+fn a(e: std::io::Error) -> std::io::Error {
+    err(&format!("segment read: {e}"))
+}
+fn b(r: std::io::Result<()>) -> std::io::Result<()> {
+    r.map_err(|e| {
+        std::io::Error::other(format!(
+            "seal finish: {e:?}"
+        ))
+    })
+}
+fn c(e: std::io::Error) -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::InvalidData, format!("x: {e}"))
+}
+fn d(e: std::io::Error) -> std::io::Error {
+    vault::context(e, "segment read")
+}
+fn f(n: u64) -> std::io::Error {
+    err(&format!("{n} keys: {e_count}"))
+}
+#[cfg(test)]
+mod tests {
+    fn g(e: std::io::Error) -> std::io::Error {
+        err(&format!("in a test: {e}"))
+    }
+}
+"#;
+    let src: BTreeMap<String, String> =
+        [("src/planted.rs".to_string(), planted.to_string())].into();
+    let hits = rewordings(&src);
+    let lits: Vec<&str> = hits.iter().map(|(_, _, l)| l.as_str()).collect();
+    assert_eq!(
+        lits,
+        vec!["segment read: {e}", "seal finish: {e:?}", "x: {e}"],
+        "{hits:?}"
+    );
+}
