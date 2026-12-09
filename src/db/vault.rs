@@ -3567,18 +3567,21 @@ impl Plain<'_> {
     /// `File::pwritev`.
     #[inline(always)]
     pub(crate) fn pwritev(&self, iov: &[std::io::IoSlice<'_>], at: u64) -> isize {
+        door("writes a file");
         os_pwritev(self.0, iov, at)
     }
 
     /// `File::write_all_at`.
     #[inline]
     pub(crate) fn write_all_at(&self, buf: &[u8], at: u64) -> Result<()> {
+        door("writes a file");
         std::os::unix::fs::FileExt::write_all_at(self.0, buf, at)
     }
 
     /// `File::sync_data`.
     #[inline]
     pub(crate) fn sync_data(&self) -> Result<()> {
+        door("syncs a file");
         self.0.sync_data()
     }
 
@@ -3591,6 +3594,7 @@ impl Plain<'_> {
     /// its writer has put in it.
     #[inline]
     pub(crate) fn sync_data_at(&self, path: &Path, covers: u64) -> Result<()> {
+        door("syncs a file");
         self.0.sync_data()?;
         if tracing() {
             note_synced(path, covers);
@@ -3714,6 +3718,7 @@ impl File {
     /// The file mapped whole for reading, as `vault::map` maps it by its
     /// path: a mapping of the file under this handle, or of its extent.
     pub(crate) fn map(&self) -> Result<MmapBytes> {
+        door("maps a file");
         match self.kept() {
             // SAFETY: the contract `MmapBytes::open` takes -- the file is
             // not cut under the mapping.
@@ -3725,6 +3730,7 @@ impl File {
     /// `File::sync_data`.
     #[inline]
     pub(crate) fn sync_data(&self) -> Result<()> {
+        door("syncs a file");
         match self.kept() {
             Kept::Os(f) => f.sync_data(),
             Kept::Ext(x) => x.sync(),
@@ -3736,6 +3742,7 @@ impl File {
     /// it is synced so (a log file a rotation closed).
     #[inline]
     pub(crate) fn sync_data_at(&self, path: &Path) -> Result<()> {
+        door("syncs a file");
         let len = tracing().then(|| self.len().ok()).flatten();
         self.sync_data()?;
         if let Some(len) = len {
@@ -3747,6 +3754,7 @@ impl File {
     /// `File::sync_all`.
     #[inline]
     pub(crate) fn sync_all(&self) -> Result<()> {
+        door("syncs a file");
         match self.kept() {
             Kept::Os(f) => f.sync_all(),
             Kept::Ext(x) => x.sync(),
@@ -3770,6 +3778,7 @@ impl File {
     /// `File::set_len`.
     #[inline]
     pub(crate) fn set_len(&self, len: u64) -> Result<()> {
+        door("cuts a file");
         match self.kept() {
             Kept::Os(f) => f.set_len(len),
             Kept::Ext(x) => x.set_len(len),
@@ -3807,6 +3816,7 @@ impl File {
     /// `FileExt::write_all_at`.
     #[inline]
     pub(crate) fn write_all_at(&self, buf: &[u8], at: u64) -> Result<()> {
+        door("writes a file");
         match self.kept() {
             Kept::Os(f) => std::os::unix::fs::FileExt::write_all_at(f, buf, at),
             Kept::Ext(x) => x.write_all_at(buf, at),
@@ -3818,6 +3828,7 @@ impl File {
     /// short count is the caller's (`db::pwritev_loop`).
     #[inline(always)]
     pub(crate) fn pwritev(&self, iov: &[std::io::IoSlice<'_>], at: u64) -> isize {
+        door("writes a file");
         match self.kept() {
             Kept::Os(f) => os_pwritev(f, iov, at),
             Kept::Ext(x) => x.pwritev(iov, at),
@@ -3862,6 +3873,7 @@ impl File {
     #[cfg(target_os = "linux")]
     #[inline]
     pub(crate) fn sync_range(&self, at: u64, len: u64, flags: libc::c_uint) -> libc::c_int {
+        door("syncs a file");
         let Some((fd, at, len)) = self.fd_range(at, len) else {
             return 0;
         };
@@ -4358,8 +4370,69 @@ impl std::fmt::Debug for File {
     }
 }
 
+/// What a thread of a store's says of itself to the door (`counted`): for
+/// as long as it lives, the thread is one `Db::crash` waits for, or is
+/// covered by one that is, and why.
+pub(crate) struct Counted(());
+
+#[cfg(debug_assertions)]
+thread_local! {
+    static COUNTED: std::cell::Cell<Option<&'static str>> = const { std::cell::Cell::new(None) };
+}
+
+/// This thread said to be one a crash waits for, or covered by one, for
+/// the guard's life: by a counted thread at its start (`db::LifeJob`), and
+/// by one whose owner is waited for, with what covers it. Nothing in a
+/// build without debug assertions.
+pub(crate) fn counted(why: &'static str) -> Counted {
+    #[cfg(debug_assertions)]
+    COUNTED.with(|c| c.set(Some(why)));
+    #[cfg(not(debug_assertions))]
+    let _ = why;
+    Counted(())
+}
+
+#[cfg(debug_assertions)]
+impl Drop for Counted {
+    fn drop(&mut self) {
+        COUNTED.with(|c| c.set(None));
+    }
+}
+
+/// The door's question of the thread at it, under debug assertions alone:
+/// a thread the store made (its name begins `supdb-`) that opens, maps,
+/// writes, syncs or renames a file is one a crash waits for or is covered
+/// by one, and has said so (`counted`). `Db::crash` returns only once
+/// nothing of the store runs, and it knows a thread by its count alone: a
+/// thread that touched a file with no count ran on past a crash's return,
+/// over a directory whoever opened the store next took for its own, and
+/// no test said so. The caller's threads have other names and are no
+/// business of the count. The cache's two opens of an envelope ask too
+/// (`pager::Back::open`, its drop of a file's cached pages), which reach
+/// the kernel past every function here.
+#[inline(always)]
+pub(super) fn door(_what: &'static str) {
+    #[cfg(debug_assertions)]
+    door_asked(_what);
+}
+
+#[cfg(debug_assertions)]
+fn door_asked(what: &'static str) {
+    if COUNTED.with(|c| c.get()).is_some() {
+        return;
+    }
+    let t = std::thread::current();
+    if let Some(name) = t.name().filter(|n| n.starts_with("supdb-")) {
+        panic!(
+            "the thread {name} is a store's and {what} with no count a crash waits for \
+             (`Life`) and no word of what covers it (`vault::counted`)"
+        );
+    }
+}
+
 /// `File::create`: the file made, or cut to nothing, and open for writing.
 pub(crate) fn create(path: impl AsRef<Path>) -> Result<File> {
+    door("creates a file");
     let path = path.as_ref();
     let f = match behind(path) {
         Behind::Fitted(p) => return create(p),
@@ -4393,6 +4466,7 @@ pub(crate) fn expect(path: impl AsRef<Path>, bytes: u64) {
 /// `create`, readable as well: what a writer that reads its own bytes back
 /// opens.
 pub(crate) fn create_rw(path: impl AsRef<Path>) -> Result<File> {
+    door("creates a file");
     let path = path.as_ref();
     let plain = |p: &Path| {
         OpenOptions::new()
@@ -4415,6 +4489,7 @@ pub(crate) fn create_rw(path: impl AsRef<Path>) -> Result<File> {
 
 /// `File::open`: a file that exists, for reading.
 pub(crate) fn open(path: impl AsRef<Path>) -> Result<File> {
+    door("opens a file");
     let path = path.as_ref();
     let f = match behind(path) {
         Behind::Fitted(p) => return open(p),
@@ -4432,6 +4507,7 @@ pub(crate) fn open(path: impl AsRef<Path>) -> Result<File> {
 /// A file that exists, opened for writing where the caller says, cut
 /// nowhere.
 pub(crate) fn open_write(path: impl AsRef<Path>) -> Result<File> {
+    door("opens a file");
     let path = path.as_ref();
     let plain = |p: &Path| OpenOptions::new().write(true).open(p);
     let f = match behind(path) {
@@ -4450,6 +4526,7 @@ pub(crate) fn open_write(path: impl AsRef<Path>) -> Result<File> {
 /// A file that exists, opened to be read and written where the caller
 /// says, cut nowhere: a run's file an open resumes (`SegmentWriter::resume_run`).
 pub(crate) fn open_rw(path: impl AsRef<Path>) -> Result<File> {
+    door("opens a file");
     let path = path.as_ref();
     let plain = |p: &Path| OpenOptions::new().read(true).write(true).open(p);
     let f = match behind(path) {
@@ -4470,6 +4547,7 @@ pub(crate) fn open_rw(path: impl AsRef<Path>) -> Result<File> {
 /// its next frames (`Wal::open_append`). Not opened to append, since an
 /// append-mode write goes to the file's end whatever the cursor says.
 pub(crate) fn open_append(path: impl AsRef<Path>) -> Result<File> {
+    door("opens a file");
     let path = path.as_ref();
     let plain = |p: &Path| {
         OpenOptions::new()
@@ -4512,6 +4590,7 @@ pub(crate) fn open_lock(path: impl AsRef<Path>) -> Result<File> {
 /// A file opened to be written in place, made if it is not there and cut
 /// nowhere if it is: a manifest slot.
 pub(crate) fn open_slot(path: impl AsRef<Path>) -> Result<File> {
+    door("opens a file");
     let path = path.as_ref();
     if IO_SEAMS.load(Ordering::Relaxed) & SEAM_TRACE != 0 {
         io_trace("open_slot", &real(path));
@@ -4591,6 +4670,7 @@ pub(crate) fn read(path: impl AsRef<Path>) -> Result<Vec<u8>> {
 /// files where a link is refused); a store under a cipher has no file to
 /// copy as it lies, so a path under one is refused.
 pub(crate) fn copy(from: impl AsRef<Path>, to: impl AsRef<Path>) -> Result<u64> {
+    door("copies a file");
     let (from, to) = (from.as_ref(), to.as_ref());
     match (behind(from), behind(to)) {
         (Behind::Fitted(f), _) => copy(f, to),
@@ -4726,6 +4806,7 @@ fn unguard(path: &Path) -> Result<()> {
 
 /// `std::fs::rename`.
 pub(crate) fn rename(from: impl AsRef<Path>, to: impl AsRef<Path>) -> Result<()> {
+    door("renames a file");
     let (from, to) = (from.as_ref(), to.as_ref());
     if GUARDED.load(Ordering::Relaxed) != 0 {
         unguard(from)?;
@@ -4779,6 +4860,7 @@ pub(crate) fn rename(from: impl AsRef<Path>, to: impl AsRef<Path>) -> Result<()>
 /// a cipher the hold that keeps the store's cache from giving the file's
 /// memory back under the mapping (`Mapped`).
 pub(crate) fn open_mapped(path: impl AsRef<Path>) -> Result<(File, Mapped)> {
+    door("maps a file");
     let path = path.as_ref();
     match behind(path) {
         Behind::Fitted(p) => open_mapped(p),
@@ -4799,6 +4881,7 @@ pub(crate) fn open_mapped(path: impl AsRef<Path>) -> Result<(File, Mapped)> {
 
 /// `std::fs::hard_link`.
 pub(crate) fn hard_link(from: impl AsRef<Path>, to: impl AsRef<Path>) -> Result<()> {
+    door("links a file");
     let (from, to) = (from.as_ref(), to.as_ref());
     match (behind(from), behind(to)) {
         // A file the table holds keeps its home under its new name, whole.
@@ -4843,6 +4926,7 @@ pub(crate) fn hard_link(from: impl AsRef<Path>, to: impl AsRef<Path>) -> Result<
 
 /// `std::fs::remove_file`.
 pub(crate) fn remove_file(path: impl AsRef<Path>) -> Result<()> {
+    door("removes a file");
     let path = path.as_ref();
     if GUARDED.load(Ordering::Relaxed) != 0 {
         unguard(path)?;
@@ -4982,6 +5066,7 @@ pub(crate) fn names(dir: impl AsRef<Path>) -> Result<Vec<String>> {
 /// The directory's entries made durable: an fsync of the directory,
 /// recorded once it has returned, where `trace_io` is on.
 pub(crate) fn sync_dir(dir: impl AsRef<Path>) -> Result<()> {
+    door("syncs a directory");
     let dir = dir.as_ref();
     match under(dir) {
         Some(v) => OsFile::open(&v.real)?.sync_all()?,
@@ -4997,6 +5082,7 @@ pub(crate) fn sync_dir(dir: impl AsRef<Path>) -> Result<()> {
 /// open's, for a pending segment it adopts and that segment's ordered
 /// index, before the slot that names them durable.
 pub(crate) fn sync_file(path: impl AsRef<Path>) -> Result<()> {
+    door("syncs a file");
     let path = path.as_ref();
     open(path)?.sync_all()?;
     if IO_SEAMS.load(Ordering::Relaxed) & SEAM_TRACE != 0 {
@@ -5051,6 +5137,7 @@ impl HeldDir {
     /// party's description.
     #[inline]
     pub(crate) fn sync(&mut self) -> Result<()> {
+        door("syncs a directory");
         let seams = IO_SEAMS.load(Ordering::Relaxed);
         if seams != 0 {
             return self.sync_seamed(seams);
@@ -5491,6 +5578,7 @@ pub(crate) fn clear_file(path: impl AsRef<Path>) -> bool {
 /// data file. Refused for a store under a cipher, as the directory its
 /// engine names refuses it.
 pub(crate) fn map_clear(path: impl AsRef<Path>) -> Result<MmapBytes> {
+    door("maps a file");
     let path = path.as_ref();
     match behind(path) {
         Behind::Fitted(p) => map_clear(p),
@@ -5511,6 +5599,7 @@ pub(crate) fn map_clear(path: impl AsRef<Path>) -> Result<MmapBytes> {
 /// file's length, of which a range is read by asking for it, under a pin
 /// of the store's reader table or a hold (`hold`).
 pub(crate) fn map(path: impl AsRef<Path>) -> Result<MmapBytes> {
+    door("maps a file");
     let path = path.as_ref();
     match behind(path) {
         Behind::Fitted(p) => round(&p, |p| map(p)),
@@ -7038,5 +7127,71 @@ pub(crate) mod tests {
             "the child drew no prefix of its own"
         );
         assert_eq!(theirs[8..], 0u32.to_le_bytes());
+    }
+
+    /// The door's question of a thread held to firing (`door`): a thread
+    /// named as the store's names its threads that maps a file with no
+    /// count is refused by its name and by what it did; the same thread
+    /// with the count said is let through for the guard's life and
+    /// refused again past it; and a thread of any other name is none of
+    /// the count's business.
+    #[test]
+    #[cfg(debug_assertions)]
+    fn a_stores_thread_at_the_door_with_no_count_is_refused_by_name() {
+        let dir = std::env::temp_dir().join(format!("supdb-next-door-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("a-file");
+        std::fs::write(&path, b"what a thread maps").unwrap();
+        let at_the_door = |name: &str, body: fn(&Path)| {
+            let p = path.clone();
+            std::thread::Builder::new()
+                .name(name.into())
+                .spawn(move || body(&p))
+                .unwrap()
+                .join()
+                .map_err(|e| {
+                    e.downcast_ref::<String>()
+                        .cloned()
+                        .unwrap_or_else(|| "a panic with no words".into())
+                })
+        };
+        let said = at_the_door("supdb-x", |p| {
+            let _ = map(p);
+        })
+        .expect_err("a thread of the store's with no count mapped a file");
+        assert!(
+            said.contains("the thread supdb-x is a store's and maps a file with no count"),
+            "{said}"
+        );
+        let said = at_the_door("supdb-x", |p| {
+            let _ = open(p).unwrap().sync_data();
+        })
+        .expect_err("a thread of the store's with no count opened a file");
+        assert!(
+            said.contains("supdb-x is a store's and opens a file"),
+            "{said}"
+        );
+        at_the_door("supdb-x", |p| {
+            let counted = counted("a test's");
+            map(p).unwrap();
+            open(p).unwrap().sync_data().unwrap();
+            drop(counted);
+        })
+        .expect("counted, it is let through");
+        let said = at_the_door("supdb-x", |p| {
+            drop(counted("a test's, dropped at once"));
+            let _ = map(p);
+        })
+        .expect_err("a count dropped before the door");
+        assert!(
+            said.contains("supdb-x is a store's and maps a file"),
+            "{said}"
+        );
+        at_the_door("a-callers-thread", |p| {
+            map(p).unwrap();
+        })
+        .expect("a thread of another name is the caller's");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

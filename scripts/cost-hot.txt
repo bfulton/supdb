@@ -451,6 +451,13 @@ scan_at_probe::scans
 ~seal: str::trim_matches 0.005
 ~seal: supdb::db::SegmentWriter::create 0.005
 ~seal: supdb::flatindex::Header::parse 0.005
+# In `land` (total +0.24, the thread lines +0.009): the store's threads are
+# spawned by name (`supdb-seal`, `supdb-merge`, `supdb-ahead`), so that a
+# crash waits for each by name and the door asks each for its count (the
+# tests branch, 7691f667): the name is a `CString` made at each spawn, about
+# 94 instructions a thread beside the spawn's own clone.
+~land: std::thread::thread::Thread::new 0.01
+~land: alloc::ffi::c_str::CString::_from_vec_unchecked 0.005
 # The shared table's mixed reads and updates (totals -64.6, -68.2): the
 # table's hash of every length inlined where `mem_hash` took FNV-1a's word
 # (-90.9 in each).
