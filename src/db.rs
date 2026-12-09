@@ -69810,9 +69810,10 @@ impl Maint {
         }
         // A merge over an input a merge's open refused answers that
         // refusal, kept, and reads nothing: a failure is kept, never tried
-        // again.
-        if let Some((_, why)) = self.refused.iter().find(|(n, _)| inputs.contains(n)) {
-            return Err(err(why));
+        // again. Out of line, behind the one test of a list that is empty
+        // in every store with no damage.
+        if !self.refused.is_empty() {
+            self.refused_answer(&inputs)?;
         }
         // Beside merges in flight, a merge over ranges they hold, or over
         // a piece one of them takes, waits: its partitions are their
@@ -69997,6 +69998,28 @@ impl Maint {
         Ok(())
     }
 
+    /// A merge's failure kept where it is an input's refusal as damaged
+    /// (`InputDamage`): the store's damage, and the input never merged
+    /// again (`refused_answer`).
+    #[cold]
+    #[inline(never)]
+    fn keep_refused(&mut self, e: &std::io::Error) {
+        if let Some(d) = InputDamage::of(e) {
+            self.shared.store_checks.keep(d.why.clone());
+            self.refused.push((d.name.clone(), d.why.clone()));
+        }
+    }
+
+    /// The refusal kept for an input among `inputs`, if one is.
+    #[cold]
+    #[inline(never)]
+    fn refused_answer(&self, inputs: &[String]) -> Result<()> {
+        match self.refused.iter().find(|(n, _)| inputs.contains(n)) {
+            Some((_, why)) => Err(err(why)),
+            None => Ok(()),
+        }
+    }
+
     /// The merges in flight that have finished collected, oldest first,
     /// and the rest left running.
     fn join_finished(&mut self) -> Result<()> {
@@ -70036,10 +70059,7 @@ impl Maint {
             .unlent(|| handle.join())
             .map_err(|_| err("compaction thread panicked"))?;
         if let Err(e) = &joined {
-            if let Some(d) = InputDamage::of(e) {
-                self.shared.store_checks.keep(d.why.clone());
-                self.refused.push((d.name.clone(), d.why.clone()));
-            }
+            self.keep_refused(e);
         }
         let MergeOut {
             names: outputs,
