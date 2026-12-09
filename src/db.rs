@@ -54332,9 +54332,7 @@ impl Db {
         let op = m.op();
         let out = f(m);
         if let Err(e) = &out {
-            if vault::is_sync_failure(e) {
-                m.stop_seals_as(KEPT_SYNC, e);
-            }
+            m.keep_sync_failure(e);
         }
         drop(op);
         if !self.r.held.load(AtomicOrdering::Relaxed).is_null() {
@@ -55883,6 +55881,14 @@ impl Db {
             Ok(zfile::Outcome::NotStride(why)) => ev.stride_declined(why),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 zfile::ZEvents::add(&ev.build_orphaned, 1);
+                seg.z_declined
+                    .store(zfile::DECLINED_FAILED, AtomicOrdering::Relaxed);
+            }
+            // The build's failed sync kept, as the segment work keeps one
+            // (`Maint::keep_sync_failure`), and the build not tried again.
+            Err(e) if vault::is_sync_failure(&e) => {
+                self.shared.wedge(KEPT_SYNC, &e);
+                zfile::ZEvents::add(&ev.build_failed, 1);
                 seg.z_declined
                     .store(zfile::DECLINED_FAILED, AtomicOrdering::Relaxed);
             }
@@ -62792,9 +62798,7 @@ impl Maint {
                 // writes anything more or the writer reads the answer
                 // (`post`).
                 if let Err(e) = &out {
-                    if vault::is_sync_failure(e) {
-                        self.stop_seals_as(KEPT_SYNC, e);
-                    }
+                    self.keep_sync_failure(e);
                 }
                 // Unpinned before the answer goes: the writer's operation
                 // ends on the reply and sweeps what the answer's publishes
@@ -63146,17 +63150,29 @@ impl Maint {
         self.shared.wedge(what, e);
     }
 
+    /// `e` kept where it is a failed sync or barrier of the store's files
+    /// (`vault::SyncFailed`), whoever's: a seal's or a merge's step, a
+    /// merge's private output, a form file's build. Whether it was.
+    #[cold]
+    #[inline(never)]
+    fn keep_sync_failure(&mut self, e: &std::io::Error) -> bool {
+        let marked = vault::is_sync_failure(e);
+        if marked {
+            self.stop_seals_as(KEPT_SYNC, e);
+        }
+        marked
+    }
+
     /// An error the segment work met, left for the writer
     /// (`Shared::put_maint_err`): a failed sync or barrier kept here, on
     /// the work's own thread, before it writes anything more
-    /// (`stop_seals_as`); any other answered once.
+    /// (`keep_sync_failure`); any other answered once.
     #[cold]
     #[inline(never)]
     fn post(&mut self, e: std::io::Error) {
-        if vault::is_sync_failure(&e) {
-            return self.stop_seals_as(KEPT_SYNC, &e);
+        if !self.keep_sync_failure(&e) {
+            self.shared.put_maint_err(e);
         }
-        self.shared.put_maint_err(e);
     }
 
     /// Whether a seal's segments are published and not yet durable: the
@@ -70492,6 +70508,21 @@ impl Maint {
             Ok(zfile::Outcome::Cancelled) if convert => {
                 zfile::ZEvents::add(&ev.build_cancelled, 1);
                 zfile::ZEvents::add(&ev.recode_failed, 1);
+            }
+            // A build's failed sync is the store's to keep, as any failed
+            // sync of its files is (`keep_sync_failure`), a conversion's
+            // too: the build is counted failed and never tried again,
+            // since under a kept failure nothing is, and in a store kept
+            // in one file the sync was the data file's.
+            Err(e) if self.keep_sync_failure(&e) => {
+                if convert {
+                    zfile::ZEvents::add(&ev.recode_failed, 1);
+                } else {
+                    zfile::ZEvents::add(&ev.build_failed, 1);
+                    seg.z_declined
+                        .store(zfile::DECLINED_FAILED, AtomicOrdering::Relaxed);
+                }
+                self.z_report.failed += 1;
             }
             Ok(zfile::Outcome::Declined(_)) | Err(_) if convert => {
                 zfile::ZEvents::add(&ev.recode_failed, 1);

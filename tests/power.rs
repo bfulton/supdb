@@ -1197,9 +1197,13 @@ fn a_form_file_is_named_only_after_its_bytes_are_synced() {
 /// A form build's sync in a store kept in one file, where the file rides
 /// the data file's and the plan asks for the build's own, is made through
 /// the handle the build wrote by and answers the build: failed by the
-/// device, the build fails, its file named nowhere.
+/// device, the build fails, its file named nowhere, and the store keeps
+/// the failure as it keeps any failed sync of its files -- the sync was
+/// the data file's, whose lost pages are whoever's were dirty: the wait
+/// for the builds answers it, every call after it does, and the build is
+/// not tried again.
 #[test]
-fn a_form_builds_failed_sync_in_one_file_fails_the_build() {
+fn a_form_builds_failed_sync_in_one_file_fails_the_build_and_is_kept() {
     let d = dir("form-sync-fails-one");
     let s = cutfs::watch(&[&d]);
     let opts = Options {
@@ -1232,7 +1236,16 @@ fn a_form_builds_failed_sync_in_one_file_fails_the_build() {
             && f.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0)
             .then_some(libc::EIO)
     }));
-    db.zpages_settle().unwrap();
+    let kept = |what: &str, r: std::io::Result<()>| match r {
+        Ok(()) => panic!("{what} answered Ok after a build's failed sync of the data file"),
+        Err(e) => assert!(
+            e.to_string().contains(
+                "the store refuses every commit, sync, flush and settle until it is reopened"
+            ) && e.to_string().contains("a sync of the store's files failed"),
+            "{what}: {e}"
+        ),
+    };
+    kept("the wait for the builds", db.zpages_settle());
     let c = db.zpage_counts();
     assert!(
         failed.load(std::sync::atomic::Ordering::SeqCst) >= 1,
@@ -1241,6 +1254,17 @@ fn a_form_builds_failed_sync_in_one_file_fails_the_build() {
     assert!(
         c.build_failed >= 1,
         "the failed sync failed its build: {c:?}"
+    );
+    db.append(b"after", b"v");
+    kept("a commit after", db.commit());
+    kept("a flush after", db.flush());
+    kept("a sync after", db.sync());
+    kept("a settle after", db.settle());
+    kept("the wait for the builds, again", db.zpages_settle());
+    assert_eq!(
+        db.zpage_counts().build_retries,
+        0,
+        "a build whose sync failed is not tried again"
     );
     drop(db);
     drop(s);
@@ -1911,7 +1935,7 @@ fn a_failed_sync_of_a_seal_is_kept_and_the_store_reopens_to_what_returned() {
         "fail-seal",
         common::files(base()),
         24,
-        Kept::Flushes,
+        Kept::Everything,
         |w, p| {
             w == "fsync"
                 && (named(p, "seal-") || named(p, "pcs-") || named(p, "seg-") || named(p, "par-"))
