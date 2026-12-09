@@ -6128,7 +6128,7 @@ mod tests {
     /// its slab.
     #[test]
     fn a_group_buffer_in_a_cell_leaves_it_for_a_group_that_does_not_fit() {
-        let slab = super::super::blocks::Slab::new(2240, 2);
+        let slab = super::super::blocks::Slab::new(2240, 2).unwrap();
         let mut buf = GroupBuf::in_cell(slab.take().unwrap());
         assert!(buf.is_cell() && buf.capacity_bytes() == 2240);
         let at = buf.bytes_for(2048).as_ptr() as usize;

@@ -3531,6 +3531,79 @@ fn a_partitions_heads_are_given_back_where_a_form_file_serves_it() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A copy of a partition's heads the kernel will not map is no copy: the
+/// partition goes on read through its mapping, as it is before any copy,
+/// the reads right, and the next look asks again and copies once the
+/// kernel gives the block (`own_heads`; the store's refusal stands in for
+/// the kernel's, `Db::refuse_blocks`).
+#[cfg(target_os = "linux")]
+#[test]
+fn a_heads_copy_refused_leaves_the_partition_on_its_mapping() {
+    let dir = scratch("heads-refused");
+    let mut db = Db::create(
+        &dir,
+        forced(|o| {
+            o.partition_bytes = Some(160 << 10);
+            o.scan_block_cache = true;
+        }),
+    )
+    .unwrap();
+    let model = ordered_load(&mut db, 4000, 0x3B111);
+    db.zpages_settle().unwrap();
+    let check = |db: &Db, what: &str| {
+        for start in [b"".to_vec(), spaced_key(1000), spaced_key(2500)] {
+            for limit in [1usize, 57, 300] {
+                same_window(
+                    &scanned(db, &start, limit),
+                    &window(&model, &start, limit),
+                    &format!(
+                        "{what}, from {:?} for {limit}",
+                        String::from_utf8_lossy(&start)
+                    ),
+                );
+            }
+        }
+    };
+    let c = db.zpage_counts();
+    assert!(c.partitions >= 2, "the premise, partitions to copy: {c:?}");
+    // Scans near, so a look copies (`scans_near`), and nothing copied
+    // under the form files.
+    check(&db, "covered");
+    assert_eq!(db.heads_owned_counts(), (0, 0, 0), "nothing copied yet");
+    // Every copy refused while the gate leaves the form: each look asks
+    // for every partition's and is refused.
+    db.refuse_blocks(supdb::db::BlockSite::Heads, 0, u64::MAX);
+    db.zgate_set(1);
+    let t = std::time::Instant::now();
+    while db.blocks_refused() < 2 * c.partitions as usize && t.elapsed().as_secs() < 20 {
+        check(&db, "while refused");
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    assert!(
+        db.blocks_refused() >= 2 * c.partitions as usize,
+        "two looks refused at every partition: {} refused",
+        db.blocks_refused()
+    );
+    assert_eq!(db.heads_owned_counts(), (0, 0, 0), "no copy made");
+    check(&db, "the copies refused");
+    // The refusal lifted: the next look copies every partition's.
+    db.refuse_blocks(supdb::db::BlockSite::Heads, 0, 0);
+    let t = std::time::Instant::now();
+    while db.heads_owned_counts().0 < c.partitions && t.elapsed().as_secs() < 20 {
+        check(&db, "the refusal lifted");
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    let (made, _, bytes) = db.heads_owned_counts();
+    assert_eq!(
+        made, c.partitions,
+        "every partition's heads copied once given"
+    );
+    assert_eq!(bytes, 8 * model.len() as u64, "eight bytes a key");
+    check(&db, "the copies made");
+    db.close().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Under the form's gate a copy is for a partition the form has declined,
 /// not for one the raw form is serving until its file is attached: every
 /// partition a merge lands is the second kind for a moment, and copied then

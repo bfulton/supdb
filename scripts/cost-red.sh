@@ -558,10 +558,10 @@ same_as_head K
 copy "$R/h"
 edit "$R/h/src/db.rs" \
     '                let mem = self.r.mem();
-                mem.append_ordered(self.wkey.writing(), key, value);' \
+                if let Err(e) = mem.append_ordered(self.wkey.writing(), key, value) {' \
     '                let mem = self.r.mem();
                 cost_red_step(key.len());
-                mem.append_ordered(self.wkey.writing(), key, value);'
+                if let Err(e) = mem.append_ordered(self.wkey.writing(), key, value) {'
 printf '\n/// cost-red step K: a step of every key, out of line.\n#[inline(never)]\nfn cost_red_step(i: usize) {\n    std::hint::black_box(i);\n}\n' >>"$R/h/src/db.rs"
 st=$(job "$R/h" K load_durable)
 if anchored; then echo "cost-red: K's edits apply"; rm -rf "$R/h"; return 0; fi

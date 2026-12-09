@@ -483,3 +483,105 @@ scan_at_probe::scans
 # the read behind it went down by 25 (`read_sources` -25.3 a read,
 # `count` -30 a count), the probe's total -11.6.
 ~work: work_probe::reads 0.51
+# A refused block is an error (the maps branch): a write's room is made
+# before its log's append (`MemTable::room`, `append_ordered`), so a write
+# refused a block leaves the log and the table as they were found. The
+# tests that made each block where a write took it moved from the
+# reservation into the write: the bounds hold the moves, each the count
+# observed in `COST_BASE=80ca119 sh scripts/check.sh cost` at 639c1edc, and
+# each line names the functions the tests left, with their drop in the
+# same run. Totals there: work +0.20 an op, loads -2.13 and -3.00, commits
+# -1.40, merge -9.95, land -17.64, shared_rmw_appended -16.15.
+# put_pinned: work +10.665, land +31.990; left ByteArena::reserve -15.517
+# and -38.006, MemTable::log_write -1.300 and -12.001, MemTable::write
+# -2.717 (work).
+~work: supdb::db::Db::put_pinned 10.665
+~land: supdb::db::Db::put_pinned 31.990
+# append_pinned: loads and commits +6.001, work +7.200, merge +28.502;
+# left ByteArena::reserve_contig -6.007 and MemTable::log_write -10.000
+# (loads), ByteArena::reserve -15.517 (work), MemTable::index_insert
+# -33.653, ByteArena::reserve -19.003 and MemTable::log_write -11.000
+# (merge).
+~load_durable,load_buffered,commit_durable,commit_buffered: supdb::db::Db::append_pinned 6.001
+~work: supdb::db::Db::append_pinned 7.201
+~merge: supdb::db::Db::append_pinned 28.502
+# delete: work +1.117; left ByteArena::reserve -15.517 (work).
+~work: supdb::db::Db::delete 1.117
+# push_record: loads and commits +10.001, merge +3.500 (the stream's room,
+# the slim slab's and the key's, ahead of the record); left
+# MemTable::log_write -10.000 and ByteArena::reserve_contig -6.007 (loads),
+# ByteArena::reserve_contig -3.001 and MemTable::new_entry -4.500 (merge).
+~load_durable,load_buffered,commit_durable,commit_buffered: supdb::db::MemTable::push_record 10.002
+~merge: supdb::db::MemTable::push_record 3.501
+# rebuild_index: work +13.178, merge +19.650, land +38.960, the doubling
+# the base inlined into index_insert, now made by the room ahead of the
+# append; left MemTable::index_insert -13.180, -33.653 and -38.987. On
+# land the doubling carries the reader table's walk, inlined where its
+# reclaim asks the oldest pin, which the readers' line above prices at 120
+# over the run in index_insert: here in rebuild_index, 3,896,072 over the
+# run where it read 3,895,952 before the readers' merge
+# (`sh scripts/cost.sh 80ca119 land`), the bound its count rounded up.
+~work: supdb::db::MemTable::rebuild_index 13.178
+~merge: supdb::db::MemTable::rebuild_index 19.651
+~land: supdb::db::MemTable::rebuild_index 38.962
+# Wal::replay_frames: merge +5.060, a replayed record's room inlined into
+# the replay; left as above in the same run.
+~merge: supdb::db::Wal::replay_frames 5.060
+# chunks_shared: shared_rmw_appended +0.683, the shared reservation inlined
+# into it now that a refusal is handed to its caller's closure; left
+# ByteArena::reserve_shared -15.206.
+~shared_rmw_appended: supdb::db::MemTable::chunks_shared 0.683
+# The growth branches, out of line and cold where the room calls them
+# (commits, land, merge): each under 0.03 an op; left the reservations
+# above.
+~commit_durable,commit_buffered: supdb::db::ByteArena::block_at 0.007
+~commit_durable,commit_buffered: supdb::db::ByteArena::contig_blocks 0.004
+~commit_durable,commit_buffered,land: supdb::db::ByteArena::grow_tail 0.009
+~commit_durable,commit_buffered,land: supdb::db::Slab::grow 0.004
+~commit_durable,commit_buffered,land,merge: supdb::db::blocks::Refusal::ask 0.027
+~commit_durable,commit_buffered,land: supdb::db::blocks::Source::alloc 0.007
+~commit_durable,commit_buffered: core::result::Result::expect 0.001
+# The price of a refusal where there was a panic, accepted as such: the
+# scan answers a snapshot refused a block in the let-else that replaced
+# its `expect("scan snapshot")`, one instruction a scan (scan, scan_long
+# +1.001 at 639c1edc against 80ca119); the seal's path makes the fresh
+# table before the freeze and the snapshot's build answers a Result, tens
+# of instructions a seal (land: drop_glue +0.049, freeze_table_under
+# +0.010, freeze +0.003, build_over +0.004, snapshot_to +0.002,
+# SnapArena::make +0.002, fresh_table, seal_live, land_readable and
+# blocks::alloc +0.001 each).
+~scan,scan_long: supdb::db::Reader::scan 1.002
+~land: core::ptr::drop_glue (over the engine) 0.049
+~land: supdb::db::Db::freeze_table_under 0.010
+~land: supdb::db::Db::freeze 0.003
+~land: supdb::db::Reader::build_over 0.004
+~land: supdb::db::Reader::snapshot_to 0.002
+~land: supdb::db::SnapArena::make 0.003
+~land: supdb::db::Db::fresh_table 0.001
+~land: supdb::db::Db::seal_live 0.001
+~land: supdb::db::Maint::land_readable 0.001
+~land: supdb::db::blocks::alloc 0.002
+# The seal probe's loop, +4.001 an op at 639c1edc against 80ca119, with the
+# segment writer's source unchanged. Read by instruction (callgrind
+# --dump-instr=yes on seal_probe at both sides): the same unrolled FNV of
+# the sixteen-byte key on both, and per key a test of the key's length
+# (`cmp $0x10` and its branch) and two reloads of spilled locals the base
+# held in registers, the frame's slots moved by eight -- fat LTO's one
+# codegen unit placing the loop anew. Bisected: +2.0 from 280c6df and
+# +4.0 from 5062ab6b; 280c6df's BigVec region alone over bd8ef95 reads
+# +0.00, and 5062ab6b with BigVec's impl put back to the base's +4.0.
+~seal: seal_probe::seal 4.002
+~seal: alloc::raw_vec::RawVecInner::reserve::do_reserve_and_handle 0.004
+# A handle's write on the mixed shared probe, +0.449 an op at 59ed842e
+# against 80ca119, with the lean overwrite's source unchanged. Bisected:
+# +0.779 from 280c6df (the shared insert's room before its claim), +0.448
+# once e4f7002e answered a refusal through the Full arm. Read by
+# instruction (callgrind --dump-instr=yes, shared_copy::updates at both
+# sides): the head inlines the record lock's acquire (`lock cmpxchg`) and
+# three per-handle counters where the base called out, its frame 0x30
+# larger and its locals moved between registers; no line of the lean path
+# changed, and no source shape there reaches it -- the insert path's
+# growth under fat LTO's one codegen unit. Counted in the probe's toggle
+# (callgrind_annotate at 59ed842e): no line of the insert path runs -- every
+# update a lean overwrite in place, `l.rewrites += 1` 20,000.
+~shared_update_mixed: supdb::db::Reader::write_shared 0.449

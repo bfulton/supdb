@@ -4557,7 +4557,11 @@ impl Options {
     /// A fresh live table: shared by the handles' writes where
     /// `shared_writers` says, its value arena capped at `cap` bytes, the
     /// seal's threshold when it is made, and the one writer's otherwise.
-    fn live_table(&self, pool: &Option<std::sync::Arc<blocks::BlockPool>>, cap: usize) -> MemTable {
+    fn live_table(
+        &self,
+        pool: &Option<std::sync::Arc<blocks::BlockPool>>,
+        cap: usize,
+    ) -> std::io::Result<MemTable> {
         self.table_of(self.shared_writers, pool, cap)
     }
 
@@ -4570,7 +4574,7 @@ impl Options {
         shared: bool,
         pool: &Option<std::sync::Arc<blocks::BlockPool>>,
         cap: usize,
-    ) -> MemTable {
+    ) -> std::io::Result<MemTable> {
         if shared {
             MemTable::new_shared(
                 self.block_shape(pool),
@@ -11794,7 +11798,7 @@ impl SegmentWriter {
             "a streamed writer batches nothing"
         );
         let m = self.marker_bytes();
-        let off = src.reserve_contig(w, DIRECT_MARK_LEN);
+        let off = src.reserve_contig(w, DIRECT_MARK_LEN)?;
         src.write_contig(off, &m);
         self.out.stream_hash(off, off + DIRECT_MARK_LEN)?;
         self.marked();
@@ -13984,7 +13988,8 @@ impl Seg {
     /// from there from here on (`Options::heads_owned`): whether this call
     /// made the copy. The mapping's pages are asked for whole first, since
     /// the copy reads every one and the mapping is advised for seeks.
-    fn own_heads(&self) -> bool {
+    /// A test's refusal (`blocks::Refusal`), the store's, is asked first.
+    fn own_heads(&self, refusal: Option<&blocks::Refusal>) -> bool {
         if self.ord.is_empty() {
             return false;
         }
@@ -13998,7 +14003,15 @@ impl Seg {
         let Some(src) = self.ord.mapped_heads() else {
             return false;
         };
-        let p = blocks::alloc(src.len(), false, true);
+        // A copy the kernel will not map leaves the index reading the
+        // mapping, as it reads before any copy: the copy is a speed, never
+        // a need, and the next look asks again.
+        let made = refusal
+            .map_or(Ok(()), |r| r.ask(blocks::FOR_HEADS, blocks::BY_MAP))
+            .and_then(|()| blocks::alloc(src.len(), false, true));
+        let Ok(p) = made else {
+            return false;
+        };
         // SAFETY: `p` is `src.len()` bytes just allocated, apart from the
         // mapping `src` borrows.
         unsafe { std::ptr::copy_nonoverlapping(src.as_ptr(), p, src.len()) };
@@ -14978,6 +14991,12 @@ struct SharedTable {
     /// the closed table keeps the next one shared only for a handle that
     /// has written since (`Db::seal_live`).
     idle_seen: AtomicU64,
+    /// A block the kernel or the allocator would not give one of the
+    /// table's writes, by its kind and its words: the table marked full
+    /// with it, and every write that finds the table full answers it
+    /// (`MemTable::shared_refusal`) where a full table's answer is
+    /// otherwise to commit and write again.
+    refused: std::sync::Mutex<Option<(std::io::ErrorKind, String)>>,
 }
 
 /// A writer's strides of one shared table's arenas, and the ranges of its
@@ -15200,6 +15219,49 @@ const LEAN_COPY: usize = 256;
 /// ahead of its key compare (`MemTable::ask_record`).
 const LEAN_AHEAD: usize = 128;
 
+/// A test's: which of a store's blocks a refusal names
+/// (`Db::refuse_blocks`), as the kernel refuses a mapping with memory free.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BlockSite {
+    /// A table's arena block: the value arena's tail, the key arena's, a
+    /// run's stream, a copy across a seam's.
+    ArenaTail,
+    /// A table's slab block: its entries', its write log's, its slim
+    /// words'.
+    SlabCell,
+    /// A table's index: its first at the table's making, and each
+    /// doubling.
+    IndexDoubling,
+    /// Any block mapped on huge pages.
+    Huge,
+    /// Any block from the allocator.
+    Heap,
+    /// A scan snapshot's arena block.
+    Snapshot,
+    /// A segment's ordered-index heads, copied out of their mapping.
+    Heads,
+    /// Every block of the store.
+    Any,
+}
+
+impl BlockSite {
+    /// The roles and the ways the site names (`blocks::Refusal::arm`).
+    fn masks(self) -> (u8, u8) {
+        let all_ways = blocks::BY_MAP | blocks::BY_HUGE | blocks::BY_HEAP;
+        match self {
+            BlockSite::ArenaTail => (blocks::FOR_ARENA, all_ways),
+            BlockSite::SlabCell => (blocks::FOR_SLAB, all_ways),
+            BlockSite::IndexDoubling => (blocks::FOR_INDEX, all_ways),
+            BlockSite::Huge => (u8::MAX, blocks::BY_HUGE),
+            BlockSite::Heap => (u8::MAX, blocks::BY_HEAP),
+            BlockSite::Snapshot => (blocks::FOR_SNAP, all_ways),
+            BlockSite::Heads => (blocks::FOR_HEADS, all_ways),
+            BlockSite::Any => (u8::MAX, u8::MAX),
+        }
+    }
+}
+
 /// What a conditional write came to (`Reader::put_if`, `Db::put_if`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CondWrite {
@@ -15259,6 +15321,29 @@ enum SharedRmw {
     /// The key's read takes sources past the live table: read and put
     /// apart.
     Spread,
+}
+
+impl SharedTable {
+    /// A shared table's making of room: the room, or none where there is
+    /// none to make; a block refused is kept (`refused`) and answered as
+    /// none, the caller marking the table full.
+    #[inline]
+    fn made<T>(&self, r: std::io::Result<Option<T>>) -> Option<T> {
+        match r {
+            Ok(v) => v,
+            Err(e) => {
+                self.refuse(e);
+                None
+            }
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn refuse(&self, e: std::io::Error) {
+        let mut r = self.refused.lock().unwrap_or_else(|e| e.into_inner());
+        r.get_or_insert_with(|| (e.kind(), e.to_string()));
+    }
 }
 
 /// What a shared insert at a vacant slot came to.
@@ -15664,9 +15749,10 @@ unsafe impl Send for Slots {}
 unsafe impl Sync for Slots {}
 
 impl Slots {
-    fn new(n: usize, src: blocks::Source) -> Slots {
-        let ptr = src.alloc(n * std::mem::size_of::<AtomicU64>(), true) as *mut AtomicU64;
-        Slots { ptr, n, src }
+    /// A block the kernel or the allocator will not give is the error.
+    fn new(n: usize, src: blocks::Source) -> std::io::Result<Slots> {
+        let ptr = src.alloc(n * std::mem::size_of::<AtomicU64>(), true)? as *mut AtomicU64;
+        Ok(Slots { ptr, n, src })
     }
 }
 
@@ -15692,12 +15778,12 @@ impl Drop for Slots {
 }
 
 impl Index {
-    fn with_slots(n: usize, src: blocks::Source) -> Index {
+    fn with_slots(n: usize, src: blocks::Source) -> std::io::Result<Index> {
         debug_assert!(n.is_power_of_two());
-        Index {
-            slots: Slots::new(n, src),
+        Ok(Index {
+            slots: Slots::new(n, src)?,
             mask: n - 1,
-        }
+        })
     }
 
     fn word(hash: u64, id: usize) -> u64 {
@@ -15804,7 +15890,17 @@ impl ByteArena {
     /// where the arena's end is at `cap` or past it. A stride never runs
     /// across a block: one that would is left unused and the next claimed.
     /// A range of over half a block takes block-aligned blocks of its own.
-    fn reserve_shared(&self, stride: &mut (usize, usize), n: usize, cap: usize) -> Option<usize> {
+    /// A block the kernel or the allocator will not give is `None` too,
+    /// the error handed to `refused` and the stride's bytes claimed and
+    /// left unused, as a stride's tail is: the fast path is the test it
+    /// made before, and the refusal is in the branch that makes a block.
+    fn reserve_shared(
+        &self,
+        stride: &mut (usize, usize),
+        n: usize,
+        cap: usize,
+        refused: impl FnOnce(std::io::Error),
+    ) -> Option<usize> {
         if stride.0 + n <= stride.1 && stride.1 > 0 {
             let off = stride.0;
             stride.0 += n;
@@ -15815,7 +15911,7 @@ impl ByteArena {
         }
         let block = self.block_len();
         if n > block / 2 {
-            return Some(self.reserve_shared_large(n));
+            return self.reserve_shared_large(n).map_err(refused).ok();
         }
         let len = SHARED_STRIDE.max(n.next_multiple_of(64));
         loop {
@@ -15828,7 +15924,10 @@ impl ByteArena {
                 b < ARENA_BLOCKS,
                 "memtable arena: more bytes than it addresses"
             );
-            self.install_shared(b, block);
+            if let Err(e) = self.install_shared(b, block) {
+                refused(e);
+                return None;
+            }
             *stride = (at + n, at + len);
             return Some(at);
         }
@@ -15842,15 +15941,16 @@ impl ByteArena {
         stride: &mut (usize, usize),
         n: usize,
         cap: usize,
+        refused: impl FnOnce(std::io::Error),
     ) -> Option<usize> {
         stride.0 = stride.0.next_multiple_of(8).min(stride.1);
-        self.reserve_shared(stride, n, cap)
+        self.reserve_shared(stride, n, cap, refused)
     }
 
     /// Shared: `n` bytes over block-aligned blocks of their own, the first
     /// block's allocation holding them all as `reserve` makes a block for a
     /// value larger than one.
-    fn reserve_shared_large(&self, n: usize) -> usize {
+    fn reserve_shared_large(&self, n: usize) -> std::io::Result<usize> {
         let block = self.block_len();
         let len = n.div_ceil(block) * block;
         let ahead = self.made_ahead.load(AtomicOrdering::Acquire);
@@ -15870,8 +15970,8 @@ impl ByteArena {
                         b + len / block <= ARENA_BLOCKS,
                         "memtable arena: more bytes than it addresses"
                     );
-                    self.install_shared(b, len);
-                    return start;
+                    self.install_shared(b, len)?;
+                    return Ok(start);
                 }
                 Err(now) => cur = now,
             }
@@ -15882,11 +15982,11 @@ impl ByteArena {
     /// the first writer's installed by compare-and-swap and a loser's given
     /// back. Every writer of a block asks for the same `cap`: a stride's
     /// block is a block, and a large range's blocks are its claimant's.
-    fn install_shared(&self, b: usize, cap: usize) {
+    fn install_shared(&self, b: usize, cap: usize) -> std::io::Result<()> {
         if !self.blocks[b].load(AtomicOrdering::Acquire).is_null() {
-            return;
+            return Ok(());
         }
-        let p = self.src.alloc(cap, false);
+        let p = self.src.alloc(cap, false)?;
         self.caps[b].store(cap, AtomicOrdering::Release);
         if self.blocks[b]
             .compare_exchange(
@@ -15901,6 +16001,7 @@ impl ByteArena {
             // nowhere.
             unsafe { self.src.free(p, cap) };
         }
+        Ok(())
     }
 
     /// Shared: the bytes the arena's end has reached.
@@ -16001,41 +16102,76 @@ impl ByteArena {
         Some(unsafe { std::slice::from_raw_parts(p.add(w), len) })
     }
 
-    /// Writer: `n` contiguous bytes, at the offset returned.
+    /// Writer: `n` contiguous bytes, at the offset returned, where `room`
+    /// has made room for them: the tail's block is made there, before the
+    /// write's log append, so a block the kernel refuses refuses the write
+    /// with nothing of it taken, and nothing after the append can fail.
+    // Out of line as the base left it (bd8ef95), for the cost gate's
+    // count by function: a shape held for the count, not a measured
+    // choice.
+    #[inline(never)]
     fn reserve(&self, w: Writing<'_>, n: usize) -> usize {
         self.tail.with(w, |t| self.reserve_tail(t, n))
     }
 
+    /// Whether `n` bytes fit at the tail with no block made. An arena with
+    /// no block yet has `block_end` zero, and a reservation of nothing fits
+    /// in no room: it still makes the block, since the write of nothing at
+    /// the offset returned asks for the block that offset is in
+    /// (`reserve_contig` is guarded the same way).
+    #[inline(always)]
+    fn fits(t: &ArenaTail, n: usize) -> bool {
+        t.at + n <= t.block_end && t.block_end != 0
+    }
+
+    /// Writer: room for a reservation of `n` bytes (`reserve`): the next
+    /// block made where the tail's will not hold them, or the error of the
+    /// block the kernel or the allocator will not give, with nothing taken.
+    #[inline(always)]
+    fn room(&self, w: Writing<'_>, n: usize) -> std::io::Result<()> {
+        self.tail.with(w, |t| {
+            if Self::fits(t, n) {
+                return Ok(());
+            }
+            self.grow_tail(t, n)
+        })
+    }
+
+    /// The tail stepped to a fresh block that holds `n` bytes.
+    #[cold]
+    #[inline(never)]
+    fn grow_tail(&self, t: &mut ArenaTail, n: usize) -> std::io::Result<()> {
+        let b = t.next_block;
+        assert!(
+            b < ARENA_BLOCKS,
+            "memtable arena: more bytes than it addresses"
+        );
+        let cap = self.block_len().max((n + 63) & !63);
+        // A block past the plain size is one value's alone: its
+        // offsets past the first plain block's end name slots that
+        // are not published (`block` looks an offset's block up by
+        // its shift), so the next reservation, however small, steps
+        // to a fresh block and never takes the room its rounding left.
+        let room = if cap > self.block_len() { n } else { cap };
+        // Not zeroed: a byte is read only past a write that covered
+        // it, and zeroing a fresh table's first blocks -- eleven
+        // megabytes with the slabs -- cost its first write 3.7 ms,
+        // which was 3x of ycsb-B at ten thousand keys. Freed by `Drop`.
+        let p = self.src.alloc(cap, false)?;
+        self.caps[b].store(cap, AtomicOrdering::Release);
+        self.blocks[b].store(p, AtomicOrdering::Release);
+        t.at = b << self.shift;
+        t.block_end = t.at + room;
+        t.next_block = b + cap.div_ceil(self.block_len());
+        t.block_start = t.at;
+        Ok(())
+    }
+
     fn reserve_tail(&self, t: &mut ArenaTail, n: usize) -> usize {
-        // An arena with no block yet has `block_end` zero, and a reservation
-        // of nothing fits in no room: it still makes the block, since the
-        // write of nothing at the offset returned asks for the block
-        // that offset is in (`reserve_contig` is guarded the same way).
-        if t.at + n > t.block_end || t.block_end == 0 {
-            let b = t.next_block;
-            assert!(
-                b < ARENA_BLOCKS,
-                "memtable arena: more bytes than it addresses"
-            );
-            let cap = self.block_len().max((n + 63) & !63);
-            // A block past the plain size is one value's alone: its
-            // offsets past the first plain block's end name slots that
-            // are not published (`block` looks an offset's block up by
-            // its shift), so the next reservation, however small, steps
-            // to a fresh block and never takes the room its rounding left.
-            let room = if cap > self.block_len() { n } else { cap };
-            // Not zeroed: a byte is read only past a write that covered
-            // it, and zeroing a fresh table's first blocks -- eleven
-            // megabytes with the slabs -- cost its first write 3.7 ms,
-            // which was 3x of ycsb-B at ten thousand keys. Freed by `Drop`.
-            let p = self.src.alloc(cap, false);
-            self.caps[b].store(cap, AtomicOrdering::Release);
-            self.blocks[b].store(p, AtomicOrdering::Release);
-            t.at = b << self.shift;
-            t.block_end = t.at + room;
-            t.next_block = b + cap.div_ceil(self.block_len());
-            t.block_start = t.at;
-        }
+        debug_assert!(
+            Self::fits(t, n),
+            "memtable arena: a reservation with no room made for it (`room`)"
+        );
         let off = t.at;
         t.at += n;
         // One writer, so a load and a store: the locked add was twenty
@@ -16056,24 +16192,30 @@ impl ByteArena {
     /// again; a range that straddles is written with `write_contig` and
     /// read a block at a time, since `slice` lends from one block. An
     /// arena is reserved from by this or by `reserve`, never both.
-    fn reserve_contig(&self, w: Writing<'_>, n: usize) -> usize {
+    /// A block the kernel or the allocator will not give is the error,
+    /// with the tail where it was: the blocks made before it stay
+    /// published past the tail, where a rewind leaves its blocks, and the
+    /// next reservation takes them up (`block_at`).
+    // Out of line as the base left it (bd8ef95), for the cost gate's
+    // count by function: a shape held for the count, not a measured
+    // choice.
+    #[inline(never)]
+    fn reserve_contig(&self, w: Writing<'_>, n: usize) -> std::io::Result<usize> {
         self.tail.with(w, |t| self.reserve_contig_tail(t, n))
     }
 
-    fn reserve_contig_tail(&self, t: &mut ArenaTail, n: usize) -> usize {
+    fn reserve_contig_tail(&self, t: &mut ArenaTail, n: usize) -> std::io::Result<usize> {
         let off = t.at;
         let room = t.block_end - t.at;
         if n <= room && t.block_end > 0 {
             t.at += n;
         } else {
+            self.contig_blocks(t, n - room)?;
             let mut left = n - room;
             loop {
                 let b = t.next_block;
-                assert!(
-                    b < ARENA_BLOCKS,
-                    "memtable arena: more bytes than it addresses"
-                );
-                self.block_at(&mut t.free, b);
+                self.block_at(&mut t.free, b)
+                    .expect("made by contig_blocks above");
                 t.block_start = b << self.shift;
                 t.block_end = t.block_start + self.block_len();
                 t.next_block = b + 1;
@@ -16090,12 +16232,34 @@ impl ByteArena {
             self.used.load(AtomicOrdering::Relaxed) + n,
             AtomicOrdering::Relaxed,
         );
-        off
+        Ok(off)
+    }
+
+    /// Writer: the blocks past the tail's that `left` bytes run into made,
+    /// before the tail moves into any of them, so a block refused leaves
+    /// the tail where it was.
+    #[cold]
+    #[inline(never)]
+    fn contig_blocks(&self, t: &mut ArenaTail, mut left: usize) -> std::io::Result<()> {
+        let mut b = t.next_block;
+        loop {
+            assert!(
+                b < ARENA_BLOCKS,
+                "memtable arena: more bytes than it addresses"
+            );
+            self.block_at(&mut t.free, b)?;
+            if left <= self.block_len() {
+                return Ok(());
+            }
+            left -= self.block_len();
+            b += 1;
+        }
     }
 
     /// Writer: block `b`, a plain `self.block_len()` one: the one there if a
-    /// rewind left it, else allocated and published.
-    fn block_at(&self, free: &mut Vec<*mut u8>, b: usize) -> *mut u8 {
+    /// rewind left it, else allocated and published. A block the kernel or
+    /// the allocator will not give is the error.
+    fn block_at(&self, free: &mut Vec<*mut u8>, b: usize) -> std::io::Result<*mut u8> {
         let p = self.blocks[b].load(AtomicOrdering::Acquire);
         if !p.is_null() {
             debug_assert_eq!(
@@ -16103,7 +16267,7 @@ impl ByteArena {
                 self.block_len(),
                 "a contiguous arena's blocks are plain"
             );
-            return p;
+            return Ok(p);
         }
         // A block given back by `recycle_below` first: its pages were
         // touched already, and a fresh page costs this host up to tens of
@@ -16111,11 +16275,11 @@ impl ByteArena {
         let p = match free.pop() {
             Some(p) => p,
             // Freed by `Drop`.
-            None => self.src.alloc(self.block_len(), false),
+            None => self.src.alloc(self.block_len(), false)?,
         };
         self.caps[b].store(self.block_len(), AtomicOrdering::Release);
         self.blocks[b].store(p, AtomicOrdering::Release);
-        p
+        Ok(p)
     }
 
     /// Writer: `bytes` at `off`, across blocks where the range straddles.
@@ -16763,36 +16927,55 @@ impl<T> Slab<T> {
         }
     }
 
-    /// Shared: the address of entry `id`, in a block made zeroed by the
-    /// first writer to reach it and installed by compare-and-swap, a loser
-    /// giving its own back. The entry's claimant alone writes it.
+    /// Shared: the address of entry `id`, in the block `room_shared` made
+    /// for it. The entry's claimant alone writes it.
     fn slot_shared(&self, id: usize) -> *mut T {
         debug_assert!(self.shared, "a shared slab's");
         let (b, w) = (id >> SLAB_SHIFT, id & (SLAB_BLOCK - 1));
+        let p = self.blocks[b].load(AtomicOrdering::Acquire);
+        debug_assert!(
+            !p.is_null(),
+            "memtable: a shared entry with no block made for it (`room_shared`)"
+        );
+        // SAFETY: inside the block.
+        unsafe { p.add(w) }
+    }
+
+    /// Shared: the block entry `id` falls in, made zeroed by the first
+    /// writer to reach it and installed by compare-and-swap, a loser giving
+    /// its own back. A block the kernel or the allocator will not give is
+    /// the error.
+    fn room_shared(&self, id: usize) -> std::io::Result<()> {
+        debug_assert!(self.shared, "a shared slab's");
+        let b = id >> SLAB_SHIFT;
         assert!(
             b < SLAB_BLOCKS,
             "memtable: more entries than the slab addresses"
         );
-        let mut p = self.blocks[b].load(AtomicOrdering::Acquire);
-        if p.is_null() {
-            let fresh = self.src.alloc(Self::block_bytes(), true) as *mut T;
-            p = match self.blocks[b].compare_exchange(
+        if self.blocks[b].load(AtomicOrdering::Acquire).is_null() {
+            self.grow_shared(b)?;
+        }
+        Ok(())
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn grow_shared(&self, b: usize) -> std::io::Result<()> {
+        let fresh = self.src.alloc(Self::block_bytes(), true)? as *mut T;
+        if self.blocks[b]
+            .compare_exchange(
                 std::ptr::null_mut(),
                 fresh,
                 AtomicOrdering::AcqRel,
                 AtomicOrdering::Acquire,
-            ) {
-                Ok(_) => fresh,
-                Err(won) => {
-                    // SAFETY: ours, just allocated with this length and
-                    // published nowhere.
-                    unsafe { self.src.free(fresh as *mut u8, Self::block_bytes()) };
-                    won
-                }
-            };
+            )
+            .is_err()
+        {
+            // SAFETY: ours, just allocated with this length and published
+            // nowhere.
+            unsafe { self.src.free(fresh as *mut u8, Self::block_bytes()) };
         }
-        // SAFETY: inside the block.
-        unsafe { p.add(w) }
+        Ok(())
     }
 
     fn len(&self) -> usize {
@@ -16821,23 +17004,45 @@ impl<T> Slab<T> {
         (self.len() as u64 * sz, blocks * SLAB_BLOCK as u64 * sz)
     }
 
-    /// Writer: `v` at the next number, published. The proof says no other
-    /// thread pushes: the number is a plain load and store of the length.
-    fn push(&self, _: Writing<'_>, v: T) -> usize {
-        let id = self.len.load(AtomicOrdering::Relaxed);
-        let (b, w) = (id >> SLAB_SHIFT, id & (SLAB_BLOCK - 1));
+    /// Writer: room for the next push (`push`): the block the next number
+    /// falls in made where it is not, before the write's log append, or
+    /// the error of the block the kernel or the allocator will not give,
+    /// with nothing taken.
+    #[inline(always)]
+    fn room(&self, _: Writing<'_>) -> std::io::Result<()> {
+        let b = self.len.load(AtomicOrdering::Relaxed) >> SLAB_SHIFT;
         assert!(
             b < SLAB_BLOCKS,
             "memtable: more entries than the slab addresses"
         );
-        let mut p = self.blocks[b].load(AtomicOrdering::Acquire);
-        if p.is_null() {
-            // Not zeroed: an entry is read only below `len`, and each is
-            // written whole before `len` covers it. See the arena. Freed
-            // by `Drop`.
-            p = self.src.alloc(Self::block_bytes(), false) as *mut T;
-            self.blocks[b].store(p, AtomicOrdering::Release);
+        if self.blocks[b].load(AtomicOrdering::Relaxed).is_null() {
+            return self.grow(b);
         }
+        Ok(())
+    }
+
+    /// Block `b` made and published: not zeroed, since an entry is read
+    /// only below `len`, and each is written whole before `len` covers it.
+    /// See the arena. Freed by `Drop`.
+    #[cold]
+    #[inline(never)]
+    fn grow(&self, b: usize) -> std::io::Result<()> {
+        let p = self.src.alloc(Self::block_bytes(), false)? as *mut T;
+        self.blocks[b].store(p, AtomicOrdering::Release);
+        Ok(())
+    }
+
+    /// Writer: `v` at the next number, published, where `room` has made
+    /// its block. The proof says no other thread pushes: the number is a
+    /// plain load and store of the length.
+    fn push(&self, _: Writing<'_>, v: T) -> usize {
+        let id = self.len.load(AtomicOrdering::Relaxed);
+        let (b, w) = (id >> SLAB_SHIFT, id & (SLAB_BLOCK - 1));
+        let p = self.blocks[b].load(AtomicOrdering::Relaxed);
+        debug_assert!(
+            !p.is_null(),
+            "memtable: a push with no room made for it (`Slab::room`)"
+        );
         // SAFETY: inside the block, at a number no reader has been given.
         unsafe { std::ptr::write(p.add(w), v) };
         #[cfg(debug_assertions)]
@@ -17951,6 +18156,11 @@ impl Readers {
 impl MemTable {
     /// The bytes the table's keys and values take in its arenas, for a
     /// seal that says what its pieces will hold (`vault::expect`).
+    /// The store's pool its blocks come from, for a test's refusal.
+    fn block_pool(&self) -> Option<std::sync::Arc<blocks::BlockPool>> {
+        self.vals.src.pool().cloned()
+    }
+
     fn arena_used(&self) -> usize {
         [&self.keys, &self.vals, &self.vals2]
             .iter()
@@ -17991,7 +18201,7 @@ impl MemTable {
         2 * (c[1] + c[3] + c[4])
     }
 
-    fn new(shape: BlockShape) -> MemTable {
+    fn new(shape: BlockShape) -> std::io::Result<MemTable> {
         MemTable::new_with(shape, None)
     }
 
@@ -17999,13 +18209,19 @@ impl MemTable {
     /// cap of its value arena (`MemTable::new_shared`).
     /// `shared`: the cap of a shared table's values and the slots its
     /// index is asked for, zero to size it from the cap.
-    fn new_with(shape: BlockShape, shared: Option<(usize, usize, bool)>) -> MemTable {
+    ///
+    /// Its index's first block is made here: a block the kernel or the
+    /// allocator will not give is the error.
+    fn new_with(
+        shape: BlockShape,
+        shared: Option<(usize, usize, bool)>,
+    ) -> std::io::Result<MemTable> {
         let BlockShape {
             index_populated,
             seed,
             pool,
         } = shape;
-        let src = || blocks::Source::new(true, pool.clone());
+        let src = |role| blocks::Source::new(true, pool.clone()).role(role);
         // A shared table's value arena and index on huge pages, where it
         // asks: the two a probe loads from.
         let huge = shared.is_some_and(|(_, _, h)| h);
@@ -18017,17 +18233,18 @@ impl MemTable {
             };
             slots.max(INDEX_FIRST_SLOTS).next_power_of_two()
         });
-        MemTable {
+        let index = Index::with_slots(
+            slots,
+            src(blocks::FOR_INDEX).populated(index_populated).huge(huge),
+        )?;
+        Ok(MemTable {
             seed,
             entries: if shared.is_some() {
-                Slab::new_shared(src())
+                Slab::new_shared(src(blocks::FOR_SLAB))
             } else {
-                Slab::new(src())
+                Slab::new(src(blocks::FOR_SLAB))
             },
-            index: AtomicPtr::new(Box::into_raw(Box::new(Index::with_slots(
-                slots,
-                src().populated(index_populated).huge(huge),
-            )))),
+            index: AtomicPtr::new(Box::into_raw(Box::new(index))),
             ordered: false,
             after: 0,
             stream: false,
@@ -18048,15 +18265,15 @@ impl MemTable {
             closed: std::sync::atomic::AtomicBool::new(false),
             settled: std::sync::atomic::AtomicBool::new(false),
             rewrite_hold: std::sync::atomic::AtomicU8::new(0),
-            slim: Slab::new(src()),
-            vals2: ByteArena::new(src()),
-            keys: ByteArena::new(src()),
-            vals: ByteArena::new(src().huge(huge)),
+            slim: Slab::new(src(blocks::FOR_SLAB)),
+            vals2: ByteArena::new(src(blocks::FOR_ARENA)),
+            keys: ByteArena::new(src(blocks::FOR_ARENA)),
+            vals: ByteArena::new(src(blocks::FOR_ARENA).huge(huge)),
             tombs: AtomicUsize::new(0),
             marks: Default::default(),
             mark: AtomicU64::new(0),
             retired: WriterOnly::new(Vec::new()),
-            log: Slab::new(src()),
+            log: Slab::new(src(blocks::FOR_SLAB)),
             snaps: FrozenSnaps::new(),
             shared: shared.map(|(cap_bytes, _, _)| {
                 Box::new(SharedTable {
@@ -18070,9 +18287,10 @@ impl MemTable {
                     lazy_len: false,
                     idle_tag: AtomicU64::new(0),
                     idle_seen: AtomicU64::new(0),
+                    refused: std::sync::Mutex::new(None),
                 })
             }),
-        }
+        })
     }
 
     /// A hashed table writers on several threads write at once
@@ -18090,8 +18308,8 @@ impl MemTable {
         in_place: bool,
         huge: bool,
         lazy_len: bool,
-    ) -> MemTable {
-        let mut m = MemTable::new_with(shape, Some((cap_bytes, slots, huge)));
+    ) -> std::io::Result<MemTable> {
+        let mut m = MemTable::new_with(shape, Some((cap_bytes, slots, huge)))?;
         if let Some(st) = m.shared.as_deref_mut() {
             st.recycles = recycles;
             st.head_ahead = head_ahead;
@@ -18103,7 +18321,7 @@ impl MemTable {
         );
         m.records = records;
         m.rewrites = records && in_place;
-        m
+        Ok(m)
     }
 
     /// Shared, before the table is published: every block of the value
@@ -18113,17 +18331,18 @@ impl MemTable {
     /// writes into the table find their pages and take no fault for them.
     /// The bytes made. A range of over half a block is laid past the
     /// blocks made here (`ByteArena::made_ahead`), each of which is a
-    /// block's bytes and no more.
-    fn populate_shared(&self) -> usize {
+    /// block's bytes and no more. A block the kernel or the allocator will
+    /// not give is the error, and the table is for its maker to drop.
+    fn populate_shared(&self) -> std::io::Result<usize> {
         let Some(st) = self.shared.as_deref() else {
-            return 0;
+            return Ok(0);
         };
         let block = self.vals.block_len();
         let n = st.cap_bytes.div_ceil(block).min(ARENA_BLOCKS);
         self.vals.made_ahead.store(n, AtomicOrdering::Release);
         let mut bytes = 0;
         for b in 0..n {
-            self.vals.install_shared(b, block);
+            self.vals.install_shared(b, block)?;
             let p = self.vals.blocks[b].load(AtomicOrdering::Acquire);
             // SAFETY: block `b`, just made with `block` bytes, in a table
             // nobody else has yet.
@@ -18136,13 +18355,14 @@ impl MemTable {
             .len();
         let slab = Slab::<MemEntry>::block_bytes();
         for id in (0..slots / 2).step_by(SLAB_BLOCK) {
+            self.entries.room_shared(id)?;
             let p = self.entries.slot_shared(id);
             // SAFETY: the slab block entry `id` starts, zeroed and nobody
             // else's yet.
             unsafe { blocks::populate_write(p as *mut u8, slab) };
             bytes += slab;
         }
-        bytes
+        Ok(bytes)
     }
 
     /// Whether a read of this table's values may meet a value being
@@ -18259,10 +18479,10 @@ impl MemTable {
             seed,
             pool,
         } = shape;
-        let src = || blocks::Source::new(true, pool.clone());
+        let src = |role| blocks::Source::new(true, pool.clone()).role(role);
         MemTable {
             seed,
-            entries: Slab::new(src()),
+            entries: Slab::new(src(blocks::FOR_SLAB)),
             index: AtomicPtr::new(std::ptr::null_mut()),
             ordered: true,
             after: 0,
@@ -18279,15 +18499,15 @@ impl MemTable {
             keys_in_stream: true,
             log_range: true,
             slim_entries: true,
-            slim: Slab::new(src()),
-            vals2: ByteArena::new(src()),
-            keys: ByteArena::new(src()),
-            vals: ByteArena::with_shift(STREAM_SHIFT, src()),
+            slim: Slab::new(src(blocks::FOR_SLAB)),
+            vals2: ByteArena::new(src(blocks::FOR_ARENA)),
+            keys: ByteArena::new(src(blocks::FOR_ARENA)),
+            vals: ByteArena::with_shift(STREAM_SHIFT, src(blocks::FOR_ARENA)),
             tombs: AtomicUsize::new(0),
             marks: Default::default(),
             mark: AtomicU64::new(0),
             retired: WriterOnly::new(Vec::new()),
-            log: Slab::new(src()),
+            log: Slab::new(src(blocks::FOR_SLAB)),
             snaps: FrozenSnaps::new(),
             shared: None,
             records: false,
@@ -18325,6 +18545,10 @@ impl MemTable {
     }
 
     /// Writer: the write logged, after the entry it names is published.
+    // Out of line as the base left it (bd8ef95), for the cost gate's
+    // count by function: a shape held for the count, not a measured
+    // choice.
+    #[inline(never)]
     fn log_write(&self, w: Writing<'_>, id: usize, new: bool) {
         if self.log_range {
             debug_assert!(
@@ -18631,21 +18855,14 @@ impl MemTable {
     /// Writer: the entry for `key`, made if the table lacks it -- its key
     /// copied, its first chunk pushed with no predecessor -- or found,
     /// with a chunk pushed onto its chain. `value` is `None` for a
-    /// tombstone. `rd` is for an index rebuild's retirement.
+    /// tombstone. `rd` is for an index rebuild's retirement. A hashed
+    /// table's, with room made for it (`room`): an ordered table's
+    /// appends are `append_ordered`'s.
     fn write(&self, mut w: Writing<'_>, hash: u64, key: &[u8], value: Option<&[u8]>, rd: &Readers) {
-        if self.ordered {
-            debug_assert!(
-                value.is_some(),
-                "a delete never reaches an ordered memtable"
-            );
-            debug_assert!(
-                self.is_empty() || self.key_of(self.entry(self.len() - 1)) < key,
-                "an ordered memtable takes each key above its last"
-            );
-            let id = self.new_entry(w.by_ref(), hash, key, value);
-            self.log_write(w, id, true);
-            return;
-        }
+        debug_assert!(
+            !self.ordered,
+            "an ordered memtable's appends are append_ordered's"
+        );
         if let Some(id) = self.probe(hash, key) {
             let e = self.fat(id);
             let prev = e.chain_head();
@@ -18673,6 +18890,59 @@ impl MemTable {
 
     fn append(&self, w: Writing<'_>, hash: u64, key: &[u8], value: &[u8], rd: &Readers) {
         self.write(w, hash, key, Some(value), rd)
+    }
+
+    /// The bytes of the value arena an append of `value` takes in a hashed
+    /// table: one chunk.
+    #[inline(always)]
+    fn append_bytes(value: &[u8]) -> usize {
+        CHUNK_HDR + value.len()
+    }
+
+    /// The bytes of the value arena a put of `value` takes: a tombstone
+    /// and a chunk in one reservation (`push_tomb_chunk`), whether the key
+    /// is held or not; an overwrite takes none of them.
+    #[inline(always)]
+    fn put_bytes(value: &[u8]) -> usize {
+        2 * CHUNK_HDR + value.len()
+    }
+
+    /// The bytes of the value arena a delete takes: a tombstone.
+    const DELETE_BYTES: usize = CHUNK_HDR;
+
+    /// Writer, the one writer's hashed table: room made for one write --
+    /// an append, a put or a delete -- of a key `klen` bytes long whose
+    /// chunks take `chunks` bytes of the value arena (`append_bytes`,
+    /// `put_bytes`, `DELETE_BYTES`), before the write's log append: the
+    /// value arena's tail and the key arena's, the entry slab's next block
+    /// and the write log's, and the index doubled where one more entry
+    /// would take it past half load. Every block the write could need is
+    /// made here, whether its key turns out held or new, so the write
+    /// after the append cannot fail; a block the kernel or the allocator
+    /// will not give is the error, with nothing of the write taken and
+    /// what was made kept for the next. The tests are the ones the write
+    /// itself made at each structure, moved ahead of the append.
+    #[inline(always)]
+    fn room(
+        &self,
+        mut w: Writing<'_>,
+        klen: usize,
+        chunks: usize,
+        rd: &Readers,
+    ) -> std::io::Result<()> {
+        debug_assert!(
+            !self.ordered && !self.stream && self.shared.is_none() && !self.log_range,
+            "the one writer's hashed table"
+        );
+        self.vals.room(w.by_ref(), chunks)?;
+        self.keys.room(w.by_ref(), klen)?;
+        self.entries.room(w.by_ref())?;
+        self.log.room(w.by_ref())?;
+        let idx = self.index().expect("a hashed table has an index");
+        if index_full(self.len() + 1, idx.slots.len()) {
+            self.rebuild_index(w, rd)?;
+        }
+        Ok(())
     }
 
     /// A tombstone and then `value` on `key`'s chain, one probe for both:
@@ -18777,10 +19047,17 @@ impl MemTable {
     /// does, and never through `put`: a second caller takes `put` out of
     /// the store's own (`Db::put_pinned`), 25 instructions a put by
     /// `cost`.
-    /// `fresh` is left marked committed to its end.
+    /// `fresh` is left marked committed to its end. A block the kernel or
+    /// the allocator will not give `fresh` is the error, `fresh` left for
+    /// its maker to drop.
     #[cold]
     #[inline(never)]
-    fn copy_committed(&self, mut w: Writing<'_>, fresh: &MemTable, rd: &Readers) -> usize {
+    fn copy_committed(
+        &self,
+        mut w: Writing<'_>,
+        fresh: &MemTable,
+        rd: &Readers,
+    ) -> std::io::Result<usize> {
         debug_assert!(
             !self.ordered && !self.stream && self.shared.is_none(),
             "the one writer's hashed table"
@@ -18811,9 +19088,11 @@ impl MemTable {
                 let at = offs[i];
                 if !self.is_tomb(at) {
                     let v = self.value_at(at as usize);
+                    fresh.room(w.by_ref(), key.len(), MemTable::append_bytes(v), rd)?;
                     fresh.append(w.by_ref(), hash, key, v, rd);
                     bytes += key.len() + v.len();
                 } else {
+                    fresh.room(w.by_ref(), key.len(), MemTable::DELETE_BYTES, rd)?;
                     fresh.delete(w.by_ref(), hash, key, rd);
                     bytes += key.len() + 16;
                 }
@@ -18823,55 +19102,21 @@ impl MemTable {
         // any reader has the table, or a handle would read none of it and
         // the next drop would copy nothing.
         fresh.commit(w);
-        bytes
+        Ok(bytes)
     }
 
     /// Writer: a new entry, its key and first chunk written, published by
     /// the slab's length; the index is the caller's.
-    fn new_entry(&self, w: Writing<'_>, hash: u64, key: &[u8], value: Option<&[u8]>) -> usize {
-        self.new_entry_by(w, || hash, key, value)
-    }
-
-    /// Writer: an ordered table's entry for `key` above its last, its
-    /// record laid in the stream, where the memtable's hash is taken only
-    /// for an entry that keeps it -- a fat one; a slim word carries none
-    /// (`push_record`). The entry `write` makes of it,
-    /// hash and all.
-    fn append_ordered(&self, mut w: Writing<'_>, key: &[u8], value: &[u8]) {
-        debug_assert!(self.ordered, "an ordered table's append");
+    // Out of line as the base left it (bd8ef95), for the cost gate's
+    // count by function: a shape held for the count, not a measured
+    // choice.
+    #[inline(never)]
+    fn new_entry(&self, mut w: Writing<'_>, hash: u64, key: &[u8], value: Option<&[u8]>) -> usize {
         debug_assert!(
-            self.is_empty() || self.key_of(self.entry(self.len() - 1)) < key,
-            "an ordered memtable takes each key above its last"
+            !self.stream && !self.slim_entries,
+            "a hashed table's entry; an ordered table's is append_ordered's"
         );
-        let id = self.new_entry_by(w.by_ref(), || self.hash(key), key, Some(value));
-        self.log_write(w, id, true);
-    }
-
-    /// `new_entry` with the hash asked for only where the entry keeps it.
-    #[inline(always)]
-    fn new_entry_by(
-        &self,
-        mut w: Writing<'_>,
-        hash: impl FnOnce() -> u64,
-        key: &[u8],
-        value: Option<&[u8]>,
-    ) -> usize {
         let (off, count, key_off) = match value {
-            Some(v) if self.stream => {
-                let (head, rec) = self.push_record(w.by_ref(), key, v);
-                // The key where the record holds it, unless it runs
-                // across two blocks or past the bias: then a copy.
-                let at = rec + flatindex::RECORD_KEY_AT;
-                let key_off = if self.keys_in_stream
-                    && at + key.len() <= KEYS_BIAS as usize
-                    && !self.vals.straddles(at, key.len())
-                {
-                    at as u32
-                } else {
-                    self.copy_key(w.by_ref(), key)
-                };
-                (head, 1, key_off)
-            }
             Some(v) => (
                 self.push_chunk(w.by_ref(), NO_CHUNK, v),
                 1,
@@ -18887,35 +19132,91 @@ impl MemTable {
             key.len() <= usize::from(u16::MAX),
             "a key fits a record's length word"
         );
-        if self.slim_entries {
-            debug_assert!(value.is_some(), "a slim table takes no tombstone");
-            // A word where the record holds the key in place, the value
-            // in place and short enough, and the record's offset fits.
-            if let Some(word) = self.slim_pack(off, key_off, key.len()) {
-                return self.slim.push(w, word);
-            }
-            let fat = self.entries.push(
-                w.by_ref(),
-                MemEntry {
-                    hash: (hash() >> 32) as u32,
-                    key_off,
-                    klen: key.len() as u16,
-                    head: AtomicU64::new(off + 1),
-                    count: AtomicU32::new(count),
-                },
-            );
-            return self.slim.push(w, SLIM_FAT | fat as u64);
-        }
         self.entries.push(
             w,
             MemEntry {
-                hash: (hash() >> 32) as u32,
+                hash: (hash >> 32) as u32,
                 key_off,
                 klen: key.len() as u16,
                 head: AtomicU64::new(off + 1),
                 count: AtomicU32::new(count),
             },
         )
+    }
+
+    /// Writer: an ordered table's entry for `key` above its last, its
+    /// record laid in the stream, where the memtable's hash is taken only
+    /// for an entry that keeps it -- a fat one; a slim word carries none
+    /// (`push_record`).
+    ///
+    /// The run's file is this table's log, so its room is made before
+    /// anything of the record is published: the slim slab's next block
+    /// first, then the record's bytes in the stream (`push_record`), and
+    /// the key's copy and the fat entry's block where the record needs
+    /// them. A block the kernel or the allocator will not give is the
+    /// error, with the stream back where it was and nothing published.
+    fn append_ordered(&self, mut w: Writing<'_>, key: &[u8], value: &[u8]) -> std::io::Result<()> {
+        debug_assert!(self.ordered, "an ordered table's append");
+        debug_assert!(
+            self.stream && self.slim_entries && self.keys_in_stream && self.log_range,
+            "an ordered table is a stream of slim entries"
+        );
+        debug_assert!(
+            self.is_empty() || self.key_of(self.entry(self.len() - 1)) < key,
+            "an ordered memtable takes each key above its last"
+        );
+        debug_assert!(
+            key.len() <= usize::from(u16::MAX),
+            "a key fits a record's length word"
+        );
+        self.slim.room(w.by_ref())?;
+        let (off, rec) = self.push_record(w.by_ref(), key, value)?;
+        // The key where the record holds it, unless it runs across two
+        // blocks or past the bias: then a copy.
+        let at = rec + flatindex::RECORD_KEY_AT;
+        let in_place = at + key.len() <= KEYS_BIAS as usize && !self.vals.straddles(at, key.len());
+        if !in_place {
+            if let Err(e) = self.keys.room(w.by_ref(), key.len()) {
+                self.unpush_record(w, rec, key, value);
+                return Err(e);
+            }
+        }
+        // A word where the record holds the key in place, the value in
+        // place and short enough, and the record's offset fits.
+        let word = if in_place {
+            self.slim_pack(off, at as u32, key.len())
+        } else {
+            None
+        };
+        if word.is_none() {
+            if let Err(e) = self.entries.room(w.by_ref()) {
+                self.unpush_record(w, rec, key, value);
+                return Err(e);
+            }
+        }
+        let key_off = if in_place {
+            at as u32
+        } else {
+            self.copy_key(w.by_ref(), key)
+        };
+        let id = match word {
+            Some(word) => self.slim.push(w.by_ref(), word),
+            None => {
+                let fat = self.entries.push(
+                    w.by_ref(),
+                    MemEntry {
+                        hash: (self.hash(key) >> 32) as u32,
+                        key_off,
+                        klen: key.len() as u16,
+                        head: AtomicU64::new(off + 1),
+                        count: AtomicU32::new(1),
+                    },
+                );
+                self.slim.push(w.by_ref(), SLIM_FAT | fat as u64)
+            }
+        };
+        self.log_write(w, id, true);
+        Ok(())
     }
 
     /// Writer: `key` copied into `keys`, and the span's offset, marked as a
@@ -18978,18 +19279,18 @@ impl MemTable {
         Some(((rec as u64) << SLIM_REC_SHIFT) | ((klen as u64) << SLIM_KLEN_SHIFT) | vlen)
     }
 
-    /// Writer: entry `id` into the index at `hash`, after a rebuild when
-    /// the table is at half load.
-    fn index_insert(&self, w: Writing<'_>, hash: u64, id: usize, rd: &Readers) {
+    /// Writer: entry `id` into the index at `hash`, which `room` has
+    /// doubled where the entry would take it past half load.
+    // Out of line as the base left it (bd8ef95), for the cost gate's
+    // count by function: a shape held for the count, not a measured
+    // choice.
+    #[inline(never)]
+    fn index_insert(&self, _: Writing<'_>, hash: u64, id: usize, _: &Readers) {
         let idx = self.index().expect("a hashed table has an index");
-        if index_full(self.len(), idx.slots.len()) {
-            // The rebuild places every entry made, this one among them:
-            // placed again here, it held a second slot until the next
-            // growth.
-            debug_assert!(id < self.len(), "the entry is made before its slot");
-            self.rebuild_index(w, rd);
-            return;
-        }
+        debug_assert!(
+            !index_full(self.len(), idx.slots.len()),
+            "memtable: an insert past half load with no room made for it (`room`)"
+        );
         let mut i = slot_of(hash, idx.mask);
         while idx.slots[i].load(AtomicOrdering::Relaxed) != 0 {
             i = (i + 1) & idx.mask;
@@ -19001,13 +19302,14 @@ impl MemTable {
     /// Writer: entry `id` into the index at `vacant`, the slot where a
     /// probe for its key just found none (`probe_or_vacant`), which is the
     /// slot `index_insert` would walk to: only the writer inserts, and
-    /// nothing has since. A table at half load is rebuilt and inserted
-    /// into by `index_insert`.
-    fn index_insert_at(&self, w: Writing<'_>, hash: u64, id: usize, vacant: usize, rd: &Readers) {
+    /// nothing has since -- the doubling `room` makes comes before the
+    /// probe.
+    fn index_insert_at(&self, _: Writing<'_>, hash: u64, id: usize, vacant: usize, _: &Readers) {
         let idx = self.index().expect("a hashed table has an index");
-        if index_full(self.len(), idx.slots.len()) {
-            return self.index_insert(w, hash, id, rd);
-        }
+        debug_assert!(
+            !index_full(self.len(), idx.slots.len()),
+            "memtable: an insert past half load with no room made for it (`room`)"
+        );
         debug_assert_eq!(
             idx.slots[vacant].load(AtomicOrdering::Relaxed),
             0,
@@ -19024,13 +19326,16 @@ impl MemTable {
     /// none protected as an argument, when it is boxed into `retired` and
     /// `reclaim` may free it. Taken as `&Index`, that free was undefined
     /// behaviour on every growth of the index (Miri, under Stacked and Tree
-    /// Borrows).
-    fn rebuild_index(&self, mut w: Writing<'_>, rd: &Readers) -> &Index {
+    /// Borrows). A block the kernel or the allocator will not give is the
+    /// error, with the old index standing.
+    #[cold]
+    #[inline(never)]
+    fn rebuild_index(&self, mut w: Writing<'_>, rd: &Readers) -> std::io::Result<&Index> {
         let (cap, src) = {
             let old = self.index().expect("a hashed table has an index");
             (old.slots.len() * 2, old.slots.src.clone())
         };
-        let fresh = Index::with_slots(cap, src);
+        let fresh = Index::with_slots(cap, src)?;
         for id in 0..self.len() {
             let hash = u64::from(self.fat(id).hash) << 32;
             let mut i = slot_of(hash, fresh.mask);
@@ -19049,7 +19354,7 @@ impl MemTable {
         self.retired.with(w.by_ref(), |r| r.push((tag, old)));
         self.reclaim(w, rd);
         // SAFETY: just published, freed only past every reader.
-        unsafe { &*fresh }
+        Ok(unsafe { &*fresh })
     }
 
     /// Writer: free the retired indexes no reader can still hold, in one
@@ -19108,17 +19413,30 @@ impl MemTable {
     /// the head for the entry, naming the value inside the record, or its
     /// copy in `vals2` where the value runs across two blocks, and where
     /// the record starts in the stream.
-    fn push_record(&self, mut w: Writing<'_>, key: &[u8], value: &[u8]) -> (u64, usize) {
+    ///
+    /// A block the kernel or the allocator will not give -- the stream's,
+    /// or `vals2`'s for a value across a seam -- is the error, with the
+    /// stream where it was (`unpush_record`).
+    // Out of line as the base left it (bd8ef95), for the cost gate's
+    // count by function: a shape held for the count, not a measured
+    // choice.
+    #[inline(never)]
+    fn push_record(
+        &self,
+        mut w: Writing<'_>,
+        key: &[u8],
+        value: &[u8],
+    ) -> std::io::Result<(u64, usize)> {
         debug_assert!(self.stream);
+        let (ext, tail_len) = MemTable::stream_ext(value.len());
+        let rec_len = flatindex::record_len_for(key.len(), &[ext], tail_len, self.stream_compact)
+            .expect("a direct run takes keys and values a record holds");
+        let off = self.vals.reserve_contig(w.by_ref(), rec_len)?;
         // Writer-only, so a load and a store.
         self.stream_payload.store(
             self.stream_payload.load(AtomicOrdering::Relaxed) + (key.len() + value.len()) as u64,
             AtomicOrdering::Relaxed,
         );
-        let (ext, tail_len) = MemTable::stream_ext(value.len());
-        let rec_len = flatindex::record_len_for(key.len(), &[ext], tail_len, self.stream_compact)
-            .expect("a direct run takes keys and values a record holds");
-        let off = self.vals.reserve_contig(w.by_ref(), rec_len);
         let one = [0u8; 1];
         let tail: &[u8] = if value.is_empty() { &one } else { value };
         let tail_at = if self.vals.straddles(off, rec_len) {
@@ -19134,17 +19452,35 @@ impl MemTable {
         };
         let voff = off + tail_at;
         if value.is_empty() {
-            return (REF_STREAM | ref_pack(voff as u64, 0), off);
+            return Ok((REF_STREAM | ref_pack(voff as u64, 0), off));
         }
         if self.vals.straddles(voff, value.len()) {
+            if let Err(e) = self.vals2.room(w.by_ref(), value.len()) {
+                self.unpush_record(w, off, key, value);
+                return Err(e);
+            }
             let copy = self.vals2.reserve(w.by_ref(), value.len());
             self.vals2.write(copy, value);
-            return (
+            return Ok((
                 REF_STREAM | REF_ARENA2 | ref_pack(copy as u64, value.len() as u32),
                 off,
-            );
+            ));
         }
-        (REF_STREAM | ref_pack(voff as u64, value.len() as u32), off)
+        Ok((REF_STREAM | ref_pack(voff as u64, value.len() as u32), off))
+    }
+
+    /// Writer, `stream` only: the record `push_record` laid at `rec` for
+    /// `key` and `value` taken back, before anything names it: the stream
+    /// rewound to it and its bytes out of the payload. What an append
+    /// refused a block leaves.
+    #[cold]
+    #[inline(never)]
+    fn unpush_record(&self, w: Writing<'_>, rec: usize, key: &[u8], value: &[u8]) {
+        self.vals.rewind(w, rec);
+        self.stream_payload.store(
+            self.stream_payload.load(AtomicOrdering::Relaxed) - (key.len() + value.len()) as u64,
+            AtomicOrdering::Relaxed,
+        );
     }
 
     /// `stream` only: entry `e`'s record as the segment writer accounts
@@ -19881,7 +20217,7 @@ impl MemTable {
         hash: u64,
         key: &[u8],
         w: SharedWrite<'_>,
-    ) -> bool {
+    ) -> std::io::Result<bool> {
         let st = self.shared.as_deref().expect("a shared table's");
         if l.uid != st.uid {
             *l = TableLocal {
@@ -19901,8 +20237,8 @@ impl MemTable {
             let s = idx.slots[i].load(AtomicOrdering::Acquire);
             if s == 0 {
                 match self.insert_shared(st, l, rd, idx, i, hash, key, w) {
-                    SharedInsert::Done => return true,
-                    SharedInsert::Full => return false,
+                    SharedInsert::Done => return Ok(true),
+                    SharedInsert::Full => return self.full_answer(),
                     // The slot again: it holds a key now.
                     SharedInsert::Lost => continue,
                 }
@@ -20013,12 +20349,12 @@ impl MemTable {
         id: usize,
         e: Entry<'_>,
         w: SharedWrite<'_>,
-    ) -> bool {
+    ) -> std::io::Result<bool> {
         let c = self.key_cells(st, id, e);
         // Refused under this thread's own hold, answered as a full table
         // is and the refusal kept (`stripe_refusal`).
         let Some(v) = shared_lock(c.lock) else {
-            return false;
+            return Ok(false);
         };
         self.chain_write_locked(st, l, rd, &c, v, w)
     }
@@ -20060,7 +20396,12 @@ impl MemTable {
             shared_unlock(c.lock, v);
             return CondWrite::Refused;
         }
-        if self.chain_write_locked(st, l, rd, &c, v, w) {
+        // Full for a block refused is answered by the caller
+        // (`MemTable::refused_or`).
+        if self
+            .chain_write_locked(st, l, rd, &c, v, w)
+            .unwrap_or(false)
+        {
             CondWrite::Applied
         } else {
             CondWrite::Full
@@ -20077,7 +20418,7 @@ impl MemTable {
         c: &KeyCells<'_>,
         v: u32,
         w: SharedWrite<'_>,
-    ) -> bool {
+    ) -> std::io::Result<bool> {
         let head = match c.head.load(AtomicOrdering::Acquire) {
             0 => NO_CHUNK,
             h => h - 1,
@@ -20086,14 +20427,14 @@ impl MemTable {
             if self.rewrite_in_place(head, value) {
                 shared_release(c.lock, v);
                 l.rewrites += 1;
-                return true;
+                return Ok(true);
             }
         }
         let drops = st.recycles && !matches!(w, SharedWrite::Append(_));
         let below = if drops { NO_CHUNK } else { head };
         let Some(chunk) = self.chunks_shared(st, l, rd, below, w) else {
             shared_unlock(c.lock, v);
-            return false;
+            return self.full_answer();
         };
         c.head.store(chunk + 1, AtomicOrdering::Release);
         let count = match w {
@@ -20108,7 +20449,7 @@ impl MemTable {
                 l.retire(off, len, rd);
             }
         }
-        true
+        Ok(true)
     }
 
     /// Shared: the words a writer changes key `id`'s chain through -- its
@@ -20646,8 +20987,10 @@ impl MemTable {
             Some(_) if st.recycles => l.reuse(len),
             _ => None,
         };
-        let Some(off) = reused.or_else(|| self.vals.reserve_shared(&mut l.vals, len, st.cap_bytes))
-        else {
+        let Some(off) = reused.or_else(|| {
+            self.vals
+                .reserve_shared(&mut l.vals, len, st.cap_bytes, |e| st.refuse(e))
+        }) else {
             st.full.store(true, AtomicOrdering::Relaxed);
             return None;
         };
@@ -20733,7 +21076,7 @@ impl MemTable {
         }
         let reserved = self
             .keys
-            .reserve_shared(&mut l.keys, key.len(), st.cap_bytes)
+            .reserve_shared(&mut l.keys, key.len(), st.cap_bytes, |e| st.refuse(e))
             .and_then(|k| self.chunks_shared(st, l, rd, NO_CHUNK, w).map(|c| (k, c)));
         let Some((key_off, chunk)) = reserved else {
             // No number claimed yet, so the slot goes back: a writer that
@@ -20743,7 +21086,12 @@ impl MemTable {
             return SharedInsert::Full;
         };
         self.keys.write(key_off, key);
-        let id = st.claimed.fetch_add(1, AtomicOrdering::Relaxed);
+        let Some(id) = st.made(self.claim_shared(st).map(Some)) else {
+            // No number claimed, so the slot goes back, as above.
+            st.full.store(true, AtomicOrdering::Relaxed);
+            idx.slots[i].store(0, AtomicOrdering::Release);
+            return SharedInsert::Full;
+        };
         #[cfg(test)]
         shared_table::hold_after_claim();
         let p = self.entries.slot_shared(id);
@@ -20787,10 +21135,12 @@ impl MemTable {
         w: SharedWrite<'_>,
     ) -> SharedInsert {
         let at = REC_HDR + key.len();
-        let Some(r) =
-            self.vals
-                .reserve_shared_aligned(&mut l.vals, at + shared_chunk_len(w), st.cap_bytes)
-        else {
+        let Some(r) = self.vals.reserve_shared_aligned(
+            &mut l.vals,
+            at + shared_chunk_len(w),
+            st.cap_bytes,
+            |e| st.refuse(e),
+        ) else {
             // No number claimed yet, so the slot goes back.
             st.full.store(true, AtomicOrdering::Relaxed);
             idx.slots[i].store(0, AtomicOrdering::Release);
@@ -20809,7 +21159,12 @@ impl MemTable {
             b[REC_HDR..].copy_from_slice(key);
         });
         let head = self.fill_chunks(r + at, NO_CHUNK, w);
-        let id = st.claimed.fetch_add(1, AtomicOrdering::Relaxed);
+        let Some(id) = st.made(self.claim_shared(st).map(Some)) else {
+            // No number claimed, so the slot goes back.
+            st.full.store(true, AtomicOrdering::Relaxed);
+            idx.slots[i].store(0, AtomicOrdering::Release);
+            return SharedInsert::Full;
+        };
         #[cfg(test)]
         shared_table::hold_after_claim();
         self.vals.fill(r + REC_ID, 4, |b| {
@@ -20832,6 +21187,65 @@ impl MemTable {
             self.advance_shared(st);
         }
         SharedInsert::Done
+    }
+
+    /// Shared: the next entry number claimed, its slab block made first.
+    /// A number once claimed is always written, since the slab's length
+    /// waits at a number nobody writes: so the block a number falls in is
+    /// made before the number is claimed, by a compare-and-swap that
+    /// claims only the number the block was made for, and a block the
+    /// kernel or the allocator will not give is the error with nothing
+    /// claimed.
+    fn claim_shared(&self, st: &SharedTable) -> std::io::Result<usize> {
+        let mut id = st.claimed.load(AtomicOrdering::Relaxed);
+        loop {
+            self.entries.room_shared(id)?;
+            match st.claimed.compare_exchange_weak(
+                id,
+                id + 1,
+                AtomicOrdering::Relaxed,
+                AtomicOrdering::Relaxed,
+            ) {
+                Ok(_) => return Ok(id),
+                Err(now) => id = now,
+            }
+        }
+    }
+
+    /// Shared: a write that found the table full -- `Ok(false)`, the
+    /// caller's to commit and write again -- or, where a block refused
+    /// filled it, the refusal (`shared_refusal`). Out of line, where only
+    /// a full table goes.
+    #[cold]
+    #[inline(never)]
+    fn full_answer(&self) -> std::io::Result<bool> {
+        match self.shared_refusal() {
+            Some(e) => Err(e),
+            None => Ok(false),
+        }
+    }
+
+    /// Shared: `done`, or where it is `Full` for a block refused, the
+    /// refusal (`shared_refusal`).
+    #[inline]
+    fn refused_or(&self, done: CondWrite) -> Result<CondWrite> {
+        if matches!(done, CondWrite::Full) {
+            if let Some(e) = self.shared_refusal() {
+                return Err(e);
+            }
+        }
+        Ok(done)
+    }
+
+    /// Shared: the refusal a write of the table met, where one did
+    /// (`SharedTable::refused`): what a write that finds the table full
+    /// answers in place of the full table's `false`.
+    #[cold]
+    #[inline(never)]
+    fn shared_refusal(&self) -> Option<std::io::Error> {
+        let st = self.shared.as_deref()?;
+        let r = st.refused.lock().unwrap_or_else(|e| e.into_inner());
+        r.as_ref().map(|(k, m)| std::io::Error::new(*k, m.clone()))
     }
 
     /// Shared: the slab's length moved over every entry written below the
@@ -29537,6 +29951,10 @@ struct FormsState {
     /// ext-kv scan phase spent 15 minutes a rep in that walk, twice -- once
     /// through the live table and once through the frozen one.
     scan_keys: std::cell::RefCell<Option<(u64, std::sync::Arc<Snapshot>)>>,
+    /// The refusal a snapshot's build met (`Reader::refresh_snapshot_to`),
+    /// with `scan_keys` left empty for it: what the read that finds the
+    /// cache empty answers.
+    snap_refused: std::cell::Cell<Option<std::io::Error>>,
     /// PROTOTYPE: whether any partition holds a cached block, so a write
     /// with nothing cached skips the lookup that would drop one.
     cache_used: std::cell::Cell<bool>,
@@ -29813,6 +30231,7 @@ impl FormsState {
         FormsState {
             tables: std::cell::RefCell::new(Vec::new()),
             scan_keys: std::cell::RefCell::new(None),
+            snap_refused: std::cell::Cell::new(None),
             cache_used: std::cell::Cell::new(false),
             cache_bytes: std::cell::Cell::new(0),
             freed: std::cell::Cell::new(0),
@@ -30540,11 +30959,12 @@ impl Reader {
         let (mut vals, mut ends) = (Vec::new(), Vec::new());
         loop {
             let i = match mem.write_shared_if(l, rd, hash, key, w, expect) {
-                // Full, or refused under this thread's own hold.
+                // Full, or refused under this thread's own hold, or full
+                // for a block refused (`MemTable::refused_or`).
                 SharedIf::Done(CondWrite::Full) => {
                     return match stripe_refusal() {
                         Some(e) => Err(e),
-                        None => Ok(CondWrite::Full),
+                        None => mem.refused_or(CondWrite::Full),
                     };
                 }
                 SharedIf::Done(done) => return Ok(done),
@@ -30555,7 +30975,7 @@ impl Reader {
                 return Ok(CondWrite::Refused);
             }
             if let Some(done) = self.cond_insert(l, mem, i, hash, key, w) {
-                return Ok(done);
+                return mem.refused_or(done);
             }
         }
     }
@@ -30659,7 +31079,7 @@ impl Reader {
             drop(l);
             match done {
                 Some(CondWrite::Applied) => break,
-                Some(CondWrite::Full) => return Ok(false),
+                Some(CondWrite::Full) => return mem.refused_or(CondWrite::Full).map(|_| false),
                 Some(CondWrite::Refused) => self.cond_again.set(self.cond_again.get() + 1),
                 // Counted where the slot was lost.
                 None => {}
@@ -30899,9 +31319,22 @@ impl Reader {
                 return Ok(true);
             }
         }
-        if mem.write_shared(&mut l, Some(&self.shared.readers), hash, key, w) {
+        let done = mem.write_shared(&mut l, Some(&self.shared.readers), hash, key, w);
+        if let Ok(true) = done {
             return Ok(true);
         }
+        Self::shared_not_written(done)
+    }
+
+    /// A handle's write the table did not take: full for a block refused
+    /// answers the refusal, not a commit and a write again
+    /// (`MemTable::full_answer`); full under this thread's own hold answers
+    /// the hold's refusal (`not_written`); full else is `false`. Out of
+    /// line, so the write that lands tests one answer.
+    #[cold]
+    #[inline(never)]
+    fn shared_not_written(done: Result<bool>) -> Result<bool> {
+        done?;
         not_written()
     }
 
@@ -31097,6 +31530,24 @@ impl Reader {
     /// The upkeep out of the cell, for the upkeep thread; see `Lend`.
     fn lend_fs(&mut self) -> Option<FormsState> {
         self.fs.0.get_mut().take()
+    }
+
+    /// The writer's own: with `bound`, its reads of the live table bound to
+    /// the table's last commit -- the log's length, the entry count and
+    /// the watermark a handle's read takes (`MemTable::committed_at`) -- so
+    /// that it reads none of a batch the store could not drop
+    /// (`Db::drop_staged`); without, unbound again, all it has staged
+    /// read. The words every read of the live table compares already.
+    fn bind_to_commit(&self, bound: bool) {
+        debug_assert!(self.slot.is_none(), "the writer's own handle");
+        let (log, len, wm) = if bound {
+            self.mem().committed_at()
+        } else {
+            (usize::MAX, usize::MAX, SEE_ALL)
+        };
+        self.log_bound.set(log);
+        self.len_bound.set(len);
+        self.wm.set(wm);
     }
 
     /// The live memtable's write log as far as this handle's upkeep may
@@ -31332,6 +31783,11 @@ struct SnapArena {
     tail: AtomicUsize,
     /// Whether the blocks are mapped from the kernel (`blocks::alloc`).
     mapped: bool,
+    /// The blocks taken from the allocator for a mapping refused, one bit
+    /// a block, so each is freed as it was made (`make`).
+    heaped: AtomicU32,
+    /// The store's pool, for a test's refusal (`blocks::Refusal`).
+    pool: Option<std::sync::Arc<blocks::BlockPool>>,
 }
 
 const SNAP_BLOCKS: usize = 32;
@@ -31340,14 +31796,18 @@ const SNAP_BASE_SHIFT: u32 = 12;
 
 impl Default for SnapArena {
     fn default() -> SnapArena {
-        SnapArena::with_capacity(0, false)
+        SnapArena::with_capacity(0, false, None)
     }
 }
 
 impl SnapArena {
     /// An arena whose first block holds `bytes`, so a build of that many
     /// allocates once.
-    fn with_capacity(bytes: usize, mapped: bool) -> SnapArena {
+    fn with_capacity(
+        bytes: usize,
+        mapped: bool,
+        pool: Option<std::sync::Arc<blocks::BlockPool>>,
+    ) -> SnapArena {
         let base_shift = bytes
             .next_power_of_two()
             .trailing_zeros()
@@ -31357,6 +31817,8 @@ impl SnapArena {
             blocks: std::array::from_fn(|_| AtomicPtr::new(std::ptr::null_mut())),
             tail: AtomicUsize::new(0),
             mapped,
+            heaped: AtomicU32::new(0),
+            pool,
         }
     }
 
@@ -31387,10 +31849,12 @@ impl SnapArena {
     /// `n` contiguous bytes, at the offset returned. Any thread. No bytes
     /// take no block, as `reserve_bytes` answers them: the offset is the
     /// tail, which the next reservation shares, and a read or a write of
-    /// no bytes there touches no block.
-    fn reserve(&self, n: usize) -> u32 {
+    /// no bytes there touches no block. A block neither the kernel nor the
+    /// allocator will give is the error (`make`): the build that asked
+    /// answers it, and no snapshot is made of it.
+    fn reserve(&self, n: usize) -> std::io::Result<u32> {
         if n == 0 {
-            return self.tail.load(AtomicOrdering::Relaxed) as u32;
+            return Ok(self.tail.load(AtomicOrdering::Relaxed) as u32);
         }
         loop {
             let off = self.tail.fetch_add(n, AtomicOrdering::Relaxed);
@@ -31410,7 +31874,7 @@ impl SnapArena {
                 // Not zeroed: a byte is read only past a write that
                 // covered it. Freed by `Drop`, or below when another
                 // thread's won.
-                let p = blocks::alloc(cap, false, self.mapped);
+                let p = self.make(b, cap)?;
                 if self.blocks[b]
                     .compare_exchange(
                         std::ptr::null_mut(),
@@ -31422,11 +31886,44 @@ impl SnapArena {
                 {
                     // SAFETY: allocated just above with this length, and
                     // published nowhere.
-                    unsafe { blocks::free(p, cap, self.mapped) };
+                    unsafe { self.unmake(b, p, cap) };
                 }
             }
-            return off as u32;
+            return Ok(off as u32);
         }
+    }
+
+    /// Block `b`'s `cap` bytes: mapped where the arena maps, and where the
+    /// kernel refuses the mapping, the allocator's, marked so (`heaped`):
+    /// a snapshot is the scans' copy of the unsealed keys, and a refusal
+    /// costs it a block of the heap's, never the scan. A null of the
+    /// allocator's too is the error, the block left unmade.
+    #[cold]
+    #[inline(never)]
+    fn make(&self, b: usize, cap: usize) -> std::io::Result<*mut u8> {
+        let ask = |way| {
+            self.pool
+                .as_ref()
+                .map_or(Ok(()), |p| p.refusal.ask(blocks::FOR_SNAP, way))
+        };
+        if self.mapped {
+            if let Ok(p) = ask(blocks::BY_MAP).and_then(|()| blocks::alloc(cap, false, true)) {
+                return Ok(p);
+            }
+            self.heaped.fetch_or(1 << b, AtomicOrdering::Relaxed);
+        }
+        ask(blocks::BY_HEAP)?;
+        blocks::alloc(cap, false, false)
+    }
+
+    /// Block `b` at `p`, `cap` bytes, given back as `make` made it.
+    ///
+    /// # Safety
+    /// `p` came from `make(b, cap)`, and nothing reads it after.
+    unsafe fn unmake(&self, b: usize, p: *mut u8, cap: usize) {
+        let mapped = self.mapped && self.heaped.load(AtomicOrdering::Relaxed) & (1 << b) == 0;
+        // SAFETY: the caller's.
+        unsafe { blocks::free(p, cap, mapped) };
     }
 
     /// The block `len` bytes at `off` lie in, and the offset within it.
@@ -31482,25 +31979,25 @@ impl SnapArena {
         unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), p.add(w), bytes.len()) };
     }
 
-    fn append(&self, bytes: &[u8]) -> u32 {
-        let off = self.reserve(bytes.len());
+    fn append(&self, bytes: &[u8]) -> std::io::Result<u32> {
+        let off = self.reserve(bytes.len())?;
         self.write(off, bytes);
-        off
+        Ok(off)
     }
     /// `n` contiguous bytes reserved at once: the offset of the first,
     /// and the range to write them into. For a build that appends many
     /// keys at a time, one atomic where `append` takes one a key.
     #[allow(clippy::mut_from_ref)]
-    fn reserve_bytes(&self, n: usize) -> (u32, &mut [u8]) {
+    fn reserve_bytes(&self, n: usize) -> std::io::Result<(u32, &mut [u8])> {
         if n == 0 {
-            return (self.tail.load(AtomicOrdering::Relaxed) as u32, &mut []);
+            return Ok((self.tail.load(AtomicOrdering::Relaxed) as u32, &mut []));
         }
-        let off = self.reserve(n);
+        let off = self.reserve(n)?;
         let (p, w) = self.block(off as usize, n);
         // SAFETY: as in `write`: inside the block, a range this thread
         // reserved and no reader can reach until an entry naming it is
         // published; the caller writes it before publishing any.
-        (off, unsafe { std::slice::from_raw_parts_mut(p.add(w), n) })
+        Ok((off, unsafe { std::slice::from_raw_parts_mut(p.add(w), n) }))
     }
 
     /// Published bytes at `off`; none touch no block.
@@ -31525,7 +32022,12 @@ impl SnapArena {
     /// as a count and then each chunk's memtable offset, its length and,
     /// for a value, its bytes, in one contiguous reservation. Returns
     /// where the run starts.
-    fn copy_run(&self, mem: &MemTable, e: Entry<'_>, scratch: &mut Vec<(u64, u32)>) -> u32 {
+    fn copy_run(
+        &self,
+        mem: &MemTable,
+        e: Entry<'_>,
+        scratch: &mut Vec<(u64, u32)>,
+    ) -> std::io::Result<u32> {
         scratch.clear();
         let mut at = MemTable::head(e);
         let mut bytes = 0usize;
@@ -31539,7 +32041,7 @@ impl SnapArena {
         // run once and parses plain bytes: a copy that read every word
         // through the block lookup and its bounds checks, twice a key,
         // cost 11 µs a block against 8 from the chains.
-        let off = self.reserve(8 + bytes);
+        let off = self.reserve(8 + bytes)?;
         self.write(off, &(scratch.len() as u32).to_le_bytes());
         self.write(off + 4, &(bytes as u32).to_le_bytes());
         let mut p = off + 8;
@@ -31552,7 +32054,7 @@ impl SnapArena {
                 p += len;
             }
         }
-        off
+        Ok(off)
     }
 
     /// The key of `e` and then its whole chain, laid out as `copy_run`
@@ -31610,7 +32112,7 @@ impl Drop for SnapArena {
             let p = slot.load(AtomicOrdering::Relaxed);
             if !p.is_null() {
                 // SAFETY: allocated by `reserve` with this length.
-                unsafe { blocks::free(p, self.cap(b), self.mapped) };
+                unsafe { self.unmake(b, p, self.cap(b)) };
             }
         }
     }
@@ -31814,8 +32316,9 @@ impl Snapshot {
         if bytes > u32::MAX as usize {
             return None;
         }
-        let arena = SnapArena::with_capacity(bytes, true);
-        let (base, buf) = arena.reserve_bytes(bytes);
+        let arena = SnapArena::with_capacity(bytes, true, mem.block_pool());
+        // A block refused: no copy, and the seal writes from the chains.
+        let (base, buf) = arena.reserve_bytes(bytes).ok()?;
         let mut p = 0usize;
         let mut ents: Vec<SnapKey> = Vec::with_capacity(n);
         let mut scratch: Vec<(u64, u32)> = Vec::new();
@@ -31972,13 +32475,27 @@ impl Snapshot {
     /// as a sorted run: their keys copied into the arena, the batch
     /// sorted, merged into `fresh`, and `fresh` folded into `side` once
     /// it holds more than `SNAP_FRESH`.
-    fn file(&mut self, mem: &MemTable, slots: &[u32]) {
+    /// The keys copied in one reservation, as the lean builds copy a
+    /// table's: a block the arena cannot be given is the error, with
+    /// nothing filed.
+    fn file(&mut self, mem: &MemTable, slots: &[u32]) -> std::io::Result<()> {
         let mut batch: Vec<SnapKey> = Vec::with_capacity(slots.len());
+        let total: usize = slots
+            .iter()
+            .map(|&slot| mem.entry(slot as usize).key_len() as usize)
+            .sum();
+        let arena = self.arena.clone();
+        let (mut at, mut room) = arena.reserve_bytes(total)?;
         for &slot in slots {
             let e = mem.entry(slot as usize);
             let key = mem.key_of(e);
+            let (head, rest) = std::mem::take(&mut room).split_at_mut(key.len());
+            head.copy_from_slice(key);
+            room = rest;
+            let off = at;
+            at += key.len() as u32;
             batch.push(SnapKey {
-                off: self.arena.append(key),
+                off,
                 len: key.len() as u32,
                 mem: slot,
                 frozen: u32::MAX,
@@ -31996,6 +32513,7 @@ impl Snapshot {
             );
             self.side = self.merged(side, fresh);
         }
+        Ok(())
     }
     /// This snapshot with the live slots from where it stops up to `to`
     /// folded in: their keys and runs appended to the shared arena, that
@@ -32010,7 +32528,9 @@ impl Snapshot {
     /// over one burst of writes. Only for a run with nothing filed into
     /// it: a handle's side runs are that handle's own and are not what
     /// gets published.
-    fn extend(&self, mem: &MemTable, to: usize, runs: bool) -> Snapshot {
+    ///
+    /// A block the arena cannot be given is the error, and no snapshot.
+    fn extend(&self, mem: &MemTable, to: usize, runs: bool) -> std::io::Result<Snapshot> {
         debug_assert!(
             self.ents.iter().all(|e| e.frozen == u32::MAX),
             "an extension is of live runs; a frozen table's own is a base"
@@ -32036,7 +32556,7 @@ impl Snapshot {
         let mut recs: Vec<(u64, u64, u32)> = Vec::with_capacity(to - from);
         if lean {
             let total: usize = (from..to).map(|i| mem.entry(i).key_len() as usize).sum();
-            let (mut at, mut room) = arena.reserve_bytes(total);
+            let (mut at, mut room) = arena.reserve_bytes(total)?;
             for i in from..to {
                 let key = mem.key_of(mem.entry(i));
                 let (a, b) = key_prefix(key);
@@ -32055,12 +32575,12 @@ impl Snapshot {
                 let (a, b) = key_prefix(key);
                 recs.push((a, b, batch.len() as u32));
                 let lrun = if runs {
-                    arena.copy_run(mem, e, &mut rscratch)
+                    arena.copy_run(mem, e, &mut rscratch)?
                 } else {
                     NO_RUN
                 };
                 batch.push(SnapKey {
-                    off: arena.append(key),
+                    off: arena.append(key)?,
                     len: key.len() as u32,
                     mem: i as u32,
                     frozen: u32::MAX,
@@ -32185,11 +32705,11 @@ impl Snapshot {
                     .get(at)
                     .is_some_and(|a| a.mem == id && a.lrun != NO_RUN)
                 {
-                    out.ents[at].lrun = arena.copy_run(mem, e, &mut rscratch);
+                    out.ents[at].lrun = arena.copy_run(mem, e, &mut rscratch)?;
                 }
             }
         }
-        out
+        Ok(out)
     }
 
     fn merged(&self, a: Vec<SnapKey>, b: Vec<SnapKey>) -> Vec<SnapKey> {
@@ -36439,22 +36959,22 @@ impl Reader {
     /// `live_len` entries: the count is the caller's, taken once, since
     /// the writer may be appending while this builds, and what the
     /// snapshot covers is what the log replay must not file again.
-    fn build_snapshot(&self, live_len: usize) -> Snapshot {
+    fn build_snapshot(&self, live_len: usize) -> std::io::Result<Snapshot> {
         self.shared
             .snap_builds
             .fetch_add(1, AtomicOrdering::Relaxed);
         // The log's length before any chain is read: see `extend`.
         let log_at = self.log_end();
-        let live = self.build_over(Some((self.mem(), live_len)), None, log_at);
+        let live = self.build_over(Some((self.mem(), live_len)), None, log_at)?;
         if self.frozen().is_empty() {
-            return live;
+            return Ok(live);
         }
         let bases = self
             .frozen()
             .iter()
             .map(|fr| self.frozen_snapshot(fr))
-            .collect();
-        live.with_bases(bases)
+            .collect::<std::io::Result<_>>()?;
+        Ok(live.with_bases(bases))
     }
 
     /// The build itself, over the first `live_len` entries of a live
@@ -36465,7 +36985,7 @@ impl Reader {
         live: Option<(&MemTable, usize)>,
         frozen: Option<&MemTable>,
         log_at: usize,
-    ) -> Snapshot {
+    ) -> std::io::Result<Snapshot> {
         let live_len = live.map_or(0, |(_, n)| n);
         let n = live_len + frozen.map_or(0, |f| f.len());
         // The arena's first block sized to what the build appends: the
@@ -36474,7 +36994,11 @@ impl Reader {
         let mut snap = Snapshot {
             live_len,
             log_at,
-            arena: std::sync::Arc::new(SnapArena::with_capacity(bytes, true)),
+            arena: std::sync::Arc::new(SnapArena::with_capacity(
+                bytes,
+                true,
+                live.map(|(m, _)| m).or(frozen).and_then(|m| m.block_pool()),
+            )),
             runs: false,
             bases: Vec::new(),
             ents: Vec::with_capacity(n),
@@ -36505,9 +37029,18 @@ impl Reader {
         let mut offs: Vec<u32> = Vec::with_capacity(n + 1);
         let mut recs: Vec<(u64, u64, u32)> = Vec::with_capacity(n);
         let mut ends: Vec<(usize, u32)> = Vec::with_capacity(2);
+        // Both tables' reservations made ahead of the copy, so a block the
+        // arena is refused is answered before any key is copied and the
+        // copy's loop asks nothing of it.
+        let mut rooms: [Option<(u32, &mut [u8])>; 2] = [None, None];
+        for (t, &(m, _)) in tables.iter().enumerate() {
+            if m.is_some() {
+                rooms[t] = Some(snap.arena.reserve_bytes(bytes[t])?);
+            }
+        }
         for (t, &(m, upto)) in tables.iter().enumerate() {
             let Some(m) = m else { continue };
-            let (mut at, mut room) = snap.arena.reserve_bytes(bytes[t]);
+            let (mut at, mut room) = rooms[t].take().expect("reserved above");
             for i in 0..upto {
                 let e = m.entry(i);
                 let k = m.key_at(e.key_off, e.key_len());
@@ -36579,7 +37112,7 @@ impl Reader {
             snap.push_folded(e, same);
             last = Some((r.0, r.1, e.len));
         }
-        snap
+        Ok(snap)
     }
 
     /// The keys from `from` on, in key order, at most `limit` of them, each
@@ -36903,7 +37436,11 @@ impl Reader {
         self.refresh_snapshot(gen, use_cache, moved);
         self.scan_tick(3, t);
         let cache = self.fs().scan_keys.borrow();
-        let unsealed: &Snapshot = &cache.as_ref().expect("scan snapshot").1;
+        // Empty only where the build was refused a block: its answer.
+        let Some((_, unsealed)) = cache.as_ref() else {
+            return Err(self.snapshot_refused());
+        };
+        let unsealed: &Snapshot = unsealed;
         // The block path finds the unsealed keys a block needs when it
         // builds the block, from the block's own bounds, and never from
         // this cursor. Seeking it anyway was a binary search over every
@@ -38149,44 +38686,49 @@ impl Reader {
     /// `have` when it is a run of the same state that stops short of
     /// `to`, and sorted from nothing when it is not. Whatever comes back
     /// is offered to the state.
+    ///
+    /// A block the arena cannot be given is the error, with nothing
+    /// published.
     fn snapshot_to(
         &self,
         to: usize,
         have: Option<std::sync::Arc<Snapshot>>,
-    ) -> std::sync::Arc<Snapshot> {
+    ) -> std::io::Result<std::sync::Arc<Snapshot>> {
         // With no run of this state to carry, the frozen table's own
         // snapshot is one -- of the frozen table and none of the live --
         // and carrying it forward merges the live keys alone, where a
         // build sorts the frozen table again with them.
         let carry = have
             .filter(|s| s.live_len <= to && s.side.is_empty() && s.fresh.is_empty())
-            .or_else(|| self.frozen_base());
+            .map(Ok)
+            .or_else(|| self.frozen_base().transpose())
+            .transpose()?;
         let snap = match carry {
-            Some(s) if s.live_len == to => return s,
+            Some(s) if s.live_len == to => return Ok(s),
             Some(s) => {
                 self.shared
                     .snap_extends
                     .fetch_add(1, AtomicOrdering::Relaxed);
-                std::sync::Arc::new(s.extend(self.mem(), to, false))
+                std::sync::Arc::new(s.extend(self.mem(), to, false)?)
             }
-            None => std::sync::Arc::new(self.build_snapshot(to)),
+            None => std::sync::Arc::new(self.build_snapshot(to)?),
         };
         self.publish_snapshot(&snap);
-        snap
+        Ok(snap)
     }
 
     /// The frozen table's own snapshot (`FrozenSnaps`): the one whoever
     /// sorted the table first set on it, and otherwise sorted here, alone,
     /// by the build a scan would make, and set for whoever comes next.
-    fn frozen_snapshot(&self, fr: &MemTable) -> std::sync::Arc<Snapshot> {
+    fn frozen_snapshot(&self, fr: &MemTable) -> std::io::Result<std::sync::Arc<Snapshot>> {
         if !self.opts.share_snapshot {
             // Each its own, sorted from nothing: what those arms price.
-            return std::sync::Arc::new(self.build_over(None, Some(fr), 0));
+            return Ok(std::sync::Arc::new(self.build_over(None, Some(fr), 0)?));
         }
         if let Some(s) = fr.snaps.best() {
-            return s;
+            return Ok(s);
         }
-        let s = std::sync::Arc::new(self.build_over(None, Some(fr), 0));
+        let s = std::sync::Arc::new(self.build_over(None, Some(fr), 0)?);
         self.shared
             .frozen_sorts
             .fetch_add(1, AtomicOrdering::Relaxed);
@@ -38195,28 +38737,28 @@ impl Reader {
         } else {
             &fr.snaps.sorted
         };
-        if cell.set(s.clone()) {
+        Ok(if cell.set(s.clone()) {
             s
         } else {
             cell.get().expect("set by whoever won")
-        }
+        })
     }
 
     /// A snapshot of no live entry over the frozen tables' own, the
     /// start an extension carries forward with the live keys, where
     /// snapshots are shared: unshared, each handle builds its own from
     /// nothing, which is that arm's meaning.
-    fn frozen_base(&self) -> Option<std::sync::Arc<Snapshot>> {
+    fn frozen_base(&self) -> std::io::Result<Option<std::sync::Arc<Snapshot>>> {
         if !self.opts.share_snapshot || self.frozen().is_empty() {
-            return None;
+            return Ok(None);
         }
         let bases: Vec<std::sync::Arc<Snapshot>> = self
             .frozen()
             .iter()
             .map(|fr| self.frozen_snapshot(fr))
-            .collect();
+            .collect::<std::io::Result<_>>()?;
         let runs = bases.iter().all(|b| b.runs);
-        Some(std::sync::Arc::new(Snapshot::over_bases(bases, runs)))
+        Ok(Some(std::sync::Arc::new(Snapshot::over_bases(bases, runs))))
     }
 
     /// `s` over the frozen tables' copies with every chain, where a base
@@ -38825,6 +39367,9 @@ impl Reader {
         if moved && self.settle_pending().is_err() {
             return;
         }
+        // A snapshot the arena cannot be given a block for is none
+        // published (`refresh_snapshot_to`): the handle's next read that
+        // takes the cache answers the refusal.
         if self.segs().first().is_some_and(|s| s.level > 0) {
             self.refresh_snapshot_to(st.gen, true, moved, true);
         }
@@ -39128,6 +39673,19 @@ impl Reader {
         self.refresh_snapshot_to(gen, use_cache, moved, false)
     }
 
+    /// The error a snapshot's build was refused with, taken where a read
+    /// found the cache it left empty (`refresh_snapshot_to`).
+    #[cold]
+    #[inline(never)]
+    fn snapshot_refused(&self) -> std::io::Error {
+        self.fs().snap_refused.take().unwrap_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::OutOfMemory,
+                "scan snapshot: a block refused",
+            )
+        })
+    }
+
     /// Whether the state's published snapshot carries the frozen table's
     /// runs while this handle's own over the
     /// same state, `mine` with the generation it was made at, does not:
@@ -39167,7 +39725,34 @@ impl Reader {
     /// and every handle claimed after the mixes built its own from
     /// nothing: 70 µs of a first scan of 120, in a pass of a hundred
     /// scans that take two each.
+    ///
+    /// A block the snapshot's arena cannot be given leaves the cache empty
+    /// and the refusal kept, for the read that finds it empty to answer
+    /// (`snapshot_refused`): a snapshot it had might not be current, and
+    /// the read takes the cache in a test it makes already.
     fn refresh_snapshot_to(&self, gen: u64, use_cache: bool, moved: bool, current: bool) {
+        if let Err(e) = self.refresh_snapshot_try(gen, use_cache, moved, current) {
+            self.refuse_snapshot(e);
+        }
+    }
+
+    /// The cache emptied and `e` kept for the read that finds it so.
+    #[cold]
+    #[inline(never)]
+    fn refuse_snapshot(&self, e: std::io::Error) {
+        *self.fs().scan_keys.borrow_mut() = None;
+        self.fs().snap_refused.set(Some(e));
+    }
+
+    /// `refresh_snapshot_to`'s work, a refusal its error.
+    #[inline(always)]
+    fn refresh_snapshot_try(
+        &self,
+        gen: u64,
+        use_cache: bool,
+        moved: bool,
+        current: bool,
+    ) -> std::io::Result<()> {
         // Nothing moved, but the seal has published the frozen table's
         // snapshot with its runs since this handle built or carried one
         // without them: switch, or every scan for the rest of the seal
@@ -39176,7 +39761,7 @@ impl Reader {
             && !current
             && self.seal_snapshot_ahead(gen, self.fs().scan_keys.borrow().as_ref());
         if !moved && !current && !switch {
-            return;
+            return Ok(());
         }
         let mut cache = self.fs().scan_keys.borrow_mut();
         if current {
@@ -39184,7 +39769,7 @@ impl Reader {
                 .as_ref()
                 .is_none_or(|(g, s)| *g != gen || s.live_len < self.mem_len());
             if !short {
-                return;
+                return Ok(());
             }
         }
         // What a snapshot may lack before it is worth building again:
@@ -39226,7 +39811,7 @@ impl Reader {
                 // its own keys into it is the handle's business alone:
                 // the copy is taken here and not by every reader.
                 let snap = std::sync::Arc::make_mut(snap);
-                snap.file(self.mem(), &added[snap.filed..]);
+                snap.file(self.mem(), &added[snap.filed..])?;
                 snap.filed = added.len();
             }
         }
@@ -39270,7 +39855,7 @@ impl Reader {
                         (Some(a), _) => Some(a),
                         (None, b) => b,
                     };
-                    self.snapshot_to(live_len, base)
+                    self.snapshot_to(live_len, base)?
                 }
             };
             // The keys the snapshot has are not added keys; an adopted
@@ -39325,6 +39910,7 @@ impl Reader {
                 }
             }
         }
+        Ok(())
     }
 
     /// EXPERIMENT: the writer's commit keeps the canonical forms current.
@@ -39609,7 +40195,10 @@ impl Reader {
         self.refresh_snapshot(gen, true, moved);
         {
             let cache = self.fs().scan_keys.borrow();
-            let unsealed: &Snapshot = &cache.as_ref().expect("scan snapshot").1;
+            let Some((_, unsealed)) = cache.as_ref() else {
+                return Err(self.snapshot_refused());
+            };
+            let unsealed: &Snapshot = unsealed;
             self.install_ahead(unsealed)?;
             // The first batch after a scan filed in the commit leaves the
             // blocks it filed into with no form to the first walk that
@@ -45476,7 +46065,7 @@ impl Db {
             scans: AtomicU64::new(0),
             forms_bytes: AtomicUsize::new(0),
             segs,
-            mem: std::sync::Arc::new(opts.live_table(&block_pool, opts.seal_bytes)),
+            mem: std::sync::Arc::new(opts.live_table(&block_pool, opts.seal_bytes)?),
             frozen: Vec::new(),
             gen: 1,
             lives: 0,
@@ -46607,7 +47196,7 @@ impl Db {
         // table shared (`Options::shared_writers`) has it sealed once the
         // store is made, before any handle can write, and an empty one is
         // the shared table from the start (below).
-        let mem = opts.table_of(false, &block_pool, opts.seal_bytes);
+        let mem = opts.table_of(false, &block_pool, opts.seal_bytes)?;
         // Replay's own table, for the index resizes a replayed delete
         // frees through; nothing reads beside it.
         let readers = Readers::new(false);
@@ -46648,6 +47237,9 @@ impl Db {
         // finding it afterwards took (`max_key_of`), an eighth of the
         // instructions of a replay of three hundred thousand records.
         let mut replay_max: Vec<u8> = Vec::new();
+        // A block the replay's table cannot be given: the open's error,
+        // once the file's walk returns, with nothing applied past it.
+        let mut refused: Option<std::io::Error> = None;
         for (i, &id) in wal_ids.iter().enumerate() {
             let (next, valid, ended) = Wal::replay(
                 &Db::wal_path(dir, id),
@@ -46676,6 +47268,17 @@ impl Db {
                         replay_max.clear();
                         replay_max.extend_from_slice(k);
                     }
+                    let chunks = if kind == WAL_DEL {
+                        MemTable::DELETE_BYTES
+                    } else {
+                        MemTable::append_bytes(v)
+                    };
+                    // The first refusal kept: the open answers it once the
+                    // file's walk returns, and the table is dropped with it.
+                    if let Err(e) = mem.room(wkey.writing(), k.len(), chunks, &readers) {
+                        refused.get_or_insert(e);
+                        return;
+                    }
                     if kind == WAL_DEL {
                         mem.delete(wkey.writing(), mem.hash(k), k, &readers);
                         mem_bytes += k.len() + 16;
@@ -46686,6 +47289,9 @@ impl Db {
                 },
                 &mut run_held,
             )?;
+            if let Some(e) = refused.take() {
+                return Err(e);
+            }
             // A file the log ended at answers no frame of its own applied
             // (`replay_frames`), and the sequence the fill reached.
             applied.push(next != from && !ended);
@@ -46736,7 +47342,7 @@ impl Db {
         mem.commit(wkey.writing());
         let seal_replayed = opts.shared_writers && !mem.is_empty();
         let mem = if opts.shared_writers && mem.is_empty() {
-            opts.live_table(&block_pool, opts.seal_bytes)
+            opts.live_table(&block_pool, opts.seal_bytes)?
         } else {
             mem
         };
@@ -47430,10 +48036,15 @@ impl Db {
                     self.set_mem_with(std::sync::Arc::new(table), true);
                     self.carry_switch(&old);
                 }
+                // The run's file is the table's log: its room is made
+                // before anything of the record is laid (`append_ordered`),
+                // and a block refused refuses the batch.
+                let mem = self.r.mem();
+                if let Err(e) = mem.append_ordered(self.wkey.writing(), key, value) {
+                    return self.refuse_write(e);
+                }
                 self.max_key.clear();
                 self.max_key.extend_from_slice(key);
-                let mem = self.r.mem();
-                mem.append_ordered(self.wkey.writing(), key, value);
                 self.mem_bytes += key.len() + value.len();
                 return;
             }
@@ -47442,6 +48053,16 @@ impl Db {
             }
         }
         let hash = self.mem().prefetch(key);
+        // Room before the log's append: a block refused refuses the batch
+        // with nothing of this write taken (`MemTable::room`).
+        if let Err(e) = self.r.mem().room(
+            self.wkey.writing(),
+            key.len(),
+            MemTable::append_bytes(value),
+            &self.r.shared.readers,
+        ) {
+            return self.refuse_write(e);
+        }
         if key > self.max_key.as_slice() {
             self.max_key.clear();
             self.max_key.extend_from_slice(key);
@@ -48289,6 +48910,16 @@ impl Db {
     /// beside a queue that still lands -- waits for the next `commit`, and
     /// the wait for room goes on.
     fn leave_direct(&mut self) -> bool {
+        // The hashed table the batch moves to, made before anything of the
+        // run is taken: a block refused refuses the write that ended the
+        // run, the run open and its batch staged as they stand.
+        let fresh = match self.fresh_table() {
+            Ok(t) => std::sync::Arc::new(t),
+            Err(e) => {
+                self.refuse_write(e);
+                return false;
+            }
+        };
         if self.direct.is_some() {
             while let Err(e) = self.land_seal() {
                 // Without room and with the queue going on, a seal in
@@ -48324,10 +48955,22 @@ impl Db {
         // -- the next log file not marked as following a run left loose
         // (`close_run`) -- is the store's lost durability, which every
         // commit, sync and flush answers from here (`Db::lost`).
-        if let Err(e) = self.close_direct_with_room() {
+        if let Err(e) = self.close_direct_under(fresh) {
             let _ = self.keep_lost(e);
         }
         for (k, v) in tail {
+            // Room before the log's append, as every write's: a block
+            // refused refuses the batch, which the commit drops whole.
+            let mem = self.r.mem();
+            if let Err(e) = mem.room(
+                self.wkey.writing(),
+                k.len(),
+                MemTable::append_bytes(&v),
+                &self.r.shared.readers,
+            ) {
+                self.refuse_write(e);
+                return false;
+            }
             self.wal.append(&k, &v);
             let mem = self.r.mem();
             mem.append(
@@ -48419,11 +49062,20 @@ impl Db {
         if self.mem().ordered && !self.leave_direct() {
             return;
         }
+        let hash = self.mem().prefetch(key);
+        // Room before the log's append, as `append_pinned` makes it.
+        if let Err(e) = self.r.mem().room(
+            self.wkey.writing(),
+            key.len(),
+            MemTable::put_bytes(value),
+            &self.r.shared.readers,
+        ) {
+            return self.refuse_write(e);
+        }
         if key > self.max_key.as_slice() {
             self.max_key.clear();
             self.max_key.extend_from_slice(key);
         }
-        let hash = self.mem().prefetch(key);
         self.wal.delete(key);
         self.wal.append(key, value);
         // A put overwrites only while no handle the caller made is live
@@ -48479,11 +49131,20 @@ impl Db {
         // log's frames as newer than the piece it rebuilds from the run's
         // file, and a run of a key deleted above the greatest came back
         // masked by the delete it followed.
+        let hash = self.mem().prefetch(key);
+        // Room before the log's append, as `append_pinned` makes it.
+        if let Err(e) = self.r.mem().room(
+            self.wkey.writing(),
+            key.len(),
+            MemTable::DELETE_BYTES,
+            &self.r.shared.readers,
+        ) {
+            return self.refuse_write(e);
+        }
         if key > self.max_key.as_slice() && !self.unraised_deletes {
             self.max_key.clear();
             self.max_key.extend_from_slice(key);
         }
-        let hash = self.mem().prefetch(key);
         self.wal.delete(key);
         self.r
             .mem()
@@ -48633,7 +49294,9 @@ impl Db {
                 // operation's pin, as a handle reads it, so that a write
                 // that reads it open is one the close waits out.
                 !mem.closed.load(AtomicOrdering::SeqCst)
-                    && mem.write_shared(&mut l, Some(&self.shared.readers), mem.hash(key), key, w)
+                    && mem
+                        .write_shared(&mut l, Some(&self.shared.readers), mem.hash(key), key, w)
+                        .unwrap_or(false)
             };
             if done {
                 self.shared_local = l;
@@ -48641,8 +49304,10 @@ impl Db {
             }
             // Refused under this thread's own hold: answered by the next
             // commit, as a write past its limit is, and not asked again of
-            // a fresh table, which the hold would refuse for good.
-            if let Some(e) = stripe_refusal() {
+            // a fresh table, which the hold would refuse for good. Full for
+            // a block refused: the batch's refusal, not a seal and a write
+            // again into a table that would meet it too.
+            if let Some(e) = stripe_refusal().or_else(|| self.mem().shared_refusal()) {
                 self.shared_local = l;
                 return self.refuse_write(e);
             }
@@ -49199,9 +49864,26 @@ impl Db {
     ///
     /// `Err` where the batch cannot be dropped, with the failure kept
     /// (`Db::lost`): see `rollback`.
+    ///
+    /// Where the table still holds staged writes after it -- the batch
+    /// could not be dropped and the failure is kept, or a store that kept
+    /// one leaves a run as it stands -- the writer's own reads are bound
+    /// to the table's last commit, as a handle's are (`Reader::bind_to_commit`):
+    /// what the log and a reopen hold, and every handle reads, is what the
+    /// writer reads. Bound through the three words every read of the live
+    /// table already compares, so no read asks anything more.
     #[cold]
     #[inline(never)]
     fn drop_staged(&mut self) -> Result<()> {
+        let r = self.drop_staged_now();
+        let mem = self.mem();
+        let left = mem.shared.is_none() && mem.log_len() > mem.committed_log();
+        self.r.bind_to_commit(left);
+        r
+    }
+
+    /// `drop_staged`'s work, before the writer's reads are bound.
+    fn drop_staged_now(&mut self) -> Result<()> {
         self.wal.unstage();
         if self.mem_handed.is_some() {
             return Ok(());
@@ -49223,8 +49905,18 @@ impl Db {
                  reopened",
             )));
         }
-        let fresh = MemTable::new(self.opts.block_shape(&self.shared.block_pool));
-        let bytes = mem.copy_committed(self.wkey.writing(), &fresh, &self.r.shared.readers);
+        // The fresh table and its copy need blocks: one the kernel or the
+        // allocator will not give leaves the batch where it is, and is
+        // kept as any batch that cannot be dropped is (`rollback`).
+        let fresh =
+            MemTable::new(self.opts.block_shape(&self.shared.block_pool)).and_then(|fresh| {
+                mem.copy_committed(self.wkey.writing(), &fresh, &self.r.shared.readers)
+                    .map(|bytes| (fresh, bytes))
+            });
+        let (fresh, bytes) = match fresh {
+            Ok(f) => f,
+            Err(e) => return Err(self.keep_lost(e)),
+        };
         // The writer's own tables and snapshot name the table that goes,
         // and its scans may have filed the staged writes into them.
         *self.fs().scan_keys.borrow_mut() = None;
@@ -49784,16 +50476,26 @@ impl Db {
 
     /// `close_direct` once the frozen list has room for the run's table.
     fn close_direct_with_room(&mut self) -> Result<()> {
+        // The fresh live table made first, so a block refused leaves the
+        // run and its table as they stand.
+        let fresh = std::sync::Arc::new(self.fresh_table()?);
+        self.close_direct_under(fresh)
+    }
+
+    /// `close_direct_with_room` under `fresh`, the live table the writer
+    /// made for it. A run forming with nothing committed has no file and
+    /// nothing to close: its table is replaced by the fresh one; a closed
+    /// run's table is frozen under it.
+    fn close_direct_under(&mut self, fresh: std::sync::Arc<MemTable>) -> Result<()> {
         *self.fs().scan_keys.borrow_mut() = None;
         self.fs().snap_added.borrow_mut().clear();
         self.drop_blocks_for(4);
         self.mem_bytes = 0;
         let Some(d) = self.direct.take() else {
-            // A run forming with nothing committed: no file, nothing to close.
-            self.set_mem(std::sync::Arc::new(self.fresh_table()));
+            self.set_mem(fresh);
             return Ok(());
         };
-        let table = self.freeze();
+        let table = self.freeze_under(fresh);
         self.close_run(d, table)
     }
 
@@ -50247,11 +50949,18 @@ impl Db {
         // next table (`Db::write_shared_own`). Asked only of an empty one,
         // the one case it changes, so a seal of a store in the clear pays
         // nothing for it (`cost`).
-        if self.mem().is_empty() && !force && !self.mem().closed.load(AtomicOrdering::Acquire) {
+        // A shared table a refused block marked full is replaced too,
+        // empty as the refusal left it: its writes answer the refusal for
+        // as long as it stands (`SharedTable::refused`).
+        if self.mem().is_empty()
+            && !force
+            && !self.mem().closed.load(AtomicOrdering::Acquire)
+            && !self.mem().shared_full()
+        {
             return Ok(());
         }
         self.land_seal()?;
-        let frozen = self.freeze();
+        let frozen = self.freeze()?;
         self.mem_bytes = 0;
         if frozen.is_empty() {
             self.unfreeze(&frozen);
@@ -50393,7 +51102,7 @@ impl Db {
         self.share_flip.set(true);
         self.seal()?;
         if self.share_next && self.mem().shared.is_none() {
-            self.set_mem(std::sync::Arc::new(self.fresh_table()));
+            self.set_mem(std::sync::Arc::new(self.fresh_table()?));
         }
         if self.mem().shared.is_some() {
             self.shared.share_counts[0].fetch_add(1, AtomicOrdering::Relaxed);
@@ -50472,21 +51181,33 @@ impl Db {
     /// where the option says every table is (`Options::shared_writers`) or
     /// a handle asked and one still writes (`share_next`), and the one
     /// writer's otherwise.
-    fn fresh_table(&self) -> MemTable {
+    ///
+    /// A block the kernel or the allocator will not give is the error,
+    /// with nothing published; the flip to a populated table is put back
+    /// for the next.
+    fn fresh_table(&self) -> Result<MemTable> {
         let shared = self.opts.shared_writers || self.share_next;
         let t = self.opts.table_of(
             shared,
             &self.shared.block_pool,
             self.shared.shared_cap.load(AtomicOrdering::Relaxed),
-        );
+        )?;
         // The table the writer installs for its handles, made whole here,
         // before anyone else has it.
         if shared && self.share_flip.take() {
-            self.shared
-                .share_populated
-                .fetch_add(t.populate_shared() as u64, AtomicOrdering::Relaxed);
+            match t.populate_shared() {
+                Ok(n) => {
+                    self.shared
+                        .share_populated
+                        .fetch_add(n as u64, AtomicOrdering::Relaxed);
+                }
+                Err(e) => {
+                    self.share_flip.set(true);
+                    return Err(e);
+                }
+            }
         }
-        t
+        Ok(t)
     }
 
     /// Where the state a publish of `fresh` as the live table makes keeps
@@ -51355,7 +52076,7 @@ impl Db {
                 return Err(self.shared.wedged_err());
             }
             if room {
-                if self.freeze_table(&handed) {
+                if self.freeze_table(&handed)? {
                     SealCounts::add(&self.shared.seal_counts.tail_by_writer, 1);
                     break;
                 }
@@ -51664,11 +52385,20 @@ impl Db {
     /// made in between copied its forms before the writer's last ones
     /// reached it, so the freeze then carries nothing, and the writer's
     /// tables start afresh.
+    ///
+    /// The fresh table is made first: a block the kernel or the allocator
+    /// will not give is the error, with nothing frozen.
     #[inline(never)]
-    fn freeze(&mut self) -> std::sync::Arc<MemTable> {
+    fn freeze(&mut self) -> Result<std::sync::Arc<MemTable>> {
+        let fresh = std::sync::Arc::new(self.fresh_table()?);
+        Ok(self.freeze_under(fresh))
+    }
+
+    /// `freeze` under `fresh`, a table the writer made for it.
+    fn freeze_under(&mut self, fresh: std::sync::Arc<MemTable>) -> std::sync::Arc<MemTable> {
         self.rehold();
         let table = self.mem().clone();
-        let frozen = self.freeze_table(&table);
+        let frozen = self.freeze_table_under(&table, fresh);
         debug_assert!(
             frozen,
             "the live table is the writer's own to freeze, and `land_seal` left room"
@@ -51682,14 +52412,24 @@ impl Db {
     /// published, otherwise. Both hold
     /// for the writer's own freeze; a table handed to a seal
     /// (`take_fresh_mem`) may have been replaced by the landing since.
-    /// The forms go with it as `freeze` says.
-    fn freeze_table(&mut self, table: &std::sync::Arc<MemTable>) -> bool {
+    /// The forms go with it as `freeze` says. A fresh table refused a
+    /// block is the error, with nothing published.
+    fn freeze_table(&mut self, table: &std::sync::Arc<MemTable>) -> Result<bool> {
+        let fresh = std::sync::Arc::new(self.fresh_table()?);
+        Ok(self.freeze_table_under(table, fresh))
+    }
+
+    /// `freeze_table` under `fresh`, a table the writer made for it.
+    fn freeze_table_under(
+        &mut self,
+        table: &std::sync::Arc<MemTable>,
+        fresh: std::sync::Arc<MemTable>,
+    ) -> bool {
         if !self.opts.freeze_settles {
-            return self.freeze_swap(table);
+            return self.freeze_swap(table, fresh);
         }
         let settled = self.freeze_prepare();
         let settled_at = self.state() as *const State;
-        let fresh = std::sync::Arc::new(self.fresh_table());
         let from = self.kept_from(&fresh);
         let complete = self.fs().tables_complete.get();
         let carried = std::cell::Cell::new(false);
@@ -51739,8 +52479,11 @@ impl Db {
     /// (`Options::freeze_settles` off). The state goes uncarried -- its forms
     /// vouch for nothing until a publish into it says otherwise -- so a
     /// handle at it builds its own blocks until the upkeep has looked.
-    fn freeze_swap(&mut self, table: &std::sync::Arc<MemTable>) -> bool {
-        let fresh = std::sync::Arc::new(self.fresh_table());
+    fn freeze_swap(
+        &mut self,
+        table: &std::sync::Arc<MemTable>,
+        fresh: std::sync::Arc<MemTable>,
+    ) -> bool {
         let from = self.kept_from(&fresh);
         self.close_shared(table);
         let Some(old) = self.try_publish_writer_away(|cur| {
@@ -53801,6 +54544,28 @@ impl Db {
         // writer's watch on it (`vault::mark_failed`).
         vault::mark_failed(f);
         Err(std::io::Error::other("the records' sync failed (injected)"))
+    }
+
+    /// A test's: of this store's blocks at `site`, the next `after` made
+    /// and the `times` after them refused, as the kernel refuses a mapping
+    /// with memory free (`blocks::Refusal`); nothing refused from then on.
+    /// The store's own: no other store of the process meets it.
+    #[doc(hidden)]
+    pub fn refuse_blocks(&self, site: BlockSite, after: u64, times: u64) {
+        let (roles, ways) = site.masks();
+        if let Some(pool) = &self.shared.block_pool {
+            pool.refusal.arm(roles, ways, after, times);
+        }
+    }
+
+    /// A test's: the makings of this store's blocks refused so far
+    /// (`refuse_blocks`).
+    #[doc(hidden)]
+    pub fn blocks_refused(&self) -> usize {
+        self.shared
+            .block_pool
+            .as_ref()
+            .map_or(0, |p| p.refusal.refused())
     }
 
     /// A test's: the next seal's directory fsync at its readable landing
@@ -55924,7 +56689,8 @@ impl Reader {
         // what it ends with, which is the point of it -- this work is on
         // a core the reads are not using, and a handle that reads the
         // state after takes these keys instead of sorting them again.
-        let unsealed = self.snapshot_to(len, self.adopt_snapshot().filter(|s| s.live_len <= len));
+        let unsealed =
+            self.snapshot_to(len, self.adopt_snapshot().filter(|s| s.live_len <= len))?;
         let ctx = BuildCtx {
             copy_dense: true,
             ..self.build_ctx()
@@ -56131,7 +56897,9 @@ impl Reader {
             let own = match live.snaps.best() {
                 Some(have) => have,
                 None => {
-                    let own = self.own_snapshot(s, live);
+                    // None where the arena is refused a block: the freeze
+                    // carries no snapshot, and the readers build their own.
+                    let own = self.own_snapshot(s, live)?;
                     // Offered to the table, which is final now, for the
                     // seal and every reader after: with every chain, as
                     // the seal's own copy is, or as an order alone.
@@ -56155,17 +56923,18 @@ impl Reader {
 
     /// The live snapshot `s` of a table the freeze just made frozen,
     /// brought current to its end and its entries made frozen ones: the
-    /// table's own snapshot, with `s`'s bounds where nothing moved.
+    /// table's own snapshot, with `s`'s bounds where nothing moved; none
+    /// where the arena is refused a block.
     fn own_snapshot(
         &self,
         s: std::sync::Arc<Snapshot>,
         live: &MemTable,
-    ) -> std::sync::Arc<Snapshot> {
+    ) -> Option<std::sync::Arc<Snapshot>> {
         let s = if s.live_len < live.len() || s.log_at < live.log_len() {
             self.shared
                 .snap_extends
                 .fetch_add(1, AtomicOrdering::Relaxed);
-            std::sync::Arc::new(s.extend(live, live.len(), s.runs))
+            std::sync::Arc::new(s.extend(live, live.len(), s.runs).ok()?)
         } else {
             s
         };
@@ -56192,7 +56961,7 @@ impl Reader {
                 frun: e.lrun,
             });
         }
-        std::sync::Arc::new(out)
+        Some(std::sync::Arc::new(out))
     }
 }
 
@@ -63686,7 +64455,25 @@ impl Maint {
             )?));
         }
         self.rank_before_publish(&segs)?;
-        self.publish_segs_with(segs, Some(table));
+        // The live table that replaces a handed one, made before the
+        // publish: a block the kernel or the allocator will not give fails
+        // the landing here, as a failed rank does, with nothing published.
+        // SAFETY: this handle is pinned for its operation, as the publish
+        // below reads the state.
+        let live = std::sync::Arc::ptr_eq(
+            &unsafe { &*self.shared.state.load(AtomicOrdering::Acquire) }.mem,
+            table,
+        );
+        let fresh = if live {
+            SealCounts::add(&self.shared.seal_counts.landing_tables, 1);
+            Some(std::sync::Arc::new(self.opts.live_table(
+                &self.shared.block_pool,
+                self.shared.shared_cap.load(AtomicOrdering::Relaxed),
+            )?))
+        } else {
+            None
+        };
+        self.publish_segs_with(segs, Some(table), fresh);
         self.shared.drain_steps.stamp(17);
         // What the manifests on the device cover as this landing begins:
         // the seal before this one's end, durable before this one landed.
@@ -64038,7 +64825,7 @@ impl Maint {
     }
 
     fn publish_segs(&mut self, segs: Vec<std::sync::Arc<Seg>>) {
-        self.publish_segs_with(segs, None)
+        self.publish_segs_with(segs, None, None)
     }
 
     /// What a flush does once its seal has landed: the merges in flight
@@ -64169,28 +64956,24 @@ impl Maint {
     /// with no forms, as a freeze that carries nothing does, and the
     /// writer's tables go at its next look at the log, which carries
     /// nothing across a changed live table.
+    /// `fresh` is the live table a landing of the live table installs,
+    /// made by the caller where `landed` was live as it looked: a table
+    /// goes from live to frozen and never back, so one not live then is
+    /// never live at the swap.
     fn publish_segs_with(
         &mut self,
         mut segs: Vec<std::sync::Arc<Seg>>,
         landed: Option<&std::sync::Arc<MemTable>>,
+        fresh: Option<std::sync::Arc<MemTable>>,
     ) {
         let l0_aligned = sort_segs(&mut segs);
         let (parts, piece_runs, fence_words) = State::placing(&segs, l0_aligned);
         // One fresh table for every attempt: a landing that lost the swap
-        // installs the same empty table on its retry. Made where an attempt
-        // finds the table it retires still live, the one branch that
-        // installs it: a landing that retires
-        // the oldest frozen table installs none, and the table made for it
-        // anyway was built and dropped on the landing's path, which is a
-        // drain's.
-        let make_fresh = |m: &Self| {
-            SealCounts::add(&m.shared.seal_counts.landing_tables, 1);
-            std::sync::Arc::new(m.opts.live_table(
-                &m.shared.block_pool,
-                m.shared.shared_cap.load(AtomicOrdering::Relaxed),
-            ))
-        };
-        let mut fresh: Option<std::sync::Arc<MemTable>> = None;
+        // installs the same empty table on its retry. Made by the caller
+        // only where the table it retires is live, the one branch that
+        // installs it: a landing that retires the oldest frozen table
+        // installs none, and a table made for it anyway was built and
+        // dropped on the landing's path, which is a drain's.
         debug_assert!(
             Self::partitions_tile(&segs),
             "a segment publish left partitions that do not tile the key space: {:?}",
@@ -64227,8 +65010,10 @@ impl Maint {
                     );
                     swapped_live = true;
                     retired_table = true;
-                    let made = fresh.get_or_insert_with(|| make_fresh(self));
-                    (made.clone(), cur.frozen.clone())
+                    let made = fresh
+                        .clone()
+                        .expect("the landing made the table for a live one");
+                    (made, cur.frozen.clone())
                 }
                 Some(t)
                     if cur
@@ -65301,7 +66086,12 @@ impl Maint {
                     self.shared.retired_heads.push(tag, buf);
                     self.shared.heads_events[1].fetch_add(1, AtomicOrdering::Relaxed);
                 }
-            } else if near && left_raw && !owned && made < HEADS_A_LOOK && seg.own_heads() {
+            } else if near
+                && left_raw
+                && !owned
+                && made < HEADS_A_LOOK
+                && seg.own_heads(self.shared.block_pool.as_deref().map(|p| &p.refusal))
+            {
                 made += 1;
                 self.shared.heads_events[0].fetch_add(1, AtomicOrdering::Relaxed);
                 if by_place {
@@ -71326,7 +72116,6 @@ mod streaming_writes {
     #[test]
     fn a_streamed_tables_keys_read_in_place_and_across_a_seam() {
         for compact in [false, true] {
-            let rd = Readers::new(false);
             let mem = MemTable::new_ordered(
                 BlockShape {
                     index_populated: true,
@@ -71360,13 +72149,8 @@ mod streaming_writes {
             let n = seam + 3;
             for i in 0..n {
                 let k = key(i);
-                mem.append(
-                    unsafe { super::Writing::for_test() },
-                    mem.hash(&k),
-                    &k,
-                    &value,
-                    &rd,
-                );
+                mem.append_ordered(unsafe { super::Writing::for_test() }, &k, &value)
+                    .unwrap();
                 if i % 97 == 0 {
                     mem.commit(unsafe { super::Writing::for_test() });
                 }
@@ -71627,16 +72411,16 @@ mod snap_arena {
     #[test]
     fn no_bytes_take_no_block_and_read_as_none() {
         let a = SnapArena::default();
-        let (off, room) = a.reserve_bytes(0);
+        let (off, room) = a.reserve_bytes(0).unwrap();
         assert!(room.is_empty());
         assert_eq!(a.slice(off, 0), b"");
-        let off2 = a.append(b"");
+        let off2 = a.append(b"").unwrap();
         assert_eq!(off2, off, "no bytes move the tail nowhere");
         a.write(off2, b"");
         assert_eq!(a.slice(off2, 0), b"");
         assert_eq!(a.census(), (0, 0), "nothing written, no block allocated");
         // Real bytes after them share the offset and read back whole.
-        let off3 = a.append(b"abc");
+        let off3 = a.append(b"abc").unwrap();
         assert_eq!(off3, off);
         assert_eq!(a.slice(off3, 3), b"abc");
         assert_eq!(a.slice(off, 0), b"");
@@ -71645,7 +72429,7 @@ mod snap_arena {
 
     #[test]
     fn offsets_cross_blocks_and_two_threads_append_without_overlap() {
-        let a = std::sync::Arc::new(SnapArena::with_capacity(100, true));
+        let a = std::sync::Arc::new(SnapArena::with_capacity(100, true, None));
         assert_eq!(a.base_shift, SNAP_BASE_SHIFT);
         // Block edges: a reservation that would cross one moves whole
         // into the next block, and every offset locates back to it.
@@ -71654,7 +72438,7 @@ mod snap_arena {
             let bytes: Vec<u8> = (0..(i % 37 + 1) as u8)
                 .map(|b| b.wrapping_mul(i as u8))
                 .collect();
-            got.push((a.append(&bytes), bytes));
+            got.push((a.append(&bytes).unwrap(), bytes));
         }
         for (off, bytes) in &got {
             assert_eq!(a.slice(*off, bytes.len() as u32), &bytes[..]);
@@ -71676,7 +72460,7 @@ mod snap_arena {
                 let mut mine = Vec::new();
                 for i in 0..20_000u32 {
                     let bytes = [t, (i & 0xff) as u8, (i >> 8) as u8, 7];
-                    mine.push((a.append(&bytes), bytes));
+                    mine.push((a.append(&bytes).unwrap(), bytes));
                 }
                 mine
             }));
@@ -72680,6 +73464,13 @@ mod threading {
                 for _ in 0..(batch % 3 + 1) {
                     let k = key(i);
                     let v = vec![b'v'; (i % 7) as usize + 1];
+                    mem.room(
+                        unsafe { super::Writing::for_test() },
+                        k.len(),
+                        super::MemTable::append_bytes(&v),
+                        &rd,
+                    )
+                    .unwrap();
                     mem.append(
                         unsafe { super::Writing::for_test() },
                         mem.hash(&k),
@@ -72699,7 +73490,8 @@ mod threading {
             index_populated: true,
             seed: crate::db::test_seed(),
             pool: None,
-        });
+        })
+        .unwrap();
         fill(
             &dry,
             Box::new(|m: &super::MemTable| {
@@ -72711,7 +73503,8 @@ mod threading {
             index_populated: true,
             seed: crate::db::test_seed(),
             pool: None,
-        });
+        })
+        .unwrap();
         let stop = AtomicBool::new(false);
         // The reader's reads, counted where the writer sees them.
         let reads = std::sync::atomic::AtomicU64::new(0);
@@ -72897,6 +73690,7 @@ mod shared_table {
             false,
             LAZY.with(|r| r.get()),
         )
+        .unwrap()
     }
 
     /// A table of records whose puts overwrite in place, recycling what a
@@ -72917,6 +73711,7 @@ mod shared_table {
             true,
             true,
         )
+        .unwrap()
     }
 
     /// The key's values, oldest first, and whether a tombstone ends them,
@@ -73030,7 +73825,9 @@ mod shared_table {
             let (a, b) = (key(0), key(super::SHARED_STRIPES as u64));
             for i in 0..=super::SHARED_STRIPES as u64 {
                 let k = key(i);
-                assert!(m.write_shared(&mut l, None, m.hash(&k), &k, SharedWrite::Put(&k)));
+                assert!(m
+                    .write_shared(&mut l, None, m.hash(&k), &k, SharedWrite::Put(&k))
+                    .unwrap());
             }
             let st = m.shared.as_deref().unwrap();
             let lock = |k: &[u8]| {
@@ -73044,7 +73841,7 @@ mod shared_table {
                 let mut wl = TableLocal::default();
                 for k in [a, b] {
                     let w = SharedWrite::Put(b"inside");
-                    assert!(!m.write_shared(&mut wl, None, m.hash(&k), &k, w));
+                    assert!(!m.write_shared(&mut wl, None, m.hash(&k), &k, w).unwrap());
                     let e = super::stripe_refusal().expect("the refusal kept");
                     assert_eq!(e.kind(), ErrorKind::Deadlock);
                     assert_eq!(e.to_string(), super::STRIPE_HELD);
@@ -73052,7 +73849,9 @@ mod shared_table {
                 }
                 // Another stripe's key is written beside the hold.
                 let c = key(1);
-                assert!(m.write_shared(&mut wl, None, m.hash(&c), &c, SharedWrite::Put(b"c")));
+                assert!(m
+                    .write_shared(&mut wl, None, m.hash(&c), &c, SharedWrite::Put(b"c"))
+                    .unwrap());
                 seen.push((old.to_vec(), head_value(m, &a), head_value(m, &b)));
             });
             assert!(matches!(done, SharedRmw::Whole(true)));
@@ -73072,14 +73871,14 @@ mod shared_table {
                 let (a, c) = (key(0), key(1));
                 for k in [a, c] {
                     let w = SharedWrite::Put(&[1u8; 100]);
-                    assert!(m.write_shared(&mut l, None, m.hash(&k), &k, w));
+                    assert!(m.write_shared(&mut l, None, m.hash(&k), &k, w).unwrap());
                 }
                 let mut seen = Vec::new();
                 let mut give = |old: &[u8]| {
                     assert_eq!(lock_of(m, &a) & 1, 1, "premise: inside the hold");
                     let mut wl = TableLocal::default();
                     let w = SharedWrite::Put(&[3u8; 100]);
-                    assert!(!m.write_shared(&mut wl, None, m.hash(&a), &a, w));
+                    assert!(!m.write_shared(&mut wl, None, m.hash(&a), &a, w).unwrap());
                     assert_eq!(
                         super::stripe_refusal().map(|e| e.kind()),
                         Some(ErrorKind::Deadlock)
@@ -73090,7 +73889,7 @@ mod shared_table {
                     );
                     assert!(super::stripe_refusal().is_some(), "the lean put's too");
                     let w = SharedWrite::Put(&[4u8; 100]);
-                    assert!(m.write_shared(&mut wl, None, m.hash(&c), &c, w));
+                    assert!(m.write_shared(&mut wl, None, m.hash(&c), &c, w).unwrap());
                     seen.push((old.to_vec(), lean(m, &a), copied(m, &a)));
                 };
                 let h = m.hash(&a);
@@ -73134,7 +73933,9 @@ mod shared_table {
             };
             let mut l = TableLocal::default();
             let k = key(9);
-            assert!(m.write_shared(&mut l, None, m.hash(&k), &k, SharedWrite::Put(&[1u8; 100])));
+            assert!(m
+                .write_shared(&mut l, None, m.hash(&k), &k, SharedWrite::Put(&[1u8; 100]))
+                .unwrap());
             CLEAR_LATE.with(|c| c.set(true));
             let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 let h = m.hash(&k);
@@ -73171,7 +73972,9 @@ mod shared_table {
         let mut l = TableLocal::default();
         let k = key(7);
         let h = m.hash(&k);
-        assert!(m.write_shared(&mut l, None, h, &k, SharedWrite::Put(b"first")));
+        assert!(m
+            .write_shared(&mut l, None, h, &k, SharedWrite::Put(b"first"))
+            .unwrap());
         let st = m.shared.as_deref().unwrap();
         let (id, e) = m.probe_entry(h, &k).unwrap();
         let lock = m.key_cells(st, id, e).lock;
@@ -73243,12 +74046,18 @@ mod shared_table {
                 // its own.
                 let vals: Vec<Vec<u8>> = (0..n).map(|i| vec![b'a' + i as u8; 3 + i]).collect();
                 let first = vals.first().map_or(&b"gone"[..], |v| v);
-                assert!(m.write_shared(&mut l, None, h, &k, SharedWrite::Put(first)));
+                assert!(m
+                    .write_shared(&mut l, None, h, &k, SharedWrite::Put(first))
+                    .unwrap());
                 if n == 0 {
-                    assert!(m.write_shared(&mut l, None, h, &k, SharedWrite::Delete));
+                    assert!(m
+                        .write_shared(&mut l, None, h, &k, SharedWrite::Delete)
+                        .unwrap());
                 }
                 for v in vals.iter().skip(1) {
-                    assert!(m.write_shared(&mut l, None, h, &k, SharedWrite::Append(v)));
+                    assert!(m
+                        .write_shared(&mut l, None, h, &k, SharedWrite::Append(v))
+                        .unwrap());
                 }
                 assert_eq!(held(&k), vals, "premise: {n} values over a tombstone");
                 let mut got = Vec::new();
@@ -73278,6 +74087,106 @@ mod shared_table {
             assert_eq!(held(&k), vec![b"PUT two".to_vec()]);
             assert_eq!(l.rewrites - before, u64::from(rewrites), "in place");
         }
+    }
+
+    /// Eight writers released together each insert keys of their own, so
+    /// that the entry numbers they claim run across several of the slab's
+    /// blocks at once (`SLAB_BLOCK` entries a block), each block made by
+    /// whichever claim reaches it first and every number claimed only
+    /// once its block stands (`MemTable::claim_shared`): every number is
+    /// written once, the slab's length reaches every number claimed, and
+    /// every key is found by its entry.
+    #[test]
+    fn claims_across_the_slabs_blocks_under_contention_write_every_number() {
+        const WRITERS: u64 = 8;
+        const EACH: u64 = (2 * super::SLAB_BLOCK as u64 + 777) / WRITERS;
+        let m = table(1 << 30);
+        let go = std::sync::Barrier::new(WRITERS as usize);
+        std::thread::scope(|s| {
+            for w in 0..WRITERS {
+                let (m, go) = (&m, &go);
+                s.spawn(move || {
+                    let mut l = TableLocal::default();
+                    go.wait();
+                    for i in 0..EACH {
+                        let k = key(w * EACH + i);
+                        assert!(m
+                            .write_shared(&mut l, None, m.hash(&k), &k, SharedWrite::Put(b"v"))
+                            .unwrap());
+                    }
+                });
+            }
+        });
+        let st = m.shared.as_deref().unwrap();
+        let n = (WRITERS * EACH) as usize;
+        assert!(
+            n > 2 * super::SLAB_BLOCK,
+            "the premise: claims across three blocks"
+        );
+        assert_eq!(st.claimed.load(Acquire), n, "a number a key");
+        assert_eq!(m.len(), n, "the length reaches every number claimed");
+        let mut seen = vec![false; n];
+        for id in 0..n {
+            let e = m.entry(id);
+            assert_ne!(MemTable::head(e), NO_CHUNK, "entry {id} written");
+            let k = m.key_of(e);
+            let i = u64::from_be_bytes(k[..8].try_into().unwrap()) as usize;
+            assert!(!seen[i], "key {i} entered twice");
+            seen[i] = true;
+        }
+        for i in 0..n as u64 {
+            assert_eq!(
+                head_value(&m, &key(i)),
+                Some(Some(b"v".to_vec())),
+                "key {i}"
+            );
+        }
+    }
+
+    /// A table refused the slab block its first entry's number falls in:
+    /// the write is refused before the number is claimed, so the slab's
+    /// length and the claimed count stand together and nothing waits on
+    /// a number nobody can write; the table is full, the refusal kept.
+    #[test]
+    fn a_slab_block_refused_claims_no_number() {
+        let pool = std::sync::Arc::new(super::blocks::BlockPool::new(0, false));
+        let m = MemTable::new_shared(
+            BlockShape {
+                index_populated: false,
+                seed: crate::db::test_seed(),
+                pool: Some(pool.clone()),
+            },
+            1 << 24,
+            0,
+            false,
+            true,
+            RECORDS.with(|r| r.get()),
+            false,
+            false,
+            LAZY.with(|r| r.get()),
+        )
+        .unwrap();
+        pool.refusal.arm(super::blocks::FOR_SLAB, u8::MAX, 0, 1);
+        let mut l = TableLocal::default();
+        let k = key(7);
+        let e = m
+            .write_shared(&mut l, None, m.hash(&k), &k, SharedWrite::Put(b"v"))
+            .expect_err("the refusal is the write's answer");
+        assert_eq!(e.kind(), std::io::ErrorKind::OutOfMemory, "{e}");
+        assert_eq!(pool.refusal.refused(), 1, "the premise, the block refused");
+        let st = m.shared.as_deref().unwrap();
+        assert_eq!(st.claimed.load(Acquire), 0, "no number claimed");
+        assert_eq!(m.len(), 0);
+        assert!(
+            m.shared_full() && m.shared_refusal().is_some(),
+            "full, the refusal kept"
+        );
+        assert_eq!(head_value(&m, &k), None, "nothing of the write read");
+    }
+
+    #[test]
+    fn a_slab_block_refused_claims_no_number_as_records() {
+        as_records(a_slab_block_refused_claims_no_number);
     }
 
     /// Four writers released together put one set of keys over and over --
@@ -73364,7 +74273,7 @@ mod shared_table {
                                     SharedWrite::Put(&v)
                                 };
                                 assert!(
-                                    m.write_shared(&mut l, None, m.hash(&k), &k, w),
+                                    m.write_shared(&mut l, None, m.hash(&k), &k, w).unwrap(),
                                     "the table filled"
                                 );
                             }
@@ -73453,20 +74362,25 @@ mod shared_table {
             false,
             false,
             false,
-        );
+        )
+        .unwrap();
         assert_eq!(asked.index().unwrap().slots.len(), 8192);
         let sized =
-            MemTable::new_shared(shape(), 1 << 20, 0, false, true, false, false, false, false);
+            MemTable::new_shared(shape(), 1 << 20, 0, false, true, false, false, false, false)
+                .unwrap();
         assert_eq!(sized.index().unwrap().slots.len(), (2 << 20) / 64);
         let mut l = TableLocal::default();
         let mut made = 0u64;
-        while asked.write_shared(
-            &mut l,
-            None,
-            asked.hash(&key(made)),
-            &key(made),
-            SharedWrite::Put(b"v"),
-        ) {
+        while asked
+            .write_shared(
+                &mut l,
+                None,
+                asked.hash(&key(made)),
+                &key(made),
+                SharedWrite::Put(b"v"),
+            )
+            .unwrap()
+        {
             made += 1;
             assert!(made <= 8192, "the index took more entries than its slots");
         }
@@ -73502,13 +74416,9 @@ mod shared_table {
                         started.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
                         wait(started, 2 * (r + 1));
                         let k = key((2 * r + t) as u64);
-                        assert!(m.write_shared(
-                            &mut l,
-                            None,
-                            m.hash(&k),
-                            &k,
-                            SharedWrite::Put(b"v")
-                        ));
+                        assert!(m
+                            .write_shared(&mut l, None, m.hash(&k), &k, SharedWrite::Put(b"v"))
+                            .unwrap());
                         done.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
                         wait(done, 2 * (r + 1));
                         if t == 0 && m.len() != 2 * (r + 1) {
@@ -73539,13 +74449,15 @@ mod shared_table {
             let held = s.spawn(|| {
                 CLAIM_GATE.with(|g| *g.borrow_mut() = Some(gate.clone()));
                 let mut l = TableLocal::default();
-                assert!(m.write_shared(
-                    &mut l,
-                    None,
-                    m.hash(&key(1)),
-                    &key(1),
-                    SharedWrite::Put(b"held")
-                ));
+                assert!(m
+                    .write_shared(
+                        &mut l,
+                        None,
+                        m.hash(&key(1)),
+                        &key(1),
+                        SharedWrite::Put(b"held")
+                    )
+                    .unwrap());
             });
             let t = std::time::Instant::now();
             while st.claimed.load(Acquire) == 0 {
@@ -73553,13 +74465,15 @@ mod shared_table {
                 std::thread::yield_now();
             }
             let mut l = TableLocal::default();
-            assert!(m.write_shared(
-                &mut l,
-                None,
-                m.hash(&key(2)),
-                &key(2),
-                SharedWrite::Put(b"free")
-            ));
+            assert!(m
+                .write_shared(
+                    &mut l,
+                    None,
+                    m.hash(&key(2)),
+                    &key(2),
+                    SharedWrite::Put(b"free")
+                )
+                .unwrap());
             assert_eq!(head_value(&m, &key(2)), Some(Some(b"free".to_vec())));
             assert_eq!(
                 m.len(),
@@ -73583,13 +74497,16 @@ mod shared_table {
         let mut l = TableLocal::default();
         let v = [7u8; 200];
         let mut made = 0u64;
-        while m.write_shared(
-            &mut l,
-            None,
-            m.hash(&key(made)),
-            &key(made),
-            SharedWrite::Put(&v),
-        ) {
+        while m
+            .write_shared(
+                &mut l,
+                None,
+                m.hash(&key(made)),
+                &key(made),
+                SharedWrite::Put(&v),
+            )
+            .unwrap()
+        {
             made += 1;
             assert!(made < 1 << 20, "the table never filled");
         }
@@ -73602,15 +74519,19 @@ mod shared_table {
         // Refused again, and promptly: the slot the refused insert claimed
         // went back, where a word left tentative would hold a writer of the
         // key for ever.
-        assert!(!m.write_shared(
-            &mut l,
-            None,
-            m.hash(&key(made)),
-            &key(made),
-            SharedWrite::Put(&v)
-        ));
+        assert!(!m
+            .write_shared(
+                &mut l,
+                None,
+                m.hash(&key(made)),
+                &key(made),
+                SharedWrite::Put(&v)
+            )
+            .unwrap());
         let w = [9u8; 200];
-        assert!(!m.write_shared(&mut l, None, m.hash(&key(0)), &key(0), SharedWrite::Put(&w)));
+        assert!(!m
+            .write_shared(&mut l, None, m.hash(&key(0)), &key(0), SharedWrite::Put(&w))
+            .unwrap());
         assert_eq!(
             head_value(&m, &key(0)),
             Some(Some(v.to_vec())),
@@ -73636,7 +74557,9 @@ mod shared_table {
             let rd = Readers::new(false);
             let mut l = TableLocal::default();
             let put = |m: &MemTable, l: &mut TableLocal, k: &[u8], v: &[u8]| {
-                assert!(m.write_shared(l, Some(&rd), m.hash(k), k, SharedWrite::Put(v)));
+                assert!(m
+                    .write_shared(l, Some(&rd), m.hash(k), k, SharedWrite::Put(v))
+                    .unwrap());
             };
             let mut room = Box::new(std::mem::MaybeUninit::<MemTable>::uninit());
             let a: &MemTable = room.write(shaped(64 << 20, true));
@@ -73682,7 +74605,9 @@ mod shared_table {
         let k = key(1);
         let put = |l: &mut TableLocal, b: usize| {
             let v = [b as u8; 100];
-            assert!(m.write_shared(l, Some(&rd), m.hash(&k), &k, SharedWrite::Put(&v)));
+            assert!(m
+                .write_shared(l, Some(&rd), m.hash(&k), &k, SharedWrite::Put(&v))
+                .unwrap());
         };
         for i in 0..4 * RECYCLE_BATCH {
             put(&mut l, i);
@@ -73812,7 +74737,8 @@ mod shared_table {
                                 SharedWrite::Put(&v)
                             };
                             assert!(
-                                m.write_shared(&mut l, Some(rd), m.hash(&k), &k, op),
+                                m.write_shared(&mut l, Some(rd), m.hash(&k), &k, op)
+                                    .unwrap(),
                                 "the table filled"
                             );
                         }
@@ -73848,7 +74774,9 @@ mod shared_table {
         let mut l = TableLocal::default();
         let k = key(1);
         let put = |l: &mut TableLocal, v: &[u8]| {
-            assert!(m.write_shared(l, None, m.hash(&k), &k, SharedWrite::Put(v)));
+            assert!(m
+                .write_shared(l, None, m.hash(&k), &k, SharedWrite::Put(v))
+                .unwrap());
         };
         put(&mut l, &[1u8; 100]);
         let (_, e) = m.probe_entry(m.hash(&k), &k).unwrap();
@@ -73887,13 +74815,9 @@ mod shared_table {
             let mut l = TableLocal::default();
             for i in 0..KEYS {
                 let k = key(i);
-                assert!(m.write_shared(
-                    &mut l,
-                    None,
-                    m.hash(&k),
-                    &k,
-                    SharedWrite::Put(&[1u8; 256])
-                ));
+                assert!(m
+                    .write_shared(&mut l, None, m.hash(&k), &k, SharedWrite::Put(&[1u8; 256]))
+                    .unwrap());
             }
         }
         let stop = std::sync::atomic::AtomicBool::new(false);
@@ -73927,13 +74851,9 @@ mod shared_table {
                         for n in 0..PUTS {
                             let k = key((n + w) % KEYS);
                             let v = [(2 + (n * 2 + w) % 250) as u8; 256];
-                            assert!(m.write_shared(
-                                &mut l,
-                                None,
-                                m.hash(&k),
-                                &k,
-                                SharedWrite::Put(&v)
-                            ));
+                            assert!(m
+                                .write_shared(&mut l, None, m.hash(&k), &k, SharedWrite::Put(&v))
+                                .unwrap());
                         }
                     })
                 })
@@ -73965,6 +74885,7 @@ mod shared_table {
             false,
             true,
         )
+        .unwrap()
     }
 
     /// The lean read of `k`: what it came to, and the values it gave.
@@ -74001,7 +74922,7 @@ mod shared_table {
             let mut l = TableLocal::default();
             let w = |l: &mut TableLocal, i: u64, w: SharedWrite<'_>| {
                 let k = key(i);
-                assert!(m.write_shared(l, None, m.hash(&k), &k, w));
+                assert!(m.write_shared(l, None, m.hash(&k), &k, w).unwrap());
             };
             w(&mut l, 1, SharedWrite::Put(&[1u8; 100]));
             w(&mut l, 2, SharedWrite::Put(&[2u8; 100]));
@@ -74039,7 +74960,9 @@ mod shared_table {
         let m: &'static MemTable = Box::leak(Box::new(rewriting(1 << 20)));
         let k = key(1);
         let mut l = TableLocal::default();
-        assert!(m.write_shared(&mut l, None, m.hash(&k), &k, SharedWrite::Put(&[1u8; 100])));
+        assert!(m
+            .write_shared(&mut l, None, m.hash(&k), &k, SharedWrite::Put(&[1u8; 100]))
+            .unwrap());
         LEAN_COPIED.with(|h| {
             *h.borrow_mut() = Some(Box::new(move || {
                 let mut l = TableLocal::default();
@@ -74072,7 +74995,9 @@ mod shared_table {
             let m: &'static MemTable = Box::leak(Box::new(rewriting(1 << 20)));
             let k = key(1);
             let mut l = TableLocal::default();
-            assert!(m.write_shared(&mut l, None, m.hash(&k), &k, SharedWrite::Put(&[1u8; 100])));
+            assert!(m
+                .write_shared(&mut l, None, m.hash(&k), &k, SharedWrite::Put(&[1u8; 100]))
+                .unwrap());
             let before = lock_of(m, &k);
             assert_eq!(before & 1, 0, "premise: no writer in the record");
             m.rewrite_hold.fetch_or(1, AcqRel);
@@ -74130,7 +75055,7 @@ mod shared_table {
         let mut l = TableLocal::default();
         let w = |l: &mut TableLocal, i: u64, w: SharedWrite<'_>| {
             let k = key(i);
-            assert!(m.write_shared(l, None, m.hash(&k), &k, w));
+            assert!(m.write_shared(l, None, m.hash(&k), &k, w).unwrap());
         };
         w(&mut l, 1, SharedWrite::Put(&[1u8; 100]));
         w(&mut l, 2, SharedWrite::Delete);
@@ -74182,13 +75107,15 @@ mod shared_table {
         assert_eq!(lean(&m, &k1), ("done", vec![vec![2u8; 100]]));
         let kept = records_kept(1 << 20);
         let mut lk = TableLocal::default();
-        assert!(kept.write_shared(
-            &mut lk,
-            None,
-            kept.hash(&k1),
-            &k1,
-            SharedWrite::Put(&[1u8; 100])
-        ));
+        assert!(kept
+            .write_shared(
+                &mut lk,
+                None,
+                kept.hash(&k1),
+                &k1,
+                SharedWrite::Put(&[1u8; 100])
+            )
+            .unwrap());
         refused(&kept, &mut lk, &k1, &[3u8; 100]);
         assert_eq!(lean(&kept, &k1), ("done", vec![vec![1u8; 100]]));
         // A table that recycles nothing lays a put of another length's
@@ -74210,10 +75137,13 @@ mod shared_table {
             true,
             false,
             true,
-        );
+        )
+        .unwrap();
         let mut lp = TableLocal::default();
         let put = |l: &mut TableLocal, v: &[u8]| {
-            assert!(piled.write_shared(l, None, piled.hash(&k1), &k1, SharedWrite::Put(v)));
+            assert!(piled
+                .write_shared(l, None, piled.hash(&k1), &k1, SharedWrite::Put(v))
+                .unwrap());
         };
         put(&mut lp, &[1u8; 100]);
         put(&mut lp, &[2u8; 60]);
@@ -74260,7 +75190,9 @@ mod shared_table {
         let mut other = a.clone();
         *other.last_mut().unwrap() ^= 1;
         for k in [&longer, &other] {
-            assert!(m.write_shared(&mut l, None, m.hash(k), k, SharedWrite::Put(b"v")));
+            assert!(m
+                .write_shared(&mut l, None, m.hash(k), k, SharedWrite::Put(b"v"))
+                .unwrap());
             let idx = m.index().unwrap();
             let named = (0..idx.slots.len())
                 .map(|i| idx.slots[i].load(Relaxed))
@@ -74385,13 +75317,9 @@ mod shared_table {
             let mut l = TableLocal::default();
             for i in 0..KEYS {
                 let k = key(i);
-                assert!(m.write_shared(
-                    &mut l,
-                    None,
-                    m.hash(&k),
-                    &k,
-                    SharedWrite::Put(&[1u8; 256])
-                ));
+                assert!(m
+                    .write_shared(&mut l, None, m.hash(&k), &k, SharedWrite::Put(&[1u8; 256]))
+                    .unwrap());
             }
         }
         let stop = std::sync::atomic::AtomicBool::new(false);
@@ -74477,7 +75405,9 @@ mod shared_table {
         let m = rewriting(1 << 20);
         let mut l = TableLocal::default();
         let k = key(1);
-        assert!(m.write_shared(&mut l, None, m.hash(&k), &k, SharedWrite::Put(b"v")));
+        assert!(m
+            .write_shared(&mut l, None, m.hash(&k), &k, SharedWrite::Put(b"v"))
+            .unwrap());
         let (_, e) = m.probe_entry(m.hash(&k), &k).unwrap();
         let _ = m.value_at(MemTable::head(e) as usize);
     }
@@ -74559,9 +75489,10 @@ mod shared_table {
             true,
             huge,
             true,
-        );
+        )
+        .unwrap();
         if made {
-            m.populate_shared();
+            m.populate_shared().unwrap();
         }
         m
     }
@@ -74590,7 +75521,7 @@ mod shared_table {
             assert_eq!(bare.vals.made_ahead.load(Acquire), 0);
 
             let m = whole(cap, huge, false);
-            let bytes = m.populate_shared();
+            let bytes = m.populate_shared().unwrap();
             let block = m.vals.block_len();
             let n = cap.div_ceil(block);
             assert!(n >= 2, "the cap is over a block, or the loop is not held");
@@ -74635,13 +75566,9 @@ mod shared_table {
             for i in 0..200 {
                 let k = key(i);
                 let v = format!("made-{i}");
-                assert!(m.write_shared(
-                    &mut l,
-                    None,
-                    m.hash(&k),
-                    &k,
-                    SharedWrite::Put(v.as_bytes())
-                ));
+                assert!(m
+                    .write_shared(&mut l, None, m.hash(&k), &k, SharedWrite::Put(v.as_bytes()))
+                    .unwrap());
             }
             for i in 0..200 {
                 let k = key(i);
@@ -74668,7 +75595,7 @@ mod shared_table {
         let m = whole(cap, false, true);
         let block = m.vals.block_len();
         let n = cap.div_ceil(block);
-        let at = m.vals.reserve_shared_large(block + 1);
+        let at = m.vals.reserve_shared_large(block + 1).unwrap();
         assert_eq!(at, n * block, "past the blocks made ahead");
         assert_eq!(
             m.vals.caps[n].load(Acquire),
@@ -74677,18 +75604,21 @@ mod shared_table {
         );
         let mut stride = (0, 0);
         assert!(
-            m.vals.reserve_shared(&mut stride, 64, cap).is_none(),
+            m.vals
+                .reserve_shared(&mut stride, 64, cap, |e| panic!("{e}"))
+                .is_none(),
             "the arena's end is past the cap"
         );
 
         // With room past the range, so that the strides after it show.
         let roomy = 4 * block;
         let bare = whole(roomy, false, false);
-        assert_eq!(bare.vals.reserve_shared_large(block + 1), 0);
+        assert_eq!(bare.vals.reserve_shared_large(block + 1).unwrap(), 0);
         assert_eq!(bare.vals.caps[0].load(Acquire), 2 * block);
         let mut stride = (0, 0);
         assert_eq!(
-            bare.vals.reserve_shared(&mut stride, 64, roomy),
+            bare.vals
+                .reserve_shared(&mut stride, 64, roomy, |e| panic!("{e}")),
             Some(2 * block),
             "a table not made whole goes on past the range"
         );
@@ -74697,11 +75627,15 @@ mod shared_table {
         let mut l = TableLocal::default();
         for i in 0..50 {
             let k = key(i);
-            assert!(m.write_shared(&mut l, None, m.hash(&k), &k, SharedWrite::Put(b"small")));
+            assert!(m
+                .write_shared(&mut l, None, m.hash(&k), &k, SharedWrite::Put(b"small"))
+                .unwrap());
         }
         let big: Vec<u8> = (0..block + 4096).map(|i| (i % 251) as u8).collect();
         let k = key(1000);
-        assert!(m.write_shared(&mut l, None, m.hash(&k), &k, SharedWrite::Put(&big)));
+        assert!(m
+            .write_shared(&mut l, None, m.hash(&k), &k, SharedWrite::Put(&big))
+            .unwrap());
         assert_eq!(
             copied(&m, &k).map(|(v, _)| v),
             Some(vec![big]),
@@ -74750,10 +75684,13 @@ mod shared_table {
                 true,
                 huge,
                 true,
-            );
+            )
+            .unwrap();
             let mut l = TableLocal::default();
             let k = key(1);
-            assert!(m.write_shared(&mut l, None, m.hash(&k), &k, SharedWrite::Put(b"v")));
+            assert!(m
+                .write_shared(&mut l, None, m.hash(&k), &k, SharedWrite::Put(b"v"))
+                .unwrap());
             let (_, p) = m.lean_find(m.hash(&k), &k, false).unwrap().unwrap();
             let idx = m.index().unwrap();
             assert_eq!(advised(p), huge, "the record's mapping, huge {huge}");
@@ -74778,7 +75715,9 @@ mod shared_table {
             let mut l = TableLocal::default();
             for i in 0..100 {
                 let k = key(i);
-                assert!(m.write_shared(&mut l, None, m.hash(&k), &k, SharedWrite::Put(b"v")));
+                assert!(m
+                    .write_shared(&mut l, None, m.hash(&k), &k, SharedWrite::Put(b"v"))
+                    .unwrap());
             }
             let carried = m.entries.len();
             assert_eq!(carried, if lazy { 0 } else { 100 }, "lazy {lazy}");
@@ -74798,6 +75737,7 @@ mod put_index {
             seed: crate::db::test_seed(),
             pool: None,
         })
+        .unwrap()
     }
 
     /// The hash index's population (`Options::index_populated`) goes from
@@ -74816,7 +75756,7 @@ mod put_index {
             };
             let shape = opts.block_shape(&None);
             assert_eq!(shape.index_populated, on);
-            let m = MemTable::new(shape);
+            let m = MemTable::new(shape).unwrap();
             assert_eq!(
                 m.index().unwrap().slots.src.populates(),
                 on,
@@ -74825,6 +75765,13 @@ mod put_index {
             let first = m.index().unwrap().slots.len();
             for i in 0..4_000u32 {
                 let k = format!("pop-{i:08}").into_bytes();
+                m.room(
+                    unsafe { super::Writing::for_test() },
+                    k.len(),
+                    MemTable::put_bytes(b"v"),
+                    &rd,
+                )
+                .unwrap();
                 m.put(
                     unsafe { super::Writing::for_test() },
                     mem_hash(&k),
@@ -74859,6 +75806,15 @@ mod put_index {
             let mut slots = m.index().unwrap().slots.len();
             for i in 0..5_000u64 {
                 let k = format!("{i:016}").into_bytes();
+                let chunks = if by_put {
+                    MemTable::put_bytes(b"v")
+                } else {
+                    MemTable::append_bytes(b"v")
+                };
+                // The room the engine makes before each write (`room`),
+                // where the index grows.
+                m.room(unsafe { super::Writing::for_test() }, k.len(), chunks, &rd)
+                    .unwrap();
                 let w = unsafe { super::Writing::for_test() };
                 if by_put {
                     m.put(w, mem_hash(&k), &k, b"v", &rd, false);
@@ -74916,6 +75872,13 @@ mod put_index {
             .map(|i| format!("{i:016}").into_bytes())
             .collect();
         for k in &keys {
+            m.room(
+                unsafe { super::Writing::for_test() },
+                k.len(),
+                MemTable::put_bytes(b"v"),
+                &rd,
+            )
+            .unwrap();
             m.put(
                 unsafe { super::Writing::for_test() },
                 mem_hash(k),
@@ -75155,7 +76118,8 @@ mod put_index {
             index_populated: true,
             seed: crate::db::test_seed(),
             pool: None,
-        });
+        })
+        .unwrap();
         let keys: Vec<Vec<u8>> = (0..3_000u64)
             .map(|i| {
                 if i % 3 == 0 {
@@ -75169,6 +76133,13 @@ mod put_index {
             let kw = KeyWord::of(&test_seed(), k);
             assert_eq!(m.hash(k), m.hash_with(k, kw), "both ends");
             assert_eq!(m.hash(k), mem_hash(k));
+            m.room(
+                unsafe { super::Writing::for_test() },
+                k.len(),
+                MemTable::put_bytes(b"v"),
+                &rd,
+            )
+            .unwrap();
             m.put(
                 unsafe { super::Writing::for_test() },
                 m.hash(k),
@@ -75202,9 +76173,17 @@ mod put_index {
                 index_populated: true,
                 seed: crate::db::test_seed(),
                 pool: None,
-            });
+            })
+            .unwrap();
             let k = b"overwritten-key".to_vec();
             let wrote = |m: &MemTable, v: &[u8]| {
+                m.room(
+                    unsafe { super::Writing::for_test() },
+                    k.len(),
+                    MemTable::put_bytes(v),
+                    &rd,
+                )
+                .unwrap();
                 m.put(
                     unsafe { super::Writing::for_test() },
                     m.hash(&k),
@@ -75228,6 +76207,13 @@ mod put_index {
             assert_eq!(values(&m, &k), Some((vec![b"longer VALUE".to_vec()], true)));
             // An append makes the chain two values: the head's predecessor
             // is a value, not the tombstone, so the next put appends.
+            m.room(
+                unsafe { super::Writing::for_test() },
+                k.len(),
+                MemTable::append_bytes(b"extra value!"),
+                &rd,
+            )
+            .unwrap();
             m.append(
                 unsafe { super::Writing::for_test() },
                 m.hash(&k),
@@ -75243,6 +76229,13 @@ mod put_index {
             // tombstone's, so a head appended right after one sits where a
             // put's would: only the tombstone check tells them apart.
             let j = b"empty-then-more".to_vec();
+            m.room(
+                unsafe { super::Writing::for_test() },
+                j.len(),
+                MemTable::append_bytes(b""),
+                &rd,
+            )
+            .unwrap();
             m.append(
                 unsafe { super::Writing::for_test() },
                 m.hash(&j),
@@ -75250,6 +76243,13 @@ mod put_index {
                 b"",
                 &rd,
             );
+            m.room(
+                unsafe { super::Writing::for_test() },
+                j.len(),
+                MemTable::append_bytes(b"abc"),
+                &rd,
+            )
+            .unwrap();
             m.append(
                 unsafe { super::Writing::for_test() },
                 m.hash(&j),
@@ -75257,6 +76257,13 @@ mod put_index {
                 b"abc",
                 &rd,
             );
+            m.room(
+                unsafe { super::Writing::for_test() },
+                j.len(),
+                MemTable::put_bytes(b"xyz"),
+                &rd,
+            )
+            .unwrap();
             assert!(
                 !m.put(
                     unsafe { super::Writing::for_test() },
@@ -75274,6 +76281,13 @@ mod put_index {
             // older source's values below it are live, and a put of its
             // length appends the tombstone that masks them.
             let a = b"appended-first".to_vec();
+            m.room(
+                unsafe { super::Writing::for_test() },
+                a.len(),
+                MemTable::append_bytes(b"abcd"),
+                &rd,
+            )
+            .unwrap();
             m.append(
                 unsafe { super::Writing::for_test() },
                 m.hash(&a),
@@ -75281,6 +76295,13 @@ mod put_index {
                 b"abcd",
                 &rd,
             );
+            m.room(
+                unsafe { super::Writing::for_test() },
+                a.len(),
+                MemTable::put_bytes(b"wxyz"),
+                &rd,
+            )
+            .unwrap();
             assert!(
                 !m.put(
                     unsafe { super::Writing::for_test() },
@@ -75320,6 +76341,13 @@ mod put_index {
         let mut slots = m.index().unwrap().slots.len();
         for i in 0..20_000u32 {
             let k = key(i);
+            m.room(
+                unsafe { super::Writing::for_test() },
+                k.len(),
+                MemTable::put_bytes(format!("v{i}").as_bytes()),
+                &rd,
+            )
+            .unwrap();
             m.put(
                 unsafe { super::Writing::for_test() },
                 mem_hash(&k),
@@ -75350,6 +76378,13 @@ mod put_index {
         // Again over every key: the put of a key the table holds.
         for i in (0..20_000u32).step_by(3) {
             let k = key(i);
+            m.room(
+                unsafe { super::Writing::for_test() },
+                k.len(),
+                MemTable::put_bytes(format!("w{i}").as_bytes()),
+                &rd,
+            )
+            .unwrap();
             m.put(
                 unsafe { super::Writing::for_test() },
                 mem_hash(&k),
@@ -75390,6 +76425,13 @@ mod put_index {
         assert_eq!(mem_hash(&ka) >> 32, mem_hash(&kb) >> 32, "one tag");
         let rd = Readers::new(false);
         let m = table();
+        m.room(
+            unsafe { super::Writing::for_test() },
+            ka.len(),
+            MemTable::put_bytes(b"a1"),
+            &rd,
+        )
+        .unwrap();
         m.put(
             unsafe { super::Writing::for_test() },
             mem_hash(&ka),
@@ -75398,6 +76440,13 @@ mod put_index {
             &rd,
             false,
         );
+        m.room(
+            unsafe { super::Writing::for_test() },
+            kb.len(),
+            MemTable::put_bytes(b"b1"),
+            &rd,
+        )
+        .unwrap();
         m.put(
             unsafe { super::Writing::for_test() },
             mem_hash(&kb),
@@ -75415,6 +76464,13 @@ mod put_index {
         );
         assert!(ia.is_ok() && ib.is_ok() && ia != ib, "{ia:?} {ib:?}");
         // A second put of each lands on its own chain.
+        m.room(
+            unsafe { super::Writing::for_test() },
+            kb.len(),
+            MemTable::put_bytes(b"b2"),
+            &rd,
+        )
+        .unwrap();
         m.put(
             unsafe { super::Writing::for_test() },
             mem_hash(&kb),
@@ -75423,6 +76479,13 @@ mod put_index {
             &rd,
             false,
         );
+        m.room(
+            unsafe { super::Writing::for_test() },
+            ka.len(),
+            MemTable::put_bytes(b"a2"),
+            &rd,
+        )
+        .unwrap();
         m.put(
             unsafe { super::Writing::for_test() },
             mem_hash(&ka),
