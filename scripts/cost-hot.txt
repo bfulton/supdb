@@ -559,3 +559,8 @@ scan_at_probe::scans
 # builds, read by objdump, is a `nopl` the compiler pads a loop to its
 # alignment with, run once a seek (+1.0 an op in `scan` and `scan_long`).
 ~scan,scan_long: supdb::db::Reader::scan_seek 1
+# The empty live table replaced by an ordered one at a direct run's first
+# key, moved out of the append into a cold function of its own
+# (`Db::open_direct_table`): `append_pinned` -358 over the run and this
+# +306 in the same count against 4036f56d, run once a run's table opens.
+~commit_durable,commit_buffered: supdb::db::Db::open_direct_table 0.004
