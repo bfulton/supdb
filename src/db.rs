@@ -1489,6 +1489,55 @@ pub enum Encryption {
 #[derive(Clone)]
 pub struct CreateSeam(pub std::sync::Arc<dyn Fn() + Send + Sync>);
 
+/// When a segment's key section is held to its checksum row
+/// (`Options::key_check`): the CRC-32C of every 16 KiB piece of the
+/// section, four pieces hashed at a time (`block::crc32_x4`).
+///
+/// What stays checked under each: a value in a block against its block's
+/// checksum at every read (`SegmentOptions::checksums`), the superblock,
+/// the manifest and the log; and a store under a cipher, whose envelopes
+/// are checked as they are read, verifies no key section under any of the
+/// three (`Bytes::authenticated`). A merge verifies its inputs' sections
+/// whatever this says: damage a read passed over is refused where a merge
+/// next takes the segment, that merge is not made, and nothing unverified
+/// is written again under a new checksum. A `flush` whose merge is so
+/// refused answers the refusal (`ErrorKind::InvalidData`, the input named),
+/// and the refusal is kept, the store's damage: every flush after it that
+/// asks for a merge of the input answers it without reading the input
+/// again, and so does every `Db::settle`, until the store is opened again.
+/// The records it would have merged stay where they were, readable, and
+/// commits go on. So does a form file's build, of
+/// the pieces nothing has verified: every piece under `Never`, the pieces
+/// left to the reads under `AtFirstRead`, through the segment's own checks,
+/// and none where the open verified them; a piece that fails is the
+/// store's damage, answered as a read's meeting it is (`Db::settle`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum KeyCheck {
+    /// Every piece at the open, which so reads every segment whole: the
+    /// open's time and its reads follow the store's size.
+    #[default]
+    AtOpen,
+    /// Each piece at the first read that touches it, through the segment's
+    /// reader (`blob::Blob::check_as_read`), and the pieces the open
+    /// itself reads at the open: a segment's header and its first key. A
+    /// read that meets a piece that fails its word is answered with the
+    /// damage, and so is every read of the store after it until the store
+    /// is opened again, since a piece that failed stays failed; the read
+    /// does not answer from the damaged bytes, nor take them for an absent
+    /// key. A level-0 piece's Bloom is taken from its ordered index, where
+    /// a store that checks so writes it; one whose index carries none that
+    /// checks out is opened verified, as `AtOpen` opens it. The ordered
+    /// indexes are checked at the open under every setting.
+    AtFirstRead,
+    /// Never: what the section holds is read unchecked by the open and by
+    /// every read after it -- its keys, each record's extents and every
+    /// value held inline in a record -- so damage there is answered as the
+    /// store's, a key or a value that was not written, a scan that ends
+    /// short of a piece's keys, or refused only where a read's bounds check
+    /// meets it.
+    Never,
+}
+
 #[derive(Clone)]
 pub struct Options {
     /// When a commit is made durable (`SyncPolicy`): `Always`, the default,
@@ -1556,6 +1605,14 @@ pub struct Options {
     /// Its `seed` is the store's to draw, each file its own as it is
     /// written, and is not read here.
     pub segment: SegmentOptions,
+    /// When each segment's key section is held to its checksum row
+    /// (`KeyCheck`): the CRC-32C of every 16 KiB piece of the section,
+    /// which with inline values is the whole segment. `AtOpen`, the
+    /// default, verifies every piece at the open; `AtFirstRead` verifies a
+    /// piece at the first read that touches it, so that an open reads the
+    /// sections' headers and nothing else of them; `Never` reads them
+    /// unchecked. See `KeyCheck` for what each leaves checked.
+    pub key_check: KeyCheck,
     /// The seed the store's hashes are keyed by, pinned: every table and
     /// every segment the store writes takes the seed of these two words,
     /// where without them each draws its own that nobody can predict
@@ -1567,26 +1624,6 @@ pub struct Options {
     /// one source against two trees, and the older one has no such option.
     #[doc(hidden)]
     pub hash_seed: Option<[u64; 2]>,
-    /// Whether the open verifies each segment's key section against its
-    /// checksum row (`BlobOptions::verify_index`): the CRC-32C of every 16
-    /// KiB piece of the section, four pieces hashed at a time
-    /// (`block::crc32_x4`), which with inline values is the whole segment
-    /// and most of an open's work. On by default. Off, what the section
-    /// holds is read unchecked by the open and by every read after it: its
-    /// keys, each record's extents and every value held inline in a
-    /// record, so damage there is answered as the store's -- a key or a
-    /// value that was not written, a scan that ends short of a piece's
-    /// keys -- or refused only where a read's bounds check meets it. A
-    /// merge verifies its inputs' sections whatever this says: damage the
-    /// open passed over is refused where a merge next takes the segment,
-    /// that merge is not made, and nothing unverified is written again
-    /// under a new checksum.
-    /// What stays checked: a value in a block against its block's checksum
-    /// at every read (`SegmentOptions::checksums`), the superblock, the
-    /// manifest and the log; and a store under a cipher, whose envelopes
-    /// are checked as they are read, verifies no key section either way
-    /// (`Bytes::authenticated`).
-    pub verify_at_open: bool,
     /// How many overlapping level-0 segments a range takes before a
     /// partitioning merge, 4 by default.
     pub l0_trigger: usize,
@@ -4725,7 +4762,7 @@ impl Default for Options {
             segment: SegmentOptions::default(),
             hash_seed: None,
             l0_trigger: 4,
-            verify_at_open: true,
+            key_check: KeyCheck::AtOpen,
             compact: true,
             partition_on_flush: true,
             cursor_merge: true,
@@ -8432,7 +8469,7 @@ impl BlockedBloom {
 struct Merging {
     inputs: Vec<String>,
     fences: Option<Vec<Fence>>,
-    handle: std::thread::JoinHandle<Result<MergeOut>>,
+    handle: MergeHandle,
     why: (usize, bool),
     began: Option<std::time::Instant>,
     /// The merge's job has returned or unwound (`MergeEnd`): what a wait
@@ -8998,6 +9035,43 @@ impl SegBlob {
 #[derive(Default, Clone, Copy, PartialEq, Eq, Debug)]
 struct KeySeq(u64);
 
+/// What a segment opened under `KeyCheck::AtFirstRead` keeps of the checks
+/// its open left to its reads: its key section's pieces
+/// (`Blob::check_as_read`), none where the open verified them; and whether
+/// the open walked its records for its Bloom and tombstone flags, its
+/// ordered index carrying none that checked out (`Seg::open_first_read`).
+struct SegLazy {
+    keys: Option<std::sync::Arc<crate::flatindex::PieceChecks>>,
+    facts_walked: bool,
+    /// Set where its return to the plain mapping failed: kept, never
+    /// retried, the segment read through its checks for the open's life.
+    no_return: std::sync::atomic::AtomicBool,
+    /// Whether nothing holds the key section to its checksum row: an open
+    /// under `KeyCheck::Never` of a file this process did not write, or a
+    /// promotion of one. What a form build that copies the section's
+    /// records verifies first (`Seg::build_verify`). Kept here, where a
+    /// segment that needs none of it pays nothing to drop it.
+    unverified: bool,
+    /// The piece checks a form build of an `unverified` segment verifies
+    /// through, made at its first build and kept for the segment's life,
+    /// so that a build again -- a retry, a rebuild -- hashes no piece twice
+    /// and meets a failed piece as failed.
+    build_checks: std::sync::OnceLock<std::sync::Arc<crate::flatindex::PieceChecks>>,
+}
+
+impl SegLazy {
+    /// What a segment nothing checks keeps (`SegLazy::unverified`).
+    fn unverified() -> SegLazy {
+        SegLazy {
+            keys: None,
+            facts_walked: false,
+            no_return: Default::default(),
+            unverified: true,
+            build_checks: Default::default(),
+        }
+    }
+}
+
 struct Seg {
     blob: SegBlob,
     /// The identity of this partition's key sequence: its own blob's id,
@@ -9065,6 +9139,11 @@ struct Seg {
     ord: crate::ordindex::OrdIndex,
     /// Whether `open` rebuilt the index, for `Db::ord_rebuilt`.
     ord_rebuilt: bool,
+    /// What an open that left the segment's checks to its reads keeps of
+    /// them (`KeyCheck::AtFirstRead`), and what a segment nothing checks
+    /// keeps for its form builds (`KeyCheck::Never`, `SegLazy::unverified`);
+    /// none where the open checked it.
+    lazy: Option<Box<SegLazy>>,
     /// Whether any extent here carries the tombstone flag. A read consults
     /// it before paying the newest-first pass that tombstones require.
     ///
@@ -14090,6 +14169,157 @@ struct Tombs {
     bare: bool,
 }
 
+/// A walk of a segment's key section in order that the store makes outside
+/// its reads, by where it is made. Each is read around a fault, under the
+/// kernel's default advice: one given random advice first reads its section
+/// a page a fault, as a recovered store's open under `KeyCheck::Never` read
+/// its level-0 pieces' (`Seg::open_full`). Counted, each with the walks made
+/// under random advice (`Db::in_order_walks`), which no walk makes; a build
+/// without debug assertions keeps no record of the advice and counts none
+/// under it (`Blob::advised_random`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Walk {
+    /// A level-0 piece's walk for its Bloom and tombstone flags at its open.
+    Facts,
+    /// An ordered index rebuilt at its segment's open (`Seg::open_ord`).
+    OrdRebuild,
+    /// A piece's index written again with its facts (`Seg::write_facts`).
+    WriteFacts,
+    /// A partition walked for a record with no value (`Seg::walk_bare`).
+    Bare,
+    /// A merge's walk of its inputs' keys, over mappings of its own.
+    MergeKeys,
+}
+
+/// `Walk`'s count: the walks of each kind, and of those the ones made
+/// under random advice.
+static IN_ORDER_WALKS: [[AtomicU64; 2]; 5] = [const { [AtomicU64::new(0), AtomicU64::new(0)] }; 5];
+
+impl Walk {
+    /// This walk, over `blob`, counted.
+    fn note(self, blob: &Blob<MmapBytes>) {
+        let c = &IN_ORDER_WALKS[self as usize];
+        c[0].fetch_add(1, AtomicOrdering::Relaxed);
+        if blob.advised_random() {
+            c[1].fetch_add(1, AtomicOrdering::Relaxed);
+        }
+    }
+}
+
+/// A finished piece's ordered index with its facts carried in it, where
+/// the store checks its sections as they are read (`KeyCheck::AtFirstRead`) and the
+/// landing has them (`PieceWriter::landing_facts`): so that an open of the
+/// piece takes them from there rather than walking it (`Seg::open_full`),
+/// bound to the piece by its checksum row, read back from `seg`, the
+/// piece's file as its finish left it (`row_crc_of`). Out of line of a seal
+/// of a store that writes none.
+#[cold]
+#[inline(never)]
+fn ord_with_facts(
+    ord: Vec<u8>,
+    facts: Option<&(BlockedBloom, Tombs)>,
+    seg: &vault::File,
+) -> Result<Vec<u8>> {
+    Ok(match facts {
+        Some((b, t)) => crate::ordindex::with_facts(ord, &piece_facts(b, *t, row_crc_of(seg)?)),
+        None => ord,
+    })
+}
+
+/// The CRC-32C of a finished piece's key-section checksum row, read back
+/// from its file where its superblock's extension names the row: four
+/// bytes a 16 KiB piece of the section, so a fingerprint of every byte its
+/// keys and records lie in, which is what a piece's facts are bound to
+/// (`piece_facts`) and what an open takes of the piece it opens
+/// (`Blob::z_source_facts`). 0 for a file whose extension names no row, as
+/// the open reads such a piece.
+fn row_crc_of(seg: &vault::File) -> Result<u32> {
+    let mut page = vec![0u8; crate::format::SUPER as usize];
+    seg.read_exact_at(&mut page, 0)?;
+    let x = crate::blob::decode_super_ext(&page, 1)
+        .ok_or_else(|| err("a finished piece's superblock names no extension"))?;
+    if x.row.1 == 0 {
+        return Ok(0);
+    }
+    let len = usize::try_from(x.row.1).map_err(|_| err("a finished piece's row overflows"))?;
+    let mut row = vec![0u8; len];
+    seg.read_exact_at(&mut row, x.row.0)?;
+    Ok(block::crc32(&row))
+}
+
+/// The checksum row's CRC of the piece `blob` reads (`row_crc_of`), as its
+/// open finds it: 0 where its section names none.
+fn row_crc_in(blob: &Blob<MmapBytes>) -> u32 {
+    blob.key_row_crc().unwrap_or(0)
+}
+
+/// A level-0 piece's facts as its ordered index carries them
+/// (`ordindex::with_facts`): the Bloom's signature, its block count, the
+/// tombstone flags and the CRC of the piece's checksum row (`row_crc_of`)
+/// as four little-endian words, the blocks, and a CRC-32C of all of it.
+/// What its open takes rather than walking the piece's records
+/// (`Seg::bloom_and_tombs`), and refuses where they do not check out
+/// (`stored_facts`) or are another piece's (`Seg::open_first_read`): an
+/// index is bound to its piece by its key count alone, and a Bloom of
+/// another piece's keys answers present keys absent with nothing raised.
+fn piece_facts(bloom: &BlockedBloom, tombs: Tombs, row: u32) -> Vec<u8> {
+    let mut v = Vec::with_capacity(FACT_WORDS * 8 + bloom.blocks.len() * 64 + 4);
+    v.extend_from_slice(&BLOOM_SIG.to_le_bytes());
+    v.extend_from_slice(&(bloom.blocks.len() as u64).to_le_bytes());
+    v.extend_from_slice(&(u64::from(tombs.any) | u64::from(tombs.bare) << 1).to_le_bytes());
+    v.extend_from_slice(&u64::from(row).to_le_bytes());
+    for b in &bloom.blocks {
+        for w in b {
+            v.extend_from_slice(&w.to_le_bytes());
+        }
+    }
+    let crc = crate::block::crc32(&v);
+    v.extend_from_slice(&crc.to_le_bytes());
+    v
+}
+
+/// The words before a piece's facts' blocks (`piece_facts`).
+const FACT_WORDS: usize = 4;
+
+/// The facts `piece_facts` wrote, for a piece of `keys` keys, and the
+/// checksum row's CRC they are bound to, which the caller holds to the
+/// piece it opens: none where their checksum does not hold, the Bloom's
+/// signature is not the running engine's (`BLOOM_SIG`), its block count is
+/// not the one the engine builds for the key count, or the flags hold a bit no
+/// writer sets -- a filter is a function of engine code no checksum can
+/// see, and a stale one would answer present keys absent with nothing
+/// raised.
+fn stored_facts(bytes: &[u8], keys: usize) -> Option<(BlockedBloom, Tombs, u64)> {
+    let (body, crc) = bytes.split_last_chunk::<4>()?;
+    if crate::block::crc32(body) != u32::from_le_bytes(*crc) {
+        return None;
+    }
+    let (words, blocks) = body.split_first_chunk::<{ FACT_WORDS * 8 }>()?;
+    let w = |i: usize| u64::from_le_bytes(words[i * 8..i * 8 + 8].try_into().expect("a word"));
+    let n = BlockedBloom::blocks_for(keys);
+    if w(0) != BLOOM_SIG || w(1) != n as u64 || w(2) > 3 || blocks.len() != n * 64 {
+        return None;
+    }
+    let blocks = blocks
+        .as_chunks::<64>()
+        .0
+        .iter()
+        .map(|b| {
+            std::array::from_fn(|i| {
+                u64::from_le_bytes(b[i * 8..i * 8 + 8].try_into().expect("a word"))
+            })
+        })
+        .collect();
+    Some((
+        BlockedBloom::of_blocks(blocks),
+        Tombs {
+            any: w(2) & 1 != 0,
+            bare: w(2) & 2 != 0,
+        },
+        w(3),
+    ))
+}
+
 impl PieceWriter {
     fn create(
         path: &Path,
@@ -14563,6 +14793,14 @@ impl Seg {
             .unwrap_or(0.0)
     }
 
+    /// Whether pieces of the key section are left to a read's first touch.
+    fn key_checks_pending(&self) -> bool {
+        self.lazy
+            .as_ref()
+            .and_then(|l| l.keys.as_ref())
+            .is_some_and(|c| !c.all())
+    }
+
     /// The record region's place in the segment's file, where the file is
     /// one the directory holds under its name and its descriptor is what a
     /// drop of its page cache is given: a reader that holds its section
@@ -14595,7 +14833,8 @@ impl Seg {
     /// of it -- an ordered index, a merge's slicing -- is built of the
     /// segment's records (`Blob::for_each_record_key`); a scan's count
     /// passes such a record over.
-    fn for_each_key(blob: &Blob<MmapBytes>, f: impl FnMut(&[u8])) -> Result<()> {
+    fn for_each_key(blob: &Blob<MmapBytes>, walk: Walk, f: impl FnMut(&[u8])) -> Result<()> {
+        walk.note(blob);
         blob.for_each_record_key(f)
             .map_err(|e| err(&format!("segment key walk: {e}")))?;
         Ok(())
@@ -14619,9 +14858,60 @@ impl Seg {
         random: bool,
         advise_ord: bool,
         verify: bool,
-        verify_index: bool,
+        key_check: KeyCheck,
+        damage: &std::sync::Arc<crate::flatindex::StoreChecks>,
     ) -> Result<Seg> {
-        Seg::open_full(dir, name, random, advise_ord, verify, verify_index, None)
+        match key_check {
+            KeyCheck::AtFirstRead => {
+                Seg::open_first_read(dir, name, random, advise_ord, verify, damage, None)
+            }
+            k => {
+                let mut seg = Seg::open_full(
+                    dir,
+                    name,
+                    random,
+                    advise_ord,
+                    verify,
+                    k == KeyCheck::AtOpen,
+                    None,
+                )?;
+                if k == KeyCheck::Never {
+                    seg.lazy = Some(Box::new(SegLazy::unverified()));
+                }
+                Ok(seg)
+            }
+        }
+    }
+
+    /// How a form build holds this segment's key section to its checksum
+    /// row before it copies the records (`zfile::KeyVerify`): through the
+    /// segment's own checks while pieces are left to them, and through the
+    /// ones it keeps for its builds where nothing else checks it, so that
+    /// what is verified is not hashed again; not at all where its open
+    /// verified it, its writer handed it, or its checks verified every
+    /// piece.
+    fn build_verify(
+        &self,
+        store: &std::sync::Arc<crate::flatindex::StoreChecks>,
+    ) -> zfile::KeyVerify {
+        match self.lazy.as_ref().and_then(|l| l.keys.as_ref()) {
+            Some(checks) if !checks.all() => zfile::KeyVerify::Through(checks.clone()),
+            Some(_) => zfile::KeyVerify::No,
+            None => match self.lazy.as_deref() {
+                Some(l) if l.unverified => {
+                    let checks = l.build_checks.get_or_init(|| {
+                        let c = self.blob.for_zfile().key_piece_checks().unwrap_or_else(|| {
+                            // No checksum row: no piece to verify.
+                            crate::flatindex::PieceChecks::new(0, 0, 0)
+                        });
+                        c.keep_for(store.clone(), &self.name);
+                        std::sync::Arc::new(c)
+                    });
+                    zfile::KeyVerify::Through(checks.clone())
+                }
+                _ => zfile::KeyVerify::No,
+            },
+        }
     }
 
     /// `open` for a segment this process has just written and synced:
@@ -14688,28 +14978,31 @@ impl Seg {
             },
         )
         .map_err(|e| Seg::refused(dir, name, e))?;
+        // A plain segment opened outside a phase of point reads keeps
+        // the kernel's default advice, which reads around a fault; a
+        // paged mapping's envelope is opened advised for reads far
+        // apart (`pager::Back::open`), so it is given the default here
+        // (`Bytes::advise_default`, nothing for a mapped file), as
+        // `Db::advise` gives it every segment at a switch, and kept for
+        // the envelope where a seal's segment lands readable before it
+        // has one (`pager::Paged::advise`). Left random, a segment
+        // landed in a phase of long scans was read a page a fault where
+        // the plain store's was read a window a fault, until the next
+        // switch. The open's own walks of the key section -- an ordered
+        // index's rebuild, a level-0 piece's walk for its facts -- read it
+        // in order, and are read around a fault whatever the advice
+        // (`Seg::read_around`).
         if random {
             blob.advise_random();
         } else {
-            // A plain segment opened outside a phase of point reads keeps
-            // the kernel's default advice, which reads around a fault; a
-            // paged mapping's envelope is opened advised for reads far
-            // apart (`pager::Back::open`), so it is given the default here
-            // (`Bytes::advise_default`, nothing for a mapped file), as
-            // `Db::advise` gives it every segment at a switch, and kept for
-            // the envelope where a seal's segment lands readable before it
-            // has one (`pager::Paged::advise`). Left random, a segment
-            // landed in a phase of long scans was read a page a fault where
-            // the plain store's was read a window a fault, until the next
-            // switch.
             blob.advise_default();
         }
         let data = blob
             .payload_bytes()
             .unwrap_or(file_len / DATA_PER_FILE.1 * DATA_PER_FILE.0);
         let oname = Db::ord_name_for(name).ok_or_else(|| err("segment name is malformed"))?;
-        let (mut ord, ord_rebuilt) =
-            Seg::open_ord(dir, name, &oname, &blob).map_err(|e| Seg::refused(dir, name, e))?;
+        let (mut ord, ord_rebuilt) = Seg::open_ord(dir, name, &oname, &blob, random)
+            .map_err(|e| Seg::refused(dir, name, e))?;
         // The common prefix, once, off the first key, so a seek's prefix
         // check reads no record.
         let mut key0_len = 0u32;
@@ -14748,7 +15041,9 @@ impl Seg {
             };
             let (bloom, tombs) = match facts {
                 Some(f) => f,
-                None => Seg::bloom_and_tombs(&blob)?,
+                None => {
+                    Seg::read_around(&blob, random, || Seg::bloom_and_tombs(&blob, Walk::Facts))?
+                }
             };
             let Tombs { any: tombs, bare } = tombs;
             return Ok(Seg {
@@ -14765,6 +15060,7 @@ impl Seg {
                 bloom: Some(bloom),
                 ord,
                 ord_rebuilt,
+                lazy: None,
                 tombs,
                 bare,
                 data,
@@ -14816,6 +15112,7 @@ impl Seg {
                 bloom: None,
                 ord,
                 ord_rebuilt,
+                lazy: None,
                 tombs: false,
                 bare: false,
                 data,
@@ -14843,7 +15140,7 @@ impl Seg {
         // is bounded where the level below it is not.
         let (bloom, tombs) = match facts {
             Some(f) => f,
-            None => Seg::bloom_and_tombs(&blob)?,
+            None => Seg::read_around(&blob, random, || Seg::bloom_and_tombs(&blob, Walk::Facts))?,
         };
         let Tombs { any: tombs, bare } = tombs;
         Ok(Seg {
@@ -14860,6 +15157,7 @@ impl Seg {
             bloom: Some(bloom),
             ord,
             ord_rebuilt,
+            lazy: None,
             tombs,
             bare,
             data,
@@ -14916,6 +15214,7 @@ impl Seg {
         name: &str,
         oname: &str,
         blob: &Blob<MmapBytes>,
+        random: bool,
     ) -> Result<(crate::ordindex::OrdIndex, bool)> {
         let path = dir.join(oname);
         let row = key_row_crc(blob)?;
@@ -14928,7 +15227,9 @@ impl Seg {
             blob.keys(),
             blob.keys() * blob.key_at(0).map_or(0, |k| k.len()),
         );
-        Seg::for_each_key(blob, |k| b.push(k))?;
+        Seg::read_around(blob, random, || {
+            Seg::for_each_key(blob, Walk::OrdRebuild, |k| b.push(k))
+        })?;
         write_ord(dir, name, &b.finish_bound(row), true)?;
         let ord = crate::ordindex::OrdIndex::open_bound(&path, blob.keys(), row).map_err(|e| {
             err(&format!(
@@ -14942,7 +15243,191 @@ impl Seg {
     /// the tombstone flag and whether any of its records holds no value:
     /// one walk of the key section for all three, which a piece pays for
     /// the Bloom anyway.
-    fn bloom_and_tombs(blob: &Blob<MmapBytes>) -> Result<(BlockedBloom, Tombs)> {
+    /// A level-0 piece's ordered index written again from its keys with the
+    /// Bloom and tombstone flags its open walked for (`piece_facts`), so the
+    /// next open under `KeyCheck::AtFirstRead` takes them from there: a new
+    /// file renamed over the old, as an open's rebuild of an index is.
+    fn write_facts(dir: &Path, name: &str, seg: &Seg) -> Result<()> {
+        let Some(bloom) = seg.bloom.as_ref() else {
+            return Ok(());
+        };
+        let blob = &seg.blob.0;
+        let mut b = crate::ordindex::Builder::new();
+        b.reserve(
+            blob.keys(),
+            blob.keys() * blob.key_at(0).map_or(0, |k| k.len()),
+        );
+        Seg::for_each_key(blob, Walk::WriteFacts, |k| b.push(k))?;
+        let tombs = Tombs {
+            any: seg.tombs,
+            bare: seg.bare,
+        };
+        let row = row_crc_in(blob);
+        // Bound to the row as every index the store writes is
+        // (`ordindex::SOURCE_AT`), or the open after refuses it.
+        let ord = crate::ordindex::with_facts(b.finish_bound(row), &piece_facts(bloom, tombs, row));
+        write_ord(dir, name, &ord, true)
+    }
+
+    /// The ordered index taken again from its file, as the open takes it,
+    /// once the open has written it again from this piece's keys
+    /// (`write_facts`) over one it took that was another piece's: counted
+    /// as rebuilt (`Db::ord_rebuilt`).
+    fn retake_ord(&mut self, dir: &Path, name: &str, advise_ord: bool) -> Result<()> {
+        let oname = Db::ord_name_for(name).ok_or_else(|| err("segment name is malformed"))?;
+        let mut ord = crate::ordindex::OrdIndex::open_bound(
+            &dir.join(oname),
+            self.blob.0.keys(),
+            key_row_crc(&self.blob.0)?,
+        )?;
+        if let Some(first) = self.blob.0.key_at(0) {
+            ord.learn_prefix(first);
+        }
+        if advise_ord {
+            ord.advise_random();
+        }
+        self.ord = ord;
+        self.ord_rebuilt = true;
+        Ok(())
+    }
+
+    /// `open` under `KeyCheck::AtFirstRead`: the segment opened with its key
+    /// section unverified, then its reader made one that verifies a piece
+    /// at the first read that touches it (`Blob::check_as_read`), the
+    /// checks kept (`SegLazy`). What the open read of the section before
+    /// that -- its first key, for the prefix -- is read again through the
+    /// checks. A level-0 piece's Bloom and tombstone flags are taken from
+    /// its ordered index (`ordindex::read_facts`, `stored_facts`), since
+    /// their walk would read every key unverified; one whose index carries
+    /// none that check out is opened verifying every piece, as
+    /// `KeyCheck::AtOpen` opens it, and its index written again with the
+    /// facts its open walked for (`write_facts`); a segment whose ordered
+    /// index the open rebuilt from its keys, read unverified, is opened
+    /// again so. The ordered index itself is checked at the open, as every
+    /// open checks it. Out of line of every other open.
+    #[inline(never)]
+    /// `damage` is where a failure of one of its pieces is kept for the
+    /// store (`StoreChecks`), and `carried` the checks the same file's reader
+    /// under another name made, a promotion's: taken over, what was
+    /// verified and what failed under them stands.
+    #[allow(clippy::too_many_arguments)]
+    fn open_first_read(
+        dir: &Path,
+        name: &str,
+        random: bool,
+        advise_ord: bool,
+        verify: bool,
+        damage: &std::sync::Arc<crate::flatindex::StoreChecks>,
+        carried: Option<std::sync::Arc<crate::flatindex::PieceChecks>>,
+    ) -> Result<Seg> {
+        // `misbound`: the index is another piece's, its heads with its
+        // facts, and is written again from this piece's keys and taken
+        // again, counted as rebuilt.
+        // Opened as a segment outside a phase of point reads, and advised
+        // random once the index's writing again has walked its keys in
+        // order (`Walk`).
+        let checked = |walked: bool, rebuilt: bool, misbound: bool| -> Result<Seg> {
+            let mut seg = Seg::open_full(dir, name, false, advise_ord, verify, true, None)?;
+            seg.ord_rebuilt |= rebuilt;
+            if walked {
+                Seg::write_facts(dir, name, &seg).map_err(|e| Seg::refused(dir, name, e))?;
+            }
+            if misbound && !seg.ord_rebuilt {
+                seg.retake_ord(dir, name, advise_ord)
+                    .map_err(|e| Seg::refused(dir, name, e))?;
+            }
+            if random {
+                seg.blob.advise_random();
+            }
+            seg.lazy = Some(Box::new(SegLazy {
+                keys: None,
+                facts_walked: walked,
+                no_return: Default::default(),
+                unverified: false,
+                build_checks: Default::default(),
+            }));
+            Ok(seg)
+        };
+        let facts = if name.starts_with("par-") {
+            None
+        } else {
+            let oname = Db::ord_name_for(name).ok_or_else(|| err("segment name is malformed"))?;
+            match crate::ordindex::read_facts(&dir.join(oname))
+                .and_then(|(f, n)| stored_facts(&f, n).map(|f| (f, n)))
+            {
+                Some(f) => Some(f),
+                None => return checked(true, false, false),
+            }
+        };
+        let keys = facts.as_ref().map(|(_, n)| *n);
+        let row = facts.as_ref().map(|((_, _, r), _)| *r);
+        let mut seg = Seg::open_full(
+            dir,
+            name,
+            random,
+            advise_ord,
+            verify,
+            false,
+            facts.map(|((b, t, _), _)| (b, t)),
+        )?;
+        // An index the open rebuilt from the piece's keys -- another
+        // piece's by its count, or by the row it is bound to
+        // (`ordindex::SOURCE_AT`), whose facts are that piece's as well --
+        // carries no facts: the piece is opened again verified, walked for
+        // its own, and its index written again with them, as for facts
+        // that do not check out.
+        if seg.ord_rebuilt || keys.is_some_and(|n| n != seg.blob.0.keys()) {
+            drop(seg);
+            return checked(true, true, false);
+        }
+        // Facts bound to another piece's checksum row are that piece's, and
+        // so is the index that carries them: the piece is walked for its
+        // own and its index written again from its keys, as for facts
+        // that do not check out.
+        if row.is_some_and(|r| r != u64::from(row_crc_in(&seg.blob.0))) {
+            drop(seg);
+            return checked(true, false, true);
+        }
+        let checks = seg
+            .blob
+            .0
+            .check_as_read(
+                crate::blob::BlobOptions {
+                    verify_checksums: verify,
+                    ..Default::default()
+                },
+                carried,
+            )
+            .map_err(|e| Seg::refused(dir, name, e))?;
+        if let Some(c) = &checks {
+            c.keep_for(damage.clone(), name);
+        }
+        if seg.blob.0.keys() > 0 {
+            match seg.blob.0.key_at(0) {
+                Some(first) if first.len() as u32 == seg.key0_len => {
+                    seg.ord.learn_prefix(first);
+                }
+                _ => {
+                    let why = match checks.as_ref().and_then(|c| c.failed()) {
+                        Some(p) => format!("key index checksum mismatch in piece {p}"),
+                        None => "its first key does not read".to_string(),
+                    };
+                    return Err(Seg::refused(dir, name, err(&why)));
+                }
+            }
+        }
+        seg.lazy = Some(Box::new(SegLazy {
+            keys: checks,
+            facts_walked: false,
+            no_return: Default::default(),
+            unverified: false,
+            build_checks: Default::default(),
+        }));
+        Ok(seg)
+    }
+
+    fn bloom_and_tombs(blob: &Blob<MmapBytes>, walk: Walk) -> Result<(BlockedBloom, Tombs)> {
+        walk.note(blob);
         let mut bloom = BlockedBloom::with_capacity(blob.keys());
         let mut tombs = Tombs::default();
         // Keyed by the words the key index takes, so a read's word asks both.
@@ -14967,18 +15452,64 @@ impl Seg {
     /// without saying it holds none (`MANIFEST_CLEAN`), which a release
     /// from before the rule may have promoted from a piece holding a delete
     /// with nothing written after it.
-    fn walk_bare(&mut self) -> Result<bool> {
+    ///
+    /// The walk reads the key section in order, so a segment opened in a
+    /// phase of point reads (`random`) is read around a fault for it and
+    /// advised random again after it, as its open's own walks are
+    /// (`Seg::open_full`).
+    fn walk_bare(&mut self, random: bool) -> Result<bool> {
         let b = self.raw();
-        for rank in 0..b.keys() {
-            let (_, exts) = b
-                .exts_at(rank)
-                .ok_or_else(|| err("segment key walk: a rank the index does not have"))?;
-            if exts.iter().all(|e| e.records() == 0) {
-                self.bare = true;
-                return Ok(true);
+        let found = Seg::read_around(b, random, || -> Result<bool> {
+            Walk::Bare.note(b);
+            for rank in 0..b.keys() {
+                let Some((_, exts)) = b.exts_at(rank) else {
+                    return Err(self.walk_refused());
+                };
+                if exts.iter().all(|e| e.records() == 0) {
+                    return Ok(true);
+                }
             }
+            Ok(false)
+        })?;
+        self.bare |= found;
+        Ok(found)
+    }
+
+    /// What a walk of the key section answers where a rank is not there:
+    /// the store's damage where a piece the walk reached failed its check,
+    /// as a read meeting it answers (`PieceChecks::failed_damage`), and
+    /// otherwise the rank, of this segment, missing.
+    #[cold]
+    #[inline(never)]
+    fn walk_refused(&self) -> std::io::Error {
+        let checks = self.lazy.as_ref().and_then(|l| l.keys.as_ref());
+        match checks.and_then(|c| c.failed_damage()) {
+            Some(why) => err(why),
+            None => err(&format!(
+                "segment {}: key walk: a rank the index does not have",
+                self.name
+            )),
         }
-        Ok(false)
+    }
+
+    /// `walk`, a walk of `blob`'s key section in order, read around a
+    /// fault: a segment advised for reads far apart (`random`) is advised
+    /// normal for it and random again after. Under the random advice a
+    /// recovered store's open under `KeyCheck::Never` read its level-0
+    /// pieces for their facts a page a fault, 135,666 faults for 750 MB,
+    /// where read around a fault it took 1,164 (`Walk`). Out of line of
+    /// the open of a segment that walks nothing.
+    #[cold]
+    #[inline(never)]
+    fn read_around<T>(blob: &Blob<MmapBytes>, random: bool, walk: impl FnOnce() -> T) -> T {
+        if random {
+            blob.advise_normal();
+        }
+        let out = walk();
+        if random {
+            blob.advise_random();
+        }
+        out
     }
 
     /// Whether `key` sorts below this segment's lower fence. An open fence
@@ -25463,7 +25994,7 @@ fn compact_run<R: MergeRest>(plan: MergePlan, rest: R) -> Result<MergeOut> {
     } else {
         let mut all: Vec<Vec<u8>> = Vec::new();
         for b in &blobs {
-            Seg::for_each_key(b, |k| all.push(k.to_vec()))?;
+            Seg::for_each_key(b, Walk::MergeKeys, |k| all.push(k.to_vec()))?;
         }
         all.sort_unstable();
         all.dedup();
@@ -25645,6 +26176,42 @@ fn compact_run<R: MergeRest>(plan: MergePlan, rest: R) -> Result<MergeOut> {
     Ok(out)
 }
 
+/// A merge's input refused by its own open as damaged (`ErrorKind::
+/// InvalidData`): its name and the refusal's words, carried in the merge's
+/// error so that its landing keeps the damage for the store
+/// (`Maint::join_merge`) and no merge reads the input again.
+#[derive(Debug)]
+struct InputDamage {
+    name: String,
+    why: String,
+}
+
+impl InputDamage {
+    #[cold]
+    fn error(name: &str, why: String) -> std::io::Error {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            InputDamage {
+                name: name.to_string(),
+                why,
+            },
+        )
+    }
+
+    /// The damage `e` carries, if it is a merge input's.
+    fn of(e: &std::io::Error) -> Option<&InputDamage> {
+        e.get_ref()?.downcast_ref::<InputDamage>()
+    }
+}
+
+impl std::fmt::Display for InputDamage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.why)
+    }
+}
+
+impl std::error::Error for InputDamage {}
+
 /// A merge's inputs, each mapped by name for the merge's own walk and its
 /// key section verified against its checksum row as it opens, which reads
 /// the whole section. Each open's verification asks the kernel
@@ -25676,7 +26243,14 @@ fn merge_open_inputs<R: MergeRest>(
                 ..Default::default()
             },
         )
-        .map_err(|e| err(&format!("{what} input {}: {e}", vault::shown(dir, name))))?;
+        .map_err(|e| {
+            let why = format!("{what} input {}: {e}", vault::shown(dir, name));
+            if e.kind() == std::io::ErrorKind::InvalidData {
+                InputDamage::error(name, why)
+            } else {
+                err(&why)
+            }
+        })?;
         if let Some(c) = counts {
             let (asks, bytes) = b.open_ahead();
             c.merge_ahead_asks.fetch_add(asks, AtomicOrdering::Relaxed);
@@ -28228,10 +28802,33 @@ struct Shared {
     /// wrote, a seal's, a merge's or a promotion's; see
     /// `Db::ord_rebuilt_at_install`.
     ord_rebuilt_at_install: AtomicU64,
+    /// Under `KeyCheck::AtFirstRead`: the segments returned to the plain
+    /// mapping once every piece was verified, the pieces the segment work
+    /// verified ahead of the reads, the kernel asks it made for them and
+    /// the bytes they asked for (`Maint::key_check_step`,
+    /// `Db::key_check_counts`).
+    key_returns: [AtomicU64; 4],
+    /// The first piece of a key section that failed its word, kept for the
+    /// store until it is opened again (`StoreChecks`): every read's end
+    /// through the checks answers it (`Reader::lazy_end`).
+    store_checks: std::sync::Arc<crate::flatindex::StoreChecks>,
+    /// The bits every handle's two bytes take at its constructor's end
+    /// (`Reader::paged_bits`): `ATTN_PAGED` where the store is under a
+    /// cipher (`pager`), and `ATTN_LAZY` where its open left pieces of its
+    /// segments' key sections to their reads (`KeyCheck::AtFirstRead`),
+    /// whose reads then end through the slow end that answers a piece's
+    /// failure. Set at the open; `ATTN_LAZY` goes once no segment's
+    /// pieces are left to its reads (`Maint::key_check_step`), and a
+    /// handle then drops it at its next slow end (`Reader::lazy_end`).
+    attn_bits: std::sync::atomic::AtomicU8,
     /// The partitions the open walked for a record with no value, the slot
     /// it took saying nothing of them (`MANIFEST_CLEAN`), and of those the
     /// ones that held one (`Seg::walk_bare`); see `Db::bare_walks`.
     bare_walks: [AtomicU64; 2],
+    /// The pending segments the open read back whole before it took their
+    /// slot (`Db::pending_whole`), and of those the ones it opened under
+    /// its own check after; see `Db::pending_checks`.
+    pending_checks: [u64; 2],
     /// A test's: the store writes as a release from before `Seg::bare`
     /// did (`Db::write_as_older_release`).
     as_older: std::sync::atomic::AtomicBool,
@@ -28337,6 +28934,9 @@ struct Shared {
     z_left_seals: std::sync::Mutex<std::collections::HashMap<String, u32>>,
     /// A test's: the next form file build fails as a write error would.
     fail_zbuild: std::sync::atomic::AtomicBool,
+    /// A test's: the next rank before a return to the plain mapping
+    /// fails as a key's read would (`Maint::key_check_return`).
+    fail_return_rank: std::sync::atomic::AtomicBool,
     /// A test's request that a served partition be converted between the
     /// block and the stride forms, the partition's place among the served
     /// ones plus one, zero for none (`Db::zpages_convert_ask`,
@@ -28490,6 +29090,10 @@ struct Shared {
     /// Whether the store shares its live table on demand
     /// (`Options::shares`), resolved at the open.
     shares: bool,
+    /// Whether a seal's ordered index carries its piece's facts
+    /// (`KeyCheck::AtFirstRead`), read by the seal's job from the state
+    /// it already holds rather than captured beside it.
+    index_facts: bool,
     /// What a scan the block cache did not serve asks of the store
     /// (`merge_asks_of`), resolved at the open, so that a reader made at
     /// every seal copies a byte rather than ask the options again (`cost`).
@@ -29950,7 +30554,10 @@ pub struct Reader {
     /// store under `Auto` where the controller runs, `ATTN_PAGED` for a
     /// handle of a store under a cipher. Zero for a read under `Off` or
     /// `Always` in the clear, which pays one load and a branch for it.
-    attn: u8,
+    /// A cell, since `ATTN_LAZY` goes once every segment's pieces are
+    /// verified (`Reader::lazy_end`), where the handle's reads return to
+    /// the code of a store that verified at its open.
+    attn: std::cell::Cell<u8>,
 }
 
 /// `Reader::attn`'s census bit, and `Reader::attn_open`'s open window.
@@ -29962,6 +30569,32 @@ const ATTN_PAGED: u8 = 2;
 /// at the operation's start for the operations the window's stride
 /// stamps, cleared at its end (`zcensus_end`).
 const ATTN_COUNTING: u8 = 4;
+/// A store whose open left pieces of its key sections to its reads
+/// (`KeyCheck::AtFirstRead`), in both: its reads end through `end_slow`,
+/// as a store under a cipher's do, which answers a piece that failed its
+/// word as the damage it is (`Reader::lazy_end`). A store whose
+/// open verified every section, or that was created, has neither bit, and
+/// pays nothing for the check at first read.
+const ATTN_LAZY: u8 = 8;
+
+/// How long a turn of the segment work verifies pieces ahead of the reads
+/// (`Maint::key_check_step`), a batch of `KEY_CHECK_BATCH` at a time: short
+/// beside the landings the same thread serves, whose poll is a tenth of a
+/// millisecond while one is in flight.
+const KEY_CHECK_STEP: std::time::Duration = std::time::Duration::from_millis(20);
+
+/// The pieces of a batch of `Maint::key_check_step`'s: four mebibytes at
+/// 16 KiB a piece, between two looks at the turn's clock.
+const KEY_CHECK_BATCH: usize = 256;
+
+/// The pieces of one kernel ask of `Maint::key_check_step`'s, made just
+/// before the verify touches them (`Blob::verify_key_pieces`): 32 KiB at
+/// 16 KiB a piece, so that a read issued while the verify runs queues
+/// behind one device read of the verify's at most: the largest run at
+/// which a reader beside the verify was measured to read as one beside
+/// none, the verify still reading the section faster than the faults of
+/// a walk under the kernel's own readahead did.
+const KEY_CHECK_ASK: usize = 2;
 
 /// `Reader::looks`: a handle whose fills look for no ask; the upkeep
 /// thread's understudy; the writer's own handle in a store under a
@@ -30623,6 +31256,11 @@ pub struct Db {
     /// a loose run if it fails (`flush`).
     drain_run: Option<LooseRun>,
     mem_bytes: usize,
+    /// What the open that made this handle replayed (`Db::open_replayed`):
+    /// the log's bytes it walked, the WAL's valid bytes and the runs'
+    /// files, and the live table's bytes the replay rebuilt. Zero for a
+    /// store `Db::create` made.
+    open_replayed: [u64; 2],
     /// The puts that overwrote a value where it lay
     /// (`Options::put_in_place`, `Db::puts_in_place`).
     puts_in_place: u64,
@@ -31025,7 +31663,9 @@ impl Entered<'_> {
     fn finish<T>(self, r: Result<T>) -> Result<T> {
         let rd = self.r;
         std::mem::forget(self);
-        let r = if rd.attn != 0 && rd.attn_open.get() & (ATTN_COUNTING | ATTN_PAGED) != 0 {
+        let r = if rd.attn.get() != 0
+            && rd.attn_open.get() & (ATTN_COUNTING | ATTN_PAGED | ATTN_LAZY) != 0
+        {
             rd.end_slow(r)
         } else {
             r
@@ -31253,7 +31893,7 @@ impl Reader {
         // (`end_slow`), at any depth, and nothing is written, or refused,
         // on the word of a key whose values did not read. Behind the
         // handle's byte, which a store in the clear has zero in.
-        let read = if self.attn & ATTN_PAGED != 0 {
+        let read = if self.attn.get() & (ATTN_PAGED | ATTN_LAZY) != 0 {
             self.end_slow(read)
         } else {
             read
@@ -33143,6 +33783,16 @@ fn settle_key<'a>(
 }
 
 impl Reader {
+    /// Whether this handle still ends its reads through the checks of the
+    /// pieces its store's open left to its reads (`ATTN_LAZY`); false once
+    /// it has read past their end (`Reader::lazy_end`).
+    #[doc(hidden)]
+    pub fn reads_end_through_checks(&self) -> bool {
+        self.attn.get() & ATTN_LAZY != 0
+    }
+}
+
+impl Reader {
     /// The state the writer last published. Valid for as long as the
     /// borrow of this handle: the writer frees a state only past every
     /// pinned reader, and never under its own handle.
@@ -33312,7 +33962,10 @@ impl Reader {
                 self.sweep_at_leave();
             }
         }
-        if census && self.attn != 0 && self.attn_open.get() & (ATTN_COUNTING | ATTN_PAGED) != 0 {
+        if census
+            && self.attn.get() != 0
+            && self.attn_open.get() & (ATTN_COUNTING | ATTN_PAGED) != 0
+        {
             self.leave_slow();
         }
         if let Some(slot) = self.slot {
@@ -33343,6 +33996,14 @@ impl Reader {
         {
             self.leave_slow();
         }
+        // A handle of a store whose open left pieces of its key sections to
+        // its reads: the answer is the damage where a piece of this store's
+        // failed, and the bit goes once none is left (`lazy_end`).
+        let r = if self.attn.get() & ATTN_LAZY != 0 {
+            self.lazy_end(r)
+        } else {
+            r
+        };
         match self.shared.pager.as_ref() {
             Some(p) => p.check().and(r),
             None => r,
@@ -33357,7 +34018,7 @@ impl Reader {
     /// (`paged_begin`), which the slot's own word says.
     #[inline(never)]
     fn leave_slow(&self) {
-        if self.attn & ATTN_CENSUS != 0 && self.attn_open.get() & ATTN_COUNTING != 0 {
+        if self.attn.get() & ATTN_CENSUS != 0 && self.attn_open.get() & ATTN_COUNTING != 0 {
             self.zcensus_end();
         }
         if self.page_snap.get() {
@@ -33407,9 +34068,10 @@ impl Reader {
     /// A handle's two bytes with the cipher's bit, where its store is
     /// under one: at each constructor's end.
     fn paged_bits(mut self) -> Reader {
-        if self.shared.pager.is_some() {
-            self.attn |= ATTN_PAGED;
-            self.attn_open.set(self.attn_open.get() | ATTN_PAGED);
+        let bits = self.shared.attn_bits.load(AtomicOrdering::Relaxed);
+        if bits != 0 {
+            *self.attn.get_mut() |= bits;
+            self.attn_open.set(self.attn_open.get() | bits);
         }
         self
     }
@@ -33418,7 +34080,7 @@ impl Reader {
     /// cipher its fills' looks are rests, and so are the understudy's,
     /// which is lent the same forms (`REST_HERE`).
     fn writer_rests(mut self) -> Reader {
-        if self.attn & ATTN_PAGED != 0 {
+        if self.attn.get() & ATTN_PAGED != 0 {
             self.looks = LOOKS_WRITER_RESTS;
             self.fs().abandoned.set(REST_HERE);
         }
@@ -33427,7 +34089,7 @@ impl Reader {
 
     /// The forms' word for no ask to give them up (`FormsState::abandoned`).
     fn not_asked(&self) -> u64 {
-        if self.attn & ATTN_PAGED != 0 {
+        if self.attn.get() & ATTN_PAGED != 0 {
             REST_HERE
         } else {
             u64::MAX
@@ -33440,7 +34102,7 @@ impl Reader {
     /// between two rests were sixty-four blocks' records the cache could
     /// not give back.
     fn look_mask(&self) -> usize {
-        if self.attn & ATTN_PAGED != 0 {
+        if self.attn.get() & ATTN_PAGED != 0 {
             0
         } else {
             63
@@ -33471,7 +34133,7 @@ impl Reader {
         // outermost read of a store under one, which a scan asks so as to
         // walk with rests where it is long. Behind the same two bytes, so
         // a store under none is asked nothing more than it was.
-        self.attn != 0
+        self.attn.get() != 0
             && (self.attn_open.get() != 0 || self.shared.zgate.load() != zselect::GATE_RAW)
             && self.begin_slow(scan)
     }
@@ -33486,7 +34148,7 @@ impl Reader {
         // but for a snapshot's handle or a cache far past its budget,
         // which two loads tell.
         let mut outer = false;
-        if self.attn & ATTN_PAGED != 0 {
+        if self.attn.get() & ATTN_PAGED != 0 {
             if self.depth.get() == 1 {
                 outer = true;
                 if let Some(p) = self.shared.pager.as_ref() {
@@ -33511,7 +34173,7 @@ impl Reader {
             // handle, or the gate away from raw. Called for every read, it
             // was twenty-three instructions a point read in memory, where
             // the controller is in FITS and the call returns at once.
-            if self.attn & ATTN_CENSUS != 0
+            if self.attn.get() & ATTN_CENSUS != 0
                 && (self.attn_open.get() & ATTN_OPEN != 0
                     || self.shared.zgate.load() != zselect::GATE_RAW)
             {
@@ -33519,7 +34181,7 @@ impl Reader {
             }
             return outer;
         }
-        if self.attn & ATTN_CENSUS != 0 {
+        if self.attn.get() & ATTN_CENSUS != 0 {
             self.zcensus_begin_slow(scan);
         }
         outer
@@ -33615,7 +34277,7 @@ impl Reader {
     #[inline]
     fn zcensus_slot(&self) -> Option<usize> {
         self.slot
-            .or(self.pin_slot.filter(|_| self.attn & ATTN_CENSUS != 0))
+            .or(self.pin_slot.filter(|_| self.attn.get() & ATTN_CENSUS != 0))
     }
 
     /// The thread's major faults, from the seam where a test injects them
@@ -33817,7 +34479,7 @@ impl Reader {
         // As the store's cache of plaintext is to see it (`Slot::page`):
         // holding nothing of any file until its next read. Not for a
         // snapshot taken inside a read, which is lent what that read is.
-        if self.attn & ATTN_PAGED != 0 && self.depth.get() == 0 {
+        if self.attn.get() & ATTN_PAGED != 0 && self.depth.get() == 0 {
             self.page_snap.set(true);
             self.shared.readers.page_idle(slot);
         }
@@ -33857,7 +34519,7 @@ impl Reader {
         self.held
             .store(std::ptr::null_mut(), AtomicOrdering::Relaxed);
         self.isolation.set(Isolation::Latest);
-        let snap = self.attn & ATTN_PAGED != 0 && self.page_snap.replace(false);
+        let snap = self.attn.get() & ATTN_PAGED != 0 && self.page_snap.replace(false);
         if snap && self.shared.readers.page_is_idle(slot) {
             // The count the idle took back, for the unpin to take.
             pager::debug_pinned(true);
@@ -35995,7 +36657,13 @@ impl Reader {
     fn lazy_block(&self, at: usize, seg: &Seg, key: &[u8], hint: &mut usize) -> Option<usize> {
         // The block the ordered index's samples name, one a block, where
         // the option for the partition's kind asks for them.
-        let sampled = |on: bool| if on { seg.ord.floor_stride(key) } else { None };
+        let sampled = |on: bool| {
+            if on {
+                seg.ord.floor_stride(key)
+            } else {
+                None
+            }
+        };
         let b = match self.zc(seg) {
             // A covered partition's from the samples first, and from the
             // form's span where a sample ties the key's head.
@@ -36315,6 +36983,30 @@ impl Reader {
         self.read_all_in::<F, false>(key, f)
     }
 
+    /// A read's answer where a piece of a key section of the store has
+    /// failed its word (`Shared::store_checks`): the damage. A failed piece
+    /// reads as bytes its section does not hold, so a read that met it
+    /// answered from the sources around it; and the failure is the store's,
+    /// kept by whoever met it, so every read of the store after it answers
+    /// the damage too, whatever has become of the segment's reader since,
+    /// until the store is opened again.
+    #[cold]
+    #[inline(never)]
+    fn lazy_end<T>(&self, r: Result<T>) -> Result<T> {
+        let r = match self.shared.store_checks.damage() {
+            Some(why) => Err(err(why)),
+            None => r,
+        };
+        // Every segment's pieces verified and its reader returned to the
+        // plain mapping: this handle's reads are a store's that verified
+        // at its open from here on.
+        if self.shared.attn_bits.load(AtomicOrdering::Acquire) & ATTN_LAZY == 0 {
+            self.attn.set(self.attn.get() & !ATTN_LAZY);
+            self.attn_open.set(self.attn_open.get() & !ATTN_LAZY);
+        }
+        r
+    }
+
     /// `read_all` for a store under a cipher, from the census's test at the
     /// read's start on: the start's slow half, the read, and the end's slow
     /// half with the answer in hand, which replaces it with the failure a
@@ -36344,12 +37036,14 @@ impl Reader {
         if !PAGED {
             self.advise(true);
             self.note_read(false);
-            if self.attn != 0
+            if self.attn.get() != 0
                 && (self.attn_open.get() != 0 || self.shared.zgate.load() != zselect::GATE_RAW)
             {
                 // SAFETY: a read of a field of `self`, which is borrowed;
                 // volatile only so that it is a load of its own (above).
-                if unsafe { std::ptr::read_volatile(&self.attn) } & ATTN_PAGED != 0 {
+                if unsafe { std::ptr::read_volatile(self.attn.as_ptr()) } & (ATTN_PAGED | ATTN_LAZY)
+                    != 0
+                {
                     return self.read_all_paged(key, f);
                 }
                 self.begin_slow(false);
@@ -46243,7 +46937,15 @@ impl Db {
             ahead_cold: AtomicU64::new(0),
             ord_rebuilt: AtomicU64::new(0),
             ord_rebuilt_at_install: AtomicU64::new(0),
+            key_returns: Default::default(),
+            store_checks: Default::default(),
+            attn_bits: std::sync::atomic::AtomicU8::new(if held.is_some() {
+                ATTN_PAGED
+            } else {
+                0
+            }),
             bare_walks: [AtomicU64::new(0), AtomicU64::new(0)],
+            pending_checks: [0, 0],
             as_older: std::sync::atomic::AtomicBool::new(false),
             cond_hold: std::sync::atomic::AtomicU8::new(0),
             z: zfile::ZEvents::default(),
@@ -46274,6 +46976,7 @@ impl Db {
             z_finish_coded: std::sync::Mutex::new(Vec::new()),
             z_left_seals: std::sync::Mutex::new(std::collections::HashMap::new()),
             fail_zbuild: std::sync::atomic::AtomicBool::new(false),
+            fail_return_rank: std::sync::atomic::AtomicBool::new(false),
             z_convert_ask: AtomicU64::new(0),
             z_redrop_owe: std::sync::atomic::AtomicBool::new(false),
             zgate: ZGate::new(opts.zpages),
@@ -46326,6 +47029,7 @@ impl Db {
             writer_pin: AtomicUsize::new(usize::MAX),
             share_idle: Default::default(),
             shares: opts.shares(),
+            index_facts: opts.key_check == KeyCheck::AtFirstRead,
             merge_asks: merge_asks_of(&opts),
             share_counts: Default::default(),
             share_populated: AtomicU64::new(0),
@@ -46463,9 +47167,9 @@ impl Db {
             zmemo: opts.handle_memo(),
             zwin: std::cell::Cell::new(ZWindow::closed()),
             attn_open: std::cell::Cell::new(0),
-            attn: u8::from(
+            attn: std::cell::Cell::new(u8::from(
                 opts.zpages_writer_census && opts.zpages == ZPages::Auto && !z_auto_inert(&opts),
-            ),
+            )),
             slot: None,
             pin_slot,
             depth: std::cell::Cell::new(0),
@@ -46517,6 +47221,7 @@ impl Db {
             loose_runs: Vec::new(),
             drain_run: None,
             mem_bytes: 0,
+            open_replayed: [0; 2],
             puts_in_place: 0,
             in_place_at: (u64::MAX, u64::MAX),
             undo: Undo {
@@ -46777,9 +47482,15 @@ impl Db {
         // Only the newest slot's pending names are in doubt: the slot
         // before it was written by a publish that waited for that seal's
         // durable landing.
-        let skipped = match slots.first() {
-            Some(m) if !m.pending.is_empty() => !Db::pending_whole(dir, &opts, &m.pending)?,
-            _ => false,
+        // A pending name read back whole has had its key section verified
+        // by that read, which the open's own check does not do again
+        // (`pending_read`).
+        let (skipped, pending_read) = match slots.first() {
+            Some(m) if !m.pending.is_empty() => match Db::pending_whole(dir, &opts, &m.pending)? {
+                true => (false, m.pending.clone()),
+                false => (true, Vec::new()),
+            },
+            _ => (false, Vec::new()),
         };
         if skipped {
             slots.remove(0);
@@ -47248,11 +47959,16 @@ impl Db {
         // the file the segment work makes for it is not one of them.
         let mut empty_tmps: Vec<(u64, PathBuf)> = Vec::new();
         let mut noteless: Vec<PathBuf> = Vec::new();
+        // The log's bytes this open walks, the runs' files and the WAL's
+        // valid frames (`Db::open_replayed`).
+        let mut replay_log_bytes = 0u64;
         for (id, tmp) in direct_tmps {
-            if vault::len(&tmp).is_ok_and(|n| n == 0) {
+            let tmp_len = vault::len(&tmp);
+            if tmp_len.as_ref().is_ok_and(|n| *n == 0) {
                 empty_tmps.push((id, tmp));
                 continue;
             }
+            replay_log_bytes += tmp_len.unwrap_or(0);
             let named = live.iter().any(|n| Db::name_id(n) == Some(id));
             // A run whose note does not read, in a store whose runs take
             // numbers, is placed by the piece name its close linked to it
@@ -47560,6 +48276,7 @@ impl Db {
             applied.push(next != from && !ended);
             from = next;
             valid_len = valid;
+            replay_log_bytes += valid;
             if ended {
                 live_wal = i;
                 wal_later.extend_from_slice(&wal_ids[i + 1..]);
@@ -47653,8 +48370,12 @@ impl Db {
         );
         // Where the store starts. `Random` starts advised and never moves;
         let starts_random = opts.read_advice.starts_random();
+        // Where a failure of a piece a read meets is kept for the store
+        // (`StoreChecks`), handed to every segment the open leaves checks to.
+        let store_checks = std::sync::Arc::new(crate::flatindex::StoreChecks::default());
         let mut segs = Vec::with_capacity(live.len());
         let (mut bare_walked, mut bare_found) = (0u64, 0u64);
+        let mut pending_again = 0u64;
         for name in &live {
             let advise_ord = opts.read_advice != ReadAdvice::Normal;
             let made = run_facts
@@ -47671,21 +48392,38 @@ impl Db {
                     opts.segment.checksums,
                     Some(fact),
                 )?,
-                None => Seg::open(
+                // A pending segment the open read back whole a moment ago,
+                // its key section verified by that read: opened as one this
+                // process has read, under every check (`Seg::open`'s
+                // `verify_index`), so that nothing checks it again.
+                None if pending_read.contains(name) => Seg::open_full(
                     dir,
                     name,
                     starts_random,
                     advise_ord,
                     opts.segment.checksums,
-                    opts.verify_at_open,
+                    false,
+                    None,
                 )?,
+                None => {
+                    pending_again += u64::from(pending_read.contains(name));
+                    Seg::open(
+                        dir,
+                        name,
+                        starts_random,
+                        advise_ord,
+                        opts.segment.checksums,
+                        opts.key_check,
+                        &store_checks,
+                    )?
+                }
             });
             // A partition the slot says nothing of may be one an older
             // release promoted from a piece holding a delete with no value
             // after it (`MANIFEST_CLEAN`): its records walked once, here.
             if let Some(seg) = segs.last_mut().filter(|s| !clean && s.level > 0) {
                 bare_walked += 1;
-                bare_found += u64::from(seg.walk_bare()?);
+                bare_found += u64::from(seg.walk_bare(starts_random)?);
             }
             // Nothing lent by that open is read again.
             if let Some(h) = &opening {
@@ -47702,6 +48440,9 @@ impl Db {
         }
         let mut segs: Vec<std::sync::Arc<Seg>> =
             segs.into_iter().map(std::sync::Arc::new).collect();
+        // Whether a segment's reader left pieces to its reads: its handles'
+        // reads then end where a piece's failure is answered (`ATTN_LAZY`).
+        let lazy_keys = segs.iter().any(|s| s.key_checks_pending());
         let l0_aligned = sort_segs(&mut segs);
         let (parts, piece_runs, fence_words) = State::placing(&segs, l0_aligned);
         // A store reopened under `Always` attaches the form files it finds
@@ -47869,7 +48610,13 @@ impl Db {
             ahead_cold: AtomicU64::new(0),
             ord_rebuilt: AtomicU64::new(ord_rebuilt),
             ord_rebuilt_at_install: AtomicU64::new(0),
+            key_returns: Default::default(),
+            store_checks,
+            attn_bits: std::sync::atomic::AtomicU8::new(
+                if held.is_some() { ATTN_PAGED } else { 0 } | if lazy_keys { ATTN_LAZY } else { 0 },
+            ),
             bare_walks: [AtomicU64::new(bare_walked), AtomicU64::new(bare_found)],
+            pending_checks: [pending_read.len() as u64, pending_again],
             as_older: std::sync::atomic::AtomicBool::new(false),
             cond_hold: std::sync::atomic::AtomicU8::new(0),
             z: zev,
@@ -47900,6 +48647,7 @@ impl Db {
             z_finish_coded: std::sync::Mutex::new(Vec::new()),
             z_left_seals: std::sync::Mutex::new(std::collections::HashMap::new()),
             fail_zbuild: std::sync::atomic::AtomicBool::new(false),
+            fail_return_rank: std::sync::atomic::AtomicBool::new(false),
             z_convert_ask: AtomicU64::new(0),
             z_redrop_owe: std::sync::atomic::AtomicBool::new(false),
             zgate: ZGate::new(opts.zpages),
@@ -47952,6 +48700,7 @@ impl Db {
             writer_pin: AtomicUsize::new(usize::MAX),
             share_idle: Default::default(),
             shares: opts.shares(),
+            index_facts: opts.key_check == KeyCheck::AtFirstRead,
             merge_asks: merge_asks_of(&opts),
             share_counts: Default::default(),
             share_populated: AtomicU64::new(0),
@@ -48089,9 +48838,9 @@ impl Db {
             zmemo: opts.handle_memo(),
             zwin: std::cell::Cell::new(ZWindow::closed()),
             attn_open: std::cell::Cell::new(0),
-            attn: u8::from(
+            attn: std::cell::Cell::new(u8::from(
                 opts.zpages_writer_census && opts.zpages == ZPages::Auto && !z_auto_inert(&opts),
-            ),
+            )),
             slot: None,
             pin_slot,
             depth: std::cell::Cell::new(0),
@@ -48140,6 +48889,7 @@ impl Db {
             loose_runs: Vec::new(),
             drain_run: None,
             mem_bytes,
+            open_replayed: [replay_log_bytes, mem_bytes as u64],
             puts_in_place: 0,
             in_place_at: (u64::MAX, u64::MAX),
             undo: Undo {
@@ -48717,7 +49467,15 @@ impl Db {
     fn pending_whole(dir: &Path, opts: &Options, names: &[String]) -> Result<bool> {
         let mut whole = true;
         for name in names {
-            let seg = match Seg::open(dir, name, false, false, true, true) {
+            let seg = match Seg::open(
+                dir,
+                name,
+                false,
+                false,
+                true,
+                KeyCheck::AtOpen,
+                &Default::default(),
+            ) {
                 Ok(seg) => seg,
                 // A segment a newer writer made, of flags this reader does
                 // not know: not a torn seal, and not this release's to
@@ -48833,6 +49591,12 @@ impl Db {
         // Synced through the handle the finish wrote by: an open made after
         // the writes is a description the kernel owes no error of theirs to.
         seg.sync_all()?;
+        // The facts in the index as a seal's finish puts them.
+        let ord = if opts.key_check == KeyCheck::AtFirstRead {
+            ord_with_facts(ord, Some(&fact), &seg)?
+        } else {
+            ord
+        };
         drop(seg);
         write_ord(dir, &name, &ord, true)?;
         // A link and not a rename: the temp name stays for the open after
@@ -51089,6 +51853,12 @@ impl Db {
                 let (seg, ord, fact) = w
                     .finish_unsynced_from(&src, !ahead)
                     .map_err(|e| err(&format!("direct finish: {e}")))?;
+                // The facts in the index as the seal's finish puts them.
+                let ord = if shared.index_facts {
+                    ord_with_facts(ord, fact.as_ref(), &seg)?
+                } else {
+                    ord
+                };
                 shared.drain_steps.stamp(3);
                 debug_assert!(
                     bound.is_none_or(|b| vault::len(&tmp).is_ok_and(|n| n <= b)),
@@ -51141,6 +51911,11 @@ impl Db {
                         .finish_unsynced()
                         .map_err(|e| err(&format!("direct finish: {e}")))?;
                     (seg, ord, fact)
+                };
+                let ord = if shared.index_facts {
+                    ord_with_facts(ord, fact.as_ref(), &seg)?
+                } else {
+                    ord
                 };
                 shared.drain_steps.stamp(3);
                 debug_assert!(
@@ -52086,7 +52861,7 @@ impl Db {
                 let tmp = dir.join(format!("seal-{id:08}.tmp"));
                 let _ = vault::remove_file(tmp.as_path());
                 let whole = ranges.len() == 1 && lo.is_empty() && hi.is_none();
-                let ord;
+                let mut ord;
                 let seg;
                 let tombs;
                 let fact;
@@ -52226,6 +53001,9 @@ impl Db {
                                 .map_err(|e| err(&format!("seal finish: {e}")))?;
                         }
                     }
+                    if shared.index_facts {
+                        ord = ord_with_facts(ord, fact.as_ref(), &seg)?;
+                    }
                     debug_assert!(
                         bound.is_none_or(|b| seg.len().is_ok_and(|n| n <= b)),
                         "a finished file within its bound"
@@ -52308,6 +53086,11 @@ impl Db {
         // one read (`Pager::check`).
         if let Some(p) = &self.shared.pager {
             p.check()?;
+        }
+        // Checked at first read, a settle's `Ok` is every piece verified
+        // (`bench/DESIGN.md`): a store that kept a failed piece answers it.
+        if let Some(why) = self.shared.store_checks.damage() {
+            return Err(err(why));
         }
         Ok(())
     }
@@ -53746,7 +54529,7 @@ impl Reader {
             zmemo: self.opts.handle_memo(),
             zwin: std::cell::Cell::new(ZWindow::closed()),
             attn_open: std::cell::Cell::new(0),
-            attn: 0,
+            attn: std::cell::Cell::new(0),
             slot: None,
             pin_slot,
             depth: std::cell::Cell::new(0),
@@ -53779,6 +54562,8 @@ impl Reader {
     /// are taken, and the seal publishes nothing.
     fn seal_reader(&self) -> Option<Reader> {
         let slot = self.shared.readers.claim_engine()?;
+        // The bits `paged_bits` gives a handle, made in place.
+        let bits = self.shared.attn_bits.load(AtomicOrdering::Relaxed);
         Some(
             Reader {
                 shared: self.shared.clone(),
@@ -53802,8 +54587,8 @@ impl Reader {
                 ord_declined: std::cell::Cell::new(0),
                 zmemo: self.opts.handle_memo(),
                 zwin: std::cell::Cell::new(ZWindow::closed()),
-                attn_open: std::cell::Cell::new(0),
-                attn: 0,
+                attn_open: std::cell::Cell::new(bits),
+                attn: std::cell::Cell::new(bits),
                 slot: Some(slot),
                 pin_slot: None,
                 depth: std::cell::Cell::new(0),
@@ -53825,7 +54610,6 @@ impl Reader {
                 shared_local: std::cell::RefCell::new(TableLocal::default()),
                 wrote_shared: std::cell::Cell::new(false),
             }
-            .paged_bits()
             .tallied(),
         )
     }
@@ -53923,9 +54707,9 @@ impl Reader {
             zmemo: self.opts.handle_memo(),
             zwin: std::cell::Cell::new(ZWindow::closed()),
             attn_open: std::cell::Cell::new(0),
-            attn: u8::from(
+            attn: std::cell::Cell::new(u8::from(
                 counted && self.opts.zpages == ZPages::Auto && !z_auto_inert(&self.opts),
-            ),
+            )),
             slot: Some(slot),
             pin_slot: None,
             depth: std::cell::Cell::new(0),
@@ -54233,7 +55017,7 @@ impl Reader {
         // The builder's word (`AHEAD_STOP`): to go on, or, under a cipher,
         // to rest at each block.
         let stop = std::sync::Arc::new(std::sync::atomic::AtomicU8::new(
-            if self.attn & ATTN_PAGED != 0 {
+            if self.attn.get() & ATTN_PAGED != 0 {
                 AHEAD_REST
             } else {
                 0
@@ -54503,6 +55287,37 @@ impl Db {
             .fold(st.mem.kept_bytes(), |b, t| b.saturating_add(t.kept_bytes()))
     }
 
+    /// A seal's thread, named, so that the door knows the thread for the
+    /// store's (`vault::counted`); a thread the system will not make is the
+    /// panic `thread::spawn` made of it.
+    ///
+    /// Never inlined: the name is made and handed to the thread once a
+    /// spawn, and inlined through `hand_seal` into `seal_table` the named
+    /// spawn took registers from the seal's own code, which spilled around
+    /// the job's captures (`seal_table` +98 instructions over the `land`
+    /// probe's eight seals, read by instruction). The job comes boxed,
+    /// where it is built: taken by value, a spawn out of line copied its
+    /// captures at every seal.
+    #[inline(never)]
+    fn spawn_seal(job: SealThread) -> SealHandle {
+        std::thread::Builder::new()
+            .name("supdb-seal".into())
+            .spawn(job)
+            .expect("a seal's thread")
+    }
+
+    /// A merge's thread, named as a seal's is (`Db::spawn_seal`), and out
+    /// of line for the same reason: inlined into `Maint::start_compact`,
+    /// the named spawn took that function's registers around the job's
+    /// captures. The job comes boxed, where it is built.
+    #[inline(never)]
+    fn spawn_merge(job: MergeThread) -> MergeHandle {
+        std::thread::Builder::new()
+            .name("supdb-merge".into())
+            .spawn(job)
+            .expect("a merge's thread")
+    }
+
     /// A seal's work started on a thread of its own and handed to the
     /// segment work to land, with the table it writes out -- frozen, or
     /// handed live -- for the landing to retire, and the WAL and the temp
@@ -54543,18 +55358,12 @@ impl Db {
             readable: readable.clone(),
             shared: self.shared.clone(),
         };
-        // Named, so that the door knows the thread for the store's
-        // (`vault::counted`); a thread the system will not make is the
-        // panic `thread::spawn` made of it.
-        let handle = std::thread::Builder::new()
-            .name("supdb-seal".into())
-            .spawn(move || {
-                let _live = live.on_thread();
-                // Dropped after the job's return or through its unwind.
-                let _end = end;
-                job(&signal)
-            })
-            .expect("a seal's thread");
+        let handle = Db::spawn_seal(Box::new(move || {
+            let _live = live.on_thread();
+            // Dropped after the job's return or through its unwind.
+            let _end = end;
+            job(&signal)
+        }));
         let job = SealJob {
             handle,
             readable,
@@ -55696,6 +56505,24 @@ impl Db {
         )
     }
 
+    /// What the open that made this handle replayed: the log's bytes it
+    /// walked -- the WAL's valid frames and the files of the runs of
+    /// ordered ingest it took -- and the bytes of the live table the
+    /// replay rebuilt, as the seal threshold counts them. Both zero for a
+    /// store `Db::create` made: the quantities a store's log and live
+    /// table cost a restart (`Reader::seal_threshold`).
+    #[doc(hidden)]
+    pub fn open_replayed(&self) -> [u64; 2] {
+        self.open_replayed
+    }
+
+    /// The live table's bytes as the seal threshold counts them: what the
+    /// next commit holds against `Reader::seal_threshold`.
+    #[doc(hidden)]
+    pub fn live_table_bytes(&self) -> usize {
+        self.mem_bytes
+    }
+
     /// A test's: whether anything of the log is unsynced -- frames of the
     /// live file, a file a rotation left loose, or the directory entry of
     /// a new one: what a sync by policy syncs.
@@ -56106,6 +56933,7 @@ impl Db {
                 plan.rides = self.opts.one_file;
                 plan.sync = self.opts.z_build_syncs(plan.drop_output);
                 plan.ahead = ZBUILD_AHEAD;
+                plan.verify = seg.build_verify(&self.shared.store_checks);
                 plan.group_bytes = zpages::ZGROUP_BYTES;
                 plan.coding = self.opts.z_coding();
                 plan.raw_tails = self.opts.zpages_raw_tails;
@@ -56380,6 +57208,24 @@ impl Db {
             self.with_maint(|m| m.z_sweep_settled())?;
         }
         Ok(())
+    }
+
+    /// A test's: `why` kept as the store's damage (`StoreChecks::keep`)
+    /// with no piece failed: a liar for the sites that read the damage
+    /// apart from the pieces' checks, which a real failure reaches only
+    /// with a piece that keeps its segment on its checks for life.
+    #[doc(hidden)]
+    pub fn keep_damage(&self, why: &str) {
+        self.shared.store_checks.keep(why.to_string());
+    }
+
+    /// A test's: the next rank of the segments a return to the plain
+    /// mapping publishes fails, as a key's read failing would.
+    #[doc(hidden)]
+    pub fn fail_next_return_rank(&self) {
+        self.shared
+            .fail_return_rank
+            .store(true, AtomicOrdering::Release);
     }
 
     /// A test's: the next form file build fails as a write error would.
@@ -58273,7 +59119,7 @@ impl Reader {
             zmemo: self.opts.handle_memo(),
             zwin: std::cell::Cell::new(ZWindow::closed()),
             attn_open: std::cell::Cell::new(0),
-            attn: 0,
+            attn: std::cell::Cell::new(0),
             slot: None,
             // A slot of its own for the passes, which pin it as the
             // writer's operations pin the writer's.
@@ -59111,6 +59957,92 @@ impl Db {
         )
     }
 
+    /// The level-0 pieces of the state whose open walked their records for
+    /// their Bloom and tombstone flags (`Seg::open_first_read`), and how many
+    /// level-0 pieces it holds: a piece a seal wrote carries its facts in
+    /// its ordered index, and one a writer handed its facts to at its
+    /// landing walked nothing either.
+    #[doc(hidden)]
+    pub fn level0_facts_walked(&self) -> (u64, u64) {
+        let _entered = self.enter();
+        let l0 = self.segs().iter().filter(|s| s.level == 0);
+        let (walked, all) = l0.fold((0u64, 0u64), |(w, a), s| {
+            (
+                w + u64::from(s.lazy.as_ref().is_some_and(|l| l.facts_walked)),
+                a + 1,
+            )
+        });
+        (walked, all)
+    }
+
+    /// The segments of the state whose open left their key sections'
+    /// checks to their reads (`KeyCheck::AtFirstRead`, `Seg::open_first_read`).
+    #[doc(hidden)]
+    pub fn segments_checked_as_read(&self) -> u64 {
+        let _entered = self.enter();
+        self.segs()
+            .iter()
+            .filter(|s| s.lazy.as_ref().is_some_and(|l| l.keys.is_some()))
+            .count() as u64
+    }
+
+    /// Under `KeyCheck::AtFirstRead`: the segments returned to the plain
+    /// mapping, the pieces the segment work verified ahead of the reads,
+    /// the kernel asks it made for them, and the bytes they asked for
+    /// (`Maint::key_check_step`).
+    #[doc(hidden)]
+    pub fn key_check_counts(&self) -> [u64; 4] {
+        let c = &self.shared.key_returns;
+        [0, 1, 2, 3].map(|i| c[i].load(AtomicOrdering::Relaxed))
+    }
+
+    /// The pieces of key sections this open of the store has hashed after
+    /// its open, held or failed, however each was met -- at a read's first
+    /// touch, by the segment work's verify, by a form file's build -- and
+    /// under whichever name its file stood (`flatindex::StoreChecks`): a
+    /// piece checked once in the store's life is hashed once.
+    #[doc(hidden)]
+    pub fn pieces_hashed(&self) -> u64 {
+        self.shared.store_checks.hashed()
+    }
+
+    /// Under `KeyCheck::AtFirstRead`: the kernel asks the reads made ahead
+    /// of their first touch of pieces not yet verified, over the segments
+    /// still on their checks (`flatindex::PieceChecks::asks`).
+    #[doc(hidden)]
+    pub fn key_piece_asks(&self) -> u64 {
+        let _entered = self.enter();
+        self.segs()
+            .iter()
+            .filter_map(|s| s.lazy.as_ref().and_then(|l| l.keys.as_ref()))
+            .map(|c| c.asks())
+            .sum()
+    }
+
+    /// Whether this store's handles still end their reads through the
+    /// checks of pieces left to them (`ATTN_LAZY`).
+    #[doc(hidden)]
+    pub fn key_checks_routed(&self) -> bool {
+        self.shared.attn_bits.load(AtomicOrdering::Acquire) & ATTN_LAZY != 0
+    }
+
+    /// The process's walks of a segment's key section in order outside the
+    /// reads, by kind (`Walk`: a level-0 piece's walk for its facts at its
+    /// open, an ordered index's rebuild, a piece's index written again with
+    /// its facts, a partition's walk for a record with no value, a merge's
+    /// walk of its inputs' keys), each with the ones made under random
+    /// advice, which no walk makes, and which a build without debug
+    /// assertions does not count. The process's, every store's in it.
+    #[doc(hidden)]
+    pub fn in_order_walks() -> [[u64; 2]; 5] {
+        std::array::from_fn(|i| {
+            [
+                IN_ORDER_WALKS[i][0].load(AtomicOrdering::Relaxed),
+                IN_ORDER_WALKS[i][1].load(AtomicOrdering::Relaxed),
+            ]
+        })
+    }
+
     /// Ordered indexes this open found missing, torn or describing another
     /// segment and rebuilt from their segments' keys (`Options::ord_durable`).
     pub fn ord_rebuilt(&self) -> u64 {
@@ -59138,6 +60070,17 @@ impl Db {
             w[0].load(AtomicOrdering::Relaxed),
             w[1].load(AtomicOrdering::Relaxed),
         )
+    }
+
+    /// A test's: the pending segments the open read back whole before it
+    /// took the slot naming them (`Options::manifest_pending`), and of
+    /// those the ones it opened under its own check (`Options::key_check`)
+    /// after -- hashed again at the open, left to the reads, or left to a
+    /// form file's build -- which verify again what the read back had.
+    #[doc(hidden)]
+    pub fn pending_checks(&self) -> (u64, u64) {
+        let [read, again] = self.shared.pending_checks;
+        (read, again)
     }
 
     /// Partitions' ordered-index heads copied into anonymous memory over
@@ -61908,6 +62851,18 @@ impl SealReadable {
     }
 }
 
+/// A seal's job as its thread runs it (`Db::spawn_seal`).
+type SealThread = Box<dyn FnOnce() -> Result<Vec<String>> + Send + 'static>;
+
+/// A seal's thread, as `Db::spawn_seal` starts it and the landing joins it.
+type SealHandle = std::thread::JoinHandle<Result<Vec<String>>>;
+
+/// A merge's job, boxed where it is built, for `Db::spawn_merge`.
+type MergeThread = Box<dyn FnOnce() -> Result<MergeOut> + Send + 'static>;
+
+/// A merge's thread, as `Db::spawn_merge` starts it and its landing joins it.
+type MergeHandle = std::thread::JoinHandle<Result<MergeOut>>;
+
 /// A seal thread's end, returned or unwound, said where it is dropped:
 /// `SealReadable::ended` set, then the segment work's thread and the
 /// seal's waiters woken.
@@ -62247,7 +63202,7 @@ enum MaintJob {
 /// slot, whichever holds it; and the WAL and the temp name the durable
 /// landing retires. `draining` books the wait as a flush's.
 struct SealJob {
-    handle: std::thread::JoinHandle<Result<Vec<String>>>,
+    handle: SealHandle,
     readable: std::sync::Arc<SealReadable>,
     landed: bool,
     table: std::sync::Arc<MemTable>,
@@ -62913,6 +63868,11 @@ struct Maint {
     /// refusal, so none is planned again until its inputs change. Pruned
     /// of a set an input of which is no longer live.
     merges_refused: Vec<Vec<String>>,
+    /// The inputs a merge's own open refused as damaged, with the
+    /// refusal's words (`InputDamage`): the failure is kept, the store's
+    /// damage (`StoreChecks::keep`), and a merge planned over one of them
+    /// answers it without reading the input again (`start_compact`).
+    refused: Vec<(String, String)>,
     /// The seals in flight, landed in the order they were handed: a seal's
     /// WAL is retired only after its own manifest, and the manifest's
     /// covered sequence is a maximum, so a later seal landed first would
@@ -63273,6 +64233,9 @@ impl Maint {
             self.idle_plan();
             self.shape_if_read(false);
             self.z_step();
+            if self.shared.attn_bits.load(AtomicOrdering::Acquire) & ATTN_LAZY != 0 {
+                self.key_check_step(KEY_CHECK_STEP);
+            }
             self.one_look(false);
             self.short_look();
             self.sweep_spares();
@@ -63350,6 +64313,14 @@ impl Maint {
             MaintAsk::Settle => {
                 self.join_seal(false)?;
                 self.join_compact()?;
+                // Every piece the open left to the reads verified, and the
+                // segments returned to the plain mapping
+                // (`KeyCheck::AtFirstRead`), while a turn makes progress.
+                while self.shared.attn_bits.load(AtomicOrdering::Acquire) & ATTN_LAZY != 0 {
+                    if !self.key_check_step(KEY_CHECK_STEP) {
+                        break;
+                    }
+                }
                 z_finish_wait(&self.shared);
                 self.z_rewarm_join();
                 self.z_join_asks();
@@ -63953,6 +64924,7 @@ impl Maint {
             spares: Vec::new(),
             compacting: Vec::new(),
             merges_refused: Vec::new(),
+            refused: Vec::new(),
             sealing: std::collections::VecDeque::new(),
             seals_stopped: false,
             collecting: false,
@@ -64130,9 +65102,15 @@ impl Maint {
     /// (`Shared::seal_wakers`), the floor under a missed wake its timeout.
     /// The join's wait under `unlent`, as a wait for another thread's
     /// work is, which in a plain store is the wait, and the drain's as it
-    /// waited before (`lend` false). Inline in its callers, as the poll
-    /// it replaced was: its turns are each caller's own count.
-    #[inline(always)]
+    /// waited before (`lend` false).
+    ///
+    /// Never inlined: how many turns the wait takes is how long the seal's
+    /// thread takes, which follows the machine. Inline in its callers, as
+    /// the poll it replaced was, the turns were each caller's own count,
+    /// and the `land` probe read `join_seal` +74 and +283 against the same
+    /// source; here they are this function's, held to a bound of their own
+    /// (`scripts/cost-hot.txt`), and the callers' counts are their own work.
+    #[inline(never)]
     fn seal_phase_wait(&mut self, lend: bool) -> Result<bool> {
         let shared = self.shared.clone();
         let mut waiting = None;
@@ -65547,20 +66525,52 @@ impl Maint {
             // old name read it, and reading it again was most of the
             // promotion a drain waits for, 6-7 ms for a run of three
             // hundred thousand keys.
-            let mut seg = Seg::open(
-                &self.dir,
-                &new,
-                self.advice_random(),
-                self.opts.read_advice != ReadAdvice::Normal,
-                self.opts.segment.checksums,
-                false,
-            )?;
+            // Read as the old name's reader read it: checked as it is read
+            // where that reader had pieces left to its reads, an open's
+            // under `AtFirstRead`, through the checks it made, so that what
+            // it verified is not hashed again and a piece that failed under
+            // it stays failed; and unchecked where it had none, the open
+            // having verified it or its writer handed it.
+            let mut seg = match segs[si].lazy.as_ref().and_then(|l| l.keys.clone()) {
+                Some(checks) if !checks.all() => Seg::open_first_read(
+                    &self.dir,
+                    &new,
+                    self.advice_random(),
+                    self.opts.read_advice != ReadAdvice::Normal,
+                    self.opts.segment.checksums,
+                    &self.shared.store_checks,
+                    Some(checks),
+                )?,
+                _ => Seg::open(
+                    &self.dir,
+                    &new,
+                    self.advice_random(),
+                    self.opts.read_advice != ReadAdvice::Normal,
+                    self.opts.segment.checksums,
+                    KeyCheck::Never,
+                    &self.shared.store_checks,
+                )?,
+            };
             self.count_install(&seg);
             // What the old name's open found of its records goes with the
             // file: a partition the open found holding a record with no
             // value, its fence closed by the pieces promoted above it,
             // holds it still (`Seg::bare`).
             seg.bare = segs[si].bare;
+            // A file nothing verified is not verified by a new name, and a
+            // file verified is not unverified by one: the plain open above
+            // is `Never`'s for a segment whose checks were done or that
+            // nothing checks, so the old segment says which.
+            match segs[si].lazy.as_deref() {
+                Some(old) if old.unverified => {
+                    if let (Some(c), Some(new)) = (old.build_checks.get(), seg.lazy.as_deref()) {
+                        let _ = new.build_checks.set(c.clone());
+                    }
+                }
+                // Verified, or checked as read and opened so above.
+                _ if seg.lazy.as_deref().is_some_and(|l| l.unverified) => seg.lazy = None,
+                _ => {}
+            }
             segs[si] = std::sync::Arc::new(seg);
             old_names.push(old);
         }
@@ -66097,6 +67107,174 @@ impl Maint {
     /// its backoff has passed, the rebuild of a form file a check took out
     /// of service; the loop's own turns build only for partitions with
     /// none, and only under `Options::zpages_eager`.
+    /// Under `KeyCheck::AtFirstRead`, a turn of the segment work's: up to
+    /// `budget` pieces no read has touched verified, on the segments in
+    /// order (`Blob::verify_key_pieces`), the kernel asked for their span
+    /// first where it is not resident; then
+    /// every segment whose pieces are all verified opened again on the
+    /// plain mapping and published, the old state freed past every pin as
+    /// any other (`publish_segs`), so that its reads take the code of a
+    /// store that verified at its open. A segment with a piece that failed
+    /// stays on its checks, which answer the damage. Once none is left,
+    /// the store's handles drop `ATTN_LAZY` (`Reader::lazy_end`). Whether
+    /// the turn verified or returned anything.
+    #[cold]
+    #[inline(never)]
+    fn key_check_step(&mut self, budget: std::time::Duration) -> bool {
+        let until = std::time::Instant::now() + budget;
+        let mut verified = 0u64;
+        let (ready, left) = {
+            let _op = self.op();
+            let (mut ready, mut left) = (Vec::new(), false);
+            for seg in self.segs().iter() {
+                let Some(lazy) = seg.lazy.as_deref() else {
+                    continue;
+                };
+                let Some(checks) = lazy.keys.as_ref() else {
+                    continue;
+                };
+                if lazy.no_return.load(AtomicOrdering::Relaxed) {
+                    left = true;
+                    continue;
+                }
+                while !checks.all()
+                    && checks.failed().is_none()
+                    && std::time::Instant::now() < until
+                {
+                    let (n, asked, asks) =
+                        seg.blob
+                            .0
+                            .verify_key_pieces(checks, KEY_CHECK_BATCH, KEY_CHECK_ASK);
+                    let c = &self.shared.key_returns;
+                    c[1].fetch_add(n as u64, AtomicOrdering::Relaxed);
+                    c[2].fetch_add(u64::from(asks), AtomicOrdering::Relaxed);
+                    c[3].fetch_add(asked, AtomicOrdering::Relaxed);
+                    verified += n as u64;
+                    if n == 0 {
+                        break;
+                    }
+                }
+                // A failed piece is never verified, so `all` is never true
+                // of a segment with one.
+                if checks.all() {
+                    ready.push(seg.clone());
+                } else {
+                    left = true;
+                }
+            }
+            (ready, left)
+        };
+        let returned = !ready.is_empty() && self.key_check_return(&ready);
+        // The route stays while the store keeps a failed piece: every
+        // read's end answers it (`Reader::lazy_end`), whatever became of
+        // the segment that failed.
+        if !left && ready.is_empty() && self.shared.store_checks.damage().is_none() {
+            self.shared
+                .attn_bits
+                .fetch_and(!ATTN_LAZY, AtomicOrdering::AcqRel);
+        }
+        verified > 0 || returned
+    }
+
+    /// The segments `ready`, every piece of each verified, opened again
+    /// on the plain mapping with what their open found (the Bloom and the
+    /// tombstone flags, a partition's record with no value) and published
+    /// in their places. A segment whose open fails keeps its checks for
+    /// the open's life (`SegLazy::no_return`), and so does every one of a
+    /// return whose rank before the publish fails: a failure is kept, and
+    /// a return tried again at every turn reopens its segments each time
+    /// for a rank that fails again. Each is found in the list
+    /// as it stands now by its identity, never by the place it had when
+    /// it was verified, and one no longer in it is left to whatever
+    /// replaced it.
+    fn key_check_return(&mut self, ready: &[std::sync::Arc<Seg>]) -> bool {
+        let mut segs = {
+            let _op = self.op();
+            self.segs().to_vec()
+        };
+        let mut returned = 0u64;
+        for r in ready {
+            let Some(si) = segs.iter().position(|s| std::sync::Arc::ptr_eq(s, r)) else {
+                continue;
+            };
+            let old = &segs[si];
+            let facts = old.bloom.clone().map(|b| {
+                (
+                    b,
+                    Tombs {
+                        any: old.tombs,
+                        bare: old.bare,
+                    },
+                )
+            });
+            match Seg::open_landed(
+                &self.dir,
+                &old.name,
+                self.advice_random(),
+                self.opts.read_advice != ReadAdvice::Normal,
+                self.opts.segment.checksums,
+                facts,
+            ) {
+                Ok(mut seg) => {
+                    seg.bare = old.bare;
+                    seg.ord_rebuilt = old.ord_rebuilt;
+                    // The form file the old reader served is the same
+                    // file's, and is attached to the new one before it is
+                    // published: a cell left empty sends the partition's
+                    // reads to the raw form until something attaches the
+                    // file again, which under the controller is nothing
+                    // that the return asks for.
+                    if old.z.get().is_some() {
+                        Db::z_attach(
+                            &self.dir,
+                            &seg,
+                            Db::z_advise(&self.opts),
+                            self.opts.zpages_memo,
+                            self.opts.zpages_scan_prefetch,
+                            ZAttachLines {
+                                drop_raw: z_drop_now(&self.opts, &self.shared),
+                                time_decodes: self.opts.z_times_decodes(),
+                            },
+                            &self.opts.z_stride_attach(),
+                            &self.shared.z,
+                        );
+                    }
+                    segs[si] = std::sync::Arc::new(seg);
+                    returned += 1;
+                }
+                Err(_) => {
+                    if let Some(l) = old.lazy.as_deref() {
+                        l.no_return.store(true, AtomicOrdering::Relaxed);
+                    }
+                }
+            }
+        }
+        // The rank reads the state (whether the store shares its live
+        // table), which the upkeep reads inside an operation.
+        if returned == 0 {
+            return false;
+        }
+        let ranked = {
+            let _op = self.op();
+            !self
+                .shared
+                .fail_return_rank
+                .swap(false, AtomicOrdering::AcqRel)
+                && self.rank_before_publish(&segs).is_ok()
+        };
+        if !ranked {
+            for r in ready {
+                if let Some(l) = r.lazy.as_deref() {
+                    l.no_return.store(true, AtomicOrdering::Relaxed);
+                }
+            }
+            return false;
+        }
+        self.publish_segs(segs);
+        self.shared.key_returns[0].fetch_add(returned, AtomicOrdering::Relaxed);
+        true
+    }
+
     fn z_step(&mut self) {
         self.z_heads_look();
         if self.z_auto {
@@ -70605,6 +71783,7 @@ impl Maint {
             self.opts.zpages_drop_behind && (!dormant || past),
         );
         plan.rides = self.opts.one_file;
+        plan.verify = seg.build_verify(&self.shared.store_checks);
         // A conversion's file goes the same way where the option says
         // (`Options::zpages_convert_drops_output`), and is asked back
         // where it is taken in: the pages a write leaves in the cache
@@ -71356,6 +72535,13 @@ impl Maint {
         if inputs.is_empty() {
             return Ok(());
         }
+        // A merge over an input a merge's open refused answers that
+        // refusal, kept, and reads nothing: a failure is kept, never tried
+        // again. Out of line, behind the one test of a list that is empty
+        // in every store with no damage.
+        if !self.refused.is_empty() {
+            self.refused_answer(&inputs)?;
+        }
         // A merge over inputs whose merge refused its output meets the
         // same refusal: it is not planned again until they change.
         if self.refusals_standing() {
@@ -71526,70 +72712,67 @@ impl Maint {
         let live = self.shared.life.job();
         // Named, so that the door knows the thread for the store's
         // (`vault::counted`).
-        let handle = std::thread::Builder::new()
-            .name("supdb-merge".into())
-            .spawn(move || {
-                let _live = live.on_thread();
-                // Dropped after the job's return or through its unwind.
-                let _end = end;
-                // A test's hold before the merge reads anything
-                // (`Db::hold_merge_start`): its inputs are named already. In
-                // a store that was crashed the hold stands (`Life::held`).
-                while held.merge_hold.load(AtomicOrdering::Acquire) & MERGE_HOLD_START != 0 {
+        let handle = Db::spawn_merge(Box::new(move || {
+            let _live = live.on_thread();
+            // Dropped after the job's return or through its unwind.
+            let _end = end;
+            // A test's hold before the merge reads anything
+            // (`Db::hold_merge_start`): its inputs are named already. In
+            // a store that was crashed the hold stands (`Life::held`).
+            while held.merge_hold.load(AtomicOrdering::Acquire) & MERGE_HOLD_START != 0 {
+                held.life.held_while(|| {
+                    held.merge_hold.load(AtomicOrdering::Acquire) & MERGE_HOLD_START != 0
+                });
+                std::thread::park_timeout(MAINT_LAND_POLL);
+            }
+            let leavings = dir.clone();
+            let out = compact_job(MergePlan {
+                dir,
+                inputs: job_inputs,
+                ids: held.clone(),
+                taken: job_taken,
+                cut_on,
+                cut_at,
+                end_seq,
+                parts,
+                fences,
+                max_keys,
+                opts,
+                cursors,
+                background_io,
+                sync_every,
+                inline_max,
+                ord_durable,
+                counts: Some(held.clone()),
+                read_ahead,
+                ahead_shares,
+                zfinish,
+            });
+            // A merge the key section's limit refused lands nothing, and
+            // what it wrote under its ids is nobody's: its temp name and the
+            // outputs it finished. One that failed otherwise -- a close's
+            // cancel among them -- leaves them to the open's sweep.
+            if out.as_ref().is_err_and(is_recs_refusal) {
+                if let Some(taken) = taken.as_ref().and_then(|t| t.lock().ok()) {
+                    remove_merge_leavings(&leavings, &taken);
+                }
+            }
+            // A test's hold before the landing (`Db::hold_merge_landing`),
+            // the merge's outputs written and their directory fsynced.
+            if held.merge_hold.load(AtomicOrdering::Acquire) & MERGE_HOLD_LANDING != 0 {
+                held.merge_hold
+                    .fetch_or(MERGE_HOLD_WAITING, AtomicOrdering::AcqRel);
+                while held.merge_hold.load(AtomicOrdering::Acquire) & MERGE_HOLD_LANDING != 0 {
                     held.life.held_while(|| {
-                        held.merge_hold.load(AtomicOrdering::Acquire) & MERGE_HOLD_START != 0
+                        held.merge_hold.load(AtomicOrdering::Acquire) & MERGE_HOLD_LANDING != 0
                     });
                     std::thread::park_timeout(MAINT_LAND_POLL);
                 }
-                let leavings = dir.clone();
-                let out = compact_job(MergePlan {
-                    dir,
-                    inputs: job_inputs,
-                    ids: held.clone(),
-                    taken: job_taken,
-                    cut_on,
-                    cut_at,
-                    end_seq,
-                    parts,
-                    fences,
-                    max_keys,
-                    opts,
-                    cursors,
-                    background_io,
-                    sync_every,
-                    inline_max,
-                    ord_durable,
-                    counts: Some(held.clone()),
-                    read_ahead,
-                    ahead_shares,
-                    zfinish,
-                });
-                // A merge the key section's limit refused lands nothing, and
-                // what it wrote under its ids is nobody's: its temp name and the
-                // outputs it finished. One that failed otherwise -- a close's
-                // cancel among them -- leaves them to the open's sweep.
-                if out.as_ref().is_err_and(is_recs_refusal) {
-                    if let Some(taken) = taken.as_ref().and_then(|t| t.lock().ok()) {
-                        remove_merge_leavings(&leavings, &taken);
-                    }
-                }
-                // A test's hold before the landing (`Db::hold_merge_landing`),
-                // the merge's outputs written and their directory fsynced.
-                if held.merge_hold.load(AtomicOrdering::Acquire) & MERGE_HOLD_LANDING != 0 {
-                    held.merge_hold
-                        .fetch_or(MERGE_HOLD_WAITING, AtomicOrdering::AcqRel);
-                    while held.merge_hold.load(AtomicOrdering::Acquire) & MERGE_HOLD_LANDING != 0 {
-                        held.life.held_while(|| {
-                            held.merge_hold.load(AtomicOrdering::Acquire) & MERGE_HOLD_LANDING != 0
-                        });
-                        std::thread::park_timeout(MAINT_LAND_POLL);
-                    }
-                    held.merge_hold
-                        .fetch_and(!MERGE_HOLD_WAITING, AtomicOrdering::AcqRel);
-                }
-                out
-            })
-            .expect("a thread of the store's");
+                held.merge_hold
+                    .fetch_and(!MERGE_HOLD_WAITING, AtomicOrdering::AcqRel);
+            }
+            out
+        }));
         if !self.compacting.is_empty() {
             SealCounts::add(&self.shared.seal_counts.merges_beside, 1);
         }
@@ -71616,6 +72799,29 @@ impl Maint {
             self.join_merge(0)?;
         }
         Ok(())
+    }
+
+    /// A merge's failure kept where it is an input's refusal as damaged
+    /// (`InputDamage`): the store's damage, and the input never merged
+    /// again (`refused_answer`).
+    #[cold]
+    #[inline(never)]
+    fn keep_refused(&mut self, e: std::io::Error) -> std::io::Error {
+        if let Some(d) = InputDamage::of(&e) {
+            self.shared.store_checks.keep(d.why.clone());
+            self.refused.push((d.name.clone(), d.why.clone()));
+        }
+        e
+    }
+
+    /// The refusal kept for an input among `inputs`, if one is.
+    #[cold]
+    #[inline(never)]
+    fn refused_answer(&self, inputs: &[String]) -> Result<()> {
+        match self.refused.iter().find(|(n, _)| inputs.contains(n)) {
+            Some((_, why)) => Err(err(why)),
+            None => Ok(()),
+        }
     }
 
     /// The merges in flight that have finished collected, oldest first,
@@ -71669,7 +72875,7 @@ impl Maint {
                     refused.sort_unstable();
                     self.merges_refused.push(refused);
                 }
-                return Err(e);
+                return Err(self.keep_refused(e));
             }
         };
         if self.merge_trace {
@@ -71703,7 +72909,16 @@ impl Maint {
                 self.advice_random(),
                 self.opts.read_advice != ReadAdvice::Normal,
                 self.opts.segment.checksums,
-                true,
+                // Verified whole at its landing, whatever the store does at
+                // its own open: a file no open of this store's has read, and
+                // the landing is the segment work's, off every read's path.
+                // Left to its reads under `AtFirstRead`, the hashing moved
+                // into the passes that first read the outputs: the scan after
+                // the load at 0.53x and the point reads a tenth slower, four
+                // reps of four (`pair.sh supdb supdb-keyfirstread 3000000
+                // --reps 4`, at `7f08d09`).
+                KeyCheck::AtOpen,
+                &self.shared.store_checks,
             )?;
             self.count_install(&out);
             // The key sequence of the partition this output rewrote, where
@@ -72210,6 +73425,120 @@ mod streaming_writes {
 }
 
 #[cfg(test)]
+mod walk_count {
+    use super::*;
+
+    /// A form build verifies through the segment's checks while pieces
+    /// are left to them, through checks the segment keeps for its builds
+    /// where nothing else checks it -- the same ones at every build -- and
+    /// not at all where the open verified it or the checks verified every
+    /// piece (`Seg::build_verify`).
+    #[test]
+    fn a_builds_verify_is_the_segments() {
+        let dir =
+            std::env::temp_dir().join(format!("supdb-next-build-verify-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let opts = Options {
+            zpages: ZPages::Off,
+            ..Options::default()
+        };
+        let mut db = Db::create(&dir, opts).unwrap();
+        for k in 0..3000u32 {
+            db.append(
+                format!("key-{k:05}").as_bytes(),
+                format!("value-{k:05}").as_bytes(),
+            );
+        }
+        db.commit().unwrap();
+        db.seal().unwrap();
+        db.close().unwrap();
+        // The close promotes the piece: the store's one segment, whichever
+        // level holds it.
+        let piece = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .find(|n| n.ends_with(".sup"))
+            .expect("a segment");
+        let store = std::sync::Arc::new(crate::flatindex::StoreChecks::default());
+        let open = |k: KeyCheck| Seg::open(&dir, &piece, false, false, true, k, &store).unwrap();
+
+        let seg = open(KeyCheck::AtOpen);
+        assert!(matches!(seg.build_verify(&store), zfile::KeyVerify::No));
+
+        let seg = open(KeyCheck::AtFirstRead);
+        let own = seg
+            .lazy
+            .as_ref()
+            .and_then(|l| l.keys.clone())
+            .expect("checks");
+        assert!(!own.all(), "premise: pieces left to the reads");
+        let zfile::KeyVerify::Through(c) = seg.build_verify(&store) else {
+            panic!("pieces left: through the segment's checks");
+        };
+        assert!(std::sync::Arc::ptr_eq(&c, &own), "the segment's own checks");
+        seg.blob.for_zfile().verify_through(&c).unwrap();
+        assert!(own.all());
+        assert!(matches!(seg.build_verify(&store), zfile::KeyVerify::No));
+
+        let seg = open(KeyCheck::Never);
+        let (zfile::KeyVerify::Through(a), zfile::KeyVerify::Through(b)) =
+            (seg.build_verify(&store), seg.build_verify(&store))
+        else {
+            panic!("unchecked: through the segment's build checks");
+        };
+        assert!(
+            std::sync::Arc::ptr_eq(&a, &b),
+            "the same checks at every build"
+        );
+        let before = store.hashed();
+        seg.blob.for_zfile().verify_through(&a).unwrap();
+        assert!(store.hashed() > before, "kept for the store");
+        drop(seg);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A walk is counted under random advice where its reader was advised
+    /// random last (`Walk::note`, `Blob::advised_random`), and not after
+    /// the reader was advised normal again: what `tests/walks.rs` holds at
+    /// none is a count that fires.
+    #[test]
+    fn a_walk_under_random_advice_is_counted() {
+        let dir =
+            std::env::temp_dir().join(format!("supdb-next-walk-count-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let opts = Options::default();
+        let tmp = dir.join("seal-00000003.tmp");
+        let mut w =
+            PieceWriter::create(&tmp, &Db::segment_opts(&opts), 0, opts.inline_bytes).unwrap();
+        for i in 0..100u32 {
+            w.begin(format!("key-{i:04}").as_bytes()).unwrap();
+            w.value(b"v");
+            w.end_with(false).unwrap();
+        }
+        drop(w.finish_unsynced().unwrap());
+        let blob = Blob::open_with(vault::map(&tmp).unwrap(), Default::default()).unwrap();
+        let random = |w: Walk| Db::in_order_walks()[w as usize][1];
+        let before = random(Walk::MergeKeys);
+        Seg::for_each_key(&blob, Walk::MergeKeys, |_| {}).unwrap();
+        assert_eq!(random(Walk::MergeKeys), before, "a walk unadvised");
+        blob.advise_random();
+        Seg::for_each_key(&blob, Walk::MergeKeys, |_| {}).unwrap();
+        assert_eq!(random(Walk::MergeKeys), before + 1, "a walk advised random");
+        blob.advise_normal();
+        Seg::for_each_key(&blob, Walk::MergeKeys, |_| {}).unwrap();
+        assert_eq!(
+            random(Walk::MergeKeys),
+            before + 1,
+            "a walk advised normal again"
+        );
+        drop(blob);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
 mod landing_facts {
     use super::*;
 
@@ -72253,7 +73582,16 @@ mod landing_facts {
         drop(seg);
         write_ord_unsynced(&dir, &name, &ord).unwrap();
         std::fs::rename(&tmp, dir.join(&name)).unwrap();
-        let walked = Seg::open(&dir, &name, false, false, true, true).unwrap();
+        let walked = Seg::open(
+            &dir,
+            &name,
+            false,
+            false,
+            true,
+            KeyCheck::AtOpen,
+            &Default::default(),
+        )
+        .unwrap();
         let handed = Seg::open_landed(&dir, &name, false, false, true, Some(facts)).unwrap();
         // The slot a read asks for by the table the open took is the one
         // the blob finds, for keys it holds and keys it does not: a hint
@@ -72592,7 +73930,7 @@ mod cipher_looks {
             db.settle().unwrap();
             let h = db.reader().unwrap();
             assert_ne!(
-                h.attn & ATTN_CENSUS,
+                h.attn.get() & ATTN_CENSUS,
                 0,
                 "paged {paged}: the handle is counted"
             );
@@ -72821,6 +74159,135 @@ mod cipher_looks {
                  of {cache}: {c:?}",
                 c.peak
             );
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// Under a cipher a seal or a run's landing publishes its segment
+    /// before it writes the segment's envelope, and a flush can be answered
+    /// in between, so a form file built at the landing can come to write
+    /// its own envelope, beside the segment's, before the segment has one.
+    /// The form is owed to the segment's persist, which writes it after
+    /// its own (`Vault::persist_form`): dropped, it stayed a memory file,
+    /// the close lost it, and the open after found no form file to attach.
+    ///
+    /// The window is held open: the segment's envelope waits at the gate
+    /// (`vault::tests::gate_persists`) until a form is owed, on both paths
+    /// that publish first and answer a flush there: an ordered run's close,
+    /// and a hashed table's seal named the store's first partition.
+    #[test]
+    fn a_form_built_before_its_segments_envelope_is_written_after_it() {
+        for ordered in [true, false] {
+            let what = if ordered { "ordered" } else { "sealed" };
+            let dir = std::env::temp_dir().join(format!(
+                "supdb-next-cipher-form-owed-{what}-{}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            let opts = || Options {
+                encryption: Encryption::Cipher(vault::tests::cipher(7)),
+                partition_bytes: Some(64 << 20),
+                zpages: ZPages::Always,
+                zpages_min_bytes: 0,
+                zpages_eager: true,
+                scan_block_cache: false,
+                ..Options::default()
+            };
+            let n = 20_000u32;
+            let key = |i: u32| format!("k{i:08}").into_bytes();
+            let val = |i: u32| {
+                let mut v = format!("value {i:08} ").into_bytes();
+                v.resize(100, b'v');
+                v
+            };
+            let mut db = Db::create(&dir, opts()).unwrap();
+            let decoy = db.dir.clone();
+            let owed = |d: &Path| {
+                vault::under(d).map_or(0, |v| v.counts.forms_owed.load(AtomicOrdering::Relaxed))
+            };
+            // The segment's envelope held at the gate until a form is owed
+            // to it, or for a bound: a store whose flush waited for the
+            // envelope owes nothing, and the premise below says so.
+            let gate = vault::tests::gate_persists(&dir);
+            let opener = {
+                let decoy = decoy.clone();
+                std::thread::spawn(move || {
+                    let t = std::time::Instant::now();
+                    while owed(&decoy) == 0 && t.elapsed() < std::time::Duration::from_secs(20) {
+                        std::thread::sleep(std::time::Duration::from_millis(2));
+                    }
+                    drop(gate);
+                })
+            };
+            if ordered {
+                for i in 0..n {
+                    db.append(&key(i), &val(i));
+                    if i % 500 == 499 {
+                        db.commit().unwrap();
+                    }
+                }
+            } else {
+                // A stride coprime to `n`: every key once, out of order, and
+                // appended, so that the drain's seal holds no delete and is
+                // named the store's first partition (`seals_first_partition`).
+                for j in 0..n {
+                    let i = (j * 7919) % n;
+                    db.append(&key(i), &val(i));
+                    if j % 500 == 499 {
+                        db.commit().unwrap();
+                    }
+                }
+            }
+            db.commit().unwrap();
+            // Each drain is answered at its seal's readable landing
+            // (`Maint::drain_readable`), while the seal's thread waits at
+            // the gate with the segment's envelope, and the segment work
+            // goes on to the partition's form.
+            db.flush().unwrap();
+            opener.join().unwrap();
+            let v = vault::under(&decoy).expect("a store under a cipher");
+            let (owed, paid) = (
+                v.counts.forms_owed.load(AtomicOrdering::Relaxed),
+                v.counts.forms_paid.load(AtomicOrdering::Relaxed),
+            );
+            drop(v);
+            assert!(
+                owed >= 1,
+                "{what}: premise: a form came to its envelope before its segment had one"
+            );
+            db.zpages_settle().unwrap();
+            let c = db.zpage_counts();
+            assert_eq!((c.partitions, c.form_files), (1, 1), "{what}: {c:?}");
+            let paid = vault::under(&decoy)
+                .map_or(paid, |v| v.counts.forms_paid.load(AtomicOrdering::Relaxed));
+            db.close().unwrap();
+            let db = Db::open(
+                &dir,
+                Options {
+                    zpages_eager: false,
+                    ..opts()
+                },
+            )
+            .unwrap();
+            let c = db.zpage_counts();
+            assert_eq!(
+                (c.attached, c.rejected_damage, c.rejected_identity),
+                (1, 0, 0),
+                "{what}: the form file the close left attached at the open: {c:?}"
+            );
+            assert_eq!(
+                paid, owed,
+                "{what}: every owed form written by its segment's persist"
+            );
+            let r = db.reader().unwrap();
+            for i in (0..n).step_by(997) {
+                let mut got = Vec::new();
+                r.read_all(&key(i), &mut |v: &[u8]| got.push(v.to_vec()))
+                    .unwrap();
+                assert_eq!(got, vec![val(i)], "{what}: key {i}");
+            }
+            drop(r);
+            db.close().unwrap();
             let _ = std::fs::remove_dir_all(&dir);
         }
     }

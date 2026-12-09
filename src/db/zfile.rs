@@ -7461,6 +7461,32 @@ fn ask_ahead(map: &MmapBytes, from: usize, to: usize) {
 #[cfg(not(target_os = "linux"))]
 fn ask_ahead(_map: &MmapBytes, _from: usize, _to: usize) {}
 
+/// How a build holds the segment's key section to its checksum row before
+/// it copies the records the section holds into a file a read trusts
+/// (`BuildPlan::verify`): not at all where the store has (`No`: its open
+/// verified it, its writer handed it, or every piece of it is verified);
+/// and otherwise through piece checks of the segment's (`Through`): the
+/// ones its open left to the reads, or, where nothing checks it
+/// (`KeyCheck::Never`), ones the segment keeps for its builds alone. A
+/// piece verified once is not hashed again, by a read or a build, and a
+/// failure is the piece's for the store, as a read's would be. Nothing
+/// unverified is written again under a new checksum, under any setting.
+#[derive(Clone, Default)]
+pub(super) enum KeyVerify {
+    #[default]
+    No,
+    Through(std::sync::Arc<crate::flatindex::PieceChecks>),
+}
+
+impl std::fmt::Debug for KeyVerify {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            KeyVerify::No => "No",
+            KeyVerify::Through(_) => "Through",
+        })
+    }
+}
+
 /// What a build is asked, and the two sizes it works in. The floor and
 /// whether the raw bytes are dropped are the store's options; the piece and
 /// the window are the build's own constants, a plan's fields so that a test
@@ -7474,6 +7500,9 @@ pub(super) struct BuildPlan {
     /// Whether the raw records and directory are dropped from the cache
     /// behind the walk (`Options::zpages_drop_behind`).
     pub drop_behind: bool,
+    /// How the build holds the segment's key section to its checksum row
+    /// before it copies its records (`KeyVerify`).
+    pub verify: KeyVerify,
     /// The bytes of a write.
     pub piece: usize,
     /// The bytes of the raw record region passed between drops.
@@ -7597,6 +7626,7 @@ impl BuildPlan {
         BuildPlan {
             floor,
             drop_behind,
+            verify: KeyVerify::No,
             piece: ZWRITE_PIECE,
             window: ZDROP_WINDOW,
             ahead: 0,
@@ -7772,6 +7802,9 @@ fn build_file_seen(
         s.push(".tmp");
         std::path::PathBuf::from(s)
     };
+    // The key section is verified through the segment's checks
+    // (`plan.verify`), never by the open: one hashed twice is the shape
+    // the checks are kept against.
     let opts = BlobOptions {
         verify_checksums: false,
         verify_index: false,
@@ -7787,6 +7820,9 @@ fn build_file_seen(
             // data file (`vault::File::map`).
             let map = file.map()?;
             let blob = Blob::open_with(map, opts)?;
+            if let KeyVerify::Through(checks) = &plan.verify {
+                blob.verify_through(checks)?;
+            }
             blob.advise_normal();
             let facts = blob.z_source_facts().ok_or_else(|| {
                 super::err("z build: the segment has no checksum row to bind a form file to")

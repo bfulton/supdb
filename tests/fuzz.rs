@@ -47,6 +47,11 @@
 //! - `ZFUZZ_FROM`, `ZFUZZ_TO`: the seeds, half open. The default is a few
 //!   seeds that run in seconds.
 //! - `ZFUZZ_SEEDS`: a comma separated list of seeds in place of the range.
+//! - `ZFUZZ_KEYCHECK=1`: the `z` store checks its key sections as they are
+//!   read (`KeyCheck::AtFirstRead`), where `r` checks them at its open; a
+//!   range whose reopens left no segment's checks to its reads fails, and
+//!   under `ZFUZZ_CIPHER`, whose envelopes are checked as they are read,
+//!   one whose reopens left any.
 //! - `ZFUZZ_PIN_CFG=n`: every seed runs seed `n`'s configuration (its
 //!   `StrideSteer` with it) and draws its own operations, the ones that
 //!   follow its own configuration's draws, so that a range is that many
@@ -264,6 +269,13 @@ fn env_flag(name: &str) -> bool {
 /// Whether the `z` store is kept in one file (`ZFUZZ_ONEFILE`).
 fn one_file_on() -> bool {
     env_flag("ZFUZZ_ONEFILE")
+}
+
+/// Whether the `z` store checks its key sections as they are read
+/// (`ZFUZZ_KEYCHECK`, `KeyCheck::AtFirstRead`), where `r` checks them at
+/// its open.
+fn keycheck_on() -> bool {
+    env_flag("ZFUZZ_KEYCHECK")
 }
 
 /// `ZFUZZ_SHARE`: 0 unset, 1 where the seed's own draws hold its log with
@@ -962,6 +974,10 @@ fn opts_z(c: &Cfg) -> Options {
     let mut o = opts(c);
     // Under `ZFUZZ_ONEFILE` the store is kept in one file.
     o.one_file = one_file_on();
+    // Under `ZFUZZ_KEYCHECK` its key sections are checked as they are read.
+    if keycheck_on() {
+        o.key_check = supdb::KeyCheck::AtFirstRead;
+    }
     if zpages_forced() {
         o.zpages = supdb::ZPages::Always;
         o.zpages_min_bytes = 0;
@@ -2882,6 +2898,13 @@ struct Stats {
     /// their own, as each close and the seed's end found them: what says
     /// a range cut between keys that agree past sixteen bytes.
     tailed: [u64; 2],
+    /// The segments the `z` store's reopens left their key sections'
+    /// checks to their reads (`Db::segments_checked_as_read`): what says a
+    /// run under `ZFUZZ_KEYCHECK` read through those checks.
+    lazy: u64,
+    /// And of those, the segments returned to the plain mapping once their
+    /// pieces were verified (`Db::key_check_counts`), at the opens' ends.
+    returned: u64,
     /// The reads and scans the `z` store answered through a form file,
     /// summed over its opens: what says a run with the compact form
     /// forced read through one.
@@ -3311,6 +3334,8 @@ fn run_seed_inner(seed: u64, want_cache: bool, verbose: bool) -> Result<Stats, S
     let mut st = Stats {
         reopens: 0,
         tailed: [0; 2],
+        lazy: 0,
+        returned: 0,
         abandons: 0,
         cuts: 0,
         bindings: 0,
@@ -3721,6 +3746,7 @@ fn run_seed_inner(seed: u64, want_cache: bool, verbose: bool) -> Result<Stats, S
                     count_heads(&mut st, &z);
                     count_heads(&mut st, &r);
                     st.stride.add(&z.zpage_counts());
+                    st.returned += z.key_check_counts()[0];
                     let every = matches!(cfg.sync, SyncPolicy::EveryN(_));
                     let synced = every && env_flag("ZFUZZ_SYNCVARY") && rng.chance(50);
                     if synced {
@@ -3868,6 +3894,7 @@ fn run_seed_inner(seed: u64, want_cache: bool, verbose: bool) -> Result<Stats, S
                     census_gate(&z, env_flag("ZFUZZ_ZPAGES"));
                     census_gate(&r, false);
                     st.reopens += 1;
+                    st.lazy += z.segments_checked_as_read();
                     let probe = all_probe(&pool, &absent);
                     let how = if clean { "a close" } else { "a crash" };
                     note_event(format!("reopen after {how}"), &z, &r);
@@ -4184,6 +4211,8 @@ fn run_range() {
     let ran = seeds.len();
     let (mut evicted, mut fills, mut zreads) = (0u64, 0u64, 0u64);
     let mut one = 0u64;
+    let mut lazy = 0u64;
+    let mut returned = 0u64;
     let mut tailed = [0u64; 2];
     for seed in seeds {
         // The seeds whose held log builds no frames, from the draws alone.
@@ -4212,6 +4241,8 @@ fn run_range() {
                 evicted += s.evicted;
                 fills += s.fills;
                 one += s.one;
+                lazy += s.lazy;
+                returned += s.returned;
                 tailed[0] += s.tailed[0];
                 tailed[1] += s.tailed[1];
                 zreads += s.zreads;
@@ -4433,6 +4464,24 @@ fn run_range() {
     // `ZFUZZ_CIPHER` their envelopes.
     if one_file_on() && ran > 0 {
         assert!(one > 0, "no store kept a file in its data file");
+    }
+    // And one under `ZFUZZ_KEYCHECK` read through no segment whose checks
+    // its open left to its reads unless a reopen left some -- in the clear:
+    // a store under a cipher reads envelopes whose tags it checks, and
+    // leaves no section's checks to its reads (`Bytes::authenticated`).
+    if keycheck_on() && ran > 0 {
+        eprintln!(
+            "seeds {from}..{to}: segments checked as they are read at the reopens {lazy}, returned to the plain mapping {returned}"
+        );
+        if under_cipher() {
+            assert_eq!(
+                lazy, 0,
+                "a store under a cipher left a section's checks to its reads"
+            );
+        } else {
+            assert!(lazy > 0, "no reopen left a segment's checks to its reads");
+            assert!(returned > 0, "no segment returned to the plain mapping");
+        }
     }
 }
 

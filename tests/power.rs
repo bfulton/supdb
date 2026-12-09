@@ -570,6 +570,24 @@ static IN_PLACE_DROPS: std::sync::atomic::AtomicUsize = std::sync::atomic::Atomi
 /// which returned before the cut promised, and the count that returned at
 /// all.
 fn history(d: &Path, opts: &Options, s: &cutfs::Session, n: usize) -> (usize, usize) {
+    history_with(d, opts, s, n, false)
+}
+
+/// `history`, with each seal's thread held before its durable phase from
+/// the seal until the flush after it, and landed then, where `loose` says
+/// (`Db::hold_seal_durable`, `Db::settle`): the run the seal closes is
+/// still under its temp name when the writer looks (`Db::note_loose_run`),
+/// and through the commits after it, so it is always taken as loose and
+/// synced by the writer's next due sync; and the flush finds it landed.
+/// Unheld, a seal thread that landed the run first left it out of the
+/// writer's syncs, and they were as many as the threads' order made them.
+fn history_with(
+    d: &Path,
+    opts: &Options,
+    s: &cutfs::Session,
+    n: usize,
+    loose: bool,
+) -> (usize, usize) {
     let mut db = Db::create(d, opts.clone()).unwrap();
     // The commits a returned commit promised by the policy: under
     // `EveryN(n)` the commit that finds n standing unsynced syncs them, and
@@ -614,7 +632,9 @@ fn history(d: &Path, opts: &Options, s: &cutfs::Session, n: usize) -> (usize, us
             }
         }
         let r = match c % 7 {
+            3 if loose => held_seal(&mut db).map(|()| false),
             3 => db.seal().map(|()| false),
+            5 if loose => land_held(&mut db).and_then(|()| db.flush()).map(|()| true),
             5 => db.flush().map(|()| true),
             6 => db.sync().map(|()| true),
             _ => Ok(false),
@@ -628,10 +648,27 @@ fn history(d: &Path, opts: &Options, s: &cutfs::Session, n: usize) -> (usize, us
             Err(_) => break,
         }
     }
+    if loose {
+        let _ = land_held(&mut db);
+    }
     // The cut where none came during the history, with the store alive.
     s.cut_now();
     gone(db, opts);
     (acked, done)
+}
+
+/// A seal whose thread waits before its durable phase until `land_held`
+/// (`history_with`).
+fn held_seal(db: &mut Db) -> std::io::Result<()> {
+    db.hold_seal_durable(true);
+    db.seal()
+}
+
+/// The hold `held_seal` took lifted, whatever the seal answered, and the
+/// seal landed: a flush, a settle or the next seal waits for the lift.
+fn land_held(db: &mut Db) -> std::io::Result<()> {
+    db.hold_seal_durable(false);
+    db.settle()
 }
 
 /// The store ended once the cut is taken: by a drop, since whatever it
@@ -1344,6 +1381,7 @@ fn faulted_history(
     n: usize,
     kept: Kept,
     fault: cutfs::Fault,
+    loose: bool,
 ) -> (usize, usize, Vec<String>, Vec<usize>) {
     let mut db = Db::create(d, opts.clone()).unwrap();
     s.fault(fault);
@@ -1391,7 +1429,14 @@ fn faulted_history(
             }
         }
         let call = match c % 7 {
+            3 if loose => Some(("seal", held_seal(&mut db), false)),
             3 => Some(("seal", db.seal(), false)),
+            // The landing's own answer is not the flush's: under a kept
+            // failure it is the failure, which the flush's is held to.
+            5 if loose => {
+                let _ = land_held(&mut db);
+                Some(("flush", db.flush(), true))
+            }
             5 => Some(("flush", db.flush(), true)),
             6 => Some(("sync", db.sync(), true)),
             _ => None,
@@ -1412,6 +1457,9 @@ fn faulted_history(
             }
         }
     }
+    if loose {
+        let _ = land_held(&mut db);
+    }
     if failed {
         if db.flush().is_ok() {
             wrong.push("the last flush answered Ok after the failure".into());
@@ -1430,7 +1478,21 @@ fn faulted_history(
 /// answers the failure, and the store reopens, dropped and torn, to a
 /// prefix of what was committed that holds everything a call promised.
 fn every_failed(name: &str, opts: Options, n: usize, kept: Kept, hits: fn(&str, &Path) -> bool) {
-    every_failed_beside(name, opts, n, kept, hits, None);
+    every_failed_beside(name, opts, n, kept, hits, None, false);
+}
+
+/// `every_failed` of histories whose seals each leave their run loose for
+/// the writer (`history_with`): the calls the rule names are then as many
+/// in every whole history, and that is held, so that every one of them is
+/// failed in turn and none is left to the threads' order.
+fn every_failed_loose(
+    name: &str,
+    opts: Options,
+    n: usize,
+    kept: Kept,
+    hits: fn(&str, &Path) -> bool,
+) {
+    every_failed_beside(name, opts, n, kept, hits, None, true);
 }
 
 /// `every_failed`, with the syncs `park` names held at their tickets
@@ -1447,6 +1509,7 @@ fn every_failed_beside(
     kept: Kept,
     hits: fn(&str, &Path) -> bool,
     park: Option<fn(&str, &Path) -> bool>,
+    loose: bool,
 ) -> (u64, u64) {
     let made = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let by_failure = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
@@ -1471,7 +1534,7 @@ fn every_failed_beside(
             }
             None
         }));
-        history(&d, &opts, &s, n);
+        history_with(&d, &opts, &s, n, loose);
         counts.push(seen.load(std::sync::atomic::Ordering::Relaxed));
         // The history's cut taken up, and the directory emptied for the
         // next.
@@ -1484,6 +1547,11 @@ fn every_failed_beside(
     }
     let (least, total) = (*counts.iter().min().unwrap(), *counts.iter().max().unwrap());
     assert!(least > 0, "{name}: the history made none of the calls");
+    assert!(
+        !loose || least == total,
+        "{name}: premise: histories whose seals leave their runs loose make the calls as \
+         many times each, and these made {counts:?}"
+    );
     s.restore(Mode::Drop);
     let mut missed = Vec::new();
     if let Some(park) = park {
@@ -1536,6 +1604,7 @@ fn every_failed_beside(
                     }
                     None
                 }),
+                loose,
             );
             // The layer's count of failures is the session's: this
             // iteration's is what it added.
@@ -1726,12 +1795,15 @@ fn a_failed_sync_of_the_log_is_kept_and_the_store_reopens_to_what_returned() {
 }
 
 /// The same of a run of ordered ingest's file, by its writer and by its
-/// helper thread.
+/// helper thread, each seal's run left loose for the writer
+/// (`every_failed_loose`): whether a seal's thread landed the run before
+/// the writer looked was the threads' order, and under load a whole
+/// history made one sync fewer than the failure it was asked for.
 #[test]
 fn a_failed_sync_of_a_run_is_kept_and_the_store_reopens_to_what_returned() {
     let run = |w: &str, p: &Path| w == "fdatasync" && named(p, "direct-");
-    every_failed("fail-run-always", base(), 24, Kept::Everything, run);
-    every_failed("fail-run-every", every(3), 24, Kept::Everything, run);
+    every_failed_loose("fail-run-always", base(), 24, Kept::Everything, run);
+    every_failed_loose("fail-run-every", every(3), 24, Kept::Everything, run);
 }
 
 /// The same with the close of the run beside the writer's failing sync of

@@ -23,7 +23,7 @@ The workloads below, plus four floors. Each yields one or more quantities.
 | `ycsbs` | core A–F again, on the store `scan-mixed` leaves, with YCSB's own key distributions: its scrambled Zipfian for A, B, C, E and F, and the latest distribution for D | ops/s per mix |
 | `threads` | `threads-A`, `threads-A-uniform`, `threads-RMW` and `threads-RMW-uniform`, on a store of their own, loaded in key order: point reads and updates from several threads at once, half reads and half updates (`A`) or every operation a read-modify-write (`RMW`), under YCSB's scrambled Zipfian or uniform keys. A read-modify-write is atomic where the engine has one: FASTER's `Rmw`, and supdb's, a handle's `Reader::rmw` or, with one writer, a read through the thread's handle and a put through the writer, each thread's puts made a hundred at a time in one hold of the writer and a put whose key another thread wrote since the read made over the writer's own read in that hold, the handle reading the writer's staged puts; elsewhere it is a get and a put, which another thread's update between them is lost to; on one thread and then on each of the class's reader-thread counts, a store's worth of operations a thread, each thread's updates committed a hundred at a time. In a row in core for the arms of the guarantee FASTER's is, whose comparator's own benchmark they are; `--passes mixes-threaded` runs them for every arm, a row of which is written under `runs/passes/` | ops/s per thread count |
 | `scan-lag` | on the store the shuffled load leaves, the keys updated in slices to 0, 1, 10 and 100% of the store, each slice a burst of batches followed by the `scan` workload's scans with nothing merged between | entries/s of each point's scans; updates/s of each point's burst |
-| `recover` | a fresh store given the `load` workload's batches by a process of its own, each committed under the arm's guarantee with no sync behind the last, and one batch more staged and never committed; the process killed there, and the store it left opened in the run's process | open ms, first read µs; for a buffered arm, acknowledged batches not recovered |
+| `recover` | a fresh store given the `load` workload's batches by a process of its own, each committed under the arm's guarantee with no sync behind the last, and one batch more staged and never committed; the process killed there, and the store it left opened in the run's process; then, outside that clock, the recovered store closed, its files synced and dropped from the page cache, and opened again cold under the arm's own options and, for a supdb arm, with the check of its key sections off and with it made at a piece's first read, in an order that turns | open ms, first read µs; for a buffered arm, acknowledged batches not recovered; cold open ms and the bytes it read from the device under each check; for a supdb arm, the log's bytes the open replayed, the live table's, and the seal threshold |
 | `recover-shuffled` | the same after the `load-shuffled` workload's batches | the same |
 | `wal-floor` | framed 1,000-record batches appended to one file, one `fdatasync` each, no engine | ops/s |
 | `scan-floor` | one `mmap` sequential walk of a file the top rung's size (capped at 4 GiB), no engine | bytes/s |
@@ -489,11 +489,14 @@ than its walk reads. The commits of the very last sync before a crash
 are named by nothing durable yet: damage among them reads as a torn
 tail, the store opening at the last commit the walk reads whole, and
 supdb is willing to lose that. The claim written after the sync returns
-and synced again would close it, at 1.35x the ordered load's time under
-`Always` (2,000 commits of a hundred keys, 3,782 commits a second
-against 2,794, the median of nine alternated rounds:
-`cargo run --release --example second_sync -- 2000 9`, at the commit
-that states it).
+and synced again would close it, at a price two sittings have not
+resolved: under `Always`, 2,000 commits of a hundred keys with the second
+sync against one, the ordered load read 0.93x-1.06x of its own time and
+the shuffled load, which takes no run and so makes no second sync, read
+0.95x-1.14x, three alternated runs of each in each sitting
+(`cargo run --release --example second_sync -- 2000 9 ordered`, and
+`shuffled`, at 243d2b08, beside the example's build at 786db0ad). The
+ordered pairing stands inside the control's lean in both.
 
 The durable ordered load at the smallest rung is a margin supdb is
 willing to lose for the same reason. Its `sync` drains: the run's
@@ -666,6 +669,64 @@ writes behind them, and the shuffled load a log to replay with seals and
 merges cut off in flight.
 LMDB's file is consistent at every commit and its open recovers nothing;
 RocksDB replays its log into a memtable.
+
+The recovered store is then opened twice more, cold, outside the timed
+recovery: closed, every file under it synced and dropped from the page
+cache, the drop held to `mincore`'s count of what stayed and asked again
+where it fell short, and opened under the arm's own options with the
+process's device reads counted around the open (`cold_open`), then read
+once, the last key committed, timed on its own: the first read a user of
+a restarted store waits for, beside whatever the open left to the
+store's upkeep. Each cold open opens a copy of the store of its own, so
+that none opens what another's open wrote. A supdb arm
+opens it twice more so, with the check of its key sections off
+(`Options::key_check` at `KeyCheck::Never`) and with it made at a piece's
+first read (`KeyCheck::AtFirstRead`): the three say what the check costs
+an open where it is made at the open, and what an open reads where it is
+not; which goes first turns from one recovery to the next. What these time and count is an open of the store
+as the recovery's close left it on the device, its log included: the
+bytes an open reads before it can answer anything, which a store sized
+for its device pays at every restart.
+
+The default checks the key sections at the open, and its cold open's bytes
+are the price of that, accepted: a record lies inline in its key section, so
+the section is most of the store, and the open reads all of it, where an open
+checked at first read reads the ordered indexes' bytes (about eight a key,
+checked at every open) and the sections' headers. What the price buys is the
+reads after it. Checked at first read, a store's first reads ask for each
+key-section piece they meet and hash it, and its
+time to warm, the open to the settle that has verified every piece and
+returned the segments to the plain mapping, is longer than the open that
+read everything at once; the warm rate after the return is the same. Paired
+in two sittings, the arms' order flipped, at three and ten million keys,
+ordered and shuffled, cold, the open checked at the open read 455-462 MB in
+181-280 ms at three million against 28-29 MB in 23-32 ms, and 1.51-1.57 GB
+in 759-993 ms at ten million against 89-91 MB in 59-84 ms; the first
+thousand point reads after it took 0.6-1.2 ms at three million and 0.8-1.3
+at ten million against 190-232 ms (one of eight 583) and 234-313 ms, and
+the time to warm 0.33-0.49 s against 0.52-0.60 s (one of eight 0.95), and
+1.38-1.83 s against 1.88-2.26 s
+(`RESTART_SHUFFLED=0|1 cargo run --release --example restart -- DIR SIZE 4
+supdb:open supdb:first`, and the arms the other way, at `94af66bb`). An
+open checked at first read is the store's for a restart whose reads are few
+or late, and the default is the one whose reads come first.
+
+A supdb arm's recovery also records what its open replayed: the log's
+bytes it walked, the WAL's valid frames and the files of the runs of
+ordered ingest it took, and the live table's bytes the replay rebuilt
+(`Db::open_replayed`), beside the seal threshold the reopened store holds
+its live table to. The threshold grows with the store's data
+(`Reader::seal_threshold`), and with it the table and the log a killed
+store's open replays. That growth is the price of two levels, accepted: a
+merge of level-0 pieces rewrites the partitions they reach, so a seal that
+stayed one size as the partitions grew would rewrite more of the store for
+each byte it took, and the threshold in step with the store is what holds
+the bytes written a byte stored to a bound at every size. A third level
+would let the seal stay one size and bound the replay with it, and the
+recoveries at thirty million keys, after the ordered load and after the
+shuffled one, are the rows that read what the price is.
+Each cold open reads back the key the recovery's first read read, and an
+answer that differs fails the pass.
 
 Outside the clock the opened store is held to what was acknowledged, a
 batch at a time by its first and last key. Under either guarantee the
@@ -932,8 +993,9 @@ off:
   superblock carries a checksum, checked at every open of the segment,
   and its key section a checksum row whatever the switch says, checked
   whole at the open of a segment this process did not write -- a merge's
-  output, every segment of a reopened store (`Options::verify_at_open`)
-  -- and at no read; an ordered index's file carries a CRC, checked at
+  output, every segment of a reopened store (`Options::key_check` at
+  `KeyCheck::AtOpen`, every arm's but `supdb-keyfirstread`'s, which
+  checks a piece at the first read that touches it) -- and at no read; an ordered index's file carries a CRC, checked at
   its open. A form file's page carries a CRC, checked at the page's first
   decode in a process and not again, except in a stride file this process
   built and read back from the device, whose pages it trusts; only the
