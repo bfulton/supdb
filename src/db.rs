@@ -14727,11 +14727,13 @@ struct BlockShape {
 /// at a table the open had just made missed both (`KeyWord::of`).
 #[repr(C, align(64))]
 struct TableHead {
-    /// The hash index; null for an ordered table, which keeps none.
-    index: AtomicPtr<Index>,
     /// The seed the index hashes keys by (`MemTable::hash`), the store's,
     /// fixed for the table's life: every hash handed to it is under it.
+    /// First, so that its address is the table's: a read hands it to
+    /// `KeyWord::of` with no address of its own to make.
     seed: flatindex::Seed,
+    /// The hash index; null for an ordered table, which keeps none.
+    index: AtomicPtr<Index>,
 }
 
 const _: () =
