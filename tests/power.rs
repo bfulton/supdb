@@ -3577,31 +3577,27 @@ fn a_creation_over_anything_but_nothing_or_an_unfinished_creation_is_refused() {
     }
 }
 
-/// A creation refused at a step after its lock puts back what it made:
-/// the vault's marker, its temp name, the `LOCK`, and the directory itself
-/// where the creation made it. Each sync from the lock to the creation's
-/// temp name behind its barrier is failed in turn, in the clear and under
-/// a cipher: the refusal says the failure, and the directory is as it was
-/// found. (A directory the creation made, taken back, is
-/// `tests/cipher.rs`'s: the layer keeps no `rmdir`.)
+/// A creation refused at any step after its lock puts back what it made
+/// -- the vault's marker, the data file of a store in one file, the log
+/// and its spare, the creation's temp name, the first slot and the second,
+/// the `LOCK` -- and answers the failure: a creation that answers it made
+/// no store. Each sync of a creation is failed in turn, in the clear and
+/// under a cipher, of files and in one file, until one creation succeeds:
+/// the refusal says the failure, and the directory is as it was found.
+/// (A directory the creation made, taken back, is `tests/cipher.rs`'s: the
+/// layer keeps no `rmdir`.)
 #[test]
 fn a_creation_failed_after_its_lock_leaves_the_directory_as_found() {
-    // The syncs of a creation from its lock to its barrier, by the path
-    // each syncs: the marker's file and the directory under a cipher, then
-    // the directory for the creation's temp name.
-    let steps = |under: bool, d: &Path| -> Vec<PathBuf> {
-        let mut v = Vec::new();
-        if under {
-            v.push(d.join("supdb.cipher.tmp"));
-            v.push(d.to_path_buf());
-        }
-        v.push(d.to_path_buf());
-        v
-    };
-    for (name, opts) in [("lockfail", base()), ("lockfail-cipher", cipher(base()))] {
-        let under = name.ends_with("cipher");
-        let n = steps(under, Path::new("/")).len();
-        for k in 0..n {
+    for (name, opts) in [
+        ("lockfail", base()),
+        ("lockfail-cipher", cipher(base())),
+        ("lockfail-one", one(base())),
+        ("lockfail-one-cipher", cipher(one(base()))),
+    ] {
+        let mut failed: Vec<PathBuf> = Vec::new();
+        let mut k = 0;
+        let root = loop {
+            assert!(k < 64, "{name}: a creation of more than 64 syncs");
             let root = dir(&format!("{name}-{k}"));
             let d = root.join("store");
             std::fs::create_dir(&d).unwrap();
@@ -3617,26 +3613,64 @@ fn a_creation_failed_after_its_lock_leaves_the_directory_as_found() {
                 v.push(p.to_path_buf());
                 (v.len() == k + 1).then_some(libc::EIO)
             }));
-            let e = Db::create(&d, opts.clone()).err().expect("refused");
+            let made = Db::create(&d, opts.clone());
             drop(s);
-            let failed = syncs.lock().unwrap().get(k).cloned();
-            assert_eq!(
-                failed.as_ref(),
-                steps(under, &d).get(k),
-                "{name} {k}: the premise: the sync failed is the step's"
-            );
-            assert_eq!(e.raw_os_error(), Some(libc::EIO), "{name} {k}: {e}");
+            let e = match made {
+                Ok(db) => {
+                    // Past the creation's last sync: every one was failed.
+                    assert_eq!(
+                        syncs.lock().unwrap().len(),
+                        k,
+                        "{name}: the creation that succeeded made as many syncs as were failed"
+                    );
+                    drop(db);
+                    break root;
+                }
+                Err(e) => e,
+            };
+            let at = syncs.lock().unwrap().get(k).cloned();
+            let at = at.unwrap_or_else(|| panic!("{name} {k}: refused with no sync failed: {e}"));
+            // By its path under its own root: each step has a root of its own.
+            failed.push(at.strip_prefix(&root).unwrap_or(&at).to_path_buf());
             assert!(
                 e.to_string().contains("Input/output error")
-                    && !e.to_string().contains("not all put back"),
+                    && !e.to_string().contains("not all put back")
+                    && !e.to_string().contains("could not be kept"),
                 "{name} {k}: {e}"
             );
             assert_eq!(
                 root_names(&root),
                 before,
-                "{name} {k}: the creation changed the directory"
+                "{name} {k}: the creation changed the directory, {}",
+                failed.last().unwrap().display()
             );
             let _ = std::fs::remove_dir_all(&root);
+            k += 1;
+        };
+        let _ = std::fs::remove_dir_all(&root);
+        // The premise: the steps failed reach past the barrier -- the first
+        // slot's sync, and a sync of the directory after it, which the
+        // second slot's making issues.
+        let d = Path::new("store");
+        let slot = failed
+            .iter()
+            .position(|p| *p == d.join("manifest.tmp"))
+            .unwrap_or_else(|| panic!("{name}: the first slot's sync was not failed: {failed:?}"));
+        assert!(
+            failed[slot + 1..].iter().any(|p| *p == d),
+            "{name}: no directory's sync after the first slot's was failed: {failed:?}"
+        );
+        if name.contains("cipher") {
+            assert!(
+                failed.contains(&d.join("supdb.cipher.tmp")),
+                "{name}: the marker's sync was not failed: {failed:?}"
+            );
+        }
+        if name.contains("one") {
+            assert!(
+                failed.contains(&d.join("store.one")),
+                "{name}: the data file's sync was not failed: {failed:?}"
+            );
         }
     }
 }
