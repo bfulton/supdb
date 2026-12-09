@@ -19180,6 +19180,80 @@ fn a_tables_top_is_the_room_over_the_tables_that_may_stand() {
     assert!(at("room-top-kernel-down", limit, others, kernel - mb(15)) > base);
 }
 
+/// The room is read again at every landing, not only as a table is made
+/// (`Maint::publish_segs_with`): a seal's landing held while the other
+/// owners' reading grows, the live table made before it keeps the top it
+/// was made with until the landing, and takes the grown room's at it.
+#[test]
+fn a_landing_reads_the_room_again_and_shrinks_the_live_tables_top() {
+    let mb = |x: u64| x << 20;
+    let (limit, kernel) = (mb(600), mb(30));
+    let d = dir("room-landing");
+    let inject = std::sync::Arc::new(supdb::ZInject::new());
+    inject.set_room(limit, mb(60), kernel);
+    let mut db = Db::create(
+        &d,
+        Options {
+            seal_bytes: 1 << 20,
+            seal_max_pct: 0,
+            zpages_inject: Some(inject.clone()),
+            ..common::options()
+        },
+    )
+    .unwrap();
+    let room = |db: &Db| {
+        let c = db.memory_census();
+        // The census leaves a zero out: no reserve is a reserve of none.
+        let get = |name: &str| c.iter().find(|(k, _)| k == name).map(|(_, v)| *v);
+        (get("room_top").unwrap(), get("room_reserve").unwrap_or(0))
+    };
+    db.hold_readable_landing(true);
+    let v = vec![b'v'; 400];
+    let mut k = 0u32;
+    // One seal: a table past the threshold frozen, its landing held, and
+    // a fresh one made, whose top reads the room as it stands.
+    let frozen = |db: &Db| {
+        db.memory_census()
+            .iter()
+            .any(|(k, v)| (k == "mem_frozen_n" || k == "mem_handed_n") && *v > 0)
+    };
+    while !frozen(&db) {
+        for _ in 0..100 {
+            let key = k.wrapping_mul(2_654_435_761);
+            db.append(format!("key-{key:010}").as_bytes(), &v);
+            k += 1;
+        }
+        db.commit().unwrap();
+        assert!(k < 20_000, "no seal in {k} keys");
+    }
+    let (before, r0) = room(&db);
+    assert_eq!(
+        before,
+        (limit - mb(60) - kernel - r0) / 3,
+        "the fresh table's top"
+    );
+    inject.set_room(limit, mb(300), kernel);
+    assert_eq!(
+        room(&db).0,
+        before,
+        "nothing reads the room before the landing"
+    );
+    db.hold_readable_landing(false);
+    db.settle().unwrap();
+    let (after, r1) = room(&db);
+    assert_eq!(
+        after,
+        (limit - mb(300) - kernel - r1) / 3,
+        "the landing's top"
+    );
+    assert!(
+        after < before,
+        "the grown reading shrank the top: {before} -> {after}"
+    );
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// Where the room holds the tables the threshold makes, the room seals
 /// nothing and the seals are the ones a store with no limit read makes,
 /// by count; with no limit read a table has no top at all.

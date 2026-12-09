@@ -66059,6 +66059,19 @@ impl Maint {
             if !self.r.held.load(AtomicOrdering::Relaxed).is_null() {
                 self.r.held.store(p, AtomicOrdering::Relaxed);
             }
+            // The room read again at every landing, a seal's, a merge's or
+            // a promotion's, and the live table's top set to it: what the
+            // process's other owners hold grows after a table is made --
+            // the jobs' threads leave their arenas' high water free and
+            // resident -- and a top read once, as the table was made, gave
+            // the tables the room those bytes then took. A table with no
+            // top read no limit, and reads none here either.
+            // SAFETY: just published, and this operation is pinned.
+            let live = &unsafe { &*p }.mem;
+            if live.charge.top() != usize::MAX {
+                let top = self.opts.room_top(&self.shared.table_pool, reserve);
+                live.charge.set_room(top, reserve);
+            }
             retire_state(&self.shared, cur_p);
             break;
         }
