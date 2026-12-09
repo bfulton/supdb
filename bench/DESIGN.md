@@ -489,11 +489,14 @@ than its walk reads. The commits of the very last sync before a crash
 are named by nothing durable yet: damage among them reads as a torn
 tail, the store opening at the last commit the walk reads whole, and
 supdb is willing to lose that. The claim written after the sync returns
-and synced again would close it, at 1.35x the ordered load's time under
-`Always` (2,000 commits of a hundred keys, 3,782 commits a second
-against 2,794, the median of nine alternated rounds:
-`cargo run --release --example second_sync -- 2000 9`, at the commit
-that states it).
+and synced again would close it, at a price two sittings have not
+resolved: under `Always`, 2,000 commits of a hundred keys with the second
+sync against one, the ordered load read 0.93x-1.06x of its own time and
+the shuffled load, which takes no run and so makes no second sync, read
+0.95x-1.14x, three alternated runs of each in each sitting
+(`cargo run --release --example second_sync -- 2000 9 ordered`, and
+`shuffled`, at 243d2b08, beside the example's build at 786db0ad). The
+ordered pairing stands inside the control's lean in both.
 
 The durable ordered load at the smallest rung is a margin supdb is
 willing to lose for the same reason. Its `sync` drains: the run's
