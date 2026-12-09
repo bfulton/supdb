@@ -75666,7 +75666,9 @@ mod quiet_litmus {
     /// (`ldar`), which ARMv8 orders after it: the read's pin is seen before
     /// its next load with or without the look's barrier, and twenty
     /// million rounds of hosted ARM Linux showed no miss. There the pair is
-    /// held to never missing, the order the barrier is not what gives.
+    /// held to never missing, the order the barrier is not what gives. The
+    /// code's correctness rests on the barrier as the language model reads
+    /// it, never on aarch64's choice of instructions for the pin.
     #[test]
     fn a_fenced_reads_pin_and_a_look_without_its_barrier_can_miss_each_other() {
         if !super::register_membarrier() {
