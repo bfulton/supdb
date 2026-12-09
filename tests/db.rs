@@ -19254,6 +19254,64 @@ fn a_landing_reads_the_room_again_and_shrinks_the_live_tables_top() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// A landing that finds the room no longer holding the live table asks the
+/// trim thread for a look (`Options::forms_trim_bytes`), once a landing;
+/// a store that read no limit asks none, however it loads.
+#[test]
+fn a_landing_asks_a_trim_only_where_the_room_is_short() {
+    let asks = |name: &str, room: Option<(u64, u64, u64)>| {
+        let d = dir(name);
+        let inject = std::sync::Arc::new(supdb::ZInject::new());
+        match room {
+            Some((l, o, k)) => inject.set_room(l, o, k),
+            None => inject.set_room_unread(),
+        }
+        let mut db = Db::create(
+            &d,
+            Options {
+                seal_bytes: 1 << 20,
+                seal_max_pct: 0,
+                zpages_inject: Some(inject),
+                ..common::options()
+            },
+        )
+        .unwrap();
+        let v = vec![b'v'; 400];
+        for k in 0..40_000u32 {
+            let key = k.wrapping_mul(2_654_435_761);
+            db.append(format!("key-{key:010}").as_bytes(), &v);
+            if k % 100 == 99 {
+                db.commit().unwrap();
+            }
+        }
+        db.commit().unwrap();
+        db.flush().unwrap();
+        db.settle().unwrap();
+        let n = db
+            .memory_census()
+            .iter()
+            .find(|(k, _)| k == "room_trim_asks_n")
+            .map_or(0, |(_, v)| *v);
+        // Every landing, a seal's, a merge's or a promotion's, publishes
+        // once.
+        let landings = db.seal_waits().publishes;
+        drop(db);
+        let _ = std::fs::remove_dir_all(&d);
+        (n, landings)
+    };
+    let mb = |x: u64| x << 20;
+    let (unread, landings) = asks("room-trim-unread", None);
+    assert!(landings >= 4, "the fixture lands {landings} times");
+    assert_eq!(unread, 0, "no limit read, no trim asked");
+    // A top of a few megabytes, which every table's blocks pass.
+    let (short, landings) = asks("room-trim-short", Some((mb(20), mb(8), mb(4))));
+    assert!(short >= 1, "a short room asked {short} trims");
+    assert!(
+        short <= landings,
+        "{short} asks, at most one a landing of {landings}"
+    );
+}
+
 /// Where the room holds the tables the threshold makes, the room seals
 /// nothing and the seals are the ones a store with no limit read makes,
 /// by count; with no limit read a table has no top at all.

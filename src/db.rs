@@ -29450,6 +29450,12 @@ struct Shared {
     trimmer: std::sync::Mutex<TrimSlot>,
     trim_floor: AtomicUsize,
     trims: AtomicU64,
+    /// The looks a landing asked of the trim thread because the room no
+    /// longer held the live table (`Maint::publish_segs_with`), and what
+    /// the trims took off the process's resident bytes beyond the
+    /// allocator's use (`heap::resident_beyond_use`), before less after.
+    room_trim_asks: AtomicU64,
+    trim_returned: AtomicU64,
     /// The looks the thread made at the allocator, those that trimmed and
     /// those that found too little free to, and the time they took
     /// altogether, in nanoseconds.
@@ -29673,7 +29679,13 @@ fn trim_free_memory(shared: &Shared, stride: usize) {
     );
     shared.trim_floor.store(floor, AtomicOrdering::Relaxed);
     if due {
+        let before = heap::resident_beyond_use();
         heap::trim();
+        if let (Some(b), Some(a)) = (before, heap::resident_beyond_use()) {
+            shared
+                .trim_returned
+                .fetch_add(b.saturating_sub(a) as u64, AtomicOrdering::Relaxed);
+        }
         let left = heap::free_bytes().unwrap_or(held);
         shared.trim_floor.store(left, AtomicOrdering::Relaxed);
         shared.trims.fetch_add(1, AtomicOrdering::Relaxed);
@@ -44695,6 +44707,23 @@ impl Reader {
             put(&mut out, "room_top", top as u64);
             put(&mut out, "room_reserve", st.mem.charge.reserve());
         }
+        // The trims the room's landings asked for, and what every trim
+        // gave back of the resident bytes beyond the allocator's use.
+        put(
+            &mut out,
+            "room_trim_asks_n",
+            self.shared.room_trim_asks.load(AtomicOrdering::Relaxed),
+        );
+        put(
+            &mut out,
+            "trims_n",
+            self.shared.trims.load(AtomicOrdering::Relaxed),
+        );
+        put(
+            &mut out,
+            "trim_returned",
+            self.shared.trim_returned.load(AtomicOrdering::Relaxed),
+        );
         let misc = (fs.pending.borrow().capacity() * 16
             + fs.snap_added.borrow().capacity() * 4
             + fs.snap_stale.borrow().bits.capacity() * 8
@@ -47124,6 +47153,8 @@ impl Db {
             trim_wanted: std::sync::atomic::AtomicBool::new(false),
             trim_floor: AtomicUsize::new(0),
             trims: AtomicU64::new(0),
+            room_trim_asks: AtomicU64::new(0),
+            trim_returned: AtomicU64::new(0),
             trim_looks: AtomicU64::new(0),
             trim_ns: AtomicU64::new(0),
             fit_swept: AtomicUsize::new(0),
@@ -48795,6 +48826,8 @@ impl Db {
             trim_wanted: std::sync::atomic::AtomicBool::new(false),
             trim_floor: AtomicUsize::new(0),
             trims: AtomicU64::new(0),
+            room_trim_asks: AtomicU64::new(0),
+            trim_returned: AtomicU64::new(0),
             trim_looks: AtomicU64::new(0),
             trim_ns: AtomicU64::new(0),
             fit_swept: AtomicUsize::new(0),
@@ -66071,6 +66104,24 @@ impl Maint {
             if live.charge.top() != usize::MAX {
                 let top = self.opts.room_top(&self.shared.table_pool, reserve);
                 live.charge.set_room(top, reserve);
+                // The room no longer holds the live table as it stands:
+                // the other owners' reading is past their share, and what
+                // of it is the allocator's free pages is the library's to
+                // give back. The trim thread is asked for a look, once a
+                // landing, and trims where the allocator holds a stride
+                // more free than after its last trim
+                // (`Options::forms_trim_bytes`); a store that read no
+                // limit has no top and asks nothing.
+                if top < live.charge.bytes() && self.opts.forms_trim_bytes > 0 {
+                    start_trimmer(&self.shared, &self.opts);
+                    self.shared
+                        .room_trim_asks
+                        .fetch_add(1, AtomicOrdering::Relaxed);
+                    self.shared.trim_wanted.store(true, AtomicOrdering::Release);
+                    if let Some(t) = self.shared.trim_thread.get() {
+                        t.unpark();
+                    }
+                }
             }
             retire_state(&self.shared, cur_p);
             break;
