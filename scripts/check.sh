@@ -11,8 +11,9 @@
 # its other steps install or prepare, and tests/source.rs holds each such
 # workflow to that and all of them to running every group below or saying
 # why not; every other workflow under .github/workflows is one it lists as
-# checking no change, held to triggers that are no change's, and a file it
-# does not list is red. It reads every key of such a workflow by the whole
+# checking no change, held to triggers that are no change's (and one that
+# deletes, prune.yml, held line for line besides to the text the test
+# keeps), and a file it does not list is red. It reads every key of such a workflow by the whole
 # path to it, not the commands alone (a job named
 # `inputs` is a job): the triggers are the ones it lists, by value, so no
 # change goes unchecked for want of an event; an environment entry is one it
@@ -90,8 +91,13 @@
 #            scripts/ratchet.py) held against the commit the change is made
 #            on: scripts/ratchet-red.sh (the check shown red and green on
 #            scratch repositories), then scripts/ratchet.sh, which fails a
-#            list grown past what scripts/raises.txt declares. Needs the
-#            history back to the base (no shallow clone) and python3
+#            list grown past what scripts/raises.txt declares; then
+#            scripts/signed.sh, its red input first (every commit after the
+#            base carries a signature), and the red input of scripts/prune.sh,
+#            which the prune workflow runs by hand: on a remote made for it,
+#            a branch for each of its rules and refusals, and exactly the
+#            branches its rules name deleted. Needs the history back to the
+#            base (no shallow clone) and python3
 #   cost     what a store in the clear pays an operation, by function:
 #            scripts/cost-red.sh (the count shown red on a known-red input,
 #            green on the tree against itself and on a probe-only change),
@@ -409,6 +415,11 @@ for g in $groups; do
       # (scripts/signed.sh), its red input first.
       sh scripts/signed.sh --red || exit 1
       sh scripts/signed.sh || exit 1
+      # The script the prune workflow runs (.github/workflows/prune.yml)
+      # deletes branches, and no change's check runs it: its red input, a
+      # remote with a branch for each rule and each refusal, is its only
+      # run before a person's.
+      sh scripts/prune.sh --red || exit 1
       ;;
     cover)
       say "cover"
