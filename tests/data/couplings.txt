@@ -37,6 +37,8 @@ src/bytes.rs	MmapBytes::advise_random	paged	code	1	stays	the seam: Paging, piece
 src/bytes.rs	MmapBytes::advise_willneed	paged	code	1	stays	the seam: Paging, piecewise and the paged mapping are R0's allowed vocabulary
 src/bytes.rs	MmapBytes::map	paged	code	1	stays	the seam: Paging, piecewise and the paged mapping are R0's allowed vocabulary
 src/bytes.rs	MmapBytes::mapped_share	paged	code	1	stays	the seam: Paging, piecewise and the paged mapping are R0's allowed vocabulary
+src/bytes.rs	CheckedMap::<item>	paged	code	1	stays	a segment's key section checked at a read's first touch (KeyCheck::AtFirstRead) is a mapped file lent as a paged mapping lends, each range held to its pieces' words first: the seam's own vocabulary, in the seam
+src/bytes.rs	MmapBytes::checked	paged	code	1	stays	a segment's key section checked at a read's first touch (KeyCheck::AtFirstRead) is a mapped file lent as a paged mapping lends, each range held to its pieces' words first: the seam's own vocabulary, in the seam
 src/bytes.rs	MmapBytes::paged	paged	code	2	stays	the seam: Paging, piecewise and the paged mapping are R0's allowed vocabulary
 src/bytes.rs	MmapBytes::paged	pager	code	4	stays	the seam: Paging, piecewise and the paged mapping are R0's allowed vocabulary
 src/bytes.rs	MmapBytes::piece_at	paged	code	1	stays	the seam: Paging, piecewise and the paged mapping are R0's allowed vocabulary
@@ -65,6 +67,7 @@ src/db.rs	Db::close_run	run logged	code	5	S4 (conditional; else stays)	RUN_LOGGE
 src/db.rs	Db::close_run	vault::persist	code	1	S6	vault::persist
 src/db.rs	Db::commit_run_batch	run logged	code	6	S4 (conditional; else stays)	log_run, and the run's own sync where the log carries its commits
 src/db.rs	Db::crash	vault::crash	code	1	stays	a test's crash stops the threads of an encrypted store's registration, which outlives the forget where a dead process's threads do not (the cache's evictor, whose reading of its room every twenty milliseconds was a mincore over every block mapped in the process, fifty-eight of them at a binary's end holding its map lock); one call by the directory, nothing for a store in the clear
+src/db.rs	Db::create	attn/rest word	code	1	stays	the open names the mode: the bits every handle takes (Shared::attn_bits), ATTN_PAGED where the store is under a cipher, read by Reader::paged_bits
 src/db.rs	Db::create	cipher	code	4	stays	the open names the mode; S5 takes one cipher token (cipher_controller call)
 src/db.rs	Db::create	crypt	code	4	stays	the open names the mode; S5 takes one cipher token (cipher_controller call)
 src/db.rs	Db::create	dirkey	code	1	stays	the open names the mode; S5 takes one cipher token (cipher_controller call)
@@ -84,6 +87,7 @@ src/db.rs	Db::land_seal	unlent/unlend	code	1	S1	a wait under no pin: pin::idle (
 src/db.rs	Db::log_run	run logged	code	2	S4 (conditional; else stays)	
 src/db.rs	Db::maint_request	unlent/unlend	code	1	S1	a wait under no pin: pin::idle (R6)
 src/db.rs	Db::next_wal_file	vault::real	code	1	S6	the log's pass-by-name surfaced in the engine (check 2.3)
+src/db.rs	Db::open	attn/rest word	code	1	stays	the open names the mode: the bits every handle takes (Shared::attn_bits), ATTN_PAGED where the store is under a cipher, read by Reader::paged_bits
 src/db.rs	Db::open	cipher	code	5	stays	the open names the mode; S5 takes one cipher token (cipher_controller call)
 src/db.rs	Db::open	crypt	code	6	stays	the open names the mode; S5 takes one cipher token (cipher_controller call)
 src/db.rs	Db::open	dirkey	code	3	stays	the open names the mode; S5 takes one cipher token (cipher_controller call)
@@ -174,9 +178,7 @@ src/db.rs	Reader::not_asked	attn/rest word	code	2	stays	Reader read path: ATTN_P
 src/db.rs	Reader::paged_begin	paged	code	1	stays	Reader read path: ATTN_PAGED, rests, pager waits (forms.md R4: runtime split stays)
 src/db.rs	Reader::paged_begin	pager	code	2	stays	Reader read path: ATTN_PAGED, rests, pager waits (forms.md R4: runtime split stays)
 src/db.rs	Reader::paged_begin	vault/pager method	code	2	stays	Reader read path: ATTN_PAGED, rests, pager waits (forms.md R4: runtime split stays)
-src/db.rs	Reader::paged_bits	attn/rest word	code	2	stays	Reader read path: ATTN_PAGED, rests, pager waits (forms.md R4: runtime split stays)
 src/db.rs	Reader::paged_bits	paged	code	1	stays	Reader read path: ATTN_PAGED, rests, pager waits (forms.md R4: runtime split stays)
-src/db.rs	Reader::paged_bits	pager	code	1	stays	Reader read path: ATTN_PAGED, rests, pager waits (forms.md R4: runtime split stays)
 src/db.rs	Reader::read_all_in	attn/rest word	code	1	stays	the handle bit (ATTN_PAGED) at a point read's start, which sends a store under a cipher to a read of its own (Reader::read_all_paged)
 src/db.rs	Reader::read_rest	pager	code	1	stays	Reader read path: ATTN_PAGED, rests, pager waits (forms.md R4: runtime split stays)
 src/db.rs	Reader::read_rest	vault/pager method	code	2	stays	Reader read path: ATTN_PAGED, rests, pager waits (forms.md R4: runtime split stays)
@@ -185,7 +187,6 @@ src/db.rs	Reader::release	attn/rest word	code	1	stays	Reader read path: ATTN_PAG
 src/db.rs	Reader::release	pager	code	1	stays	Reader read path: ATTN_PAGED, rests, pager waits (forms.md R4: runtime split stays)
 src/db.rs	Reader::rest	pager	code	1	stays	Reader read path: ATTN_PAGED, rests, pager waits (forms.md R4: runtime split stays)
 src/db.rs	Reader::rest	vault/pager method	code	2	stays	Reader read path: ATTN_PAGED, rests, pager waits (forms.md R4: runtime split stays)
-src/db.rs	Reader::seal_reader	paged	code	1	stays	Reader read path: ATTN_PAGED, rests, pager waits (forms.md R4: runtime split stays)
 src/db.rs	Reader::snapshot	attn/rest word	code	1	stays	Reader read path: ATTN_PAGED, rests, pager waits (forms.md R4: runtime split stays)
 src/db.rs	Reader::start_ahead	attn/rest word	code	2	stays	Reader read path: ATTN_PAGED, rests, pager waits (forms.md R4: runtime split stays)
 src/db.rs	Reader::understudy	paged	code	1	stays	Reader read path: ATTN_PAGED, rests, pager waits (forms.md R4: runtime split stays)
@@ -232,6 +233,11 @@ src/db.rs	a_close_that_joins_a_merge_holds_nothing_of_the_cache	cipher	test	4	st
 src/db.rs	a_close_that_joins_a_merge_holds_nothing_of_the_cache	crypt	test	2	stays	cipher_looks: the close's joins under a cipher, the cache read through its own handle past the store
 src/db.rs	a_close_that_joins_a_merge_holds_nothing_of_the_cache	pager	test	9	stays	cipher_looks: the close's joins under a cipher, the cache read through its own handle past the store
 src/db.rs	a_close_that_joins_a_merge_holds_nothing_of_the_cache	vault::tests	test	1	stays	cipher_looks: the close's joins under a cipher, the cache read through its own handle past the store
+src/db.rs	a_form_built_before_its_segments_envelope_is_written_after_it	cipher	test	4	stays	cipher_looks: a form built while its segment's envelope waits at the persist gate, owed to the segment's persist, read through the vault's counts
+src/db.rs	a_form_built_before_its_segments_envelope_is_written_after_it	crypt	test	2	stays	cipher_looks: a form built while its segment's envelope waits at the persist gate, owed to the segment's persist, read through the vault's counts
+src/db.rs	a_form_built_before_its_segments_envelope_is_written_after_it	envelope	test	2	stays	cipher_looks: a form built while its segment's envelope waits at the persist gate, owed to the segment's persist, read through the vault's counts
+src/db.rs	a_form_built_before_its_segments_envelope_is_written_after_it	vault::tests	test	2	stays	cipher_looks: a form built while its segment's envelope waits at the persist gate, owed to the segment's persist, read through the vault's counts
+src/db.rs	a_form_built_before_its_segments_envelope_is_written_after_it	vault::under	test	3	stays	cipher_looks: a form built while its segment's envelope waits at the persist gate, owed to the segment's persist, read through the vault's counts
 src/db.rs	a_landing_reads_its_indexes_top_levels_under_a_cipher	cipher	test	4	stays	cipher_looks: every live index's top level read by its landing, after an ordered load and after rewrites, and none by an open
 src/db.rs	a_landing_reads_its_indexes_top_levels_under_a_cipher	crypt	test	2	stays	cipher_looks: every live index's top level read by its landing, after an ordered load and after rewrites, and none by an open
 src/db.rs	a_landing_reads_its_indexes_top_levels_under_a_cipher	vault::tests	test	1	stays	cipher_looks: every live index's top level read by its landing, after an ordered load and after rewrites, and none by an open
@@ -313,6 +319,7 @@ src/db/vault.rs	LogCipher::open_record	log record	code	1	S6	one record, split ou
 src/db/vault.rs	record_end	log record	code	2	S6	a record's end by its length, for open_record and the records behind a covered one
 src/db/vault.rs	LogCipher::open_records	log record	code	1	S6	
 src/db/vault.rs	LogCipher::seal_into	log record	code	4	S6	
+src/db/vault.rs	OwedForm::<item>	seg/ord/form ident	code	1	S6	envelope naming by kind, the persist and companion cascade, the sweep rule; a form built before its segment's envelope owed to the segment's persist
 src/db/vault.rs	PlatformRoom::claimed	form module path	code	1	G3	zfile::buffers_mapped: the large buffers the store has mapped, which a following cache gives way to at once; behind Memory with the budget (R12)
 src/db/vault.rs	PlatformRoom::claimed	path out of the encryption modules	code	1	G3	super::zfile::buffers_mapped: as the line above
 src/db/vault.rs	PlatformRoom::platform	form module path	code	1	G3	zfile::unreclaimable_slack: what the cache's budget follows is the platform's reading, which the form side reads; the budget moves behind Memory (R12)
@@ -336,12 +343,14 @@ src/db/vault.rs	Vault::ord_envelope	kind of form file	code	1	S6	envelope naming 
 src/db/vault.rs	Vault::ord_envelope	seg/ord/form ident	code	2	S6	envelope naming by kind, the persist and companion cascade, the sweep rule; the index's envelope written ahead of its segment's in a store kept in one file, and behind it in a store of files
 src/db/vault.rs	Vault::ord_settled	seg/ord/form ident	code	3	S6	envelope naming by kind, the persist and companion cascade, the sweep rule; the index's envelope named and handed to the cache, out of persist_with where it is called twice
 src/db/vault.rs	Vault::persist_form	kind of form file	code	1	S6	envelope naming by kind, the persist and companion cascade, the sweep rule
-src/db/vault.rs	Vault::persist_form	seg/ord/form ident	code	6	S6	envelope naming by kind, the persist and companion cascade, the sweep rule
+src/db/vault.rs	Vault::persist_form	seg/ord/form ident	code	10	S6	envelope naming by kind, the persist and companion cascade, the sweep rule; a form built before its segment's envelope owed to the segment's persist and written after it
 src/db/vault.rs	Vault::persist_with	kind of form file	code	1	S6	envelope naming by kind, the persist and companion cascade, the sweep rule
 src/db/vault.rs	Vault::persist_with	manifest	code	1	S6	envelope naming by kind, the persist and companion cascade, the sweep rule
-src/db/vault.rs	Vault::persist_with	seg/ord/form ident	code	16	S6	envelope naming by kind, the persist and companion cascade, the sweep rule
+src/db/vault.rs	Vault::persist_with	seg/ord/form ident	code	19	S6	envelope naming by kind, the persist and companion cascade, the sweep rule; a form built before its segment's envelope owed to the segment's persist and written after it
 src/db/vault.rs	Vault::places	kind of form file	code	1	S6	envelope naming by kind, the persist and companion cascade, the sweep rule; the table's section of a manifest, each envelope's place under its token's name
 src/db/vault.rs	Vault::places	seg/ord/form ident	code	2	S6	envelope naming by kind, the persist and companion cascade, the sweep rule; the table's section of a manifest, each envelope's place under its token's name
+src/db/vault.rs	Vault::take_owed	seg/ord/form ident	code	2	S6	envelope naming by kind, the persist and companion cascade, the sweep rule; a form built before its segment's envelope owed to the segment's persist
+src/db/vault.rs	Vault::waiting_segment	seg/ord/form ident	code	3	S6	envelope naming by kind, the persist and companion cascade, the sweep rule; a form built before its segment's envelope owed to the segment's persist
 src/db/vault.rs	Vault::remove	kind of form file	code	2	S6	envelope naming by kind, the persist and companion cascade, the sweep rule
 src/db/vault.rs	Vault::seal_manifest	manifest	code	5	S6	
 src/db/vault.rs	Vault::sweep	kind of form file	code	2	S6	envelope naming by kind, the persist and companion cascade, the sweep rule
@@ -401,6 +410,8 @@ src/db/vault.rs	persist_form	seg/ord/form ident	code	4	S6	envelope naming by kin
 src/db/vault.rs	persist_one	form type	code	1	S6	envelope naming by kind, the persist and companion cascade, the sweep rule
 src/db/vault.rs	persist_one	path out of the encryption modules	code	1	S6	crate::db::Db::ord_name_for: envelope naming by kind, the persist and companion cascade, the sweep rule; new token (round 2)
 src/db/vault.rs	persist_one	seg/ord/form ident	code	5	S6	envelope naming by kind, the persist and companion cascade, the sweep rule
+src/db/vault.rs	seg_ident	form type	code	1	S6	the identity of a segment a form file's envelope goes beside, which a promotion's rename keeps (crate::db::Db::ord_name_for, as persist_one names the index), named once for standing_disk, waiting_segment and take_owed
+src/db/vault.rs	seg_ident	path out of the encryption modules	code	1	S6	the identity of a segment a form file's envelope goes beside, which a promotion's rename keeps (crate::db::Db::ord_name_for, as persist_one names the index), named once for standing_disk, waiting_segment and take_owed
 src/db/vault.rs	read	passes(	test	1	S6	the log, the spare and the manifest pass to the directory by name
 src/db/vault.rs	real	passes(	code	1	S6	the log, the spare and the manifest pass to the directory by name
 src/db/vault.rs	remove_file	passes(	code	1	S6	the log, the spare and the manifest pass to the directory by name
@@ -412,9 +423,7 @@ src/db/vault.rs	the_log_and_the_manifest_pass_to_the_directory	file name prefix/
 src/db/vault.rs	the_log_and_the_manifest_pass_to_the_directory	manifest	test	12	S6	vault unit tests by stored name; rewritten or die with the envelope arm (design.md 10, test table)
 src/db/vault.rs	the_log_and_the_manifest_pass_to_the_directory	seg/ord/form ident	test	3	S6	vault unit tests by stored name; rewritten or die with the envelope arm (design.md 10, test table)
 src/db/vault.rs	unguard	passes(	code	1	S6	the log, the spare and the manifest pass to the directory by name
-src/db/vault.rs	Vault::standing_disk	form type	code	1	S6	the segment a form file's envelope goes beside, found by the identity its ordered index's name is made of where a promotion renamed it under the build (crate::db::Db::ord_name_for, as persist_one names the index)
 src/db/vault.rs	Vault::standing_disk	kind of form file	code	1	S6	the segment a form file's envelope goes beside, found by the identity its ordered index's name is made of where a promotion renamed it under the build (crate::db::Db::ord_name_for, as persist_one names the index)
-src/db/vault.rs	Vault::standing_disk	path out of the encryption modules	code	1	S6	the segment a form file's envelope goes beside, found by the identity its ordered index's name is made of where a promotion renamed it under the build (crate::db::Db::ord_name_for, as persist_one names the index)
 src/db/vault.rs	a_form_file_finds_its_segment_renamed_by_a_promotion	file name prefix/suffix	test	12	S6	vault unit tests by stored name; rewritten or die with the envelope arm (design.md 10, test table)
 src/db/vault.rs	a_form_file_finds_its_segment_renamed_by_a_promotion	kind of form file	test	1	S6	vault unit tests by stored name; rewritten or die with the envelope arm (design.md 10, test table)
 src/db/vault.rs	a_form_file_finds_its_segment_renamed_by_a_promotion	seg/ord/form ident	test	7	S6	vault unit tests by stored name; rewritten or die with the envelope arm (design.md 10, test table)

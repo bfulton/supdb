@@ -465,6 +465,23 @@ pub trait Engine {
     fn zpages_state(&self) -> Option<ZState> {
         None
     }
+    /// What the open that made this engine replayed, its seal threshold
+    /// beside it (`Replayed`), or `None` for an engine that does not say:
+    /// the recovery workloads' price of a log and a live table that follow
+    /// the store's size (`run::recover_store`).
+    fn replayed(&self) -> Option<Replayed> {
+        None
+    }
+}
+
+/// What a supdb open replayed (`supdb::Db::open_replayed`): the log's bytes
+/// it walked, the live table's bytes it rebuilt, and the seal threshold the
+/// reopened store holds its live table to (`supdb::Reader::seal_threshold`).
+#[derive(Clone, Copy, Debug)]
+pub struct Replayed {
+    pub log_bytes: u64,
+    pub table_bytes: u64,
+    pub seal_threshold: u64,
 }
 
 /// What a reader thread reads through: the two reads of `Engine`, over a
@@ -1081,6 +1098,11 @@ pub struct Supdb {
     /// off): `supdb-indexzeropage`, and `supdb-heldindexzeropage` under
     /// the held log with no frames.
     indexzeropage: bool,
+    /// Each segment's key section verified at a piece's first read and not
+    /// at the open (`Options::key_check` at `KeyCheck::AtFirstRead`):
+    /// `supdb-keyfirstread`, the pair against `supdb` that prices the
+    /// open's check moved to the reads.
+    key_firstread: bool,
     /// A put of a value of the length it replaces overwritten in place
     /// (`Options::put_in_place`), under the held log with no frames, the
     /// block cache off and the upkeep the writer's: `supdb-heldinplace`,
@@ -1612,6 +1634,10 @@ struct Policy {
     /// (`Options::index_populated` off): `supdb-indexzeropage`,
     /// `supdb-heldindexzeropage`.
     indexzeropage: bool,
+    /// The key sections verified at a piece's first read
+    /// (`Options::key_check` at `KeyCheck::AtFirstRead`):
+    /// `supdb-keyfirstread`.
+    key_firstread: bool,
     /// Puts overwritten in place (`Options::put_in_place`):
     /// `supdb-heldinplace`.
     inplace: bool,
@@ -1765,6 +1791,7 @@ impl Default for Policy {
             holdcap: None,
             noframes: false,
             indexzeropage: false,
+            key_firstread: false,
             inplace: false,
             shared: false,
             sharedbig: false,
@@ -4439,6 +4466,7 @@ impl Supdb {
             holdcap,
             noframes,
             indexzeropage,
+            key_firstread,
             inplace,
             shared,
             sharedbig,
@@ -4743,6 +4771,11 @@ impl Supdb {
             wal_hold_bytes: holdcap.unwrap_or(supdb::Options::default().wal_hold_bytes),
             held_frames: !noframes,
             index_populated: !indexzeropage,
+            key_check: if key_firstread {
+                supdb::KeyCheck::AtFirstRead
+            } else {
+                supdb::Options::default().key_check
+            },
             put_in_place: inplace,
             shared_writers: shared,
             share_on_write: !noshare,
@@ -4801,6 +4834,9 @@ impl Supdb {
             },
         );
         let db = if REOPEN.with(|r| r.get()) {
+            if let Some(v) = REOPEN_VERIFY.with(|r| r.get()) {
+                opts.key_check = v;
+            }
             supdb::Db::open(path, opts)
         } else {
             supdb::Db::create(path, opts)
@@ -4930,6 +4966,7 @@ impl Supdb {
             holdcap,
             noframes,
             indexzeropage,
+            key_firstread,
             inplace,
             shared,
             sharedbig,
@@ -5597,6 +5634,9 @@ impl Engine for Supdb {
         if self.indexzeropage {
             return "supdb-indexzeropage";
         }
+        if self.key_firstread {
+            return "supdb-keyfirstread";
+        }
         // Before the budget branch, which would name the policy the cache
         // arm whatever else it carries.
         if self.budget > 0 && self.tofit && self.zpages_auto {
@@ -6208,6 +6248,15 @@ impl Engine for Supdb {
     }
     fn trail(&self) -> Option<u64> {
         self.db.as_ref().map(|db| db.upkeep_behind_writes())
+    }
+    fn replayed(&self) -> Option<Replayed> {
+        let db = self.db.as_ref()?;
+        let [log_bytes, table_bytes] = db.open_replayed();
+        Some(Replayed {
+            log_bytes,
+            table_bytes,
+            seal_threshold: db.seal_threshold() as u64,
+        })
     }
     fn counters(&self) -> Vec<(&'static str, f64)> {
         let Some(db) = self.db.as_ref() else {
@@ -8460,6 +8509,7 @@ pub fn guarantee(arm: &str) -> Option<Guarantee> {
         | "supdb-noadvice"
         | "supdb-advicerandom"
         | "supdb-indexzeropage"
+        | "supdb-keyfirstread"
         | "supdb-nocache"
         | "supdb-dirkey"
         | "supdb-cipher"
@@ -8728,6 +8778,9 @@ thread_local! {
     /// set and creates one where it is not. A flag and not an argument
     /// because every arm's constructor is a `fn(&Path)` that ends there.
     static REOPEN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Set by `reopen_with` beside `REOPEN`: the open's check of the key
+    /// sections, where the reopen names one.
+    static REOPEN_VERIFY: std::cell::Cell<Option<supdb::KeyCheck>> = const { std::cell::Cell::new(None) };
 }
 
 /// Open the store an arm left at `dir`, under the arm's own options: what
@@ -8737,13 +8790,28 @@ thread_local! {
 /// with no store at `dir` is an error for supdb and a fresh store for the
 /// comparators, so a caller checks what it reads back.
 pub fn reopen(arm: &str, dir: &Path, map_gb: usize) -> Res<Box<dyn Engine>> {
+    reopen_with(arm, dir, map_gb, None)
+}
+
+/// `reopen` with a supdb arm's check of its key sections
+/// (`Options::key_check`) set to `verify` where it is given, the
+/// arm's other options as they are: the cold opens' pair (`run::cold_open`).
+/// A comparator has no such check, and is handed none.
+pub fn reopen_with(
+    arm: &str,
+    dir: &Path,
+    map_gb: usize,
+    verify: Option<supdb::KeyCheck>,
+) -> Res<Box<dyn Engine>> {
     struct Reset;
     impl Drop for Reset {
         fn drop(&mut self) {
             REOPEN.with(|r| r.set(false));
+            REOPEN_VERIFY.with(|r| r.set(None));
         }
     }
     REOPEN.with(|r| r.set(true));
+    REOPEN_VERIFY.with(|r| r.set(verify));
     let _reset = Reset;
     open(arm, dir, map_gb)
 }
@@ -8926,6 +8994,18 @@ pub fn open(arm: &str, dir: &Path, map_gb: usize) -> Res<Box<dyn Engine>> {
                     d,
                     Policy {
                         indexzeropage: true,
+                        ..Policy::default()
+                    },
+                )
+            },
+            dir,
+        )?,
+        "supdb-keyfirstread" => supdb_arm(
+            |d| {
+                Supdb::with_policy(
+                    d,
+                    Policy {
+                        key_firstread: true,
                         ..Policy::default()
                     },
                 )

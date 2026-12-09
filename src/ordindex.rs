@@ -219,7 +219,16 @@ const TOP_RUN: usize = crate::bytes::WILLNEED_PIECE / HEAD;
 /// a seek needs no record; 0 otherwise, and in every file from before the
 /// word existed.
 const UNIFORM_AT: usize = 32;
-/// Header word: what the index was derived from, `SOURCE_BOUND` with the
+/// Header words: where the facts a segment's open takes from its index lie
+/// and how long they are (`Composer::finish_with`), both 0 where the file
+/// carries none, as in every file from before the words. A file that
+/// carries them has its facts between its heads and its checksum, so a
+/// reader from before them finds heads that do not fill the file and
+/// refuses it, and a store's open rebuilds what it refuses
+/// (`db::Seg::open_ord`): the facts moved no magic.
+const FACTS_AT: usize = 40;
+const FACTS_LEN_AT: usize = 48;
+/// Header word, the header's last: what the index was derived from, `SOURCE_BOUND` with the
 /// CRC-32C of its segment's key-section checksum row (`blob::ZSource`'s
 /// `row_crc`) in the low half; 0 for an index bound to nothing, which only
 /// a caller outside a store writes (`Builder::finish`). The index is a
@@ -230,7 +239,7 @@ const UNIFORM_AT: usize = 32;
 /// index a swept orphan left, under the name a later segment of the same
 /// key count takes, matches the count and its own checksum and was taken
 /// as the new segment's while the key count was the only check.
-const SOURCE_AT: usize = 40;
+const SOURCE_AT: usize = 56;
 /// The flag a bound index's source word carries above the row's CRC.
 const SOURCE_BOUND: u64 = 1 << 32;
 
@@ -477,6 +486,81 @@ impl Composer {
     }
 }
 
+/// An index's bytes as a `Builder` or a `Composer` finished them, with
+/// `facts` laid between the heads and the checksum and named in the header
+/// (`FACTS_AT`): what a segment's open takes from its index rather than
+/// walking the segment for it (`db::Seg::open_full`, a level-0 piece's
+/// Bloom and tombstone flags). The checksum is taken again over the whole,
+/// the facts covered by it and by a checksum of their own. A step after the
+/// finish and not in it, so that an index written without facts is
+/// composed as it always was.
+pub(crate) fn with_facts(mut bytes: Vec<u8>, facts: &[u8]) -> Vec<u8> {
+    debug_assert!(bytes.len() >= HEADER + 4, "a finished index");
+    let body = bytes.len() - 4;
+    bytes.truncate(body);
+    let at = bytes.len() as u64;
+    bytes.extend_from_slice(facts);
+    bytes[FACTS_AT..FACTS_AT + 8].copy_from_slice(&at.to_le_bytes());
+    bytes[FACTS_LEN_AT..FACTS_LEN_AT + 8].copy_from_slice(&(facts.len() as u64).to_le_bytes());
+    let crc = crc32(&bytes);
+    bytes.extend_from_slice(&crc.to_le_bytes());
+    bytes
+}
+
+/// Where a file's facts lie (`FACTS_AT`): none where both words are zero;
+/// otherwise from the heads' end, `heads_at + want`, to the checksum at
+/// `body`, or the file is refused as damaged.
+fn facts_span(
+    at: u64,
+    len: u64,
+    heads_at: u64,
+    want: usize,
+    body: usize,
+) -> Result<Option<(usize, usize)>> {
+    if at == 0 && len == 0 {
+        return Ok(None);
+    }
+    let end = (heads_at as usize).checked_add(want);
+    match (usize::try_from(at), usize::try_from(len)) {
+        (Ok(a), Ok(l)) if Some(a) == end && a.checked_add(l) == Some(body) && l > 0 => {
+            Ok(Some((a, l)))
+        }
+        _ => Err(bad("facts do not lie between the heads and the checksum")),
+    }
+}
+
+/// That a file whose heads do not reach its checksum has facts filling
+/// the rest (`facts_span`), and the heads at their place: an error where
+/// it has not. Out of line of the open of a file that carries none.
+#[cold]
+#[inline(never)]
+fn facts_fill(heads_at: usize, want: usize, body: usize, at: u64, len: u64) -> Result<()> {
+    match facts_span(at, len, heads_at as u64, want, body)? {
+        Some(_) if heads_at == HEADER => Ok(()),
+        _ => Err(bad("heads do not fill the file")),
+    }
+}
+
+/// The facts a level-0 piece's ordered index carries for its open
+/// (`with_facts`), as they lie, and the key count its header names; none
+/// for a file that carries none, or whose header does not read. Read
+/// without the file's checksum: they hold to a checksum of their own,
+/// which the caller takes (`db::Seg::open_first_read`).
+pub(crate) fn read_facts(path: &Path) -> Option<(Vec<u8>, usize)> {
+    let map = crate::db::vault::map(path).ok()?;
+    let head = map.slice_at(0, HEADER)?;
+    let rd = |at: usize| u64::from_le_bytes(head[at..at + 8].try_into().expect("eight bytes"));
+    if rd(0) != MAGIC {
+        return None;
+    }
+    let n = usize::try_from(rd(8)).ok()?;
+    let body = (map.len() as usize).checked_sub(4)?;
+    let want = n.checked_mul(HEAD)?;
+    let (at, len) =
+        facts_span(rd(FACTS_AT), rd(FACTS_LEN_AT), HEADER as u64, want, body).ok()??;
+    Some((map.slice_at(at as u64, len)?.to_vec(), n))
+}
+
 /// The bytes every key shares, from the first and the last: the keys are
 /// sorted, so no key between them can differ earlier than those two do.
 fn common_prefix(first: &[u8], last: &[u8]) -> usize {
@@ -622,8 +706,11 @@ impl OrdIndex {
         let want = n
             .checked_mul(HEAD)
             .ok_or_else(|| bad("key count overflows"))?;
+        // A file that carries facts has them between its heads and its
+        // checksum, the heads filling what is before them (`facts_span`),
+        // asked only of a file whose heads do not reach its checksum.
         if heads_at != HEADER || heads_at.checked_add(want) != Some(body) {
-            return Err(bad("heads do not fill the file"));
+            facts_fill(heads_at, want, body, rd(FACTS_AT), rd(FACTS_LEN_AT))?;
         }
         let top = if paged {
             Vec::new()
@@ -1861,6 +1948,81 @@ mod tests {
         let p = std::env::temp_dir().join(format!("ordidx-{name}-{}", std::process::id()));
         std::fs::write(&p, bytes).expect("write");
         p
+    }
+
+    /// An index whose checksum holds over facts that do not lie where the
+    /// header says they must -- straight after heads that start straight
+    /// after the header, and up to the checksum -- is refused: a check
+    /// behind the checksum, held to firing by forging the checksum over
+    /// each misplacement (`facts_fill`, `facts_span`). The index as written
+    /// opens, and its facts read back (`read_facts`).
+    #[test]
+    fn a_forged_index_whose_facts_do_not_lie_after_its_heads_is_refused() {
+        let owned: Vec<Vec<u8>> = (0u32..100)
+            .map(|i| format!("{i:016}").into_bytes())
+            .collect();
+        let keys: Vec<&[u8]> = owned.iter().map(|k| k.as_slice()).collect();
+        let whole = with_facts(build(&keys), b"the facts of a piece");
+        let p = write(&whole, "facts-whole");
+        assert!(
+            OrdIndex::open(&p, keys.len()).is_ok(),
+            "as written it opens"
+        );
+        assert_eq!(
+            read_facts(&p),
+            Some((b"the facts of a piece".to_vec(), keys.len())),
+            "its facts read back"
+        );
+        let _ = std::fs::remove_file(&p);
+        let word = |b: &[u8], at: usize| u64::from_le_bytes(b[at..at + 8].try_into().unwrap());
+        let forge = |f: &dyn Fn(&mut Vec<u8>)| {
+            let mut b = whole.clone();
+            f(&mut b);
+            let body = b.len() - 4;
+            let c = crc32(&b[..body]);
+            b[body..].copy_from_slice(&c.to_le_bytes());
+            b
+        };
+        let set =
+            |b: &mut Vec<u8>, at: usize, v: u64| b[at..at + 8].copy_from_slice(&v.to_le_bytes());
+        let forged: [(&str, Vec<u8>); 5] = [
+            (
+                "heads past the header",
+                forge(&|b| set(b, 24, HEADER as u64 + 8)),
+            ),
+            (
+                "heads and facts past the header",
+                forge(&|b| {
+                    set(b, 24, HEADER as u64 + 8);
+                    let at = word(b, FACTS_AT);
+                    set(b, FACTS_AT, at + 8);
+                    let len = word(b, FACTS_LEN_AT);
+                    set(b, FACTS_LEN_AT, len - 8);
+                }),
+            ),
+            (
+                "facts past the heads",
+                forge(&|b| {
+                    let at = word(b, FACTS_AT);
+                    set(b, FACTS_AT, at + 8);
+                    let len = word(b, FACTS_LEN_AT);
+                    set(b, FACTS_LEN_AT, len - 8);
+                }),
+            ),
+            (
+                "facts short of the checksum",
+                forge(&|b| {
+                    let len = word(b, FACTS_LEN_AT);
+                    set(b, FACTS_LEN_AT, len - 1);
+                }),
+            ),
+            ("facts of no length", forge(&|b| set(b, FACTS_LEN_AT, 0))),
+        ];
+        for (what, bytes) in forged {
+            let p = write(&bytes, "facts-forged");
+            assert!(OrdIndex::open(&p, keys.len()).is_err(), "{what} opened");
+            let _ = std::fs::remove_file(&p);
+        }
     }
 
     fn check_all(keys: &[&[u8]], name: &str) {
