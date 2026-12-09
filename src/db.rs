@@ -3640,10 +3640,12 @@ pub struct Options {
     pub bounds_by_heads: bool,
     /// A landing takes its pieces' bounds before its publish
     /// (`Maint::rank_before_publish`) only where a table stands to read
-    /// them: not while the writer has given its block forms up
-    /// (`scan_forms_off_unreused`) and no handle is live, when nothing
-    /// makes a table and the walks are the landing thread's time and, out
-    /// of core, its faults, for nobody. A handle claimed later, or the
+    /// them: not while no handle is live and either the writer has given
+    /// its block forms up (`scan_forms_off_unreused`) or no block table
+    /// stands at all (`Shared::tables_bytes`), when nothing makes a table
+    /// and the walks are the landing thread's time and, out of core, its
+    /// faults, for nobody -- and their vectors held by pieces until the
+    /// merges that retire them. A handle claimed later, or the
     /// writer taking its forms back, walks the bounds its tables need as
     /// a reader far from the landing always has (`BuildCtx::table_bounds`).
     /// On; off, every landing near reads walks them:
@@ -29456,6 +29458,9 @@ struct Shared {
     /// allocator's use (`heap::resident_beyond_use`), before less after.
     room_trim_asks: AtomicU64,
     trim_returned: AtomicU64,
+    /// The next look is a landing's, for the room: it trims whatever the
+    /// allocator holds free, with no stride to wait for.
+    trim_for_room: std::sync::atomic::AtomicBool,
     /// The looks the thread made at the allocator, those that trimmed and
     /// those that found too little free to, and the time they took
     /// altogether, in nanoseconds.
@@ -29724,7 +29729,9 @@ fn trim_loop(shared: &Shared, stop: &std::sync::atomic::AtomicBool, stride: usiz
             {
                 std::thread::sleep(std::time::Duration::from_millis(1));
             }
-            trim_free_memory(shared, stride);
+            // A landing's ask for the room trims whatever is free.
+            let room = shared.trim_for_room.swap(false, AtomicOrdering::AcqRel);
+            trim_free_memory(shared, if room { 0 } else { stride });
             continue;
         }
         std::thread::park();
@@ -44719,6 +44726,14 @@ impl Reader {
             "trims_n",
             self.shared.trims.load(AtomicOrdering::Relaxed),
         );
+        // The jobs' large mappings standing now, by site, process-wide.
+        for (site, bytes) in blocks::big_live() {
+            put(
+                &mut out,
+                &format!("big_{}", site.replace(' ', "_")),
+                bytes as u64,
+            );
+        }
         put(
             &mut out,
             "trim_returned",
@@ -47155,6 +47170,7 @@ impl Db {
             trims: AtomicU64::new(0),
             room_trim_asks: AtomicU64::new(0),
             trim_returned: AtomicU64::new(0),
+            trim_for_room: std::sync::atomic::AtomicBool::new(false),
             trim_looks: AtomicU64::new(0),
             trim_ns: AtomicU64::new(0),
             fit_swept: AtomicUsize::new(0),
@@ -48828,6 +48844,7 @@ impl Db {
             trims: AtomicU64::new(0),
             room_trim_asks: AtomicU64::new(0),
             trim_returned: AtomicU64::new(0),
+            trim_for_room: std::sync::atomic::AtomicBool::new(false),
             trim_looks: AtomicU64::new(0),
             trim_ns: AtomicU64::new(0),
             fit_swept: AtomicUsize::new(0),
@@ -60748,22 +60765,7 @@ fn bound_pieces_of(
     ask: Option<&Shared>,
     by_heads: (bool, &AskCounts),
     walks: &AtomicU64,
-    tables: &AtomicU64,
 ) -> Result<()> {
-    // A piece's bounds are for a block table's scan, and a table made
-    // after this walks its own (`BuildCtx::table_bounds`): with no table
-    // standing in the store, the bounds walked here would be held by a
-    // piece nobody reads before the merge that retires it, a vector of
-    // its partition's blocks a piece -- at thirty million keys under
-    // 332 MiB, a pile of 1,400 pieces held 117 MB of them in the sync
-    // the shuffled load ends in, a load no scan had run beside.
-    if tables.load(AtomicOrdering::Relaxed) == 0 {
-        by_heads
-            .1
-            .land_bounds_left
-            .fetch_add(1, AtomicOrdering::Relaxed);
-        return Ok(());
-    }
     for seg in segs.iter().filter(|s| s.level > 0) {
         let nblocks = seg.blocks();
         let against = seg.blob.id();
@@ -65582,8 +65584,15 @@ impl Maint {
             // Only where a table stands to read them
             // (`Options::land_bounds_read`): the writer with its forms
             // given up makes none, and a handle that comes walks its own.
+            // Nor where no table stands at all and no handle is live to
+            // make one: a load no scan has run beside builds no table, and
+            // its landings' bounds were held by pieces nobody read before
+            // the merges that retired them -- at thirty million keys under
+            // 332 MiB, 1,400 pieces held 117 MB of them in the sync the
+            // shuffled load ends in.
             if self.opts.land_bounds_read
-                && self.shared.writer_forms_off.load(AtomicOrdering::Acquire)
+                && (self.shared.writer_forms_off.load(AtomicOrdering::Acquire)
+                    || self.shared.tables_bytes.load(AtomicOrdering::Relaxed) == 0)
                 && self.shared.live_handles.load(AtomicOrdering::Relaxed) == 0
             {
                 self.shared
@@ -65594,13 +65603,7 @@ impl Maint {
             }
             let ask = out_of_core(&self.opts, self.shared.zgate.load()).then_some(&*self.shared);
             let by_heads = (self.opts.bounds_by_heads, &self.shared.asks);
-            bound_pieces_of(
-                segs,
-                ask,
-                by_heads,
-                &self.shared.asks.land_bounds,
-                &self.shared.tables_bytes,
-            )?;
+            bound_pieces_of(segs, ask, by_heads, &self.shared.asks.land_bounds)?;
         }
         Ok(())
     }
@@ -66101,22 +66104,26 @@ impl Maint {
             // top read no limit, and reads none here either.
             // SAFETY: just published, and this operation is pinned.
             let live = &unsafe { &*p }.mem;
-            if live.charge.top() != usize::MAX {
+            let was = live.charge.top();
+            if was != usize::MAX {
                 let top = self.opts.room_top(&self.shared.table_pool, reserve);
                 live.charge.set_room(top, reserve);
-                // The room no longer holds the live table as it stands:
-                // the other owners' reading is past their share, and what
-                // of it is the allocator's free pages is the library's to
-                // give back. The trim thread is asked for a look, once a
-                // landing, and trims where the allocator holds a stride
-                // more free than after its last trim
+                // The room shrank: the other owners' reading grew past
+                // what it was, and what of it is the allocator's free
+                // pages is the library's to give back before the tables
+                // are squeezed for it. The trim thread is asked, once a
+                // landing, to trim whatever the allocator holds free, past
+                // the stride a handle's ask waits for
                 // (`Options::forms_trim_bytes`); a store that read no
                 // limit has no top and asks nothing.
-                if top < live.charge.bytes() && self.opts.forms_trim_bytes > 0 {
+                if top < was && self.opts.forms_trim_bytes > 0 {
                     start_trimmer(&self.shared, &self.opts);
                     self.shared
                         .room_trim_asks
                         .fetch_add(1, AtomicOrdering::Relaxed);
+                    self.shared
+                        .trim_for_room
+                        .store(true, AtomicOrdering::Release);
                     self.shared.trim_wanted.store(true, AtomicOrdering::Release);
                     if let Some(t) = self.shared.trim_thread.get() {
                         t.unpark();

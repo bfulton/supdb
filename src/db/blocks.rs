@@ -98,6 +98,19 @@ impl Site {
 /// ever: what a test holds a store's jobs to having done.
 static BIG_MAPS: [AtomicUsize; 14] = [const { AtomicUsize::new(0) }; 14];
 
+/// The bytes of the `BigVec` mappings standing now, by site, process-wide:
+/// whose a large mapping is, read beside the blocks by length.
+static BIG_LIVE: [AtomicUsize; 14] = [const { AtomicUsize::new(0) }; 14];
+
+/// The bytes the jobs' mappings hold standing now, by site, as `Site::ALL`
+/// names them.
+pub(crate) fn big_live() -> Vec<(&'static str, usize)> {
+    Site::ALL
+        .iter()
+        .map(|&(s, name)| (name, BIG_LIVE[s as usize].load(Ordering::Relaxed)))
+        .collect()
+}
+
 /// The count of `BigVec` buffers that have become mappings, by site, as
 /// `Site::ALL` names them.
 pub(crate) fn big_maps() -> Vec<(&'static str, usize)> {
@@ -836,6 +849,7 @@ impl<T: Copy> BigVec<T> {
         self.map = p;
         self.heap = Vec::new();
         BIG_MAPS[self.site as usize].fetch_add(1, Ordering::Relaxed);
+        BIG_LIVE[self.site as usize].fetch_add(bytes, Ordering::Relaxed);
         true
     }
 
@@ -874,6 +888,7 @@ impl<T: Copy> BigVec<T> {
         };
         self.map = p as *mut T;
         self.cap = cap;
+        BIG_LIVE[self.site as usize].fetch_add(bytes - self.bytes, Ordering::Relaxed);
         self.bytes = bytes;
     }
 
@@ -984,6 +999,7 @@ impl<T: Copy> std::ops::DerefMut for BigVec<T> {
 impl<T: Copy> Drop for BigVec<T> {
     fn drop(&mut self) {
         if !self.map.is_null() {
+            BIG_LIVE[self.site as usize].fetch_sub(self.bytes, Ordering::Relaxed);
             // SAFETY: the mapping is `self.bytes` bytes from `alloc` or
             // `regrow`, mapped, and nothing reads it after.
             unsafe { free(self.map as *mut u8, self.bytes, true) }
