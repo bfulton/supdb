@@ -63725,16 +63725,18 @@ impl Maint {
             // where it has them, not a walk of every record. The walk and
             // the row's check were three quarters of the segment work's
             // time over an ordered load, inside the sync the load ends in.
-            let seg = Seg::open_landed(
+            // Counted through the `Arc` it is published in: counted before
+            // it, the segment was moved once more on its way into it.
+            let seg = std::sync::Arc::new(Seg::open_landed(
                 &self.dir,
                 name,
                 self.advice_random(),
                 self.opts.read_advice != ReadAdvice::Normal,
                 self.opts.segment.checksums,
                 facts.get(i).cloned().flatten(),
-            )?;
+            )?);
             self.count_install(&seg);
-            segs.push(std::sync::Arc::new(seg));
+            segs.push(seg);
         }
         self.rank_before_publish(&segs)?;
         self.publish_segs_with(segs, Some(table));

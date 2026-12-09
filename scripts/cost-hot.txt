@@ -509,6 +509,12 @@ scan_at_probe::scans
 # 94 instructions a thread beside the spawn's own clone.
 ~land: std::thread::thread::Thread::new 0.01
 ~land: alloc::ffi::c_str::CString::_from_vec_unchecked 0.005
+# And the merge's spawn in `start_compact`, by name through the builder and
+# its count's job taken first (`LifeJob`), where it was `thread::spawn`:
+# 3,326 -> 3,398 over the run against 80ca119, its two calls (36
+# instructions a merge's start), the spawn's line the same 106 on both
+# sides and the rest the builder's and the job's.
+~land: supdb::db::Maint::start_compact 0.002
 # The shared table's mixed reads and updates (totals -64.6, -68.2): the
 # table's hash of every length inlined where `mem_hash` took FNV-1a's word
 # (-90.9 in each).
