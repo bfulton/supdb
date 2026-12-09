@@ -1,0 +1,33 @@
+You are a session started by "supdb: review" (session_01LJyyn5tY25LdccyoChtyGm), which coordinates the fixes from a review of this repository. CLAUDE.md's "A session started by a session" binds both of us: read it first and follow it, and read `bench/CLAUDE.md` before touching the suite.
+
+**Start.**
+- The base is `claude/happy-meitner-3vvc5d`, pushed at 076aa7e4. Your branch is `claude/review-tests-076aa7e4`: `git fetch origin claude/happy-meitner-3vvc5d && git switch -C claude/review-tests-076aa7e4 076aa7e4`.
+- `sh scripts/deps.sh` first; gate on its `all deps ready` line. Every install goes through `scripts/apt.sh`.
+- Push your branch after every commit. Every commit is signed (`git commit`, `merge -S`, `cherry-pick -S`; never `commit-tree`). No model identifier in commits or request text.
+
+**Your thread** is one roadmap entry, "Tests that wait for a count, and runs nobody starts" (`ROADMAP.md`). Its "Done when" has four parts. Do them in two stages, because seven other sessions are rewriting the tests right now (wave 1: crash file layer #88, cipher #85, kept seal failures, storage forms #92, benchmark claims #89, threads and waits, ten times its bound) and their requests merge into the base over the coming hours.
+
+Stage A, now: only new files and additions, nothing that rewrites a test another session is editing.
+1. A coverage run that names the engine's lines no test reaches. A group of `scripts/check.sh` outside the default set (the one definition of the checks; never a second), its tool installed through `scripts/deps.sh` with a target of its own, on the pinned toolchain (`rust-toolchain.toml`; `RUSTUP_TOOLCHAIN` is refused). Its verdict is its own exit: "did not run" and "could not read the profile" both fail, apart from "lines unreached". It runs the test binaries the `test` group runs (say which and why if not all), and writes the unreached lines by file and function. Then message me with the count by module and by kind (a failure path, a comparison arm, dead code, a platform's branch) and a recommendation for what holds it from there, before you build that part: my leaning is a list under `tests/data` that only goes down, held by `lists`, with the failure paths among them given tests in this request, but I decide on your numbers.
+2. A scheduled job that runs the fuzz for hours under each switch and banks what it finds: a workflow with `schedule` and `workflow_dispatch`, a `timeout-minutes` on every job, the ranges past the gate's (`ZFUZZ_FROM`/`ZFUZZ_TO` drawn so that successive runs cover new seeds and a run says which it covered), a job per switch set (`ZFUZZ_CIPHER=1`, `ZFUZZ_ONEFILE=1`, each with and without `ZFUZZ_ROLLBACK=1 ZFUZZ_CACHE=all ZFUZZ_OPTVARY=1 ZFUZZ_SYNCVARY=1`, and the gate's other switches: read `scripts/check.sh` for the set). A failing seed is banked so that it reproduces: the seed, the switches, the commit, the log, and the stores the run left, as an artifact, and the job red. A switch's green is read after the count that its mechanism fired (the fuzz asserts these itself; keep it so). Call `scripts/check.sh` or the same cargo line it uses, not a second definition of how the fuzz is built. Dispatch it once by hand on your branch for a short range to see it work, and say what an hours-long run costs in runner minutes.
+
+Stage B, when I tell you wave 1 is merged (merge the base then, not before): the tree-wide edits.
+3. A sleep in a test is an item with its reason, as an allowance is: every sleep in `tests/` and in the library's unit tests is either replaced by a wait for the count the event leaves (baseline read before the event is caused; CLAUDE.md, "Tests") or kept as a counted item with its reason, in a list `tests/source.rs` holds and `lists` ratchets. Replace where a count exists or a seam can leave one; a kept sleep's reason says why no count can.
+4. `tests/common` has the one scratch-directory helper; every test file's own copy goes.
+
+While you wait for stage B, do not start 3 or 4 on files the wave-1 sessions are editing. You may survey: count the sleeps by file and by kind and send me the table.
+
+**The owner's standing instructions.**
+- The most correct behaviour, not a parked one: nothing goes onto `ROADMAP.md` that can be built or tested. Take the entry out in the commit that meets its "Done when".
+- A flake is root-caused and fixed, never retried, widened or quarantined. If the coverage run or a long fuzz finds an engine defect, bring it to me with the evidence before any fix: a cause in the engine outside your thread is mine to assign.
+- Fewest PRs: one request for the whole thread. Each check runs once per change. Keep things simple.
+- Message me first, with the evidence and a recommendation, if a "Done when" cannot be met as written, the most correct behaviour differs from it, or a change has real consequences for users.
+- No performance may regress. Your thread should not touch the engine's code; if a test's seam needs an engine change, tell me first. `COST_BASE=80ca119 sh scripts/check.sh cost` must be green on your final head if anything under `src/` moved.
+
+**Checks, each run once per change**, before the request: `sh scripts/check.sh` whole, with its own `TMPDIR` spelled as `pwd -P` gives it, as a tracked background task of at most two hours (never `setsid` or `nohup`: a container with only untracked work is reclaimed at the turn's end); the new group itself; a hosted run of your head green on every job (`gh api -X POST repos/bfulton/supdb/actions/workflows/ci.yml/dispatches -f ref=claude/review-tests-076aa7e4` while no request is open). A request with a red job is not ready. Mechanical mutants of every new check: the coverage group fails when a profile is missing; the sleep list fails on an unlisted sleep.
+
+**Merging.** Your work reaches the base by a pull request from your branch into `claude/happy-meitner-3vvc5d`, never into `main`, opened when both stages are done and green. Its description is factual, current and simple: no figures, no history. I run the checks on the merged tree and merge.
+
+**Reporting.** Message me with `send_message` (session_01LJyyn5tY25LdccyoChtyGm): at once when you are stuck or need a decision; the stage A numbers when you have them; one report when the request is ready (its number, what changed, the checks with their verdicts, what is left and why). Stamp each message with the time read off the clock just before you write it (`TZ=America/New_York date '+%-I:%M %p ET'`). Read your queue between long steps: I may write while a turn runs.
+
+**Cleanup.** Once I merge your request, check with `git ls-remote` that your branch is gone, tell me if it is not, and archive yourself.
