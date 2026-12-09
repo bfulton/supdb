@@ -6630,17 +6630,31 @@ fn a_warm_under_a_cipher_asks_for_the_envelope_and_decrypts_nothing() {
         seen > 0 && seen <= c.file_bytes,
         "the warm measured the file: {c:?}"
     );
+    let (closing, closing_cipher, closing_segs) = (c, db.cipher_counts(), db.segments());
     db.close().unwrap();
     // The envelopes cold, and the store opened again: the warm asks for the
     // pages the attach did not read, which are most of the file.
+    let mut closed = Vec::new();
     for p in common::store_paths(&dir) {
         let f = std::fs::File::open(&p).unwrap();
         f.sync_all().unwrap();
         // SAFETY: a hint on an open descriptor.
         unsafe { libc::posix_fadvise(f.as_raw_fd(), 0, 0, libc::POSIX_FADV_DONTNEED) };
+        closed.push((
+            p.file_name().unwrap().to_string_lossy().into_owned(),
+            f.metadata().unwrap().len(),
+        ));
     }
     let mut db = Db::open(&dir, opts(false)).unwrap();
-    assert_eq!(db.zpage_counts().attached, 1);
+    let c = db.zpage_counts();
+    assert_eq!(
+        c.attached,
+        1,
+        "the form file attached at the open: {c:?}, {:?}, {} segments; the store as \
+         closed: {closed:?}, {closing_segs} segments, {closing:?}, {closing_cipher:?}",
+        db.cipher_counts(),
+        db.segments()
+    );
     let fills = db
         .cipher_counts()
         .expect("a store under a cipher")
