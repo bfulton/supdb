@@ -222,7 +222,7 @@ fn by_turns(arms: &[String], size: u64, dist: KeyDist, rounds: usize) {
         let dir = root.join(format!("a{i}"));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let mut e = engines::open(arm, &dir, &sizing).unwrap();
+        let mut e = engines::open_sized(arm, &dir, &sizing).unwrap();
         let mut vrng = Rng::new(0xE1);
         let mut kb = [0u8; 16];
         let mut buf = engines::Batch::with_capacity(1000, payload.value_size());
@@ -455,7 +455,7 @@ fn main() {
         } else if arm == "proto-log" {
             Box::new(supdb_bench::proto::Logged::create(size))
         } else {
-            engines::open(&arm, &dir, &sizing).unwrap()
+            engines::open_sized(&arm, &dir, &sizing).unwrap()
         };
         let mut vrng = Rng::new(0xE1);
         let mut kb = [0u8; 16];

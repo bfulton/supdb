@@ -110,7 +110,7 @@ fn main() {
         let dir = root.join(format!("r{rep}"));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let mut e = engines::open(&arm, &dir, &engines::Sizing::map(1)).unwrap();
+        let mut e = engines::open(&arm, &dir, 1).unwrap();
         let mut vrng = Rng::new(0xE1);
         let mut buf = Batch::with_capacity(1000, payload.value_size());
         let tl = Instant::now();

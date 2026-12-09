@@ -215,7 +215,7 @@ fn main() {
         let dir = root.join(arm);
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let mut e: Box<dyn Engine> = engines::open(arm, &dir, &sizing).unwrap();
+        let mut e: Box<dyn Engine> = engines::open_sized(arm, &dir, &sizing).unwrap();
         let mut vrng = Rng::new(0xE1);
         let mut kb = [0u8; 16];
         let mut buf = engines::Batch::with_capacity(1000, payload.value_size());

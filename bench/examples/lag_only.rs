@@ -74,7 +74,7 @@ fn main() {
         let dir = root.join(format!("r{rep}"));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let mut e = engines::open(&arm, &dir, &engines::Sizing::map(1)).unwrap();
+        let mut e = engines::open(&arm, &dir, 1).unwrap();
         let perm = Permutation::new(size, 0x5EED);
         let ordered = std::env::var_os("LAG_ORDERED").is_some();
         let mut vrng = Rng::new(0xE1);

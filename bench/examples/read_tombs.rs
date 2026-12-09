@@ -27,7 +27,7 @@ fn main() {
     std::fs::create_dir_all(&root).unwrap();
     let map_gb =
         supdb_bench::run::lmdb_map_gb(size, supdb_bench::run::KEY_SIZE + payload.value_size());
-    let mut e = engines::open(&arm, &root, &engines::Sizing::map(map_gb)).unwrap();
+    let mut e = engines::open(&arm, &root, map_gb).unwrap();
     let mut vrng = Rng::new(0xE1);
     let mut kb = [0u8; 16];
     let mut buf = Batch::with_capacity(1000, payload.value_size());

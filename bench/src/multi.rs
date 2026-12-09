@@ -343,7 +343,7 @@ mod tests {
                         prefix: if own { 16 } else { 0 },
                         ..crate::engines::Sizing::map(1)
                     };
-                    let mut e = crate::engines::open(arm, &dir, &sizing).unwrap();
+                    let mut e = crate::engines::open_sized(arm, &dir, &sizing).unwrap();
                     assert_eq!(e.appends(), arm == "supdb", "{arm}");
                     let got = run(e.as_mut(), arm, 4_000, 300, &plan(), &shape, own)
                         .unwrap_or_else(|e| panic!("{arm} own {own}: {e}"));
@@ -409,10 +409,7 @@ mod tests {
         for (times, got) in [(1, 5_000), (16, 80_000)] {
             let _ = std::fs::remove_dir_all(&root);
             std::fs::create_dir_all(&root).unwrap();
-            let mut e = OneValue(
-                crate::engines::open("lmdb", &root, &crate::engines::Sizing::map(1)).unwrap(),
-                times,
-            );
+            let mut e = OneValue(crate::engines::open("lmdb", &root, 1).unwrap(), times);
             let why = run(&mut e, "one-value", 800, 50, &plan(), &multi(100), false).unwrap_err();
             assert!(
                 why.contains(&format!(

@@ -414,7 +414,7 @@ mod tests {
     /// A store of `n` keys whose keys and values each carry a marker, read
     /// back whole through the arm's own reads and through a reader thread's.
     fn load_and_read(arm: &str, dir: &Path, n: usize) -> Box<dyn Engine> {
-        let mut e = open(arm, dir, &crate::engines::Sizing::map(1)).unwrap();
+        let mut e = open(arm, dir, 1).unwrap();
         assert_eq!(e.name(), arm);
         let rows: Vec<(Vec<u8>, Vec<u8>)> = (0..n)
             .map(|i| {
@@ -495,7 +495,7 @@ mod tests {
                         .collect();
                     assert!(held.is_empty(), "{arm}: dropped and still open: {held:?}");
                 }
-                let mut again = open(arm, dir, &crate::engines::Sizing::map(1)).unwrap();
+                let mut again = open(arm, dir, 1).unwrap();
                 assert_eq!(
                     again.get(b"KEYMARK000000007").unwrap(),
                     0,

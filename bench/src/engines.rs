@@ -8243,7 +8243,7 @@ impl Engine for Lmdb {
 
 // ----------------------------------------------------------------- faster --
 
-/// What a store is opened to hold, handed to `open` and `reopen` by the pass
+/// What a store is opened to hold, handed to `open_sized` and `reopen_sized` by the pass
 /// that opens it: the LMDB map in gigabytes, the keys (zero: not said), the
 /// memory bound (none in core) and each value's bytes (zero with the keys
 /// unsaid). An engine that sizes itself up front reads it at its open:
@@ -8281,12 +8281,12 @@ impl Sizing {
 }
 
 thread_local! {
-    /// The sizing of the open in progress on this thread (`open`), which an
+    /// The sizing of the open in progress on this thread (`open_sized`), which an
     /// arm's constructor, a `fn(&Path)`, reads at its open (`sizing`).
     static SIZING: std::cell::Cell<Sizing> = std::cell::Cell::new(Sizing::default());
 }
 
-/// The sizing of the open in progress, as `open` set it.
+/// The sizing of the open in progress, as `open_sized` set it.
 fn sizing() -> Sizing {
     SIZING.with(|s| s.get())
 }
@@ -9400,9 +9400,9 @@ fn dense_from_env() -> usize {
         .max(1)
 }
 
-/// A supdb arm opened by its constructor, outside `open`: a `Supdb` is a
+/// A supdb arm opened by its constructor, outside `open_arm`: a `Supdb` is a
 /// few kilobytes, and the match built every arm's in a slot of its own in
-/// `open`'s frame, two megabytes at three hundred arms -- the default
+/// `open_arm`'s frame, two megabytes at three hundred arms -- the default
 /// stack of a test's thread, which the first arm past it overflowed.
 #[inline(never)]
 fn supdb_arm(make: fn(&Path) -> Res<Supdb>, dir: &Path) -> Res<Box<dyn Engine>> {
@@ -9410,7 +9410,7 @@ fn supdb_arm(make: fn(&Path) -> Res<Supdb>, dir: &Path) -> Res<Box<dyn Engine>> 
 }
 
 thread_local! {
-    /// Set while `reopen` opens an arm: the supdb arms' one constructor
+    /// Set while `reopen_sized` opens an arm: the supdb arms' one constructor
     /// (`Supdb::with_policy`) opens the store at its path where this is
     /// set and creates one where it is not. A flag and not an argument
     /// because every arm's constructor is a `fn(&Path)` that ends there.
@@ -9423,7 +9423,7 @@ thread_local! {
 /// LMDB and RocksDB open what is there by the call that made it. An arm
 /// with no store at `dir` is an error for supdb and a fresh store for the
 /// comparators, so a caller checks what it reads back.
-pub fn reopen(arm: &str, dir: &Path, sizing: &Sizing) -> Res<Box<dyn Engine>> {
+pub fn reopen_sized(arm: &str, dir: &Path, sizing: &Sizing) -> Res<Box<dyn Engine>> {
     struct Reset;
     impl Drop for Reset {
         fn drop(&mut self) {
@@ -9432,7 +9432,7 @@ pub fn reopen(arm: &str, dir: &Path, sizing: &Sizing) -> Res<Box<dyn Engine>> {
     }
     REOPEN.with(|r| r.set(true));
     let _reset = Reset;
-    open(arm, dir, sizing)
+    open_sized(arm, dir, sizing)
 }
 
 /// The roster's arms a row of keys of `key` bytes and values of `value`
@@ -9455,8 +9455,22 @@ pub fn why_not(key: usize, value: usize) -> String {
     )
 }
 
+/// Open `arm`'s store at `dir` with an LMDB map of `map_gb` and no other
+/// sizing (`Sizing::map`): the call the probes make, kept as it was before
+/// a pass handed its sizing over, since `scripts/cost.sh` builds the head's
+/// probes against the base's suite and a probe compiles against both.
+pub fn open(arm: &str, dir: &Path, map_gb: usize) -> Res<Box<dyn Engine>> {
+    open_sized(arm, dir, &Sizing::map(map_gb))
+}
+
+/// `reopen_sized` with an LMDB map of `map_gb` and no other sizing, for
+/// the reason `open` is kept.
+pub fn reopen(arm: &str, dir: &Path, map_gb: usize) -> Res<Box<dyn Engine>> {
+    reopen_sized(arm, dir, &Sizing::map(map_gb))
+}
+
 /// Open `arm`'s store at `dir` under `sizing`, its pass's.
-pub fn open(arm: &str, dir: &Path, sizing: &Sizing) -> Res<Box<dyn Engine>> {
+pub fn open_sized(arm: &str, dir: &Path, sizing: &Sizing) -> Res<Box<dyn Engine>> {
     let map_gb = sizing.map_gb;
     sized(sizing, || open_arm(arm, dir, map_gb))
 }
@@ -10498,7 +10512,7 @@ pub fn check_matched(arms: &[String], dir: &Path) -> Res<()> {
         let d = dir.join(format!("probe-{a}"));
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).map_err(|e| e.to_string())?;
-        let f = open(a, &d, &Sizing::map(1))?.features();
+        let f = open(a, &d, 1)?.features();
         let _ = std::fs::remove_dir_all(&d);
         by_g.entry(g).or_default().push((a.clone(), f));
     }
@@ -10653,7 +10667,7 @@ mod tests {
             let mut z = Supdb::create_held(&dir, cap).unwrap();
             assert_eq!(z.name(), arm);
             assert_eq!(
-                open(arm, &root.join(format!("{arm}-by-name")), &Sizing::map(1))
+                open(arm, &root.join(format!("{arm}-by-name")), 1)
                     .unwrap()
                     .name(),
                 arm
@@ -10705,7 +10719,7 @@ mod tests {
         }
         // The bounded roster's held arm: `supdb`'s flush, partitioning what
         // it sealed, under the held log -- `supdb-held` and that one field.
-        let z = open("supdb-heldpart", &root.join("heldpart"), &Sizing::map(1)).unwrap();
+        let z = open("supdb-heldpart", &root.join("heldpart"), 1).unwrap();
         assert_eq!(z.name(), "supdb-heldpart");
         assert_eq!(guarantee("supdb-heldpart"), Some(Guarantee::Memory));
         assert_eq!(z.features(), base.features());
@@ -10734,12 +10748,7 @@ mod tests {
         let o = held.db.as_ref().unwrap().options().clone();
         // The held log with no frames: the one option, under the same
         // policy, and a commit holds nothing.
-        let mut n = open(
-            "supdb-heldnoframes",
-            &root.join("heldnoframes"),
-            &Sizing::map(1),
-        )
-        .unwrap();
+        let mut n = open("supdb-heldnoframes", &root.join("heldnoframes"), 1).unwrap();
         assert_eq!(n.name(), "supdb-heldnoframes");
         assert_eq!(guarantee("supdb-heldnoframes"), Some(Guarantee::Memory));
         assert_eq!(n.features(), base.features());
@@ -10796,7 +10805,7 @@ mod tests {
             ("supdb-heldindexzeropage", |a| !a.index_populated),
             ("supdb-heldnoshare", |a| !a.share_on_write),
         ] {
-            let e = open(arm, &root.join(arm), &Sizing::map(1)).unwrap();
+            let e = open(arm, &root.join(arm), 1).unwrap();
             assert_eq!(e.name(), arm);
             assert_eq!(guarantee(arm), Some(Guarantee::Memory), "{arm}");
             assert_eq!(e.features(), base.features(), "{arm}");
@@ -10843,16 +10852,11 @@ mod tests {
             );
         }
         // And the default arm's: the index left to its zero-page faults.
-        let e = open(
-            "supdb-indexzeropage",
-            &root.join("indexzeropage"),
-            &Sizing::map(1),
-        )
-        .unwrap();
+        let e = open("supdb-indexzeropage", &root.join("indexzeropage"), 1).unwrap();
         assert_eq!(e.name(), "supdb-indexzeropage");
         assert_eq!(guarantee("supdb-indexzeropage"), guarantee("supdb"));
         drop(e);
-        let e = open("supdb", &root.join("supdb"), &Sizing::map(1)).unwrap();
+        let e = open("supdb", &root.join("supdb"), 1).unwrap();
         drop((e, nof));
         drop(base);
         let _ = std::fs::remove_dir_all(&root);
@@ -10867,10 +10871,10 @@ mod tests {
         let root =
             std::env::temp_dir().join(format!("supdb-bench-sharedarm-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
-        let e = open("supdb-heldshared", &root.join("shared"), &Sizing::map(1)).unwrap();
+        let e = open("supdb-heldshared", &root.join("shared"), 1).unwrap();
         assert_eq!(e.name(), "supdb-heldshared");
         assert_eq!(guarantee("supdb-heldshared"), Some(Guarantee::Memory));
-        let base = open("supdb-heldnfinline", &root.join("inline"), &Sizing::map(1)).unwrap();
+        let base = open("supdb-heldnfinline", &root.join("inline"), 1).unwrap();
         assert_eq!(e.features(), base.features());
         drop((e, base));
         let made = |name: &str, shared: bool| {
@@ -10933,7 +10937,7 @@ mod tests {
                 },
             ),
         ] {
-            let e = open(arm, &root.join(arm), &Sizing::map(1)).unwrap();
+            let e = open(arm, &root.join(arm), 1).unwrap();
             assert_eq!(e.name(), arm);
             assert_eq!(guarantee(arm), Some(Guarantee::Memory), "{arm}");
             drop(e);
@@ -10969,7 +10973,7 @@ mod tests {
         let (was, a1, a2, b) = (vec![1u8; 100], vec![2u8; 70], vec![3u8; 40], vec![4u8; 50]);
         // The durable arm, and the held log with its table the one writer's.
         for arm in ["supdb", "supdb-heldnoshare"] {
-            let mut e = open(arm, &root.join(arm), &Sizing::map(1)).unwrap();
+            let mut e = open(arm, &root.join(arm), 1).unwrap();
             e.write_batch(&[(key, was.as_slice())]).unwrap();
             e.sync().unwrap();
             {
@@ -11058,7 +11062,7 @@ mod tests {
             "lmdb-nosync",
             "rocksdb-tuned-nosync",
         ] {
-            let mut e = open(arm, &root.join(arm), &Sizing::map(1)).unwrap();
+            let mut e = open(arm, &root.join(arm), 1).unwrap();
             let pairs: Vec<(&[u8], &[u8])> = keys
                 .iter()
                 .map(|k| (k.as_slice(), was.as_slice()))
@@ -11814,7 +11818,7 @@ mod tests {
         for arm in every_arm() {
             let dir = root.join(arm);
             std::fs::create_dir_all(&dir).unwrap();
-            let mut e = open(arm, &dir, &Sizing::map(1)).unwrap();
+            let mut e = open(arm, &dir, 1).unwrap();
             e.write_batch(&[(k, &v)]).unwrap();
             e.sync().unwrap();
             assert_eq!(e.get(k).unwrap(), v.len(), "{arm}: the first store");
@@ -11830,7 +11834,7 @@ mod tests {
                 assert!(held.is_empty(), "{arm}: dropped and still open: {held:?}");
             }
             std::fs::create_dir_all(&dir).unwrap();
-            let mut e = open(arm, &dir, &Sizing::map(1)).unwrap();
+            let mut e = open(arm, &dir, 1).unwrap();
             assert_eq!(
                 e.get(k).unwrap(),
                 0,
@@ -12256,7 +12260,7 @@ mod tests {
         // The dispatch opens the arm by its name.
         let opened = root.join("open");
         std::fs::create_dir_all(&opened).unwrap();
-        let e = open("supdb-nocacheordread", &opened, &Sizing::map(1)).unwrap();
+        let e = open("supdb-nocacheordread", &opened, 1).unwrap();
         assert_eq!(e.name(), "supdb-nocacheordread", "the dispatch");
         drop(e);
         let _ = std::fs::remove_dir_all(&root);
@@ -12453,7 +12457,7 @@ mod tests {
         // The dispatch opens the arm by its name.
         let opened = root.join("open");
         std::fs::create_dir_all(&opened).unwrap();
-        let e = open("supdb-nocachezpages", &opened, &Sizing::map(1)).unwrap();
+        let e = open("supdb-nocachezpages", &opened, 1).unwrap();
         assert_eq!(e.name(), "supdb-nocachezpages", "the dispatch");
         drop(e);
         let _ = std::fs::remove_dir_all(&root);
@@ -12619,7 +12623,7 @@ mod tests {
             assert!(state.auto && !state.forced, "{state:?}");
             let d = root.join(format!("{name}-dispatch"));
             std::fs::create_dir_all(&d).unwrap();
-            let opened = open(name, &d, &Sizing::map(1)).unwrap();
+            let opened = open(name, &d, 1).unwrap();
             assert_eq!(opened.name(), name);
         }
         let raw = new("supdb-nozpages", Supdb::create_nozpages);
@@ -12654,7 +12658,7 @@ mod tests {
         let d = root.join("supdb-nozpages-dispatch");
         std::fs::create_dir_all(&d).unwrap();
         assert_eq!(
-            open("supdb-nozpages", &d, &Sizing::map(1)).unwrap().name(),
+            open("supdb-nozpages", &d, 1).unwrap().name(),
             "supdb-nozpages"
         );
         drop(raw);
@@ -12701,7 +12705,7 @@ mod tests {
         drop(base);
         let od = root.join(format!("{name}-open"));
         std::fs::create_dir_all(&od).unwrap();
-        assert_eq!(open(name, &od, &Sizing::map(1)).unwrap().name(), name);
+        assert_eq!(open(name, &od, 1).unwrap().name(), name);
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -12811,7 +12815,7 @@ mod tests {
             drop(base);
             let od = root.join(format!("{name}-open"));
             std::fs::create_dir_all(&od).unwrap();
-            assert_eq!(open(name, &od, &Sizing::map(1)).unwrap().name(), name);
+            assert_eq!(open(name, &od, 1).unwrap().name(), name);
         }
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -12831,9 +12835,7 @@ mod tests {
         let b = base.db.as_ref().unwrap().options();
         for arm in ["supdb-nofitshort", "supdb-bgidle"] {
             assert_eq!(
-                open(arm, &dir(&format!("{arm}-open")), &Sizing::map(1))
-                    .unwrap()
-                    .name(),
+                open(arm, &dir(&format!("{arm}-open")), 1).unwrap().name(),
                 arm
             );
             assert_eq!(guarantee(arm), guarantee("supdb"), "{arm}");
@@ -13145,9 +13147,7 @@ mod tests {
                     assert_eq!(drain(o), drain(b));
                     let arm = z.name();
                     assert_eq!(
-                        open(arm, &dir(&format!("{arm}-open")), &Sizing::map(1))
-                            .unwrap()
-                            .name(),
+                        open(arm, &dir(&format!("{arm}-open")), 1).unwrap().name(),
                         arm
                     );
                     assert_eq!(guarantee(arm), guarantee("supdb"), "{arm}");
@@ -13178,9 +13178,7 @@ mod tests {
                     assert!(so.drain_syncs_beside, "the engine's default pays beside");
                     assert_eq!(o.drain_answers_readable, so.drain_answers_readable, "{arm}");
                     assert_eq!(
-                        open(arm, &dir(&format!("{arm}-open")), &Sizing::map(1))
-                            .unwrap()
-                            .name(),
+                        open(arm, &dir(&format!("{arm}-open")), 1).unwrap().name(),
                         arm
                     );
                     assert_eq!(guarantee(arm), guarantee(s.name()), "{arm}");
@@ -13208,9 +13206,7 @@ mod tests {
                         "{arm}: the arm differs in the run's file alone"
                     );
                     assert_eq!(
-                        open(arm, &dir(&format!("{arm}-open")), &Sizing::map(1))
-                            .unwrap()
-                            .name(),
+                        open(arm, &dir(&format!("{arm}-open")), 1).unwrap().name(),
                         arm
                     );
                     assert_eq!(guarantee(arm), guarantee(s.name()), "{arm}");
@@ -13572,9 +13568,7 @@ mod tests {
             // fit alone, as `supdb-nofitshort` does from `supdb`.
             let arm = "supdb-nozpagesnofitshort";
             assert_eq!(
-                open(arm, &dir(&format!("{arm}-open")), &Sizing::map(1))
-                    .unwrap()
-                    .name(),
+                open(arm, &dir(&format!("{arm}-open")), 1).unwrap().name(),
                 arm
             );
             assert_eq!(guarantee(arm), guarantee("supdb-nozpages"));
@@ -13920,7 +13914,7 @@ mod tests {
             drop(arm);
             let opened = root.join(format!("open-{arm_dir}"));
             std::fs::create_dir_all(&opened).unwrap();
-            let e = open(name, &opened, &Sizing::map(1)).unwrap();
+            let e = open(name, &opened, 1).unwrap();
             assert_eq!(e.name(), name, "the dispatch");
             assert_eq!(e.zpages_state().map(|z| z.forced), Some(true));
         }
@@ -14093,7 +14087,7 @@ mod tests {
             drop(base);
             let opened = root.join(format!("{i}-open"));
             std::fs::create_dir_all(&opened).unwrap();
-            let e = open(name, &opened, &Sizing::map(1)).unwrap();
+            let e = open(name, &opened, 1).unwrap();
             assert_eq!(e.name(), name, "the dispatch");
             assert_eq!(
                 e.zpages_state().map(|z| (z.forced, z.stride)),
@@ -14341,7 +14335,7 @@ mod tests {
         drop((arm, base));
         let opened = root.join("open");
         std::fs::create_dir_all(&opened).unwrap();
-        let e = open("supdb-nocachezpagesnodrop", &opened, &Sizing::map(1)).unwrap();
+        let e = open("supdb-nocachezpagesnodrop", &opened, 1).unwrap();
         assert_eq!(e.name(), "supdb-nocachezpagesnodrop", "the dispatch");
         assert_eq!(e.zpages_state().map(|z| z.forced), Some(true));
         drop(e);
@@ -14415,7 +14409,7 @@ mod tests {
             // The dispatch opens the arm by its name.
             let opened_d = root.join(format!("{name}-open"));
             std::fs::create_dir_all(&opened_d).unwrap();
-            let e = open(name, &opened_d, &Sizing::map(1)).unwrap();
+            let e = open(name, &opened_d, 1).unwrap();
             assert_eq!(e.name(), name, "the dispatch");
         }
         let _ = std::fs::remove_dir_all(&root);
@@ -14494,7 +14488,7 @@ mod tests {
             // The dispatch opens the arm by its name.
             let opened_d = root.join(format!("{name}-open"));
             std::fs::create_dir_all(&opened_d).unwrap();
-            let e = open(name, &opened_d, &Sizing::map(1)).unwrap();
+            let e = open(name, &opened_d, 1).unwrap();
             assert_eq!(e.name(), name, "the dispatch");
         }
         drop(base);
@@ -14528,7 +14522,7 @@ mod tests {
             assert_eq!(guarantee(arm), Some(Guarantee::Buffered), "{arm}");
             assert!(write_once(arm), "{arm}");
             let dir = root.join(arm);
-            let mut e = open(arm, &dir, &Sizing::map(1)).unwrap();
+            let mut e = open(arm, &dir, 1).unwrap();
             assert_eq!(e.name(), arm);
             assert!(e.get(&key(0)).is_err(), "{arm}: read before its sync");
             for chunk in (0..n).collect::<Vec<_>>().chunks(500) {
@@ -14598,7 +14592,7 @@ mod tests {
         );
         // Nothing of an envelope arm is left in memory: not after its sync,
         // and not when it is dropped before one.
-        let unsynced = open("supdb-segment-enc", &root.join("unsynced"), &Sizing::map(1)).unwrap();
+        let unsynced = open("supdb-segment-enc", &root.join("unsynced"), 1).unwrap();
         drop(unsynced);
         let mine = format!("supdb-bench-segment-{}-", std::process::id());
         if let Ok(shm) = std::fs::read_dir("/dev/shm") {

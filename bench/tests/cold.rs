@@ -64,7 +64,7 @@ fn cold_reads_whose_churn_did_not_take_are_refused() {
         key: 16,
         prefix: 0,
     };
-    let mut e = engines::open("lmdb-nosync", &root, &sizing).unwrap();
+    let mut e = engines::open_sized("lmdb-nosync", &root, &sizing).unwrap();
     let km = plan.keymap(size);
     let mut vrng = Rng::new(0xE1);
     let mut kb = [0u8; 16];
@@ -244,7 +244,7 @@ fn a_stalled_control_round_leaves_the_cell_standing_on_its_pairs() {
     let size = 20_000;
     let armed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let mut e = Stalling {
-        inner: engines::open("lmdb-nosync", &root, &engines::Sizing::map(1)).unwrap(),
+        inner: engines::open("lmdb-nosync", &root, 1).unwrap(),
         armed: armed.clone(),
         ms: 10,
     };

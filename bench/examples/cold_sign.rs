@@ -122,7 +122,7 @@ fn main() {
     for (i, arm) in arms.iter().enumerate() {
         let dir = root.join(format!("a{i}"));
         std::fs::create_dir_all(&dir).unwrap();
-        let mut e = engines::open(arm, &dir, &sizing).unwrap();
+        let mut e = engines::open_sized(arm, &dir, &sizing).unwrap();
         let mut vrng = Rng::new(0xE1);
         let mut kb = [0u8; KEY_SIZE];
         let mut batch = Batch::with_capacity(1000, plan.value_size);
