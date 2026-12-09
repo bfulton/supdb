@@ -95,7 +95,8 @@ const FORM: &[&str] = &[
 /// (`one_of`), whose callers do with it what they do for a plain store --
 /// and the I/O trace the tests read, and the mark a failed sync or
 /// barrier answers with (`SyncFailed`: `sync_failed`, `is_sync_failure`,
-/// and `context`, which keeps it), which says of a sync's answer what a
+/// `context`, which keeps it, and `unmarked`, which takes it off a failure
+/// of files the store does not keep), which says of a sync's answer what a
 /// party that hears it keeps. Any other
 /// `vault::name` a form writes is counted under its own name. `vault::real`
 /// is not one: it is the log's name passed through to the directory under a
@@ -152,6 +153,7 @@ const DOOR: &[&str] = &[
     "sync_failed",
     "is_sync_failure",
     "context",
+    "unmarked",
 ];
 
 /// The stages a line may name (forms.md section 4, design.md section 10).
