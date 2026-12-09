@@ -1692,3 +1692,20 @@ Cipher memory file left after Db::crash: if the published state holds it, retire
   its bound, bench (#89); threads (#91) merges the base once #89 has landed. Said so in the 5:27 PM status.
 - CIPHER restarted 5:27 PM: "supdb: review: cipher" session_01YFNodwrNWnSMLPscGkZMSh, from bf0d4362, brief from
   HANDOFF's row (whole gate, enc, fuzz x4, cost against 80ca119, hosted run, report). Sent it the base's cost lines.
+
+## 6:25 PM ET Dec 9 — #85 read at bf0d4362 (agent, by reading; I verified 1 and 2 against the code); sent to cipher
+- (The entry above was stamped 6:12 with the clock at 6:09: stamp typed unread. Clock read in the call from here on.)
+- My gate on bf0d4362 (= the merged tree, the base being its ancestor) started 6:10 PM in /home/user/wt-merge,
+  TMPDIR /home/user/tmp-gate85, log /home/user/logs/gate-85.log: a reading for flakes; the head will move.
+- RULED, red test first, in #85 (defects of the branch's own code):
+  1. log_ended -> `after = None` (src/db.rs:48735): a cipher store's file the log ended at keeps the link of a record
+     the device never held; life 2 writes into it; life 3 refuses ("not written after the history"). Fix: begun
+     again after the history the walk ends at, as the bare file is. Second route: a rotation before any record.
+  2. rewrap beside the first open of a v0.1.0-marker store: the open's owed v3 marker (Vault::open -> finish_open)
+     renames over a rewrap that answered Ok; shared temp name. Fix: the two writers exclude each other and decide
+     on the marker as it stands.
+  3. LogCipher::last moves at the seal, before the write; write_sealed's put_back restores nothing of it; a
+     rotation after a put-back write carries a phantom link. Fix: put `last` back.
+- To ROADMAP.md (one paragraph each): a put_back cut short leaves a directory read as a store, and the lock given
+  back before remove_dir; unseal_key words a failed Key::zeroed() as a key that does not unwrap.
+- Cipher told: finish the gate in flight, no enc/fuzz/cost on bf0d4362; one round on the head with 1-3.
