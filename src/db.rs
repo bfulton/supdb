@@ -8169,8 +8169,7 @@ const BLOOM_BITS_PER_KEY: u32 = 10;
 /// below are routed by fences that cost two comparisons.
 #[derive(Clone)]
 pub(crate) struct BlockedBloom {
-    /// Fixed at the build: a slice and its length, sixteen bytes, where a
-    /// vector's capacity made it twenty-four (`SegProbe`).
+    /// Fixed at the build: a slice and its length, nothing to grow.
     blocks: Box<[BloomBlock]>,
     /// What `block_of` takes a hash's remainder by the block count with
     /// (`BlockedBloom::magic_for`).
@@ -9004,22 +9003,6 @@ impl SegBlob {
 #[derive(Default, Clone, Copy, PartialEq, Eq, Debug)]
 struct KeySeq(u64);
 
-/// What a point read asks of a segment before its blob: the key's word under
-/// the segment's hash, and the filter that word is tested against, on one
-/// line. Apart, the hash's seed was a field wherever the compiler put it,
-/// on a line nothing else of the read touched, and a first read after an
-/// open missed it as well as the filter's (`Seg::word`).
-#[repr(C, align(64))]
-struct SegProbe {
-    /// How the segment's key index hashes a key (`Blob::key_hash`).
-    key_hash: flatindex::KeyHash,
-    /// The segment's filter, where it has one: a level-0 piece's.
-    bloom: Option<BlockedBloom>,
-}
-
-const _: () =
-    assert!(std::mem::size_of::<SegProbe>() == 64 && std::mem::align_of::<SegProbe>() == 64);
-
 /// What a segment opened under `KeyCheck::AtFirstRead` keeps of the checks
 /// its open left to its reads: its key section's pieces
 /// (`Blob::check_as_read`), none where the open verified them; and whether
@@ -9057,28 +9040,8 @@ impl SegLazy {
     }
 }
 
-/// Laid out in this order (`repr(C)`): the blob first, where a scan's
-/// walk takes the segment's address for the blob's, then the line a point
-/// read asks first (`SegProbe`), then the fences and the slot a read takes
-/// next. Left to the compiler, the probe's line went first and the blob
-/// off the segment's address, and a scan carried both (`raw_scan`, two
-/// instructions a scan by `cost`).
-#[repr(C)]
 struct Seg {
     blob: SegBlob,
-    /// The segment's filter and the hash it and the key index take, on
-    /// the one line a read of the segment asks of both.
-    probe: SegProbe,
-    lo: Vec<u8>,
-    hi: Option<Vec<u8>>,
-    /// The key index's slot table, the address of its first slot and the
-    /// mask a hash takes a slot by (`Blob::slot_table`), or zeros for an
-    /// index without one: taken at the open, so a read's ask for its slot
-    /// (`Seg::prefetch_slot`) is an add and a mask where finding the
-    /// section through the blob at every read was thirty-two instructions
-    /// of a get. An address and not a pointer: the mapping lives as long
-    /// as the segment, and a hint faults on no address anyway.
-    slot_ask: [usize; 2],
     /// The identity of this partition's key sequence: its own blob's id,
     /// or the key sequence of the partition a merge rewrote it from where
     /// the merge wrote that partition's keys and no others
@@ -9130,6 +9093,9 @@ struct Seg {
     /// a reader thread saw a version go backwards, and the writer's own
     /// reads would have too.
     seq: u64,
+    lo: Vec<u8>,
+    hi: Option<Vec<u8>>,
+    bloom: Option<BlockedBloom>,
     /// The segment's ordered index, mapped. Not optional: it is written
     /// before its segment is renamed into place, so a segment a reader can
     /// see always has one, and one missing or damaged at open is rebuilt
@@ -9216,6 +9182,16 @@ struct Seg {
     /// values alone come to where its keys are one width, as the stride
     /// form asks (`Seg::stride_bytes`).
     key0_len: u32,
+    /// The key index's slot table, the address of its first slot and the
+    /// mask a hash takes a slot by (`Blob::slot_table`), or zeros for an
+    /// index without one: taken at the open, so a read's ask for its slot
+    /// (`Seg::prefetch_slot`) is an add and a mask where finding the
+    /// section through the blob at every read was thirty-two instructions
+    /// of a get. An address and not a pointer: the mapping lives as long
+    /// as the segment, and a hint faults on no address anyway.
+    slot_ask: [usize; 2],
+    /// How the segment's key index hashes a key (`Blob::key_hash`).
+    key_hash: flatindex::KeyHash,
     /// Reads of the raw form while the hot-raw policy holds this partition
     /// there (`zfile::DECLINED_HOT_RAW`), one in sixteen per thread
     /// (`Seg::hot_read`): the partition's heat, as a form file's opens are
@@ -15081,10 +15057,8 @@ impl Seg {
                 z_stride_no: std::sync::atomic::AtomicU8::new(0),
                 key0_len,
                 slot_ask,
-                probe: SegProbe {
-                    key_hash,
-                    bloom: Some(bloom),
-                },
+                key_hash,
+                bloom: Some(bloom),
                 z_rebuilds: std::sync::atomic::AtomicU8::new(0),
                 z_retry: std::sync::Mutex::new(None),
                 z_backoff: AtomicU64::new(0),
@@ -15135,10 +15109,8 @@ impl Seg {
                 z_stride_no: std::sync::atomic::AtomicU8::new(0),
                 key0_len,
                 slot_ask,
-                probe: SegProbe {
-                    key_hash,
-                    bloom: None,
-                },
+                key_hash,
+                bloom: None,
                 z_rebuilds: std::sync::atomic::AtomicU8::new(0),
                 z_retry: std::sync::Mutex::new(None),
                 z_backoff: AtomicU64::new(0),
@@ -15182,10 +15154,8 @@ impl Seg {
             z_stride_no: std::sync::atomic::AtomicU8::new(0),
             key0_len,
             slot_ask,
-            probe: SegProbe {
-                key_hash,
-                bloom: Some(bloom),
-            },
+            key_hash,
+            bloom: Some(bloom),
             z_rebuilds: std::sync::atomic::AtomicU8::new(0),
             z_retry: std::sync::Mutex::new(None),
             z_backoff: AtomicU64::new(0),
@@ -15264,7 +15234,7 @@ impl Seg {
     /// next open under `KeyCheck::AtFirstRead` takes them from there: a new
     /// file renamed over the old, as an open's rebuild of an index is.
     fn write_facts(dir: &Path, name: &str, seg: &Seg) -> Result<()> {
-        let Some(bloom) = seg.probe.bloom.as_ref() else {
+        let Some(bloom) = seg.bloom.as_ref() else {
             return Ok(());
         };
         let blob = &seg.blob.0;
@@ -15579,10 +15549,9 @@ impl Seg {
         if self.hi.as_ref().is_some_and(|h| key >= h.as_slice()) {
             return false;
         }
-        self.probe
-            .bloom
+        self.bloom
             .as_ref()
-            .is_none_or(|b| b.maybe_contains(&self.probe.key_hash, key))
+            .is_none_or(|b| b.maybe_contains(&self.key_hash, key))
     }
 
     /// This segment's key index word for `key`, under the seed the
@@ -15592,7 +15561,7 @@ impl Seg {
     /// call of its own, as `KeyWord::of` is.
     #[inline(never)]
     fn word(&self, key: &[u8]) -> u64 {
-        self.probe.key_hash.hash(key)
+        self.key_hash.hash(key)
     }
 
     /// `may_hold` for the reads, over the key's word in this segment.
@@ -15602,8 +15571,7 @@ impl Seg {
             return false;
         }
         if self.hi.as_ref().is_none_or(|h| key < h.as_slice()) {
-            self.probe
-                .bloom
+            self.bloom
                 .as_ref()
                 .is_none_or(|b| b.maybe_contains_word(self.word(key)))
         } else {
@@ -15616,7 +15584,7 @@ impl Seg {
     /// filter, else the index's first hash slot. Nothing is read.
     #[inline]
     fn prefetch_probe(&self, key: &[u8]) {
-        match &self.probe.bloom {
+        match &self.bloom {
             Some(b) => b.prefetch_word(self.word(key)),
             None => self.prefetch_slot(key),
         }
@@ -15737,12 +15705,16 @@ impl Undo {
     }
 }
 
-/// What a point read of a table takes from it first: the index it probes
-/// and the seed the probe's hash is keyed by, on one line. Apart, each was
-/// a field wherever the compiler put it, and the seed's 48 bytes lay on a
-/// line or two that nothing else of the read touched: a read's first look
-/// at a table the open had just made missed both (`KeyWord::of`).
-#[repr(C, align(64))]
+/// What a point read of a table takes from it first: the seed the probe's
+/// hash is keyed by and the index it probes, side by side at the table's
+/// start (`MemTable` is laid out in order). Apart, each was a field
+/// wherever the compiler put it, and the seed's 48 bytes lay on a line or
+/// two that nothing else of the read touched: a read's first look at a
+/// table the open had just made missed both (`KeyWord::of`). Not aligned
+/// to a line: a value aligned past sixteen bytes has every frame that
+/// holds one realign its stack, a table's constructors and the commit
+/// among them.
+#[repr(C)]
 struct TableHead {
     /// The seed the index hashes keys by (`MemTable::hash`), the store's,
     /// fixed for the table's life: every hash handed to it is under it.
@@ -15754,10 +15726,12 @@ struct TableHead {
 }
 
 const _: () =
-    assert!(std::mem::size_of::<TableHead>() == 64 && std::mem::align_of::<TableHead>() == 64);
+    assert!(std::mem::size_of::<TableHead>() == 56 && std::mem::offset_of!(MemTable, head) == 0);
 
+#[repr(C)]
 struct MemTable {
-    /// The index and the seed, on the line a read takes first.
+    /// The seed and the index, at the table's start, where a read takes
+    /// them first.
     head: TableHead,
     /// Every entry in the order it was made -- key order, when
     /// `ordered`, since ordered ingest pushes each key above the last and
@@ -36898,7 +36872,7 @@ impl Reader {
     #[inline(always)]
     fn placed_word(&self, seg: &Seg, key: &[u8]) -> u64 {
         debug_assert!(!seg.below_lo(key) && seg.hi.as_ref().is_none_or(|h| key < h.as_slice()));
-        debug_assert!(seg.probe.bloom.is_none(), "a partition carries no filter: each of Seg's three constructors gives a level-1 (`par-`) segment `bloom: None`");
+        debug_assert!(seg.bloom.is_none(), "a partition carries no filter: each of Seg's three constructors gives a level-1 (`par-`) segment `bloom: None`");
         seg.word(key)
     }
 
@@ -44541,7 +44515,7 @@ impl Reader {
                 .each(|v: &Vec<u32>| seg_ranks += v.capacity() as u64 * 4);
             s.bounds
                 .each(|v: &Vec<u32>| seg_bounds += v.capacity() as u64 * 4);
-            if let Some(b) = &s.probe.bloom {
+            if let Some(b) = &s.bloom {
                 seg_bloom += b.blocks.len() as u64 * 64;
             }
             seg_heads += s.heads_bytes() as u64;
@@ -48728,10 +48702,8 @@ impl Db {
     }
 
     /// The empty live table replaced by an ordered one at a direct run's
-    /// first key (`append_pinned`). Out of line: a table is aligned to a
-    /// line (`TableHead`), and built inside the append it had every append
-    /// realign its stack for a value only a run's first key makes, three
-    /// instructions an append by `cost`.
+    /// first key (`append_pinned`). Out of line and cold: the append runs
+    /// for every key, and this once a run.
     #[cold]
     #[inline(never)]
     fn open_direct_table(&mut self) {
@@ -66595,7 +66567,7 @@ impl Maint {
                 continue;
             };
             let old = &segs[si];
-            let facts = old.probe.bloom.clone().map(|b| {
+            let facts = old.bloom.clone().map(|b| {
                 (
                     b,
                     Tombs {
@@ -72993,7 +72965,7 @@ mod landing_facts {
         // the blob finds, for keys it holds and keys it does not: a hint
         // aimed anywhere else would pass every check of what reads answer.
         for k in ["key-00000001", "key-00004999", "nope", "key-99999999"] {
-            let w = walked.probe.key_hash.hash(k.as_bytes());
+            let w = walked.key_hash.hash(k.as_bytes());
             assert!(
                 walked.slot_ask[0] != 0,
                 "a segment's index has a slot table"
@@ -73007,7 +72979,7 @@ mod landing_facts {
         // word starts a walk that meets a vacant slot first at most keys.
         for i in 0..5000u32 {
             let key = format!("key-{i:08}");
-            let w = walked.probe.key_hash.hash(key.as_bytes());
+            let w = walked.key_hash.hash(key.as_bytes());
             let tag = ((w >> 56) | 1) & 0xff;
             let [base, mask] = walked.slot_ask;
             let mut s = walked.slot_addr(w).expect("a slot table") - base;
@@ -73028,8 +73000,8 @@ mod landing_facts {
         assert_eq!((walked.tombs, walked.bare), (handed.tombs, handed.bare));
         assert!(walked.bare, "the walk found the records with no value");
         assert_eq!(
-            walked.probe.bloom.as_ref().unwrap().blocks,
-            handed.probe.bloom.as_ref().unwrap().blocks,
+            walked.bloom.as_ref().unwrap().blocks,
+            handed.bloom.as_ref().unwrap().blocks,
             "the filter from the writer's hashes is the filter from the walk"
         );
         for k in ["key-00000001", "key-00004999", "nope", "key-99999999"] {
