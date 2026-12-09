@@ -1758,6 +1758,11 @@ pub(crate) fn crash(dir: &Path) {
         if let Some(one) = v.one() {
             one.kill();
         }
+        // And the memory files it held for files with no envelope yet,
+        // which a dead process's are not: what they held is lost with it.
+        for e in lock(&v.files).values_mut() {
+            e.mem = None;
+        }
     }
 }
 

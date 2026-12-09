@@ -55877,7 +55877,49 @@ impl Db {
         // room it named, and the reopen refused a partition it called
         // missing.
         vault::kill_one(&me.dir);
+        // And what a dead process holds no longer, now that nothing of the
+        // store runs: the writer's descriptions of its directory and of
+        // its live log file, and, where the segment work is inline, that
+        // work's own and its manifest thread (`Maint::give_up_dead`). Each
+        // is closed and no owner's drop runs, since a death writes
+        // nothing: the log's drop spills what it holds
+        // (`SyncPolicy::Explicit`). A write-back error the kernel recorded
+        // on a file only this store held open is gone with its last
+        // description, as it is at a process's death.
+        match &me.maint {
+            MaintHome::Here(m) => {
+                // SAFETY: the segment work is never dropped (`me`), and
+                // nothing of it runs: its fields are read here once.
+                unsafe { m.give_up_dead() };
+            }
+            // Its thread gave up its own (`Maint::run`) and has ended; the
+            // jobs it never took, a closed run's writer among them, go
+            // with the channel's last sender: dropped, they write nothing.
+            // SAFETY: as above.
+            MaintHome::Away(a) => drop(unsafe { std::ptr::read(&a.tx) }),
+        }
+        // SAFETY: `me` is never dropped, and nothing of the store runs:
+        // each field is read here once and closed once.
+        unsafe {
+            drop(std::ptr::read(&me.dir_held));
+            drop(std::ptr::read(&me.wal.file));
+            drop(std::ptr::read(&me.loose_wal_files));
+            // The runs of ordered ingest: the one open, its writer's file
+            // and the thread that syncs beside it, which stops without a
+            // sync (`WriterHelper::stop`), and those closed loose.
+            if let Some(d) = &me.direct {
+                drop(std::ptr::read(&d.w.0.out.helper));
+                drop(std::ptr::read(&d.w.0.out.file));
+                drop(std::ptr::read(&d.watch));
+            }
+            drop(std::ptr::read(&me.loose_runs));
+            drop(std::ptr::read(&me.drain_run));
+        }
         me.lock.release();
+        // The lock's own description last, as the kernel closes a dead
+        // process's: given up above by its unlock.
+        // SAFETY: as above.
+        drop(unsafe { std::ptr::read(&me.lock.file) });
     }
 
     /// Commit what is staged, then `flush` and `settle`: every commit is
@@ -62985,6 +63027,25 @@ fn retire_state(shared: &Shared, old: *mut State) {
 }
 
 impl Maint {
+    /// What a dead process holds no longer, given up at a crash
+    /// (`Db::crash`) with no owner's drop run: this work's description of
+    /// the store's directory closed, and its manifest thread ended, its
+    /// sender dropped and the thread joined, which is parked between
+    /// syncs (a sync in flight is counted, and a crash waits it out
+    /// first) and closes its own description as it ends.
+    ///
+    /// # Safety
+    ///
+    /// The work is never dropped after this, and nothing of it runs: each
+    /// field read here is read once.
+    unsafe fn give_up_dead(&self) {
+        // SAFETY: the caller's.
+        unsafe {
+            drop(std::ptr::read(&self.dir_held));
+            drop(std::ptr::read(&self.sync_helper));
+        }
+    }
+
     /// The segment work's own thread: every job in the order it came,
     /// then whatever finished meanwhile landed, then asleep until woken.
     fn run(mut self: Box<Self>, rx: std::sync::mpsc::Receiver<MaintJob>) {
@@ -63000,6 +63061,8 @@ impl Maint {
                 // The tests' crash (`Db::crash`): nothing more landed,
                 // joined, synced or freed, where the close below does all
                 // four, and the thread ends so that the crash can return.
+                // SAFETY: `self` is forgotten below and never dropped.
+                unsafe { self.give_up_dead() };
                 std::mem::forget(self);
                 return;
             }

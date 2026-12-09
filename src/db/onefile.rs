@@ -400,7 +400,10 @@ pub(crate) struct One {
     path: PathBuf,
     /// A description of the data file of the table's own: its growth and
     /// the copies of a file moved.
-    file: OsFile,
+    file: std::mem::ManuallyDrop<OsFile>,
+    /// Whether `kill` closed `file`'s descriptor, which the drop then
+    /// does not close again.
+    closed: AtomicBool,
     s: Mutex<Inner>,
     /// The data file's syncs begun, and the newest of them that has
     /// returned, by the count it began at.
@@ -478,6 +481,15 @@ pub(crate) fn takes(name: &str) -> bool {
         .any(|p| name.starts_with(p))
 }
 
+impl Drop for One {
+    fn drop(&mut self) {
+        if !*self.closed.get_mut() {
+            // SAFETY: dropped once, here, where `kill` did not close it.
+            unsafe { std::mem::ManuallyDrop::drop(&mut self.file) }
+        }
+    }
+}
+
 impl One {
     /// The head page of a data file.
     fn head_page() -> Vec<u8> {
@@ -528,7 +540,8 @@ impl One {
         Arc::new(One {
             dir: dir.to_path_buf(),
             path,
-            file,
+            file: std::mem::ManuallyDrop::new(file),
+            closed: AtomicBool::new(false),
             s: Mutex::new(Inner {
                 names: HashMap::new(),
                 space,
@@ -786,6 +799,15 @@ impl One {
             // A write holds its file's lock for reading across the call:
             // taken for writing, none is in flight.
             drop(e.loc.write().unwrap_or_else(|e| e.into_inner()));
+        }
+        // And the table's own description of the data file closed, as a
+        // dead process's is: the crash returns only once nothing of its
+        // store runs, and nothing reads through a killed table after it.
+        if !self.closed.swap(true, Ordering::AcqRel) {
+            use std::os::fd::AsRawFd;
+            // SAFETY: the descriptor is the table's own and closed once:
+            // the drop below closes it only where this has not.
+            unsafe { libc::close(self.file.as_raw_fd()) };
         }
     }
 
