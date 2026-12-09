@@ -1387,10 +1387,13 @@ fn a_failed_sync_of_the_tables_description_lists_nothing_it_was_for() {
     let (d, killed) = (root.join("store"), root.join("killed"));
     std::fs::create_dir_all(&d).unwrap();
     // The compact form forced: form files, built after a landing, are the
-    // files that ride with no seal after them.
+    // files that ride with no seal after them. The raw pages are kept
+    // behind the form, since a build whose raw pages are dropped syncs the
+    // data file itself and leaves nothing riding (`Options::zpages_drop_raw`).
     let small = |b| Options {
         zpages: supdb::ZPages::Always,
         zpages_min_bytes: 0,
+        zpages_drop_raw: false,
         ..small(b)
     };
     let mut model = BTreeMap::new();

@@ -506,70 +506,6 @@ a tenth behind its comparator or behind a shape the engine already reaches.
   a build without it has none of them and `cost` reads it no dearer, and
   the options a finished or a refuted experiment left are gone or are the
   suite's own.
-- [ ] **A file layer that loses what no sync covered, under the fuzz.**
-  `Db::crash` and a kill keep the page cache, the power-cut tests cut
-  copies to the lengths the engine's own trace says it synced
-  (`Db::trace_wal_syncs`), and the fuzz's crash is a drop: a sync, a
-  directory barrier or an order nobody thought to trace is seen by none of
-  them. Every file call in the library goes through seven modules (the
-  door), the seam a file layer of the tests' own needs: one that keeps, for
-  each file and each directory, only what a sync of it covered, and at a
-  crash drops or tears the rest. Done when the fuzz runs over it with a
-  crash at any step, a sync and a directory barrier taken out of the engine
-  each fail it, and the items on devices below confirm it where today they
-  are the only plan.
-- [ ] **A run of ordered ingest held to its last commit.** An open refuses
-  a run with a commit a returned sync covered missing, where a marker past
-  the damage names it (`DIRECT_MARK`, `Db::run_refusals`). Three cases it
-  does not hold. Damage to the last commit synced, or damage that takes
-  every marker after a commit with it, reads as the file's end, as the
-  log's last page does: nothing outside the file says how far a sync
-  reached. A value that holds a whole marker, with a CRC true of the bytes
-  its length names, names an offset of its writer's choosing, and an open
-  after a crash that tears before it refuses; the walk cannot tell it from
-  a marker once a record's boundary is lost. And a damaged run the history
-  never reaches, which an open removed before, is refused with the others,
-  since every run is asked before anything is changed. Done when damage to
-  a run's last synced commit is refused, a marker's bytes in a value name
-  nothing whatever CRC they carry, a run the history does not reach is
-  removed as it was, each by a test its mutant fails, and no function of
-  the ordered load's commit counts over this entry's commit (`sh
-  scripts/check.sh cost`).
-- [ ] **A run's file cut beside its log, and its upgrade under a cipher.**
-  `cut_matrix` (`tests/durable.rs`) cuts the files named `wal-`; the run's
-  own matrix (`run_cut_matrix`, `tests/runlog.rs`) cuts the run's file with
-  no log beside it and its name never lost. A store of the format before
-  the markers that name is opened and rewritten as this one as files and
-  in one file (`mod store_format`), not under a cipher. Done when one
-  matrix cuts a run with a log beside it and loses the run's name, and a
-  store under a cipher of the format before opens as this one's.
-- [ ] **A partition past the flat index's limit, and a failed merge's temp
-  file.** Read from the source and not run, since no test builds a key
-  section of 4 GiB. The segment writer refuses a key section past
-  `flatindex::MAX_RECS`. A merge that meets the refusal returns it from
-  its thread with its inputs live and nothing published, and nothing marks
-  the range, so the next landing, idle plan or flush plans the same merge
-  again. Its `compact-<id>.tmp` is removed by nothing: the orphans an open
-  removes are the segments no slot names (`Db::open`), and no `compact-`
-  or `seal-` temp name. A seal that meets the limit stops the seal queue
-  until reopen. Nothing keeps a partition under the limit by its bytes.
-  A `partition_bytes` of 4 GiB or more can reach it. Done when a test reaches the limit through a seam (a
-  `MAX_RECS` a test lowers), holds a merge that meets it to being refused
-  once and not planned again until its inputs change, holds its temp file
-  to being removed, and the open sweeps `compact-*.tmp` and `seal-*.tmp`.
-- [ ] **The range cache across a machine crash.** The browser's cache
-  (`web/cache.mjs`) keeps its map true across a worker killed between any
-  two of its writes, by their order (`web/cache.test.mjs`): the pages a
-  plan writes are in the file before the map names them. It flushes the
-  map and not the pages, so after a machine crash a map on the device can
-  name a slot whose page never reached it, and the next session serves the
-  slot's old bytes as that page. The two cures each cost a path that is
-  fast today: a sum per slot checked at a page's first read in a session,
-  or a flush of the data file before the map's. Done when a session that
-  begins after such a crash serves no page the map names wrongly, by a test
-  over a storage that drops what no flush covered, with a plan's fill and a
-  reloaded session's first reads no slower than at this entry's commit
-  (`node web/cache.test.mjs` beside a timing of both).
 
 ## Low priority
 
@@ -785,55 +721,6 @@ a tenth behind its comparator or behind a shape the engine already reaches.
   drops or rewrites records as merges pass over them.
 - [ ] **Tracing and replay.** Record a store's operations and replay them
   against another store or engine.
-- [ ] **A log's device errors held on a device that makes them.** A failed
-  log write is written again and a failed log sync kept until reopen
-  (`SyncPolicy`), held only through seams that model Linux's. Done when a
-  dm-flakey or dm-error target under the store's filesystem (a loop device,
-  as `scripts/fscrypt.sh` sets one up) fails the log's writeback mid-stream
-  and the store answers every later commit with it and reopens at a prefix
-  of what it acknowledged; when after ENOSPC it commits once space is freed;
-  and the same for a direct run's file and its helper's sync.
-- [ ] **A log's power cuts held on a device that loses pages.** The tests
-  build each state a power cut leaves by hand, from a copy of the page cache
-  and the engine's trace of its syncs (`Db::trace_wal_syncs`); which states
-  ext4 and xfs reach is reasoned, and the first-sector rule takes a sector
-  to be kept or lost whole. Done when a dm-flakey target that drops
-  unflushed writes, or a dm-log-writes replay, cuts power after a kill, a
-  reopen, a `sync`, a fresh store, a rotation and an unsynced flush, and
-  every open reads what was acknowledged. Design: `docs/engine.md`, "Crash
-  injection".
-- [ ] **A reopen with nothing replayed held to no fdatasync at the
-  syscall.** The tests read the log's syncs through the engine's own trace
-  (`Db::trace_wal_syncs`), so a sync written straight into the open's path
-  records nothing and passes every test; `strace` over
-  `a_reopen_with_nothing_replayed_owes_its_log_no_sync` was read by hand.
-  Done when a test counts the process's fdatasyncs of the store's files
-  across an open, with no seam the path must remember to call.
-- [ ] **A seal's failed sync held on a device.** The tests inject each
-  failure of a seal through seams that skip the step they fail; none has met
-  a real writeback error under a seal, or a directory fsync that fails while
-  the filesystem goes on. Done when a dm-flakey or dm-error target fails a
-  seal's fsync after its readable landing and the store, no manifest naming
-  the seal, reopens to every acknowledged write. A store that writes the
-  failed table again under a new name and goes on is built only if one asks
-  for it.
-- [ ] **A torn manifest slot on a device that tears one.** A publish writes
-  the slot that does not hold the newest manifest known durable, and an open
-  fdatasyncs both as it found them (`SlotChoice`); the tests build the tear
-  by hand (`Db::watch_slot_writes`), and no device here has been seen to
-  tear a slot. Done when a dm-flakey target drops or tears the writes after
-  a chosen point inside a drain with its slot owed and a merge publishing
-  behind it, and the store opens to every acknowledged write. Design:
-  `docs/engine.md`, "The manifest in two slots".
-- [ ] **The open's directory fsync held on a device.** An open that adopts
-  pending segments (`Options::manifest_pending`) fsyncs each, its ordered
-  index under `ord_durable`, and the directory before the slot that names
-  them durable; the tests hold the order through the open's own records
-  (`Db::open_synced_files`, `Db::trace_dir_io`) and, as root, the kernel's
-  page flags, and nothing reads what reached the device. Done when a
-  dm-flakey target that drops unflushed writes cuts the power after such an
-  open and the store reopens with every acknowledged write, the directory
-  fsync removed as the control.
 - [ ] **What a guard does not cover.** A failed directory barrier on the
   writer's path is made good by guards (`vault::guard`) and the writes go
   on, or the store leaves `dir-lost` for the next open to guard and sync.
@@ -1315,8 +1202,8 @@ a tenth behind its comparator or behind a shape the engine already reaches.
   `Options::seal_bytes` is banked with its live table's bytes, its log's
   and its open after a kill beside its rates, and either the growth is
   bounded or `bench/DESIGN.md` names it as the price of two levels.
-- [ ] **An open that reads what it needs.** `Options::verify_at_open` is on
-  by default, so an open reads every segment whole. Done when an open's
+- [ ] **An open that reads what it needs.** `Options::key_check` is
+  `KeyCheck::AtOpen` by default, so an open reads every segment whole. Done when an open's
   time and the bytes it reads are quantities of a row at every rung, with
   the check on and off, and the default is chosen by them: verified at the
   open, or at a block's first read with the open's cost flat in the store's
@@ -1391,18 +1278,3 @@ a tenth behind its comparator or behind a shape the engine already reaches.
   nothing refuses it, since a check on the read path is an instruction
   every read pays. Done when a build with debug assertions refuses it by
   words a test holds and `cost` reads the release build no dearer.
-- [ ] **A batch that overwrote in place cannot be dropped.** Under
-  `Options::put_in_place` (the prototype `supdb-heldinplace`) a put writes
-  over the value the table holds, so a failed commit or a `rollback` of a
-  batch in which a put did so has no value to put back: the failure is
-  kept (`Db::lost`, `in_place_at`) and the store commits nothing more
-  until it is reopened, where any other batch is dropped and the store
-  goes on. A handle is refused while anything is staged (`Db::reader`). An
-  undo image is a copy on the arm's put, the write the arm exists to price
-  without one. Done when a dropped batch's overwritten values are put back
-  at no cost to the put, the live table made again from the log its
-  commits went to as an open's replay makes it, and the drop is tested
-  under the arm at each of its crash windows; or, where only a copy can do
-  it, the put is paired with and without the copy (`supdb-heldinplace`
-  beside `supdb-heldnfinline`), and where the copy loses the cell the arm
-  refuses `rollback` where the store opens.

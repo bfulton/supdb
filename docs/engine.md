@@ -197,10 +197,69 @@ checkpoint.
   time, where one core sums the same bytes a word at a time at 9.8-10.2
   (`cargo run --release --example verify_rate -- 3000000 9`, over the
   engine at `b3a043d` and with the change, two rounds each alternated).
-  `Options::verify_at_open` off skips it, and its doc says what is then
-  unchecked. The sparse reader rounds its
-  plans to the same pages and verifies each on first use. A store's
-  in-place-editable index carries no row. `tests/segwriter.rs` flips every
+  `Options::key_check` says when (`KeyCheck`): at the open, the default;
+  at a piece's first read, where the open then reads a section's header
+  alone and a read that meets a piece that fails its word answers the
+  damage; or never, and its doc says what each leaves unchecked. The sparse reader rounds its
+  plans to the same pages and verifies each on first use. Checked at
+  first read, a segment is opened with its section unverified and its
+  mapping is then lent as a paged mapping lends, each range held first to
+  the pieces under it (`MmapBytes::checked`, `Blob::check_as_read`,
+  `PieceChecks`, `Seg::open_first_read`), so its reader reads by the piece
+  as a reader under a cipher does, out of line of the reader that
+  verified at its open, testing a bit a piece and hashing a piece the
+  first time it is touched, the piece asked of the kernel first where it
+  is not resident, since a mapping advised for point reads read its pages
+  a fault each; what the open had read of the section, its
+  header and its first key, is verified as the checks are made. A piece
+  that fails stays failed and is lent to nothing, so it reads as bytes the
+  section does not hold, and a store whose open left pieces to its reads
+  ends every read where a store under a cipher ends its own (`ATTN_LAZY`,
+  `Reader::end_slow`), which answers a failed piece with its segment's
+  damage, so a damaged piece is never an absent key. A store that
+  verified at its open, or was created, pays no instruction for it: the
+  open at the open is the one it was, and the first-read open wraps it. A
+  merge's outputs are verified at their landing as before, and a form
+  file's build verifies its source where the open did not.
+- **An open's walks of a key section are read around a fault.** A level-0
+  piece's walk for its facts, an ordered index's rebuild, a piece's index
+  written again with its facts and an older store's partitions walked for
+  a record with no value read the section in order, so a segment opened in
+  a phase of point reads is advised random only once they are done
+  (`Seg::open_full`, `Seg::walk_bare`); `Db::in_order_walks` counts each
+  with the walks made under random advice, which `tests/walks.rs` holds at
+  none.
+- **Checked at first read, a segment returns to the plain mapping once
+  every piece is verified.** The upkeep verifies the pieces no read has
+  touched, a batch at a time within a turn's budget, asking the kernel
+  for each batch's span where it is not resident
+  (`Maint::key_check_step`); a segment
+  whose every piece holds is opened again on its file's mapping with the
+  Bloom and tombstone flags its first open found, and published in its
+  place, found by its identity in the list as it stands
+  (`Maint::key_check_return`). A read pinned to the state before keeps
+  the checked reader it took. Once no segment is left to its reads the
+  store clears `ATTN_LAZY`, and a handle drops the route at its next read,
+  so its reads are a store's that verified at its open. A segment with a
+  failed piece is never returned, and the store keeps the route.
+- **Checked at first read, an open takes a level-0 piece's facts from its
+  ordered index.** A level-0 piece's ordered index carries the Bloom and
+  the tombstone flags its writer composed (`piece_facts`: the Bloom's
+  signature and block count, the flags, the CRC of the piece's key-section
+  checksum row, the blocks, under a CRC of their own, between the heads
+  and the file's checksum), written where the store checks at first read,
+  and its open takes them from there (`ordindex::read_facts`) instead of
+  walking the piece's records for them, a walk that would read every key
+  unverified. A piece whose index carries none that check out is opened
+  verifying its keys, walked, and its index written again with its facts
+  (`Db::level0_facts_walked`); one whose facts name another piece's row
+  has another piece's index, its heads too, and is walked and its index
+  written again and taken again, counted as rebuilt. The
+  ordered indexes themselves are opened and checked at the open, as every
+  open checks them. An older release finds such a file's heads short of
+  its length, refuses it and rebuilds it, so the index's magic stays. A
+  store's in-place-editable index carries no row. `tests/segwriter.rs`
+  flips every
   seventh byte of a segment's key section and requires the open to fail.
 - **Write scaling** = one active memtable+WAL per shard or per writer;
   segments make the shared-appender mutex unnecessary rather than cheaper.
@@ -7180,7 +7239,14 @@ and renamed into place unsynced now, and an open that finds it missing,
 torn, or describing another segment composes it again from the
 segment's keys, writes it synced and counts the rebuild
 (`Options::ord_durable`, `Db::ord_rebuilt`; the fsync is `supdb-oidxsync`
-and `supdb-ingestoidxsync`). The contract test flips a byte in every
+and `supdb-ingestoidxsync`). An index describes its segment by the key
+count and by what it is bound to: the CRC-32C of the segment's key-section
+checksum row, in its header (`ordindex::SOURCE_AT`). Segment ids are
+handed out again after a crash, so an index a swept orphan left can stand
+under the name a later segment takes. Bound to the content, the outcome
+does not hang on the order a filesystem lands the renames inside one
+directory sync's window: a cut that keeps a segment's name and the
+orphan's index, its own index's rename lost, opens to a rebuild. The contract test flips a byte in every
 index of a store with a tombstone piece and deletes one, and requires the
 rebuilt files to equal the written ones byte for byte. Priced by the
 load's own phase print, the drain's median moved 0.4 ms in every cell
@@ -10053,6 +10119,26 @@ The test's check on itself is four of those rounds torn below the synced
 length of the newest log file: in one of them at least the oracle must
 see an acknowledged, synced commit lost, which is how it is known to be
 able to see one.
+
+Both read what a test chose to tear. The file layer of the tests
+(`tests/cutfs`) reads what the engine synced instead, whatever path made
+the call: the binary that names it defines the libc calls that write,
+sync or change a directory, and the static link binds every call in the
+binary to them, the library's included, so a store pays nothing for it and
+a sync no one thought to route anywhere is seen as well. Each `fsync` or
+`fdatasync` records what it covered -- a file's bytes, by inode and birth
+time, or a directory's names -- and a cut before any step lays in the
+store's directory only what those covered: dropped, or torn by 512-byte
+sector, each directory at one of the states its renames, links and unlinks
+passed through since its last sync. It fails a call as a device does too:
+a failed sync loses the pages dirty at it for good, and the error is owed
+to each other description open on the file. `tests/power.rs` cuts a
+store's history at every step from its creation's first, under each sync
+policy, in the clear, under a cipher and in one file, and holds each
+reopen to a prefix of what was committed that holds every commit a
+returned call promised; with the log's fdatasync or the directory's fsync
+taken out, the same histories fail. The fuzz's crash is such a cut, at a
+drawn step (`tests/fuzz.rs`, `ZFUZZ_POWER`).
 
 The crash-injection test these replaced, a child that aborted at a chosen operation and a parent that tore the live log's unsynced tail, found one thing before it held. A seal then rotated to a fresh WAL (seals keep the WAL now and the log rotates by size; `Options::seal_rotates_wal` is the arm that rotates at every seal) whose
 eight-byte header is written and not synced until the first commit into

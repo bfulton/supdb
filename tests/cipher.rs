@@ -189,6 +189,45 @@ fn files_holding(dir: &Path, needle: &[u8]) -> Vec<String> {
         .collect()
 }
 
+/// Checked as it is read (`KeyCheck::AtFirstRead`), a store under a cipher
+/// opens as one checked at its open does: every chunk it decrypts is held
+/// to its tag (`Bytes::authenticated`), so the open leaves no section's
+/// checks to its reads and decrypts no more than the open at the open,
+/// where taking the checks would have read every key section whole.
+#[test]
+fn a_store_under_a_cipher_checked_at_first_read_decrypts_no_more_at_its_open() {
+    let n = 30_000;
+    let dir = scratch("keycheck");
+    {
+        let mut db = Db::create(&dir, under(1)).unwrap();
+        fill(&mut db, n);
+        db.close().unwrap();
+    }
+    let open = |check: supdb::KeyCheck| {
+        let db = Db::open(
+            &dir,
+            Options {
+                key_check: check,
+                ..under(1)
+            },
+        )
+        .unwrap();
+        let fills = db.cipher_counts().unwrap().cache.fills;
+        let lazy = db.segments_checked_as_read();
+        holds(&db, n);
+        db.close().unwrap();
+        (fills, lazy)
+    };
+    let (at_open, _) = open(supdb::KeyCheck::AtOpen);
+    let (first, lazy) = open(supdb::KeyCheck::AtFirstRead);
+    assert_eq!(lazy, 0, "no section's checks left to the reads");
+    assert!(
+        first <= at_open,
+        "the open checked at first read decrypted {first} chunks, the one at the open {at_open}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A store under a cipher reads as itself, before and after it is
 /// reopened, and nothing it was given is in its directory: not a key, not a
 /// value, and not in a file's name, where a plain store's partitions carry
@@ -1506,7 +1545,8 @@ fn a_crash_and_a_copy_open_as_what_was_committed() {
 /// where the new log ends: nothing of a file's last life is read back.
 /// The spare is in the directory, holds nothing in the clear, and is the
 /// file the next rotation's log is, by its inode. Across crashes the store
-/// holds what it committed, each value once; closed, it leaves no spare.
+/// holds what it committed, each value once; an open takes no spare it
+/// finds, and closed, a store leaves none.
 #[test]
 fn a_recycled_log_under_a_cipher_holds_what_was_committed_and_no_more() {
     use std::os::unix::fs::MetadataExt;
@@ -1621,8 +1661,13 @@ fn a_recycled_log_under_a_cipher_holds_what_was_committed_and_no_more() {
         );
     }
     drop(db);
-    let db = Db::open(&dir, opts()).unwrap();
+    let mut db = Db::open(&dir, opts()).unwrap();
     holds_model(&db, &model, "after the crash behind a recycled log");
+    // A spare of this life's: the open takes none it finds, so a rotation
+    // and a durable landing retire a log of this life into one.
+    rotate(&mut db, &mut model);
+    db.flush().unwrap();
+    db.settle().unwrap();
     drop(db);
     // A crash at a rotation, as it leaves the directory: the spare under
     // the next log's name, and its new header not on the device, so the
@@ -3649,6 +3694,24 @@ fn a_retired_log_put_back_from_another_history_is_refused() {
     // The copy from before the cut put back.
     restore(&dir, &ran_on);
     std::fs::write(dir.join(&first), &whole).unwrap();
+    // And an envelope no slot names, which the open sweeps
+    // (`Vault::sweep`): the refusal is decided before it is removed. A
+    // store of files' alone, whose envelopes are files of the directory's.
+    let envelope = std::fs::read_dir(&dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .find(|n| n.starts_with("x-") && n.len() == 34);
+    assert!(
+        envelope.is_some() || common::one_file_switch(),
+        "premise: an envelope"
+    );
+    if let Some(envelope) = envelope {
+        std::fs::copy(
+            dir.join(&envelope),
+            dir.join(format!("x-{}", "e".repeat(32))),
+        )
+        .unwrap();
+    }
     let before = snapshot(&dir);
     let e = match Db::open(&dir, opts()) {
         Ok(db) => {
@@ -3668,6 +3731,57 @@ fn a_retired_log_put_back_from_another_history_is_refused() {
     };
     assert!(e.contains("the log holds two histories"), "refused as {e}");
     assert!(snapshot(&dir) == before, "the directory was changed");
+}
+
+/// An open under a cipher that refuses a damaged log decides it before
+/// the vault's sweep removes anything: with the marker's temp name the
+/// only thing due (`Vault::sweep_due`), the refusal leaves the directory
+/// as found, and the same store with its log whole opens and sweeps it.
+#[test]
+fn a_refused_open_leaves_the_markers_temp_name_where_it_lay() {
+    let _one = one_at_a_time();
+    let dir = scratch("refused-marker-tmp");
+    let opts = || Options {
+        sync: supdb::SyncPolicy::Always,
+        ..under(13)
+    };
+    let mut db = Db::create(&dir, opts()).unwrap();
+    for b in 0..3u32 {
+        for i in 0..200 {
+            db.put(&k(i), &v(i, b));
+        }
+        db.commit().unwrap();
+    }
+    drop(db);
+    std::fs::copy(dir.join("supdb.cipher"), dir.join("supdb.cipher.tmp")).unwrap();
+    let wal = dir_names(&dir)
+        .into_iter()
+        .find(|n| n.starts_with("wal-"))
+        .expect("premise: a log file");
+    let whole = snapshot(&dir);
+    // The premise: whole, the open removes the temp name.
+    drop(Db::open(&dir, opts()).unwrap());
+    assert!(
+        !dir.join("supdb.cipher.tmp").exists(),
+        "premise: the open sweeps the marker's temp name"
+    );
+    restore(&dir, &whole);
+    let mut bad = std::fs::read(dir.join(&wal)).unwrap();
+    assert!(bad.len() > 4096, "premise: the log past a page");
+    let at = bad.len() / 2;
+    bad[at] ^= 1;
+    std::fs::write(dir.join(&wal), &bad).unwrap();
+    let before = snapshot(&dir);
+    let e = Db::open(&dir, opts()).err().expect("a damaged log refused");
+    assert!(
+        e.to_string().contains("a durable commit is missing"),
+        "refused in the headers' words: {e}"
+    );
+    assert!(
+        snapshot(&dir) == before,
+        "the refused open changed the directory: {e}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A checkpoint of a store under a cipher is refused, by its words and

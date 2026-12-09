@@ -805,6 +805,28 @@ pub(crate) struct Counts {
     /// build was handed when the build came to write their envelope: the
     /// segment promoted and renamed under the build (`persist_form`).
     pub(crate) forms_renamed: AtomicU64,
+    /// Form files whose build came to write their envelope while their
+    /// segment had none yet, owed to the segment's own persist, and the
+    /// ones that persist then wrote (`Vault::persist_form`).
+    pub(crate) forms_owed: AtomicU64,
+    pub(crate) forms_paid: AtomicU64,
+}
+
+/// A segment's identity, which a promotion's rename keeps: the id and the
+/// covered sequence its name carries, as its ordered index's name is made
+/// of them (`Db::ord_name_for`).
+fn seg_ident(name: &str) -> Option<String> {
+    crate::db::Db::ord_name_for(name)
+}
+
+/// A form file owed its envelope by its segment's persist: the segment's
+/// identity (`Db::ord_name_for`, which a promotion's rename keeps), the
+/// form's name, and the sync and the drop its build asked for.
+struct OwedForm {
+    ident: String,
+    form: String,
+    sync: bool,
+    cold: bool,
 }
 
 /// A store under a cipher: its directory, its key, and its files.
@@ -820,6 +842,10 @@ pub(crate) struct Vault {
     nonces: Mutex<Nonces>,
     /// One persist at a time: two would write one file twice.
     persisting: Mutex<()>,
+    /// Form files built while their segment was still a memory file, whose
+    /// envelopes the segment's persist writes after its own. Taken after
+    /// `files` where both are.
+    forms_owed: Mutex<Vec<OwedForm>>,
     /// The memory files their writer has mapped for itself (`Mapped`).
     /// Taken after `files` where both are.
     mapped: Mutex<Vec<MappedFile>>,
@@ -1565,6 +1591,7 @@ impl Vault {
             files: Mutex::new(HashMap::new()),
             nonces: Mutex::new(Nonces::new()?),
             persisting: Mutex::new(()),
+            forms_owed: Mutex::new(Vec::new()),
             mapped: Mutex::new(Vec::new()),
             follows: cipher.cache.is_none() && cipher.room.is_none(),
             pager: {
@@ -1693,7 +1720,13 @@ impl Vault {
     /// store's key drawn, wrapped and written in the marker, and the marker
     /// durable, before anything else is written.
     pub(crate) fn create(real: &Path, cipher: &StoreCipher) -> Result<Held> {
-        if std::fs::read_dir(real)?.next().is_some() {
+        // The lock beside nothing else is the lock of a creation that a
+        // crash ended, whose leavings `Db::create` swept and whose lock it
+        // holds.
+        let others = std::fs::read_dir(real)?
+            .flatten()
+            .any(|e| e.file_name() != "LOCK");
+        if others {
             return Err(refused(
                 "a store under a cipher is made in an empty directory, and this one is not",
             ));
@@ -1715,6 +1748,21 @@ impl Vault {
         let bytes = match std::fs::read(real.join(MARKER)) {
             Ok(b) => b,
             Err(e) if e.kind() == ErrorKind::NotFound => {
+                // A directory with nothing of a store in it -- nothing, or a
+                // lock alone -- is no store, not one kept in the clear.
+                let bare = std::fs::read_dir(real)?
+                    .flatten()
+                    .all(|e| e.file_name() == "LOCK");
+                if bare {
+                    return Err(Error::new(
+                        ErrorKind::NotFound,
+                        format!(
+                            "no store at {}: the directory holds nothing of one; a store is \
+                             made there by a creation",
+                            real.display()
+                        ),
+                    ));
+                }
                 return Err(Error::new(
                     ErrorKind::PermissionDenied,
                     "a cipher was given to a store that is not kept under one: it would go on in \
@@ -2369,6 +2417,22 @@ impl Vault {
                     if let (Some(ord), Some((omem, odisk, okeep))) = (ord, ahead) {
                         self.ord_settled(ord, &omem, &odisk, okeep)?;
                     }
+                    // The forms built while this segment was a memory
+                    // file, written now that it has its envelope, as their
+                    // builds would have. One that fails stays a memory
+                    // file, as one whose build wrote nothing does, and the
+                    // open after builds it again: a form is a function of
+                    // its segment, never a write the store answered.
+                    for o in self.take_owed(seg) {
+                        if !held {
+                            continue;
+                        }
+                        let skip = || false;
+                        let cold: Option<&dyn Fn() -> bool> = o.cold.then_some(&skip);
+                        if let Ok((true, _)) = self.persist_form(seg, &o.form, o.sync, cold) {
+                            Counts::add(&self.counts.forms_paid, 1);
+                        }
+                    }
                     disk
                 }
             };
@@ -2497,6 +2561,32 @@ impl Vault {
         let (sdisk, mem) = {
             let files = lock(&self.files);
             let Some(sdisk) = self.standing_disk(&files, seg) else {
+                // A segment still a memory file, its persist on its way on
+                // another thread -- a seal's or a run's, which publish the
+                // segment before they write its envelope: the form is owed
+                // to that persist, which writes it after the segment's
+                // own. Recorded under the lock the persist names the
+                // segment's envelope under, so that one of the two sees
+                // the other. Dropped here, the form stayed a memory file
+                // the close lost, and the open after built it again.
+                if let Some(ident) = self.waiting_segment(&files, seg).filter(|_| {
+                    matches!(
+                        files.get(form),
+                        Some(Entry {
+                            mem: Some(_),
+                            disk: None,
+                            ..
+                        })
+                    )
+                }) {
+                    lock(&self.forms_owed).push(OwedForm {
+                        ident,
+                        form: form.to_string(),
+                        sync,
+                        cold: cold.is_some(),
+                    });
+                    Counts::add(&self.counts.forms_owed, 1);
+                }
                 return Ok((false, Dropped::default()));
             };
             match files.get(form) {
@@ -2573,12 +2663,38 @@ impl Vault {
             return disk(e);
         }
         Counts::add(&self.counts.forms_renamed, 1);
-        let ident = |n: &str| crate::db::Db::ord_name_for(n);
-        let of = ident(name)?;
+        let of = seg_ident(name)?;
         files
             .iter()
-            .filter(|(n, _)| ident(n).as_ref() == Some(&of))
+            .filter(|(n, _)| seg_ident(n).as_ref() == Some(&of))
             .find_map(|(_, e)| disk(e))
+    }
+
+    /// The identity of `seg` where the store holds it, under its name or
+    /// another a promotion gave it, as a memory file with no envelope yet:
+    /// a segment whose persist is still to come.
+    fn waiting_segment(&self, files: &HashMap<String, Entry>, seg: &str) -> Option<String> {
+        let ident = seg_ident(seg)?;
+        let waits = |e: &Entry| e.disk.is_none() && e.mem.is_some();
+        let held = files.get(seg).is_some_and(waits)
+            || files
+                .iter()
+                .any(|(n, e)| waits(e) && seg_ident(n).as_deref() == Some(ident.as_str()));
+        held.then_some(ident)
+    }
+
+    /// The forms owed to `seg`'s persist, taken: the segment has its
+    /// envelope, or is gone.
+    fn take_owed(&self, seg: &str) -> Vec<OwedForm> {
+        let Some(ident) = seg_ident(seg) else {
+            return Vec::new();
+        };
+        let mut owed = lock(&self.forms_owed);
+        let (mine, rest) = std::mem::take(&mut *owed)
+            .into_iter()
+            .partition(|o| o.ident == ident);
+        *owed = rest;
+        mine
     }
 
     /// The form file beside `seg` known to the store as `form`, where the
@@ -2792,13 +2908,33 @@ impl Vault {
     /// can have its temp name removed under it, and fails at its rename
     /// with the marker as it was.
     pub(crate) fn sweep(&self) -> Result<usize> {
-        let _ = std::fs::remove_file(self.real.join(format!("{MARKER}.tmp")));
+        self.sweep_as(false)
+    }
+
+    /// Whether `sweep` would remove anything, read with nothing removed:
+    /// an open decides its refusals before it sweeps (`Db::open`).
+    pub(crate) fn sweep_due(&self) -> bool {
+        self.sweep_as(true).map_or(true, |n| n > 0)
+    }
+
+    /// `sweep`, or with `dry` the count of what it would remove.
+    fn sweep_as(&self, dry: bool) -> Result<usize> {
+        let gone = |p: &Path| {
+            if dry {
+                p.exists()
+            } else {
+                std::fs::remove_file(p).is_ok()
+            }
+        };
+        // The marker's temp name and a stray data file are counted only
+        // as due: `swept` counts the envelopes.
+        let mut due = usize::from(gone(&self.real.join(format!("{MARKER}.tmp"))));
         // A data file beside a store that is not kept in one is nobody's:
         // a creation's that never wrote its manifest. One that holds
         // anything beside no slot was refused before this
         // (`holds_segments`).
         if self.one().is_none() {
-            let _ = std::fs::remove_file(self.real.join(onefile::NAME));
+            due += usize::from(gone(&self.real.join(onefile::NAME)));
         }
         let files = lock(&self.files);
         let mut swept = 0;
@@ -2807,7 +2943,7 @@ impl Vault {
             if name.starts_with("x-") && name.ends_with(ENVELOPE_TMP) {
                 // An envelope a crash came while it was written under its
                 // temp name (`persist_form`): nobody's.
-                if std::fs::remove_file(self.real.join(&name)).is_ok() {
+                if gone(&self.real.join(&name)) {
                     swept += 1;
                 }
                 continue;
@@ -2824,9 +2960,12 @@ impl Vault {
                         && (d.kind == kind || (kind == Kind::Form && d.kind == Kind::Seg))
                 })
             });
-            if !held && std::fs::remove_file(self.real.join(&name)).is_ok() {
+            if !held && gone(&self.real.join(&name)) {
                 swept += 1;
             }
+        }
+        if dry {
+            return Ok(swept + due);
         }
         Counts::add(&self.counts.swept, swept as u64);
         Ok(swept)
@@ -4629,22 +4768,43 @@ pub(crate) fn read(path: impl AsRef<Path>) -> Result<Vec<u8>> {
     }
 }
 
-/// `std::fs::copy`, for a copy out of a store in the clear (a checkpoint's
-/// files where a link is refused); a store under a cipher has no file to
-/// copy as it lies, so a path under one is refused.
-pub(crate) fn copy(from: impl AsRef<Path>, to: impl AsRef<Path>) -> Result<u64> {
+/// A plain file copied and synced through the handle that wrote it
+/// (`copy_synced`).
+fn plain_copy_synced(from: &Path, to: &Path) -> Result<u64> {
+    let mut src = OsFile::open(from)?;
+    let mut out = OsFile::create(to)?;
+    let n = std::io::copy(&mut src, &mut out)?;
+    out.sync_all()?;
+    trace_file_synced(to);
+    Ok(n)
+}
+
+/// A file synced through a handle of its own, written to the trace as
+/// `sync_file` is: the trace names a file's sync wherever it is issued.
+fn trace_file_synced(path: &Path) {
+    if IO_SEAMS.load(Ordering::Relaxed) & SEAM_TRACE != 0 {
+        io_trace("sync_file", path);
+    }
+}
+
+/// A copy of `from` made at `to`, synced through the handle that wrote it:
+/// a description opened after the copy's writes would not be told of a
+/// writeback error recorded before it was opened, and would answer `Ok`
+/// over what the device lost. The bytes copied.
+pub(crate) fn copy_synced(from: impl AsRef<Path>, to: impl AsRef<Path>) -> Result<u64> {
     door("copies a file");
     let (from, to) = (from.as_ref(), to.as_ref());
     match (behind(from), behind(to)) {
-        (Behind::Fitted(f), _) => copy(f, to),
-        (_, Behind::Fitted(t)) => copy(from, t),
-        (Behind::Plain, Behind::Plain) => std::fs::copy(from, to),
+        (Behind::Fitted(f), _) => copy_synced(f, to),
+        (_, Behind::Fitted(t)) => copy_synced(from, t),
+        (Behind::Plain, Behind::Plain) => plain_copy_synced(from, to),
         // A file of a store's data file is copied out of it, into a file
-        // of its own (`One::copy_out`); any other file of that store's
-        // directory is the directory's.
+        // of its own, synced through the handle that wrote it
+        // (`One::copy_out`); any other file of that store's directory is
+        // the directory's.
         (Behind::One(o, name), Behind::Plain) => match o.copy_out(&name, to) {
-            Some(r) => r,
-            None => std::fs::copy(from, to),
+            Some(r) => r.inspect(|_| trace_file_synced(to)),
+            None => plain_copy_synced(from, to),
         },
         _ => Err(Error::new(
             ErrorKind::Unsupported,
@@ -5117,20 +5277,6 @@ impl HeldDir {
         self.heard = mark_at(self.key);
     }
 
-    /// A second handle on this party's description, for a thread that
-    /// syncs the directory on the party's behalf and whose answer the
-    /// party waits for (`Maint`'s sync helper): one description, so a
-    /// failure is reported to whichever of the two syncs first, and the
-    /// party's wait answers it.
-    pub(crate) fn try_clone(&self) -> Result<HeldDir> {
-        Ok(HeldDir {
-            dir: self.dir.clone(),
-            os: self.os.try_clone()?,
-            key: self.key,
-            heard: self.heard,
-        })
-    }
-
     /// `sync` with a test's seam set: the fsync recorded where `trace_io`
     /// is on, and a failure another party's fsync was made to report since
     /// this party last heard (`mark_failed_dir`), reported here once as the
@@ -5183,6 +5329,23 @@ impl Watch {
             return heard(file_key(&self.f)?, &mut self.heard, "file");
         }
         Ok(())
+    }
+
+    /// The watched file's inode number.
+    pub(crate) fn ino(&self) -> Result<u64> {
+        self.f.ino()
+    }
+
+    /// A test's: a sync through this watch failed in a real one's place,
+    /// marked as the kernel would have recorded it (`mark_failed`) and
+    /// taken as told to this description, which the failure was made
+    /// through: every other description opened before hears it once.
+    #[cold]
+    pub(crate) fn mark_failed_here(&mut self) {
+        mark_failed(&self.f);
+        if let Ok(key) = file_key(&self.f) {
+            self.heard = self.heard.max(mark_at(key));
+        }
     }
 }
 

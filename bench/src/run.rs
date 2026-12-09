@@ -1891,6 +1891,17 @@ fn pass_measurements(size: u64, arm: &str, g: Guarantee, one: &OnePass) -> Vec<M
             let q = ("unrecovered_batches", "batches");
             s.push(workload, sz, arm, g, q, n as f64);
         }
+        for (q, c) in r.colds() {
+            let (ms, by, first) = cold_quantities(q);
+            s.push(workload, sz, arm, g, (ms, "ms"), c.ms);
+            s.push(workload, sz, arm, g, (by, "B"), c.read_bytes as f64);
+            if let Some(us) = c.first_read_us {
+                s.push(workload, sz, arm, g, (first, "µs"), us);
+            }
+        }
+        for (q, v) in r.replayed_quantities() {
+            s.push(workload, sz, arm, g, (q, "B"), v as f64);
+        }
     }
     // Each phase's operations.
     for (workload, suffix, n) in &one.phase_ops {
@@ -2731,6 +2742,92 @@ pub struct Recovered {
     /// acknowledged that the opened store does not hold, the newest of
     /// them. A durable arm that lost one fails the pass instead.
     unrecovered_batches: Option<u64>,
+    /// The recovered store closed and opened again cold under the arm's
+    /// own options (`cold_open`): none off Linux, where no file is
+    /// dropped from the page cache. Absent from a ledger written before
+    /// it.
+    #[serde(default)]
+    cold: Option<ColdOpen>,
+    /// The same for a supdb arm with the check of the key sections off
+    /// (`Options::key_check` at `KeyCheck::Never`), the arm's other options
+    /// as they are; none for a comparator, which has no such check.
+    #[serde(default)]
+    cold_noverify: Option<ColdOpen>,
+    /// The same for a supdb arm with the key sections checked at a piece's
+    /// first read (`KeyCheck::AtFirstRead`); none for a comparator.
+    #[serde(default)]
+    cold_firstread: Option<ColdOpen>,
+    /// A supdb arm's alone, what its open replayed (`engines::Replayed`):
+    /// the log's bytes, the live table's, and the seal threshold the
+    /// reopened store holds its table to. Absent from a ledger written
+    /// before it.
+    #[serde(default)]
+    replayed: Option<[u64; 3]>,
+}
+
+/// One cold open (`cold_open`): its wall, the bytes the process read
+/// from the device while it ran, and the first point read through the
+/// store it opened, timed on its own.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+pub struct ColdOpen {
+    ms: f64,
+    read_bytes: u64,
+    /// Microseconds of the read of the last key committed, the first the
+    /// opened store serves, while whatever the open left to its upkeep
+    /// runs beside it. Absent from a ledger written before it.
+    #[serde(default)]
+    first_read_us: Option<f64>,
+}
+
+/// The quantities of what a recovery's open replayed (`Recovered::replayed`).
+const REPLAYED: [&str; 3] = [
+    "replayed_log_bytes",
+    "replayed_table_bytes",
+    "seal_threshold_bytes",
+];
+
+impl Recovered {
+    /// What the open replayed, by quantity, where the engine says.
+    fn replayed_quantities(&self) -> impl Iterator<Item = (&'static str, u64)> {
+        self.replayed
+            .into_iter()
+            .flat_map(|r| REPLAYED.into_iter().zip(r))
+    }
+
+    /// The cold opens this recovery took, each with the check of the key
+    /// sections it was taken under: the arm's own (`None`) or the one named.
+    fn colds(&self) -> impl Iterator<Item = (Option<supdb::KeyCheck>, &ColdOpen)> {
+        [
+            (None, &self.cold),
+            (Some(supdb::KeyCheck::Never), &self.cold_noverify),
+            (Some(supdb::KeyCheck::AtFirstRead), &self.cold_firstread),
+        ]
+        .into_iter()
+        .filter_map(|(q, c)| c.as_ref().map(|c| (q, c)))
+    }
+}
+
+/// The quantities of a cold open, its time, its bytes and its first read:
+/// under the arm's own options, with the check of the key sections off, or
+/// with it made at a piece's first read.
+fn cold_quantities(check: Option<supdb::KeyCheck>) -> (&'static str, &'static str, &'static str) {
+    match check {
+        None | Some(supdb::KeyCheck::AtOpen) => (
+            "cold_open_ms",
+            "cold_open_read_bytes",
+            "cold_open_first_read_us",
+        ),
+        Some(supdb::KeyCheck::Never) => (
+            "cold_open_noverify_ms",
+            "cold_open_noverify_read_bytes",
+            "cold_open_noverify_first_read_us",
+        ),
+        Some(supdb::KeyCheck::AtFirstRead) => (
+            "cold_open_firstread_ms",
+            "cold_open_firstread_read_bytes",
+            "cold_open_firstread_first_read_us",
+        ),
+    }
 }
 
 impl OnePass {
@@ -2870,6 +2967,17 @@ impl OnePass {
             }
             if let Some(n) = r.unrecovered_batches {
                 v.push((format!("{workload} unrecovered_batches"), n as f64));
+            }
+            for (q, c) in r.colds() {
+                let (ms, by, first) = cold_quantities(q);
+                v.push((format!("{workload} {ms}"), c.ms));
+                v.push((format!("{workload} {by}"), c.read_bytes as f64));
+                if let Some(us) = c.first_read_us {
+                    v.push((format!("{workload} {first}"), us));
+                }
+            }
+            for (q, x) in r.replayed_quantities() {
+                v.push((format!("{workload} {q}"), x as f64));
             }
         }
         for (n, x) in &self.counters {
@@ -4995,6 +5103,9 @@ fn recover_store_w<const N: usize>(
         &pass_sizing(plan, size, map_gb, plan.value_size as u64),
     )?;
     let open_s = t.elapsed().as_secs_f64();
+    let replayed = e
+        .replayed()
+        .map(|r| [r.log_bytes, r.table_bytes, r.seal_threshold]);
     let t = Instant::now();
     let got = e.get(&kb)?;
     let first_s = t.elapsed().as_secs_f64();
@@ -5007,11 +5118,51 @@ fn recover_store_w<const N: usize>(
     // The crashed writer's open and this one ran under the pass's sizing
     // both, as the opens of every other workload do.
     engines::opened_alike(arm, dir)?;
+    // The recovered store opened again cold, under the arm's own options
+    // and, for a supdb arm, with the check of the key sections off and
+    // with it made at a piece's first read, in an order that turns from
+    // one recovery to the next; each reads back the key the timed read
+    // read, the same answer or the open is refused. Each open is of a copy
+    // of the store as the recovery left it (`cold_open`): an open writes
+    // -- an index's facts, a partition walked clean said in a slot, a
+    // close's promotion -- and the next open timed over what the last one
+    // wrote reads another store than the one its column names.
+    let turn = COLD_ORDER.fetch_add(1, std::sync::atomic::Ordering::Relaxed) as usize;
+    let supdb_arm = arm.starts_with("supdb");
+    let checks = [
+        None,
+        Some(supdb::KeyCheck::Never),
+        Some(supdb::KeyCheck::AtFirstRead),
+    ];
+    let (mut cold, mut cold_noverify, mut cold_firstread) = (None, None, None);
+    for i in 0..checks.len() {
+        let check = checks[(turn + i) % checks.len()];
+        if check.is_some() && !supdb_arm {
+            continue;
+        }
+        let c = cold_open(
+            arm,
+            dir,
+            &pass_sizing(plan, size, map_gb, plan.value_size as u64),
+            check,
+            &kb,
+            got,
+        )?;
+        match check {
+            None => cold = c,
+            Some(supdb::KeyCheck::Never) => cold_noverify = c,
+            Some(_) => cold_firstread = c,
+        }
+    }
     let _ = std::fs::remove_dir_all(dir);
     Ok(Recovered {
         open_ms: open_s * 1e3,
         first_read_us: hit.then_some(first_s * 1e6),
         unrecovered_batches: (!durable).then_some(lost),
+        cold,
+        cold_noverify,
+        cold_firstread,
+        replayed,
     })
 }
 
@@ -5040,6 +5191,179 @@ fn pass_sizing(plan: &Plan, size: u64, map_gb: usize, value: u64) -> engines::Si
         batch: plan.batch as u64,
         key: plan.keys.key_len() as u64,
         prefix: 0,
+    }
+}
+
+/// Which of a recovery's cold opens goes first: the next recovery's order
+/// starts one on.
+static COLD_ORDER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The store at `dir` opened cold (`ColdOpen`): every file under it synced
+/// and dropped from the page cache, the drop held to `mincore`'s count of
+/// what stayed and asked again where it fell short, then the open timed
+/// with the process's device reads around it, and the store dropped. The
+/// open is the arm's own under the pass's sizing
+/// (`engines::reopen_sized_with`), with the check of the
+/// key sections `check` where one is named. Its read of `key` answers
+/// `want` bytes, as the recovered store's did, or the pass fails. None off
+/// Linux, where nothing is dropped.
+fn cold_open(
+    arm: &str,
+    dir: &Path,
+    sizing: &engines::Sizing,
+    check: Option<supdb::KeyCheck>,
+    key: &[u8],
+    want: usize,
+) -> Result<Option<ColdOpen>, String> {
+    if !cfg!(target_os = "linux") {
+        return Ok(None);
+    }
+    let copy = cold_copy(dir)?;
+    let dir = copy.as_path();
+    drop_from_cache(dir)?;
+    let io0 = IoCounters::read_now();
+    let t = Instant::now();
+    let mut e = engines::reopen_sized_with(arm, dir, sizing, check)?;
+    let ms = t.elapsed().as_secs_f64() * 1e3;
+    let read_bytes = IoCounters::read_now().since(&io0).read_bytes;
+    let t = Instant::now();
+    let got = e.get(key)?;
+    let first_read_us = t.elapsed().as_secs_f64() * 1e6;
+    if got != want {
+        return Err(format!(
+            "{arm} at {}: the cold open (check {check:?}) read {got} bytes for the last key \
+             committed, where the recovered store read {want}",
+            dir.display(),
+        ));
+    }
+    drop(e);
+    release_freed_memory();
+    let _ = std::fs::remove_dir_all(dir);
+    Ok(Some(ColdOpen {
+        ms,
+        read_bytes,
+        first_read_us: Some(first_read_us),
+    }))
+}
+
+/// A copy of the store at `dir`, every file read and written anew beside
+/// it, for one cold open (`cold_open`): the store the recovery left stays
+/// as it is for the next. Not a link: an open appends to its log and a
+/// store in one file writes its data file in place.
+#[cfg(target_os = "linux")]
+fn cold_copy(dir: &Path) -> Result<PathBuf, String> {
+    let mut name = dir.as_os_str().to_owned();
+    name.push(".cold");
+    let to = PathBuf::from(name);
+    let _ = std::fs::remove_dir_all(&to);
+    std::fs::create_dir_all(&to).map_err(|e| format!("{}: {e}", to.display()))?;
+    let mut files = Vec::new();
+    collect_files(dir, &mut files);
+    for from in files {
+        let rel = from.strip_prefix(dir).map_err(|e| e.to_string())?;
+        let at = to.join(rel);
+        if let Some(parent) = at.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
+        }
+        std::fs::copy(&from, &at)
+            .map_err(|e| format!("{} to {}: {e}", from.display(), at.display()))?;
+    }
+    Ok(to)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn cold_copy(dir: &Path) -> Result<PathBuf, String> {
+    Err(format!("{}: no cold open off Linux", dir.display()))
+}
+
+/// Every file under `dir` synced and dropped from the page cache
+/// (`POSIX_FADV_DONTNEED`), then held to `mincore`: a file with a page
+/// still resident is synced and dropped again, three times at most, and a
+/// page that outlives the third is an error naming its file, since an
+/// open timed over it is not cold.
+#[cfg(target_os = "linux")]
+fn drop_from_cache(dir: &Path) -> Result<(), String> {
+    let mut files = Vec::new();
+    collect_files(dir, &mut files);
+    for path in files {
+        let mut left = 0;
+        for _ in 0..3 {
+            let Ok(f) = std::fs::File::open(&path) else {
+                break;
+            };
+            let _ = f.sync_all();
+            // SAFETY: advice over the whole of a file this process holds
+            // open; it reads and writes no memory of ours.
+            unsafe { libc::posix_fadvise(f.as_raw_fd(), 0, 0, libc::POSIX_FADV_DONTNEED) };
+            left = resident_pages(&f);
+            if left == 0 {
+                break;
+            }
+        }
+        if left > 0 {
+            return Err(format!(
+                "{}: {left} pages stayed in the page cache past three drops, so its open \
+                 would not be cold",
+                path.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn drop_from_cache(_dir: &Path) -> Result<(), String> {
+    Ok(())
+}
+
+/// The regular files under `dir`, its subdirectories' included.
+#[cfg(target_os = "linux")]
+fn collect_files(dir: &Path, out: &mut Vec<PathBuf>) {
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for ent in rd.flatten() {
+        let path = ent.path();
+        match ent.file_type() {
+            Ok(t) if t.is_dir() => collect_files(&path, out),
+            Ok(t) if t.is_file() => out.push(path),
+            _ => {}
+        }
+    }
+}
+
+/// The pages of `f` the page cache holds, by `mincore` over a mapping made
+/// here and given back; a file that cannot be mapped reads as none.
+#[cfg(target_os = "linux")]
+fn resident_pages(f: &std::fs::File) -> u64 {
+    let len = f.metadata().map(|m| m.len() as usize).unwrap_or(0);
+    if len == 0 {
+        return 0;
+    }
+    let page = 4096usize;
+    // SAFETY: a shared read-only mapping of a file this process holds
+    // open, checked for failure, never read, and unmapped here; `vec` has
+    // a byte for each page of it.
+    unsafe {
+        let p = libc::mmap(
+            std::ptr::null_mut(),
+            len,
+            libc::PROT_READ,
+            libc::MAP_SHARED,
+            f.as_raw_fd(),
+            0,
+        );
+        if p == libc::MAP_FAILED {
+            return 0;
+        }
+        let mut vec = vec![0u8; len.div_ceil(page)];
+        let n = if libc::mincore(p, len, vec.as_mut_ptr().cast()) == 0 {
+            vec.iter().filter(|v| *v & 1 != 0).count() as u64
+        } else {
+            0
+        };
+        libc::munmap(p, len);
+        n
     }
 }
 
@@ -9467,6 +9791,33 @@ mod tests {
         fn thread_reader(&self) -> engines::Res<engines::ReaderOpener> {
             Err("no reader".into())
         }
+    }
+
+    /// A cold open's drop leaves no page of the store's files in the page
+    /// cache, a file in a subdirectory included, and `resident_pages` sees
+    /// the pages a read put there: the positive control, without which a
+    /// count of zero would say nothing of the drop.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_cold_opens_drop_leaves_no_page_of_the_store_resident() {
+        let root = std::env::temp_dir().join(format!("supdb-next-colddrop-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("sub")).unwrap();
+        let files = [root.join("a"), root.join("sub").join("b")];
+        for f in &files {
+            std::fs::write(f, vec![7u8; 1 << 20]).unwrap();
+            let _ = std::fs::read(f).unwrap();
+        }
+        let resident = |f: &Path| resident_pages(&std::fs::File::open(f).unwrap());
+        assert!(
+            files.iter().all(|f| resident(f) > 0),
+            "a file just written and read is in the page cache, or the count is blind"
+        );
+        drop_from_cache(&root).unwrap();
+        for f in &files {
+            assert_eq!(resident(f), 0, "{} kept pages past the drop", f.display());
+        }
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     /// The recovery check counts the tail of batches a store does not hold

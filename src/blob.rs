@@ -782,6 +782,100 @@ pub fn ahead_span(asked_to: u64, end: u64, off: u64, window: u64) -> Option<(u64
 }
 
 #[cfg(test)]
+mod build_verify_tests {
+    use super::{Blob, BlobOptions};
+    use crate::bytes::MmapBytes;
+    use crate::flatindex::{PieceChecks, StoreChecks};
+    use std::sync::Arc;
+
+    fn segment(name: &str) -> std::path::PathBuf {
+        let d = std::env::temp_dir().join(format!(
+            "supdb-next-verify-through-{name}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let path = d.join("seg");
+        let mut w = crate::SegmentWriter::create(&path, &crate::SegmentOptions::default()).unwrap();
+        for k in 0..3000u32 {
+            w.begin(format!("key-{k:05}").as_bytes()).unwrap();
+            w.value(format!("value-{k:05}").as_bytes());
+            w.end().unwrap();
+        }
+        w.finish(1).unwrap();
+        path
+    }
+
+    fn open(path: &std::path::Path) -> Blob<MmapBytes> {
+        Blob::open_with(
+            MmapBytes::open(path).unwrap(),
+            BlobOptions {
+                verify_index: false,
+                ..Default::default()
+            },
+        )
+        .unwrap()
+    }
+
+    /// A build's verify through a segment's checks (`Blob::verify_through`)
+    /// hashes the pieces they have not verified and no other, and a build
+    /// again hashes none; damage in a piece fails it, kept failed, and is
+    /// not hashed again.
+    #[test]
+    fn a_build_hashes_only_the_pieces_its_checks_left() {
+        let path = segment("sound");
+        let blob = open(&path);
+        let checks = blob.key_piece_checks().expect("a checksum row");
+        let store = Arc::new(StoreChecks::default());
+        checks.keep_for(store.clone(), "seg");
+        let n = checks.pieces();
+        assert!(n > 4, "premise: the section spans pieces: {n}");
+        let (off, len, crc_off, shift) = match &blob.index {
+            super::Index::Flat { key, idx } => (key.off(), key.len(), idx.crc_off, idx.piece_shift),
+            _ => unreachable!(),
+        };
+        let sec = crate::bytes::Bytes::slice_at(&blob.src, off, len).unwrap();
+        let ranges: Vec<_> = crate::flatindex::pieces(crc_off, shift, off).collect();
+        // The first half verified as reads would.
+        let half = ranges[n / 2 - 1].1;
+        assert!(checks.ensure(sec, 0, half, |_, _| false));
+        let read = store.hashed();
+        assert_eq!(read as usize, n / 2, "premise: half the pieces hashed");
+        blob.verify_through(&checks).unwrap();
+        assert_eq!(store.hashed() as usize, n, "every piece hashed once");
+        assert!(checks.all());
+        blob.verify_through(&checks).unwrap();
+        assert_eq!(store.hashed() as usize, n, "a build again hashes none");
+
+        // A key's byte changed: the build fails, and again without a hash.
+        let mut bytes = std::fs::read(&path).unwrap();
+        let at = bytes
+            .windows(9)
+            .position(|w| w == b"key-02001")
+            .expect("the key in the file");
+        bytes[at + 4] = b'9';
+        std::fs::write(&path, &bytes).unwrap();
+        let blob = open(&path);
+        let checks = blob.key_piece_checks().unwrap();
+        let store = Arc::new(StoreChecks::default());
+        checks.keep_for(store.clone(), "seg");
+        let e = blob
+            .verify_through(&checks)
+            .expect_err("the damage refused");
+        assert!(e.to_string().contains("key index checksum mismatch"), "{e}");
+        let met = store.hashed();
+        assert!(store.damage().is_some(), "the store's damage");
+        assert!(blob.verify_through(&checks).is_err(), "kept failed");
+        assert_eq!(store.hashed(), met, "a failed piece is not hashed again");
+        // Checks of another section's shape are not taken: the section is
+        // verified by checks of its own.
+        let other = PieceChecks::new(crc_off + 1, shift, off);
+        assert!(blob.verify_through(&other).is_err());
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+}
+
+#[cfg(test)]
 mod ahead_tests {
     use super::ahead_span;
 
@@ -933,6 +1027,13 @@ pub struct Blob<B: Bytes> {
     /// invisible to any correctness check -- the bytes are identical either
     /// way -- so a test needs to be able to count the work instead.
     decodes: AtomicU64,
+    /// Whether the source was last advised for reads far apart
+    /// (`advise_random`), as this reader asked it: what a walk of the key
+    /// section in order asks before it walks (`Blob::advised_random`). A
+    /// build without debug assertions keeps none, so that an advice is the
+    /// source's call alone.
+    #[cfg(debug_assertions)]
+    advised_random: std::sync::atomic::AtomicBool,
 }
 
 /// The thread's reused buffers for a source that cannot lend and for
@@ -1319,6 +1420,8 @@ impl<B: Bytes> Blob<B> {
             verified: verified.into_iter().map(AtomicU64::new).collect(),
             id: NEXT_BLOB_ID.fetch_add(1, AtomicOrdering::Relaxed),
             decodes: AtomicU64::new(0),
+            #[cfg(debug_assertions)]
+            advised_random: std::sync::atomic::AtomicBool::new(false),
         })
     }
 
@@ -1450,6 +1553,8 @@ impl<B: Bytes> Blob<B> {
     /// ordered scan the readahead it wanted; both are measured.
     pub fn advise_random(&self) {
         self.src.advise_random();
+        #[cfg(debug_assertions)]
+        self.advised_random.store(true, AtomicOrdering::Relaxed);
     }
 
     /// Back to the kernel's default readahead. The other half of the pair a
@@ -1457,6 +1562,8 @@ impl<B: Bytes> Blob<B> {
     /// side once.
     pub fn advise_normal(&self) {
         self.src.advise_normal();
+        #[cfg(debug_assertions)]
+        self.advised_random.store(false, AtomicOrdering::Relaxed);
     }
 
     /// The kernel's default advice, where the source's own default is
@@ -1464,6 +1571,20 @@ impl<B: Bytes> Blob<B> {
     /// phase of point reads.
     pub fn advise_default(&self) {
         self.src.advise_default();
+    }
+
+    /// Whether this reader last advised its source for reads far apart
+    /// (`advise_random`), by its own record of what it asked: a walk of the
+    /// key section in order is read around a fault, so the store asks this
+    /// before one (`db::Walk`). Always `false` in a build without debug
+    /// assertions, which keeps no record.
+    #[doc(hidden)]
+    pub fn advised_random(&self) -> bool {
+        #[cfg(debug_assertions)]
+        let advised = self.advised_random.load(AtomicOrdering::Relaxed);
+        #[cfg(not(debug_assertions))]
+        let advised = false;
+        advised
     }
 
     /// This source's pages unmapped from the process
@@ -1918,6 +2039,31 @@ impl<B: Bytes> Blob<B> {
     #[doc(hidden)]
     pub fn z_source_facts(&self) -> Option<ZSource> {
         indexed!(self, |sec, idx| self.z_facts_in(sec, idx), None)
+    }
+
+    /// The CRC-32C of the key section's checksum row, which a segment's
+    /// ordered index is bound to (`ordindex::SOURCE_AT`): what
+    /// `z_source_facts` says as `row_crc`, read alone. The binding asks it
+    /// at every segment's open and every merge input's, and the facts
+    /// around it (the key hash among them) are a form file's, which the
+    /// binding never reads. `None` where `z_source_facts` is.
+    #[cfg(not(target_family = "wasm"))]
+    #[doc(hidden)]
+    #[inline(never)]
+    pub fn key_row_crc(&self) -> Option<u32> {
+        indexed!(self, |sec, _idx| self.row_crc_in(sec), None)
+    }
+
+    /// `key_row_crc` over the key section however this reader holds it.
+    #[cfg(not(target_family = "wasm"))]
+    fn row_crc_in<'a, S: Sect<'a>>(&self, sec: S) -> Option<u32> {
+        // The two words that place the row, and nothing else of the header:
+        // the index the caller holds already parsed the section.
+        let words = sec.range(0, flatindex::HEADER.min(sec.size()))?;
+        let (crc_off, shift) = flatindex::checksum_words(words).ok()??;
+        let n = flatindex::checksum_row_len(crc_off, shift, self.index_offset());
+        let row = sec.range(crc_off, crc_off.checked_add(n)?)?;
+        Some(block::crc32(row))
     }
 
     /// `z_source_facts` over the key section however this reader holds it:
@@ -3630,6 +3776,8 @@ impl<B: Bytes> SparseBlob<B> {
                 open_ahead: (0, 0),
                 id: NEXT_BLOB_ID.fetch_add(1, AtomicOrdering::Relaxed),
                 decodes: AtomicU64::new(0),
+                #[cfg(debug_assertions)]
+                advised_random: std::sync::atomic::AtomicBool::new(false),
             },
         };
         // What was read out of the section is verified before it is trusted:
@@ -3917,5 +4065,242 @@ impl<B: Bytes> SparseBlob<B> {
 
     pub fn read_exts<F: FnMut(&[u8])>(&self, exts: &[Ext], tail: &[u8], f: F) -> Result<u64> {
         self.blob.read_exts(exts, tail, f)
+    }
+}
+
+/// What a segment's key section is held to as its reads touch it
+/// (`Blob::open_checked_as_read`): a range of the file that meets the
+/// section has the pieces under it verified against the row first, and is
+/// refused where one fails.
+#[cfg(not(target_family = "wasm"))]
+struct KeyPieces {
+    off: u64,
+    len: usize,
+    checks: std::sync::Arc<flatindex::PieceChecks>,
+}
+
+#[cfg(not(target_family = "wasm"))]
+impl crate::bytes::LendCheck for KeyPieces {
+    fn source<'a>(
+        &'a self,
+        whole: &'a [u8],
+        off: u64,
+        len: usize,
+        ask: &dyn Fn(u64, usize) -> bool,
+    ) -> Option<&'a [u8]> {
+        let end = off.saturating_add(len as u64);
+        let sec_end = self.off.saturating_add(self.len as u64);
+        if end <= self.off || off >= sec_end {
+            return Some(whole);
+        }
+        let sec = whole.get(self.off as usize..sec_end as usize)?;
+        let a = off.saturating_sub(self.off) as usize;
+        let b = (end.min(sec_end) - self.off) as usize;
+        self.checks
+            .ensure(sec, a, b, |x, y| ask(self.off + x as u64, y - x))
+            .then_some(whole)
+    }
+}
+
+#[cfg(not(target_family = "wasm"))]
+impl Blob<crate::bytes::MmapBytes> {
+    /// A segment's reader whose key section is verified a piece at the
+    /// first read that touches it, where `open_with` verifies every piece
+    /// before it returns: the mapping is lent as a paged one is, each range
+    /// held to its pieces' words first (`MmapBytes::checked`), so a reader
+    /// of it reads by the piece, and the checks are handed back for the
+    /// counts and the damage a caller asks about. A source already lent by
+    /// the piece, or a section with no row, is opened as `open_with` opens
+    /// it, with no checks. Its reader is the engine's: scanned through
+    /// `scan_either`, as a paged mapping is, where `scan` refuses it.
+    #[doc(hidden)]
+    pub fn open_checked_as_read(
+        src: crate::bytes::MmapBytes,
+        opts: BlobOptions,
+    ) -> Result<(Self, Option<std::sync::Arc<flatindex::PieceChecks>>)> {
+        // Opened unverified, then its source made the checked one in place
+        // (`check_as_read`): `open_with` stays the one open, whose callers
+        // are what they were.
+        let mut blob = Blob::open_with(
+            src,
+            BlobOptions {
+                verify_index: false,
+                ..opts
+            },
+        )?;
+        let checks = blob.check_as_read(opts, None)?;
+        Ok((blob, checks))
+    }
+
+    /// Up to `max` pieces of the key section that `checks` has not
+    /// verified, each lent through the source (`check_as_read`), which
+    /// verifies a piece before it lends it: what a background verify does
+    /// so that a reader returns to the plain mapping without waiting for
+    /// reads to touch every piece. The pieces are taken `per_ask` at a
+    /// time, each run's span asked of the kernel (`WILLNEED`) once, where
+    /// its pages are not resident, just before the walk touches it. The
+    /// touch that follows reads whatever the kernel did not: the read an
+    /// ask starts lands after the call returns, so a count of the span's
+    /// pages between the ask and the touch cannot tell an ask that fell
+    /// short from one still in flight, and read so it asked every run
+    /// twice. The walk reads every page of
+    /// it in order, and a segment in a phase of point reads is advised
+    /// random, under which the walk read its span a page a fault -- 30,138
+    /// faults for 123 MB of a store of a million keys, every one 4,096
+    /// bytes, where the asks were made only past the last-level cache. No
+    /// run is asked before the one ahead of it is touched, so a read issued
+    /// while the verify runs queues behind one run's span at most. The
+    /// pieces taken, the bytes asked for, and the asks made.
+    #[doc(hidden)]
+    pub fn verify_key_pieces(
+        &self,
+        checks: &flatindex::PieceChecks,
+        max: usize,
+        per_ask: usize,
+    ) -> (usize, u64, u32) {
+        let Index::Flat { key, idx } = &self.index else {
+            return (0, 0, 0);
+        };
+        let off = key.off();
+        let todo: Vec<(usize, usize)> = flatindex::pieces(idx.crc_off, idx.piece_shift, off)
+            .enumerate()
+            .filter(|(i, _)| !checks.is_verified(*i))
+            .take(max)
+            .map(|(_, r)| r)
+            .collect();
+        let (mut asked, mut asks) = (0u64, 0u32);
+        for run in todo.chunks(per_ask.max(1)) {
+            let (Some(&(a, _)), Some(&(_, b))) = (run.first(), run.last()) else {
+                continue;
+            };
+            let (from, len) = (off + a as u64, b - a);
+            if self.src.resident_share(from, len).unwrap_or(0.0) < 1.0 {
+                asked += self.src.advise_willneed(from, len) as u64;
+                asks += 1;
+            }
+            for &(a, b) in run {
+                let _ = self.src.slice_at(off + a as u64, b - a);
+            }
+        }
+        (todo.len(), asked, asks)
+    }
+
+    /// Piece checks of this reader's key section, none verified: what a
+    /// form build verifies through where nothing else checks the section
+    /// (`KeyCheck::Never`, `db::zfile::KeyVerify`). `None` for a section with no
+    /// checksum row.
+    pub(crate) fn key_piece_checks(&self) -> Option<flatindex::PieceChecks> {
+        match &self.index {
+            Index::Flat { key, idx } if idx.crc_off != 0 => Some(flatindex::PieceChecks::new(
+                idx.crc_off,
+                idx.piece_shift,
+                key.off(),
+            )),
+            _ => None,
+        }
+    }
+
+    /// The key section held to its checksum row through `checks`, the
+    /// segment's own piece checks another reader of the same file made
+    /// (`db::zfile::KeyVerify::Through`): the pieces they have not verified
+    /// hashed, each verified one passed by a bit, and a failure theirs, kept
+    /// for the store as a read's would be. Checks of another section's shape
+    /// verify nothing here: the section is then verified whole.
+    pub(crate) fn verify_through(&self, checks: &flatindex::PieceChecks) -> Result<()> {
+        let Index::Flat { key, idx } = &self.index else {
+            return Ok(());
+        };
+        if idx.crc_off == 0 {
+            return Ok(());
+        }
+        let (off, len) = (key.off(), key.len());
+        let sec = self
+            .src
+            .slice_at(off, len)
+            .ok_or_else(|| short(off, len, self.src.len()))?;
+        let fresh;
+        let checks = if checks.is_of(idx.crc_off, idx.piece_shift, off) {
+            checks
+        } else {
+            fresh = flatindex::PieceChecks::new(idx.crc_off, idx.piece_shift, off);
+            &fresh
+        };
+        if checks.ensure(sec, 0, idx.crc_off, |_, _| false) {
+            Ok(())
+        } else {
+            let p = checks.failed().unwrap_or(0);
+            Err(corrupt(&format!(
+                "key index checksum mismatch in piece {p}"
+            )))
+        }
+    }
+
+    /// `open_checked_as_read` after the open, in place: a reader opened with
+    /// its key section unverified has its source made the checked one and
+    /// the pieces its open's parse read verified, where `opts` asks for
+    /// the section verified (`BlobOptions::verify_index`). A section with
+    /// no row, a source that has checked what it lends
+    /// (`Bytes::authenticated`) and a reader not asked to verify are left
+    /// as they are, with no checks; a source that cannot be made the
+    /// checked one has every piece verified here, as `open_with` would.
+    /// `carried` is the checks another reader of the same file made, a
+    /// promotion's old name's: taken where they are of this section, so
+    /// that what it verified and what failed under them stands.
+    #[doc(hidden)]
+    pub fn check_as_read(
+        &mut self,
+        opts: BlobOptions,
+        carried: Option<std::sync::Arc<flatindex::PieceChecks>>,
+    ) -> Result<Option<std::sync::Arc<flatindex::PieceChecks>>> {
+        let (off, len, idx) = match &self.index {
+            Index::Flat { key, idx } if idx.crc_off != 0 && opts.verify_index => {
+                (key.off(), key.len(), idx)
+            }
+            _ => return Ok(None),
+        };
+        if self.src.authenticated() {
+            return Ok(None);
+        }
+        let checks = match carried {
+            Some(c) if c.is_of(idx.crc_off, idx.piece_shift, off) => c,
+            _ => std::sync::Arc::new(flatindex::PieceChecks::new(
+                idx.crc_off,
+                idx.piece_shift,
+                off,
+            )),
+        };
+        let mismatch = |checks: &flatindex::PieceChecks| {
+            let p = checks.failed().unwrap_or(0);
+            corrupt(&format!("key index checksum mismatch in piece {p}"))
+        };
+        let ranges = idx.parsed_ranges(len);
+        let crc_off = idx.crc_off;
+        let sec = self
+            .src
+            .slice_at(off, len)
+            .ok_or_else(|| short(off, len, self.src.len()))?;
+        for (a, b) in ranges {
+            if !checks.ensure(sec, a, b, |_, _| false) {
+                return Err(mismatch(&checks));
+            }
+        }
+        let check = std::sync::Arc::new(KeyPieces {
+            off,
+            len,
+            checks: checks.clone(),
+        });
+        if !self.src.check_in_place(check) {
+            // Lent as it lies: every piece verified now.
+            let sec = self
+                .src
+                .slice_at(off, len)
+                .ok_or_else(|| short(off, len, self.src.len()))?;
+            if !checks.ensure(sec, 0, crc_off, |_, _| false) {
+                return Err(mismatch(&checks));
+            }
+            return Ok(None);
+        }
+        self.opts.verify_index = opts.verify_index;
+        Ok(Some(checks))
     }
 }
