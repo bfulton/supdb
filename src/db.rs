@@ -62466,9 +62466,15 @@ impl Maint {
     /// (`Shared::seal_wakers`), the floor under a missed wake its timeout.
     /// The join's wait under `unlent`, as a wait for another thread's
     /// work is, which in a plain store is the wait, and the drain's as it
-    /// waited before (`lend` false). Inline in its callers, as the poll
-    /// it replaced was: its turns are each caller's own count.
-    #[inline(always)]
+    /// waited before (`lend` false).
+    ///
+    /// Never inlined: how many turns the wait takes is how long the seal's
+    /// thread takes, which follows the machine. Inline in its callers, as
+    /// the poll it replaced was, the turns were each caller's own count,
+    /// and the `land` probe read `join_seal` +74 and +283 against the same
+    /// source; here they are this function's, held to a bound of their own
+    /// (`scripts/cost-hot.txt`), and the callers' counts are their own work.
+    #[inline(never)]
     fn seal_phase_wait(&mut self, lend: bool) -> Result<bool> {
         let shared = self.shared.clone();
         let mut waiting = None;

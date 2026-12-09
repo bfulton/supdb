@@ -191,6 +191,14 @@ supdb::db::zlz4::
 # d645d81 against itself (207), 2,770, 0.028 an op, rounded up.
 ~land: std::thread::functions::park_timeout 0.03
 ~land: std::sys::pal::unix::time::Timespec::now 0.11
+# The wait's turns out of line since (`Maint::seal_phase_wait`): inline,
+# `join_seal` read +74 and +283 against the same source, and its count is
+# its own work now, 664 over the run at 80ca119's 5,844. The turns follow
+# how long the seal's thread takes, and a base that inlined them reads the
+# function at 0, so the bound holds its whole count: three counts of this
+# source against itself read it at 3,680 to 3,911, moving 77 at most,
+# one turn; 3,911 and three times that, 4,142, 0.041 an op, rounded up.
+~land: supdb::db::Maint::seal_phase_wait 0.05
 ~commit_durable,commit_buffered: supdb::db::AlignedWriter::landed 0.002
 # A library function a `~` line names, under a toggle, is held to its bound
 # in place of the library tests (scripts/cost-diff.py): here glibc's, whose
