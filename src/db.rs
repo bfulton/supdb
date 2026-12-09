@@ -14200,7 +14200,7 @@ fn row_crc_of(seg: &vault::File) -> Result<u32> {
 /// The checksum row's CRC of the piece `blob` reads (`row_crc_of`), as its
 /// open finds it: 0 where its section names none.
 fn row_crc_in(blob: &Blob<MmapBytes>) -> u32 {
-    blob.z_source_facts().map_or(0, |z| z.row_crc)
+    blob.key_row_crc().unwrap_or(0)
 }
 
 /// A level-0 piece's facts as its ordered index carries them
@@ -15213,7 +15213,9 @@ impl Seg {
             bare: seg.bare,
         };
         let row = row_crc_in(blob);
-        let ord = crate::ordindex::with_facts(b.finish(), &piece_facts(bloom, tombs, row));
+        // Bound to the row as every index the store writes is
+        // (`ordindex::SOURCE_AT`), or the open after refuses it.
+        let ord = crate::ordindex::with_facts(b.finish_bound(row), &piece_facts(bloom, tombs, row));
         write_ord(dir, name, &ord, true)
     }
 
@@ -15223,7 +15225,11 @@ impl Seg {
     /// as rebuilt (`Db::ord_rebuilt`).
     fn retake_ord(&mut self, dir: &Path, name: &str, advise_ord: bool) -> Result<()> {
         let oname = Db::ord_name_for(name).ok_or_else(|| err("segment name is malformed"))?;
-        let mut ord = crate::ordindex::OrdIndex::open(&dir.join(oname), self.blob.0.keys())?;
+        let mut ord = crate::ordindex::OrdIndex::open_bound(
+            &dir.join(oname),
+            self.blob.0.keys(),
+            key_row_crc(&self.blob.0)?,
+        )?;
         if let Some(first) = self.blob.0.key_at(0) {
             ord.learn_prefix(first);
         }
@@ -15314,9 +15320,15 @@ impl Seg {
             false,
             facts.map(|((b, t, _), _)| (b, t)),
         )?;
+        // An index the open rebuilt from the piece's keys -- another
+        // piece's by its count, or by the row it is bound to
+        // (`ordindex::SOURCE_AT`), whose facts are that piece's as well --
+        // carries no facts: the piece is opened again verified, walked for
+        // its own, and its index written again with them, as for facts
+        // that do not check out.
         if seg.ord_rebuilt || keys.is_some_and(|n| n != seg.blob.0.keys()) {
             drop(seg);
-            return checked(false, true, false);
+            return checked(true, true, false);
         }
         // Facts bound to another piece's checksum row are that piece's, and
         // so is the index that carries them: the piece is walked for its
