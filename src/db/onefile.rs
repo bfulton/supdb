@@ -393,17 +393,50 @@ struct Inner {
     dropping: Vec<(u64, u64, u64)>,
 }
 
+/// A descriptor a store owns and a crash closes: the data file of a
+/// store kept in one file (`One`), or a file every party holding it holds
+/// as this one description. A crash (`One::kill`) takes the descriptor
+/// out, as a dead process's is closed, and anything asked of the file
+/// after answers an error. A mapping made of it before reads on: a mapping
+/// keeps its file, not the descriptor it was made through.
+pub(crate) struct Descriptor(std::sync::RwLock<Option<OsFile>>);
+
+impl Descriptor {
+    pub(crate) fn new(f: OsFile) -> Descriptor {
+        Descriptor(std::sync::RwLock::new(Some(f)))
+    }
+
+    /// `f` over the descriptor, which stands while it runs; an error where
+    /// a crash has closed it. Not called within itself: a close waiting
+    /// between the two would hold the inner one.
+    pub(crate) fn with<T>(&self, f: impl FnOnce(&OsFile) -> Result<T>) -> Result<T> {
+        match &*self.0.read().unwrap_or_else(|e| e.into_inner()) {
+            Some(file) => f(file),
+            None => Err(Error::other(
+                "a file of a store that was crashed: its descriptor is closed",
+            )),
+        }
+    }
+
+    pub(crate) fn metadata(&self) -> Result<std::fs::Metadata> {
+        self.with(|f| f.metadata())
+    }
+
+    /// The descriptor closed, once whatever reads through it has done.
+    pub(crate) fn close(&self) {
+        drop(self.0.write().unwrap_or_else(|e| e.into_inner()).take());
+    }
+}
+
 /// A store's data file and the table of the files in it.
 pub(crate) struct One {
     /// The store's directory, as its engine names it.
     pub(crate) dir: PathBuf,
     path: PathBuf,
     /// A description of the data file of the table's own: its growth and
-    /// the copies of a file moved.
-    file: std::mem::ManuallyDrop<OsFile>,
-    /// Whether `kill` closed `file`'s descriptor, which the drop then
-    /// does not close again.
-    closed: AtomicBool,
+    /// the copies of a file moved. Closed by a kill (`kill`), after which
+    /// each of those answers an error.
+    file: Descriptor,
     s: Mutex<Inner>,
     /// The data file's syncs begun, and the newest of them that has
     /// returned, by the count it began at.
@@ -481,15 +514,6 @@ pub(crate) fn takes(name: &str) -> bool {
         .any(|p| name.starts_with(p))
 }
 
-impl Drop for One {
-    fn drop(&mut self) {
-        if !*self.closed.get_mut() {
-            // SAFETY: dropped once, here, where `kill` did not close it.
-            unsafe { std::mem::ManuallyDrop::drop(&mut self.file) }
-        }
-    }
-}
-
 impl One {
     /// The head page of a data file.
     fn head_page() -> Vec<u8> {
@@ -540,8 +564,7 @@ impl One {
         Arc::new(One {
             dir: dir.to_path_buf(),
             path,
-            file: std::mem::ManuallyDrop::new(file),
-            closed: AtomicBool::new(false),
+            file: Descriptor::new(file),
             s: Mutex::new(Inner {
                 names: HashMap::new(),
                 space,
@@ -669,16 +692,18 @@ impl One {
         #[cfg(target_os = "linux")]
         {
             use std::os::fd::AsRawFd;
-            // SAFETY: a reservation over a descriptor this owns; no memory
-            // of ours is read or written.
-            let rc = unsafe {
-                libc::fallocate(
-                    self.file.as_raw_fd(),
-                    0,
-                    from as libc::off_t,
-                    (to - from) as libc::off_t,
-                )
-            };
+            // SAFETY: a reservation over a descriptor this owns, which
+            // stands while it runs; no memory of ours is read or written.
+            let rc = self.file.with(|f| {
+                Ok(unsafe {
+                    libc::fallocate(
+                        f.as_raw_fd(),
+                        0,
+                        from as libc::off_t,
+                        (to - from) as libc::off_t,
+                    )
+                })
+            })?;
             if rc == 0 {
                 return Ok(());
             }
@@ -691,7 +716,7 @@ impl One {
             }
         }
         let _ = from;
-        self.file.set_len(to)
+        self.file.with(|f| f.set_len(to))
     }
 
     /// A range a file held given back. Free at once where no manifest
@@ -749,16 +774,20 @@ impl One {
         #[cfg(target_os = "linux")]
         {
             use std::os::fd::AsRawFd;
-            // SAFETY: an advice over a descriptor this owns; no memory of
-            // ours is read or written.
-            unsafe {
-                libc::posix_fadvise(
-                    self.file.as_raw_fd(),
-                    at as libc::off_t,
-                    len as libc::off_t,
-                    libc::POSIX_FADV_DONTNEED,
-                );
-            }
+            // An advice over a descriptor this owns, which stands while it
+            // runs, and none where a kill has closed it.
+            let _ = self.file.with(|f| {
+                // SAFETY: no memory of ours is read or written.
+                unsafe {
+                    libc::posix_fadvise(
+                        f.as_raw_fd(),
+                        at as libc::off_t,
+                        len as libc::off_t,
+                        libc::POSIX_FADV_DONTNEED,
+                    );
+                }
+                Ok(())
+            });
         }
         let _ = at;
         self.forgotten.fetch_add(len, Ordering::Relaxed);
@@ -803,12 +832,7 @@ impl One {
         // And the table's own description of the data file closed, as a
         // dead process's is: the crash returns only once nothing of its
         // store runs, and nothing reads through a killed table after it.
-        if !self.closed.swap(true, Ordering::AcqRel) {
-            use std::os::fd::AsRawFd;
-            // SAFETY: the descriptor is the table's own and closed once:
-            // the drop below closes it only where this has not.
-            unsafe { libc::close(self.file.as_raw_fd()) };
-        }
+        self.file.close();
     }
 
     // ------------------------------------------------------ the names --
@@ -847,7 +871,9 @@ impl One {
         let s = lock(&self.s);
         let e = s.names.get(name)?;
         let mut out = vec![0u8; e.len() as usize];
-        self.file.read_exact_at(&mut out, e.loc().base).ok()?;
+        self.file
+            .with(|f| f.read_exact_at(&mut out, e.loc().base))
+            .ok()?;
         Some(out)
     }
 
@@ -966,7 +992,7 @@ impl One {
     pub(crate) fn sync(&self) -> Result<()> {
         let b = self.sync_begun.fetch_add(1, Ordering::AcqRel) + 1;
         self.failed_sync(FAIL_TABLE)?;
-        self.file.sync_data()?;
+        self.file.with(|f| f.sync_data())?;
         self.sync_done.fetch_max(b, Ordering::AcqRel);
         self.news.fetch_add(1, Ordering::AcqRel);
         Ok(())
@@ -1150,7 +1176,7 @@ impl One {
         let loc = e.loc();
         let n = e.len().min(GRAIN) as usize;
         let mut page = vec![0u8; n];
-        self.file.read_exact_at(&mut page, loc.base)?;
+        self.file.with(|f| f.read_exact_at(&mut page, loc.base))?;
         Ok(One::head_sum(&page))
     }
 
@@ -1741,8 +1767,10 @@ impl ExtFile {
         let mut done = 0u64;
         while done < len {
             let n = ((len - done) as usize).min(buf.len());
-            one.file.read_exact_at(&mut buf[..n], loc.base + done)?;
-            one.file.write_all_at(&buf[..n], at + done)?;
+            one.file.with(|f| {
+                f.read_exact_at(&mut buf[..n], loc.base + done)?;
+                f.write_all_at(&buf[..n], at + done)
+            })?;
             done += n as u64;
         }
         // The old room goes back as any file's does: free at once for a
@@ -2128,10 +2156,14 @@ mod tests {
         // SAFETY: a read-only mapping nothing is read through, and a
         // vector with a byte for every page of the range asked of.
         unsafe {
-            let m = memmap2::MmapOptions::new()
-                .offset(at)
-                .len(len as usize)
-                .map(&one.file)
+            let m = one
+                .file
+                .with(|f| {
+                    memmap2::MmapOptions::new()
+                        .offset(at)
+                        .len(len as usize)
+                        .map(f)
+                })
                 .unwrap();
             let mut v = vec![0u8; (len as usize).div_ceil(4096)];
             let rc = libc::mincore(
@@ -2618,8 +2650,9 @@ mod tests {
         assert_eq!(read(&one, "par-2.sup"), a);
         // The file written over, as the room's next file would write it:
         // the manifest's checksum of its first page says it is not there.
+        let at = one.place("par-2.sup").unwrap().0;
         one.file
-            .write_all_at(&[0x55u8; 64], one.place("par-2.sup").unwrap().0)
+            .with(|f| f.write_all_at(&[0x55u8; 64], at))
             .unwrap();
         assert_eq!(one.on_device("par-2.sup"), Some(false));
         // Rows that overlap, or lie outside the file, are another file's.

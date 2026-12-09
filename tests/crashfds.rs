@@ -90,6 +90,13 @@ fn a_crashed_store_holds_no_descriptor() {
                 open.len() > before.len(),
                 "{name}: premise: an open store holds descriptors"
             );
+            // Under a cipher the store's files are memory files, a live
+            // run's among them, which a writer's mapping holds as well as
+            // its name (`vault::Mapped`).
+            assert!(
+                !name.starts_with("cipher") || open.iter().any(|p| p.starts_with("/memfd:supdb")),
+                "{name}: premise: a store under a cipher holds memory files: {open:?}"
+            );
             db.crash();
             let after = held();
             if round > 0 {
@@ -100,12 +107,6 @@ fn a_crashed_store_holds_no_descriptor() {
                         left.swap_remove(i);
                     }
                 }
-                // Under a cipher, the memory file of an ordered run a live
-                // table still maps is held by that mapping
-                // (`vault::Mapped`), for the cache to hear of its drop:
-                // the one descriptor a crashed store keeps.
-                let under_cipher = name.starts_with("cipher");
-                left.retain(|p| !(under_cipher && p.starts_with("/memfd:supdb")));
                 assert!(
                     left.is_empty(),
                     "{name}: a crashed store left {} descriptors open: {left:?}",

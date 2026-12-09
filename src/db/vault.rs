@@ -236,7 +236,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use super::onefile::{self, ExtFile, One};
+use super::onefile::{self, Descriptor, ExtFile, One};
 use super::pager::secret::Secret;
 pub use super::pager::PagerCounts;
 use super::pager::{self, Back, Paged, Pager, PlainBuf, SecretAead};
@@ -1253,7 +1253,10 @@ fn disk_parse(name: &str) -> Option<(Token, Kind)> {
 /// memory file: its plaintext is the cache's, to hold and to give back.
 #[derive(Clone, Default)]
 struct Entry {
-    mem: Option<Arc<OsFile>>,
+    /// Held as one description by every party holding it -- a name, a
+    /// writer's mapping (`Mapped`), a job writing its envelope -- so that
+    /// a crash closes it for all of them (`crash`).
+    mem: Option<Arc<Descriptor>>,
     page: Option<Arc<Paged>>,
     disk: Option<Disk>,
 }
@@ -1351,7 +1354,7 @@ pub(crate) struct Vault {
 struct MappedFile {
     /// The memory file, kept open: its identity for as long as it is
     /// mapped.
-    mem: Arc<OsFile>,
+    mem: Arc<Descriptor>,
     /// The mappings over it.
     maps: usize,
     /// The view of it that waits for its envelope behind it, and the
@@ -1366,7 +1369,7 @@ struct MappedFile {
 /// once the file has its envelope and give back by the megabyte, out of
 /// the memory this mapping reads; dropped with the mapping, this is what
 /// says the mapping has gone.
-pub(crate) struct Mapped(Option<(Arc<Vault>, Arc<OsFile>)>);
+pub(crate) struct Mapped(Option<(Arc<Vault>, Arc<Descriptor>)>);
 
 impl Mapped {
     /// A mapping of the file this holds, under a cipher, asked to be left
@@ -1415,14 +1418,14 @@ impl Drop for Mapped {
 /// cache gives way ahead of them.
 #[derive(Default)]
 struct Coming {
-    files: Mutex<Vec<(std::sync::Weak<OsFile>, u64)>>,
+    files: Mutex<Vec<(std::sync::Weak<Descriptor>, u64)>>,
     /// Every byte announced, ever: what the cache gives way to at once,
     /// between two readings of its room (`Room::claimed`).
     said: AtomicU64,
 }
 
 impl Coming {
-    fn expect(&self, mem: &Arc<OsFile>, bytes: u64) {
+    fn expect(&self, mem: &Arc<Descriptor>, bytes: u64) {
         lock(&self.files).push((Arc::downgrade(mem), bytes));
         self.said.fetch_add(bytes, Ordering::Relaxed);
     }
@@ -1570,7 +1573,7 @@ fn trace_room(slack: i64) {
             c.waited_us / 1000
         ));
         // Each memory file once, by the name it was first met under.
-        let mut seen: Vec<(*const OsFile, &str, u64, bool)> = Vec::new();
+        let mut seen: Vec<(*const Descriptor, &str, u64, bool)> = Vec::new();
         let files = lock(&v.files);
         for (name, e) in files.iter() {
             let Some(mem) = &e.mem else { continue };
@@ -1758,10 +1761,19 @@ pub(crate) fn crash(dir: &Path) {
         if let Some(one) = v.one() {
             one.kill();
         }
-        // And the memory files it held for files with no envelope yet,
-        // which a dead process's are not: what they held is lost with it.
-        for e in lock(&v.files).values_mut() {
-            e.mem = None;
+        // And the memory files it held for files with no envelope yet, and
+        // those a writer's mapping still holds, closed as a dead process's
+        // are: what they held is lost with it, and a mapping made of one
+        // reads on. Each is closed through its one description, so every
+        // party holding it finds it closed; and outside the table's lock,
+        // which a job reading through one may wait for.
+        let mut mems: Vec<Arc<Descriptor>> = lock(&v.files)
+            .values()
+            .filter_map(|e| e.mem.clone())
+            .collect();
+        mems.extend(lock(&v.mapped).iter().map(|m| m.mem.clone()));
+        for m in mems {
+            m.close();
         }
     }
 }
@@ -2487,7 +2499,7 @@ impl Vault {
         lock(&self.files).insert(
             name.to_string(),
             Entry {
-                mem: Some(Arc::new(mem)),
+                mem: Some(Arc::new(Descriptor::new(mem))),
                 page: None,
                 disk: None,
             },
@@ -2554,7 +2566,8 @@ impl Vault {
         let page = match (&e.mem, &e.disk) {
             (Some(mem), disk) => {
                 let len = mem.metadata()?.len();
-                let p = Paged::adopt(&self.pager, mem, len, &label(name, disk.as_ref()))?;
+                let p =
+                    mem.with(|f| Paged::adopt(&self.pager, f, len, &label(name, disk.as_ref())))?;
                 if let Some(d) = disk {
                     p.back(self.back_of(d)?)?;
                 }
@@ -2683,7 +2696,7 @@ impl Vault {
     /// (`open_mapped`), and the memory file the mapping is counted
     /// against. One that has its envelope is refused, as `reopen_written`
     /// refuses it: it is read through the cache's view.
-    fn map_written(&self, name: &str) -> Result<(OsFile, Arc<OsFile>)> {
+    fn map_written(&self, name: &str) -> Result<(OsFile, Arc<Descriptor>)> {
         let files = lock(&self.files);
         let mem = files
             .get(name)
@@ -2697,7 +2710,7 @@ impl Vault {
                      its mapping",
                 )
             })?;
-        let file = reopen(&mem, false, false)?;
+        let file = mem.with(|f| reopen(f, false, false))?;
         let mut mapped = lock(&self.mapped);
         match mapped.iter_mut().find(|m| Arc::ptr_eq(&m.mem, &mem)) {
             Some(m) => m.maps += 1,
@@ -2714,7 +2727,7 @@ impl Vault {
     /// view that waited for its envelope gets it, and the file is the
     /// cache's to give back. A view that cannot be given its envelope
     /// stays whole in memory, which is what it was.
-    fn unmapped(&self, mem: &Arc<OsFile>) {
+    fn unmapped(&self, mem: &Arc<Descriptor>) {
         let _files = lock(&self.files);
         let mut mapped = lock(&self.mapped);
         let Some(i) = mapped.iter().position(|m| Arc::ptr_eq(&m.mem, mem)) else {
@@ -2751,7 +2764,7 @@ impl Vault {
                 .clone()
                 .ok_or_else(|| Error::from(ErrorKind::NotFound))?
         };
-        reopen(&mem, true, append)
+        mem.with(|f| reopen(f, true, append))
     }
 
     /// A kept file opened to be read as a file: one still in its writer's
@@ -2770,7 +2783,7 @@ impl Vault {
                      its mapping",
                 )
             })?;
-        reopen(&mem, false, false)
+        mem.with(|f| reopen(f, false, false))
     }
 
     /// The kept names, and the names in the directory the engine seals
@@ -2881,7 +2894,7 @@ impl Vault {
     /// its cache therefore reads what it wrote without decrypting it, and
     /// one that does not leaves a merge's output to be read from its
     /// envelope, by the chunk, when something wants it.
-    fn keeps(&self, mem: &Arc<OsFile>) -> bool {
+    fn keeps(&self, mem: &Arc<Descriptor>) -> bool {
         let viewed = lock(&self.files)
             .values()
             .any(|e| e.page.is_some() && e.mem.as_ref().is_some_and(|m| Arc::ptr_eq(m, mem)));
@@ -2909,7 +2922,7 @@ impl Vault {
         &self,
         files: &mut HashMap<String, Entry>,
         name: &str,
-        mem: &Arc<OsFile>,
+        mem: &Arc<Descriptor>,
         disk: &Disk,
         keep: bool,
     ) -> Result<()> {
@@ -2939,7 +2952,8 @@ impl Vault {
             }
             None if keep => {
                 let len = mem.metadata()?.len();
-                let p = Paged::adopt(&self.pager, mem, len, &label(name, Some(disk)))?;
+                let p =
+                    mem.with(|f| Paged::adopt(&self.pager, f, len, &label(name, Some(disk))))?;
                 give(&p)?;
                 Counts::add(&self.counts.adopted, 1);
                 Some(p)
@@ -3051,7 +3065,7 @@ impl Vault {
                     // A write that fails here leaves the index's envelope
                     // under a token no segment has: no manifest lists it,
                     // and it is free room to the open after.
-                    self.write_envelope(&mem, &disk, &key, true)?;
+                    mem.with(|f| self.write_envelope(f, &disk, &key, true))?;
                     made = true;
                     if named {
                         Counts::add(&self.counts.late, 1);
@@ -3129,7 +3143,7 @@ impl Vault {
         ord: &str,
         disk: &Disk,
         key: &Key,
-    ) -> Result<Option<(Arc<OsFile>, Disk, bool)>> {
+    ) -> Result<Option<(Arc<Descriptor>, Disk, bool)>> {
         let e = lock(&self.files).get(ord).cloned();
         let Some(Entry {
             mem: Some(mem),
@@ -3144,14 +3158,20 @@ impl Vault {
             ..disk.clone()
         };
         let keep = self.keeps(&mem);
-        self.write_envelope(&mem, &odisk, key, false)?;
+        mem.with(|f| self.write_envelope(f, &odisk, key, false))?;
         Ok(Some((mem, odisk, keep)))
     }
 
     /// `ord`, whose envelope `ord_envelope` wrote, named by it and handed
     /// to the cache (`settled`), where the store still holds the memory
     /// file under that name.
-    fn ord_settled(&self, ord: &str, mem: &Arc<OsFile>, odisk: &Disk, keep: bool) -> Result<()> {
+    fn ord_settled(
+        &self,
+        ord: &str,
+        mem: &Arc<Descriptor>,
+        odisk: &Disk,
+        keep: bool,
+    ) -> Result<()> {
         let mut files = lock(&self.files);
         let mut held = false;
         if let Some(e) = files.get_mut(ord) {
@@ -3227,7 +3247,7 @@ impl Vault {
         let keep = cold.is_none() && self.keeps(&mem);
         let name = zdisk.name();
         let tmp = format!("{name}{ENVELOPE_TMP}");
-        self.write_envelope_at(&mem, &tmp, &zdisk, &key, sync)?;
+        mem.with(|f| self.write_envelope_at(f, &tmp, &zdisk, &key, sync))?;
         let mut dropped = Dropped::default();
         if let Some(skip) = cold {
             if let Ok(f) = self.env_open(&tmp) {
@@ -6815,6 +6835,67 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(&real);
     }
 
+    /// A crash closes the memory files a store under a cipher holds, a
+    /// run's that a writer's mapping holds as well as its name among them,
+    /// as a dead process's descriptors are closed: no descriptor of the
+    /// process stands over the file after it. The mapping made of it
+    /// before reads on, since a mapping keeps its file and not the
+    /// descriptor it was made through, and what is asked of the file
+    /// through its description after answers an error.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_crash_closes_a_mapped_runs_memory_file_and_its_mapping_reads_on() {
+        use std::os::unix::fs::MetadataExt;
+        let real = dir("crashmapped");
+        let held = Vault::create(&real, &cipher(5)).unwrap();
+        let d = held.dir();
+        let bytes: Vec<u8> = (0..20_000u32).map(|i| (i * 7 + 3) as u8).collect();
+        let f = create(d.join("run-1.tmp")).unwrap();
+        f.write_all_at(&bytes, 0).unwrap();
+        let (file, mapped) = open_mapped(d.join("run-1.tmp")).unwrap();
+        // SAFETY: nothing writes the file while this reads it.
+        let map = unsafe {
+            memmap2::MmapOptions::new()
+                .len(bytes.len())
+                .map(file.as_os().unwrap())
+                .unwrap()
+        };
+        // The writer's handle and the descriptor the mapping was made
+        // through, gone as a run's are once it is mapped: the memory file
+        // is held by its name and the mapping's hold alone.
+        drop((f, file));
+        let mem = mapped
+            .0
+            .as_ref()
+            .expect("a store under a cipher maps a memory file")
+            .1
+            .clone();
+        let ino = mem.metadata().unwrap().ino();
+        let over = || -> Vec<String> {
+            std::fs::read_dir("/proc/self/fd")
+                .unwrap()
+                .flatten()
+                .filter(|e| std::fs::metadata(e.path()).is_ok_and(|m| m.ino() == ino))
+                .filter_map(|e| std::fs::read_link(e.path()).ok())
+                .map(|p| p.to_string_lossy().into_owned())
+                .filter(|p| p.starts_with("/memfd:"))
+                .collect()
+        };
+        assert_eq!(over().len(), 1, "the premise: one descriptor over the file");
+        crash(&d);
+        assert!(
+            over().is_empty(),
+            "the crash left {:?} over the file",
+            over()
+        );
+        assert_eq!(&map[..], &bytes[..], "the mapping reads on");
+        let e = mem.metadata().unwrap_err();
+        assert!(e.to_string().contains("its descriptor is closed"), "{e}");
+        drop((map, mapped, mem));
+        drop(held);
+        let _ = std::fs::remove_dir_all(&real);
+    }
+
     /// A form file's envelope is written beside its segment's where the
     /// segment stands under another name by then: a promotion links an
     /// ordered run's last partition under the name with its upper fence
@@ -6953,7 +7034,7 @@ pub(crate) mod tests {
     fn a_room_carries_what_its_store_announces() {
         use super::super::pager::Room;
         let coming = Arc::new(Coming::default());
-        let mem = Arc::new(memfile().unwrap());
+        let mem = Arc::new(Descriptor::new(memfile().unwrap()));
         let fixed: Arc<RoomFn> = Arc::new(|_| Some(1 << 30));
         let room = PlatformRoom(Some(fixed), coming.clone());
         assert_eq!(room.claimed(), 0);
