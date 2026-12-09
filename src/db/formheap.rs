@@ -115,9 +115,27 @@ struct Meta {
     free_head: [u16; GRANULES],
     /// The free granules possibly resident, a bit each.
     dirty: [u64; GRANULES / 64],
+    /// At the first granule of a free run of at most `BINNED` granules,
+    /// the next and the previous run of its bin (`Runs::bins`), by id
+    /// (`Runs::id`), `NIL` at a list's end.
+    next: [u32; GRANULES],
+    prev: [u32; GRANULES],
+    /// The chunk's place among the heap's (`Runs::slots`), a run id's
+    /// high bits.
+    slot: u32,
     /// The chunk's free granules.
     free_granules: u32,
 }
+
+/// The longest free run kept in an exact-length bin; a longer one is kept
+/// in an ordered set (`Runs::dirty`, `Runs::clean`).
+const BINNED: usize = 64;
+
+/// No run: a bin's end.
+const NIL: u32 = u32::MAX;
+
+/// The bits of a run id that name its first granule.
+const ID_GRANULE_BITS: u32 = GRANULES.trailing_zeros();
 
 /// The granules the bookkeeping takes at each chunk's start.
 const META: usize = std::mem::size_of::<Meta>().div_ceil(GRANULE);
@@ -128,10 +146,30 @@ const META: usize = std::mem::size_of::<Meta>().div_ceil(GRANULE);
 type Run = (u32, usize, u32);
 
 /// The free runs of every chunk and their counts.
+///
+/// A free run of at most `BINNED` granules is in the bin of its length,
+/// one list of the runs holding a dirty granule and one of the clean ones,
+/// linked through the chunks' bookkeeping (`Meta::next`, `Meta::prev`),
+/// the run freed last at a list's head; a take of `n` granules finds the
+/// shortest non-empty bin at or past `n` by a word's bits, and a free or a
+/// join links and unlinks a run in a few stores. A longer run is in an
+/// ordered set of its own kind, best fit first. A take of `n` tries the
+/// dirty bins, then the dirty set, then the clean bins and the clean set:
+/// the shortest free run holding a dirty granule before any clean one,
+/// and of the runs of one length in a bin, the one freed last.
 pub(crate) struct Runs {
-    /// Free runs holding a dirty granule, and the others.
+    /// Free runs longer than `BINNED` holding a dirty granule, and the
+    /// others.
     dirty: BTreeSet<Run>,
     clean: BTreeSet<Run>,
+    /// The bins' heads, dirty (`[0]`) and clean (`[1]`), by length (the
+    /// index one less), and the non-empty bins of each, a bit a length.
+    bins: [[u32; BINNED]; 2],
+    binned: [u64; 2],
+    /// Each chunk's start by its slot (`Meta::slot`), zero for a slot no
+    /// chunk holds, and the slots free.
+    slots: Vec<usize>,
+    free_slots: Vec<u32>,
     /// The chunks mapped, by their start.
     chunks: Vec<usize>,
     /// Dirty granules, and granules handed out (slabs' and buffers').
@@ -221,36 +259,132 @@ impl Runs {
         Runs {
             dirty: BTreeSet::new(),
             clean: BTreeSet::new(),
+            bins: [[NIL; BINNED]; 2],
+            binned: [0; 2],
+            slots: Vec::new(),
+            free_slots: Vec::new(),
             chunks: Vec::new(),
             dirty_granules: 0,
             used_granules: 0,
         }
     }
 
-    /// The free run `(len, base, start)` recorded: its tags written and
-    /// the set its dirty pages put it in.
+    /// The id of the run whose first granule is `start` of the chunk at
+    /// `base`.
+    #[inline]
+    fn id(base: usize, start: usize) -> u32 {
+        // SAFETY: a chunk this heap mapped.
+        let slot = unsafe { meta(base) }.slot;
+        slot << ID_GRANULE_BITS | start as u32
+    }
+
+    /// The chunk and first granule of the run with id `id`.
+    #[inline]
+    fn at(&self, id: u32) -> (usize, usize) {
+        (
+            self.slots[(id >> ID_GRANULE_BITS) as usize],
+            (id & ((1 << ID_GRANULE_BITS) - 1)) as usize,
+        )
+    }
+
+    /// The free run `(len, base, start)` put at the head of its bin, of
+    /// the dirty runs' (`kind` 0) or the clean ones' (1).
+    fn link(&mut self, kind: usize, base: usize, start: usize, len: usize) {
+        debug_assert!(len <= BINNED);
+        let id = Runs::id(base, start);
+        let head = self.bins[kind][len - 1];
+        // SAFETY: a chunk this heap mapped.
+        let m = unsafe { meta(base) };
+        m.next[start] = head;
+        m.prev[start] = NIL;
+        if head != NIL {
+            let (hb, hs) = self.at(head);
+            // SAFETY: the head's chunk, mapped.
+            unsafe { meta(hb) }.prev[hs] = id;
+        }
+        self.bins[kind][len - 1] = id;
+        self.binned[kind] |= 1 << (len - 1);
+    }
+
+    /// The free run `(len, base, start)` taken out of its bin.
+    fn unlink(&mut self, kind: usize, base: usize, start: usize, len: usize) {
+        debug_assert!(len <= BINNED);
+        // SAFETY: a chunk this heap mapped.
+        let m = unsafe { meta(base) };
+        let (next, prev) = (m.next[start], m.prev[start]);
+        m.next[start] = NIL;
+        m.prev[start] = NIL;
+        if prev == NIL {
+            debug_assert_eq!(
+                self.bins[kind][len - 1],
+                Runs::id(base, start),
+                "a run with no previous one heads its bin"
+            );
+            self.bins[kind][len - 1] = next;
+            if next == NIL {
+                self.binned[kind] &= !(1 << (len - 1));
+            }
+        } else {
+            let (pb, ps) = self.at(prev);
+            // SAFETY: the previous run's chunk, mapped.
+            unsafe { meta(pb) }.next[ps] = next;
+        }
+        if next != NIL {
+            let (nb, ns) = self.at(next);
+            // SAFETY: the next run's chunk, mapped.
+            unsafe { meta(nb) }.prev[ns] = prev;
+        }
+    }
+
+    /// The free run `(len, base, start)` recorded: its tags written and,
+    /// by whether it holds a dirty granule, its bin's list or its set.
     fn put(&mut self, base: usize, start: usize, len: usize) {
         // SAFETY: a chunk this heap mapped.
         let m = unsafe { meta(base) };
         m.free_len[start] = len as u16;
         m.free_head[start + len - 1] = start as u16 + 1;
-        let any_dirty = count_range(&m.dirty, start, start + len) > 0;
-        let run = (len as u32, base, start as u32);
-        if any_dirty {
-            self.dirty.insert(run);
+        let kind = usize::from(count_range(&m.dirty, start, start + len) == 0);
+        self.file(kind, base, start, len);
+    }
+
+    /// The free run, its tags written, into its list or set of `kind`.
+    fn file(&mut self, kind: usize, base: usize, start: usize, len: usize) {
+        if len <= BINNED {
+            self.link(kind, base, start, len);
         } else {
-            self.clean.insert(run);
+            let run = (len as u32, base, start as u32);
+            if kind == 0 {
+                self.dirty.insert(run);
+            } else {
+                self.clean.insert(run);
+            }
         }
     }
 
-    /// The free run `(len, base, start)` taken out of its set and its tags.
-    fn unput(&mut self, base: usize, start: usize, len: usize) {
-        let run = (len as u32, base, start as u32);
-        if !self.dirty.remove(&run) {
-            let was = self.clean.remove(&run);
-            debug_assert!(was, "a free run is in one of the sets");
+    /// The free run out of its list or set of `kind`, its tags kept.
+    fn unfile(&mut self, kind: usize, base: usize, start: usize, len: usize) {
+        if len <= BINNED {
+            self.unlink(kind, base, start, len);
+        } else {
+            let run = (len as u32, base, start as u32);
+            let was = if kind == 0 {
+                self.dirty.remove(&run)
+            } else {
+                self.clean.remove(&run)
+            };
+            debug_assert!(was, "a free run is in the set its dirt names");
         }
+    }
+
+    /// The free run `(len, base, start)` taken out of its list or set and
+    /// its tags. Its granules' dirt is as it was at its `put`: nothing
+    /// changes a free run's but the purge, which refiles what it cleans.
+    fn unput(&mut self, base: usize, start: usize, len: usize) {
         // SAFETY: a chunk this heap mapped.
+        let m = unsafe { meta(base) };
+        let kind = usize::from(count_range(&m.dirty, start, start + len) == 0);
+        self.unfile(kind, base, start, len);
+        // SAFETY: as above.
         let m = unsafe { meta(base) };
         m.free_len[start] = 0;
         m.free_head[start + len - 1] = 0;
@@ -263,10 +397,45 @@ impl Runs {
     fn map_chunk(&mut self) {
         let base = blocks::map_aligned(CHUNK, CHUNK) as usize;
         CHUNKS_MAPPED.fetch_add(1, Ordering::Relaxed);
+        let slot = match self.free_slots.pop() {
+            Some(s) => {
+                self.slots[s as usize] = base;
+                s
+            }
+            None => {
+                self.slots.push(base);
+                (self.slots.len() - 1) as u32
+            }
+        };
+        assert!(
+            (slot as u64) < 1u64 << (32 - ID_GRANULE_BITS),
+            "form heap: more chunks than a run's id names"
+        );
         // SAFETY: the chunk just mapped, zero, nobody's yet.
-        unsafe { meta(base) }.free_granules = (GRANULES - META) as u32;
+        let m = unsafe { meta(base) };
+        m.free_granules = (GRANULES - META) as u32;
+        m.slot = slot;
         self.chunks.push(base);
         self.put(base, META, GRANULES - META);
+    }
+
+    /// The free run of `kind` a take of `n` granules takes: the head of the
+    /// shortest non-empty bin at or past `n`, else the best fit of the
+    /// set. Its chunk, first granule and length.
+    #[inline]
+    fn fit(&self, kind: usize, n: usize) -> Option<(usize, usize, usize)> {
+        if n <= BINNED {
+            let open = self.binned[kind] >> (n - 1);
+            if open != 0 {
+                let len = n + open.trailing_zeros() as usize;
+                let (base, start) = self.at(self.bins[kind][len - 1]);
+                return Some((base, start, len));
+            }
+        }
+        let set = if kind == 0 { &self.dirty } else { &self.clean };
+        set.range((n as u32, 0, 0)..)
+            .next()
+            .map(|&(len, base, start)| (base, start as usize, len as usize))
     }
 
     /// A run of `n` granules, `0 < n <= GRANULES - META`: of the free runs
@@ -275,18 +444,13 @@ impl Runs {
     /// it is cut from stays free. Its address.
     pub(crate) fn take(&mut self, n: usize) -> usize {
         debug_assert!(n > 0 && n <= GRANULES - META);
-        let at = (n as u32, 0, 0);
-        let (len, base, start) = match self.dirty.range(at..).next() {
-            Some(&r) => r,
-            None => match self.clean.range(at..).next() {
-                Some(&r) => r,
-                None => {
-                    self.map_chunk();
-                    return self.take(n);
-                }
-            },
+        let (base, start, len) = match self.fit(0, n).or_else(|| self.fit(1, n)) {
+            Some(r) => r,
+            None => {
+                self.map_chunk();
+                return self.take(n);
+            }
         };
-        let (len, start) = (len as usize, start as usize);
         self.unput(base, start, len);
         if len > n {
             self.put(base, start + n, len - n);
@@ -379,7 +543,19 @@ impl Runs {
         let page = blocks::page_size();
         let per = page / GRANULE;
         let mut given = 0;
-        let dirty: Vec<Run> = std::mem::take(&mut self.dirty).into_iter().collect();
+        // The dirty runs in the order the purge takes them: the bins by
+        // length, each from its head, then the set, best fit first.
+        let mut dirty: Vec<Run> = Vec::new();
+        for len in 1..=BINNED {
+            let mut id = self.bins[0][len - 1];
+            while id != NIL {
+                let (base, start) = self.at(id);
+                dirty.push((len as u32, base, start as u32));
+                // SAFETY: a chunk this heap mapped.
+                id = unsafe { meta(base) }.next[start];
+            }
+        }
+        dirty.extend(self.dirty.iter().copied());
         for (len, base, start) in dirty {
             let (len, start) = (len as usize, start as usize);
             // The pages wholly inside the run.
@@ -403,12 +579,11 @@ impl Runs {
                     q += 1;
                 }
             }
-            let still = count_range(&m.dirty, start, start + len) > 0;
-            let run = (len as u32, base, start as u32);
-            if still {
-                self.dirty.insert(run);
-            } else {
-                self.clean.insert(run);
+            // A run the purge cleaned whole moves to the clean runs, at its
+            // bin's head; one that keeps a dirty granule stays where it is.
+            if count_range(&m.dirty, start, start + len) == 0 {
+                self.unfile(0, base, start, len);
+                self.file(1, base, start, len);
             }
         }
         self.dirty_granules -= given;
@@ -424,6 +599,9 @@ impl Runs {
                 given += left;
                 self.unput(base, META, GRANULES - META);
                 self.chunks.swap_remove(i);
+                let slot = m.slot;
+                self.slots[slot as usize] = 0;
+                self.free_slots.push(slot);
                 CHUNKS_UNMAPPED.fetch_add(1, Ordering::Relaxed);
                 // SAFETY: mapped by `map_aligned` with these, and no
                 // granule of it handed out.
@@ -1282,9 +1460,53 @@ mod tests {
         /// included, and whether dirty.
         used: std::collections::BTreeMap<usize, Vec<bool>>,
         dirty: std::collections::BTreeMap<usize, Vec<bool>>,
+        /// When each free run, by its chunk and first granule, was last
+        /// filed: made by a take's or a growth's cut, a free's join, a
+        /// chunk's map, or a purge that cleaned it whole.
+        filed: std::collections::BTreeMap<(usize, usize), u64>,
+        clock: u64,
     }
 
     impl Model {
+        /// The maximal free run holding granule `k` of the chunk at `base`
+        /// stamped as filed now.
+        fn stamp(&mut self, base: usize, k: usize) {
+            let used = &self.used[&base];
+            debug_assert!(!used[k]);
+            let mut s = k;
+            while s > META && !used[s - 1] {
+                s -= 1;
+            }
+            self.clock += 1;
+            self.filed.insert((base, s), self.clock);
+        }
+
+        /// When the free run at `(base, start)` was filed.
+        fn when(&self, base: usize, start: usize) -> u64 {
+            self.filed[&(base, start)]
+        }
+
+        /// The dirty runs in the order a purge takes them: the binned by
+        /// length, each length's last filed first, then the longer ones
+        /// best fit first.
+        fn purge_order(&self) -> Vec<Run> {
+            let mut binned: Vec<(Run, u64)> = Vec::new();
+            let mut set: Vec<Run> = Vec::new();
+            for (r, d) in self.runs() {
+                if !d {
+                    continue;
+                }
+                if r.0 as usize <= BINNED {
+                    binned.push((r, self.when(r.1, r.2 as usize)));
+                } else {
+                    set.push(r);
+                }
+            }
+            binned.sort_by(|a, b| a.0 .0.cmp(&b.0 .0).then(b.1.cmp(&a.1)));
+            set.sort();
+            binned.into_iter().map(|x| x.0).chain(set).collect()
+        }
+
         /// The free runs, maximal, as `(len, base, start)`, with whether
         /// each holds a dirty granule.
         fn runs(&self) -> Vec<(Run, bool)> {
@@ -1308,16 +1530,27 @@ mod tests {
             out
         }
 
-        /// The run `take(n)` must answer: the best fit among the runs
-        /// holding a dirty granule, else among the clean ones; none where a
+        /// The run `take(n)` must answer: among the runs holding a dirty
+        /// granule, else among the clean ones, the shortest at least `n`
+        /// long; of several that long, the one filed last where the length
+        /// is binned, the lowest address where it is not. None where a
         /// chunk is to be mapped.
         fn choice(&self, n: usize) -> Option<Run> {
             let runs = self.runs();
             let fit = |want: bool| {
-                runs.iter()
+                let fits: Vec<Run> = runs
+                    .iter()
                     .filter(|(r, d)| *d == want && r.0 as usize >= n)
                     .map(|(r, _)| *r)
-                    .min()
+                    .collect();
+                let len = fits.iter().map(|r| r.0).min()?;
+                if len as usize <= BINNED {
+                    fits.into_iter()
+                        .filter(|r| r.0 == len)
+                        .max_by_key(|r| self.when(r.1, r.2 as usize))
+                } else {
+                    fits.into_iter().min()
+                }
             };
             fit(true).or_else(|| fit(false))
         }
@@ -1341,20 +1574,58 @@ mod tests {
                 meta.free_granules as usize, free,
                 "chunk {base:x}: free granules"
             );
-            for k in META..used.len() {
-                assert_eq!(
-                    bit(&meta.dirty, k),
-                    d[k],
-                    "chunk {base:x} granule {k}: dirty"
-                );
-                dirty_granules += usize::from(d[k]);
+            for (k, &dk) in d.iter().enumerate().skip(META) {
+                assert_eq!(bit(&meta.dirty, k), dk, "chunk {base:x} granule {k}: dirty");
+                dirty_granules += usize::from(dk);
             }
         }
         assert_eq!(r.dirty_granules, dirty_granules, "the dirty count");
         let want_dirty: BTreeSet<Run> = runs.iter().filter(|x| x.1).map(|x| x.0).collect();
         let want_clean: BTreeSet<Run> = runs.iter().filter(|x| !x.1).map(|x| x.0).collect();
-        assert_eq!(r.dirty, want_dirty, "the free runs holding a dirty granule");
-        assert_eq!(r.clean, want_clean, "the clean free runs");
+        for (kind, want, set) in [(0, &want_dirty, &r.dirty), (1, &want_clean, &r.clean)] {
+            assert!(
+                set.iter().all(|x| x.0 as usize > BINNED),
+                "kind {kind}: only runs past the bins in the set"
+            );
+            let mut got: BTreeSet<Run> = set.clone();
+            for len in 1..=BINNED {
+                let open = r.binned[kind] & (1 << (len - 1)) != 0;
+                assert_eq!(
+                    open,
+                    r.bins[kind][len - 1] != NIL,
+                    "kind {kind} length {len}: the bin's bit is its being non-empty"
+                );
+                // The bin from its head: each run in it once, of its
+                // length, linked both ways, the last filed first.
+                let (mut id, mut prev, mut last) = (r.bins[kind][len - 1], NIL, u64::MAX);
+                while id != NIL {
+                    let (base, start) = r.at(id);
+                    // SAFETY: a chunk `r` mapped.
+                    let meta = unsafe { super::meta(base) };
+                    assert_eq!(
+                        meta.prev[start], prev,
+                        "kind {kind} length {len}: linked back"
+                    );
+                    assert_eq!(
+                        meta.free_len[start] as usize, len,
+                        "a run in its length's bin"
+                    );
+                    let when = m.when(base, start);
+                    assert!(
+                        when < last,
+                        "kind {kind} length {len}: the last filed first"
+                    );
+                    last = when;
+                    assert!(
+                        got.insert((len as u32, base, start as u32)),
+                        "a run in a bin once"
+                    );
+                    prev = id;
+                    id = meta.next[start];
+                }
+            }
+            assert_eq!(&got, want, "kind {kind}: the free runs of that kind");
+        }
         for ((len, base, start), _) in runs {
             // SAFETY: as above.
             let meta = unsafe { super::meta(base) };
@@ -1368,17 +1639,23 @@ mod tests {
                 start + 1,
                 "a run's head at its end"
             );
-            for k in start + 1..start + len {
-                assert_eq!(meta.free_len[k], 0, "no length inside a run");
-            }
-            for k in start..start + len - 1 {
-                assert_eq!(meta.free_head[k], 0, "no head inside a run");
-            }
+            assert!(
+                meta.free_len[start + 1..start + len]
+                    .iter()
+                    .all(|&l| l == 0),
+                "no length inside a run"
+            );
+            assert!(
+                meta.free_head[start..start + len - 1]
+                    .iter()
+                    .all(|&h| h == 0),
+                "no head inside a run"
+            );
         }
     }
 
     /// A run allocator driven at random against its model: takes of one to
-    /// forty granules, gives of runs handed out, runs grown and shrunk in
+    /// forty granules, and now and then of up to a hundred and twenty, gives of runs handed out, runs grown and shrunk in
     /// place, each run filled with its own byte and read back whole at its
     /// give, and purges now and then, after which the only dirty granules
     /// are those of pages a free run shares with a granule handed out, and
@@ -1390,13 +1667,25 @@ mod tests {
         let per = page / GRANULE;
         let mut r = Runs::new();
         let mut m = Model::default();
+        let (mut from_bin, mut from_set) = (0, 0);
         let mut live: Vec<(usize, usize, u8)> = Vec::new();
         let mut s = 0x9e37_79b9_7f4a_7c15u64;
         for step in 0..3000u32 {
             match next(&mut s) % 10 {
                 0..=4 => {
-                    let n = (next(&mut s) % 40 + 1) as usize;
+                    // Mostly binned lengths, now and then one past the
+                    // bins, whose fit is the ordered set's.
+                    let n = if next(&mut s).is_multiple_of(8) {
+                        (next(&mut s) % 120 + 1) as usize
+                    } else {
+                        (next(&mut s) % 40 + 1) as usize
+                    };
                     let want = m.choice(n);
+                    match want {
+                        Some(w) if w.0 as usize > BINNED => from_set += 1,
+                        Some(_) => from_bin += 1,
+                        None => {}
+                    }
                     let chunks = r.chunks.len();
                     let p = r.take(n);
                     let base = p & !(CHUNK - 1);
@@ -1426,6 +1715,9 @@ mod tests {
                         used[k] = true;
                         m.dirty.get_mut(&base).unwrap()[k] = false;
                     }
+                    if start + n < GRANULES && !m.used[&base][start + n] {
+                        m.stamp(base, start + n);
+                    }
                     let fill = step as u8;
                     // SAFETY: the run just taken, this test's.
                     unsafe { std::ptr::write_bytes(p as *mut u8, fill, n * GRANULE) };
@@ -1444,6 +1736,7 @@ mod tests {
                             m.used.get_mut(&base).unwrap()[k] = false;
                             m.dirty.get_mut(&base).unwrap()[k] = true;
                         }
+                        m.stamp(base, start + to);
                         live[i] = (p, to, fill);
                     } else if to > n {
                         let used = &m.used[&base];
@@ -1454,6 +1747,9 @@ mod tests {
                             for k in start + n..start + to {
                                 m.used.get_mut(&base).unwrap()[k] = true;
                                 m.dirty.get_mut(&base).unwrap()[k] = false;
+                            }
+                            if start + to < GRANULES && !m.used[&base][start + to] {
+                                m.stamp(base, start + to);
                             }
                             // SAFETY: the pages just added to this test's run.
                             unsafe {
@@ -1483,9 +1779,11 @@ mod tests {
                         m.used.get_mut(&base).unwrap()[k] = false;
                         m.dirty.get_mut(&base).unwrap()[k] = true;
                     }
+                    m.stamp(base, start);
                 }
                 _ => {
                     let before = r.chunks.clone();
+                    let order = m.purge_order();
                     // A dirty granule stays dirty where its page holds a
                     // granule handed out or the bookkeeping; the others
                     // are given.
@@ -1517,6 +1815,17 @@ mod tests {
                         m.dirty.remove(b);
                     }
                     assert_eq!(given, want_given, "step {step}: the granules given");
+                    // The runs the purge cleaned whole, refiled clean in
+                    // the order it took them.
+                    for (len, base, start) in order {
+                        let (len, start) = (len as usize, start as usize);
+                        if m.dirty
+                            .get(&base)
+                            .is_some_and(|d| !d[start..start + len].iter().any(|x| *x))
+                        {
+                            m.stamp(base, start);
+                        }
+                    }
                     #[cfg(target_os = "linux")]
                     for ((len, base, start), _) in m.runs() {
                         let (len, start) = (len as usize, start as usize);
@@ -1543,6 +1852,11 @@ mod tests {
         assert!(
             r.chunks.is_empty(),
             "every chunk unmapped with nothing handed out"
+        );
+        println!("takes from a bin {from_bin}, from a set {from_set}");
+        assert!(
+            from_bin > 0 && from_set > 0,
+            "the premise: takes from the bins and from the sets ({from_bin}, {from_set})"
         );
     }
 
