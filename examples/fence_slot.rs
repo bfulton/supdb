@@ -33,7 +33,7 @@ fn main() {
         partition_bytes: Some(part),
         ..Options::default()
     };
-    let mut db = Db::open(&dir, opts).unwrap();
+    let mut db = Db::create(&dir, opts).unwrap();
     let head: Vec<u8> = (0..prefix).map(|i| b'a' + (i % 26) as u8).collect();
     let key = |n: u64| {
         let mut k = head.clone();

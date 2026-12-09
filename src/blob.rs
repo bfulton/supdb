@@ -1920,6 +1920,31 @@ impl<B: Bytes> Blob<B> {
         indexed!(self, |sec, idx| self.z_facts_in(sec, idx), None)
     }
 
+    /// The CRC-32C of the key section's checksum row, which a segment's
+    /// ordered index is bound to (`ordindex::SOURCE_AT`): what
+    /// `z_source_facts` says as `row_crc`, read alone. The binding asks it
+    /// at every segment's open and every merge input's, and the facts
+    /// around it (the key hash among them) are a form file's, which the
+    /// binding never reads. `None` where `z_source_facts` is.
+    #[cfg(not(target_family = "wasm"))]
+    #[doc(hidden)]
+    #[inline(never)]
+    pub fn key_row_crc(&self) -> Option<u32> {
+        indexed!(self, |sec, _idx| self.row_crc_in(sec), None)
+    }
+
+    /// `key_row_crc` over the key section however this reader holds it.
+    #[cfg(not(target_family = "wasm"))]
+    fn row_crc_in<'a, S: Sect<'a>>(&self, sec: S) -> Option<u32> {
+        // The two words that place the row, and nothing else of the header:
+        // the index the caller holds already parsed the section.
+        let words = sec.range(0, flatindex::HEADER.min(sec.size()))?;
+        let (crc_off, shift) = flatindex::checksum_words(words).ok()??;
+        let n = flatindex::checksum_row_len(crc_off, shift, self.index_offset());
+        let row = sec.range(crc_off, crc_off.checked_add(n)?)?;
+        Some(block::crc32(row))
+    }
+
     /// `z_source_facts` over the key section however this reader holds it:
     /// the header's words and the checksum row's bytes, asked for.
     #[cfg(not(target_family = "wasm"))]

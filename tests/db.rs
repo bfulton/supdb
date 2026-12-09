@@ -2223,6 +2223,63 @@ fn a_segment_whose_ordered_index_is_missing_or_damaged_rebuilds_it_at_open() {
     db.close().unwrap();
 }
 
+/// The blocks-first layout (`inline_bytes` 0) binds its segments' ordered
+/// indexes to the checksum row the writer took from the section it
+/// encoded at the finish: each index the seal wrote installs as it stands,
+/// and neither the install nor the open rebuilds one.
+#[test]
+fn a_blocks_first_segments_ordered_index_is_bound_to_the_row_it_wrote() {
+    let opts = || Options {
+        compact: false,
+        inline_bytes: 0,
+        ..common::files(common::options())
+    };
+    let d = dir("ord-blocks-first");
+    let mut db = Db::create(&d, opts()).unwrap();
+    for k in 0u32..2_000 {
+        db.append(
+            format!("key-{k:05}").as_bytes(),
+            format!("v-{k}").as_bytes(),
+        );
+    }
+    db.commit().unwrap();
+    db.flush().unwrap();
+    // A piece beside the run, sealed by the piece writer: the deletes'
+    // tombstones, kept apart with no merge.
+    for k in (0u32..2_000).step_by(7) {
+        db.delete(format!("key-{k:05}").as_bytes());
+    }
+    db.commit().unwrap();
+    db.flush().unwrap();
+    let (segs, ords) = (seg_names(&d), ord_names(&d));
+    assert!(ords.len() >= 2, "premise: a piece beside the run: {segs:?}");
+    assert!(
+        !ords.is_empty(),
+        "premise: a segment with its index: {segs:?}"
+    );
+    assert_eq!(
+        ords.len(),
+        segs.len(),
+        "one index a segment: {segs:?} {ords:?}"
+    );
+    // The seal's install opens each index against its segment's row: one
+    // its writer bound to another row is rebuilt there, and counted.
+    assert!(
+        db.ord_rebuilt_at_install() == 0,
+        "the seal's indexes bound as written"
+    );
+    db.close().unwrap();
+
+    let db = Db::open(&d, opts()).unwrap();
+    assert_eq!(read_vec(&db, b"key-00500"), vec![b"v-500".to_vec()]);
+    assert_eq!(
+        db.ord_rebuilt(),
+        0,
+        "every index bound to its segment's row"
+    );
+    db.close().unwrap();
+}
+
 // ------------------------------------- point reads through the ordered index --
 //
 // `Options::point_via_ord` changes the path of a point read of a partition
@@ -2747,7 +2804,7 @@ fn a_placed_read_takes_a_range_under_more_pieces_than_its_frame_keeps() {
         promote: false,
         ..common::options()
     };
-    let mut db = Db::open(&d, opts).unwrap();
+    let mut db = Db::create(&d, opts).unwrap();
     let key = |i: u32| format!("{i:016}").into_bytes();
     let mut model: BTreeMap<Vec<u8>, Vec<Vec<u8>>> = BTreeMap::new();
     for i in 0..2000u32 {
@@ -3268,14 +3325,16 @@ fn a_rebuilt_ordered_index_serves_point_reads_as_the_one_it_replaced() {
 }
 
 /// The open checks an ordered index against its segment by the key count
-/// alone, so one that describes other keys, the same number of them,
-/// opens, and a head that ties the query names a rank whose record holds
-/// another key. The point read checks the record: it leaves for the hash
-/// and answers as the model does, and never returns another key's values.
-/// A key such an index places nowhere is believed absent, as every scan's
-/// seek believes the index; that edge is the index's contract, the
-/// identity the open could check and does not, and the reads of a key the
-/// segment holds that the index lacks are held here to "right or empty".
+/// and by the identity of the segment's key section it is bound to
+/// (`ordindex::SOURCE_AT`), so only an index forged with the segment's own
+/// identity and describing other keys, the same number of them, opens: a
+/// liar no writer makes, held here so the point read's own check is seen
+/// to fire. A head that ties the query names a rank whose record holds
+/// another key; the point read checks the record, leaves for the hash and
+/// answers as the model does, and never returns another key's values. A
+/// key such an index places nowhere is believed absent, as every scan's
+/// seek believes the index, and the reads of a key the segment holds that
+/// the index lacks are held here to "right or empty".
 #[test]
 fn an_ordered_index_naming_the_wrong_keys_never_returns_another_keys_values() {
     let opts = || Options {
@@ -3296,15 +3355,21 @@ fn an_ordered_index_naming_the_wrong_keys_never_returns_another_keys_values() {
     db.close().unwrap();
     let ords = ord_names(&d);
     assert_eq!(ords.len(), 1, "one segment: {:?}", seg_names(&d));
+    let row = key_row_crc(&d);
     // The keys one place on: the same count, the same lengths, the same
-    // prefix, so the file is valid and uniform and describes nothing here.
+    // prefix, bound to the segment's own key section, so the file is valid
+    // and uniform and describes nothing here.
     let mut b = supdb::ordindex::Builder::new();
     for k in 1..=n {
         b.push(&key(k));
     }
-    std::fs::write(d.join(&ords[0]), b.finish()).unwrap();
+    std::fs::write(d.join(&ords[0]), b.finish_bound(row)).unwrap();
     let db = Db::open(&d, opts()).unwrap();
-    assert_eq!(db.ord_rebuilt(), 0, "the open took it: the count agrees");
+    assert_eq!(
+        db.ord_rebuilt(),
+        0,
+        "the open took it: the count and the binding agree"
+    );
     for k in 0..=n + 1 {
         let want = if k < n { vec![value(k)] } else { Vec::new() };
         let got = read_vec(&db, &key(k));
@@ -3329,7 +3394,7 @@ fn an_ordered_index_naming_the_wrong_keys_never_returns_another_keys_values() {
     for k in (0..n).rev() {
         b.push(&key(k));
     }
-    std::fs::write(d.join(&ords[0]), b.finish()).unwrap();
+    std::fs::write(d.join(&ords[0]), b.finish_bound(row)).unwrap();
     let db = Db::open(&d, opts()).unwrap();
     assert_eq!(db.ord_rebuilt(), 0, "the open took this one too");
     for k in 0..=n + 1 {
@@ -3357,6 +3422,122 @@ fn an_ordered_index_naming_the_wrong_keys_never_returns_another_keys_values() {
         let want = if k < n { vec![value(k)] } else { Vec::new() };
         assert_eq!(read_vec(&db, &key(k)), want, "key {k}, off");
     }
+}
+
+/// The CRC-32C of the key-section checksum row of the one segment in `d`,
+/// which its ordered index is bound to (`ordindex::SOURCE_AT`).
+fn key_row_crc(d: &std::path::Path) -> u32 {
+    let segs = seg_names(d);
+    assert_eq!(segs.len(), 1, "one segment: {segs:?}");
+    let bytes = std::fs::read(d.join(&segs[0])).unwrap();
+    supdb::Blob::open(supdb::SliceBytes(&bytes))
+        .unwrap()
+        .z_source_facts()
+        .expect("a key section with a checksum row")
+        .row_crc
+}
+
+/// An ordered index is bound to its segment's content, not its name: the
+/// engine hands segment ids out again after a crash, and an index a swept
+/// orphan left can stand under the name a later segment takes. A whole,
+/// checksum-valid index of another segment of the same key count, put
+/// under a segment's index name, is refused at the open and rebuilt, and
+/// so are an index bound to nothing and one of the old version, which
+/// bound itself to nothing either. Every key reads its own values by the
+/// point read through the index and by a scan, and the open after reads
+/// the rebuilt index as its own.
+#[test]
+fn an_ordered_index_of_another_segment_with_the_same_key_count_is_rebuilt() {
+    let opts = || Options {
+        point_via_ord: true,
+        ..common::files(common::options())
+    };
+    let n = 1_000u32;
+    let make = |name: &str, tag: &str| {
+        let d = dir(name);
+        let mut db = Db::create(&d, opts()).unwrap();
+        for k in 0..n {
+            db.append(
+                format!("{tag}-{k:05}").as_bytes(),
+                format!("v-{tag}-{k}").as_bytes(),
+            );
+        }
+        db.commit().unwrap();
+        db.flush().unwrap();
+        db.close().unwrap();
+        d
+    };
+    let here = make("ordbind-here", "key");
+    let there = make("ordbind-there", "other");
+    let ords = ord_names(&here);
+    assert_eq!(ords.len(), 1, "one segment: {:?}", seg_names(&here));
+    let theirs = std::fs::read(there.join(&ord_names(&there)[0])).unwrap();
+    // The premise: the other index is whole, of the same count, and its
+    // own segment's.
+    {
+        let db = Db::open(&there, opts()).unwrap();
+        assert_eq!(
+            db.ord_rebuilt(),
+            0,
+            "premise: the other index is its own segment's"
+        );
+    }
+    let own: Vec<Vec<u8>> = (0..n).map(|k| format!("key-{k:05}").into_bytes()).collect();
+    let unbound = {
+        let mut b = supdb::ordindex::Builder::new();
+        for k in &own {
+            b.push(k);
+        }
+        b.finish()
+    };
+    // The version before the binding: its magic, no word of a source, and
+    // the checksum over what it holds.
+    let old = {
+        let mut v = unbound.clone();
+        v[..8].copy_from_slice(b"SUPDORD1");
+        let body = v.len() - 4;
+        let crc = common::crc32c_from(0, &v[..body]);
+        v[body..].copy_from_slice(&crc.to_le_bytes());
+        v
+    };
+    for (what, bytes) in [
+        ("another segment's index", theirs),
+        ("an index bound to nothing", unbound),
+        ("an index of the old version", old),
+    ] {
+        std::fs::write(here.join(&ords[0]), &bytes).unwrap();
+        let db = Db::open(&here, opts()).unwrap();
+        assert_eq!(db.ord_rebuilt(), 1, "{what}: refused and rebuilt");
+        for k in 0..n {
+            let key = format!("key-{k:05}").into_bytes();
+            assert_eq!(
+                read_vec(&db, &key),
+                vec![format!("v-key-{k}").into_bytes()],
+                "{what}: key {k}"
+            );
+        }
+        let mut seen = 0u32;
+        db.scan(
+            b"",
+            n as usize + 1,
+            kv(&mut |k, _| {
+                assert_eq!(
+                    k,
+                    format!("key-{seen:05}").as_bytes(),
+                    "{what}: the scan's order"
+                );
+                seen += 1;
+            }),
+        )
+        .unwrap();
+        assert_eq!(seen, n, "{what}: the scan");
+        db.close().unwrap();
+        let db = Db::open(&here, opts()).unwrap();
+        assert_eq!(db.ord_rebuilt(), 0, "{what}: the rebuilt index is its own");
+        db.close().unwrap();
+    }
+    let _ = std::fs::remove_dir_all(&here);
+    let _ = std::fs::remove_dir_all(&there);
 }
 
 /// The model oracle with the option on and keys of one length, which the
@@ -19610,6 +19791,9 @@ fn the_lean_direct_run_writes_the_walks_bytes() {
                 ..common::options()
             };
             let mut db = Db::create(&d, opts.clone()).unwrap();
+            // One seed for both shapes: a run draws its own (`RUN_NOTE_SEEDED`),
+            // which its note and every marker's CRC carry.
+            db.fix_run_seed(0x5eed);
             let mut c = 0;
             for (i, (k, v)) in keys.iter().enumerate() {
                 db.append(k, v);
@@ -21589,13 +21773,25 @@ fn a_second_open_of_a_store_is_refused_until_the_first_is_gone() {
     db.zpages_settle().unwrap();
     std::fs::write(d.join("seg-00000000000000ff.sup"), b"an orphan").unwrap();
     let before = the_directory(&d);
-    for (what, e) in [
-        ("open", Db::open(&d, opts()).err()),
-        ("create", Db::create(&d, opts()).err()),
+    // A second open meets the lock; a creation is refused before it, by the
+    // store it finds, and takes no lock.
+    for (what, e, kind, words) in [
+        (
+            "open",
+            Db::open(&d, opts()).err(),
+            std::io::ErrorKind::WouldBlock,
+            "LOCK",
+        ),
+        (
+            "create",
+            Db::create(&d, opts()).err(),
+            std::io::ErrorKind::AlreadyExists,
+            "holds a store",
+        ),
     ] {
         let e = e.unwrap_or_else(|| panic!("a second {what} of a live store"));
-        assert_eq!(e.kind(), std::io::ErrorKind::WouldBlock, "{what}: {e}");
-        assert!(e.to_string().contains("LOCK"), "{what}: {e}");
+        assert_eq!(e.kind(), kind, "{what}: {e}");
+        assert!(e.to_string().contains(words), "{what}: {e}");
     }
     assert_eq!(
         the_directory(&d),
@@ -22369,10 +22565,10 @@ fn a_store_that_overwrites_its_puts_answers_the_last_put() {
     .enumerate()
     {
         let d = dir(&format!("put-in-place-refused-{i}"));
-        assert!(Db::open(&d, bad).is_err(), "combination {i} is refused");
+        assert!(Db::create(&d, bad).is_err(), "combination {i} is refused");
     }
     let d = dir("put-in-place");
-    let mut db = Db::open(&d, opts()).unwrap();
+    let mut db = Db::create(&d, opts()).unwrap();
     let mut model: BTreeMap<Vec<u8>, Vec<u8>> = BTreeMap::new();
     let check = |db: &Db, model: &BTreeMap<Vec<u8>, Vec<u8>>, when: &str| {
         for (k, want) in model {

@@ -6450,6 +6450,9 @@ pub(super) struct ZEvents {
     /// that asked, and the files.
     pub rewarms: AtomicU64,
     pub rewarm_files: AtomicU64,
+    /// The rewarms' threads ended, counted by the thread as a build's end
+    /// is: `rewarms` less this is the one still asking.
+    pub rewarm_ends: AtomicU64,
     /// A settle's waits for the form files the store asked the kernel for: the waits, their looks at the
     /// files' residency, the asks made again, and their milliseconds.
     pub ask_joins: AtomicU64,
@@ -6520,6 +6523,12 @@ pub(super) struct ZEvents {
     /// Conversions whose file its build dropped and the collect asked back
     /// (`ZCounts::convert_dropped`).
     pub convert_dropped: AtomicU64,
+    /// A test's requests for a conversion dropped where they were taken
+    /// (`Maint::z_convert_asked`): with no partition a form file serves
+    /// free of a merge, a finish and a build ahead, and at a partition
+    /// that may not move (`ZCounts::convert_ask_unserved`).
+    pub convert_ask_unserved: AtomicU64,
+    pub convert_ask_unmoved: AtomicU64,
     /// The builder's turns taken at a job's end between two steps
     /// (`ZCounts::job_end_drives`).
     pub job_end_drives: AtomicU64,
@@ -6614,6 +6623,11 @@ pub(super) struct ZEvents {
     /// The sampler's jobs taken in by the tick (`Maint::z_sample_collect`),
     /// whatever came of them: `samples` less this is the job in flight.
     pub samples_collected: AtomicU64,
+    /// The sampler's jobs ended, counted by the job's thread before its
+    /// wake as a build's end is (`job_ends`): `samples` less this is the
+    /// job still on its thread. One ended waits for a tick to take it in
+    /// (`samples_collected`), so only this says no sample is running.
+    pub sample_ends: AtomicU64,
     /// Readings refreshed from the last sample's costs and a count of the
     /// form files on disk, in place of a sample (`Maint::z_sample_refresh`).
     pub sample_refreshed: AtomicU64,
@@ -7200,6 +7214,11 @@ trait PieceSink {
 /// file are cached at once: a build ahead beside a raw form that fits, whose
 /// dirty pages pushed the raw form's out until the file was dropped whole
 /// at its end, and the raw form's refaults read as the group's pressure.
+/// The file a build's writer makes under the temporary name, kept for the
+/// build's syncs through it (`name_built`); made again where a stride
+/// writer's late decline hands the name to the block body's.
+type WriterFile = std::cell::RefCell<Option<super::vault::File>>;
+
 struct FileSink<'a> {
     file: &'a super::vault::File,
     drop: bool,
@@ -7501,20 +7520,27 @@ pub(super) struct BuildPlan {
     /// controller has not bought, beside a raw form that fits its budget,
     /// whose reads want the cache the file would take.
     pub drop_output: bool,
-    /// The store's test seams (`Options::zpages_inject`), of which a build
-    /// reads the drops it is not to ask (`ZInject::skip_drops`).
-    pub inject: Option<std::sync::Arc<ZInject>>,
-    /// The form file synced (`fdatasync`) once it has its name, on the
-    /// build's own thread: its pages reach
-    /// the device by `sync_file_range`, which asks for no flush of the
-    /// device's write-back cache, and the next fsync anyone issues pays
+    /// The store is kept in one file, whose manifest lists a file only
+    /// once a sync of the data file has covered it: the build's file rides
+    /// that sync (`vault::ride`) and syncs nothing of its own before its
+    /// name, which a store of files makes durable at the directory's next
+    /// sync (`name_built`).
+    pub rides: bool,
+    /// Where the file rides (`rides`), it is synced (`fdatasync`) once it
+    /// has its name all the same, on the build's own thread: its pages
+    /// reach the device by `sync_file_range`, which asks for no flush of
+    /// the device's write-back cache, and the next fsync anyone issues pays
     /// that flush. The sync asks for that flush alone, and its error is the
     /// file's: a build that drops its output read every writeback error as
     /// it dropped each piece (`drop_written_range`), so a flush that fails
     /// is one a crash may tear the file over, and a file a crash tore is a
     /// file found on disk, checked page by page as its reads first touch it
-    /// and built again where a page is refused.
+    /// and built again where a page is refused. A file that does not ride
+    /// is synced before its name whatever this says.
     pub sync: bool,
+    /// The store's test seams (`Options::zpages_inject`), of which a build
+    /// reads the drops it is not to ask (`ZInject::skip_drops`).
+    pub inject: Option<std::sync::Arc<ZInject>>,
     /// Whether the build asks for the stride form, and what it builds
     /// where the partition does not qualify.
     pub stride: StrideAsk,
@@ -7584,8 +7610,9 @@ impl BuildPlan {
             hold: None,
             life: None,
             drop_output: false,
-            inject: None,
+            rides: false,
             sync: false,
+            inject: None,
             stride: StrideAsk::No,
             stride_spans: None,
             stride_sparse: false,
@@ -7750,7 +7777,10 @@ fn build_file_seen(
         verify_index: false,
         ..Default::default()
     };
-    let made = match src {
+    // The file the writer makes under the temporary name, kept to be synced
+    // through before its name (`name_built`).
+    let made: WriterFile = std::cell::RefCell::new(None);
+    let built = match src {
         SegSrc::File(file) => {
             // The segment mapped through the handle the walk drops it
             // behind by: a file of its own, or its extent of the store's
@@ -7803,7 +7833,7 @@ fn build_file_seen(
                     seen,
                 };
                 write_pages(
-                    &images, &mut by, nkeys, bind, &tmp, &facts, id, end_seq, plan,
+                    &images, &mut by, nkeys, bind, &tmp, &made, &facts, id, end_seq, plan,
                 )
             };
             match stride_asked(plan, blob.key_at(0)) {
@@ -7827,6 +7857,7 @@ fn build_file_seen(
                             nkeys,
                             bind,
                             &tmp,
+                            &made,
                             &facts,
                             id,
                             end_seq,
@@ -7920,6 +7951,7 @@ fn build_file_seen(
                     nkeys,
                     bind,
                     &tmp,
+                    &made,
                     &facts,
                     id,
                     end_seq,
@@ -7936,6 +7968,7 @@ fn build_file_seen(
                             nkeys,
                             bind,
                             &tmp,
+                            &made,
                             &facts,
                             id,
                             end_seq,
@@ -7963,8 +7996,8 @@ fn build_file_seen(
             }
         }
     };
-    match made {
-        Ok(Outcome::Built(b)) => name_built(&tmp, out, seg_path, plan, b),
+    match built {
+        Ok(Outcome::Built(b)) => name_built(&tmp, out, seg_path, plan, b, made.into_inner()),
         other => {
             let _ = super::vault::remove_file(&tmp);
             other
@@ -7973,16 +8006,31 @@ fn build_file_seen(
 }
 
 /// A file either body's writer built, given its name: the cancel's last
-/// look, the test's hold, the rename, under a cipher the file's envelope,
-/// and the sync where the plan asks for it -- the one tail both writers
-/// end in, so that what a name promises is promised once.
+/// look, the test's hold, the file's bytes synced, the rename, and under a
+/// cipher the file's envelope, written and synced before its own name --
+/// the one tail both writers end in, so that what a name promises is
+/// promised once. A form file is named only once its bytes are durable,
+/// as a segment is before a manifest names it, under every policy: named
+/// first, a power cut after the directory's next sync kept the name over
+/// bytes no sync had covered, and the next open refused the file as
+/// damaged.
 fn name_built(
     tmp: &Path,
     out: &Path,
     seg_path: &Path,
     plan: &BuildPlan,
     mut b: Built,
+    written: Option<super::vault::File>,
 ) -> Result<Outcome> {
+    // Every sync of the file through the handle its writer wrote it by,
+    // its result the build's: an open made after the writes is a
+    // description the kernel owes no error of theirs to.
+    let sync_written = || {
+        written
+            .as_ref()
+            .ok_or_else(|| super::err("z build: the writer's file is not kept"))
+            .and_then(|f| f.sync_data())
+    };
     // The cancel's last look, before the file gets its name; a build past
     // it renames whatever landed meanwhile, and the collect finds the
     // target gone and the file an orphan.
@@ -7995,10 +8043,22 @@ fn name_built(
         // the open after to find as a crash before the rename leaves it.
         return Ok(Outcome::Cancelled);
     }
+    // The bytes before the name, the sync's result checked here: a build
+    // whose sync failed is a build that failed, its file removed, and no
+    // name of it is made. A store kept in one file names a file only once
+    // a sync of its data file has covered it, and the file rides that
+    // sync (`vault::ride`), as an ordered index does.
+    let rides = plan.rides;
+    if !rides {
+        let t = std::time::Instant::now();
+        sync_written().inspect_err(|_| {
+            let _ = super::vault::remove_file(tmp);
+        })?;
+        b.sync_us = (t.elapsed().as_micros() as u64).max(1);
+    }
     super::vault::rename(tmp, out).inspect_err(|_| {
         let _ = super::vault::remove_file(tmp);
     })?;
-    let t = std::time::Instant::now();
     // Under a cipher the file is a memory file until it has its envelope,
     // which is written here, on the build's thread, beside its segment's:
     // from there the store's cache can give its pages back, which is what
@@ -8010,20 +8070,23 @@ fn name_built(
     ) {
         let skip = || plan.drop_skipped();
         let cold: Option<&dyn Fn() -> bool> = plan.drop_output.then_some(&skip);
-        let d = super::vault::persist_form(dir, seg, form, plan.sync, cold).inspect_err(|_| {
-            let _ = super::vault::remove_file(out);
-        })?;
+        let d = super::vault::persist_form(dir, seg, form, !rides || plan.sync, cold).inspect_err(
+            |_| {
+                let _ = super::vault::remove_file(out);
+            },
+        )?;
         b.drops.add(d.asks, d.left);
     }
-    if plan.sync {
-        if let Ok(f) = super::vault::open(out) {
-            let _ = f.sync_data();
-        }
+    // In a store kept in one file a manifest lists the form file only once
+    // a sync has covered it: the build's own, where the plan asks for one,
+    // and otherwise the store's next (`vault::ride`).
+    if rides && plan.sync {
+        let t = std::time::Instant::now();
+        sync_written().inspect_err(|_| {
+            let _ = super::vault::remove_file(out);
+        })?;
         b.sync_us = (t.elapsed().as_micros() as u64).max(1);
     } else {
-        // In a store kept in one file a manifest lists the form file only
-        // once a sync has covered it, and a build that asks for none is
-        // covered by the store's next (`vault::ride`).
         super::vault::ride(out);
     }
     Ok(Outcome::Built(b))
@@ -8402,12 +8465,15 @@ fn write_pages<I: Images, W: Walked>(
     nkeys: usize,
     bind: u32,
     tmp: &Path,
+    made: &WriterFile,
     facts: &ZSource,
     id: u64,
     end_seq: u64,
     plan: &BuildPlan,
 ) -> Result<Outcome> {
-    let out = super::vault::create(tmp)?;
+    *made.borrow_mut() = Some(super::vault::create(tmp)?);
+    let held_out = made.borrow();
+    let out = held_out.as_ref().expect("the file just made");
     // What the file is to hold, said where it is made: under a cipher it is
     // a memory file until its envelope, which no count of the store's cache
     // has and the room learns of a page at a time, and two of them built
@@ -8417,7 +8483,7 @@ fn write_pages<I: Images, W: Walked>(
     // and a little less than it where they do not, the rest a reading's to
     // see. Nothing for a plain store.
     super::vault::expect(tmp, facts.recs_len);
-    let mut w = Pieces::new(FileSink::new(&out, plan.drop_output), plan.piece);
+    let mut w = Pieces::new(FileSink::new(out, plan.drop_output), plan.piece);
     let mut scratch = FillScratch::new();
     scratch.group_bytes = plan.group_bytes;
     scratch.coding = plan.coding;
@@ -8521,7 +8587,7 @@ fn write_pages<I: Images, W: Walked>(
     w.push(&t.encode())?;
     w.flush()?;
     if plan.drop_output {
-        drop_written(&out)?;
+        drop_written(out)?;
     }
     let file_bytes = w.at;
     debug_assert_eq!(Some(file_bytes), t.expected_file_len());
@@ -8801,6 +8867,7 @@ fn write_stride<I: Images, W: StrideWalked>(
     nkeys: usize,
     bind: u32,
     tmp: &Path,
+    made: &WriterFile,
     facts: &ZSource,
     id: u64,
     end_seq: u64,
@@ -8808,11 +8875,13 @@ fn write_stride<I: Images, W: StrideWalked>(
     plan: &BuildPlan,
 ) -> Result<Outcome> {
     let recs_len = by.recs_len();
-    let out = super::vault::create(tmp)?;
+    *made.borrow_mut() = Some(super::vault::create(tmp)?);
+    let held_out = made.borrow();
+    let out = held_out.as_ref().expect("the file just made");
     // What the file is to hold, to the byte, said where it is made, as a
     // block body's is (`write_pages`).
     super::vault::expect(tmp, sf.layout.file_len);
-    let mut w = Pieces::new(FileSink::new(&out, plan.drop_output), plan.piece);
+    let mut w = Pieces::new(FileSink::new(out, plan.drop_output), plan.piece);
     let lay = sf.layout;
     let codec = sf.codec;
     let width = sf.w as usize;
@@ -8966,12 +9035,12 @@ fn write_stride<I: Images, W: StrideWalked>(
     if let Some(damage) = plan.damage {
         damage(tmp);
     }
-    read_writeback(&out)?;
+    read_writeback(out)?;
     // The drop before the read-back, which the read-back holds to the
     // kernel's count (`reads_device`); a test's seam keeps it from being
     // asked, as a drop that takes nothing (`ZInject::skip_drops`).
     if plan.drop_output && !plan.drop_skipped() {
-        drop_written(&out)?;
+        drop_written(out)?;
     }
     let mut dropped = 0usize;
     let checked = check_stride(
@@ -8998,7 +9067,7 @@ fn write_stride<I: Images, W: StrideWalked>(
     by.forget(dropped, recs_len, plan);
     by.forget_dir(plan);
     if plan.drop_output {
-        drop_written(&out)?;
+        drop_written(out)?;
     }
     Ok(Outcome::Built(Built {
         fill: FillStats {

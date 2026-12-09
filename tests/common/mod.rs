@@ -120,6 +120,29 @@ pub fn without_the_clock(bytes: &[u8]) -> Vec<u8> {
     out
 }
 
+/// `without_the_clock`, and what a run's writer draws as well: the seed
+/// its note carries (both copies, at 2048 and 3072, and their CRCs) and
+/// the CRC each of its markers takes from it. Two runs of the same writes
+/// in two lives are the same bytes but those.
+pub fn without_the_draws(bytes: &[u8]) -> Vec<u8> {
+    let mut out = without_the_clock(bytes);
+    for at in [2048usize, 3072] {
+        if out.len() >= at + 32 {
+            out[at + 16..at + 32].fill(0);
+        }
+    }
+    let mut q = 4096;
+    while q + 24 <= out.len() {
+        if out[q..q + 4] == [0, 0, 0, 0] && &out[q + 4..q + 8] == b"SUPE" {
+            out[q + 8..q + 12].fill(0);
+            q += 24;
+        } else {
+            q += 1;
+        }
+    }
+    out
+}
+
 /// The names of a store's files, wherever it keeps them: the directory's
 /// own, and for a store in one file that is open there the names its
 /// data file holds (`Db::one_names`). A store in one file that is closed
@@ -913,4 +936,26 @@ pub fn witness_here(name: &str) {
 #[cfg(target_os = "linux")]
 pub fn with_witness_here<R>(f: impl FnOnce(&Witness) -> R) -> R {
     TEST_WITNESS.with(|w| f(w.borrow().as_ref().expect("a witness made on this thread")))
+}
+
+/// A source that cannot lend (`supdb::Bytes::read_at` alone): the
+/// browser's shape, the second of the three readers a test holds against
+/// one another (`Blob` mapped, `Blob` over this, `SparseBlob`).
+pub struct Copying(pub Vec<u8>);
+
+impl supdb::Bytes for Copying {
+    fn len(&self) -> u64 {
+        self.0.len() as u64
+    }
+    fn read_at(&self, off: u64, dst: &mut [u8]) -> std::io::Result<()> {
+        let end = off as usize + dst.len();
+        if end > self.0.len() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "short",
+            ));
+        }
+        dst.copy_from_slice(&self.0[off as usize..end]);
+        Ok(())
+    }
 }

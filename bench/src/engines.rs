@@ -6481,6 +6481,9 @@ impl Engine for Supdb {
             // Seeks that hinted their stride window's directory: see
             // `Db::dir_prefetches`.
             ("dir_prefetches", db.dir_prefetches() as f64),
+            // Puts that overwrote a value where it lay: see
+            // `Options::put_in_place`, nothing under any other arm.
+            ("puts_in_place", db.puts_in_place() as f64),
             // Where the writer's scans spent their time before walking,
             // in microseconds: see `Db::scan_phases`.
             ("scan_take_us", ph[0] as f64 / 1e3),
@@ -12500,8 +12503,12 @@ mod tests {
         let root =
             std::env::temp_dir().join(format!("supdb-bench-cacherawarm-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
+        // Each arm made in a directory of its own: one arm is made twice
+        // here, and a store is created only where none stands.
+        let made = std::cell::Cell::new(0);
         let new = |name: &str, make: fn(&Path) -> Res<Supdb>| {
-            let d = root.join(name);
+            let d = root.join(format!("{name}-{}", made.get()));
+            made.set(made.get() + 1);
             std::fs::create_dir_all(&d).unwrap();
             make(&d).unwrap()
         };

@@ -129,7 +129,9 @@ merging one is a person's decision.
 supdb = { git = "https://github.com/bfulton/supdb" }
 ```
 
-A store: append values to keys, commit, read them back.
+A store: append values to keys, commit, read them back. `Db::create` makes a
+store in a directory that is absent or empty and refuses any other;
+`Db::open` opens a store and refuses a directory that holds none.
 
 ```rust
 use supdb::{Db, Options};
@@ -347,7 +349,7 @@ bytes of keys. Your cipher wraps one key, the
 store's own, at `create` and at each `open`, so your key can be slow to
 reach or kept elsewhere; the store draws a key for each file and makes
 their ciphers with your constructor. It needs no filesystem feature and no
-privilege. `create` wants an empty directory; `open` refuses a store that
+privilege. `open` refuses a store that
 is not under the cipher it was given, and a store under a cipher is refused
 where none is given. `supdb::cipher_key_id` reads back the `key_id` of a
 directory without the key, and `supdb::cipher_rewrap` hands a store from

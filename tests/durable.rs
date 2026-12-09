@@ -53,6 +53,30 @@ fn the_stores_here_are_kept_in_one_file_under_the_switch() {
 }
 
 fn dir(name: &str) -> PathBuf {
+    // One directory to one test: two tests of one process that ask for one
+    // name fail here by name, whether or not their runs overlapped.
+    static TAKEN: std::sync::Mutex<
+        std::collections::BTreeMap<String, (std::thread::ThreadId, String)>,
+    > = std::sync::Mutex::new(std::collections::BTreeMap::new());
+    let me = std::thread::current();
+    let who = me.name().unwrap_or("a thread with no name").to_string();
+    let taker = {
+        let mut taken = TAKEN.lock().unwrap_or_else(|e| e.into_inner());
+        match taken.get(name) {
+            Some((id, taker)) if *id != me.id() => Some(taker.clone()),
+            Some(_) => None,
+            None => {
+                taken.insert(name.to_string(), (me.id(), who.clone()));
+                None
+            }
+        }
+    };
+    if let Some(taker) = taker {
+        panic!(
+            "dir({name:?}) is `{taker}`'s, and `{who}` asks for it: \
+             two tests of one process hold one directory"
+        );
+    }
     let d = std::env::temp_dir().join(format!("supdb-next-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&d);
     std::fs::create_dir_all(&d).unwrap();
@@ -2296,6 +2320,12 @@ fn a_failed_sync_of_the_log_directory_under_a_cipher_is_made_by_a_guard() {
         .unwrap_or_else(|e| panic!("the barrier made by its guards: {e}"));
     put_commit(&mut db, "z", "Z").unwrap();
     db.sync().unwrap();
+    // The names are read while no seal is in flight: a seal's landing
+    // retires a closed log file at a time nothing here waits for.
+    assert!(
+        !db.in_flight().0,
+        "premise: no seal in flight at the read of the log's names"
+    );
     let guards: Vec<String> = std::fs::read_dir(&d)
         .unwrap()
         .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
@@ -3519,10 +3549,18 @@ fn a_marked_segments_failed_sync_is_every_later_syncs_answer() {
     // write, writes nothing and loops there, and the test fails where it
     // would hang.
     let (tx, rx) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        let r = std::panic::catch_unwind(a_marked_segments_failed_sync_body);
-        let _ = tx.send(r);
-    });
+    // Named as the test's thread, whose directories the body takes (`dir`).
+    let name = std::thread::current()
+        .name()
+        .unwrap_or("a thread with no name")
+        .to_string();
+    std::thread::Builder::new()
+        .name(name)
+        .spawn(move || {
+            let r = std::panic::catch_unwind(a_marked_segments_failed_sync_body);
+            let _ = tx.send(r);
+        })
+        .unwrap();
     match rx.recv_timeout(std::time::Duration::from_secs(60)) {
         Ok(Ok(())) => {}
         Ok(Err(p)) => std::panic::resume_unwind(p),
@@ -10041,13 +10079,13 @@ fn drains_after_an_owed_sync(tag: &str, base: Options) {
 
 #[test]
 fn a_drain_after_an_owed_slot_was_synced_keeps_that_slot() {
-    drains_after_an_owed_sync("plain", base());
+    drains_after_an_owed_sync("synced", base());
 }
 
 #[cfg(target_os = "linux")]
 #[test]
 fn a_drain_after_an_owed_slot_was_synced_keeps_that_slot_under_a_cipher() {
-    drains_after_an_owed_sync("cipher", under_cipher());
+    drains_after_an_owed_sync("synced-cipher", under_cipher());
 }
 
 /// A drain's slot is written with its fdatasync owed, and the publish
@@ -13928,149 +13966,6 @@ fn dl_until_due_within(db: &mut Db, next: &mut u32, max: u32) -> u32 {
     panic!("no commit of the run was due in {max}")
 }
 
-/// A due commit whose log sync could not open a loose file -- an error of
-/// the open, not of a sync -- answers it, syncs nothing of the run, and
-/// commits nothing: its batch is in the run's file, so the failure is
-/// kept as a failed write of the file is (`Db::commit`), no handle reads
-/// the batch, every commit and `sync` after it answers the kept failure,
-/// and the store reopened from a kill's copy holds every commit before
-/// it. The batch was marked and read from the commit that failed, and the
-/// run's next due commit carried it to the device.
-#[test]
-fn a_runs_due_commit_whose_log_sync_could_not_open_a_loose_file_commits_nothing() {
-    let d = dir("dur-duelog-unopened");
-    let crash = dir("dur-duelog-unopened-crash");
-    let shape = |sync| Options {
-        sync,
-        seal_rotates_wal: false,
-        seal_bytes: 64 << 10,
-        ..sr_opts(SyncPolicy::Always, base())
-    };
-    let val = "x".repeat(100);
-    let put_until_rotated = |db: &mut Db| {
-        let mut i = 0u32;
-        while db.seal_waits().wal_rotations == 0 {
-            put_commit(db, &format!("a{i:07}"), &val).unwrap();
-            i += 1;
-            assert!(i < 10_000, "the log never rotated");
-        }
-        i
-    };
-    let probe = dir("dur-duelog-unopened-probe");
-    let n = put_until_rotated(&mut Db::create(&probe, shape(buffered().sync)).unwrap());
-    let _ = std::fs::remove_dir_all(&probe);
-    let opts = shape(SyncPolicy::EveryN(n + 3));
-    let mut db = Db::create(&d, opts.clone()).unwrap();
-    db.trace_wal_syncs(true);
-    assert_eq!(
-        put_until_rotated(&mut db),
-        n,
-        "the same writes rotate alike"
-    );
-    assert!(
-        db.seal_waits().rotated_unsynced > 0,
-        "the premise, a loose rotation"
-    );
-    let logged: Vec<Vec<u8>> = (0..n).map(|i| format!("a{i:07}").into_bytes()).collect();
-    let live = db.wal_durable().0;
-    let loose: Vec<PathBuf> = std::fs::read_dir(&d)
-        .unwrap()
-        .map(|e| e.unwrap().path())
-        .filter(|p| {
-            p.file_name()
-                .and_then(|n| n.to_str())
-                .is_some_and(|n| n.starts_with("wal-"))
-                && std::fs::canonicalize(p).ok() != std::fs::canonicalize(&live).ok()
-        })
-        .collect();
-    assert_eq!(
-        loose.len(),
-        1,
-        "the premise, one closed log file: {loose:?}"
-    );
-    let loose = &loose[0];
-    let aside = loose.with_extension("aside");
-    db.hold_seal_durable(true);
-    let mut next = 0u32;
-    let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        db.seal().unwrap();
-        // The run's first two commits are not due; the third is, and the
-        // loose file's name is a link to itself while it runs.
-        sr_commits(&mut db, 0, 20, 10);
-        next = 20;
-        assert_eq!(db.run_synced_bytes(), Some(0), "the premise, not due yet");
-        std::fs::rename(loose, &aside).unwrap();
-        std::os::unix::fs::symlink(loose, loose).unwrap();
-        let r = sr_commits_answer(&mut db, 20, 30);
-        next = 30;
-        std::fs::remove_file(loose).unwrap();
-        std::fs::rename(&aside, loose).unwrap();
-        match r {
-            Ok(()) => panic!("the due commit answered Ok where the loose file would not open"),
-            Err(e) => assert_ne!(
-                e.kind(),
-                std::io::ErrorKind::NotFound,
-                "the premise, an error of the open that is not an absence: {e}"
-            ),
-        }
-        assert_eq!(
-            db.run_synced_bytes(),
-            None,
-            "the run is closed behind the batch its due commit dropped"
-        );
-        let synced_loose = |db: &Db| {
-            db.wal_syncs_traced()
-                .iter()
-                .filter(|(p, _)| std::fs::canonicalize(p).ok() == std::fs::canonicalize(loose).ok())
-                .count()
-        };
-        assert_eq!(synced_loose(&db), 0, "the premise, the loose file unsynced");
-        let h = db.reader().unwrap();
-        assert!(
-            (20..30).all(|k| read_vec(&h, &sr_key(k)).is_empty()),
-            "a handle reads the batch of the due commit that failed"
-        );
-        assert!(
-            sr_missing(&h, 20, "the run's commits before it").is_none(),
-            "reads go on"
-        );
-        drop(h);
-        sr_commits_answer(&mut db, 30, 40)
-            .unwrap_or_else(|e| panic!("the next batch in order: {e}"));
-        db.sync().unwrap_or_else(|e| panic!("a sync after: {e}"));
-        copy_live(&db, &d, &crash);
-    }));
-    db.hold_seal_durable(false);
-    if let Err(p) = caught {
-        std::panic::resume_unwind(p);
-    }
-    let _ = next;
-    drop(db);
-    let opened = Db::open(&crash, opts).unwrap_or_else(|e| panic!("the copy opens: {e}"));
-    let log_missing = logged
-        .iter()
-        .filter(|k| read_vec(&opened, k).is_empty())
-        .count();
-    assert_eq!(
-        log_missing,
-        0,
-        "a kill after the failure lost {log_missing} of the {} keys the loose file held",
-        logged.len()
-    );
-    assert!(sr_missing(&opened, 20, "the run's commits before the failure").is_none());
-    assert!(
-        (20..30).all(|k| read_vec(&opened, &sr_key(k)).is_empty()),
-        "the batch whose commit answered the failure"
-    );
-    assert!(
-        (30..40).all(|k| !read_vec(&opened, &sr_key(k)).is_empty()),
-        "the batch committed after it"
-    );
-    drop(opened);
-    let _ = std::fs::remove_dir_all(&d);
-    let _ = std::fs::remove_dir_all(&crash);
-}
-
 /// A run that closes before any commit of it is due, beside a hashed
 /// table's frames no sync covered and that table's seal held between its
 /// phases (`hold_seal_durable`), so no manifest names its segment: the
@@ -14247,6 +14142,12 @@ fn a_runs_due_commit_under_a_cipher_beside_a_loose_log_file_syncs_it_behind_its_
 
 /// The closed log files of `d`: every `wal-` name but the live one's.
 fn dl_closed_logs(d: &Path, db: &Db) -> Vec<PathBuf> {
+    // The names are read while no seal is in flight: a seal's landing
+    // retires a closed log file at a time nothing here waits for.
+    assert!(
+        !db.in_flight().0,
+        "premise: no seal in flight at the read of the log's names"
+    );
     let live = std::fs::canonicalize(db.wal_durable().0).ok();
     std::fs::read_dir(d)
         .unwrap()
@@ -19496,50 +19397,267 @@ fn a_held_logs_failed_commit_drops_its_batch() {
     }
 }
 
-/// A batch whose puts overwrote values where they lay cannot be dropped
-/// (`Options::put_in_place`): the store keeps that, and commits nothing
-/// more, so the batch is in no reopened store. A batch that overwrote
-/// nothing in place is dropped as any is.
+/// A batch whose puts overwrote values where they lay is dropped as any
+/// is (`Options::put_in_place`): the live table made again from the log
+/// its commits went to, from where the table began -- the log's files,
+/// one a size rotation closed among them, and the batches it holds
+/// unwritten -- and nothing of what a seal took out of it made again. By
+/// a rollback and by a commit whose spill failed, in the clear and under
+/// a cipher; the store goes on, and reopens to what it read.
 #[test]
-fn a_batch_that_overwrote_in_place_is_kept_out_by_the_store() {
+fn a_batch_that_overwrote_in_place_is_dropped_and_the_table_made_from_the_log() {
+    for (tag, cipher) in [("clear", false), ("cipher", cfg!(target_os = "linux"))] {
+        let d = dir(&format!("dur-contract-in-place-{tag}"));
+        let o = Options {
+            sync: SyncPolicy::Explicit,
+            put_in_place: true,
+            scan_block_cache: false,
+            upkeep: supdb::Upkeep::Inline,
+            wal_hold_bytes: 2 << 10,
+            seal_bytes: 16 << 10,
+            ..logged()
+        };
+        let opts = if cipher { ciphered(o) } else { o };
+        let mut db = Db::create(&d, opts.clone()).unwrap();
+        // Values a seal took out of the live table, which a replay from
+        // anywhere before the table began would make again in it.
+        for i in 0..40u32 {
+            db.append(format!("s{i:03}").as_bytes(), &[b's'; 600]);
+            db.commit().unwrap();
+        }
+        db.seal().unwrap();
+        let rotations = db.seal_waits().wal_rotations;
+        // Commits enough that the held log spills and the size rotation
+        // closes a file with the live table's frames in it.
+        let mut i = 0u32;
+        while db.seal_waits().wal_rotations == rotations || i < 200 {
+            db.put(
+                format!("k{:03}", i % 97).as_bytes(),
+                format!("v{i:07}").as_bytes(),
+            );
+            db.append(b"multi", format!("m{i:07}").as_bytes());
+            if i.is_multiple_of(13) {
+                db.delete(format!("k{:03}", (i + 5) % 97).as_bytes());
+            }
+            db.commit().unwrap();
+            i += 1;
+            assert!(i < 20_000, "the log never rotated");
+        }
+        assert_eq!(
+            db.seal_waits().wal_rotations,
+            rotations + 1,
+            "premise: one rotation inside the live table, no seal"
+        );
+        // Commits the held log keeps unwritten, which the table made
+        // again takes from the log's memory and not its files.
+        // By the log's own count: the directory's `wal-*` lengths move when
+        // the seal the rotation started lands and retires the closed file,
+        // which nothing here waits for.
+        let spilled = db.wal_held();
+        for j in 0..5u32 {
+            db.put(format!("h{j}").as_bytes(), b"held");
+            db.commit().unwrap();
+        }
+        let held = db.wal_held();
+        assert!(
+            held.held > spilled.held
+                && (held.spilled, held.spills, held.dropped)
+                    == (spilled.spilled, spilled.spills, spilled.dropped),
+            "{tag}: premise: the last commits held unwritten: {spilled:?}, then {held:?}"
+        );
+        let before = whole(&db);
+        // Dropped by a rollback.
+        let at = db.puts_in_place();
+        db.put(b"k001", b"vXXXXXXX");
+        db.append(b"new", b"x");
+        assert_eq!(db.puts_in_place(), at + 1, "premise: overwritten in place");
+        db.rollback().unwrap();
+        assert_eq!(whole(&db), before, "{tag}: the rollback");
+        // Dropped by a commit that failed before its batch committed.
+        db.put(b"k002", b"vYYYYYYY");
+        db.append(b"big", &vec![b'b'; 4 << 10]);
+        assert_eq!(db.puts_in_place(), at + 2, "premise: overwritten in place");
+        db.fail_next_wal_write(0);
+        db.commit().expect_err("the spill's injected failure");
+        assert_eq!(whole(&db), before, "{tag}: the failed commit");
+        // The store goes on.
+        db.put(b"k003", b"vZZZZZZZ");
+        db.commit().unwrap();
+        db.sync().unwrap();
+        let after = whole(&db);
+        assert_eq!(read_vec(&db, b"k003"), vec![b"vZZZZZZZ".to_vec()]);
+        drop(db);
+        let mut db = Db::open(&d, opts).unwrap();
+        assert_eq!(whole(&db), after, "{tag}: the reopened store");
+        // And dropped where the live table is the open's, made by its
+        // replay from where the manifest left off.
+        let at = db.puts_in_place();
+        db.put(b"k003", b"vWWWWWWW");
+        assert_eq!(db.puts_in_place(), at + 1, "premise: overwritten in place");
+        db.rollback().unwrap();
+        assert_eq!(whole(&db), after, "{tag}: the rollback after the open");
+        drop(db);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
+/// A table made again from a log that does not reach the last commit --
+/// here the live log file gone from under the store -- is no table: the
+/// drop fails, the failure is kept, and nothing commits until a reopen.
+#[test]
+fn a_drop_whose_log_does_not_reach_the_last_commit_is_kept_as_a_failure() {
+    let d = dir("dur-in-place-short-log");
+    let opts = Options {
+        sync: SyncPolicy::Explicit,
+        put_in_place: true,
+        scan_block_cache: false,
+        upkeep: supdb::Upkeep::Inline,
+        wal_hold_bytes: 0,
+        ..common::files(logged())
+    };
+    let mut db = Db::create(&d, opts).unwrap();
+    for i in 0..20u32 {
+        db.put(format!("k{i:03}").as_bytes(), format!("v{i:07}").as_bytes());
+        db.commit().unwrap();
+    }
+    db.sync().unwrap();
+    let live: Vec<std::path::PathBuf> = std::fs::read_dir(&d)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| p.file_name().unwrap().to_string_lossy().starts_with("wal-"))
+        .collect();
+    assert_eq!(live.len(), 1, "premise: one log file: {live:?}");
+    std::fs::remove_file(&live[0]).unwrap();
+    let at = db.puts_in_place();
+    db.put(b"k001", b"vXXXXXXX");
+    assert_eq!(db.puts_in_place(), at + 1, "premise: overwritten in place");
+    let e = db
+        .rollback()
+        .expect_err("a table made from a log short of the last commit");
+    assert!(e.to_string().contains("not the last commit's"), "{e}");
+    db.put(b"k002", b"vYYYYYYY");
+    assert!(db.commit().is_err(), "a commit after the kept failure");
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// The same where the live table is the open's and the log file it
+/// replayed from also holds frames a seal took before it: the table made
+/// again begins where the manifest left off, and nothing the segments
+/// hold is made again in it.
+#[test]
+fn a_batch_that_overwrote_in_place_after_an_open_is_dropped_from_where_the_open_began() {
+    for (tag, cipher) in [("clear", false), ("cipher", cfg!(target_os = "linux"))] {
+        let d = dir(&format!("dur-in-place-open-{tag}"));
+        let o = Options {
+            sync: SyncPolicy::Explicit,
+            put_in_place: true,
+            scan_block_cache: false,
+            upkeep: supdb::Upkeep::Inline,
+            wal_hold_bytes: 2 << 10,
+            seal_bytes: 16 << 10,
+            ..logged()
+        };
+        let opts = if cipher { ciphered(o) } else { o };
+        let mut db = Db::create(&d, opts.clone()).unwrap();
+        for i in 0..40u32 {
+            db.append(format!("s{i:03}").as_bytes(), &[b's'; 600]);
+            db.commit().unwrap();
+        }
+        db.seal().unwrap();
+        for i in 0..20u32 {
+            db.put(format!("k{i:03}").as_bytes(), format!("v{i:07}").as_bytes());
+            db.commit().unwrap();
+        }
+        db.sync().unwrap();
+        drop(db);
+        let mut db = Db::open(&d, opts.clone()).unwrap();
+        let names: Vec<String> = std::fs::read_dir(&d)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            names.iter().any(|n| n.starts_with("wal-")),
+            "premise: a log file the open replayed: {names:?}"
+        );
+        let before = whole(&db);
+        let at = db.puts_in_place();
+        db.put(b"k001", b"vXXXXXXX");
+        assert_eq!(db.puts_in_place(), at + 1, "premise: overwritten in place");
+        db.rollback().unwrap();
+        assert_eq!(
+            db.seal_waits().wal_rotations,
+            0,
+            "premise: the live table is the open's"
+        );
+        assert_eq!(whole(&db), before, "{tag}: the rollback after the open");
+        db.put(b"k002", b"vYYYYYYY");
+        db.commit().unwrap();
+        db.sync().unwrap();
+        let after = whole(&db);
+        drop(db);
+        let db = Db::open(&d, opts).unwrap();
+        assert_eq!(whole(&db), after, "{tag}: the reopened store");
+        drop(db);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
+/// `o` under a cipher.
+fn ciphered(o: Options) -> Options {
+    Options {
+        encryption: under_cipher().encryption,
+        ..o
+    }
+}
+
+/// Under the held log with no frames there is no log to make the table
+/// again from: what each overwrite of the batch wrote over is kept, and a
+/// drop puts it back. A value overwritten twice in the batch ends as its
+/// commit left it, an overwrite of a batch committed before is no part of
+/// the drop, and the store goes on.
+#[test]
+fn a_frameless_batch_that_overwrote_in_place_is_dropped_by_what_it_kept() {
     let d = dir("dur-contract-in-place");
     let opts = Options {
         sync: SyncPolicy::Explicit,
         put_in_place: true,
+        held_frames: false,
         scan_block_cache: false,
         upkeep: supdb::Upkeep::Inline,
         ..logged()
     };
     let mut db = Db::create(&d, opts.clone()).unwrap();
     db.put(b"k", b"v0");
+    db.put(b"j", b"w0");
     db.commit().unwrap();
+    // Overwritten in place and committed: the next batch's drop leaves it.
+    let at = db.puts_in_place();
+    db.put(b"j", b"w1");
+    db.commit().unwrap();
+    assert_eq!(db.puts_in_place(), at + 1, "premise: overwritten in place");
     // Appends alone: dropped.
     db.append(b"other", b"x");
     db.rollback().unwrap();
     assert_eq!(db.count(b"other").unwrap(), 0);
-    assert_eq!(read_vec(&db, b"k"), vec![b"v0".to_vec()]);
-    db.commit().unwrap();
-    // A put over a committed value of its length, where it lies.
-    let in_place = db.puts_in_place();
+    let before = whole(&db);
+    // Twice over one value, and once over another.
     db.put(b"k", b"v1");
-    assert_eq!(
-        db.puts_in_place(),
-        in_place + 1,
-        "premise: overwritten in place"
-    );
-    let e = db.rollback().expect_err("a batch that overwrote in place");
-    assert!(e.to_string().contains("put_in_place"), "{e}");
     db.put(b"k", b"v2");
-    db.commit()
-        .expect_err("kept: the store commits nothing more");
-    db.flush().expect_err("nor drains");
+    db.put(b"j", b"w2");
+    db.append(b"other", b"y");
+    assert_eq!(db.puts_in_place(), at + 4, "premise: overwritten in place");
+    db.rollback().unwrap();
+    assert_eq!(whole(&db), before, "the rollback");
+    assert_eq!(read_vec(&db, b"k"), vec![b"v0".to_vec()]);
+    assert_eq!(read_vec(&db, b"j"), vec![b"w1".to_vec()]);
+    db.put(b"k", b"v3");
+    db.commit().unwrap();
+    db.flush().unwrap();
+    let after = whole(&db);
     drop(db);
     let db = Db::open(&d, opts).unwrap();
-    assert_eq!(
-        read_vec(&db, b"k"),
-        vec![b"v0".to_vec()],
-        "the reopened store holds the last commit"
-    );
+    assert_eq!(whole(&db), after, "the reopened store");
     drop(db);
     let _ = std::fs::remove_dir_all(&d);
 }
@@ -19570,18 +19688,16 @@ fn a_due_commits_batch_is_read_by_no_handle_when_a_step_of_its_barrier_fails() {
     let n =
         put_until_rotated(&mut Db::create(&probe, shape(SyncPolicy::EveryN(u32::MAX))).unwrap());
     let _ = std::fs::remove_dir_all(&probe);
-    // The third is no sync's failure and nothing below the commit keeps
-    // it: the loose file will not open, its name a link to itself. The
-    // commit keeps it, since its batch's frames are on the log's file and
-    // a later sync would carry them to the device.
+    // The loose file is synced through the description that wrote it
+    // (`Db::loose_wal_files`), not opened again: its sync's failure is the
+    // first step, and no open is made to fail.
     type Step = (&'static str, fn(&mut Db));
-    let steps: [Step; 3] = [
+    let steps: [Step; 2] = [
         ("loose", |db| db.fail_next_loose_wal_sync()),
         ("dir", |db| {
             db.fail_next_wal_dir_sync();
             db.fail_next_dir_guard(true);
         }),
-        ("unopened", |_| {}),
     ];
     for (tag, fail) in steps {
         let d = dir(&format!("dur-contract-barrier-{tag}"));
@@ -19599,6 +19715,12 @@ fn a_due_commits_batch_is_read_by_no_handle_when_a_step_of_its_barrier_fails() {
         let rd = db.reader().unwrap();
         let before = whole(&rd);
         fail(&mut db);
+        // The names are read while no seal is in flight: a seal's landing
+        // retires a closed log file at a time nothing here waits for.
+        assert!(
+            !db.in_flight().0,
+            "premise: no seal in flight at the read of the log's names"
+        );
         let live = db.wal_durable().0;
         let loose: Vec<PathBuf> = std::fs::read_dir(&d)
             .unwrap()
@@ -19611,22 +19733,9 @@ fn a_due_commits_batch_is_read_by_no_handle_when_a_step_of_its_barrier_fails() {
             })
             .collect();
         assert_eq!(loose.len(), 1, "{tag}: premise, one closed log file");
-        let aside = loose[0].with_extension("aside");
-        if tag == "unopened" {
-            std::fs::rename(&loose[0], &aside).unwrap();
-            std::os::unix::fs::symlink(&loose[0], &loose[0]).unwrap();
-        }
         db.put(b"d-due", b"v");
-        let r = db.commit();
-        if tag == "unopened" {
-            std::fs::remove_file(&loose[0]).unwrap();
-            std::fs::rename(&aside, &loose[0]).unwrap();
-        }
-        let e = r.expect_err("the due commit's barrier failed");
-        assert!(
-            e.to_string().contains("injected") || tag == "unopened",
-            "{tag}: {e}"
-        );
+        let e = db.commit().expect_err("the due commit's barrier failed");
+        assert!(e.to_string().contains("injected"), "{tag}: {e}");
         assert_eq!(
             rd.count(b"d-due").unwrap(),
             0,
@@ -19643,4 +19752,809 @@ fn a_due_commits_batch_is_read_by_no_handle_when_a_step_of_its_barrier_fails() {
         drop(db);
         let _ = std::fs::remove_dir_all(&d);
     }
+}
+
+// -- a merge past the flat index's limit -------------------------------------
+
+/// A store whose key sections may take `cap` bytes of records
+/// (`SegmentOptions::max_recs`), with seals that stay under it and
+/// partitions that would not.
+fn capped(cap: usize, bg: bool) -> Options {
+    let mut o = Options {
+        seal_bytes: 8 << 10,
+        partition_bytes: Some(1 << 30),
+        l0_trigger: 2,
+        publish_in_background: bg,
+        sync: SyncPolicy::Always,
+        ..base()
+    };
+    o.segment.max_recs = cap;
+    // The merge's cut by the limit off, so that a merge meets the
+    // writer's refusal behind it; the cut has a test of its own
+    // (`the_smallest_records_are_cut_below_the_limit_and_never_refused`).
+    o.merge_past_recs = true;
+    o
+}
+
+/// The temp names and the files a merge left in `d`, beside the store's.
+fn temps(d: &Path) -> Vec<String> {
+    let mut v: Vec<String> = std::fs::read_dir(d)
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| n.starts_with("compact-") || n.starts_with("seal-"))
+        .collect();
+    v.sort();
+    v
+}
+
+/// Rounds of 200 keys, each committed, sealed and settled: the settles'
+/// answers.
+fn rounds(db: &mut Db, from: u32, n: u32) -> Vec<Result<(), String>> {
+    let mut out = Vec::new();
+    for round in from..from + n {
+        for i in 0..400u32 {
+            db.append(
+                format!("k{i:05}").as_bytes(),
+                format!("v{round}-{i:040}").as_bytes(),
+            );
+        }
+        db.commit().unwrap();
+        db.seal().unwrap();
+        out.push(db.settle().map_err(|e| e.to_string()));
+    }
+    out
+}
+
+/// A merge whose output passes the key section's limit is refused once:
+/// the settle that lands it answers the refusal, nothing of what it wrote
+/// stays, and no later settle or flush plans it again until its inputs
+/// change, when it is planned and refused again. The data stays whole and
+/// readable throughout, and an open sweeps the temp names a seal or a
+/// merge left.
+#[test]
+fn a_merge_past_the_limit_is_refused_once_until_its_inputs_change() {
+    for bg in [false, true] {
+        merge_refused(capped(72 << 10, bg), &format!("dur-merge-cap-{bg}"));
+    }
+}
+
+/// The same under a cipher, whose files are envelopes the door names.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_merge_past_the_limit_under_a_cipher_is_refused_once() {
+    let mut o = capped(72 << 10, false);
+    o.encryption =
+        supdb::Encryption::Cipher(supdb::StoreCipher::new(Gcm::new(&[0x5a; 32]), Gcm::new));
+    merge_refused(o, "dur-merge-cap-cipher");
+}
+
+fn merge_refused(opts: Options, name: &str) {
+    let d = dir(name);
+    let mut db = Db::create(&d, opts.clone()).unwrap();
+    // Rounds until the first refusal.
+    let mut first: Vec<Result<(), String>> = Vec::new();
+    let mut done = 0u32;
+    while !first.iter().any(|r| r.is_err()) {
+        assert!(done < 12, "no refusal in {done} rounds: {first:?}");
+        first.extend(rounds(&mut db, done, 1));
+        done += 1;
+    }
+    assert!(
+        first
+            .last()
+            .unwrap()
+            .as_ref()
+            .unwrap_err()
+            .contains("key section exceeds"),
+        "{first:?}"
+    );
+    assert_eq!(
+        temps(&d),
+        Vec::<String>::new(),
+        "the refused merge's files stay"
+    );
+    let names = common::seg_names(&d);
+    // Not planned again over the same inputs.
+    for _ in 0..3 {
+        db.settle().unwrap();
+        db.flush().unwrap();
+    }
+    assert_eq!(
+        common::seg_names(&d),
+        names,
+        "a merge ran over the same inputs"
+    );
+    assert_eq!(temps(&d), Vec::<String>::new());
+    // Every value reads.
+    for i in [0u32, 99, 199] {
+        let mut got = Vec::new();
+        db.read_all(
+            format!("k{i:05}").as_bytes(),
+            vf(&mut |v| got.push(v.to_vec())),
+        )
+        .unwrap();
+        assert_eq!(got.len(), done as usize, "key {i}");
+    }
+    // A new piece changes the inputs: planned, and refused again.
+    let more = rounds(&mut db, done, 1);
+    assert!(
+        more[0]
+            .as_ref()
+            .is_err_and(|e| e.contains("key section exceeds")),
+        "{more:?}"
+    );
+    assert_eq!(temps(&d), Vec::<String>::new());
+    db.close().unwrap();
+    // An open sweeps the temp names a crash left. Under a cipher the
+    // directory holds envelopes, and those no slot names go with the
+    // vault's own sweep.
+    let clear = matches!(opts.encryption, supdb::Encryption::None);
+    if clear {
+        std::fs::write(d.join("compact-00009999.tmp"), b"left").unwrap();
+        std::fs::write(d.join("seal-00009998.tmp"), b"left").unwrap();
+    }
+    let db = Db::open(&d, opts).unwrap();
+    assert_eq!(temps(&d), Vec::<String>::new(), "the open left a temp name");
+    let mut got = Vec::new();
+    db.read_all(b"k00007", vf(&mut |v| got.push(v.to_vec())))
+        .unwrap();
+    assert_eq!(got.len(), done as usize + 1);
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// The smallest records -- the empty key, empty values, keys of one and three bytes --
+/// under a key section's limit a test lowered: a load, flushes, merges and
+/// the splits of partitions grown past it, in the clear, with the segment
+/// work on a thread, in one file and under a cipher, with no refusal:
+/// every segment is cut below the limit by its records as well as its
+/// bytes (the seal's threshold, the merge's count of keys). Its mutant,
+/// the merge's cut by the limit taken out, meets the writer's refusal.
+#[test]
+fn the_smallest_records_are_cut_below_the_limit_and_never_refused() {
+    // A cap the table's own bound is read against a block of its log at a
+    // time (`MemTable::note_records`): a block's sixty-five thousand
+    // writes, at `RECORD_OVERHEAD` each, past a quarter of it stays under
+    // it from eight mebibytes on.
+    const CAP: usize = 8 << 20;
+    let mut forms = vec![("clear", capped(CAP, false)), ("bg", capped(CAP, true))];
+    let mut one = capped(CAP, false);
+    one.one_file = true;
+    forms.push(("one", one));
+    #[cfg(target_os = "linux")]
+    {
+        let mut c = capped(CAP, false);
+        c.encryption =
+            supdb::Encryption::Cipher(supdb::StoreCipher::new(Gcm::new(&[0x5a; 32]), Gcm::new));
+        forms.push(("cipher", c));
+    }
+    for (name, mut opts) in forms {
+        opts.seal_bytes = 1 << 20;
+        opts.merge_past_recs = false;
+        // The cut is the subject, not the commit's durability: the log is
+        // written at every commit and synced by the seals alone, where
+        // `Always` would add a sync to each of eighteen thousand commits.
+        opts.sync = SyncPolicy::EveryN(u32::MAX);
+        let d = dir(&format!("dur-small-recs-{name}"));
+        let mut db = Db::create(&d, opts.clone()).unwrap();
+        let mut keys: Vec<Vec<u8>> = vec![Vec::new()];
+        keys.extend((0u8..=255).map(|b| vec![b]));
+        keys.extend((0u32..600_000).map(|i| i.to_be_bytes()[1..].to_vec()));
+        let mut n = 0u64;
+        for round in 0..3 {
+            for (i, k) in keys.iter().enumerate() {
+                db.append(k, b"");
+                n += 1;
+                if i % 100 == 99 {
+                    db.commit()
+                        .unwrap_or_else(|e| panic!("{name}: commit {round}: {e}"));
+                }
+            }
+            db.commit()
+                .unwrap_or_else(|e| panic!("{name}: commit {round}: {e}"));
+            if round < 2 {
+                db.flush()
+                    .unwrap_or_else(|e| panic!("{name}: flush {round}: {e}"));
+                db.settle()
+                    .unwrap_or_else(|e| panic!("{name}: settle {round}: {e}"));
+            }
+        }
+        db.flush()
+            .unwrap_or_else(|e| panic!("{name}: the last flush: {e}"));
+        db.settle()
+            .unwrap_or_else(|e| panic!("{name}: the last settle: {e}"));
+        let parts = db.partition_ranges().len();
+        let mut held = 0u64;
+        for k in &keys {
+            held += db.read_all(k, vf(&mut |_| {})).unwrap();
+        }
+        assert_eq!(held, n, "{name}: every value reads");
+        assert!(
+            parts > 1,
+            "{name}: premise: the store split, {parts} partitions"
+        );
+        db.close().unwrap();
+        let db = Db::open(&d, opts).unwrap();
+        let mut again = 0u64;
+        for k in &keys {
+            again += db.read_all(k, vf(&mut |_| {})).unwrap();
+        }
+        assert_eq!(again, n, "{name}: every value reads after a reopen");
+        drop(db);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
+/// A merge from every key -- the first partitioning, and the one planned
+/// again where the planner's look found no partition and its start then
+/// joined the first -- is cut below the key section's limit by its count
+/// of parts: here the plan beside the first partitioning, made in that
+/// window by `Db::plan_joins_merge`, writes no partition past the limit.
+#[test]
+fn a_merge_from_every_key_planned_beside_the_first_is_cut_below_the_limit() {
+    const CAP: usize = 8 << 20;
+    let mut opts = capped(CAP, false);
+    opts.seal_bytes = 1 << 20;
+    opts.merge_past_recs = false;
+    let d = dir("dur-small-recs-beside");
+    let mut db = Db::create(&d, opts).unwrap();
+    let mut keys: Vec<Vec<u8>> = vec![Vec::new()];
+    keys.extend((0u8..=255).map(|b| vec![b]));
+    keys.extend((0u32..600_000).map(|i| i.to_be_bytes()[1..].to_vec()));
+    // The first partitioning, started at the second piece's landing, stays
+    // in flight for the whole load.
+    db.hold_merge_landing(true);
+    for (i, k) in keys.iter().enumerate() {
+        db.append(k, b"");
+        if i % 100 == 99 {
+            db.commit().unwrap();
+        }
+    }
+    db.commit().unwrap();
+    assert_eq!(
+        (db.merges_in_flight(), db.levels().0),
+        (1, 0),
+        "premise: the first partitioning in flight and no partition"
+    );
+    // From here a start beside it waits for it and joins it; the handle
+    // lets it land once the planner is in that wait, past its look. Past a
+    // minute it lets it land whatever the planner did, so the flush
+    // returns and the premise below fails instead of a hang.
+    db.plan_joins_merge(true);
+    let h = db.reader().unwrap();
+    let from = h.wake_counts().merge.0;
+    let lift = std::thread::spawn(move || {
+        let t = std::time::Instant::now();
+        let mut joined = true;
+        while h.wake_counts().merge.0 <= from {
+            if t.elapsed() > std::time::Duration::from_secs(60) {
+                joined = false;
+                break;
+            }
+            std::thread::yield_now();
+        }
+        h.lift_landing_holds_from_handle();
+        joined
+    });
+    let flushed = db.flush();
+    db.plan_joins_merge(false);
+    assert!(
+        lift.join().unwrap(),
+        "premise: the planner joined the first partitioning before it planned"
+    );
+    flushed.unwrap_or_else(|e| panic!("the flush: {e}"));
+    db.settle().unwrap();
+    let parts = db.partition_ranges().len();
+    assert!(parts > 1, "premise: the store split, {parts} partitions");
+    let mut held = 0u64;
+    for k in &keys {
+        held += db.read_all(k, vf(&mut |_| {})).unwrap();
+    }
+    assert_eq!(held, keys.len() as u64, "every value reads");
+    db.close().unwrap();
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// A merge's outputs are cut below the key section's limit where its
+/// records are not of one size: a range of keys whose values sit inline in
+/// their records beside a range of the smallest records, the mean record
+/// over the whole merge well under the large range's, so that the merge's
+/// count of keys a slice lets one output in the large range hold more
+/// records than the limit takes. The merge ends that output ahead of the
+/// key whose record could pass the limit and goes on in a new one
+/// (`Emitter::cut`), counted, and each output's id is its own: in the
+/// narrow form, partitions a quarter mebibyte, the slices of a fence
+/// outnumbered the ids a merge reserved ahead, and no two live segments
+/// share one. In the blocks-first layout (`inline_bytes` 0) the records
+/// are of two sizes by their keys', and the cut reaches it as well, its
+/// writer counting each record as it is written. The outputs are read by
+/// the three readers against one another, and every key through the
+/// store. A seal needs no such cut:
+/// its table is held below the limit by its records
+/// (`MemTable::recs_bound`).
+#[test]
+fn a_merge_over_records_of_two_sizes_is_cut_below_the_limit() {
+    const CAP: usize = 8 << 20;
+    // The blocks-first layout (`inline_bytes` 0) holds no value in a
+    // record, so its records are of two sizes by their keys': the large
+    // range's are 200 bytes long.
+    for (name, pb, inline) in [
+        ("wide", 1usize << 30, 256),
+        ("narrow", 256 << 10, 256),
+        ("blocks", 1 << 30, 0),
+    ] {
+        let mut opts = capped(CAP, false);
+        opts.seal_bytes = 1 << 20;
+        opts.partition_bytes = Some(pb);
+        opts.inline_bytes = inline;
+        opts.merge_past_recs = false;
+        opts.sync = SyncPolicy::EveryN(u32::MAX);
+        // The outputs' files read here: a store of files.
+        opts.one_file = false;
+        let d = dir(&format!("dur-two-sizes-{name}"));
+        let mut db = Db::create(&d, opts).unwrap();
+        let small: Vec<Vec<u8>> = (0u32..600_000)
+            .map(|i| i.to_be_bytes()[1..].to_vec())
+            .collect();
+        // Each round's keys of the large range past the last round's, so
+        // that they fall in the partition open above and grow it by keys.
+        let large = |round: u32| -> Vec<Vec<u8>> {
+            (round * 40_000..(round + 1) * 40_000)
+                .map(|i| {
+                    let mut k = vec![0xff];
+                    k.extend_from_slice(&i.to_be_bytes()[1..]);
+                    if inline == 0 {
+                        k.resize(200, b'p');
+                    }
+                    k
+                })
+                .collect()
+        };
+        let value = [b'v'; 200];
+        // The narrow form one round: its first flush is where a fence's
+        // slices outnumbered the ids reserved ahead, and its second meets
+        // the flush's bound on merge rounds (224 partitions under pieces
+        // over all of them), which is not this test's.
+        let rounds = if name == "narrow" { 1 } else { 4u32 };
+        let mut want: BTreeMap<Vec<u8>, u64> = BTreeMap::new();
+        for round in 0..rounds {
+            let big = large(round);
+            // In no order, so that every key goes through the merges over
+            // the partitions' fences rather than a run of ordered ingest.
+            let mut all: Vec<(&Vec<u8>, &[u8])> = small
+                .iter()
+                .map(|k| (k, &b""[..]))
+                .chain(big.iter().map(|k| (k, &value[..])))
+                .collect();
+            let mut x = 0x9e37_79b9_u64 + u64::from(round);
+            for at in (1..all.len()).rev() {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                all.swap(at, (x % (at as u64 + 1)) as usize);
+            }
+            for (i, (k, v)) in all.into_iter().enumerate() {
+                db.append(k, v);
+                *want.entry(k.clone()).or_default() += 1;
+                if (i + 1).is_multiple_of(100) {
+                    db.commit()
+                        .unwrap_or_else(|e| panic!("{name}: commit {round}: {e}"));
+                }
+            }
+            db.commit().unwrap();
+            db.flush().unwrap_or_else(|e| {
+                panic!(
+                    "{name}: flush {round}: {e} (cuts {}, partitions {})",
+                    db.merge_cap_cuts(),
+                    db.partition_ranges().len()
+                )
+            });
+            db.settle()
+                .unwrap_or_else(|e| panic!("{name}: settle {round}: {e}"));
+        }
+        if name != "narrow" {
+            assert!(
+                db.merge_cap_cuts() > 0,
+                "{name}: premise: a merge cut an output at the limit"
+            );
+        }
+        // No two live segments share an id.
+        let names = seg_names(&d);
+        let mut ids: Vec<u64> = names
+            .iter()
+            .filter_map(|n| n.get(4..12).and_then(|x| x.parse().ok()))
+            .collect();
+        let live = ids.len();
+        ids.sort_unstable();
+        ids.dedup();
+        assert_eq!(
+            ids.len(),
+            live,
+            "{name}: two live segments share an id: {names:?}"
+        );
+        // The outputs by the three readers, against one another.
+        let mut read = 0usize;
+        for n in names.iter().filter(|n| n.starts_with("par-")) {
+            let path = d.join(n);
+            let raw = std::fs::read(&path).unwrap();
+            fn by<B: supdb::Bytes>(b: &supdb::Blob<B>) -> Vec<(Vec<u8>, Vec<Vec<u8>>)> {
+                (0..b.keys())
+                    .map(|r| {
+                        let k = b.key_at(r).unwrap().to_vec();
+                        let mut vs = Vec::new();
+                        b.read_all(&k, |v| vs.push(v.to_vec())).unwrap();
+                        (k, vs)
+                    })
+                    .collect()
+            }
+            let mapped = by(&supdb::Blob::open(supdb::MmapBytes::open(&path).unwrap()).unwrap());
+            let copying = by(&supdb::Blob::open(common::Copying(raw.clone())).unwrap());
+            let sparse_blob = supdb::SparseBlob::open(supdb::VecBytes(raw)).unwrap();
+            let mut sparse = Vec::new();
+            sparse_blob
+                .dictionary_walk(b"", None, |k, exts, tail| {
+                    let mut vs = Vec::new();
+                    sparse_blob
+                        .read_exts(exts, tail, |v| vs.push(v.to_vec()))
+                        .unwrap();
+                    sparse.push((k.to_vec(), vs));
+                    true
+                })
+                .unwrap();
+            assert_eq!(mapped, copying, "{name}: {n}: mapped against copying");
+            assert_eq!(mapped, sparse, "{name}: {n}: mapped against sparse");
+            read += mapped.len();
+        }
+        assert!(read > 0, "{name}: premise: the outputs held keys");
+        for (k, n) in &want {
+            let got = db.read_all(k, vf(&mut |_| {})).unwrap();
+            assert_eq!(got, *n, "{name}: key {k:02x?}");
+        }
+        db.close().unwrap();
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
+/// Two merges planned at one landing (`plan_merges`, one due range each
+/// under `merge_bytes_cap`) run beside each other with ids of their own:
+/// held at their start until both are in flight, the first over a range
+/// whose new keys slice it into more outputs than a reservation of four
+/// ids a part held, then let go together. No two segments share an id,
+/// every key reads, and so does a reopen.
+#[test]
+fn two_merges_beside_each_other_take_ids_of_their_own() {
+    let mut opts = capped(8 << 20, true);
+    opts.seal_bytes = 1 << 20;
+    opts.partition_bytes = Some(256 << 10);
+    opts.merge_past_recs = false;
+    opts.merge_bytes_cap = 1;
+    opts.promote = false;
+    opts.sync = SyncPolicy::EveryN(u32::MAX);
+    opts.one_file = false;
+    let d = dir("dur-two-merges-ids");
+    let mut db = Db::create(&d, opts.clone()).unwrap();
+    let mut want: BTreeMap<Vec<u8>, u64> = BTreeMap::new();
+    let mut put = |db: &mut Db, keys: &mut Vec<Vec<u8>>, seed: u64| {
+        let mut x = seed;
+        for at in (1..keys.len()).rev() {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            keys.swap(at, (x % (at as u64 + 1)) as usize);
+        }
+        for (i, k) in keys.iter().enumerate() {
+            db.append(k, b"");
+            *want.entry(k.clone()).or_default() += 1;
+            if (i + 1).is_multiple_of(100) {
+                db.commit().unwrap();
+            }
+        }
+        db.commit().unwrap();
+    };
+    let mut small: Vec<Vec<u8>> = (0u32..600_000)
+        .map(|i| i.to_be_bytes()[1..].to_vec())
+        .collect();
+    put(&mut db, &mut small, 0x9e37_79b9);
+    db.flush().unwrap();
+    db.settle().unwrap();
+    let parts = db.partition_ranges().len();
+    assert!(parts > 8, "premise: the store split, {parts} partitions");
+    // Dense keys inside two fences, each under one key of the first load.
+    db.hold_merge_start(true);
+    let mut dense: Vec<Vec<u8>> = Vec::new();
+    for base in [[0u8, 0, 5], [5, 0, 0]] {
+        for i in 0u32..80_000 {
+            let mut k = base.to_vec();
+            k.extend_from_slice(&i.to_be_bytes()[1..]);
+            dense.push(k);
+        }
+    }
+    let mut x = 0x1234_5678u64;
+    let mut at = 0;
+    while db.merges_in_flight() < 2 {
+        assert!(at < 40, "premise: two merges in flight beside each other");
+        let mut batch = dense.clone();
+        x = x.wrapping_mul(6364136223846793005).wrapping_add(1);
+        put(&mut db, &mut batch, x | 1);
+        at += 1;
+    }
+    let held = db.merges_in_flight();
+    db.hold_merge_start(false);
+    db.flush()
+        .unwrap_or_else(|e| panic!("the flush after {held} merges held: {e}"));
+    db.settle().unwrap();
+    let names = seg_names(&d);
+    let mut ids: Vec<u64> = names
+        .iter()
+        .filter_map(|n| n.get(4..12).and_then(|x| x.parse().ok()))
+        .collect();
+    let live = ids.len();
+    ids.sort_unstable();
+    ids.dedup();
+    assert_eq!(ids.len(), live, "two live segments share an id: {names:?}");
+    for (k, n) in &want {
+        assert_eq!(db.read_all(k, vf(&mut |_| {})).unwrap(), *n, "key {k:02x?}");
+    }
+    db.close().unwrap();
+    let db = Db::open(&d, opts).unwrap();
+    for (k, n) in &want {
+        assert_eq!(
+            db.read_all(k, vf(&mut |_| {})).unwrap(),
+            *n,
+            "after a reopen: key {k:02x?}"
+        );
+    }
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// A store whose one largest record -- the longest key, one extent and
+/// `inline_bytes` inline -- passes the key section's limit is refused where
+/// it is made and where it is opened: a merge of such records could write
+/// a key no output holds alone, which no cut ahead of a key helps, and
+/// every flush and close after it answered the refusal over data that was
+/// durable. Refused by its words, the directory left as found.
+#[test]
+fn a_records_limit_no_largest_record_fits_is_refused_at_create_and_open() {
+    let listing = |d: &Path| -> Vec<(String, Vec<u8>)> {
+        let mut v: Vec<(String, Vec<u8>)> = std::fs::read_dir(d)
+            .unwrap()
+            .flatten()
+            .map(|e| {
+                let n = e.file_name().to_string_lossy().into_owned();
+                (n, std::fs::read(e.path()).unwrap_or_default())
+            })
+            .collect();
+        v.sort();
+        v
+    };
+    let words = "past the key section's limit of 200 bytes";
+    let d = dir("dur-recs-limit-refused");
+    let e = Db::create(&d, capped(200, false))
+        .err()
+        .expect("the create of a store no largest record fits");
+    assert!(e.to_string().contains(words), "{e}");
+    assert!(
+        e.to_string().contains("inline_bytes 256"),
+        "the refusal names the option: {e}"
+    );
+    assert_eq!(listing(&d), Vec::new(), "the refused create left files");
+    // A store made under a limit that fits, opened under one that does not.
+    let mut db = Db::create(&d, capped(72 << 10, false)).unwrap();
+    db.append(b"k", b"v");
+    db.commit().unwrap();
+    db.close().unwrap();
+    let before = listing(&d);
+    let e = Db::open(&d, capped(200, false))
+        .err()
+        .expect("the open under a limit no largest record fits");
+    assert!(e.to_string().contains(words), "{e}");
+    assert_eq!(
+        listing(&d),
+        before,
+        "the refused open changed the directory"
+    );
+    // The same limit with nothing inline is refused too: the longest key
+    // and its extent alone pass it.
+    let mut o = capped(200, false);
+    o.inline_bytes = 0;
+    let e = Db::open(&d, o).err().expect("the open with nothing inline");
+    assert!(e.to_string().contains(words), "{e}");
+    assert_eq!(listing(&d), before);
+    let db = Db::open(&d, capped(72 << 10, false)).unwrap();
+    assert_eq!(read_vec(&db, b"k"), vec![b"v".to_vec()]);
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// A merge's cut ahead of a key under a cipher whose cache holds a
+/// fraction of the store: the output the cut ends is finished before the
+/// key is written, while the walk holds that key lent from the cache, and
+/// the waits that rest the walk -- the output's envelope and its form file
+/// (`MergeRest::unheld`) -- are owed to its next rest. Rested at the cut,
+/// they let the cache evict the bytes the key stood in, and the merge
+/// wrote another key in its place, outside the new output's fence. Every
+/// key and value reads, and a scan of the store walks them in order.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_cut_under_a_cipher_whose_cache_holds_little_writes_the_key_it_cut_ahead_of() {
+    let mut opts = base();
+    opts.encryption = supdb::Encryption::Cipher(
+        supdb::StoreCipher::new(Gcm::new(&[0x5a; 32]), Gcm::new).cache_bytes(16 << 10),
+    );
+    opts.seal_bytes = 64 << 10;
+    opts.partition_bytes = Some(16 << 10);
+    opts.l0_trigger = 2;
+    opts.sync = SyncPolicy::EveryN(u32::MAX);
+    // Seals a few a round: each seal's pieces are cut at the fences that
+    // stood as its table froze, a merge's cuts replace those fences two
+    // kibibytes at a time, and a flush drains a piece left over ranges it
+    // was not cut at a round each, past its bound of rounds where a round
+    // sealed eight kibibytes at a time (the flush's bound, not this
+    // test's).
+    let d = dir("dur-cut-cipher-cache");
+    let mut db = Db::create(&d, opts).unwrap();
+    db.set_merge_cut_bytes(Some(2 << 10));
+    let mut want: BTreeMap<Vec<u8>, Vec<Vec<u8>>> = BTreeMap::new();
+    let mut x = 0x2545_f491_u64;
+    for round in 0..4u32 {
+        let mut keys: Vec<u32> = (0..3000).collect();
+        for at in (1..keys.len()).rev() {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            keys.swap(at, (x % (at as u64 + 1)) as usize);
+        }
+        for (i, k) in keys.into_iter().enumerate() {
+            let key = format!("key-{k:08}-{}", "p".repeat(24)).into_bytes();
+            let v = format!("{round}:{k}").into_bytes();
+            db.append(&key, &v);
+            want.entry(key).or_default().push(v);
+            if (i + 1).is_multiple_of(50) {
+                db.commit().unwrap();
+            }
+        }
+        db.commit().unwrap();
+        db.flush().unwrap_or_else(|e| panic!("flush {round}: {e}"));
+        db.settle().unwrap();
+    }
+    assert!(db.merge_cap_cuts() > 0, "premise: a merge cut an output");
+    for (k, vs) in &want {
+        assert_eq!(&read_vec(&db, k), vs, "key {}", String::from_utf8_lossy(k));
+    }
+    let mut seen: Vec<Vec<u8>> = Vec::new();
+    db.scan(
+        b"",
+        usize::MAX,
+        kv(&mut |k, _| {
+            if seen.last().is_none_or(|l| l.as_slice() != k) {
+                seen.push(k.to_vec());
+            }
+        }),
+    )
+    .unwrap();
+    assert_eq!(
+        seen,
+        want.keys().cloned().collect::<Vec<_>>(),
+        "the scan's keys"
+    );
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// A staged batch a `sync` commits under `EveryN` is marked readable only
+/// after the policy's sync, where one is due, has returned
+/// (`Db::commit_staged`): where that sync fails, the batch is dropped and
+/// never read, and the `sync` answers the failure. Without the due sync the
+/// batch is marked first and the call's own sync fails after it, a batch
+/// read that its call answered as failed.
+#[test]
+fn a_staged_batch_whose_due_sync_fails_is_never_read() {
+    let d = dir("dur-staged-due-sync");
+    let opts = Options {
+        sync: SyncPolicy::EveryN(2),
+        ..logged()
+    };
+    let mut db = Db::create(&d, opts).unwrap();
+    db.append(b"a-first", b"A");
+    db.commit().unwrap();
+    assert!(db.wal_unsynced(), "premise: the first commit left unsynced");
+    db.append(b"b-staged", b"B");
+    db.fail_next_wal_sync();
+    assert!(db.sync().is_err(), "the failed sync answered Ok");
+    assert_eq!(
+        read_vec(&db, b"b-staged"),
+        Vec::<Vec<u8>>::new(),
+        "a batch whose due sync failed was read"
+    );
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// The live table a landing installs, where the table it retires was
+/// still the live one (a `sync` that handed it), is bound by its records
+/// as a frozen or created one is (`MemTable::recs_bound`): with a seal's
+/// bytes past what the key section's limit holds of the smallest records,
+/// the table seals at the bound and no seal is refused.
+#[test]
+fn a_table_a_landing_installs_is_bound_by_its_records() {
+    const CAP: usize = 8 << 20;
+    // The segment work on a thread of its own, where a sync hands the
+    // live table (`hand_tail`).
+    let mut opts = capped(CAP, true);
+    opts.seal_bytes = 2 << 20;
+    opts.merge_past_recs = false;
+    opts.adaptive_shape = true;
+    opts.sync = SyncPolicy::EveryN(u32::MAX);
+    let d = dir("dur-landing-table-bound");
+    let mut db = Db::create(&d, opts).unwrap();
+    // An unordered table, handed by the sync and replaced by its landing.
+    for k in [&b"z-handed"[..], b"y-handed"] {
+        db.append(k, b"H");
+    }
+    db.commit().unwrap();
+    let before = db.seal_waits().landing_tables;
+    db.sync().unwrap();
+    wait_for("the handed table's landing", || {
+        db.seal_waits().landing_tables != before
+    });
+    assert_eq!(
+        db.seal_waits().landing_tables - before,
+        1,
+        "premise: the landing installed the live table"
+    );
+    let mut keys: Vec<Vec<u8>> = vec![Vec::new()];
+    keys.extend((0u8..=255).map(|b| vec![b]));
+    keys.extend((0u32..600_000).map(|i| i.to_be_bytes()[1..].to_vec()));
+    for (i, k) in keys.iter().enumerate() {
+        db.append(k, b"");
+        if i % 100 == 99 {
+            db.commit().unwrap_or_else(|e| panic!("commit {i}: {e}"));
+        }
+    }
+    db.commit().unwrap();
+    db.flush().unwrap_or_else(|e| panic!("the flush: {e}"));
+    db.settle().unwrap();
+    let mut held = 0u64;
+    for k in &keys {
+        held += db.read_all(k, vf(&mut |_| {})).unwrap();
+    }
+    assert_eq!(held, keys.len() as u64, "every value reads");
+    db.close().unwrap();
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// The first table of a created store is bound by its records as every
+/// later table is (`MemTable::recs_bound`): with a seal's bytes past what
+/// the key section's limit holds of the smallest records, the table seals
+/// at the bound and no seal is refused.
+#[test]
+fn a_created_stores_first_table_is_bound_by_its_records() {
+    const CAP: usize = 8 << 20;
+    let mut opts = capped(CAP, false);
+    opts.seal_bytes = 2 << 20;
+    opts.merge_past_recs = false;
+    opts.sync = SyncPolicy::EveryN(u32::MAX);
+    let d = dir("dur-first-table-bound");
+    let mut db = Db::create(&d, opts).unwrap();
+    let mut keys: Vec<Vec<u8>> = vec![Vec::new()];
+    keys.extend((0u8..=255).map(|b| vec![b]));
+    keys.extend((0u32..600_000).map(|i| i.to_be_bytes()[1..].to_vec()));
+    for (i, k) in keys.iter().enumerate() {
+        db.append(k, b"");
+        if i % 100 == 99 {
+            db.commit().unwrap_or_else(|e| panic!("commit {i}: {e}"));
+        }
+    }
+    db.commit().unwrap();
+    db.flush().unwrap_or_else(|e| panic!("the flush: {e}"));
+    db.settle().unwrap();
+    let mut held = 0u64;
+    for k in &keys {
+        held += db.read_all(k, vf(&mut |_| {})).unwrap();
+    }
+    assert_eq!(held, keys.len() as u64, "every value reads");
+    db.close().unwrap();
+    let _ = std::fs::remove_dir_all(&d);
 }

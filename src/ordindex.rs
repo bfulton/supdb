@@ -195,9 +195,13 @@ pub(crate) mod lend_seal {
 /// The token by a name of its own, for the seam.
 pub(crate) use lend_seal::Token as OrdLendToken;
 
-/// "SUPDORD1", little-endian. The trailing digit is the version, and it
-/// moves whenever an older reader would misread rather than refuse.
-pub(crate) const MAGIC: u64 = 0x3144_524f_4450_5553;
+/// "SUPDORD2", little-endian. The trailing digit is the version, and it
+/// moves whenever an older reader would misread rather than refuse, and
+/// where a file of the old version must not be taken by this reader: the
+/// second binds the index to its segment's content (`SOURCE_AT`), so an
+/// index of the first, bound to nothing, fails its open and is rebuilt
+/// once, as an old release fails a new one's and rebuilds it.
+pub(crate) const MAGIC: u64 = 0x3244_524f_4450_5553;
 /// Room for the header and the alignment the heads want, in one constant so
 /// the writer and the reader cannot disagree about where the body starts.
 const HEADER: usize = 64;
@@ -215,6 +219,20 @@ const TOP_RUN: usize = crate::bytes::WILLNEED_PIECE / HEAD;
 /// a seek needs no record; 0 otherwise, and in every file from before the
 /// word existed.
 const UNIFORM_AT: usize = 32;
+/// Header word: what the index was derived from, `SOURCE_BOUND` with the
+/// CRC-32C of its segment's key-section checksum row (`blob::ZSource`'s
+/// `row_crc`) in the low half; 0 for an index bound to nothing, which only
+/// a caller outside a store writes (`Builder::finish`). The index is a
+/// function of the keys alone, and the row is a fingerprint of every byte
+/// of the key section, so a whole index whose word matches its segment's
+/// row is that segment's. Bound to the segment's content and not to its
+/// name, since the engine hands segment ids out again after a crash: an
+/// index a swept orphan left, under the name a later segment of the same
+/// key count takes, matches the count and its own checksum and was taken
+/// as the new segment's while the key count was the only check.
+const SOURCE_AT: usize = 40;
+/// The flag a bound index's source word carries above the row's CRC.
+const SOURCE_BOUND: u64 = 1 << 32;
 
 fn bad(msg: &str) -> Error {
     Error::new(ErrorKind::InvalidData, format!("ordered index: {msg}"))
@@ -315,19 +333,40 @@ impl Builder {
         self.n == 0
     }
 
-    /// The file's bytes: a header, one head a key, a checksum.
-    pub fn finish(mut self) -> Vec<u8> {
+    /// The file's bytes: a header, one head a key, a checksum. Bound to no
+    /// segment: an index a store opens is bound (`finish_bound`).
+    pub fn finish(self) -> Vec<u8> {
+        self.finish_source(0)
+    }
+
+    /// `finish`, the index bound to the segment whose key-section checksum
+    /// row has the CRC-32C `row_crc` (`SOURCE_AT`).
+    pub fn finish_bound(self, row_crc: u32) -> Vec<u8> {
+        self.finish_source(SOURCE_BOUND | u64::from(row_crc))
+    }
+
+    fn finish_source(mut self, source: u64) -> Vec<u8> {
         self.starts.push(self.bytes.len() as u32);
         let (starts, bytes) = (&self.starts, &self.bytes);
-        Builder::finish_from(self.n, &|i| {
-            &bytes[starts[i] as usize..starts[i + 1] as usize]
-        })
+        Builder::finish_from_source(
+            self.n,
+            &|i| &bytes[starts[i] as usize..starts[i + 1] as usize],
+            source,
+        )
     }
 
     /// `finish` for keys a caller holds elsewhere -- `n` of them, in key
     /// order, `key_at(i)` the i-th -- through the one `Composer` `finish`
     /// also runs its own copies through, so the two produce the same bytes.
     pub fn finish_from<'a>(n: usize, key_at: &dyn Fn(usize) -> &'a [u8]) -> Vec<u8> {
+        Builder::finish_from_source(n, key_at, 0)
+    }
+
+    fn finish_from_source<'a>(
+        n: usize,
+        key_at: &dyn Fn(usize) -> &'a [u8],
+        source: u64,
+    ) -> Vec<u8> {
         let mut c = if n == 0 {
             Composer::new(0, &[], &[])
         } else {
@@ -336,7 +375,7 @@ impl Builder {
         for i in 0..n {
             c.push(key_at(i));
         }
-        c.finish()
+        c.finish_source(source)
     }
 }
 
@@ -393,8 +432,19 @@ impl Composer {
         self.pushed += 1;
     }
 
-    /// The file's bytes: a header, one head a key, a checksum.
-    pub fn finish(mut self) -> Vec<u8> {
+    /// The file's bytes: a header, one head a key, a checksum. Bound to no
+    /// segment: an index a store opens is bound (`finish_bound`).
+    pub fn finish(self) -> Vec<u8> {
+        self.finish_source(0)
+    }
+
+    /// `finish`, the index bound to the segment whose key-section checksum
+    /// row has the CRC-32C `row_crc` (`SOURCE_AT`).
+    pub fn finish_bound(self, row_crc: u32) -> Vec<u8> {
+        self.finish_source(SOURCE_BOUND | u64::from(row_crc))
+    }
+
+    fn finish_source(mut self, source: u64) -> Vec<u8> {
         assert_eq!(
             self.pushed, self.n,
             "an ordered index of every key it was told of"
@@ -415,6 +465,7 @@ impl Composer {
                 0
             },
         );
+        w(&mut self.out, SOURCE_AT, source);
         // The checksum goes last and covers everything before it, the spare
         // header words included. Covering only the body left those
         // unchecked and the damage test found it: a flip there opened clean,
@@ -500,11 +551,18 @@ impl OrdIndex {
     /// under an id handed out again later -- is refused here rather than
     /// believed.
     pub fn open(path: &Path, keys: usize) -> Result<OrdIndex> {
-        Self::over(crate::db::vault::map(path)?, keys)
+        Self::over(crate::db::vault::map(path)?, keys, None)
+    }
+
+    /// `open` for the index of the segment whose key-section checksum row
+    /// has the CRC-32C `row_crc`: one bound to another segment, or to none,
+    /// is refused (`SOURCE_AT`). What a store opens its indexes by.
+    pub fn open_bound(path: &Path, keys: usize, row_crc: u32) -> Result<OrdIndex> {
+        Self::over(crate::db::vault::map(path)?, keys, Some(row_crc))
     }
 
     /// `open` over a mapping already made.
-    fn over(map: MmapBytes, keys: usize) -> Result<OrdIndex> {
+    fn over(map: MmapBytes, keys: usize, row_crc: Option<u32>) -> Result<OrdIndex> {
         // A mapping that lends by the piece (`Bytes::piecewise`: a store
         // under a cipher's, whose bytes are decrypted as they are asked
         // for) is read by the piece: its header here, and its heads as a
@@ -539,6 +597,11 @@ impl OrdIndex {
         let (pfx, heads_at) = (rd(16) as usize, rd(24) as usize);
         if n != keys {
             return Err(bad("describes a different segment"));
+        }
+        if let Some(crc) = row_crc {
+            if rd(SOURCE_AT) != SOURCE_BOUND | u64::from(crc) {
+                return Err(bad("is bound to another segment's key section, or to none"));
+            }
         }
         // The word is absent, or a length the prefix and the head bound.
         // Anything else is damage the checksum missed, not a length with
@@ -2355,6 +2418,7 @@ mod tests {
             OrdIndex::over(
                 in_memory(std::fs::read(&p).unwrap(), share, 0..u64::MAX),
                 keys.len(),
+                None,
             )
             .expect("opens by the piece")
         };
@@ -2375,6 +2439,7 @@ mod tests {
             OrdIndex::over(
                 in_memory(std::fs::read(&p).unwrap(), 0.0, range),
                 keys.len(),
+                None,
             )
             .expect("opens by the piece")
         };
@@ -2409,7 +2474,7 @@ mod tests {
         let bytes = std::fs::read(&p).expect("reads");
         let paged = in_memory(bytes, 1.0, 0..u64::MAX);
         assert!(paged.piecewise());
-        let mut by_piece = OrdIndex::over(paged, keys.len()).expect("opens by the piece");
+        let mut by_piece = OrdIndex::over(paged, keys.len(), None).expect("opens by the piece");
         let mut mapped = mapped;
         mapped.learn_prefix(keys[0]);
         by_piece.learn_prefix(keys[0]);
@@ -2457,7 +2522,7 @@ mod tests {
                 no,
             ));
             let mut idx =
-                OrdIndex::over(MmapBytes::paged(src.clone()), n).expect("opens by the piece");
+                OrdIndex::over(MmapBytes::paged(src.clone()), n, None).expect("opens by the piece");
             idx.learn_prefix(keys[0]);
             (idx, src)
         };
@@ -2522,7 +2587,7 @@ mod tests {
         let p = write(&build(&keys), "bracket-by-the-piece");
         let mut mapped = OrdIndex::open(&p, keys.len()).expect("opens");
         let paged = in_memory(std::fs::read(&p).expect("reads"), 1.0, 0..u64::MAX);
-        let mut by_piece = OrdIndex::over(paged, keys.len()).expect("opens by the piece");
+        let mut by_piece = OrdIndex::over(paged, keys.len(), None).expect("opens by the piece");
         mapped.learn_prefix(keys[0]);
         by_piece.learn_prefix(keys[0]);
         assert!(!mapped.uniform(), "the heads are not whole keys");
@@ -2558,7 +2623,7 @@ mod tests {
         let p = write(&build(&keys), "whole-by-the-piece");
         let mut mapped = OrdIndex::open(&p, keys.len()).expect("opens");
         let paged = in_memory(std::fs::read(&p).expect("reads"), 1.0, 0..u64::MAX);
-        let mut by_piece = OrdIndex::over(paged, keys.len()).expect("opens by the piece");
+        let mut by_piece = OrdIndex::over(paged, keys.len(), None).expect("opens by the piece");
         mapped.learn_prefix(keys[0]);
         by_piece.learn_prefix(keys[0]);
         assert!(

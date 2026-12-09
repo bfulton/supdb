@@ -61,7 +61,7 @@ src/db.rs	Db::cipher_counts	cipher	code	2	stays	public counters
 src/db.rs	Db::cipher_counts	vault (field or module word)	code	1	stays	public counters
 src/db.rs	Db::cipher_counts	vault/pager method	code	1	stays	public counters
 src/db.rs	Db::cipher_counts	vault::CipherCounts	code	1	stays	public counters
-src/db.rs	Db::close_run	run logged	code	4	S4 (conditional; else stays)	RUN_LOGGED: the logged run; and the close readable on the writer (Options::close_readable_inline, main #33) is never a logged run's, whose envelope is the seal thread's to write
+src/db.rs	Db::close_run	run logged	code	5	S4 (conditional; else stays)	RUN_LOGGED: the logged run; and the close readable on the writer (Options::close_readable_inline, main #33) is never a logged run's, whose envelope is the seal thread's to write; and a logged run takes no presync through the run's own description, its commits being the log's
 src/db.rs	Db::close_run	vault::persist	code	1	S6	vault::persist
 src/db.rs	Db::commit_run_batch	run logged	code	6	S4 (conditional; else stays)	log_run, and the run's own sync where the log carries its commits
 src/db.rs	Db::crash	vault::crash	code	1	stays	a test's crash stops the threads of an encrypted store's registration, which outlives the forget where a dead process's threads do not (the cache's evictor, whose reading of its room every twenty milliseconds was a mincore over every block mapped in the process, fifty-eight of them at a binary's end holding its map lock); one call by the directory, nothing for a store in the clear
@@ -90,7 +90,7 @@ src/db.rs	Db::open	dirkey	code	3	stays	the open names the mode; S5 takes one cip
 src/db.rs	Db::open	paged	code	1	stays	the open names the mode; S5 takes one cipher token (cipher_controller call)
 src/db.rs	Db::open	pager	code	6	stays	the open names the mode; S5 takes one cipher token (cipher_controller call)
 src/db.rs	Db::open	vault (field or module word)	code	1	stays	the open names the mode; S5 takes one cipher token (cipher_controller call)
-src/db.rs	Db::open	vault/pager method	code	7	stays	the open names the mode; S5 takes one cipher token (cipher_controller call)
+src/db.rs	Db::open	vault/pager method	code	8	stays	the open names the mode; S5 takes one cipher token (cipher_controller call); and asks the vault whether its sweep is due before it decides its refusals (Vault::sweep_due)
 src/db.rs	Db::open	vault::Held	code	1	stays	the open names the mode; S5 takes one cipher token (cipher_controller call)
 src/db.rs	Db::open	vault::fitted	code	1	stays	the open gives its listing the slot's name for each segment the directory holds under a shorter one, a name past what a directory takes, before any check or sweep reads the listing
 src/db.rs	Db::open	vault::Vault	code	1	stays	the open names the mode; S5 takes one cipher token (cipher_controller call)
@@ -130,6 +130,9 @@ src/db.rs	Hold::<item>	pager	code	1	R4	impl MergeRest for &pager::Hold
 src/db.rs	Hold::open_input	vault::stream	code	1	stays	the hold opens a merge's input beside the store's cache where the merge asks it to (MergeRest::open_input, Options::merge_streams_inputs): a plain store's NoRest maps it
 src/db.rs	Maint::answer	unlent/unlend	code	1	S1	a wait under no pin: pin::idle (R6)
 src/db.rs	Maint::promotion_names	vault::one_name	code	1	stays	a promotion asks whether a segment's new name and its old one are one name in the directory, two past what a directory takes whose short forms collide, before it links anything
+src/db.rs	LifeJob::on_thread	vault::Counted	code	1	stays	a counted thread's count is held on the thread with the door's guard beside it, the type the door hands back for it
+src/db.rs	LifeJob::on_thread	vault::counted	code	1	stays	a thread a crash waits for says so to the door at its start, which asks every thread of the store's at a file for it
+src/db.rs	WriterHelper::spawn	vault::counted	code	1	stays	the writer's helper says what covers it: its writer's finish joins it, on a thread a crash waits for
 src/db.rs	Maint::join_merge	unlent/unlend	code	1	S1	a wait under no pin: pin::idle (R6)
 src/db.rs	Maint::land_front	unlent/unlend	code	1	S1	a wait under no pin: pin::idle (R6)
 src/db.rs	Maint::merge_window	cipher	code	1	stays	the window a merge asks ahead of its inputs, the plain store's option or the cipher's (merge_read_ahead_cipher), chosen once a merge by whether the store has a cache
@@ -141,6 +144,7 @@ src/db.rs	Maint::retire_covered	unlent/unlend	code	1	S1	a wait under no pin: pin
 src/db.rs	Maint::retire_seg	unlent/unlend	code	1	S1	a wait under no pin: pin::idle (R6)
 src/db.rs	Maint::seal_phase_wait	unlent/unlend	code	1	S1	a wait under no pin: pin::idle (R6)
 src/db.rs	Maint::sync_owed_slot	unlent/unlend	code	1	S1	a wait under no pin: pin::idle (R6)
+src/db.rs	Maint::z_collect	unlent/unlend	code	1	S1	a wait under no pin: pin::idle (R6)
 src/db.rs	Maint::z_land_cache_due	pager	code	1	stays	the builds ahead's line under a cipher: the partitions' files against the budget of the store's own cache (Options::zpages_land_cache_pct), asked a tick
 src/db.rs	Maint::z_sample_start	vault::hold	code	1	S1	vault::hold -> pin::hold
 src/db.rs	MemTable::logged	run logged	code	2	S4 (conditional; else stays)	
@@ -292,6 +296,7 @@ src/db.rs	the_forms_word_under_a_cipher_is_a_rest_and_stays_one	attn/rest word	t
 src/db.rs	the_forms_word_under_a_cipher_is_a_rest_and_stays_one	cipher	test	4	stays	cipher_looks: the plain/cipher look words of the plumbing
 src/db.rs	the_forms_word_under_a_cipher_is_a_rest_and_stays_one	crypt	test	3	stays	cipher_looks: the plain/cipher look words of the plumbing
 src/db.rs	the_forms_word_under_a_cipher_is_a_rest_and_stays_one	vault::tests	test	1	stays	cipher_looks: the plain/cipher look words of the plumbing
+src/db.rs	unfinished_create	vault::MARKER	code	1	stays	what a creation a crash ended before its first slot landed leaves names the cipher's marker among its own files: the open reads such a directory as no store and a creation sweeps it, the marker under its name and its temp name
 src/db.rs	wal_set_aside	vault::under	code	1	S6	a log's lost first sector set aside, plain stores only; the log goes behind the door at S6
 src/db/onefile.rs	One::head_page	path out of the encryption modules	code	1	stays	the data file's head is checked by the format's CRC (block::crc32)
 src/db/onefile.rs	One::head_sum	path out of the encryption modules	code	1	stays	the checksum of a file's first page is the format's CRC (block::crc32), one definition
@@ -443,3 +448,5 @@ src/ordindex.rs	OrdIndex::over	piecewise/ASK_PIECES	code	1	stays	the CRC skip an
 src/ordindex.rs	a_top_level_read_late_is_asked_for_a_run_at_a_time	paged	test	1	stays	a test of the reader over the seam's Paging: a source that counts its asks
 src/ordindex.rs	an_index_read_by_the_piece_seeks_as_the_mapped_one	piecewise/ASK_PIECES	test	1	stays	a test of the reader over the seam's Paging
 src/ordindex.rs	in_memory	paged	test	1	stays	a test of the reader over the seam's Paging
+src/db.rs	checkpoint_file	vault::copy_synced	code	1	stays	a checkpoint's copy of a file the store renames, its bytes and its sync through the one description that wrote them (vault::copy_synced), where a copy then a sync by name answered Ok over a writeback the copy's own description was told
+src/db.rs	the_output_a_cut_opens_keeps_the_mark_of_the_key_it_is_cut_ahead_of	MergeRest/NoRest	test	1	R4	the test drives a merge's emitter directly over a store in the clear, whose walk rests on nothing (NoRest)

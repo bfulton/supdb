@@ -211,6 +211,18 @@
 //!   way, and a range in which none went out of the stride form fails.
 //!   `concurrent_range` asks beside its reader threads, each of which may
 //!   be in the form file a swap replaces.
+//! - `ZFUZZ_POWER`: on Linux a seed's crash is a power cut through the
+//!   tests' file layer (`tests/cutfs`), unless this is `0`: a cut armed at
+//!   a drawn step of the layer's count past each reopen, taken there or at
+//!   the crash, whichever comes first, and the stores' directories laid as
+//!   what their syncs covered, dropped or torn by the cuts' own draw, in
+//!   half of the crashes and in every one after a cut already taken, under
+//!   every policy. Each store reopens to a state of the model from the one
+//!   a returned commit, sync, flush or close promised before the cut on,
+//!   and the one that reopened shorter is brought to the other's by a
+//!   batch. The summary counts the cuts, those laid torn and those that
+//!   lost a commit, and a range of the gate's length with none of one of
+//!   them fails. No draw of the seed's own moves.
 //! - `ZFUZZ_NOPUT`, `ZFUZZ_NOBURST`: set, no puts, or no ordered bursts.
 //! - `ZFUZZ_SEEDKEY=1`: the store's first write is a key of its own, and
 //!   one goes ahead of every write of the empty key, so that no write of
@@ -235,6 +247,8 @@ use std::sync::Arc;
 use supdb::{Db, Options, Reader, SyncPolicy, Upkeep};
 
 mod common;
+#[cfg(target_os = "linux")]
+mod cutfs;
 
 /// The seeds a run with no range takes: few, because the test lives in the gate.
 const DEFAULT_SEEDS: u64 = 4;
@@ -458,6 +472,11 @@ struct Cfg {
     /// (`Options::settle_convert_fills` off): in a quarter of the seeds
     /// under `ZFUZZ_OPTVARY`, the side generator's draw after those.
     settle_quiet: bool,
+    /// A merge's cut ahead of a key short of the key section's limit
+    /// (`Db::set_merge_cut_bytes`): in half the seeds under
+    /// `ZFUZZ_OPTVARY`, at a few hundred bytes to tens of kibibytes, the
+    /// side generator's last two draws.
+    merge_cut: Option<usize>,
     /// Under `ZFUZZ_STRIDE`, the stride form's steer; `None` without it.
     stride: Option<StrideSteer>,
 }
@@ -788,6 +807,7 @@ fn pick_cfg(rng: &mut Rng, want_cache: bool) -> Cfg {
     let _ = side.chance(25);
     let _ = side.chance(25);
     let settle_quiet = side.chance(25);
+    let (cut_low, cut_pick) = (side.chance(50), side.below(4));
     // A generator of its own, as `side` is, so that the switch moves none
     // of the draws below.
     let stride =
@@ -872,6 +892,7 @@ fn pick_cfg(rng: &mut Rng, want_cache: bool) -> Cfg {
         copy_packed: !vary || copy_packed,
         held_files: vary && held_files,
         settle_quiet: vary && settle_quiet,
+        merge_cut: (vary && cut_low).then(|| [300, 2 << 10, 16 << 10, 40 << 10][cut_pick]),
         stride,
     }
 }
@@ -1278,6 +1299,298 @@ fn counts_of(d: &Db) -> [u64; 10] {
     ]
 }
 
+// -- power cuts ---------------------------------------------------------------
+
+/// Whether a seed's crashes are power cuts through the tests' file layer
+/// (`tests/cutfs`): on Linux, unless `ZFUZZ_POWER=0`.
+fn power_on() -> bool {
+    cfg!(target_os = "linux") && std::env::var("ZFUZZ_POWER").as_deref() != Ok("0")
+}
+
+/// The steps of the file layer past an arming at which a cut may come,
+/// a draw below this.
+#[cfg(target_os = "linux")]
+const POWER_SPAN: usize = 400;
+
+/// A seed's power cuts: the layer's watch over both stores' directories,
+/// the model after every commit since the last state a returned call
+/// promised (`floor` among them), and a generator of the cuts' own, so
+/// that no draw of the seed's moves.
+#[cfg(target_os = "linux")]
+struct Power {
+    s: cutfs::Session,
+    hist: Vec<Model>,
+    floor: usize,
+    always: bool,
+    /// Under `EveryN(n)`, n: a commit that finds n standing unsynced syncs
+    /// them, and nothing leaves more, so once a commit returns every
+    /// commit through n - 1 before it is on the device (`power_commit`).
+    every: usize,
+    /// The model's index after each of the last commits of both stores the
+    /// policy counts, in a run no other kind of commit broke.
+    recent: Vec<usize>,
+    /// The segment since the last arming ends in a plain drop of both
+    /// stores and no cut: drawn by the cuts' own generator at the arming,
+    /// so that no cut is armed in it (`power_arm`).
+    drop_drawn: bool,
+    /// The log held in the process (`SyncPolicy::Explicit`), whose drop
+    /// writes out what it holds: half its segments drawn to drop.
+    held: bool,
+    rng: Rng,
+}
+
+#[cfg(target_os = "linux")]
+thread_local! {
+    static POWER: std::cell::RefCell<Option<Power>> = const { std::cell::RefCell::new(None) };
+}
+
+/// The watch begun over a seed's two directories, before either store is
+/// made.
+#[cfg(target_os = "linux")]
+fn power_begin(roots: &[&std::path::Path], sync: SyncPolicy, seed: u64) {
+    let p = Power {
+        s: cutfs::watch(roots),
+        hist: vec![Model::new()],
+        floor: 0,
+        always: sync == SyncPolicy::Always,
+        every: match sync {
+            SyncPolicy::EveryN(n) => n.max(1) as usize,
+            _ => 0,
+        },
+        recent: Vec::new(),
+        drop_drawn: false,
+        held: sync == SyncPolicy::Explicit,
+        rng: Rng::new(seed ^ 0x5AA2_E0D3_0000_0005),
+    };
+    POWER.with_borrow_mut(|x| *x = Some(p));
+}
+
+/// The watch ended, at a seed's end however it ends.
+fn power_end() {
+    #[cfg(target_os = "linux")]
+    POWER.with_borrow_mut(|x| *x = None);
+}
+
+/// The next cut armed at a drawn step past the layer's count.
+fn power_arm() {
+    #[cfg(target_os = "linux")]
+    POWER.with_borrow_mut(|x| {
+        if let Some(p) = x.as_mut() {
+            // A share of the segments end in a plain drop instead, at the
+            // next reopen that is no close: no cut is armed in them.
+            p.drop_drawn = p.rng.chance(if p.held { 50 } else { 25 });
+            if !p.drop_drawn {
+                let at = p.s.steps() + 1 + p.rng.below(POWER_SPAN) as u64;
+                p.s.cut_at(at);
+            }
+        }
+    });
+}
+
+/// Whether this segment was drawn to end in a plain drop (`power_arm`).
+fn power_drop_drawn() -> bool {
+    #[cfg(target_os = "linux")]
+    return POWER.with_borrow(|x| x.as_ref().is_some_and(|p| p.drop_drawn));
+    #[cfg(not(target_os = "linux"))]
+    false
+}
+
+/// A commit both stores answered: the model after it kept, and promised
+/// where the policy syncs every commit and both returned before the cut.
+fn power_mark(model: &Model) {
+    #[cfg(target_os = "linux")]
+    POWER.with_borrow_mut(|x| {
+        if let Some(p) = x.as_mut() {
+            if p.hist.last() != Some(model) {
+                p.hist.push(model.clone());
+            }
+            if p.always && !p.s.taken() {
+                p.floor = p.hist.len() - 1;
+            }
+            // A commit the window does not count: the run starts again.
+            p.recent.clear();
+        }
+    });
+    #[cfg(not(target_os = "linux"))]
+    let _ = model;
+}
+
+/// A commit both stores made by the plain path, which the policy counts
+/// alike in each (`Power::every`): as `power_mark`, and under `EveryN(n)`
+/// the floor moved to the commit n - 1 before it, once n stand in a run.
+fn power_commit(model: &Model) {
+    #[cfg(target_os = "linux")]
+    POWER.with_borrow_mut(|x| {
+        if let Some(p) = x.as_mut() {
+            if p.hist.last() != Some(model) {
+                p.hist.push(model.clone());
+            }
+            if p.always && !p.s.taken() {
+                p.floor = p.hist.len() - 1;
+            }
+            if p.every > 0 && !p.s.taken() {
+                p.recent.push(p.hist.len() - 1);
+                if p.recent.len() > p.every {
+                    p.recent.remove(0);
+                }
+                if p.recent.len() == p.every {
+                    p.floor = p.floor.max(p.recent[0]);
+                }
+            }
+        }
+    });
+    #[cfg(not(target_os = "linux"))]
+    let _ = model;
+}
+
+/// A `sync`, a `flush` or a close that both stores answered: everything
+/// committed before it promised, where both returned before the cut.
+fn power_promise(model: &Model) {
+    #[cfg(target_os = "linux")]
+    POWER.with_borrow_mut(|x| {
+        if let Some(p) = x.as_mut() {
+            if p.hist.last() != Some(model) {
+                p.hist.push(model.clone());
+            }
+            if !p.s.taken() {
+                p.floor = p.hist.len() - 1;
+            }
+        }
+    });
+    #[cfg(not(target_os = "linux"))]
+    let _ = model;
+}
+
+/// Whether the seed's cut has been taken.
+fn power_taken() -> bool {
+    #[cfg(target_os = "linux")]
+    return POWER.with_borrow(|x| x.as_ref().is_some_and(|p| p.s.taken()));
+    #[cfg(not(target_os = "linux"))]
+    false
+}
+
+/// A draw of the cuts' own generator.
+fn power_chance(pct: usize) -> bool {
+    #[cfg(target_os = "linux")]
+    return POWER.with_borrow_mut(|x| x.as_mut().is_some_and(|p| p.rng.chance(pct)));
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = pct;
+        false
+    }
+}
+
+/// The cut taken where none came yet, the stores gone, and the state it
+/// leaves laid in their directories, dropped or torn by the cuts' draw:
+/// the mode, the step it came before and the layer's trail of steps.
+fn power_lay(z: Db, r: Db) -> (String, Vec<String>) {
+    #[cfg(target_os = "linux")]
+    return POWER.with_borrow_mut(|x| {
+        let p = x.as_mut().expect("a seed with power cuts");
+        p.s.cut_now();
+        let at = p.s.cut_step();
+        // The trail to the cut, whose state is the one laid, however far
+        // the stores ran past it.
+        let mut trail = p.s.cut_trail().expect("the cut is taken");
+        trail.push(format!(
+            "(the cut; the stores ran on to step {})",
+            p.s.steps()
+        ));
+        drop(z);
+        drop(r);
+        let mode = if p.rng.chance(50) {
+            cutfs::Mode::Drop
+        } else {
+            cutfs::Mode::Tear(p.rng.next())
+        };
+        p.s.restore(mode);
+        (format!("{mode:?} before step {at:?}"), trail)
+    });
+    #[cfg(not(target_os = "linux"))]
+    {
+        drop(z);
+        drop(r);
+        (String::new(), Vec::new())
+    }
+}
+
+/// Which model since the last promise a store reopened after a cut holds:
+/// the newest it equals, at or past the promised one.
+fn power_which(got: &Model) -> Result<usize, (usize, usize)> {
+    #[cfg(target_os = "linux")]
+    return POWER.with_borrow(|x| {
+        let p = x.as_ref().expect("a seed with power cuts");
+        (p.floor..p.hist.len())
+            .rev()
+            .find(|&k| live(&p.hist[k]) == *got)
+            .ok_or((p.floor, p.hist.len()))
+    });
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = got;
+        Err((0, 0))
+    }
+}
+
+/// The model at `k`, which both stores now hold, as the start of the next
+/// stretch.
+fn power_settle(k: usize) -> Model {
+    #[cfg(target_os = "linux")]
+    return POWER.with_borrow_mut(|x| {
+        let p = x.as_mut().expect("a seed with power cuts");
+        let m = p.hist[k].clone();
+        p.hist = vec![m.clone()];
+        p.floor = 0;
+        p.recent.clear();
+        m
+    });
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = k;
+        Model::new()
+    }
+}
+
+/// The count of models kept since the last promise.
+fn power_len() -> usize {
+    #[cfg(target_os = "linux")]
+    return POWER.with_borrow(|x| x.as_ref().map_or(0, |p| p.hist.len()));
+    #[cfg(not(target_os = "linux"))]
+    0
+}
+
+/// The models a cut's reopen could have held, for a failure's line.
+fn power_hist(k: usize) -> Model {
+    #[cfg(target_os = "linux")]
+    return POWER.with_borrow(|x| x.as_ref().map(|p| p.hist[k].clone()).unwrap_or_default());
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = k;
+        Model::new()
+    }
+}
+
+/// `d`, which holds `from`, brought to `to` by one batch: every key whose
+/// values differ deleted and its values appended again.
+fn bring(d: &mut Db, from: &Model, to: &Model) -> std::io::Result<()> {
+    let keys: BTreeSet<&Vec<u8>> = from.keys().chain(to.keys()).collect();
+    for k in keys {
+        let (a, b) = (from.get(k), to.get(k));
+        let (a, b) = (
+            a.map(|v| v.as_slice()).unwrap_or(&[]),
+            b.map(|v| v.as_slice()).unwrap_or(&[]),
+        );
+        if a != b {
+            d.delete(k);
+            for v in b {
+                d.append(k, v);
+            }
+        }
+    }
+    d.commit()?;
+    d.sync()
+}
+
 fn note(rec: Rec) {
     LOG.with_borrow_mut(|l| l.recs.push(rec));
 }
@@ -1465,6 +1778,7 @@ fn cond_write(
     for op in staged.drain(..) {
         apply(model, &op);
     }
+    power_mark(model);
     note_commit("transaction", z, r);
     Ok(())
 }
@@ -1522,6 +1836,7 @@ fn taken(op: Op, z: &Db, r: &Db, model: &mut Model) {
         op: op.clone(),
     });
     apply(model, &op);
+    power_mark(model);
     note_commit("commit", z, r);
 }
 
@@ -1695,6 +2010,7 @@ fn drop_batch(
                 for op in staged.drain(..) {
                     apply(model, &op);
                 }
+                power_mark(model);
                 note_commit("commit", z, r);
             } else {
                 staged.clear();
@@ -1768,6 +2084,7 @@ fn drop_batch(
                 });
             } else {
                 apply(model, &Op::Append(key(1), b"dropped".to_vec()));
+                power_mark(model);
                 note_commit("commit", z, r);
             }
             rolled[4] += u64::from(took[0] || took[1]);
@@ -1814,6 +2131,7 @@ fn commit_both(
     for op in staged.drain(..) {
         apply(model, &op);
     }
+    power_commit(model);
     note_commit("commit", z, r);
     Ok(())
 }
@@ -2539,6 +2857,10 @@ struct Stats {
     /// summed over the store's opens: what
     /// says a run under `ZFUZZ_KEEPONE` reached the path it is for.
     abandons: u64,
+    /// The outputs either store's merges ended ahead of a key short of
+    /// the limit (`Db::merge_cap_cuts`), summed as `abandons` is: what says
+    /// a run under `ZFUZZ_OPTVARY` reached the cut.
+    cuts: u64,
     /// The times either store's own cache budget bound
     /// (`Options::scan_cache_auto`), summed as `abandons` is: what says a
     /// run under `ZFUZZ_AUTOCACHE` reached the binding.
@@ -2642,6 +2964,12 @@ struct Stats {
     /// write, and the batches the stores dropped out of a live table
     /// (`SealWaits::batches_dropped`).
     rolled: [u64; 5],
+    /// With power cuts (`power_on`): the cuts, the ones laid torn, the
+    /// ones whose stores reopened short of the last commit made, and the
+    /// reopens that dropped the stores with no cut and compared them whole,
+    /// and of those the ones where a store held commits unwritten, which
+    /// its drop writes out (`SyncPolicy::Explicit`).
+    power: [u64; 5],
 }
 
 /// What the stride form did in a seed (`ZCounts`' stride counts), summed
@@ -2859,6 +3187,7 @@ fn run_seed(seed: u64, want_cache: bool, verbose: bool) -> Result<Stats, String>
     STEP.set(-1);
     LOG.with_borrow_mut(|l| *l = Log::default());
     let run = std::panic::catch_unwind(|| run_seed_inner(seed, want_cache, verbose));
+    power_end();
     let at = format!(
         "[step {} of {}] [cfg {}{}]",
         STEP.get(),
@@ -2917,8 +3246,18 @@ fn run_seed_inner(seed: u64, want_cache: bool, verbose: bool) -> Result<Stats, S
     if verbose {
         eprintln!("seed {seed}{}: {cfg:?}", pin_note());
     }
+    // With power cuts the layer watches both directories from before the
+    // stores are made, and the first cut is armed once both are.
+    let power = power_on();
+    #[cfg(target_os = "linux")]
+    if power {
+        power_begin(&[&dz, &dr], cfg.sync, seed);
+    }
     let mut z = Db::create(&dz, opts_z(&cfg)).map_err(|e| format!("create z: {e}"))?;
     let mut r = Db::create(&dr, opts(&cfg)).map_err(|e| format!("create r: {e}"))?;
+    z.set_merge_cut_bytes(cfg.merge_cut);
+    r.set_merge_cut_bytes(cfg.merge_cut);
+    power_arm();
     census_gate(&z, env_flag("ZFUZZ_ZPAGES"));
     census_gate(&r, false);
     let seedkey_first = env_flag("ZFUZZ_SEEDKEY");
@@ -2963,6 +3302,7 @@ fn run_seed_inner(seed: u64, want_cache: bool, verbose: bool) -> Result<Stats, S
         if rng.chance(70) {
             z.flush().map_err(|e| format!("flush z: {e}"))?;
             r.flush().map_err(|e| format!("flush r: {e}"))?;
+            power_promise(&model);
             note_event("flush", &z, &r);
         }
     }
@@ -2972,6 +3312,7 @@ fn run_seed_inner(seed: u64, want_cache: bool, verbose: bool) -> Result<Stats, S
         reopens: 0,
         tailed: [0; 2],
         abandons: 0,
+        cuts: 0,
         bindings: 0,
         beside: 0,
         evicted: 0,
@@ -2990,6 +3331,7 @@ fn run_seed_inner(seed: u64, want_cache: bool, verbose: bool) -> Result<Stats, S
         stride: StrideStats::default(),
         paged: [0; 4],
         rolled: [0; 5],
+        power: [0; 5],
     };
     let mut fails: Vec<String> = Vec::new();
     let mut absent = absent_around(&pool, &mut rng);
@@ -3095,6 +3437,7 @@ fn run_seed_inner(seed: u64, want_cache: bool, verbose: bool) -> Result<Stats, S
                             for op in staged.drain(..) {
                                 apply(&mut model, &op);
                             }
+                            power_mark(&model);
                             note_commit("writer claim", &z, &r);
                             w
                         } else {
@@ -3154,6 +3497,7 @@ fn run_seed_inner(seed: u64, want_cache: bool, verbose: bool) -> Result<Stats, S
                     op: op.clone(),
                 });
                 apply(&mut model, &op);
+                power_mark(&model);
                 note_commit("commit", &z, &r);
                 st.share[3] += 1;
                 if share_rng.chance(15) {
@@ -3259,6 +3603,7 @@ fn run_seed_inner(seed: u64, want_cache: bool, verbose: bool) -> Result<Stats, S
                     commit_both(&mut z, &mut r, &mut model, &mut staged)?;
                     z.flush().map_err(|e| format!("flush z: {e}"))?;
                     r.flush().map_err(|e| format!("flush r: {e}"))?;
+                    power_promise(&model);
                     note_event("flush", &z, &r);
                 }
                 45..=64 => {
@@ -3315,6 +3660,7 @@ fn run_seed_inner(seed: u64, want_cache: bool, verbose: bool) -> Result<Stats, S
                     if rng.chance(70) {
                         z.flush().map_err(|e| format!("flush z: {e}"))?;
                         r.flush().map_err(|e| format!("flush r: {e}"))?;
+                        power_promise(&model);
                         note_event("flush", &z, &r);
                     }
                     absent = absent_around(&pool, &mut rng);
@@ -3354,6 +3700,7 @@ fn run_seed_inner(seed: u64, want_cache: bool, verbose: bool) -> Result<Stats, S
                     writers = None;
                     count_share(&mut st, &z, &r);
                     st.abandons += z.upkeep_abandons() + r.upkeep_abandons();
+                    st.cuts += z.merge_cap_cuts() + r.merge_cap_cuts();
                     st.bindings += z.cache_bindings() + r.cache_bindings();
                     st.beside += z.seal_waits().merges_beside + r.seal_waits().merges_beside;
                     if let Some(c) = z.cipher_counts() {
@@ -3385,13 +3732,110 @@ fn run_seed_inner(seed: u64, want_cache: bool, verbose: bool) -> Result<Stats, S
                         for op in staged.drain(..) {
                             apply(&mut model, &op);
                         }
+                        power_promise(&model);
                     }
                     // A store that holds its log is dropped too: what it
                     // held goes to the file as it drops, every commit of
                     // it, and the open replays them; one that syncs every
                     // few commits only once a sync has covered them.
-                    let clean = rng.chance(50) || (every && !synced) || !cfg.held_frames;
-                    if clean {
+                    let exact = !(every && !synced) && cfg.held_frames;
+                    let clean = rng.chance(50) || !exact;
+                    // With power cuts, a cut already taken is the crash, a
+                    // segment drawn to end in a drop where one is exact ends
+                    // in one (below), and otherwise half of the reopens are a
+                    // crash, under every policy: what a cut loses is what no
+                    // returned call promised.
+                    // In a seed that holds its log, a drawn drop waits for a
+                    // reopen that finds commits held, closing cleanly till
+                    // then (a close arms nothing): a drop over nothing held
+                    // tests nothing of writing them out.
+                    let held_now = z.wal_held().held > 0 || r.wal_held().held > 0;
+                    let drop_ready = power_drop_drawn()
+                        && (!matches!(cfg.sync, SyncPolicy::Explicit) || held_now);
+                    let drop_waits = exact && power_drop_drawn() && !drop_ready;
+                    let clean = if power {
+                        !(power_taken()
+                            || (exact && drop_ready)
+                            || (!drop_waits && power_chance(50)))
+                    } else {
+                        clean
+                    };
+                    // And the reopens that are no close in a segment drawn to
+                    // end so, where a drop is exact as above, drop the
+                    // stores and compare them whole, as a process's end
+                    // leaves them: what a drop writes out (a held log's
+                    // commits) is held there. Elsewhere a cut answers what
+                    // the device keeps, taken at the reopen where none was
+                    // armed.
+                    let dropped = power && !clean && exact && drop_ready;
+                    assert!(
+                        !dropped || !power_taken(),
+                        "premise: a segment drawn to drop took no cut"
+                    );
+                    if power && !clean && !dropped {
+                        note(Rec::Lost { step: STEP.get() });
+                        staged.clear();
+                        note_event("power cut", &z, &r);
+                        let (how, trail) = power_lay(z, r);
+                        st.power[0] += 1;
+                        st.power[1] += u64::from(how.starts_with("Tear"));
+                        z = Db::open(&dz, opts_z(&cfg)).map_err(|e| {
+                            format!(
+                                "open z after a power cut, {how}: {e}\n  {}",
+                                trail.join("\n  ")
+                            )
+                        })?;
+                        r = Db::open(&dr, opts(&cfg)).map_err(|e| {
+                            format!(
+                                "open r after a power cut, {how}: {e}\n  {}",
+                                trail.join("\n  ")
+                            )
+                        })?;
+                        z.set_merge_cut_bytes(cfg.merge_cut);
+                        r.set_merge_cut_bytes(cfg.merge_cut);
+                        let mut held = Vec::new();
+                        for (name, d) in [("z", &z), ("r", &r)] {
+                            let (got, faults) = scan_all(d);
+                            if !faults.is_empty() {
+                                return Err(format!(
+                                    "{name} after a power cut, {how}: {}",
+                                    faults.join("; ")
+                                ));
+                            }
+                            match power_which(&got) {
+                                Ok(k) => held.push(k),
+                                Err((floor, n)) => {
+                                    // The nearest state, by the keys that differ.
+                                    let near = (floor..n)
+                                        .min_by_key(|&k| {
+                                            let want = live(&power_hist(k));
+                                            got.keys()
+                                                .chain(want.keys())
+                                                .filter(|x| got.get(*x) != want.get(*x))
+                                                .count()
+                                        })
+                                        .unwrap_or(floor);
+                                    return Err(format!(
+                                        "{name} after a power cut, {how}, holds none of the {} states from the one promised on (state {floor} of {n}); the nearest is state {near}: {}\n  {}",
+                                        n - floor,
+                                        model_diff(&got, &live(&power_hist(near))),
+                                        trail.join("\n  ")
+                                    ));
+                                }
+                            }
+                        }
+                        let k = held[0].max(held[1]);
+                        st.power[2] += u64::from(k + 1 < power_len());
+                        for (i, d) in [&mut z, &mut r].into_iter().enumerate() {
+                            if held[i] < k {
+                                bring(d, &power_hist(held[i]), &power_hist(k)).map_err(|e| {
+                                    format!("bring a store to the other's state: {e}")
+                                })?;
+                            }
+                        }
+                        model = power_settle(k);
+                        power_arm();
+                    } else if clean {
                         for op in staged.drain(..) {
                             // close commits the staged batch.
                             apply(&mut model, &op);
@@ -3399,15 +3843,28 @@ fn run_seed_inner(seed: u64, want_cache: bool, verbose: bool) -> Result<Stats, S
                         note_commit("close", &z, &r);
                         z.close().map_err(|e| format!("close z: {e}"))?;
                         r.close().map_err(|e| format!("close r: {e}"))?;
+                        power_promise(&model);
+                        z = Db::open(&dz, opts_z(&cfg)).map_err(|e| format!("open z: {e}"))?;
+                        r = Db::open(&dr, opts(&cfg)).map_err(|e| format!("open r: {e}"))?;
+                        z.set_merge_cut_bytes(cfg.merge_cut);
+                        r.set_merge_cut_bytes(cfg.merge_cut);
                     } else {
                         note(Rec::Lost { step: STEP.get() });
                         note_event("crash", &z, &r);
                         staged.clear();
+                        st.power[3] += u64::from(dropped);
+                        st.power[4] +=
+                            u64::from(dropped && (z.wal_held().held > 0 || r.wal_held().held > 0));
                         drop(z);
                         drop(r);
+                        z = Db::open(&dz, opts_z(&cfg)).map_err(|e| format!("open z: {e}"))?;
+                        r = Db::open(&dr, opts(&cfg)).map_err(|e| format!("open r: {e}"))?;
+                        z.set_merge_cut_bytes(cfg.merge_cut);
+                        r.set_merge_cut_bytes(cfg.merge_cut);
+                        if dropped {
+                            power_arm();
+                        }
                     }
-                    z = Db::open(&dz, opts_z(&cfg)).map_err(|e| format!("open z: {e}"))?;
-                    r = Db::open(&dr, opts(&cfg)).map_err(|e| format!("open r: {e}"))?;
                     census_gate(&z, env_flag("ZFUZZ_ZPAGES"));
                     census_gate(&r, false);
                     st.reopens += 1;
@@ -3594,6 +4051,7 @@ fn run_seed_inner(seed: u64, want_cache: bool, verbose: bool) -> Result<Stats, S
     drop(writers);
     count_share(&mut st, &z, &r);
     st.abandons += z.upkeep_abandons() + r.upkeep_abandons();
+    st.cuts += z.merge_cap_cuts() + r.merge_cap_cuts();
     st.bindings += z.cache_bindings() + r.cache_bindings();
     st.beside += z.seal_waits().merges_beside + r.seal_waits().merges_beside;
     if let Some(c) = z.cipher_counts() {
@@ -3705,6 +4163,7 @@ fn run_range() {
     let (mut bad, mut reopens, mut abandons, mut bindings, mut beside, mut switches) =
         (Vec::new(), 0u64, 0u64, 0u64, 0u64, 0u64);
     let mut recuts = 0u64;
+    let mut cuts = 0u64;
     let mut point = [0u64; 18];
     let mut heads = [0u64; 2];
     let mut held = [0u64; 2];
@@ -3721,6 +4180,7 @@ fn run_range() {
     let mut stride = StrideStats::default();
     let mut paged = [0u64; 4];
     let mut rolled = [0u64; 5];
+    let mut power = [0u64; 5];
     let ran = seeds.len();
     let (mut evicted, mut fills, mut zreads) = (0u64, 0u64, 0u64);
     let mut one = 0u64;
@@ -3746,6 +4206,7 @@ fn run_range() {
                 stride.merge(&s.stride);
                 reopens += s.reopens;
                 abandons += s.abandons;
+                cuts += s.cuts;
                 bindings += s.bindings;
                 beside += s.beside;
                 evicted += s.evicted;
@@ -3779,12 +4240,15 @@ fn run_range() {
                 for (a, b) in rolled.iter_mut().zip(s.rolled) {
                     *a += b;
                 }
+                for (a, b) in power.iter_mut().zip(s.power) {
+                    *a += b;
+                }
             }
             Err(e) => bad.push(format!("seed {seed}: {e}")),
         }
     }
     eprintln!(
-        "seeds {from}..{to}: reopens {reopens}, abandons {abandons}, bindings {bindings}, merges beside {beside}, cache units given back {evicted}, chunks decrypted {fills}, reads through a form {zreads}, forms-off switches {switches}, sparse forms recut {recuts}, heads owned {} given back {}, point parts {} admits {} key hits {} walk owned {} walk parts {} stale exits {} cursor steps {} bounds by head {} landings left {} quiet merges {} key sequences kept {} rank patches {} rank starts {} copies packed {} unpacked {}, seal pieces laid {}, log frames dropped {} spilled {}, held logs with no frames {frameless}, overwriting puts {} overwrites {}, point reads two-source {} layered {} placed {}, FAILURES {}",
+        "seeds {from}..{to}: reopens {reopens}, abandons {abandons}, merge cuts {cuts}, bindings {bindings}, merges beside {beside}, cache units given back {evicted}, chunks decrypted {fills}, reads through a form {zreads}, forms-off switches {switches}, sparse forms recut {recuts}, heads owned {} given back {}, point parts {} admits {} key hits {} walk owned {} walk parts {} stale exits {} cursor steps {} bounds by head {} landings left {} quiet merges {} key sequences kept {} rank patches {} rank starts {} copies packed {} unpacked {}, seal pieces laid {}, log frames dropped {} spilled {}, held logs with no frames {frameless}, overwriting puts {} overwrites {}, point reads two-source {} layered {} placed {}, FAILURES {}",
         heads[0],
         heads[1],
         point[0],
@@ -3823,6 +4287,31 @@ fn run_range() {
         bad.push(format!(
             "the paged walks met no deleted key in one of the places a store holds one: {paged:?}"
         ));
+    }
+    if power_on() {
+        eprintln!(
+            "seeds {from}..{to}: power cuts {}, laid torn {}, reopened short of the last commit {}, dropped with no cut {}, {} of them over commits held unwritten",
+            power[0], power[1], power[2], power[3], power[4]
+        );
+        // A range of the gate's length that cut no power, laid no cut
+        // torn, or lost no commit at one tested nothing of what a sync
+        // does not cover; one that dropped no store with no cut held no
+        // drop to writing out what it holds, and, where seeds hold their
+        // log (`ZFUZZ_OPTVARY`), one that dropped none over commits held
+        // unwritten held no drop to writing them out.
+        let held_drops = !env_flag("ZFUZZ_OPTVARY") || power[4] > 0;
+        // A drop is drawn only where a store's log has frames
+        // (`Cfg::held_frames`), which `ZFUZZ_SHARE=all` turns off in every
+        // seed: no drop can come there, and none is asked for.
+        let drops = share_mode() == 2 || power[3] > 0;
+        if bad.is_empty()
+            && ran >= 24
+            && (power[1] == 0 || power[0] == power[1] || power[2] == 0 || !drops || !held_drops)
+        {
+            bad.push(format!(
+                "the power cuts were none, all of one way, or lost nothing, in {ran} seeds: {power:?}"
+            ));
+        }
     }
     if env_flag("ZFUZZ_ROLLBACK") {
         eprintln!(
@@ -4251,7 +4740,24 @@ fn run_concurrent(seed: u64, secs_ops: usize, snapshots: bool) -> Result<(u64, u
                 db.flush().map_err(|e| format!("flush: {e}"))?;
             }
             6..=14 => db.settle().map_err(|e| format!("settle: {e}"))?,
-            15..=18 => db.settle().map_err(|e| format!("settle: {e}"))?,
+            15..=18 => {
+                db.settle().map_err(|e| format!("settle: {e}"))?;
+                // With the segment work inline nothing but a settle of the
+                // form starts a form file's build or takes a request for a
+                // conversion (`Db::zpages_settle`): on a thread of its own
+                // the segment work does both at the turns of its loop
+                // (`Maint::z_step`). So under `ZFUZZ_STRIDE` an inline
+                // seed settles the form here, beside the readers, as the
+                // sequential range's does; without it such a seed's
+                // partitions had no stride file until the settled asks at
+                // its end, every request above was replaced untaken, and
+                // its readers read no form a build or a conversion had
+                // just swapped in.
+                if stride && !cfg.bg {
+                    db.zpages_settle()
+                        .map_err(|e| format!("zpages settle: {e}"))?;
+                }
+            }
             _ => {}
         }
         if step % 64 == 0 && !errs.lock().unwrap().is_empty() {
@@ -4304,7 +4810,10 @@ fn run_concurrent(seed: u64, secs_ops: usize, snapshots: bool) -> Result<(u64, u
         );
         if moved.0 + moved.1 != 3 || moved.0.abs_diff(moved.1) != 1 {
             return Err(format!(
-                "seed {seed} ({cfg:?}): three settled asks of the first partition moved it in and out {moved:?} times"
+                "seed {seed} ({cfg:?}): three settled asks of the first partition moved it in and out {moved:?} times; \
+                 of the asks the segment work took, {} found no served partition free and {} one that may not move",
+                after.convert_ask_unserved - before.convert_ask_unserved,
+                after.convert_ask_unmoved - before.convert_ask_unmoved,
             ));
         }
     }
