@@ -1674,3 +1674,21 @@ Cipher memory file left after Db::crash: if the published state holds it, retire
 ## 11:46 AM ET — cipher: SEAL_STEPS reverted; cost red: Db::create closure (+1.3k once/creation, ~bound accepted); Options::clone +65/+520 -> base 4036f56d was green, so #85's: count calls/Ir, fix cause.
 
 ## 11:58 AM ET — tenx: (c) in fea72856 (landing re-reads room, test+mutant); suite 43MB was throughput, no fix. 30M still killed: arenas hold ~100MB non-simultaneous peaks. Ruled (b) malloc_trim gated (bound set + anon past share, at seal/merge end, once/landing; gnu only, in blocks door; held to census before/after; priced by call time + lag cells). (a) only if needed.
+
+# Coordinator log (third account, session_01YFNodyTRSAhX26UdbeKXGD), 2026-12-09 ET
+
+## 6:12 PM ET Dec 9 — took over; the base's cost is GREEN; cipher restarted
+- Read CLAUDE.md, HANDOFF.md, this log, the briefs. deps ready (default + profile). Live heads as HANDOFF's table.
+- `COST_BASE=80ca119 sh scripts/check.sh cost` on 4036f56d alone (worktree /home/user/wt-base, own TMPDIR, 5:28-6:09 PM):
+  exit 0, `cost: green`, every probe. merge `Seg::bloom_and_tombs` +16.001 (bound 16.1); `Options::clone` +56 over
+  the run in commit_durable/commit_buffered, +0.004 an op in land (bound 0.005); `AlignedWriter::stream_hash` DOWN
+  128,000 against 80ca119 in every probe (2,898,738 / 2,898,280 / 2,898,458 / 2,898,056 across four probes of one
+  binary; cost-red's own head-against-head step read +414).
+- SETTLED: the base carries no red against 80ca119. The +17.0 and the clone reds were the helpers' own (cipher's
+  clone fixed at bf0d4362). stream_hash's spread reds only a count of a head against 4036f56d (same code), never the
+  merge's count against 80ca119: no verdict rests on it. Its naming (what moves the count between runs) goes to
+  ROADMAP.md as one paragraph at the next merge, not into a piece.
+- READING of the owner's "one at a time": one piece in flight at a time, in the order cipher (#85), kept, ten times
+  its bound, bench (#89); threads (#91) merges the base once #89 has landed. Said so in the 5:27 PM status.
+- CIPHER restarted 5:27 PM: "supdb: review: cipher" session_01YFNodwrNWnSMLPscGkZMSh, from bf0d4362, brief from
+  HANDOFF's row (whole gate, enc, fuzz x4, cost against 80ca119, hosted run, report). Sent it the base's cost lines.
