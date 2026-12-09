@@ -4567,15 +4567,15 @@ impl Options {
     /// A fresh live table: shared by the handles' writes where
     /// `shared_writers` says, its value arena capped at `cap` bytes, the
     /// seal's threshold when it is made, and the one writer's otherwise.
-    fn live_table(&self, pool: &TablePool, cap: usize) -> MemTable {
-        self.table_of(self.shared_writers, pool, cap)
+    fn live_table(&self, pool: &TablePool, cap: usize, reserve: u64) -> MemTable {
+        self.table_of(self.shared_writers, pool, cap, reserve)
     }
 
     /// A fresh live table of the kind asked for: `shared`, the handles'
     /// (`SharedTable`), or the one writer's. `live_table` asks for what
     /// `shared_writers` says, and a store that shares on demand
     /// (`share_on_write`) for what its writer last chose (`Db::fresh_table`).
-    fn table_of(&self, shared: bool, pool: &TablePool, cap: usize) -> MemTable {
+    fn table_of(&self, shared: bool, pool: &TablePool, cap: usize, reserve: u64) -> MemTable {
         let t = if shared {
             MemTable::new_shared(
                 self.block_shape(pool),
@@ -4591,7 +4591,7 @@ impl Options {
         } else {
             MemTable::new(self.block_shape(pool))
         };
-        t.charge.set_top(self.room_top(pool));
+        t.charge.set_room(self.room_top(pool, reserve), reserve);
         t
     }
 
@@ -4601,15 +4601,18 @@ impl Options {
     /// limit less what the process's other owners hold that the kernel
     /// cannot take back -- its anonymous bytes that are not the store's
     /// tables' own blocks, its shared memory -- and less what the kernel
-    /// holds charged; the live table, the one frozen and the one kept for
-    /// the upkeep's look share it (`TABLES_AT_THE_FLOORS`). The tables are
+    /// holds charged, and less what the next merge's cuts will hold of the
+    /// keys it walks, `reserve` (`merge_reserve`), which grows after the
+    /// reading where the tables would have taken it; the live table, the
+    /// one frozen and the one kept for the upkeep's look share what is
+    /// left (`TABLES_AT_THE_FLOORS`). The tables are
     /// what this moves, so their own bytes are taken out of what it reads:
     /// left in, a table's blocks would shrink the next table's top, and the
     /// tops would walk down to the floor. The page cache is the kernel's to
     /// take back and is not subtracted. No limit read, no top.
     #[cold]
     #[inline(never)]
-    fn room_top(&self, pool: &TablePool) -> usize {
+    fn room_top(&self, pool: &TablePool, reserve: u64) -> usize {
         let tables = pool
             .1
             .as_ref()
@@ -4629,7 +4632,10 @@ impl Options {
             },
         };
         let others = anon.saturating_sub(tables);
-        let room = limit.saturating_sub(others).saturating_sub(kernel);
+        let room = limit
+            .saturating_sub(others)
+            .saturating_sub(kernel)
+            .saturating_sub(reserve);
         usize::try_from(room / TABLES_AT_THE_FLOORS).unwrap_or(usize::MAX)
     }
 
@@ -34401,6 +34407,45 @@ impl State {
 /// cap a no-op on a store too small to have a lag problem.
 const SEAL_CAP_FLOOR: usize = 1 << 20;
 
+/// The most a merge's cuts would hold of the keys it walks over `segs`
+/// (`Slicer`): under given fences the keys of the fence it walks, at most
+/// a partition's keys with those of every piece that meets it, and with
+/// none every key; each at most `FENCE_MAX` bytes beside its offset. A
+/// piece that meets two partitions is counted in each, and keys two
+/// inputs share are counted twice: the most, never less. Read with the
+/// room, once a table (`Options::room_top`).
+#[cold]
+#[inline(never)]
+fn merge_reserve(segs: &[std::sync::Arc<Seg>]) -> u64 {
+    let np = segs.partition_point(|s| s.level > 0);
+    let (parts, pieces) = segs.split_at(np);
+    let keys = if parts.is_empty() {
+        pieces.iter().map(|q| q.blob.keys() as u64).sum()
+    } else {
+        parts
+            .iter()
+            .map(|p| {
+                let met: u64 = pieces
+                    .iter()
+                    .filter(|q| {
+                        !(!p.lo.is_empty()
+                            && q.hi
+                                .as_ref()
+                                .is_some_and(|h| h.as_slice() <= p.lo.as_slice()))
+                            && !p.hi.as_ref().is_some_and(|h| {
+                                !q.lo.is_empty() && q.lo.as_slice() >= h.as_slice()
+                            })
+                    })
+                    .map(|q| q.blob.keys() as u64)
+                    .sum();
+                p.blob.keys() as u64 + met
+            })
+            .max()
+            .unwrap_or(0)
+    };
+    keys.saturating_mul((FENCE_MAX + std::mem::size_of::<usize>()) as u64)
+}
+
 /// The writer's tables that stand whatever the bounds on them
 /// (`Options::room_top`): the live table, the one frozen table a freeze
 /// lets through whatever it holds (`Options::frozen_bytes`), and the one
@@ -43948,6 +43993,7 @@ impl Reader {
         let top = st.mem.charge.top();
         if top != usize::MAX {
             put(&mut out, "room_top", top as u64);
+            put(&mut out, "room_reserve", st.mem.charge.reserve());
         }
         let misc = (fs.pending.borrow().capacity() * 16
             + fs.snap_added.borrow().capacity() * 4
@@ -46147,7 +46193,8 @@ impl Db {
                 // Bound by its records as every later table is
                 // (`MemTable::recs_bound`): the first table of a store is
                 // no exception to the key section's limit.
-                let mem = opts.live_table(&block_pool, opts.seal_bytes);
+                // A store made empty: no merge has keys to hold.
+                let mem = opts.live_table(&block_pool, opts.seal_bytes, 0);
                 mem.recs_bound
                     .store(recs_bound(&opts), AtomicOrdering::Relaxed);
                 std::sync::Arc::new(mem)
@@ -47424,7 +47471,9 @@ impl Db {
         // table shared (`Options::shared_writers`) has it sealed once the
         // store is made, before any handle can write, and an empty one is
         // the shared table from the start (below).
-        let mem = opts.table_of(false, &block_pool, opts.seal_bytes);
+        // Before the segments are opened: the open's first table reads no
+        // merge's keys, and the tables after it read them.
+        let mem = opts.table_of(false, &block_pool, opts.seal_bytes, 0);
         mem.from.store(sealed, AtomicOrdering::Relaxed);
         mem.recs_bound
             .store(recs_bound(&opts), AtomicOrdering::Relaxed);
@@ -47556,7 +47605,7 @@ impl Db {
         mem.commit(wkey.writing());
         let seal_replayed = opts.shared_writers && !mem.is_empty();
         let mem = if opts.shared_writers && mem.is_empty() {
-            opts.live_table(&block_pool, opts.seal_bytes)
+            opts.live_table(&block_pool, opts.seal_bytes, 0)
         } else {
             mem
         };
@@ -50184,7 +50233,9 @@ impl Db {
         let fresh = MemTable::new(self.opts.block_shape(&self.shared.table_pool));
         // The batch's table holds what the old one held: the top it was
         // made with stands.
-        fresh.charge.set_top(mem.charge.top());
+        fresh
+            .charge
+            .set_room(mem.charge.top(), mem.charge.reserve());
         fresh.from.store(
             mem.from.load(AtomicOrdering::Relaxed),
             AtomicOrdering::Relaxed,
@@ -51552,6 +51603,7 @@ impl Db {
             shared,
             &self.shared.table_pool,
             self.shared.shared_cap.load(AtomicOrdering::Relaxed),
+            merge_reserve(&self.state().segs),
         );
         // Where it begins in the log: nothing is staged when a table is
         // made, so every record past this number is the new table's.
@@ -64868,6 +64920,9 @@ impl Maint {
     ) {
         let l0_aligned = sort_segs(&mut segs);
         let (parts, piece_runs, fence_words) = State::placing(&segs, l0_aligned);
+        // What a merge over the set this publishes would hold for its cuts,
+        // which the room a fresh table is given leaves out.
+        let reserve = merge_reserve(&segs);
         // One fresh table for every attempt: a landing that lost the swap
         // installs the same empty table on its retry. Made where an attempt
         // finds the table it retires still live, the one branch that
@@ -64883,6 +64938,7 @@ impl Maint {
             let t = m.opts.live_table(
                 &m.shared.table_pool,
                 m.shared.shared_cap.load(AtomicOrdering::Relaxed),
+                reserve,
             );
             t.recs_bound
                 .store(recs_bound(&m.opts), AtomicOrdering::Relaxed);

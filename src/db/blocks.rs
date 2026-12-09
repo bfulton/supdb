@@ -317,6 +317,9 @@ pub(crate) unsafe fn free(p: *mut u8, len: usize, mapped: bool) {
 pub(crate) struct Charge {
     bytes: AtomicUsize,
     top: AtomicUsize,
+    /// What the room the top was read from left out for a merge's cuts
+    /// (`merge_reserve`), for the census.
+    reserve: std::sync::atomic::AtomicU64,
     full: std::sync::atomic::AtomicBool,
     store: std::sync::Arc<AtomicUsize>,
 }
@@ -327,6 +330,7 @@ impl Charge {
         Charge {
             bytes: AtomicUsize::new(0),
             top: AtomicUsize::new(usize::MAX),
+            reserve: std::sync::atomic::AtomicU64::new(0),
             full: std::sync::atomic::AtomicBool::new(false),
             store: store.clone(),
         }
@@ -353,6 +357,18 @@ impl Charge {
     /// The top set, `usize::MAX` for none.
     pub(crate) fn top(&self) -> usize {
         self.top.load(Ordering::Relaxed)
+    }
+
+    /// The table's top set to `top`, read from a room that left `reserve`
+    /// out for a merge's cuts.
+    pub(crate) fn set_room(&self, top: usize, reserve: u64) {
+        self.reserve.store(reserve, Ordering::Relaxed);
+        self.set_top(top);
+    }
+
+    /// What the room the top was read from left out for a merge's cuts.
+    pub(crate) fn reserve(&self) -> u64 {
+        self.reserve.load(Ordering::Relaxed)
     }
 
     /// The table's top set to `top`: full at once where its blocks are

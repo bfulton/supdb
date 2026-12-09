@@ -17620,7 +17620,7 @@ fn room_load(
     seal_bytes: usize,
     keys: u32,
     value: usize,
-) -> (u64, u64, Vec<u64>) {
+) -> (u64, u64, Vec<(u64, u64)>) {
     let d = dir(name);
     let inject = std::sync::Arc::new(supdb::ZInject::new());
     match room {
@@ -17640,11 +17640,12 @@ fn room_load(
         },
     )
     .unwrap();
+    // The top and the reserve the room it was read from left out for a
+    // merge's cuts, as one: the census reads both off the live table.
     let top = |db: &Db| {
-        db.memory_census()
-            .into_iter()
-            .find(|(k, _)| k == "room_top")
-            .map(|(_, v)| v)
+        let c = db.memory_census();
+        let get = |name: &str| c.iter().find(|(k, _)| k == name).map(|(_, v)| *v);
+        get("room_top").map(|t| (t, get("room_reserve").unwrap_or(0)))
     };
     let mut tops = Vec::new();
     tops.extend(top(&db));
@@ -17691,10 +17692,23 @@ fn a_tables_top_is_the_room_over_the_tables_that_may_stand() {
         let (seals, _, tops) = room_load(name, Some(Some((l, o, k))), 1 << 20, 20_000, 400);
         assert!(seals >= 3, "{name}: the load seals {seals} tables");
         assert!(!tops.is_empty(), "{name}: no table read a top");
-        for t in &tops {
-            assert_eq!(*t, (l - o - k) / 3, "{name}: every table's top");
+        for &(t, r) in &tops {
+            assert_eq!(t, (l - o - k - r) / 3, "{name}: every table's top");
         }
-        tops[0]
+        // The first table is the open's, which reads no merge's keys; a
+        // later one reads the keys the merges walk.
+        assert_eq!(tops[0].1, 0, "{name}: the open's table");
+        assert!(
+            tops.iter().any(|&(_, r)| r > 0),
+            "{name}: no table read a merge's keys"
+        );
+        // A merge holds at most `FENCE_MAX` bytes of a key beside its
+        // offset, 24 a key, and no more keys than the load wrote.
+        for &(_, r) in &tops {
+            assert_eq!(r % 24, 0, "{name}: {r} bytes a whole count of keys");
+            assert!(r <= 20_000 * 24, "{name}: {r} bytes past every key");
+        }
+        tops[0].0
     };
     let base = at("room-top-base", limit, others, kernel);
     assert_eq!(base, mb(170));
