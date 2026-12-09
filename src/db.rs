@@ -62852,7 +62852,11 @@ impl Maint {
                     self.publish()?;
                 }
                 self.sync_owed_slot(true)?;
-                self.checkpoint_into(&dest)
+                // The checkpoint's own syncs are of the caller's directory:
+                // a failed one lost nothing of the store's and is the
+                // checkpoint's answer, once (`vault::unmarked`), where a
+                // failed sync above, of the store's own files, is kept.
+                self.checkpoint_into(&dest).map_err(vault::unmarked)
             }
             MaintAsk::ZSettle => {
                 self.join_seal(false)?;
@@ -64411,9 +64415,12 @@ impl Maint {
         while left > 0 {
             let before: Vec<String> = self.segs().iter().map(|s| s.name.clone()).collect();
             round(self)?;
+            // Read every round, which drops a refused set whose inputs the
+            // round retired (`refusals_standing`).
+            let standing = self.refusals_standing();
             let now = self.drain_left();
             if now >= left {
-                if self.refusals_standing()
+                if standing
                     && self.compacting.is_empty()
                     && self
                         .segs()

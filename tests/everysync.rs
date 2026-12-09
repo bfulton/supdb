@@ -44,8 +44,8 @@ fn is_sync(what: &str) -> bool {
 /// A sync's kind: its call, the file by the letters its name begins with
 /// (`dir` for the store's directory), and the thread that issued it --
 /// the writer (the test's own thread), a thread of the store's by its
-/// name, or `worker`, a thread the store names nothing (a seal's, a
-/// merge's).
+/// name (`supdb-seal` and `supdb-merge` for a seal's and a merge's), or
+/// `worker`, a thread the store names nothing.
 fn kind(root: &Path, writer: std::thread::ThreadId, what: &str, p: &Path) -> Option<String> {
     if !is_sync(what) {
         return None;
@@ -329,7 +329,7 @@ const KINDS_ALL: &[&str] = &[
     "fdatasync manifest.alt by supdb-maint",
     "fsync dir by writer",
     "fsync dir by supdb-maint",
-    "fsync dir by worker",
+    "fsync dir by supdb-merge",
 ];
 
 /// A store of files in the clear: a run's file by the writer and, closed,
@@ -337,13 +337,13 @@ const KINDS_ALL: &[&str] = &[
 /// the writebacks each of those starts behind its writes.
 const KINDS_FILES: &[&str] = &[
     "fdatasync direct by writer",
-    "fsync direct by worker",
-    "fsync pcs by worker",
-    "fsync compact by worker",
+    "fsync direct by supdb-seal",
+    "fsync pcs by supdb-seal",
+    "fsync compact by supdb-merge",
     "fdatasync zpg by supdb-zbuild",
-    "writeback seal by worker",
-    "writeback compact by worker",
-    "writeback direct by worker",
+    "writeback seal by supdb-seal",
+    "writeback compact by supdb-merge",
+    "writeback direct by supdb-seal",
     "writeback zpg by supdb-zbuild",
 ];
 
@@ -351,15 +351,21 @@ const KINDS_FILES: &[&str] = &[
 /// thread and by a form file's build.
 const KINDS_ONE: &[&str] = &[
     "fdatasync direct by writer",
-    "fdatasync store.one by worker",
+    "fdatasync store.one by supdb-seal",
+    "fdatasync store.one by supdb-merge",
     "fdatasync store.one by supdb-zbuild",
-    "writeback store.one by worker",
+    "writeback store.one by supdb-seal",
+    "writeback store.one by supdb-merge",
     "writeback store.one by supdb-zbuild",
 ];
 
 /// Under a cipher a file is written in memory and reaches the directory
 /// as an envelope, synced by whoever wrote it.
-const KINDS_CIPHER: &[&str] = &["fsync x by worker", "fsync x by supdb-zbuild"];
+const KINDS_CIPHER: &[&str] = &[
+    "fsync x by supdb-seal",
+    "fsync x by supdb-merge",
+    "fsync x by supdb-zbuild",
+];
 
 /// The wide arm's own: the run's file by the thread behind its writer,
 /// and a conversion's file written back and waited for.

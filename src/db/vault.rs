@@ -5334,6 +5334,23 @@ pub(crate) fn is_sync_failure(e: &Error) -> bool {
     e.get_ref().is_some_and(|r| r.is::<SyncFailed>())
 }
 
+/// `e` as the device answered it, its mark (`SyncFailed`) taken off: the
+/// failure of a sync of files the store does not keep -- a checkpoint's,
+/// in a directory of the caller's -- which loses nothing of the store and
+/// is answered once, never kept.
+#[cold]
+#[inline(never)]
+pub(crate) fn unmarked(e: Error) -> Error {
+    if !is_sync_failure(&e) {
+        return e;
+    }
+    match e.into_inner().map(|b| b.downcast::<SyncFailed>()) {
+        Some(Ok(s)) => s.0,
+        Some(Err(b)) => Error::other(b),
+        None => Error::other("a marked sync failure with no error inside it"),
+    }
+}
+
 /// `e` reworded as `what: e`, of `e`'s kind where it is a failed sync,
 /// and marked so still (`SyncFailed`); any other error as the plain error
 /// the callers made of it before (`ErrorKind::Other`).
