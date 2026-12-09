@@ -138,6 +138,16 @@ def valid(x):
     return x is not None and not math.isnan(x) and x > 0
 
 
+def measured(quantity, x):
+    """Whether a cell holds a measurement: a value a ratio can be taken of
+    for a quantity with a direction, and for a count judged by nothing
+    (`higher_is_better` none) any number, zero included -- a count of work
+    in flight that read none in every round was measured, and read so."""
+    if higher_is_better(quantity) is None:
+        return x is not None and not math.isnan(x)
+    return valid(x)
+
+
 def row_of(stem):
     """The one row of a `run` process under STEM.row, read whole, or a
     refusal that says what is wrong with it."""
@@ -374,7 +384,7 @@ class Sitting:
             self.whole += 1
             b, h = got["base"], got["head"]
             for name, cells in got.items():
-                self.seen[name] |= {k for k, v in cells.items() if valid(v)}
+                self.seen[name] |= {k for k, v in cells.items() if measured(k[1], v)}
             for k in sorted(b.keys() & h.keys()):
                 up = higher_is_better(k[1])
                 if up is None or not valid(b[k]) or not valid(h[k]):
@@ -937,6 +947,14 @@ def self_test():
         said = said_by(read, row_sittings(both, h, plan=False))
         assert "the head never did" in said and "supdb" in said, (h, said)
         assert quiet(read, row_sittings(both, h, plan=False)) == EXIT_ERROR
+    # A count judged by nothing that the head read zero in every round
+    # and the base did not was measured: zero is its reading. Absent, null
+    # or NaN it did not run, as a rate.
+    count = ("bound-start", "supdb", 10000, "read_seal_in_flight")
+    assert quiet(read, row_sittings({**both, count: 1.0}, lambda r: {**head(r), count: 0.0}, plan=False)) == 0
+    for h in ({cell: 1000.0, ctl: 500.0}, {cell: 1000.0, ctl: 500.0, count: [None]}, {cell: 1000.0, ctl: 500.0, count: float("nan")}):
+        said = said_by(read, row_sittings({**both, count: 1.0}, h, plan=False))
+        assert "the head never did" in said and "read_seal_in_flight" in said, (h, said)
     # Against the plan the sitting recorded, a row without the arm is not
     # the plan, in either build.
     said = said_by(read, row_sittings(both, {ctl: 500.0}))
