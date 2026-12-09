@@ -7985,11 +7985,27 @@ const BLOOM_BITS_PER_KEY: u32 = 10;
 /// below are routed by fences that cost two comparisons.
 #[derive(Clone)]
 pub(crate) struct BlockedBloom {
-    blocks: Vec<[u64; 8]>,
+    /// Fixed at the build: a slice and its length, sixteen bytes, where a
+    /// vector's capacity made it twenty-four (`SegProbe`).
+    blocks: Box<[BloomBlock]>,
     /// What `block_of` takes a hash's remainder by the block count with
     /// (`BlockedBloom::magic_for`).
     magic: u64,
 }
+
+/// A filter's block, aligned to the line it is: a query's probes are all in
+/// one block, so a block on a line of its own is one line a query. Held as
+/// `[u64; 8]` in a `Vec`, the blocks took what the allocator gave, sixteen
+/// bytes from glibc's heap and sixteen past a page from its own mappings,
+/// so a block lay across two lines unless the allocation fell on a line,
+/// and a query took one line or two by where its probes fell. The words a
+/// form file stores are the same either way (`BlockedBloom::words`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[repr(C, align(64))]
+struct BloomBlock([u64; 8]);
+
+const _: () =
+    assert!(std::mem::size_of::<BloomBlock>() == 64 && std::mem::align_of::<BloomBlock>() == 64);
 
 /// A Bloom built from key index words as they come (`Seg::word`): `add`
 /// takes each word,
@@ -8051,12 +8067,15 @@ impl BlockedBloom {
     }
 
     fn with_capacity(n: usize) -> BlockedBloom {
-        BlockedBloom::of_blocks(vec![[0u64; 8]; BlockedBloom::blocks_for(n)])
+        BlockedBloom::of_blocks(vec![BloomBlock([0u64; 8]); BlockedBloom::blocks_for(n)])
     }
 
-    fn of_blocks(blocks: Vec<[u64; 8]>) -> BlockedBloom {
+    fn of_blocks(blocks: Vec<BloomBlock>) -> BlockedBloom {
         let magic = BlockedBloom::magic_for(blocks.len());
-        BlockedBloom { blocks, magic }
+        BlockedBloom {
+            blocks: blocks.into_boxed_slice(),
+            magic,
+        }
     }
 
     /// The multiplier `block_of` reduces by for `n` blocks: the ceiling of
@@ -8124,14 +8143,14 @@ impl BlockedBloom {
     #[inline]
     fn prefetch_word(&self, h: u64) {
         let bi = self.block_of(BlockedBloom::finalize(h));
-        prefetch_lines(self.blocks[bi].as_ptr() as *const u8, 64);
+        prefetch_lines(self.blocks[bi].0.as_ptr() as *const u8, 64);
     }
 
     /// One key by its key index word, as `from_key_words` adds each.
     fn add_word(&mut self, h: u64) {
         let (bi, probes) = self.slots_of(BlockedBloom::finalize(h));
         for (w, m) in probes {
-            self.blocks[bi][w] |= m;
+            self.blocks[bi].0[w] |= m;
         }
     }
 
@@ -8158,7 +8177,7 @@ impl BlockedBloom {
     fn insert(&mut self, kh: &flatindex::KeyHash, key: &[u8]) {
         let (bi, probes) = self.slots(kh, key);
         for (w, m) in probes {
-            self.blocks[bi][w] |= m;
+            self.blocks[bi].0[w] |= m;
         }
     }
 
@@ -8182,13 +8201,13 @@ impl BlockedBloom {
     #[inline]
     fn prefetch_hash(&self, h: u64) {
         let bi = self.block_of(h);
-        prefetch_lines(self.blocks[bi].as_ptr() as *const u8, 64);
+        prefetch_lines(self.blocks[bi].0.as_ptr() as *const u8, 64);
     }
 
     #[inline]
     fn maybe_contains_hash(&self, h: u64) -> bool {
         let (bi, probes) = self.slots_of(h);
-        let b = &self.blocks[bi];
+        let b = &self.blocks[bi].0;
         probes.iter().all(|&(w, m)| b[w] & m != 0)
     }
 
@@ -8198,7 +8217,7 @@ impl BlockedBloom {
     fn words(&self) -> Vec<u8> {
         let mut v = Vec::with_capacity(self.blocks.len() * 64);
         for b in &self.blocks {
-            for w in b {
+            for w in &b.0 {
                 v.extend_from_slice(&w.to_le_bytes());
             }
         }
@@ -8220,7 +8239,7 @@ impl BlockedBloom {
                 for (w, x) in b.iter_mut().zip(c.as_chunks::<8>().0) {
                     *w = u64::from_le_bytes(*x);
                 }
-                b
+                BloomBlock(b)
             })
             .collect();
         Some(BlockedBloom::of_blocks(blocks))
@@ -8796,6 +8815,22 @@ impl SegBlob {
 #[derive(Default, Clone, Copy, PartialEq, Eq, Debug)]
 struct KeySeq(u64);
 
+/// What a point read asks of a segment before its blob: the key's word under
+/// the segment's hash, and the filter that word is tested against, on one
+/// line. Apart, the hash's seed was a field wherever the compiler put it,
+/// on a line nothing else of the read touched, and a first read after an
+/// open missed it as well as the filter's (`Seg::word`).
+#[repr(C, align(64))]
+struct SegProbe {
+    /// How the segment's key index hashes a key (`Blob::key_hash`).
+    key_hash: flatindex::KeyHash,
+    /// The segment's filter, where it has one: a level-0 piece's.
+    bloom: Option<BlockedBloom>,
+}
+
+const _: () =
+    assert!(std::mem::size_of::<SegProbe>() == 64 && std::mem::align_of::<SegProbe>() == 64);
+
 struct Seg {
     blob: SegBlob,
     /// The identity of this partition's key sequence: its own blob's id,
@@ -8851,7 +8886,9 @@ struct Seg {
     seq: u64,
     lo: Vec<u8>,
     hi: Option<Vec<u8>>,
-    bloom: Option<BlockedBloom>,
+    /// The segment's filter and the hash it and the key index take, on
+    /// the one line a read of the segment asks of both.
+    probe: SegProbe,
     /// The segment's ordered index, mapped. Not optional: it is written
     /// before its segment is renamed into place, so a segment a reader can
     /// see always has one, and one missing or damaged at open is rebuilt
@@ -8941,8 +8978,6 @@ struct Seg {
     /// of a get. An address and not a pointer: the mapping lives as long
     /// as the segment, and a hint faults on no address anyway.
     slot_ask: [usize; 2],
-    /// How the segment's key index hashes a key (`Blob::key_hash`).
-    key_hash: flatindex::KeyHash,
     /// Reads of the raw form while the hot-raw policy holds this partition
     /// there (`zfile::DECLINED_HOT_RAW`), one in sixteen per thread
     /// (`Seg::hot_read`): the partition's heat, as a form file's opens are
@@ -14284,7 +14319,6 @@ impl Seg {
                 seq: Db::name_end_seq(name).unwrap_or(0),
                 lo,
                 hi,
-                bloom: Some(bloom),
                 ord,
                 ord_rebuilt,
                 tombs,
@@ -14298,7 +14332,10 @@ impl Seg {
                 z_stride_no: std::sync::atomic::AtomicU8::new(0),
                 key0_len,
                 slot_ask,
-                key_hash,
+                probe: SegProbe {
+                    key_hash,
+                    bloom: Some(bloom),
+                },
                 z_rebuilds: std::sync::atomic::AtomicU8::new(0),
                 z_retry: std::sync::Mutex::new(None),
                 z_backoff: AtomicU64::new(0),
@@ -14335,7 +14372,6 @@ impl Seg {
                 seq: Db::name_end_seq(name).unwrap_or(0),
                 lo,
                 hi,
-                bloom: None,
                 ord,
                 ord_rebuilt,
                 tombs: false,
@@ -14349,7 +14385,10 @@ impl Seg {
                 z_stride_no: std::sync::atomic::AtomicU8::new(0),
                 key0_len,
                 slot_ask,
-                key_hash,
+                probe: SegProbe {
+                    key_hash,
+                    bloom: None,
+                },
                 z_rebuilds: std::sync::atomic::AtomicU8::new(0),
                 z_retry: std::sync::Mutex::new(None),
                 z_backoff: AtomicU64::new(0),
@@ -14379,7 +14418,6 @@ impl Seg {
             seq: Db::name_end_seq(name).unwrap_or(0),
             lo: Vec::new(),
             hi: None,
-            bloom: Some(bloom),
             ord,
             ord_rebuilt,
             tombs,
@@ -14393,7 +14431,10 @@ impl Seg {
             z_stride_no: std::sync::atomic::AtomicU8::new(0),
             key0_len,
             slot_ask,
-            key_hash,
+            probe: SegProbe {
+                key_hash,
+                bloom: Some(bloom),
+            },
             z_rebuilds: std::sync::atomic::AtomicU8::new(0),
             z_retry: std::sync::Mutex::new(None),
             z_backoff: AtomicU64::new(0),
@@ -14553,9 +14594,10 @@ impl Seg {
         if self.hi.as_ref().is_some_and(|h| key >= h.as_slice()) {
             return false;
         }
-        self.bloom
+        self.probe
+            .bloom
             .as_ref()
-            .is_none_or(|b| b.maybe_contains(&self.key_hash, key))
+            .is_none_or(|b| b.maybe_contains(&self.probe.key_hash, key))
     }
 
     /// This segment's key index word for `key`, under the seed the
@@ -14565,7 +14607,7 @@ impl Seg {
     /// call of its own, as `KeyWord::of` is.
     #[inline(never)]
     fn word(&self, key: &[u8]) -> u64 {
-        self.key_hash.hash(key)
+        self.probe.key_hash.hash(key)
     }
 
     /// `may_hold` for the reads, over the key's word in this segment.
@@ -14575,7 +14617,8 @@ impl Seg {
             return false;
         }
         if self.hi.as_ref().is_none_or(|h| key < h.as_slice()) {
-            self.bloom
+            self.probe
+                .bloom
                 .as_ref()
                 .is_none_or(|b| b.maybe_contains_word(self.word(key)))
         } else {
@@ -14588,7 +14631,7 @@ impl Seg {
     /// filter, else the index's first hash slot. Nothing is read.
     #[inline]
     fn prefetch_probe(&self, key: &[u8]) {
-        match &self.bloom {
+        match &self.probe.bloom {
             Some(b) => b.prefetch_word(self.word(key)),
             None => self.prefetch_slot(key),
         }
@@ -14677,16 +14720,30 @@ struct BlockShape {
     pool: Option<std::sync::Arc<blocks::BlockPool>>,
 }
 
-struct MemTable {
+/// What a point read of a table takes from it first: the index it probes
+/// and the seed the probe's hash is keyed by, on one line. Apart, each was
+/// a field wherever the compiler put it, and the seed's 48 bytes lay on a
+/// line or two that nothing else of the read touched: a read's first look
+/// at a table the open had just made missed both (`KeyWord::of`).
+#[repr(C, align(64))]
+struct TableHead {
+    /// The hash index; null for an ordered table, which keeps none.
+    index: AtomicPtr<Index>,
     /// The seed the index hashes keys by (`MemTable::hash`), the store's,
     /// fixed for the table's life: every hash handed to it is under it.
     seed: flatindex::Seed,
+}
+
+const _: () =
+    assert!(std::mem::size_of::<TableHead>() == 64 && std::mem::align_of::<TableHead>() == 64);
+
+struct MemTable {
+    /// The index and the seed, on the line a read takes first.
+    head: TableHead,
     /// Every entry in the order it was made -- key order, when
     /// `ordered`, since ordered ingest pushes each key above the last and
     /// a lookup there is a binary search, never a probe.
     entries: Slab<MemEntry>,
-    /// Entry numbers by hash, or null when `ordered`.
-    index: AtomicPtr<Index>,
     ordered: bool,
     /// What a commit of the run does after its batch is in the run's file
     /// (`Db::commit_direct`): `RUN_LOGGED` for a store under a cipher,
@@ -17487,7 +17544,7 @@ impl MemTable {
         let (eu, ec) = self.entries.census();
         let (su, sc) = self.slim.census();
         let (lu, lc) = self.log.census();
-        let ix = self.index.load(AtomicOrdering::Acquire);
+        let ix = self.head.index.load(AtomicOrdering::Acquire);
         // SAFETY: the index is retired under the readers' epoch, and the
         // census runs pinned.
         let ix = if ix.is_null() {
@@ -17534,16 +17591,18 @@ impl MemTable {
             slots.max(INDEX_FIRST_SLOTS).next_power_of_two()
         });
         MemTable {
-            seed,
+            head: TableHead {
+                index: AtomicPtr::new(Box::into_raw(Box::new(Index::with_slots(
+                    slots,
+                    src().populated(index_populated).huge(huge),
+                )))),
+                seed,
+            },
             entries: if shared.is_some() {
                 Slab::new_shared(src())
             } else {
                 Slab::new(src())
             },
-            index: AtomicPtr::new(Box::into_raw(Box::new(Index::with_slots(
-                slots,
-                src().populated(index_populated).huge(huge),
-            )))),
             ordered: false,
             after: 0,
             stream: false,
@@ -17647,7 +17706,7 @@ impl MemTable {
             bytes += block;
         }
         // SAFETY: the index is this table's own, and nobody else's yet.
-        let slots = unsafe { &*self.index.load(AtomicOrdering::Acquire) }
+        let slots = unsafe { &*self.head.index.load(AtomicOrdering::Acquire) }
             .slots
             .len();
         let slab = Slab::<MemEntry>::block_bytes();
@@ -17777,9 +17836,11 @@ impl MemTable {
         } = shape;
         let src = || blocks::Source::new(true, pool.clone());
         MemTable {
-            seed,
+            head: TableHead {
+                index: AtomicPtr::new(std::ptr::null_mut()),
+                seed,
+            },
             entries: Slab::new(src()),
-            index: AtomicPtr::new(std::ptr::null_mut()),
             ordered: true,
             after: 0,
             stream: true,
@@ -17853,7 +17914,7 @@ impl MemTable {
     }
 
     fn index(&self) -> Option<&Index> {
-        let p = self.index.load(AtomicOrdering::Acquire);
+        let p = self.head.index.load(AtomicOrdering::Acquire);
         // SAFETY: an index the writer published, freed only past every
         // reader that could hold it.
         (!p.is_null()).then(|| unsafe { &*p })
@@ -18557,7 +18618,7 @@ impl MemTable {
             fresh.slots[i].store(Index::word(hash, id), AtomicOrdering::Relaxed);
         }
         let fresh = Box::into_raw(Box::new(fresh));
-        let old = self.index.swap(fresh, AtomicOrdering::AcqRel);
+        let old = self.head.index.swap(fresh, AtomicOrdering::AcqRel);
         let tag = rd.bump();
         // SAFETY: `old` was published by this table and is owned by it
         // until freed here or in `Drop`.
@@ -19307,7 +19368,7 @@ impl MemTable {
     /// This table's hash of `key`, under the store's seed.
     #[inline(always)]
     fn hash(&self, key: &[u8]) -> u64 {
-        self.seed.table_hash(key)
+        self.head.seed.table_hash(key)
     }
 
     /// `hash` for a key whose word the read took (`KeyWord`): that word
@@ -19316,7 +19377,7 @@ impl MemTable {
     /// draws its own.
     #[inline(always)]
     fn hash_with(&self, key: &[u8], kw: KeyWord) -> u64 {
-        if kw.seed == self.seed.words() {
+        if kw.seed == self.head.seed.words() {
             kw.h
         } else {
             self.hash(key)
@@ -20579,7 +20640,7 @@ impl KeySource for SealKeys<'_> {
 
 impl Drop for MemTable {
     fn drop(&mut self) {
-        let p = self.index.load(AtomicOrdering::Relaxed);
+        let p = self.head.index.load(AtomicOrdering::Relaxed);
         if !p.is_null() {
             // SAFETY: published by this table, owned by it.
             drop(unsafe { Box::from_raw(p) });
@@ -34709,7 +34770,7 @@ impl Reader {
         {
             return None;
         }
-        let kw = KeyWord::of(&st.mem.seed, key);
+        let kw = KeyWord::of(&st.mem.head.seed, key);
         let at = st.part_of(key);
         if let Some(seg) = st.segs[..st.parts].get(at) {
             seg.prefetch_slot(key);
@@ -34750,7 +34811,7 @@ impl Reader {
     #[inline(always)]
     fn placed_word(&self, seg: &Seg, key: &[u8]) -> u64 {
         debug_assert!(!seg.below_lo(key) && seg.hi.as_ref().is_none_or(|h| key < h.as_slice()));
-        debug_assert!(seg.bloom.is_none(), "a partition carries no filter: each of Seg's three constructors gives a level-1 (`par-`) segment `bloom: None`");
+        debug_assert!(seg.probe.bloom.is_none(), "a partition carries no filter: each of Seg's three constructors gives a level-1 (`par-`) segment `bloom: None`");
         seg.word(key)
     }
 
@@ -34814,7 +34875,7 @@ impl Reader {
         // this order and the scrambled mixes' 1.04-1.16x slower.
         let kw = match pre {
             Some((kw, _)) => kw,
-            None => KeyWord::of(&mem.seed, key),
+            None => KeyWord::of(&mem.head.seed, key),
         };
         let (at, l0) = match pre {
             Some((_, at)) => Reader::place_at(st, key, at, false),
@@ -34993,7 +35054,7 @@ impl Reader {
         if l0.len() > LAYERS_PIECES {
             return None;
         }
-        let kw = KeyWord::of(&mem.seed, key);
+        let kw = KeyWord::of(&mem.head.seed, key);
         let mh = mem.hash_with(key, kw);
         for seg in l0 {
             seg.prefetch_probe(key);
@@ -35111,7 +35172,7 @@ impl Reader {
         // The key's word, which the live table and the partition both take.
         let kw = match pre {
             Some((kw, _)) => kw,
-            None => KeyWord::of(&mem.seed, key),
+            None => KeyWord::of(&mem.head.seed, key),
         };
         // The live table over the partition: the key's chain there read
         // once, newest first to its newest tombstone, which masks the
@@ -35206,7 +35267,7 @@ impl Reader {
         // the scrambled D mix's thread at a hundred and three hundred
         // thousand keys, where the unscrambled D, with no piece, put a
         // twenty-fifth on it.
-        let kw = KeyWord::of(&mem.seed, key);
+        let kw = KeyWord::of(&mem.head.seed, key);
         let hash = if mem_empty {
             0
         } else {
@@ -42393,8 +42454,8 @@ impl Reader {
                 .each(|v: &Vec<u32>| seg_ranks += v.capacity() as u64 * 4);
             s.bounds
                 .each(|v: &Vec<u32>| seg_bounds += v.capacity() as u64 * 4);
-            if let Some(b) = &s.bloom {
-                seg_bloom += b.blocks.capacity() as u64 * 64;
+            if let Some(b) = &s.probe.bloom {
+                seg_bloom += b.blocks.len() as u64 * 64;
             }
             seg_heads += s.heads_bytes() as u64;
         }
@@ -43015,7 +43076,7 @@ impl Reader {
         let mem_empty = mem.is_empty();
         // One hash for every source and their first lines asked for
         // together, as the read takes them.
-        let kw = KeyWord::of(&mem.seed, key);
+        let kw = KeyWord::of(&mem.head.seed, key);
         let hash = if mem_empty {
             0
         } else {
@@ -69493,7 +69554,7 @@ mod landing_facts {
         // the blob finds, for keys it holds and keys it does not: a hint
         // aimed anywhere else would pass every check of what reads answer.
         for k in ["key-00000001", "key-00004999", "nope", "key-99999999"] {
-            let w = walked.key_hash.hash(k.as_bytes());
+            let w = walked.probe.key_hash.hash(k.as_bytes());
             assert!(
                 walked.slot_ask[0] != 0,
                 "a segment's index has a slot table"
@@ -69507,7 +69568,7 @@ mod landing_facts {
         // word starts a walk that meets a vacant slot first at most keys.
         for i in 0..5000u32 {
             let key = format!("key-{i:08}");
-            let w = walked.key_hash.hash(key.as_bytes());
+            let w = walked.probe.key_hash.hash(key.as_bytes());
             let tag = ((w >> 56) | 1) & 0xff;
             let [base, mask] = walked.slot_ask;
             let mut s = walked.slot_addr(w).expect("a slot table") - base;
@@ -69528,8 +69589,8 @@ mod landing_facts {
         assert_eq!((walked.tombs, walked.bare), (handed.tombs, handed.bare));
         assert!(walked.bare, "the walk found the records with no value");
         assert_eq!(
-            walked.bloom.as_ref().unwrap().blocks,
-            handed.bloom.as_ref().unwrap().blocks,
+            walked.probe.bloom.as_ref().unwrap().blocks,
+            handed.probe.bloom.as_ref().unwrap().blocks,
             "the filter from the writer's hashes is the filter from the walk"
         );
         for k in ["key-00000001", "key-00004999", "nope", "key-99999999"] {
@@ -69549,7 +69610,7 @@ mod landing_facts {
     #[test]
     fn the_hash_halves_agree() {
         for kh in [
-            flatindex::KeyHash::Seeded(test_seed()),
+            flatindex::KeyHash::Seeded(test_seed().secrets()),
             flatindex::KeyHash::Fnv,
         ] {
             for k in [

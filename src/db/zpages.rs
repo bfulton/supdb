@@ -9641,7 +9641,8 @@ mod tests {
         if let Some(at) = run.take() {
             fence.push(at as u32, ZNOPAGE, &recs[at].0).unwrap();
         }
-        let kh = crate::flatindex::KeyHash::Seeded(crate::flatindex::Seed::from_words([1, 2]));
+        let kh =
+            crate::flatindex::KeyHash::Seeded(crate::flatindex::Seed::from_words([1, 2]).secrets());
         let mut bloom = BlockedBloom::with_capacity(n);
         for (k, _) in &recs {
             bloom.insert(&kh, k);
@@ -9801,7 +9802,8 @@ mod tests {
     /// A filter over 4,096 fixed keys, its words as bytes.
     fn pinned_filter() -> (usize, Vec<u8>) {
         use super::super::BlockedBloom;
-        let kh = crate::flatindex::KeyHash::Seeded(crate::flatindex::Seed::from_words([1, 2]));
+        let kh =
+            crate::flatindex::KeyHash::Seeded(crate::flatindex::Seed::from_words([1, 2]).secrets());
         let mut f = BlockedBloom::with_capacity(4096);
         let keys: Vec<Vec<u8>> = (0..4096u32)
             .map(|i| format!("{i:016}").into_bytes())

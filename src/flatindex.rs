@@ -2255,37 +2255,48 @@ impl Seed {
     /// what they would otherwise share.
     #[inline(always)]
     pub fn hash(&self, key: &[u8]) -> u64 {
-        let s = &self.s;
-        let len = key.len();
-        let rd = |i: usize| u64::from_le_bytes(key[i..i + 8].try_into().expect("eight bytes"));
-        let rd4 = |i: usize| {
-            u64::from(u32::from_le_bytes(
-                key[i..i + 4].try_into().expect("four bytes"),
-            ))
-        };
-        let (a, b) = if len == 16 {
-            (rd(0), rd(8))
-        } else if len > 16 {
-            let mut acc = 0u64;
-            let mut i = 0;
-            while len - i > 16 {
-                acc = fold_mul(rd(i) ^ s[0], rd(i + 8) ^ s[1] ^ acc);
-                i += 16;
-            }
-            (rd(len - 16), rd(len - 8) ^ acc)
-        } else if len >= 8 {
-            (rd(0), rd(len - 8))
-        } else if len >= 4 {
-            (rd4(0), rd4(len - 4))
-        } else if len > 0 {
-            let w =
-                u64::from(key[0]) | u64::from(key[len / 2]) << 8 | u64::from(key[len - 1]) << 16;
-            (w, 0)
-        } else {
-            (0, 0)
-        };
-        fold_mul(fold_mul(a ^ s[0], b ^ s[1]) ^ s[2], len as u64 ^ s[3])
+        keyed_hash(&self.s, key)
     }
+
+    /// The four secrets `hash` takes: all of the seed a section's key
+    /// hash needs (`KeyHash::Seeded`).
+    pub fn secrets(&self) -> Secrets {
+        Secrets(self.s)
+    }
+}
+
+/// `Seed::hash` under the four secrets `s`: the one definition, which a
+/// seed and a section's `Secrets` both take.
+#[inline(always)]
+fn keyed_hash(s: &[u64; 4], key: &[u8]) -> u64 {
+    let len = key.len();
+    let rd = |i: usize| u64::from_le_bytes(key[i..i + 8].try_into().expect("eight bytes"));
+    let rd4 = |i: usize| {
+        u64::from(u32::from_le_bytes(
+            key[i..i + 4].try_into().expect("four bytes"),
+        ))
+    };
+    let (a, b) = if len == 16 {
+        (rd(0), rd(8))
+    } else if len > 16 {
+        let mut acc = 0u64;
+        let mut i = 0;
+        while len - i > 16 {
+            acc = fold_mul(rd(i) ^ s[0], rd(i + 8) ^ s[1] ^ acc);
+            i += 16;
+        }
+        (rd(len - 16), rd(len - 8) ^ acc)
+    } else if len >= 8 {
+        (rd(0), rd(len - 8))
+    } else if len >= 4 {
+        (rd4(0), rd4(len - 4))
+    } else if len > 0 {
+        let w = u64::from(key[0]) | u64::from(key[len / 2]) << 8 | u64::from(key[len - 1]) << 16;
+        (w, 0)
+    } else {
+        (0, 0)
+    };
+    fold_mul(fold_mul(a ^ s[0], b ^ s[1]) ^ s[2], len as u64 ^ s[3])
 }
 
 impl Seed {
@@ -2309,12 +2320,29 @@ impl Seed {
     }
 }
 
+/// The four secrets a seed's hash takes (`Seed::secrets`), without the two
+/// words they were spread from: what a section's key hash keeps of its
+/// seed, since no read of a section asks for the words, and a segment's
+/// hash sits on its filter's line in 40 bytes where the seed took 56
+/// (`db::SegProbe`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Secrets([u64; 4]);
+
+impl Secrets {
+    /// `Seed::hash` of the seed these were taken from.
+    #[inline(always)]
+    pub fn hash(&self, key: &[u8]) -> u64 {
+        keyed_hash(&self.0, key)
+    }
+}
+
 /// The hash a section's keys are found by: a version-3 section's FNV-1a,
-/// or a version-4 section's keyed hash under the seed it carries.
+/// or a version-4 section's keyed hash under the seed it carries, held as
+/// the seed's secrets.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum KeyHash {
     Fnv,
-    Seeded(Seed),
+    Seeded(Secrets),
 }
 
 impl KeyHash {
@@ -2324,14 +2352,6 @@ impl KeyHash {
         match self {
             KeyHash::Fnv => key_hash(key),
             KeyHash::Seeded(s) => s.hash(key),
-        }
-    }
-
-    /// The seed, where the hash is keyed.
-    pub fn seed(&self) -> Option<Seed> {
-        match self {
-            KeyHash::Fnv => None,
-            KeyHash::Seeded(s) => Some(*s),
         }
     }
 }
@@ -2418,10 +2438,9 @@ pub fn is_flat(sec: &[u8]) -> bool {
 /// section's seed, from its header.
 fn key_hash_of(sec: &[u8]) -> Option<KeyHash> {
     Some(if rd_u32(sec, 4)? == VERSION {
-        KeyHash::Seeded(Seed::from_words([
-            rd_u64(sec, W_SEED)?,
-            rd_u64(sec, W_SEED + 8)?,
-        ]))
+        KeyHash::Seeded(
+            Seed::from_words([rd_u64(sec, W_SEED)?, rd_u64(sec, W_SEED + 8)?]).secrets(),
+        )
     } else {
         KeyHash::Fnv
     })

@@ -192,7 +192,7 @@ pub(super) enum Reject {
 /// it, where a filter and a hash kind apart were a test each.
 pub(super) enum ZFilter {
     None,
-    Seeded(super::BlockedBloom, crate::flatindex::Seed),
+    Seeded(super::BlockedBloom, crate::flatindex::Secrets),
     Fnv(super::BlockedBloom),
 }
 
