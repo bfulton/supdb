@@ -1320,6 +1320,27 @@ a tenth behind its comparator or behind a shape the engine already reaches.
   memory, `MmapBytes::open` is `unsafe` or the crate's own, and a file cut
   short is an error at the read that reaches it, or stays the README's
   contract with the reason it costs a read to answer.
+- [ ] **The forms in the store's own memory.** Branch
+  `claude/review-threads-a54478a-forms`, head `f0fdefde`. The forms'
+  buffers (`FormVec`) live in a heap of the store's own
+  (`db::formheap`), not the global allocator: chunks of a mebibyte, runs of
+  256-byte granules that grow and shrink where they stand, slabs up to 224
+  bytes, dirty and clean free runs apart, and a purge that gives back the
+  whole pages inside free runs, so the store has no need to trim the
+  host's heap. At `f4346b2a` it met the page faults and the resident peak
+  of the lag sweep's full rewrite and missed `convert_build_us`: fitted
+  927 to 1,094 ms (+18%), `supdb-nozpages` 361 to 416 ms (+15%), the cost
+  the allocator's CPU, an ordered set searched and rebalanced at every take
+  and free of a run. `f0fdefde` keeps free runs of up to 64 granules in
+  exact-length bins instead, intrusive lists through each chunk's
+  bookkeeping, dirty and clean apart, a word's bits finding the shortest
+  non-empty bin, with a model test of the reuse order whose four mutants
+  fail it; it is not yet priced. Done when the bins' counts of the
+  allocator's operations, then `convert_build_us` against `f4346b2a` and
+  its base (alternated, two sittings), lag0 and the cost group, read the
+  bar met, and the branch is merged onto the base with the whole gate;
+  if the bins miss, the owner decides between the global allocator with
+  the trim and this heap with the counts of each.
 - [ ] **The clear store's price held by its types.** "A store in the clear
   pays nothing for encryption" is held by counting instructions by function
   (`cost`), a group outside the default set whose verdict moves with
