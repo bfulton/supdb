@@ -4080,6 +4080,300 @@ fn at_the_census_the_controller_copies_heads_only_where_the_model_says_the_store
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A sample on its thread is a job of the controller's the injected clock
+/// waits for (`running`). The sampler's thread is of the idle class, and a
+/// sample asked at a store's first step came back two ticks later on a
+/// quiet host and not in six on a slow one: the clock had moved under it,
+/// the controller asked for it again at every step, said nothing of
+/// leaving the store raw while it asked, and the test above read a copy
+/// made beside (five runs in six of this binary built with coverage
+/// instrumentation). Here the sample is held on its thread from the
+/// store's first step (`Reader::hold_zpage_thread`), which takes no time
+/// on the clock as a held build takes none, and the hold is then lifted:
+/// by the counts read under the hold the sample is on its thread and has
+/// not ended, with no hold set, which is the race made as wide as it goes,
+/// and the wait says a job is running. The first move of the clock after
+/// it waits for the sample's end, its tick takes the sample in, and no
+/// copy is then made beside.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_injected_clock_waits_for_a_sample_on_its_thread() {
+    let (dir, db, model, _inject) = auto_store_with(
+        "sample-in-flight",
+        1 << 40,
+        1_000_000.0,
+        FAULT_40US,
+        |_| {},
+        |db| db.hold_zpage_thread(supdb::db::ZThread::Sample, true, std::time::Duration::ZERO),
+    );
+    let parts = db.zpage_counts().partitions;
+    wait_for_job("the sample at its hold", || {
+        db.zpage_thread_held(supdb::db::ZThread::Sample)
+    });
+    let held = db.zpage_counts();
+    assert_eq!(
+        (held.samples, held.sample_ends, held.samples_collected),
+        (1, 0, 0),
+        "the sample is on its thread: {held:?}"
+    );
+    assert!(!running(&db, &held), "held, it takes no time on the clock");
+    db.hold_zpage_thread(supdb::db::ZThread::Sample, false, std::time::Duration::ZERO);
+    assert!(
+        running(&db, &held),
+        "a sample on its thread, not held, is a job the clock waits for: {held:?}"
+    );
+    advance_tick(&db, std::time::Duration::from_secs(1));
+    let c = db.zpage_counts();
+    assert!(
+        c.sample_ends >= 1 && c.samples_collected == 1,
+        "the move waited for the sample's end, and its tick took it in: {c:?}"
+    );
+    // That sample was of the store before its load, and the controller
+    // asks again: each move waits for the one in flight, so the store is
+    // scanned with every sample asked for taken in.
+    wait_secs(&db, 3, 1);
+    let c = db.zpage_counts();
+    assert_eq!((c.phase, c.gate), (1, 1), "SUSPECT on the pressure: {c:?}");
+    assert_eq!(c.samples, c.samples_collected, "no sample in flight: {c:?}");
+    assert!(c.sampled >= parts, "and the partitions sampled: {c:?}");
+    let first = model.keys().next().unwrap().clone();
+    same_window(
+        &scanned(&db, &first, 50),
+        &window(&model, &first, 50),
+        "the census, scanned",
+    );
+    let t = std::time::Instant::now();
+    while db.heads_owned_counts().0 < parts && t.elapsed().as_secs() < 20 {
+        wait_secs(&db, 1, 1);
+    }
+    assert_eq!(
+        db.heads_owned_counts().0,
+        parts,
+        "every partition's heads copied"
+    );
+    assert_eq!(
+        db.heads_beside_copies(),
+        0,
+        "by the model's word, none for a grant of the records' place"
+    );
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `Db::crash` returns only once nothing of the store runs, and the count
+/// it waits on (`Life`) is what says so. A sample held on its thread when
+/// the store is crashed ends there and counts its end as one that ran does
+/// (`ZCounts::sample_ends`), and it is slow to leave: the hold keeps it
+/// fifty milliseconds past the store's death before it ends. A handle
+/// claimed before the crash reads the thread's end at the crash's return,
+/// which it can only where the crash waited for the thread: held without
+/// the delay the thread was gone a tenth of a millisecond after the
+/// store's death, the crash took longer than that whatever it waited for,
+/// and a thread taken out of the count failed no test.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_sample_held_at_a_crash_ends_and_says_so() {
+    let (dir, db, _model, _inject) = auto_store_with(
+        "sample-held-crash",
+        1 << 40,
+        1_000_000.0,
+        FAULT_40US,
+        |_| {},
+        |db| {
+            db.hold_zpage_thread(
+                supdb::db::ZThread::Sample,
+                true,
+                std::time::Duration::from_millis(50),
+            )
+        },
+    );
+    wait_for_job("the sample at its hold", || {
+        db.zpage_thread_held(supdb::db::ZThread::Sample)
+    });
+    let r = db.reader().unwrap();
+    let c = r.zpage_counts();
+    assert_eq!((c.samples, c.sample_ends), (1, 0), "held: {c:?}");
+    db.crash();
+    let c = r.zpage_counts();
+    assert_eq!(
+        (c.samples, c.sample_ends, c.sampled),
+        (1, 1, 0),
+        "the crash returned past the thread's end, nothing sampled: {c:?}"
+    );
+    drop(r);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A rewarm on its thread is a job the injected clock waits for, as a
+/// sample is (`running`): a rewarm that comes due while the last one's
+/// thread has not ended is put off to a later look, so how many rewarms a
+/// stretch of ticks makes was the thread's to say. The store of
+/// `scans_after_a_quiet_stretch_have_the_cold_form_files_asked_for`, its
+/// form files out of the cache, a quiet stretch and a scan of one entry,
+/// with the rewarm's thread held before it asks for anything
+/// (`Reader::hold_zpage_thread`): held it takes no time on the clock, and
+/// no file has been asked for; the hold lifted, by the counts read under
+/// it the rewarm is on its thread and has not ended, and the wait says a
+/// job is running; and the first move of the clock after it waits for the
+/// thread's end, past its asks.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_injected_clock_waits_for_a_rewarm_on_its_thread() {
+    let (dir, db, model, inject) = auto_store_with(
+        "rewarm-in-flight",
+        1 << 20,
+        1_000_000.0,
+        FAULT_1MS,
+        |o| {
+            o.zpages_rewarm_trims = false;
+            o.zpages_hot_raw = false;
+            o.zpages_memo = false;
+            o.partition_bytes = Some(400 << 10);
+        },
+        |_| {},
+    );
+    inject.set_slack(1 << 30);
+    let keys: Vec<Vec<u8>> = model.keys().cloned().collect();
+    let r = db.reader().unwrap();
+    let mut at = 0usize;
+    assert!(
+        drive_to(&db, &r, &keys, &inject, &mut at, 640, 1, 3, 400),
+        "COMPACT: {:?}",
+        db.zpage_counts()
+    );
+    assert!(
+        tick_until_built(&db, |c| all_served(c) && c.warms >= c.partitions),
+        "every file attached and warmed: {:?}",
+        db.zpage_counts()
+    );
+    for p in form_files(&dir) {
+        unmap_pages(&p);
+        evict(&p);
+    }
+    let (size, cold) = resident_under(&dir, "zpg-");
+    assert!(
+        cold * 10 < size,
+        "the form files out of the cache: {cold} of {size}"
+    );
+    db.hold_zpage_thread(supdb::db::ZThread::Rewarm, true, std::time::Duration::ZERO);
+    for _ in 0..5 {
+        advance_tick(&db, std::time::Duration::from_millis(300));
+    }
+    let mut one = 0usize;
+    db.scan(b"", 1, kv(&mut |_, _| one += 1)).unwrap();
+    assert_eq!(one, 1, "the scan");
+    advance_tick(&db, std::time::Duration::from_millis(200));
+    advance_tick(&db, std::time::Duration::from_millis(200));
+    wait_for_job("the rewarm at its hold", || {
+        db.zpage_thread_held(supdb::db::ZThread::Rewarm)
+    });
+    let held = db.zpage_counts();
+    assert_eq!(
+        (held.rewarms, held.rewarm_ends),
+        (1, 0),
+        "the rewarm is on its thread: {held:?}"
+    );
+    assert!(!running(&db, &held), "held, it takes no time on the clock");
+    let still = resident_under(&dir, "zpg-").1;
+    assert!(
+        still * 10 < size,
+        "and has asked for nothing: {still} of {size}"
+    );
+    db.hold_zpage_thread(supdb::db::ZThread::Rewarm, false, std::time::Duration::ZERO);
+    assert!(
+        running(&db, &held),
+        "a rewarm on its thread, not held, is a job the clock waits for: {held:?}"
+    );
+    advance_tick(&db, std::time::Duration::from_millis(200));
+    let c = db.zpage_counts();
+    assert_eq!(
+        (c.rewarms, c.rewarm_ends),
+        (1, 1),
+        "the move waited for the rewarm's thread to end: {c:?}"
+    );
+    assert!(
+        c.rewarm_files + 1 >= c.form_files,
+        "past its asks for every cold file: {c:?}"
+    );
+    drop(r);
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A rewarm held on its thread when the store is crashed ends there with
+/// nothing asked, and counts its end (`ZCounts::rewarm_ends`): its thread
+/// is one the crash waits for, since it maps the store's form files, and a
+/// handle claimed before the crash reads no rewarm still asking. The store
+/// and the stretch of `the_injected_clock_waits_for_a_rewarm_on_its_thread`.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_rewarm_held_at_a_crash_ends_and_says_so() {
+    let (dir, db, model, inject) = auto_store_with(
+        "rewarm-held-crash",
+        1 << 20,
+        1_000_000.0,
+        FAULT_1MS,
+        |o| {
+            o.zpages_rewarm_trims = false;
+            o.zpages_hot_raw = false;
+            o.zpages_memo = false;
+            o.partition_bytes = Some(400 << 10);
+        },
+        |_| {},
+    );
+    inject.set_slack(1 << 30);
+    let keys: Vec<Vec<u8>> = model.keys().cloned().collect();
+    let r = db.reader().unwrap();
+    let mut at = 0usize;
+    assert!(
+        drive_to(&db, &r, &keys, &inject, &mut at, 640, 1, 3, 400),
+        "COMPACT: {:?}",
+        db.zpage_counts()
+    );
+    assert!(
+        tick_until_built(&db, |c| all_served(c) && c.warms >= c.partitions),
+        "every file attached and warmed: {:?}",
+        db.zpage_counts()
+    );
+    for p in form_files(&dir) {
+        unmap_pages(&p);
+        evict(&p);
+    }
+    let (size, cold) = resident_under(&dir, "zpg-");
+    assert!(
+        cold * 10 < size,
+        "the form files out of the cache: {cold} of {size}"
+    );
+    db.hold_zpage_thread(supdb::db::ZThread::Rewarm, true, std::time::Duration::ZERO);
+    for _ in 0..5 {
+        advance_tick(&db, std::time::Duration::from_millis(300));
+    }
+    let mut one = 0usize;
+    db.scan(b"", 1, kv(&mut |_, _| one += 1)).unwrap();
+    assert_eq!(one, 1, "the scan");
+    advance_tick(&db, std::time::Duration::from_millis(200));
+    advance_tick(&db, std::time::Duration::from_millis(200));
+    wait_for_job("the rewarm at its hold", || {
+        db.zpage_thread_held(supdb::db::ZThread::Rewarm)
+    });
+    let c = r.zpage_counts();
+    assert_eq!((c.rewarms, c.rewarm_ends), (1, 0), "held: {c:?}");
+    db.crash();
+    let c = r.zpage_counts();
+    assert_eq!(
+        (c.rewarms, c.rewarm_ends),
+        (1, 1),
+        "ended at its hold by the crash's return: {c:?}"
+    );
+    let still = resident_under(&dir, "zpg-").1;
+    assert!(
+        still * 10 < size,
+        "and asked for nothing: {still} of {size}"
+    );
+    drop(r);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// The prefetch arm (`Options::zpages_scan_prefetch`): the scans agree
 /// with the model as without it, every walk that wants more than its
 /// first page asks once, and a walk of one key asks for nothing.
@@ -6336,17 +6630,31 @@ fn a_warm_under_a_cipher_asks_for_the_envelope_and_decrypts_nothing() {
         seen > 0 && seen <= c.file_bytes,
         "the warm measured the file: {c:?}"
     );
+    let (closing, closing_cipher, closing_segs) = (c, db.cipher_counts(), db.segments());
     db.close().unwrap();
     // The envelopes cold, and the store opened again: the warm asks for the
     // pages the attach did not read, which are most of the file.
+    let mut closed = Vec::new();
     for p in common::store_paths(&dir) {
         let f = std::fs::File::open(&p).unwrap();
         f.sync_all().unwrap();
         // SAFETY: a hint on an open descriptor.
         unsafe { libc::posix_fadvise(f.as_raw_fd(), 0, 0, libc::POSIX_FADV_DONTNEED) };
+        closed.push((
+            p.file_name().unwrap().to_string_lossy().into_owned(),
+            f.metadata().unwrap().len(),
+        ));
     }
     let mut db = Db::open(&dir, opts(false)).unwrap();
-    assert_eq!(db.zpage_counts().attached, 1);
+    let c = db.zpage_counts();
+    assert_eq!(
+        c.attached,
+        1,
+        "the form file attached at the open: {c:?}, {:?}, {} segments; the store as \
+         closed: {closed:?}, {closing_segs} segments, {closing:?}, {closing_cipher:?}",
+        db.cipher_counts(),
+        db.segments()
+    );
     let fills = db
         .cipher_counts()
         .expect("a store under a cipher")
@@ -7371,7 +7679,12 @@ const JOB_WALL: std::time::Duration = std::time::Duration::from_secs(300);
 /// in where the turn its thread wakes takes it in
 /// (`Options::zpages_drive_at_job_end`, once a tick has ended and left a
 /// decision for that turn to drive by). Elsewhere a returned job waits for
-/// a tick, and a wait for it ticks.
+/// a tick, and a wait for it ticks. And a sample on its thread
+/// (`ZCounts::sample_ends`) and not parked at a test's hold that is still
+/// set (`Db::zpage_thread_held`): one ended is taken in by a tick alone.
+/// And a rewarm's thread still asking (`ZCounts::rewarm_ends`) and not
+/// parked so, which the next look joins and no second rewarm starts
+/// beside.
 #[cfg(target_os = "linux")]
 fn running(db: &Db, c: &supdb::db::ZCounts) -> bool {
     if db.zpage_build_held() {
@@ -7380,6 +7693,8 @@ fn running(db: &Db, c: &supdb::db::ZCounts) -> bool {
     let taken = db.options().zpages_drive_at_job_end && c.tick_ends > 0;
     c.build_starts + c.warm_starts > c.job_ends
         || c.finish_live > 0
+        || (c.samples > c.sample_ends && !db.zpage_thread_held(supdb::db::ZThread::Sample))
+        || (c.rewarms > c.rewarm_ends && !db.zpage_thread_held(supdb::db::ZThread::Rewarm))
         || (taken && c.job_ends > c.build_collected + c.warm_collected)
 }
 
@@ -19306,6 +19621,284 @@ fn a_conversion_in_flight_is_priced_as_made() {
             "{what}: landed: {:?}",
             db.zpage_counts()
         );
+        check(&r, &model, &keys, what);
+        drop(r);
+        db.close().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// A settle of the form takes a test's request for a conversion and waits
+/// for its build, whichever home the segment work has
+/// (`Db::zpages_convert_ask`, `Db::zpages_settle`): on a thread of its own
+/// at a turn of its loop or of its answer (`Maint::z_step`), and inline,
+/// where the segment work has no turn of its own, at the end of the
+/// settle's rounds. Three settled asks of the first partition move it out
+/// of the stride form, into it and out again, each by a build of its own,
+/// and the handle claimed before them reads every key as the model has it
+/// in each form. Inline nothing read the request: it stood through every
+/// settle with nothing built and nothing counted, the partition in the
+/// stride form throughout, and every seed of the differential fuzz's range
+/// beside the readers that draws the segment work inline failed its three
+/// settled asks so (`ZFUZZ_ZPAGES=1 ZFUZZ_STRIDE=1 ZFUZZ_CONVERT=1
+/// ZFUZZ_FROM=0 ZFUZZ_TO=30 cargo test --profile checked --test fuzz
+/// concurrent_range -- --exact` at `076aa7e4`: seeds 7, 9, 18, 22, 25 and
+/// 29), none of them in the gate's four.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_settle_of_the_form_takes_a_conversion_asked_in_either_home() {
+    for bg in [true, false] {
+        let what = if bg {
+            "the segment work on its thread"
+        } else {
+            "the segment work inline"
+        };
+        let dir = scratch(if bg {
+            "convert-settled-away"
+        } else {
+            "convert-settled-here"
+        });
+        let mut db = Db::create(&dir, stride_forced(|o| o.publish_in_background = bg)).unwrap();
+        // The home the option names: a thread to pause only where the
+        // segment work has one.
+        assert_eq!(
+            db.pause_segment_work().is_some(),
+            bg,
+            "{what}: the segment work's home"
+        );
+        let model = numbered_load(&mut db, 3000, 100, 0x5E77);
+        let keys: Vec<Vec<u8>> = model.keys().cloned().collect();
+        db.zpages_settle().unwrap();
+        let c0 = db.zpage_counts();
+        assert!(
+            c0.partitions >= 1
+                && c0.form_files == c0.partitions
+                && c0.stride_files == c0.partitions,
+            "{what}: every partition served by a stride file: {c0:?}"
+        );
+        let r = db.reader().unwrap();
+        check(&r, &model, &keys, what);
+        // Out, in, out: the moves counted into the stride form and out of
+        // it, and the partitions it serves, after each settled ask.
+        for (i, want) in [(0, 1, 1), (1, 1, 0), (1, 2, 1)].into_iter().enumerate() {
+            db.zpages_convert_ask(0);
+            db.zpages_settle().unwrap();
+            let c = db.zpage_counts();
+            assert_eq!(
+                (
+                    c.stride_converts - c0.stride_converts,
+                    c.stride_converts_back - c0.stride_converts_back,
+                    c0.stride_files - c.stride_files,
+                    c.recode_failed,
+                ),
+                (want.0, want.1, want.2, 0),
+                "{what}: settled ask {i} moved the first partition to the form it was not in: {c:?}"
+            );
+            assert_eq!(
+                (c.partitions, c.form_files),
+                (c0.partitions, c0.form_files),
+                "{what}: every partition served after settled ask {i}: {c:?}"
+            );
+            check(&r, &model, &keys, &format!("{what}, after settled ask {i}"));
+        }
+        // And a settle with nothing asked moves nothing.
+        db.zpages_settle().unwrap();
+        let c = db.zpage_counts();
+        assert_eq!(
+            (
+                c.stride_converts - c0.stride_converts,
+                c.stride_converts_back - c0.stride_converts_back
+            ),
+            (1, 2),
+            "{what}: a settle with no request standing converts nothing: {c:?}"
+        );
+        drop(r);
+        db.close().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// The settle of the form that waits for a conversion's build says, while
+/// it waits, that it holds nothing of the store's files (`Maint::z_collect`
+/// through `Reader::unlent`): inline the wait is the writer's own, a
+/// build's length under its pin, and a pin the cache takes for a reader's
+/// stops the evictor for as long. A store under a cipher several times its
+/// cache, the segment work inline; the conversion's build held on its
+/// thread before its first read, so that the settle waits in its collect
+/// for as long as the test says; and a second handle on a thread of its
+/// own reading keys the length of the store while it waits. The cache
+/// gives back behind those reads and holds its budget and a slack; with
+/// the wait pinned and silent it gave nothing back, and held what the
+/// reads read.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_settle_waiting_for_a_conversions_build_holds_nothing_of_the_cache() {
+    let n = 240_000;
+    let cache: u64 = 1 << 20;
+    let slack: u64 = 8 << 20;
+    let dir = scratch("convert-collect-unlent");
+    let mut db = Db::create(
+        &dir,
+        stride_forced(|o| {
+            o.publish_in_background = false;
+            o.encryption = supdb::Encryption::Cipher(
+                supdb::StoreCipher::new(common::Gcm::new(&[0x5c; 32]), common::Gcm::new)
+                    .cache_bytes(cache),
+            );
+        }),
+    )
+    .unwrap();
+    let model = numbered_load(&mut db, n, 100, 0xC011);
+    db.zpages_settle().unwrap();
+    let c0 = db.zpage_counts();
+    assert!(
+        c0.stride_files >= 1 && db.zpage_stride_nos().first() == Some(&0),
+        "the first partition a stride file's: {c0:?}"
+    );
+    assert!(
+        c0.file_bytes > 2 * (cache + slack),
+        "the premise: a store the cache and its slack hold a part of: {c0:?}"
+    );
+    let keys: Vec<Vec<u8>> = model.keys().step_by(500).cloned().collect();
+    let r = db.reader().unwrap();
+    db.hold_zpage_build(true);
+    db.zpages_convert_ask(0);
+    db.restart_cipher_peak();
+    let read = std::thread::scope(|s| {
+        let reads = s.spawn(move || {
+            // Lifted whatever becomes of this thread: the writer waits for
+            // the build under it.
+            struct Lift<'a>(&'a Reader);
+            impl Drop for Lift<'_> {
+                fn drop(&mut self) {
+                    self.0.hold_zpage_build(false);
+                }
+            }
+            let lift = Lift(&r);
+            wait_for_job("the conversion's build started", || {
+                lift.0.zpage_counts().build_starts > c0.build_starts
+            });
+            let mut read = 0u64;
+            for k in &keys {
+                read += lift.0.count(k).unwrap();
+            }
+            read
+        });
+        db.zpages_settle().unwrap();
+        reads.join().unwrap()
+    });
+    assert_eq!(
+        read,
+        n as u64 / 500,
+        "the keys read while the settle waited"
+    );
+    let c = db.zpage_counts();
+    assert_eq!(
+        (
+            c.stride_converts_back - c0.stride_converts_back,
+            c.build_starts - c0.build_starts
+        ),
+        (1, 1),
+        "the settle took the request and waited for its one build: {c:?}"
+    );
+    let p = db.cipher_counts().unwrap().cache;
+    assert!(
+        p.evicted_units > 0,
+        "the cache gave nothing back behind the reads: {p:?}"
+    );
+    assert!(
+        p.peak < cache + slack,
+        "the cache held {} bytes of a budget of {cache} while the settle waited: {p:?}",
+        p.peak
+    );
+    db.close().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A request for a conversion that the segment work takes and cannot make
+/// is dropped, and counted by why (`ZCounts::convert_ask_unserved`,
+/// `convert_ask_unmoved`), in either home: asked of a store with no
+/// partition yet, where no form file serves anything; and asked of a
+/// partition a block file serves whose records the stride form has
+/// declined, each two values (`mixed_load`), which may not move into it.
+/// Neither builds or moves anything, and the first partition, a stride
+/// file's, still moves when it is asked after them. The differential
+/// fuzz's "moved it in and out" names these two counts beside the moves.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_conversion_asked_that_cannot_be_made_is_counted_by_why() {
+    for bg in [true, false] {
+        let what = if bg {
+            "the segment work on its thread"
+        } else {
+            "the segment work inline"
+        };
+        let dir = scratch(if bg {
+            "convert-unmade-away"
+        } else {
+            "convert-unmade-here"
+        });
+        let mut db = Db::create(
+            &dir,
+            stride_forced(|o| {
+                o.publish_in_background = bg;
+                o.partition_bytes = Some(160 << 10);
+            }),
+        )
+        .unwrap();
+        let dropped = |db: &Db| {
+            let c = db.zpage_counts();
+            (
+                c.convert_ask_unserved,
+                c.convert_ask_unmoved,
+                c.stride_converts,
+                c.stride_converts_back,
+            )
+        };
+        db.zpages_convert_ask(0);
+        db.zpages_settle().unwrap();
+        assert_eq!(
+            dropped(&db),
+            (1, 0, 0, 0),
+            "{what}: asked with no partition served: {:?}",
+            db.zpage_counts()
+        );
+        let model = mixed_load(&mut db, 6000, 0xA5C);
+        let keys: Vec<Vec<u8>> = model.keys().cloned().collect();
+        db.zpages_settle().unwrap();
+        let c0 = db.zpage_counts();
+        let nos = db.zpage_stride_nos();
+        assert!(
+            c0.form_files == c0.partitions
+                && c0.stride_files >= 1
+                && c0.stride_files < c0.partitions
+                && nos.first() == Some(&0)
+                && nos.last().is_some_and(|&n| n != 0),
+            "{what}: the first partition a stride file's and the last declined: {nos:?} {c0:?}"
+        );
+        let builds = c0.builds;
+        db.zpages_convert_ask(c0.partitions as usize - 1);
+        db.zpages_settle().unwrap();
+        let c = db.zpage_counts();
+        assert_eq!(
+            dropped(&db),
+            (1, 1, 0, 0),
+            "{what}: asked of a partition the stride form declined: {c:?}"
+        );
+        assert_eq!(
+            (c.builds, c.stride_files),
+            (builds, c0.stride_files),
+            "{what}: and nothing built for it: {c:?}"
+        );
+        db.zpages_convert_ask(0);
+        db.zpages_settle().unwrap();
+        assert_eq!(
+            dropped(&db),
+            (1, 1, 0, 1),
+            "{what}: the first partition moved out of the stride form: {:?}",
+            db.zpage_counts()
+        );
+        let r = db.reader().unwrap();
         check(&r, &model, &keys, what);
         drop(r);
         db.close().unwrap();

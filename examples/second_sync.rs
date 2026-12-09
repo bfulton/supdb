@@ -3,20 +3,22 @@
 //! one barrier a sync the engine pays ("Acceptable losses").
 //!
 //! ```sh
-//! cargo run --release --example second_sync -- [BATCHES] [ROUNDS]
+//! cargo run --release --example second_sync -- [BATCHES] [ROUNDS] [ordered|shuffled]
 //! ```
 //!
-//! Each round loads `BATCHES` ordered batches of a hundred keys of the
-//! suite's shape (sixteen decimal digits a key, a hundred-byte value) into
-//! a fresh store under `Always`, every commit a run's commit and its
-//! fdatasync, twice: as the engine makes it, and with every fdatasync of a
-//! run's file made twice -- what a claim written after the sync returns,
-//! and synced, would add. The binary defines `fdatasync`, which the
-//! static link binds the engine's calls to; the second arm's makes the
-//! system call a second time on a run's file. The two arms alternate,
-//! the first arm first in even rounds, and the median of each is printed
-//! with the second's over the first's. Linux alone, where the run's file
-//! is found by its descriptor's name.
+//! Each round loads `BATCHES` batches of a hundred keys of the suite's
+//! shape (sixteen decimal digits a key, a hundred-byte value) into a fresh
+//! store under `Always`, twice: as the engine makes it, and with every
+//! fdatasync of a run's file made twice -- what a claim written after the
+//! sync returns, and synced, would add. Ordered, every commit is a run's
+//! commit and its fdatasync; shuffled, the same keys in another order take
+//! the WAL and no run, so the second arm makes no second sync there and the
+//! shuffled load is the pairing's control. The binary defines `fdatasync`,
+//! which the static link binds the engine's calls to; the second arm's
+//! makes the system call a second time on a run's file. The two arms
+//! alternate, the first arm first in even rounds, and the median of each is
+//! printed with the second's over the first's and the second syncs made.
+//! Linux alone, where the run's file is found by its descriptor's name.
 
 #[cfg(not(target_os = "linux"))]
 fn main() {}
@@ -69,7 +71,7 @@ fn is_run(fd: c_int) -> bool {
 }
 
 #[cfg(target_os = "linux")]
-fn load(dir: &std::path::Path, batches: u64) -> f64 {
+fn load(dir: &std::path::Path, batches: u64, shuffled: bool) -> f64 {
     let _ = std::fs::remove_dir_all(dir);
     let mut db = Db::create(
         dir,
@@ -80,10 +82,31 @@ fn load(dir: &std::path::Path, batches: u64) -> f64 {
     )
     .unwrap();
     let value = [0x5au8; 100];
+    let n = batches * 100;
+    // `i * step % n` permutes 0..n for a step prime to n.
+    let gcd = |mut a: u64, mut b: u64| {
+        while b != 0 {
+            (a, b) = (b, a % b);
+        }
+        a
+    };
+    let step = (0x9e37_79b9u64..)
+        .find(|&s| gcd(s, n) == 1)
+        .expect("a step");
+    let keys: Vec<Vec<u8>> = (0..n)
+        .map(|i| {
+            let k = if shuffled {
+                ((i as u128 * step as u128) % n as u128) as u64
+            } else {
+                i
+            };
+            format!("{k:016}").into_bytes()
+        })
+        .collect();
     let t = Instant::now();
-    for b in 0..batches {
-        for j in 0..100u64 {
-            db.append(format!("{:016}", b * 100 + j).as_bytes(), &value);
+    for b in 0..batches as usize {
+        for k in &keys[b * 100..(b + 1) * 100] {
+            db.append(k, &value);
         }
         db.commit().unwrap();
     }
@@ -103,6 +126,11 @@ fn main() {
     let mut args = std::env::args().skip(1);
     let batches: u64 = args.next().map_or(2000, |a| a.parse().expect("BATCHES"));
     let rounds: usize = args.next().map_or(9, |a| a.parse().expect("ROUNDS"));
+    let shuffled = match args.next().as_deref() {
+        None | Some("ordered") => false,
+        Some("shuffled") => true,
+        Some(o) => panic!("the third argument is ordered or shuffled, not {o}"),
+    };
     let dir = std::env::temp_dir().join(format!("supdb-second-sync-{}", std::process::id()));
     let (mut one, mut two) = (Vec::new(), Vec::new());
     for r in 0..rounds {
@@ -112,7 +140,7 @@ fn main() {
             [true, false]
         } {
             TWICE.store(twice, Ordering::Relaxed);
-            let s = load(&dir, batches);
+            let s = load(&dir, batches, shuffled);
             if twice {
                 two.push(s);
             } else {
@@ -124,7 +152,8 @@ fn main() {
     let _ = std::fs::remove_dir_all(&dir);
     let (a, b) = (median(one), median(two));
     println!(
-        "{batches} ordered commits of 100 keys under Always: one barrier {:.0} commits/s, two {:.0} commits/s, {:.2}x the time; second syncs made {}",
+        "{batches} {} commits of 100 keys under Always: one barrier {:.0} commits/s, two {:.0} commits/s, {:.2}x the time; second syncs made {}",
+        if shuffled { "shuffled" } else { "ordered" },
         batches as f64 / a,
         batches as f64 / b,
         b / a,

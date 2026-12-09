@@ -2223,6 +2223,63 @@ fn a_segment_whose_ordered_index_is_missing_or_damaged_rebuilds_it_at_open() {
     db.close().unwrap();
 }
 
+/// The blocks-first layout (`inline_bytes` 0) binds its segments' ordered
+/// indexes to the checksum row the writer took from the section it
+/// encoded at the finish: each index the seal wrote installs as it stands,
+/// and neither the install nor the open rebuilds one.
+#[test]
+fn a_blocks_first_segments_ordered_index_is_bound_to_the_row_it_wrote() {
+    let opts = || Options {
+        compact: false,
+        inline_bytes: 0,
+        ..common::files(common::options())
+    };
+    let d = dir("ord-blocks-first");
+    let mut db = Db::create(&d, opts()).unwrap();
+    for k in 0u32..2_000 {
+        db.append(
+            format!("key-{k:05}").as_bytes(),
+            format!("v-{k}").as_bytes(),
+        );
+    }
+    db.commit().unwrap();
+    db.flush().unwrap();
+    // A piece beside the run, sealed by the piece writer: the deletes'
+    // tombstones, kept apart with no merge.
+    for k in (0u32..2_000).step_by(7) {
+        db.delete(format!("key-{k:05}").as_bytes());
+    }
+    db.commit().unwrap();
+    db.flush().unwrap();
+    let (segs, ords) = (seg_names(&d), ord_names(&d));
+    assert!(ords.len() >= 2, "premise: a piece beside the run: {segs:?}");
+    assert!(
+        !ords.is_empty(),
+        "premise: a segment with its index: {segs:?}"
+    );
+    assert_eq!(
+        ords.len(),
+        segs.len(),
+        "one index a segment: {segs:?} {ords:?}"
+    );
+    // The seal's install opens each index against its segment's row: one
+    // its writer bound to another row is rebuilt there, and counted.
+    assert!(
+        db.ord_rebuilt_at_install() == 0,
+        "the seal's indexes bound as written"
+    );
+    db.close().unwrap();
+
+    let db = Db::open(&d, opts()).unwrap();
+    assert_eq!(read_vec(&db, b"key-00500"), vec![b"v-500".to_vec()]);
+    assert_eq!(
+        db.ord_rebuilt(),
+        0,
+        "every index bound to its segment's row"
+    );
+    db.close().unwrap();
+}
+
 // ------------------------------------- point reads through the ordered index --
 //
 // `Options::point_via_ord` changes the path of a point read of a partition
@@ -2747,7 +2804,7 @@ fn a_placed_read_takes_a_range_under_more_pieces_than_its_frame_keeps() {
         promote: false,
         ..common::options()
     };
-    let mut db = Db::open(&d, opts).unwrap();
+    let mut db = Db::create(&d, opts).unwrap();
     let key = |i: u32| format!("{i:016}").into_bytes();
     let mut model: BTreeMap<Vec<u8>, Vec<Vec<u8>>> = BTreeMap::new();
     for i in 0..2000u32 {
@@ -21712,13 +21769,25 @@ fn a_second_open_of_a_store_is_refused_until_the_first_is_gone() {
     db.zpages_settle().unwrap();
     std::fs::write(d.join("seg-00000000000000ff.sup"), b"an orphan").unwrap();
     let before = the_directory(&d);
-    for (what, e) in [
-        ("open", Db::open(&d, opts()).err()),
-        ("create", Db::create(&d, opts()).err()),
+    // A second open meets the lock; a creation is refused before it, by the
+    // store it finds, and takes no lock.
+    for (what, e, kind, words) in [
+        (
+            "open",
+            Db::open(&d, opts()).err(),
+            std::io::ErrorKind::WouldBlock,
+            "LOCK",
+        ),
+        (
+            "create",
+            Db::create(&d, opts()).err(),
+            std::io::ErrorKind::AlreadyExists,
+            "holds a store",
+        ),
     ] {
         let e = e.unwrap_or_else(|| panic!("a second {what} of a live store"));
-        assert_eq!(e.kind(), std::io::ErrorKind::WouldBlock, "{what}: {e}");
-        assert!(e.to_string().contains("LOCK"), "{what}: {e}");
+        assert_eq!(e.kind(), kind, "{what}: {e}");
+        assert!(e.to_string().contains(words), "{what}: {e}");
     }
     assert_eq!(
         the_directory(&d),
@@ -22492,10 +22561,10 @@ fn a_store_that_overwrites_its_puts_answers_the_last_put() {
     .enumerate()
     {
         let d = dir(&format!("put-in-place-refused-{i}"));
-        assert!(Db::open(&d, bad).is_err(), "combination {i} is refused");
+        assert!(Db::create(&d, bad).is_err(), "combination {i} is refused");
     }
     let d = dir("put-in-place");
-    let mut db = Db::open(&d, opts()).unwrap();
+    let mut db = Db::create(&d, opts()).unwrap();
     let mut model: BTreeMap<Vec<u8>, Vec<u8>> = BTreeMap::new();
     let check = |db: &Db, model: &BTreeMap<Vec<u8>, Vec<u8>>, when: &str| {
         for (k, want) in model {

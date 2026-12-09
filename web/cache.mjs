@@ -298,10 +298,12 @@ export class CachedBytes {
     // Every slot the plan writes taken first, and where a page had to go
     // for them the map without it flushed once, before any slot is
     // written over; then each run fetched into its slots. The map that
-    // names them is written at the next eviction or the close, each after
-    // the pages are flushed (`forget`, `persist`): a map that reaches the
-    // device names no page that did not, and one that does not reach it
-    // costs the pages since its last write a fetch.
+    // names them is written at the plan's end, behind the pages' flush,
+    // and not flushed itself: a session that ends with no close -- a
+    // reload, a killed tab or worker -- leaves it written, for the next
+    // session to resume; a machine's failure may take it, which costs the
+    // pages since the last one that reached the device a fetch, and a map
+    // that does reach the device names no page that did not.
     const slots = this.take(missing.length, needed);
     try {
       let i = 0;
@@ -314,6 +316,10 @@ export class CachedBytes {
         }
         this.fill(slots.slice(i, i + n), p0, r.bytes);
         i += n;
+      }
+      if (!this.stale) {
+        this.settle();
+        this.write();
       }
     } finally {
       // A slot taken and not written holds nothing.

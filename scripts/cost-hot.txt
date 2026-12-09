@@ -207,7 +207,32 @@ supdb::db::zlz4::
 # `#[inline(never)]`, 29 with three, and the probes' totals rose with it
 # (work +1.73 an op, merge +3.12), so it is left to the compiler. The
 # probes' totals at the head: work -3.9 an op, merge -5.4, land -15.0.
-~work: supdb::db::Db::put_pinned 5.4
+# Under the work probe as the base's eb7db3f3..1ebd01f2 left it (merged at
+# 833b5512: its keys made by `key_of`, its round and reads functions of
+# their own), the link inlines `log_write` into `put_pinned` again and its
+# body is counted on that line: +6.416 an op against 80ca119, where
+# `put_pinned` with everything it calls or inlines, `log_write` among them,
+# is 68,124,075 at the base and 67,049,532 at the head over 300,000 ops
+# (-3.58 an op; `--dump-instr=yes`, both binaries kept). The bound follows
+# the attribution, and `log_write` is held at nothing of its own here, so
+# that out of line again it is counted against the same sum.
+~work: supdb::db::Db::put_pinned 6.5
+~work: supdb::db::MemTable::log_write 0
+# A merge's outputs taking their ids as they are made, the cut's state set
+# at a merge's start and its names made at each output's finish: in land,
+# against ca851cc7 with `--dump-instr=yes`, the calls are the same on both
+# sides (write_slot 10, land_front 9, join_seal 19, start_compact 2) and
+# what moved is attribution, each function's inclusive count down:
+# land_front 115,323 -> 112,523, write_slot 35,900 -> 35,238, start_compact
+# 26,792 -> 25,838 (join_seal 3,490,879 -> 3,491,058); start_compact's fence
+# list is cloned out of line (Vec::clone, 0 -> 2 calls). Beside them four
+# more integers formatted with a width over the run (pad_integral 326 ->
+# 330, the padding's write_char 1,332 -> 1,366 calls): the dumps' edges name
+# no caller of `format_inner` that differs, so their source is not named.
+~land: alloc::string::String::write_char 0.003
+~land: alloc::vec::Vec::clone 0.002
+~land: supdb::db::Maint::land_front 0.002
+~land: supdb::db::Maint::write_slot 0.002
 ~land: supdb::db::Db::put_pinned 16.1
 ~merge: supdb::db::MemTable::write 8.1
 # And the block's allocation and the hook, out of the push's line: in land
@@ -250,8 +275,22 @@ supdb::db::zlz4::
 ~merge: supdb::block::crc32_from 0.02
 ~merge: supdb::flatindex::Header::parse 0.02
 ~land: supdb::blob::Blob::z_source_facts 0.03
-~land: supdb::flatindex::Header::parse 0.011
-~land: supdb::db::Seg::open_full 0.003
+# With the keyed hashes beside it (#87, merged at b3808e7a, its own bound
+# for open_full below measured without the binding), land against 80ca119
+# at ca851cc7 reads the binding's work whole: z_source_facts 0 -> 11 calls
+# from Seg::open_full (4,214 inclusive over the run), Header::parse 0 -> 21
+# calls (+1,240), Seg::open_full +558 over the same 10 opens. A read the
+# open needs, the index bound to its section; declared at that measure.
+~land: supdb::flatindex::Header::parse 0.013
+# The binding reads its row alone (`Blob::key_row_crc`: the two words that
+# place the row, then the row's CRC), where `z_source_facts` parsed the
+# header and the key hash the binding never read. Against 80ca119 in the
+# tree that reads it: merge 0 -> 11,104 over the run, Header::parse +0.001
+# an op (it was +0.020 through the facts) and key_hash_of off the probe;
+# land 0 -> 2,154; both probes' totals down (merge -152.88 an op, land
+# -11.77). Once a segment's open, never a read.
+~merge: supdb::blob::Blob::key_row_crc 0.056
+~land: supdb::blob::Blob::key_row_crc 0.022
 ~seal: supdb::block::crc32_from 0.009
 ~seal: supdb::flatindex::Header::parse 0.002
 # A library function a `~` line names, under a toggle, is held to its bound
@@ -446,7 +485,7 @@ scan_at_probe::scans
 ~land: supdb::db::SnapBounds::cuts_of 0.01
 ~land: supdb::db::Db::segment_opts 0.01
 ~land: supdb::flatindex::key_hash_of 0.01
-~land: supdb::db::Seg::open_full 0.005
+~land: supdb::db::Seg::open_full 0.006
 ~land,seal: supdb::flatindex::FlatIndex::parse 0.005
 ~land: supdb::db::Options::block_shape 0.005
 ~land: supdb::db::Options::clone 0.005
@@ -456,6 +495,26 @@ scan_at_probe::scans
 ~seal: str::trim_matches 0.005
 ~seal: supdb::db::SegmentWriter::create 0.005
 ~seal: supdb::flatindex::Header::parse 0.005
+# The finish kept out of line (#[inline(never)]): inlined into the seal
+# probe's loop it moved that loop by an instruction a key (+102,550 over
+# the run against 1ebd01f2, from the merge 833b5512 on). Out of line it
+# counts its own work again, the records checked at the finish (c5c9459d)
+# and the checksum row handed back (945ffaf4): 2,538 -> 2,634 over the
+# run, once a segment; the probe's total -44.61 an op against 80ca119.
+~seal: supdb::db::SegmentWriter::finish 0.001
+# In `land` (total +0.24, the thread lines +0.009): the store's threads are
+# spawned by name (`supdb-seal`, `supdb-merge`, `supdb-ahead`), so that a
+# crash waits for each by name and the door asks each for its count (the
+# tests branch, 7691f667): the name is a `CString` made at each spawn, about
+# 94 instructions a thread beside the spawn's own clone.
+~land: std::thread::thread::Thread::new 0.01
+~land: alloc::ffi::c_str::CString::_from_vec_unchecked 0.005
+# And the merge's spawn in `start_compact`, by name through the builder and
+# its count's job taken first (`LifeJob`), where it was `thread::spawn`:
+# 3,326 -> 3,398 over the run against 80ca119, its two calls (36
+# instructions a merge's start), the spawn's line the same 106 on both
+# sides and the rest the builder's and the job's.
+~land: supdb::db::Maint::start_compact 0.002
 # The shared table's mixed reads and updates (totals -64.6, -68.2): the
 # table's hash of every length inlined where `mem_hash` took FNV-1a's word
 # (-90.9 in each).

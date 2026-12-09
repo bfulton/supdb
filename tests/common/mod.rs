@@ -971,3 +971,25 @@ pub fn marker_as_v2(dir: &std::path::Path, master: &Gcm) {
     assert_eq!(wrap.len(), 60, "v0.1.0's wrap");
     std::fs::write(dir.join("supdb.cipher"), [head, wrap].concat()).unwrap();
 }
+
+/// A source that cannot lend (`supdb::Bytes::read_at` alone): the
+/// browser's shape, the second of the three readers a test holds against
+/// one another (`Blob` mapped, `Blob` over this, `SparseBlob`).
+pub struct Copying(pub Vec<u8>);
+
+impl supdb::Bytes for Copying {
+    fn len(&self) -> u64 {
+        self.0.len() as u64
+    }
+    fn read_at(&self, off: u64, dst: &mut [u8]) -> std::io::Result<()> {
+        let end = off as usize + dst.len();
+        if end > self.0.len() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "short",
+            ));
+        }
+        dst.copy_from_slice(&self.0[off as usize..end]);
+        Ok(())
+    }
+}

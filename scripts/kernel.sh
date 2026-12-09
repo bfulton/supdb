@@ -8,8 +8,10 @@
 # phases: the history under the layer, then for each case the history on
 # the device, with every write failed while the case's sync runs (dm-flakey
 # `error_writes`), every write dropped from the cut (`drop_writes`), and the
-# filesystem mounted again for the read. The test prints the layer's answer
-# beside the kernel's and fails where they differ.
+# filesystem mounted again for the read; and the writeback case, a dirty
+# page written back by a syncfs while the device fails every write, the
+# caches dropped once its descriptions are closed. The test prints the
+# layer's answer beside the kernel's and fails where they differ.
 #
 # No journal: a journal's failed commit takes the whole filesystem read
 # only, which is a filesystem's choice and no part of what the layer models
@@ -68,9 +70,17 @@ mount_it() {
 }
 mount_it
 
+# Runs phase $1, its output kept in $work/$1.out and printed. Its status is
+# the test's, and a phase that exits 0 without the line the test prints at
+# its end did not run: that fails here, apart from any verdict.
 run() {
   SUPDB_KERNEL_PHASE=$1 SUPDB_KERNEL_CTL=$ctl SUPDB_KERNEL_DIR=$mnt \
-    cargo test --profile checked --test kernel -- --nocapture --test-threads=1
+    cargo test --profile checked --test kernel -- --nocapture --test-threads=1 \
+    >"$work/$1.out" 2>&1
+  st=$?
+  cat "$work/$1.out"
+  [ "$st" -ne 0 ] && return "$st"
+  grep -qx "kernel phase $1: ran" "$work/$1.out" || fail "phase $1 did not run"
 }
 
 # Waits for the test's mark $1 while the phase runs as $2; false where the
@@ -102,6 +112,44 @@ for case in wal seal; do
   sudo umount "$mnt" || fail "could not unmount after $case"
   swap linear
   mount_it
-  run "read-$case" || verdict=1
+  # The read's verdict: agrees, differs, or neither, which is a phase that
+  # did not run and fails as one.
+  if run "read-$case"; then
+    grep -qx "case $case: the layer agrees" "$work/read-$case.out" ||
+      fail "read-$case ran and said nothing of $case"
+  elif grep -q "case $case: the layer and the kernel differ" "$work/read-$case.out"; then
+    echo "kernel.sh: $case: the layer and the kernel differ" >&2
+    verdict=1
+  else
+    fail "read-$case did not run"
+  fi
 done
+# The writeback case: a dirty page written back by a syncfs while the
+# device fails every write, so that the error is recorded on the file and
+# told to no description by the call; then the healed device, and the
+# kernel's caches dropped once the test has closed every description. No
+# sync before the swap: it would write the page back healthy.
+run "write-wb" &
+pid=$!
+await wb-fail "$pid" || fail "the writeback case ended before its failure"
+swap error
+: >"$ctl/wb-failing"
+await wb-heal "$pid" || fail "the writeback case ended inside its failure"
+swap linear
+: >"$ctl/wb-healed"
+await wb-drop "$pid" || fail "the writeback case ended before its caches were dropped"
+sync
+echo 3 | sudo tee /proc/sys/vm/drop_caches >/dev/null || fail "could not drop the caches"
+: >"$ctl/wb-dropped"
+wait "$pid" || fail "the writeback case failed"
+if run "read-wb"; then
+  grep -qx "case wb: the layer agrees" "$work/read-wb.out" ||
+    fail "read-wb ran and said nothing of wb"
+elif grep -q "case wb: the layer and the kernel differ" "$work/read-wb.out"; then
+  echo "kernel.sh: wb: the layer and the kernel differ" >&2
+  verdict=1
+else
+  fail "read-wb did not run"
+fi
+[ "$verdict" -eq 0 ] && echo "kernel.sh: every case agrees"
 exit $verdict
