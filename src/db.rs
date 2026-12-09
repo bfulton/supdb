@@ -72122,6 +72122,135 @@ mod cipher_looks {
         }
     }
 
+    /// Under a cipher a seal or a run's landing publishes its segment
+    /// before it writes the segment's envelope, and a flush can be answered
+    /// in between, so a form file built at the landing can come to write
+    /// its own envelope, beside the segment's, before the segment has one.
+    /// The form is owed to the segment's persist, which writes it after
+    /// its own (`Vault::persist_form`): dropped, it stayed a memory file,
+    /// the close lost it, and the open after found no form file to attach.
+    ///
+    /// The window is held open: the segment's envelope waits at the gate
+    /// (`vault::tests::gate_persists`) until a form is owed, on both paths
+    /// that publish first and answer a flush there: an ordered run's close,
+    /// and a hashed table's seal named the store's first partition.
+    #[test]
+    fn a_form_built_before_its_segments_envelope_is_written_after_it() {
+        for ordered in [true, false] {
+            let what = if ordered { "ordered" } else { "sealed" };
+            let dir = std::env::temp_dir().join(format!(
+                "supdb-next-cipher-form-owed-{what}-{}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            let opts = || Options {
+                encryption: Encryption::Cipher(vault::tests::cipher(7)),
+                partition_bytes: Some(64 << 20),
+                zpages: ZPages::Always,
+                zpages_min_bytes: 0,
+                zpages_eager: true,
+                scan_block_cache: false,
+                ..Options::default()
+            };
+            let n = 20_000u32;
+            let key = |i: u32| format!("k{i:08}").into_bytes();
+            let val = |i: u32| {
+                let mut v = format!("value {i:08} ").into_bytes();
+                v.resize(100, b'v');
+                v
+            };
+            let mut db = Db::create(&dir, opts()).unwrap();
+            let decoy = db.dir.clone();
+            let owed = |d: &Path| {
+                vault::under(d).map_or(0, |v| v.counts.forms_owed.load(AtomicOrdering::Relaxed))
+            };
+            // The segment's envelope held at the gate until a form is owed
+            // to it, or for a bound: a store whose flush waited for the
+            // envelope owes nothing, and the premise below says so.
+            let gate = vault::tests::gate_persists(&dir);
+            let opener = {
+                let decoy = decoy.clone();
+                std::thread::spawn(move || {
+                    let t = std::time::Instant::now();
+                    while owed(&decoy) == 0 && t.elapsed() < std::time::Duration::from_secs(20) {
+                        std::thread::sleep(std::time::Duration::from_millis(2));
+                    }
+                    drop(gate);
+                })
+            };
+            if ordered {
+                for i in 0..n {
+                    db.append(&key(i), &val(i));
+                    if i % 500 == 499 {
+                        db.commit().unwrap();
+                    }
+                }
+            } else {
+                // A stride coprime to `n`: every key once, out of order, and
+                // appended, so that the drain's seal holds no delete and is
+                // named the store's first partition (`seals_first_partition`).
+                for j in 0..n {
+                    let i = (j * 7919) % n;
+                    db.append(&key(i), &val(i));
+                    if j % 500 == 499 {
+                        db.commit().unwrap();
+                    }
+                }
+            }
+            db.commit().unwrap();
+            // Each drain is answered at its seal's readable landing
+            // (`Maint::drain_readable`), while the seal's thread waits at
+            // the gate with the segment's envelope, and the segment work
+            // goes on to the partition's form.
+            db.flush().unwrap();
+            opener.join().unwrap();
+            let v = vault::under(&decoy).expect("a store under a cipher");
+            let (owed, paid) = (
+                v.counts.forms_owed.load(AtomicOrdering::Relaxed),
+                v.counts.forms_paid.load(AtomicOrdering::Relaxed),
+            );
+            drop(v);
+            assert!(
+                owed >= 1,
+                "{what}: premise: a form came to its envelope before its segment had one"
+            );
+            db.zpages_settle().unwrap();
+            let c = db.zpage_counts();
+            assert_eq!((c.partitions, c.form_files), (1, 1), "{what}: {c:?}");
+            let paid = vault::under(&decoy)
+                .map_or(paid, |v| v.counts.forms_paid.load(AtomicOrdering::Relaxed));
+            db.close().unwrap();
+            let db = Db::open(
+                &dir,
+                Options {
+                    zpages_eager: false,
+                    ..opts()
+                },
+            )
+            .unwrap();
+            let c = db.zpage_counts();
+            assert_eq!(
+                (c.attached, c.rejected_damage, c.rejected_identity),
+                (1, 0, 0),
+                "{what}: the form file the close left attached at the open: {c:?}"
+            );
+            assert_eq!(
+                paid, owed,
+                "{what}: every owed form written by its segment's persist"
+            );
+            let r = db.reader().unwrap();
+            for i in (0..n).step_by(997) {
+                let mut got = Vec::new();
+                r.read_all(&key(i), &mut |v: &[u8]| got.push(v.to_vec()))
+                    .unwrap();
+                assert_eq!(got, vec![val(i)], "{what}: key {i}");
+            }
+            drop(r);
+            db.close().unwrap();
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
     /// A merge gives each output its envelope where the output is
     /// finished, on the merge's own thread, and the write is a wait that
     /// holds nothing of the merge's inputs (`MergeRest::unheld`): the cache

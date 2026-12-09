@@ -805,6 +805,21 @@ pub(crate) struct Counts {
     /// build was handed when the build came to write their envelope: the
     /// segment promoted and renamed under the build (`persist_form`).
     pub(crate) forms_renamed: AtomicU64,
+    /// Form files whose build came to write their envelope while their
+    /// segment had none yet, owed to the segment's own persist, and the
+    /// ones that persist then wrote (`Vault::persist_form`).
+    pub(crate) forms_owed: AtomicU64,
+    pub(crate) forms_paid: AtomicU64,
+}
+
+/// A form file owed its envelope by its segment's persist: the segment's
+/// identity (`Db::ord_name_for`, which a promotion's rename keeps), the
+/// form's name, and the sync and the drop its build asked for.
+struct OwedForm {
+    ident: String,
+    form: String,
+    sync: bool,
+    cold: bool,
 }
 
 /// A store under a cipher: its directory, its key, and its files.
@@ -820,6 +835,10 @@ pub(crate) struct Vault {
     nonces: Mutex<Nonces>,
     /// One persist at a time: two would write one file twice.
     persisting: Mutex<()>,
+    /// Form files built while their segment was still a memory file, whose
+    /// envelopes the segment's persist writes after its own. Taken after
+    /// `files` where both are.
+    forms_owed: Mutex<Vec<OwedForm>>,
     /// The memory files their writer has mapped for itself (`Mapped`).
     /// Taken after `files` where both are.
     mapped: Mutex<Vec<MappedFile>>,
@@ -1565,6 +1584,7 @@ impl Vault {
             files: Mutex::new(HashMap::new()),
             nonces: Mutex::new(Nonces::new()?),
             persisting: Mutex::new(()),
+            forms_owed: Mutex::new(Vec::new()),
             mapped: Mutex::new(Vec::new()),
             follows: cipher.cache.is_none() && cipher.room.is_none(),
             pager: {
@@ -2390,6 +2410,22 @@ impl Vault {
                     if let (Some(ord), Some((omem, odisk, okeep))) = (ord, ahead) {
                         self.ord_settled(ord, &omem, &odisk, okeep)?;
                     }
+                    // The forms built while this segment was a memory
+                    // file, written now that it has its envelope, as their
+                    // builds would have. One that fails stays a memory
+                    // file, as one whose build wrote nothing does, and the
+                    // open after builds it again: a form is a function of
+                    // its segment, never a write the store answered.
+                    for o in self.take_owed(seg) {
+                        if !held {
+                            continue;
+                        }
+                        let skip = || false;
+                        let cold: Option<&dyn Fn() -> bool> = o.cold.then_some(&skip);
+                        if let Ok((true, _)) = self.persist_form(seg, &o.form, o.sync, cold) {
+                            Counts::add(&self.counts.forms_paid, 1);
+                        }
+                    }
                     disk
                 }
             };
@@ -2518,6 +2554,32 @@ impl Vault {
         let (sdisk, mem) = {
             let files = lock(&self.files);
             let Some(sdisk) = self.standing_disk(&files, seg) else {
+                // A segment still a memory file, its persist on its way on
+                // another thread -- a seal's or a run's, which publish the
+                // segment before they write its envelope: the form is owed
+                // to that persist, which writes it after the segment's
+                // own. Recorded under the lock the persist names the
+                // segment's envelope under, so that one of the two sees
+                // the other. Dropped here, the form stayed a memory file
+                // the close lost, and the open after built it again.
+                if let Some(ident) = self.waiting_segment(&files, seg).filter(|_| {
+                    matches!(
+                        files.get(form),
+                        Some(Entry {
+                            mem: Some(_),
+                            disk: None,
+                            ..
+                        })
+                    )
+                }) {
+                    lock(&self.forms_owed).push(OwedForm {
+                        ident,
+                        form: form.to_string(),
+                        sync,
+                        cold: cold.is_some(),
+                    });
+                    Counts::add(&self.counts.forms_owed, 1);
+                }
                 return Ok((false, Dropped::default()));
             };
             match files.get(form) {
@@ -2600,6 +2662,33 @@ impl Vault {
             .iter()
             .filter(|(n, _)| ident(n).as_ref() == Some(&of))
             .find_map(|(_, e)| disk(e))
+    }
+
+    /// The identity of `seg` where the store holds it, under its name or
+    /// another a promotion gave it, as a memory file with no envelope yet:
+    /// a segment whose persist is still to come.
+    fn waiting_segment(&self, files: &HashMap<String, Entry>, seg: &str) -> Option<String> {
+        let ident = crate::db::Db::ord_name_for(seg)?;
+        let waits = |e: &Entry| e.disk.is_none() && e.mem.is_some();
+        let held = files.get(seg).is_some_and(waits)
+            || files.iter().any(|(n, e)| {
+                waits(e) && crate::db::Db::ord_name_for(n).as_deref() == Some(ident.as_str())
+            });
+        held.then_some(ident)
+    }
+
+    /// The forms owed to `seg`'s persist, taken: the segment has its
+    /// envelope, or is gone.
+    fn take_owed(&self, seg: &str) -> Vec<OwedForm> {
+        let Some(ident) = crate::db::Db::ord_name_for(seg) else {
+            return Vec::new();
+        };
+        let mut owed = lock(&self.forms_owed);
+        let (mine, rest) = std::mem::take(&mut *owed)
+            .into_iter()
+            .partition(|o| o.ident == ident);
+        *owed = rest;
+        mine
     }
 
     /// The form file beside `seg` known to the store as `form`, where the
