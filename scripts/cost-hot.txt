@@ -401,6 +401,14 @@ scan_at_probe::scans
 # 94 instructions a thread beside the spawn's own clone.
 ~land: std::thread::thread::Thread::new 0.01
 ~land: alloc::ffi::c_str::CString::_from_vec_unchecked 0.005
+# The seal's named spawn, out of line (`Db::spawn_seal`): inlined through
+# `hand_seal` into `seal_table` it spilled the seal's own code around the
+# job's captures, `seal_table` 5,257 against 5,159 at 80ca119; out of line,
+# with the job boxed where it is built, `seal_table` reads 4,569 and the
+# spawn 928 over the run's eight seals, a base that spawned inline reading
+# it at 0. Three counts of this source against itself read it at 928 each
+# time, so the bound is that whole count, 0.00928 an op, rounded up.
+~land: supdb::db::Db::spawn_seal 0.01
 # The shared table's mixed reads and updates (totals -64.6, -68.2): the
 # table's hash of every length inlined where `mem_hash` took FNV-1a's word
 # (-90.9 in each).

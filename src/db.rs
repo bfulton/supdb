@@ -52938,6 +52938,25 @@ impl Db {
             .fold(st.mem.kept_bytes(), |b, t| b.saturating_add(t.kept_bytes()))
     }
 
+    /// A seal's thread, named, so that the door knows the thread for the
+    /// store's (`vault::counted`); a thread the system will not make is the
+    /// panic `thread::spawn` made of it.
+    ///
+    /// Never inlined: the name is made and handed to the thread once a
+    /// spawn, and inlined through `hand_seal` into `seal_table` the named
+    /// spawn took registers from the seal's own code, which spilled around
+    /// the job's captures (`seal_table` +98 instructions over the `land`
+    /// probe's eight seals, read by instruction). The job comes boxed,
+    /// where it is built: taken by value, a spawn out of line copied its
+    /// captures at every seal.
+    #[inline(never)]
+    fn spawn_seal(job: SealThread) -> std::thread::JoinHandle<Result<Vec<String>>> {
+        std::thread::Builder::new()
+            .name("supdb-seal".into())
+            .spawn(job)
+            .expect("a seal's thread")
+    }
+
     /// A seal's work started on a thread of its own and handed to the
     /// segment work to land, with the table it writes out -- frozen, or
     /// handed live -- for the landing to retire, and the WAL and the temp
@@ -52978,18 +52997,12 @@ impl Db {
             readable: readable.clone(),
             shared: self.shared.clone(),
         };
-        // Named, so that the door knows the thread for the store's
-        // (`vault::counted`); a thread the system will not make is the
-        // panic `thread::spawn` made of it.
-        let handle = std::thread::Builder::new()
-            .name("supdb-seal".into())
-            .spawn(move || {
-                let _live = live.on_thread();
-                // Dropped after the job's return or through its unwind.
-                let _end = end;
-                job(&signal)
-            })
-            .expect("a seal's thread");
+        let handle = Db::spawn_seal(Box::new(move || {
+            let _live = live.on_thread();
+            // Dropped after the job's return or through its unwind.
+            let _end = end;
+            job(&signal)
+        }));
         let job = SealJob {
             handle,
             readable,
@@ -60221,6 +60234,9 @@ impl SealReadable {
         self.ended.load(AtomicOrdering::Acquire)
     }
 }
+
+/// A seal's job as its thread runs it (`Db::spawn_seal`).
+type SealThread = Box<dyn FnOnce() -> Result<Vec<String>> + Send + 'static>;
 
 /// A seal thread's end, returned or unwound, said where it is dropped:
 /// `SealReadable::ended` set, then the segment work's thread and the
