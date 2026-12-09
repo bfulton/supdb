@@ -191,6 +191,14 @@ supdb::db::zlz4::
 # d645d81 against itself (207), 2,770, 0.028 an op, rounded up.
 ~land: std::thread::functions::park_timeout 0.03
 ~land: std::sys::pal::unix::time::Timespec::now 0.11
+# The wait's turns out of line since (`Maint::seal_phase_wait`): inline,
+# `join_seal` read +74 and +283 against the same source, and its count is
+# its own work now, 664 over the run at 80ca119's 5,844. The turns follow
+# how long the seal's thread takes, and a base that inlined them reads the
+# function at 0, so the bound holds its whole count: three counts of this
+# source against itself read it at 3,680 to 3,911, moving 77 at most,
+# one turn; 3,911 and three times that, 4,142, 0.041 an op, rounded up.
+~land: supdb::db::Maint::seal_phase_wait 0.05
 ~commit_durable,commit_buffered: supdb::db::AlignedWriter::landed 0.002
 # The table full by its records (`MemTable::note_records`), read at a new
 # block of its log. Counted against 80ca119 at 8354fc1a's tree, its hook
@@ -509,12 +517,18 @@ scan_at_probe::scans
 # 94 instructions a thread beside the spawn's own clone.
 ~land: std::thread::thread::Thread::new 0.01
 ~land: alloc::ffi::c_str::CString::_from_vec_unchecked 0.005
-# And the merge's spawn in `start_compact`, by name through the builder and
-# its count's job taken first (`LifeJob`), where it was `thread::spawn`:
-# 3,326 -> 3,398 over the run against 80ca119, its two calls (36
-# instructions a merge's start), the spawn's line the same 106 on both
-# sides and the rest the builder's and the job's.
-~land: supdb::db::Maint::start_compact 0.002
+# The seal's named spawn, out of line (`Db::spawn_seal`): inlined through
+# `hand_seal` into `seal_table` it spilled the seal's own code around the
+# job's captures, `seal_table` 5,257 against 5,159 at 80ca119; out of line,
+# with the job boxed where it is built, `seal_table` reads 4,569 and the
+# spawn 928 over the run's eight seals, a base that spawned inline reading
+# it at 0. Three counts of this source against itself read it at 928 each
+# time, so the bound is that whole count, 0.00928 an op, rounded up.
+~land: supdb::db::Db::spawn_seal 0.01
+# The merge's named spawn, out of line in the same form (`Db::spawn_merge`):
+# 236 over the run's two merges against 80ca119, where a base that spawned
+# inline reads it at 0, and `start_compact` itself -0.001 an op beside it.
+~land: supdb::db::Db::spawn_merge 0.003
 # The shared table's mixed reads and updates (totals -64.6, -68.2): the
 # table's hash of every length inlined where `mem_hash` took FNV-1a's word
 # (-90.9 in each).
