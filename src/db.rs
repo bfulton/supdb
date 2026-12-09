@@ -26022,13 +26022,11 @@ fn merge_open_inputs<R: MergeRest>(
             // Damage the input's own checks found is the input's
             // (`InputDamage`); any other failure is worded keeping a
             // failed sync's mark (`vault::context`).
+            let input = format!("{what} input {}", vault::shown(dir, name));
             if e.kind() == std::io::ErrorKind::InvalidData && !vault::is_sync_failure(&e) {
-                InputDamage::error(
-                    name,
-                    format!("{what} input {}: {e}", vault::shown(dir, name)),
-                )
+                InputDamage::error(name, format!("{input}: {e}"))
             } else {
-                vault::context(e, &format!("{what} input {}", vault::shown(dir, name)))
+                vault::context(e, &input)
             }
         })?;
         if let Some(c) = counts {
