@@ -47,12 +47,19 @@ Merge procedure, by the starting session:
 Crash fs reported `COST_BASE=80ca119 sh scripts/check.sh cost` green on
 4036f56d. Bench (#89) and cipher (#85) both see red lines that do not move
 between the base and their heads (`Seg::bloom_and_tombs` +17.0 against its
-bound of 16.1, `Options::clone` +65 and +520). The coordinator was running
-that cost check on 4036f56d when this was written. If the base is red, the
+bound of 16.1, `Options::clone` +65 and +520). The coordinator's own run of
+that cost check on 4036f56d was killed when its container was recycled, so
+this is unsettled: run it first, alone. If the base is red, the
 base's lines are the coordinator's to fix or bound before the final PR, and
 the helpers count only their own moves against 4036f56d.
 
 ## Each piece
+
+Every helper session was told to stop at a convenient point, commit and push
+(saying in the message if the commit is not green), and archive. The heads
+below are from before that: read the live ones with
+`git ls-remote origin 'refs/heads/claude/review-*'`, and each branch's last
+commit message for where it stopped.
 
 | Piece | Branch, head | Request | State and next |
 |---|---|---|---|
