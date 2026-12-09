@@ -573,6 +573,17 @@ a tenth behind its comparator or behind a shape the engine already reaches.
 
 ## Low priority
 
+- [ ] **A quick slice past four fifths of its limit.** The `quick-slice`
+  jobs' limit of 250 minutes is 1.3 times the longest slice as one run
+  measured it (`ci.yml`), and the same slice of the same binaries spans
+  half again from one hosted runner to the next: `top-lmdb` took 137
+  minutes on an Intel Xeon 6975P-C in `ci` run 48180440871 and 213 on an
+  AMD EPYC 9V45 in run 48211161331, every round 5.2-5.7 minutes against
+  3.4-3.5, while `top-rocksdb` read 130 on the EPYC and 151 on the Xeon, so
+  the class does not order them. Done when every slice's limit is drawn
+  from its slowest round on the hosts the label has served, with a
+  fifth to spare, or the slices are cut so that the slowest fits.
+
 - [ ] **The ARM Linux runners' class names no CPU.** The suite reads the
   CPU model from `model name` in `/proc/cpuinfo`, which Linux on ARM does
   not print, so every ARM Linux row reads `unknown` and two machines share
