@@ -70003,11 +70003,12 @@ impl Maint {
     /// again (`refused_answer`).
     #[cold]
     #[inline(never)]
-    fn keep_refused(&mut self, e: &std::io::Error) {
-        if let Some(d) = InputDamage::of(e) {
+    fn keep_refused(&mut self, e: std::io::Error) -> std::io::Error {
+        if let Some(d) = InputDamage::of(&e) {
             self.shared.store_checks.keep(d.why.clone());
             self.refused.push((d.name.clone(), d.why.clone()));
         }
+        e
     }
 
     /// The refusal kept for an input among `inputs`, if one is.
@@ -70054,17 +70055,14 @@ impl Maint {
             self.flush_merge = false;
         }
         let t = std::time::Instant::now();
-        let joined = self
-            .r
-            .unlent(|| handle.join())
-            .map_err(|_| err("compaction thread panicked"))?;
-        if let Err(e) = &joined {
-            self.keep_refused(e);
-        }
         let MergeOut {
             names: outputs,
             kept_keys,
-        } = joined?;
+        } = self
+            .r
+            .unlent(|| handle.join())
+            .map_err(|_| err("compaction thread panicked"))?
+            .map_err(|e| self.keep_refused(e))?;
         if self.merge_trace {
             let bytes: u64 = outputs
                 .iter()
