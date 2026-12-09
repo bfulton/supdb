@@ -61,6 +61,16 @@ to 20 and at 80ca119 to 28, so nothing is raised, and every request into the
 base reds `lists` until the line goes. Kept dropped it at 3db3474d;
 if kept's request is not the first to land, drop it in whichever is.
 
+`AlignedWriter::stream_hash` reds the cost check on unchanged code. Cipher ran
+the base against itself three times in commit_durable: 2,898,448 / 2,898,810 /
+2,898,010, and head − base deltas of −218, −364, +596 and +444 against a toggle
+slack of 64. Bench sees the head 142–596 over the base, identical by objdump,
+200 calls each side. It hashes what commits stream into an ordered run's file,
+so its count follows where rotations fall, which follows thread timing.
+It is the base's, not a request's: before any verdict that rests on cost, name
+what moves the count (`--dump-instr=yes` over two runs of one binary, per
+line), then make the count deterministic or bound it by its measured spread.
+
 ## Each piece
 
 Every helper session was told to stop at a convenient point, commit and push
