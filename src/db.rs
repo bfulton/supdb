@@ -12251,6 +12251,27 @@ impl SegmentWriter {
         self.out.fault & RUN_ATTN_LOST != 0
     }
 
+    /// The failure of an fdatasync the writer's helper made, where its
+    /// thread stored one, kept as the writer's own sync keeps it
+    /// (`AlignedWriter::lose`): the writer hears the helper at its next
+    /// sync of the file (`synced_all`), and a call that syncs nothing of
+    /// the run asks here.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn helper_failed(&mut self) -> Option<std::io::Error> {
+        let code = self
+            .out
+            .helper
+            .as_ref()?
+            .shared
+            .error
+            .load(AtomicOrdering::Acquire);
+        (code != 0).then(|| {
+            self.out
+                .lose(vault::sync_failed(std::io::Error::from_raw_os_error(code)))
+        })
+    }
+
     /// The keys and values a direct segment's stream holds up to its last
     /// commit marker, in order: what a crash left acknowledged
     /// (`walk_run`), each copied out.
@@ -52825,6 +52846,12 @@ impl Db {
         // comes back (`Db::heard`).
         if let Some(l) = &self.lost {
             return Err(kept_copy(l));
+        }
+        // A failed fdatasync of the open run's file by the writer's helper,
+        // which the writer hears at its next sync of the run and a settle
+        // syncs nothing of: kept here as that sync keeps it (`run_failed`).
+        if let Some(e) = self.direct.as_mut().and_then(|d| d.w.0.helper_failed()) {
+            return Err(self.run_failed(e));
         }
         // The upkeep first: every join after it touches the writer's
         // upkeep, and a touch takes it back from the thread untouched.

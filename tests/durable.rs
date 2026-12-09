@@ -6151,6 +6151,38 @@ fn a_sync_over_a_run_whose_helper_sync_failed_answers_it_and_keeps_it() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// A settle after the run's helper stored a failed fdatasync of the run's
+/// records, with no commit or sync between: the settle syncs nothing of
+/// the run, and it answers the failure all the same and keeps it, as
+/// every call after a failed sync of the store's files does. It answered
+/// `Ok` where the writer heard the helper only at its next sync of the
+/// run, and the commit after it was the first to refuse.
+#[test]
+fn a_settle_after_a_run_helpers_failed_sync_answers_it_and_keeps_it() {
+    let d = dir("dur-srhelper-settle");
+    let failed = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let opts = Options {
+        segment: SegmentOptions {
+            write_piece: 4096,
+            sync_ahead: 16384,
+            fail_helper_syncs: Some(failed.clone()),
+            ..Default::default()
+        },
+        ..sr_opts(SyncPolicy::EveryN(u32::MAX), base())
+    };
+    let mut db = Db::create(&d, opts).unwrap();
+    sr_commits(&mut db, 0, 3000, 1000);
+    // The count follows the helper's store of the error.
+    wait_count(&failed, 1, "the run's helper never took its turn at a sync");
+    assert!(db.run_synced_bytes().is_some(), "premise: the run is open");
+    kept(db.settle(), "the settle after the helper's failed sync");
+    kept(db.commit(), "a commit of nothing after");
+    kept(db.sync(), "a sync after");
+    kept(db.settle(), "a settle after");
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// A run's commits count toward the policy's `n` across the run's close:
 /// under `EveryN(5)`, three commits of a run, the run closed -- by a key
 /// below its greatest, committed to the log, or by `Db::seal` and a
