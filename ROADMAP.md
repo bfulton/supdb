@@ -466,6 +466,18 @@ a tenth behind its comparator or behind a shape the engine already reaches.
 
 ## Low priority
 
+- [ ] **A creation refused past its barrier leaves the directory as found.**
+  `Db::create` puts back what it made where a step from its lock to its temp
+  name's barrier fails (`put_back`). A step after the barrier -- the data file
+  of a store in one file, the log, the first run's file or the log's spare,
+  the first slot's write -- leaves an unfinished creation instead. Its answer
+  is right: an open refuses it by its words ("a creation that never finished
+  left ..."), and the next creation sweeps it under its lock. But the refusal
+  changed the directory. Done when a creation refused at any step before its
+  first slot lands leaves the directory as it found it, held to a test that
+  fails each of those steps: the names it makes as well as its syncs, which
+  the power-cut layer (`tests/cutfs`) does not fail yet.
+
 - [ ] **The ARM Linux runners' class names no CPU.** The suite reads the
   CPU model from `model name` in `/proc/cpuinfo`, which Linux on ARM does
   not print, so every ARM Linux row reads `unknown` and two machines share
