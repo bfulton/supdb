@@ -2280,3 +2280,26 @@ Cipher memory file left after Db::crash: if the published state holds it, retire
   reading "a fixed ~13 MB on one runner" was wrong in both halves. On bench's branch the quantity is shown and
   judged by nothing (4ef0dc03) and the buffer sized to the store (fe10a496). No second quantity asked.
 - Of the 15 comparator cells below their windows on that run, 8 were this step and 7 rates.
+
+## 9:41 AM ET Dec 10 — kept's proof reads the base's rows; patch_block bounded, unbisected, on ROADMAP; tenx (i) in
+- KEPT 9:37: with the 22 sites at the base's text and `merge_due` under its name, against 80ca119: part_read_z
+  +2.505, scan_blocks +5.194, raw_scan in no row, compact_run -2.998. Left in land: `Db::settle` +72 (ruled) and
+  `Reader::patch_block` +0.125 an op (+12,468), one instruction a call, its source and its callees' the base's,
+  hidden under raw_scan's row before the revert; by objdump 3,625 against 3,631 instructions, `self` spilled at
+  entry; `maint_gone` and the rename cleared; a bisect by hunk needs hand-built steps.
+- RULED (`now`, 9:41): the bound line now, its comment saying what was read and that the hunk is not named; not
+  called the compiler's; one ROADMAP paragraph beside stream_hash's (name the hunk before the final count against
+  main is read). No bisect in the piece. Kept tells me its head once the cost fixes are pushed: my whole gate,
+  cost and fuzz start on it beside its round.
+- TENX 9:33, pushed 9bb6f23c: (i) the room holds back the largest step. The series: 351 readings, 185 positive
+  steps, median 5.9 MB, the thirteen largest 17.4-28.8 spread over the shuffled load, no single arrival; the
+  running maximum kept, a step only between readings with at most one landing between. The pass now passes the
+  ten-percent burst and lag point 10 and is KILLED one second into the full rewrite: two frozen tables and two
+  copies stood beside the live one, made under tops of 36 before the others rose 35 MB in 0.2 s; the allocator's
+  78-88 MB of free pages still standing. `room_read_us` 494 us mean under the trace.
+- RULED (`now`, 9:41): the freeze under a room in reach reads the room's top where `frozen_bytes` read the
+  open's figure: in the piece after (ii), only if the pass still dies; the writer's wait named, woken by a kept
+  failure (a test), counted on the 30M run. (ii) go.
+- BENCH 9:41: steps (a) and (c) pushed (dce51710, 5c38c6b9): cost merge and land green, source 90/90, the suite's
+  lint and its self-tests, library 191/191, resume 8/8. B8-B10 fixed there. Step (b) started: three suites (the
+  head, 80ca119, 80ca119's suite over the head's engine), seed 3,4, recover at 10000, both orders.
