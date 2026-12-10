@@ -3511,6 +3511,16 @@ pub struct Options {
     /// seal's copy.
     #[doc(hidden)]
     pub seal_snapshot_far: bool,
+    /// Whether the store keeps a room for its tables: a table's top read
+    /// from the platform's limit over the tables that may stand
+    /// (`Options::room_top`), read again at a freeze and a landing where
+    /// the tables stand in reach of it, less what a merge's cuts will hold
+    /// and the seals' copies standing, and a trim asked where a reading
+    /// lowered it. Off, a table has no top, nothing reads the limit for
+    /// one, and a seal is the threshold's alone: the arm the suite prices
+    /// the room against.
+    #[doc(hidden)]
+    pub seal_room: bool,
     /// A merge's landing plans the next merge while reads are around -- a
     /// scan since the last landing -- as a seal's durable landing plans
     /// one (`Maint::collect`): the planner ran at a seal's landing alone,
@@ -4611,15 +4621,25 @@ impl Options {
     /// A fresh live table: shared by the handles' writes where
     /// `shared_writers` says, its value arena capped at `cap` bytes, the
     /// seal's threshold when it is made, and the one writer's otherwise.
-    fn live_table(&self, pool: &TablePool, cap: usize, reserve: u64) -> MemTable {
-        self.table_of(self.shared_writers, pool, cap, reserve)
+    fn live_table(&self, pool: &TablePool, cap: usize, segs: &[std::sync::Arc<Seg>]) -> MemTable {
+        self.table_of(self.shared_writers, pool, cap, segs)
     }
 
     /// A fresh live table of the kind asked for: `shared`, the handles'
     /// (`SharedTable`), or the one writer's. `live_table` asks for what
     /// `shared_writers` says, and a store that shares on demand
     /// (`share_on_write`) for what its writer last chose (`Db::fresh_table`).
-    fn table_of(&self, shared: bool, pool: &TablePool, cap: usize, reserve: u64) -> MemTable {
+    ///
+    /// Its top is the room's, read here where the tables that stand are in
+    /// reach of the top last read (`room_near`) over `segs`, the set a merge
+    /// would walk (`merge_reserve`); out of reach it is the top last read.
+    fn table_of(
+        &self,
+        shared: bool,
+        pool: &TablePool,
+        cap: usize,
+        segs: &[std::sync::Arc<Seg>],
+    ) -> MemTable {
         let t = if shared {
             MemTable::new_shared(
                 self.block_shape(pool),
@@ -4635,8 +4655,47 @@ impl Options {
         } else {
             MemTable::new(self.block_shape(pool))
         };
-        t.charge.set_room(self.room_top(pool, reserve), reserve);
+        if Options::room_near(pool) {
+            self.room_for(pool, &t, segs);
+        } else if let Some(room) = &pool.2 {
+            t.charge.set_room(
+                room.top.load(AtomicOrdering::Relaxed),
+                room.reserve.load(AtomicOrdering::Relaxed),
+            );
+        }
         t
+    }
+
+    /// Whether the store's tables, as it counts their bytes, stand within
+    /// reach of the top its room last gave one (`Room`): asked at a freeze,
+    /// a landing and a seal's hand-off before any reading. A store with no
+    /// room is never near one.
+    #[inline]
+    fn room_near(pool: &TablePool) -> bool {
+        match (&pool.1, &pool.2) {
+            (Some(tables), Some(room)) => {
+                tables.load(AtomicOrdering::Relaxed) >= room.reach.load(AtomicOrdering::Relaxed)
+            }
+            _ => false,
+        }
+    }
+
+    /// A fresh table's top read from the room, under the room's order.
+    #[cold]
+    #[inline(never)]
+    fn room_for(&self, pool: &TablePool, t: &MemTable, segs: &[std::sync::Arc<Seg>]) {
+        let Some(room) = pool.2.as_ref() else {
+            return;
+        };
+        let _order = room.order.lock().unwrap_or_else(|e| e.into_inner());
+        let reserve = merge_reserve(segs);
+        let top = self.room_top(pool, reserve);
+        t.charge.set_room(top, reserve);
+    }
+
+    /// The store's room, where it keeps one (`Options::seal_room`).
+    fn room(&self) -> Option<std::sync::Arc<Room>> {
+        self.seal_room.then(Default::default)
     }
 
     /// The top of a fresh table's blocks, in the allocator's bytes: the
@@ -4657,30 +4716,45 @@ impl Options {
     #[cold]
     #[inline(never)]
     fn room_top(&self, pool: &TablePool, reserve: u64) -> usize {
+        let Some(kept) = pool.2.as_ref() else {
+            return usize::MAX;
+        };
         let tables = pool
             .1
             .as_ref()
             .map_or(0, |t| t.load(AtomicOrdering::Relaxed)) as u64;
+        // The seals' copies standing: charged to their tables, so in the
+        // tables' bytes and out of the others', and taken out of the room
+        // here, since a copy stands beside the three tables and is none of
+        // them.
+        let copies = kept.copies.load(AtomicOrdering::Relaxed) as u64;
+        let unread = || {
+            kept.unread();
+            usize::MAX
+        };
         let (limit, anon, kernel) = match self.zpages_inject.as_ref().and_then(|i| i.room()) {
             // The seam reads as the platform does: the group's anonymous
             // bytes hold the tables' beside the other owners'.
             Some(Some((limit, others, kernel))) => (limit, others.saturating_add(tables), kernel),
-            Some(None) => return usize::MAX,
+            Some(None) => return unread(),
             None => match zfile::read_budget() {
                 Some(b) => (
                     b.limit,
                     b.anon.saturating_add(b.shmem.unwrap_or(0)),
                     b.kernel.unwrap_or(0),
                 ),
-                None => return usize::MAX,
+                None => return unread(),
             },
         };
         let others = anon.saturating_sub(tables);
         let room = limit
             .saturating_sub(others)
             .saturating_sub(kernel)
-            .saturating_sub(reserve);
-        usize::try_from(room / TABLES_AT_THE_FLOORS).unwrap_or(usize::MAX)
+            .saturating_sub(reserve)
+            .saturating_sub(copies);
+        let top = usize::try_from(room / TABLES_AT_THE_FLOORS).unwrap_or(usize::MAX - 1);
+        kept.read(top, reserve, others);
+        top
     }
 
     /// Whether the store shares its live table on demand
@@ -4898,6 +4972,7 @@ impl Default for Options {
             close_readable_inline: true,
             run_spare: true,
             seal_snapshot_far: false,
+            seal_room: true,
             merge_chains: true,
             merge_chains_writes: true,
             merge_plan_idle: true,
@@ -15932,12 +16007,184 @@ struct CommitMark {
 /// The writer is the store, made single by `&mut Db`; the writer-only
 /// fields are cells it alone touches, and that is the whole of what the
 /// `Sync` below asserts.
-/// The store's pool of given-back blocks and its count of its tables'
-/// bytes, as a table is made from them (`Options::block_shape`).
+/// The store's pool of given-back blocks, its count of its tables'
+/// bytes, as a table is made from them (`Options::block_shape`), and its
+/// room (`Room`), none where the store keeps none (`Options::seal_room`).
 type TablePool = (
     Option<std::sync::Arc<blocks::BlockPool>>,
     Option<std::sync::Arc<AtomicUsize>>,
+    Option<std::sync::Arc<Room>>,
 );
+
+/// What a store keeps of the room its tables were last given
+/// (`Options::room_top`): the top that reading left a table, the reserve it
+/// left out, and the reach, the tables' bytes at which a freeze or a
+/// landing reads the room again; and the seals' copies of frozen tables
+/// standing (`CopyCharge`), which a reading takes out of the room.
+///
+/// A reading is the platform's files read and parsed, and a store far from
+/// its limit would read them at every seal for a top no table of it comes
+/// near. So a freeze and a landing ask first whether the tables that
+/// stand, as charged, have come within reach of the top last read
+/// (`Options::room_near`: a load of each and a compare), and read only
+/// then. A table made out of reach takes the top last read.
+///
+/// What a top out of reach leaves stale is what the process's other
+/// owners took since its reading: the reach is the top less a third of
+/// `ROOM_UNSEEN_BYTES`, the others' share of three tables' room.
+struct Room {
+    /// The tables' bytes, as the store counts them, at or past which the
+    /// room is read again; nothing read yet reads at once.
+    reach: AtomicUsize,
+    /// The top the last reading left a table, `usize::MAX` for none.
+    top: AtomicUsize,
+    /// The reserve the last reading left out (`merge_reserve`).
+    reserve: AtomicU64,
+    /// The seals' copies standing, in bytes and by count, and the most of
+    /// each that stood at once.
+    copies: AtomicUsize,
+    copies_n: AtomicUsize,
+    copies_peak: AtomicUsize,
+    copies_n_peak: AtomicUsize,
+    /// The readings made, the other owners' bytes at the last, and the
+    /// most they grew from one reading to the next: what a reading out of
+    /// reach would have missed, for the census.
+    reads: AtomicU64,
+    others: AtomicU64,
+    others_step: AtomicU64,
+    /// Held across a reading and the top it sets: a landing's thread and
+    /// the writer's both read, and the later reading is the later top.
+    order: std::sync::Mutex<()>,
+}
+
+/// What the process's other owners may take between two readings of the
+/// room without the tables being asked: the reach leaves it out
+/// (`Room`).
+const ROOM_UNSEEN_BYTES: usize = 64 << 20;
+
+impl Default for Room {
+    /// Nothing read: no top, and the first table made reads.
+    fn default() -> Room {
+        Room {
+            reach: AtomicUsize::new(0),
+            top: AtomicUsize::new(usize::MAX),
+            reserve: AtomicU64::new(0),
+            copies: AtomicUsize::new(0),
+            copies_n: AtomicUsize::new(0),
+            copies_peak: AtomicUsize::new(0),
+            copies_n_peak: AtomicUsize::new(0),
+            reads: AtomicU64::new(0),
+            others: AtomicU64::new(0),
+            others_step: AtomicU64::new(0),
+            order: std::sync::Mutex::new(()),
+        }
+    }
+}
+
+impl Room {
+    /// A reading's result kept: its top, its reserve, and the reach they
+    /// give.
+    fn read(&self, top: usize, reserve: u64, others: u64) {
+        self.top.store(top, AtomicOrdering::Relaxed);
+        self.reserve.store(reserve, AtomicOrdering::Relaxed);
+        self.reach.store(
+            top.saturating_sub(ROOM_UNSEEN_BYTES / TABLES_AT_THE_FLOORS as usize),
+            AtomicOrdering::Relaxed,
+        );
+        if self.reads.fetch_add(1, AtomicOrdering::Relaxed) > 0 {
+            let was = self.others.load(AtomicOrdering::Relaxed);
+            self.others_step
+                .fetch_max(others.saturating_sub(was), AtomicOrdering::Relaxed);
+        }
+        self.others.store(others, AtomicOrdering::Relaxed);
+    }
+
+    /// No limit read: no top, and no reading asked for again.
+    fn unread(&self) {
+        self.top.store(usize::MAX, AtomicOrdering::Relaxed);
+        self.reach.store(usize::MAX, AtomicOrdering::Relaxed);
+    }
+}
+
+/// The seal's copy of a frozen table (`Snapshot::from_frozen`), charged to
+/// the table's `Charge` and to the store's count of copies standing from
+/// the writer's hand-off of the seal until the copy is freed with the
+/// table, or until the seal ends where it made none.
+struct CopyCharge {
+    table: std::sync::Arc<blocks::Charge>,
+    room: std::sync::Arc<Room>,
+    bytes: usize,
+}
+
+impl CopyCharge {
+    fn new(
+        table: &std::sync::Arc<blocks::Charge>,
+        room: &std::sync::Arc<Room>,
+        bytes: usize,
+    ) -> CopyCharge {
+        table.add(bytes);
+        let now = room.copies.fetch_add(bytes, AtomicOrdering::Relaxed) + bytes;
+        room.copies_peak.fetch_max(now, AtomicOrdering::Relaxed);
+        let n = room.copies_n.fetch_add(1, AtomicOrdering::Relaxed) + 1;
+        room.copies_n_peak.fetch_max(n, AtomicOrdering::Relaxed);
+        CopyCharge {
+            table: table.clone(),
+            room: room.clone(),
+            bytes,
+        }
+    }
+}
+
+impl Drop for CopyCharge {
+    fn drop(&mut self) {
+        self.table.sub(self.bytes);
+        self.room
+            .copies
+            .fetch_sub(self.bytes, AtomicOrdering::Relaxed);
+        self.room.copies_n.fetch_sub(1, AtomicOrdering::Relaxed);
+    }
+}
+
+/// The room read again and `live`'s top set to it, under the room's order:
+/// at a landing that finds the tables in reach, and where the writer hands
+/// off a seal that will copy its table. What the process's other owners
+/// hold grows after a table is made -- the jobs' threads leave their
+/// arenas' high water free and resident -- and a top read once gave the
+/// tables the room those bytes then took. Where the top fell, what of the
+/// others' growth is the allocator's free pages is the library's to give
+/// back before the tables are squeezed for it: the trim thread is asked,
+/// once a reading, to trim whatever the allocator holds free, past the
+/// stride a handle's ask waits for (`Options::forms_trim_bytes`). No limit
+/// read, no top and no ask.
+#[cold]
+#[inline(never)]
+fn room_reread(
+    opts: &Options,
+    shared: &std::sync::Arc<Shared>,
+    live: &MemTable,
+    segs: &[std::sync::Arc<Seg>],
+) {
+    let Some(room) = shared.table_pool.2.as_ref() else {
+        return;
+    };
+    let _order = room.order.lock().unwrap_or_else(|e| e.into_inner());
+    let reserve = merge_reserve(segs);
+    let top = opts.room_top(&shared.table_pool, reserve);
+    if top == usize::MAX {
+        return;
+    }
+    let was = live.charge.top();
+    live.charge.set_room(top, reserve);
+    if top < was && was != usize::MAX && opts.forms_trim_bytes > 0 {
+        start_trimmer(shared, opts);
+        shared.room_trim_asks.fetch_add(1, AtomicOrdering::Relaxed);
+        shared.trim_for_room.store(true, AtomicOrdering::Release);
+        shared.trim_wanted.store(true, AtomicOrdering::Release);
+        if let Some(t) = shared.trim_thread.get() {
+            t.unpark();
+        }
+    }
+}
 
 /// How a table's blocks are made, mapped from the kernel and unmapped at
 /// their drop (`blocks::Source`).
@@ -33080,6 +33327,9 @@ struct SnapArena {
     tail: AtomicUsize,
     /// Whether the blocks are mapped from the kernel (`blocks::alloc`).
     mapped: bool,
+    /// A seal's copy of a frozen table: what the store charged for it
+    /// (`CopyCharge`), given back when the arena is freed.
+    charge: Option<CopyCharge>,
 }
 
 const SNAP_BLOCKS: usize = 32;
@@ -33105,6 +33355,7 @@ impl SnapArena {
             blocks: std::array::from_fn(|_| AtomicPtr::new(std::ptr::null_mut())),
             tail: AtomicUsize::new(0),
             mapped,
+            charge: None,
         }
     }
 
@@ -33551,18 +33802,14 @@ impl Snapshot {
     /// None for a table the arena cannot address: it addresses `u32`, and
     /// a table past that seals from its chains as before, a cost and not
     /// a fault.
-    fn from_frozen(mem: &MemTable, order: &[u32]) -> Option<Snapshot> {
+    ///
+    /// `charge`: what the store charged for the copy as the seal was handed
+    /// off (`Db::charge_copy`), kept by the arena and given back with it.
+    fn from_frozen(mem: &MemTable, order: &[u32], charge: Option<CopyCharge>) -> Option<Snapshot> {
         let n = order.len();
-        // The keys, the values with their chunk headers, and a run
-        // header a key: exactly what the copy writes, since every chunk
-        // in the table is in one chain -- or more, where a chunk was
-        // reserved and never linked -- so the arena is reserved once and
-        // written through, and its first block holds it all.
-        let bytes = mem.key_bytes() + mem.value_bytes() + 8 * n;
-        if bytes > u32::MAX as usize {
-            return None;
-        }
-        let arena = SnapArena::with_capacity(bytes, true);
+        let bytes = Snapshot::copy_bytes(mem, n)?;
+        let mut arena = SnapArena::with_capacity(bytes, true);
+        arena.charge = charge;
         let (base, buf) = arena.reserve_bytes(bytes);
         let mut p = 0usize;
         let mut ents: Vec<SnapKey> = Vec::with_capacity(n);
@@ -33608,6 +33855,17 @@ impl Snapshot {
             bounds: Default::default(),
         })
     }
+    /// The bytes `from_frozen` writes for a table of `n` keys: the keys,
+    /// the values with their chunk headers, and a run header a key --
+    /// exactly what the copy writes, since every chunk in the table is in
+    /// one chain, or more, where a chunk was reserved and never linked --
+    /// so the arena is reserved once and written through, and its first
+    /// block holds it all. None past what the arena addresses.
+    fn copy_bytes(mem: &MemTable, n: usize) -> Option<usize> {
+        let bytes = mem.key_bytes() + mem.value_bytes() + 8 * n;
+        (bytes <= u32::MAX as usize).then_some(bytes)
+    }
+
     fn seek_in(&self, run: &[SnapKey], from: &[u8]) -> usize {
         run.partition_point(|e| self.key_of(e) < from)
     }
@@ -45182,6 +45440,45 @@ impl Reader {
             "trim_returned",
             self.shared.trim_returned.load(AtomicOrdering::Relaxed),
         );
+        // The room as the store keeps it: its readings, the reach the last
+        // left, the other owners' bytes at it and the most they grew
+        // between two; and the seals' copies standing and at their most.
+        if let Some(room) = self.shared.table_pool.2.as_ref() {
+            let reads = room.reads.load(AtomicOrdering::Relaxed);
+            put(&mut out, "room_reads_n", reads);
+            if reads > 0 && room.top.load(AtomicOrdering::Relaxed) != usize::MAX {
+                put(
+                    &mut out,
+                    "room_reach",
+                    room.reach.load(AtomicOrdering::Relaxed) as u64,
+                );
+                put(
+                    &mut out,
+                    "room_others",
+                    room.others.load(AtomicOrdering::Relaxed),
+                );
+                put(
+                    &mut out,
+                    "room_others_step",
+                    room.others_step.load(AtomicOrdering::Relaxed),
+                );
+            }
+            for (name, v) in [
+                ("room_copies", &room.copies),
+                ("room_copies_n", &room.copies_n),
+                ("room_copies_peak", &room.copies_peak),
+                ("room_copies_peak_n", &room.copies_n_peak),
+            ] {
+                put(&mut out, name, v.load(AtomicOrdering::Relaxed) as u64);
+            }
+        }
+        // The slots a state keeps for its partitions' forms, a word a
+        // block.
+        put(
+            &mut out,
+            "form_slots",
+            (st.forms.iter().map(|f| f.len()).sum::<usize>() * std::mem::size_of::<usize>()) as u64,
+        );
         let misc = (fs.pending.borrow().capacity() * 16
             + fs.snap_added.borrow().capacity() * 4
             + fs.snap_stale.borrow().bits.capacity() * 8
@@ -46918,9 +47215,22 @@ impl Db {
     /// records in it: a table's first blocks take more than a small room's
     /// top before a record is in them, and a seal a commit over a table
     /// that holds nothing is a pile of pieces nothing gains by.
+    ///
+    /// A shared table counts nothing toward the writer's bytes
+    /// (`write_shared_own`): its floor is read off what its writers have
+    /// claimed of its values, asked only of a table at its top.
     #[inline]
     fn room_due(&self) -> bool {
-        self.mem().charge.full() && self.mem_bytes >= SEAL_CAP_FLOOR
+        self.mem().charge.full() && (self.mem_bytes >= SEAL_CAP_FLOOR || self.shared_floor())
+    }
+
+    /// Whether a shared live table's writers have claimed `SEAL_CAP_FLOOR`
+    /// or more of its values (`room_due`).
+    #[cold]
+    #[inline(never)]
+    fn shared_floor(&self) -> bool {
+        let mem = self.mem();
+        mem.shared.is_some() && mem.value_bytes() >= SEAL_CAP_FLOOR
     }
 
     #[cold]
@@ -47409,7 +47719,7 @@ impl Db {
             }
             manifest_make_slots(dir, false, false)?;
             let segs: Vec<std::sync::Arc<Seg>> = Vec::new();
-            let block_pool: TablePool = (opts.block_pool(), Some(Default::default()));
+            let block_pool: TablePool = (opts.block_pool(), Some(Default::default()), opts.room());
             let mean_key_bytes = 0;
             let store_bytes = 0;
             let data_bytes = 0;
@@ -47438,7 +47748,7 @@ impl Db {
                     // (`MemTable::recs_bound`): the first table of a store is
                     // no exception to the key section's limit.
                     // A store made empty: no merge has keys to hold.
-                    let mem = opts.live_table(&block_pool, opts.seal_bytes, 0);
+                    let mem = opts.live_table(&block_pool, opts.seal_bytes, &[]);
                     mem.recs_bound
                         .store(recs_bound(&opts), AtomicOrdering::Relaxed);
                     std::sync::Arc::new(mem)
@@ -48804,7 +49114,7 @@ impl Db {
             }
         }
         wal_ids.sort_unstable();
-        let block_pool: TablePool = (opts.block_pool(), Some(Default::default()));
+        let block_pool: TablePool = (opts.block_pool(), Some(Default::default()), opts.room());
         // The one writer's table whatever the store shares: the replay
         // writes through the one writer's path (`MemTable::write`), which a
         // shared table's records do not hold. A store opened with every
@@ -48813,7 +49123,7 @@ impl Db {
         // the shared table from the start (below).
         // Before the segments are opened: the open's first table reads no
         // merge's keys, and the tables after it read them.
-        let mem = opts.table_of(false, &block_pool, opts.seal_bytes, 0);
+        let mem = opts.table_of(false, &block_pool, opts.seal_bytes, &[]);
         mem.from.store(sealed, AtomicOrdering::Relaxed);
         mem.recs_bound
             .store(recs_bound(&opts), AtomicOrdering::Relaxed);
@@ -48991,7 +49301,7 @@ impl Db {
         mem.commit(wkey.writing());
         let seal_replayed = opts.shared_writers && !mem.is_empty();
         let mem = if opts.shared_writers && mem.is_empty() {
-            opts.live_table(&block_pool, opts.seal_bytes, 0)
+            opts.live_table(&block_pool, opts.seal_bytes, &[])
         } else {
             mem
         };
@@ -53121,7 +53431,7 @@ impl Db {
             shared,
             &self.shared.table_pool,
             self.shared.shared_cap.load(AtomicOrdering::Relaxed),
-            merge_reserve(&self.state().segs),
+            &self.state().segs,
         );
         // Where it begins in the log: nothing is staged when a table is
         // made, so every record past this number is the new table's.
@@ -53325,6 +53635,27 @@ impl Db {
         Ok(true)
     }
 
+    /// The copy the seal of `table` will make (`Snapshot::from_frozen`),
+    /// charged to the table and to the store's copies standing, and the
+    /// room read again with it out, the live table's top set to the
+    /// reading (`room_reread`): the writer's thread reads here as it does
+    /// where it makes a table, so the tops are written by the writer and by
+    /// a landing as before, in the room's order. None where the seal makes
+    /// no copy: the table has one already, or holds more than a copy
+    /// addresses.
+    #[cold]
+    #[inline(never)]
+    fn charge_copy(&self, table: &std::sync::Arc<MemTable>) -> Option<CopyCharge> {
+        let room = self.shared.table_pool.2.as_ref()?;
+        if table.snaps.copied.get().is_some() {
+            return None;
+        }
+        let bytes = Snapshot::copy_bytes(table, table.len())?;
+        let charge = CopyCharge::new(&table.charge, room, bytes);
+        room_reread(&self.opts, &self.shared, self.mem(), &self.state().segs);
+        Some(charge)
+    }
+
     #[inline(never)]
     fn seal_table(&mut self, table: std::sync::Arc<MemTable>) -> Result<()> {
         // The file this seal retires, when it rotates one; otherwise the
@@ -53413,6 +53744,17 @@ impl Db {
             .reads_near
             .store(near || self.draining, AtomicOrdering::Release);
         let build_copy = self.draining || near || self.opts.seal_snapshot_far;
+        // The copy charged here, on the writer's thread, before the seal's
+        // thread makes it, and the live table's top read again with it out
+        // of the room: asked only where the tables stand in reach of the
+        // top last read, so a store far from its limit charges nothing.
+        let copy_charge = std::sync::Mutex::new(
+            if build_copy && snap_reader.is_some() && Options::room_near(&self.shared.table_pool) {
+                self.charge_copy(&table)
+            } else {
+                None
+            },
+        );
         let lays_runs = self.opts.seal_lays_runs;
         // As the seal's writer has them (`Shared::job_buffers`, above).
         let jobs_mapped = opts.maps();
@@ -53498,7 +53840,8 @@ impl Db {
                     // (`Options::seal_snapshot_far`).
                     None if !build_copy => return None,
                     None => {
-                        let mut built = Snapshot::from_frozen(&mem, &order)?;
+                        let charge = copy_charge.lock().unwrap_or_else(|e| e.into_inner()).take();
+                        let mut built = Snapshot::from_frozen(&mem, &order, charge)?;
                         if let Some(h) = &have {
                             built.bounds = h.bounds.clone();
                         }
@@ -56515,6 +56858,23 @@ impl Db {
         // other description opened before (`vault::Watch::mark_failed_here`).
         f.mark_failed_here();
         Err(std::io::Error::other("the records' sync failed (injected)"))
+    }
+
+    /// A test's: a reading of the seals' copies standing, their bytes and
+    /// their count (`CopyCharge`), that outlives the store: zero and zero
+    /// once every table that held a copy is freed, the store's close
+    /// included.
+    #[doc(hidden)]
+    pub fn copies_watch(&self) -> Box<dyn Fn() -> (u64, u64) + Send> {
+        let room = self.shared.table_pool.2.clone();
+        Box::new(move || {
+            room.as_ref().map_or((0, 0), |r| {
+                (
+                    r.copies.load(AtomicOrdering::Relaxed) as u64,
+                    r.copies_n.load(AtomicOrdering::Relaxed) as u64,
+                )
+            })
+        })
     }
 
     /// A test's: the next seal's directory fsync at its readable landing
@@ -66700,9 +67060,6 @@ impl Maint {
     ) {
         let l0_aligned = sort_segs(&mut segs);
         let (parts, piece_runs, fence_words) = State::placing(&segs, l0_aligned);
-        // What a merge over the set this publishes would hold for its cuts,
-        // which the room a fresh table is given leaves out.
-        let reserve = merge_reserve(&segs);
         // One fresh table for every attempt: a landing that lost the swap
         // installs the same empty table on its retry. Made where an attempt
         // finds the table it retires still live, the one branch that
@@ -66718,7 +67075,10 @@ impl Maint {
             let t = m.opts.live_table(
                 &m.shared.table_pool,
                 m.shared.shared_cap.load(AtomicOrdering::Relaxed),
-                reserve,
+                // What a merge over the set this publishes would hold for
+                // its cuts, which the room a fresh table is given leaves
+                // out.
+                &segs,
             );
             t.recs_bound
                 .store(recs_bound(&m.opts), AtomicOrdering::Relaxed);
@@ -66855,40 +67215,14 @@ impl Maint {
             if !self.r.held.load(AtomicOrdering::Relaxed).is_null() {
                 self.r.held.store(p, AtomicOrdering::Relaxed);
             }
-            // The room read again at every landing, a seal's, a merge's or
-            // a promotion's, and the live table's top set to it: what the
-            // process's other owners hold grows after a table is made --
-            // the jobs' threads leave their arenas' high water free and
-            // resident -- and a top read once, as the table was made, gave
-            // the tables the room those bytes then took. A table with no
-            // top read no limit, and reads none here either.
-            // SAFETY: just published, and this operation is pinned.
-            let live = &unsafe { &*p }.mem;
-            let was = live.charge.top();
-            if was != usize::MAX {
-                let top = self.opts.room_top(&self.shared.table_pool, reserve);
-                live.charge.set_room(top, reserve);
-                // The room shrank: the other owners' reading grew past
-                // what it was, and what of it is the allocator's free
-                // pages is the library's to give back before the tables
-                // are squeezed for it. The trim thread is asked, once a
-                // landing, to trim whatever the allocator holds free, past
-                // the stride a handle's ask waits for
-                // (`Options::forms_trim_bytes`); a store that read no
-                // limit has no top and asks nothing.
-                if top < was && self.opts.forms_trim_bytes > 0 {
-                    start_trimmer(&self.shared, &self.opts);
-                    self.shared
-                        .room_trim_asks
-                        .fetch_add(1, AtomicOrdering::Relaxed);
-                    self.shared
-                        .trim_for_room
-                        .store(true, AtomicOrdering::Release);
-                    self.shared.trim_wanted.store(true, AtomicOrdering::Release);
-                    if let Some(t) = self.shared.trim_thread.get() {
-                        t.unpark();
-                    }
-                }
+            // The room read again at a landing, a seal's, a merge's or a
+            // promotion's, that finds the tables in reach of the top last
+            // read, and the live table's top set to it (`room_reread`). A
+            // store far from its limit pays the question alone.
+            if Options::room_near(&self.shared.table_pool) {
+                // SAFETY: just published, and this operation is pinned.
+                let live = &unsafe { &*p }.mem;
+                room_reread(&self.opts, &self.shared, live, &segs);
             }
             retire_state(&self.shared, cur_p);
             break;
@@ -77692,7 +78026,7 @@ mod put_index {
                 index_populated: on,
                 ..Options::default()
             };
-            let shape = opts.block_shape(&(None, None));
+            let shape = opts.block_shape(&(None, None, None));
             assert_eq!(shape.index_populated, on);
             let m = MemTable::new(shape);
             assert_eq!(

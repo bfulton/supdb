@@ -19147,7 +19147,10 @@ fn room_load(
 #[test]
 fn a_tables_top_is_the_room_over_the_tables_that_may_stand() {
     let mb = |x: u64| x << 20;
-    let (limit, others, kernel) = (mb(600), mb(60), mb(30));
+    // A room the tables stand in reach of from the first: out of reach a
+    // table takes the top last read, whatever the others did since
+    // (`a_landing_out_of_reach_of_the_room_reads_nothing`).
+    let (limit, others, kernel) = (mb(60), mb(6), mb(3));
     let at = |name: &str, l: u64, o: u64, k: u64| {
         let (seals, _, tops) = room_load(name, Some(Some((l, o, k))), 1 << 20, 20_000, 400);
         assert!(seals >= 3, "{name}: the load seals {seals} tables");
@@ -19171,13 +19174,13 @@ fn a_tables_top_is_the_room_over_the_tables_that_may_stand() {
         tops[0].0
     };
     let base = at("room-top-base", limit, others, kernel);
-    assert_eq!(base, mb(170));
-    assert!(at("room-top-limit-up", limit + mb(30), others, kernel) > base);
-    assert!(at("room-top-limit-down", limit - mb(30), others, kernel) < base);
-    assert!(at("room-top-others-up", limit, others + mb(30), kernel) < base);
-    assert!(at("room-top-others-down", limit, others - mb(30), kernel) > base);
-    assert!(at("room-top-kernel-up", limit, others, kernel + mb(15)) < base);
-    assert!(at("room-top-kernel-down", limit, others, kernel - mb(15)) > base);
+    assert_eq!(base, mb(17));
+    assert!(at("room-top-limit-up", limit + mb(3), others, kernel) > base);
+    assert!(at("room-top-limit-down", limit - mb(3), others, kernel) < base);
+    assert!(at("room-top-others-up", limit, others + mb(3), kernel) < base);
+    assert!(at("room-top-others-down", limit, others - mb(3), kernel) > base);
+    assert!(at("room-top-kernel-up", limit, others, kernel + mb(1)) < base);
+    assert!(at("room-top-kernel-down", limit, others, kernel - mb(1)) > base);
 }
 
 /// The room is read again at every landing, not only as a table is made
@@ -19187,10 +19190,12 @@ fn a_tables_top_is_the_room_over_the_tables_that_may_stand() {
 #[test]
 fn a_landing_reads_the_room_again_and_shrinks_the_live_tables_top() {
     let mb = |x: u64| x << 20;
-    let (limit, kernel) = (mb(600), mb(30));
+    // A room the tables stand in reach of: out of reach a landing reads
+    // nothing (`a_landing_out_of_reach_of_the_room_reads_nothing`).
+    let (limit, kernel) = (mb(60), mb(3));
     let d = dir("room-landing");
     let inject = std::sync::Arc::new(supdb::ZInject::new());
-    inject.set_room(limit, mb(60), kernel);
+    inject.set_room(limit, mb(6), kernel);
     let mut db = Db::create(
         &d,
         Options {
@@ -19229,10 +19234,10 @@ fn a_landing_reads_the_room_again_and_shrinks_the_live_tables_top() {
     let (before, r0) = room(&db);
     assert_eq!(
         before,
-        (limit - mb(60) - kernel - r0) / 3,
+        (limit - mb(6) - kernel - r0) / 3,
         "the fresh table's top"
     );
-    inject.set_room(limit, mb(300), kernel);
+    inject.set_room(limit, mb(30), kernel);
     assert_eq!(
         room(&db).0,
         before,
@@ -19243,7 +19248,7 @@ fn a_landing_reads_the_room_again_and_shrinks_the_live_tables_top() {
     let (after, r1) = room(&db);
     assert_eq!(
         after,
-        (limit - mb(300) - kernel - r1) / 3,
+        (limit - mb(30) - kernel - r1) / 3,
         "the landing's top"
     );
     assert!(
@@ -19254,62 +19259,316 @@ fn a_landing_reads_the_room_again_and_shrinks_the_live_tables_top() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// The trims a store's landings asked for over a load of several seals
+/// and a flush, and its landings: under the room `room` sets through the
+/// seam, `Some(None)` for no limit read, or under the platform's own
+/// reading where it is `None`.
+fn room_trim_asks(name: &str, room: Option<Option<(u64, u64, u64)>>) -> (u64, u64) {
+    let d = dir(name);
+    let inject = room.map(|r| {
+        let inject = std::sync::Arc::new(supdb::ZInject::new());
+        match r {
+            Some((l, o, k)) => inject.set_room(l, o, k),
+            None => inject.set_room_unread(),
+        }
+        inject
+    });
+    let mut db = Db::create(
+        &d,
+        Options {
+            seal_bytes: 1 << 20,
+            seal_max_pct: 0,
+            zpages_inject: inject,
+            ..common::options()
+        },
+    )
+    .unwrap();
+    let v = vec![b'v'; 400];
+    for k in 0..40_000u32 {
+        let key = k.wrapping_mul(2_654_435_761);
+        db.append(format!("key-{key:010}").as_bytes(), &v);
+        if k % 100 == 99 {
+            db.commit().unwrap();
+        }
+    }
+    db.commit().unwrap();
+    db.flush().unwrap();
+    db.settle().unwrap();
+    let n = db
+        .memory_census()
+        .iter()
+        .find(|(k, _)| k == "room_trim_asks_n")
+        .map_or(0, |(_, v)| *v);
+    // Every landing, a seal's, a merge's or a promotion's, publishes
+    // once.
+    let landings = db.seal_waits().publishes;
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+    (n, landings)
+}
+
+/// The seal's copy of a frozen table is charged as the seal is handed off:
+/// counted among the copies standing and in the tables' bytes, and out of
+/// the room the live table's top is read from, before the seal lands; and
+/// given back when the table is freed. Held at the seal's landing with the
+/// copy made (`Options::seal_snapshot_far`).
+#[test]
+fn a_seals_copy_is_charged_and_out_of_the_room_as_it_is_made() {
+    let mb = |x: u64| x << 20;
+    let (limit, others, kernel) = (mb(60), mb(6), mb(3));
+    let d = dir("room-copy");
+    let inject = std::sync::Arc::new(supdb::ZInject::new());
+    inject.set_room(limit, others, kernel);
+    let mut db = Db::create(
+        &d,
+        Options {
+            seal_bytes: 1 << 20,
+            seal_max_pct: 0,
+            seal_snapshot_far: true,
+            zpages_inject: Some(inject),
+            ..common::options()
+        },
+    )
+    .unwrap();
+    let get = |db: &Db, name: &str| {
+        db.memory_census()
+            .iter()
+            .find(|(k, _)| k == name)
+            .map_or(0, |(_, v)| *v)
+    };
+    let copies = db.copies_watch();
+    assert_eq!(copies(), (0, 0), "no seal, no copy");
+    let charged_before = get(&db, "mem_charged");
+    db.hold_readable_landing(true);
+    let v = vec![b'v'; 400];
+    let mut k = 0u32;
+    while get(&db, "mem_frozen_n") + get(&db, "mem_handed_n") == 0 {
+        for _ in 0..100 {
+            let key = k.wrapping_mul(2_654_435_761);
+            db.append(format!("key-{key:010}").as_bytes(), &v);
+            k += 1;
+        }
+        db.commit().unwrap();
+        assert!(k < 20_000, "no seal in {k} keys");
+    }
+    // The seal is handed off inside the commit that froze the table, and
+    // its landing is held: the copy is charged, whether or not the seal's
+    // thread has written it yet.
+    let (bytes, n) = copies();
+    assert_eq!(n, 1, "one seal's copy standing");
+    // The keys, the values with their twelve-byte headers and a run's
+    // header a key.
+    assert!(
+        bytes >= u64::from(k) * 400,
+        "a copy of {k} keys of 400 bytes charged {bytes}"
+    );
+    assert_eq!(get(&db, "room_copies"), bytes);
+    assert!(
+        get(&db, "mem_charged") >= charged_before + bytes,
+        "the tables' bytes count the copy"
+    );
+    let reserve = get(&db, "room_reserve");
+    assert_eq!(
+        get(&db, "room_top"),
+        (limit - others - kernel - reserve - bytes) / 3,
+        "the live table's top leaves the copy out of the room, before the landing"
+    );
+    db.hold_readable_landing(false);
+    db.settle().unwrap();
+    db.flush().unwrap();
+    db.settle().unwrap();
+    assert_eq!(copies(), (0, 0), "the landed tables freed their copies");
+    assert_eq!(
+        get(&db, "room_copies_peak"),
+        bytes.max(get(&db, "room_copies_peak"))
+    );
+    assert!(get(&db, "room_copies_peak_n") >= 1);
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// A copy's charge goes with its table on the paths that free one without
+/// a landing: a seal whose landing failed leaves its table, and its copy,
+/// standing and charged, and the store's close frees both.
+#[test]
+fn a_failed_seals_copy_is_given_back_when_the_store_closes() {
+    let mb = |x: u64| x << 20;
+    let d = dir("room-copy-failed");
+    let inject = std::sync::Arc::new(supdb::ZInject::new());
+    inject.set_room(mb(60), mb(6), mb(3));
+    let mut db = Db::create(
+        &d,
+        Options {
+            seal_bytes: 1 << 30,
+            seal_snapshot_far: true,
+            adaptive_shape: true,
+            zpages_inject: Some(inject),
+            ..common::options()
+        },
+    )
+    .unwrap();
+    let copies = db.copies_watch();
+    let v = vec![b'v'; 400];
+    // Descending, so the batch is a hashed table and not an ordered run.
+    for k in (0..3000u32).rev() {
+        db.append(format!("key-{k:05}").as_bytes(), &v);
+    }
+    db.commit().unwrap();
+    db.hold_seal_landing(true);
+    db.seal().unwrap();
+    assert_eq!(copies().1, 1, "the held seal's copy charged");
+    db.fail_next_landing();
+    db.hold_seal_landing(false);
+    assert!(db.settle().is_err(), "the landing failed");
+    assert_eq!(
+        copies().1,
+        1,
+        "the table stands unsealed, and its copy with it"
+    );
+    drop(db);
+    assert_eq!(copies(), (0, 0), "the close freed the table and its copy");
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// A store whose tables stand far out of reach of the room it read at its
+/// open reads it once: no freeze and no landing of a load of several seals
+/// reads the platform again, whatever the other owners do meanwhile.
+#[test]
+fn a_landing_out_of_reach_of_the_room_reads_nothing() {
+    let d = dir("room-far");
+    let inject = std::sync::Arc::new(supdb::ZInject::new());
+    inject.set_room(1 << 40, 1 << 20, 1 << 20);
+    let mut db = Db::create(
+        &d,
+        Options {
+            seal_bytes: 1 << 20,
+            seal_max_pct: 0,
+            zpages_inject: Some(inject.clone()),
+            ..common::options()
+        },
+    )
+    .unwrap();
+    let reads = |db: &Db| {
+        db.memory_census()
+            .iter()
+            .find(|(k, _)| k == "room_reads_n")
+            .map_or(0, |(_, v)| *v)
+    };
+    assert_eq!(reads(&db), 1, "the open's reading");
+    let v = vec![b'v'; 400];
+    for k in 0..40_000u32 {
+        let key = k.wrapping_mul(2_654_435_761);
+        db.append(format!("key-{key:010}").as_bytes(), &v);
+        if k % 100 == 99 {
+            db.commit().unwrap();
+        }
+        if k == 20_000 {
+            // The others grown by a gigabyte: still far from the limit.
+            inject.set_room(1 << 40, 1 << 30, 1 << 20);
+        }
+    }
+    db.flush().unwrap();
+    db.settle().unwrap();
+    let w = db.seal_waits();
+    assert!(
+        w.joins >= 4 && w.publishes >= 4,
+        "the fixture seals and lands"
+    );
+    assert_eq!(reads(&db), 1, "no freeze and no landing read again");
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// A landing that finds the room no longer holding the live table asks the
 /// trim thread for a look (`Options::forms_trim_bytes`), once a landing;
 /// a store that read no limit asks none, however it loads.
 #[test]
 fn a_landing_asks_a_trim_only_where_the_room_is_short() {
-    let asks = |name: &str, room: Option<(u64, u64, u64)>| {
-        let d = dir(name);
-        let inject = std::sync::Arc::new(supdb::ZInject::new());
-        match room {
-            Some((l, o, k)) => inject.set_room(l, o, k),
-            None => inject.set_room_unread(),
-        }
-        let mut db = Db::create(
-            &d,
-            Options {
-                seal_bytes: 1 << 20,
-                seal_max_pct: 0,
-                zpages_inject: Some(inject),
-                ..common::options()
-            },
-        )
-        .unwrap();
-        let v = vec![b'v'; 400];
-        for k in 0..40_000u32 {
-            let key = k.wrapping_mul(2_654_435_761);
-            db.append(format!("key-{key:010}").as_bytes(), &v);
-            if k % 100 == 99 {
-                db.commit().unwrap();
-            }
-        }
-        db.commit().unwrap();
-        db.flush().unwrap();
-        db.settle().unwrap();
-        let n = db
-            .memory_census()
-            .iter()
-            .find(|(k, _)| k == "room_trim_asks_n")
-            .map_or(0, |(_, v)| *v);
-        // Every landing, a seal's, a merge's or a promotion's, publishes
-        // once.
-        let landings = db.seal_waits().publishes;
-        drop(db);
-        let _ = std::fs::remove_dir_all(&d);
-        (n, landings)
-    };
     let mb = |x: u64| x << 20;
-    let (unread, landings) = asks("room-trim-unread", None);
+    let (unread, landings) = room_trim_asks("room-trim-unread", Some(None));
     assert!(landings >= 4, "the fixture lands {landings} times");
     assert_eq!(unread, 0, "no limit read, no trim asked");
     // A top of a few megabytes, which every table's blocks pass.
-    let (short, landings) = asks("room-trim-short", Some((mb(20), mb(8), mb(4))));
+    let (short, landings) = room_trim_asks("room-trim-short", Some(Some((mb(20), mb(8), mb(4)))));
     assert!(short >= 1, "a short room asked {short} trims");
     assert!(
         short <= landings,
         "{short} asks, at most one a landing of {landings}"
     );
+}
+
+/// A room that holds the tables asks no trim, whatever its reading does
+/// between two landings: a limit far past anything the tables take, and
+/// the platform's own reading on a machine whose memory holds the load,
+/// where the reserve for a merge's cuts grows at every seal's landing and
+/// lowers the top a little each time.
+#[test]
+fn a_landing_asks_no_trim_where_the_room_holds_the_tables() {
+    let (roomy, landings) =
+        room_trim_asks("room-trim-roomy", Some(Some((1 << 40, 1 << 20, 1 << 20))));
+    assert!(landings >= 4, "the fixture lands {landings} times");
+    assert_eq!(roomy, 0, "a room of a terabyte asked {roomy} trims");
+    let (platform, landings) = room_trim_asks("room-trim-platform", None);
+    assert!(landings >= 4, "the fixture lands {landings} times");
+    assert_eq!(platform, 0, "the platform's room asked {platform} trims");
+}
+
+/// A live table the handles write (`Options::share_on_write`) counts
+/// nothing toward the writer's bytes, and is sealed by the room all the
+/// same: under a top its blocks pass and a threshold it never reaches, the
+/// writer's commits seal it at the top, each such seal the room's.
+#[test]
+fn a_small_room_seals_a_table_the_handles_write() {
+    let mb = |x: u64| x << 20;
+    let d = dir("room-shared");
+    let inject = std::sync::Arc::new(supdb::ZInject::new());
+    inject.set_room(mb(80), mb(4), mb(4));
+    let mut db = Db::create(
+        &d,
+        Options {
+            seal_bytes: 256 << 20,
+            seal_max_pct: 0,
+            zpages_inject: Some(inject),
+            share_on_write: true,
+            // Sharing is a held log's with no frames.
+            sync: supdb::SyncPolicy::Explicit,
+            held_frames: false,
+            adaptive_shape: false,
+            ..common::options()
+        },
+    )
+    .unwrap();
+    assert!(db.shares(), "the premise: the store shares on demand");
+    let h = db.writer().unwrap();
+    let v = vec![b'v'; 400];
+    let mut shared = 0u32;
+    for k in 0..120_000u32 {
+        let key = k.wrapping_mul(2_654_435_761);
+        let key = format!("key-{key:010}");
+        // A write a full table refused is made again after the commit
+        // that freezes it.
+        while !h.put(key.as_bytes(), &v).unwrap() {
+            db.commit().unwrap();
+        }
+        shared += 1;
+        if k % 100 == 99 {
+            db.commit().unwrap();
+        }
+    }
+    assert_eq!(shared, 120_000, "the premise: every write the handle's");
+    db.commit().unwrap();
+    db.flush().unwrap();
+    db.settle().unwrap();
+    let w = db.seal_waits();
+    assert!(
+        w.room_seals >= 2,
+        "the room sealed {} of {} tables the handle wrote",
+        w.room_seals,
+        w.joins
+    );
+    drop(h);
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
 }
 
 /// Where the room holds the tables the threshold makes, the room seals
