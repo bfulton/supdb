@@ -30352,13 +30352,15 @@ impl Shared {
             // this call's.
             drop(unsafe { Box::from_raw(old) });
         }
-        // The writer's wait for room reads the stop as its answer. The
-        // wait for a seal's phase reads it too, but nothing stops the
-        // queue while another thread waits there: its waiter is the
-        // thread that holds the segment work, which raises a stop itself,
-        // and the writer's own stop (its run's failed presync) comes
-        // before it hands the drain that would wait.
+        // The writer's wait for room reads the stop as its answer, and so
+        // does the wait for a seal's phase (`Maint::seal_phase_wait`).
+        // Three threads raise the stop: the one that holds the segment
+        // work, the writer at its run's failed presync, before it hands
+        // the drain that would wait, and a build at a merge's finish,
+        // whose failed sync comes while the segment work may be parked
+        // for a seal's names.
         self.room_wakers.wake();
+        self.seal_wakers.wake();
     }
 
     /// The store's answer once its segment work's failure is kept
@@ -65509,7 +65511,17 @@ impl Maint {
             // Bloom -- one after the other.
             // The wait is woken where the seal names its segments and at
             // its thread's end (`Shared::seal_wakers`).
-            if !front.landed && self.seal_phase_wait(true)? {
+            let readable = !front.landed && self.seal_phase_wait(true)?;
+            // The stop again, past the wait: one raised while this thread
+            // waited (a build's failed sync at a merge's finish, on a
+            // thread of its own) ends the wait, and the seal is left
+            // queued as the look above leaves it, neither landed readable
+            // nor joined for a slot nothing will write (`write_slot`).
+            if self.shared.seal_wedged.load(AtomicOrdering::Acquire) {
+                self.seals_stopped = true;
+                return Err(self.shared.kept_err());
+            }
+            if readable {
                 self.land_front_readable()?;
             }
             self.land_front(draining)?;
@@ -67137,6 +67149,20 @@ impl Maint {
         names: &[String],
         pending: &[String],
     ) -> Result<(vault::File, bool)> {
+        // No slot is written once a failure is kept, whoever raised the
+        // stop: the segment work, the writer at its run's failed presync,
+        // or a build at a merge's finish, a third thread, which no look a
+        // caller made before its wait or its join has seen. Asked here,
+        // where every slot is written -- a seal's landings, a merge's, a
+        // promotion's, the one file's list -- before anything of the slot
+        // owed its sync is given up. A stop raised between this look and
+        // the write changes nothing the slot says: a slot names only what
+        // syncs that returned on their own descriptions covered, and a
+        // later failure of another sync un-syncs none of it.
+        if self.shared.seal_wedged.load(AtomicOrdering::Acquire) {
+            self.seals_stopped = true;
+            return Err(self.shared.kept_err());
+        }
         let tear = self.shared.tear_slot.load(AtomicOrdering::Relaxed)
             && self.slot_sync_due.is_some()
             && self.shared.tear_slot.swap(false, AtomicOrdering::AcqRel);
@@ -67328,16 +67354,15 @@ impl Maint {
         // (`collect`, and inline the commit's look), a promotion
         // (`shape_if_read`) and the idle plan; the writer's asks (a drain,
         // a settle) end at `join_seal`, which answers the stopped queue
-        // before anything; a seal's own landings -- this, `publish_unsynced`
-        // and the pending slot `land_readable` writes -- are not reached,
-        // since no seal lands from then (`seal_phases_due`, `join_seal`);
-        // and the close asks the queue itself (`stop`). A stop the writer
-        // raised at its run's failed presync is held from this work's next
-        // look at the queue (`seal_phases_due`), and a landing
-        // already past that look names nothing of the failed seal, whose
-        // job waits at the front for the writer's word
-        // (`SealJob::awaits_writer`) with its segments unpublished, or
-        // published and the window shut. The assertion below is the check.
+        // before anything and again past each wait; a seal's own landings
+        // -- this, `publish_unsynced` and the pending slot `land_readable`
+        // writes -- are not reached, since no seal lands from then
+        // (`seal_phases_due`, `join_seal`); and the close asks the queue
+        // itself (`stop`). Those looks are of a stop this work has seen. A
+        // stop another thread raised -- the writer at its run's failed
+        // presync, a build at a merge's finish -- after a caller's look is
+        // read where the slot is written (`write_slot`), which refuses it.
+        // The assertion below is the check of the callers' looks.
         let _io = self.r.unlend();
         debug_assert!(
             !self.seal_between_phases(),
@@ -78490,6 +78515,243 @@ mod finish_coding {
         z_finish_wait(&db.shared);
         db.close().unwrap();
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// A stop raised by a third thread, as a build's failed sync at a
+    /// merge's finish raises it, while a settle waits for a seal: the
+    /// settle answers the kept failure and no manifest slot is written.
+    /// `before_names` holds the seal's thread before it has named its
+    /// segments, where the settle waits for the phase, and otherwise after,
+    /// where it waits in the join.
+    fn a_third_threads_stop_under_a_waiting_settle(tag: &str, before_names: bool) {
+        let dir = std::env::temp_dir().join(format!(
+            "supdb-next-third-stop-{tag}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut db = Db::create(&dir, Options::default()).unwrap();
+        db.put(b"k", b"v");
+        db.commit().unwrap();
+        // After its names, the poll lands nothing readable, so the settle
+        // does, and its readable landing's count says it is past its look
+        // and on its way to the join.
+        let hold = if before_names {
+            SEAL_HOLD_LANDING
+        } else {
+            SEAL_HOLD_DURABLE | SEAL_HOLD_READABLE
+        };
+        db.shared.seal_hold.fetch_or(hold, AtomicOrdering::AcqRel);
+        db.seal().unwrap();
+        let slots = |dir: &Path| {
+            let mut v: Vec<(String, Vec<u8>)> = std::fs::read_dir(dir)
+                .unwrap()
+                .map(|e| e.unwrap())
+                .filter(|e| e.file_name().to_string_lossy().starts_with("manifest"))
+                .map(|e| {
+                    (
+                        e.file_name().to_string_lossy().into_owned(),
+                        std::fs::read(e.path()).unwrap(),
+                    )
+                })
+                .collect();
+            v.sort();
+            v
+        };
+        let before = slots(&dir);
+        let shared = db.shared.clone();
+        let (parks, landed, joins) = (
+            shared.seal_wakers.counts().0,
+            shared.seal_counts.seal_ns.load(AtomicOrdering::Relaxed),
+            shared.seal_counts.joins.load(AtomicOrdering::Relaxed),
+        );
+        let counts = db.shared.clone();
+        let third = std::thread::spawn(move || {
+            // The settle is past its look at the stop: parked for the
+            // phase, or in its join of the seal's thread.
+            let t = std::time::Instant::now();
+            if before_names {
+                while shared.seal_wakers.counts().0 == parks {
+                    if t.elapsed().as_secs() >= 60 {
+                        // Lifted before the panic: the settle ends.
+                        shared.seal_hold.fetch_and(!hold, AtomicOrdering::AcqRel);
+                        panic!("the settle never waited");
+                    }
+                    std::thread::yield_now();
+                }
+            } else {
+                while shared.seal_counts.seal_ns.load(AtomicOrdering::Relaxed) == landed {
+                    if t.elapsed().as_secs() >= 60 {
+                        shared.seal_hold.fetch_and(!hold, AtomicOrdering::AcqRel);
+                        panic!("the settle never landed the seal readable");
+                    }
+                    std::thread::yield_now();
+                }
+            }
+            let woken = shared.seal_wakers.counts().1;
+            shared.wedge(
+                KEPT_SYNC,
+                &vault::sync_failed(std::io::Error::other("a third thread's (injected)")),
+            );
+            // Whether the stop woke the wait it ends, read with the seal's
+            // thread still held and nothing else to wake it but its floor.
+            let woke = shared.seal_wakers.counts().1 > woken;
+            shared.seal_hold.fetch_and(!hold, AtomicOrdering::AcqRel);
+            woke
+        });
+        let out = db.settle();
+        let woke = third.join().unwrap();
+        assert!(
+            woke || !before_names,
+            "the stop woke no wait for a seal's phase"
+        );
+        let e = out.expect_err("a settle over a kept failure answers it");
+        assert!(e.to_string().contains(KEPT_SYNC), "{e}");
+        assert_eq!(
+            slots(&dir),
+            before,
+            "a slot written after the failure was kept"
+        );
+        if before_names {
+            // Stopped past its wait, the settle left the seal queued:
+            // neither landed readable nor joined.
+            assert_eq!(
+                (
+                    counts.seal_counts.seal_ns.load(AtomicOrdering::Relaxed),
+                    counts.seal_counts.joins.load(AtomicOrdering::Relaxed)
+                ),
+                (landed, joins),
+                "the seal was landed or joined after the stop"
+            );
+        }
+        // The segment work's thread ended as its channel closed: a panic
+        // of its is a slot's write it reached, which the debug profile
+        // stops at the write.
+        if let MaintHome::Away(a) = &mut db.maint {
+            drop(a.tx.take());
+            if let Some(h) = a.handle.take() {
+                h.join()
+                    .expect("the segment work's thread reached a slot's write");
+            }
+        }
+        let _ = db.close();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_third_threads_stop_while_a_settle_waits_for_a_seals_names_writes_no_slot() {
+        a_third_threads_stop_under_a_waiting_settle("names", true);
+    }
+
+    #[test]
+    fn a_third_threads_stop_while_a_settle_joins_a_seal_writes_no_slot() {
+        a_third_threads_stop_under_a_waiting_settle("join", false);
+    }
+
+    /// The same stop while a settle joins a merge, past its look at the
+    /// queue: the merge's landing writes no slot and retires no input.
+    #[test]
+    fn a_third_threads_stop_while_a_settle_joins_a_merge_writes_no_slot() {
+        let dir = std::env::temp_dir().join(format!(
+            "supdb-next-third-stop-merge-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let opts = Options {
+            partition_bytes: Some(64 << 20),
+            l0_trigger: 2,
+            ..Options::default()
+        };
+        let mut db = Db::create(&dir, opts).unwrap();
+        let wait = |what: &str, f: &dyn Fn() -> bool| {
+            let t = std::time::Instant::now();
+            while !f() {
+                assert!(t.elapsed().as_secs() < 60, "{what} never came");
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+        };
+        // One partition over every key, then two pieces inside it: the
+        // second's landing plans their merge.
+        for j in 0..4000u32 {
+            db.put(format!("k{j:06}").as_bytes(), b"p");
+        }
+        db.commit().unwrap();
+        db.flush().unwrap();
+        assert_eq!(db.levels(), (1, 0), "premise: one partition");
+        db.hold_merge_sync(true);
+        for i in 0..2u32 {
+            for j in 0..10u32 {
+                db.put(format!("k{:06}", 1000 * (i + 1) + j).as_bytes(), b"q");
+            }
+            db.commit().unwrap();
+            db.seal().unwrap();
+            wait("the seal's landing", &|| !db.in_flight().0);
+        }
+        wait("the merge at its directory's sync", &|| {
+            db.merge_waits_at_sync()
+        });
+        assert_eq!(
+            db.in_flight(),
+            (false, true),
+            "premise: one merge held at its directory's sync and no seal in flight"
+        );
+        let files = |dir: &Path| {
+            let mut v: Vec<(String, Vec<u8>)> = std::fs::read_dir(dir)
+                .unwrap()
+                .map(|e| e.unwrap())
+                .map(|e| {
+                    let n = e.file_name().to_string_lossy().into_owned();
+                    let b = if n.starts_with("manifest") {
+                        std::fs::read(e.path()).unwrap()
+                    } else {
+                        Vec::new()
+                    };
+                    (n, b)
+                })
+                .filter(|(n, _)| n.starts_with("manifest") || n.ends_with(".sup"))
+                .collect();
+            v.sort();
+            v
+        };
+        let before = files(&dir);
+        let shared = db.shared.clone();
+        let third = std::thread::spawn(move || {
+            // The settle took the merge off the list for its join, past
+            // its look at the stop.
+            let t = std::time::Instant::now();
+            while shared.in_merge.load(AtomicOrdering::Acquire) != 0 {
+                if t.elapsed().as_secs() >= 60 {
+                    Db::set_hold(&shared.merge_hold, MERGE_HOLD_SYNC, false);
+                    panic!("the settle never joined the merge");
+                }
+                std::thread::yield_now();
+            }
+            shared.wedge(
+                KEPT_SYNC,
+                &vault::sync_failed(std::io::Error::other("a third thread's (injected)")),
+            );
+            Db::set_hold(&shared.merge_hold, MERGE_HOLD_SYNC, false);
+        });
+        let out = db.settle();
+        third.join().unwrap();
+        let e = out.expect_err("a settle over a kept failure answers it");
+        assert!(e.to_string().contains(KEPT_SYNC), "{e}");
+        let after = files(&dir);
+        for f in &before {
+            assert!(
+                after.contains(f),
+                "{} was rewritten or retired after the failure was kept",
+                f.0
+            );
+        }
+        if let MaintHome::Away(a) = &mut db.maint {
+            drop(a.tx.take());
+            if let Some(h) = a.handle.take() {
+                h.join()
+                    .expect("the segment work's thread reached a slot's write");
+            }
+        }
+        let _ = db.close();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A build at a merge's finish that panics gives its slot back as it
