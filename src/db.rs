@@ -4680,17 +4680,28 @@ impl Options {
         }
     }
 
-    /// A fresh table's top read from the room, under the room's order.
+    /// A fresh table's top read from the room, in the room's order; where
+    /// another thread is reading, the top last read, as out of reach: the
+    /// reading in flight, and the one it makes for this ask, set the top of
+    /// the table that is live then, and this one is read for again where
+    /// its seal is handed off or the next landing finds it.
     #[cold]
     #[inline(never)]
     fn room_for(&self, pool: &TablePool, t: &MemTable, segs: &[std::sync::Arc<Seg>]) {
         let Some(room) = pool.2.as_ref() else {
             return;
         };
-        let _order = room.order.lock().unwrap_or_else(|e| e.into_inner());
         let reserve = merge_reserve(segs);
-        let top = self.room_top(pool, reserve);
-        t.charge.set_room(top, reserve);
+        let read = room.ordered(&mut || {
+            let top = self.room_top(pool, reserve);
+            t.charge.set_room(top, reserve);
+        });
+        if !read {
+            t.charge.set_room(
+                room.top.load(AtomicOrdering::Relaxed),
+                room.reserve.load(AtomicOrdering::Relaxed),
+            );
+        }
     }
 
     /// The store's room, where it keeps one (`Options::seal_room`).
@@ -10243,12 +10254,12 @@ fn refused(e: std::io::Error) -> std::io::Error {
 struct AlignedWriter {
     file: vault::File,
     /// A piece of the file's bytes, a mapping of its own where the store
-    /// maps its jobs' arrays (`blocks::BigVec`): a megabyte a writer, which
+    /// maps its jobs' arrays (`blocks::PieceBuf`): a megabyte a writer, which
     /// a seal's threads took from their arenas a piece writer at a time and
     /// left there free and resident -- at thirty million keys under
     /// 332 MiB, 560 of them freed between the shuffled load's end and the
     /// kill, the most of the 77 MB the allocator held free at it.
-    buf: blocks::BigVec<u8>,
+    buf: blocks::PieceBuf,
     /// Bytes on the file so far: where the buffer's contents land.
     written: u64,
     /// The record stream a table keeps as the file's record section
@@ -10354,7 +10365,7 @@ impl AlignedWriter {
         }
         AlignedWriter {
             file,
-            buf: blocks::BigVec::with_capacity(piece, blocks::Site::WriterBuf, maps),
+            buf: blocks::PieceBuf::with_capacity(piece, maps),
             written: 0,
             stream_src: None,
             held_from: 0,
@@ -16052,9 +16063,18 @@ struct Room {
     reads: AtomicU64,
     others: AtomicU64,
     others_step: AtomicU64,
-    /// Held across a reading and the top it sets: a landing's thread and
-    /// the writer's both read, and the later reading is the later top.
+    /// The readings' time, in all and the longest, for the census.
+    read_ns: AtomicU64,
+    read_ns_max: AtomicU64,
+    /// Held across a reading and the top it sets, and never waited for
+    /// (`Room::ordered`): the writer and the segment work's thread both
+    /// read, and the later reading is the later top.
     order: std::sync::Mutex<()>,
+    /// A reading asked for since the holder of `order` last began one.
+    asked: std::sync::atomic::AtomicBool,
+    /// A test's: the readings `ordered` has run.
+    #[cfg(test)]
+    ordered_reads: AtomicUsize,
 }
 
 /// What the process's other owners may take between two readings of the
@@ -16076,7 +16096,12 @@ impl Default for Room {
             reads: AtomicU64::new(0),
             others: AtomicU64::new(0),
             others_step: AtomicU64::new(0),
+            read_ns: AtomicU64::new(0),
+            read_ns_max: AtomicU64::new(0),
             order: std::sync::Mutex::new(()),
+            asked: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(test)]
+            ordered_reads: AtomicUsize::new(0),
         }
     }
 }
@@ -16097,6 +16122,53 @@ impl Room {
                 .fetch_max(others.saturating_sub(was), AtomicOrdering::Relaxed);
         }
         self.others.store(others, AtomicOrdering::Relaxed);
+    }
+
+    /// `read`, a reading of the room and the top it sets, made in the
+    /// room's order and waited for by nobody: where another thread holds
+    /// the order this one leaves its ask and goes on, and the holder reads
+    /// again before it lets go, so a reading begins after every ask.
+    /// Whether this thread read.
+    ///
+    /// Two threads read, the writer where it makes a table or hands off a
+    /// seal that copies one, and the segment work's at a landing; a
+    /// reading is the platform's files read, and the writer waiting out
+    /// the landing's would be a commit waiting on the segment work. The
+    /// ask is written before the order is tried and read after it is let
+    /// go, both sequentially consistent: the store-buffering shape, in
+    /// which an asker that found the order held and a holder that found no
+    /// ask as it let go would leave the ask unread
+    /// (`a_reading_begins_after_every_ask`).
+    fn ordered(&self, read: &mut dyn FnMut()) -> bool {
+        self.asked.store(true, AtomicOrdering::SeqCst);
+        let mut mine = false;
+        loop {
+            let held = match self.order.try_lock() {
+                Ok(held) => held,
+                Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+                Err(std::sync::TryLockError::WouldBlock) => return mine,
+            };
+            while self.asked.swap(false, AtomicOrdering::SeqCst) {
+                let t = std::time::Instant::now();
+                read();
+                let ns = t.elapsed().as_nanos() as u64;
+                self.read_ns.fetch_add(ns, AtomicOrdering::Relaxed);
+                self.read_ns_max.fetch_max(ns, AtomicOrdering::Relaxed);
+                #[cfg(test)]
+                self.ordered_reads.fetch_add(1, AtomicOrdering::Relaxed);
+                mine = true;
+            }
+            drop(held);
+            if !self.asked.load(AtomicOrdering::SeqCst) {
+                return mine;
+            }
+        }
+    }
+
+    /// A test's: the readings `ordered` has run.
+    #[cfg(test)]
+    fn reads_made(&self) -> usize {
+        self.ordered_reads.load(AtomicOrdering::Relaxed)
     }
 
     /// No limit read: no top, and no reading asked for again.
@@ -16145,7 +16217,11 @@ impl Drop for CopyCharge {
     }
 }
 
-/// The room read again and `live`'s top set to it, under the room's order:
+/// The room read again and `live`'s top set to it, in the room's order
+/// (`Room::ordered`: where another thread is reading, that thread reads
+/// again for this ask and sets the top of the live table it holds, which
+/// is this one, a landing leaving the live table where it was unless it
+/// swapped it):
 /// at a landing that finds the tables in reach, and where the writer hands
 /// off a seal that will copy its table. What the process's other owners
 /// hold grows after a table is made -- the jobs' threads leave their
@@ -16167,23 +16243,24 @@ fn room_reread(
     let Some(room) = shared.table_pool.2.as_ref() else {
         return;
     };
-    let _order = room.order.lock().unwrap_or_else(|e| e.into_inner());
     let reserve = merge_reserve(segs);
-    let top = opts.room_top(&shared.table_pool, reserve);
-    if top == usize::MAX {
-        return;
-    }
-    let was = live.charge.top();
-    live.charge.set_room(top, reserve);
-    if top < was && was != usize::MAX && opts.forms_trim_bytes > 0 {
-        start_trimmer(shared, opts);
-        shared.room_trim_asks.fetch_add(1, AtomicOrdering::Relaxed);
-        shared.trim_for_room.store(true, AtomicOrdering::Release);
-        shared.trim_wanted.store(true, AtomicOrdering::Release);
-        if let Some(t) = shared.trim_thread.get() {
-            t.unpark();
+    room.ordered(&mut || {
+        let top = opts.room_top(&shared.table_pool, reserve);
+        if top == usize::MAX {
+            return;
         }
-    }
+        let was = live.charge.top();
+        live.charge.set_room(top, reserve);
+        if top < was && was != usize::MAX && opts.forms_trim_bytes > 0 {
+            start_trimmer(shared, opts);
+            shared.room_trim_asks.fetch_add(1, AtomicOrdering::Relaxed);
+            shared.trim_for_room.store(true, AtomicOrdering::Release);
+            shared.trim_wanted.store(true, AtomicOrdering::Release);
+            if let Some(t) = shared.trim_thread.get() {
+                t.unpark();
+            }
+        }
+    });
 }
 
 /// How a table's blocks are made, mapped from the kernel and unmapped at
@@ -45463,6 +45540,16 @@ impl Reader {
                     room.others_step.load(AtomicOrdering::Relaxed),
                 );
             }
+            put(
+                &mut out,
+                "room_read_us",
+                room.read_ns.load(AtomicOrdering::Relaxed) / 1000,
+            );
+            put(
+                &mut out,
+                "room_read_us_max",
+                room.read_ns_max.load(AtomicOrdering::Relaxed) / 1000,
+            );
             for (name, v) in [
                 ("room_copies", &room.copies),
                 ("room_copies_n", &room.copies_n),
@@ -45613,6 +45700,7 @@ impl Reader {
         // What the segments derive and keep in memory.
         let (mut seg_ranks, mut seg_bounds, mut seg_bloom) = (0u64, 0u64, 0u64);
         let mut seg_heads = 0u64;
+        let mut z_resident = 0u64;
         for s in &st.segs {
             s.ranks
                 .each(|v: &Vec<u32>| seg_ranks += v.capacity() as u64 * 4);
@@ -45622,6 +45710,10 @@ impl Reader {
                 seg_bloom += b.blocks.capacity() as u64 * 64;
             }
             seg_heads += s.heads_bytes() as u64;
+            // The form file's resident part, its fence and its filter.
+            if let Some(z) = s.z.get() {
+                z_resident += z.resident_bytes() as u64;
+            }
         }
         // The allocations the forms are behind: an `Arc` a distinct form,
         // a box a published one.
@@ -45672,6 +45764,7 @@ impl Reader {
         put(&mut out, "seg_bounds", seg_bounds);
         put(&mut out, "seg_bloom", seg_bloom);
         put(&mut out, "seg_heads", seg_heads);
+        put(&mut out, "z_resident", z_resident);
         put(&mut out, "census_cap", cap_total);
         out
     }
@@ -61709,6 +61802,13 @@ impl Db {
     #[doc(hidden)]
     pub fn mapped_by_length() -> Vec<(usize, usize, usize, usize)> {
         blocks::by_length()
+    }
+    /// The jobs' large mappings standing now, by site and in bytes,
+    /// process-wide (`blocks::big_live`): what of `mapped_by_length` is a
+    /// job's array and not a table's block. For the suite.
+    #[doc(hidden)]
+    pub fn mapped_by_site() -> Vec<(&'static str, usize)> {
+        blocks::big_live()
     }
     /// A trim of every arena now, on the calling thread. For a test of what
     /// the resident count reads before and after one.
@@ -80389,6 +80489,83 @@ mod one_file_marks {
 const WAKE_TEST_DEADLINE: std::time::Duration = std::time::Duration::from_secs(20);
 #[cfg(test)]
 const WAKE_TEST_FLOOR: std::time::Duration = std::time::Duration::from_secs(30);
+
+#[cfg(test)]
+mod room_order {
+    use super::*;
+    use std::sync::Arc;
+
+    /// The store-buffering litmus of `Room::ordered`: two threads each
+    /// change what a reading reads and ask for one, started together round
+    /// after round; a thread that finds the order held leaves its ask to
+    /// the holder. The outcome the fences forbid is a round whose last
+    /// reading read before both changes: an asker found the order held and
+    /// the holder found no ask as it let go. A million rounds, or three
+    /// seconds where the box is slow.
+    #[test]
+    fn a_reading_begins_after_every_ask() {
+        const ROUNDS: usize = 1_000_000;
+        const STOP: usize = usize::MAX;
+        let room = Arc::new(Room::default());
+        let input = Arc::new(AtomicUsize::new(0));
+        let seen = Arc::new(AtomicUsize::new(0));
+        let go = Arc::new(AtomicUsize::new(0));
+        let done = Arc::new(AtomicUsize::new(0));
+        let side = || {
+            let (room, input, seen, go, done) = (
+                room.clone(),
+                input.clone(),
+                seen.clone(),
+                go.clone(),
+                done.clone(),
+            );
+            std::thread::spawn(move || {
+                for r in 1.. {
+                    loop {
+                        let g = go.load(AtomicOrdering::Acquire);
+                        if g == STOP {
+                            return;
+                        }
+                        if g == r {
+                            break;
+                        }
+                        std::hint::spin_loop();
+                    }
+                    input.fetch_add(1, AtomicOrdering::SeqCst);
+                    room.ordered(&mut || {
+                        seen.store(input.load(AtomicOrdering::SeqCst), AtomicOrdering::SeqCst)
+                    });
+                    done.fetch_add(1, AtomicOrdering::AcqRel);
+                }
+            })
+        };
+        let (a, b) = (side(), side());
+        let (mut missed, mut left, mut rounds, mut before) = (0usize, 0usize, 0usize, 0usize);
+        let began = std::time::Instant::now();
+        for r in 1..=ROUNDS {
+            if began.elapsed() > std::time::Duration::from_secs(3) {
+                break;
+            }
+            rounds = r;
+            done.store(0, AtomicOrdering::Relaxed);
+            go.store(r, AtomicOrdering::Release);
+            while done.load(AtomicOrdering::Acquire) < 2 {
+                std::hint::spin_loop();
+            }
+            missed += usize::from(seen.load(AtomicOrdering::SeqCst) != 2 * r);
+            // A round in which one side read for both: the two raced.
+            let made = room.reads_made();
+            left += usize::from(made - before < 2);
+            before = made;
+        }
+        go.store(STOP, AtomicOrdering::Release);
+        a.join().unwrap();
+        b.join().unwrap();
+        eprintln!("room order litmus: {rounds} rounds, {left} with an ask left to the holder, {missed} missed");
+        assert!(rounds > 1000, "the litmus ran {rounds} rounds");
+        assert_eq!(missed, 0, "a round's last reading began before an ask");
+    }
+}
 
 #[cfg(test)]
 mod wakes {

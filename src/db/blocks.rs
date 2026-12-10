@@ -1021,6 +1021,117 @@ impl<T: Copy> Drop for BigVec<T> {
     }
 }
 
+/// A segment writer's buffer of the piece it writes next: one block, a
+/// mapping of its own where the store maps its jobs' arrays and that many
+/// bytes are a mapping's, and the allocator's otherwise. A `BigVec` asks at
+/// every append and every read which of its two forms it is in, twelve
+/// instructions a record of a seal's (`cost`, `seal`); this is a pointer, a
+/// length and a capacity as a `Vec` is, in one form from its making.
+pub(crate) struct PieceBuf {
+    p: *mut u8,
+    len: usize,
+    cap: usize,
+    mapped: bool,
+}
+
+// SAFETY: a `PieceBuf` owns its block of bytes, as a `Vec<u8>` does.
+unsafe impl Send for PieceBuf {}
+// SAFETY: as above; a shared borrow reads only.
+unsafe impl Sync for PieceBuf {}
+
+impl PieceBuf {
+    /// Room for `cap` bytes, none of it touched.
+    pub(crate) fn with_capacity(cap: usize, maps: impl Into<Maps>) -> PieceBuf {
+        let cap = cap.max(ALIGN);
+        let mapped = maps.into() != Maps::Heap;
+        let p = alloc(cap, false, mapped);
+        PieceBuf::count(0, cap, mapped);
+        PieceBuf {
+            p,
+            len: 0,
+            cap,
+            mapped,
+        }
+    }
+
+    /// The census's count of the writers' buffers that are mappings, moved
+    /// from `old` bytes to `new`.
+    fn count(old: usize, new: usize, mapped: bool) {
+        let site = Site::WriterBuf as usize;
+        if maps(old, mapped) {
+            BIG_LIVE[site].fetch_sub(old, Ordering::Relaxed);
+        }
+        if maps(new, mapped) {
+            if old == 0 {
+                BIG_MAPS[site].fetch_add(1, Ordering::Relaxed);
+            }
+            BIG_LIVE[site].fetch_add(new, Ordering::Relaxed);
+        }
+    }
+
+    #[inline]
+    pub(crate) fn extend_from_slice(&mut self, s: &[u8]) {
+        if self.cap - self.len < s.len() {
+            self.grow(s.len());
+        }
+        // SAFETY: room for `s.len()` bytes past the length, and `s` borrows
+        // nothing of this buffer mutably.
+        unsafe { std::ptr::copy_nonoverlapping(s.as_ptr(), self.p.add(self.len), s.len()) };
+        self.len += s.len();
+    }
+
+    /// Room for `more` bytes past the length, and at least twice what the
+    /// buffer held.
+    #[cold]
+    #[inline(never)]
+    fn grow(&mut self, more: usize) {
+        let want = self
+            .len
+            .checked_add(more)
+            .expect("PieceBuf: capacity overflow");
+        let cap = want.max(self.cap.saturating_mul(2));
+        // SAFETY: the block is `self.cap` bytes from `alloc` or `regrow`
+        // with this `mapped`, its first `self.len` written, and `self.p`
+        // is replaced below.
+        self.p = unsafe { regrow(self.p, self.cap, cap, self.len, self.mapped) };
+        PieceBuf::count(self.cap, cap, self.mapped);
+        self.cap = cap;
+    }
+
+    #[inline]
+    pub(crate) fn clear(&mut self) {
+        self.len = 0;
+    }
+}
+
+impl std::ops::Deref for PieceBuf {
+    type Target = [u8];
+    #[inline]
+    fn deref(&self) -> &[u8] {
+        // SAFETY: the block's first `self.len` bytes are written.
+        unsafe { std::slice::from_raw_parts(self.p, self.len) }
+    }
+}
+
+impl std::ops::DerefMut for PieceBuf {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut [u8] {
+        // SAFETY: as `deref`, and the borrow is exclusive.
+        unsafe { std::slice::from_raw_parts_mut(self.p, self.len) }
+    }
+}
+
+impl Drop for PieceBuf {
+    fn drop(&mut self) {
+        if maps(self.cap, self.mapped) {
+            BIG_LIVE[Site::WriterBuf as usize].fetch_sub(self.cap, Ordering::Relaxed);
+        }
+        // SAFETY: the block is `self.cap` bytes from `alloc` or `regrow`
+        // with this `mapped`, and nothing reads it after.
+        unsafe { free(self.p, self.cap, self.mapped) }
+    }
+}
+
 /// What a sort or a fill asks of the vector it is handed, so one body
 /// serves a `Vec` and a `BigVec` (`radix_by_prefix`).
 pub(crate) trait Plain<T: Copy>: std::ops::DerefMut<Target = [T]> {

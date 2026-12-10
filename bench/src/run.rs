@@ -7792,6 +7792,14 @@ fn blocks_watch_line(
             mb(rest.iter().map(|e| e.2).sum())
         ));
     }
+    // The jobs' arrays among them, by site: what is left of the mapped
+    // bytes is the tables' blocks, the seals' copies and the pool's.
+    let sites: Vec<String> = supdb::Db::mapped_by_site()
+        .into_iter()
+        .filter(|&(_, b)| b > 0)
+        .map(|(site, b)| format!("{} {:.1}", site.replace(' ', "_"), mb(b)))
+        .collect();
+    parts.push(format!("sites {}", sites.join(" ")));
     format!(
         "blockwatch {pid} {arm} {rep} {}.{:09} {why} mapped_mb {:.1} resident_mb {:.1} anon_mb {} heap_mb {:.1} inuse_mb {:.1} free_mb {:.1} mmapped_mb {:.1} | {}",
         ts.tv_sec,
