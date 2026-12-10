@@ -2003,3 +2003,18 @@ Cipher memory file left after Db::crash: if the published state holds it, retire
 - So of K1-K8: K1, K2, K4, K5 were engine defects confirmed red and fixed; K3 and K7 were the piece's checks;
   K6 a comment; K8 and three siblings (a Dirty handle's scan, the open's syncs, the unsynced slot's test) ROADMAP.
 - Running at kept: `SUPDB_PR_BASE=283d193e sh scripts/check.sh`; then cost, cross-arm, fuzz x4, mutants, hosted.
+
+## 4:33 AM ET Dec 10 — kept: its first whole gate RED in test (everysync, a race in the test's rule), root-caused; 1d71167c
+- Read by me, `git diff f445f15e fef74643` (engine): the four keeps and the seal's look as reported;
+  `vault::reworded` keeps the kind and the sync mark through a rewording at twelve sites (so a marked failure
+  reworded there is now kept where it was answered once); `seal_live`'s look is one `take_maint_err` a seal
+  (callers: `Db::seal`, an unshare, one site of the open), not a commit's. Nothing wrong found by reading.
+- The red: everysync wide arm, "sync 7 of `fdatasync direct by supdb-helper` failed: the settle behind a conversion
+  after commit 28 answered Ok after the failure was to be kept"; commit 29 answered it. Cause by its phase: the
+  layer calls a failure made inside its hook, before the failed fdatasync returned to the helper and the helper
+  stored its word; a settle does not join that thread, it reads the word. With the helper held 20 ms between the
+  failed call and its return: red in three runs, same words. Fix, the test's: the settle rule holds for the threads
+  a settle joins; `a_settle_after_a_run_helpers_failed_sync_answers_it_and_keeps_it` (durable) holds the rest.
+  ACCEPTED: a call that looked before the failure was stored stays acknowledged, as a commit before the swap.
+  Asked for the report: the mutant "drop settle's helper read" still killed, by which test; the count that the
+  remaining rule fired. Its gate runs again from the top.
