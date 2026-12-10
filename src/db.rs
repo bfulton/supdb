@@ -19661,6 +19661,10 @@ impl MemTable {
         self
     }
 
+    // Out of line: made once a run, and inline in the append that opens
+    // the run (`Db::append_pinned`) its frame was every append's, which
+    // spilled a register a record once the table took a charge.
+    #[inline(never)]
     fn new_ordered(shape: BlockShape, compact: bool) -> MemTable {
         // An ordered table keeps no hash index, the one block a shape's
         // population and its hash are for.
