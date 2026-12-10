@@ -352,20 +352,33 @@ impl Charge {
         }
     }
 
-    fn add(&self, len: usize) {
+    /// `len` bytes taken to the table: a block handed out, or the seal's
+    /// copy of the table as it is made (`SnapArena::charged`).
+    ///
+    /// The count is written and then the top read, and `set_top` writes the
+    /// top and then reads the count, from another thread -- a landing's, or
+    /// the seal's that made a copy: the store-buffering shape, and with
+    /// each side's read free to pass its own write a block could take the
+    /// table past a top set beside it with neither marking it full, until
+    /// its next block, megabytes on. Both sides' writes and reads are
+    /// sequentially consistent, so one of the two reads the other's write
+    /// (`a_block_past_a_top_set_beside_it_marks_the_table_full`).
+    pub(crate) fn add(&self, len: usize) {
         self.store.fetch_add(len, Ordering::Relaxed);
-        let now = self.bytes.fetch_add(len, Ordering::Relaxed) + len;
-        if now >= self.top.load(Ordering::Relaxed) {
+        let now = self.bytes.fetch_add(len, Ordering::SeqCst) + len;
+        if now >= self.top.load(Ordering::SeqCst) {
             self.full.store(true, Ordering::Relaxed);
         }
     }
 
-    fn sub(&self, len: usize) {
+    /// `len` bytes given back.
+    pub(crate) fn sub(&self, len: usize) {
         self.store.fetch_sub(len, Ordering::Relaxed);
         self.bytes.fetch_sub(len, Ordering::Relaxed);
     }
 
     /// The table's blocks' bytes out now.
+    #[cfg(test)]
     pub(crate) fn bytes(&self) -> usize {
         self.bytes.load(Ordering::Relaxed)
     }
@@ -390,8 +403,9 @@ impl Charge {
     /// The table's top set to `top`: full at once where its blocks are
     /// there already.
     pub(crate) fn set_top(&self, top: usize) {
-        self.top.store(top, Ordering::Relaxed);
-        if self.bytes() >= top {
+        // The fence of `add`'s: the top written, then the count read.
+        self.top.store(top, Ordering::SeqCst);
+        if self.bytes.load(Ordering::SeqCst) >= top {
             self.full.store(true, Ordering::Relaxed);
         }
     }
@@ -1306,6 +1320,83 @@ pub(crate) fn vm_flags(p: *const u8) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The store-buffering litmus of `Charge`: a block's bytes are added
+    /// and the top read (`Charge::add`) while a landing sets the top and
+    /// reads the bytes (`Charge::set_top`), the two started together round
+    /// after round, the block taking the table from under the new top to
+    /// past it. The outcome the fence forbids is a table past its top that
+    /// neither marked full. Run a million rounds, or three seconds where
+    /// the box is slow.
+    #[test]
+    fn a_block_past_a_top_set_beside_it_marks_the_table_full() {
+        use std::sync::atomic::AtomicPtr;
+        use std::sync::Arc;
+        const ROUNDS: usize = 1_000_000;
+        const STOP: usize = usize::MAX;
+        let store = Arc::new(AtomicUsize::new(0));
+        // A round's charge, made fresh by the round and read by both sides
+        // once the round is named.
+        let cur: Arc<AtomicPtr<Charge>> = Arc::new(AtomicPtr::new(std::ptr::null_mut()));
+        let go = Arc::new(AtomicUsize::new(0));
+        let done = Arc::new(AtomicUsize::new(0));
+        let spin_to = |go: &AtomicUsize, r: usize| loop {
+            let g = go.load(Ordering::Acquire);
+            if g == r || g == STOP {
+                return g;
+            }
+            std::hint::spin_loop();
+        };
+        let side = |adds: bool| {
+            let (cur, go, done) = (cur.clone(), go.clone(), done.clone());
+            std::thread::spawn(move || {
+                for r in 1.. {
+                    if spin_to(&go, r) == STOP {
+                        break;
+                    }
+                    // SAFETY: the round's charge, freed only once both
+                    // sides have said they are done with it.
+                    let c = unsafe { &*cur.load(Ordering::Acquire) };
+                    if adds {
+                        c.add(8);
+                    } else {
+                        c.set_top(8);
+                    }
+                    done.fetch_add(1, Ordering::AcqRel);
+                }
+            })
+        };
+        let (adder, setter) = (side(true), side(false));
+        let (mut missed, mut rounds) = (0usize, 0usize);
+        let began = std::time::Instant::now();
+        for r in 1..=ROUNDS {
+            if began.elapsed() > std::time::Duration::from_secs(3) {
+                break;
+            }
+            rounds = r;
+            let c = Box::into_raw(Box::new(Charge::new(&store)));
+            cur.store(c, Ordering::Release);
+            done.store(0, Ordering::Relaxed);
+            go.store(r, Ordering::Release);
+            while done.load(Ordering::Acquire) < 2 {
+                std::hint::spin_loop();
+            }
+            // SAFETY: made above, and both sides are done with it.
+            let c = unsafe { Box::from_raw(c) };
+            assert_eq!((c.bytes(), c.top()), (8, 8), "the round's premise");
+            missed += usize::from(!c.full());
+            c.sub(8);
+        }
+        go.store(STOP, Ordering::Release);
+        adder.join().unwrap();
+        setter.join().unwrap();
+        eprintln!("charge litmus: {rounds} rounds, {missed} missed");
+        assert!(rounds > 1000, "the litmus ran {rounds} rounds");
+        assert_eq!(
+            missed, 0,
+            "a table past its top that neither its block nor the top's setter marked full"
+        );
+    }
 
     /// A source that populates hands out a zeroed block it maps with every
     /// page resident and zero, the pages made by writes before anything
