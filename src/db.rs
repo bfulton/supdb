@@ -72780,9 +72780,9 @@ impl Maint {
     /// A store opened has no landing to make its first spare at: made
     /// here, at the segment work's first turn, with a sync of the
     /// directory for it alone (`Options::run_spare`). A sync that fails
-    /// leaves no spare and no file. No test can lose a name, so the sync
-    /// is held only as far as a failure injected in its place is
-    /// (`tests/runlog.rs`).
+    /// leaves no spare and no file, and is kept as any failed sync of the
+    /// store's files is (`keep_sync_failure`; `tests/everysync.rs` fails
+    /// the sync itself, `tests/runlog.rs` one injected in its place).
     fn run_spare_look(&mut self) {
         if !self.opts.run_spare
             || !self
@@ -72803,21 +72803,29 @@ impl Maint {
             // A test's failure of the directory's sync
             // (`Db::fail_next_spare_sync`), left as a real one leaves it.
             self.dir_held.failed_here();
-            let e = std::io::Error::other("the directory's sync failed (injected)");
+            let e = vault::sync_failed(std::io::Error::other(
+                "the directory's sync failed (injected)",
+            ));
             self.dir_failed_beside(&e);
             Err(e)
         } else {
             self.dir_sync()
         };
-        if synced.is_ok() {
+        let Err(e) = synced else {
             self.run_spare_named(Some(id));
             return;
+        };
+        {
+            let mut slot = self.shared.run_spare();
+            if *slot == RunSpare::Made(id) {
+                let _ = vault::remove_file(Db::direct_tmp(&self.dir, id));
+                *slot = RunSpare::Failed(id);
+            }
         }
-        let mut slot = self.shared.run_spare();
-        if *slot == RunSpare::Made(id) {
-            let _ = vault::remove_file(Db::direct_tmp(&self.dir, id));
-            *slot = RunSpare::Failed(id);
-        }
+        // The failure kept: this description will not report it again,
+        // and the directory's other names are behind no sync of its own
+        // that answered since.
+        self.keep_sync_failure(&e);
     }
 
     /// The spares the publishes left, unlinked: an inode freed is a

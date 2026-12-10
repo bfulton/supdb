@@ -1269,3 +1269,77 @@ fn the_library_maps_no_file_to_write_through() {
         "premise: the scan reads the mappings the library makes"
     );
 }
+
+/// A store opened makes its first spare run file at the segment work's
+/// first turn, behind a sync of the directory for it alone
+/// (`Maint::run_spare_look`), which no store this binary creates takes:
+/// the enumeration's are all made, and a made store's spare rides a
+/// landing's sync. That sync failed as a device fails one, with no seal
+/// in flight: the file is no spare, and the store keeps the failure,
+/// which the description that met it will not report again.
+#[test]
+fn a_reopened_stores_failed_sync_for_its_spare_run_is_kept() {
+    let d = dir("everysync-spare-look");
+    let s = cutfs::watch(&[&d]);
+    let opts = Options {
+        sync: SyncPolicy::Always,
+        ..common::files(common::options())
+    };
+    assert!(
+        opts.run_spare,
+        "premise: the store makes a run's file ahead"
+    );
+    let mut db = Db::create(&d, opts.clone()).unwrap();
+    for c in 0..4u32 {
+        db.append(format!("m{c:05}").as_bytes(), b"v");
+        db.commit().unwrap();
+    }
+    db.close().unwrap();
+    let writer = std::thread::current().id();
+    let fired = Arc::new(AtomicBool::new(false));
+    let (f2, root) = (fired.clone(), d.clone());
+    s.fault(Box::new(move |w, p| {
+        if f2.load(Ordering::SeqCst)
+            || kind(&root, writer, w, p).as_deref() != Some("fsync dir by supdb-maint")
+        {
+            return None;
+        }
+        f2.store(true, Ordering::SeqCst);
+        Some(libc::EIO)
+    }));
+    let mut db = Db::open(&d, opts).unwrap();
+    let t = std::time::Instant::now();
+    // 3: the file tried and not made (`Db::run_spare_state`).
+    while db.run_spare_state() != 3 {
+        assert!(
+            t.elapsed() < std::time::Duration::from_secs(60),
+            "the spare run file's sync was not failed: state {}, fired {}",
+            db.run_spare_state(),
+            fired.load(Ordering::SeqCst)
+        );
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    assert!(fired.load(Ordering::SeqCst), "premise: the sync failed");
+    db.append(b"z00000", b"after");
+    let answers = [
+        ("a commit", db.commit()),
+        ("a flush", db.flush()),
+        ("a settle", db.settle()),
+        ("a sync", db.sync()),
+        ("a commit after", db.commit()),
+    ];
+    let ok: Vec<&str> = answers
+        .iter()
+        .filter(|(_, r)| !matches!(r, Err(e) if e.to_string().contains(KEPT)))
+        .map(|(w, _)| *w)
+        .collect();
+    assert!(
+        ok.is_empty(),
+        "after the segment work's failed sync of the directory for a spare run file, {ok:?} \
+         answered other than the kept failure: {answers:?}"
+    );
+    s.fault(Box::new(|_, _| None));
+    drop(db);
+    drop(s);
+    let _ = std::fs::remove_dir_all(&d);
+}
