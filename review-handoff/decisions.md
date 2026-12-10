@@ -2499,3 +2499,30 @@ Cipher memory file left after Db::crash: if the published state holds it, retire
   piece; if it is a new merge policy under a bound, the piece closes on what holds by test and the rewrite's
   pace goes to ROADMAP and to the owner as the goal not reached. No change to selection before I see the table.
   Beside it: the per-operation cost lines by instruction, then the mutants of what is ruled.
+
+## 1:28 PM ET Dec 10 — TENX: the merges starve from the front (counted); a parked writer may hold what landings retire
+- Tenx 1:27: (2) in at 507a3dec: the plan-owed mark set by a seal's and a merge's landing, seam
+  `Db::hold_merge_plan`, one litmus (`the_writer_waits_through_the_plan_a_landing_is_owed`), both mutants
+  red by name.
+- (1)'s count (probe uncommitted, 55 s of the full rewrite, 85 plans that started a merge): one range a merge
+  every time; ranges 0-3 taken 11, 11, 10, 11 times, every other once or twice; by decile of key order
+  49, 9, 9, 9, 9, 0, 0, 0, 0, 0; pieces by range at one instant `5 4 3 2 | 20 19 ... | 37 37 ...`. So
+  `cap_due` walks the due list from the lowest key at every plan and the ranges behind starve. `cap_due`
+  is 80ca119's own. Plan time: `promote_ranges` median 414 ms promoting nothing (36.6 s of 55).
+- With the wait complete the pieces peaked at 4,727 and FELL to 3,117, and the pass was killed at t+55 s: the
+  allocator's bytes in use 105 -> 278 MB in the 28 s after the writer parked for good, about 3.8 MB a merge
+  landed. Its hypothesis, not counted: the parked writer's pin keeps every state the landings retire.
+- RULED (`now`, 1:28): (a) yes, in the piece: the capped run starts at the due range that holds the most
+  pieces (ties to the lowest key) and goes on in key order to the cap; stateless; the same order as today
+  where the store keeps up. Tests red first (N due ranges each merged once before any twice; more before
+  fewer), the old order as the mutant, the arms and merge's cost rows read. (b) count first, one run on the
+  head as it is: `shared.retired` by length, segments and bytes, and the oldest pin's owner. (c) in the piece
+  if counted: the parked writer gives up its pin for the park and takes again what it took against the state;
+  tests: a state retired during the park is freed during it, the cipher's parked writer holds nothing, the
+  mutant that keeps the pin. Then the 30M run once with both in. `promote_ranges`' half second and the
+  seal's single-merge plan: ROADMAP unless that run still walks on them.
+- Bench 1:23: its gate on b8777f53 green whole (exit 0). 1f8d2bcd merged (573a24c6). The hosted run of
+  b8777f53 found a red of its own: `test (macos-latest)`, tests/resume.rs: macOS keeps no count of a
+  process's write calls and the suite read it as zero, so its new refusal of an empty series fired. Fixed at
+  65481a6c: the count is an `Option`, none where the platform keeps none; unit test for both. Its final
+  round runs on 65481a6c; that head's hosted run is the request's.
