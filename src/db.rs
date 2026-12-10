@@ -4748,7 +4748,7 @@ impl Options {
     ///
     /// Two things more are left out. The seals' copies of frozen tables
     /// standing (`CopyCharge`), which are the tables' bytes by their charge
-    /// and none of the three. And, in the reserve's place where it is the
+    /// and none of the three, with the next seal's ahead of it. And, in the reserve's place where it is the
     /// larger, the step: the most the others and the kernel have grown
     /// between two readings of this store (`Room`).
     #[cold]
@@ -4765,7 +4765,16 @@ impl Options {
         // tables' bytes and out of the others', and taken out of the room
         // here, since a copy stands beside the three tables and is none of
         // them.
-        let copies = kept.copies.load(AtomicOrdering::Relaxed) as u64;
+        let mut copies = kept.copies.load(AtomicOrdering::Relaxed) as u64;
+        // And the copy the next seal will make, taken as the largest one
+        // made so far, while fewer than two stand: the kept table's and
+        // the frozen one's are the most that do, one frozen table standing
+        // at a time in reach (`Db::frozen_room`). A top given with one
+        // copy standing was given the room the next took half a second
+        // later, in the full rewrite of thirty million keys under 332 MiB.
+        if kept.copies_n.load(AtomicOrdering::Relaxed) < 2 {
+            copies = copies.saturating_add(kept.copy_most.load(AtomicOrdering::Relaxed) as u64);
+        }
         let unread = || {
             kept.unread();
             usize::MAX
@@ -16123,6 +16132,9 @@ struct Room {
     copies_n: AtomicUsize,
     copies_peak: AtomicUsize,
     copies_n_peak: AtomicUsize,
+    /// The largest copy a seal has made: what the next seal's is taken to
+    /// be, and left out of the room ahead of it (`Options::room_top`).
+    copy_most: AtomicUsize,
     /// The readings made; what the other owners and the kernel held at
     /// the last; and the step, the most that grew from one reading to the
     /// next.
@@ -16201,6 +16213,7 @@ impl Default for Room {
             copies_n: AtomicUsize::new(0),
             copies_peak: AtomicUsize::new(0),
             copies_n_peak: AtomicUsize::new(0),
+            copy_most: AtomicUsize::new(0),
             reads: AtomicU64::new(0),
             held: AtomicU64::new(0),
             step: AtomicU64::new(0),
@@ -16378,6 +16391,7 @@ impl CopyCharge {
         room.copies_peak.fetch_max(now, AtomicOrdering::Relaxed);
         let n = room.copies_n.fetch_add(1, AtomicOrdering::Relaxed) + 1;
         room.copies_n_peak.fetch_max(n, AtomicOrdering::Relaxed);
+        room.copy_most.fetch_max(bytes, AtomicOrdering::Relaxed);
         CopyCharge {
             table: table.clone(),
             room: room.clone(),
@@ -53969,7 +53983,10 @@ impl Db {
         if table.snaps.copied.get().is_some() {
             return None;
         }
-        let bytes = Snapshot::copy_bytes(table, table.len())?;
+        // The copy's bytes and its entries, one a key, which the seal's
+        // thread takes from the allocator beside them.
+        let n = table.len();
+        let bytes = Snapshot::copy_bytes(table, n)? + n * std::mem::size_of::<SnapKey>();
         let charge = CopyCharge::new(&table.charge, room, bytes);
         room_reread(&self.opts, &self.shared, self.mem(), &self.state().segs);
         Some(charge)

@@ -19403,7 +19403,9 @@ fn a_seals_copy_is_charged_and_out_of_the_room_as_it_is_made() {
     let reserve = get(&db, "room_reserve");
     assert_eq!(
         get(&db, "room_top"),
-        (limit - others - kernel - reserve.max(others + kernel) - bytes) / 3,
+        // The copy standing, and the next seal's ahead of it, taken as
+        // the largest made so far, which is this one.
+        (limit - others - kernel - reserve.max(others + kernel) - 2 * bytes) / 3,
         "the live table's top leaves the copy out of the room, before the landing"
     );
     db.hold_readable_landing(false);
