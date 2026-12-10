@@ -2272,3 +2272,11 @@ Cipher memory file left after Db::crash: if the published state holds it, retire
 - Bench 9:16: the whole count against 80ca119 with `with_capacity` out of line is red on exactly its two lines
   and green with the two bound lines in scripts/cost-hot.txt; B1-B4, B6-B8, B11 edited with self-tests green;
   gate.rs has MIN_HISTORY = WINDOW, "not judged" and exit 3, the comparators' share, zero byte counts refused.
+
+## 9:31 AM ET Dec 10 — bench: the disk-bytes cell was a definition step, not the runner; no new code
+- Bench 9:29, from the hosted log of 283d193e's quick: rocksdb-tuned's load bytes_on_disk_per_byte times the
+  stored bytes is 151.9 MB at every rung: RocksDB's live log allocated ahead under a fixed 128 MiB buffer plus
+  the MANIFEST's 4 MiB, as DESIGN.md already describes; the window's three rows predate the platform macros. My
+  reading "a fixed ~13 MB on one runner" was wrong in both halves. On bench's branch the quantity is shown and
+  judged by nothing (4ef0dc03) and the buffer sized to the store (fe10a496). No second quantity asked.
+- Of the 15 comparator cells below their windows on that run, 8 were this step and 7 rates.
