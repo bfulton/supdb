@@ -46125,6 +46125,12 @@ impl Db {
         // What the old file was handed is the first sync's to make durable,
         // which syncs the old file before this one (`sync_wal`).
         new_wal.handed = self.wal.handed;
+        // A test's failure armed for the live log's next write
+        // (`Db::fail_next_wal_write`) is the next write's, in whichever
+        // file: left on the file closed here, to which nothing more is
+        // written, it read as taken (`Db::fail_no_wal_write`) where no
+        // write had failed, at a commit that wrote nothing and rotated.
+        new_wal.fail_next = self.wal.fail_next;
         let old_wal = std::mem::replace(&mut self.wal, new_wal);
         self.wal_id += 1;
         self.wal_ahead_done.0 += old_wal.ahead_writes;

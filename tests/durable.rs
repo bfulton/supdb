@@ -1226,6 +1226,49 @@ fn a_sync_after_a_failed_log_write_makes_every_commit_before_it_durable() {
     let _ = std::fs::remove_dir_all(&crash);
 }
 
+/// A failure armed for the log's next write (`Db::fail_next_wal_write`)
+/// is that write's whichever file it lands in: a rotation with no write
+/// before it -- a seal's -- leaves it armed (`Db::fail_no_wal_write`), and
+/// the first commit into the next file takes it. Left on the file the
+/// rotation closed, the seam read as taken where no write had failed, and
+/// the fuzz held the commit after to a failure nothing owed.
+#[test]
+fn a_failure_armed_for_the_logs_next_write_goes_with_the_log_across_a_rotation() {
+    let d = dir("dur-walwrite-armed-rot");
+    let opts = Options {
+        seal_rotates_wal: true,
+        ..base()
+    };
+    for took in [false, true] {
+        let _ = std::fs::remove_dir_all(&d);
+        let mut db = Db::create(&d, opts.clone()).unwrap();
+        put_commit(&mut db, "k0", "v0").unwrap();
+        db.fail_next_wal_write(0);
+        let rotations = db.seal_waits().wal_rotations;
+        db.seal().unwrap();
+        assert_eq!(
+            db.seal_waits().wal_rotations,
+            rotations + 1,
+            "the premise: the seal rotated the log, and wrote nothing to it"
+        );
+        if took {
+            let e = put_commit(&mut db, "k1", "v1").unwrap_err();
+            assert!(e.to_string().contains("injected"), "{e}");
+            assert!(!db.fail_no_wal_write(), "the commit's write took it");
+        } else {
+            assert!(
+                db.fail_no_wal_write(),
+                "no write took the failure: it is armed still"
+            );
+        }
+        put_commit(&mut db, "k2", "v2").unwrap();
+        reads(&db, "k0", "v0", "armed across a rotation");
+        reads(&db, "k2", "v2", "armed across a rotation");
+        drop(db);
+    }
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// After a failed write the log rotates by size (`seal_rotates_wal` off,
 /// the default) before any seal retires the closed file: the store opens,
 /// with every acknowledged commit, and with no gap in the sequence across
