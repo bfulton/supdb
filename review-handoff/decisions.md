@@ -1770,3 +1770,11 @@ Cipher memory file left after Db::crash: if the published state holds it, retire
   K7 everysync: a run whose fault first fires at drop counts as covered with no answer checked. In the piece
      (the count); the syncs of an open of an existing store outside the enumeration -> ROADMAP.
   K8 `unwrite_run_batch` wording under a refused write -> ROADMAP.
+
+## 9:01 PM ET Dec 9 — my whole gate on 87fa5562 (the merged tree of #85) GREEN; cost against 80ca119 started alone
+- `sh scripts/check.sh` in /home/user/wt-merge at 87fa5562 (4036f56d is its ancestor: the merge is a fast-forward),
+  own TMPDIR, 7:47-9:01 PM: `all checks passed: build test stride onefile lint wasm bench lists`, exit 0, 146 ok
+  results, none failed. Log /home/user/logs/gate-85-87fa.log.
+- Started before cipher's report, its head standing since 7:27: a head that moves reruns it.
+- Running: `COST_BASE=80ca119 sh scripts/check.sh cost` on 87fa5562, nothing else on the machine. Then the fuzz x4.
+- Kept's brief drafted (scratchpad brief-kept-2.md) with K1-K8; BASEHEAD is filled in at the merge.
