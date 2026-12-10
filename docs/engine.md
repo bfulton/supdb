@@ -84,7 +84,10 @@ checkpoint.
   marks the pages clean, so nothing is tried again: the seal queue stops,
   no manifest is written, and from then on every commit, `sync`, `flush`
   and `settle` answers the first such failure, of its kind and in its own
-  words, until the store is reopened. A commit is refused before anything
+  words, until the store is reopened. A slot a drain wrote before the
+  failure and left unsynced is still synced, once, and the logs it covers
+  retired behind it (`Maint::sync_owed_slot`): it names segments that were
+  durable when it was written. A commit is refused before anything
   of its batch reaches the log, so nothing is put back; one made before
   the failure stays as its policy made it, and one whose sync returned is
   durable in the log, which no manifest after the failure covers. Readers

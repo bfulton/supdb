@@ -65646,9 +65646,10 @@ impl Maint {
         // failed: from here the seal is not in flight, and the next seal
         // in the queue may land.
         if let Err(e) = out {
-            // The seal's names were made durable at its readable landing,
-            // and a slot whose write or sync failed is written again,
-            // whole, by the next publish: nothing stops.
+            // The seal's names were made durable at its readable landing.
+            // A slot whose write or sync failed is kept where it failed
+            // (`slot_failed`): the queue has stopped, and no slot is
+            // written from here.
             self.shared.in_seal.fetch_sub(1, AtomicOrdering::AcqRel);
             return Err(e);
         }
@@ -67065,8 +67066,9 @@ impl Maint {
     /// leaves a merge's output past its slot, and the open holds one there
     /// to its last key (`Db::unnamed_refusals`). The owed slot's sync here
     /// is no drain's answer's and waits at no test's hold of it; a slot
-    /// whose sync failed, or was never reached, is written again, whole,
-    /// and synced, as the next publish would.
+    /// whose sync was never reached is written again, whole, and synced,
+    /// as the next publish would, and one whose sync failed is kept
+    /// (`slot_failed`) and is this call's answer.
     fn inputs_named_durable(&mut self) -> Result<()> {
         if self.slot_sync_due.is_some() {
             self.sync_owed_slot(false)?;
@@ -67080,7 +67082,10 @@ impl Maint {
     /// The slot a drain left unsynced made durable, and the WAL and temp
     /// names it covers retired: after the drain's answer, before a settle
     /// returns, at the close, and before a merge starts
-    /// (`inputs_named_durable`). At a test's hold where `held`
+    /// (`inputs_named_durable`). After a failure the store keeps too
+    /// (`stop_seals_as`), at the drain's answer, a settle's and the close:
+    /// the slot was written before the failure, of segments durable when
+    /// it was written, and is synced once, never written again. At a test's hold where `held`
     /// (`Db::hold_owed_slot`), and otherwise past it: a slot synced past the hold is no longer one a power cut
     /// may take, so it leaves the hold's count.
     fn sync_owed_slot(&mut self, held: bool) -> Result<()> {
