@@ -2186,3 +2186,10 @@ Cipher memory file left after Db::crash: if the published state holds it, retire
 - RULED (`now`, 8:23): Db::crash's standing count accepted; `Room.order`: every thread that takes it, whether
   the upkeep's holder does, the writer's longest wait measured, or a shape that does not wait; the per-operation
   lines named by instruction and taken back, no bound; the Charge's per-block rows to me after the reach.
+
+## 8:32 AM ET Dec 10 — bench's cost against 80ca119 on daadf3c4: RED on two lines, both being counted; no ruling needed
+- Bench 8:27: merge `Seg::bloom_and_tombs` +17.002 an op against its 16.1 bound (the base's +16.001, so +1.0 an
+  op is the branch's: `add_word` over the aligned `BloomBlock`), read by instruction next; land
+  `Maint::land_readable` +112 over the run on no line of the branch's, counted again before it is anyone's.
+  Everything else green (read -29.3, read_z -74.7, scan +5.29, loads -56, commits -15.5, seal -44.6).
+- B12: no zeroing pass shows by function in seal, merge or land. B1 and B7 already red by input in scratch.
