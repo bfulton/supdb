@@ -57,6 +57,29 @@ a tenth behind its comparator or behind a shape the engine already reaches.
   `80ca119`'s by `sh scripts/cost.sh 80ca119 commit_durable
   commit_buffered`, with the room's tests and the thirty-million-key run
   under 332 MiB as they are.
+- [ ] **A commit's sync that waits most of a second in the ten-percent
+  burst under a bound.** At ten million keys under 1.25 GiB
+  (`SUPDB_LAG_MARK=1 SUPDB_LAG_COUNTERS=1 sh bench/scripts/ooc.sh
+  1342177280 --arms supdb --top 10000000 --bottom 10000000 --reps 1
+  --ops-div 10 --passes load,lag`), the lag sweep's ten-percent burst
+  takes over 1.2 s in some passes where it takes 0.6 to 0.8 in the rest,
+  for the same CPU of the writer's: 3 passes of 14 at `d4d51e48`, 1 of 4
+  at `283d193e`, none of 12 at `80ca119`, which is a split one rate
+  gives about one time in nine. In a slow pass, with every thread's
+  state, CPU and kernel stack read from `/proc` every 10 ms and cut to
+  the burst (between `lagmark supdb 1 end` and `lagmark supdb 10 start`),
+  the writer is in its own `fdatasync` for 0.87 s of a burst of 1.56,
+  0.66 s of it one call (`folio_wait_writeback`,
+  `__filemap_fdatawait_range`, `file_write_and_wait_range`,
+  `generic_buffers_fsync_noflush`, `ext4_sync_file`), while a seal's
+  thread writes its piece out and the segment work, the upkeep and the
+  trim are parked; one sample has the segment work in
+  `blkdev_issue_discard` under `ext4_truncate`. The room is out of the
+  tables' reach in these passes and asks nothing. Next: enough passes at
+  each of the three commits to resolve the rate, then a bisect of the
+  base's history by the count of fdatasyncs over a tenth of a second a
+  burst. Done when the burst's passes over 1.2 s are as many as
+  `80ca119`'s, or the wait is shown to be the host's at all three.
 - [ ] **A seal's plan starts one merge.** A seal's landing plans through
   `Maint::maybe_compact`, once, where a merge's landing plans through
   `Maint::plan_merges` until as many run as may (`Options::merge_parallel`):
