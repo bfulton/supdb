@@ -1816,3 +1816,18 @@ Cipher memory file left after Db::crash: if the published state holds it, retire
   test stride onefile lint wasm bench lists`, exit 0, 146 ok results, none failed (gate-85-9bb9.log).
 - Running: `COST_BASE=80ca119 sh scripts/check.sh cost` on 9bb9bcb0, alone. Then the fuzz x4. No report from cipher
   on its round yet.
+
+## 11:53 PM ET Dec 9 — cipher's round on 9bb9bcb0 two-thirds through; a base's finding RULED to ROADMAP
+- Cipher 11:50 PM: on 9bb9bcb0 the whole gate green, enc green, fuzz CIPHER 5/5 and CIPHER+vary 5/5; the two ONEFILE
+  runs and cost to go. Seed 38 with the fix 10/10 in both tests; the 2-in-3 named: the power cut between steps 312
+  and 313 lays either wal-2 at 8,480 bytes (the next commit of nothing rotates by size: red) or wal-3 already there
+  (nothing rotates: green), by how far the landing's directory sync had got. Accepted.
+- FINDING (the base's, not a red): 3 in 200 seeds of `concurrent_range` under CIPHER+vary, thread supdb-zbuild
+  panics at src/db/vault.rs:5465 (a store's thread opening an envelope with no `Life` count), the run answering ok.
+  By its reading: `ZFinish::build`'s closure drops its `Life` (a body local) before its captured `Arc<Shared>`, so it
+  can hold the last `Shared` and tear the store down uncounted. RULED: ROADMAP.md High priority, both halves (the
+  drop order with a seam; a fuzz run that answers ok over a panicked store thread), as cipher's last commit,
+  ROADMAP only, with the `stream_hash` paragraph I owed. No engine line into #85. The same closure is K1's.
+- A ROADMAP-only last commit is checked by `git diff --stat` against 9bb9bcb0 and the groups that read ROADMAP.md,
+  on both machines; the engine checks stand on 9bb9bcb0.
+- The owner, 11:55 PM: a request for status is a question, not a stop. Answer it and keep going.
