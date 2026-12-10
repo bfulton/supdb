@@ -6980,8 +6980,8 @@ impl Wal {
         }
         if let Err(c) = cut {
             self.stray = true;
-            return std::io::Error::new(
-                e.kind(),
+            return vault::reworded(
+                &e,
                 format!("{e}; and the log could not be cut back after it: {c}"),
             );
         }
@@ -7171,8 +7171,8 @@ impl Wal {
             if kept && !self.stray {
                 if let Err(c) = self.load_tail() {
                     self.stray = true;
-                    return Err(std::io::Error::new(
-                        e.kind(),
+                    return Err(vault::reworded(
+                        &e,
                         format!("{e}; and the log's last page could not be read after it: {c}"),
                     ));
                 }
@@ -7695,8 +7695,8 @@ impl Wal {
             vault::open(&path)
                 .and_then(|f| f.sync_data_at(&path))
                 .map_err(|e| {
-                    std::io::Error::new(
-                        e.kind(),
+                    vault::reworded(
+                        &e,
                         format!(
                             "the open could not make durable wal-{id:08}, whose commits it \
                              read back: {e}"
@@ -7710,8 +7710,8 @@ impl Wal {
         }
         if any {
             vault::sync_dir(dir).map_err(|e| {
-                std::io::Error::new(
-                    e.kind(),
+                vault::reworded(
+                    &e,
                     format!(
                         "the open could not make durable the directory that names the log \
                          it read back: {e}"
@@ -10740,7 +10740,7 @@ impl AlignedWriter {
     #[inline(never)]
     fn lose(&mut self, e: std::io::Error) -> std::io::Error {
         self.fault |= RUN_ATTN_LOST;
-        self.held_err = Some(std::io::Error::new(e.kind(), e.to_string()));
+        self.held_err = Some(vault::reworded(&e, e.to_string()));
         e
     }
 
@@ -12399,7 +12399,7 @@ impl SegmentWriter {
     fn sync_attended(&mut self) -> Result<()> {
         if self.out.fault & RUN_ATTN_LOST != 0 {
             let e = self.out.held_err.as_ref().expect("a lost sync is kept");
-            return Err(std::io::Error::new(e.kind(), e.to_string()));
+            return Err(vault::reworded(e, e.to_string()));
         }
         let mut fail = self.out.fault & RUN_FAULT_SEAM == RUN_FAULT_SYNC;
         if fail {
@@ -15181,10 +15181,7 @@ impl Seg {
         // Of its kind: a segment refused as a newer writer's
         // (`ErrorKind::Unsupported`, its superblock's flags) is not one
         // refused as damaged.
-        std::io::Error::new(
-            e.kind(),
-            format!("segment {}: {e}", vault::shown(dir, name)),
-        )
+        vault::reworded(&e, format!("segment {}: {e}", vault::shown(dir, name)))
     }
 
     fn open_full(
@@ -22557,8 +22554,8 @@ fn put_back(
     })();
     match back {
         Ok(()) => e,
-        Err(b) => std::io::Error::new(
-            e.kind(),
+        Err(b) => vault::reworded(
+            &e,
             format!("{e}; and what the creation made was not all put back: {b}: {NOT_PUT_BACK}"),
         ),
     }
@@ -46520,8 +46517,8 @@ impl Db {
             .dir_guards
             .fetch_add(made, AtomicOrdering::Relaxed);
         if let Err(e) = r {
-            let kept = std::io::Error::new(
-                failed.kind(),
+            let kept = vault::reworded(
+                &failed,
                 format!("{failed}, and the names it was for could not be guarded: {e}"),
             );
             // A mark for the next open, made after the failure so that a
@@ -47547,8 +47544,8 @@ impl Db {
                     }
                     Err(s) => {
                         drop(db);
-                        std::io::Error::new(
-                            e.kind(),
+                        vault::reworded(
+                            &e,
                             format!(
                                 "{e}; and the creation's lock could not be kept to put back what \
                                  it made: {s}: {NOT_PUT_BACK}"
@@ -53869,9 +53866,7 @@ impl Db {
             // The drain's own error is the answer, whatever this says.
             if let Some(mut run) = owed {
                 // Its presync's failure, which its own open was told.
-                run.failed = presync
-                    .as_ref()
-                    .map(|e| std::io::Error::new(e.kind(), e.to_string()));
+                run.failed = presync.as_ref().map(|e| vault::reworded(e, e.to_string()));
                 let _ = self.note_loose_run(run);
             }
         }
@@ -65831,7 +65826,7 @@ impl Maint {
     fn dir_failed_beside(&mut self, e: &std::io::Error) {
         let in_flight = self.shared.in_seal.load(AtomicOrdering::Acquire) > 0;
         if in_flight && self.dir_unheard.is_none() {
-            self.dir_unheard = Some(std::io::Error::new(e.kind(), e.to_string()));
+            self.dir_unheard = Some(vault::reworded(e, e.to_string()));
         }
     }
 

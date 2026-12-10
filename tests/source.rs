@@ -95,8 +95,8 @@ const FORM: &[&str] = &[
 /// (`one_of`), whose callers do with it what they do for a plain store --
 /// and the I/O trace the tests read, and the mark a failed sync or
 /// barrier answers with (`SyncFailed`: `sync_failed`, `is_sync_failure`,
-/// `context`, which keeps it, and `unmarked`, which takes it off a failure
-/// of files the store does not keep), which says of a sync's answer what a
+/// `context` and `reworded`, which keep it, and `unmarked`, which takes it
+/// off a failure of files the store does not keep), which says of a sync's answer what a
 /// party that hears it keeps. Any other
 /// `vault::name` a form writes is counted under its own name. `vault::real`
 /// is not one: it is the log's name passed through to the directory under a
@@ -155,6 +155,7 @@ const DOOR: &[&str] = &[
     "sync_failed",
     "is_sync_failure",
     "context",
+    "reworded",
     "unmarked",
 ];
 
@@ -8485,14 +8486,126 @@ fn a_read_that_does_not_end_in_the_caches_check_fails() {
     );
 }
 
+/// The names `code` binds a caught error to: the argument of a closure
+/// handed to `map_err`, `map`, `or_else`, `unwrap_or_else` or
+/// `inspect_err`, an `Err(e)` pattern, and a binding typed an `Error`
+/// (`e: std::io::Error`, `e: &Error`). `rewordings` adds the name whose
+/// kind an `Error::new` takes (`e.kind()`), however it was bound.
+fn error_bindings(code: &[char]) -> BTreeSet<String> {
+    let word_at = |mut k: usize| {
+        let from = k;
+        while k < code.len() && is_word(code[k]) {
+            k += 1;
+        }
+        (code[from..k].iter().collect::<String>(), k)
+    };
+    let mut out = BTreeSet::new();
+    for i in 0..code.len() {
+        let handed = |m: &str| {
+            let end = back_ws(code, i);
+            end >= m.len() && starts(code, end - m.len(), m)
+        };
+        if code[i] == '|'
+            && [
+                "map_err(",
+                "map(",
+                "or_else(",
+                "unwrap_or_else(",
+                "inspect_err(",
+            ]
+            .into_iter()
+            .any(handed)
+        {
+            let mut k = skip_ws(code, i + 1);
+            if starts(code, k, "mut ") {
+                k = skip_ws(code, k + 4);
+            }
+            let (w, end) = word_at(k);
+            let after = skip_ws(code, end);
+            if !w.is_empty() && matches!(code.get(after), Some('|' | ':')) {
+                out.insert(w);
+            }
+        } else if starts(code, i, "Err(") && boundary_before(code, i) {
+            let mut k = skip_ws(code, i + 4);
+            for lead in ["ref ", "mut "] {
+                if starts(code, k, lead) {
+                    k = skip_ws(code, k + lead.len());
+                }
+            }
+            let (w, end) = word_at(k);
+            if !w.is_empty() && code.get(skip_ws(code, end)) == Some(&')') {
+                out.insert(w);
+            }
+        } else if code[i] == ':' && code.get(i + 1) != Some(&':') && i > 0 && code[i - 1] != ':' {
+            // `name: Type`, the type a path that ends in `Error`.
+            let end = back_ws(code, i);
+            let mut from = end;
+            while from > 0 && is_word(code[from - 1]) {
+                from -= 1;
+            }
+            let mut k = skip_ws(code, i + 1);
+            if code.get(k) == Some(&'&') {
+                k = skip_ws(code, k + 1);
+            }
+            let ty_from = k;
+            while k < code.len() && (is_word(code[k]) || code[k] == ':') {
+                k += 1;
+            }
+            let ty: String = code[ty_from..k].iter().collect();
+            if from < end && (ty == "Error" || ty.ends_with("::Error")) {
+                out.insert(code[from..end].iter().collect());
+            }
+        }
+    }
+    out
+}
+
+/// The arguments of the call whose `(` is just before `open`, split at
+/// its own commas, and the index past its `)`: brackets counted and
+/// string literals passed over.
+fn call_args(s: &[char], open: usize) -> (Vec<(usize, usize)>, usize) {
+    let (mut depth, mut from, mut k) = (0usize, open, open);
+    let mut args = Vec::new();
+    while k < s.len() {
+        match s[k] {
+            '"' => {
+                k += 1;
+                while k < s.len() && s[k] != '"' {
+                    k += usize::from(s[k] == '\\') + 1;
+                }
+            }
+            '(' | '[' | '{' => depth += 1,
+            ')' | ']' | '}' if depth == 0 => {
+                if skip_ws(s, from) < k {
+                    args.push((from, k));
+                }
+                return (args, k + 1);
+            }
+            ')' | ']' | '}' => depth -= 1,
+            ',' if depth == 0 => {
+                args.push((from, k));
+                from = k + 1;
+            }
+            _ => {}
+        }
+        k += 1;
+    }
+    (args, k)
+}
+
 /// A site of the library that words a new `io::Error` from a caught one's
-/// words: a `format!` whose literal shows the caught error (`{e}`) as the
-/// argument of the crate's `err`, of `Error::other` or of `Error::new`, in
-/// code outside the tests, by (file, line, literal). Such a site drops the
-/// mark a failed sync carries (`vault::SyncFailed`), and with it the
-/// store's keeping of the failure: every one goes through `vault::context`,
-/// which keeps the mark, or is named in `REWORDED_EXEMPT` with its reason.
-fn rewordings(src: &BTreeMap<String, String>) -> Vec<(String, usize, String)> {
+/// words, in code outside the tests, by (file, line, words, function): the
+/// crate's `err`, `Error::other` or `Error::new`, whatever its kind
+/// argument, whose message is a `format!` that shows a caught error --
+/// inline (`{e}`, `{e:?}`) or as an argument (`{}` with `e`, or with
+/// `e.to_string()`) -- or the caught error's `to_string()` itself, the
+/// caught error under any name the function binds one to
+/// (`error_bindings`). The words are the `format!`'s literal, or the
+/// message as written. Such a site drops the mark a failed sync carries
+/// (`vault::SyncFailed`), and with it the store's keeping of the failure:
+/// every one goes through `vault::context` or `vault::reworded`, which
+/// keep the mark, or is named in `REWORDED_EXEMPT` with its reason.
+fn rewordings(src: &BTreeMap<String, String>) -> Vec<(String, usize, String, String)> {
     let mut out = Vec::new();
     for (file, text) in src.iter().filter(|(f, _)| f.ends_with(".rs")) {
         let lines = regions(text);
@@ -8505,47 +8618,102 @@ fn rewordings(src: &BTreeMap<String, String>) -> Vec<(String, usize, String)> {
                 line_of.push(ln);
             }
         }
-        let mut i = 0;
-        while i < s.len() {
-            if !starts(&s, i, "format!(") || (i > 0 && is_word(s[i - 1])) {
-                i += 1;
-                continue;
-            }
-            let at = i;
-            let mut k = skip_ws(&s, i + "format!(".len());
-            i = k;
-            if s.get(k) != Some(&'"') {
-                continue;
-            }
-            k += 1;
-            let mut literal = String::new();
-            while k < s.len() && s[k] != '"' {
-                if s[k] == '\\' && k + 1 < s.len() {
-                    literal.push(s[k]);
-                    k += 1;
+        // The function a site is in, and what it binds a caught error to,
+        // read from the function's start to the site.
+        let mut fn_at = 0usize;
+        let mut fn_name = String::new();
+        for i in 0..s.len() {
+            if starts(&s, i, "fn ") && boundary_before(&s, i) {
+                let k = skip_ws(&s, i + 3);
+                let mut end = k;
+                while end < s.len() && is_word(s[end]) {
+                    end += 1;
                 }
-                literal.push(s[k]);
-                k += 1;
-            }
-            i = k;
-            if !(literal.contains("{e}") || literal.contains("{e:")) {
+                if end > k {
+                    fn_at = i;
+                    fn_name = s[k..end].iter().collect();
+                }
                 continue;
             }
-            // What the `format!` is an argument of: the code before it,
-            // without its whitespace.
-            let before: String = s[at.saturating_sub(120)..at]
-                .iter()
-                .filter(|c| !c.is_whitespace())
-                .collect();
-            let before = before.strip_suffix('&').unwrap_or(&before);
-            let new_kind = before.rfind("Error::new(").is_some_and(|p| {
-                let arg = &before[p + "Error::new(".len()..];
-                arg.ends_with(',') && !arg.contains('(') && !arg.contains(')')
-            });
-            let err_call = before.ends_with("err(")
-                && !before[..before.len() - "err(".len()].ends_with(|c: char| is_word(c));
-            if err_call || before.ends_with("Error::other(") || new_kind {
-                out.push((file.clone(), line_of[at] + 1, literal));
+            let ctor = ["Error::new(", "Error::other(", "err("]
+                .into_iter()
+                .find(|c| starts(&s, i, c));
+            let Some(ctor) = ctor else { continue };
+            if ctor == "err(" && i > 0 && (is_word(s[i - 1]) || s[i - 1] == '.') {
+                continue;
+            }
+            let (args, _) = call_args(&s, i + ctor.len());
+            if args.len() != if ctor == "Error::new(" { 2 } else { 1 } {
+                continue;
+            }
+            let (mut from, to) = *args.last().expect("counted");
+            from = skip_ws(&s, from);
+            if s.get(from) == Some(&'&') {
+                from = skip_ws(&s, from + 1);
+            }
+            let mut caught = error_bindings(&s[fn_at..i]);
+            if ctor == "Error::new(" {
+                let kind: String = s[args[0].0..args[0].1]
+                    .iter()
+                    .filter(|c| !c.is_whitespace())
+                    .collect();
+                if let Some(name) = kind.strip_suffix(".kind()") {
+                    caught.insert(name.to_string());
+                }
+            }
+            let words_of = |from: usize, to: usize| {
+                let mut words = Vec::new();
+                let mut k = from;
+                while k < to {
+                    if is_word(s[k]) {
+                        let w0 = k;
+                        while k < to && is_word(s[k]) {
+                            k += 1;
+                        }
+                        words.push(s[w0..k].iter().collect::<String>());
+                    } else {
+                        k += 1;
+                    }
+                }
+                words
+            };
+            if starts(&s, from, "format!(") {
+                let (fargs, _) = call_args(&s, from + "format!(".len());
+                let Some(&(lit_from, lit_to)) = fargs.first() else {
+                    continue;
+                };
+                let lit_from = skip_ws(&s, lit_from);
+                if s.get(lit_from) != Some(&'"') {
+                    continue;
+                }
+                let lit_to = back_ws(&s, lit_to);
+                let literal: String = s[lit_from + 1..lit_to.saturating_sub(1)].iter().collect();
+                // Shown inline: `{name}` or `{name:..}`.
+                let lc: Vec<char> = literal.chars().collect();
+                let mut shown: Vec<String> = Vec::new();
+                for (k, _) in lc.iter().enumerate().filter(|(_, c)| **c == '{') {
+                    let mut end = k + 1;
+                    while end < lc.len() && is_word(lc[end]) {
+                        end += 1;
+                    }
+                    if end > k + 1 && matches!(lc.get(end), Some('}' | ':')) {
+                        shown.push(lc[k + 1..end].iter().collect());
+                    }
+                }
+                // Or handed in: any argument that names it.
+                for &(a, b) in &fargs[1..] {
+                    shown.extend(words_of(a, b));
+                }
+                if shown.iter().any(|w| caught.contains(w)) {
+                    out.push((file.clone(), line_of[i] + 1, literal, fn_name.clone()));
+                }
+            } else {
+                let msg: String = s[from..back_ws(&s, to)].iter().collect();
+                if let Some(name) = msg.strip_suffix(".to_string()") {
+                    if caught.contains(name) {
+                        out.push((file.clone(), line_of[i] + 1, msg, fn_name.clone()));
+                    }
+                }
             }
         }
     }
@@ -8553,75 +8721,115 @@ fn rewordings(src: &BTreeMap<String, String>) -> Vec<(String, usize, String)> {
 }
 
 /// The sites that word a new error from a caught one and are not to keep
-/// its mark, by file and the start of the literal, each with its reason.
-const REWORDED_EXEMPT: &[(&str, &str, &str)] = &[
+/// its mark, by file, function and the start of the words, each with its
+/// reason.
+const REWORDED_EXEMPT: &[(&str, &str, &str, &str)] = &[
+    (
+        "src/db.rs",
+        "kept_copy",
+        "e.to_string()",
+        "a copy of the kept answer, which `kept_answer` words and never marks",
+    ),
+    (
+        "src/db.rs",
+        "merge_refusal_named",
+        "{e} (a merge {shape}, over {inputs} inputs)",
+        "a writer's refusal of a key section past its limit alone (`is_recs_refusal`), never a sync's",
+    ),
+    (
+        "src/db.rs",
+        "pending_whole",
+        "refused: the newest manifest slot names {name} pending, a segment",
+        "an open's refusal of a segment a newer release wrote (`ErrorKind::Unsupported`), never a sync's",
+    ),
     (
         "src/db/vault.rs",
+        "master",
+        "the caller's cipher could not be placed in memory kept out of a core file: {e}",
+        "the placement of the caller's key in locked memory, never a sync's",
+    ),
+    (
+        "src/db/vault.rs",
+        "step_failed",
+        "the caller's cipher {step}: {e}",
+        "the caller's cipher's own failure to seal or open, never a sync's",
+    ),
+    (
+        "src/db/vault.rs",
+        "context",
         "{what}: {e}",
         "`context` itself, which marks what it words where the caught error was marked",
     ),
     (
         "src/db/zfile.rs",
+        "write_pages",
         "z build: a page fails the reader's checks: {e}",
         "a page's check: the caught error is a ZError, never a sync's",
     ),
     (
         "src/db/zfile.rs",
+        "write_stride",
         "z build: the stride trailer: {e}",
         "the trailer's encoding: a ZError, never a sync's",
     ),
     (
         "src/db/zfile.rs",
+        "sample_of",
         "z sample: a page fails its own parse: {e}",
         "a page's parse: a ZError, never a sync's",
     ),
     (
         "src/db/zfile.rs",
+        "sample_of",
         "z sample: a page fails its own decode: {e}",
         "a group's decode: a ZError, never a sync's",
     ),
     (
         "src/db/zfile.rs",
+        "sample_of",
         "z sample: a group fails its own walk: {e}",
         "a group's walk: a ZError, never a sync's",
     ),
 ];
 
 /// Every error the library words from a caught one keeps the mark a
-/// failed sync carries: through `vault::context`, or named exempt with its
-/// reason. A site written straight with `err(&format!(".. {e}"))` would
+/// failed sync carries: through `vault::context` or `vault::reworded`, or
+/// named exempt with its reason. A site written straight with `err(&format!(".. {e}"))` would
 /// answer a failed sync once, as a plain error, where the store keeps it.
 #[test]
 fn every_error_the_library_rewords_keeps_the_sync_mark() {
     let src = sources(&root());
     let hits = rewordings(&src);
-    let exempt = |f: &str, lit: &str| {
+    let exempt = |f: &str, func: &str, lit: &str| {
         REWORDED_EXEMPT
             .iter()
-            .any(|(ef, el, _)| *ef == f && lit.starts_with(el))
+            .any(|(ef, efn, el, _)| *ef == f && *efn == func && lit.starts_with(el))
     };
     let bare: Vec<String> = hits
         .iter()
-        .filter(|(f, _, lit)| !exempt(f, lit))
-        .map(|(f, ln, lit)| format!("{f}:{ln}: \"{lit}\""))
+        .filter(|(f, _, lit, func)| !exempt(f, func, lit))
+        .map(|(f, ln, lit, func)| format!("{f}:{ln}: {func}: \"{lit}\""))
         .collect();
     assert!(
         bare.is_empty(),
-        "an error worded from a caught one outside vault::context, which drops a failed \
-         sync's mark:\n  {}",
+        "an error worded from a caught one outside vault::context and vault::reworded, which \
+         drops a failed sync's mark:\n  {}",
         bare.join("\n  ")
     );
-    for (ef, el, why) in REWORDED_EXEMPT {
+    for (ef, efn, el, why) in REWORDED_EXEMPT {
         assert!(
             hits.iter()
-                .any(|(f, _, lit)| f == ef && lit.starts_with(el)),
-            "an exemption names no site ({ef}, \"{el}\": {why})"
+                .any(|(f, _, lit, func)| f == ef && func == efn && lit.starts_with(el)),
+            "an exemption names no site ({ef}, {efn}, \"{el}\": {why})"
         );
     }
 }
 
 /// The check finds a site planted in each of the shapes it reads, on one
-/// line and across lines, and none in a test module or through `context`.
+/// line and across lines -- the caught error shown inline, under another
+/// name, by position and through `to_string`, under a kind that is the
+/// caught error's own, and the caught error's words alone -- and none in a
+/// test module, through `context` or `reworded`, or that shows no error.
 #[test]
 fn a_planted_rewording_is_found() {
     let planted = r#"
@@ -8641,6 +8849,28 @@ fn c(e: std::io::Error) -> std::io::Error {
 fn d(e: std::io::Error) -> std::io::Error {
     vault::context(e, "segment read")
 }
+fn h(e: std::io::Error) -> std::io::Error {
+    std::io::Error::new(e.kind(), format!("of its kind: {e}"))
+}
+fn i(r: std::io::Result<()>) -> std::io::Result<()> {
+    r.map_err(|failed| err(&format!("another name: {failed}")))
+}
+fn j(e: std::io::Error) -> std::io::Error {
+    std::io::Error::other(format!("by position: {}", e))
+}
+fn k(e: &std::io::Error) -> std::io::Error {
+    err(&format!("its words: {}", e.to_string()))
+}
+fn l(held: &Option<std::io::Error>) -> std::io::Error {
+    let kept = held.as_ref().expect("one");
+    std::io::Error::new(kept.kind(), kept.to_string())
+}
+fn m(e: std::io::Error) -> std::io::Error {
+    vault::reworded(&e, format!("of its kind: {e}"))
+}
+fn n(count: u64) -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::Other, format!("{} keys", count))
+}
 fn f(n: u64) -> std::io::Error {
     err(&format!("{n} keys: {e_count}"))
 }
@@ -8654,10 +8884,19 @@ mod tests {
     let src: BTreeMap<String, String> =
         [("src/planted.rs".to_string(), planted.to_string())].into();
     let hits = rewordings(&src);
-    let lits: Vec<&str> = hits.iter().map(|(_, _, l)| l.as_str()).collect();
+    let lits: Vec<&str> = hits.iter().map(|(_, _, l, _)| l.as_str()).collect();
     assert_eq!(
         lits,
-        vec!["segment read: {e}", "seal finish: {e:?}", "x: {e}"],
+        vec![
+            "segment read: {e}",
+            "seal finish: {e:?}",
+            "x: {e}",
+            "of its kind: {e}",
+            "another name: {failed}",
+            "by position: {}",
+            "its words: {}",
+            "kept.to_string()"
+        ],
         "{hits:?}"
     );
 }

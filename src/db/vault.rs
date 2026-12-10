@@ -6410,8 +6410,8 @@ pub(crate) fn unmarked(e: Error) -> Error {
 /// `e` reworded as `what: e`, of `e`'s kind where it is a failed sync,
 /// and marked so still (`SyncFailed`); any other error as the plain error
 /// every caller made of it with the crate's `err` before
-/// (`ErrorKind::InvalidData`). The one way the library words an error
-/// from a caught one (`tests/source.rs`).
+/// (`ErrorKind::InvalidData`). With `reworded`, the ways the library words
+/// an error from a caught one (`tests/source.rs`).
 #[cold]
 #[inline(never)]
 pub(crate) fn context(e: Error, what: &str) -> Error {
@@ -6419,6 +6419,19 @@ pub(crate) fn context(e: Error, what: &str) -> Error {
         Error::new(e.kind(), SyncFailed(Error::other(format!("{what}: {e}"))))
     } else {
         Error::new(std::io::ErrorKind::InvalidData, format!("{what}: {e}"))
+    }
+}
+
+/// `e` in `words`, which show it otherwise than `context` does: of `e`'s
+/// kind, and marked a failed sync where `e` is (`SyncFailed`). With `e`'s
+/// own words, a copy of it, which `io::Error` does not make.
+#[cold]
+#[inline(never)]
+pub(crate) fn reworded(e: &Error, words: String) -> Error {
+    if is_sync_failure(e) {
+        Error::new(e.kind(), SyncFailed(Error::other(words)))
+    } else {
+        Error::new(e.kind(), words)
     }
 }
 
