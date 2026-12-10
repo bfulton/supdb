@@ -2077,3 +2077,17 @@ Cipher memory file left after Db::crash: if the published state holds it, retire
 - DELIVERY: kept says none of my `next` messages since 3:06 reached it (rulings on zpages_settle, K2's Dirty
   handle, K5's timing, the 5:42 and 6:03 reds); the `now` one at 6:13 did. All rulings repeated in one `now`
   message. FROM HERE: rulings to a helper go `now`, and each is confirmed by the helper's next message.
+
+## 7:25 AM ET Dec 10 — the owner's word: pieces run SIDE BY SIDE; tenx and bench started beside kept
+- The owner asked whether the work can be made parallel; I recommended it and asked; the owner said yes. This
+  replaces "one piece in flight at a time" (my 5:27 PM reading of "one at a time").
+- "supdb: review: ten times its bound": session_01YFNodwzty3cNB35YfocxrJ, from `claude/review-tenx-a54478a`
+  (ff9dbcf7), brief review-handoff/brief-tenx-2.md (0729bd09).
+- "supdb: review: benchmark claims": session_01YFNodykcHc87Eha6s88XVw, from `claude/review-bench-a54478a`
+  (0b902b38), #89 open, brief review-handoff/brief-bench-2.md (0729bd09).
+- THE RULE for running side by side: fixing and measuring overlap; merges stay serial, kept first. Each piece's
+  final round (whole gate, cost, fuzz, mutants, hosted run) runs once, on the head that holds the base as it
+  stands when the piece is ready; I say when the base moves. Threads (#91) still waits for #89.
+- Bench's brief drops the old step (a) (stream_hash is the base's ROADMAP entry; count against 80ca119 only), keeps
+  the recover first_read_us question as a regression until counted, and carries the quick gate's three.
+- MINE while they work: the read of each branch (the merge procedure's step 1, done early), findings by message.
