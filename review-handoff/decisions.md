@@ -2398,3 +2398,10 @@ Cipher memory file left after Db::crash: if the published state holds it, retire
   in lint at 11:01.
 - PLAN for bench's final round, when it says ready: it merges kept's pushed head (838a50d6, src/ frozen unless a
   check reds) and runs its final round on that, so that kept's landing is a merge it already holds.
+
+## 11:09 AM ET Dec 10 — MY whole gate on kept's 838a50d6: GREEN; cost against 80ca119 started
+- `SUPDB_PR_BASE=283d193e sh scripts/check.sh` in /home/user/wt-merge at 838a50d6 (which holds the base), own
+  TMPDIR, CARGO_TARGET_DIR unset, 9:49-11:09 AM: "all checks passed: build test stride onefile lint wasm bench
+  lists", GATE EXIT 0; 149 ok results, 0 FAILED, 0 panics; ratchet green against 283d193e; the 44 commits after
+  the base signed. Log /home/user/logs/gate-kept-838a.log. The one-file group, red on 1d71167c, is green.
+- Started: `COST_BASE=80ca119 sh scripts/check.sh cost` alone (log cost-kept-838a.log). Then the fuzz x4.
