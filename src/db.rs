@@ -8500,6 +8500,12 @@ impl BlockedBloom {
         (n * BLOOM_BITS_PER_KEY as usize).div_ceil(512).max(1)
     }
 
+    /// Out of its caller's line: the aligned blocks are zeroed here, with
+    /// the vector registers, and inlined into a walk that calls once a key
+    /// (`Seg::bloom_and_tombs`) the compiler cleared those registers before
+    /// every call of the walk, an instruction a key for a store made once a
+    /// filter.
+    #[inline(never)]
     fn with_capacity(n: usize) -> BlockedBloom {
         BlockedBloom::of_blocks(vec![BloomBlock([0u64; 8]); BlockedBloom::blocks_for(n)])
     }

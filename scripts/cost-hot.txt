@@ -569,3 +569,18 @@ scan_at_probe::scans
 # (`Db::open_direct_table`): `append_pinned` -358 over the run and this
 # +306 in the same count against 4036f56d, run once a run's table opens.
 ~commit_durable,commit_buffered: supdb::db::Db::open_direct_table 0.004
+# A filter's blocks lie on lines of their own (`BloomBlock`, aligned to
+# 64), so their allocation and clear are the engine's, a `posix_memalign`
+# and a `memset`, where libc's `calloc` made both. Inlined into the walk
+# that fills a filter from a segment's keys, the clear's vector registers
+# had the compiler clear them before the walk's call a key
+# (`Seg::bloom_and_tombs` +1.0 an op head against 283d193e), so the
+# construction is a function of its own, run once a filter: this +0.074
+# an op in the count that put `bloom_and_tombs` back at the base's.
+~merge: supdb::db::BlockedBloom::with_capacity 0.08
+# Read by the listings of both probes, its source the same: 2,192 at
+# 80ca119, 2,240 at 283d193e and 2,304 here over the run. The last 64 are
+# two register moves a landed segment in the loop that pairs the names
+# with their filters, where the filter's clone, now an aligned
+# allocation, is inlined; the 48 before them are the base's.
+~land: supdb::db::Maint::land_readable 0.002
