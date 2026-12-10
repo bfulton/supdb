@@ -2160,3 +2160,12 @@ Cipher memory file left after Db::crash: if the published state holds it, retire
   The branch's own; its count against 80ca119 had never completed before today.
 - RULED (`now`, 8:02): the onefile fix first; then one count of the red probes, head against 283d193e, read by
   instruction; no bound, no raise; each line taken back to the base's count or brought to me named.
+
+## 8:12 AM ET Dec 10 — kept's cost reds named by reading; the revert of the read-path rewordings ACCEPTED
+- Kept 8:05: scan_blocks, raw_scan, part_read_z are 8afe5f0's (the earlier helper's): 21 `map_err` sites on the
+  read and scan paths moved to `vault::context`; a read issues no sync, so none can carry the mark; what moved is
+  the Ok path's layout. `merge_due_of` is new in 4f4ffdc/c39b73d (a Vec of unaligned pieces where the base took
+  the first); `Db::settle` +72 is 8f4e97a's read of the helper's word.
+- ACCEPTED (`now`, 8:13), once its count confirms: the 21 sites back to the base's text byte for byte, each
+  exempt by name with the one reason; the proof is the base's rows read again. merge_due_of and settle: figures
+  to me before a line. The onefile fix: 3 of 10 runs green so far, 0 "missing".
