@@ -1329,6 +1329,21 @@ under a bound every rep costs what the first does (`run::first_rep`).
 In core the arms share the process as they always have, so the quick
 and full rows' conditions are unchanged.
 
+Where the store is many times its bound, the full rewrite's burst runs
+at the merges' pace, and the design is willing to lose that. A seal
+leaves a piece in every partition, and a piece standing is a file the
+kernel holds and a segment the heap holds, which no table's share of the
+bound makes room for: a writer that outruns its merges takes the bound in
+pieces. So once the pieces standing cost more than one table's share,
+the writer waits for a merge's landing, or for the plan a landing is
+owed, before it hands another seal (`Db::pieces_over`), parked holding
+no state. The price is the burst's wall time. At thirty million keys
+under 332 MiB, a store of ten times its bound, the full rewrite's burst
+takes 238 s, 21 of them the writer's CPU, with 49 waits of 39 s between
+them and at most 3,798 pieces standing (`SUPDB_MERGE_TRACE=1 SUPDB_LAG_MARK=1 SUPDB_LAG_COUNTERS=1 sh bench/scripts/ooc.sh 348127232 --arms supdb --top 30000000 --bottom 30000000 --reps 1 --ops-div 100 --passes load,lag`,
+at `72f68429`). What it buys is the pass: at `80ca119` the same command
+is killed by the bound in the shuffled load.
+
 The bound is the pass's and nothing else's: the engine and the workload
 driving it get `--bound` bytes, the run's floors, ledger and samples
 come out of no pass's bound, and no pass starts with what one before it
