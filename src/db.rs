@@ -52559,6 +52559,13 @@ impl Db {
         if let Some(e) = self.pending_err.take() {
             return Err(self.refuse_commit(e));
         }
+        // The segment work's answer, as a commit looks for it
+        // (`Db::commit`): a seal commits what is staged, and behind a
+        // failure nobody has heard it logged the batch and marked it
+        // before its wait for the landing answered the failure.
+        if let Some(e) = self.shared.take_maint_err() {
+            return Err(self.refuse_for_maint(e));
+        }
         // Sharing on demand: a seal makes the next table, so it is where
         // leaving the shared form costs nothing, and with no handle that
         // writes the next table is the one writer's.

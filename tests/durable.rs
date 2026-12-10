@@ -3484,6 +3484,127 @@ fn a_writers_block_scan_behind_a_runs_refused_commit_reads_none_of_its_batch() {
     a_cut_run_scanned_first("refused-cache", base(), RunCut::Refused, true);
 }
 
+/// A `seal` behind a seal queue that stopped, with no commit since: the
+/// writer has not looked at the segment work's answer, which a commit's
+/// look takes and `seal` does not make. It answers the kept failure as a
+/// commit does, before it takes anything: the batch staged for it goes to
+/// no log and no table, is read by nothing after, and is not there at the
+/// reopen. `run` stages it on an open ordered run, whose seal is the
+/// run's commit and close; without it, on the log's table.
+fn a_seal_behind_a_stop_nobody_heard(tag: &str, opts: Options, run: bool) {
+    let d = dir(&format!("dur-seal-unheard-{tag}"));
+    let cause = "a test failed this landing";
+    let opts = Options {
+        seal_bytes: 64 << 20,
+        l0_trigger: 1000,
+        sync: SyncPolicy::Always,
+        ..opts
+    };
+    let inline = !opts.publish_in_background;
+    let mut db = Db::create(&d, opts.clone()).unwrap();
+    db.put(b"a0", b"h");
+    db.commit().unwrap();
+    if inline {
+        // The writer drives the landing itself: the seal, or the flush
+        // after it, meets the failure and answers it, and the stop stands
+        // behind that answer, which is the first.
+        db.fail_next_landing();
+        let e = db
+            .seal()
+            .and_then(|()| db.flush())
+            .expect_err("the seal's landing fails");
+        assert!(
+            e.to_string().contains(cause),
+            "{tag}: the first answer: {e}"
+        );
+        assert!(db.seals_wedged(), "{tag}: premise, the queue stopped");
+    } else {
+        db.hold_seal_landing(true);
+        db.seal().unwrap();
+    }
+    if run {
+        db.append(b"k1", b"v1");
+        if inline {
+            ss_wedged(db.commit(), cause, &format!("{tag}: the run's commit"));
+        } else {
+            db.commit().unwrap();
+            assert!(db.run_synced_bytes().is_some(), "{tag}: premise, a run");
+        }
+    }
+    if !inline {
+        db.fail_next_landing();
+        db.hold_seal_landing(false);
+        wait_for("the failed landing", || db.seals_wedged());
+    }
+    // No commit since the stop. The batch, above every key where a run
+    // is open and so the run's.
+    if run {
+        db.append(b"k9", b"staged");
+    } else {
+        db.put(b"k9", b"staged");
+    }
+    let logs = |d: &Path| -> u64 {
+        std::fs::read_dir(d)
+            .unwrap()
+            .map(|e| e.unwrap())
+            .filter(|e| {
+                let n = e.file_name().to_string_lossy().into_owned();
+                n.starts_with("wal-") || n.starts_with("direct-")
+            })
+            .map(|e| e.metadata().unwrap().len())
+            .sum()
+    };
+    let before = logs(&d);
+    ss_wedged(db.seal(), cause, &format!("{tag}: the seal"));
+    assert_eq!(
+        logs(&d),
+        before,
+        "{tag}: the refused seal's batch was written to the log or the run"
+    );
+    assert!(
+        read_vec(&db, b"k9").is_empty(),
+        "{tag}: the batch a refused seal carried is read by the writer"
+    );
+    ss_wedged(db.commit(), cause, &format!("{tag}: a commit after"));
+    ss_wedged(db.seal(), cause, &format!("{tag}: a seal after"));
+    ss_wedged(db.flush(), cause, &format!("{tag}: a flush after"));
+    drop(db);
+    let db = Db::open(&d, opts).unwrap_or_else(|e| panic!("{tag}: reopens: {e}"));
+    reads(&db, "a0", "h", &format!("{tag}: reopened"));
+    if run && !inline {
+        reads(&db, "k1", "v1", &format!("{tag}: reopened"));
+    }
+    assert!(
+        read_vec(&db, b"k9").is_empty(),
+        "{tag}: reopened, the batch a refused seal carried"
+    );
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn a_seal_behind_a_stopped_queue_nobody_heard_answers_it_and_logs_nothing() {
+    a_seal_behind_a_stop_nobody_heard("log", base(), false);
+}
+
+#[test]
+fn a_runs_seal_behind_a_stopped_queue_nobody_heard_answers_it_and_writes_nothing() {
+    a_seal_behind_a_stop_nobody_heard("run", base(), true);
+}
+
+/// The same with the segment work on the writer's thread
+/// (`Options::publish_in_background` off), where the writer meets the
+/// failure itself and every call after its answer answers it.
+#[test]
+fn a_seal_behind_a_stopped_queue_answers_it_with_the_segment_work_inline() {
+    let inline = || Options {
+        publish_in_background: false,
+        ..base()
+    };
+    a_seal_behind_a_stop_nobody_heard("log-inline", inline(), false);
+    a_seal_behind_a_stop_nobody_heard("run-inline", inline(), true);
+}
+
 /// A run whose fdatasync failed is not closed into a segment a manifest
 /// names: a write below the greatest leaves the run, and its close would
 /// finish the file and fsync it -- a retry of the failed sync, which Linux
