@@ -2312,3 +2312,23 @@ Cipher memory file left after Db::crash: if the published state holds it, retire
 - Mine, started 9:49 in /home/user/wt-merge (fast-forwarded to 838a50d6, which holds the base):
   `SUPDB_PR_BASE=283d193e sh scripts/check.sh`, own TMPDIR, CARGO_TARGET_DIR unset; log
   /home/user/logs/gate-kept-838a.log. Then cost against 80ca119 alone, then the fuzz x4.
+
+## 10:10 AM ET Dec 10 — tenx: the tops WALK to the floor in the full rewrite; a design question, ruled in part
+- Tenx 10:00, pushed 1ee5fcb1: (ii)'s first step, the ordered index's composer in a mapping (red first; the arenas
+  that stood free at 14-19 MB stand at 3-6). `room_read_us` clean: 199 us mean, 1.16 ms the longest.
+- The 30M run on it: through the ten-percent burst and lag point 10, 384 s into the full rewrite, KILLED. Over the
+  rewrite the kernel's charge climbs 18 -> 85 MB (inodes 35.8k -> 76.2k, dentries 62k -> 102k), the heap in use
+  99 -> 155, the engine's blocks fall 88 -> 6 MB: the room reads the others up and lowers the tops, the tables
+  seal smaller, every seal cuts a piece a partition (82), the pieces stand as files until a merge retires them
+  (88 at lag point 1, 727 at lag point 10, faster than merges in the rewrite). The controller's red, live.
+- Tenx's (iii): the frozen list's allowance is the live table's top (the freeze waits on the front's landing);
+  (iv): a floor under the top, measured as the smallest top while landings kept pace, the writer waiting below it.
+- RULED (`now`, 10:10): (iii) go. (iv) not yet and not in that shape (a second controller with a regime to
+  detect). My lean, to be held against the count: the walk is fed by pieces standing unmerged, so the bound is
+  on them (the writer waits on pieces standing, in reach only, sized by what a piece standing costs as measured,
+  about 3 KB), the top stays arithmetic over `SEAL_CAP_FLOOR`; a top below the floor is a bound that does not fit
+  its standing owners, and is said. After (iii)'s run: pieces standing beside the merges' pace, bytes a piece,
+  the waits, where the tops settled, and its recommendation. Also for the report: what 80ca119 does with this
+  pass, and the pass's rate where it finishes (a wait is a price paid, for bench/DESIGN.md).
+- MY DECISION, engine behaviour under a bound: under a bound in reach the store conserves memory by making the
+  writer wait, not by sealing ever smaller. Said to the owner in the next status.
