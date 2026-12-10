@@ -1943,3 +1943,13 @@ Cipher memory file left after Db::crash: if the published state holds it, retire
   request goes into `claude/happy-meitner-3vvc5d` (283d193e). Brief: review-handoff/brief-kept-2.md (K1-K8, the
   SEAL_STEPS rows, the durable test's hold, lists against the request's base, milestones by message).
 - The one piece in flight. After it: ten times its bound, benchmark claims (#89), then threads (#91).
+
+## 2:56 AM ET Dec 10 — cipher archived; kept has the base merged (f445f15e)
+- Cipher's final report received (2:45 AM, as logged above; its counts that the fuzz's mechanisms fired: chunks
+  decrypted 9,733-942,966 in every test under a cipher, each step of the segment work failed 262-320 times, power
+  cuts 314-408 with 151-201 torn). It read #85 merged and its branch gone, and archived itself (list_sessions:
+  ARCHIVED).
+- Kept 2:55 AM: f445f15e merges 283d193e, signed. One conflict (`Db::create`: the base's closure taken, kept's
+  dropped `maint_gone` initialiser out). SEAL_STEPS: four rows at first_commit Either, the five after It; the gate's
+  rollback range 0..24 green in the clear and under ZFUZZ_CIPHER=1 (32/36/36/42 steps failed by kind, 0 unreached).
+  The durable test's hold kept; its assertions already read the kept contract. Next: K1, red first.
