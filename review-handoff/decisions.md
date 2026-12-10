@@ -1988,3 +1988,18 @@ Cipher memory file left after Db::crash: if the published state holds it, retire
   failure is, which moved two runlog tests to the kept contract.
 - Asked for the report: the test that still takes "a run makes its own barrier" another way; `vault::reworded`'s
   callers outside the door and its cost; the site counts. Next: K5.
+
+## 4:03 AM ET Dec 10 — kept: K5-K8 settled (head fef7464x); its whole gate running since 3:58 AM
+- K5 (7721e485), red first: Away mode, the queue stopped by a failed landing, no commit since, a batch staged,
+  `seal()`: it answered the kept failure but only after logging the batch and marking it committed (log 86 -> 153
+  bytes, the writer read the key back). Now `seal_live` takes the segment work's answer as `Db::commit` does before
+  it takes anything. Inline maint green as it stood. RULED: no timing sittings for one load a seal; the cost
+  group's seal and land probes against 80ca119 are its price, `seal_live`'s row in the report.
+- K6 (1144e67x): the two comments made true; a slot written before the failure and left unsynced is still synced
+  once and its logs retired, sound by its reading, worded in docs/engine.md; that no test builds the state is in
+  ROADMAP.md.
+- K7 (fef7464x): a run whose failure first fired in the drop no longer counts toward its kind; nine arms, every
+  kind still failed and answered. ROADMAP.md: the syncs an open issues. K8: ROADMAP.md, with `zpages_settle`.
+- So of K1-K8: K1, K2, K4, K5 were engine defects confirmed red and fixed; K3 and K7 were the piece's checks;
+  K6 a comment; K8 and three siblings (a Dirty handle's scan, the open's syncs, the unsynced slot's test) ROADMAP.
+- Running at kept: `SUPDB_PR_BASE=283d193e sh scripts/check.sh`; then cost, cross-arm, fuzz x4, mutants, hosted.
