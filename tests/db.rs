@@ -19711,6 +19711,125 @@ fn the_writer_waits_through_the_plan_a_landing_is_owed() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// A writer parked for the merges holds no state: its pin is given up
+/// for the park (`Reader::unpinned`), so a state a landing retires while
+/// it waits is freed while it still waits. Pinned through the park it
+/// kept every state the landings it waited for retired, and the merged
+/// pieces only those states held. The writer waits on a merge held in
+/// flight; the merge lands with its plan held, the plan starts the next
+/// merge, held in flight in its turn, and the state the landing retired
+/// is gone with the writer parked throughout.
+#[test]
+fn a_state_retired_while_the_writer_is_parked_is_freed_while_it_is_parked() {
+    let mb = |x: u64| x << 20;
+    let d = dir("room-parked-unpinned");
+    let inject = std::sync::Arc::new(supdb::ZInject::new());
+    inject.set_room(mb(32), mb(18), mb(6));
+    inject.set_room_piece(mb(4));
+    let mut db = Db::create(
+        &d,
+        Options {
+            publish_in_background: true,
+            seal_bytes: 1 << 30,
+            seal_max_pct: 0,
+            partition_bytes: Some(256 << 10),
+            merge_parallel: 1,
+            merge_parallel_quiet: 1,
+            merge_bytes_cap: 1,
+            zpages_inject: Some(inject),
+            ..common::options()
+        },
+    )
+    .unwrap();
+    let watch = Watchdog::arm("a writer parked for the merges never returned");
+    let v = vec![b'v'; 400];
+    let k = std::cell::Cell::new(0u32);
+    let piece = |db: &mut Db| {
+        for _ in 0..1000 {
+            let key = k.get().wrapping_mul(2_654_435_761);
+            db.append(format!("key-{key:010}").as_bytes(), &v);
+            k.set(k.get() + 1);
+        }
+        db.commit().unwrap();
+        db.seal()
+    };
+    let until = |what: &str, f: &dyn Fn() -> bool| {
+        let t = std::time::Instant::now();
+        while !f() {
+            assert!(t.elapsed() < WAKE_DEADLINE, "never: {what}");
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    };
+    // Partitions, then three seals' pieces under the trigger and a fourth
+    // that makes every range due: the first range's merge held in flight.
+    for _ in 0..5 {
+        piece(&mut db).unwrap();
+        db.settle().unwrap();
+    }
+    for _ in 0..3 {
+        piece(&mut db).unwrap();
+        db.settle().unwrap();
+    }
+    db.hold_merge_landing(true);
+    piece(&mut db).unwrap();
+    until("the first range's merge", &|| db.merges_in_flight() == 1);
+    until("the fourth seal's landing", &|| !db.in_flight().0);
+
+    let parks = db.wake_counts().room.0;
+    let h = db.reader().unwrap();
+    let returned = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let back = returned.clone();
+    let beside = std::thread::spawn(move || {
+        let wait = |what: &str, f: &dyn Fn() -> bool| {
+            let t = std::time::Instant::now();
+            while !f() && t.elapsed() < WAKE_DEADLINE {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            assert!(f(), "never: {what}");
+        };
+        wait("the writer's park", &|| h.wake_counts().room.0 > parks);
+        // A scan, so the merge's landing plans the next (`merge_chains`).
+        let mut n = 0;
+        h.scan(b"", 10, kv(&mut |_, _| n += 1)).unwrap();
+        // The baseline, read before the landing is caused.
+        let before = h.plan_waits_and_retired_from_handle().1;
+        h.hold_merges_from_handle(false, true);
+        wait("the plan after the merge's landing", &|| {
+            h.plan_waits_and_retired_from_handle().0
+        });
+        let landed = h.plan_waits_and_retired_from_handle().1;
+        // The plan let go with the merge it starts held: the writer waits
+        // on, and the segment work leaves the turn that retired the state.
+        h.hold_merges_from_handle(true, false);
+        let t = std::time::Instant::now();
+        let mut after = h.plan_waits_and_retired_from_handle().1;
+        while after > before && t.elapsed() < std::time::Duration::from_secs(3) {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+            after = h.plan_waits_and_retired_from_handle().1;
+        }
+        let parked = !back.load(std::sync::atomic::Ordering::SeqCst);
+        h.hold_merges_from_handle(false, false);
+        (before, landed, after, parked)
+    });
+    piece(&mut db).unwrap();
+    returned.store(true, std::sync::atomic::Ordering::SeqCst);
+    let (before, landed, after, parked) = beside.join().unwrap();
+    drop(watch);
+    assert!(
+        landed > before,
+        "the premise: the landing retired a state ({before} before, {landed} at the plan)"
+    );
+    assert!(parked, "the premise: the writer waited throughout");
+    assert!(
+        after <= before,
+        "{after} retired states stood with the writer parked, {before} before the landing"
+    );
+    db.flush().unwrap();
+    db.settle().unwrap();
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// The writer's wait on the merges for the pieces ends at the segment
 /// work's error as its wait for room in the frozen list does, the error's
 /// post waking it (`Shared::put_maint_err`): a merge that fails posts so,

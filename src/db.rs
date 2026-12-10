@@ -38971,6 +38971,39 @@ impl Reader {
         }
     }
 
+    /// The writer's wait for the segment work inside an operation
+    /// (`Db::land_seal`), made holding no state: its pin given up before
+    /// `wait` and taken again after it, with the state it reads from then
+    /// on the one current then, and under a cipher nothing lent held
+    /// across it (`unlent`). A writer parked on its pin kept every state
+    /// the landings retired meanwhile, and the segments only those states
+    /// held, for as long as it waited for those same landings: under
+    /// 332 MiB at thirty million keys, 35 states and 1,504 merged pieces
+    /// in 25 s, 137 MB of the allocator's bytes, and the bound's kill.
+    /// The caller holds nothing of the state across it but what it keeps
+    /// alive itself, and reads the state again after.
+    fn unpinned<R>(&self, wait: impl FnOnce() -> R) -> R {
+        let Some(slot) = self.pin_slot else {
+            return self.unlent(wait);
+        };
+        if self.depth.get() == 0 {
+            return self.unlent(wait);
+        }
+        self.unlent(|| {
+            self.shared.readers.unpin(slot);
+            // What waited for this pin alone, freed now: nothing sweeps
+            // for a writer that is parked.
+            if self.shared.retired.len() > 0 {
+                self.sweep_retired_states();
+            }
+            let r = wait();
+            self.shared.readers.pin(slot);
+            let p = self.shared.state.load(AtomicOrdering::Acquire);
+            self.held.store(p, AtomicOrdering::Relaxed);
+            r
+        })
+    }
+
     /// A point inside an operation of this handle where it holds nothing
     /// it was lent of the store's files, as `Slot::page` is to say it,
     /// and whether the store's cache is well past its budget
@@ -46852,6 +46885,32 @@ impl Reader {
     #[doc(hidden)]
     pub fn set_wait_floor(&self, floor: std::time::Duration) {
         self.shared.set_wait_floor(floor);
+    }
+
+    /// A test's: `Db::hold_merge_landing` and `Db::hold_merge_plan` set
+    /// together from a handle, for a test whose writer is parked.
+    #[doc(hidden)]
+    pub fn hold_merges_from_handle(&self, landing: bool, plan: bool) {
+        // What is set before what is let go, so that neither hold is
+        // passed between the two.
+        if plan {
+            Db::set_hold(&self.shared.plan_hold, PLAN_HOLD, true);
+        }
+        Db::set_hold(&self.shared.merge_hold, MERGE_HOLD_LANDING, landing);
+        if !plan {
+            Db::set_hold(&self.shared.plan_hold, PLAN_HOLD, false);
+        }
+    }
+
+    /// A test's: `Db::merge_plan_waits` and `Db::retired_states` from a
+    /// handle, read without entering, so that the read is not an
+    /// operation whose end sweeps.
+    #[doc(hidden)]
+    pub fn plan_waits_and_retired_from_handle(&self) -> (bool, usize) {
+        (
+            self.shared.plan_hold.load(AtomicOrdering::Acquire) & PLAN_HOLD_WAITING != 0,
+            self.shared.retired.len(),
+        )
     }
 
     /// A test's: `Db::hold_merge_landing(false)` from a handle.
@@ -56657,6 +56716,9 @@ impl Db {
         // once armed was a third of the merge probe's waits.
         let shared = self.shared.clone();
         let waiting = shared.room_wakers.enter();
+        // The live table, kept across the parks below whatever a landing
+        // retires of the state that named it.
+        let live = self.r.mem().clone();
         loop {
             waiting.arm();
             // A frozen table is a seal in flight, whose landing retires it,
@@ -56680,9 +56742,13 @@ impl Db {
             waited = true;
             waiting.count_park();
             let floor = waiting.floor();
-            self.r.unlent(|| std::thread::park_timeout(floor));
+            // Parked holding no state (`Reader::unpinned`): the landings
+            // waited for retire states, and a pin held here kept each.
+            // The live table is kept by `live`, the writer's own.
+            self.r.unpinned(|| std::thread::park_timeout(floor));
         }
         drop(waiting);
+        drop(live);
         if let Some(e) = self.shared.take_maint_err() {
             return Err(e);
         }
