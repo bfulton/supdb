@@ -2370,3 +2370,14 @@ Cipher memory file left after Db::crash: if the published state holds it, retire
   CPU; opened with no thread spawned at the open's end), then the layout read and one stamped sitting; named ->
   fixed and paired; unnamed -> an open target in ROADMAP.md and I carry the cell to the owner at the final
   timing as a known red. The hash fix kept if the count shows a gain and nothing else moved.
+
+## 10:51 AM ET Dec 10 — kept's round on 838a50d6: cost land, cross-arm, the fuzz x4 green; tenx: 80ca119 dies in the load
+- Kept 10:49, head 838a50d6, src/ untouched since: `sh scripts/cost.sh 80ca119 land` green (settle under 0.001,
+  patch_block +0.125 under 0.126); cross-arm green (711 passed); the fuzz 24..224 under CIPHER and ONEFILE, each
+  with and without the rollback set: four runs, exit 0. Mutants running (ten, one at a time). Then its whole
+  gate and cost on the final head, the hosted run, the request.
+- My gate on 838a50d6: build, test, stride green; in onefile at 10:51 (121 ok results so far).
+- Tenx 10:51: 80ca119 on the same pass (30M under 332 MiB) is KILLED in the shuffled load, 52 s in, before any
+  lag point. The wait on the pieces is pushed (pieces x PIECE_STANDING_BYTES against the top last read, the
+  second condition of `frozen_room`; red first through the seam; the mutant with the condition out red: "no
+  wait in 200000 keys, 76 pieces"); tests/db.rs 77 by filter. The 30M run to its end is running.
