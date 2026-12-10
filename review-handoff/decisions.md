@@ -2381,3 +2381,20 @@ Cipher memory file left after Db::crash: if the published state holds it, retire
   lag point. The wait on the pieces is pushed (pieces x PIECE_STANDING_BYTES against the top last read, the
   second condition of `frozen_room`; red first through the seam; the mutant with the condition out red: "no
   wait in 200000 keys, 76 pieces"); tests/db.rs 77 by filter. The 30M run to its end is running.
+
+## 11:01 AM ET Dec 10 — bench: the first read's loss NOT NAMED after the bounded hunt; on ROADMAP, a known red to carry
+- Bench 10:58, medians of alternated rounds, base / head in us: pinned to one CPU 5.93 / 6.36 (0.932; plain
+  0.913): not across CPUs. No thread spawned at the open's end (`supdb-inlinemaint` both sides) 5.28 / 6.13
+  (0.862): not that thread's start. The opens the same by strace's last 26 calls and by callgrind (6.76M against
+  6.72M). Layout: `MemTable` repr(C), the index pointer can share a line with `len`, which a read loads anyway.
+  Stamped: the first read 5.83 / 6.25; another key 3.73 / 3.71; the first again 0.143 / 0.140; a third 1.77 /
+  1.79; shuffled level; LMDB level. Eleven code pages each. The loss is the first read's alone, 0.4-0.6 us.
+- Per my ruling (ii): ROADMAP.md, high priority, "The first read after an ordered recovery, 0.85x of 80ca119",
+  with figures, commands and the done-when. FOR THE FINAL STEP AND THE OWNER: a known red against 80ca119, about
+  0.6 us on `recover first_read_us` at 10,000 keys, ordered alone.
+- The hash fix kept: `sh scripts/cost.sh 80ca119 read read_s scan work` green, read_s -61.00 an op (was -31.00),
+  work -12.50, nothing gained.
+- My gate on 838a50d6: build, test, stride, ONEFILE green (139 ok results; the group that was red on 1d71167c);
+  in lint at 11:01.
+- PLAN for bench's final round, when it says ready: it merges kept's pushed head (838a50d6, src/ frozen unless a
+  check reds) and runs its final round on that, so that kept's landing is a merge it already holds.
