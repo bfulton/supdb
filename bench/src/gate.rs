@@ -399,6 +399,20 @@ impl Report {
         })
     }
 
+    /// `bench gate`'s answer for the row: 1 where it failed (worse, a
+    /// kill and the like), 3 where the engine was not judged or a control
+    /// withheld an engine cell's verdict, which is no pass, and 0 where
+    /// every engine cell that was worse had a verdict and none was.
+    pub fn exit_code(&self) -> i32 {
+        if self.failed() {
+            1
+        } else if self.not_judged() || self.withheld() {
+            3
+        } else {
+            0
+        }
+    }
+
     /// Whether a control withheld an engine cell's verdict: a floor, the
     /// comparator of its workload and quantity, or the comparators' share.
     /// The cell was worse than its window and the row could not say whose
@@ -1765,6 +1779,7 @@ mod tests {
         assert!(!rep.regressed() && !rep.failed(), "{text}");
         // A verdict withheld is no pass: the gate's answer is its own.
         assert!(rep.withheld() && !rep.not_judged(), "{text}");
+        assert_eq!(rep.exit_code(), 3, "{text}");
         assert!(
             text.contains(
                 "no verdict: 1 of 4 comparator cells below their windows, 1 of 4 engine cells"
@@ -1788,6 +1803,7 @@ mod tests {
         let rep = gate(&new, &dir).unwrap();
         let text = rep.render();
         assert!(rep.regressed(), "{text}");
+        assert_eq!(rep.exit_code(), 1, "{text}");
         assert!(text.contains("REGRESSED: 2 of 8 quantities"), "{text}");
         // With no comparator below its window the share withholds nothing,
         // however few the engine's cells worse.
@@ -1817,6 +1833,7 @@ mod tests {
             "{text}"
         );
         assert!(text.contains("ok: nothing worse than the window"), "{text}");
+        assert_eq!(rep.exit_code(), 0, "{text}");
         assert!(!rep.withheld(), "{text}");
         // A row whose engine cells have no window is not judged, though
         // its comparators have one and read within theirs: the windows
@@ -1838,6 +1855,7 @@ mod tests {
         let rep = gate(&level, &only).unwrap();
         let text = rep.render();
         assert!(rep.not_judged() && !rep.failed(), "{text}");
+        assert_eq!(rep.exit_code(), 3, "{text}");
         assert!(
             text.contains("not judged: 10 prior rows of this class") && !text.contains("ok:"),
             "{text}"

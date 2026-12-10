@@ -338,16 +338,7 @@ fn cmd_gate(a: Args) -> i32 {
     match gate::gate(&row, &runs) {
         Ok(rep) => {
             print!("{}", rep.render());
-            // Worse, a kill and the like are 1; a row no cell of which had
-            // a window was held to nothing, and says so by a code of its
-            // own, which is not the 0 of a pass.
-            if rep.failed() {
-                1
-            } else if rep.not_judged() || rep.withheld() {
-                3
-            } else {
-                0
-            }
+            rep.exit_code()
         }
         Err(e) => {
             eprintln!("gate: {e}");
