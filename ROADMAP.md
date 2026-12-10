@@ -221,6 +221,25 @@ a tenth behind its comparator or behind a shape the engine already reaches.
   returns the memos' memory and is off, since the hot-raw policy's room is
   drawn from memory the slab moves. Done when the room is drawn from
   something else and the slab is priced again at both ten-million bounds.
+- [ ] **A store's thread that gives up its count before the store.** The
+  finish build's thread (`ZFinish::build`) makes its count (`Life`), the one
+  a crash and a drop wait for, as a local of its closure and holds the
+  store's `Shared` as a capture, so the count is given up first. Where the
+  store's own drop comes between the two the thread holds the last `Shared`
+  and tears the store down uncounted, at files past the return of whoever
+  waited for it: under a cipher the teardown opens an envelope (a run's
+  memory file unmapped, `vault::Mapped`) and the door's question panics the
+  thread, three times in the 200 seeds of `concurrent_range` under
+  `ZFUZZ_CIPHER=1 ZFUZZ_ROLLBACK=1 ZFUZZ_CACHE=all ZFUZZ_OPTVARY=1
+  ZFUZZ_SYNCVARY=1` at `9bb9bcb0`; in the clear the same teardown asks
+  nothing. Done when the store's state goes while the thread is counted, at
+  every spawned closure that holds a `Shared` beside a `Life`, held by a
+  seam that parks a thread between the two drops.
+- [ ] **A fuzz run that answers ok over a store's thread that panicked.**
+  The run above printed the three panics and passed: a panic on a thread
+  the store made ends that thread and fails nothing. Done when a panic on
+  any thread of a store fails the run that saw it, in the fuzz and in the
+  tests' binaries, with a red input.
 - [ ] **A store under a cipher under a bound.** Its close and a read's
   settle, which killed it at five million keys under 640 MiB, hold nothing
   of the cache: twelve lag sweeps of twelve passed at `471ec44`, at worst
@@ -890,6 +909,16 @@ a tenth behind its comparator or behind a shape the engine already reaches.
   `scripts/cost-diff.py` holds declared groups of functions to their net
   against one named base, sums leave padding out, each with a red input, and
   a tree that pays nothing reads green.
+- [ ] **A count that moves between two runs of one source.**
+  `AlignedWriter::stream_hash` reads a few hundred instructions apart
+  between two counts of one binary in the loads and the commits
+  (`cost-red`'s K step read +414 head against head at `4036f56d`), over the
+  64 a function the cost group allows a toggled probe, so a head counted
+  against a base near it can read red on it while every count against
+  `80ca119` reads it about 128,000 down. Done when the instructions that
+  move are named (`--dump-instr=yes` over two runs of one binary) and the
+  count is made the same run to run, or the function is held to a bound of
+  its measured spread.
 - [ ] **Main's #30 to #33 held under a cipher.** Handles that write a shared
   live table (`Options::shared_writers`), drains answered at the seal's
   readable landing (`drain_answers_readable`), copies claimed by key
