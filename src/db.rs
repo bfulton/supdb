@@ -7037,9 +7037,12 @@ impl Wal {
     #[cold]
     #[inline(never)]
     fn write_sealed(&mut self, from: usize) -> Result<()> {
-        if self.enc.is_none() {
+        // The tag of the last record the file holds, which a seal moves
+        // before its record's write (`LogCipher::seal_into`): put back
+        // with the bytes where the write fails.
+        let Some(last) = self.enc.as_ref().map(|e| e.next_link()) else {
             return Err(err("a sealed write of a log in the clear"));
-        }
+        };
         let mut at = from;
         let mut written = self.written;
         let mut pages = 0;
@@ -7146,6 +7149,17 @@ impl Wal {
         }
         if let Err(e) = r {
             let e = self.put_back(e);
+            // The records sealed are no part of the file once it is cut
+            // back, and the next file is linked to the last that is: left
+            // at a record the cut took, a rotation with no write between
+            // began a file the open after refused as another history's. A
+            // file that could not be cut back holds them still, and
+            // nothing more is written to it (`stray`).
+            if !self.stray {
+                if let Some(enc) = self.enc.as_mut() {
+                    enc.resume_after(last);
+                }
+            }
             // A record kept the page of its own end, past where the file
             // is cut back to: the page read again from the file.
             if kept && !self.stray {

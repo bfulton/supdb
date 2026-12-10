@@ -4159,6 +4159,94 @@ fn a_sealed_write_refused_after_a_record_landed_keeps_the_page_on_the_file() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A sealed write that fails is put back whole: its bytes cut back off the
+/// file, and the tag the next file's link is (`LogCipher::next_link`) back
+/// at the last record the file holds. The tag moves as a record is sealed,
+/// before its write, and left where the failed write's seal put it, a
+/// rotation with no write between -- a seal's -- began the next file after
+/// a record no file holds: the commits in it were refused at the open
+/// after as another history's. Failed at the seal, where nothing was
+/// sealed; at the write, whole and part way; and at the second record of
+/// a write sealed as several, whose first landed and was cut back. The
+/// store is read as a kill leaves it while the seal's landing is held, so
+/// that the open walks both log files and no slot hands the log on.
+#[test]
+fn a_sealed_write_refused_leaves_the_next_files_link_at_the_last_record_on_the_file() {
+    let read = |db: &Db, k: &[u8]| {
+        let mut out: Vec<Vec<u8>> = Vec::new();
+        db.read_all(k, vf(&mut |v| out.push(v.to_vec()))).unwrap();
+        out
+    };
+    for how in ["seal", "write", "part", "record"] {
+        let dir = scratch(&format!("sealed-refused-rotated-{how}"));
+        let opts = Options {
+            direct_ingest: false,
+            seal_rotates_wal: true,
+            ..under(1)
+        };
+        let mut db = Db::create(&dir, opts.clone()).unwrap();
+        db.put(b"a", b"before");
+        db.commit().unwrap();
+        let (log, _, before) = db.wal_durable();
+        let big: Vec<u8> = (0..3_000u32).map(|i| (i % 251) as u8).collect();
+        let words = match how {
+            "seal" => {
+                db.fail_next_wal_seal();
+                "injected: the log record's seal failed"
+            }
+            "write" => {
+                db.fail_next_wal_write(0);
+                "injected: the log's write failed"
+            }
+            "part" => {
+                db.fail_next_wal_write(40);
+                "injected: the log's write failed"
+            }
+            _ => {
+                db.log_records_at_most(600);
+                db.fail_wal_record(1);
+                "injected: a log record's write failed"
+            }
+        };
+        db.put(b"b", &big);
+        let e = db.commit().unwrap_err();
+        assert!(e.to_string().contains(words), "{how}: {e}");
+        assert_eq!(
+            std::fs::metadata(&log).unwrap().len(),
+            before,
+            "{how}: the premise: the failed write was cut back"
+        );
+        // The rotation, with no write of the log between.
+        db.hold_seal_durable(true);
+        let rotations = db.seal_waits().wal_rotations;
+        db.seal().unwrap();
+        assert_eq!(
+            db.seal_waits().wal_rotations,
+            rotations + 1,
+            "{how}: the premise: the seal rotated the log"
+        );
+        db.put(b"c", b"after");
+        db.commit().unwrap();
+        db.sync().unwrap();
+        let (next, _, _) = db.wal_durable();
+        assert_ne!(
+            next, log,
+            "{how}: the premise: the commit went to the next file"
+        );
+        let killed = snapshot(&dir);
+        db.hold_seal_durable(false);
+        drop(db);
+        restore(&dir, &killed);
+        let db = Db::open(&dir, opts)
+            .unwrap_or_else(|e| panic!("{how}: the open after the rotation: {e}"));
+        assert_eq!(read(&db, b"a"), vec![b"before".to_vec()], "{how}");
+        assert!(read(&db, b"b").is_empty(), "{how}: the refused batch");
+        assert_eq!(read(&db, b"c"), vec![b"after".to_vec()], "{how}");
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
 /// A write sealed as several records one of which was changed, in a log
 /// whose records a seal covers (`seal_rotates_wal` off): the records
 /// behind it that begin no batch are the rest of that write, their first
