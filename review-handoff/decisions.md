@@ -2263,3 +2263,12 @@ Cipher memory file left after Db::crash: if the published state holds it, retire
   taken only in reach if in core it loses.
 - My ten runs of the once-red everysync test on 18ca031d under the one-file switch: 9 green of 9 finished, 0
   "missing"; the tenth running.
+
+## 9:21 AM ET Dec 10 — kept's layer fix HOLDS on my machine: 10 green of 10; bench's cost green with its two lines
+- `SUPDB_TEST_ONEFILE=1 cargo test --profile checked --test everysync --no-fail-fast
+  every_sync_failed_in_turn_is_kept_and_the_store_reopens_to_what_returned` on 18ca031d, ten runs alone on my
+  machine (/home/user/logs/rep-everysync-18ca.log): 10 ok, 0 "missing". Before: 2 red of 6 (1d71167c), 4 red of 8
+  (3db3474d), same machine, same command.
+- Bench 9:16: the whole count against 80ca119 with `with_capacity` out of line is red on exactly its two lines
+  and green with the two bound lines in scripts/cost-hot.txt; B1-B4, B6-B8, B11 edited with self-tests green;
+  gate.rs has MIN_HISTORY = WINDOW, "not judged" and exit 3, the comparators' share, zero byte counts refused.
