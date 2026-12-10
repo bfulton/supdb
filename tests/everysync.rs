@@ -1694,3 +1694,108 @@ fn a_failed_sync_loses_nothing_a_returned_sync_had_read_whatever_is_in_flight() 
     drop(s);
     let _ = std::fs::remove_dir_all(&d);
 }
+
+/// A sync that has answered and whose record the layer has not yet made
+/// is still a sync that covered what it read. The second description's
+/// fdatasync of its page returns and is held before the layer records it;
+/// the third's fdatasync fails; the fourth, opened after, syncs. After the
+/// cut the second's page is on the device.
+///
+/// The layer took a sync off those in flight at its call's return and
+/// recorded what it covered under a later hold of its lock. A failure
+/// between the two found the sync in neither place and took what it had
+/// read as lost, and the next sync to return was laid over that loss: a
+/// page whose own fdatasync had answered `Ok` was laid as it stood before
+/// it, which a reopen refuses as a slot naming a segment "missing from the
+/// directory": the words the enumeration's `finish-one` arm met in one run
+/// of forty, eight at once, whose trail was not kept.
+#[test]
+fn a_failed_sync_loses_nothing_a_sync_that_answered_had_read_before_its_record() {
+    use std::os::unix::fs::FileExt;
+    const PAGE: usize = 4096;
+    let d = dir("everysync-layer-answered");
+    let s = cutfs::watch(&[&d]);
+    let path = d.join("file");
+    let open = || {
+        std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&path)
+            .unwrap()
+    };
+    let first = open();
+    first.write_all_at(&[1u8; PAGE * 4], 0).unwrap();
+    first.sync_data().unwrap();
+    std::fs::File::open(&d).unwrap().sync_all().unwrap();
+    // The second description's fdatasync, held once it has answered.
+    let held = Arc::new(AtomicBool::new(false));
+    let go = Arc::new(AtomicBool::new(false));
+    let armed = Arc::new(AtomicBool::new(true));
+    let (h2, g2, a2) = (held.clone(), go.clone(), armed.clone());
+    s.returned(Arc::new(move |what, _| {
+        if what == "fdatasync" && a2.swap(false, Ordering::SeqCst) {
+            h2.store(true, Ordering::SeqCst);
+            let t = std::time::Instant::now();
+            while !g2.load(Ordering::SeqCst) && t.elapsed() < std::time::Duration::from_secs(60) {
+                std::thread::sleep(std::time::Duration::from_micros(200));
+            }
+        }
+    }));
+    let second = open();
+    second.write_all_at(&[3u8; PAGE], PAGE as u64).unwrap();
+    let answered = std::thread::spawn(move || second.sync_data());
+    let t = std::time::Instant::now();
+    while !held.load(Ordering::SeqCst) {
+        assert!(
+            t.elapsed() < std::time::Duration::from_secs(60),
+            "the second sync never came to the seam"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    // The third's fdatasync fails.
+    let third = open();
+    third.write_all_at(&[4u8; PAGE], 2 * PAGE as u64).unwrap();
+    let failed = Arc::new(AtomicBool::new(false));
+    let fl = failed.clone();
+    s.fault(Box::new(move |w, _| {
+        (w == "fdatasync" && !fl.swap(true, Ordering::SeqCst)).then_some(libc::EIO)
+    }));
+    assert!(third.sync_data().is_err(), "premise: the third sync fails");
+    s.fault(Box::new(|_, _| None));
+    // The fourth, opened after the failure and laid past the loss: owed
+    // nothing but by its number (the layer owes by descriptor number).
+    let fourth = open();
+    fourth.write_all_at(&[5u8; PAGE], 3 * PAGE as u64).unwrap();
+    if fourth.sync_data().is_err() {
+        fourth
+            .sync_data()
+            .expect("premise: the fourth is owed once at most");
+    }
+    assert!(
+        !go.load(Ordering::SeqCst),
+        "premise: the second sync's record is not made across the failure and the fourth's sync"
+    );
+    go.store(true, Ordering::SeqCst);
+    answered
+        .join()
+        .unwrap()
+        .expect("the second sync answered before the failure");
+    assert_eq!(s.faults(), 1, "premise: one sync failed");
+    drop((first, third, fourth));
+    s.restore(cutfs::Mode::Drop);
+    let laid = std::fs::read(&path).unwrap();
+    let page = |i: usize| laid[i * PAGE];
+    let whole = |i: usize| laid[i * PAGE..(i + 1) * PAGE].iter().all(|b| *b == page(i));
+    assert!((0..4).all(whole), "each page is whole");
+    assert_eq!(
+        page(1),
+        3,
+        "the page a sync that had answered covered, lost for want of its record"
+    );
+    assert_eq!(page(2), 1, "the page the failed sync was to cover is lost");
+    assert_eq!(page(3), 5, "the page written and synced after the failure");
+    drop(s);
+    let _ = std::fs::remove_dir_all(&d);
+}

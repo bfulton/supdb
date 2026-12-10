@@ -190,6 +190,9 @@ struct Sess {
     /// bytes it covers read, the call itself not yet made
     /// (`Session::in_flight`).
     in_flight: Option<Hook>,
+    /// A seam a sync of a file passes once its call has answered `0`,
+    /// before what it covered is recorded (`Session::returned`).
+    returned: Option<Hook>,
     /// Called outside the layer's lock as a sync begins, before its step
     /// is counted or its fault asked (`Session::before_sync`).
     before_sync: Option<Hook>,
@@ -1044,19 +1047,49 @@ fn on_sync_answered(fd: c_int, what: &str, real: impl FnOnce() -> c_long) -> c_l
         }
     }
     let r = real();
-    if let Some((ticket, (_, Some((id, _)), _))) = &seen {
-        let (ticket, id) = (*ticket, *id);
+    // In flight until what it covered is recorded, under the one hold of
+    // the session's lock that records it below: a failure that falls
+    // between the call's return and that record still finds the sync among
+    // those in flight (`covered`). Taken off the list here, at the return,
+    // it was in neither place for that stretch, a failed sync of another
+    // description laid what it had read as lost, and the next sync to
+    // return was laid over that loss (`past_loss`), over a page whose own
+    // sync had answered `Ok`.
+    let flying = match &seen {
+        Some((ticket, (_, Some((id, _)), _))) => Some((*ticket, *id)),
+        _ => None,
+    };
+    let landed = |s: &mut Sess| {
+        if let Some((ticket, id)) = flying {
+            if let Some(v) = s.inflight.get_mut(&id) {
+                v.retain(|(t, _)| *t != ticket);
+            }
+        }
+    };
+    if r != 0 {
         enter(|| {
             let mut st = state();
             if let Some(s) = st.sessions.get_mut(sid).and_then(|s| s.as_mut()) {
-                if let Some(v) = s.inflight.get_mut(&id) {
-                    v.retain(|(t, _)| *t != ticket);
-                }
+                landed(s);
             }
         });
-    }
-    if r != 0 {
         return r;
+    }
+    if matches!(&seen, Some((_, (false, _, _)))) {
+        let hook = enter(|| {
+            let st = state();
+            st.sessions
+                .get(sid)
+                .and_then(|s| s.as_ref())
+                .and_then(|s| s.returned.clone())
+        })
+        .flatten();
+        if let Some(h) = hook {
+            // Outside the gate, as the seam in flight is.
+            drop(gate.take());
+            h(what, &p);
+            gate = Some(GATE.read().unwrap_or_else(|e| e.into_inner()));
+        }
     }
     let after = if std::env::var("CUTFS_DEBUG").is_ok() {
         enter(|| std::fs::read(format!("/proc/self/fd/{fd}")).ok()).flatten()
@@ -1088,6 +1121,7 @@ fn on_sync_answered(fd: c_int, what: &str, real: impl FnOnce() -> c_long) -> c_l
         }
         let mut st = state();
         if let Some(s) = st.sessions.get_mut(sid).and_then(|s| s.as_mut()) {
+            landed(s);
             s.syncs += 1;
             let skip = match s.skip.as_mut() {
                 Some(f) => f(what, &p),
@@ -1607,6 +1641,7 @@ pub fn watch(roots: &[&Path]) -> Session {
             faults: 0,
             before_ticket: None,
             in_flight: None,
+            returned: None,
             before_sync: None,
             writeback: None,
             wb: HashMap::new(),
@@ -1781,6 +1816,15 @@ impl Session {
     /// read.
     pub fn in_flight(&self, h: Hook) {
         self.with(|s| s.in_flight = Some(h));
+    }
+
+    /// Calls `h` with each sync of a file whose call has answered `0`,
+    /// outside the layer's lock, before the layer records what the sync
+    /// covered. A test holds a sync there while another description's sync
+    /// of the file fails: the held sync has answered, and what it read is
+    /// on the device.
+    pub fn returned(&self, h: Hook) {
+        self.with(|s| s.returned = Some(h));
     }
 
     /// Calls `h` with each sync's call and path as it begins, outside the
