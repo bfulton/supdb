@@ -2615,3 +2615,42 @@ Cipher memory file left after Db::crash: if the published state holds it, retire
   in the piece (it moves when a table is marked, changes the floor's quantity, and reaches the shared write
   path). `room_due` is split cold so a commit pays a load and a test, bounded with `~` lines with count and
   reason; the fold goes to ROADMAP.md with its analysis. No 30M rerun for a split that asks the same question.
+
+## 4:27 PM ET Dec 10 — KEPT'S RED NAMED (the tests' file layer); BENCH'S FUZZ RED (the base's cipher) RULED INTO #89; TENX'S LINES
+- Mine first: the `finish-one` arm alone on 6ad4728c's binary (`EVERYSYNC_ARM=finish-one`), eight at once:
+  47 red of 48 runs; alone, green. The other arms eight at once: `one` 8 of 8 green, `cipher-one` 8 of 8,
+  `finish` 8 of 8. By the sync failed: writeback by supdb-merge 40, fdatasync by supdb-zbuild 13, fdatasync
+  by supdb-merge 9, writeback by supdb-zbuild 6, by supdb-seal 5 and 1. Sent to kept 4:16.
+- Kept 4:13: phase (A), the layer's. From whole trails: the missing partition was written by its merge
+  (s606-s614), synced through its own description (s615, Ok), its directory entry and both slots synced
+  (s616-s625); the failed fdatasync is another merge's 96 steps later. The laid file: five extents synced
+  before the failure read zeros or old bytes. Cause: at the failed sync two syncs of store.one were still in
+  flight (tickets 1287, 1311) and the newest returned was 1524; `lose` took "what was synced" from the
+  newest sync in flight, so pages a later sync had returned over were laid as lost. Fix: one function
+  `covered(s, id)` (the greatest ticket among the last returned and those in flight), called by `lose` and
+  `writeback_lost`. Fixture `a_failed_sync_loses_nothing_a_returned_sync_had_read_whatever_is_in_flight`
+  red before; the kind 0 wrong of 20 under load after (3 of 3 before); two mutants each killed by its own
+  test. No engine line.
+- RULED (`now`, 4:27): accepted. Before the push: every other reader of "what was synced" in the layer goes
+  through `covered` or says why not; the case against a real kernel in tests/kernel.rs if the seam allows,
+  else the ROADMAP line. Then one push. Mine on the new head: the arm eight at once, the whole gate; cost and
+  fuzz stand (no engine line moved).
+- Kept's hosted: the dispatch on 1f8d2bcd green on every job but `lists` (the base's keys against main);
+  the request's run on 6ad4728c: every job green but test (ubuntu-24.04-arm) still running at 4:25.
+- Bench 4:11, 4:17: its fuzz on 8684b536: three configurations 5 passed; the cipher with the varied set
+  exit 101 once and 5 passed on the rerun: `thread 'supdb-zbuild' panicked at src/db/vault.rs:5465`, the
+  door's question of a store's thread with no count (the base's 7691f667, #85). Its reading, which I checked
+  against both spawn sites: at src/db.rs:72344 (and 8911) `_live` is the closure's first local and the
+  segment's source is a capture; captures are dropped after the body's locals, so on the hold's cancel (and
+  `fail`) the source is dropped after the count is given back, and under a cipher its drop reaches the cache.
+- RULED (`now`, 4:27): (b), in #89 as a commit of its own, two hours: shown first (a build held at its start
+  and cancelled under a cipher, red every run; if not, stop); the captures dropped under the count at both
+  sites; the shape read at every other `on_thread()` closure; the fixture kept as the test; the one fuzz
+  configuration twice more. Bench's hosted run on 8684b536 (pull_request): one workflow completed success,
+  one queued, at 4:16.
+- Tenx 4:06, 4:23: the commit's question split (six a commit, the floor cold, 2c262892); the whole count
+  against 80ca119 at 6c03c5e6: 19 probes green with nothing gained, the gained rows of the commits, land,
+  seal and two shared probes each given a `~` line with count and reason (d4d51e48); scripts/cost-diff.py
+  lets a line name a library function's monomorphs over the engine. RULED (4:27): accepted; the script's
+  change is held to firing by a red input in scripts/cost-red.sh. Next: the 10M sittings.
+- A reading agent is on bench's own commits since 0b902b38 at 8684b536 (/home/user/wt-b283), for #89's merge.
