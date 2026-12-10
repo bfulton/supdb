@@ -8,6 +8,61 @@ a tenth behind its comparator or behind a shape the engine already reaches.
 
 ## High priority
 
+- [ ] **The full rewrite of a store ten times its bound at the writer's
+  pace.** Under a bound the writer waits on the merges once the pieces
+  standing cost more than a table's share (`Db::pieces_over`;
+  `bench/DESIGN.md`, the bounded rewrite, an acceptable loss), and at
+  thirty million keys under 332 MiB the full rewrite's burst is 238 s for
+  21 s of the writer's CPU (`SUPDB_MERGE_TRACE=1 SUPDB_LAG_MARK=1 SUPDB_LAG_COUNTERS=1 sh bench/scripts/ooc.sh 348127232 --arms supdb --top 30000000 --bottom 30000000 --reps 1 --ops-div 100 --passes load,lag`,
+  at `72f68429`). What the merges wait on there, by the plan's trace of
+  the same run: a plan starts one merge of one range (`merge_bytes_cap`),
+  387 of them in the burst, and each plan's look for ranges to promote
+  (`Maint::promote_ranges`) takes 402 ms at the median and 946 at most
+  with some four thousand pieces standing, 150 s of the burst, and
+  promotes nothing; one merge is in flight at 358 of the 387 plans where
+  two or three may run. Done when the same run's burst is within twice
+  the writer's CPU, with the pieces standing held as they are.
+- [ ] **A plan's look for ranges to promote reads every due range's
+  pieces.** `Maint::promote_ranges` is asked of every due range at every
+  plan, and with every range due it sorts the pieces of each by keys
+  read from their files: 402 ms a plan at the median in the run the item
+  above cites, beside 5.8 ms for the due list (`Reader::merge_due`) and
+  0.3 ms for the capped run (`Maint::cap_due`). A range whose pieces
+  overlap, which a shuffled writer's always do, can be refused from what
+  the pieces' names and facts already say. Done when a plan over a store
+  whose every range is due takes no longer than its due list.
+- [ ] **The room's top asked by the test a commit already makes.** A
+  commit asks whether the live table reached the top its room gave it
+  (`Db::room_due`): a load and a test of the charge's flag at every
+  commit, and the floor out of line. The commit's own compare cannot
+  carry it: that is the writer's count of record bytes against a figure
+  made at each commit (`Reader::threshold_for`), where the top is held
+  against the table's charged blocks, which any thread that takes one
+  moves. What the commit does test already is the table's flag
+  (`MemTable::full`), so: the table marked full where its log takes a
+  block (`MemTable::note_records`, `note_entries`) if its charge is at
+  the top and its records at `SEAL_CAP_FLOOR`; the same asked where a
+  reading sets the top (`room_reread`); and `room_due` gone, so a store
+  with no room in reach reads what it read before the room. What stops it
+  today: a table at its top by a block of its keys or its index is then
+  marked at the next block of its log or the next reading, not at the
+  next commit; the floor becomes the table's count of its records, not
+  the writer's; and a shared table has no such hook, its handles taking
+  blocks inside `ByteArena::reserve_shared`, so a shared table at its top
+  with no landing coming is marked by nothing
+  (`a_small_room_seals_a_table_the_handles_write`). For the shared table:
+  `reserve_shared` tells its caller of a new block, priced on the shared
+  probes; or the commit keeps its question for shared tables alone; or
+  the shared case stays as it is. Done when a commit's instructions are
+  `80ca119`'s by `sh scripts/cost.sh 80ca119 commit_durable
+  commit_buffered`, with the room's tests and the thirty-million-key run
+  under 332 MiB as they are.
+- [ ] **A seal's plan starts one merge.** A seal's landing plans through
+  `Maint::maybe_compact`, once, where a merge's landing plans through
+  `Maint::plan_merges` until as many run as may (`Options::merge_parallel`):
+  after a seal lands with every range due, the second merge waits for the
+  first one's landing. Done when a seal's plan fills the merges' room as a
+  merge's does, with `tests/fences.rs`' counts of merges landed held.
 - [ ] **A form builder under a cipher out of the foreground's cores.** The
   first work after the first tag (the owner, 2026-11-29), which ships the
   builder as it is here. Under a cipher the form builder runs in the normal

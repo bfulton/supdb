@@ -47629,16 +47629,24 @@ impl Db {
     /// A shared table counts nothing toward the writer's bytes
     /// (`write_shared_own`): its floor is read off what its writers have
     /// claimed of its values, asked only of a table at its top.
-    #[inline]
+    ///
+    /// A commit's part is the load and the test of the one word a block
+    /// or a reading sets (`blocks::Charge::full`); the floor is asked out
+    /// of line, of a table at its top.
+    #[inline(always)]
     fn room_due(&self) -> bool {
-        self.mem().charge.full() && (self.mem_bytes >= SEAL_CAP_FLOOR || self.shared_floor())
+        self.mem().charge.full() && self.room_floor()
     }
 
-    /// Whether a shared live table's writers have claimed `SEAL_CAP_FLOOR`
-    /// or more of its values (`room_due`).
+    /// `room_due` of a table at its top: whether it holds `SEAL_CAP_FLOOR`
+    /// or more of records, a shared table's read off what its writers
+    /// have claimed of its values.
     #[cold]
     #[inline(never)]
-    fn shared_floor(&self) -> bool {
+    fn room_floor(&self) -> bool {
+        if self.mem_bytes >= SEAL_CAP_FLOOR {
+            return true;
+        }
         let mem = self.mem();
         mem.shared.is_some() && mem.value_bytes() >= SEAL_CAP_FLOOR
     }
@@ -52108,7 +52116,12 @@ impl Db {
             // And a table full by its records (`MemTable::note_records`),
             // which the smallest outrun its count of bytes by, or by the
             // room's top (`Db::room_due`).
-            let due = self.mem_bytes >= threshold || self.mem().full() || self.room_due();
+            // The room's question of the table the flag was just read
+            // from: its charge's flag, one load on.
+            let due = self.mem_bytes >= threshold || {
+                let mem = self.mem();
+                mem.full() || (mem.charge.full() && self.room_floor())
+            };
             // For a store that shares on demand as for one that always does:
             // a shared table made after this commit takes the threshold this
             // commit found. No test tells the two apart where the threshold is
