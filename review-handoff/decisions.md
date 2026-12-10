@@ -2131,3 +2131,21 @@ Cipher memory file left after Db::crash: if the published state holds it, retire
   construction, read in the cost count.
 - CORRECTION: my message to tenx was stamped 7:50 and my status to the owner 7:52; the clock read 7:39-7:40 then.
   Typed stamps again. The entries in this file are stamped by `date` in the call and stand.
+
+## 7:51 AM ET Dec 10 — tenx: the 30M kill read by owner; the form slots RULED into the piece; T1's shape ruled
+- Baseline at 2ddfcc90 (tenx's 7:42, its command in its message): 30M under 332 MiB KILLED in the ten-percent
+  burst. At the kill: rss 312 MB of 332, kernel 16; engine blocks 94 MB; the allocator 193 MB of arenas, 108 in
+  use, 85 free after 65 trims. Idle at lag point 0 the process already holds 181 MB anonymous.
+- The unexplained 69 MB named by heaptrack (tenx's 7:46): the published state's form slots,
+  `Reader::forms_for(&segs)` in `Maint::publish_segs_with`, one `AtomicPtr` a block of every partition, made
+  whole at every landing: 60.5 MB live at the shuffled load's end at 30M, 1,337 calls, in a pass that builds no
+  form. Not this branch's code; it is the pass's largest standing owner.
+- The seal's copy (my question): read by the seal's record writer and by scans over the frozen table; made when
+  the seal is a drain's, scans are near, or `seal_snapshot_far`; not made for nobody in this pass.
+- RULED (`now`, 7:51): the slots are in the piece, as its (A) (one word a partition, the array at its first
+  form, by compare-and-swap, never moved), after T1, T2 and (a); FIRST taken away uncommitted in the suite's
+  shape, 30M under 332 MiB, finished or killed and the load's time, before (A) is built; red first by the
+  census's `form_slots`; cost against 80ca119 on read, scan and land with no raise.
+- RULED, T1: the property is reach (the room short of the tables); no special case by where the limit came
+  from; what bounds the staleness of the top last read when the others grow and the tables do not is to be
+  said, with the reach a measured quantity.
