@@ -1973,3 +1973,18 @@ Cipher memory file left after Db::crash: if the published state holds it, retire
   forms; a fix is a published transition or an instruction on the scan path. RULED: ROADMAP.md high priority (its
   entry stands); in the piece only its own words made true (the doc comment at `cut_run_at_mark`, README and
   docs/engine.md where they say the same) and a test pinning the Dirty handle's present answer. Next: K3.
+
+## 3:45 AM ET Dec 10 — kept: K3 and K4 CONFIRMED and fixed (head cad18fdb)
+- K3 (6abfb61b): `rewordings()` reads each constructor's arguments whole and names the caught error by its binding
+  or its `.kind()`; the planted case holds the five new shapes and three that must not fire. Red on the library:
+  24 sites named where 7 were. Twelve moved to a new door verb `vault::reworded(&e, words)` (put_back,
+  write_sealed, sync_replayed x2, AlignedWriter::lose, sync_attended, Seg::refused, the creation's put_back,
+  guard_names, Db::create's lock, flush_drain, dir_failed_beside); five exempt by name with reasons. Durable
+  310/310, power 57/57, source 90/90.
+- d13d40fd, a merge interaction: the base's `vault::remove_dir` is libc's `rmdir`, which tests/cutfs did not bind;
+  bound as `unlink` is; `SYS_clone` named as a test's.
+- K4 (cad18fdb): red, a reopened store whose `fsync dir by supdb-maint` fails with EIO answers commit, flush,
+  settle, sync, commit all Ok. Green: `run_spare_look` keeps it (four lines). The seam is marked as the real
+  failure is, which moved two runlog tests to the kept contract.
+- Asked for the report: the test that still takes "a run makes its own barrier" another way; `vault::reworded`'s
+  callers outside the door and its cost; the site counts. Next: K5.
