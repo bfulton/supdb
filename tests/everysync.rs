@@ -524,6 +524,18 @@ const GUARDED: &str = "fsync dir by writer";
 /// the segment work takes in at its next turn.
 const BUILDER: &str = "by supdb-zbuild";
 
+/// Another: the thread that syncs an open run's file behind its writer
+/// (`Options`' `sync_ahead`). A settle syncs nothing of the run and reads
+/// the word that thread has stored (`Db::settle`), and the layer calls a
+/// failure made before the failed call has returned to its thread: a
+/// settle that began between the two answered `Ok`, rightly, and the
+/// commit after it the failure. Held 20 ms there, three runs of the wide
+/// arm failed so; the gate's load made the window once. What a settle
+/// answers once the thread has stored its word is
+/// `tests/durable.rs`'s, which waits for the store
+/// (`a_settle_after_a_run_helpers_failed_sync_answers_it_and_keeps_it`).
+const HELPER: &str = "by supdb-helper";
+
 /// What the answers of a workload whose sync of `kind` was failed must be,
 /// or what is wrong with them.
 ///
@@ -535,8 +547,9 @@ const BUILDER: &str = "by supdb-zbuild";
 /// - from the first call that answers an error, every call answers the
 ///   kept failure;
 /// - a settle that began after the failure was made answers it, since a
-///   settle joins the work that met it -- but for a build's, which it
-///   does not join (`BUILDER`), and the guarded one (`GUARDED`);
+///   settle joins the work that met it -- but for a build's and the run
+///   writer's helper's, which it does not join (`BUILDER`, `HELPER`), and
+///   the guarded one (`GUARDED`);
 /// - a wait for the form files (`Db::zpages_settle`) that began after
 ///   the failure answers it, a build's too, which it joins, but for the
 ///   guarded one;
@@ -549,7 +562,7 @@ const BUILDER: &str = "by supdb-zbuild";
 fn kept_from_its_answer(told: &Told, kind: &str) -> Result<bool, String> {
     let mut from = told.answers.iter().position(|(_, r, _)| r.is_err());
     let mut sooner = |i: Option<usize>| from = [from, i].into_iter().flatten().min();
-    if kind != GUARDED && !kind.ends_with(BUILDER) {
+    if kind != GUARDED && !kind.ends_with(BUILDER) && !kind.ends_with(HELPER) {
         sooner(
             told.answers
                 .iter()
