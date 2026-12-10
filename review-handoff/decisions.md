@@ -2054,3 +2054,26 @@ Cipher memory file left after Db::crash: if the published state holds it, retire
   whether the layer's laying is a device's); the cause to me before an engine fix or a change to what the layer
   lays.
 - My gate on 1d71167c ended exit 101 at onefile (133 ok results, the one red); lint, wasm, bench, lists not run.
+
+## 7:12 AM ET Dec 10 — the reopen refusal ROOT-CAUSED: the tests' file layer, not the engine; fix ruled
+- Kept (queued 7:00 AM): reproduced beside a compile (2 red of 3; idle 0 of 8); by its phase, RED 6 of 6 idle with
+  a seal thread's fdatasync of store.one held in flight 3 ms (a sleep in tests/cutfs, the experiment's only).
+- The phase (70 steps, always arm, sync 66): seal 222's thread writes store.one and begins its fdatasync (s790, in
+  flight); another seal thread's no-wait writeback of store.one, through its own description, is the one the
+  layer fails (s792); s790 returns Ok, owed nothing; the other seal's fdatasync hears errno 5 and is kept, rightly;
+  the segment work lands seal 222 and writes and syncs the slot that names pcs-222. At the reopen the slot is
+  whole and the extent under it holds the bytes from before 222 wrote: the open drops the row whose first page
+  fails its checksum, hence "missing from the directory".
+- Cause: tests/cutfs `writeback_lost` takes "what was synced" from the last COMPLETED sync's image, so pages a
+  sync in flight had read count as dirty at the failure and are laid lost, though that sync answers Ok. No device
+  does both; the layer's own rule ("a sync is before a failure on both counts or after it on both") and its
+  failed-sync path (`lose`, from `s.inflight`) say the other. Only a store in one file has two descriptions
+  writing one file; so only that switch, only that kind; and it stood at 3db3474d (the layer's, not today's).
+- My own guess while waiting (a table flip made durable over a lost copy) was wrong, and was not sent.
+- RULED: the layer's fix (`writeback_lost` takes `synced` as `lose` does), the hold kept as a seam, one test that
+  holds a seal's fdatasync across another description's failed writeback and reads the store reopened (red with
+  the fix out), the seam's count; tried by kept uncommitted: 0 of 6 under the hold. tests/kernel.rs: say whether
+  it has the case; if not, a ROADMAP line. Cost goes on (tests only).
+- DELIVERY: kept says none of my `next` messages since 3:06 reached it (rulings on zpages_settle, K2's Dirty
+  handle, K5's timing, the 5:42 and 6:03 reds); the `now` one at 6:13 did. All rulings repeated in one `now`
+  message. FROM HERE: rulings to a helper go `now`, and each is confirmed by the helper's next message.
