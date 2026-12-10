@@ -1727,3 +1727,16 @@ Cipher memory file left after Db::crash: if the published state holds it, retire
   on this machine; an agent's builds never beside a gate. Disk survived (worktrees, logs, the agent's patches).
 - Cipher (read by list_sessions): gate on bf0d4362 at 137 binaries green, in bench; my 6:25 rulings not yet
   acknowledged (its turn is held on the gate).
+
+## 7:17 PM ET Dec 9 — the durable flake CLOSED (test's, the base's too); fix 99c373f6 on my branch for #85
+- (The entry above was stamped 7:08 with the clock at 7:05.)
+- Cause (agent's report, widened race run by me on 4036f56d: red 10/10 without the fix, green 10/10 with it): in the
+  strict flush case the lifter lets the seal's fsync go at the publish, which the segment work's poll makes without
+  the writer; the seam's mark (src/db.rs:52219) can land before the writer's presync through its watch (52272)
+  returned; the presync hears it and the flush answers the watch's words. Engine alike in both orders (flush Err,
+  seals stopped, later flushes answer it, power-cut copy reads the whole model): the test's premise.
+- Natural margin presync-return -> mark: 0.3-5.5 ms alone; beside the whole binary 8 of 1000 negative = the 8 reds;
+  fixed 0 of 1000. Fix: the strict case holds the poll from the readable landing (`hold_readable_landing`).
+  No sibling shares the shape (the other 16 tests on fail_next_seal_sync green under three widenings).
+- Not established: no deterministic test of the reverse order (mark first); directory-mark hearers not surveyed.
+- Cipher: gate on bf0d4362 green whole at 7:08 PM (no flake there). Told to cherry-pick -S 99c373f6 before its round.
