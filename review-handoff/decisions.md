@@ -2758,3 +2758,24 @@ Cipher memory file left after Db::crash: if the published state holds it, retire
   heap's vector otherwise), if a few lines on a reading already taken, with both arms tested and the count
   after beside 80ca119's; if not a few lines, the shape to me first (a pool is a new mechanism: ROADMAP).
   The whole gate and the fuzz four ways now on its head against 283d193e, before kept lands: yes.
+
+## 6:23 PM ET Dec 10 — KEPT's guard in its tree (unpushed); TENX's pages taken back; BENCH waits on #95
+- Kept 5:55: 1-3 in the tree as ruled; fixtures (a) names, (b) join, (c) a merge's landing under a settle's
+  join, each red before and green after; the promotion read (the same guard), not built. Mutants 3 of 3
+  killed (the guard out, the second look out, the wake out). RED 2: my hypothesis tested and NOT supported
+  (the fix off, 24 runs, 97 slots written after a keep, every reopen opened). Found instead, in the tests'
+  layer, red every run by a fixture: `on_sync_answered` took a sync off the in-flight list at its return and
+  recorded its image under a later hold of the lock; a failed sync of another description in that gap took
+  what it had read as lost. Fix: in flight until the hold that records it; seam `Session::returned`.
+- RULED 6:05: the seam fine; RED 2 closed as "a layer path named by a fixture, the run itself not
+  recoverable"; it reopens only on a "missing" in my repeat on the fixed head, the directory kept this time
+  (/home/user/tmp-rep/es3.sh). #95's description brought current with the push.
+- Tenx 6:15 (dacd489d): the split by taking it away: every `PieceBuf` from the allocator reads the base's
+  faults, so it is the pieces' buffers and index heads, all of it. The gate: `SegmentOptions::piece_mapped`
+  set from `Options::room_near` where a job's buffers are already set, once a job. tests/jobs_mapped.rs holds
+  both arms; mutants (always, never) red. The count after: head 2.42-2.48 M, 80ca119 2.46-2.52 M, 283d193e
+  2.43 M. Accepted 6:23. Its whole gate running against 283d193e, then the fuzz.
+- Bench 6:18: four commits unpushed past 8684b536 (9e5150ec, e52d4cb6, 3bcc9131, 6f5c131b: the series
+  gate's exit a function under test); mutants of R1, R4, R5 all killed; `check.sh bench lists` passed; the
+  library 727 of 727 three ways; the fuzz config that failed green twice; `cost.sh 80ca119 land seal` green.
+  Hosted 48640187922 on 8684b536: every job but two slices done green, `quick` not started.
