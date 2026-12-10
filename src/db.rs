@@ -8918,8 +8918,16 @@ impl ZFinish {
             builder
         };
         let spawned = builder.spawn(move || {
-                let _live = live.on_thread();
-                let _ended = ended;
+            let _live = live.on_thread();
+            let _ended = ended;
+            // What the thread drops, it drops under its count and before
+            // it says it has ended: everything else the closure captured
+            // is moved into this body, which is gone before the two
+            // guards above are (`spent`). Captured by the thread's own closure, the
+            // store's shared state and the plan outlived both: a close
+            // that went on at the word left the builder the last holder
+            // of the store, to drop it on a thread no crash waited for.
+            spent(move || {
                 #[cfg(test)]
                 if shared.panic_finish.swap(false, AtomicOrdering::AcqRel) {
                     panic!("a build at a merge's finish made to panic");
@@ -8975,7 +8983,8 @@ impl ZFinish {
                         zfile::ZEvents::add(&ev.finish_failed, 1);
                     }
                 }
-            });
+            })
+        });
         if spawned.is_err() {
             // The slot is given back by the closure's drop.
             zfile::ZEvents::add(&self.shared.z.finish_failed, 1);
@@ -9015,6 +9024,10 @@ impl Drop for ZFinishEnd {
             .z_finish_live
             .fetch_sub(1, AtomicOrdering::AcqRel);
         self.shared.z_finish_wakers.wake();
+        #[cfg(test)]
+        while self.shared.finish_end_pause.load(AtomicOrdering::Acquire) {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
     }
 }
 
@@ -9077,6 +9090,15 @@ fn z_job_end(shared: &Shared, wake: Option<std::thread::Thread>) {
     if let Some(t) = wake {
         t.unpark();
     }
+}
+
+/// `f` run and gone, with everything it captured, when this returns: for a
+/// thread whose guards have to outlive what its body holds. A closure
+/// called where it is written is a temporary of its caller's last
+/// expression, dropped after the caller's locals, its guards among them;
+/// handed here by value, it is dropped here.
+fn spent<R>(f: impl FnOnce() -> R) -> R {
+    f()
 }
 
 /// Inline, the look alone where nothing builds; the wait out of line,
@@ -29020,6 +29042,11 @@ struct Shared {
     /// A test's: the next build at a merge's finish fails to spawn.
     #[cfg(test)]
     fail_finish_spawn: std::sync::atomic::AtomicBool,
+    /// A test's: a build at a merge's finish that has said it ended
+    /// (`ZFinishEnd`) stays there, its thread not yet gone, while this is
+    /// set: what the thread still holds past its word is then read.
+    #[cfg(test)]
+    finish_end_pause: std::sync::atomic::AtomicBool,
     /// The outputs those builds are of, by the name each had at its finish,
     /// from its slot taken to its thread's end: an output being built at
     /// its finish is a build in flight -- not built ahead again, and in
@@ -47271,6 +47298,8 @@ impl Db {
                 panic_finish: std::sync::atomic::AtomicBool::new(false),
                 #[cfg(test)]
                 fail_finish_spawn: std::sync::atomic::AtomicBool::new(false),
+                #[cfg(test)]
+                finish_end_pause: std::sync::atomic::AtomicBool::new(false),
                 z_finish_names: std::sync::Mutex::new(Vec::new()),
                 z_finish_coded: std::sync::Mutex::new(Vec::new()),
                 z_left_seals: std::sync::Mutex::new(std::collections::HashMap::new()),
@@ -49085,6 +49114,8 @@ impl Db {
             panic_finish: std::sync::atomic::AtomicBool::new(false),
             #[cfg(test)]
             fail_finish_spawn: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(test)]
+            finish_end_pause: std::sync::atomic::AtomicBool::new(false),
             z_finish_names: std::sync::Mutex::new(Vec::new()),
             z_finish_coded: std::sync::Mutex::new(Vec::new()),
             z_left_seals: std::sync::Mutex::new(std::collections::HashMap::new()),
@@ -72344,41 +72375,47 @@ impl Maint {
             .name("supdb-zbuild".into())
             .spawn(move || {
                 let _live = live.on_thread();
-                // Derived data, built when the store is short of memory
-                // and the readers are faulting: the readers' cores first,
-                // and the device's queue too; the class the kernel reports
-                // is counted.
-                idle_io_priority();
-                io_ev
-                    .z
-                    .build_io_class
-                    .store(io_priority_class(), AtomicOrdering::Relaxed);
-                // Not for a segment read through the cache of a store
-                // under a cipher, which the build holds from its first read
-                // to its last (`pager::Hold`): the idle class runs only when
-                // nothing else wants the core, and the cache gives nothing
-                // back while a hold stands, so a builder off its core
-                // beside four busy threads held the evictor 120 to 400 ms
-                // while the segment work took a merge's outputs in whole,
-                // and the cache held five to nine times its budget.
-                if build_idle && matches!(file, zfile::SegSrc::File(_)) {
-                    idle_cpu_priority();
-                }
-                io_ev
-                    .z
-                    .build_cpu_idle
-                    .store(u64::from(cpu_class_idle()), AtomicOrdering::Relaxed);
-                let r = if zbuild_hold_wait(&hold, ZHOLD_START, Some(&io_ev.life)) {
-                    Ok(zfile::Outcome::Cancelled)
-                } else if fail {
-                    Err(err("the form file's build was made to fail"))
-                } else {
-                    zfile::build_file(file, &seg_path, &out, id, end, &plan)
-                };
-                // Counted before the wake, so that a turn the wake brings
-                // finds the job ended (`ZCounts::job_ends`).
-                z_job_end(&io_ev, wake);
-                r
+                // The thread's captures dropped under its count, as the
+                // finish's builder drops its own (`ZFinish::build`): the
+                // segment it was to read is one, never handed to a build
+                // that was cancelled or made to fail.
+                spent(move || {
+                    // Derived data, built when the store is short of memory
+                    // and the readers are faulting: the readers' cores first,
+                    // and the device's queue too; the class the kernel reports
+                    // is counted.
+                    idle_io_priority();
+                    io_ev
+                        .z
+                        .build_io_class
+                        .store(io_priority_class(), AtomicOrdering::Relaxed);
+                    // Not for a segment read through the cache of a store
+                    // under a cipher, which the build holds from its first read
+                    // to its last (`pager::Hold`): the idle class runs only when
+                    // nothing else wants the core, and the cache gives nothing
+                    // back while a hold stands, so a builder off its core
+                    // beside four busy threads held the evictor 120 to 400 ms
+                    // while the segment work took a merge's outputs in whole,
+                    // and the cache held five to nine times its budget.
+                    if build_idle && matches!(file, zfile::SegSrc::File(_)) {
+                        idle_cpu_priority();
+                    }
+                    io_ev
+                        .z
+                        .build_cpu_idle
+                        .store(u64::from(cpu_class_idle()), AtomicOrdering::Relaxed);
+                    let r = if zbuild_hold_wait(&hold, ZHOLD_START, Some(&io_ev.life)) {
+                        Ok(zfile::Outcome::Cancelled)
+                    } else if fail {
+                        Err(err("the form file's build was made to fail"))
+                    } else {
+                        zfile::build_file(file, &seg_path, &out, id, end, &plan)
+                    };
+                    // Counted before the wake, so that a turn the wake brings
+                    // finds the job ended (`ZCounts::job_ends`).
+                    z_job_end(&io_ev, wake);
+                    r
+                })
             });
         match spawned {
             Ok(handle) => {
@@ -78522,6 +78559,91 @@ mod finish_coding {
             after.0 - before.0,
             after.1 - before.1
         );
+        db.close().unwrap();
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// A build at a merge's finish says it has ended (`ZFinishEnd`), which
+    /// is what a close waits for, and from that word on its thread holds
+    /// nothing of the store but the guard that said it, under the count a
+    /// crash waits on. It held its captures past the word and past the
+    /// count: a close that went on at the word dropped the store's own
+    /// hold of its shared state, and the builder, the last holder, dropped
+    /// the store's files on a thread no crash waited for, which under a
+    /// cipher the door refuses (one run in four of the fuzz past the
+    /// gate's ranges with the options varied). Held here at the word by a
+    /// seam: the thread's holds of the shared state are the guard's one,
+    /// and its count stands.
+    #[test]
+    fn a_finish_build_that_said_it_ended_holds_the_store_under_its_count_alone() {
+        let base =
+            std::env::temp_dir().join(format!("supdb-next-finish-end-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let (store, segs) = (base.join("store"), base.join("segs"));
+        std::fs::create_dir_all(&segs).unwrap();
+        let db = Db::create(&store, Options::default()).unwrap();
+        let opts = Options::default();
+        let name = Db::seg_name(7, 7);
+        let tmp = segs.join("seal-00000007.tmp");
+        let mut w =
+            PieceWriter::create(&tmp, &Db::segment_opts(&opts), 0, opts.inline_bytes).unwrap();
+        w.reserve_keys(3000, 3000 * 16);
+        for i in 0..3000u32 {
+            w.begin(format!("key-{i:08}").as_bytes()).unwrap();
+            w.value(&[i as u8; 100]);
+            w.end_with(false).unwrap();
+        }
+        drop(w.finish_unsynced().unwrap());
+        std::fs::rename(&tmp, segs.join(&name)).unwrap();
+        let mut plan = zfile::BuildPlan::new(0, false);
+        plan.coding = zpages::ZCODING_BLOCK;
+        let finish = ZFinish {
+            dir: segs.clone(),
+            plan,
+            shared: db.shared.clone(),
+            slots: 1,
+            trace: false,
+            epoch: std::time::Instant::now(),
+        };
+        let wait = |what: &str, cond: &dyn Fn() -> bool| {
+            let t = std::time::Instant::now();
+            while !cond() {
+                assert!(t.elapsed() < std::time::Duration::from_secs(60), "{what}");
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+        };
+        let holds = || std::sync::Arc::strong_count(&db.shared);
+        let jobs = || db.shared.life.jobs.load(AtomicOrdering::SeqCst);
+        let (held, counted) = (holds(), jobs());
+        db.shared
+            .finish_end_pause
+            .store(true, AtomicOrdering::Release);
+        finish.build(&name);
+        wait("the finish build says it has ended", &|| {
+            db.shared.z_finish_live.load(AtomicOrdering::Acquire) == 0
+        });
+        // The premise: the build ran, and its thread stands at its word.
+        assert_eq!(
+            db.shared
+                .z_finish_coded
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .len(),
+            1,
+            "the build was made"
+        );
+        let (at_word, counted_at_word) = (holds(), jobs());
+        db.shared
+            .finish_end_pause
+            .store(false, AtomicOrdering::Release);
+        assert_eq!(
+            (at_word - held, counted_at_word - counted),
+            (1, 1),
+            "the holds of the store's shared state a builder keeps past its word, and its count"
+        );
+        wait("the builder's thread ends", &|| {
+            holds() == held && jobs() == counted
+        });
         db.close().unwrap();
         let _ = std::fs::remove_dir_all(&base);
     }
