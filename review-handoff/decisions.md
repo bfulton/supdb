@@ -1885,3 +1885,17 @@ Cipher memory file left after Db::crash: if the published state holds it, retire
   (head 1,424,933,681 / 1,426,102,380 / 1,427,122,585; 80ca119's 1,457,524,520 / 1,458,059,733 / 1,458,229,485).
   Not established: which functions carry the head side's rise; none is a hot line's.
 - Hosted on fc743948 so far: wasm, fscrypt green, lists red (as ruled), the rest running.
+
+## 1:46 AM ET Dec 10 — #85's final head 283d193e: lists green against the request's base; the hosted run in progress
+- 283d193e = 9bb9bcb0 + ROADMAP.md (+29) + scripts/raises.txt (+3 -1): the base's 26 -> 27 line back byte for byte
+  (diffed against 4036f56d's line 245), `vault/pager method code` 27 -> 28 (`Db::cipher_mark`), `pager code`
+  39 -> 40 (`Wal::replay_view`'s `pager::PlainBuf`). Read and accepted.
+- Mine on 283d193e, /home/user/wt-merge: `SUPDB_PR_BASE=4036f56d sh scripts/check.sh lists` -> `ratchet: green`,
+  64 commits after the base signed, `all checks passed: lists`, exit 0; tests/source 88/88. The engine checks stand
+  on 9bb9bcb0 (gate, cost against 80ca119, fuzz x4).
+- Hosted on 283d193e (started 1:28 AM): lists, cross-arm, enc, fscrypt, tsan, wasm, detect success; tests x3 and
+  quick running (on 9bb9bcb0 they took 43-75 min and 26 min, all success). The merge waits for them: every job
+  green on the head merged.
+- merge's moving total named: `Reader::sweep_retired_states` carries it on both sides (head +1,768,424 then
+  -425,272 across my three counts; 80ca119's own +1,421,140 then -857,028): a function that follows the other
+  threads' timing. Of the rows the log lists; the tail not read.
