@@ -336,12 +336,14 @@ pub struct Share {
 }
 
 impl Share {
-    /// Whether the comparators explain the engine's cells: some
-    /// comparator cell is below its window, and the engine's share of
-    /// cells worse is no more than the comparators'. Compared as counts,
-    /// so no share is rounded.
+    /// Whether the comparators explain the engine's cells: a comparator
+    /// cell is below its window (a row with no comparator has no such
+    /// control), an engine cell is worse than its own, and the engine's
+    /// share of cells worse is no more than the comparators'. Compared as
+    /// counts, so no share is rounded.
     pub fn withholds(&self) -> bool {
         self.comparators_worse > 0
+            && self.engine_worse > 0
             && self.engine_worse * self.comparators <= self.comparators_worse * self.engine
     }
 }
@@ -476,7 +478,7 @@ impl Report {
             ));
         }
         let sh = self.share;
-        if sh.withholds() && sh.engine_worse > 0 {
+        if sh.withholds() {
             out.push_str(&format!(
                 "no verdict: {} of {} comparator cells below their windows, {} of {} engine cells: \
                  the engine's share is no more than the share this machine gives code no change \
@@ -1781,6 +1783,25 @@ mod tests {
             rep.regressed() && !rep.share.withholds(),
             "{}",
             rep.render()
+        );
+        // And a row with no cell worse on either side withholds nothing.
+        assert!(!Share::default().withholds());
+        let level = build("20260201T000000Z", [100.0; 4], [80.0; 4]);
+        let rep = gate(&level, &dir).unwrap();
+        let text = rep.render();
+        assert!(
+            !rep.share.withholds() && !text.lines().any(|l| l.starts_with("no verdict:")),
+            "{text}"
+        );
+        assert!(text.contains("ok: nothing worse than the window"), "{text}");
+        // A comparator below its window with no engine cell worse is
+        // nothing to withhold, and the report does not say it withheld.
+        let comparator = build("20260201T000000Z", [100.0; 4], [80.0, 50.0, 80.0, 80.0]);
+        let rep = gate(&comparator, &dir).unwrap();
+        let text = rep.render();
+        assert!(
+            !rep.share.withholds() && !text.lines().any(|l| l.starts_with("no verdict:")),
+            "{text}"
         );
         let _ = std::fs::remove_dir_all(dir);
     }

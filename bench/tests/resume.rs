@@ -523,6 +523,28 @@ fn a_kill_in_a_rep_cut_and_taken_again_stays_the_rows_and_fails_the_gate() {
         ),
         "{stdout}"
     );
+    // The same row without its kill, over the same empty series: held to
+    // nothing, which is no pass, and answered with a code of its own.
+    let mut row: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    row["killed"] = serde_json::json!([]);
+    let clean = base.join("clean.json");
+    std::fs::write(&clean, serde_json::to_string(&row).unwrap()).unwrap();
+    let g = bench()
+        .arg("gate")
+        .arg(&clean)
+        .arg("--runs")
+        .arg(&series)
+        .output()
+        .unwrap();
+    let (stdout, err) = text(&g);
+    assert_eq!(g.status.code(), Some(3), "not judged is 3: {stdout}{err}");
+    assert!(
+        stdout.trim_end().lines().last().is_some_and(
+            |l| l.starts_with("not judged: 0 prior rows of this class, the window is 10")
+        ),
+        "{stdout}"
+    );
     let _ = std::fs::remove_dir_all(&base);
 }
 
