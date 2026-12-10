@@ -111,6 +111,7 @@ const DOOR: &[&str] = &[
     "rename",
     "hard_link",
     "remove_file",
+    "remove_dir",
     "names",
     "len",
     "exists",
@@ -121,6 +122,7 @@ const DOOR: &[&str] = &[
     "dir_exists",
     "open_rw",
     "open_lock",
+    "is_at",
     "sync_file",
     "sync_slot",
     "hold_one",
@@ -1760,8 +1762,8 @@ fn a_renamed_re_export_at_the_crate_root_fails() {
     // The same name added inside the braces of a re-export the root has.
     let braced = |t: &str| {
         t.replacen(
-            "CipherCounts, PagerCounts,",
-            "kept as keep_named, CipherCounts, PagerCounts,",
+            "CipherMark, PagerCounts,",
+            "kept as keep_named, CipherMark, PagerCounts,",
             1,
         )
     };
@@ -1773,7 +1775,7 @@ fn a_renamed_re_export_at_the_crate_root_fails() {
     );
     let e = check(&src, &listed).expect_err("one more item re-exported from the vault");
     assert!(
-        e.contains("src/lib.rs item used from an encryption module code: 9 > 8"),
+        e.contains("src/lib.rs item used from an encryption module code: 11 > 10"),
         "{e}"
     );
 }

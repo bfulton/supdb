@@ -422,8 +422,8 @@ fn copy_files(from: &Path, to: &Path) {
 
 /// The store gone as a process's death takes it, and the directory it is
 /// opened in again. A plain store's is its own (`Db::crash`). A store
-/// under a cipher is held open in this process past the forget, so the
-/// kill is a copy of its directory, taken with the segment work paused:
+/// under a cipher is killed by a copy of its directory, taken with the
+/// segment work paused:
 /// every file as the death leaves it -- the slots, the log, and the data
 /// file with whatever the seals and merges in flight had written into it
 /// -- and none of its memory files, which is what a store under a cipher

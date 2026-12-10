@@ -258,6 +258,11 @@ supdb::db::zlz4::
 # an op).
 ~land: supdb::db::Db::seal_table 0.001
 ~merge: supdb::db::vault::names 0.014
+# A creation's steps from its barrier to its return, run as one so that
+# one that fails is put back (`put_back`): moved out of Db::create into its
+# closure, once a creation (load_durable and load_buffered 0 -> 1,335 over
+# the run, 0.013 an op, where Db::create gave up the same).
+~load_durable,load_buffered: supdb::db::Db::create 0.014
 # The ordered index bound to its segment's key section
 # (`ordindex::SOURCE_AT`), counted against 80ca119 at 945ffaf4's tree. Its
 # finishes and its open moved under new names, one function a caller where

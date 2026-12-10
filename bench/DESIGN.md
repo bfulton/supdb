@@ -783,6 +783,23 @@ wrote every commit read two to eight batches there. The first read is
 recorded only where it found its key, since a miss is not the read the
 hits are.
 
+One sync of the log and one of the directory are a price a durable arm's
+shuffled recovery pays at its open, and supdb is willing to lose them.
+Under `SyncPolicy::Always` an open returns with what it replayed durable:
+the frames a dead process left are read back out of the page cache, a
+handle of the opened store reads them as committed, and so the open
+fdatasyncs each log file it replayed a frame of and fsyncs the directory
+that names them before it returns. The ordered recovery made both syncs
+already, where it takes its run, and a buffered arm's open makes neither:
+its policy promises a commit at a sync, and what its open replayed is
+promised there. Counted at the call, the durable arm's sixteen opens of
+`strace -f -c -e trace=fsync,fdatasync bench ab --arms supdb,supdb --size
+10000 --passes recover --reps 3` make 336 fdatasyncs and 112 fsyncs at
+`8b555395` and 328 and 104 with `src/` as of `f0b9bbb6`, the commit
+before: one of each more for each of the eight shuffled opens, on a file
+its commits had synced already. What it buys: no reader of a store opened
+under `Always` reads a commit a power cut can still take.
+
 The workloads are the in-core scales'. A pairing or a bounded row runs
 them only when asked (`--passes recover`), each being two loads more an
 arm a rep.

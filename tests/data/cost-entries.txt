@@ -11,6 +11,8 @@
 
 *::Aead::decrypt	-	the cipher hook for a reference to a cipher, forwarding to it: called by an envelope's reader, never by a store in the clear
 *::Aead::encrypt	-	the same hook's writer, forwarding to the cipher it borrows
+*::KeyWrap::unwrap	-	the caller's wrap of a store's key, as any Aead gives it: called where a store under a cipher opens, never by a store in the clear
+*::KeyWrap::wrap	-	the same wrap's writer, called where a store under a cipher is made, handed to another key or its marker written anew
 Reader::Drop::drop	-	a handle's end, once a handle
 Db::Drop::drop	-	the store's close, once a store
 Db::Deref::deref	-	the borrow of a Db as its Reader, a field's address taken once a call; the suite's reads take a &Reader, so the read probes count the read and not the borrow
@@ -99,6 +101,7 @@ Db::one_names	-	a test seam or a counter: reads or sets the store's bookkeeping,
 Db::one_place	-	a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
 Db::one_read	-	a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
 Db::cipher_counts	-	a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
+Db::cipher_mark	-	the mark a caller holds of a store under a cipher: two words the store keeps, read at no key, entry, block or step of an operation
 Db::restart_cipher_peak	-	a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
 Db::drop_record_pages	-	a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
 Db::create	-	makes a store, once a store
