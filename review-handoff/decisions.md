@@ -2654,3 +2654,32 @@ Cipher memory file left after Db::crash: if the published state holds it, retire
   lets a line name a library function's monomorphs over the engine. RULED (4:27): accepted; the script's
   change is held to firing by a red input in scripts/cost-red.sh. Next: the 10M sittings.
 - A reading agent is on bench's own commits since 0b902b38 at 8684b536 (/home/user/wt-b283), for #89's merge.
+
+## 4:39 PM ET Dec 10 — KEPT 22277754: the layer's fix took most; TWO REDS LEFT UNDER LOAD, one the ENGINE'S own assertion
+- Kept 4:28: head 22277754 (tests/cutfs/mod.rs, tests/everysync.rs, ROADMAP.md; no engine line): `covered`,
+  the fixture, the other readers of what was synced named in the commit (the cut reads the last sync that
+  returned and none in flight; `baseline`; `past_loss`; a directory's failed fsync loses names), the
+  kernel's case not added (no hold on a sync inside the kernel from a test; ROADMAP says so). Its own repeat:
+  16 green of 16.
+- Mine, the `finish-one` arm eight at once on 22277754's binary: 38 green, 2 red of 40 (47 red of 48 before).
+  RED 1 (/home/user/logs/es-2227-red-assert.log): `thread 'supdb-maint' panicked at src/db.rs:67342:9: a
+  manifest written while a seal's segments are published and not durable` (`Maint::publish`'s check of
+  `seal_between_phases()`), then "a build of a form file was not collected: 15 started, 13 collected".
+  RED 2 (/home/user/logs/es-2227-red-missing.log): sync 5 of `fdatasync store.one by supdb-zbuild` failed,
+  Tear(124080): the reopen refused, manifest.alt names pcs-00000010 missing from the directory; the kept
+  failure is the merge's ("compact finish", its description owed errno 5); a third thread's fdatasync after it
+  not marked owed.
+- RULED (`now`, 4:40): #95 stays held. RED 1 first: the path by its backtrace, the hold that makes it every
+  run, the order named to me before the fix (my reading, not shown: K1 lets the finish's build raise the stop
+  from a third thread at any instant, so a turn that looked at the queue and went on reaches `publish` with
+  the stop set; in release, a manifest after a kept failure). RED 2 by its whole trail: the same hole met
+  where no assertion stands, or the layer's owing by descriptor. No push until both are named, red by a
+  fixture and green after. In the piece: no manifest after a kept failure is its contract.
+- Bench's read (a reading agent at 8684b536; finding 1 checked by me at alternate.py:696-741): the three
+  engine commits clean; B2, B3, B4, B6, B7 fixed. Sent 4:31 after the zbuild fix: R1 (in the piece) B5 half
+  closed: a pairing with no engine cell held within a tenth still exits 0 where an interval is narrow
+  ("[0.877, 1.029] 8.3% unresolved" twice: "no loss the rounds can see"): 2, with DESIGN's paragraph. R2 the
+  share's clause has no test case though the commit says so. R3 words against code in DESIGN.md. R4-R6 small
+  (`bench gate` 0 where the engine was not judged; a red-input read's 137 read as 1; a pipeline dropping an
+  exit): fixed if a few lines each, else one ROADMAP entry. ROADMAP only: `ab` medians over reps above 1,
+  B3's self-test, the refusal's place in `check.sh pair`, three reads that take the word unasked.
