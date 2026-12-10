@@ -2043,7 +2043,8 @@ and gives the median and the widest half-width of the unresolved ones. A
 pass claims that the rounds saw no loss, and a tenth only of the cells
 that line counts. Where no cell is worse and not one engine cell's
 interval is narrower than a tenth, the read is not judged to a tenth and
-fails as a check that did not run.
+fails as a check that did not run. A build against itself, the red input's
+control, is held to no cell reading worse and claims a tenth of none.
 
 A sitting that did not run fails, as a verdict the check has not earned.
 So does a row that holds a phase that did no operation or a load whose

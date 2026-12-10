@@ -75,7 +75,8 @@ refused the cold reads in), a cold cell refused in every round, a
 declared removal still measured or with no reason, no engine cell, a
 family whose rounds give no interval at its level (the fewest that do
 named), or, with no cell worse, not one engine cell whose interval is
-narrower than a tenth ("not judged to a tenth"). Anything else that stops the script is 2 as well (`entry`),
+narrower than a tenth ("not judged to a tenth"; but under --itself, a
+control, whose pass claims a tenth of no cell). Anything else that stops the script is 2 as well (`entry`),
 never the 1 of a traceback. `widths` prints the half-widths the
 signed-rank and the order statistics' intervals give the engine cells,
 by kind of quantity: the count the estimator was chosen by. `least`
@@ -729,6 +730,15 @@ def read(dirs, removed_path=None, itself=False):
           f"{tally.get('better', 0)} better by more than a tenth; {tally.get('unresolved', 0)} unresolved{widths_said}")
     if tally.get("worse"):
         return EXIT_WORSE
+    # One build against itself is a control: its pass claims that no cell
+    # read worse with nothing changed, and a tenth of no cell. At the
+    # fewest rounds a red input runs, a cell's interval is the range of
+    # its ratios, and the head against itself at ten thousand keys had not
+    # one of 59 cells narrower than a tenth where the liar beside it read
+    # five worse.
+    if itself:
+        print("no cell worse, one build against itself: a control, which claims a tenth of no cell")
+        return 0
     # What a pass claims is that the rounds saw no loss, and of the cells
     # it counted, that they held within a tenth. Where not one engine
     # cell's interval is narrower than a tenth the rounds could have told
@@ -1197,6 +1207,19 @@ def self_test():
     assert "paired one binary with itself" in said_by(read, both_dirs)
     assert quiet(read, both_dirs) == EXIT_ERROR
     assert quiet(read, both_dirs, None, True) == 0
+    assert "a control, which claims a tenth of no cell" in said_by(read, both_dirs, None, True)
+    # The control is not held to a tenth: one binary against itself whose
+    # every cell the rounds leave unresolved passes as a control, where
+    # two builds read so are not judged; and a cell worse fails it still.
+    wide = sittings(1.0, 0.2)
+    for d in wide:
+        open(os.path.join(d, "sitting.txt"), "a").write("base_sha256 aa\nhead_sha256 aa\n")
+    assert quiet(read, wide, None, True) == 0
+    assert quiet(read, wide) == EXIT_ERROR
+    worse = sittings(0.85, 0.01)
+    for d in worse:
+        open(os.path.join(d, "sitting.txt"), "a").write("base_sha256 aa\nhead_sha256 aa\n")
+    assert quiet(read, worse, None, True) == EXIT_WORSE
     assert quiet(entry, ["alternate.py", "read", "--itself"] + both_dirs) == 0
     assert quiet(widths, both_dirs) == 0
     for first in ("base", "head"):
