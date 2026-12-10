@@ -8945,7 +8945,15 @@ impl ZFinish {
                     // an output at its finish is no conversion: nothing was
                     // written, and nothing serves the output yet.
                     Ok(zfile::Outcome::NotStride(why)) => ev.stride_declined(why),
-                    Err(_) => zfile::ZEvents::add(&ev.finish_failed, 1),
+                    // The build's failed sync kept, as the collectors of
+                    // the controller's builds keep one (`Db::z_collect`):
+                    // no collector takes this build in.
+                    Err(e) => {
+                        if vault::is_sync_failure(&e) {
+                            shared.wedge(KEPT_SYNC, &e);
+                        }
+                        zfile::ZEvents::add(&ev.finish_failed, 1);
+                    }
                 }
             });
         if spawned.is_err() {

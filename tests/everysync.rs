@@ -119,6 +119,9 @@ struct Told {
     created: bool,
     /// The form builds the store counted failed, and those it tried again.
     builds: [u64; 2],
+    /// The builds at a merge's output finish (`ZFinish::build`) that
+    /// built, and those that failed.
+    finish: [u64; 2],
     /// Where the last calls begin in `answers`, behind a wait for every
     /// build of a form file to be collected, and whether the failure had
     /// been made when that wait began.
@@ -179,6 +182,11 @@ fn workload(
             told.done = c + 1;
         }
         told.call(format!("commit {c}"), always, before, r);
+        // The controller's clock, where the arm holds it: a tick a commit,
+        // which is what reads the store past its budget.
+        if let Some(inject) = &opts.zpages_inject {
+            inject.advance(std::time::Duration::from_millis(100));
+        }
         let before = made();
         match c % 11 {
             3 => told.call(
@@ -205,7 +213,9 @@ fn workload(
                 before,
                 db.settle(),
             ),
-            10 => told.call(
+            // Where the form is forced: under the controller the call
+            // waits for nothing and answers nothing.
+            10 if opts.zpages == supdb::ZPages::Always => told.call(
                 format!("the wait for builds after commit {c}"),
                 false,
                 before,
@@ -257,6 +267,7 @@ fn workload(
     told.call("the last commit".into(), false, before, db.commit());
     let z = db.zpage_counts();
     told.builds = [z.build_failed, z.build_retries];
+    told.finish = [z.finish_builds, z.finish_failed];
     s.cut_now();
     drop(db);
     told
@@ -318,6 +329,10 @@ struct Arm {
     opts: Options,
     shape: Shape,
     kinds: Vec<&'static str>,
+    /// Whether the arm is held to building form files at its merges'
+    /// output finish (`Options::zpages_build_at_finish`), and to one such
+    /// build's sync failed.
+    finish: bool,
 }
 
 /// The kinds every store issues: the log's, both slots', and the
@@ -403,6 +418,7 @@ fn arms() -> Vec<Arm> {
         kinds: of(&opts),
         opts,
         shape,
+        finish: false,
     };
     let mut v = vec![
         arm("always", base(SyncPolicy::Always)),
@@ -439,6 +455,30 @@ fn arms() -> Vec<Arm> {
     wide.shape.fixed = true;
     wide.kinds.extend(KINDS_WIDE);
     v.push(wide);
+    // The form under the controller, as shipped, past a budget nothing
+    // fits: a merge builds each output's form file as the output is
+    // finished, on a thread of the merge's making that no collector of
+    // the controller's builds takes in (`ZFinish::build`). The arms that
+    // force the form never take that path.
+    // In files, and in the store's one file, where the build's sync is
+    // the data file's.
+    for (name, one_file) in [("finish", false), ("finish-one", true)] {
+        let inject = Arc::new(supdb::ZInject::new());
+        inject.set_budget(1);
+        let mut finish = arm(
+            name,
+            Options {
+                zpages: supdb::ZPages::Auto,
+                zpages_inject: Some(inject),
+                one_file,
+                ..common::files(base(SyncPolicy::Always))
+            },
+        );
+        finish.finish = true;
+        // Records of one length, none in a block, which a build declines.
+        finish.shape.fixed = true;
+        v.push(finish);
+    }
     for (name, o) in [
         ("cipher", cipher(base(SyncPolicy::Always))),
         (
@@ -459,6 +499,7 @@ fn arms() -> Vec<Arm> {
             opts: o,
             shape,
             kinds,
+            finish: false,
         });
     }
     v
@@ -552,6 +593,7 @@ fn every_sync_of(arm: &Arm) {
         opts,
         shape,
         kinds,
+        finish,
     } = arm;
     let d = dir(&format!("everysync-{name}"));
     let s = cutfs::watch(&[&d]);
@@ -570,6 +612,11 @@ fn every_sync_of(arm: &Arm) {
     let bad: Vec<_> = told.answers.iter().filter(|(_, r, _)| r.is_err()).collect();
     assert!(bad.is_empty(), "{name}: with nothing failed: {bad:?}");
     assert_eq!(told.builds, [0, 0], "{name}: premise, no build failed");
+    assert_eq!(told.finish[1], 0, "{name}: premise, no build failed");
+    assert!(
+        !*finish || told.finish[0] > 0,
+        "{name}: premise, the merges built form files at their outputs' finish"
+    );
     let census = census.lock().unwrap().clone();
     let total: u64 = census.values().sum();
     println!("{name}: {total} syncs of {} kinds", census.len());
@@ -591,6 +638,8 @@ fn every_sync_of(arm: &Arm) {
     // window between the guard and whoever is owed the error and keeps
     // it, which the reopen holds each commit of to the device.
     let mut guarded_ok = 0usize;
+    // The runs in which a build at a merge's output finish failed.
+    let mut finish_failed = 0u64;
     // Each kind's first, second, ... sync failed, to one past the count
     // made with nothing failed: the threads' order moves a count by a few
     // between runs, and a run that issues fewer of a kind fails none.
@@ -629,6 +678,7 @@ fn every_sync_of(arm: &Arm) {
                 continue;
             }
             failed_kinds.insert(kind_failed.clone());
+            finish_failed += u64::from(told.finish[1] > 0);
             if kind_failed == GUARDED {
                 guarded_ok += told
                     .answers
@@ -692,6 +742,10 @@ fn every_sync_of(arm: &Arm) {
     assert!(
         unfailed.is_empty(),
         "{name}: no sync of the kinds {unfailed:?} was failed in {runs} runs"
+    );
+    assert!(
+        !*finish || finish_failed > 0,
+        "{name}: no build at a merge's output finish failed in {runs} runs"
     );
     // Under a policy that syncs every commit each of those is one the
     // reopen was held to (`Told::acked`).
