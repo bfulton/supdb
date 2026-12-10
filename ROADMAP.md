@@ -508,8 +508,11 @@ a tenth behind its comparator or behind a shape the engine already reaches.
   `a_sync_in_flight_across_another_descriptions_failed_writeback_covers_what_it_read`
   holds of the layer. `tests/kernel.rs` holds the layer's answers to a
   kernel's for a failed sync and a failed writeback between two
-  descriptions, and has no case of a sync in flight across either. Done
-  when it has one.
+  descriptions, and has no case of a sync in flight across either. The
+  layer also owes a failure by descriptor number, so a number closed since
+  the failure and given to a later open is told it once, which a kernel
+  does not do. Done when `tests/kernel.rs` has the case and the layer owes
+  by description.
 - [ ] **The syncs an open issues, failed in turn.** `tests/everysync.rs`
   counts and fails every sync of a store it creates; the syncs an open of a
   store that stands issues are outside its count: the log it read back and

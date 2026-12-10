@@ -950,7 +950,7 @@ fn on_sync_answered(fd: c_int, what: &str, real: impl FnOnce() -> c_long) -> c_l
     if let Some(h) = hook {
         h(what, &p);
     }
-    let _g = GATE.read().unwrap_or_else(|e| e.into_inner());
+    let mut gate = Some(GATE.read().unwrap_or_else(|e| e.into_inner()));
     // What the sync covers is what stood as it began, read under the
     // session's lock with a ticket, so that of two syncs of one file the
     // one that began later is the one kept, whichever returns last. The
@@ -1011,7 +1011,15 @@ fn on_sync_answered(fd: c_int, what: &str, real: impl FnOnce() -> c_long) -> c_l
         })
         .flatten();
         if let Some(h) = hook {
+            // Outside the gate, which is the whole process's: a test that
+            // holds a sync here would hold every cut of every session
+            // behind it, and every call of the process behind the cut that
+            // waits (a second seal's write never made, in one run of a
+            // thousand beside another test's cut). The sync makes no call
+            // while it is held, and takes the gate again for its own.
+            drop(gate.take());
             h(what, &p);
+            gate = Some(GATE.read().unwrap_or_else(|e| e.into_inner()));
         }
     }
     let r = real();
@@ -1097,6 +1105,8 @@ fn on_sync_answered(fd: c_int, what: &str, real: impl FnOnce() -> c_long) -> c_l
             }
         }
     }
+    // The gate held to here, as it was: the record above is the call's.
+    drop(gate);
     r
 }
 
