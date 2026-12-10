@@ -486,7 +486,10 @@ trace=write,pwrite64,writev,pwritev,pwritev2,syncfs` around `bench run
 --scale quick --top 10000 --reps 1 --arms ARM --passes load`, at the commit
 of this paragraph). FASTER writes its log and index by libaio, which the
 count does not see, so its arm has no split and its total is judged whole
-(`engines::Features::write_calls`). The remainder moves in the device's
+(`engines::Features::write_calls`). Where the platform keeps no count of a
+process's write calls, as macOS keeps none, no arm has the split, and a
+row there carries the device's bytes alone
+(`env::IoCounters::handed_bytes`). The remainder moves in the device's
 own steps, whole 4 KiB blocks, with when the journal commits: on the hosted
 runners every sample of every supdb arm's load differs from the others by
 whole blocks, a row one to six blocks above a window of three read worse

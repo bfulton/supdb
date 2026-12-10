@@ -3615,7 +3615,8 @@ fn ordered_load(
 /// writeback not written, and the journal's and the metadata's blocks
 /// added, which move with when the journal commits.
 /// None where the engine writes its files other than by write calls
-/// (`Features::write_calls`), whose bytes the count cannot see.
+/// (`Features::write_calls`), whose bytes the count cannot see, and where
+/// the platform keeps no count of them (`IoCounters::handed_bytes`).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct LoadBytes {
     pub device: u64,
@@ -3623,12 +3624,13 @@ pub struct LoadBytes {
 }
 
 impl LoadBytes {
-    /// The device's bytes, and the bytes handed where the engine's
-    /// features say its writes are write calls.
-    pub fn of(device: u64, handed: u64, f: &Features) -> LoadBytes {
+    /// The device's bytes, and the bytes handed where the platform
+    /// counted them and the engine's features say its writes are write
+    /// calls.
+    pub fn of(device: u64, handed: Option<u64>, f: &Features) -> LoadBytes {
         LoadBytes {
             device,
-            handed: f.write_calls.then_some(handed),
+            handed: handed.filter(|_| f.write_calls),
         }
     }
 }
@@ -8970,14 +8972,27 @@ mod tests {
             write_calls: true,
         };
         assert_eq!(
-            LoadBytes::of(1_712_128, 1_513_057, &f),
+            LoadBytes::of(1_712_128, Some(1_513_057), &f),
             LoadBytes {
                 device: 1_712_128,
                 handed: Some(1_513_057)
             }
         );
+        // A platform with no count of the bytes handed has no split: none,
+        // never a zero beside the device's bytes.
+        assert_eq!(LoadBytes::of(1_712_128, None, &f).handed, None);
+        // This platform's count is there or it is not, and is none where
+        // it is not: on Linux the process's `wchar`, which a process that
+        // has written anything reads above zero.
+        let io = crate::env::IoCounters::read_now();
+        if cfg!(target_os = "linux") {
+            assert!(io.handed_bytes.is_some_and(|b| b > 0), "{io:?}");
+        } else if cfg!(target_os = "macos") {
+            assert_eq!(io.handed_bytes, None);
+        }
+        assert_eq!(io.since(&io).handed_bytes, io.handed_bytes.map(|_| 0));
         f.write_calls = false;
-        assert_eq!(LoadBytes::of(33_632_256, 2_506, &f).handed, None);
+        assert_eq!(LoadBytes::of(33_632_256, Some(2_506), &f).handed, None);
         #[cfg(faster)]
         {
             let root =
