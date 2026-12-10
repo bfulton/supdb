@@ -67966,7 +67966,10 @@ impl Maint {
         // range is due when it holds `l0_trigger` pieces, a piece not
         // aligned to the live ranges selects every range it overlaps, and
         // before the first partitioning the trigger counts every piece.
-        match self.merge_due(trigger) {
+        let plan_t = self.merge_trace.then(std::time::Instant::now);
+        let due_all = self.merge_due(trigger);
+        let due_ms = plan_t.map_or(0.0, |t| t.elapsed().as_secs_f64() * 1e3);
+        match due_all {
             None => {
                 if self.l0_len() >= trigger {
                     if self.opts.promote && self.promote_unpartitioned()? {
@@ -67998,8 +68001,19 @@ impl Maint {
                     due
                 };
                 if due.is_empty() {
+                    if plan_t.is_some() {
+                        eprintln!(
+                            "plantrace t={:.6} trigger {} chain {} due_ms {:.1} held-all inflight {}",
+                            mono_secs(),
+                            trigger,
+                            self.merge_why.1,
+                            due_ms,
+                            self.compacting.len()
+                        );
+                    }
                     return Ok(());
                 }
+                let due_free_n = due.len();
                 let due = if self.opts.promote {
                     self.promote_ranges(due)?
                 } else {
@@ -68008,7 +68022,55 @@ impl Maint {
                 if due.is_empty() {
                     return Ok(());
                 }
+                let rest_n = due.len();
+                let cap_t = self.merge_trace.then(std::time::Instant::now);
                 let due = self.cap_due(due);
+                let cap_ms = cap_t.map_or(0.0, |c| c.elapsed().as_secs_f64() * 1e3);
+                if let (Some(t), Some(c)) = (plan_t, cap_t) {
+                    // The plan's trace (`SUPDB_MERGE_TRACE`): what each
+                    // step of it took, the ranges in key order with the
+                    // pieces each holds, and which the capped run took.
+                    let mut parts: Vec<Fence> = self
+                        .segs()
+                        .iter()
+                        .filter(|s| s.level > 0)
+                        .map(|s| (s.lo.clone(), s.hi.clone()))
+                        .collect();
+                    parts.sort();
+                    parts.dedup();
+                    let mut by = vec![0usize; parts.len()];
+                    let mut wide = 0usize;
+                    for s in self.segs().iter().filter(|s| s.level == 0) {
+                        match parts.binary_search(&(s.lo.clone(), s.hi.clone())) {
+                            Ok(i) => by[i] += 1,
+                            Err(_) => wide += 1,
+                        }
+                    }
+                    let took: Vec<String> = due
+                        .iter()
+                        .map(|f| match parts.binary_search(f) {
+                            Ok(i) => format!("{i}:{}", by[i]),
+                            Err(_) => "?".to_string(),
+                        })
+                        .collect();
+                    eprintln!(
+                        "plantrace t={:.6} trigger {} chain {} due_ms {:.1} promote_ms {:.1} cap_ms {:.1} ranges {} due_free {} after_promote {} inflight {} room {} wide {} took [{}] by [{}]",
+                        mono_secs(),
+                        trigger,
+                        self.merge_why.1,
+                        due_ms,
+                        (c.duration_since(t).as_secs_f64() * 1e3) - due_ms,
+                        cap_ms,
+                        parts.len(),
+                        due_free_n,
+                        rest_n,
+                        self.compacting.len(),
+                        self.merges_room(),
+                        wide,
+                        took.join(" "),
+                        by.iter().map(|n| n.to_string()).collect::<Vec<_>>().join(" ")
+                    );
+                }
                 self.start_compact(Some(due))
             }
             Some(_) => Ok(()),
