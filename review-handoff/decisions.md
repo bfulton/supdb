@@ -1831,3 +1831,19 @@ Cipher memory file left after Db::crash: if the published state holds it, retire
 - A ROADMAP-only last commit is checked by `git diff --stat` against 9bb9bcb0 and the groups that read ROADMAP.md,
   on both machines; the engine checks stand on 9bb9bcb0.
 - The owner, 11:55 PM: a request for status is a question, not a stop. Answer it and keep going.
+
+## 12:26 AM ET Dec 10 — cost on 9bb9bcb0 against 80ca119 GREEN; the fuzz four ways started on it
+- `COST_BASE=80ca119 sh scripts/check.sh cost` in /home/user/wt-merge at 9bb9bcb0, alone, 11:39 PM-12:26 AM: `cost:
+  green`, `all checks passed: cost`, exit 0 (cost-85-9bb9.log).
+- An op against 80ca119: read -29.31, read_z -74.53, read_s -31.00, scan +5.34, scan_long +5.36, scan_z -8.27,
+  scan_long_z +15.32, scan_s +3.98, scan_long_s +0.23, load_durable -54.80, load_buffered -57.67, commit_durable
+  -15.47, commit_buffered -15.47, work -13.28, merge -155.53, land -3.31, seal -44.61, scan_at +0.00, shared_read
+  +4.00, shared_read_mixed -64.64, shared_update -4.00, shared_update_mixed -68.19, shared_rmw -8.00,
+  shared_rmw_resized -7.73, shared_rmw_appended -7.37.
+- land read -16.12 (4036f56d), -10.08 (87fa5562), -3.31 here. Read by the rows: the head's side is steady (total
+  358,128,920 / 358,610,853 / 358,675,718); 80ca119's own side moves (359,740,673 / 359,618,982 / 359,007,212), in
+  libc under the probe's threads (`__memcpy_avx_unaligned_erms` 16,604,995 / 16,579,913 / 16,194,742, `_int_malloc`
+  2,288,570 / 2,284,069 / 2,058,765). The engine's rows are the same in all three (log_write -30.001, put_pinned
+  +15.452, settle_each +0.875). So the probe's total carries about 7 an op of the base side's spread: a land red or
+  green inside that is read by its rows.
+- Running: the fuzz 24..224 four ways on 9bb9bcb0 (fuzz-85-9bb9.log).
