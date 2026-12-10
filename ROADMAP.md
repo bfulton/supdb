@@ -975,6 +975,21 @@ a tenth behind its comparator or behind a shape the engine already reaches.
   move are named (`--dump-instr=yes` over two runs of one binary) and the
   count is made the same run to run, or the function is held to a bound of
   its measured spread.
+- [ ] **A count that moves with its source unchanged.** In `land`,
+  `Reader::patch_block` reads one instruction a call over 283d193e's
+  (+12,465 in 12,5xx calls) with its source and the source of every
+  function it calls or inlines the base's byte for byte: the same 67 call
+  targets with the same counts in both binaries, 3,625 instructions against
+  3,631, `self` spilled at entry and the block that marks the table dirty
+  placed ahead. While the read paths' error sites stood on `vault::context`
+  the same run charged `Reader::raw_scan` two a call and `patch_block`
+  nothing; with them at the base's text it is `patch_block`'s. Cleared: the
+  field `Shared` lost (`maint_gone`) put back, and `merge_due` under one
+  name or two. It stood at f445f15, before the fixes after it. Held to a
+  bound in `scripts/cost-hot.txt`; the hunk is not named. Done when a
+  bisect by hunk of the branch's diff against 283d193e, hand-built since
+  its halves do not compile apart, names the hunk, before the final count
+  against main is read.
 - [ ] **Main's #30 to #33 held under a cipher.** Handles that write a shared
   live table (`Options::shared_writers`), drains answered at the seal's
   readable landing (`drain_answers_readable`), copies claimed by key

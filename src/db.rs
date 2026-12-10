@@ -26225,7 +26225,7 @@ fn compact_run<R: MergeRest>(plan: MergePlan, rest: R) -> Result<MergeOut> {
                 for &(i, rank) in &tied[start..] {
                     blobs[i]
                         .values_at(rank, |v| w.value(v))
-                        .map_err(|e| vault::context(e, "compact read"))?;
+                        .map_err(|e| err(&format!("compact read: {e}")))?;
                 }
                 Ok(())
             })
@@ -26260,7 +26260,7 @@ fn compact_run<R: MergeRest>(plan: MergePlan, rest: R) -> Result<MergeOut> {
                 for &(i, exts, tail) in &found[start..] {
                     blobs[i]
                         .read_exts(&exts, tail, |v| w.value(v))
-                        .map_err(|e| vault::context(e, "compact read"))?;
+                        .map_err(|e| err(&format!("compact read: {e}")))?;
                 }
                 Ok(())
             })?;
@@ -34962,7 +34962,7 @@ impl Reader {
     /// load after it. The first such piece's ranges, a call: the trigger
     /// under a load takes them a piece at a time, each merge small beside
     /// the writes it runs with. A flush's drain asks for every such
-    /// piece's at once (`merge_due_of`, `Maint::drain_round`): taken a
+    /// piece's at once (`every`, `Maint::drain_round`): taken a
     /// piece a round there, a flush over three thousand of them ran rounds
     /// by the thousand, each a merge and a landing, where the trigger
     /// taking them all at once under a load merged twice as often and
@@ -34970,14 +34970,12 @@ impl Reader {
     /// ten million keys). Otherwise a range is selected when it holds at
     /// least `threshold` pieces. `maybe_compact` uses the trigger as the
     /// threshold; a flush uses one.
-    fn merge_due(&self, threshold: usize) -> Option<Vec<Fence>> {
-        self.merge_due_of(threshold, false)
-    }
-
-    /// `merge_due`, naming the ranges of every piece aligned to no live
-    /// range where `every` is set, and of the first such piece alone
-    /// where it is not.
-    fn merge_due_of(&self, threshold: usize, every: bool) -> Option<Vec<Fence>> {
+    ///
+    /// `every` names the ranges of every piece aligned to no live range,
+    /// and without it of the first such piece alone. One function under
+    /// the one name: its instructions are counted against the base's
+    /// (`scripts/cost.sh`, the merge and the landing).
+    fn merge_due(&self, threshold: usize, every: bool) -> Option<Vec<Fence>> {
         let parts: Vec<Fence> = self
             .segs()
             .iter()
@@ -36249,7 +36247,7 @@ impl Reader {
             Some(true) if seg.raw().key_at(rank) == Some(key) => Some(
                 seg.raw()
                     .values_at(rank, &mut *f)
-                    .map_err(|e| vault::context(e, "segment read"))?,
+                    .map_err(|e| err(&format!("segment read: {e}")))?,
             ),
             _ => None,
         };
@@ -36406,7 +36404,7 @@ impl Reader {
         };
         let served = z
             .read_all(&self.zmemo, seg.blob.for_zfile(), key, f)
-            .map_err(|e| vault::context(e, "segment read"))?;
+            .map_err(|e| err(&format!("segment read: {e}")))?;
         self.zmemo_take();
         match served {
             zfile::ZRead::Served { n, decoded } => {
@@ -36437,7 +36435,7 @@ impl Reader {
         let raw = || {
             seg.raw()
                 .count(key)
-                .map_err(|e| vault::context(e, "segment count"))
+                .map_err(|e| err(&format!("segment count: {e}")))
         };
         if !self.z_on() {
             return raw();
@@ -36508,7 +36506,7 @@ impl Reader {
         };
         let r = z
             .scan_at(&self.zmemo, seg.blob.for_zfile(), rank, n, f)
-            .map_err(|e| vault::context(e, "segment scan"))?;
+            .map_err(|e| err(&format!("segment scan: {e}")))?;
         self.zmemo_take();
         self.zbump_by(|s| &s.zscangroups, r.decoded);
         self.zbump_by(|s| &s.zinplace, r.inplace);
@@ -36550,7 +36548,7 @@ impl Reader {
     ) -> Result<usize> {
         seg.raw()
             .scan_either(rank, n, f)
-            .map_err(|e| vault::context(e, "segment scan"))
+            .map_err(|e| err(&format!("segment scan: {e}")))
     }
 
     /// A scan's seek of a partition: the rank of the first key at or after
@@ -36619,7 +36617,7 @@ impl Reader {
         let raw = |f: &mut F| {
             seg.raw()
                 .values_at(rank, &mut *f)
-                .map_err(|e| vault::context(e, "segment scan read"))
+                .map_err(|e| err(&format!("segment scan read: {e}")))
         };
         if !self.z_on() {
             return raw(f);
@@ -36629,7 +36627,7 @@ impl Reader {
         };
         let served = z
             .values_at(&self.zmemo, seg.blob.for_zfile(), rank, f)
-            .map_err(|e| vault::context(e, "segment scan read"))?;
+            .map_err(|e| err(&format!("segment scan read: {e}")))?;
         self.zmemo_take();
         match served {
             zfile::ZRead::Served { n, decoded } => {
@@ -36716,7 +36714,7 @@ impl Reader {
         } else {
             blob.scan_either(rank, n, &mut *f)
         };
-        r.map_err(|e| vault::context(e, "segment scan"))
+        r.map_err(|e| err(&format!("segment scan: {e}")))
     }
 
     /// `Blob::values_at` for the block cache: the values of the record at
@@ -36728,7 +36726,7 @@ impl Reader {
         } else {
             seg.raw()
                 .values_at(rank, &mut *f)
-                .map_err(|e| vault::context(e, "block cache read"))
+                .map_err(|e| err(&format!("block cache read: {e}")))
         }
     }
 
@@ -37507,7 +37505,7 @@ impl Reader {
                     .read_all_fixed_hashed(key, self.placed_word(seg, key), f)
                 {
                     Ok(k) => n += k,
-                    Err(e) => return Some(Err(vault::context(e, "segment read"))),
+                    Err(e) => return Some(Err(err(&format!("segment read: {e}")))),
                 }
             }
         }
@@ -37630,7 +37628,7 @@ impl Reader {
                     .read_all_fixed_hashed(key, self.placed_word(seg, key), f)
                 {
                     Ok(k) => n += k,
-                    Err(e) => return Some(Err(vault::context(e, "segment read"))),
+                    Err(e) => return Some(Err(err(&format!("segment read: {e}")))),
                 }
             }
         }
@@ -37720,7 +37718,7 @@ impl Reader {
                     .read_all_fixed_hashed(key, self.placed_word(seg, key), f)
                 {
                     Ok(k) => below = k,
-                    Err(e) => return Some(Err(vault::context(e, "segment read"))),
+                    Err(e) => return Some(Err(err(&format!("segment read: {e}")))),
                 }
             }
         }
@@ -37844,7 +37842,7 @@ impl Reader {
         let seg_read = |seg: &Seg, f: &mut F| {
             seg.raw()
                 .read_all_fixed_hashed(key, seg.word(key), f)
-                .map_err(|e| vault::context(e, "segment read"))
+                .map_err(|e| err(&format!("segment read: {e}")))
         };
         if start == 0 {
             if let Some(seg) = part {
@@ -45543,7 +45541,7 @@ impl Reader {
                         c.seg
                             .raw()
                             .values_at(c.rank, &mut emit)
-                            .map_err(|e| vault::context(e, "segment scan read"))?;
+                            .map_err(|e| err(&format!("segment scan read: {e}")))?;
                     }
                     c.rank += 1;
                     c.key = c.seg.raw().key_at(c.rank);
@@ -45609,7 +45607,7 @@ impl Reader {
         let raw_count = |s: &Seg| {
             s.raw()
                 .count_hashed(key, s.word(key))
-                .map_err(|e| vault::context(e, "segment count"))
+                .map_err(|e| err(&format!("segment count: {e}")))
         };
         let part = segs[..np].get(at).filter(|s| holds(s));
         let l0 = st.pieces_over(np, at);
@@ -62054,7 +62052,7 @@ impl<'s> BuildCtx<'s> {
         let held = &ov.held[o.pieces.start as usize..o.pieces.end as usize];
         let nc = src.l0.len();
         let key = o.key;
-        let read = |e: std::io::Error| vault::context(e, "block cache read");
+        let read = |e: std::io::Error| err(&format!("block cache read: {e}"));
         // A key no partition record of its own and one source holds emits
         // that source whatever the search finds: the search names the
         // oldest source to emit, and a lone source is at or past it. The
@@ -62891,7 +62889,7 @@ impl<'a> PartReader<'a> {
         };
         let (got, _) = c
             .walk_run_ahead(None, n, want - n, f)
-            .map_err(|e| vault::context(e, "segment scan"))?;
+            .map_err(|e| err(&format!("segment scan: {e}")))?;
         self.at = rank + got;
         self.took(got);
         if got < n {
@@ -62927,7 +62925,7 @@ impl<'a> PartReader<'a> {
         };
         let (got, at) = c
             .walk_run_ahead(Some(key), end - rank, want - (end - rank), f)
-            .map_err(|e| vault::context(e, "segment scan"))?;
+            .map_err(|e| err(&format!("segment scan: {e}")))?;
         self.at = rank + got;
         self.took(got);
         Ok(if got >= end - rank {
@@ -62996,7 +62994,7 @@ impl<'a> PartReader<'a> {
                 c.resume();
                 return c
                     .values(f)
-                    .map_err(|e| vault::context(e, "block cache read"));
+                    .map_err(|e| err(&format!("block cache read: {e}")));
             }
         }
         self.rd.cache_values(self.seg, rank, f)
@@ -63058,7 +63056,7 @@ impl PWalk<'_> {
             PWalk::Raw { seg, rank, .. } => seg.raw().values_at(*rank, &mut *f),
             PWalk::Z(c) => c.values(f),
         }
-        .map_err(|e| vault::context(e, "segment scan read"))
+        .map_err(|e| err(&format!("segment scan read: {e}")))
     }
 
     /// One key on.
@@ -65040,7 +65038,7 @@ impl Maint {
             // for the trigger and this returned, so every read consulted
             // it and every scan took the merge path for the store's life.
             if look && self.opts.promote {
-                let done = match self.merge_due(1) {
+                let done = match self.merge_due(1, false) {
                     Some(due) if !due.is_empty() => self.promote_ranges(due).map(|_| ()),
                     _ => Ok(()),
                 };
@@ -66138,7 +66136,7 @@ impl Maint {
                 // And where no piece is left but a partition is due by
                 // itself (`bare_due`).
                 if self.segs().iter().any(|s| s.level == 0) || self.bare_due() {
-                    match self.merge_due(1) {
+                    match self.merge_due(1, false) {
                         None => self.start_compact(None)?,
                         Some(due) if !due.is_empty() => {
                             let due = if self.opts.promote {
@@ -66166,9 +66164,9 @@ impl Maint {
     /// ordered or skewed load rewrites the partitions it touched and not
     /// the store. Before the first partitioning everything is partitioned
     /// from every key. Pieces aligned to no partition are taken together,
-    /// the ranges of all of them one merge (`merge_due_of`).
+    /// the ranges of all of them one merge (`merge_due`'s `every`).
     fn drain_round(&mut self) -> Result<()> {
-        match self.merge_due_of(1, true) {
+        match self.merge_due(1, true) {
             Some(fences) if !fences.is_empty() => {
                 let fences = if self.opts.promote {
                     self.promote_ranges(fences)?
@@ -66541,7 +66539,7 @@ impl Maint {
         // range is due when it holds `l0_trigger` pieces, a piece not
         // aligned to the live ranges selects every range it overlaps, and
         // before the first partitioning the trigger counts every piece.
-        match self.merge_due(trigger) {
+        match self.merge_due(trigger, false) {
             None => {
                 if self.l0_len() >= trigger {
                     if self.opts.promote && self.promote_unpartitioned()? {
@@ -79431,7 +79429,12 @@ mod drain_rounds {
             );
             m.drain_rounds(&mut |m| {
                 rounds += 1;
-                let one: Vec<Fence> = m.merge_due(1).into_iter().flatten().take(1).collect();
+                let one: Vec<Fence> = m
+                    .merge_due(1, false)
+                    .into_iter()
+                    .flatten()
+                    .take(1)
+                    .collect();
                 m.start_compact(Some(one))?;
                 m.join_compact()
             })?;

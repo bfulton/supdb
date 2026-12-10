@@ -8721,108 +8721,316 @@ fn rewordings(src: &BTreeMap<String, String>) -> Vec<(String, usize, String, Str
 }
 
 /// The sites that word a new error from a caught one and are not to keep
-/// its mark, by file, function and the start of the words, each with its
-/// reason.
-const REWORDED_EXEMPT: &[(&str, &str, &str, &str)] = &[
+/// its mark, by file, function and the start of the words, with how many
+/// sites of the function carry those words and the reason. A site is
+/// exempt by its name and its count: a second site under a name is red
+/// until it is counted here with the first.
+///
+/// The reads are here because they are counted: a `map_err` through
+/// `vault::context` on a read's path moved the code around the call, a
+/// few instructions a key on every read and scan of a store where nothing
+/// has failed (`scripts/cost.sh` against the base: `Reader::scan_blocks`
+/// +18.79 a scan, `compact_run` +16 an op), for a mark no read can carry.
+const REWORDED_EXEMPT: &[(&str, &str, &str, usize, &str)] = &[
     (
         "src/db.rs",
         "kept_copy",
         "e.to_string()",
+        1,
         "a copy of the kept answer, which `kept_answer` words and never marks",
     ),
     (
         "src/db.rs",
         "merge_refusal_named",
         "{e} (a merge {shape}, over {inputs} inputs)",
+        1,
         "a writer's refusal of a key section past its limit alone (`is_recs_refusal`), never a sync's",
     ),
     (
         "src/db.rs",
         "pending_whole",
         "refused: the newest manifest slot names {name} pending, a segment",
+        1,
         "an open's refusal of a segment a newer release wrote (`ErrorKind::Unsupported`), never a sync's",
     ),
     (
         "src/db/vault.rs",
         "master",
         "the caller's cipher could not be placed in memory kept out of a core file: {e}",
+        1,
         "the placement of the caller's key in locked memory, never a sync's",
     ),
     (
         "src/db/vault.rs",
         "step_failed",
         "the caller's cipher {step}: {e}",
+        1,
         "the caller's cipher's own failure to seal or open, never a sync's",
     ),
     (
         "src/db/vault.rs",
         "context",
         "{what}: {e}",
+        2,
         "`context` itself, which marks what it words where the caught error was marked",
     ),
     (
         "src/db/zfile.rs",
         "write_pages",
         "z build: a page fails the reader's checks: {e}",
+        1,
         "a page's check: the caught error is a ZError, never a sync's",
     ),
     (
         "src/db/zfile.rs",
         "write_stride",
         "z build: the stride trailer: {e}",
+        1,
         "the trailer's encoding: a ZError, never a sync's",
     ),
     (
         "src/db/zfile.rs",
         "sample_of",
         "z sample: a page fails its own parse: {e}",
+        1,
         "a page's parse: a ZError, never a sync's",
     ),
     (
         "src/db/zfile.rs",
         "sample_of",
         "z sample: a page fails its own decode: {e}",
+        1,
         "a group's decode: a ZError, never a sync's",
     ),
     (
         "src/db/zfile.rs",
         "sample_of",
         "z sample: a group fails its own walk: {e}",
+        1,
         "a group's walk: a ZError, never a sync's",
+    ),
+    (
+        "src/db.rs",
+        "compact_run",
+        "compact read: {e}",
+        2,
+        "a merge's read of an input's values, on whose path no sync is issued: never a sync's",
+    ),
+    (
+        "src/db.rs",
+        "part_via_ord",
+        "segment read: {e}",
+        1,
+        "a read of a segment's bytes, on whose path no sync is issued: never a sync's",
+    ),
+    (
+        "src/db.rs",
+        "part_read_z",
+        "segment read: {e}",
+        1,
+        "a read of a segment's bytes, on whose path no sync is issued: never a sync's",
+    ),
+    (
+        "src/db.rs",
+        "part_count_z",
+        "segment count: {e}",
+        1,
+        "a read of a segment's bytes, on whose path no sync is issued: never a sync's",
+    ),
+    (
+        "src/db.rs",
+        "part_scan_z",
+        "segment scan: {e}",
+        1,
+        "a read of a segment's bytes, on whose path no sync is issued: never a sync's",
+    ),
+    (
+        "src/db.rs",
+        "part_scan_rest",
+        "segment scan: {e}",
+        1,
+        "a read of a segment's bytes, on whose path no sync is issued: never a sync's",
+    ),
+    (
+        "src/db.rs",
+        "part_values_z",
+        "segment scan read: {e}",
+        2,
+        "a read of a segment's bytes, on whose path no sync is issued: never a sync's",
+    ),
+    (
+        "src/db.rs",
+        "raw_scan",
+        "segment scan: {e}",
+        1,
+        "a read of a segment's bytes, on whose path no sync is issued: never a sync's",
+    ),
+    (
+        "src/db.rs",
+        "cache_values",
+        "block cache read: {e}",
+        1,
+        "a read of a segment's bytes, on whose path no sync is issued: never a sync's",
+    ),
+    (
+        "src/db.rs",
+        "read_placed",
+        "segment read: {e}",
+        1,
+        "a read of a segment's bytes, on whose path no sync is issued: never a sync's",
+    ),
+    (
+        "src/db.rs",
+        "read_layers",
+        "segment read: {e}",
+        1,
+        "a read of a segment's bytes, on whose path no sync is issued: never a sync's",
+    ),
+    (
+        "src/db.rs",
+        "read_lone",
+        "segment read: {e}",
+        1,
+        "a read of a segment's bytes, on whose path no sync is issued: never a sync's",
+    ),
+    (
+        "src/db.rs",
+        "read_sources",
+        "segment read: {e}",
+        1,
+        "a read of a segment's bytes, on whose path no sync is issued: never a sync's",
+    ),
+    (
+        "src/db.rs",
+        "scan_merged",
+        "segment scan read: {e}",
+        1,
+        "a read of a segment's bytes, on whose path no sync is issued: never a sync's",
+    ),
+    (
+        "src/db.rs",
+        "count_in",
+        "segment count: {e}",
+        1,
+        "a read of a segment's bytes, on whose path no sync is issued: never a sync's",
+    ),
+    (
+        "src/db.rs",
+        "emit_over",
+        "block cache read: {e}",
+        1,
+        "a read of a segment's bytes, on whose path no sync is issued: never a sync's",
+    ),
+    (
+        "src/db.rs",
+        "scan",
+        "segment scan: {e}",
+        1,
+        "a read of a segment's bytes, on whose path no sync is issued: never a sync's",
+    ),
+    (
+        "src/db.rs",
+        "scan_until",
+        "segment scan: {e}",
+        1,
+        "a read of a segment's bytes, on whose path no sync is issued: never a sync's",
+    ),
+    (
+        "src/db.rs",
+        "values_at",
+        "block cache read: {e}",
+        1,
+        "a read of a segment's bytes, on whose path no sync is issued: never a sync's",
+    ),
+    (
+        "src/db.rs",
+        "values",
+        "segment scan read: {e}",
+        1,
+        "a read of a segment's bytes, on whose path no sync is issued: never a sync's",
     ),
 ];
 
+/// What is wrong with `hits` against `REWORDED_EXEMPT`: each site under no
+/// exemption, and each exemption that does not name as many sites as it
+/// says.
+fn rewording_faults(hits: &[(String, usize, String, String)]) -> Vec<String> {
+    let under = |f: &str, func: &str, lit: &str| {
+        REWORDED_EXEMPT
+            .iter()
+            .position(|(ef, efn, el, _, _)| *ef == f && *efn == func && lit.starts_with(el))
+    };
+    let mut out: Vec<String> = hits
+        .iter()
+        .filter(|(f, _, lit, func)| under(f, func, lit).is_none())
+        .map(|(f, ln, lit, func)| {
+            format!("{f}:{ln}: {func}: \"{lit}\": outside vault::context and vault::reworded")
+        })
+        .collect();
+    for (i, (ef, efn, el, n, why)) in REWORDED_EXEMPT.iter().enumerate() {
+        let got = hits
+            .iter()
+            .filter(|(f, _, lit, func)| under(f, func, lit) == Some(i))
+            .count();
+        if got != *n {
+            out.push(format!(
+                "{ef}: {efn}: \"{el}\": the exemption counts {n} sites and names {got} ({why})"
+            ));
+        }
+    }
+    out
+}
+
 /// Every error the library words from a caught one keeps the mark a
 /// failed sync carries: through `vault::context` or `vault::reworded`, or
-/// named exempt with its reason. A site written straight with `err(&format!(".. {e}"))` would
-/// answer a failed sync once, as a plain error, where the store keeps it.
+/// named exempt with its count and its reason. A site written straight
+/// with `err(&format!(".. {e}"))` would answer a failed sync once, as a
+/// plain error, where the store keeps it.
 #[test]
 fn every_error_the_library_rewords_keeps_the_sync_mark() {
     let src = sources(&root());
-    let hits = rewordings(&src);
-    let exempt = |f: &str, func: &str, lit: &str| {
-        REWORDED_EXEMPT
-            .iter()
-            .any(|(ef, efn, el, _)| *ef == f && *efn == func && lit.starts_with(el))
-    };
-    let bare: Vec<String> = hits
-        .iter()
-        .filter(|(f, _, lit, func)| !exempt(f, func, lit))
-        .map(|(f, ln, lit, func)| format!("{f}:{ln}: {func}: \"{lit}\""))
-        .collect();
+    let faults = rewording_faults(&rewordings(&src));
     assert!(
-        bare.is_empty(),
-        "an error worded from a caught one outside vault::context and vault::reworded, which \
-         drops a failed sync's mark:\n  {}",
-        bare.join("\n  ")
+        faults.is_empty(),
+        "an error worded from a caught one, which drops a failed sync's mark:\n  {}",
+        faults.join("\n  ")
     );
-    for (ef, efn, el, why) in REWORDED_EXEMPT {
-        assert!(
-            hits.iter()
-                .any(|(f, _, lit, func)| f == ef && func == efn && lit.starts_with(el)),
-            "an exemption names no site ({ef}, {efn}, \"{el}\": {why})"
-        );
-    }
+}
+
+/// An exemption covers the sites it counts and no more: a second read in
+/// an exempt function, worded as the first, is red, and so is a site in a
+/// function no exemption names, a read's or not.
+#[test]
+fn a_site_planted_beside_an_exempt_one_is_red() {
+    let src = sources(&root());
+    let mut hits = rewordings(&src);
+    assert!(
+        rewording_faults(&hits).is_empty(),
+        "premise: the tree is green"
+    );
+    hits.push((
+        "src/db.rs".to_string(),
+        1,
+        "segment scan: {e}".to_string(),
+        "raw_scan".to_string(),
+    ));
+    let faults = rewording_faults(&hits);
+    assert!(
+        faults.len() == 1 && faults[0].contains("raw_scan") && faults[0].contains("names 2"),
+        "a second site under an exempt name: {faults:?}"
+    );
+    hits.pop();
+    hits.push((
+        "src/db.rs".to_string(),
+        1,
+        "segment read: {e}".to_string(),
+        "read_newest".to_string(),
+    ));
+    let faults = rewording_faults(&hits);
+    assert!(
+        faults.len() == 1 && faults[0].contains("read_newest: \"segment read: {e}\""),
+        "a read's site in a function no exemption names: {faults:?}"
+    );
 }
 
 /// The check finds a site planted in each of the shapes it reads, on one
