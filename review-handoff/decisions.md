@@ -2169,3 +2169,20 @@ Cipher memory file left after Db::crash: if the published state holds it, retire
 - ACCEPTED (`now`, 8:13), once its count confirms: the 21 sites back to the base's text byte for byte, each
   exempt by name with the one reason; the proof is the base's rows read again. merge_due_of and settle: figures
   to me before a line. The onefile fix: 3 of 10 runs green so far, 0 "missing".
+
+## 8:22 AM ET Dec 10 — tenx: T1, T2, T7 red then green at a3b07eae; (1) built; its cost against the base is red
+- Tenx 8:18, pushed f817b78e (T7's fence and litmus: 119,649 of 1,000,000 rounds missed with the fence out) and
+  a3b07eae (T1: "a room of a terabyte asked 16 trims" red; T2: "the room sealed 0 of 1 tables the handle wrote"
+  red, and cdd4fd81 did take away the cap that bounded a shared table; (a)/(1); `Options::seal_room` for T8; the
+  census fields). 56 by filter in tests/db.rs, clippy clean; the whole gate not run.
+- (1) as built: the copy charged by the writer's thread in `seal_table` (CopyCharge: the table's Charge and
+  `Room.copies`), given back with the table; the writer re-reads the room; the seal's thread writes no top. The
+  pair (reserve, top) and the order of two readings are under `Room.order`, a mutex.
+- The reach: `tables >= reach`, reach = the top last read less a third of ROOM_UNSEEN_BYTES (64 MiB,
+  provisional); `room_others_step` on the 30M run is to give the constant.
+- Its cost, 2ddfcc90 against 283d193e, RED, all the branch's: the room's reads in land (go with the reach); per
+  operation push_record +1.000, append_pinned +2.000, copy_key +3.000, push_tomb_chunk +5.000, write_all +11.98 in
+  seal; per block and per table the Charge's lines.
+- RULED (`now`, 8:23): Db::crash's standing count accepted; `Room.order`: every thread that takes it, whether
+  the upkeep's holder does, the writer's longest wait measured, or a shape that does not wait; the per-operation
+  lines named by instruction and taken back, no bound; the Charge's per-block rows to me after the reach.
