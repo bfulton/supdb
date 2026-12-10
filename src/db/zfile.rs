@@ -10136,6 +10136,10 @@ pub struct ZInject {
     pub room_others: AtomicU64,
     /// The kernel's charge the room reads.
     pub room_kernel: AtomicU64,
+    /// What the others hold more for every level-0 piece standing, in the
+    /// room's reading: the reading fed back with what the store's own
+    /// seals make (`set_room_piece`).
+    pub room_piece: AtomicU64,
 }
 
 impl Default for ZInject {
@@ -10157,6 +10161,7 @@ impl Default for ZInject {
             room_limit: AtomicU64::new(0),
             room_others: AtomicU64::new(0),
             room_kernel: AtomicU64::new(0),
+            room_piece: AtomicU64::new(0),
         }
     }
 }
@@ -10194,6 +10199,18 @@ impl ZInject {
         self.room_others.store(others, Ordering::Release);
         self.room_kernel.store(kernel, Ordering::Release);
         self.room_limit.store(limit, Ordering::Release);
+    }
+
+    /// The room's reading of the others raised by `bytes` for every level-0
+    /// piece standing at it: a store whose pieces stand as the kernel's
+    /// and the heap's bytes, as they do, fed back through the seam.
+    pub fn set_room_piece(&self, bytes: u64) {
+        self.room_piece.store(bytes, Ordering::Release);
+    }
+
+    /// What the reading holds more a piece standing (`set_room_piece`).
+    pub(crate) fn room_piece(&self) -> u64 {
+        self.room_piece.load(Ordering::Acquire)
     }
 
     /// The seal's room read as a platform that says nothing of a limit.

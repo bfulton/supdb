@@ -19463,6 +19463,101 @@ fn a_failed_seals_copy_is_given_back_when_the_store_closes() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// The pieces a store's seals make stand as bytes no top makes room for,
+/// and a writer that outruns its merges would take the room in them: once
+/// the pieces standing cost more than one table's share, the live table's
+/// top, the writer waits for a merge's landing before it hands another
+/// seal (`Db::pieces_over`), and is woken by it; with no merge in flight
+/// nothing would retire a piece, and it goes on. The room's reading is fed
+/// back through the seam: the others hold four megabytes more a piece
+/// standing, so the top falls as the pieces stand and is nothing at eight
+/// of them, where the first four's merge is in flight.
+#[test]
+fn the_writer_waits_on_the_merges_once_the_pieces_cost_more_than_a_tables_share() {
+    let mb = |x: u64| x << 20;
+    let census = |db: &Db, name: &str| {
+        db.memory_census()
+            .iter()
+            .find(|(k, _)| k == name)
+            .map_or(0, |(_, v)| *v)
+    };
+    for (name, merges) in [("room-pieces", true), ("room-pieces-unmerged", false)] {
+        let d = dir(name);
+        let inject = std::sync::Arc::new(supdb::ZInject::new());
+        inject.set_room(mb(60), mb(18), mb(6));
+        inject.set_room_piece(mb(4));
+        let mut db = Db::create(
+            &d,
+            Options {
+                seal_bytes: 1 << 20,
+                seal_max_pct: 0,
+                // With no merge due the pieces stand under the trigger,
+                // and nothing is in flight to retire one.
+                l0_trigger: if merges { 4 } else { 1000 },
+                zpages_inject: Some(inject),
+                ..common::options()
+            },
+        )
+        .unwrap();
+        let watch = Watchdog::arm("a seal beside pieces over the allowance never returned");
+        // A merge held before its landing: in flight for as long as the
+        // test says.
+        db.hold_merge_landing(merges);
+        let v = vec![b'v'; 400];
+        let mut k = 0u32;
+        let mut load = |db: &mut Db| {
+            for _ in 0..100 {
+                let key = k.wrapping_mul(2_654_435_761);
+                db.append(format!("key-{key:010}").as_bytes(), &v);
+                k += 1;
+            }
+            db.commit().unwrap();
+        };
+        let mut released = None;
+        let mut most = 0;
+        for round in 0..2000 {
+            load(&mut db);
+            let pieces = census(&db, "room_pieces_n");
+            most = most.max(pieces);
+            if merges && released.is_none() && db.merges_in_flight() > 0 {
+                // The merge let go half a second on: a seal that waits on
+                // it meanwhile is woken by its landing.
+                released =
+                    Some(db.release_merge_landing_after(std::time::Duration::from_millis(500)));
+            }
+            if census(&db, "room_piece_waits_n") > 0 || (!merges && pieces > 24) {
+                break;
+            }
+            assert!(round < 1999, "{name}: no wait in {k} keys, {pieces} pieces");
+        }
+        drop(watch);
+        let waits = census(&db, "room_piece_waits_n");
+        if merges {
+            released.unwrap().join().unwrap();
+            assert_eq!(waits, 1, "{name}: the writer waited on the merge");
+            assert!(
+                census(&db, "room_piece_wait_max_ms_n") >= 200,
+                "{name}: woken by the merge's landing, not before it"
+            );
+            // Eight pieces take the top to nothing; the seal that made the
+            // ninth was handed before its landing read so.
+            assert!(most <= 10, "{name}: {most} pieces stood at most");
+        } else {
+            assert_eq!(waits, 0, "{name}: nothing in flight, nothing waited for");
+            assert!(most > 24, "{name}: the pieces stood past the allowance");
+            assert_eq!(db.merges_in_flight(), 0, "{name}");
+            // And a top under the floor with no piece to wait for is
+            // counted, not squeezed for.
+            assert_eq!(census(&db, "room_top"), 0, "{name}");
+        }
+        db.hold_merge_landing(false);
+        db.flush().unwrap();
+        db.settle().unwrap();
+        drop(db);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
 /// Where the room is in reach the frozen list's allowance is the live
 /// table's top (`Db::frozen_room`): beside a frozen table whose seal has
 /// not landed, the writer's next seal waits for that landing and freezes

@@ -4707,7 +4707,12 @@ impl Options {
         };
         let reserve = merge_reserve(segs);
         let read = room.ordered(&mut || {
-            let top = self.room_top(pool, reserve, landings.load(AtomicOrdering::Relaxed));
+            let top = self.room_top(
+                pool,
+                reserve,
+                landings.load(AtomicOrdering::Relaxed),
+                pieces_standing(segs),
+            );
             t.charge.set_room(top, reserve);
         });
         if !read {
@@ -4748,7 +4753,7 @@ impl Options {
     /// between two readings of this store (`Room`).
     #[cold]
     #[inline(never)]
-    fn room_top(&self, pool: &TablePool, reserve: u64, landings: u64) -> usize {
+    fn room_top(&self, pool: &TablePool, reserve: u64, landings: u64, pieces: usize) -> usize {
         let Some(kept) = pool.2.as_ref() else {
             return usize::MAX;
         };
@@ -4767,8 +4772,20 @@ impl Options {
         };
         let (limit, anon, kernel) = match self.zpages_inject.as_ref().and_then(|i| i.room()) {
             // The seam reads as the platform does: the group's anonymous
-            // bytes hold the tables' beside the other owners'.
-            Some(Some((limit, others, kernel))) => (limit, others.saturating_add(tables), kernel),
+            // bytes hold the tables' beside the other owners', and the
+            // pieces standing where the seam feeds them back.
+            Some(Some((limit, others, kernel))) => {
+                let fed = self
+                    .zpages_inject
+                    .as_ref()
+                    .map_or(0, |i| i.room_piece())
+                    .saturating_mul(pieces as u64);
+                (
+                    limit,
+                    others.saturating_add(tables).saturating_add(fed),
+                    kernel,
+                )
+            }
             Some(None) => return unread(),
             None => match zfile::read_budget() {
                 Some(b) => (
@@ -4799,6 +4816,7 @@ impl Options {
             .saturating_sub(copies);
         let top = usize::try_from(room / TABLES_AT_THE_FLOORS).unwrap_or(usize::MAX - 1);
         kept.read(top, reserve, back);
+        kept.pieces(pieces, held, top);
         top
     }
 
@@ -16116,6 +16134,28 @@ struct Room {
     /// A reading found the top lower than the one before it, and no trim
     /// has been asked for it yet (`room_reread`).
     fell: std::sync::atomic::AtomicBool,
+    /// The level-0 pieces that may stand unmerged before the writer waits
+    /// on the merges (`Db::pieces_over`): one table's share of the room,
+    /// the top last read at `PIECE_STANDING_BYTES` a piece, `usize::MAX`
+    /// with no top.
+    piece_allow: AtomicUsize,
+    /// The readings with the fewest pieces standing and the most, each
+    /// with what the others and the kernel held at it: the store's own
+    /// estimate of a piece's standing cost, for the census, beside the
+    /// constant the allowance uses.
+    lo_pieces: AtomicUsize,
+    lo_held: AtomicU64,
+    hi_pieces: AtomicUsize,
+    hi_held: AtomicU64,
+    /// The readings that left a top under `SEAL_CAP_FLOOR` with no piece
+    /// over the allowance to wait for: a bound that does not fit the
+    /// store's standing owners.
+    under_floor: AtomicU64,
+    /// The writer's waits on the merges for the pieces, their time in all
+    /// and the longest.
+    piece_waits: AtomicU64,
+    piece_wait_ns: AtomicU64,
+    piece_wait_ns_max: AtomicU64,
     /// The readings' time, in all and the longest, for the census.
     read_ns: AtomicU64,
     read_ns_max: AtomicU64,
@@ -16128,6 +16168,25 @@ struct Room {
     /// A test's: the readings `ordered` has run.
     #[cfg(test)]
     ordered_reads: AtomicUsize,
+}
+
+/// What a level-0 piece costs the process while it stands unmerged
+/// (`Room::pieces`), in
+/// bytes the kernel cannot take back and no top can make room for: two
+/// files' inodes and dentries and their mappings in the kernel, and the
+/// segment's own structures on the heap. Counted over the full rewrite of
+/// thirty million keys under 332 MiB (729dc91, ext4): 21,568 pieces
+/// standing beside 81 MB more of the group's kernel memory and 53 MB more
+/// of heap in use than the settled store held, 3.75 KB and 2.5 KB a piece.
+/// A property of the platform's structures and the engine's, not of a
+/// workload: the store's own reading of it cannot resolve six kilobytes a
+/// piece under a step of tens of megabytes, so the reading is printed
+/// beside this in the census (`room_piece_bytes_n`) and used for nothing.
+const PIECE_STANDING_BYTES: u64 = 6 << 10;
+
+/// The level-0 pieces among `segs`, the partitions first.
+fn pieces_standing(segs: &[std::sync::Arc<Seg>]) -> usize {
+    segs.len() - segs.partition_point(|s| s.level > 0)
 }
 
 impl Default for Room {
@@ -16146,6 +16205,15 @@ impl Default for Room {
             step: AtomicU64::new(0),
             landings: AtomicU64::new(0),
             fell: std::sync::atomic::AtomicBool::new(false),
+            piece_allow: AtomicUsize::new(usize::MAX),
+            lo_pieces: AtomicUsize::new(usize::MAX),
+            lo_held: AtomicU64::new(0),
+            hi_pieces: AtomicUsize::new(0),
+            hi_held: AtomicU64::new(0),
+            under_floor: AtomicU64::new(0),
+            piece_waits: AtomicU64::new(0),
+            piece_wait_ns: AtomicU64::new(0),
+            piece_wait_ns_max: AtomicU64::new(0),
             read_ns: AtomicU64::new(0),
             read_ns_max: AtomicU64::new(0),
             order: std::sync::Mutex::new(()),
@@ -16173,6 +16241,51 @@ impl Room {
         }
         self.held.store(held, AtomicOrdering::Relaxed);
         self.step.load(AtomicOrdering::Relaxed)
+    }
+
+    /// A reading's pieces: the allowance its top gives them, the two
+    /// readings the store's own estimate of a piece is taken between, and
+    /// the count of a top under the floor with no piece to wait for.
+    ///
+    /// The pieces standing may cost what one table may hold: a share of
+    /// the room beside the three tables'. Their real cost is in the
+    /// reading already, among what the others and the kernel hold, so
+    /// nothing is taken out twice and the constant enters the writer's
+    /// wait alone; and the loop closes the right way: pieces standing
+    /// raise the others, the top falls, the allowance falls, and the
+    /// writer waits sooner.
+    fn pieces(&self, pieces: usize, held: u64, top: usize) {
+        let allow = usize::try_from(top as u64 / PIECE_STANDING_BYTES).unwrap_or(usize::MAX);
+        self.piece_allow.store(allow, AtomicOrdering::Relaxed);
+        if pieces < self.lo_pieces.load(AtomicOrdering::Relaxed) {
+            self.lo_pieces.store(pieces, AtomicOrdering::Relaxed);
+            self.lo_held.store(held, AtomicOrdering::Relaxed);
+        }
+        if pieces >= self.hi_pieces.load(AtomicOrdering::Relaxed) {
+            self.hi_pieces.store(pieces, AtomicOrdering::Relaxed);
+            self.hi_held.store(held, AtomicOrdering::Relaxed);
+        }
+        if top < SEAL_CAP_FLOOR && pieces <= allow {
+            self.under_floor.fetch_add(1, AtomicOrdering::Relaxed);
+        }
+    }
+
+    /// The store's own estimate of a piece's standing cost: what the
+    /// others and the kernel held more at the reading with the most pieces
+    /// than at the one with the fewest, a piece. Zero with no two such
+    /// readings.
+    fn piece_estimate(&self) -> u64 {
+        let (lo, hi) = (
+            self.lo_pieces.load(AtomicOrdering::Relaxed),
+            self.hi_pieces.load(AtomicOrdering::Relaxed),
+        );
+        if lo >= hi {
+            return 0;
+        }
+        self.hi_held
+            .load(AtomicOrdering::Relaxed)
+            .saturating_sub(self.lo_held.load(AtomicOrdering::Relaxed))
+            / (hi - lo) as u64
     }
 
     /// A reading's result kept: its top, its reserve, and the reach they
@@ -16239,6 +16352,7 @@ impl Room {
     fn unread(&self) {
         self.top.store(usize::MAX, AtomicOrdering::Relaxed);
         self.reach.store(usize::MAX, AtomicOrdering::Relaxed);
+        self.piece_allow.store(usize::MAX, AtomicOrdering::Relaxed);
     }
 }
 
@@ -16313,6 +16427,7 @@ fn room_reread(
             &shared.table_pool,
             reserve,
             shared.seal_counts.publishes.load(AtomicOrdering::Relaxed),
+            pieces_standing(segs),
         );
         if top == usize::MAX {
             return;
@@ -45620,6 +45735,36 @@ impl Reader {
                 "room_read_us_max_n",
                 room.read_ns_max.load(AtomicOrdering::Relaxed) / 1000,
             );
+            // The pieces: the allowance, the store's own estimate of a
+            // piece beside the constant the allowance uses, the readings
+            // under the floor, and the writer's waits on the merges.
+            let allow = room.piece_allow.load(AtomicOrdering::Relaxed);
+            if allow != usize::MAX {
+                put(&mut out, "room_piece_allow_n", allow as u64);
+            }
+            put(&mut out, "room_piece_bytes_n", room.piece_estimate());
+            put(&mut out, "room_piece_const_n", PIECE_STANDING_BYTES);
+            put(&mut out, "room_pieces_n", pieces_standing(&st.segs) as u64);
+            put(
+                &mut out,
+                "room_under_floor_n",
+                room.under_floor.load(AtomicOrdering::Relaxed),
+            );
+            put(
+                &mut out,
+                "room_piece_waits_n",
+                room.piece_waits.load(AtomicOrdering::Relaxed),
+            );
+            put(
+                &mut out,
+                "room_piece_wait_ms_n",
+                room.piece_wait_ns.load(AtomicOrdering::Relaxed) / 1_000_000,
+            );
+            put(
+                &mut out,
+                "room_piece_wait_max_ms_n",
+                room.piece_wait_ns_max.load(AtomicOrdering::Relaxed) / 1_000_000,
+            );
             for (name, v) in [
                 ("room_copies", &room.copies),
                 ("room_copies_n", &room.copies_n),
@@ -56466,6 +56611,7 @@ impl Db {
         let t = std::time::Instant::now();
         let mut waited = false;
         let mut by_bytes = false;
+        let mut by_pieces = false;
         // Woken at each publish of the segment work's and at a stop of
         // its queue (`Shared::room_wakers`). Entered before the first
         // look and not after it, as the other waits are: the look at the
@@ -56486,6 +56632,7 @@ impl Db {
                 SealCounts::add(&self.shared.seal_counts.frozen_ahead[ahead], 1);
                 break;
             }
+            by_pieces |= self.pieces_over(self.state());
             by_bytes |= ahead < FROZEN_CAP;
             if let Some(e) = self.shared.take_maint_err() {
                 return Err(e);
@@ -56515,6 +56662,12 @@ impl Db {
                 SealCounts::add(&c.frozen_byte_waits, 1);
                 SealCounts::add(&c.frozen_byte_wait_ns, ns);
             }
+            if let (true, Some(room)) = (by_pieces, &self.shared.table_pool.2) {
+                room.piece_waits.fetch_add(1, AtomicOrdering::Relaxed);
+                room.piece_wait_ns.fetch_add(ns, AtomicOrdering::Relaxed);
+                room.piece_wait_ns_max
+                    .fetch_max(ns, AtomicOrdering::Relaxed);
+            }
         }
         self.rehold();
         Ok(())
@@ -56531,7 +56684,7 @@ impl Db {
     fn frozen_room(&self) -> (usize, bool) {
         let st = self.state();
         let ahead = st.frozen.len();
-        if ahead >= FROZEN_CAP {
+        if ahead >= FROZEN_CAP || self.pieces_over(st) {
             return (ahead, false);
         }
         if ahead == 0 {
@@ -56546,6 +56699,37 @@ impl Db {
         // (`Shared::room_wakers`).
         let allowed = self.shared.frozen_bytes.min(st.mem.charge.top() as u64);
         (ahead, Db::frozen_held(st) <= allowed)
+    }
+
+    /// Whether the level-0 pieces standing unmerged are more than the room
+    /// allows them (`Room::pieces`) while a merge is in flight: the second
+    /// condition of the writer's wait for room, in reach only. A seal
+    /// adds a piece to every partition and a merge retires one
+    /// partition's, and a piece standing is a file the kernel holds and a
+    /// segment the heap holds, which no top makes room for: a writer that
+    /// outran its merges twenty to one took the room's whole step in
+    /// pieces and the tops to the floor. So past the allowance the writer
+    /// waits for a merge's landing before it hands another seal, and goes
+    /// at the merges' pace. Not where no merge is in flight: the pieces
+    /// then stand under every partition's trigger, nothing will retire
+    /// them, and the writer goes on. One load and a compare where the
+    /// store's segments, pieces and partitions together, are within the
+    /// allowance, which is every store out of reach of its room.
+    #[inline]
+    fn pieces_over(&self, st: &State) -> bool {
+        match &self.shared.table_pool.2 {
+            Some(room) => {
+                let allow = room.piece_allow.load(AtomicOrdering::Relaxed);
+                st.segs.len() > allow && self.pieces_past(st, allow)
+            }
+            None => false,
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn pieces_past(&self, st: &State, allow: usize) -> bool {
+        pieces_standing(&st.segs) > allow && self.shared.in_merge.load(AtomicOrdering::Acquire) > 0
     }
 
     /// What `Options::frozen_bytes` is held against: the frozen tables'
@@ -57693,6 +57877,21 @@ impl Db {
     #[doc(hidden)]
     pub fn hold_merge_landing(&self, on: bool) {
         Db::set_hold(&self.shared.merge_hold, MERGE_HOLD_LANDING, on);
+    }
+
+    /// A test's: `hold_merge_landing(false)` from a thread of its own
+    /// `after` from now, for a test whose writer waits on the merge the
+    /// hold keeps in flight.
+    #[doc(hidden)]
+    pub fn release_merge_landing_after(
+        &self,
+        after: std::time::Duration,
+    ) -> std::thread::JoinHandle<()> {
+        let shared = self.shared.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(after);
+            Db::set_hold(&shared.merge_hold, MERGE_HOLD_LANDING, false);
+        })
     }
 
     /// A test's: while `on`, a merge's thread waits before it reads any of
@@ -67380,7 +67579,16 @@ impl Maint {
                     .tables_landed
                     .fetch_add(1, AtomicOrdering::Release);
             }
-            if retired_table && self.wake.is_some() {
+            // And a landing that retired no table where the writer may be
+            // waiting on the merges for the pieces (`Db::pieces_over`): a
+            // merge's, which retired some.
+            let for_pieces =
+                || {
+                    self.shared.table_pool.2.as_ref().is_some_and(|room| {
+                        segs.len() > room.piece_allow.load(AtomicOrdering::Relaxed)
+                    })
+                };
+            if self.wake.is_some() && (retired_table || for_pieces()) {
                 // Room in the frozen list, or the handed table replaced
                 // (a live table swapped is one retired): the writer's
                 // waits for either (`Shared::room_wakers`), which only a
