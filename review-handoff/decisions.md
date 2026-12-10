@@ -1962,3 +1962,14 @@ Cipher memory file left after Db::crash: if the published state holds it, retire
   Read by me: the keep is inside the match, the drop order (ROADMAP's item) untouched. Accepted.
 - Its question: `Db::zpages_settle` (doc(hidden)) answers Ok outside ZPages::Always whatever is kept. RULED: left;
   ROADMAP only if a caller outside tests and the suite reaches it, else named in the report. Next: K2.
+
+## 3:16 AM ET Dec 10 — kept: K2 CONFIRMED and fixed (c65c6eee); a Dirty handle's same shape RULED to ROADMAP
+- Red first, four tests in tests/durable.rs: 40 keys staged on an open run, the writer scans, the commit fails (the
+  run's own fdatasync; refused under a failure already kept), the writer's next scan "reads 40 keys of the batch
+  whose commit failed", by the merge path and by the block cache (`blocks_built` holds the premise). Green:
+  `Db::forget_cut_entries` (cold, never inlined) from `cut_run_at_mark` and `drop_staged_run`'s kept branch. Read.
+- Kept's probe: a handle under Isolation::Dirty that scanned the staged batch before the cut still scans it after
+  (its point reads clean; a handle whose first scan comes after is clean). The writer cannot reach a handle's
+  forms; a fix is a published transition or an instruction on the scan path. RULED: ROADMAP.md high priority (its
+  entry stands); in the piece only its own words made true (the doc comment at `cut_run_at_mark`, README and
+  docs/engine.md where they say the same) and a test pinning the Dirty handle's present answer. Next: K3.
