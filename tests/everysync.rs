@@ -815,7 +815,11 @@ fn every_sync_failed_in_turn_is_kept_and_the_store_reopens_to_what_returned() {
 /// write the device refuses for want of room fails, its file is removed,
 /// and it is tried again after its backoff as a new file, which is no
 /// sync made again. The store keeps nothing: the build lands on its
-/// retry, and every call answers `Ok` throughout.
+/// retry, and every call answers `Ok` throughout. The partition may not
+/// live to be tried again: the load's merges go on beside the builds, and
+/// one that retires it first leaves a build failed, none tried again and
+/// no partition to build for (two runs of 167 beside six busy loops, the
+/// refused file's partition gone from the directory in both).
 #[test]
 fn a_form_builds_refused_write_is_tried_again_and_kept_by_nothing() {
     let d = dir("everysync-build-write");
@@ -829,17 +833,26 @@ fn a_form_builds_refused_write_is_tried_again_and_kept_by_nothing() {
         zpages_retry_ms: 0,
         ..common::files(common::options())
     };
+    // Records of one length: a partition with a record in a block is given
+    // no form file (`Decline::BlockBacked`), and a run in which every
+    // partition a build reached was one wrote no form file at all, so no
+    // write was there to refuse (one run of a thousand beside busy loops).
     let shape = Shape {
         commits: 40,
-        fixed: false,
+        fixed: true,
     };
     let mut armed = true;
+    // The partition whose form file's write is refused, by the id and the
+    // end its form file's name and its own share.
+    let refused: Arc<Mutex<Option<String>>> = Default::default();
+    let r2 = refused.clone();
     s.fault(Box::new(move |w, p| {
-        let zpg = p
-            .file_name()
-            .is_some_and(|n| n.to_string_lossy().starts_with("zpg-"));
+        let name = p.file_name().map(|n| n.to_string_lossy().into_owned());
+        let zpg = name.as_ref().is_some_and(|n| n.starts_with("zpg-"));
         if armed && zpg && w.contains("write") && w != "writeback" {
             armed = false;
+            // `zpg-<id>-<end>`: eight digits, a dash, sixteen.
+            *r2.lock().unwrap() = name.map(|n| n.chars().skip(4).take(25).collect());
             return Some(libc::ENOSPC);
         }
         None
@@ -863,9 +876,16 @@ fn a_form_builds_refused_write_is_tried_again_and_kept_by_nothing() {
     }
     assert_eq!(s.faults(), 1, "premise: a write of a form file was refused");
     let z = db.zpage_counts();
+    let fields = refused.lock().unwrap().clone().expect("the refused file");
+    let stands = std::fs::read_dir(&d).unwrap().flatten().any(|e| {
+        e.file_name()
+            .to_string_lossy()
+            .starts_with(&format!("par-{fields}-"))
+    });
     assert!(
-        z.build_failed >= 1 && z.build_retries >= 1,
-        "the build failed and was tried again: {} failed, {} tried again",
+        z.build_failed >= 1 && (z.build_retries >= 1 || !stands),
+        "the build failed and was tried again while its partition stood: {} failed, {} tried \
+         again, par-{fields} in the directory: {stands}",
         z.build_failed,
         z.build_retries
     );
@@ -1378,11 +1398,14 @@ fn a_reopened_stores_failed_sync_for_its_spare_run_is_kept() {
 /// another's no-wait writeback of the same file fails. The sync began
 /// before the failure: it is owed nothing of it, answers `Ok`, and what it
 /// had read is on the device, so the segment its landing's slot names is
-/// there at the reopen. Three seals: the first held in its fdatasync (the
-/// layer's seam, `Session::in_flight`), the second's writeback failed
-/// while it is, and a third begun after the failure, whose sync is the one
-/// laid past the loss. The second's failure is kept; the store reopens,
-/// with the first seal's segment and every commit.
+/// there at the reopen. The first seal is held in its fdatasync (the
+/// layer's seam, `Session::in_flight`); a second seal's writeback is
+/// failed while it is, and that seal's own fdatasync hears the failure;
+/// then the test syncs the data file through a description it opens after
+/// the failure, which is the sync laid past the loss. The first seal let
+/// go, it lands and a slot names its segment, the second's failure is
+/// kept, and the store reopens with the first seal's segment and every
+/// commit.
 ///
 /// The layer laid a failed writeback's loss from the last sync that had
 /// returned, so the pages the held sync had read were lost behind its
@@ -1404,37 +1427,58 @@ fn a_sync_in_flight_across_another_descriptions_failed_writeback_covers_what_it_
     let one = |p: &Path| p.file_name().is_some_and(|n| n == "store.one");
     let on_seal = || std::thread::current().name() == Some("supdb-seal");
     // The first fdatasync of the data file by a seal's thread is held in
-    // flight until the test lets it go; each such sync is counted as it
-    // comes there and as it is answered.
-    let held = Arc::new(AtomicBool::new(false));
+    // flight until the test lets it go, and its thread is the first
+    // seal's: every other seal's thread is told from it.
+    let first: Arc<Mutex<Option<std::thread::ThreadId>>> = Default::default();
     let go = Arc::new(AtomicBool::new(false));
-    let flights = Arc::new(std::sync::atomic::AtomicU64::new(0));
-    let answered = Arc::new(std::sync::atomic::AtomicU64::new(0));
-    let (h2, g2, f2) = (held.clone(), go.clone(), flights.clone());
+    let (f2, g2) = (first.clone(), go.clone());
     s.in_flight(Arc::new(move |what, p| {
         if what != "fdatasync" || !one(p) || !on_seal() {
             return;
         }
-        if f2.fetch_add(1, Ordering::SeqCst) == 0 {
-            h2.store(true, Ordering::SeqCst);
+        let mine = {
+            let mut f = f2.lock().unwrap();
+            if f.is_none() {
+                *f = Some(std::thread::current().id());
+                true
+            } else {
+                false
+            }
+        };
+        if mine {
             let t = std::time::Instant::now();
             while !g2.load(Ordering::SeqCst) && t.elapsed() < std::time::Duration::from_secs(60) {
                 std::thread::sleep(std::time::Duration::from_micros(200));
             }
         }
     }));
-    let a2 = answered.clone();
-    s.after_sync(Arc::new(move |what, p, _, _| {
-        if what == "fdatasync" && one(p) && on_seal() {
-            a2.fetch_add(1, Ordering::SeqCst);
+    let is_first = {
+        let f = first.clone();
+        move || *f.lock().unwrap() == Some(std::thread::current().id())
+    };
+    // The answers a seal's thread other than the first's gets to an
+    // fdatasync of the data file, by errno.
+    let others: Arc<Mutex<Vec<Option<i32>>>> = Default::default();
+    let (o2, first2) = (others.clone(), is_first.clone());
+    s.after_sync(Arc::new(move |what, p, e, _| {
+        if what == "fdatasync" && one(p) && on_seal() && !first2() {
+            o2.lock().unwrap().push(e);
         }
     }));
     let wait = |what: &str, f: &dyn Fn() -> bool| {
         let t = std::time::Instant::now();
         while !f() {
             assert!(
-                t.elapsed() < std::time::Duration::from_secs(60),
-                "{what}: never"
+                t.elapsed() < std::time::Duration::from_secs(20),
+                "{what}: never; the trail's end:\n  {}",
+                s.trail()
+                    .iter()
+                    .rev()
+                    .take(40)
+                    .rev()
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .join("\n  ")
             );
             std::thread::sleep(std::time::Duration::from_millis(1));
         }
@@ -1450,13 +1494,15 @@ fn a_sync_in_flight_across_another_descriptions_failed_writeback_covers_what_it_
     batch(&mut db, 0);
     db.seal().unwrap();
     wait("the first seal's fdatasync in flight", &|| {
-        held.load(Ordering::SeqCst)
+        first.lock().unwrap().is_some()
     });
-    // The second, whose first writeback of the data file fails beside it.
+    // The second, whose first writeback of the data file fails beside it,
+    // and whose own fdatasync hears the failure.
     let failed = Arc::new(AtomicBool::new(false));
-    let fl = failed.clone();
+    let (fl, first3) = (failed.clone(), is_first.clone());
     s.fault(Box::new(move |w, p| {
-        if w != "writeback" || !one(p) || !on_seal() || fl.swap(true, Ordering::SeqCst) {
+        if w != "writeback" || !one(p) || !on_seal() || first3() || fl.swap(true, Ordering::SeqCst)
+        {
             return None;
         }
         Some(libc::EIO)
@@ -1466,35 +1512,35 @@ fn a_sync_in_flight_across_another_descriptions_failed_writeback_covers_what_it_
     wait("the second seal's failed writeback", &|| {
         failed.load(Ordering::SeqCst)
     });
-    // Its own fdatasync hears the failure.
     wait("the second seal's fdatasync answered", &|| {
-        answered.load(Ordering::SeqCst) >= 1
+        !others.lock().unwrap().is_empty()
     });
-    // The third, begun after the failure: its description is owed
-    // nothing, and its sync is laid past the loss.
-    batch(&mut db, 2);
-    db.seal().unwrap();
-    wait("the third seal's fdatasync answered", &|| {
-        answered.load(Ordering::SeqCst) >= 2
-    });
-    assert!(
-        held.load(Ordering::SeqCst) && !go.load(Ordering::SeqCst),
-        "premise: the first seal's sync is in flight still"
+    assert_eq!(
+        *others.lock().unwrap(),
+        vec![Some(libc::EIO)],
+        "premise: the second seal's own fdatasync heard its failed writeback"
     );
     assert_eq!(s.faults(), 1, "premise: one writeback failed");
+    assert!(
+        !go.load(Ordering::SeqCst),
+        "premise: the first seal's sync is in flight still"
+    );
+    // A sync of the data file through a description opened after the
+    // failure: owed nothing, and laid past the loss.
+    // The layer owes the failure by descriptor number: where this open is
+    // given a number that was open at the failure and closed since, its
+    // first sync is told the error, once, and its second is owed nothing
+    // (one run of 600 beside six busy loops).
+    let late = std::fs::File::open(d.join("store.one")).unwrap();
+    if late.sync_data().is_err() {
+        late.sync_data()
+            .expect("premise: a description opened after the failure is owed nothing");
+    }
+    drop(late);
     // The first let go: it answers `Ok`, its seal lands and a slot names
     // its segment; the second's failure is kept behind it.
     go.store(true, Ordering::SeqCst);
     wait("the second seal's failure kept", &|| db.seals_wedged());
-    // The second's sync was owed the failure and answered it before it
-    // took a ticket, so two came to the seam and three were answered.
-    assert!(
-        flights.load(Ordering::SeqCst) >= 2 && answered.load(Ordering::SeqCst) >= 3,
-        "premise: three seals' syncs of the data file, the first held across the failure: {} \
-         in flight, {} answered",
-        flights.load(Ordering::SeqCst),
-        answered.load(Ordering::SeqCst)
-    );
     assert_ne!(db.levels(), (0, 0), "premise: the first seal landed");
     let e = db.flush().expect_err("the flush answers the kept failure");
     assert!(e.to_string().contains(KEPT), "kept: {e}");
@@ -1505,7 +1551,7 @@ fn a_sync_in_flight_across_another_descriptions_failed_writeback_covers_what_it_
     let db = Db::open(&d, opts).unwrap_or_else(|e| {
         panic!("the store does not reopen after a failed writeback beside a sync in flight: {e}")
     });
-    for b in 0..3u32 {
+    for b in 0..2u32 {
         for j in (0..40u32).step_by(7) {
             assert_eq!(
                 read_vec(&db, format!("k{b}-{j:03}").as_bytes()),

@@ -52638,6 +52638,14 @@ impl Db {
         if let Some(e) = self.shared.take_maint_err() {
             return Err(self.refuse_for_maint(e));
         }
+        // And the stop's flag, which is raised before its answer is left
+        // (`Shared::wedge`), as a `sync` and a `flush` read it
+        // (`commit_staged`): a seal that fell between the two logged its
+        // batch and heard the stop at its landing.
+        if self.shared.seal_wedged.load(AtomicOrdering::Acquire) {
+            let e = self.keep_wedged();
+            return Err(self.refuse_commit(e));
+        }
         // Sharing on demand: a seal makes the next table, so it is where
         // leaving the shared form costs nothing, and with no handle that
         // writes the next table is the one writer's.
@@ -72899,17 +72907,17 @@ impl Maint {
             self.run_spare_named(Some(id));
             return;
         };
-        {
-            let mut slot = self.shared.run_spare();
-            if *slot == RunSpare::Made(id) {
-                let _ = vault::remove_file(Db::direct_tmp(&self.dir, id));
-                *slot = RunSpare::Failed(id);
-            }
-        }
-        // The failure kept: this description will not report it again,
-        // and the directory's other names are behind no sync of its own
-        // that answered since.
+        // The failure kept, before anything else is done about it: this
+        // description will not report it again, and the directory's other
+        // names are behind no sync of its own that answered since. Kept
+        // after the slot said the file was no spare, a commit that began
+        // on that word answered `Ok` behind a failure not yet kept.
         self.keep_sync_failure(&e);
+        let mut slot = self.shared.run_spare();
+        if *slot == RunSpare::Made(id) {
+            let _ = vault::remove_file(Db::direct_tmp(&self.dir, id));
+            *slot = RunSpare::Failed(id);
+        }
     }
 
     /// The spares the publishes left, unlinked: an inode freed is a
