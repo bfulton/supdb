@@ -19365,6 +19365,11 @@ fn room_trim_asks(
         Options {
             seal_bytes: 1 << 20,
             seal_max_pct: 0,
+            // A stride no test beside this one frees: the allocator's free
+            // bytes are the process's, and under the default stride a
+            // neighbour's free memory made the trim this fixture counts
+            // whether or not the room's ask did.
+            forms_trim_bytes: 1 << 40,
             zpages_inject: inject.clone(),
             ..common::options()
         },
