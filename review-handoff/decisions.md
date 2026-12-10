@@ -2118,3 +2118,16 @@ Cipher memory file left after Db::crash: if the published state holds it, retire
   the store-buffering shape, Relaxed; T8 no arm to price the room, re-read, reserve or trim by taking it away;
   T9 words.
 - Consistent by the same read: Charge pairs, BIG_LIVE, the ask's wake, stop_trimmer, raises.txt.
+
+## 7:40 AM ET Dec 10 — bench READ at 0b902b38: B1-B12 sent (`now`), each red first; and a stamp of mine corrected
+- By a reading agent on my machine; B1, B2, B3's lines read by me; none executed. No defect found in the engine
+  hunks or the format; the defects are the gate's plumbing.
+- In the piece (the gate's own verdicts): B1 the empty-phase refusal fails only through an exit the quick gate
+  takes as a report; B2 the verdict job is skipped, not failed, when a slice fails; B3 the base is built under the
+  head's `bench/.cargo/config.toml`; B4 a base equal to the head is paired and reads green; B5 green with every
+  cell unresolved (recommendation to me before wording); B6 the red input's verdict is chance at the fewest
+  rounds; B7 engine counters judged as latencies in an `ab` pairing; B11 a "did not run" turned into 1.
+- B8-B10 its reading, a few lines or a ROADMAP paragraph; B12 the filter's blocks zeroed by a write at
+  construction, read in the cost count.
+- CORRECTION: my message to tenx was stamped 7:50 and my status to the owner 7:52; the clock read 7:39-7:40 then.
+  Typed stamps again. The entries in this file are stamped by `date` in the call and stand.
