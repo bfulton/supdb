@@ -186,6 +186,10 @@ struct Sess {
     fault: Option<Fault>,
     faults: u64,
     before_ticket: Option<Hook>,
+    /// A seam a sync of a file passes in flight: its ticket taken and the
+    /// bytes it covers read, the call itself not yet made
+    /// (`Session::in_flight`).
+    in_flight: Option<Hook>,
     /// Called outside the layer's lock as a sync begins, before its step
     /// is counted or its fault asked (`Session::before_sync`).
     before_sync: Option<Hook>,
@@ -714,7 +718,18 @@ fn writeback_lost(s: &mut Sess, fd: c_int, id: Id, what: &str, e: i32) {
         .filter_map(|e| e.file_name().to_str()?.parse::<c_int>().ok())
         .filter(|&o| id_of_fd(o) == Some(id))
         .collect();
-    let synced = s.images.get(&id).cloned().unwrap_or_default();
+    // The newest bytes a sync covers or, still in flight, read, as a
+    // failed sync's are (`lose`): a sync that began before the failure is
+    // owed nothing of it and answers `Ok`, so what it read is on the
+    // device. Taken from the last sync that had returned, the pages one
+    // in flight had read were laid as lost behind its `Ok`.
+    let synced = s
+        .inflight
+        .get(&id)
+        .and_then(|v| v.iter().max_by_key(|(t, _)| *t))
+        .map(|(_, b)| b.clone())
+        .or_else(|| s.images.get(&id).cloned())
+        .unwrap_or_default();
     s.tick += 1;
     let t = s.tick;
     s.lossy.entry(id).or_insert((t, synced, now));
@@ -986,6 +1001,19 @@ fn on_sync_answered(fd: c_int, what: &str, real: impl FnOnce() -> c_long) -> c_l
         Some(Ok(x)) => Some(x),
         None => None,
     };
+    if matches!(&seen, Some((_, (false, _, _)))) {
+        let hook = enter(|| {
+            let st = state();
+            st.sessions
+                .get(sid)
+                .and_then(|s| s.as_ref())
+                .and_then(|s| s.in_flight.clone())
+        })
+        .flatten();
+        if let Some(h) = hook {
+            h(what, &p);
+        }
+    }
     let r = real();
     if let Some((ticket, (_, Some((id, _)), _))) = &seen {
         let (ticket, id) = (*ticket, *id);
@@ -1547,6 +1575,7 @@ pub fn watch(roots: &[&Path]) -> Session {
             fault: None,
             faults: 0,
             before_ticket: None,
+            in_flight: None,
             before_sync: None,
             writeback: None,
             wb: HashMap::new(),
@@ -1711,6 +1740,16 @@ impl Session {
     /// (`Hook`).
     pub fn before_ticket(&self, h: Hook) {
         self.with(|s| s.before_ticket = Some(h));
+    }
+
+    /// Calls `h` with each sync of a file in flight, outside the layer's
+    /// lock: its ticket is taken and what it covers is read, and its call
+    /// is not yet made. A test holds one thread's sync there while another
+    /// description's call on the same file is made and failed: the sync
+    /// began before the failure, is owed nothing of it, and covers what it
+    /// read.
+    pub fn in_flight(&self, h: Hook) {
+        self.with(|s| s.in_flight = Some(h));
     }
 
     /// Calls `h` with each sync's call and path as it begins, outside the

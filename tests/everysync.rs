@@ -1372,3 +1372,149 @@ fn a_reopened_stores_failed_sync_for_its_spare_run_is_kept() {
     drop(s);
     let _ = std::fs::remove_dir_all(&d);
 }
+
+/// In a store kept in one file every seal writes the data file through a
+/// description of its own, so one seal's fdatasync can be in flight while
+/// another's no-wait writeback of the same file fails. The sync began
+/// before the failure: it is owed nothing of it, answers `Ok`, and what it
+/// had read is on the device, so the segment its landing's slot names is
+/// there at the reopen. Three seals: the first held in its fdatasync (the
+/// layer's seam, `Session::in_flight`), the second's writeback failed
+/// while it is, and a third begun after the failure, whose sync is the one
+/// laid past the loss. The second's failure is kept; the store reopens,
+/// with the first seal's segment and every commit.
+///
+/// The layer laid a failed writeback's loss from the last sync that had
+/// returned, so the pages the held sync had read were lost behind its
+/// `Ok`: the reopen refused a slot naming a segment "missing from the
+/// directory", in the enumeration under `SUPDB_TEST_ONEFILE=1` wherever
+/// the machine's load put one seal's sync across another's failed
+/// writeback.
+#[test]
+fn a_sync_in_flight_across_another_descriptions_failed_writeback_covers_what_it_read() {
+    let d = dir("everysync-inflight");
+    let s = cutfs::watch(&[&d]);
+    let opts = Options {
+        sync: SyncPolicy::Always,
+        one_file: true,
+        seal_bytes: 64 << 20,
+        l0_trigger: 1000,
+        ..common::options()
+    };
+    let one = |p: &Path| p.file_name().is_some_and(|n| n == "store.one");
+    let on_seal = || std::thread::current().name() == Some("supdb-seal");
+    // The first fdatasync of the data file by a seal's thread is held in
+    // flight until the test lets it go; each such sync is counted as it
+    // comes there and as it is answered.
+    let held = Arc::new(AtomicBool::new(false));
+    let go = Arc::new(AtomicBool::new(false));
+    let flights = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let answered = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let (h2, g2, f2) = (held.clone(), go.clone(), flights.clone());
+    s.in_flight(Arc::new(move |what, p| {
+        if what != "fdatasync" || !one(p) || !on_seal() {
+            return;
+        }
+        if f2.fetch_add(1, Ordering::SeqCst) == 0 {
+            h2.store(true, Ordering::SeqCst);
+            let t = std::time::Instant::now();
+            while !g2.load(Ordering::SeqCst) && t.elapsed() < std::time::Duration::from_secs(60) {
+                std::thread::sleep(std::time::Duration::from_micros(200));
+            }
+        }
+    }));
+    let a2 = answered.clone();
+    s.after_sync(Arc::new(move |what, p, _, _| {
+        if what == "fdatasync" && one(p) && on_seal() {
+            a2.fetch_add(1, Ordering::SeqCst);
+        }
+    }));
+    let wait = |what: &str, f: &dyn Fn() -> bool| {
+        let t = std::time::Instant::now();
+        while !f() {
+            assert!(
+                t.elapsed() < std::time::Duration::from_secs(60),
+                "{what}: never"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    };
+    let mut db = Db::create(&d, opts.clone()).unwrap();
+    let batch = |db: &mut Db, b: u32| {
+        for j in 0..40u32 {
+            db.put(format!("k{b}-{j:03}").as_bytes(), &[b as u8 + 1; 300]);
+        }
+        db.commit().unwrap();
+    };
+    // The first seal, held in its fdatasync of the data file.
+    batch(&mut db, 0);
+    db.seal().unwrap();
+    wait("the first seal's fdatasync in flight", &|| {
+        held.load(Ordering::SeqCst)
+    });
+    // The second, whose first writeback of the data file fails beside it.
+    let failed = Arc::new(AtomicBool::new(false));
+    let fl = failed.clone();
+    s.fault(Box::new(move |w, p| {
+        if w != "writeback" || !one(p) || !on_seal() || fl.swap(true, Ordering::SeqCst) {
+            return None;
+        }
+        Some(libc::EIO)
+    }));
+    batch(&mut db, 1);
+    db.seal().unwrap();
+    wait("the second seal's failed writeback", &|| {
+        failed.load(Ordering::SeqCst)
+    });
+    // Its own fdatasync hears the failure.
+    wait("the second seal's fdatasync answered", &|| {
+        answered.load(Ordering::SeqCst) >= 1
+    });
+    // The third, begun after the failure: its description is owed
+    // nothing, and its sync is laid past the loss.
+    batch(&mut db, 2);
+    db.seal().unwrap();
+    wait("the third seal's fdatasync answered", &|| {
+        answered.load(Ordering::SeqCst) >= 2
+    });
+    assert!(
+        held.load(Ordering::SeqCst) && !go.load(Ordering::SeqCst),
+        "premise: the first seal's sync is in flight still"
+    );
+    assert_eq!(s.faults(), 1, "premise: one writeback failed");
+    // The first let go: it answers `Ok`, its seal lands and a slot names
+    // its segment; the second's failure is kept behind it.
+    go.store(true, Ordering::SeqCst);
+    wait("the second seal's failure kept", &|| db.seals_wedged());
+    // The second's sync was owed the failure and answered it before it
+    // took a ticket, so two came to the seam and three were answered.
+    assert!(
+        flights.load(Ordering::SeqCst) >= 2 && answered.load(Ordering::SeqCst) >= 3,
+        "premise: three seals' syncs of the data file, the first held across the failure: {} \
+         in flight, {} answered",
+        flights.load(Ordering::SeqCst),
+        answered.load(Ordering::SeqCst)
+    );
+    assert_ne!(db.levels(), (0, 0), "premise: the first seal landed");
+    let e = db.flush().expect_err("the flush answers the kept failure");
+    assert!(e.to_string().contains(KEPT), "kept: {e}");
+    s.fault(Box::new(|_, _| None));
+    s.cut_now();
+    drop(db);
+    s.restore(cutfs::Mode::Drop);
+    let db = Db::open(&d, opts).unwrap_or_else(|e| {
+        panic!("the store does not reopen after a failed writeback beside a sync in flight: {e}")
+    });
+    for b in 0..3u32 {
+        for j in (0..40u32).step_by(7) {
+            assert_eq!(
+                read_vec(&db, format!("k{b}-{j:03}").as_bytes()),
+                vec![vec![b as u8 + 1; 300]],
+                "batch {b}, key {j}, reopened"
+            );
+        }
+    }
+    drop(db);
+    drop(s);
+    let _ = std::fs::remove_dir_all(&d);
+}
