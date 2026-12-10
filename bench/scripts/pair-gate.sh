@@ -8,6 +8,7 @@
 #   sh bench/scripts/pair-gate.sh BASE
 #   sh bench/scripts/pair-gate.sh --red     # the gate held to its red input
 #   sh bench/scripts/pair-gate.sh --build-base BASE   # BASE's binary, its path printed
+#   sh bench/scripts/pair-gate.sh --self-test         # where the base is built, held to firing
 #
 # What it pairs, from the environment, the same for both builds:
 #   PAIR_RUN    `bench run` options: where set, a round's process is a row
@@ -29,12 +30,17 @@
 #   PAIR_OUT    where the sittings' tables go (default bench/pair-gate)
 #   PAIR_HEAD_BIN, PAIR_BASE_BIN  binaries to pair instead of building
 #               HEAD's and BASE's; the red input names its liar so
+#   PAIR_ITSELF the two binaries are one on purpose (the red input's
+#               control): the read holds them to it, and refuses one
+#               binary paired with itself otherwise
 #
 # The verdict is one read of every sitting, every rung's engine cells one
 # family (`scripts/alternate.py`): 1 an engine cell whose interval lies
-# wholly on the worse side; 0 none, every cell printed with its interval,
-# its rounds and its half-width, within a tenth or unresolved; 2 a sitting
-# that did not run. A sitting under a bound makes room above it first
+# wholly on the worse side; 0 none the rounds can see, every cell printed
+# with its interval, its rounds and its half-width, and the last line
+# counting the cells held within a tenth and the widths of the rest; 2 a
+# sitting that did not run, a base that is the head, or a read no engine
+# cell of which is narrower than a tenth. A sitting under a bound makes room above it first
 # (`scripts/room.sh`), as `pair.sh` does. Gated on explicit tests and
 # never on `set -e` (CLAUDE.md).
 #
@@ -43,13 +49,41 @@ self="$(cd "$(dirname "$0")" && pwd -P)/$(basename "$0")"
 cd "$(dirname "$0")/.." || exit 2
 here=$(pwd -P)
 
-# build_base BASE: the base's suite built in a worktree of its own, with a
-# target of its own (CLAUDE.md), the head's tree and target untouched; the
-# binary's path on stdout. One definition, the quick gate's as well
-# (`pair-gate.sh --build-base BASE`).
+# clear_of TOP DIR: whether DIR lies outside the tree at TOP. Cargo reads
+# the `.cargo/config.toml` of every directory above the one it builds in
+# and merges them, so a base built anywhere under the head's tree is built
+# with the head's build definition (`bench/.cargo/config.toml`: its flags
+# and its `[env]`) laid over its own, and a change there would be paired
+# against a base that carries it. Both paths as the kernel resolves them.
+clear_of() {
+  case "$2/" in
+    "$1"/*) return 1 ;;
+  esac
+  return 0
+}
+
+# base_tree: where the base's worktree goes, outside the head's tree; its
+# path on stdout, or said why not and 2.
+base_tree() {
+  top=$(cd "$(git rev-parse --show-toplevel)" && pwd -P) || return 2
+  tmp=$(cd "${TMPDIR:-/tmp}" && pwd -P) || { echo "pair-gate: no temp directory at ${TMPDIR:-/tmp}" >&2; return 2; }
+  wt="$tmp/supdb-pair-base-$(id -u)/tree"
+  if ! clear_of "$top" "$wt"; then
+    echo "pair-gate: the base's worktree at $wt would lie under the head's tree ($top), and be built with the head's cargo configuration; name a TMPDIR outside it" >&2
+    return 2
+  fi
+  echo "$wt"
+}
+
+# build_base BASE: the base's suite built in a worktree of its own, outside
+# the head's tree (`base_tree`), with a target of its own (CLAUDE.md), the
+# head's tree and target untouched; the binary's path on stdout. One
+# definition, the quick gate's as well (`pair-gate.sh --build-base BASE`).
 build_base() {
-  wt="$here/target-pair-base/tree"
-  rm -rf "$here/target-pair-base" && mkdir -p "$here/target-pair-base" || return 2
+  wt=$(base_tree) || return 2
+  git worktree remove --force "$wt" >/dev/null 2>&1
+  rm -rf "$(dirname "$wt")" "$here/target-pair-base/tree" && mkdir -p "$(dirname "$wt")" "$here/target-pair-base" || return 2
+  git worktree prune >/dev/null 2>&1
   git worktree add --detach -f "$wt" "$1" >/dev/null 2>&1 || { echo "pair-gate: no worktree at $1" >&2; return 2; }
   # FASTER's sources are fetched, not committed: the base's build needs
   # them where its own tree has them.
@@ -65,6 +99,26 @@ if [ "${1:-}" = "--build-base" ]; then
   [ -n "${2:-}" ] || { echo "usage: pair-gate.sh --build-base BASE" >&2; exit 2; }
   build_base "$2"
   exit $?
+fi
+
+if [ "${1:-}" = "--self-test" ]; then
+  # The base's worktree lies outside the head's tree, and the check that
+  # says so fires: a place under the tree is refused, the tree itself is,
+  # a sibling whose name the tree's begins is not, and the place the
+  # build takes is clear.
+  fails=0
+  top=$(cd "$(git rev-parse --show-toplevel)" && pwd -P) || exit 2
+  clear_of "$top" "$here/target-pair-base/tree" && { echo "pair-gate self-test: a worktree under the head's bench/ read clear" >&2; fails=1; }
+  clear_of "$top" "$top" && { echo "pair-gate self-test: the head's tree read clear of itself" >&2; fails=1; }
+  clear_of "$top" "$top-base/tree" || { echo "pair-gate self-test: a sibling of the head's tree was refused" >&2; fails=1; }
+  wt=$(base_tree) || { echo "pair-gate self-test: no place for the base's worktree" >&2; exit 1; }
+  clear_of "$top" "$wt" || { echo "pair-gate self-test: the base's worktree at $wt is under the head's tree" >&2; fails=1; }
+  got=$(TMPDIR="$here" base_tree 2>&1)
+  [ $? -eq 2 ] && echo "$got" | grep -q "would lie under the head's tree" \
+    || { echo "pair-gate self-test: a TMPDIR inside the head's tree was taken ($got)" >&2; fails=1; }
+  [ "$fails" -eq 0 ] || exit 1
+  echo "pair-gate self-test: ok"
+  exit 0
 fi
 
 if [ "${1:-}" = "--red" ]; then
@@ -87,6 +141,9 @@ if [ "${1:-}" = "--red" ]; then
   st=$?
   if [ "$st" -ne 1 ]; then
     echo "pair-gate red: a head a tenth slower by hand exited $st, not 1 (worse)" >&2
+    # A pairing that did not run (2) is told from one that read the liar
+    # wrong (1): both fail.
+    [ "$st" -eq 2 ] && exit 2
     exit 1
   fi
   d="${PAIR_OUT:-pair-gate}/red-liar"
@@ -97,10 +154,11 @@ if [ "${1:-}" = "--red" ]; then
     exit 1
   fi
   PAIR_AB="$ab" PAIR_SIZES=100000 PAIR_OUT="${PAIR_OUT:-pair-gate}/red-self" \
-    PAIR_BASE_BIN="$head" PAIR_HEAD_BIN="$head" sh "$self" red-self
+    PAIR_BASE_BIN="$head" PAIR_HEAD_BIN="$head" PAIR_ITSELF=1 sh "$self" red-self
   st=$?
   if [ "$st" -ne 0 ]; then
     echo "pair-gate red: the head against itself exited $st, not 0" >&2
+    [ "$st" -eq 2 ] && exit 2
     exit 1
   fi
   echo "pair-gate red: a tenth slower by hand is worse, the head against itself within"
@@ -108,7 +166,14 @@ if [ "${1:-}" = "--red" ]; then
 fi
 
 base=${1:-}
-[ -n "$base" ] || { echo "usage: pair-gate.sh BASE | --red" >&2; exit 2; }
+[ -n "$base" ] || { echo "usage: pair-gate.sh BASE | --red | --build-base BASE | --self-test" >&2; exit 2; }
+# A base that is the head pairs one build with itself and reads green over
+# nothing: no verdict. The red input's control names its one binary
+# (`PAIR_ITSELF`), and the read holds it to being one.
+if [ -z "${PAIR_BASE_BIN:-}" ] && [ "$(git rev-parse --verify --quiet "$base^{commit}")" = "$(git rev-parse HEAD)" ]; then
+  echo "pair-gate: the base $base is the head: nothing to pair, and no verdict" >&2
+  exit 2
+fi
 out=${PAIR_OUT:-pair-gate}
 mkdir -p "$out" || exit 2
 headbin=${PAIR_HEAD_BIN:-}
@@ -162,5 +227,7 @@ else
     sitting "$size" "$bounded" ab $ab --size "$size"
   done
 fi
+itself=""
+[ -n "${PAIR_ITSELF:-}" ] && itself="--itself"
 # shellcheck disable=SC2086
-python3 scripts/alternate.py read $dirs
+python3 scripts/alternate.py read $itself $dirs

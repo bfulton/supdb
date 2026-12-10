@@ -4908,6 +4908,15 @@ const CI_IF: &[(&str, &str, &str)] = &[(
     "the quick row is published whether or not the run passed: it decides nothing",
 )];
 
+/// The one condition a job may carry, matched whole with its job: a job
+/// that `needs` others is skipped where one of them did not pass, and a
+/// verdict skipped is a verdict nobody gave.
+const CI_JOB_IF: &[(&str, &str, &str)] = &[(
+    "quick",
+    "${{ !cancelled() }}",
+    "the verdict runs where the build or a slice did not pass, and refuses for want of what they were to hand it",
+)];
+
 /// The workflow's triggers, by path under `on:` and value, matched whole
 /// both ways (a person's inputs to `workflow_dispatch` are read by the
 /// keys above): a trigger dropped or narrowed is a change on which no job
@@ -5060,6 +5069,7 @@ fn ci_steps(yaml: &str, on: &[(&str, &str, &str)]) -> CiRead {
     const ON: &[&str] = &["push", "pull_request", "workflow_dispatch"];
     // `needs`: a job that reads what the jobs before it handed on (the
     // quick gate's slices, its read), and runs on no verdict but theirs.
+    // `if`: on the one job CI_JOB_IF names, with the condition it names.
     const JOB: &[&str] = &[
         "strategy",
         "runs-on",
@@ -5180,7 +5190,10 @@ fn ci_steps(yaml: &str, on: &[(&str, &str, &str)]) -> CiRead {
                 true
             }
             ["jobs", _] => {
-                if key == "if" {
+                if key == "if" && CI_JOB_IF.iter().any(|(j, c, _)| *j == job && *c == v) {
+                    // Runs unless the run was cancelled: its checks run.
+                    true
+                } else if key == "if" {
                     cond_jobs.insert(job.clone());
                     errs.push(format!(
                         "line {ln}: a job's `if:` decides in the YAML whether its checks run: {l}"
@@ -5763,6 +5776,8 @@ struct CiJob {
     /// gives no `timeout-minutes`: its limit is the called jobs' own.
     calls: bool,
     needs: Vec<String>,
+    /// The job's own `if:`, as written.
+    cond: Option<String>,
     slices: Option<Vec<String>>,
     phases: Vec<String>,
     runs: Vec<String>,
@@ -5815,6 +5830,9 @@ fn ci_jobs(yaml: &str) -> BTreeMap<String, CiJob> {
             }
             if let Some(v) = t.strip_prefix("needs:") {
                 j.needs = list(v);
+            }
+            if let Some(v) = t.strip_prefix("if:") {
+                j.cond = Some(v.trim().to_string());
             }
         }
         if let Some(v) = t.strip_prefix("slice:") {
@@ -5874,6 +5892,14 @@ fn ci_jobs_check(name: &str, yaml: &str) -> Vec<String> {
                         q.runs, q.phases
                     ));
                 }
+                // Skipped where a slice failed or ran out its limit, the
+                // verdict job was no verdict and read as no failure.
+                if q.cond.as_deref() != Some("${{ !cancelled() }}") {
+                    errs.push(format!(
+                        "{name}: the `quick` job is skipped where a job it needs did not pass (its `if:` is {:?}): a verdict skipped is none",
+                        q.cond
+                    ));
+                }
             }
         }
         let file = std::fs::read_to_string(root().join("bench/scripts/quick-slices.txt"))
@@ -5930,6 +5956,26 @@ fn ci_jobs_have_limits_and_the_quick_gates_shape() {
                 1,
             ),
             "not the group's read",
+        ),
+        (
+            yaml.replacen(
+                quick_job,
+                &quick_job.replacen("    if: ${{ !cancelled() }}\n", "", 1),
+                1,
+            ),
+            "the `quick` job is skipped where a job it needs did not pass",
+        ),
+        (
+            yaml.replacen(
+                quick_job,
+                &quick_job.replacen("    if: ${{ !cancelled() }}\n", "    if: always()\n", 1),
+                1,
+            ),
+            "a job's `if:` decides in the YAML whether its checks run",
+        ),
+        (
+            ci_edit(&yaml, "  lists:\n", "  lists:\n    if: ${{ !cancelled() }}\n"),
+            "a job's `if:` decides in the YAML whether its checks run",
         ),
         (
             ci_edit(&yaml, "  lists:\n", "  lists:\n    needs: quick-build\n"),

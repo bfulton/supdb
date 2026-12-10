@@ -217,8 +217,12 @@ jobs:
     # (bench/scripts/quick-gate.sh), the slices first held to being the
     # whole row; then the head's rounds as one row against the banked rows,
     # a report of drift, and the figures drawn from it, published as
-    # artifacts. Committing a row is a person's decision.
+    # artifacts. Committing a row is a person's decision. It runs where the
+    # build or a slice did not pass, and refuses there for want of their
+    # binaries or sittings: skipped, the verdict would be none and read as
+    # no failure.
     needs: [quick-build, quick-slice]
+    if: ${{ !cancelled() }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:

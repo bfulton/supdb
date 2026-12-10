@@ -16,7 +16,9 @@
 //! if its interval lies entirely on the worse side of every one of those
 //! rows' intervals. A row better than every prior CI is flagged, not failed: it is
 //! either a win or a broken measurement, and a person should know which.
-//! Fewer than `MIN_HISTORY` prior rows: no band, and the gate says so.
+//! Fewer than `MIN_HISTORY` prior rows, a full window: no band, the row is
+//! not judged, and the gate's last line says so (`Report::not_judged`),
+//! which is not a pass.
 //!
 //! One thing stands between that rule and a verdict: the machine. A row
 //! is compared to rows of its class, and the class is the CPU model, the
@@ -45,7 +47,14 @@ use std::io;
 use std::path::Path;
 
 pub const WINDOW: usize = 10;
-pub const MIN_HISTORY: usize = 3;
+/// The prior rows a cell is judged against: a full window and no fewer. A
+/// row with nothing changed is the lowest of k+1 with chance 1/(k+1), a
+/// quarter against three rows and an eleventh against ten; replayed over
+/// the banked quick rows, each from its class's eleventh on against the k
+/// before it, 16 of 44 had an engine cell worse than every row of three
+/// and 4 of 44 than every row of ten. So there is one number, the
+/// window's, and a class short of it is not judged.
+pub const MIN_HISTORY: usize = WINDOW;
 
 /// Which way is worse. Every quantity a workload records is named here;
 /// one that is not is an error, never a guess. The threaded read and scan
@@ -254,8 +263,10 @@ pub fn machine_dependent(quantity: &str) -> bool {
 pub enum Verdict {
     /// Entirely on the worse side of every prior CI.
     Regressed,
-    /// Worse than every prior CI, on a machine whose floors are too: the
-    /// row cannot say whether the change or the host did it.
+    /// Worse than every prior CI, on a machine whose controls are too (a
+    /// floor, the comparator of its workload and quantity, or the
+    /// comparators' share of cells worse, `Report::share`): the row cannot
+    /// say whether the change or the host did it.
     NoVerdict,
     /// Entirely on the better side of every prior CI.
     Flagged,
@@ -304,6 +315,35 @@ pub struct Report {
     /// each fails the row as a kill does, since a cell of a phase that did
     /// nothing reads as a measurement of one that did.
     pub empty: Vec<String>,
+    /// The cells worse than their windows before any control withheld
+    /// one, of the cells judged against a window: the engine's and its
+    /// count, the comparators' and theirs (`Share`).
+    pub share: Share,
+}
+
+/// A row's cells worse than every row of their windows, by side, of the
+/// cells that had a window: what the comparators' control is read from.
+/// The comparators' code no engine change reaches, so their share of
+/// cells worse is the rate this machine and this window produce with
+/// nothing changed, and the engine's cells have a verdict only where
+/// their share is above it.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Share {
+    pub engine_worse: usize,
+    pub engine: usize,
+    pub comparators_worse: usize,
+    pub comparators: usize,
+}
+
+impl Share {
+    /// Whether the comparators explain the engine's cells: some
+    /// comparator cell is below its window, and the engine's share of
+    /// cells worse is no more than the comparators'. Compared as counts,
+    /// so no share is rounded.
+    pub fn withholds(&self) -> bool {
+        self.comparators_worse > 0
+            && self.engine_worse * self.comparators <= self.comparators_worse * self.engine
+    }
 }
 
 impl Report {
@@ -342,6 +382,17 @@ impl Report {
             .iter()
             .filter(|f| is_comparator(&f.arm) && f.verdict == Verdict::Regressed)
             .collect()
+    }
+
+    /// Whether the row was judged at all: some cell of a quantity the gate
+    /// judges had a full window behind it. A row with none is held to
+    /// nothing, and that is no pass: its last line says "not judged" and
+    /// `bench gate` answers it with a code of its own.
+    pub fn not_judged(&self) -> bool {
+        !self
+            .findings
+            .iter()
+            .any(|f| !matches!(f.verdict, Verdict::Shown | Verdict::InsufficientHistory(_)))
     }
 
     fn count(&self, pred: impl Fn(&Verdict) -> bool) -> usize {
@@ -424,12 +475,21 @@ impl Report {
                 if where_.len() > shown { ", ..." } else { "" }
             ));
         }
+        let sh = self.share;
+        if sh.withholds() && sh.engine_worse > 0 {
+            out.push_str(&format!(
+                "no verdict: {} of {} comparator cells below their windows, {} of {} engine cells: \
+                 the engine's share is no more than the share this machine gives code no change \
+                 reaches; the engine's cells worse are listed\n",
+                sh.comparators_worse, sh.comparators, sh.engine_worse, sh.engine
+            ));
+        }
         for f in &self.findings {
             let (tag, note) = match &f.verdict {
                 Verdict::Regressed => ("REGRESSED", String::new()),
                 Verdict::NoVerdict => (
                     "no verdict",
-                    " (worse than the window, and so are the floors)".into(),
+                    " (worse than the window, and so are the machine's controls)".into(),
                 ),
                 Verdict::Flagged => (
                     "flagged",
@@ -472,9 +532,13 @@ impl Report {
             .count();
         let no_verdict = self.count(|v| *v == Verdict::NoVerdict);
         let flagged = self.count(|v| *v == Verdict::Flagged);
-        if insufficient == total {
+        if self.not_judged() {
+            // No cell had a window: the row was held to nothing, and the
+            // line a person reads last says that and not "ok".
             out.push_str(&format!(
-                "  no band yet: fewer than {MIN_HISTORY} prior rows for every quantity ({total} quantities)\n"
+                "not judged: {} prior row{} of this class, the window is {WINDOW} ({total} quantities, none held to a band)\n",
+                self.prior_rows,
+                if self.prior_rows == 1 { "" } else { "s" },
             ));
         } else if insufficient > 0 {
             out.push_str(&format!(
@@ -486,7 +550,9 @@ impl Report {
         } else {
             String::new()
         };
-        out.push_str(&if regressed > 0 {
+        out.push_str(&if self.not_judged() {
+            String::new()
+        } else if regressed > 0 {
             format!("REGRESSED: {regressed} of {total} quantities are worse than every row in the window{withheld}\n")
         } else if no_verdict > 0 {
             format!(
@@ -506,7 +572,7 @@ impl Report {
         }
         if !self.empty.is_empty() {
             out.push_str(&format!(
-                "EMPTY: {} phase{} did no operation ({}); the row is not the series'\n",
+                "EMPTY: {} cell{} measured nothing ({}); the row is not the series'\n",
                 self.empty.len(),
                 if self.empty.len() == 1 { "" } else { "s" },
                 self.empty.join("; ")
@@ -713,6 +779,25 @@ pub fn gate(row: &Row, runs: &Path) -> io::Result<Report> {
     // coarse one, for a machine slow in a way no comparator happened to
     // show. Either way the byte ratios keep their verdict: they are
     // arithmetic on what was stored.
+    // The third control is the comparators' share (`Share`), counted here
+    // before either of the others has withheld a cell.
+    let mut share = Share::default();
+    for f in &findings {
+        if is_floor(&f.workload)
+            || !machine_dependent(&f.quantity)
+            || matches!(f.verdict, Verdict::Shown | Verdict::InsufficientHistory(_))
+        {
+            continue;
+        }
+        let worse = usize::from(f.verdict == Verdict::Regressed);
+        if is_comparator(&f.arm) {
+            share.comparators += 1;
+            share.comparators_worse += worse;
+        } else {
+            share.engine += 1;
+            share.engine_worse += worse;
+        }
+    }
     let shadowed: std::collections::HashSet<(String, String)> = findings
         .iter()
         .filter(|f| is_comparator(&f.arm) && f.verdict == Verdict::Regressed)
@@ -727,7 +812,10 @@ pub fn gate(row: &Row, runs: &Path) -> io::Result<Report> {
         {
             continue;
         }
-        if host_low || shadowed.contains(&(f.workload.clone(), f.quantity.clone())) {
+        if host_low
+            || share.withholds()
+            || shadowed.contains(&(f.workload.clone(), f.quantity.clone()))
+        {
             f.verdict = Verdict::NoVerdict;
         }
     }
@@ -741,23 +829,43 @@ pub fn gate(row: &Row, runs: &Path) -> io::Result<Report> {
         cold_refused: row.cold_refused.clone(),
         cold_refused_every_rep: every_rep_refused(row),
         empty: empty_phases(row),
+        share,
     })
 }
 
-/// Each phase a row records doing no operation in some rep, by workload,
-/// quantity, arm and rung (`run::is_ops`).
+/// The disk-byte counts a load reads from a counter of the machine's or
+/// the process's, which a load that wrote anything reads above zero; the
+/// remainder (`fs_bytes_per_byte`) may lie below it. They are judged by
+/// nothing (`judged_by_nothing`), so a counter that read none would pass
+/// every gate as the best row there is.
+pub fn is_byte_count(quantity: &str) -> bool {
+    matches!(
+        quantity,
+        "device_bytes_per_byte" | "handed_bytes_per_byte" | "bytes_on_disk_per_byte"
+    )
+}
+
+/// Each cell of a row that measured nothing in some rep, by workload,
+/// quantity, arm and rung: a phase that did no operation (`run::is_ops`),
+/// and a load whose count of bytes read none (`is_byte_count`).
 pub fn empty_phases(row: &Row) -> Vec<String> {
     row.measurements
         .iter()
-        .filter(|m| crate::run::is_ops(&m.quantity) && m.samples.contains(&0.0))
-        .map(|m| {
-            format!(
-                "{} {} of {} at {}",
+        .filter_map(|m| {
+            let why = if crate::run::is_ops(&m.quantity) && m.samples.contains(&0.0) {
+                "did no operation"
+            } else if is_byte_count(&m.quantity) && m.samples.iter().any(|x| *x <= 0.0) {
+                "read no byte"
+            } else {
+                return None;
+            };
+            Some(format!(
+                "{} {} of {} at {} {why}",
                 m.workload,
                 m.quantity,
                 m.arm,
                 m.size.map_or("no rung".to_string(), |s| s.to_string())
-            )
+            ))
         })
         .collect()
 }
@@ -894,7 +1002,7 @@ mod tests {
         for i in 0..n_prior {
             let jitter = (i % 3) as f64 * 0.5;
             let r = row(
-                &format!("2026010{}T000000Z", i + 1),
+                &format!("202601{:02}T000000Z", i + 1),
                 4,
                 [100.0 + jitter, 101.0, 99.0 + jitter, 100.5, 100.0],
                 [5.0, 5.2, 4.9 + jitter * 0.1, 5.1, 5.0],
@@ -962,8 +1070,8 @@ mod tests {
                 .push(floor("mem-floor", "ops_per_s", "chases/s", 3_000_000.0));
             r
         };
-        for i in 0..6 {
-            build(&format!("2026010{}T000000Z", i + 1), 100.0, 80.0, 40.0)
+        for i in 0..WINDOW {
+            build(&format!("202601{:02}T000000Z", i + 1), 100.0, 80.0, 40.0)
                 .write(&dir)
                 .unwrap();
         }
@@ -1027,8 +1135,8 @@ mod tests {
                 measurements: vec![q("supdb", 100.0), q("lmdb", lmdb)],
             }
         };
-        for i in 0..6 {
-            build(&format!("2026010{}T000000Z", i + 1), 80.0)
+        for i in 0..WINDOW {
+            build(&format!("202601{:02}T000000Z", i + 1), 80.0)
                 .write(&dir)
                 .unwrap();
         }
@@ -1048,7 +1156,7 @@ mod tests {
     /// its count is judged by nothing.
     #[test]
     fn a_row_with_a_phase_of_no_operation_fails_the_gate() {
-        let dir = fixture_with_control(6);
+        let dir = fixture_with_control(WINDOW);
         let clean = with_control(
             row(
                 "20260201T000000Z",
@@ -1081,14 +1189,50 @@ mod tests {
         let text = rep.render();
         assert!(rep.failed(), "{text}");
         assert!(
-            text.contains("EMPTY: 1 phase did no operation (read ops_3t of supdb at 10000)"),
+            text.contains(
+                "EMPTY: 1 cell measured nothing (read ops_3t of supdb at 10000 did no operation)"
+            ),
             "{text}"
         );
+        // A load's count of bytes that read none fails the row the same
+        // way, each of the three; the remainder below zero does not.
+        for q in [
+            "device_bytes_per_byte",
+            "handed_bytes_per_byte",
+            "bytes_on_disk_per_byte",
+            "fs_bytes_per_byte",
+        ] {
+            let mut zero = clean.clone();
+            zero.measurements.retain(|m| m.quantity != q);
+            zero.measurements.push(Measurement {
+                workload: "load".into(),
+                arm: "lmdb".into(),
+                guarantee: Guarantee::Durable,
+                size: Some(10_000),
+                quantity: q.into(),
+                unit: "B/B".into(),
+                samples: vec![
+                    1.2,
+                    1.2,
+                    if q == "fs_bytes_per_byte" { -0.1 } else { 0.0 },
+                    1.2,
+                    1.2,
+                ],
+            });
+            let rep = gate(&zero, &dir).unwrap();
+            let text = rep.render();
+            assert_eq!(rep.failed(), is_byte_count(q), "{q}: {text}");
+            assert_eq!(
+                text.contains(&format!("load {q} of lmdb at 10000 read no byte")),
+                is_byte_count(q),
+                "{text}"
+            );
+        }
     }
 
     #[test]
     fn a_row_with_a_kill_fails_the_gate_a_retaken_reps_included() {
-        let dir = fixture_with_control(6);
+        let dir = fixture_with_control(WINDOW);
         let clean = with_control(
             row(
                 "20260201T000000Z",
@@ -1145,7 +1289,7 @@ mod tests {
     /// arm and rung, whatever the rest of the row reads.
     #[test]
     fn a_cold_cell_refused_in_every_rep_fails_the_row_and_in_some_does_not() {
-        let dir = fixture_with_control(6);
+        let dir = fixture_with_control(WINDOW);
         let clean = with_control(
             row(
                 "20260201T000000Z",
@@ -1226,7 +1370,7 @@ mod tests {
     /// and a rate beside them is still judged.
     #[test]
     fn disk_bytes_are_shown_and_judged_by_nothing() {
-        let dir = fixture_with_control(6);
+        let dir = fixture_with_control(WINDOW);
         let disk = |q: &str, v: f64| Measurement {
             workload: "load".into(),
             arm: "supdb".into(),
@@ -1292,7 +1436,7 @@ mod tests {
 
     #[test]
     fn a_floor_below_the_window_withholds_every_machine_verdict() {
-        let dir = fixture_with_control(6);
+        let dir = fixture_with_control(WINDOW);
         let new = with_control(
             row(
                 "20260201T000000Z",
@@ -1321,7 +1465,7 @@ mod tests {
     /// The control in band is the case the gate exists for.
     #[test]
     fn a_regression_on_a_machine_in_band_still_fails() {
-        let dir = fixture_with_control(6);
+        let dir = fixture_with_control(WINDOW);
         let new = with_control(
             row(
                 "20260201T000000Z",
@@ -1344,7 +1488,7 @@ mod tests {
     /// A floor is the machine's, so it is reported and never failed on.
     #[test]
     fn a_floor_alone_never_fails_the_gate() {
-        let dir = fixture_with_control(6);
+        let dir = fixture_with_control(WINDOW);
         let new = with_control(
             row(
                 "20260201T000000Z",
@@ -1367,7 +1511,7 @@ mod tests {
     /// gate says so rather than passing everything.
     #[test]
     fn a_window_without_floors_says_it_has_no_control() {
-        let (dir, _) = fixture(6);
+        let (dir, _) = fixture(WINDOW);
         let new = row(
             "20260201T000000Z",
             4,
@@ -1382,7 +1526,7 @@ mod tests {
 
     #[test]
     fn a_row_within_the_band_passes() {
-        let (dir, _) = fixture(6);
+        let (dir, _) = fixture(WINDOW);
         let new = row(
             "20260201T000000Z",
             4,
@@ -1401,7 +1545,7 @@ mod tests {
 
     #[test]
     fn slower_reads_regress_and_higher_p99_regresses() {
-        let (dir, _) = fixture(6);
+        let (dir, _) = fixture(WINDOW);
         let new = row(
             "20260201T000000Z",
             4,
@@ -1421,7 +1565,7 @@ mod tests {
 
     #[test]
     fn better_than_every_prior_is_flagged_not_failed() {
-        let (dir, _) = fixture(6);
+        let (dir, _) = fixture(WINDOW);
         let new = row(
             "20260201T000000Z",
             4,
@@ -1461,7 +1605,7 @@ mod tests {
             }
             r
         };
-        let (dir, priors) = fixture(6);
+        let (dir, priors) = fixture(WINDOW);
         for p in priors {
             recorded(p, 100.0).write(&dir).unwrap();
         }
@@ -1495,13 +1639,155 @@ mod tests {
             .findings
             .iter()
             .all(|f| f.verdict == Verdict::InsufficientHistory(2)));
-        assert!(rep.render().contains("no band yet"));
+        assert!(rep.not_judged());
+        let text = rep.render();
+        assert!(
+            text.ends_with(
+                "not judged: 2 prior rows of this class, the window is 10 (2 quantities, none held to a band)\n"
+            ),
+            "{text}"
+        );
+        assert!(!text.contains("ok:"), "{text}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A class one row short of the window is not judged, whatever the row
+    /// reads, and says so in its last line; with the window whole the same
+    /// row is worse. No row is held to fewer rows than the window.
+    #[test]
+    fn a_class_short_of_the_window_is_not_judged_and_does_not_read_ok() {
+        let wild = || {
+            row(
+                "20260201T000000Z",
+                4,
+                [10.0, 10.0, 10.0, 10.0, 10.0],
+                [50.0, 50.0, 50.0, 50.0, 50.0],
+            )
+        };
+        let (dir, _) = fixture(WINDOW - 1);
+        let rep = gate(&wild(), &dir).unwrap();
+        let text = rep.render();
+        assert!(rep.not_judged() && !rep.failed(), "{text}");
+        assert!(
+            text.contains("not judged: 9 prior rows of this class, the window is 10"),
+            "{text}"
+        );
+        assert!(
+            !text.contains("ok:") && !text.contains("REGRESSED"),
+            "{text}"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+        let (dir, _) = fixture(WINDOW);
+        let rep = gate(&wild(), &dir).unwrap();
+        assert!(!rep.not_judged() && rep.regressed(), "{}", rep.render());
+        let _ = std::fs::remove_dir_all(dir);
+        assert_eq!(MIN_HISTORY, WINDOW);
+    }
+
+    /// The comparators' share: a row whose engine cells are worse than
+    /// their windows in no larger a share than its comparators' cells are
+    /// is the machine's, and gives the engine no verdict, the cells
+    /// listed; one engine cell more worse, past the comparators' share,
+    /// and the verdict stands on every cell no other control explains.
+    #[test]
+    fn the_comparators_share_withholds_the_engines_verdict_and_no_more() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "supdb-bench-gate-share-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        // Four workloads, an arm and a comparator in each: the cells are
+        // (workload, arm) and the values a workload's.
+        const W: [&str; 4] = ["read", "scan", "load", "ycsb"];
+        let build = |utc: &str, supdb: [f64; 4], lmdb: [f64; 4]| {
+            let q = |wl: &str, arm: &str, v: f64| Measurement {
+                workload: wl.into(),
+                arm: arm.into(),
+                guarantee: Guarantee::Durable,
+                size: Some(10_000),
+                quantity: "ops_per_s".into(),
+                unit: "ops/s".into(),
+                samples: vec![v, v * 1.01, v * 0.99, v, v * 1.005],
+            };
+            let mut r = row(utc, 4, [100.0; 5], [5.0; 5]);
+            r.measurements.clear();
+            for (i, wl) in W.iter().enumerate() {
+                r.measurements.push(q(wl, "supdb", supdb[i]));
+                r.measurements.push(q(wl, "lmdb", lmdb[i]));
+            }
+            r
+        };
+        for i in 0..WINDOW {
+            build(
+                &format!("202601{:02}T000000Z", i + 1),
+                [100.0; 4],
+                [80.0; 4],
+            )
+            .write(&dir)
+            .unwrap();
+        }
+        // The engine's read falls, and the comparator's scan: one cell of
+        // four on each side, in different workloads, so no comparator
+        // shadows the engine's cell.
+        let new = build(
+            "20260201T000000Z",
+            [60.0, 100.0, 100.0, 100.0],
+            [80.0, 50.0, 80.0, 80.0],
+        );
+        let rep = gate(&new, &dir).unwrap();
+        let text = rep.render();
+        assert_eq!(
+            rep.share,
+            Share {
+                engine_worse: 1,
+                engine: 4,
+                comparators_worse: 1,
+                comparators: 4
+            },
+            "{text}"
+        );
+        assert!(!rep.regressed() && !rep.failed(), "{text}");
+        assert!(
+            text.contains(
+                "no verdict: 1 of 4 comparator cells below their windows, 1 of 4 engine cells"
+            ),
+            "{text}"
+        );
+        // The engine's cell is still there to be read, by name.
+        assert!(
+            text.lines()
+                .any(|l| l.contains("no verdict") && l.contains("read") && l.contains("supdb")),
+            "{text}"
+        );
+        assert!(!text.contains("ok:"), "{text}");
+        // Two engine cells of four against one comparator cell of four:
+        // past the machine's share, and both fail.
+        let new = build(
+            "20260201T000000Z",
+            [60.0, 100.0, 60.0, 100.0],
+            [80.0, 50.0, 80.0, 80.0],
+        );
+        let rep = gate(&new, &dir).unwrap();
+        let text = rep.render();
+        assert!(rep.regressed(), "{text}");
+        assert!(text.contains("REGRESSED: 2 of 8 quantities"), "{text}");
+        // With no comparator below its window the share withholds nothing,
+        // however few the engine's cells worse.
+        let new = build("20260201T000000Z", [60.0, 100.0, 100.0, 100.0], [80.0; 4]);
+        let rep = gate(&new, &dir).unwrap();
+        assert!(
+            rep.regressed() && !rep.share.withholds(),
+            "{}",
+            rep.render()
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
     fn another_class_is_not_history() {
-        let (dir, _) = fixture(6);
+        let (dir, _) = fixture(WINDOW);
         // Same numbers, eight cores: a different class, so no history.
         let new = row(
             "20260201T000000Z",
@@ -1524,7 +1810,7 @@ mod tests {
     #[test]
     fn another_key_shape_is_not_history() {
         use crate::workload::KeyShape;
-        let (dir, _) = fixture(6);
+        let (dir, _) = fixture(WINDOW);
         let ids = |utc: &str, reads: [f64; 5]| {
             let mut r = row(utc, 4, reads, [5.0, 5.1, 5.0, 5.2, 4.9]);
             r.keys = KeyShape::Ids;
@@ -1538,19 +1824,19 @@ mod tests {
         assert_eq!(rep.prior_rows, 0);
         assert!(!rep.regressed());
         // Its own shape's rows are its history.
-        for i in 0..4 {
+        for i in 0..WINDOW {
             ids(&format!("20260110T{i:02}0000Z"), slow)
                 .write(&dir)
                 .unwrap();
         }
         let rep = gate(&first, &dir).unwrap();
-        assert_eq!(rep.prior_rows, 4);
+        assert_eq!(rep.prior_rows, WINDOW);
         assert!(!rep.regressed());
         let worse = ids("20260202T000000Z", [1.0, 1.01, 0.99, 1.0, 1.02]);
         let rep = gate(&worse, &dir).unwrap();
-        assert_eq!(rep.prior_rows, 4);
+        assert_eq!(rep.prior_rows, WINDOW);
         assert!(rep.regressed());
-        // And a numbered row sees the six numbered rows, not the four.
+        // And a numbered row sees the numbered rows, not the rows of ids.
         let numbered = row(
             "20260203T000000Z",
             4,
@@ -1558,8 +1844,12 @@ mod tests {
             [5.0, 5.1, 5.0, 5.2, 4.9],
         );
         let rep = gate(&numbered, &dir).unwrap();
-        assert_eq!(rep.prior_rows, 6);
+        assert_eq!(rep.prior_rows, WINDOW);
         assert!(!rep.regressed());
+        // Each shape's history is its own rows and no more: twenty rows
+        // stand under the directory, ten of each.
+        assert_eq!(history(&numbered, &dir).unwrap().len(), WINDOW);
+        assert_eq!(history(&first, &dir).unwrap().len(), WINDOW);
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -1635,8 +1925,8 @@ mod tests {
                 .push(floor("seek-floor-again", "p50_us", "us", seek_p50));
             r
         };
-        for i in 0..6 {
-            build(&format!("2026010{}T000000Z", i + 1), 100.0, 900.0, 1e6)
+        for i in 0..WINDOW {
+            build(&format!("202601{:02}T000000Z", i + 1), 100.0, 900.0, 1e6)
                 .write(&dir)
                 .unwrap();
         }

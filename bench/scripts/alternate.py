@@ -5,7 +5,7 @@ process at a time. The pairing gate's one implementation
 
     alternate.py run BASE_BIN HEAD_BIN OUT [--first base|head]
                      [--rounds N] [--plan FILE] [--set VAR=VALUE ...] -- ab|run ARGS...
-    alternate.py read [--removed FILE] OUT1 OUT2 [...]
+    alternate.py read [--removed FILE] [--itself] OUT1 OUT2 [...]
     alternate.py widths OUT1 OUT2 [...]
     alternate.py rows base|head OUTDIR OUT1 [...]
     alternate.py least ROWDIR
@@ -54,6 +54,10 @@ level. A cell is
     unresolved       anything else, printed with its half-width, the
                      smallest change the rounds could have seen there.
 
+The last line counts the cells held within a tenth and gives the median
+and the widest half-width of the unresolved ones. A pass (0) claims that
+the rounds saw no loss, and a tenth only of the cells that line counts.
+
 Every cell is printed, worst median first. A cell only the head's rows
 hold is printed as new and judged by nothing; one the base's rows hold
 and the head's hold in no round is a check that did not run, unless
@@ -61,13 +65,17 @@ and the head's hold in no round is a check that did not run, unless
 cell is worse, else 0; and 2, with words, where the read has not earned a
 verdict: a sitting with no record, a row cut short, with no measurements
 or naming a cell twice, a row that is not its sitting's plan or holds a
-killed pass, a sitting short of the rounds it recorded or of the other's
+killed pass, a phase that did no operation or a load's count of bytes that
+read none, a sitting whose two binaries are one (but under --itself, the
+red input's control, which refuses two), a sitting short of the rounds it
+recorded or of the other's
 count, a cell not in sittings of both orders, a cell both builds measured
 with a ratio in fewer rounds than recorded (but the rounds a row says it
 refused the cold reads in), a cold cell refused in every round, a
-declared removal still measured or with no reason, no engine cell, or a
+declared removal still measured or with no reason, no engine cell, a
 family whose rounds give no interval at its level (the fewest that do
-named). Anything else that stops the script is 2 as well (`entry`),
+named), or, with no cell worse, not one engine cell whose interval is
+narrower than a tenth ("not judged to a tenth"). Anything else that stops the script is 2 as well (`entry`),
 never the 1 of a traceback. `widths` prints the half-widths the
 signed-rank and the order statistics' intervals give the engine cells,
 by kind of quantity: the count the estimator was chosen by. `least`
@@ -148,6 +156,31 @@ def measured(quantity, x):
     return valid(x)
 
 
+def is_ops(q):
+    """Whether a quantity is a phase's operations (`run::is_ops`): `ops`,
+    under a thread suffix (`ops_3t`) or a lag suffix (`ops_lag10pct`) or
+    none."""
+    return re.fullmatch(r"ops(_\d+t|_lag\d+pct)?", q) is not None
+
+
+# The disk-byte counts a load reads from a counter of the machine's or the
+# process's, which a load that wrote anything reads above zero (the
+# remainder, `fs_bytes_per_byte`, may lie below it).
+BYTE_COUNTS = ("device_bytes_per_byte", "handed_bytes_per_byte", "bytes_on_disk_per_byte")
+
+
+def nothing_measured(quantity, samples):
+    """Why a cell that holds samples measured nothing, or none: a phase
+    that did no operation in a rep, whose rate reads as one that did, or a
+    count of a load's bytes that read none."""
+    q = quantity.split(" ", 1)[-1]
+    if is_ops(q) and any(x == 0 for x in samples):
+        return "a phase that did no operation"
+    if q in BYTE_COUNTS and any(x is not None and x <= 0 for x in samples):
+        return "a load whose bytes read none"
+    return None
+
+
 def row_of(stem):
     """The one row of a `run` process under STEM.row, read whole, or a
     refusal that says what is wrong with it."""
@@ -200,7 +233,9 @@ def higher_is_better(quantity):
     """The direction of a quantity, or none for one that is no measure of
     the engine: the prime is the host's, and a count is not a rate."""
     workload, q = quantity.split(" ", 1)
-    if workload in ("prime", "bound-start"):
+    # An `ab` table's `count NAME` is a counter of the engine's, summed
+    # over the pass, whatever its name ends in (`count upkeep_cpu_us`).
+    if workload in ("prime", "bound-start", "count"):
         return None
     if q.endswith("_per_s") or "_per_s_" in q:
         return True
@@ -331,6 +366,7 @@ def recorded(out):
         "args": words[1:],
         "rounds": rounds,
         "plan": plan,
+        "digests": (lines.get("base_sha256"), lines.get("head_sha256")),
         "key": (lines.get("base_sha256"), lines.get("head_sha256"), lines.get("set"), lines.get("process"), lines.get("plan")),
     }
 
@@ -342,6 +378,9 @@ class Sitting:
     def __init__(self, out):
         rec = recorded(out)
         self.out, self.first, self.rounds = out, rec["first"], rec["rounds"]
+        # The two binaries' contents as the sitting recorded them, none
+        # where it recorded none.
+        self.digests = rec["digests"]
         size = ab_size(rec["args"]) if rec["kind"] == "ab" else None
         nums = sorted({int(f.split("-")[0]) for f in os.listdir(out) if re.match(r"^\d+-(base|head)\.(out|ok)$", f)})
         self.ratios = {}
@@ -366,10 +405,20 @@ class Sitting:
                 cells = cells_of(stem, rec["kind"], size)
                 if cells is None:
                     break
+                if rec["kind"] == "ab":
+                    for k, v in cells.items():
+                        why = nothing_measured(k[1], [v])
+                        if why:
+                            raise Refused(f"round {r} of {out}: {name}'s table holds {why}: {k[1]} of {k[0]} at {k[2]}")
                 if rec["kind"] == "run":
                     row = row_of(stem)
                     if row.get("killed"):
                         raise Refused(f"round {r} of {out}: {name}'s row holds a pass the bound killed")
+                    for m in row["measurements"]:
+                        why = nothing_measured(m["quantity"], m.get("samples") or [])
+                        if why:
+                            raise Refused(f"round {r} of {out}: {name}'s row holds {why}: "
+                                          f"{m['workload']} {m['quantity']} of {m['arm']} at {m.get('size')}")
                     if rec["plan"] is not None and plan_of(row) != rec["plan"]:
                         miss = sorted(rec["plan"] - plan_of(row))
                         more = sorted(plan_of(row) - rec["plan"])
@@ -549,12 +598,25 @@ def least(rowdir):
     return least_rounds(1 - ALPHA / m)
 
 
-def held_cells(dirs, removed=None):
+def held_cells(dirs, removed=None, itself=None):
     """{cell: [(first, ratios) a sitting]} and what the read says beside
-    it (`notes`), or a refusal (`Refused`)."""
+    it (`notes`), or a refusal (`Refused`). A sitting whose two binaries
+    are one, byte for byte, paired nothing with anything: refused, unless
+    the read is of a build against itself on purpose (`itself`, the red
+    input's control), which a sitting of two builds is refused as; with
+    `itself` none the binaries are not asked about (`widths`)."""
     sittings = [Sitting(d) for d in dirs]
     if not sittings or not all(s.whole for s in sittings):
         raise Refused("a sitting holds no whole round")
+    for s in sittings:
+        b, h = s.digests
+        if b is None or h is None or itself is None:
+            continue
+        if b == h and not itself:
+            raise Refused(f"{s.out} paired one binary with itself (sha256 {b[:12]}): the base is the head, "
+                          f"and nothing was paired")
+        if b != h and itself:
+            raise Refused(f"{s.out} paired two binaries, where the read was asked for one against itself")
     counts = {s.rounds for s in sittings}
     if len(counts) > 1:
         raise Refused("the sittings ran different counts of rounds: " + ", ".join(f"{s.out} {s.rounds}" for s in sittings))
@@ -603,10 +665,10 @@ def held_cells(dirs, removed=None):
     return held, notes
 
 
-def read(dirs, removed_path=None):
+def read(dirs, removed_path=None, itself=False):
     estimator = "signed-rank"
     try:
-        held, notes = held_cells(dirs, removed_of(removed_path))
+        held, notes = held_cells(dirs, removed_of(removed_path), itself)
     except Refused as e:
         print(f"alternate: {e}", file=sys.stderr)
         return EXIT_ERROR
@@ -633,10 +695,15 @@ def read(dirs, removed_path=None):
     print(f"{'arm':<22} {'quantity':<40} {'size':>8} {'median':>8} {'interval':>17} {'half':>7} {'n':>4}  verdict")
     tally = {}
     narrow = 0
+    # The half-widths of the engine cells the rounds left unresolved: what
+    # a pass did not look at closely enough to see.
+    loose = []
     for med, k, verd, iv, n in rows_out:
         tally[verd] = tally.get(verd, 0) + 1
         if engine(k[0]) and iv and half_width(iv) < 1 / TENTH - 1:
             narrow += 1
+        if verd == "unresolved":
+            loose.append(half_width(iv))
         ivs = f"[{iv[0]:.3f}, {iv[1]:.3f}]" if iv else "[none]"
         hw = f"{100 * half_width(iv):6.1f}%" if iv else "   none"
         mark = {"worse": "  WORSE", "better": "  BETTER BY A TENTH"}.get(verd, "")
@@ -652,10 +719,26 @@ def read(dirs, removed_path=None):
         for k, e in sorted(notes["excused"].items()):
             print(f"  {k[0]:<22} {k[1]:<40} {k[2]:>8}  base {e['base']}, head {e['head']} of {e['of']}")
     print()
-    print(f"{len(family)} engine cells: {tally.get('worse', 0)} worse, {tally.get('better', 0)} better by more than a tenth, "
-          f"{tally.get('within', 0)} within a tenth, {tally.get('unresolved', 0)} unresolved, printed and judged by "
-          f"nothing; {narrow} with an interval narrower than a tenth")
-    return EXIT_WORSE if tally.get("worse") else 0
+    pct = lambda h: "no interval" if h == math.inf else f"{100 * h:.1f}%"
+    widths_said = ""
+    if loose:
+        loose.sort()
+        widths_said = (f", a loss under their half-widths not seen: median {pct(loose[(len(loose) - 1) // 2])}, "
+                       f"widest {pct(loose[-1])}")
+    print(f"{len(family)} engine cells: {tally.get('worse', 0)} worse; {tally.get('within', 0)} held within a tenth, "
+          f"{tally.get('better', 0)} better by more than a tenth; {tally.get('unresolved', 0)} unresolved{widths_said}")
+    if tally.get("worse"):
+        return EXIT_WORSE
+    # What a pass claims is that the rounds saw no loss, and of the cells
+    # it counted, that they held within a tenth. Where not one engine
+    # cell's interval is narrower than a tenth the rounds could have told
+    # a tenth from nothing nowhere, and a pass would claim it of no cell.
+    if not narrow:
+        print(f"alternate: not judged to a tenth: not one of the {len(family)} engine cells has an interval "
+              f"narrower than a tenth", file=sys.stderr)
+        return EXIT_ERROR
+    print("no loss the rounds can see")
+    return 0
 
 
 def widths(dirs):
@@ -760,6 +843,8 @@ def self_test():
     assert higher_is_better("read p99_us") is False
     assert higher_is_better("prime us_per_page") is None
     assert higher_is_better("load device_bytes_per_byte") is None
+    assert higher_is_better("count upkeep_cpu_us") is None
+    assert higher_is_better("count wal_ahead_wait_us") is None
     # The signed-rank interval: none at five rounds at 95%, the extremes at
     # six, and the centre of a symmetric sample inside it.
     assert signed_rank_interval([math.exp(i) for i in range(1, 6)]) is None
@@ -825,7 +910,19 @@ def self_test():
     assert quiet(read, sittings(0.85, 0.01)) == EXIT_WORSE
     assert quiet(read, sittings(1.0, 0.01)) == 0
     assert quiet(read, sittings(0.95, 0.05)) == EXIT_WORSE
-    assert quiet(read, sittings(1.0, 0.2)) == 0
+    # With every engine cell unresolved the read saw a tenth nowhere: not
+    # judged to a tenth, and no pass. With one cell held, it passes, and
+    # says the widths of the rest.
+    assert quiet(read, sittings(1.0, 0.2)) == EXIT_ERROR
+    said = said_by(read, sittings(1.0, 0.2))
+    assert "not judged to a tenth: not one of the 2 engine cells" in said and "no loss the rounds can see" not in said, said
+    assert "2 engine cells: 0 worse; 0 held within a tenth, 0 better by more than a tenth; 2 unresolved, " \
+        "a loss under their half-widths not seen: median " in said, said
+    said = said_by(read, sittings(1.0, 0.01))
+    assert "2 engine cells: 0 worse; 2 held within a tenth, 0 better by more than a tenth; 0 unresolved\n" in said, said
+    assert said.rstrip().endswith("no loss the rounds can see"), said
+    # A cell worse is worse whatever the widths of the rest.
+    assert "no loss the rounds can see" not in said_by(read, sittings(0.85, 0.01))
     held, _ = held_cells(sittings(1.0, 0.2))
     assert verdict([r for _, r in held[("supdb", "read reads_per_s", 10000)]], 1 - ALPHA / 2)[0] == "unresolved"
     # The comparators are the control and not the family: a control slower
@@ -984,6 +1081,31 @@ def self_test():
     refuse = {"cold_refused": [{"arm": "supdb", "size": 10000, "rep": 1}]}
     assert "refused in every round" in said_by(read, row_sittings(both, head, extra=refuse))
     assert quiet(read, row_sittings(both, head, extra=lambda r: refuse if r % 2 else {})) == 0
+    # An `ab` table with a phase of no operation is refused the same way.
+    idle = sittings(1.0, 0.01)
+    path = os.path.join(idle[1], "5-head.out")
+    text = open(path).read().replace("read p99_us", "read ops    0.0000   500.0000   1.0x 0/1 1.000\nread p99_us", 1)
+    open(path, "w").write(text)
+    said = said_by(read, idle)
+    assert "table holds a phase that did no operation: read ops of supdb at 10000" in said, said
+    # A phase that did no operation in a round, in either build, is no
+    # verdict, as a kill: its rate reads as a measurement of one that did.
+    # So is a load whose count of bytes read none. A count of work in
+    # flight that read zero was measured (above).
+    ops = ("read", "supdb", 10000, "ops_3t")
+    for b, h in (({**both, ops: 10000.0}, lambda r: {**head(r), ops: 0.0 if r == 4 else 10000.0}),
+                 (lambda r: {**both, ops: 0.0 if r == 2 else 10000.0}, lambda r: {**head(r), ops: 10000.0})):
+        said = said_by(read, row_sittings(b, h, plan=False))
+        assert "holds a phase that did no operation: read ops_3t of supdb at 10000" in said, said
+        assert quiet(read, row_sittings(b, h, plan=False)) == EXIT_ERROR
+    assert quiet(read, row_sittings({**both, ops: 10000.0}, lambda r: {**head(r), ops: 9000.0}, plan=False)) == 0
+    for q in BYTE_COUNTS:
+        dev = ("load", "lmdb", 10000, q)
+        said = said_by(read, row_sittings({**both, dev: 1.2}, lambda r: {**head(r), dev: 0.0 if r == 1 else 1.2}, plan=False))
+        assert f"holds a load whose bytes read none: load {q} of lmdb at 10000" in said, said
+    rest = ("load", "lmdb", 10000, "fs_bytes_per_byte")
+    assert quiet(read, row_sittings({**both, rest: -0.1}, lambda r: {**head(r), rest: -0.1}, plan=False)) == 0
+    assert is_ops("ops") and is_ops("ops_lag100pct") and not is_ops("ops_per_s") and not is_ops("ops_div")
     # A cell both builds measured but never in one round, or in fewer
     # rounds than recorded, is no verdict: it would be read on none, or on
     # fewer, in silence.
@@ -1040,6 +1162,10 @@ def self_test():
     os.chmod(stub, 0o755)
     open(stub + ".x", "w").write("1000\n")
     os.environ["STUB_WHO"] = "x"
+    # The same build under another content: a pairing is of two binaries.
+    twin = os.path.join(work, "twin.sh")
+    open(twin, "w").write(open(stub).read().replace('"$0.$STUB_WHO"', '"${0%twin.sh}stub.sh.$STUB_WHO"') + "# the head\n")
+    os.chmod(twin, 0o755)
     # The sitting records each binary's content and its arguments.
     out = tempfile.mkdtemp()
     assert quiet(run, stub, stub, out, "base", 1, [], ["ab"]) == 0
@@ -1064,7 +1190,19 @@ def self_test():
     for first in ("base", "head"):
         o = os.path.join(other, first)
         assert quiet(run, stub, stub, o, first, 9, [], ["ab"]) == 0
-    assert quiet(read, [os.path.join(other, f) for f in ("base", "head")]) == 0
+    # One binary paired with itself is no pairing: refused, by its digest,
+    # unless the read is the red input's control (--itself), which in turn
+    # refuses two binaries; `widths` asks neither.
+    both_dirs = [os.path.join(other, f) for f in ("base", "head")]
+    assert "paired one binary with itself" in said_by(read, both_dirs)
+    assert quiet(read, both_dirs) == EXIT_ERROR
+    assert quiet(read, both_dirs, None, True) == 0
+    assert quiet(entry, ["alternate.py", "read", "--itself"] + both_dirs) == 0
+    assert quiet(widths, both_dirs) == 0
+    for first in ("base", "head"):
+        assert quiet(run, stub, twin, os.path.join(other, first), first, 9, [], ["ab"]) == 0
+    assert quiet(read, both_dirs) == 0
+    assert "paired two binaries" in said_by(read, both_dirs, None, True)
     assert "held 9 rounds of another pairing; removed" in said_by(
         run, stub, slow, os.path.join(other, "base"), "base", 9, [], ["ab"])
     assert quiet(run, stub, slow, os.path.join(other, "head"), "head", 9, [], ["ab"]) == 0
@@ -1093,10 +1231,13 @@ def self_test():
     )
     os.chmod(rowstub, 0o755)
     open(rowstub + ".rate", "w").write("1000\n")
+    rowtwin = os.path.join(work, "rowtwin.sh")
+    open(rowtwin, "w").write(open(rowstub).read().replace('"$0.rate"', '"${0%rowtwin.sh}row.sh.rate"').replace('"$0.fail"', '"${0%rowtwin.sh}row.sh.fail"') + "# the head\n")
+    os.chmod(rowtwin, 0o755)
     dirs = []
     for first in ("base", "head"):
         d = tempfile.mkdtemp()
-        assert quiet(run, rowstub, rowstub, d, first, 8, [], ["run", "--scale", "quick", "--reps", "1"]) == 0
+        assert quiet(run, rowstub, rowtwin, d, first, 8, [], ["run", "--scale", "quick", "--reps", "1"]) == 0
         dirs.append(d)
     got = cells_of(os.path.join(dirs[0], "1-head"), "run", None)
     assert got == {
@@ -1170,10 +1311,15 @@ def main(argv):
         return self_test()
     if argv[1:2] == ["read"] and len(argv) >= 3:
         rest = argv[2:]
-        removed = None
-        if rest[:1] == ["--removed"] and len(rest) >= 2:
-            removed, rest = rest[1], rest[2:]
-        return read(rest, removed)
+        removed, itself = None, False
+        while rest[:1] in (["--removed"], ["--itself"]):
+            if rest[0] == "--itself":
+                itself, rest = True, rest[1:]
+            elif len(rest) >= 2:
+                removed, rest = rest[1], rest[2:]
+            else:
+                break
+        return read(rest, removed, itself)
     if argv[1:2] == ["least"] and len(argv) == 3:
         try:
             print(least(argv[2]))

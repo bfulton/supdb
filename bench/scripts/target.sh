@@ -16,7 +16,11 @@ if [ "${1:-}" = "--self-test" ]; then
   # line moves there itself (`CARGO_TARGET_DIR=`, `--target-dir`).
   got=$(CARGO_TARGET_DIR=/nonexistent/supdb-target sh "$0") || exit 1
   [ "$got" = /nonexistent/supdb-target ] || { echo "target.sh: CARGO_TARGET_DIR gave $got" >&2; exit 1; }
-  got=$(env -u CARGO_TARGET_DIR sh "$0") || exit 1
+  # Both of the environment's names for it unset: cargo reads
+  # CARGO_BUILD_TARGET_DIR as it reads the other.
+  got=$(CARGO_BUILD_TARGET_DIR=/nonexistent/supdb-build-target env -u CARGO_TARGET_DIR sh "$0") || exit 1
+  [ "$got" = /nonexistent/supdb-build-target ] || { echo "target.sh: CARGO_BUILD_TARGET_DIR gave $got" >&2; exit 1; }
+  got=$(env -u CARGO_TARGET_DIR -u CARGO_BUILD_TARGET_DIR sh "$0") || exit 1
   [ "$got" = "$here/target" ] || { echo "target.sh: the default gave $got, not $here/target" >&2; exit 1; }
   named=$(grep -nE '(^|[^-[:alnum:]_])target/(release|checked|debug)' \
       "$here"/scripts/*.sh "$here"/scripts/*.py "$here"/../scripts/*.sh "$here"/../scripts/*.py 2>/dev/null \

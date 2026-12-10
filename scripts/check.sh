@@ -451,7 +451,8 @@ for g in $groups; do
       say "pair"
       # The red input first, as the cost group's: a gate that has not
       # failed a tenth made by hand has earned no verdict on the head.
-      sh bench/scripts/pair-gate.sh --red || exit 1
+      # Worse (1) and did-not-run (2) are told apart here too.
+      sh bench/scripts/pair-gate.sh --red || exit $?
       base=$(SUPDB_BASE="${PAIR_BASE:-${SUPDB_BASE:-}}" sh scripts/base.sh) || exit 1
       echo "pair: the base is $base"
       # Worse (1) and did-not-run (2) are told apart.

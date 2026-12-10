@@ -40,8 +40,11 @@ class.
 **Never run two timing benchmarks at once.** Four cores measuring each
 other is not a measurement. This includes your own agents.
 
-**Two rows is not a band.** The gate says "no band yet" below
-three prior rows rather than pretending.
+**Nine rows is not a band.** The gate says "not judged" below a whole
+window of ten prior rows rather than pretending, and exits with a code of
+its own, since a row held to nothing has not passed: against three rows a
+third of the banked rows had an engine cell worse than every one, the
+engine as it was.
 
 **An A/B of two engine revisions is two runs, however you interleave
 them.** There is no arm for "the other revision", so the only honest shape

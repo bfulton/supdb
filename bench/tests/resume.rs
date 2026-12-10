@@ -512,7 +512,10 @@ fn a_kill_in_a_rep_cut_and_taken_again_stays_the_rows_and_fails_the_gate() {
         .unwrap();
     let (stdout, err) = text(&g);
     assert_eq!(g.status.code(), Some(1), "the gate fails: {stdout}{err}");
-    assert!(stdout.contains("no band yet"), "{stdout}");
+    assert!(
+        stdout.contains("not judged: 0 prior rows of this class, the window is 10"),
+        "{stdout}"
+    );
     assert!(
         stdout.contains(
             "KILLED: 1 pass killed under the bound (supdb at rep 1 of 10000 keys after load, \

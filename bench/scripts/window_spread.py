@@ -13,6 +13,7 @@ under 0.9 of their window both ways; the three classes with the most rows.
 import collections
 import glob
 import json
+import math
 import statistics as st
 import sys
 
@@ -22,7 +23,11 @@ rows = []
 for f in sorted(glob.glob(f"runs/{scale}/*.json")):
     r = json.load(open(f))
     m = r["machine"]
-    cls = (m["arch"], m["cpu_model"], m["cpus"], m["mem_total_kb"] // (1 << 20), m.get("virtualised"), r.get("keys"), m.get("mem_limit_bytes"))
+    # The class as the gate keys it (`Row::class`): memory to the nearest
+    # power of two of GiB, the bound, and the shape of the keys and values.
+    mem_gb = 2 ** round(math.log2(m["mem_total_kb"] / 1048576))
+    cls = (m["arch"], m["cpu_model"], m["cpus"], mem_gb, m.get("virtualised"), m.get("mem_limit_bytes"),
+           r.get("keys"), r.get("value_size"), r.get("compress"))
     rows.append((cls, r))
 for cls, _ in collections.Counter(c for c, _ in rows).most_common(3):
     R = [r for c, r in rows if c == cls]

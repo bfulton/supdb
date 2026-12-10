@@ -1931,7 +1931,16 @@ entirely on the worse side of every one of those rows' CIs. A row with a
 regression fails. A row better than every prior CI is flagged, not failed:
 it is either a win or a broken measurement, and a person should know which.
 
-Fewer than three prior rows: no band, and the gate says so.
+A cell is judged against a whole window and nothing less. A class with
+fewer than ten prior rows is not judged: the report's last line says "not
+judged", with the rows the class has, and `bench gate` exits 3, a code of
+its own, since a row held to nothing has not passed. A row with nothing
+changed is the lowest of k+1 with chance 1/(k+1), a quarter against three
+rows and an eleventh against ten, and replayed over the banked quick rows,
+each from its class's eleventh on against the k rows before it, 16 of 44
+had an engine cell worse than every row of three and 4 of 44 than every
+row of ten. The window does not see a tenth, and is not asked to: the
+pairing does that, and the window is a report of drift.
 
 A row with a pass killed under its bound fails whatever its cells read,
 and the gate names each kill: its roster did not fit the bound, which is
@@ -1943,7 +1952,7 @@ again, which the row keeps beside the retake's cells.
 A class is the architecture, the CPU model, the core count, memory and
 whether the host is virtualised — which does not pin the host a guest lands
 on. So a row is read for its machine before it is read for its engine, from
-two controls the row already carries.
+three controls the row already carries.
 
 **The comparators**, which are exact. LMDB and RocksDB are measured in the
 same process as the arms, interleaved within a rep, over the same data, and
@@ -1971,7 +1980,16 @@ flatters every out-of-core cell under it, so a bounded row whose seek
 floor is above its window withholds the machine's verdicts as one below
 it does.
 
-Either control withholds; neither ever fails. A floor or a comparator below
+**The comparators' share**, which is the rate. Of the cells that had a
+window, the share of the comparators' cells below theirs is what this
+machine and this window give code no change reaches. The engine's cells
+have a verdict only where their share of cells worse is above it; where
+it is not, the report says "no verdict", with both counts, and lists the
+engine's cells that were worse by name, so a loss in a few cells on a slow
+sitting is there to be read. With no comparator below its window the share
+withholds nothing (`gate::Share`).
+
+Any control withholds; none ever fails. A floor or a comparator below
 its window is the machine, and the run did not choose its machine. The
 disk-byte quantities are judged by neither the controls nor the window:
 they are shown, an acceptable loss (above).
@@ -2017,8 +2035,22 @@ and its intervals would cover less than they say.
   loss the rounds could have seen there.
 
 Every cell is printed, worst median first, with its interval, its rounds
-and its half-width. A sitting that did not run fails, as a verdict the
-check has not earned. An arm only the head names is new and an arm only
+and its half-width, and the last line counts the cells held within a tenth
+and gives the median and the widest half-width of the unresolved ones. A
+pass claims that the rounds saw no loss, and a tenth only of the cells
+that line counts. Where no cell is worse and not one engine cell's
+interval is narrower than a tenth, the read is not judged to a tenth and
+fails as a check that did not run.
+
+A sitting that did not run fails, as a verdict the check has not earned.
+So does a row that holds a phase that did no operation or a load whose
+count of bytes read none, in either build, as a row with a killed pass
+does; and so does a pairing of one build with itself, by the binaries'
+contents as each sitting records them and by the base's commit where the
+builds are made: a run on the branch its base is taken from pairs nothing.
+The base is built in a worktree outside the head's tree, since cargo lays
+the configuration of every directory above a build over the build's own,
+and a base built under the head's `bench/` would carry the head's flags. An arm only the head names is new and an arm only
 the base names is removed: each is printed and judged by nothing, having
 no build to be paired with.
 
@@ -2070,7 +2102,16 @@ engine arms a tenth slower and its comparators as measured (feature
 `liar`, `run::LIAR_SCALE`, in the harness, so the engine reads nothing of
 it) has to read worse with not one engine cell within a tenth, and the
 head against itself has to pass, at a hundred thousand keys over the
-point reads. Variables the suite reads from the environment are given to
+point reads. The quick gate's red input runs the fewest rounds its family
+can be read at, where a cell's interval is the range of its 2n pooled
+ratios, and a sound gate fails it by chance at a rate its line prints: the
+head against itself reads a cell worse where all 2n ratios lie under one,
+and a cell of the liar, which sits on the tenth itself, reads within where
+all 2n lie above its own centre, each at most m x 2^-2n over the m cells
+(35 cells and six rounds a sitting: 0.85% each half). More rounds would
+raise it toward a fortieth each half, the level the interval is built to.
+A red input whose read did not run is reported as that, and not as
+worse. Variables the suite reads from the environment are given to
 both builds alike (`PAIR_SETS`), every other `SUPDB_` one scrubbed from
 both, and a bound to both (`PAIR_AB`). The two builds run the same
 passes, named (`--passes`), wherever one has a pass the other lacks: the

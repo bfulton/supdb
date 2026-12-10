@@ -62,6 +62,7 @@ for g in $groups; do
       python3 scripts/bank_commit.py --self-test
       python3 scripts/alternate.py --self-test
       sh scripts/quick-gate.sh --self-test
+      sh scripts/pair-gate.sh --self-test
       sh scripts/target.sh --self-test
       python3 scripts/rocksdb_platform.py
       ;;

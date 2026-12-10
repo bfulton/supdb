@@ -490,6 +490,12 @@ a tenth behind its comparator or behind a shape the engine already reaches.
   the class does not order them. Done when every slice's limit is drawn
   from its slowest round on the hosts the label has served, with a
   fifth to spare, or the slices are cut so that the slowest fits.
+- [ ] **The bounded hosted row's gate step answers with its pipe.**
+  `ooc-hosted.yml` runs `bench gate ... | tee runs-ci/gate.txt` under
+  `set -eu`, so the step's exit is `tee`'s: a row worse than its window, a
+  killed pass and a row not judged (3) all leave the step green. Done when
+  the gate's output goes to the file and the summary and the step's exit
+  is the gate's, with 3 taken as the report it is and 1 and 2 failing.
 - [ ] **A creation's steps that are not syncs failed by a test.** A
   creation refused at any step after its lock puts back what it made
   (`put_back`), and `tests/power.rs` fails each of its syncs in turn. Its
