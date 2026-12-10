@@ -2018,3 +2018,21 @@ Cipher memory file left after Db::crash: if the published state holds it, retire
   ACCEPTED: a call that looked before the failure was stored stays acknowledged, as a commit before the swap.
   Asked for the report: the mutant "drop settle's helper read" still killed, by which test; the count that the
   remaining rule fired. Its gate runs again from the top.
+
+## 5:42 AM ET Dec 10 — my gate on kept's 1d71167c RED in onefile: a store that refuses to reopen after a kept failure
+- `SUPDB_PR_BASE=283d193e sh scripts/check.sh` in /home/user/wt-merge at 1d71167c since 4:44 AM (started beside
+  kept's own, its head standing): build, test, stride green (120 ok results); onefile: tests/everysync.rs 6 passed
+  1 failed, `every_sync_failed_in_turn_is_kept_and_the_store_reopens_to_what_returned` (everysync.rs:764):
+  "every: sync 13 of `writeback store.one by supdb-seal` failed, Tear(350744): reopened: the open: refused: the
+  manifest slot manifest.alt names par-00000010-...sup, which is missing from the directory; nothing was removed;
+  8 commits promised". The calls after the failure all answered the kept failure ("a seal failed to make its
+  segments durable"). Trail's end: manifest.alt created, written, fdatasynced (s203-205), three inputs unlinked
+  (s206-208), then two threads' pwrite/writeback/fdatasync of store.one (s209-214). Log
+  /home/user/logs/gate-kept-1d71.log lines 6480-6556. My gate goes on through its other groups.
+- Sent to kept at once: it is the state K6 is about (a slot synced and its inputs retired around a failure), so
+  the piece's until shown otherwise, and it BLOCKS the merge. Root cause by its phase first: which sync failed
+  against s205, what the tear took (the segment's bytes or the table that names it), whether 3db3474d and
+  283d193e show it at that arm and index, whether the index's run is deterministic. Cause to me before an engine
+  fix.
+- Kept 5:26 AM: its second gate had build, test, stride green, onefile running. It had not seen my rulings on K2's
+  Dirty handle and K5's timing: repeated.
