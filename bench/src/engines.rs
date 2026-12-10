@@ -898,6 +898,11 @@ pub struct Supdb {
     /// (`Options::frozen_bytes` at `usize::MAX`): `supdb-frozencount`, and
     /// `supdb-heldpartfrozencount` under the held log.
     frozencount: bool,
+    /// The store keeps no room for its tables (`Options::seal_room` off):
+    /// no top read from the platform's limit, no reading at a freeze or a
+    /// landing, no copy charged and no trim asked for one: `supdb-noroom`,
+    /// the arm the room is priced against.
+    noroom: bool,
     /// The settle's apply deaf to the ask to give the forms up
     /// (`Options::settle_apply_looks` off): `supdb-applydeaf`, and
     /// `supdb-heldpartapplydeaf` under the held log.
@@ -1471,6 +1476,8 @@ struct Policy {
     copythree: bool,
     /// The frozen tables bounded by their count alone: `...frozencount`.
     frozencount: bool,
+    /// No room kept for the tables: `supdb-noroom`.
+    noroom: bool,
     /// The settle's apply deaf to the ask: `...applydeaf`.
     applydeaf: bool,
     /// The writer's copy line from `DENSEFROM`: `...densefrom`.
@@ -1748,6 +1755,7 @@ impl Default for Policy {
             identityblob: false,
             copythree: false,
             frozencount: false,
+            noroom: false,
             applydeaf: false,
             densefrom: 0,
             convert16: false,
@@ -4423,6 +4431,7 @@ impl Supdb {
             identityblob,
             copythree,
             frozencount,
+            noroom,
             applydeaf,
             densefrom,
             convert16,
@@ -4689,6 +4698,7 @@ impl Supdb {
             identity_by_keys: !identityblob,
             copy_packed: !copythree,
             frozen_bytes: if frozencount { usize::MAX } else { 0 },
+            seal_room: !noroom,
             settle_apply_looks: !applydeaf,
             forms_convert_from: if densefrom > 0 {
                 densefrom
@@ -4834,7 +4844,7 @@ impl Supdb {
             },
         );
         // PROBE: `SUPDB_PROBE_FROZEN_BYTES` sets the frozen tables' bytes,
-        // and with them the seal's top, so a store in core takes the seal
+        // the frozen list's allowance, so a store in core takes the waits
         // a bound would give it at a larger rung; never set for a row.
         if let Some(b) = std::env::var("SUPDB_PROBE_FROZEN_BYTES")
             .ok()
@@ -4933,6 +4943,7 @@ impl Supdb {
             identityblob,
             copythree,
             frozencount,
+            noroom,
             applydeaf,
             densefrom,
             convert16,
@@ -5902,6 +5913,9 @@ impl Engine for Supdb {
         }
         if self.frozencount {
             return "supdb-frozencount";
+        }
+        if self.noroom {
+            return "supdb-noroom";
         }
         if self.applydeaf {
             return "supdb-applydeaf";
@@ -8697,6 +8711,7 @@ pub fn guarantee(arm: &str) -> Option<Guarantee> {
         | "supdb-copythree"
         | "supdb-ingestcopythree"
         | "supdb-frozencount"
+        | "supdb-noroom"
         | "supdb-applydeaf"
         | "supdb-densefrom"
         | "supdb-ingestdensefrom"
@@ -9365,6 +9380,18 @@ pub fn open(arm: &str, dir: &Path, map_gb: usize) -> Res<Box<dyn Engine>> {
                     d,
                     Policy {
                         frozencount: true,
+                        ..Policy::default()
+                    },
+                )
+            },
+            dir,
+        )?,
+        "supdb-noroom" => supdb_arm(
+            |d| {
+                Supdb::with_policy(
+                    d,
+                    Policy {
+                        noroom: true,
                         ..Policy::default()
                     },
                 )
@@ -11990,6 +12017,18 @@ mod tests {
                 assert_eq!(z.features(), base.features());
                 let o = z.db.as_ref().unwrap().options();
                 assert!(o.frozen_bytes == usize::MAX && b.frozen_bytes == 0);
+                let z = Supdb::with_policy(
+                    &dir("noroom"),
+                    Policy {
+                        noroom: true,
+                        ..Policy::default()
+                    },
+                )
+                .unwrap();
+                assert_eq!(z.name(), "supdb-noroom");
+                assert_eq!(z.features(), base.features());
+                let o = z.db.as_ref().unwrap().options();
+                assert!(!o.seal_room && b.seal_room);
                 let z = Supdb::with_policy(
                     &dir("heldpartfrozencount"),
                     Policy {

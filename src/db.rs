@@ -1559,9 +1559,10 @@ pub struct Options {
     /// It is the floor: the seal grows with the store, to the store's size over
     /// `4 * l0_trigger`, so a merge takes in at least a quarter of what it
     /// rewrites and level 0 stays a few pieces a range. Under a bound the
-    /// seal, this floor among it, yields to the bound: the tables that
-    /// stand whatever it are held to the frozen tables' bytes
-    /// (`Options::frozen_bytes`, `Reader::seal_threshold`).
+    /// seal, this floor among it, yields to the bound: a table is sealed
+    /// once its blocks reach the top its room gives it
+    /// (`Options::room_top`), with `SEAL_CAP_FLOOR` of records in it or
+    /// more.
     pub seal_bytes: usize,
     /// EXPERIMENT: the share of the store's bytes the memtable may reach
     /// before a commit seals, as a cap on `seal_threshold` rather than a
@@ -3129,10 +3130,10 @@ pub struct Options {
     /// copies beside them, 620 MB of mapped blocks two seconds into a
     /// full rewrite, and the group killed the process in one sweep of
     /// four. `supdb-frozencount` and `supdb-heldpartfrozencount` are the
-    /// arms bounded by the count alone. The seal is held so that the
-    /// tables standing whatever these bytes say -- the live one, the one
-    /// frozen and the one kept for the upkeep -- fit them
-    /// (`Reader::seal_threshold`).
+    /// arms bounded by the count alone. Beside a room in reach the
+    /// allowance is the live table's top where that is less
+    /// (`Db::frozen_room`); the seal itself is held by the room and not by
+    /// these bytes (`Options::room_top`).
     #[doc(hidden)]
     pub frozen_bytes: usize,
     /// The upkeep thread's settle hears the ask to give its forms up
@@ -4736,7 +4737,9 @@ impl Options {
     /// what this moves, so their own bytes are taken out of what it reads:
     /// left in, a table's blocks would shrink the next table's top, and the
     /// tops would walk down to the floor. The page cache is the kernel's to
-    /// take back and is not subtracted. No limit read, no top.
+    /// take back and is not subtracted. No limit read, no top; and a
+    /// table of ordered ingest, which is its run's file and no block of
+    /// the store's, takes none either.
     ///
     /// Two things more are left out. The seals' copies of frozen tables
     /// standing (`CopyCharge`), which are the tables' bytes by their charge
