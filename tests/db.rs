@@ -19582,6 +19582,135 @@ fn the_writer_waits_on_the_merges_once_the_pieces_cost_more_than_a_tables_share(
     }
 }
 
+/// Between a landing and the plan it is owed nothing is in flight, and a
+/// writer over the pieces' allowance that read "no merge in flight" there
+/// would hand a seal into every such gap: it waits for the plan
+/// (`Db::pieces_past`, the mark a landing leaves). Both landings, each
+/// with the plan after it held: a seal's, whose piece makes the first
+/// merge due, and a merge's, with pieces sealed beside it standing due.
+/// At each the store holds no merge and no seal in flight; the writer's
+/// next seal waits until the plan is let go, a fifth of a second on.
+#[test]
+fn the_writer_waits_through_the_plan_a_landing_is_owed() {
+    let mb = |x: u64| x << 20;
+    let census = |db: &Db, name: &str| {
+        db.memory_census()
+            .iter()
+            .find(|(k, _)| k == name)
+            .map_or(0, |(_, v)| *v)
+    };
+    let d = dir("room-plan-owed");
+    let inject = std::sync::Arc::new(supdb::ZInject::new());
+    // A room with nothing to spare: every landing reads it, and a piece
+    // standing is past the allowance.
+    inject.set_room(mb(32), mb(18), mb(6));
+    inject.set_room_piece(mb(4));
+    let mut db = Db::create(
+        &d,
+        Options {
+            seal_bytes: 1 << 30,
+            seal_max_pct: 0,
+            // One merge at a time over one range of several, so a landed
+            // merge leaves none in flight and the other ranges' pieces due.
+            partition_bytes: Some(256 << 10),
+            merge_parallel: 1,
+            merge_parallel_quiet: 1,
+            merge_bytes_cap: 1,
+            zpages_inject: Some(inject),
+            ..common::options()
+        },
+    )
+    .unwrap();
+    let watch = Watchdog::arm("a seal behind a held plan never returned");
+    let v = vec![b'v'; 400];
+    let k = std::cell::Cell::new(0u32);
+    let piece = |db: &mut Db| {
+        for _ in 0..1000 {
+            let key = k.get().wrapping_mul(2_654_435_761);
+            db.append(format!("key-{key:010}").as_bytes(), &v);
+            k.set(k.get() + 1);
+        }
+        db.commit().unwrap();
+        db.seal()
+    };
+    let until = |what: &str, f: &dyn Fn() -> bool| {
+        let t = std::time::Instant::now();
+        while !f() {
+            assert!(t.elapsed() < WAKE_DEADLINE, "never: {what}");
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    };
+    let hold = std::time::Duration::from_millis(200);
+    // What the writer's next seal does behind the held plan.
+    let behind = |db: &mut Db, what: &str| {
+        assert_eq!(db.merges_in_flight(), 0, "{what}: no merge in flight");
+        let pieces = census(db, "room_pieces_n");
+        if pieces <= census(db, "room_piece_allow_n") {
+            // The segment work let go before the test ends on its premise.
+            db.hold_merge_plan(false);
+            panic!(
+                "{what}: {pieces} pieces within the allowance: {:?}",
+                db.memory_census()
+                    .iter()
+                    .filter(|(k, _)| k.starts_with("room_"))
+                    .collect::<Vec<_>>()
+            );
+        }
+        let waits = census(db, "room_piece_waits_n");
+        let release = db.release_merge_plan_after(hold);
+        let t = std::time::Instant::now();
+        piece(db).unwrap();
+        let waited = t.elapsed();
+        release.join().unwrap();
+        assert!(
+            waited >= hold * 3 / 4,
+            "{what}: the seal was handed {waited:?} on, the plan unmade"
+        );
+        assert!(
+            census(db, "room_piece_waits_n") > waits,
+            "{what}: the wait was the pieces'"
+        );
+    };
+
+    // A seal's landing. Three pieces stand under the trigger; the fourth
+    // makes the first merge due, and its plan is held.
+    for _ in 0..3 {
+        piece(&mut db).unwrap();
+        db.settle().unwrap();
+    }
+    assert_eq!(census(&db, "room_piece_waits_n"), 0);
+    db.hold_merge_plan(true);
+    piece(&mut db).unwrap();
+    until("the fourth seal's plan", &|| db.merge_plan_waits());
+    behind(&mut db, "after a seal's landing");
+    db.settle().unwrap();
+
+    // A merge's landing. The store is partitions now, and a seal leaves a
+    // piece in each: three seals' stand under the trigger, the fourth
+    // makes every range due, and the merge of the first is held in flight
+    // until the plan after it is held too.
+    for _ in 0..3 {
+        piece(&mut db).unwrap();
+        db.settle().unwrap();
+    }
+    db.hold_merge_landing(true);
+    piece(&mut db).unwrap();
+    until("the first range's merge", &|| db.merges_in_flight() == 1);
+    // A scan, so the merge's landing plans the next (`merge_chains`).
+    let mut n = 0;
+    db.scan(b"", 10, kv(&mut |_, _| n += 1)).unwrap();
+    db.hold_merge_plan(true);
+    db.hold_merge_landing(false);
+    until("the merge's plan", &|| db.merge_plan_waits());
+    behind(&mut db, "after a merge's landing");
+
+    drop(watch);
+    db.flush().unwrap();
+    db.settle().unwrap();
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// The writer's wait on the merges for the pieces ends at the segment
 /// work's error as its wait for room in the frozen list does, the error's
 /// post waking it (`Shared::put_maint_err`): a merge that fails posts so,

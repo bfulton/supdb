@@ -30060,6 +30060,9 @@ struct Shared {
     /// merge in flight before it plans (`Db::plan_joins_merge`), which is
     /// the window a landing otherwise falls in by chance.
     merge_hold: std::sync::atomic::AtomicU8,
+    /// A test's hold on the segment work before a plan of the merges
+    /// (`PLAN_HOLD`), and the bit it sets while it waits there.
+    plan_hold: std::sync::atomic::AtomicU8,
     /// A test's hold on the forms' position (`Db::hold_forms_position`):
     /// while set, a publish swaps the forms into their slots and leaves
     /// `forms_at` and `forms_complete` as they were, which is the state a
@@ -48254,6 +48257,7 @@ impl Db {
                 seal_hold: std::sync::atomic::AtomicU8::new(0),
                 owed_slots_held: AtomicU64::new(0),
                 merge_hold: std::sync::atomic::AtomicU8::new(0),
+                plan_hold: std::sync::atomic::AtomicU8::new(0),
                 forms_position_hold: std::sync::atomic::AtomicBool::new(false),
                 seal_wedged: std::sync::atomic::AtomicBool::new(false),
                 maint_gone: std::sync::atomic::AtomicBool::new(false),
@@ -50077,6 +50081,7 @@ impl Db {
             seal_hold: std::sync::atomic::AtomicU8::new(0),
             owed_slots_held: AtomicU64::new(0),
             merge_hold: std::sync::atomic::AtomicU8::new(0),
+            plan_hold: std::sync::atomic::AtomicU8::new(0),
             forms_position_hold: std::sync::atomic::AtomicBool::new(false),
             seal_wedged: std::sync::atomic::AtomicBool::new(false),
             maint_gone: std::sync::atomic::AtomicBool::new(false),
@@ -57970,6 +57975,37 @@ impl Db {
         Db::set_hold(&self.shared.merge_hold, MERGE_HOLD_SYNC, on);
     }
 
+    /// A test's: while `on`, the segment work waits before it plans the
+    /// merges, with whatever landed before the plan published and counted
+    /// out and no merge the plan would start in flight: the window in
+    /// which a writer that waits on the merges for the pieces reads the
+    /// plan as owed (`Db::pieces_past`).
+    #[doc(hidden)]
+    pub fn hold_merge_plan(&self, on: bool) {
+        Db::set_hold(&self.shared.plan_hold, PLAN_HOLD, on);
+    }
+
+    /// A test's: `hold_merge_plan(false)` from a thread of its own `after`
+    /// from now, for a test whose writer waits on the plan the hold keeps
+    /// unmade.
+    #[doc(hidden)]
+    pub fn release_merge_plan_after(
+        &self,
+        after: std::time::Duration,
+    ) -> std::thread::JoinHandle<()> {
+        let shared = self.shared.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(after);
+            Db::set_hold(&shared.plan_hold, PLAN_HOLD, false);
+        })
+    }
+
+    /// A test's: whether the segment work waits at `hold_merge_plan`.
+    #[doc(hidden)]
+    pub fn merge_plan_waits(&self) -> bool {
+        self.shared.plan_hold.load(AtomicOrdering::Acquire) & PLAN_HOLD_WAITING != 0
+    }
+
     /// A test's: whether a merge's thread waits at `hold_merge_sync`.
     #[doc(hidden)]
     pub fn merge_waits_at_sync(&self) -> bool {
@@ -64501,6 +64537,31 @@ const MERGE_HOLD_START: u8 = 16;
 const MERGE_HOLD_SYNC: u8 = 32;
 const MERGE_HOLD_AT_SYNC: u8 = 64;
 
+/// A test's hold on the segment work before it plans the merges
+/// (`Shared::plan_hold`, `Db::hold_merge_plan`): whatever landed before
+/// the plan is published and counted out, and nothing the plan starts is
+/// started. Beside it the bit the segment work sets while it waits there.
+const PLAN_HOLD: u8 = 1;
+const PLAN_HOLD_WAITING: u8 = 2;
+
+/// The wait at `PLAN_HOLD`. One load where no test holds it.
+#[inline]
+fn plan_hold_wait(sh: &Shared) {
+    if sh.plan_hold.load(AtomicOrdering::Relaxed) & PLAN_HOLD != 0 {
+        plan_hold_held(sh);
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn plan_hold_held(sh: &Shared) {
+    sh.plan_hold
+        .fetch_or(PLAN_HOLD_WAITING, AtomicOrdering::AcqRel);
+    cond_hold_wait(&sh.plan_hold, PLAN_HOLD);
+    sh.plan_hold
+        .fetch_and(!PLAN_HOLD_WAITING, AtomicOrdering::AcqRel);
+}
+
 /// A test's hold on a merge's thread before its fsync of the directory
 /// (`Db::hold_merge_sync`): the outputs written and named, the fsync that
 /// makes their names durable not made. One load where no test holds it.
@@ -65822,6 +65883,8 @@ impl Maint {
                 }
                 Ok(job) => {
                     self.handle(job);
+                    // A merge the job joined is owed no plan by it.
+                    self.plan_made();
                     continue;
                 }
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => break,
@@ -66061,6 +66124,10 @@ impl Maint {
                 self.plan_made();
             }
         }
+        // A merge landed with no plan after it, or one that failed: the
+        // plan it was owed is not coming from this turn, and the writer
+        // reads so.
+        self.plan_made();
         self.collecting = false;
         let posted = std::mem::take(&mut self.stop_posted);
         if let Err(e) = done {
@@ -66909,6 +66976,13 @@ impl Maint {
             self.shared.in_seal.fetch_sub(1, AtomicOrdering::AcqRel);
             return Err(e);
         }
+        // The plan this landing is owed, marked before the seal is counted
+        // out, as a merge's is before the merge is (`join_merge`): a
+        // writer that waits on the merges for the pieces and finds neither
+        // in flight reads the mark (`Db::pieces_past`).
+        if let Some(room) = &self.shared.table_pool.2 {
+            room.plan_owed.store(true, AtomicOrdering::Release);
+        }
         self.shared.in_seal.fetch_sub(1, AtomicOrdering::AcqRel);
         self.landed_decisions()
     }
@@ -67669,9 +67743,6 @@ impl Maint {
                         segs.len() > room.piece_allow.load(AtomicOrdering::Relaxed)
                     })
                 };
-            if let (Some(_), Some(room)) = (landed, &self.shared.table_pool.2) {
-                room.plan_owed.store(true, AtomicOrdering::Release);
-            }
             if self.wake.is_some() && (retired_table || for_pieces()) {
                 // Room in the frozen list, or the handed table replaced
                 // (a live table swapped is one retired): the writer's
@@ -67805,6 +67876,7 @@ impl Maint {
         // merge then took the full re-partitioning path and the
         // incremental one never ran once in a whole load.
         self.join_finished()?;
+        plan_hold_wait(&self.shared);
         // Level 0 is newer than the level below it, every piece of it, so
         // a partition merge may take only a prefix of a range's pieces by
         // age: the pieces present when it starts.
@@ -74496,6 +74568,15 @@ impl Maint {
             ..
         } = self.compacting.remove(i);
         self.z_cancel_inputs(&inputs);
+        // The plan this landing is owed, marked before the merge is
+        // counted out: a writer that waits on the merges for the pieces
+        // and finds none in flight reads the mark (`Db::pieces_past`), as
+        // it does after a seal's landing (`publish_segs_with`). Answered
+        // by the plan, or where the turn that landed it ends with none
+        // made (`collect`, the loop's jobs).
+        if let (true, Some(room)) = (self.wake.is_some(), &self.shared.table_pool.2) {
+            room.plan_owed.store(true, AtomicOrdering::Release);
+        }
         self.shared
             .in_merge
             .store(self.compacting.len(), AtomicOrdering::Release);
