@@ -105,10 +105,16 @@
 //!   the stores are read against it there through the writers and the
 //!   handles. Not in a seed whose handles write, whose shared table
 //!   stages nothing, nor in one whose `z` overwrites puts in place, whose
-//!   batch cannot be dropped; and no log write is failed under
-//!   `ZFUZZ_CIPHER`, where a run's batch that fails in the log is kept
-//!   as a failed sync is. A range in which no batch was dropped out of a
-//!   table, or one of the three ways never came, fails.
+//!   batch cannot be dropped. Under `ZFUZZ_CIPHER` as under any other
+//!   mode. A range in which no batch was dropped out of a table, or one
+//!   of the three ways never came, fails. And at some steps, by a
+//!   generator of its own, a step of the segment work fails on both
+//!   stores -- a seal's fsync, its directory's, its landing, a manifest
+//!   slot's fdatasync -- and is answered as its kind is, the stores synced
+//!   and reopened, and read against the model (`seal_step`), where the
+//!   held log builds no frames the model taken back to the flush ahead of
+//!   the failure. A range of the gate's length in
+//!   which a kind never failed and was answered fails.
 //! - `ZFUZZ_SHAPES`: the key shapes a seed may draw from, as indexes from 0
 //!   to 9 separated by commas.
 //! - `ZFUZZ_SETTLEBUILDS=1`: the `z` store's commits near reads file their
@@ -1947,7 +1953,7 @@ fn drop_batch(
         Op::Delete(k) => d.delete(k),
         Op::Put(k, v) => d.put(k, v),
     };
-    match rng.below(if always && !under_cipher() { 4 } else { 3 }) {
+    match rng.below(if always { 4 } else { 3 }) {
         0 => {
             z.rollback().map_err(|e| format!("rollback z: {e}"))?;
             r.rollback().map_err(|e| format!("rollback r: {e}"))?;
@@ -1958,7 +1964,7 @@ fn drop_batch(
             });
             rolled[0] += 1;
         }
-        1 if !under_cipher() => {
+        1 => {
             let after = rng.below(40);
             let mut ok = [false; 2];
             for (i, d) in [&mut *z, &mut *r].into_iter().enumerate() {
@@ -2136,6 +2142,256 @@ fn drop_batch(
 }
 
 /// Both stores' commits, and the staged writes taken into the model.
+/// What a call answers after a step of the segment work failed.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Answer {
+    /// The failure, naming its step.
+    It,
+    /// `Ok`.
+    Ok,
+    /// Either: the failure where the segment work met it on its own turn
+    /// and posted it for the writer, `Ok` where a call of the writer's met
+    /// it and answered it.
+    Either,
+}
+
+/// The answers the store gives after a step of the segment work a test
+/// failed, kind by kind: the one place the fuzz holds them (`seal_step`).
+/// The first call after the failure answers it, every call before that
+/// answered `Ok`; the rows say what the calls after that one answer.
+struct StepAnswers {
+    /// The step, as its error names it: "a test failed this ...".
+    step: &'static str,
+    /// Whether a seal comes to it, or the next slot a flush writes.
+    by_seal: bool,
+    /// The first commit after the failure, with nothing staged, where no
+    /// call answered it before: the segment work leaves a failure it met
+    /// on its own turn for the writer, and a commit whose look came before
+    /// it answers `Ok`.
+    first_commit: Answer,
+    /// A commit, with nothing staged, after one that answered.
+    commit_after: Answer,
+    /// A flush after the call that answered.
+    flush_after: Answer,
+    /// A settle after the call that answered.
+    settle_after: Answer,
+    /// A sync after them all.
+    sync_after: Answer,
+    /// A sync after them all, where the held log builds no frames: a
+    /// flush, which a stopped queue answers.
+    sync_after_frameless: Answer,
+}
+
+/// The kinds a test can fail (`Db::fail_next_seal_sync`,
+/// `fail_next_seal_dir_sync`, `fail_next_landing`, `fail_next_slot_sync`).
+/// Each is kept (`Db::lost`): from the call that first answers it, every
+/// commit, flush, settle and sync answers it until the store is reopened,
+/// a slot's sync as a seal's step. The first commit after the failure
+/// answers it where the segment work met it on its own turn, and `Ok`
+/// where its look came before it
+/// (tests/durable.rs: a_commit_after_a_seal_failed_on_the_segment_works_turn_answers_it,
+/// a_seal_whose_directory_fsync_failed_is_named_by_no_manifest).
+const SEAL_STEPS: [StepAnswers; 4] = [
+    StepAnswers {
+        step: "seal's fsync",
+        by_seal: true,
+        first_commit: Answer::Either,
+        commit_after: Answer::It,
+        flush_after: Answer::It,
+        settle_after: Answer::It,
+        sync_after: Answer::It,
+        sync_after_frameless: Answer::It,
+    },
+    StepAnswers {
+        step: "seal's directory fsync",
+        by_seal: true,
+        first_commit: Answer::Either,
+        commit_after: Answer::It,
+        flush_after: Answer::It,
+        settle_after: Answer::It,
+        sync_after: Answer::It,
+        sync_after_frameless: Answer::It,
+    },
+    StepAnswers {
+        step: "landing",
+        by_seal: true,
+        first_commit: Answer::Either,
+        commit_after: Answer::It,
+        flush_after: Answer::It,
+        settle_after: Answer::It,
+        sync_after: Answer::It,
+        sync_after_frameless: Answer::It,
+    },
+    StepAnswers {
+        step: "manifest slot's fdatasync",
+        by_seal: false,
+        first_commit: Answer::Either,
+        commit_after: Answer::It,
+        flush_after: Answer::It,
+        settle_after: Answer::It,
+        sync_after: Answer::It,
+        sync_after_frameless: Answer::It,
+    },
+];
+
+/// One step of the segment work failed on `z` and on `r`, of a kind drawn,
+/// over a batch of its own committed after a flush, and answered as
+/// `SEAL_STEPS` says that kind is. Then a sync, so that what a policy left
+/// unsynced is the log's before the stores are dropped. Where the held log
+/// builds no frames (`frames` false) a sync is a flush and a drop keeps
+/// what a drain covered alone: a store whose seal's step failed holds what
+/// the flush ahead of the batch covered, and nothing after it is owed, so
+/// the model is taken back there. Which of the two stores came to the
+/// step: one that never did is reopened with the failure armed, which the
+/// reopen drops. Nothing is staged when it returns.
+fn seal_step(
+    rng: &mut Rng,
+    (z, r): (&mut Db, &mut Db),
+    model: &mut Model,
+    staged: &mut Vec<Op>,
+    pool: &[Vec<u8>],
+    frames: bool,
+) -> Result<(usize, [bool; 2]), String> {
+    let kind = rng.below(SEAL_STEPS.len());
+    let row = &SEAL_STEPS[kind];
+    let words = format!("a test failed this {}", row.step);
+    // What is staged committed, and a flush: the point every store holds
+    // whatever its policy, the one a store with no frames is taken back to.
+    commit_both(z, r, model, staged)?;
+    z.flush()
+        .map_err(|e| format!("flush z ahead of a seal step: {e}"))?;
+    r.flush()
+        .map_err(|e| format!("flush r ahead of a seal step: {e}"))?;
+    let durable = model.clone();
+    // A put, which a seal takes from the table and no run holds.
+    let k = pool[rng.below(pool.len())].clone();
+    write(
+        Op::Put(k, format!("seal step {}", STEP.get()).into_bytes()),
+        staged,
+        z,
+        r,
+    );
+    commit_both(z, r, model, staged)?;
+    let mut reached = [false; 2];
+    for (i, d) in [&mut *z, &mut *r].into_iter().enumerate() {
+        let name = ["z", "r"][i];
+        match kind {
+            0 => d.fail_next_seal_sync(),
+            1 => d.fail_next_seal_dir_sync(),
+            2 => d.fail_next_landing(),
+            _ => d.fail_next_slot_sync(),
+        }
+        // The calls that bring the segment work to the step, an inline
+        // upkeep's included, in turn, each with what its row says it
+        // answers once the failure was: `None` where any answer will do.
+        let mut answers: Vec<(&str, Option<Answer>, std::io::Result<()>)> = Vec::new();
+        if row.by_seal {
+            answers.push(("a seal", None, d.seal()));
+        }
+        answers.push(("a commit", Some(row.commit_after), d.commit()));
+        answers.push(("a flush", Some(row.flush_after), d.flush()));
+        answers.push(("a settle", Some(row.settle_after), d.settle()));
+        answers.push(("the flush after", Some(row.flush_after), d.flush()));
+        answers.push(("the commit after", Some(row.commit_after), d.commit()));
+        answers.push(("the commit after that", Some(row.commit_after), d.commit()));
+        let said = |a: &std::io::Result<()>| matches!(a, Err(e) if e.to_string().contains(&words));
+        let shown = |answers: &[(&str, Option<Answer>, std::io::Result<()>)]| {
+            answers
+                .iter()
+                .map(|(w, _, a)| format!("{w}: {a:?}"))
+                .collect::<Vec<_>>()
+                .join("; ")
+        };
+        match answers.iter().position(|(_, _, a)| said(a)) {
+            // Not come to: whose calls here wrote no slot, or brought no
+            // seal to the step.
+            None if answers.iter().all(|(_, _, a)| a.is_ok()) => {}
+            None => {
+                return Err(format!(
+                    "{name}: a failed {} answered as another failure: {}",
+                    row.step,
+                    shown(&answers)
+                ))
+            }
+            Some(f) => {
+                if answers[..f].iter().any(|(_, _, a)| a.is_err()) {
+                    return Err(format!(
+                        "{name}: a call failed ahead of the failed {}'s answer: {}",
+                        row.step,
+                        shown(&answers)
+                    ));
+                }
+                // Whether the failure posted for the writer was taken: by a
+                // commit that answered it, or by a call that answered the
+                // error itself rather than the stop.
+                let took = |w: &str, a: &std::io::Result<()>| matches!(a, Err(e) if (w.contains("commit") && said(a)) || e.to_string() == words);
+                let mut taken = took(answers[f].0, &answers[f].2);
+                for (w, want, a) in &answers[f + 1..] {
+                    let mut want = *want;
+                    if w.contains("commit") && !taken {
+                        want = Some(row.first_commit);
+                    }
+                    taken |= took(w, a);
+                    let got = if said(a) {
+                        Answer::It
+                    } else if a.is_ok() {
+                        Answer::Ok
+                    } else {
+                        return Err(format!(
+                            "{name}: {w} after a failed {} answered another failure: {}",
+                            row.step,
+                            shown(&answers)
+                        ));
+                    };
+                    if want.is_some_and(|w| w != got && w != Answer::Either) {
+                        return Err(format!(
+                            "{name}: {w} after a failed {} answered {got:?}, where SEAL_STEPS says {want:?}: {}",
+                            row.step,
+                            shown(&answers)
+                        ));
+                    }
+                }
+                reached[i] = true;
+            }
+        }
+        let sync = d.sync();
+        let got = if said(&sync) {
+            Answer::It
+        } else if sync.is_ok() {
+            Answer::Ok
+        } else {
+            return Err(format!(
+                "{name}: a sync after a failed {}: {sync:?}",
+                row.step
+            ));
+        };
+        // One that never came to the step answers its sync as any store.
+        let want = match (reached[i], frames) {
+            (false, _) => Answer::Ok,
+            (true, true) => row.sync_after,
+            (true, false) => row.sync_after_frameless,
+        };
+        if got != want {
+            return Err(format!(
+                "{name}: a sync after a failed {} answered {got:?}, where SEAL_STEPS says {want:?}",
+                row.step
+            ));
+        }
+    }
+    // With no frames, a store whose seal's step failed holds the flush's
+    // point after its reopen; both stores came to the step, or neither.
+    if !frames && row.by_seal && reached.contains(&true) {
+        if reached != [true, true] {
+            return Err(format!(
+                "a failed {} came to one store of the two in a seed with no frames: {reached:?}",
+                row.step
+            ));
+        }
+        *model = durable;
+    }
+    Ok((kind, reached))
+}
+
 fn commit_both(
     z: &mut Db,
     r: &mut Db,
@@ -2987,6 +3243,14 @@ struct Stats {
     /// write, and the batches the stores dropped out of a live table
     /// (`SealWaits::batches_dropped`).
     rolled: [u64; 5],
+    /// Under `ZFUZZ_ROLLBACK`: the steps of the segment work failed on a
+    /// store and answered, by kind (`SEAL_STEPS`), and those armed whose
+    /// step the store never came to before its reopen.
+    seal_steps: [u64; 4],
+    seal_steps_unreached: [u64; 4],
+    /// Of those, a seal's step failed on both stores of a seed whose held
+    /// log builds no frames, and the model taken back to the flush ahead.
+    seal_steps_frameless: u64,
     /// With power cuts (`power_on`): the cuts, the ones laid torn, the
     /// ones whose stores reopened short of the last commit made, and the
     /// reopens that dropped the stores with no cut and compared them whole,
@@ -3356,6 +3620,9 @@ fn run_seed_inner(seed: u64, want_cache: bool, verbose: bool) -> Result<Stats, S
         stride: StrideStats::default(),
         paged: [0; 4],
         rolled: [0; 5],
+        seal_steps: [0; 4],
+        seal_steps_unreached: [0; 4],
+        seal_steps_frameless: 0,
         power: [0; 5],
     };
     let mut fails: Vec<String> = Vec::new();
@@ -3389,6 +3656,8 @@ fn run_seed_inner(seed: u64, want_cache: bool, verbose: bool) -> Result<Stats, S
     // `z` that overwrites in place, whose batch cannot be dropped.
     let rolling = env_flag("ZFUZZ_ROLLBACK") && !sharing && !cfg.in_place;
     let mut roll_rng = Rng::new(seed ^ 0x5AA2_E0D3_0000_0004);
+    // And the steps of the segment work failed, apart from them all.
+    let mut seal_rng = Rng::new(seed ^ 0x5AA2_E0D3_0000_0005);
     for step in 0..cfg.ops as u64 {
         STEP.set(step as i64);
         // By the step and not by a draw: every seed's stream stays as it
@@ -3578,6 +3847,41 @@ fn run_seed_inner(seed: u64, want_cache: bool, verbose: bool) -> Result<Stats, S
                     );
                 }
             }
+        }
+        // A step of the segment work failed on both stores, answered as
+        // its kind is (`seal_step`), and the stores reopened: every
+        // commit the model holds is there, a power cut aside.
+        if rolling && seal_rng.below(1000) < 2 {
+            let (kind, reached) = seal_step(
+                &mut seal_rng,
+                (&mut z, &mut r),
+                &mut model,
+                &mut staged,
+                &pool,
+                cfg.held_frames,
+            )?;
+            if !cfg.held_frames && SEAL_STEPS[kind].by_seal && reached == [true, true] {
+                st.seal_steps_frameless += 1;
+            }
+            for hit in reached {
+                if hit {
+                    st.seal_steps[kind] += 1;
+                } else {
+                    st.seal_steps_unreached[kind] += 1;
+                }
+            }
+            handles.clear();
+            writers = None;
+            drop(z);
+            drop(r);
+            let what = format!("a failed {}", SEAL_STEPS[kind].step);
+            z = Db::open(&dz, opts_z(&cfg)).map_err(|e| format!("open z after {what}: {e}"))?;
+            r = Db::open(&dr, opts(&cfg)).map_err(|e| format!("open r after {what}: {e}"))?;
+            st.reopens += 1;
+            note_event(format!("reopen after {what}"), &z, &r);
+            let probe = all_probe(&pool, &absent);
+            check_keys(&format!("z, after {what}"), &z, &model, &probe, &mut fails);
+            check_keys(&format!("r, after {what}"), &r, &model, &probe, &mut fails);
         }
         // The writer's own reads see the staged batch.
         if rng.chance(3) {
@@ -4207,6 +4511,7 @@ fn run_range() {
     let mut stride = StrideStats::default();
     let mut paged = [0u64; 4];
     let mut rolled = [0u64; 5];
+    let (mut seal_steps, mut seal_unreached, mut frameless_steps) = ([0u64; 4], [0u64; 4], 0u64);
     let mut power = [0u64; 5];
     let ran = seeds.len();
     let (mut evicted, mut fills, mut zreads) = (0u64, 0u64, 0u64);
@@ -4271,6 +4576,13 @@ fn run_range() {
                 for (a, b) in rolled.iter_mut().zip(s.rolled) {
                     *a += b;
                 }
+                for (a, b) in seal_steps.iter_mut().zip(s.seal_steps) {
+                    *a += b;
+                }
+                for (a, b) in seal_unreached.iter_mut().zip(s.seal_steps_unreached) {
+                    *a += b;
+                }
+                frameless_steps += s.seal_steps_frameless;
                 for (a, b) in power.iter_mut().zip(s.power) {
                     *a += b;
                 }
@@ -4350,17 +4662,32 @@ fn run_range() {
             rolled[0], rolled[1], rolled[2], rolled[3], rolled[4]
         );
         // Asked to drop batches, a range that never dropped one out of a
-        // table, or never came one of the ways, tested nothing of it. No
-        // log write is failed under a cipher.
-        // Nor a run's write, in a range of the gate's length.
-        let ways = if under_cipher() {
-            rolled[0] > 0 && rolled[2] > 0
-        } else {
-            !rolled[..3].contains(&0) && (ran < 24 || rolled[4] > 0)
-        };
+        // table, or never came one of the ways, tested nothing of it: under
+        // a cipher too, whose log and runs are sealed. Nor a run's write,
+        // in a range of the gate's length.
+        let ways = !rolled[..3].contains(&0) && (ran < 24 || rolled[4] > 0);
         if bad.is_empty() && ran > 0 && !(ways && rolled[3] > 0) {
             bad.push(format!(
                 "ZFUZZ_ROLLBACK dropped no batch one of its ways, or none out of a table, in {ran} seeds: {rolled:?}"
+            ));
+        }
+        let steps: Vec<String> = SEAL_STEPS
+            .iter()
+            .zip(seal_steps.iter().zip(seal_unreached))
+            .map(|(k, (n, u))| format!("{} {n} (unreached {u})", k.step))
+            .collect();
+        eprintln!(
+            "seeds {from}..{to}: steps of the segment work failed and answered: {}; a seal's in a seed with no frames, taken back to the flush ahead: {frameless_steps}",
+            steps.join(", ")
+        );
+        // Each kind failed and answered, in a range of the gate's length.
+        // And a seal's, in a seed whose held log builds no frames, where
+        // the options vary to draw one.
+        let frameless_due = env_flag("ZFUZZ_OPTVARY") && frameless_steps == 0;
+        if bad.is_empty() && ran >= 24 && (seal_steps.contains(&0) || frameless_due) {
+            bad.push(format!(
+                "ZFUZZ_ROLLBACK failed no step of the segment work of a kind in {ran} seeds, or none of a seal in a seed with no frames ({frameless_steps}): {}",
+                steps.join(", ")
             ));
         }
     }

@@ -736,7 +736,15 @@ pub fn log_stream(file: &[u8]) -> (Vec<u8>, Vec<usize>) {
     if !paged {
         return (file.to_vec(), (0..file.len()).collect());
     }
-    let head = if file.starts_with(b"SUPDBWE") { 76 } else { 8 };
+    // A sealed header of this layout, with its link, of v0.1.0's, or a
+    // plain one.
+    let head = if file.starts_with(b"SUPDBWF") {
+        108
+    } else if file.starts_with(b"SUPDBWE") {
+        76
+    } else {
+        8
+    };
     let mut out = file[..head.min(file.len())].to_vec();
     let mut at: Vec<usize> = (0..out.len()).collect();
     let mut f = head + PAGE_HEAD;
@@ -936,6 +944,32 @@ pub fn witness_here(name: &str) {
 #[cfg(target_os = "linux")]
 pub fn with_witness_here<R>(f: impl FnOnce(&Witness) -> R) -> R {
     TEST_WITNESS.with(|w| f(w.borrow().as_ref().expect("a witness made on this thread")))
+}
+
+/// The store's key out of a marker of this layout, unwrapped by the
+/// cipher `master` was made with: what a test writes a marker of v0.1.0's
+/// form around.
+#[allow(dead_code)]
+pub fn store_key_of(dir: &std::path::Path, master: &Gcm) -> [u8; 32] {
+    let m = std::fs::read(dir.join("supdb.cipher")).unwrap();
+    assert_eq!(u32::from_le_bytes(m[8..12].try_into().unwrap()), 3);
+    let len = u32::from_le_bytes(m[48..52].try_into().unwrap()) as usize;
+    let mut key = [0u8; 32];
+    assert!(supdb::crypt::KeyWrap::unwrap(master, &m[52..52 + len], &m[..48], &mut key).unwrap());
+    key
+}
+
+/// The store's marker written as v0.1.0 wrote one, version 2, its key
+/// wrapped under `master` with the first forty bytes as the context.
+#[allow(dead_code)]
+pub fn marker_as_v2(dir: &std::path::Path, master: &Gcm) {
+    let key = store_key_of(dir, master);
+    let m = std::fs::read(dir.join("supdb.cipher")).unwrap();
+    let mut head = m[..40].to_vec();
+    head[8..12].copy_from_slice(&2u32.to_le_bytes());
+    let wrap = supdb::crypt::KeyWrap::wrap(master, &key, &head).unwrap();
+    assert_eq!(wrap.len(), 60, "v0.1.0's wrap");
+    std::fs::write(dir.join("supdb.cipher"), [head, wrap].concat()).unwrap();
 }
 
 /// A source that cannot lend (`supdb::Bytes::read_at` alone): the

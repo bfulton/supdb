@@ -1227,6 +1227,49 @@ fn a_sync_after_a_failed_log_write_makes_every_commit_before_it_durable() {
     let _ = std::fs::remove_dir_all(&crash);
 }
 
+/// A failure armed for the log's next write (`Db::fail_next_wal_write`)
+/// is that write's whichever file it lands in: a rotation with no write
+/// before it -- a seal's -- leaves it armed (`Db::fail_no_wal_write`), and
+/// the first commit into the next file takes it. Left on the file the
+/// rotation closed, the seam read as taken where no write had failed, and
+/// the fuzz held the commit after to a failure nothing owed.
+#[test]
+fn a_failure_armed_for_the_logs_next_write_goes_with_the_log_across_a_rotation() {
+    let d = dir("dur-walwrite-armed-rot");
+    let opts = Options {
+        seal_rotates_wal: true,
+        ..base()
+    };
+    for took in [false, true] {
+        let _ = std::fs::remove_dir_all(&d);
+        let mut db = Db::create(&d, opts.clone()).unwrap();
+        put_commit(&mut db, "k0", "v0").unwrap();
+        db.fail_next_wal_write(0);
+        let rotations = db.seal_waits().wal_rotations;
+        db.seal().unwrap();
+        assert_eq!(
+            db.seal_waits().wal_rotations,
+            rotations + 1,
+            "the premise: the seal rotated the log, and wrote nothing to it"
+        );
+        if took {
+            let e = put_commit(&mut db, "k1", "v1").unwrap_err();
+            assert!(e.to_string().contains("injected"), "{e}");
+            assert!(!db.fail_no_wal_write(), "the commit's write took it");
+        } else {
+            assert!(
+                db.fail_no_wal_write(),
+                "no write took the failure: it is armed still"
+            );
+        }
+        put_commit(&mut db, "k2", "v2").unwrap();
+        reads(&db, "k0", "v0", "armed across a rotation");
+        reads(&db, "k2", "v2", "armed across a rotation");
+        drop(db);
+    }
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// After a failed write the log rotates by size (`seal_rotates_wal` off,
 /// the default) before any seal retires the closed file: the store opens,
 /// with every acknowledged commit, and with no gap in the sequence across
@@ -7240,6 +7283,21 @@ fn ss_run_close_fails(tag: &str, by_flush: bool, strict: bool) {
         // Should an early flush not answer within the bound, the fsync is
         // let go all the same and the case fails at the drain's count
         // rather than hanging.
+        //
+        // Strict, the publish is left to the flush's own ask of the
+        // segment work, the poll held from the readable landing
+        // (`Db::hold_readable_landing`): the writer asks once its sync of
+        // the run's records has returned (`Db::close_run`'s presync,
+        // through its watch on the run's file), so the seal's fsync fails
+        // after that sync and never beside it. A watch hears of a failed
+        // sync of its file whoever made it: let go at a publish the poll
+        // made, the fsync could fail before the presync returned, and the
+        // flush answered the presync's hearing of the failure, in the
+        // watch's words, whether or not its drain waited for the durable
+        // landing.
+        if strict {
+            db.hold_readable_landing(true);
+        }
         let h = db.reader().unwrap();
         let flushed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let answered = flushed.clone();
@@ -7261,6 +7319,7 @@ fn ss_run_close_fails(tag: &str, by_flush: bool, strict: bool) {
                 std::thread::sleep(std::time::Duration::from_millis(1));
             }
             h.hold_seal_durable_from_handle(false);
+            h.hold_readable_landing_from_handle(false);
             bounded
         });
         let r = db.flush();
@@ -9157,7 +9216,8 @@ const OS_SLOTS: [&str; 2] = ["manifest", "manifest.alt"];
 /// unrecognised one.
 fn os_seq_of(bytes: &[u8]) -> Option<u64> {
     let plain = bytes.len() >= 25 && &bytes[..8] == b"SUPDBMAN" && matches!(bytes[8], 2..=4);
-    let sealed = bytes.len() >= 21 && &bytes[..9] == b"SUPDBMAE\x01";
+    let sealed =
+        bytes.len() >= 21 && (&bytes[..9] == b"SUPDBMAE\x02" || &bytes[..9] == b"SUPDBMAE\x01");
     if !(plain || sealed) {
         return None;
     }
@@ -13629,7 +13689,9 @@ fn a_due_commit_beside_a_log_that_owes(
         }
         LogOwes::Reopen => {
             let one = life_one(&d, buffered());
-            let opts = sr_opts(SyncPolicy::Always, arm);
+            // A sync at every commit by count: under `Always` the open
+            // itself syncs what it replayed, and nothing is owed after it.
+            let opts = sr_opts(SyncPolicy::EveryN(1), arm);
             let mut db = life_two(&d, opts.clone());
             db.trace_wal_syncs(true);
             let logged = (0..100)
@@ -13725,7 +13787,7 @@ fn a_runs_due_commit_syncs_a_log_file_a_rotation_left_loose_before_it() {
 }
 
 #[test]
-fn a_runs_commit_under_always_after_a_reopen_syncs_the_replayed_log_first() {
+fn a_runs_commit_due_after_a_reopen_syncs_the_replayed_log_first() {
     for (tag, arm) in run_arms() {
         a_due_commit_beside_a_log_that_owes(&format!("reopen-{tag}"), arm, LogOwes::Reopen, false);
     }
@@ -14225,12 +14287,18 @@ fn dl_synced_of(db: &Db, files: &[PathBuf]) -> usize {
         .count()
 }
 
-/// The store `Db::open` makes under `Always` of a buffered life that
-/// rotated its log by size and was killed: the older file loose, its frames
-/// replayed and unsynced. Returns the store, its options, life one's syncs
-/// and the keys life one committed.
+/// The store `Db::open` makes, under a policy that syncs at every commit
+/// by count, of a buffered life that rotated its log by size and was
+/// killed: the older file loose, its frames replayed and unsynced, since
+/// an open under such a policy syncs nothing it only replays (under
+/// `Always` it syncs them, and no file is loose after it). Returns the
+/// store, its options, life one's syncs and the keys life one committed.
 fn dl_reopened_loose(d: &Path) -> (Db, Options, Traced, Vec<Vec<u8>>) {
-    dl_reopened_loose_with(d, SegmentOptions::default().write_piece, SyncPolicy::Always)
+    dl_reopened_loose_with(
+        d,
+        SegmentOptions::default().write_piece,
+        SyncPolicy::EveryN(1),
+    )
 }
 
 /// `dl_reopened_loose`, the segments' write piece `piece` bytes and the
@@ -14273,15 +14341,16 @@ fn dl_reopened_loose_with(
     (db, opts, one, logged)
 }
 
-/// Under `Always` after a reopen of a buffered life whose log rotated, a
-/// run's first commit is due and syncs the log first; where that sync
+/// Under a sync at every commit after a reopen of a buffered life whose
+/// log rotated, a run's first commit is due and syncs the log first; where
+/// that sync
 /// cannot open the loose file -- an error of the open, which nothing keeps
 /// -- the commit answers it with nothing of the run synced and its batch
 /// dropped, the run gone with it; the next batch in order commits, its
 /// due commit syncing the log first, and a power cut after it keeps every
 /// key of that batch and of the log before it and none of the dropped one.
 #[test]
-fn a_runs_due_commit_under_always_whose_log_sync_could_not_open_a_loose_file_drops_its_batch() {
+fn a_runs_due_commit_whose_log_sync_could_not_open_a_loose_file_after_a_reopen_drops_its_batch() {
     let d = dir("dur-duelog-unopened-always");
     let crash = dir("dur-duelog-unopened-always-crash");
     let (mut db, opts, one, logged) = dl_reopened_loose(&d);
@@ -14527,7 +14596,7 @@ fn dw_whole_batch_cut(tag: &str, sync: SyncPolicy, before: u32) {
 
 #[test]
 fn a_runs_first_batch_on_the_file_whole_is_cut_before_its_name_goes() {
-    dw_whole_batch_cut("first", SyncPolicy::Always, 0);
+    dw_whole_batch_cut("first", SyncPolicy::EveryN(1), 0);
 }
 
 #[test]
@@ -16809,7 +16878,7 @@ fn a_sealed_log_with_a_covered_record_changed_reads_past_it() {
     let pristine = std::fs::read(&log).unwrap();
     // The sealed header, then forty records of one batch each, in the
     // log's stream (`log_stream`: the page headers taken out).
-    let (head, record) = (76, 4 + 12 + 167 + 16);
+    let (head, record) = (log_head(&pristine), 4 + 12 + 167 + 16);
     let (mut stream, _) = common::log_stream(&pristine);
     assert_eq!(
         stream.len(),
@@ -17240,16 +17309,7 @@ impl LogCut<'_> {
                     } else if k == TEAR_HEADER_NOISE {
                         // The header's sixteen bytes neither the old nor the
                         // new: a sector the cut tore inside the rewrite.
-                        let sealed = base.starts_with(b"SUPDBWE");
-                        let at = if p == 0 {
-                            if sealed {
-                                76
-                            } else {
-                                8
-                            }
-                        } else {
-                            0
-                        };
+                        let at = if p == 0 { log_head(base) } else { 0 };
                         for (n, b) in page.iter_mut().skip(at).take(16).enumerate() {
                             *b ^= 0xa5 ^ n as u8;
                         }
@@ -17287,7 +17347,9 @@ impl LogCut<'_> {
         // wrapped as of it, which follows it to the sealed header's end.
         if let Some(k) = &self.kind_before {
             if file.len() >= 7 + k.len()
-                && (file.starts_with(b"SUPDBWL") || file.starts_with(b"SUPDBWE"))
+                && (file.starts_with(b"SUPDBWL")
+                    || file.starts_with(b"SUPDBWE")
+                    || file.starts_with(b"SUPDBWF"))
             {
                 file[7..7 + k.len()].copy_from_slice(k);
             }
@@ -17918,7 +17980,7 @@ fn cut_matrix(tag: &str, base: Options, policy: CutPolicy, landing: CutLanding, 
             let kind_before = rewritten_here
                 .then(|| {
                     snaps[c - 1].get(name).and_then(|b| {
-                        let end = if b.starts_with(b"SUPDBWE") { 76 } else { 8 };
+                        let end = log_head(b);
                         b.get(7..end).map(<[u8]>::to_vec)
                     })
                 })
@@ -18289,7 +18351,7 @@ fn damage_matrix(tag: &str, base: Options) {
     }
     // The greatest sequence a header of the pristine file names, read off
     // its pages by their magic.
-    let head = if file.starts_with(b"SUPDBWE") { 76 } else { 8 };
+    let head = log_head(&file);
     let named = std::iter::once(head)
         .chain((1..file.len().div_ceil(CUT_PAGE)).map(|k| k * CUT_PAGE))
         .filter(|&at| file.get(at..at + 4) == Some(b"SUPG".as_slice()))
@@ -19783,6 +19845,18 @@ fn a_due_commits_batch_is_read_by_no_handle_when_a_step_of_its_barrier_fails() {
         drop(rd);
         drop(db);
         let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
+/// A log file's own header's length, by its name: a sealed log's of this
+/// layout, with its link (108), v0.1.0's (76), or a plain log's (8).
+fn log_head(file: &[u8]) -> usize {
+    if file.starts_with(b"SUPDBWF") {
+        108
+    } else if file.starts_with(b"SUPDBWE") {
+        76
+    } else {
+        8
     }
 }
 

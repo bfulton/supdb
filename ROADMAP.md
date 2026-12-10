@@ -221,6 +221,25 @@ a tenth behind its comparator or behind a shape the engine already reaches.
   returns the memos' memory and is off, since the hot-raw policy's room is
   drawn from memory the slab moves. Done when the room is drawn from
   something else and the slab is priced again at both ten-million bounds.
+- [ ] **A store's thread that gives up its count before the store.** The
+  finish build's thread (`ZFinish::build`) makes its count (`Life`), the one
+  a crash and a drop wait for, as a local of its closure and holds the
+  store's `Shared` as a capture, so the count is given up first. Where the
+  store's own drop comes between the two the thread holds the last `Shared`
+  and tears the store down uncounted, at files past the return of whoever
+  waited for it: under a cipher the teardown opens an envelope (a run's
+  memory file unmapped, `vault::Mapped`) and the door's question panics the
+  thread, three times in the 200 seeds of `concurrent_range` under
+  `ZFUZZ_CIPHER=1 ZFUZZ_ROLLBACK=1 ZFUZZ_CACHE=all ZFUZZ_OPTVARY=1
+  ZFUZZ_SYNCVARY=1` at `9bb9bcb0`; in the clear the same teardown asks
+  nothing. Done when the store's state goes while the thread is counted, at
+  every spawned closure that holds a `Shared` beside a `Life`, held by a
+  seam that parks a thread between the two drops.
+- [ ] **A fuzz run that answers ok over a store's thread that panicked.**
+  The run above printed the three panics and passed: a panic on a thread
+  the store made ends that thread and fails nothing. Done when a panic on
+  any thread of a store fails the run that saw it, in the fuzz and in the
+  tests' binaries, with a red input.
 - [ ] **A store under a cipher under a bound.** Its close and a read's
   settle, which killed it at five million keys under 640 MiB, hold nothing
   of the cache: twelve lag sweeps of twelve passed at `471ec44`, at worst
@@ -257,21 +276,6 @@ a tenth behind its comparator or behind a shape the engine already reaches.
   under two keys is refused under each, by a test that builds one; the layout
   is on record for both readers (`tests/data`); and `crypt_cost` prices the
   open.
-- [ ] **Keys and working buffers out of swap and core files.** A store
-  under a cipher wipes its keys and what it unwraps them through, and asks
-  that its cache be left out of a core file (`MADV_DONTDUMP`, in `pager`
-  and over a finished file's kept plaintext in `crypt`); no key's memory is
-  asked out of one. Left: the pages that hold keys left out of a core file
-  and locked so the kernel never writes them to swap; each key
-  made where it stays, so no copy of it is left behind a move; the buffers
-  that hold plaintext for a while (a merge's stream, the log as it is
-  replayed, a writer's view of a file not yet sealed) wiped where they are
-  given up and left out of a core file; and the cipher's contract saying
-  that a cipher wipes its own key. The cache itself can reach swap, which
-  is the machine's to encrypt or turn off; a setting that locks it is open.
-  None of it is on a read or a write. With the cipher the crate supplies,
-  below. Done when a core file and the swap of a store that ran hold no
-  key, by a test that looks.
 - [ ] **A cipher the crate supplies.** A store under a cipher, and an
   envelope, take the caller's cipher behind `supdb::crypt::Aead`, and the
   crate ships none: every caller writes the adapter, whose requirements the
@@ -312,39 +316,6 @@ a tenth behind its comparator or behind a shape the engine already reaches.
   release exported is kept in `tests/data` and every later release imports
   it to the same store, and a store exported and imported reads back equal
   under the differential fuzz.
-- [ ] **A log under a cipher bound to its history.** A log file put back
-  from a history the store left after a cut (the copy taken before the
-  cut, the store run on from it) replays where no later file holds the
-  sequences it holds, the newest file for one: its records are under its
-  own key, and the open splices the two histories into a state it never
-  held. Where a later file overlaps it, the open refuses already. Wanted: each log file bound to what comes before it (its
-  first sequence and a value from the file before it in its key's wrap, or
-  an epoch an open draws and the sealed slot carries). Done when the case
-  is refused in a store test, every crash window of a rotation still opens,
-  and the README's sentence on it goes.
-- [ ] **Nonces under a cipher, over a store's life and across copies of a
-  process the process cannot see.** A store's key never changes, and each
-  open draws eight random bytes as its nonces' prefix: two opens share one by
-  chance, one chance in 2^32 by about ninety-two thousand opens, and a
-  finished file's key over as many objects has the same count by the hash of
-  each object's id. A fork draws a fresh prefix; a virtual machine's snapshot
-  resumed twice, or a process restored from a checkpoint, goes on from one
-  count in both copies. Wanted: a key of each open's own, derived by a vetted
-  crate's hash (as the envelope's commitment is, above) from the store's key
-  and a wide random value kept beside what it seals, so that a nonce has only
-  to be unique within one open, which its count makes it. That answers the
-  opens and not the copies, which hold one open's key and one count between
-  them. For those (the owner, 2026-11-29), what costs a write nothing: a
-  generation the platform gives, such as vmgenid, at which the store draws
-  its prefix again as it does after a fork. A cipher that a nonce used twice
-  does not break (AES-GCM-SIV, which `aws-lc-rs` has) seals in two passes: it
-  is for what no commit and no read waits on, a key's wrap and a manifest's
-  slot, and for a log's records or a file's chunks only where the suite's
-  cells under a cipher read it level with the comparators' in two sittings.
-  Open, for review: the derivation and what is kept beside it, and what a
-  platform with no such generation is told. Done when neither two opens nor
-  two such copies can share a nonce to any harm, a test resumes one state
-  twice, and no cell under a cipher reads slower for it.
 - [ ] **The page layer.** The cipher runs through the engine as an envelope
   a file, a memory file while it is written and a sealed record in the log,
   so a run's double write, an envelope written after its segment, a form
@@ -513,6 +484,35 @@ a tenth behind its comparator or behind a shape the engine already reaches.
   suite's own.
 
 ## Low priority
+
+- [ ] **A creation's steps that are not syncs failed by a test.** A
+  creation refused at any step after its lock puts back what it made
+  (`put_back`), and `tests/power.rs` fails each of its syncs in turn. Its
+  other steps -- the names it makes and the rename of its first slot, and
+  after the store is made the cache's check and the upkeep thread's start
+  -- are put back by the same code, but nothing fails them: the power-cut
+  layer (`tests/cutfs`) fails syncs alone. Done when the layer fails a name
+  change by a rule as it fails a sync, and the test fails every step of a
+  creation, those after the store is made included.
+- [ ] **A refused creation's put back cut short.** `put_back` removes the
+  names a creation made one at a time, then gives the lock back, then looks
+  whether the directory is empty and removes it. A death or a failed remove
+  after `manifest.tmp` and the marker are gone and with `wal-00000000` still
+  standing leaves a directory `dir_verdict` reads as a store, which an open
+  takes as an empty one and a creation refuses. And the lock is given back
+  before `names(dir).is_empty()` and `remove_dir`, so a creator that ran
+  `create_dir_all` and has not yet opened `LOCK` finds its directory gone and
+  answers `NotFound`. Done when the names go in an order whose every prefix
+  `dir_verdict` reads as a creation that never finished, the directory's
+  removal is decided under the lock, and a test cuts the put back at each
+  remove and runs a second creator across its end.
+- [ ] **A key that could not be held is not a key that does not unwrap.**
+  `unseal_key` (`src/db/vault.rs`) answers a failed `Key::zeroed()` -- the
+  locked memory a key is kept in refused by the platform, an `mmap` or an
+  `mlock` -- as a wrap that does not open, which its callers word as a wrong
+  key or a changed file, in that kind. Done when the platform's failure
+  reaches the caller in its own kind and words at every unwrap (the marker's,
+  a file's, a log's, a slot's), held by a test that refuses the memory.
 
 - [ ] **The ARM Linux runners' class names no CPU.** The suite reads the
   CPU model from `model name` in `/proc/cpuinfo`, which Linux on ARM does
@@ -909,6 +909,16 @@ a tenth behind its comparator or behind a shape the engine already reaches.
   `scripts/cost-diff.py` holds declared groups of functions to their net
   against one named base, sums leave padding out, each with a red input, and
   a tree that pays nothing reads green.
+- [ ] **A count that moves between two runs of one source.**
+  `AlignedWriter::stream_hash` reads a few hundred instructions apart
+  between two counts of one binary in the loads and the commits
+  (`cost-red`'s K step read +414 head against head at `4036f56d`), over the
+  64 a function the cost group allows a toggled probe, so a head counted
+  against a base near it can read red on it while every count against
+  `80ca119` reads it about 128,000 down. Done when the instructions that
+  move are named (`--dump-instr=yes` over two runs of one binary) and the
+  count is made the same run to run, or the function is held to a bound of
+  its measured spread.
 - [ ] **Main's #30 to #33 held under a cipher.** Handles that write a shared
   live table (`Options::shared_writers`), drains answered at the seal's
   readable landing (`drain_answers_readable`), copies claimed by key
