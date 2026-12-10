@@ -2526,3 +2526,33 @@ Cipher memory file left after Db::crash: if the published state holds it, retire
   process's write calls and the suite read it as zero, so its new refusal of an empty series fired. Fixed at
   65481a6c: the count is an `Option`, none where the platform keeps none; unit test for both. Its final
   round runs on 65481a6c; that head's hosted run is the request's.
+
+## 2:55 PM ET Dec 10 — KEPT 1f8d2bcd: MY GATE GREEN, MY COST RED ON ONE ROW (ruled a bound); TENX: 30M FINISHED ONCE
+- My whole gate on 1f8d2bcd (`SUPDB_PR_BASE=283d193e sh scripts/check.sh`, /home/user/wt-merge, 12:47 to
+  2:06): "all checks passed: build test stride onefile lint wasm bench lists", exit 0, 149 ok results, 0 FAILED,
+  48 commits signed. Kept's own gate on it: green too (1:58).
+- My `COST_BASE=80ca119 sh scripts/check.sh cost` on 1f8d2bcd, alone: RED on one row, land:
+  `HOT GAINED: supdb::db::Db::seal_live +0.001 an op, +128 over the run` (slack 64). Every other probe green.
+  It is 1f8d2bcd's flag read in the seal. RULED (`now`, 2:56): the fix's designed price, a bound line
+  `~land: supdb::db::Db::seal_live 0.0013` beside `Db::settle`'s with its count in the comment; then
+  `cost.sh 80ca119 land` and `check.sh lists` on that head, the hosted run again, the request. Mine on the
+  new head: land's count and lists; the fuzz x4 runs on 1f8d2bcd now (the engine is the same).
+- Bench told (`now`): the same row will show in its count on 65481a6c and is not its own; it reads the other
+  rows, goes on, and merges kept's next head once (land's count, lists, the hosted run on that head).
+  Bench 2:41: its final round's gate on 65481a6c green whole, exit 0.
+- Tenx 1:56: (b)'s count: from the writer's last park, retired states 10 -> 35 and the segments only they hold
+  304 -> 1,504 in 25 s, slot 0 (the writer's) pinned at epoch 1872 throughout, in use 143 -> 245 MB, killed.
+  One state and 48 segments a landing. (a) and (c) accepted as written (2:17); the other park
+  (`Db::take_fresh_mem`) read: it ends at the one seal's landing it waits for, left pinned, said in the code.
+- Tenx 2:27: d821d3a8 (a), d73ff7c1 (c), tests green, mutants red by name (pin kept: "1 retired states stood
+  with the writer parked"; old order: "a range merged twice before another once").
+- TENX 2:39: THE 30M RUN UNDER 332 MiB FINISHED, exit 0, no pass killed (head 3c28fec1 + an uncommitted
+  probe, so not a series row): lag points 0, 1, 10, 100 passed; the full rewrite's burst 242 s; pieces
+  standing at most 4,180 (13.5 thousand and rising before); in use at most 118 MB (278 at the kill before
+  (c)); 63 waits on the pieces, 58.7 s in all, longest 2.6 s; 352 merges, each of 88 ranges taken 4 times, a
+  merge's pieces median 76 (4 before (a)); `cap_due` with `most_pieces` median 0.3 ms (0.1 before). The
+  group's peak sat within about a megabyte of the bound: tenx reads the counter's meaning before quoting it.
+  `promote_ranges` 154 s of the rewrite promoting nothing: ROADMAP with the count.
+  Owed by tenx before this is the piece's: the cost reds against 80ca119 by instruction (2:17), the cipher's
+  parked-writer test, the mutants of the room's terms, T3-T6, the trim's price, the 10M sittings, the texts,
+  then the base merged once kept lands, and the final round.
