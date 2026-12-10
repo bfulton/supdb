@@ -2105,3 +2105,16 @@ Cipher memory file left after Db::crash: if the published state holds it, retire
   what the one writer kept; the census gains copies standing (peak); and one question: who reads the seal's copy,
   and is it made for nobody? (2) only if 30M still dies with the copy named, to me first.
 - Two reading agents on my machine (reading only): tenx's diff and bench's gates and engine hunks, for findings.
+
+## 7:38 AM ET Dec 10 — tenx READ at ff9dbcf7: T1-T9 sent (`now`), each test first, in the piece
+- By a reading agent on my machine; T1 and T2's code read by me; none executed.
+- T1 the landing's trim ask fires for every Linux store (the limit falls back to MemTotal, the reserve grows a
+  landing, the ask skips the stride): a trim thread and `malloc_trim(0)` a seal, `/proc` reads a landing and a
+  freeze, on a store nobody bounded. A regression against 80ca119 by reading; before the 30M rerun and (b).
+- T2 `room_due` needs `mem_bytes >= SEAL_CAP_FLOOR`, which a shared live table never has: a store whose handles
+  write is never sealed by the room.
+- T3 three mechanisms with no test that fails without them; T4 an existing (0, 0) trims assert that T1 can red;
+  T5 a refused handle counted live; T6 mapped lengths subtracted from resident bytes; T7 `Charge`'s add/set_top is
+  the store-buffering shape, Relaxed; T8 no arm to price the room, re-read, reserve or trim by taking it away;
+  T9 words.
+- Consistent by the same read: Charge pairs, BIG_LIVE, the ask's wake, stop_trimmer, raises.txt.
