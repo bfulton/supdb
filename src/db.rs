@@ -16159,6 +16159,11 @@ struct Room {
     lo_held: AtomicU64,
     hi_pieces: AtomicUsize,
     hi_held: AtomicU64,
+    /// A seal has landed and the segment work has not yet made the plan
+    /// that follows it (`Maint::landed_decisions`): a merge the landing
+    /// made due is about to be started, or found not to be
+    /// (`Db::pieces_past`).
+    plan_owed: std::sync::atomic::AtomicBool,
     /// The readings that left a top under `SEAL_CAP_FLOOR`: a bound that
     /// does not fit a table beside the store's standing owners, which is
     /// counted and not squeezed for; a table is sealed no smaller than the
@@ -16224,6 +16229,7 @@ impl Default for Room {
             lo_held: AtomicU64::new(0),
             hi_pieces: AtomicUsize::new(0),
             hi_held: AtomicU64::new(0),
+            plan_owed: std::sync::atomic::AtomicBool::new(false),
             under_floor: AtomicU64::new(0),
             piece_waits: AtomicU64::new(0),
             piece_wait_ns: AtomicU64::new(0),
@@ -56764,13 +56770,23 @@ impl Db {
         }
         // No merge in flight, and one is due: more pieces than every
         // partition can hold under the trigger, so some partition is at
-        // it, which the segment work answers once it has landed the seals
-        // it holds. Waited for while it holds one; with nothing in its
-        // hands a merge that is due and not started is one it has refused
-        // or cannot make, and the writer goes on.
+        // it, which the segment work answers in the plan it makes once it
+        // has landed the seals it holds. Waited for while it holds one or
+        // owes that plan: the plan walks the pieces, seconds of it with
+        // thousands standing, and a writer that took the landing for its
+        // answer handed a seal into every such gap. With no seal in its
+        // hands and the plan made, a merge that is due and not started is
+        // one it has refused or cannot make, and the writer goes on.
         let parts = (st.segs.len() - pieces).max(1);
         let due = pieces > self.opts.l0_trigger.saturating_sub(1).saturating_mul(parts);
-        due && self.opts.compact && self.shared.in_seal.load(AtomicOrdering::Acquire) > 0
+        due && self.opts.compact
+            && (self.shared.in_seal.load(AtomicOrdering::Acquire) > 0
+                || self
+                    .shared
+                    .table_pool
+                    .2
+                    .as_ref()
+                    .is_some_and(|room| room.plan_owed.load(AtomicOrdering::Acquire)))
     }
 
     /// What `Options::frozen_bytes` is held against: the frozen tables'
@@ -66042,6 +66058,7 @@ impl Maint {
                 done = self.plan_merges(base);
                 self.merge_why.1 = false;
                 SealCounts::add(&self.shared.seal_counts.plans, 1);
+                self.plan_made();
             }
         }
         self.collecting = false;
@@ -67277,8 +67294,30 @@ impl Maint {
         }
         self.chain_life = self.scan_life();
         SealCounts::add(&self.shared.seal_counts.plans, 1);
+        self.plan_made();
         self.shape_if_read(true);
         Ok(())
+    }
+
+    /// A plan made: the one a landed seal was owed, where one was, and the
+    /// writer that waits on the merges for the pieces woken to read what
+    /// the plan started (`Db::pieces_past`).
+    #[inline]
+    fn plan_made(&self) {
+        if let Some(room) = &self.shared.table_pool.2 {
+            if room.plan_owed.load(AtomicOrdering::Relaxed) {
+                self.plan_answered(room);
+            }
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn plan_answered(&self, room: &Room) {
+        room.plan_owed.store(false, AtomicOrdering::Release);
+        if self.wake.is_some() {
+            self.shared.room_wakers.wake();
+        }
     }
 
     /// The store's scan life: the scans the block path served and those it
@@ -67312,6 +67351,7 @@ impl Maint {
         let base = self.opts.l0_trigger.max(1);
         let done = self.plan_merges(base);
         SealCounts::add(&self.shared.seal_counts.plans, 1);
+        self.plan_made();
         if let Err(e) = done {
             self.shared.put_maint_err(e);
         }
@@ -67629,6 +67669,9 @@ impl Maint {
                         segs.len() > room.piece_allow.load(AtomicOrdering::Relaxed)
                     })
                 };
+            if let (Some(_), Some(room)) = (landed, &self.shared.table_pool.2) {
+                room.plan_owed.store(true, AtomicOrdering::Release);
+            }
             if self.wake.is_some() && (retired_table || for_pieces()) {
                 // Room in the frozen list, or the handed table replaced
                 // (a live table swapped is one retired): the writer's
