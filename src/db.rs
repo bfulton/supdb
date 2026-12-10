@@ -72827,17 +72827,17 @@ impl Maint {
             self.run_spare_named(Some(id));
             return;
         };
-        {
-            let mut slot = self.shared.run_spare();
-            if *slot == RunSpare::Made(id) {
-                let _ = vault::remove_file(Db::direct_tmp(&self.dir, id));
-                *slot = RunSpare::Failed(id);
-            }
-        }
-        // The failure kept: this description will not report it again,
-        // and the directory's other names are behind no sync of its own
-        // that answered since.
+        // The failure kept, before anything else is done about it: this
+        // description will not report it again, and the directory's other
+        // names are behind no sync of its own that answered since. Kept
+        // after the slot said the file was no spare, a commit that began
+        // on that word answered `Ok` behind a failure not yet kept.
         self.keep_sync_failure(&e);
+        let mut slot = self.shared.run_spare();
+        if *slot == RunSpare::Made(id) {
+            let _ = vault::remove_file(Db::direct_tmp(&self.dir, id));
+            *slot = RunSpare::Failed(id);
+        }
     }
 
     /// The spares the publishes left, unlinked: an inode freed is a
