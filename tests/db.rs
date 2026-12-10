@@ -19463,6 +19463,76 @@ fn a_failed_seals_copy_is_given_back_when_the_store_closes() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// Where the room is in reach the frozen list's allowance is the live
+/// table's top (`Db::frozen_room`): beside a frozen table whose seal has
+/// not landed, the writer's next seal waits for that landing and freezes
+/// its table with none ahead, so one frozen table stands at a time; with no
+/// room kept (`Options::seal_room` off) the count alone bounds the list and
+/// the second table is frozen beside the first at once.
+#[test]
+fn a_second_table_is_frozen_once_the_first_has_landed_where_the_room_is_in_reach() {
+    let mb = |x: u64| x << 20;
+    for (name, room) in [("room-freeze", true), ("room-freeze-off", false)] {
+        let d = dir(name);
+        let inject = std::sync::Arc::new(supdb::ZInject::new());
+        inject.set_room(mb(60), mb(18), mb(6));
+        let mut db = Db::create(
+            &d,
+            Options {
+                seal_bytes: 1 << 20,
+                seal_max_pct: 0,
+                seal_room: room,
+                // The open's figure out of the way: the count, or the top.
+                frozen_bytes: usize::MAX,
+                zpages_inject: Some(inject),
+                ..common::options()
+            },
+        )
+        .unwrap();
+        let watch = Watchdog::arm("a seal beside a frozen table never returned");
+        db.hold_seal_landing(true);
+        let v = vec![b'v'; 400];
+        let mut k = 0u32;
+        let mut load = |db: &mut Db| {
+            for _ in 0..100 {
+                let key = k.wrapping_mul(2_654_435_761);
+                db.append(format!("key-{key:010}").as_bytes(), &v);
+                k += 1;
+            }
+            db.commit().unwrap();
+        };
+        while db.frozen_tables() == 0 {
+            load(&mut db);
+        }
+        assert_eq!(db.frozen_tables(), 1, "{name}: the first seal, held");
+        let w0 = db.seal_waits();
+        // The landing let go half a second on: a writer that waits for it
+        // is woken by it.
+        let release = db.release_seal_landing_after(std::time::Duration::from_millis(500));
+        let mut most = 1;
+        let seals = |db: &Db| db.seal_waits().joins + db.frozen_tables() as u64;
+        let before = seals(&db);
+        // Until the next table is sealed, beside the first or after it.
+        while seals(&db) == before && db.seal_waits().frozen_byte_waits == w0.frozen_byte_waits {
+            load(&mut db);
+            most = most.max(db.frozen_tables());
+        }
+        let w = db.seal_waits();
+        release.join().unwrap();
+        drop(watch);
+        assert_eq!(
+            (most, w.frozen_byte_waits - w0.frozen_byte_waits),
+            if room { (1, 1) } else { (2, 0) },
+            "{name}: the most tables frozen at once, and the writer's waits: {w:?}"
+        );
+        db.hold_seal_landing(false);
+        db.flush().unwrap();
+        db.settle().unwrap();
+        drop(db);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
 /// The room holds back the most the other owners have grown between two of
 /// its readings (`Room`): a landing that finds them ten megabytes up leaves
 /// that much out of the top beside what they hold now, and the next

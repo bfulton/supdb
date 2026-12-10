@@ -56520,7 +56520,8 @@ impl Db {
     /// The tables frozen in the state the writer holds, and whether the
     /// list has room for the live one: fewer than `FROZEN_CAP` frozen,
     /// and either none, or their bytes with the live table's within
-    /// `Options::frozen_bytes`, each table at what keeping it costs
+    /// `Options::frozen_bytes` and within the live table's top
+    /// (`Options::room_top`), each table at what keeping it costs
     /// (`MemTable::kept_bytes`). The one definition of room for the
     /// writer's waits and its deferral; the publish that freezes holds
     /// the count alone, since the list only shrinks between this and it.
@@ -56533,7 +56534,15 @@ impl Db {
         if ahead == 0 {
             return (ahead, true);
         }
-        (ahead, Db::frozen_held(st) <= self.shared.frozen_bytes)
+        // The open's figure, or the live table's top where the room gave
+        // it one and that is less: the figure was taken when the others
+        // were small, and beside a room in reach a second frozen table,
+        // with its copy, is a fourth the room never counted. The writer
+        // then waits for the front's landing, as it does by the bytes
+        // (`land_seal`), and a landing that fails wakes it as any does
+        // (`Shared::room_wakers`).
+        let allowed = self.shared.frozen_bytes.min(st.mem.charge.top() as u64);
+        (ahead, Db::frozen_held(st) <= allowed)
     }
 
     /// What `Options::frozen_bytes` is held against: the frozen tables'
