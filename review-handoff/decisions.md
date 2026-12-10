@@ -1795,3 +1795,18 @@ Cipher memory file left after Db::crash: if the published state holds it, retire
   own spread in those two probes (the form's scans), both green; not read further.
 - Running: the fuzz 24..224 under ZFUZZ_CIPHER=1 and ZFUZZ_ONEFILE=1, each with and without ROLLBACK/CACHE=all/
   OPTVARY/SYNCVARY, one after another (/home/user/logs/fuzz-85-87fa.log).
+
+## 10:35 PM ET Dec 9 — a fuzz red on 87fa5562 (seed 38, a test seam's, cipher's branch's own); head now 9bb9bcb0
+- My fuzz 24..224 on 87fa5562: ZFUZZ_CIPHER=1 5/5, ZFUZZ_ONEFILE=1 5/5, CIPHER + ROLLBACK/CACHE=all/OPTVARY/SYNCVARY
+  5/5; ONEFILE + the same four RED: `fuzz_range_under_a_cipher_that_does_not_fit_its_cache` seed 38 step 313 of
+  2108, "a log write that failed behind a commit was answered by the next as Ok(())" (tests/fuzz.rs:4776).
+- Cipher 10:02 PM, the same red in `fuzz_range_under_a_cipher` in its round: alone red 2/3 on 87fa5562, 6/8 on
+  bf0d4362, 0/8 on 4036f56d (the base's fuzz fails no log write under a cipher; 96782cd0 is the branch's). Cause by
+  its trace: a commit that staged nothing rotated the log by size; `Wal::fail_next` stayed on the closed file and
+  `fail_no_wal_write` read it taken; the fuzz held the next commit to an error nothing owed. Engine right, seam
+  wrong. Fix 9bb9bcb0: `rotate_wal_as` hands `fail_next` to the next file; tests/durable.rs holds it, red with the
+  line out; seed 38 10/10.
+- Read 9bb9bcb0: accepted. OWED in its report: seed 38 green in BOTH tests, and what the 2-in-3 was.
+- Its round starts over on 9bb9bcb0; so do my checks: whole gate running now, then cost vs 80ca119, the fuzz x4.
+- Correction to the entry above: scan_z and scan_long_z differing from the base's read is not established as the
+  base's spread; both green, the difference unread.
