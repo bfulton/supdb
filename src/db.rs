@@ -6448,8 +6448,9 @@ impl Wal {
             after_run = kind == WAL_LOOSE_RUN;
             head = h;
             // Appended after the last record the open's walk kept, whose
-            // tag the next file's link is; a file cut to its header follows
-            // what its own link says.
+            // tag the next file's link is; a file with no record follows
+            // what its own link says, which is that history where it was
+            // not begun again above.
             if let Some(t) = after {
                 e.resume_after(t);
             }
@@ -48729,14 +48730,17 @@ impl Db {
         // makes its frames durable, owes its name the same (`sync_wal`).
         let replayed_dir_owed =
             (0..applied.len()).any(|i| unsynced(i) && !(cut_named && i == live_wal));
-        // The live file goes on after the last record its walk kept, unless
-        // the log ended at it, where it is cut to its header; a file with
-        // no header yet takes the link the history before it ends at.
-        let after = if log_ended {
-            None
-        } else {
-            links.get(live_wal).copied().flatten()
-        };
+        // The live file goes on after the last record its walk kept; a file
+        // with no header yet takes the link the history before it ends at.
+        // So does the file the log ended at, which is cut to its header:
+        // the walk kept none of its records and left in its place the
+        // history it was walked after (`Wal::replay_view`), which is not
+        // what its header's link says -- that is the tag of a record in
+        // the tail a power loss took -- so it is begun again after that
+        // history, as a bare file is (`Wal::open_append`). Gone on in
+        // under the link it had, the commits this life synced in it were
+        // refused at the open after as another history's.
+        let after = links.get(live_wal).copied().flatten();
         let mut wal = Wal::open_append(
             &wal_path,
             wal_id,

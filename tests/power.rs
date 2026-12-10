@@ -2911,6 +2911,200 @@ fn a_bare_log_file_begun_again_holds_the_store_at_every_cut() {
     );
 }
 
+/// A store under a cipher as a power cut leaves it past a loose rotation:
+/// the first log file as its last sync left it, `k` commits in it, and the
+/// file the rotation began as it stood, whose header's link is the tag of
+/// a record the cut took and whose first frame lies past the gap. The
+/// files, `k`, and the second log file's name.
+fn ended_at_a_loose_boundary(
+    name: &str,
+    opts: &Options,
+) -> (Vec<(String, Vec<u8>)>, usize, String) {
+    let fix = dir(name);
+    let mut db = Db::create(&fix, opts.clone()).unwrap();
+    // No landing moves the slot or retires a log under the state.
+    db.hold_seal_durable(true);
+    let logs = |d: &Path| -> Vec<String> {
+        names(d)
+            .into_iter()
+            .filter(|n| n.starts_with("wal-"))
+            .collect()
+    };
+    let commit = |db: &mut Db, c: usize| {
+        for j in 0..3 {
+            db.append(&key(c * 3 + j), &val(c * 3 + j));
+        }
+        db.commit().unwrap();
+    };
+    let k = 8;
+    for c in 0..k {
+        commit(&mut db, c);
+    }
+    db.sync().unwrap();
+    let mut found = files_of(&fix);
+    assert_eq!(logs(&fix).len(), 1, "the premise: one log file at the sync");
+    let mut c = k;
+    while logs(&fix).len() < 2 {
+        assert!(c < 4000, "the premise: a rotation");
+        commit(&mut db, c);
+        c += 1;
+    }
+    for _ in 0..4 {
+        commit(&mut db, c);
+        c += 1;
+    }
+    let live = logs(&fix).pop().unwrap();
+    let begun = std::fs::read(fix.join(&live)).unwrap();
+    assert!(
+        begun.len() > SEALED_BARE,
+        "the premise: {live} holds records past its header"
+    );
+    found.push((live.clone(), begun));
+    db.hold_seal_durable(false);
+    drop(db);
+    let _ = std::fs::remove_dir_all(&fix);
+    (found, k, live)
+}
+
+/// A sealed log file's header and its first page's.
+const SEALED_BARE: usize = 108 + 16;
+
+/// The options of the stores `ended_at_a_loose_boundary` makes: a log that
+/// rotates by size with nothing of it synced but by the caller's word.
+fn loose_rotations() -> Options {
+    Options {
+        seal_rotates_wal: false,
+        seal_bytes: 64 << 10,
+        recycle_wal: false,
+        direct_ingest: false,
+        ..cipher(every(1 << 20))
+    }
+}
+
+/// A log that ends at a loose boundary under a cipher -- the file before
+/// the boundary lost its unsynced tail to a power cut, and the file the
+/// rotation began holds frames past the gap -- is cut to its header and
+/// gone on in. Its header's link is the tag of a record the device never
+/// held, so the file is begun again after the history the walk ends at
+/// (`Wal::open_append`), as a bare file is: what this life commits and
+/// syncs in it is held to that history by the open after, and with the
+/// link left as it stood that open refused the store, its synced commits
+/// with it. Three lives, and then every step of the second cut: every
+/// open after reads the commits the first sync covered and what a call
+/// promised since. Held to a count: the file was begun again, and cuts
+/// were taken before its truncation and before the write of its header.
+#[test]
+fn a_log_ended_at_a_loose_boundary_under_a_cipher_is_begun_again_after_what_the_walk_kept() {
+    let opts = loose_rotations();
+    let (found, k, live) = ended_at_a_loose_boundary("cut-ended-made", &opts);
+    let head = |files: &[(String, Vec<u8>)]| -> Vec<u8> {
+        let b = &files.iter().find(|(n, _)| *n == live).unwrap().1;
+        // The header alone, less its first page's, which any open that
+        // goes on in the file writes.
+        b[..b.len().min(SEALED_BARE - 16)].to_vec()
+    };
+    // The second life: an open, which holds the first sync's commits and
+    // none past the gap, commits of its own, a sync, and the power cut.
+    let d = dir("cut-ended-lives");
+    let s = cutfs::watch(&[&d]);
+    lay(&d, &found);
+    s.restore(Mode::Drop);
+    let mut db = Db::open(&d, opts.clone()).unwrap();
+    let held: usize = (0..37).map(|i| read_vec(&db, &key(i)).len()).sum();
+    assert_eq!(
+        held,
+        k * 3,
+        "the premise: the log ends at the boundary, at the {k} commits the sync covered"
+    );
+    for c in k..k + 4 {
+        for j in 0..3 {
+            db.append(&key(c * 3 + j), &val(c * 3 + j));
+        }
+        db.commit().unwrap();
+    }
+    db.sync().unwrap();
+    s.cut_now();
+    drop(db);
+    s.restore(Mode::Drop);
+    assert_ne!(
+        head(&files_of(&d)),
+        head(&found),
+        "the file the log ended at was begun again: its header is another"
+    );
+    // The third life.
+    if let Err(e) = holds_a_prefix(&d, &opts, k + 4, k + 4) {
+        panic!("the life after the one that went on in {live}: {e}");
+    }
+    drop(s);
+    let _ = std::fs::remove_dir_all(&d);
+    let cuts = every_step_of_a_reopen("cut-ended", &opts, &found, k, 24, &mut |_| Ok(()));
+    let of_live = |call: &str| {
+        cuts.iter()
+            .filter(|w| w.starts_with(call) && w.ends_with(&live))
+            .count()
+    };
+    let counts = [of_live("ftruncate"), of_live("write")];
+    println!(
+        "cut-ended: {} cuts from {k} commits held, before the ended file's truncation and \
+         writes {counts:?}",
+        cuts.len()
+    );
+    assert!(
+        counts.iter().all(|&c| c > 0),
+        "cuts before the ended file's truncation and its header's write: {counts:?} of {cuts:#?}"
+    );
+}
+
+/// The same state, where the second life rotates the log before it writes
+/// a record: a seal of the table the replay filled, which begins the next
+/// file after the file the log ended at. That file's link is the history
+/// the walk ended at too, with the seal's landing held, where the open
+/// after walks both files, and with it landed, where the slot hands the
+/// log on.
+#[test]
+fn a_log_ended_at_a_loose_boundary_under_a_cipher_and_rotated_at_once_opens_after() {
+    let made = loose_rotations();
+    let (found, k, live) = ended_at_a_loose_boundary("cut-ended-rot-made", &made);
+    let opts = Options {
+        seal_rotates_wal: true,
+        ..made
+    };
+    for landed in [false, true] {
+        let name = if landed { "landed" } else { "held" };
+        let d = dir(&format!("cut-ended-rot-{name}"));
+        let s = cutfs::watch(&[&d]);
+        lay(&d, &found);
+        s.restore(Mode::Drop);
+        let mut db = Db::open(&d, opts.clone()).unwrap();
+        let rotations = db.seal_waits().wal_rotations;
+        db.hold_seal_durable(!landed);
+        db.seal().unwrap();
+        if landed {
+            db.settle().unwrap();
+        }
+        assert!(
+            db.seal_waits().wal_rotations > rotations,
+            "{name}: the premise: the seal rotated the log out of {live}"
+        );
+        for c in k..k + 4 {
+            for j in 0..3 {
+                db.append(&key(c * 3 + j), &val(c * 3 + j));
+            }
+            db.commit().unwrap();
+        }
+        db.sync().unwrap();
+        s.cut_now();
+        db.hold_seal_durable(false);
+        drop(db);
+        s.restore(Mode::Drop);
+        if let Err(e) = holds_a_prefix(&d, &opts, k + 4, k + 4) {
+            panic!("{name}: the life after the one that rotated out of {live}: {e}");
+        }
+        drop(s);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
 /// A store handed from one of the caller's keys to another
 /// (`supdb::cipher_rewrap`) has its marker written again by a temp name, a
 /// sync, a rename and a sync of the directory. Once the call has returned
