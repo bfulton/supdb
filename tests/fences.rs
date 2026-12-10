@@ -1019,12 +1019,15 @@ fn a_capped_merge_takes_the_range_that_holds_the_most_pieces() {
     until("its inputs gone", &|| {
         pieces_of(&d, &fences, 2) == 0 || pieces_of(&d, &fences, 3) == 0
     });
+    let left = (pieces_of(&d, &fences, 2), pieces_of(&d, &fences, 3));
+    // The segment work let go before the verdict, so that a test that
+    // fails ends.
+    db.hold_merge_plan(false);
     assert_eq!(
-        (pieces_of(&d, &fences, 2), pieces_of(&d, &fences, 3)),
+        left,
         (2, 0),
         "the range of four pieces was merged, the range of two left for the next plan"
     );
-    db.hold_merge_plan(false);
     db.flush().unwrap();
     db.settle().unwrap();
     hold_to(&db, &keys);

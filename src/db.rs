@@ -54771,6 +54771,11 @@ impl Db {
             waited = true;
             waiting.count_park();
             let floor = waiting.floor();
+            // Pinned through the park, where `land_seal` gives its pin up
+            // (`Reader::unpinned`): this wait ends at the landing of one
+            // seal, the handed table's, which replaces the table whatever
+            // the pieces stand at, so what it keeps is the states retired
+            // while that one seal is written.
             self.r.unlent(|| std::thread::park_timeout(floor));
         }
         drop(waiting);
