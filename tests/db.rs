@@ -19513,42 +19513,64 @@ fn the_writer_waits_on_the_merges_once_the_pieces_cost_more_than_a_tables_share(
             }
             db.commit().unwrap();
         };
-        let mut released = None;
         let mut most = 0;
-        for round in 0..2000 {
-            load(&mut db);
-            let pieces = census(&db, "room_pieces_n");
-            most = most.max(pieces);
-            if merges && released.is_none() && db.merges_in_flight() > 0 {
-                // The merge let go half a second on: a seal that waits on
-                // it meanwhile is woken by its landing.
-                released =
-                    Some(db.release_merge_landing_after(std::time::Duration::from_millis(500)));
+        // Five times over where merges run: a merge held in flight, the
+        // writer loading until it waits on it, the merge let go half way
+        // through the wait. The pieces are held each time; the loop does
+        // not walk.
+        let cycles = if merges { 5 } else { 1 };
+        for cycle in 1..=cycles {
+            db.hold_merge_landing(merges);
+            let mut released = None;
+            for round in 0..2000 {
+                load(&mut db);
+                let pieces = census(&db, "room_pieces_n");
+                most = most.max(pieces);
+                if merges && released.is_none() && db.merges_in_flight() > 0 {
+                    // The merge let go a fifth of a second on: a seal that
+                    // waits on it meanwhile is woken by its landing.
+                    released =
+                        Some(db.release_merge_landing_after(std::time::Duration::from_millis(200)));
+                }
+                if census(&db, "room_piece_waits_n") >= cycle || (!merges && pieces > 24) {
+                    break;
+                }
+                assert!(
+                    round < 1999,
+                    "{name}: cycle {cycle}: no wait in {k} keys, {pieces} pieces"
+                );
             }
-            if census(&db, "room_piece_waits_n") > 0 || (!merges && pieces > 24) {
-                break;
+            if let Some(r) = released {
+                r.join().unwrap();
             }
-            assert!(round < 1999, "{name}: no wait in {k} keys, {pieces} pieces");
+            // The merges in flight landed before the next is held.
+            db.settle().unwrap();
         }
         drop(watch);
         let waits = census(&db, "room_piece_waits_n");
         if merges {
-            released.unwrap().join().unwrap();
-            assert_eq!(waits, 1, "{name}: the writer waited on the merge");
+            assert_eq!(
+                waits, cycles,
+                "{name}: the writer waited on each held merge"
+            );
             assert!(
-                census(&db, "room_piece_wait_max_ms_n") >= 200,
+                census(&db, "room_piece_wait_max_ms_n") >= 100,
                 "{name}: woken by the merge's landing, not before it"
             );
             // Eight pieces take the top to nothing; the seal that made the
             // ninth was handed before its landing read so.
             assert!(most <= 10, "{name}: {most} pieces stood at most");
+            assert!(
+                census(&db, "room_top") > 0,
+                "{name}: with the pieces retired the top is a table's again"
+            );
         } else {
             assert_eq!(waits, 0, "{name}: nothing in flight, nothing waited for");
             assert!(most > 24, "{name}: the pieces stood past the allowance");
             assert_eq!(db.merges_in_flight(), 0, "{name}");
-            // And a top under the floor with no piece to wait for is
-            // counted, not squeezed for.
+            // And a top under the floor is counted, not squeezed for.
             assert_eq!(census(&db, "room_top"), 0, "{name}");
+            assert!(census(&db, "room_under_floor_n") > 0, "{name}");
         }
         db.hold_merge_landing(false);
         db.flush().unwrap();
@@ -19556,6 +19578,75 @@ fn the_writer_waits_on_the_merges_once_the_pieces_cost_more_than_a_tables_share(
         drop(db);
         let _ = std::fs::remove_dir_all(&d);
     }
+}
+
+/// The writer's wait on the merges for the pieces ends at the segment
+/// work's error as its wait for room in the frozen list does, the error's
+/// post waking it (`Shared::put_maint_err`): a merge that fails posts so,
+/// and a failure is kept and answered, never slept on. The merge it waits
+/// on is held in flight throughout, so no landing comes.
+#[test]
+fn a_writers_wait_on_the_merges_is_answered_by_the_segment_works_error() {
+    let mb = |x: u64| x << 20;
+    let d = dir("room-pieces-error");
+    let inject = std::sync::Arc::new(supdb::ZInject::new());
+    inject.set_room(mb(60), mb(18), mb(6));
+    inject.set_room_piece(mb(4));
+    let mut db = Db::create(
+        &d,
+        Options {
+            publish_in_background: true,
+            seal_bytes: 1 << 20,
+            seal_max_pct: 0,
+            zpages_inject: Some(inject),
+            ..common::options()
+        },
+    )
+    .unwrap();
+    let watch = Watchdog::arm("a seal waiting on a held merge was never answered");
+    db.hold_merge_landing(true);
+    db.set_wait_floor(WAKE_FLOOR);
+    let before = db.wake_counts().room;
+    let h = db.reader().unwrap();
+    let post = std::thread::spawn(move || {
+        let t = std::time::Instant::now();
+        while h.wake_counts().room.0 <= before.0 && t.elapsed() < WAKE_DEADLINE {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        h.put_segment_work_err("a merge failed (posted by the test)");
+        h
+    });
+    let v = vec![b'v'; 400];
+    let mut k = 0u32;
+    let mut answer = Ok(());
+    while answer.is_ok() {
+        for _ in 0..100 {
+            let key = k.wrapping_mul(2_654_435_761);
+            db.append(format!("key-{key:010}").as_bytes(), &v);
+            k += 1;
+        }
+        answer = db.commit();
+        assert!(k < 200_000, "no wait and no answer in {k} keys");
+    }
+    drop(watch);
+    let h = post.join().unwrap();
+    let after = db.wake_counts().room;
+    let (parks, woken) = (after.0 - before.0, after.1 - before.1);
+    assert!(
+        answer
+            .as_ref()
+            .is_err_and(|e| e.to_string().contains("a merge failed")),
+        "the error answered the wait: {answer:?}"
+    );
+    assert!(parks > 0, "a seal waited on the merge for the pieces");
+    assert!(
+        woken >= 1,
+        "the error's post woke the writer: {parks} parks, {woken} wakes"
+    );
+    h.hold_merge_landing_off_from_handle();
+    drop(h);
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
 }
 
 /// Where the room is in reach the frozen list's allowance is the live

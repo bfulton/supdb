@@ -16147,9 +16147,10 @@ struct Room {
     lo_held: AtomicU64,
     hi_pieces: AtomicUsize,
     hi_held: AtomicU64,
-    /// The readings that left a top under `SEAL_CAP_FLOOR` with no piece
-    /// over the allowance to wait for: a bound that does not fit the
-    /// store's standing owners.
+    /// The readings that left a top under `SEAL_CAP_FLOOR`: a bound that
+    /// does not fit a table beside the store's standing owners, which is
+    /// counted and not squeezed for; a table is sealed no smaller than the
+    /// floor, and the writer's waits are the pieces' (`Db::pieces_over`).
     under_floor: AtomicU64,
     /// The writer's waits on the merges for the pieces, their time in all
     /// and the longest.
@@ -16245,7 +16246,7 @@ impl Room {
 
     /// A reading's pieces: the allowance its top gives them, the two
     /// readings the store's own estimate of a piece is taken between, and
-    /// the count of a top under the floor with no piece to wait for.
+    /// the count of a top under the floor.
     ///
     /// The pieces standing may cost what one table may hold: a share of
     /// the room beside the three tables'. Their real cost is in the
@@ -16265,7 +16266,7 @@ impl Room {
             self.hi_pieces.store(pieces, AtomicOrdering::Relaxed);
             self.hi_held.store(held, AtomicOrdering::Relaxed);
         }
-        if top < SEAL_CAP_FLOOR && pieces <= allow {
+        if top < SEAL_CAP_FLOOR {
             self.under_floor.fetch_add(1, AtomicOrdering::Relaxed);
         }
     }
@@ -46830,6 +46831,14 @@ impl Reader {
         self.shared.set_wait_floor(floor);
     }
 
+    /// A test's: `Db::hold_merge_landing(false)` from a handle.
+    #[doc(hidden)]
+    pub fn hold_merge_landing_off_from_handle(&self) {
+        self.shared
+            .merge_hold
+            .fetch_and(!MERGE_HOLD_LANDING, AtomicOrdering::AcqRel);
+    }
+
     /// A test's: `Db::hold_readable_landing` from a handle.
     #[doc(hidden)]
     pub fn hold_readable_landing_from_handle(&self, on: bool) {
@@ -56710,9 +56719,9 @@ impl Db {
     /// outran its merges twenty to one took the room's whole step in
     /// pieces and the tops to the floor. So past the allowance the writer
     /// waits for a merge's landing before it hands another seal, and goes
-    /// at the merges' pace. Not where no merge is in flight: the pieces
-    /// then stand under every partition's trigger, nothing will retire
-    /// them, and the writer goes on. One load and a compare where the
+    /// at the merges' pace. Not where no merge is in flight or about to
+    /// be (`pieces_past`): pieces under every partition's trigger are
+    /// retired by nobody, and the writer goes on. One load and a compare where the
     /// store's segments, pieces and partitions together, are within the
     /// allowance, which is every store out of reach of its room.
     #[inline]
@@ -56729,7 +56738,22 @@ impl Db {
     #[cold]
     #[inline(never)]
     fn pieces_past(&self, st: &State, allow: usize) -> bool {
-        pieces_standing(&st.segs) > allow && self.shared.in_merge.load(AtomicOrdering::Acquire) > 0
+        let pieces = pieces_standing(&st.segs);
+        if pieces <= allow {
+            return false;
+        }
+        if self.shared.in_merge.load(AtomicOrdering::Acquire) > 0 {
+            return true;
+        }
+        // No merge in flight, and one is due: more pieces than every
+        // partition can hold under the trigger, so some partition is at
+        // it, which the segment work answers once it has landed the seals
+        // it holds. Waited for while it holds one; with nothing in its
+        // hands a merge that is due and not started is one it has refused
+        // or cannot make, and the writer goes on.
+        let parts = (st.segs.len() - pieces).max(1);
+        let due = pieces > self.opts.l0_trigger.saturating_sub(1).saturating_mul(parts);
+        due && self.opts.compact && self.shared.in_seal.load(AtomicOrdering::Acquire) > 0
     }
 
     /// What `Options::frozen_bytes` is held against: the frozen tables'
