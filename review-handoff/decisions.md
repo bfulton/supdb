@@ -1778,3 +1778,20 @@ Cipher memory file left after Db::crash: if the published state holds it, retire
 - Started before cipher's report, its head standing since 7:27: a head that moves reruns it.
 - Running: `COST_BASE=80ca119 sh scripts/check.sh cost` on 87fa5562, nothing else on the machine. Then the fuzz x4.
 - Kept's brief drafted (scratchpad brief-kept-2.md) with K1-K8; BASEHEAD is filled in at the merge.
+
+## 9:49 PM ET Dec 9 — cost on 87fa5562 against 80ca119 GREEN; the fuzz four ways started
+- `COST_BASE=80ca119 sh scripts/check.sh cost` in /home/user/wt-merge at 87fa5562, alone, 9:02-9:49 PM: `cost:
+  green`, `all checks passed: cost`, exit 0. Log /home/user/logs/cost-85-87fa.log.
+- An op against 80ca119: read -29.31, read_z -74.56, read_s -31.00, scan +5.29, scan_long +5.28, scan_z -12.32,
+  scan_long_z +12.54, scan_s +0.13, scan_long_s +0.26, load_durable -54.74, load_buffered -55.92, commit_durable
+  -15.46, commit_buffered -15.47, work -13.91, merge -159.79, land -10.08, seal -44.61, scan_at +0.00, shared_read
+  +4.00, shared_read_mixed -64.64, shared_update -4.00, shared_update_mixed -68.19, shared_rmw -8.00,
+  shared_rmw_resized -7.73, shared_rmw_appended -7.37.
+- Held to bounds: `Db::create` and its closures under 0.014 an op in the two loads (-0.009, +0.001, +0.013, +0.000:
+  the creation's move, cipher's `~load_durable,load_buffered` line); `Options::clone` 124 -> 170 a run in the
+  commits (the base read 180), +0.004 an op in land under 0.005; merge `Seg::bloom_and_tombs` +16.001 under 16.1
+  (the base's). `stream_hash` down ~128,000 in the loads and commits as on the base.
+- scan_z and scan_long_z read -12.32 and +12.54 here against the base's +9.30 and +56.89 at 4036f56d: the base's
+  own spread in those two probes (the form's scans), both green; not read further.
+- Running: the fuzz 24..224 under ZFUZZ_CIPHER=1 and ZFUZZ_ONEFILE=1, each with and without ROLLBACK/CACHE=all/
+  OPTVARY/SYNCVARY, one after another (/home/user/logs/fuzz-85-87fa.log).
