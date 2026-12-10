@@ -1934,10 +1934,13 @@ entirely on the worse side of every one of those rows' CIs. A row with a
 regression fails. A row better than every prior CI is flagged, not failed:
 it is either a win or a broken measurement, and a person should know which.
 
-A cell is judged against a whole window and nothing less. A class with
-fewer than ten prior rows is not judged: the report's last line says "not
-judged", with the rows the class has, and `bench gate` exits 3, a code of
-its own, since a row held to nothing has not passed. A row with nothing
+A cell is judged against a whole window and nothing less: one with fewer
+than ten prior rows of its class behind it has no band. A row none of
+whose engine cells has a band is not judged, whatever its floors and
+comparators have: the report's last line says "not judged", with the rows
+the class has, and `bench gate` exits 3, a code of its own, since a row
+held to nothing has not passed. A row in which a control withheld an
+engine cell's verdict answers 3 as well. A row with nothing
 changed is the lowest of k+1 with chance 1/(k+1), a quarter against three
 rows and an eleventh against ten, and replayed over the banked quick rows,
 each from its class's eleventh on against the k rows before it, 16 of 44
@@ -2038,12 +2041,13 @@ and its intervals would cover less than they say.
   loss the rounds could have seen there.
 
 Every cell is printed, worst median first, with its interval, its rounds
-and its half-width, and the last line counts the cells held within a tenth
-and gives the median and the widest half-width of the unresolved ones. A
-pass claims that the rounds saw no loss, and a tenth only of the cells
-that line counts. Where no cell is worse and not one engine cell's
-interval is narrower than a tenth, the read is not judged to a tenth and
-fails as a check that did not run. A build against itself, the red input's
+and its half-width. The count line after them counts the cells held within
+a tenth and gives the median and the widest half-width of the unresolved
+ones, and the verdict's line follows it. A pass claims that the rounds saw
+no loss, and a tenth only of the cells the count line holds. Where no cell
+is worse and not one engine cell was held within a tenth, or better by
+more, the pairing judged nothing: it is not judged to a tenth and fails
+as a check that did not run, however narrow its unresolved cells. A build against itself, the red input's
 control, is held to no cell reading worse and claims a tenth of none.
 
 A sitting that did not run fails, as a verdict the check has not earned.

@@ -49,6 +49,16 @@ self="$(cd "$(dirname "$0")" && pwd -P)/$(basename "$0")"
 cd "$(dirname "$0")/.." || exit 2
 here=$(pwd -P)
 
+# red_exit ST: what the red input answers for a pairing or a read that
+# ended ST where another answer was wanted: 1 where it gave a verdict (0
+# or 1), the wrong one, and 2 for anything else, which did not run.
+red_exit() {
+  case "$1" in
+    0 | 1) echo 1 ;;
+    *) echo 2 ;;
+  esac
+}
+
 # clear_of TOP DIR: whether DIR lies outside the tree at TOP. Cargo reads
 # the `.cargo/config.toml` of every directory above the one it builds in
 # and merges them, so a base built anywhere under the head's tree is built
@@ -116,6 +126,8 @@ if [ "${1:-}" = "--self-test" ]; then
   got=$(TMPDIR="$here" base_tree 2>&1)
   [ $? -eq 2 ] && echo "$got" | grep -q "would lie under the head's tree" \
     || { echo "pair-gate self-test: a TMPDIR inside the head's tree was taken ($got)" >&2; fails=1; }
+  [ "$(red_exit 0)$(red_exit 1)$(red_exit 2)$(red_exit 137)$(red_exit 127)" = 11222 ] \
+    || { echo "pair-gate self-test: a red input that did not run is not told from one read wrong" >&2; fails=1; }
   # A base that is the head's own commit is refused before a build.
   # (The head's binary is named, and is nowhere: a gate that did not
   # refuse the base stops there and builds nothing.)
@@ -147,14 +159,20 @@ if [ "${1:-}" = "--red" ]; then
   st=$?
   if [ "$st" -ne 1 ]; then
     echo "pair-gate red: a head a tenth slower by hand exited $st, not 1 (worse)" >&2
-    # A pairing that did not run (2) is told from one that read the liar
-    # wrong (1): both fail.
-    [ "$st" -eq 2 ] && exit 2
-    exit 1
+    # A pairing that did not run is told from one that read the liar
+    # wrong: both fail (`red_exit`).
+    exit "$(red_exit "$st")"
   fi
   d="${PAIR_OUT:-pair-gate}/red-liar"
-  passed=$(python3 scripts/alternate.py read "$d/100000-base-first" "$d/100000-head-first" \
-    | awk '$1 ~ /^supdb/ && $NF == "within" {n++} END {print n + 0}')
+  # The table read again for its cells, its own exit kept: a read that
+  # did not end worse this time printed no table to count in.
+  python3 scripts/alternate.py read "$d/100000-base-first" "$d/100000-head-first" > "$d/read.txt"
+  rst=$?
+  if [ "$rst" -ne 1 ]; then
+    echo "pair-gate red: the liar's table read again exited $rst, not 1" >&2
+    exit "$(red_exit "$rst")"
+  fi
+  passed=$(awk '$1 ~ /^supdb/ && $NF == "within" {n++} END {print n + 0}' "$d/read.txt")
   if [ "$passed" -ne 0 ]; then
     echo "pair-gate red: $passed of the liar's engine cells read within a tenth" >&2
     exit 1
@@ -164,8 +182,7 @@ if [ "${1:-}" = "--red" ]; then
   st=$?
   if [ "$st" -ne 0 ]; then
     echo "pair-gate red: the head against itself exited $st, not 0" >&2
-    [ "$st" -eq 2 ] && exit 2
-    exit 1
+    exit "$(red_exit "$st")"
   fi
   echo "pair-gate red: a tenth slower by hand is worse, the head against itself within"
   exit 0

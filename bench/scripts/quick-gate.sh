@@ -51,6 +51,17 @@ removed=${QUICK_REMOVED:-scripts/quick-removed.txt}
 common="--scale quick --reps 1"
 [ -n "${KEYS:-}" ] && common="$common --keys $KEYS"
 
+# red_exit ST: what a red input answers for a read that ended ST where
+# another answer was wanted: 1 where the read gave a verdict (0 or 1), the
+# wrong one, and 2 for anything else -- its own 2, a kill's 137, a
+# command not found -- which is a read that did not run, and is no "worse".
+red_exit() {
+  case "$1" in
+    0 | 1) echo 1 ;;
+    *) echo 2 ;;
+  esac
+}
+
 # plan BIN [OPTIONS]: the pairs `ARM RUNG` a run with OPTIONS would measure.
 plan() {
   b=$1
@@ -412,6 +423,10 @@ STUB
   QUICK_BASE=$(git rev-parse HEAD) QUICK_OUT="$t/out-basehead" sh "$self" build > "$t/basehead.txt" 2>&1
   [ $? -eq 2 ] && grep -q "is the head: nothing to pair" "$t/basehead.txt" && [ ! -e "$t/out-basehead/bin" ] \
     || { echo "quick-gate self-test: a base that is the head was built" >&2; sed 's/^/  /' "$t/basehead.txt" >&2; fails=1; }
+  # A red input's read that ended in no verdict of its own -- a kill, a
+  # command not found -- did not run: 2, never the 1 of a liar read wrong.
+  [ "$(red_exit 0)$(red_exit 1)$(red_exit 2)$(red_exit 137)$(red_exit 127)" = 11222 ] \
+    || { echo "quick-gate self-test: a red input's read that did not run is not told from one read wrong" >&2; fails=1; }
   # A head built before `--print-plan` is no plan, and no verdict.
   check same-again 1000 "$t/slices" 0
   : > "$t/out-same-again/bin/head.stale"
@@ -563,18 +578,16 @@ print(sum(1 for x in row["measurements"] if A.engine(x["arm"]) and A.higher_is_b
       fi
       echo "quick-gate red: a head a tenth slower by hand exited $liar_st with $worse of $m engine cells worse and $within within a tenth or better, where it must exit 1 with some worse and none within" >&2
       sed 's/^/  /' "$red/liar.txt" >&2
-      # A read that did not run (2) is told from one that read the liar
-      # wrong (1): both fail.
-      [ "$liar_st" -eq 2 ] && exit 2
-      exit 1
+      # A read that did not run is told from one that read the liar
+      # wrong: both fail (`red_exit`).
+      exit "$(red_exit "$liar_st")"
     fi
     # shellcheck disable=SC2154
     if [ "$self_st" -ne 0 ]; then
       [ "$self_st" -eq 1 ] && echo "quick-gate red: the head's half: a cell of the head against itself read worse, which a sound gate does in at most $half of runs" >&2
       echo "quick-gate red: the head against itself exited $self_st, not 0" >&2
       sed 's/^/  /' "$red/self.txt" >&2
-      [ "$self_st" -eq 2 ] && exit 2
-      exit 1
+      exit "$(red_exit "$self_st")"
     fi
     echo "quick-gate red: $n rounds a sitting; a tenth slower by hand reads $worse of $m worse, $open the rounds cannot tell from none; the head against itself passes; a sound gate fails each half of this input in at most $half of runs"
     ;;

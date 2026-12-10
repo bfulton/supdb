@@ -54,9 +54,10 @@ level. A cell is
     unresolved       anything else, printed with its half-width, the
                      smallest change the rounds could have seen there.
 
-The last line counts the cells held within a tenth and gives the median
-and the widest half-width of the unresolved ones. A pass (0) claims that
-the rounds saw no loss, and a tenth only of the cells that line counts.
+The count line, after the cells, counts the cells held within a tenth and
+gives the median and the widest half-width of the unresolved ones; the
+line after it is the verdict's. A pass (0) claims that the rounds saw no
+loss, and a tenth only of the cells the count line holds.
 
 Every cell is printed, worst median first. A cell only the head's rows
 hold is printed as new and judged by nothing; one the base's rows hold
@@ -74,9 +75,9 @@ with a ratio in fewer rounds than recorded (but the rounds a row says it
 refused the cold reads in), a cold cell refused in every round, a
 declared removal still measured or with no reason, no engine cell, a
 family whose rounds give no interval at its level (the fewest that do
-named), or, with no cell worse, not one engine cell whose interval is
-narrower than a tenth ("not judged to a tenth"; but under --itself, a
-control, whose pass claims a tenth of no cell). Anything else that stops the script is 2 as well (`entry`),
+named), or, with no cell worse, not one engine cell held within a tenth
+or better ("not judged to a tenth"; but under --itself, a control, whose
+pass claims a tenth of no cell). Anything else that stops the script is 2 as well (`entry`),
 never the 1 of a traceback. `widths` prints the half-widths the
 signed-rank and the order statistics' intervals give the engine cells,
 by kind of quantity: the count the estimator was chosen by. `least`
@@ -695,14 +696,11 @@ def read(dirs, removed_path=None, itself=False):
           f"{len(held) - len(family)} control cells beside them at the same level")
     print(f"{'arm':<22} {'quantity':<40} {'size':>8} {'median':>8} {'interval':>17} {'half':>7} {'n':>4}  verdict")
     tally = {}
-    narrow = 0
     # The half-widths of the engine cells the rounds left unresolved: what
     # a pass did not look at closely enough to see.
     loose = []
     for med, k, verd, iv, n in rows_out:
         tally[verd] = tally.get(verd, 0) + 1
-        if engine(k[0]) and iv and half_width(iv) < 1 / TENTH - 1:
-            narrow += 1
         if verd == "unresolved":
             loose.append(half_width(iv))
         ivs = f"[{iv[0]:.3f}, {iv[1]:.3f}]" if iv else "[none]"
@@ -740,12 +738,14 @@ def read(dirs, removed_path=None, itself=False):
         print("no cell worse, one build against itself: a control, which claims a tenth of no cell")
         return 0
     # What a pass claims is that the rounds saw no loss, and of the cells
-    # it counted, that they held within a tenth. Where not one engine
-    # cell's interval is narrower than a tenth the rounds could have told
-    # a tenth from nothing nowhere, and a pass would claim it of no cell.
-    if not narrow:
-        print(f"alternate: not judged to a tenth: not one of the {len(family)} engine cells has an interval "
-              f"narrower than a tenth", file=sys.stderr)
+    # it counted, that they held within a tenth. Where it held not one
+    # engine cell within a tenth, or better by more, the pairing judged
+    # nothing: every cell is one the rounds could not tell from a loss of
+    # a tenth, however narrow its interval, and a pass would claim a tenth
+    # of no cell.
+    if not tally.get("within", 0) + tally.get("better", 0):
+        print(f"alternate: not judged to a tenth: not one of the {len(family)} engine cells was held within a "
+              f"tenth", file=sys.stderr)
         return EXIT_ERROR
     print("no loss the rounds can see")
     return 0
@@ -926,6 +926,28 @@ def self_test():
     assert quiet(read, sittings(1.0, 0.2)) == EXIT_ERROR
     said = said_by(read, sittings(1.0, 0.2))
     assert "not judged to a tenth: not one of the 2 engine cells" in said and "no loss the rounds can see" not in said, said
+    # Narrow is not held: two cells centred a twentieth under one, their
+    # intervals under a tenth wide and reaching below 0.9, are unresolved
+    # both, and a pairing that held no cell within a tenth judged nothing.
+    lean = []
+    for first in ("base", "head"):
+        d = tempfile.mkdtemp()
+        open(os.path.join(d, "sitting.txt"), "w").write(f"first {first}\nrounds 12\nprocess ab --size 10000\n")
+        one = lambda a: (
+            "quantity      supdb   lmdb   B/A B above A sign p\n"
+            f"read reads_per_s    {a:.4f}   500.0000   1.0x 0/1 1.000\n\n"
+            "1 quantities: 0 marked *\n"
+        )
+        for r in range(1, 13):
+            j = 0.95 * math.exp(0.22 * (((r * 7) % 5) - 2) / 2)
+            open(os.path.join(d, f"{r}-base.out"), "w").write(one(1000))
+            open(os.path.join(d, f"{r}-head.out"), "w").write(one(1000 * j))
+        lean.append(d)
+    held, _ = held_cells(lean)
+    v, iv = verdict([r for _, r in held[("supdb", "read reads_per_s", 10000)]], 1 - ALPHA / 1)
+    assert v == "unresolved" and half_width(iv) < 1 / TENTH - 1 and iv[0] < TENTH < 1 < iv[1], (v, iv)
+    assert quiet(read, lean) == EXIT_ERROR
+    assert "0 held within a tenth" in said_by(read, lean) and "not judged to a tenth" in said_by(read, lean)
     assert "2 engine cells: 0 worse; 0 held within a tenth, 0 better by more than a tenth; 2 unresolved, " \
         "a loss under their half-widths not seen: median " in said, said
     said = said_by(read, sittings(1.0, 0.01))

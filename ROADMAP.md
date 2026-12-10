@@ -533,6 +533,17 @@ a tenth behind its comparator or behind a shape the engine already reaches.
   the class does not order them. Done when every slice's limit is drawn
   from its slowest round on the hosts the label has served, with a
   fifth to spare, or the slices are cut so that the slowest fits.
+- [ ] **Four places the pairing's checks stop short.** An `ab` table's
+  column is a median over its reps, so above `--reps 1` a phase that did
+  no operation in a minority of reps is not seen by the pairing's refusal
+  (`alternate.py`, `nothing_measured`; a pairing's process runs one rep by
+  default, and the pair gate could refuse more). `pair-gate.sh
+  --self-test` holds `clear_of` and `base_tree` to firing and not that
+  `build_base` builds through them. `scripts/check.sh pair` refuses a base
+  that is the head only after its red input has run. And `read_placed`,
+  `read_layers` and `read_lone` take the table's word whether or not a
+  table will ask for it, as `read_sources` did (a cost alone). Done when
+  each is held by a test that fails without it.
 - [ ] **The bounded hosted row's gate step answers with its pipe.**
   `ooc-hosted.yml` runs `bench gate ... | tee runs-ci/gate.txt` under
   `set -eu`, so the step's exit is `tee`'s: a row worse than its window, a

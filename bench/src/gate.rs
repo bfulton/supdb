@@ -386,15 +386,27 @@ impl Report {
             .collect()
     }
 
-    /// Whether the row was judged at all: some cell of a quantity the gate
-    /// judges had a full window behind it. A row with none is held to
-    /// nothing, and that is no pass: its last line says "not judged" and
-    /// `bench gate` answers it with a code of its own.
+    /// Whether the engine was judged at all: some cell of an engine arm,
+    /// of a quantity the gate judges, had a full window behind it. A row
+    /// with none is held to nothing, whatever windows its floors and its
+    /// comparators had, and that is no pass: its last line says "not
+    /// judged" and `bench gate` answers it with a code of its own.
     pub fn not_judged(&self) -> bool {
-        !self
-            .findings
+        !self.findings.iter().any(|f| {
+            !is_floor(&f.workload)
+                && !is_comparator(&f.arm)
+                && !matches!(f.verdict, Verdict::Shown | Verdict::InsufficientHistory(_))
+        })
+    }
+
+    /// Whether a control withheld an engine cell's verdict: a floor, the
+    /// comparator of its workload and quantity, or the comparators' share.
+    /// The cell was worse than its window and the row could not say whose
+    /// it was, which is no pass either, and the same code.
+    pub fn withheld(&self) -> bool {
+        self.findings
             .iter()
-            .any(|f| !matches!(f.verdict, Verdict::Shown | Verdict::InsufficientHistory(_)))
+            .any(|f| f.verdict == Verdict::NoVerdict)
     }
 
     fn count(&self, pred: impl Fn(&Verdict) -> bool) -> usize {
@@ -538,7 +550,7 @@ impl Report {
             // No cell had a window: the row was held to nothing, and the
             // line a person reads last says that and not "ok".
             out.push_str(&format!(
-                "not judged: {} prior row{} of this class, the window is {WINDOW} ({total} quantities, none held to a band)\n",
+                "not judged: {} prior row{} of this class, the window is {WINDOW} ({total} quantities, no engine cell held to a band)\n",
                 self.prior_rows,
                 if self.prior_rows == 1 { "" } else { "s" },
             ));
@@ -1645,7 +1657,7 @@ mod tests {
         let text = rep.render();
         assert!(
             text.ends_with(
-                "not judged: 2 prior rows of this class, the window is 10 (2 quantities, none held to a band)\n"
+                "not judged: 2 prior rows of this class, the window is 10 (2 quantities, no engine cell held to a band)\n"
             ),
             "{text}"
         );
@@ -1751,6 +1763,8 @@ mod tests {
             "{text}"
         );
         assert!(!rep.regressed() && !rep.failed(), "{text}");
+        // A verdict withheld is no pass: the gate's answer is its own.
+        assert!(rep.withheld() && !rep.not_judged(), "{text}");
         assert!(
             text.contains(
                 "no verdict: 1 of 4 comparator cells below their windows, 1 of 4 engine cells"
@@ -1784,8 +1798,17 @@ mod tests {
             "{}",
             rep.render()
         );
-        // And a row with no cell worse on either side withholds nothing.
+        // And a row with no cell worse on either side withholds nothing,
+        // nor does one with no comparator cell at all, whatever the
+        // engine's share.
         assert!(!Share::default().withholds());
+        assert!(!Share {
+            engine_worse: 1,
+            engine: 4,
+            comparators_worse: 0,
+            comparators: 0
+        }
+        .withholds());
         let level = build("20260201T000000Z", [100.0; 4], [80.0; 4]);
         let rep = gate(&level, &dir).unwrap();
         let text = rep.render();
@@ -1794,6 +1817,32 @@ mod tests {
             "{text}"
         );
         assert!(text.contains("ok: nothing worse than the window"), "{text}");
+        assert!(!rep.withheld(), "{text}");
+        // A row whose engine cells have no window is not judged, though
+        // its comparators have one and read within theirs: the windows
+        // here hold the comparators' cells alone.
+        let only = std::env::temp_dir().join(format!(
+            "supdb-bench-gate-share-only-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&only);
+        for i in 0..WINDOW {
+            let mut r = build(
+                &format!("202601{:02}T000000Z", i + 1),
+                [100.0; 4],
+                [80.0; 4],
+            );
+            r.measurements.retain(|m| m.arm == "lmdb");
+            r.write(&only).unwrap();
+        }
+        let rep = gate(&level, &only).unwrap();
+        let text = rep.render();
+        assert!(rep.not_judged() && !rep.failed(), "{text}");
+        assert!(
+            text.contains("not judged: 10 prior rows of this class") && !text.contains("ok:"),
+            "{text}"
+        );
+        let _ = std::fs::remove_dir_all(&only);
         // A comparator below its window with no engine cell worse is
         // nothing to withhold, and the report does not say it withheld.
         let comparator = build("20260201T000000Z", [100.0; 4], [80.0, 50.0, 80.0, 80.0]);

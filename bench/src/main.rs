@@ -104,8 +104,9 @@ ab     two arms in one process, alternating and paired rep by rep, for choosing
        verdict looks like when nothing differs.
 gate   compares ROW to the last ten rows of its class and scale under runs/ (--runs, default runs);
        exits 1 if any quantity is worse than every one of them, or if the row carries a pass
-       killed under its bound; 3, not judged, where its class has fewer than ten rows, which
-       is no pass; 2 where the row could not be read
+       killed under its bound; 3, not judged, where no engine cell had ten prior rows of its
+       class or a control withheld an engine cell's verdict, which is no pass; 2 where the
+       row could not be read
 figures draws every figure for the latest row of each class at --scale (default full) into
        --out (default figures), from --runs (default runs)
 machine prints the machine fields as a row records them, and its derived class";
@@ -342,7 +343,7 @@ fn cmd_gate(a: Args) -> i32 {
             // own, which is not the 0 of a pass.
             if rep.failed() {
                 1
-            } else if rep.not_judged() {
+            } else if rep.not_judged() || rep.withheld() {
                 3
             } else {
                 0
