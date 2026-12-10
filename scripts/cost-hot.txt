@@ -570,6 +570,16 @@ scan_at_probe::scans
 # two together do, by eight. The bound is 73 over the run: 72 as a
 # decimal an operation is not held exactly.
 ~land: supdb::db::Db::settle 0.00073
+# In `land` again, which makes eight seals: a seal's own instructions, 128
+# over the run against 80ca119, sixteen a seal (1,488 at the base; 1,552
+# with the first look, 1,616 with both). Eight are its look for the
+# segment work's answer before it takes its batch, as a commit looks
+# (`Shared::take_maint_err`), and eight its read of the stop's flag, as a
+# sync and a flush read it (`Shared::seal_wedged`): without the first a
+# seal behind a stop nobody had heard logged its batch and marked it
+# before it answered the failure, and without the second one that fell
+# between the flag and the answer answered `Ok`.
+~land: supdb::db::Db::seal_live 0.0013
 # In `land` again: `patch_block`, one instruction a call over 283d193e's
 # (+12,465 over the run, in 12,5xx calls; +12,468 against 80ca119), with
 # its source, and the source of every function it calls or inlines, the
