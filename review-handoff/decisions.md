@@ -2036,3 +2036,21 @@ Cipher memory file left after Db::crash: if the published state holds it, retire
   fix.
 - Kept 5:26 AM: its second gate had build, test, stride green, onefile running. It had not seen my rulings on K2's
   Dirty handle and K5's timing: repeated.
+
+## 6:22 AM ET Dec 10 — the reopen refusal is timing's and stood on kept's branch before today: 4 red of 8 at 3db3474d
+- The test alone under the switch (`SUPDB_TEST_ONEFILE=1 cargo test --profile checked --test everysync
+  every_sync_failed_in_turn_is_kept_and_the_store_reopens_to_what_returned -- --exact`), my machine:
+  1d71167c: 2 red of 6 (held sync 66 Drop; held sync 11 Tear(294078)), and the gate's (every sync 13 Tear(350744));
+  3db3474d: 4 red of 8 (held sync 8 Drop twice; every sync 67 Drop; always sync 65 Tear(446490)).
+  Every one: a failed `writeback store.one by supdb-seal`, the calls after answering the kept failure, the reopen
+  refusing over a slot (manifest or manifest.alt) that names a segment "missing from the directory". Three arms,
+  both laying rules. Logs /home/user/logs/rep-everysync-{1d71,3db3}.log. tests/everysync.rs is the piece's own
+  file (the base has none), so the base's engine was not run under it.
+- So not today's fixes and not #85's merge; the earlier gates (8f4e97ad's, and kept's own today) passed by timing.
+- Kept 6:05 AM: its whole gate on 1d71167c green through bench (its clone shallow reds lists' case G; unshallowed,
+  lists green alone, 41 commits signed), and it had started cost without a word of the red. Sent with priority
+  now: STOP cost; this blocks the merge and comes first; root cause by its phase on its own machine (widen until
+  red every run; who wrote and synced the slot against the failed writeback; why store.one lacks the segment;
+  whether the layer's laying is a device's); the cause to me before an engine fix or a change to what the layer
+  lays.
+- My gate on 1d71167c ended exit 101 at onefile (133 ok results, the one red); lint, wasm, bench, lists not run.
