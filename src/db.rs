@@ -4724,10 +4724,10 @@ impl Options {
     }
 
     /// The store's room, where it keeps one (`Options::seal_room`).
-    fn room(&self, ciphered: bool) -> Option<std::sync::Arc<Room>> {
+    fn room(&self, piece_bytes: u64) -> Option<std::sync::Arc<Room>> {
         self.seal_room.then(|| {
             std::sync::Arc::new(Room {
-                piece_bytes: piece_standing_bytes(ciphered, self.one_file),
+                piece_bytes,
                 ..Room::default()
             })
         })
@@ -16173,7 +16173,7 @@ struct Room {
     fell: std::sync::atomic::AtomicBool,
     /// The level-0 pieces that may stand unmerged before the writer waits
     /// on the merges (`Db::pieces_over`): one table's share of the room,
-    /// the top last read at `PIECE_STANDING_BYTES` a piece, `usize::MAX`
+    /// the top last read at `vault::PIECE_STANDING_BYTES` a piece, `usize::MAX`
     /// with no top.
     piece_allow: AtomicUsize,
     /// The readings with the fewest pieces standing and the most, each
@@ -16207,48 +16207,13 @@ struct Room {
     /// read, and the later reading is the later top.
     order: std::sync::Mutex<()>,
     /// What a piece standing costs in this store's mode
-    /// (`piece_standing_bytes`).
+    /// (`vault::piece_standing_bytes`).
     piece_bytes: u64,
     /// A reading asked for since the holder of `order` last began one.
     asked: std::sync::atomic::AtomicBool,
     /// A test's: the readings `ordered` has run.
     #[cfg(test)]
     ordered_reads: AtomicUsize,
-}
-
-/// What a level-0 piece costs the process while it stands unmerged
-/// (`Room::pieces`), in
-/// bytes the kernel cannot take back and no top can make room for: two
-/// files' inodes and dentries and their mappings in the kernel, and the
-/// segment's own structures on the heap. Counted over the full rewrite of
-/// thirty million keys under 332 MiB (729dc91, ext4): 21,568 pieces
-/// standing beside 81 MB more of the group's kernel memory and 53 MB more
-/// of heap in use than the settled store held, 3.75 KB and 2.5 KB a piece.
-/// A property of the platform's structures and the engine's, not of a
-/// workload: the store's own reading of it cannot resolve six kilobytes a
-/// piece under a step of tens of megabytes, so the reading is printed
-/// beside this in the census (`room_piece_bytes_n`) and used for nothing.
-///
-/// And of the store's mode, which decides what a piece is to the kernel
-/// (`piece_standing_bytes`): counted the same way a piece, 3,360 of them
-/// standing over 56 partitions, the group's kernel memory and the heap in
-/// use before and after (`tests/cipher.rs`,
-/// `a_pieces_standing_cost_by_mode`, which prints each beside its
-/// figure here): 6.1 KB in a directory in the clear, 4.0 KB where the
-/// store is one file and a piece an extent of it, 12.3 KB under a cipher,
-/// whose pieces are envelopes with their plaintext's units beside them,
-/// and 9.1 KB under a cipher in one file.
-const PIECE_STANDING_BYTES: u64 = 6 << 10;
-
-/// `PIECE_STANDING_BYTES` by the store's mode: under a cipher or not, in
-/// one file or a directory.
-fn piece_standing_bytes(ciphered: bool, one_file: bool) -> u64 {
-    match (ciphered, one_file) {
-        (false, false) => PIECE_STANDING_BYTES,
-        (false, true) => 4 << 10,
-        (true, false) => 12 << 10,
-        (true, true) => 9 << 10,
-    }
 }
 
 /// The level-0 pieces among `segs`, the partitions first.
@@ -16279,7 +16244,9 @@ impl Default for Room {
             hi_pieces: AtomicUsize::new(0),
             hi_held: AtomicU64::new(0),
             plan_owed: std::sync::atomic::AtomicBool::new(false),
-            piece_bytes: PIECE_STANDING_BYTES,
+            // Set where the store is made, which knows its mode
+            // (`Options::room`).
+            piece_bytes: 0,
             under_floor: AtomicU64::new(0),
             piece_waits: AtomicU64::new(0),
             piece_wait_ns: AtomicU64::new(0),
@@ -16325,7 +16292,7 @@ impl Room {
     /// raise the others, the top falls, the allowance falls, and the
     /// writer waits sooner.
     fn pieces(&self, pieces: usize, held: u64, top: usize) {
-        let allow = usize::try_from(top as u64 / self.piece_bytes).unwrap_or(usize::MAX);
+        let allow = usize::try_from(top as u64 / self.piece_bytes.max(1)).unwrap_or(usize::MAX);
         self.piece_allow.store(allow, AtomicOrdering::Relaxed);
         if pieces < self.lo_pieces.load(AtomicOrdering::Relaxed) {
             self.lo_pieces.store(pieces, AtomicOrdering::Relaxed);
@@ -39068,13 +39035,12 @@ impl Reader {
     /// The caller holds nothing of the state across it but what it keeps
     /// alive itself, and reads the state again after.
     fn unpinned<R>(&self, wait: impl FnOnce() -> R) -> R {
-        let Some(slot) = self.pin_slot else {
-            return self.unlent(wait);
-        };
-        if self.depth.get() == 0 {
-            return self.unlent(wait);
-        }
+        // The engine's own slot, inside an operation: what is given up.
+        let slot = self.pin_slot.filter(|_| self.depth.get() > 0);
         self.unlent(|| {
+            let Some(slot) = slot else {
+                return wait();
+            };
             self.shared.readers.unpin(slot);
             // What waited for this pin alone, freed now: nothing sweeps
             // for a writer that is parked.
@@ -46997,15 +46963,6 @@ impl Reader {
             self.shared.retired.len(),
         )
     }
-
-    /// A test's: `Db::hold_merge_landing(false)` from a handle.
-    #[doc(hidden)]
-    pub fn hold_merge_landing_off_from_handle(&self) {
-        self.shared
-            .merge_hold
-            .fetch_and(!MERGE_HOLD_LANDING, AtomicOrdering::AcqRel);
-    }
-
     /// A test's: `Db::hold_readable_landing` from a handle.
     #[doc(hidden)]
     pub fn hold_readable_landing_from_handle(&self, on: bool) {
@@ -48214,7 +48171,7 @@ impl Db {
             let block_pool: TablePool = (
                 opts.block_pool(),
                 Some(Default::default()),
-                opts.room(held.is_some()),
+                opts.room(vault::piece_standing_bytes(held.as_ref(), opts.one_file)),
             );
             let mean_key_bytes = 0;
             let store_bytes = 0;
@@ -49616,7 +49573,7 @@ impl Db {
         let block_pool: TablePool = (
             opts.block_pool(),
             Some(Default::default()),
-            opts.room(held.is_some()),
+            opts.room(vault::piece_standing_bytes(held.as_ref(), opts.one_file)),
         );
         // The one writer's table whatever the store shares: the replay
         // writes through the one writer's path (`MemTable::write`), which a
@@ -58124,22 +58081,6 @@ impl Db {
     pub fn hold_merge_landing(&self, on: bool) {
         Db::set_hold(&self.shared.merge_hold, MERGE_HOLD_LANDING, on);
     }
-
-    /// A test's: `hold_merge_landing(false)` from a thread of its own
-    /// `after` from now, for a test whose writer waits on the merge the
-    /// hold keeps in flight.
-    #[doc(hidden)]
-    pub fn release_merge_landing_after(
-        &self,
-        after: std::time::Duration,
-    ) -> std::thread::JoinHandle<()> {
-        let shared = self.shared.clone();
-        std::thread::spawn(move || {
-            std::thread::sleep(after);
-            Db::set_hold(&shared.merge_hold, MERGE_HOLD_LANDING, false);
-        })
-    }
-
     /// A test's: while `on`, a merge's thread waits before it reads any of
     /// its inputs, which its plan has named already, so the merge stays in
     /// flight and unlanded for as long as the test says. The hold before
@@ -58168,22 +58109,6 @@ impl Db {
     pub fn hold_merge_plan(&self, on: bool) {
         Db::set_hold(&self.shared.plan_hold, PLAN_HOLD, on);
     }
-
-    /// A test's: `hold_merge_plan(false)` from a thread of its own `after`
-    /// from now, for a test whose writer waits on the plan the hold keeps
-    /// unmade.
-    #[doc(hidden)]
-    pub fn release_merge_plan_after(
-        &self,
-        after: std::time::Duration,
-    ) -> std::thread::JoinHandle<()> {
-        let shared = self.shared.clone();
-        std::thread::spawn(move || {
-            std::thread::sleep(after);
-            Db::set_hold(&shared.plan_hold, PLAN_HOLD, false);
-        })
-    }
-
     /// A test's: whether the segment work waits at `hold_merge_plan`.
     #[doc(hidden)]
     pub fn merge_plan_waits(&self) -> bool {

@@ -784,7 +784,7 @@ fn a_writer_parked_for_the_merges_holds_none_of_the_cache() {
                 .unwrap();
         }
         let parked = parked_at && !back.load(std::sync::atomic::Ordering::SeqCst);
-        h.hold_merge_landing_off_from_handle();
+        h.hold_merges_from_handle(false, false);
         (seen, parked)
     });
     // The cache's counts from here: what it gives back and the most it

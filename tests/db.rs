@@ -19543,6 +19543,17 @@ fn a_failed_seals_copy_is_given_back_when_the_store_closes() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// The holds on a merge's landing and on the plan let go from a thread of
+/// the test's own, `after` from now, through a handle: for a test whose
+/// writer waits on what a hold keeps from happening.
+fn merge_holds_off_after(db: &Db, after: std::time::Duration) -> std::thread::JoinHandle<()> {
+    let h = db.reader().unwrap();
+    std::thread::spawn(move || {
+        std::thread::sleep(after);
+        h.hold_merges_from_handle(false, false);
+    })
+}
+
 /// The pieces a store's seals make stand as bytes no top makes room for,
 /// and a writer that outruns its merges would take the room in them: once
 /// the pieces standing cost more than one table's share, the live table's
@@ -19609,8 +19620,10 @@ fn the_writer_waits_on_the_merges_once_the_pieces_cost_more_than_a_tables_share(
                 if merges && released.is_none() && db.merges_in_flight() > 0 {
                     // The merge let go a fifth of a second on: a seal that
                     // waits on it meanwhile is woken by its landing.
-                    released =
-                        Some(db.release_merge_landing_after(std::time::Duration::from_millis(200)));
+                    released = Some(merge_holds_off_after(
+                        &db,
+                        std::time::Duration::from_millis(200),
+                    ));
                 }
                 if census(&db, "room_piece_waits_n") >= cycle || (!merges && pieces > 24) {
                     break;
@@ -19735,7 +19748,7 @@ fn the_writer_waits_through_the_plan_a_landing_is_owed() {
             );
         }
         let waits = census(db, "room_piece_waits_n");
-        let release = db.release_merge_plan_after(hold);
+        let release = merge_holds_off_after(db, hold);
         let t = std::time::Instant::now();
         piece(db).unwrap();
         let waited = t.elapsed();
@@ -19971,7 +19984,7 @@ fn a_writers_wait_on_the_merges_is_answered_by_the_segment_works_error() {
         woken >= 1,
         "the error's post woke the writer: {parks} parks, {woken} wakes"
     );
-    h.hold_merge_landing_off_from_handle();
+    h.hold_merges_from_handle(false, false);
     drop(h);
     drop(db);
     let _ = std::fs::remove_dir_all(&d);
