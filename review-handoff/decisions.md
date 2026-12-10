@@ -1953,3 +1953,12 @@ Cipher memory file left after Db::crash: if the published state holds it, retire
   dropped `maint_gone` initialiser out). SEAL_STEPS: four rows at first_commit Either, the five after It; the gate's
   rollback range 0..24 green in the clear and under ZFUZZ_CIPHER=1 (32/36/36/42 steps failed by kind, 0 unreached).
   The durable test's hold kept; its assertions already read the kept contract. Next: K1, red first.
+
+## 3:06 AM ET Dec 10 — kept: K1 CONFIRMED and fixed (0cdf559d)
+- Red first: a new everysync arm `finish` (ZPages::Auto, budget 1) builds 8 form files at its merges' output
+  finish; with `fdatasync zpg by supdb-zbuild` failed, "the last flush answered Ok after the failure was to be
+  kept", no call erring. Green: the closure keeps a marked sync failure with `shared.wedge(KEPT_SYNC, ..)` before
+  the count; arms `finish` and `finish-one` (one file: the data file's fdatasync) green over 359 and 448 runs.
+  Read by me: the keep is inside the match, the drop order (ROADMAP's item) untouched. Accepted.
+- Its question: `Db::zpages_settle` (doc(hidden)) answers Ok outside ZPages::Always whatever is kept. RULED: left;
+  ROADMAP only if a caller outside tests and the suite reaches it, else named in the report. Next: K2.
