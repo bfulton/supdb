@@ -1918,3 +1918,22 @@ Cipher memory file left after Db::crash: if the published state holds it, retire
   the comparator's load bytes cell on that runner, and that a sitting whose comparators fall below their windows
   still judges supdb's cells against the banked window.
 - The merge of #85 waits on the three hosted test jobs of 283d193e only.
+
+## 2:45 AM ET Dec 10 — #85 (cipher) MERGED: the base is 283d193e
+- Hosted on 283d193e, all in: test (ubuntu-24.04), test (ubuntu-24.04-arm), test (macos-latest), lists, cross-arm,
+  enc, fscrypt, tsan, wasm, detect success; quick failure (read above).
+- CORRECTION to the quick reading (cipher, 2:09 AM): 9bb9bcb0's green quick ran on another runner class
+  (amd-epyc-7763) with 0 prior rows, so it was held to nothing; fc743948's quick (ROADMAP only over 9bb9bcb0, class
+  intel-xeon-6975p-c, 3 prior rows) was RED too, `7 of 3216`, seven other cells, 14 comparators below. So: one
+  engine, two judged runs, two reds that share no cell, comparators below their windows in both; a window of three
+  rows on that class. The ruling stands on that and on the count, not on a green sitting.
+- Merged by fast-forward, 2:45 AM: `git push origin 283d193e...:refs/heads/claude/happy-meitner-3vvc5d`
+  (4036f56d..283d193e); `gh api repos/bfulton/supdb/pulls/85`: merged true, closed; `git ls-remote`: the base at
+  283d193e, `claude/review-cipher-a54478a` gone. Cipher told to check and archive itself.
+- What stood behind it, mine: on 9bb9bcb0 the whole gate, cost against 80ca119 alone, the fuzz x4; on 283d193e
+  lists against the request's base and tests/source. Cipher's: the same round on 9bb9bcb0 plus enc.
+- FOR BENCH (#89)'s brief: a quick row is held to a window only once its class has rows enough to resolve a tenth;
+  a run whose comparators fell below their windows gives the engine's cells no verdict; rocksdb-tuned's load
+  bytes_on_disk_per_byte read a fixed ~13 MB on one runner.
+- FOR THE FINAL STEP: raises.txt restated against main (vault/pager method one row 26 -> 28, the pager row out).
+- NEXT: "supdb: review: kept seal failures" from claude/review-kept-1cc5a1a4 (3db3474d), brief with K1-K8.
