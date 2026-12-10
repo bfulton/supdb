@@ -6897,6 +6897,21 @@ fn ss_run_close_fails(tag: &str, by_flush: bool, strict: bool) {
         // Should an early flush not answer within the bound, the fsync is
         // let go all the same and the case fails at the drain's count
         // rather than hanging.
+        //
+        // Strict, the publish is left to the flush's own ask of the
+        // segment work, the poll held from the readable landing
+        // (`Db::hold_readable_landing`): the writer asks once its sync of
+        // the run's records has returned (`Db::close_run`'s presync,
+        // through its watch on the run's file), so the seal's fsync fails
+        // after that sync and never beside it. A watch hears of a failed
+        // sync of its file whoever made it: let go at a publish the poll
+        // made, the fsync could fail before the presync returned, and the
+        // flush answered the presync's hearing of the failure, in the
+        // watch's words, whether or not its drain waited for the durable
+        // landing.
+        if strict {
+            db.hold_readable_landing(true);
+        }
         let h = db.reader().unwrap();
         let flushed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let answered = flushed.clone();
@@ -6918,6 +6933,7 @@ fn ss_run_close_fails(tag: &str, by_flush: bool, strict: bool) {
                 std::thread::sleep(std::time::Duration::from_millis(1));
             }
             h.hold_seal_durable_from_handle(false);
+            h.hold_readable_landing_from_handle(false);
             bounded
         });
         let r = db.flush();
