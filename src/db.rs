@@ -77683,6 +77683,13 @@ mod put_index {
             let kw = KeyWord::of(&test_seed(), k);
             assert_eq!(m.hash(k), m.hash_with(k, kw), "both ends");
             assert_eq!(m.hash(k), mem_hash(k));
+            // A frozen table's hash for a read: by the read's word where
+            // it took one, under the table's seed or another's, and the
+            // table's own where the read took none (`Reader::table_word`).
+            let other = KeyWord::of(&flatindex::Seed::from_words([7, 11]), k);
+            for word in [Some(kw), Some(other), None] {
+                assert_eq!(super::Reader::frozen_hash(&m, k, word), m.hash(k));
+            }
             m.put(
                 unsafe { super::Writing::for_test() },
                 m.hash(k),
