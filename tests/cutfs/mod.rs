@@ -1428,6 +1428,21 @@ pub unsafe extern "C" fn linkat(
     }))
 }
 
+/// # Safety
+/// libc's `rmdir`.
+#[no_mangle]
+pub unsafe extern "C" fn rmdir(path: *const c_char) -> c_int {
+    let paths = if ACTIVE.load(Ordering::Acquire) == 0 {
+        vec![]
+    } else {
+        enter(|| vec![resolve(libc::AT_FDCWD, path)]).unwrap_or_default()
+    };
+    // SAFETY: as `fsync`.
+    ret_int(on_names("rmdir", &paths, || unsafe {
+        libc::syscall(libc::SYS_unlinkat, libc::AT_FDCWD, path, libc::AT_REMOVEDIR)
+    }))
+}
+
 /// An open that may create its file: a change of names where `O_CREAT`
 /// asks for one, so that a creation is ordered among the renames and the
 /// unlinks; a plain open otherwise. The mode is read as a fixed third

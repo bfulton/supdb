@@ -289,7 +289,7 @@ fn a_name_changed_past_the_layer_is_raised_at_the_next_directory_sync() {
     // stands in for another's.
     let gone = std::ffi::CString::new(d.join("d").as_os_str().as_encoded_bytes()).unwrap();
     type Call<'a> = (&'a str, Box<dyn Fn() + 'a>);
-    let calls: [Call<'_>; 6] = [
+    let calls: [Call<'_>; 7] = [
         (
             "create",
             Box::new(|| std::fs::write(d.join("a"), b"a").unwrap()),
@@ -309,6 +309,10 @@ fn a_name_changed_past_the_layer_is_raised_at_the_next_directory_sync() {
         (
             "mkdir",
             Box::new(|| std::fs::create_dir(d.join("sub")).unwrap()),
+        ),
+        (
+            "rmdir",
+            Box::new(|| std::fs::remove_dir(d.join("sub")).unwrap()),
         ),
         (
             "unlinkat",
@@ -3875,7 +3879,8 @@ fn a_creation_over_anything_but_nothing_or_an_unfinished_creation_is_refused() {
 /// under a cipher, of files and in one file, until one creation succeeds:
 /// the refusal says the failure, and the directory is as it was found.
 /// (A directory the creation made, taken back, is `tests/cipher.rs`'s: the
-/// layer keeps no `rmdir`.)
+/// layer keeps the names in a directory it watches, not that directory's
+/// own.)
 #[test]
 fn a_creation_failed_after_its_lock_leaves_the_directory_as_found() {
     for (name, opts) in [
