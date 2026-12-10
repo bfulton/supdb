@@ -116,12 +116,21 @@ fn holds(db: &Db, n: u32) {
 // ------------------------------------------------------------- anywhere --
 
 /// A store given a key is encrypted or is not made: where the directory
-/// cannot be encrypted, nothing is written into it.
+/// cannot be encrypted, nothing is written into it, and the creation
+/// leaves it as it found it -- here not there, so it takes back the
+/// directory it made -- and an empty one empty and in the clear.
 #[test]
 fn a_store_given_a_key_where_none_can_be_set_writes_nothing() {
     let dir = scratch("nowhere");
+    assert!(!dir.exists(), "the premise: no directory");
     match Db::create(&dir, under(&key(1))) {
         Err(e) => {
+            assert!(e.to_string().contains("the store at"), "{e}");
+            assert!(!dir.exists(), "a refused create left the directory it made");
+            std::fs::create_dir(&dir).unwrap();
+            let e = Db::create(&dir, under(&key(1)))
+                .err()
+                .expect("a key set on one directory and refused on the next");
             assert!(e.to_string().contains("the store at"), "{e}");
             assert_eq!(names(&dir), Vec::<String>::new(), "a refused create wrote");
             assert_eq!(dirkey::state(&dir).unwrap(), DirState::Plain);
@@ -360,14 +369,14 @@ fn a_directory_under_one_key_refuses_a_store_under_another() {
     drop(db);
 
     let inner = outer.join("inner");
+    assert!(!inner.exists(), "the premise: no directory");
     let e = Db::create(&inner, under(&other))
         .err()
         .expect("made under another key");
     assert!(e.to_string().contains("another policy"), "{e}");
-    assert_eq!(
-        names(&inner),
-        Vec::<String>::new(),
-        "a refused create wrote"
+    assert!(
+        !inner.exists(),
+        "a refused create left the directory it made"
     );
     // The other key was handed to the kernel to be told apart, and was
     // given back: it unlocks nothing here and is not left held.

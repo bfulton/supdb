@@ -36,12 +36,13 @@
 #            range of the differential fuzz with handles that write
 #            (ZFUZZ_SHARE), failing a range whose stores never went to the
 #            shared table and back, and one with batches dropped by a
-#            rollback, a failed commit and a refused write
-#            (ZFUZZ_ROLLBACK), failing a range that dropped none out of a
-#            table, and one with the `z` store's key sections checked as
-#            they are read (ZFUZZ_KEYCHECK), failing a range whose reopens
-#            left no segment on its checks or returned none to the plain
-#            mapping
+#            rollback, a failed commit and a refused write, and steps of
+#            the segment work failed and answered (ZFUZZ_ROLLBACK), in the
+#            clear and under a cipher, failing a range that dropped none
+#            out of a table or failed no step of a kind, and one with the
+#            `z` store's key sections checked as they are read
+#            (ZFUZZ_KEYCHECK), failing a range whose reopens left no
+#            segment on its checks or returned none to the plain mapping
 #   stride   the tests again with the stride form forced (an EXPERIMENT,
 #            `Options::zpages_stride`): every test that forces the compact
 #            form or names no form, under SUPDB_TEST_STRIDE (tests/common),
@@ -235,12 +236,23 @@ for g in $groups; do
       # The differential fuzz with batches dropped: by a rollback, by a
       # commit whose log write fails, and by a commit of a batch with a
       # write refused for its size, under every sync policy, with the
-      # block cache on and the log held in the seeds that hold it. A
-      # range that dropped no batch out of a table, or never came one of
-      # the three ways, fails.
+      # block cache on and the log held in the seeds that hold it; and
+      # with a step of the segment work failed, answered and the stores
+      # reopened. A range that dropped no batch out of a table, never came
+      # one of the three ways, or failed no step of a kind, fails.
       ZFUZZ_ROLLBACK=1 ZFUZZ_CACHE=all ZFUZZ_OPTVARY=1 ZFUZZ_SYNCVARY=1 \
         ZFUZZ_FROM=0 ZFUZZ_TO=24 \
         cargo test --profile checked --test fuzz fuzz_range -- --exact
+      # The same, the store under a cipher: its sealed log and runs fail
+      # and put back as a store in the clear does, each way counted. On
+      # Linux, the one platform a store under a cipher is made on (its
+      # plaintext is in memory files), as the fuzz's own ranges under a
+      # cipher are.
+      if [ "$(uname -s)" = Linux ]; then
+        ZFUZZ_CIPHER=1 ZFUZZ_ROLLBACK=1 ZFUZZ_CACHE=all ZFUZZ_OPTVARY=1 \
+          ZFUZZ_SYNCVARY=1 ZFUZZ_FROM=0 ZFUZZ_TO=24 \
+          cargo test --profile checked --test fuzz fuzz_range -- --exact
+      fi
       # The differential fuzz with the `z` store's key sections checked as
       # they are read (`KeyCheck::AtFirstRead`) against `r` checking them
       # at its open, with the block cache on and the options varied. A
