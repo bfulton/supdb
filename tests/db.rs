@@ -20039,6 +20039,15 @@ fn the_room_holds_back_the_others_largest_step_between_two_readings() {
         stepped,
         "the step left out of the room"
     );
+    // And the pieces' allowance is that top, one table's share, over what
+    // a piece standing costs (`Db::pieces_over`).
+    let piece = get(&db, "room_piece_const_n");
+    assert!(piece > 0 && stepped / piece > 0);
+    assert_eq!(
+        get(&db, "room_piece_allow_n"),
+        stepped / piece,
+        "the pieces' allowance is one table's share"
+    );
     // Another seal with nothing grown: the step stands.
     seal(&mut db);
     db.hold_readable_landing(false);
