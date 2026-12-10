@@ -67966,20 +67966,32 @@ impl Maint {
     }
 
     /// The due ranges one merge takes under the landing's plan
-    /// (`Options::merge_bytes_cap`, with `merge_chains`): in key order, the
-    /// partitions' bytes summed up to the cap and at least one range, the
-    /// rest left due for the plan the landing makes. A merge over every due
-    /// range landed all of them at once at its end, and under a bound a
-    /// full rewrite's pass read beside it the whole way. A wide piece's
-    /// ranges stay one merge whatever the cap (`cover_inputs`).
+    /// (`Options::merge_bytes_cap`, with `merge_chains`): from the range
+    /// that holds the most pieces, the lowest of several that hold as
+    /// many, in key order, the partitions' bytes summed up to the cap and
+    /// at least one range, the rest left due for the plan the landing
+    /// makes. A merge over every due range landed all of them at once at
+    /// its end, and under a bound a full rewrite's pass read beside it the
+    /// whole way. A wide piece's ranges stay one merge whatever the cap
+    /// (`cover_inputs`).
+    ///
+    /// Taken from the lowest key whatever each held, the run starved the
+    /// ranges behind it where the writer outran the merges: every range
+    /// due at once, the first few merged again each time they reached the
+    /// trigger, four pieces a merge, and the rest never reached -- under
+    /// 332 MiB at thirty million keys the first four of 92 ranges were
+    /// merged eleven times each while the others stood at 40 and 58
+    /// pieces. A store that keeps up merges in the order it did: its due
+    /// ranges hold the trigger's count, and the tie is the lowest key's.
     fn cap_due(&self, due: Vec<Fence>) -> Vec<Fence> {
         let cap = self.opts.merge_bytes_cap;
         if cap == 0 || !self.opts.merge_chains || due.len() <= 1 {
             return due;
         }
+        let from = self.most_pieces(&due);
         let mut taken: Vec<Fence> = Vec::new();
         let mut bytes = 0u64;
-        for f in due {
+        for f in due.into_iter().skip(from) {
             let size: u64 = self
                 .segs()
                 .iter()
@@ -67993,6 +68005,25 @@ impl Maint {
             taken.push(f);
         }
         taken
+    }
+
+    /// Which of `due`, the due ranges in key order, holds the most pieces
+    /// cut at its fences: the first of those that hold as many. One walk
+    /// of the pieces, each found among the ranges by its lower fence.
+    fn most_pieces(&self, due: &[Fence]) -> usize {
+        // The search below is by the lower fence, and the tie is the
+        // lowest key's: both rest on the ranges' order.
+        debug_assert!(due.windows(2).all(|w| w[0].0 < w[1].0));
+        let mut held = vec![0usize; due.len()];
+        for s in self.segs().iter().filter(|s| s.level == 0) {
+            if let Ok(i) = due.binary_search_by(|f| f.0.as_slice().cmp(s.lo.as_slice())) {
+                if due[i].1 == s.hi {
+                    held[i] += 1;
+                }
+            }
+        }
+        let most = held.iter().copied().max().unwrap_or(0);
+        held.iter().position(|&n| n == most).unwrap_or(0)
     }
 
     /// Try to promote the aligned pieces of each of `due`'s ranges instead
