@@ -2193,3 +2193,23 @@ Cipher memory file left after Db::crash: if the published state holds it, retire
   `Maint::land_readable` +112 over the run on no line of the branch's, counted again before it is anyone's.
   Everything else green (read -29.3, read_z -74.7, scan +5.29, loads -56, commits -15.5, seal -44.6).
 - B12: no zeroing pass shows by function in seal, merge or land. B1 and B7 already red by input in scratch.
+
+## 8:40 AM ET Dec 10 — tenx CORRECTS its owner: not the form slots; my ruling on them WITHDRAWN. Kept's layer fix pushed
+- Tenx 8:36: the slots are 3.6 MB a state at 30M (its new census field), not 60; with them not made the heap
+  still jumps at the settle and the pass is still killed in the same place. The 60.5 MB was a truncated profile
+  (the pass stopped with SIGKILL, heaptrack's last frees lost). Read at its peak: of 97 MB, 79 MB are the form
+  files' attach (`ZFile::attach` from `Maint::z_attach_on_disk`: filters 37.5, fence words 21.9, decode 9.0),
+  the compact form's resident part, about 2.4 bytes a key; 16.8 MB the harness's value pool.
+- The two 30M runs on a3b07eae, slots made and not made: both KILLED in the ten-percent burst. At the kill: rss
+  316 of 332, kernel 16; engine blocks 150 MB resident; the allocator 195 MB, 97 in use, 98 free and resident
+  after 71 trims. room_top 35.8, reserve 9.7, one copy at a time (peak 37.2), others 164.7.
+  `room_others_step` 36.2 MB by the load's end, 60.7 and 65.2 by lag point 1.
+- RULED (`now`, 8:40): (A) out of the piece; `z_resident` named in the census and a line in the report; the
+  kill split by site to the megabyte before a recommendation (the allocator's free pages against the last trim;
+  the engine's resident blocks beyond three tables and a copy; T6's mapped against resident); `Room.order` as a
+  shape that does not wait, with its litmus, accepted.
+- LESSON (tenx's, kept here): a heap profile is read at its peak or stopped where its buffer is flushed, never
+  after a SIGKILL. The take-away run before the build is what caught it.
+- Kept pushed 2c9dfddf (the layer: `writeback_lost` takes `synced` from the newest sync in flight, as `lose`
+  does; the `in_flight` seam) and 18ca031d (the Dirty handle's scan said as it is and pinned). My ten runs of the
+  once-red test under the one-file switch on 18ca031d: running.
