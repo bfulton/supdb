@@ -1847,3 +1847,11 @@ Cipher memory file left after Db::crash: if the published state holds it, retire
   +15.452, settle_each +0.875). So the probe's total carries about 7 an op of the base side's spread: a land red or
   green inside that is read by its rows.
 - Running: the fuzz 24..224 four ways on 9bb9bcb0 (fuzz-85-9bb9.log).
+
+## 1:12 AM ET Dec 10 — the fuzz four ways on 9bb9bcb0 GREEN: my merged-tree checks of #85 are all in on its engine
+- `ZFUZZ_FROM=24 ZFUZZ_TO=224 cargo test --profile checked --test fuzz --no-fail-fast` in /home/user/wt-merge at
+  9bb9bcb0, 12:26-1:11 AM: ZFUZZ_CIPHER=1 5/5; ZFUZZ_ONEFILE=1 5/5; CIPHER + ROLLBACK/CACHE=all/OPTVARY/SYNCVARY 5/5;
+  ONEFILE + the same 5/5 (seed 38 green in both tests). No thread's panic in the log (fuzz-85-9bb9.log).
+- On 9bb9bcb0, mine: whole gate green, cost against 80ca119 green, fuzz x4 green.
+- Owed before the merge: cipher's report (its ONEFILE arms, cost, the ROADMAP-only last commit, the hosted run of
+  that head); then `git diff --stat 9bb9bcb0 <head>` = ROADMAP.md alone and `sh scripts/check.sh lists` on it.
