@@ -2405,3 +2405,21 @@ Cipher memory file left after Db::crash: if the published state holds it, retire
   lists", GATE EXIT 0; 149 ok results, 0 FAILED, 0 panics; ratchet green against 283d193e; the 44 commits after
   the base signed. Log /home/user/logs/gate-kept-838a.log. The one-file group, red on 1d71167c, is green.
 - Started: `COST_BASE=80ca119 sh scripts/check.sh cost` alone (log cost-kept-838a.log). Then the fuzz x4.
+
+## 11:20 AM ET Dec 10 — kept's mutants 10 of 10 killed; bench ready soon: RULED to run its final round over kept's head
+- Kept 11:07, on 838a50d6: ten mutants, each killed by a named test (settle's helper read; z_collect's keep;
+  K1's keep; K2's two forgets, each by its own pair; K4's keep; K5's look; one `vault::context` put back, by the
+  source check; `fdatasync` renamed away in the layer; the layer's laying taken back: "missing from the
+  directory"). Its whole gate is running, then the whole cost count.
+- Bench 11:16: pushed 1a291cb0 (the table's word only where a table asks; the ROADMAP entry; lib 722/722) and
+  61841f35; two more commits held. Script mutants 21 of 22 killed (survivor T1: the assertion that cargo follows
+  CARGO_BUILD_TARGET_DIR, a premise about cargo). The Rust mutants running. It asked the order.
+- RULED (`now`, 11:20): bench merges kept's pushed head 838a50d6 (src/ frozen unless a check reds; my gate green
+  on it) and runs its final round on that, `SUPDB_PR_BASE=283d193e`; kept's landing is then a merge it already
+  holds; if kept moves src/ I say so at once.
+- Tenx 11:13: the first run with the wait did not engage (the merges due were not started: the segment work's
+  one thread was landing seals, a merge's thread ran in 6 looks of 40; pieces 14.8 thousand in four minutes).
+  Changed and pushed: past the allowance the writer waits where a merge is in flight OR is due and the segment
+  work still has a seal in hand; due is (l0_trigger - 1) x partitions. With the wake by a posted error for this
+  condition by name. tests/db.rs 78 by filter. For ROADMAP: a publish walks every segment, so landings slow as
+  pieces stand. The 30M run to its end is running again.
