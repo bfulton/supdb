@@ -19068,6 +19068,79 @@ fn a_handles_tables_are_held_to_the_cache_budget_to_the_byte() {
     }
 }
 
+/// A handle refused its tables (`Reader::tables_refused`) is no reader of
+/// the bounds a landing walks: it makes no table for its life, so a seal
+/// that lands near its scans, in a store where no table stands, walks
+/// none for it and leaves them to whoever comes
+/// (`Maint::rank_before_publish`). Counted with the handles that keep
+/// tables, it had every landing walk the bounds of pieces nobody read.
+/// A handle within the budget beside it is the control: its landing
+/// walks.
+#[test]
+fn a_landing_walks_no_bounds_for_a_handle_refused_its_tables() {
+    for (name, budget, refused) in [("bounds-kept", 0usize, false), ("bounds-refused", 1, true)] {
+        let d = dir(name);
+        let mut db = Db::create(
+            &d,
+            Options {
+                zpages: supdb::ZPages::Off,
+                partition_bytes: Some(64 << 10),
+                seal_bytes: 1 << 30,
+                l0_trigger: 1 << 20,
+                scan_block_cache: true,
+                scan_cache_bytes: budget,
+                upkeep: supdb::Upkeep::Inline,
+                ..common::options()
+            },
+        )
+        .unwrap();
+        let key = |k: u32| format!("key-{k:05}").into_bytes();
+        for k in 0..6000u32 {
+            db.append(&key(k), b"loaded");
+        }
+        db.commit().unwrap();
+        db.flush().unwrap();
+        assert!(db.levels().0 > 4, "{name}: partitions: {:?}", db.levels());
+        let (_, r0) = db.tables_held();
+        let h = db.reader().unwrap();
+        let (_, r1) = db.tables_held();
+        assert_eq!(r1 - r0, u64::from(refused), "{name}: the premise");
+        // The handle's scan, so the seal after it lands near reads; the
+        // writer scans nothing and has no table.
+        let mut n = 0u32;
+        h.scan(b"", usize::MAX, kv(&mut |_, _| n += 1)).unwrap();
+        assert_eq!(n, 6000, "{name}");
+        for k in (0..6000u32).step_by(7) {
+            db.put(&key(k), b"again");
+        }
+        db.commit().unwrap();
+        let before = db.zpage_counts();
+        db.seal().unwrap();
+        db.settle().unwrap();
+        assert!(db.levels().1 > 0, "{name}: a piece stands");
+        let after = db.zpage_counts();
+        let (walked, left) = (
+            after.land_bound_walks - before.land_bound_walks,
+            after.land_bounds_left - before.land_bounds_left,
+        );
+        if refused {
+            assert_eq!(
+                (walked, left > 0),
+                (0, true),
+                "{name}: the landing walked bounds for a handle that keeps no table"
+            );
+        } else {
+            assert!(
+                walked > 0,
+                "{name}: the control's landing walked none: {after:?}"
+            );
+        }
+        drop(h);
+        drop(db);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
 /// A store's load under the room's seam (`ZInject::set_room`), the seam
 /// left to the platform where `room` is `None`, and its seals: the seals
 /// joined by the flush and a settle, the flush's own among them, those the

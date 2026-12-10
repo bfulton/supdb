@@ -4741,8 +4741,14 @@ impl Options {
     /// left (`TABLES_AT_THE_FLOORS`). The tables are
     /// what this moves, so their own bytes are taken out of what it reads:
     /// left in, a table's blocks would shrink the next table's top, and the
-    /// tops would walk down to the floor. The page cache is the kernel's to
-    /// take back and is not subtracted. No limit read, no top; and a
+    /// tops would walk down to the floor. What is taken out is the blocks'
+    /// mapped lengths, where the platform's reading is of resident bytes: a
+    /// block not yet written to its end is taken out whole, so the others
+    /// read smaller by its untouched part and the top larger by a third of
+    /// it -- 6 to 27 MB of the tables' blocks mapped and not resident at
+    /// thirty million keys under 332 MiB (`SUPDB_BLOCKS_WATCH`, mapped
+    /// against resident), inside what the step holds back. The page cache
+    /// is the kernel's to take back and is not subtracted. No limit read, no top; and a
     /// table of ordered ingest, which is its run's file and no block of
     /// the store's, takes none either.
     ///
@@ -29931,6 +29937,12 @@ struct Shared {
     /// Handles the caller made and still holds: who the forms are
     /// published for.
     live_handles: AtomicUsize,
+    /// The caller's handles that keep block tables: the live ones less
+    /// those claimed past the cache's budget (`Reader::tables_refused`),
+    /// which make none for their lives. What is kept or made for the
+    /// handles' tables -- a landing's bounds, the writer's forms -- is
+    /// kept or made for these.
+    table_handles: AtomicUsize,
     /// The cap a fresh shared live table's values take
     /// (`Options::shared_writers`): the seal's threshold at the writer's last
     /// commit, which the segment work's landings make tables at too.
@@ -32752,6 +32764,13 @@ impl Drop for Reader {
                 self.shared
                     .live_handles
                     .fetch_sub(1, AtomicOrdering::Release);
+                // And one that kept tables: a handle's word for its forms
+                // is its claim's for its life (`forms_off_scan`).
+                if !self.forms_off_now.get() {
+                    self.shared
+                        .table_handles
+                        .fetch_sub(1, AtomicOrdering::Release);
+                }
             }
             // A handle dropped with its snapshot held: the slot's next
             // handle holds none.
@@ -40881,7 +40900,7 @@ impl Reader {
         // The flip a test asks for reaches the writer off beside a live
         // handle too, which a claim makes until the writer's next commit.
         if self.shared.zgate.load() != zselect::GATE_Z
-            || (self.shared.live_handles.load(AtomicOrdering::Relaxed) > 0
+            || (self.shared.table_handles.load(AtomicOrdering::Relaxed) > 0
                 && !self.opts.scan_forms_off_flip)
         {
             if off {
@@ -48299,6 +48318,7 @@ impl Db {
                 mode_scans: AtomicU64::new(0),
                 mode_points: AtomicU64::new(0),
                 live_handles: AtomicUsize::new(0),
+                table_handles: AtomicUsize::new(0),
                 shared_cap: AtomicUsize::new(opts.shared_cap(opts.seal_bytes)),
                 writer_slots: std::sync::Mutex::new(Vec::new()),
                 write_counts: (0..ENGINE_SLOTS + READER_SLOTS)
@@ -50125,6 +50145,7 @@ impl Db {
             mode_scans: AtomicU64::new(0),
             mode_points: AtomicU64::new(0),
             live_handles: AtomicUsize::new(0),
+            table_handles: AtomicUsize::new(0),
             shared_cap: AtomicUsize::new(opts.shared_cap(opts.seal_bytes)),
             writer_slots: std::sync::Mutex::new(Vec::new()),
             write_counts: (0..ENGINE_SLOTS + READER_SLOTS)
@@ -56210,6 +56231,11 @@ impl Reader {
         // no line of it runs (the same count's `work` at `e002b04`).
         let rests = self.shared.pager.is_some();
         let tables_off = counted && self.tables_refused();
+        if counted && !tables_off {
+            self.shared
+                .table_handles
+                .fetch_add(1, AtomicOrdering::Relaxed);
+        }
         let r = Reader {
             shared: self.shared.clone(),
             counted,
@@ -61211,7 +61237,7 @@ impl Db {
         // commit, as it would at its next scan, since it may make none
         // while the handles read (`Options::scan_forms_off_unreused`).
         if self.forms_off_now.get()
-            && self.shared.live_handles.load(AtomicOrdering::Relaxed) > 0
+            && self.shared.table_handles.load(AtomicOrdering::Relaxed) > 0
             && !self.opts.scan_forms_off_flip
         {
             self.forms_off_leave();
@@ -67320,7 +67346,7 @@ impl Maint {
             if self.opts.land_bounds_read
                 && (self.shared.writer_forms_off.load(AtomicOrdering::Acquire)
                     || self.shared.tables_bytes.load(AtomicOrdering::Relaxed) == 0)
-                && self.shared.live_handles.load(AtomicOrdering::Relaxed) == 0
+                && self.shared.table_handles.load(AtomicOrdering::Relaxed) == 0
             {
                 self.shared
                     .asks
