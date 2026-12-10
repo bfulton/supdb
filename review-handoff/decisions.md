@@ -1855,3 +1855,19 @@ Cipher memory file left after Db::crash: if the published state holds it, retire
 - On 9bb9bcb0, mine: whole gate green, cost against 80ca119 green, fuzz x4 green.
 - Owed before the merge: cipher's report (its ONEFILE arms, cost, the ROADMAP-only last commit, the hosted run of
   that head); then `git diff --stat 9bb9bcb0 <head>` = ROADMAP.md alone and `sh scripts/check.sh lists` on it.
+
+## 1:14 AM ET Dec 10 — #85's hosted `lists` job is RED (raises.txt folded against 80ca119); ruled back to the request's base
+- Hosted checks of 9bb9bcb0: tests x3, quick, cross-arm, enc, fscrypt, tsan, wasm, detect success; `lists` failure,
+  as on 87fa5562 and bf0d4362. The hosted job reads SUPDB_PR_BASE (4036f56d); the local group reads origin/main's
+  merge-base (80ca119), where cipher's and my gates read it green. Reproduced: `sh scripts/ratchet.sh 4036f56d` RED:
+  `src/db.rs vault/pager method code` declared 26 -> 28, observed 27 -> 28; `src/db.rs pager code` 39 -> 40
+  undeclared. Counts (tests/data/couplings.txt): pager code 40 / 39 / 40 and vault/pager method 26 / 27 / 28 at
+  80ca119 / 4036f56d / 9bb9bcb0. The ratchet matches a declaration whole and does not chain (tried in a scratch
+  worktree): a raises.txt is right against one base only.
+- RULED, as the 10:09 PM ruling for threads stands (whole against the request's base; the collapse against main is
+  the coordinator's at the final step): cipher puts the base's line back byte for byte, adds 27 -> 28 and
+  39 -> 40 with reasons, in its last commit with the ROADMAP paragraphs; `sh scripts/ratchet.sh 4036f56d` green.
+- CONSEQUENCE for every gate from here: the local `lists` group is run as the hosted job runs it,
+  `SUPDB_PR_BASE=<the base's head> sh scripts/check.sh lists`; its default (80ca119) reds by construction on any
+  key raised both on the base and in the piece, until the final collapse. My two gates' `lists` on #85 were against
+  80ca119: not the request's verdict. In kept's brief.
