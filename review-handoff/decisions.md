@@ -2589,3 +2589,29 @@ Cipher memory file left after Db::crash: if the published state holds it, retire
   count and reason; `drop_glue`'s 770 a table read first. The base's lines it tips re-sized by its own part
   alone; `index_insert`: name the draw that moved the seeds first. `append_pinned`'s +0.997 an op against
   283d193e (a spill from a field's moved offset): the field-order lever, half an hour.
+
+## 4:00 PM ET Dec 10 — MY GATE ON KEPT'S FINAL HEAD 6ad4728c: RED in everysync's finish-one arm; #95 NOT MERGED
+- `SUPDB_PR_BASE=283d193e sh scripts/check.sh` in /home/user/wt-merge at 6ad4728c: build green; test RED,
+  one test, tests/everysync.rs:777, the enumeration's `finish-one` arm (the six arms before it green):
+  "sync 1 of `fdatasync store.one by supdb-merge` failed, Tear(85000): reopened: the open: refused: the
+  manifest slot manifest names pcs-00000010-...sup, which is missing from the directory; nothing was
+  removed; 50 commits promised". The kept failure is the merge's ("compact finish"); two other threads'
+  pwrite, writeback and fdatasync of store.one follow it in the trail. Log: /home/user/logs/gate-kept-6ad4.log.
+- `sh scripts/cost.sh 80ca119 land` on 6ad4728c: green (`seal_live`, `settle`, `patch_block` each under
+  its bound).
+- RULED (`now`, 3:57): not retried; #95 does not merge until it is root-caused. Kept names the phase first
+  from a red run's whole trail: the layer's (what the failed fdatasync is laid to lose and what the later
+  ones of other descriptions are laid to cover, against a kernel's once-a-description rule) or the engine's
+  (the one-file directory's or the slot's order behind a sync that did not return); then the case made red
+  every time, the fix, 0 red over the same. The engine's comes to me before `onefile` changes: a kept failure
+  that does not reopen to what returned is the piece's own contract.
+- Mine meanwhile: the `finish-one` arm alone (`EVERYSYNC_ARM=finish-one`, 35 s a run, green alone once),
+  eight at once, thirty rounds, for the rate and whole trails.
+- Tenx 3:45: head 72f68429: the cipher's parked-writer test with its mutant red by name; mutants of the
+  copies term, the step, the allowance doubled and halved all red (the last two on the allowance's own
+  assertion); the 30M run again on a clean stamp: exit 0, no kill (two finishes of two): rewrite's burst 238 s,
+  pieces at most 3,798, in use at most 121 MB, 49 waits (39.2 s, longest 2.7 s), 387 plans, 78 pieces a merge.
+- RULED (`now`, 3:47) on the commit's question: the fold onto the table's own flag is the right end and not
+  in the piece (it moves when a table is marked, changes the floor's quantity, and reaches the shared write
+  path). `room_due` is split cold so a commit pays a load and a test, bounded with `~` lines with count and
+  reason; the fold goes to ROADMAP.md with its analysis. No 30M rerun for a split that asks the same question.
