@@ -2332,3 +2332,19 @@ Cipher memory file left after Db::crash: if the published state holds it, retire
   pass, and the pass's rate where it finishes (a wait is a price paid, for bench/DESIGN.md).
 - MY DECISION, engine behaviour under a bound: under a bound in reach the store conserves memory by making the
   writer wait, not by sealing ever smaller. Said to the owner in the next status.
+
+## 10:30 AM ET Dec 10 — tenx: (iii) alone does not carry the pass; the WAIT ON THE PIECES ruled, no floor
+- Tenx 10:28, pushed 729dc911: (iii) the frozen list's allowance is min(frozen_bytes, the live table's top), red
+  first; tests/db.rs 76 by filter. The 30M run on it: KILLED 450 s into the full rewrite, the same walk.
+- Its count, from outside every half second: pieces standing 1,591 -> 21,568 over the rewrite; made 30-119 a
+  second, retired 1.7-12.6; kmem 21 -> 93 MB; heap in use 102 -> 145; tables resident 41 -> 4.2. 89 partitions,
+  a seal makes 89 pieces; l0_trigger 4, about 242 pieces a partition at the kill. The merges retire a twentieth
+  of what the seals make from the rewrite's first forty seconds, at tops of 30 MB: small tops came after. A
+  piece standing costs 6.2 KB (3.75 kernel, 2.5 heap).
+- RULED (`now`, 10:30): the wait on the pieces, alone: in reach, the writer waits on the merges at a seal's
+  hand-off once the pieces standing cost more than the step the room holds back; bytes a piece measured by the
+  store. One wait site (a second condition of the wait for room), with what that wait guarantees listed: woken
+  by any landing, a failed one, settle, close, crash; never parked on a merge nobody scheduled; under a cipher
+  the parked writer holds nothing (test); the upkeep's place said. Off until a piece's cost is measured. Red
+  first through the seam; mutants; one compare in core. The price in bench/DESIGN.md as an acceptable loss
+  beside 80ca119's outcome, the merges' pace out of core an open target in ROADMAP.md. 80ca119's run first.
