@@ -2683,3 +2683,36 @@ Cipher memory file left after Db::crash: if the published state holds it, retire
   (`bench gate` 0 where the engine was not judged; a red-input read's 137 read as 1; a pipeline dropping an
   exit): fixed if a few lines each, else one ROADMAP entry. ROADMAP only: `ab` medians over reps above 1,
   B3's self-test, the refusal's place in `check.sh pair`, three reads that take the word unasked.
+
+## 5:25 PM ET Dec 10 — KEPT: RED 1 NAMED (a slot written after a third thread's stop); fix 1-3 RULED; tenx's sittings read
+- Mine, the `finish-one` arm eight at once with backtraces on 22277754's binary, twenty rounds: 159 green,
+  1 red of 160, the assertion again (/home/user/logs/es-2227-red-assert-bt.log): `Maint::publish` from
+  `land_durable` (db.rs:65978) from `land_front` (65651) from `join_seal` (65515) from `answer`. The seal's
+  own durable landing, not a merge's as I guessed at 4:40; corrected to kept 5:04. No "missing" in 160.
+- Kept 5:14, RED 1 by two fixtures with holds alone: `join_seal` reads the stop once at entry; K1's third
+  thread (the finish's build keeping its failed sync) raises it after. (a) the wait returns at the stop and
+  the loop lands anyway: the assertion, every run. (b) the stop comes while the ask is in `land_front`'s
+  join with the seal readable: `publish` writes the slot, no assertion, in every profile (manifest.alt
+  written after the keep). `publish`, `publish_unsynced` and `land_readable`'s pending slot all go through
+  `write_slot`; none reads the flag. A merge's landing and a promotion open the same way, by reading.
+  RED 2 not met by kept in 144 runs.
+- RULED (`now`, 5:22), in the piece (K1 made the hole): (1) `write_slot` reads `seal_wedged` itself, sets
+  `seals_stopped`, answers the kept failure: one guard where a slot is written; the stricter refusal (a
+  landing past its look, at a run's failed presync) accepted, with any test that pinned the old behaviour
+  reported; (2) `join_seal` looks again after its wait and before each `land_front`, the seal left queued;
+  (3) `wedge` wakes the seal's wakers, comments made true. What 1 leaves (a stop between the look and the
+  write) is sound: a slot names only what syncs that returned covered; written at the guard. Fixtures (a),
+  (b), and one each for a merge's landing and a promotion if the holds reach; mutants (the guard out, the
+  second look out); `cost.sh 80ca119 land seal` after, a `~` line pre-ruled if a slot's load reds a row.
+  RED 2 as a test of a hypothesis: (b) in a one-file store, the build's fdatasync of store.one failed, a cut
+  and a reopen: "missing from the directory" before the fix and an open after names it; otherwise the
+  layer's owing by descriptor. I hold the log only, no directory. One push, then my arm, gate, counts, fuzz.
+- Bench 5:08: the zbuild door fixture (a build held at its start and cancelled under a cipher, 300 rounds)
+  did not red: nothing fixed, as ruled; the config rerun up to six times with backtraces for the door's
+  word (mine too: /home/user/logs/fuzz-door-N.log on 22277754, run 1 exit 0). R1-R6 done in e52d4cb6,
+  unpushed with 9e5150ec; rides one push after #95.
+- Tenx 5:12: 10M under 1 GiB and 1.25 GiB, 24 passes, none killed; the room never in reach there, so the
+  cells are controls: no regression resolved, none excluded. The trim: 539 asks, 2.9 ms a call at 30M, none
+  at 10M. RULED 5:22: accepted; no fea72856 run at 30M. The unnamed wait in the 10% burst under 1.25 GiB
+  (head 2 low reps of 8, 283d193e 1 of 4, 80ca119 0 of 8) is not the piece's to fix; one bounded hour of
+  stallwatch to name the waiter and the holder, a line back; it goes to the final timing against 80ca119.
