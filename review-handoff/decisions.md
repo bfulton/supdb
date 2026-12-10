@@ -2684,7 +2684,7 @@ Cipher memory file left after Db::crash: if the published state holds it, retire
   exit): fixed if a few lines each, else one ROADMAP entry. ROADMAP only: `ab` medians over reps above 1,
   B3's self-test, the refusal's place in `check.sh pair`, three reads that take the word unasked.
 
-## 5:25 PM ET Dec 10 — KEPT: RED 1 NAMED (a slot written after a third thread's stop); fix 1-3 RULED; tenx's sittings read
+## 5:24 PM ET Dec 10 — KEPT: RED 1 NAMED (a slot written after a third thread's stop); fix 1-3 RULED; tenx's sittings read
 - Mine, the `finish-one` arm eight at once with backtraces on 22277754's binary, twenty rounds: 159 green,
   1 red of 160, the assertion again (/home/user/logs/es-2227-red-assert-bt.log): `Maint::publish` from
   `land_durable` (db.rs:65978) from `land_front` (65651) from `join_seal` (65515) from `answer`. The seal's
