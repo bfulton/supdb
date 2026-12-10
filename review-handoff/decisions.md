@@ -2348,3 +2348,25 @@ Cipher memory file left after Db::crash: if the published state holds it, retire
   the parked writer holds nothing (test); the upkeep's place said. Off until a piece's cost is measured. Red
   first through the seam; mutants; one compare in core. The price in bench/DESIGN.md as an acceptable loss
   beside 80ca119's outcome, the merges' pace out of core an open target in ROADMAP.md. 80ca119's run first.
+
+## 10:41 AM ET Dec 10 — tenx: a constant for a piece's cost, the allowance one table's share; bench: the first read split
+- TENX 10:32: the store's own reading cannot resolve 6.2 KB a piece (the noise between two readings is the step,
+  17-29 MB; a standing arrival of 64-74 MB with no piece reads as 70 KB a piece; a held count never corrects a
+  wrong start). Its recommendation: a constant with the count behind it, the store's estimate printed beside it.
+- RULED (`now`, 10:41): the constant accepted; by mode where a piece is not files (one file, a cipher), each
+  with its count, or one figure shown within a factor for all three. SIZING, my lean for its arithmetic to
+  confirm or refuse: the allowance is one table's share (the writer waits once pieces x the constant exceed the
+  live table's top), not the step; the reading already holds the pieces' real cost, so the constant enters the
+  wait only; by its numbers tops near 13 MB and about two thousand pieces where allowance = step puts the tops at
+  the floor and seals megabyte tables into 89 files.
+- BENCH 10:35, step (b), engine at 5c38c6b9, 120 rounds each way, seed 3,4, recover at 10000: one suite on two
+  engines: `recover first_read_us` 0.850x [0.812, 0.887], shuffled 1.012x, LMDB 1.000; one engine under two
+  suites: the head's suite reads the first read 1.14x better ordered, 1.38x shuffled (LMDB 1.11x, 1.10x). The
+  ordered first get counted: 842 against 877 instructions, the seeded hash's two calls; fixed uncommitted
+  (`read_sources` and `count_in` take the table's word only where a table will ask): 852, and the time did not
+  move (0.867x). No syscalls, no first-touch pages. What moves it: a 2 ms sleep before the timed read (0.886 ->
+  0.983). So about 0.6 us, in the microseconds after the open returns, while the thread the open spawned starts.
+- RULED (`now`, 10:41): (i) bounded then (ii): first two runs that tell the candidates apart (pinned to one
+  CPU; opened with no thread spawned at the open's end), then the layout read and one stamped sitting; named ->
+  fixed and paired; unnamed -> an open target in ROADMAP.md and I carry the cell to the owner at the final
+  timing as a known red. The hash fix kept if the count shows a gain and nothing else moved.
