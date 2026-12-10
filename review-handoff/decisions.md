@@ -1810,3 +1810,9 @@ Cipher memory file left after Db::crash: if the published state holds it, retire
 - Its round starts over on 9bb9bcb0; so do my checks: whole gate running now, then cost vs 80ca119, the fuzz x4.
 - Correction to the entry above: scan_z and scan_long_z differing from the base's read is not established as the
   base's spread; both green, the difference unread.
+
+## 11:39 PM ET Dec 9 — my whole gate on 9bb9bcb0 (the merged tree of #85) GREEN; cost against 80ca119 started alone
+- `sh scripts/check.sh` in /home/user/wt-merge at 9bb9bcb0, own TMPDIR, 10:35-11:38 PM: `all checks passed: build
+  test stride onefile lint wasm bench lists`, exit 0, 146 ok results, none failed (gate-85-9bb9.log).
+- Running: `COST_BASE=80ca119 sh scripts/check.sh cost` on 9bb9bcb0, alone. Then the fuzz x4. No report from cipher
+  on its round yet.
