@@ -2556,3 +2556,36 @@ Cipher memory file left after Db::crash: if the published state holds it, retire
   Owed by tenx before this is the piece's: the cost reds against 80ca119 by instruction (2:17), the cipher's
   parked-writer test, the mutants of the room's terms, T3-T6, the trim's price, the 10M sittings, the texts,
   then the base merged once kept lands, and the final round.
+
+## 3:37 PM ET Dec 10 — KEPT'S REQUEST #95 OPEN (6ad4728c); MY FUZZ x4 GREEN; MY GATE ON ITS FINAL HEAD RUNNING
+- Kept 3:03: ddbea35e, the hot list alone: `~land: supdb::db::Db::seal_live 0.0013`, with its count (land
+  makes 8 seals; `seal_live` 1,488 at 80ca119, 1,552 with the look for the answer, 1,616 with the flag's
+  read: 16 a seal). Its whole cost on 1f8d2bcd: red on that row alone; `cost.sh 80ca119 land` and lists green
+  on ddbea35e. A dispatched hosted run reads `lists` against 80ca119 and is red on the base's own
+  twice-raised keys, as briefed.
+- RULED (`now`, 3:06): open the request now; the request's own hosted run (it has the base) is the one that
+  counts, and I merge once it is green on every job; the queued dispatch cancelled.
+- Kept 3:11, 3:12: #95 open into the base, head 6ad4728c (one more commit, tests/everysync.rs: each arm
+  counts the runs in which a settle begun after the failure was held to it, red with none). Report received
+  (what changed by finding K1-K8, the door's names, figures with commands, checks, what is left in ROADMAP).
+  Told (3:17) to bring the description current (three bound lines, not two; the checks as they ran).
+- My fuzz past the gate's ranges on 1f8d2bcd (the engine of 6ad4728c), `ZFUZZ_FROM=24 ZFUZZ_TO=224 cargo test
+  --profile checked --test fuzz --no-fail-fast`: cipher exit 0 (490 s), cipher with the rollback set exit 0
+  (717 s), one file exit 0 (541 s), one file with the set exit 0 (735 s); 5 passed each.
+- My whole gate on 6ad4728c started 3:37 (the head moved in tests and the hot list since my green gate on
+  1f8d2bcd); then `cost.sh 80ca119 land`. Merge when both and #95's hosted run are green.
+- Bench 3:28: its whole cost on 65481a6c: red on `seal_live` alone (kept's); every other row under its
+  bound. ddbea35e merged (8684b536): land green, lists green. Told to hold there (not 6ad4728c: my
+  merged-tree gate covers that test commit). Left of its round: the fuzz, the red inputs, the request's
+  hosted run on 8684b536, the report.
+- Tenx 3:17: the per-operation cost lines taken back: `push_record`, `copy_key`, `push_tomb_chunk` by
+  `ByteArena`'s field order (`#[repr(C)]`, c61655bb); `append_pinned`'s frame by making
+  `MemTable::new_ordered` a call (f1eede51). Left: per commit (`room_due` +10, `Db::commit` +6), per
+  block (`Source::alloc`, `free`), per table, seal and landing lines, and three of the base's lines at
+  their edge.
+- RULED (`now`, 3:36): 80ca119 stays the final round's base. The commit's question is NOT bounded: it folds
+  into the compare the commit already makes (the reading stores the smaller of the seal size and the top), or
+  comes back with the instruction that stops it. Per block and per table/seal/landing lines: `~` lines with
+  count and reason; `drop_glue`'s 770 a table read first. The base's lines it tips re-sized by its own part
+  alone; `index_insert`: name the draw that moved the seeds first. `append_pinned`'s +0.997 an op against
+  283d193e (a spill from a field's moved offset): the field-order lever, half an hour.
