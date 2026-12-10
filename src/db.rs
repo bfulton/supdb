@@ -17517,29 +17517,36 @@ const ARENA_BLOCKS: usize = 1 << 12;
 /// gives back what it holds as the gate leaves the raw form.
 const BLOCK_POOL_BYTES: usize = 64 << 20;
 
+/// The fields' order is fixed: the block pointers sixteen bytes in, where
+/// the compiler laid them before the source carried a table's charge. Left
+/// to it, the larger source moved the pointers to the arena's first word,
+/// and every hot path that reserves and then writes (`push_record`,
+/// `copy_key`, `push_tomb_chunk`) kept the arena's address in a register
+/// of its own across the reservation, one to five instructions a record.
+#[repr(C)]
 struct ByteArena {
-    blocks: Box<[AtomicPtr<u8>]>,
-    caps: Box<[AtomicUsize]>,
-    /// Writer-only: the tail, and the blocks recycled (`ArenaTail`).
-    tail: WriterOnly<ArenaTail>,
     used: AtomicUsize,
-    /// The block's size, as a shift: `ARENA_SHIFT` for a table's arenas,
-    /// `STREAM_SHIFT` for a record stream whose blocks are recycled once
-    /// the file holds them (`recycle_below`), where a smaller block is a
-    /// smaller ring. Every offset finds its block by it.
-    shift: u32,
-    /// Where the blocks come from: mapped from the kernel, and the store's
-    /// pool (`BLOCK_POOL_BYTES`).
-    src: blocks::Source,
     /// A shared table's (`Options::shared_writers`): the arena's end, which
     /// every writer claims its strides from (`reserve_shared`), where a
     /// single writer's tail is `tail`.
     shared_tail: AtomicUsize,
+    blocks: Box<[AtomicPtr<u8>]>,
+    caps: Box<[AtomicUsize]>,
+    /// Writer-only: the tail, and the blocks recycled (`ArenaTail`).
+    tail: WriterOnly<ArenaTail>,
     /// Shared: the leading blocks made before any writer reserved
     /// (`MemTable::populate_shared`), each a block's bytes. A range of
     /// over half a block starts past them: it takes one allocation over
     /// block-aligned blocks of its own, which a block made ahead is not.
     made_ahead: AtomicUsize,
+    /// Where the blocks come from: mapped from the kernel, and the store's
+    /// pool (`BLOCK_POOL_BYTES`).
+    src: blocks::Source,
+    /// The block's size, as a shift: `ARENA_SHIFT` for a table's arenas,
+    /// `STREAM_SHIFT` for a record stream whose blocks are recycled once
+    /// the file holds them (`recycle_below`), where a smaller block is a
+    /// smaller ring. Every offset finds its block by it.
+    shift: u32,
 }
 
 #[derive(Default)]
