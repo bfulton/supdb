@@ -475,6 +475,25 @@ a tenth behind its comparator or behind a shape the engine already reaches.
   layer (`tests/cutfs`) fails syncs alone. Done when the layer fails a name
   change by a rule as it fails a sync, and the test fails every step of a
   creation, those after the store is made included.
+- [ ] **A refused creation's put back cut short.** `put_back` removes the
+  names a creation made one at a time, then gives the lock back, then looks
+  whether the directory is empty and removes it. A death or a failed remove
+  after `manifest.tmp` and the marker are gone and with `wal-00000000` still
+  standing leaves a directory `dir_verdict` reads as a store, which an open
+  takes as an empty one and a creation refuses. And the lock is given back
+  before `names(dir).is_empty()` and `remove_dir`, so a creator that ran
+  `create_dir_all` and has not yet opened `LOCK` finds its directory gone and
+  answers `NotFound`. Done when the names go in an order whose every prefix
+  `dir_verdict` reads as a creation that never finished, the directory's
+  removal is decided under the lock, and a test cuts the put back at each
+  remove and runs a second creator across its end.
+- [ ] **A key that could not be held is not a key that does not unwrap.**
+  `unseal_key` (`src/db/vault.rs`) answers a failed `Key::zeroed()` -- the
+  locked memory a key is kept in refused by the platform, an `mmap` or an
+  `mlock` -- as a wrap that does not open, which its callers word as a wrong
+  key or a changed file, in that kind. Done when the platform's failure
+  reaches the caller in its own kind and words at every unwrap (the marker's,
+  a file's, a log's, a slot's), held by a test that refuses the memory.
 
 - [ ] **The ARM Linux runners' class names no CPU.** The suite reads the
   CPU model from `model name` in `/proc/cpuinfo`, which Linux on ARM does
