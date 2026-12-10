@@ -30,7 +30,10 @@
 #      under a toggle one that names libc's function holds it to the bound
 #      in place of the library tests, red past it where the tests read noise
 #      and green under it where they read red, while a library function no
-#      line names in the probe is held to the tests beside it. A listing whose functions do not sum to its program total,
+#      line names in the probe is held to the tests beside it; and one that
+#      names a library function bounds its monomorphs over the engine's
+#      types, green under the bound and red past it, and no function of
+#      another name. A listing whose functions do not sum to its program total,
 #      or that has none, is red, and a mode the comparator does not know is
 #      refused.
 #   G. the group: `check.sh cost` exits non-zero where cost-red.sh fails, and
@@ -302,6 +305,24 @@ base_rows 3,000,000 2,500,000 48,000,000 1,000,000 1,000,000 1,000,000 1,000,000
     fail "A: under a toggle, beside a ~ line's library function, one no line names was not held to the library tests"
 [ "$(diffs a21 toggle "$OWN")" = 1 ] && grep -q 'LIBRARY GAINED: __memcpy_avx_unaligned_erms ' "$R/fx/a21.out" ||
     fail "A: under a toggle, a library function in a probe its ~ line does not name was not held to the library tests"
+# A `~` line names a library function's monomorphs over the engine's types
+# by the function's name, the key's "(over the engine)" being no part of a
+# line: the suite's use of the thread-local's `with` at three an operation
+# is green under a bound of five and red past one of two, and the line
+# bounds no function of another name, a library's own beside it red as it
+# was.
+printf '%s\n' 'supdb::db::Reader::read_all' '~a32,a34: std::thread::local::LocalKey::with 5' \
+    '~a33: std::thread::local::LocalKey::with 2' >"$hot"
+cp "$R/fx/a16" "$R/fx/a32"
+cp "$R/fx/a16" "$R/fx/a33"
+cp "$R/fx/a22" "$R/fx/a34"
+[ "$(diffs a32 toggle "$OWN")" = 0 ] ||
+    fail "A: under a toggle, a library function over the engine under its ~ line's bound was red"
+[ "$(diffs a33 toggle "$OWN")" = 1 ] &&
+    grep -q 'HOT GAINED: std::thread::local::LocalKey::with (over the engine) .*its bound 2.000' "$R/fx/a33.out" ||
+    fail "A: under a toggle, a library function over the engine past its ~ line's bound was not red"
+[ "$(diffs a34 toggle "$OWN")" = 1 ] && grep -q 'HOT GAINED: alloc::raw_vec::RawVec::grow_one ' "$R/fx/a34.out" ||
+    fail "A: a ~ line naming a function over the engine bounded a function of another name"
 # A listing cut short of its program total: callgrind_annotate's default
 # threshold leaves out the functions under it, and a cost added to one of
 # them would read as nothing on both sides.
