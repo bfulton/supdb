@@ -496,11 +496,20 @@ a tenth behind its comparator or behind a shape the engine already reaches.
   publishes a state the handle's snapshot does not stand in, or `sync_log`
   reads a log shorter than it has seen as a cut, which is a branch on the
   scan's path and is counted (`scripts/check.sh cost`) before it lands. Done
-  when `a_cut_run_scanned_first` holds a Dirty handle to what it holds the
-  writer to.
+  when `a_cut_run_scanned_first`, which pins the handle's scan at the whole
+  batch today, holds it to what it holds the writer to.
 
 ## Low priority
 
+- [ ] **The layer's rule for a sync in flight, held beside a kernel's.** The
+  tests' file layer lays a sync that began before another description's
+  failed sync or failed writeback as owed nothing and covering what it read
+  (`tests/cutfs`, `lose`, `writeback_lost`), which
+  `a_sync_in_flight_across_another_descriptions_failed_writeback_covers_what_it_read`
+  holds of the layer. `tests/kernel.rs` holds the layer's answers to a
+  kernel's for a failed sync and a failed writeback between two
+  descriptions, and has no case of a sync in flight across either. Done
+  when it has one.
 - [ ] **The syncs an open issues, failed in turn.** `tests/everysync.rs`
   counts and fails every sync of a store it creates; the syncs an open of a
   store that stands issues are outside its count: the log it read back and

@@ -14,8 +14,9 @@ from either source.
   of it staged, so no later commit carries it: a write refused for its size
   fails the commit that would have carried it. `rollback` drops what is
   staged. The one exception is a failed sync: the batch is read by nothing
-  from then on, and whether a reopened store holds it is not known until
-  it is reopened.
+  from then on, but by a scan of a handle under `Isolation::Dirty` that had
+  scanned it while it was staged on an ordered run (`ROADMAP.md`), and
+  whether a reopened store holds it is not known until it is reopened.
 - A failed sync of any of the store's files, a seal that fails, and a
   write that cannot be put back are kept: from then on the store refuses
   every commit, `sync`, `flush` and `settle`, in the failure's own words,

@@ -3113,9 +3113,11 @@ enum RunCut {
 /// (`Db::run_takes_no_write`): the scan reads every entry it held whole,
 /// where the first version pushed the next write over the cut entries
 /// (under the checked profile the slab's own check answers that push).
-/// After the cut the batch is read by nothing: not a handle, not a Dirty
-/// one, not the writer; the writes after it are dropped by their commits;
-/// and a reopen holds the commits before the failure.
+/// After the cut the batch is read by nothing here: not a handle, not a
+/// Dirty one whose first scan comes after, not the writer; the writes
+/// after it are dropped by their commits; and a reopen holds the commits
+/// before the failure. (A Dirty handle that had scanned the batch staged
+/// is `a_cut_run_scanned_first`'s.)
 fn a_cut_run(tag: &str, opts: Options, how: RunCut, cipher: bool) {
     let d = dir(&format!("dur-runcut-{tag}"));
     let cause = "a test failed this landing";
@@ -3359,6 +3361,13 @@ fn a_run_cut_under_a_cipher_is_written_over_no_entry_a_reader_holds() {
 /// next scan, the table's log no longer than the scan last read it.
 /// `cache` scans by the block cache's path (`Options::scan_block_cache`)
 /// over a partition, the count of such scans read; without it by the merge.
+///
+/// A handle under `Isolation::Dirty` that scanned the batch staged is
+/// pinned beside the writer at what it answers today: its point reads
+/// read none of the batch, and its scan hands all of it back, its
+/// snapshot standing where the writer's is dropped (`ROADMAP.md`, "A
+/// handle's scan behind a run's batch a kept failure cut"). The pin goes
+/// red when that entry is done, and is then held to none.
 fn a_cut_run_scanned_first(tag: &str, opts: Options, how: RunCut, cache: bool) {
     let d = dir(&format!("dur-runcut-scan-{tag}"));
     let cause = "a test failed this landing";
@@ -3425,6 +3434,23 @@ fn a_cut_run_scanned_first(tag: &str, opts: Options, how: RunCut, cache: bool) {
         db.append(k, b"staged");
     }
     assert_eq!(scanned(&db, b""), batch, "{tag}: premise, the staged batch");
+    let dirty = db.reader().unwrap();
+    dirty.set_isolation(supdb::Isolation::Dirty);
+    let dirty_scan = |r: &Reader| {
+        let mut n = 0;
+        r.scan(
+            b"",
+            usize::MAX,
+            kv(&mut |k, _| n += usize::from(k.starts_with(b"k2-"))),
+        )
+        .unwrap();
+        n
+    };
+    assert_eq!(
+        dirty_scan(&dirty),
+        batch.len(),
+        "{tag}: premise, a Dirty handle scans the staged batch"
+    );
     // The path, by the blocks the scans built over the partition.
     let built = db.blocks_built();
     assert_eq!(
@@ -3460,6 +3486,21 @@ fn a_cut_run_scanned_first(tag: &str, opts: Options, how: RunCut, cache: bool) {
         assert!(read_vec(&db, k).is_empty(), "{tag}: the writer's read");
     }
     reads(&db, "k1", "v1", &format!("{tag}: the commit before stands"));
+    // The Dirty handle that scanned the batch staged, pinned.
+    for k in &batch {
+        assert!(
+            read_vec(&dirty, k).is_empty(),
+            "{tag}: the Dirty handle's point read"
+        );
+    }
+    assert_eq!(
+        dirty_scan(&dirty),
+        batch.len(),
+        "{tag}: the pin: a Dirty handle that scanned the batch staged no longer scans all of \
+         it behind the cut. If it scans none, ROADMAP.md's entry (\"A handle's scan behind a \
+         run's batch a kept failure cut\") is done: hold it to none here and take the entry out"
+    );
+    drop(dirty);
     drop(db);
     let _ = std::fs::remove_dir_all(&d);
 }
