@@ -2213,3 +2213,29 @@ Cipher memory file left after Db::crash: if the published state holds it, retire
 - Kept pushed 2c9dfddf (the layer: `writeback_lost` takes `synced` from the newest sync in flight, as `lose`
   does; the `in_flight` seam) and 18ca031d (the Dirty handle's scan said as it is and pinned). My ten runs of the
   once-red test under the one-file switch on 18ca031d: running.
+
+## 9:00 AM ET Dec 10 — kept's and bench's cost lines named and ruled; bench's gate wording ruled
+- KEPT 8:53: its count head against 283d193e on 18ca031d read my arithmetic exactly (scan_blocks +18.790 a
+  scan, raw_scan +2.000, part_read_z +0.453) plus `read_sources` +1.000 an op and `compact_run` +16.000 an op in
+  merge: 22 read sites of 8afe5f0 (20 on the read and scan paths, two "compact read" in the merge's loop).
+  `merge_due_of` is a rename (298 fewer over the merge). `Db::settle`: 3 a settle the piece's (27 over the run,
+  9 settles), 5 the base's; together 72 against a slack of 64.
+- RULED (`now`, 9:00): the 22 sites back to the base's text, exempt by name with counts; `merge_due(threshold,
+  every)` under the base's name; settle's 3 a settle is the designed price, one bound line for land with its
+  reason. The proof is the base's rows read again against 80ca119.
+- Kept's layer fix on my machine (red 2 of 6 and 4 of 8 before): 6 green of 6 finished on 18ca031d, 0 "missing".
+  Kept's own ten: 10 green. tests/kernel.rs has no case of a sync in flight: a ROADMAP line (in 18ca031d).
+- BENCH 8:51: both cost reds are its aligned filter block. `bloom_and_tombs` +1.001 an op: `vec![BloomBlock; n]`
+  is posix_memalign + memset inlined into the walk, with a `vzeroupper` a key; fixed by `with_capacity` out of
+  line (bloom_and_tombs -0.001 against the base; the new function +0.074 an op in merge). `land_readable` +112:
+  48 the base's, 64 two register moves a landed segment.
+- RULED (`now`, 9:00): with_capacity out of line with its bound line (moved code: libc's calloc); land_readable
+  one bound line; B12 no fix, named in the report by the cells that would show it.
+- BENCH's step (c), RULED as it recommended: (1) a cell is judged only against a full window (ten); below it
+  "not judged", exit 3, a report; (2) the engine's cells get a verdict only where their share worse exceeds the
+  comparators' share in the same row, the worse cells still listed; (3) the pairing's verdict line counts the
+  cells held within a tenth, exit 0 claims "no loss the rounds can see", exit 2 where no cell is narrower than a
+  tenth; (4) the red input keeps its rounds, prints its bound (at most 1.7% by its arithmetic) and says which
+  half failed. Replay behind (1): with a window of three, 16 of 44 banked rows call an engine cell worse.
+- FOR THE FINAL STEP: `land_readable`'s 48 and `Db::settle`'s 45 over the run are the base's against 80ca119,
+  each under the slack alone; the bound lines the two pieces add cover them.
