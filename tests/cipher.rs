@@ -5475,3 +5475,144 @@ fn a_bare_log_file_after_a_cut_is_begun_again_where_the_store_goes_on() {
     drop(db);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// What a level-0 piece standing costs by the store's mode, measured
+/// beside the figure the room divides a table's share by
+/// (`piece_standing_bytes`): the allocator's bytes in use and the group's
+/// kernel memory before and after 3,360 pieces are left standing over 56
+/// partitions, a piece. Both are the process's and its group's, so it is
+/// run alone and by name, and asserts nothing of them:
+///
+///     cargo test --profile checked --test cipher -- --ignored a_pieces_standing_cost_by_mode --nocapture
+#[test]
+#[ignore = "a measurement: run it alone, by name, with --ignored --nocapture"]
+fn a_pieces_standing_cost_by_mode() {
+    let _quiet = one_at_a_time();
+    let census = |db: &Db, name: &str| {
+        db.memory_census()
+            .iter()
+            .find(|(k, _)| k == name)
+            .map_or(0, |(_, v)| *v)
+    };
+    let kmem = || -> i64 {
+        let g = std::fs::read_to_string("/proc/self/cgroup").unwrap();
+        let path = g
+            .lines()
+            .find_map(|l| {
+                l.split(':')
+                    .nth(1)
+                    .filter(|c| *c == "memory")
+                    .and(l.split(':').nth(2))
+            })
+            .unwrap()
+            .to_string();
+        std::fs::read_to_string(format!(
+            "/sys/fs/cgroup/memory{path}/memory.kmem.usage_in_bytes"
+        ))
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap()
+    };
+    let heap = || -> i64 {
+        // SAFETY: reads the allocator's own counts.
+        let m = unsafe { libc::mallinfo2() };
+        (m.uordblks + m.hblkhd) as i64
+    };
+    for (name, one, enc) in [
+        ("plain", false, false),
+        ("onefile", true, false),
+        ("cipher", false, true),
+        ("cipheronefile", true, true),
+    ] {
+        let dir = scratch(&format!("piece-cost-{name}"));
+        let mut db = Db::create(
+            &dir,
+            Options {
+                encryption: if enc {
+                    Encryption::Cipher(cipher(23))
+                } else {
+                    Encryption::None
+                },
+                one_file: one,
+                seal_bytes: 1 << 30,
+                partition_bytes: Some(256 << 10),
+                l0_trigger: 1 << 20,
+                ..common::options()
+            },
+        )
+        .unwrap();
+        let key = |i: u32| format!("key-{i:08}").into_bytes();
+        let val = vec![b'v'; 100];
+        for i in 0..100_000u32 {
+            db.append(&key(i), &val);
+            if i % 1000 == 999 {
+                db.commit().unwrap();
+            }
+        }
+        db.commit().unwrap();
+        db.flush().unwrap();
+        db.settle().unwrap();
+        let (parts, p0) = db.levels();
+        let figure = census(&db, "room_piece_const_n");
+        // SAFETY: gives back the allocator's free pages.
+        unsafe { libc::malloc_trim(0) };
+        let (h0, k0) = (heap(), kmem());
+        for round in 0..60u32 {
+            for i in (round % 97..100_000u32).step_by(97) {
+                db.put(&key(i), &val);
+            }
+            db.commit().unwrap();
+            db.seal().unwrap();
+            db.settle().unwrap();
+        }
+        let (_, p1) = db.levels();
+        unsafe { libc::malloc_trim(0) };
+        let (h1, k1) = (heap(), kmem());
+        let n = (p1 - p0) as i64;
+        eprintln!(
+            "piececost {name}: partitions {parts} pieces {n} heap {} B a piece, kmem {} B a piece, both {}, the room's figure {figure}",
+            (h1 - h0) / n,
+            (k1 - k0) / n,
+            (h1 - h0 + k1 - k0) / n
+        );
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// The room's figure for a piece standing is its store's mode's
+/// (`piece_standing_bytes`): a directory or one file, in the clear or
+/// under a cipher, each as it was counted.
+#[test]
+fn the_rooms_figure_for_a_piece_is_its_stores_modes() {
+    for (name, one, enc, figure) in [
+        ("plain", false, false, 6u64 << 10),
+        ("onefile", true, false, 4 << 10),
+        ("cipher", false, true, 12 << 10),
+        ("cipheronefile", true, true, 9 << 10),
+    ] {
+        let dir = scratch(&format!("piece-figure-{name}"));
+        let db = Db::create(
+            &dir,
+            Options {
+                encryption: if enc {
+                    Encryption::Cipher(cipher(29))
+                } else {
+                    Encryption::None
+                },
+                one_file: one,
+                ..common::options()
+            },
+        )
+        .unwrap();
+        let got = db
+            .memory_census()
+            .iter()
+            .find(|(k, _)| k == "room_piece_const_n")
+            .map(|(_, v)| *v);
+        assert_eq!(got, Some(figure), "{name}");
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

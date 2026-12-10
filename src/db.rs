@@ -4724,8 +4724,13 @@ impl Options {
     }
 
     /// The store's room, where it keeps one (`Options::seal_room`).
-    fn room(&self) -> Option<std::sync::Arc<Room>> {
-        self.seal_room.then(Default::default)
+    fn room(&self, ciphered: bool) -> Option<std::sync::Arc<Room>> {
+        self.seal_room.then(|| {
+            std::sync::Arc::new(Room {
+                piece_bytes: piece_standing_bytes(ciphered, self.one_file),
+                ..Room::default()
+            })
+        })
     }
 
     /// The top of a fresh table's blocks, in the allocator's bytes: the
@@ -16187,6 +16192,9 @@ struct Room {
     /// (`Room::ordered`): the writer and the segment work's thread both
     /// read, and the later reading is the later top.
     order: std::sync::Mutex<()>,
+    /// What a piece standing costs in this store's mode
+    /// (`piece_standing_bytes`).
+    piece_bytes: u64,
     /// A reading asked for since the holder of `order` last began one.
     asked: std::sync::atomic::AtomicBool,
     /// A test's: the readings `ordered` has run.
@@ -16206,7 +16214,28 @@ struct Room {
 /// workload: the store's own reading of it cannot resolve six kilobytes a
 /// piece under a step of tens of megabytes, so the reading is printed
 /// beside this in the census (`room_piece_bytes_n`) and used for nothing.
+///
+/// And of the store's mode, which decides what a piece is to the kernel
+/// (`piece_standing_bytes`): counted the same way a piece, 3,360 of them
+/// standing over 56 partitions, the group's kernel memory and the heap in
+/// use before and after (`tests/cipher.rs`,
+/// `a_pieces_standing_cost_by_mode`, which prints each beside its
+/// figure here): 6.1 KB in a directory in the clear, 4.0 KB where the
+/// store is one file and a piece an extent of it, 12.3 KB under a cipher,
+/// whose pieces are envelopes with their plaintext's units beside them,
+/// and 9.1 KB under a cipher in one file.
 const PIECE_STANDING_BYTES: u64 = 6 << 10;
+
+/// `PIECE_STANDING_BYTES` by the store's mode: under a cipher or not, in
+/// one file or a directory.
+fn piece_standing_bytes(ciphered: bool, one_file: bool) -> u64 {
+    match (ciphered, one_file) {
+        (false, false) => PIECE_STANDING_BYTES,
+        (false, true) => 4 << 10,
+        (true, false) => 12 << 10,
+        (true, true) => 9 << 10,
+    }
+}
 
 /// The level-0 pieces among `segs`, the partitions first.
 fn pieces_standing(segs: &[std::sync::Arc<Seg>]) -> usize {
@@ -16236,6 +16265,7 @@ impl Default for Room {
             hi_pieces: AtomicUsize::new(0),
             hi_held: AtomicU64::new(0),
             plan_owed: std::sync::atomic::AtomicBool::new(false),
+            piece_bytes: PIECE_STANDING_BYTES,
             under_floor: AtomicU64::new(0),
             piece_waits: AtomicU64::new(0),
             piece_wait_ns: AtomicU64::new(0),
@@ -16281,7 +16311,7 @@ impl Room {
     /// raise the others, the top falls, the allowance falls, and the
     /// writer waits sooner.
     fn pieces(&self, pieces: usize, held: u64, top: usize) {
-        let allow = usize::try_from(top as u64 / PIECE_STANDING_BYTES).unwrap_or(usize::MAX);
+        let allow = usize::try_from(top as u64 / self.piece_bytes).unwrap_or(usize::MAX);
         self.piece_allow.store(allow, AtomicOrdering::Relaxed);
         if pieces < self.lo_pieces.load(AtomicOrdering::Relaxed) {
             self.lo_pieces.store(pieces, AtomicOrdering::Relaxed);
@@ -45830,7 +45860,7 @@ impl Reader {
                 put(&mut out, "room_piece_allow_n", allow as u64);
             }
             put(&mut out, "room_piece_bytes_n", room.piece_estimate());
-            put(&mut out, "room_piece_const_n", PIECE_STANDING_BYTES);
+            put(&mut out, "room_piece_const_n", room.piece_bytes);
             put(&mut out, "room_pieces_n", pieces_standing(&st.segs) as u64);
             put(
                 &mut out,
@@ -48156,7 +48186,11 @@ impl Db {
             }
             manifest_make_slots(dir, false, false)?;
             let segs: Vec<std::sync::Arc<Seg>> = Vec::new();
-            let block_pool: TablePool = (opts.block_pool(), Some(Default::default()), opts.room());
+            let block_pool: TablePool = (
+                opts.block_pool(),
+                Some(Default::default()),
+                opts.room(held.is_some()),
+            );
             let mean_key_bytes = 0;
             let store_bytes = 0;
             let data_bytes = 0;
@@ -49554,7 +49588,11 @@ impl Db {
             }
         }
         wal_ids.sort_unstable();
-        let block_pool: TablePool = (opts.block_pool(), Some(Default::default()), opts.room());
+        let block_pool: TablePool = (
+            opts.block_pool(),
+            Some(Default::default()),
+            opts.room(held.is_some()),
+        );
         // The one writer's table whatever the store shares: the replay
         // writes through the one writer's path (`MemTable::write`), which a
         // shared table's records do not hold. A store opened with every
