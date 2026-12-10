@@ -117,7 +117,9 @@ if [ "${1:-}" = "--self-test" ]; then
   [ $? -eq 2 ] && echo "$got" | grep -q "would lie under the head's tree" \
     || { echo "pair-gate self-test: a TMPDIR inside the head's tree was taken ($got)" >&2; fails=1; }
   # A base that is the head's own commit is refused before a build.
-  got=$(PAIR_OUT=$(mktemp -d) sh "$self" "$(git rev-parse HEAD)" 2>&1)
+  # (The head's binary is named, and is nowhere: a gate that did not
+  # refuse the base stops there and builds nothing.)
+  got=$(PAIR_OUT=$(mktemp -d) PAIR_HEAD_BIN=/nonexistent/supdb-head sh "$self" "$(git rev-parse HEAD)" 2>&1)
   [ $? -eq 2 ] && echo "$got" | grep -q "is the head: nothing to pair" \
     || { echo "pair-gate self-test: a base that is the head was paired ($got)" >&2; fails=1; }
   [ "$fails" -eq 0 ] || exit 1
@@ -182,6 +184,10 @@ out=${PAIR_OUT:-pair-gate}
 mkdir -p "$out" || exit 2
 headbin=${PAIR_HEAD_BIN:-}
 basebin=${PAIR_BASE_BIN:-}
+# A binary named and not there is refused before anything is built.
+for b in $headbin $basebin; do
+  [ -x "$b" ] || { echo "pair-gate: no binary at $b" >&2; exit 2; }
+done
 if [ -z "$headbin" ]; then
   cargo build --release --bin bench || exit 2
   t=$(sh "$here/scripts/target.sh" "$here") || exit 2
