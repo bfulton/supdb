@@ -2445,3 +2445,26 @@ Cipher memory file left after Db::crash: if the published state holds it, retire
   until kept's new head is merged; the hosted run of b8777f53 does not count as the request's.
 - Bench 11:44: Rust mutants all in (35 of 37 killed with the scripts'; survivors T1 a premise about cargo, E3 a
   cost with no wrong answer).
+
+## 12:10 PM ET Dec 10 — MY COST ON KEPT'S 838a50d6 GREEN; THE BASE'S FLAKY TEST NAMED, FIXED, SENT TO KEPT
+- `COST_BASE=80ca119 sh scripts/check.sh cost` on 838a50d6 alone: green, exit 0.
+- `a_runs_piece_carries_its_facts_wherever_it_is_finished` (tests/db.rs:2252), the base's: a test's premise.
+  Its second phase flushes with `partition_on_flush: false` and `promote: false` and expects the piece to
+  stay a piece, but that flush schedules the merge it skipped (`Options::flush_schedules`, `Db::drain`),
+  and the segment work lands it on a thread of its own. When the landing beats the assert or the crash, the
+  levels read `(1, 0)` (tests/db.rs:2315, or :2261 after the reopen).
+- Rates, the one test `--exact`, twelve at once, 4,800 runs each: the base's own binary (283d193e) 76 red
+  without `SUPDB_TEST_STRIDE` and 31 with it; kept's (838a50d6) 102 and 38. Not the stride switch's.
+- The race made wide (the test waits for `!db.in_flight().1` before its assert): 20 red of 20, same words.
+- The fix: `db.hold_merge_start(true)` before the second load (a crash leaves a merge held at its start
+  parked), and `merges_in_flight() == 1` asserted after the flush, so the premise is read at the fixture.
+  0 red of 4,800 without the switch, 0 of 4,800 with it, 10 of 10 under `SUPDB_TEST_ONEFILE=1`.
+- Sent to kept (`now`) as a diff to commit signed beside K4's order fix, so its gate runs once. Kept tells me
+  its head the moment it is pushed; bench merges it once.
+- Tenx 11:55 (ruled 12:09): the room leaves out the copy the next seal will make and counts a copy's entry
+  table (run 10's arithmetic: 160 + 17.6 + 149.7 = 327 of 332); the wait holds through the plan a landed seal
+  is owed (run 11: 18.4 thousand pieces, the segment work's thread in the plan's sort or the publish's walk in
+  five samples of five, no merge thread). Both accepted, the second as the one condition completed, with its
+  litmus and a mutant. Its stop rule is mine: if the run on this head walks again, no fifth condition; it
+  samples who waits on whom and I rule. ROADMAP (high): the plan after each landing sorts every standing piece
+  by keys read from files; a landing's publish walks every segment.
