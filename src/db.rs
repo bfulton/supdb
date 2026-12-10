@@ -51240,6 +51240,22 @@ impl Db {
         }
         self.run_takes_no_write();
         mem.truncate_entries(self.wkey.writing(), n);
+        self.forget_cut_entries();
+    }
+
+    /// The writer's own forms dropped behind a cut of the live table
+    /// that leaves the table standing (`cut_run_at_mark`,
+    /// `drop_staged_run`): its scans may have filed the entries cut into
+    /// its snapshot and its blocks, and the table's log is no longer than
+    /// they last read it, so nothing else takes them out. What
+    /// `drop_staged` drops with the table it replaces.
+    #[cold]
+    #[inline(never)]
+    fn forget_cut_entries(&mut self) {
+        *self.fs().scan_keys.borrow_mut() = None;
+        self.fs().snap_added.borrow_mut().clear();
+        self.fs().snap_stale.borrow_mut().clear();
+        self.drop_blocks_for(11);
     }
 
     /// The batch a run's commit failed on taken back out of the run, and
@@ -51610,6 +51626,7 @@ impl Db {
                 self.r
                     .mem()
                     .truncate_entries(self.wkey.writing(), committed);
+                self.forget_cut_entries();
                 return Ok(());
             }
             while let Err(e) = self.land_seal() {
@@ -60660,7 +60677,8 @@ impl Db {
     /// log read when the rebase refused, 2 a settle's error, 3 a refill,
     /// 4 a direct run's close, 5 a freeze, 6 a freeze's carry, 7 the
     /// upkeep's abandon, 8 the forms given up, 10 a batch dropped
-    /// (`Db::drop_staged`) -- and the rebase's refusals
+    /// (`Db::drop_staged`), 11 a run's batch cut out of a table that
+    /// stands (`Db::forget_cut_entries`) -- and the rebase's refusals
     /// by the check that made them, in the order they stand in
     /// `Reader::rebase_tables`: a probe's counts.
     #[doc(hidden)]

@@ -3351,6 +3351,139 @@ fn a_run_cut_under_a_cipher_is_written_over_no_entry_a_reader_holds() {
     a_cut_run("refused-cipher", under_cipher(), RunCut::Refused, true);
 }
 
+/// The writer's own scan of a batch staged on an open run, then the
+/// batch cut out of the run's table by a commit that answers a kept
+/// failure (`RunCut`): the writer's scan after it reads none of the batch.
+/// A scan files the keys written since its snapshot into the writer's own
+/// forms, and a cut that leaves those standing hands the batch back to the
+/// next scan, the table's log no longer than the scan last read it.
+/// `cache` scans by the block cache's path (`Options::scan_block_cache`)
+/// over a partition, the count of such scans read; without it by the merge.
+fn a_cut_run_scanned_first(tag: &str, opts: Options, how: RunCut, cache: bool) {
+    let d = dir(&format!("dur-runcut-scan-{tag}"));
+    let cause = "a test failed this landing";
+    let opts = Options {
+        seal_bytes: 64 << 20,
+        l0_trigger: 1000,
+        scan_block_cache: cache,
+        ..opts
+    };
+    let mut db = Db::create(&d, opts.clone()).unwrap();
+    if cache {
+        // A partition, which the block path asks for.
+        for i in 0..200u32 {
+            db.append(format!("b{i:04}").as_bytes(), b"part");
+        }
+        db.commit().unwrap();
+        db.flush().unwrap();
+        db.settle().unwrap();
+    }
+    if how == RunCut::Refused {
+        db.put(b"a0", b"h");
+        db.commit().unwrap();
+        db.hold_seal_landing(true);
+        db.seal().unwrap();
+    }
+    let batch: Vec<Vec<u8>> = (0..40u32)
+        .map(|i| format!("k2-{i:03}").into_bytes())
+        .collect();
+    db.append(b"k1", b"v1");
+    db.commit().unwrap();
+    assert!(db.run_synced_bytes().is_some(), "{tag}: premise, a run");
+    if how == RunCut::Refused {
+        db.fail_next_landing();
+        db.hold_seal_landing(false);
+        wait_for("the failed landing", || db.seals_wedged());
+        ss_wedged(
+            Err(ss_commit_answer(&mut db)),
+            cause,
+            &format!("{tag}: the commit that hears the stop"),
+        );
+        assert!(
+            db.run_synced_bytes().is_some(),
+            "{tag}: premise, the run stands behind the stop"
+        );
+    }
+    let scanned = |db: &Db, from: &[u8]| {
+        let mut seen: Vec<Vec<u8>> = Vec::new();
+        db.scan(
+            from,
+            usize::MAX,
+            kv(&mut |k, _| {
+                if k.starts_with(b"k2-") {
+                    seen.push(k.to_vec())
+                }
+            }),
+        )
+        .unwrap();
+        seen
+    };
+    // A scan before the batch, so that the writer's forms stand, and one
+    // of the batch staged.
+    assert!(scanned(&db, b"").is_empty(), "{tag}: premise, no batch yet");
+    for k in &batch {
+        db.append(k, b"staged");
+    }
+    assert_eq!(scanned(&db, b""), batch, "{tag}: premise, the staged batch");
+    // The path, by the blocks the scans built over the partition.
+    let built = db.blocks_built();
+    assert_eq!(
+        built.0 + built.1 > 0,
+        cache,
+        "{tag}: premise, the scan's path: {built:?}"
+    );
+    match how {
+        RunCut::FailedSync => {
+            db.fail_next_run_sync();
+            let e = db.commit().expect_err("the commit's sync fails");
+            assert!(e.to_string().contains(KEPT), "{tag}: kept: {e}");
+        }
+        RunCut::Refused => {
+            ss_wedged(db.commit(), cause, &format!("{tag}: the batch's commit"));
+        }
+    }
+    assert!(
+        db.run_synced_bytes().is_some(),
+        "{tag}: premise, the run stands and its table is live behind the cut"
+    );
+    for from in [&b""[..], b"k2-", b"k2-020"] {
+        let seen = scanned(&db, from);
+        assert!(
+            seen.is_empty(),
+            "{tag}: the writer's scan from {:?} behind the cut reads {} keys of the batch \
+             whose commit failed",
+            String::from_utf8_lossy(from),
+            seen.len()
+        );
+    }
+    for k in &batch {
+        assert!(read_vec(&db, k).is_empty(), "{tag}: the writer's read");
+    }
+    reads(&db, "k1", "v1", &format!("{tag}: the commit before stands"));
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn a_writers_scan_behind_a_runs_failed_sync_reads_none_of_its_batch() {
+    a_cut_run_scanned_first("sync-merge", base(), RunCut::FailedSync, false);
+}
+
+#[test]
+fn a_writers_scan_behind_a_runs_refused_commit_reads_none_of_its_batch() {
+    a_cut_run_scanned_first("refused-merge", base(), RunCut::Refused, false);
+}
+
+#[test]
+fn a_writers_block_scan_behind_a_runs_failed_sync_reads_none_of_its_batch() {
+    a_cut_run_scanned_first("sync-cache", base(), RunCut::FailedSync, true);
+}
+
+#[test]
+fn a_writers_block_scan_behind_a_runs_refused_commit_reads_none_of_its_batch() {
+    a_cut_run_scanned_first("refused-cache", base(), RunCut::Refused, true);
+}
+
 /// A run whose fdatasync failed is not closed into a segment a manifest
 /// names: a write below the greatest leaves the run, and its close would
 /// finish the file and fsync it -- a retry of the failed sync, which Linux

@@ -483,6 +483,22 @@ a tenth behind its comparator or behind a shape the engine already reaches.
   the options a finished or a refuted experiment left are gone or are the
   suite's own.
 
+- [ ] **A handle's scan behind a run's batch a kept failure cut.** A commit
+  on an open ordered run that answers a kept failure cuts its batch out of
+  the run's table and leaves the table live (`Db::cut_run_at_mark`,
+  `Db::drop_staged_run`). The writer drops its own scan forms there
+  (`Db::forget_cut_entries`); a handle under `Isolation::Dirty` that scanned
+  the staged batch before the cut keeps its snapshot, the state's generation
+  unmoved and the table's log no longer than the handle last read it
+  (`Reader::sync_log`), and its next scan hands the dropped batch back. Its
+  point reads, and a scan begun by a handle that had not scanned the batch,
+  read none of it (`tests/durable.rs`, `a_cut_run`). Two ways in: the cut
+  publishes a state the handle's snapshot does not stand in, or `sync_log`
+  reads a log shorter than it has seen as a cut, which is a branch on the
+  scan's path and is counted (`scripts/check.sh cost`) before it lands. Done
+  when `a_cut_run_scanned_first` holds a Dirty handle to what it holds the
+  writer to.
+
 ## Low priority
 
 - [ ] **A creation's steps that are not syncs failed by a test.** A
