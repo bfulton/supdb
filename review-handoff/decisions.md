@@ -2303,3 +2303,12 @@ Cipher memory file left after Db::crash: if the published state holds it, retire
 - BENCH 9:41: steps (a) and (c) pushed (dce51710, 5c38c6b9): cost merge and land green, source 90/90, the suite's
   lint and its self-tests, library 191/191, resume 8/8. B8-B10 fixed there. Step (b) started: three suites (the
   head, 80ca119, 80ca119's suite over the head's engine), seed 3,4, recover at 10000, both orders.
+
+## 9:49 AM ET Dec 10 — kept at 838a50d6 (the cost fixes); MY whole gate on it started
+- Kept 9:48: 838a50d6 holds the 22 read sites at the base's text with exemptions by name and count,
+  `merge_due(threshold, every)`, `~land: Db::settle 0.00073` and `~land: Reader::patch_block 0.126` with what
+  was read in their comments, the ROADMAP paragraph beside stream_hash's. Behind it: source 91/91, durable
+  313/313. Its round from here touches src/ only if a check reds.
+- Mine, started 9:49 in /home/user/wt-merge (fast-forwarded to 838a50d6, which holds the base):
+  `SUPDB_PR_BASE=283d193e sh scripts/check.sh`, own TMPDIR, CARGO_TARGET_DIR unset; log
+  /home/user/logs/gate-kept-838a.log. Then cost against 80ca119 alone, then the fuzz x4.
