@@ -2091,3 +2091,17 @@ Cipher memory file left after Db::crash: if the published state holds it, retire
 - Bench's brief drops the old step (a) (stream_hash is the base's ROADMAP entry; count against 80ca119 only), keeps
   the recover first_read_us question as a regression until counted, and carries the quick gate's three.
 - MINE while they work: the read of each branch (the merge procedure's step 1, done early), findings by message.
+
+## 7:36 AM ET Dec 10 — tenx and bench merged the base; tenx (a) RULED: the room takes the copies out
+- Bench 7:26: base merged as daadf3c4 (one text conflict, ROADMAP.md, both kept); cost against 80ca119 next.
+- Tenx 7:27/7:30: base merged as 2ddfcc90 (one conflict, `Db::create`'s closure, its eight lines reapplied);
+  its tests on the merge green (tests/db.rs 45 by filter, lib 27, jobs_mapped 1, segwriter 21); 30M baseline next.
+- Tenx 7:29, on (a): charged to the frozen table's Charge alone, the seal's copy leaves "others" and no top counts
+  it, so the bound moves the wrong way. Its (1): charge it and a store count of copies standing, room = limit -
+  others - kernel - reserve - copies, the seal re-reads the room as a landing does. Its (2): a table's top holds
+  its copy ahead (about half the blocks a seal under a limit; a cadence change).
+- RULED (1), sent `now` 7:37: red first and the mutant; the count down on every path that frees a frozen table;
+  an unbound store pays nothing new on the seal; if the seal's thread now writes the live table's top, the list of
+  what the one writer kept; the census gains copies standing (peak); and one question: who reads the seal's copy,
+  and is it made for nobody? (2) only if 30M still dies with the copy named, to me first.
+- Two reading agents on my machine (reading only): tenx's diff and bench's gates and engine hunks, for findings.
