@@ -116,6 +116,10 @@ if [ "${1:-}" = "--self-test" ]; then
   got=$(TMPDIR="$here" base_tree 2>&1)
   [ $? -eq 2 ] && echo "$got" | grep -q "would lie under the head's tree" \
     || { echo "pair-gate self-test: a TMPDIR inside the head's tree was taken ($got)" >&2; fails=1; }
+  # A base that is the head's own commit is refused before a build.
+  got=$(PAIR_OUT=$(mktemp -d) sh "$self" "$(git rev-parse HEAD)" 2>&1)
+  [ $? -eq 2 ] && echo "$got" | grep -q "is the head: nothing to pair" \
+    || { echo "pair-gate self-test: a base that is the head was paired ($got)" >&2; fails=1; }
   [ "$fails" -eq 0 ] || exit 1
   echo "pair-gate self-test: ok"
   exit 0

@@ -402,6 +402,16 @@ STUB
   done
   QUICK_SLICES="$t/slices" QUICK_OUT="$o" sh "$self" read > "$o/read.txt" 2>&1
   [ $? -eq 2 ] && grep -q "paired one binary with itself" "$o/read.txt" || { echo "quick-gate self-test: one build paired with itself was read" >&2; sed 's/^/  /' "$o/read.txt" >&2; fails=1; }
+  # A class short of its window is not judged (the gate's 3): a report
+  # here, as its regression is, and no failure of the read.
+  echo 3 > "$t/bin/head.gate"
+  check unjudged 1000 "$t/slices" 0
+  echo 1 > "$t/bin/head.gate"
+  # A base that is the head's own commit is refused where the builds are
+  # made, before anything is built.
+  QUICK_BASE=$(git rev-parse HEAD) QUICK_OUT="$t/out-basehead" sh "$self" build > "$t/basehead.txt" 2>&1
+  [ $? -eq 2 ] && grep -q "is the head: nothing to pair" "$t/basehead.txt" && [ ! -e "$t/out-basehead/bin" ] \
+    || { echo "quick-gate self-test: a base that is the head was built" >&2; sed 's/^/  /' "$t/basehead.txt" >&2; fails=1; }
   # A head built before `--print-plan` is no plan, and no verdict.
   check same-again 1000 "$t/slices" 0
   : > "$t/out-same-again/bin/head.stale"
