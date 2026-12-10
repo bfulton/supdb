@@ -501,6 +501,37 @@ a tenth behind its comparator or behind a shape the engine already reaches.
 
 ## Low priority
 
+- [ ] **The syncs an open issues, failed in turn.** `tests/everysync.rs`
+  counts and fails every sync of a store it creates; the syncs an open of a
+  store that stands issues are outside its count: the log it read back and
+  the directory that names it (`Wal::sync_replayed`), a recovery's own, the
+  sweep's, and the first spare run file's, which one test of its own fails
+  (`a_reopened_stores_failed_sync_for_its_spare_run_is_kept`). Done when the
+  enumeration opens a store its workload left, closed and cut, counts the
+  open's syncs with nothing failed, and fails each in turn: the open
+  answers it, or the store opened keeps it, and the directory reopens to
+  what the first store's calls returned.
+- [ ] **A run's batch that cannot be taken back, kept in its own words.** A
+  commit on an open run whose write the device or the writer refuses takes
+  its batch back out of the run (`Db::unwrite_run_batch`); where that fails
+  the commit's error is kept under the log's words, "the log may not hold
+  what the store acknowledged after a device error" (`KEPT_LOG`, through
+  `Db::keep_lost`), whatever the commit's error was and though no sync of a
+  log failed. Done when it is kept in words that say a write could not be
+  put back, as the README names the case, and a test reads them.
+- [ ] **The owed slot after a kept failure, held by a test.** A slot a drain
+  wrote and left unsynced is synced after a failure is kept, at the drain's
+  answer, a settle's and the close, and the logs it covers are retired
+  behind it (`Maint::sync_owed_slot`; `docs/engine.md`, a failure the store
+  keeps). No test builds that state. Done when one holds a slot owed
+  (`Db::hold_owed_slot`), keeps a failure of another seal's, and reads the
+  slot synced, its logs retired and the store reopened whole, with the
+  slot's own failed sync beside it retiring nothing.
+- [ ] **The wait for forced forms under a kept failure.** `Db::zpages_settle`
+  answers `Ok` under any form option but `ZPages::Always`, a failure kept
+  or not, where under `Always` it answers the kept failure as the settle
+  inside it does. Done when it answers one whatever the option, or is said
+  not to be among the calls that do.
 - [ ] **A creation's steps that are not syncs failed by a test.** A
   creation refused at any step after its lock puts back what it made
   (`put_back`), and `tests/power.rs` fails each of its syncs in turn. Its

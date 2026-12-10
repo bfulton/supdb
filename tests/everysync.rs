@@ -544,8 +544,9 @@ const BUILDER: &str = "by supdb-zbuild";
 ///   made before that wait began, but for the guarded one.
 ///
 /// A failure made after the last calls began has no call left to answer
-/// it.
-fn kept_from_its_answer(told: &Told, kind: &str) -> Result<(), String> {
+/// it: `Ok(false)`, a run that held no answer to anything, which the
+/// caller does not count as one that failed a sync of its kind.
+fn kept_from_its_answer(told: &Told, kind: &str) -> Result<bool, String> {
     let mut from = told.answers.iter().position(|(_, r, _)| r.is_err());
     let mut sooner = |i: Option<usize>| from = [from, i].into_iter().flatten().min();
     if kind != GUARDED && !kind.ends_with(BUILDER) {
@@ -567,7 +568,7 @@ fn kept_from_its_answer(told: &Told, kind: &str) -> Result<(), String> {
             sooner(Some(told.last.0));
         }
     }
-    let Some(from) = from else { return Ok(()) };
+    let Some(from) = from else { return Ok(false) };
     for (what, r, _) in &told.answers[from..] {
         match r {
             Ok(()) => {
@@ -583,7 +584,7 @@ fn kept_from_its_answer(told: &Told, kind: &str) -> Result<(), String> {
             Err(_) => {}
         }
     }
-    Ok(())
+    Ok(true)
 }
 
 /// The enumeration over one arm.
@@ -640,6 +641,8 @@ fn every_sync_of(arm: &Arm) {
     let mut guarded_ok = 0usize;
     // The runs in which a build at a merge's output finish failed.
     let mut finish_failed = 0u64;
+    // The runs whose failure was first made inside the drop.
+    let mut unanswered = 0u64;
     // Each kind's first, second, ... sync failed, to one past the count
     // made with nothing failed: the threads' order moves a count by a few
     // between runs, and a run that issues fewer of a kind fails none.
@@ -677,7 +680,6 @@ fn every_sync_of(arm: &Arm) {
             if !fired.load(Ordering::SeqCst) {
                 continue;
             }
-            failed_kinds.insert(kind_failed.clone());
             finish_failed += u64::from(told.finish[1] > 0);
             if kind_failed == GUARDED {
                 guarded_ok += told
@@ -687,6 +689,12 @@ fn every_sync_of(arm: &Arm) {
                     .count();
             }
             let mut wrong = Vec::new();
+            // Whether the run held an answer to the failure: the create's
+            // own, a call's after it, or, of the guarded kind, the
+            // commits the reopen is held to. A failure first made inside
+            // the drop was answered to nobody, and its run fails no sync
+            // of its kind as far as the count below goes.
+            let mut answered = !told.created || kind_failed == GUARDED;
             if !told.created {
                 // The creation's own sync: its error is the create's
                 // answer, and the directory takes a store after.
@@ -695,8 +703,9 @@ fn every_sync_of(arm: &Arm) {
                     wrong.push(format!("the directory takes no store after: {e}"));
                 }
             } else {
-                if let Err(e) = kept_from_its_answer(&told, kind_failed) {
-                    wrong.push(e);
+                match kept_from_its_answer(&told, kind_failed) {
+                    Ok(held) => answered |= held,
+                    Err(e) => wrong.push(e),
                 }
                 // A build whose sync failed is not tried again.
                 if told.builds[1] != 0 {
@@ -708,6 +717,11 @@ fn every_sync_of(arm: &Arm) {
                 if let Err(e) = holds_a_prefix(&d, opts, *shape, told.acked, told.done) {
                     wrong.push(format!("reopened: {e}; {} commits promised", told.acked));
                 }
+            }
+            if answered {
+                failed_kinds.insert(kind_failed.clone());
+            } else {
+                unanswered += 1;
             }
             if !wrong.is_empty() && fails.len() < 6 {
                 fails.push(format!(
@@ -741,7 +755,8 @@ fn every_sync_of(arm: &Arm) {
         .collect();
     assert!(
         unfailed.is_empty(),
-        "{name}: no sync of the kinds {unfailed:?} was failed in {runs} runs"
+        "{name}: no sync of the kinds {unfailed:?} was failed and answered in {runs} runs \
+         ({unanswered} failed first inside the drop)"
     );
     assert!(
         !*finish || finish_failed > 0,
@@ -754,8 +769,9 @@ fn every_sync_of(arm: &Arm) {
         "{name}: no commit answered Ok behind a guarded directory fsync that failed"
     );
     println!(
-        "{name}: {runs} runs, a sync of each of {} kinds failed; {guarded_ok} commits answered Ok \
-         behind the writer's guarded fsync",
+        "{name}: {runs} runs, a sync of each of {} kinds failed and answered; {unanswered} runs \
+         failed one first inside the drop; {guarded_ok} commits answered Ok behind the writer's \
+         guarded fsync",
         failed_kinds.len()
     );
 }
