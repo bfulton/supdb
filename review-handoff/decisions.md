@@ -2468,3 +2468,34 @@ Cipher memory file left after Db::crash: if the published state holds it, retire
   litmus and a mutant. Its stop rule is mine: if the run on this head walks again, no fifth condition; it
   samples who waits on whom and I rule. ROADMAP (high): the plan after each landing sorts every standing piece
   by keys read from files; a landing's publish walks every segment.
+
+## 12:48 PM ET Dec 10 — KEPT AT 1f8d2bcd (all four commits accepted); MY GATE RUNNING ON IT; TENX: WHY THE REWRITE WALKS
+- Kept 12:40, head 1f8d2bcd, since 838a50d6: a35f2145 (src: `run_spare_look` keeps before it sets the slot);
+  ee4ad4b2 (my fix of the base's test, as sent); 1cf0aa04 (tests: the form build's test holds the retry while
+  the partition stands, 2 red of 167 both with the refused file's partition gone, and its records are of one
+  length so a form file is always written; the in-flight test's sync past the loss is the test's own; the
+  layer's gate let go across a held sync; a descriptor number reused is told the error once: in the test with
+  its premise, ROADMAP line); 1f8d2bcd (src: `seal_live` reads the stop's flag as `commit_staged` does:
+  found by the read I asked for, both K5 tests red with the gap held 20 ms, green after).
+- RULED (`now`, 12:48): all accepted. The two engine changes go in its mutant list as held. No new seam. It
+  runs its whole gate and whole cost on 1f8d2bcd, the hosted run, the request, the report; the fuzz is mine.
+- My gate on 1cf0aa04 was stopped ten minutes in (the head had moved); restarted on 1f8d2bcd at 12:47 in
+  /home/user/wt-merge (`SUPDB_PR_BASE=283d193e`). Then cost against 80ca119 and the fuzz x4.
+- Bench told (`now`): merge 1f8d2bcd once when its gate on b8777f53 ends, then its final round. If kept moves
+  again: tests alone, the touched binaries; src/, the gate and the cost again. Its hosted run of b8777f53
+  (not the request's): seven jobs green, tests and quick slices running.
+- Tenx 12:17 and 12:20: run 12 stopped alive at +540 s of the rewrite with 13.5 thousand pieces (not killed;
+  tables at the floor from +250 s). Writer parked in the wait 7 samples of 8; the segment work in the plan 5
+  of 8; a merge's thread in 3 of 8, never two. 167 retirement runs in 477 s, median 10 pieces, 3.6 a second
+  retired against 9 to 18 made. A merge is one or two ranges (`Options::merge_bytes_cap`, 64 MiB,
+  `Maint::cap_due`, due ranges in key order). After a merge lands the plan is not marked owed, so the
+  writer hands one seal a merge.
+- RULED (`now`, 12:20 and 12:29): (2) the mark set by a merge's landing too, one litmus for both landings,
+  its mutant: the wait as ruled, finished. (1) a counting run, reading only: at each plan the due list, the
+  ranges `cap_due` took and the pieces each held, pieces by range at one instant, the plan's time, merges in
+  flight. My hypothesis from the arithmetic (a merge retires all its ranges' pieces, so a merge that retires
+  10 is merging ranges that hold 10 while the average range holds 150): the capped run starts from the lowest
+  due range every time and the ranges behind starve. If the count says so it is a selection defect, in the
+  piece; if it is a new merge policy under a bound, the piece closes on what holds by test and the rewrite's
+  pace goes to ROADMAP and to the owner as the goal not reached. No change to selection before I see the table.
+  Beside it: the per-operation cost lines by instruction, then the mutants of what is ruled.
