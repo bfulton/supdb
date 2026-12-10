@@ -2288,7 +2288,9 @@ fn a_runs_piece_carries_its_facts_wherever_it_is_finished() {
 
     // A drain closed on the writer, over a partition the run is above, the
     // flush leaving its piece a piece (`Options::partition_on_flush`,
-    // `Options::promote`).
+    // `Options::promote`): it starts the merge it skipped
+    // (`Options::flush_schedules`), which is held at its start so that the
+    // piece is a piece at the crash.
     let d = dir("run-facts-inline");
     let mut db = Db::create(
         &d,
@@ -2304,6 +2306,7 @@ fn a_runs_piece_carries_its_facts_wherever_it_is_finished() {
     db.flush().unwrap();
     db.settle().unwrap();
     let inline = db.seal_waits().closes_inline;
+    db.hold_merge_start(true);
     drain_load(&mut db, &keys[1500..]);
     db.flush().unwrap();
     assert_eq!(
@@ -2312,6 +2315,7 @@ fn a_runs_piece_carries_its_facts_wherever_it_is_finished() {
         "{:?}",
         db.seal_waits()
     );
+    assert_eq!(db.merges_in_flight(), 1, "the flush's merge, held");
     assert!(db.levels().1 >= 1, "the run a piece: {:?}", db.levels());
     // Crashed once the piece is named durably, so that no close's work
     // moves it.
