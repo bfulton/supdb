@@ -1937,3 +1937,9 @@ Cipher memory file left after Db::crash: if the published state holds it, retire
   bytes_on_disk_per_byte read a fixed ~13 MB on one runner.
 - FOR THE FINAL STEP: raises.txt restated against main (vault/pager method one row 26 -> 28, the pager row out).
 - NEXT: "supdb: review: kept seal failures" from claude/review-kept-1cc5a1a4 (3db3474d), brief with K1-K8.
+
+## 2:46 AM ET Dec 10 — kept seal failures RESTARTED: session_01YFNodz5a4886Wuf5S1Jf25
+- "supdb: review: kept seal failures", from `claude/review-kept-1cc5a1a4` (3db3474d), pushing that branch; the
+  request goes into `claude/happy-meitner-3vvc5d` (283d193e). Brief: review-handoff/brief-kept-2.md (K1-K8, the
+  SEAL_STEPS rows, the durable test's hold, lists against the request's base, milestones by message).
+- The one piece in flight. After it: ten times its bound, benchmark claims (#89), then threads (#91).
