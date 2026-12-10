@@ -2742,4 +2742,19 @@ Cipher memory file left after Db::crash: if the published state holds it, retire
   next step (a bisect by the count of fdatasyncs over a tenth of a second a burst); no bisect now. Carried
   to the final timing against 80ca119.
 - Hosted, kept's run 48651776413 on 22277754: eight jobs green, test (ubuntu-24.04) and (ubuntu-24.04-arm)
-  running at 5:36.
+  running at 5:35.
+
+## 5:45 PM ET Dec 10 — TENX: only the final round left; the composer's fresh pages in core RULED back
+- Tenx 5:42 (7cd5d681): a piece's standing cost by mode, counted over 3,360 pieces: directory 6,108 B, one
+  file 4,030, cipher 12,305, cipher in one file 9,088; `piece_standing_bytes(ciphered, one_file)` = 6, 4, 12,
+  9 KiB on the store's `Room` (e1a1a2b7). The composer in core, head against 80ca119 alternated in two
+  sittings (`bench run --scale quick --top 3000000 --bottom 3000000 --reps 3 --passes load --arms supdb`):
+  rates inside each other's spread; first-touch pages a run head 2.63-2.71 M, 80ca119 2.45-2.50 M, 283d193e
+  2.50-2.55 M: 110 to 160 thousand more a run, 0.006 to 0.009 a key, not split by site. ROADMAP entry for
+  the commit's sync that waits on the device written.
+- RULED 5:45: the piece by mode accepted. The fault count is certain and the branch's, where 80ca119 pays
+  none: split by site first (`Db::mapped_by_site`); if the pieces' buffers, taken back in core by the
+  property that makes the mapping worth it (a mapping where the room is in reach at the piece's making, the
+  heap's vector otherwise), if a few lines on a reading already taken, with both arms tested and the count
+  after beside 80ca119's; if not a few lines, the shape to me first (a pool is a new mechanism: ROADMAP).
+  The whole gate and the fuzz four ways now on its head against 283d193e, before kept lands: yes.
