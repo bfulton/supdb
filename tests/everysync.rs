@@ -1,0 +1,1520 @@
+//! Every sync a store issues, failed in turn: the failure is kept and the
+//! store reopens to what its calls returned.
+//!
+//! "A failed sync or barrier of the store's files is kept" is a claim
+//! about every sync, and a test of the syncs somebody listed holds the
+//! list. This one holds the claim by enumeration: the tests' file layer
+//! (`tests/cutfs`) is bound under every call of the binary that syncs, so
+//! one workload wide enough to take every kind of sync is counted with
+//! nothing failed, and then run again once for each sync it issued, with
+//! that sync failed as a device fails one.
+//!
+//! The layer binds this binary's calls, and the count is the process's:
+//! the binary is its own.
+#![cfg(target_os = "linux")]
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use supdb::{Db, Options, Reader, SyncPolicy};
+
+mod common;
+mod cutfs;
+
+const KEPT: &str = "the store refuses every commit, sync, flush and settle until it is reopened";
+
+fn dir(name: &str) -> PathBuf {
+    let d = std::env::temp_dir().join(format!("supdb-next-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).unwrap();
+    std::fs::canonicalize(&d).unwrap()
+}
+
+/// The calls of the layer's that are a sync or start one: `fsync`,
+/// `fdatasync`, a `sync_file_range` that waits, and `writeback`, one that
+/// starts a writeback and waits for nothing.
+fn is_sync(what: &str) -> bool {
+    matches!(
+        what,
+        "fsync" | "fdatasync" | "sync_file_range" | "writeback"
+    )
+}
+
+/// A sync's kind: its call, the file by the letters its name begins with
+/// (`dir` for the store's directory), and the thread that issued it --
+/// the writer (the test's own thread), a thread of the store's by its
+/// name (`supdb-seal` and `supdb-merge` for a seal's and a merge's), or
+/// `worker`, a thread the store names nothing.
+fn kind(root: &Path, writer: std::thread::ThreadId, what: &str, p: &Path) -> Option<String> {
+    if !is_sync(what) {
+        return None;
+    }
+    let file = if p == root {
+        "dir".to_string()
+    } else {
+        p.file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default()
+            .chars()
+            .take_while(|c| c.is_ascii_alphabetic() || *c == '.')
+            .collect()
+    };
+    let t = std::thread::current();
+    let who = match t.name() {
+        _ if t.id() == writer => "writer",
+        Some(n) if n.starts_with("supdb-") => n,
+        _ => "worker",
+    };
+    Some(format!("{what} {file} by {who}"))
+}
+
+/// The writes of a commit.
+const PER: usize = 4;
+
+/// A workload's shape: how many commits, and whether every record is of
+/// one length, which the stride form asks of a partition.
+#[derive(Clone, Copy)]
+struct Shape {
+    commits: usize,
+    fixed: bool,
+}
+
+impl Shape {
+    /// Thirds: keys rising, which an ordered run takes; keys below them in
+    /// no order, which the log takes; and the two by turns, which leaves a
+    /// run at every other commit. A key is written once.
+    fn key(&self, c: usize, j: usize) -> Vec<u8> {
+        match (c * 3) / self.commits {
+            0 => format!("m{c:05}-{j}"),
+            1 => format!("b{:05}-{c:05}-{j}", (c * 7919) % 10007),
+            _ if c.is_multiple_of(2) => format!("z{c:05}-{j}"),
+            _ => format!("c{:05}-{c:05}-{j}", (c * 7919) % 10007),
+        }
+        .into_bytes()
+    }
+
+    fn val(&self, c: usize, j: usize) -> Vec<u8> {
+        let reps = if self.fixed { 8 } else { 8 + (c * 7 + j) % 23 };
+        format!("v{c:05}-{j}-").repeat(reps).into_bytes()
+    }
+}
+
+/// What a workload's calls answered.
+#[derive(Default)]
+struct Told {
+    /// Each call by name, its answer, and whether the failure had been
+    /// made when the call began.
+    answers: Vec<(String, std::io::Result<()>, bool)>,
+    /// The commits a call that returned `Ok` promised a crash keeps.
+    acked: usize,
+    /// The commits that may stand: each that answered `Ok` before any call
+    /// failed, and the first commit that failed, whose batch may be on
+    /// the log behind the sync that failed.
+    done: usize,
+    /// Whether a call has answered an error.
+    failed: bool,
+    /// Whether the store was made: a sync of the creation's own that fails
+    /// fails the creation.
+    created: bool,
+    /// The form builds the store counted failed, and those it tried again.
+    builds: [u64; 2],
+    /// The builds at a merge's output finish (`ZFinish::build`) that
+    /// built, and those that failed.
+    finish: [u64; 2],
+    /// Where the last calls begin in `answers`, behind a wait for every
+    /// build of a form file to be collected, and whether the failure had
+    /// been made when that wait began.
+    last: (usize, bool),
+}
+
+impl Told {
+    /// A call's answer taken in: `promises` where its `Ok` says a crash
+    /// keeps every commit made so far.
+    fn call(&mut self, what: String, promises: bool, before: bool, r: std::io::Result<()>) {
+        match &r {
+            Ok(()) if promises && !self.failed => self.acked = self.done,
+            Ok(()) => {}
+            Err(_) => self.failed = true,
+        }
+        self.answers.push((what, r, before));
+    }
+}
+
+/// The workload: `shape.commits` commits of `PER` writes, a seal, a flush,
+/// a sync or a settle behind every few, a conversion of a form file asked
+/// for where the stride form is forced, and a flush, a settle, a sync and
+/// a commit at the end. `fired` says whether the failure has been made.
+fn workload(
+    d: &Path,
+    opts: &Options,
+    s: &cutfs::Session,
+    shape: Shape,
+    fired: &AtomicBool,
+) -> Told {
+    let mut told = Told::default();
+    let mut db = match Db::create(d, opts.clone()) {
+        Ok(db) => db,
+        Err(e) => {
+            told.answers.push(("create".into(), Err(e), false));
+            s.cut_now();
+            return told;
+        }
+    };
+    told.created = true;
+    let always = matches!(opts.sync, SyncPolicy::Always);
+    let n = shape.commits;
+    let made = || fired.load(Ordering::SeqCst);
+    for c in 0..n {
+        for j in 0..PER {
+            let (k, v) = (shape.key(c, j), shape.val(c, j));
+            // A put leaves a run, so the first third makes none.
+            if (c + j) % 5 == 0 && (c * 3) / n > 0 {
+                db.put(&k, &v);
+            } else {
+                db.append(&k, &v);
+            }
+        }
+        let before = made();
+        let r = db.commit();
+        if !told.failed {
+            // The first that fails may stand.
+            told.done = c + 1;
+        }
+        told.call(format!("commit {c}"), always, before, r);
+        // The controller's clock, where the arm holds it: a tick a commit,
+        // which is what reads the store past its budget.
+        if let Some(inject) = &opts.zpages_inject {
+            inject.advance(std::time::Duration::from_millis(100));
+        }
+        let before = made();
+        match c % 11 {
+            3 => told.call(
+                format!("the seal after commit {c}"),
+                false,
+                before,
+                db.seal(),
+            ),
+            5 => told.call(
+                format!("the flush after commit {c}"),
+                true,
+                before,
+                db.flush(),
+            ),
+            7 => told.call(
+                format!("the sync after commit {c}"),
+                true,
+                before,
+                db.sync(),
+            ),
+            9 => told.call(
+                format!("the settle after commit {c}"),
+                false,
+                before,
+                db.settle(),
+            ),
+            // Where the form is forced: under the controller the call
+            // waits for nothing and answers nothing.
+            10 if opts.zpages == supdb::ZPages::Always => told.call(
+                format!("the wait for builds after commit {c}"),
+                false,
+                before,
+                db.zpages_settle(),
+            ),
+            _ => {}
+        }
+        if c % 6 == 4 && opts.zpages_stride == supdb::ZStride::Forced {
+            // A partition asked to change form, which is a build whose
+            // file is written back, waited for and dropped; the settle
+            // waits for it.
+            db.zpages_convert_ask(c / 6);
+            let before = made();
+            told.call(
+                format!("the settle behind a conversion after commit {c}"),
+                false,
+                before,
+                db.settle(),
+            );
+        }
+    }
+    // The builds of form files collected before the last calls: a settle
+    // waits for the seals and the merges in flight and for no build, whose
+    // outcome the segment work takes in at its next turn, so the last
+    // calls are the ones a build's failure is held to.
+    let before = made();
+    let t = std::time::Instant::now();
+    loop {
+        let z = db.zpage_counts();
+        if z.build_starts == z.build_collected {
+            break;
+        }
+        assert!(
+            t.elapsed() < std::time::Duration::from_secs(120),
+            "a build of a form file was not collected: {} started, {} collected",
+            z.build_starts,
+            z.build_collected
+        );
+        std::thread::sleep(std::time::Duration::from_micros(200));
+    }
+    told.last = (told.answers.len(), before);
+    let before = made();
+    told.call("the last flush".into(), true, before, db.flush());
+    let before = made();
+    told.call("the last settle".into(), false, before, db.settle());
+    let before = made();
+    told.call("the last sync".into(), true, before, db.sync());
+    let before = made();
+    told.call("the last commit".into(), false, before, db.commit());
+    let z = db.zpage_counts();
+    told.builds = [z.build_failed, z.build_retries];
+    told.finish = [z.finish_builds, z.finish_failed];
+    s.cut_now();
+    drop(db);
+    told
+}
+
+fn read_vec(db: &Reader, key: &[u8]) -> Vec<Vec<u8>> {
+    let mut out = Vec::new();
+    db.read_all(key, common::vf(&mut |v| out.push(v.to_vec())))
+        .unwrap();
+    out
+}
+
+/// The store at `d` holds the first `p` commits whole and nothing of any
+/// commit after, for some `p` from `at_least` to `at_most`.
+fn holds_a_prefix(
+    d: &Path,
+    opts: &Options,
+    shape: Shape,
+    at_least: usize,
+    at_most: usize,
+) -> Result<usize, String> {
+    let db = Db::open(d, opts.clone()).map_err(|e| format!("the open: {e}"))?;
+    let mut p = None;
+    for c in 0..shape.commits {
+        let mut got = [false; PER];
+        for (j, g) in got.iter_mut().enumerate() {
+            let v = read_vec(&db, &shape.key(c, j));
+            *g = !v.is_empty();
+            if *g && v != vec![shape.val(c, j)] {
+                return Err(format!("commit {c}, write {j}: reads {} values", v.len()));
+            }
+        }
+        let whole = got.iter().all(|g| *g);
+        if !whole && got.iter().any(|g| *g) {
+            return Err(format!("commit {c} is held in part: {got:?}"));
+        }
+        match (whole, p) {
+            (false, None) => p = Some(c),
+            (true, Some(p)) => {
+                return Err(format!("commit {c} is held past commit {p}, which is not"))
+            }
+            _ => {}
+        }
+    }
+    let p = p.unwrap_or(shape.commits);
+    if p < at_least || p > at_most {
+        return Err(format!(
+            "holds {p} commits, where {at_least} were promised and {at_most} may stand"
+        ));
+    }
+    Ok(p)
+}
+
+/// One store's options, its workload's shape, and the kinds of sync the
+/// workload is held to issuing (`kind`): the premise, so that a workload
+/// that stops reaching a kind is red and not narrow.
+struct Arm {
+    name: &'static str,
+    opts: Options,
+    shape: Shape,
+    kinds: Vec<&'static str>,
+    /// Whether the arm is held to building form files at its merges'
+    /// output finish (`Options::zpages_build_at_finish`), and to one such
+    /// build's sync failed.
+    finish: bool,
+}
+
+/// The kinds every store issues: the log's, both slots', and the
+/// directory's by the writer, by the segment work and by a seal's or a
+/// merge's thread.
+const KINDS_ALL: &[&str] = &[
+    "fdatasync wal by writer",
+    "fdatasync manifest by supdb-maint",
+    "fdatasync manifest.alt by supdb-maint",
+    "fsync dir by writer",
+    "fsync dir by supdb-maint",
+    "fsync dir by supdb-merge",
+];
+
+/// A store of files in the clear: a run's file by the writer and, closed,
+/// by its seal; a seal's piece; a merge's output; a form file's build; and
+/// the writebacks each of those starts behind its writes.
+const KINDS_FILES: &[&str] = &[
+    "fdatasync direct by writer",
+    "fsync direct by supdb-seal",
+    "fsync pcs by supdb-seal",
+    "fsync compact by supdb-merge",
+    "fdatasync zpg by supdb-zbuild",
+    "writeback seal by supdb-seal",
+    "writeback compact by supdb-merge",
+    "writeback direct by supdb-seal",
+    "writeback zpg by supdb-zbuild",
+];
+
+/// A store kept in one file: the data file's, by a seal's or a merge's
+/// thread and by a form file's build.
+const KINDS_ONE: &[&str] = &[
+    "fdatasync direct by writer",
+    "fdatasync store.one by supdb-seal",
+    "fdatasync store.one by supdb-merge",
+    "fdatasync store.one by supdb-zbuild",
+    "writeback store.one by supdb-seal",
+    "writeback store.one by supdb-merge",
+    "writeback store.one by supdb-zbuild",
+];
+
+/// Under a cipher a file is written in memory and reaches the directory
+/// as an envelope, synced by whoever wrote it.
+const KINDS_CIPHER: &[&str] = &[
+    "fsync x by supdb-seal",
+    "fsync x by supdb-merge",
+    "fsync x by supdb-zbuild",
+];
+
+/// The wide arm's own: the run's file by the thread behind its writer,
+/// and a conversion's file written back and waited for.
+const KINDS_WIDE: &[&str] = &[
+    "fdatasync direct by supdb-helper",
+    "sync_file_range zpg by supdb-zbuild",
+];
+
+fn arms() -> Vec<Arm> {
+    let base = |sync: SyncPolicy| Options {
+        sync,
+        seal_bytes: 4 << 10,
+        partition_bytes: Some(8 << 10),
+        zpages: supdb::ZPages::Always,
+        zpages_min_bytes: 0,
+        ..common::options()
+    };
+    let cipher = |o: Options| Options {
+        encryption: supdb::Encryption::Cipher(supdb::StoreCipher::new(
+            common::Gcm::new(&[0x5a; 32]),
+            common::Gcm::new,
+        )),
+        ..o
+    };
+    let shape = Shape {
+        commits: 120,
+        fixed: false,
+    };
+    let of = |o: &Options| -> Vec<&'static str> {
+        let own = if o.one_file { KINDS_ONE } else { KINDS_FILES };
+        KINDS_ALL.iter().chain(own).copied().collect()
+    };
+    let arm = |name, opts: Options| Arm {
+        name,
+        kinds: of(&opts),
+        opts,
+        shape,
+        finish: false,
+    };
+    let mut v = vec![
+        arm("always", base(SyncPolicy::Always)),
+        arm("every", base(SyncPolicy::EveryN(3))),
+        arm("held", base(SyncPolicy::Explicit)),
+    ];
+    // Under a switch of the tests' (`common::options`) the three above are
+    // the switch's stores; the rest name their own and run once, in the
+    // group with no switch.
+    if common::one_file_switch() || common::stride_switch() {
+        return v;
+    }
+    v.push(arm(
+        "one",
+        Options {
+            one_file: true,
+            ..base(SyncPolicy::Always)
+        },
+    ));
+    let mut wide = arm(
+        "wide",
+        Options {
+            zpages_stride: supdb::ZStride::Forced,
+            // The builder in the store's own scheduling class, so that a
+            // conversion asked for is made beside the test's threads.
+            zpages_build_idle: false,
+            segment: supdb::SegmentOptions {
+                sync_ahead: 4096,
+                ..base(SyncPolicy::Always).segment
+            },
+            ..base(SyncPolicy::Always)
+        },
+    );
+    wide.shape.fixed = true;
+    wide.kinds.extend(KINDS_WIDE);
+    v.push(wide);
+    // The form under the controller, as shipped, past a budget nothing
+    // fits: a merge builds each output's form file as the output is
+    // finished, on a thread of the merge's making that no collector of
+    // the controller's builds takes in (`ZFinish::build`). The arms that
+    // force the form never take that path.
+    // In files, and in the store's one file, where the build's sync is
+    // the data file's.
+    for (name, one_file) in [("finish", false), ("finish-one", true)] {
+        let inject = Arc::new(supdb::ZInject::new());
+        inject.set_budget(1);
+        let mut finish = arm(
+            name,
+            Options {
+                zpages: supdb::ZPages::Auto,
+                zpages_inject: Some(inject),
+                one_file,
+                ..common::files(base(SyncPolicy::Always))
+            },
+        );
+        finish.finish = true;
+        // Records of one length, none in a block, which a build declines.
+        finish.shape.fixed = true;
+        v.push(finish);
+    }
+    for (name, o) in [
+        ("cipher", cipher(base(SyncPolicy::Always))),
+        (
+            "cipher-one",
+            cipher(Options {
+                one_file: true,
+                ..base(SyncPolicy::EveryN(3))
+            }),
+        ),
+    ] {
+        let kinds = if o.one_file {
+            KINDS_ALL.iter().chain(&KINDS_ONE[1..]).copied().collect()
+        } else {
+            KINDS_ALL.iter().chain(KINDS_CIPHER).copied().collect()
+        };
+        v.push(Arm {
+            name,
+            opts: o,
+            shape,
+            kinds,
+            finish: false,
+        });
+    }
+    v
+}
+
+fn clear(d: &Path) {
+    for e in std::fs::read_dir(d).unwrap().flatten() {
+        let _ = std::fs::remove_file(e.path());
+    }
+    std::fs::File::open(d).unwrap().sync_all().unwrap();
+}
+
+/// The kind whose failure the writer makes good itself: its fsync of the
+/// directory behind a name of the log's or a run's, which a guard makes
+/// again through a description of its own (`Db::dir_barrier`), so the
+/// store keeps nothing unless the guard fails too. Every other
+/// description open on the directory is owed the error, and whichever
+/// meets it keeps it.
+const GUARDED: &str = "fsync dir by writer";
+
+/// The thread a settle does not join: a form file's build, whose outcome
+/// the segment work takes in at its next turn.
+const BUILDER: &str = "by supdb-zbuild";
+
+/// Another: the thread that syncs an open run's file behind its writer
+/// (`Options`' `sync_ahead`). A settle syncs nothing of the run and reads
+/// the word that thread has stored (`Db::settle`), and the layer calls a
+/// failure made before the failed call has returned to its thread: a
+/// settle that began between the two answered `Ok`, rightly, and the
+/// commit after it the failure. Held 20 ms there, three runs of the wide
+/// arm failed so; the gate's load made the window once. What a settle
+/// answers once the thread has stored its word is
+/// `tests/durable.rs`'s, which waits for the store
+/// (`a_settle_after_a_run_helpers_failed_sync_answers_it_and_keeps_it`).
+const HELPER: &str = "by supdb-helper";
+
+/// What the answers of a workload whose sync of `kind` was failed must be,
+/// or what is wrong with them.
+///
+/// The failure is made on whichever thread issued the sync, and a call of
+/// the writer's that had looked before it stays acknowledged, so an `Ok`
+/// after the failure is no fault by itself; what a crash then keeps of it
+/// is the reopen's to hold. The rules the answers are held to:
+///
+/// - from the first call that answers an error, every call answers the
+///   kept failure;
+/// - a settle that began after the failure was made answers it, since a
+///   settle joins the work that met it -- but for a build's and the run
+///   writer's helper's, which it does not join (`BUILDER`, `HELPER`), and
+///   the guarded one (`GUARDED`);
+/// - a wait for the form files (`Db::zpages_settle`) that began after
+///   the failure answers it, a build's too, which it joins, but for the
+///   guarded one;
+/// - the last calls, made once every build is collected, answer a failure
+///   made before that wait began, but for the guarded one.
+///
+/// A failure made after the last calls began has no call left to answer
+/// it: `Ok(false)`, a run that held no answer to anything, which the
+/// caller does not count as one that failed a sync of its kind.
+fn kept_from_its_answer(told: &Told, kind: &str) -> Result<bool, String> {
+    let mut from = told.answers.iter().position(|(_, r, _)| r.is_err());
+    let mut sooner = |i: Option<usize>| from = [from, i].into_iter().flatten().min();
+    if kind != GUARDED && !kind.ends_with(BUILDER) && !kind.ends_with(HELPER) {
+        sooner(
+            told.answers
+                .iter()
+                .position(|(what, _, fired)| *fired && what.contains("settle")),
+        );
+    }
+    if kind != GUARDED {
+        // The wait for every partition's form file joins the segment
+        // work and the builds both (`Db::zpages_settle`).
+        sooner(
+            told.answers
+                .iter()
+                .position(|(what, _, fired)| *fired && what.contains("wait for builds")),
+        );
+        if told.last.1 {
+            sooner(Some(told.last.0));
+        }
+    }
+    let Some(from) = from else { return Ok(false) };
+    for (what, r, _) in &told.answers[from..] {
+        match r {
+            Ok(()) => {
+                return Err(format!(
+                    "{what} answered Ok after the failure was to be kept"
+                ))
+            }
+            Err(e) if !e.to_string().contains(KEPT) => {
+                return Err(format!(
+                    "{what} answered an error that is not the kept one: {e}"
+                ))
+            }
+            Err(_) => {}
+        }
+    }
+    Ok(true)
+}
+
+/// The enumeration over one arm.
+fn every_sync_of(arm: &Arm) {
+    let Arm {
+        name,
+        opts,
+        shape,
+        kinds,
+        finish,
+    } = arm;
+    let d = dir(&format!("everysync-{name}"));
+    let s = cutfs::watch(&[&d]);
+    let writer = std::thread::current().id();
+    // The count, with nothing failed.
+    let census: Arc<Mutex<BTreeMap<String, u64>>> = Default::default();
+    let (c2, root) = (census.clone(), d.clone());
+    s.fault(Box::new(move |w, p| {
+        if let Some(k) = kind(&root, writer, w, p) {
+            *c2.lock().unwrap().entry(k).or_default() += 1;
+        }
+        None
+    }));
+    let never = AtomicBool::new(false);
+    let told = workload(&d, opts, &s, *shape, &never);
+    let bad: Vec<_> = told.answers.iter().filter(|(_, r, _)| r.is_err()).collect();
+    assert!(bad.is_empty(), "{name}: with nothing failed: {bad:?}");
+    assert_eq!(told.builds, [0, 0], "{name}: premise, no build failed");
+    assert_eq!(told.finish[1], 0, "{name}: premise, no build failed");
+    assert!(
+        !*finish || told.finish[0] > 0,
+        "{name}: premise, the merges built form files at their outputs' finish"
+    );
+    let census = census.lock().unwrap().clone();
+    let total: u64 = census.values().sum();
+    println!("{name}: {total} syncs of {} kinds", census.len());
+    for (k, n) in &census {
+        println!("  {n:5}  {k}");
+    }
+    // The premise at the fixture: every kind the arm names was issued.
+    let missing: Vec<_> = kinds.iter().filter(|k| !census.contains_key(**k)).collect();
+    assert!(
+        missing.is_empty(),
+        "{name}: the workload issued no sync of the kinds {missing:?}: {census:?}"
+    );
+    s.restore(cutfs::Mode::Drop);
+    let mut failed_kinds: BTreeSet<String> = BTreeSet::new();
+    let mut fails: Vec<String> = Vec::new();
+    let mut runs = 0u64;
+    // The commits that answered `Ok` after the writer's guarded fsync of
+    // the directory had failed (`GUARDED`), over every such run: the
+    // window between the guard and whoever is owed the error and keeps
+    // it, which the reopen holds each commit of to the device.
+    let mut guarded_ok = 0usize;
+    // The runs in which a build at a merge's output finish failed.
+    let mut finish_failed = 0u64;
+    // The runs whose failure was first made inside the drop.
+    let mut unanswered = 0u64;
+    // Each kind's first, second, ... sync failed, to one past the count
+    // made with nothing failed: the threads' order moves a count by a few
+    // between runs, and a run that issues fewer of a kind fails none.
+    for (kind_failed, &count) in &census {
+        for i in 1..=count + 1 {
+            // A power cut that drops what no sync covered, and one that
+            // tears it, by turns.
+            let mode = if runs.is_multiple_of(2) {
+                cutfs::Mode::Drop
+            } else {
+                cutfs::Mode::Tear(runs * 977 + 1)
+            };
+            runs += 1;
+            clear(&d);
+            s.restore(cutfs::Mode::Drop);
+            let fired = Arc::new(AtomicBool::new(false));
+            let (f2, root, want) = (fired.clone(), d.clone(), kind_failed.clone());
+            let mut left = i;
+            s.fault(Box::new(move |w, p| {
+                // Inside the layer's hook, which must not unwind.
+                if left == 0 || kind(&root, writer, w, p).as_deref() != Some(want.as_str()) {
+                    return None;
+                }
+                left -= 1;
+                if left > 0 {
+                    return None;
+                }
+                f2.store(true, Ordering::SeqCst);
+                Some(libc::EIO)
+            }));
+            let told = workload(&d, opts, &s, *shape, &fired);
+            s.fault(Box::new(|_, _| None));
+            let trail = s.cut_trail().unwrap_or_else(|| s.trail());
+            s.restore(mode);
+            if !fired.load(Ordering::SeqCst) {
+                continue;
+            }
+            finish_failed += u64::from(told.finish[1] > 0);
+            if kind_failed == GUARDED {
+                guarded_ok += told
+                    .answers
+                    .iter()
+                    .filter(|(what, r, fired)| *fired && r.is_ok() && what.starts_with("commit "))
+                    .count();
+            }
+            let mut wrong = Vec::new();
+            // Whether the run held an answer to the failure: the create's
+            // own, a call's after it, or, of the guarded kind, the
+            // commits the reopen is held to. A failure first made inside
+            // the drop was answered to nobody, and its run fails no sync
+            // of its kind as far as the count below goes.
+            let mut answered = !told.created || kind_failed == GUARDED;
+            if !told.created {
+                // The creation's own sync: its error is the create's
+                // answer, and the directory takes a store after.
+                if let Err(e) = Db::open(&d, opts.clone()).or_else(|_| Db::create(&d, opts.clone()))
+                {
+                    wrong.push(format!("the directory takes no store after: {e}"));
+                }
+            } else {
+                match kept_from_its_answer(&told, kind_failed) {
+                    Ok(held) => answered |= held,
+                    Err(e) => wrong.push(e),
+                }
+                // A build whose sync failed is not tried again.
+                if told.builds[1] != 0 {
+                    wrong.push(format!(
+                        "{} builds were tried again after the failure",
+                        told.builds[1]
+                    ));
+                }
+                if let Err(e) = holds_a_prefix(&d, opts, *shape, told.acked, told.done) {
+                    wrong.push(format!("reopened: {e}; {} commits promised", told.acked));
+                }
+            }
+            if answered {
+                failed_kinds.insert(kind_failed.clone());
+            } else {
+                unanswered += 1;
+            }
+            if !wrong.is_empty() && fails.len() < 6 {
+                fails.push(format!(
+                    "{name}: sync {i} of `{kind_failed}` failed, {mode:?}:\n  {}\n  the first errors: {}\n  the trail's end:\n    {}",
+                    wrong.join("\n  "),
+                    told.answers
+                        .iter()
+                        .filter(|(_, r, _)| r.is_err())
+                        .take(3)
+                        .map(|(w, r, _)| format!("{w}: {r:?}"))
+                        .collect::<Vec<_>>()
+                        .join("; "),
+                    trail
+                        .iter()
+                        .rev()
+                        .take(12)
+                        .rev()
+                        .cloned()
+                        .collect::<Vec<_>>()
+                        .join("\n    "),
+                ));
+            }
+        }
+    }
+    drop(s);
+    let _ = std::fs::remove_dir_all(&d);
+    assert!(fails.is_empty(), "{}", fails.join("\n\n"));
+    let unfailed: Vec<_> = kinds
+        .iter()
+        .filter(|k| !failed_kinds.contains(**k))
+        .collect();
+    assert!(
+        unfailed.is_empty(),
+        "{name}: no sync of the kinds {unfailed:?} was failed and answered in {runs} runs \
+         ({unanswered} failed first inside the drop)"
+    );
+    assert!(
+        !*finish || finish_failed > 0,
+        "{name}: no build at a merge's output finish failed in {runs} runs"
+    );
+    // Under a policy that syncs every commit each of those is one the
+    // reopen was held to (`Told::acked`).
+    assert!(
+        guarded_ok > 0,
+        "{name}: no commit answered Ok behind a guarded directory fsync that failed"
+    );
+    println!(
+        "{name}: {runs} runs, a sync of each of {} kinds failed and answered; {unanswered} runs \
+         failed one first inside the drop; {guarded_ok} commits answered Ok behind the writer's \
+         guarded fsync",
+        failed_kinds.len()
+    );
+}
+
+/// Every `fsync`, `fdatasync`, waited `sync_file_range` and started
+/// writeback a store issues over a workload that takes every kind of them
+/// -- commits under each policy, an ordered run and its close, hashed
+/// seals, merges, promotions, form builds and a conversion, both slots, a
+/// rotation; in files and in one file, in the clear and under a cipher --
+/// failed in turn as a device fails one (`cutfs::Fault`): the store keeps
+/// the failure (`kept_from_its_answer`), tries no build again, and after a
+/// power cut reopens to a prefix of its commits that holds every commit a
+/// call promised and none past the first that failed.
+#[test]
+fn every_sync_failed_in_turn_is_kept_and_the_store_reopens_to_what_returned() {
+    let only = std::env::var("EVERYSYNC_ARM").ok();
+    let arms: Vec<Arm> = arms()
+        .into_iter()
+        .filter(|a| only.as_deref().is_none_or(|o| o == a.name))
+        .collect();
+    assert!(!arms.is_empty(), "no arm is named {only:?}");
+    for a in &arms {
+        every_sync_of(a);
+    }
+}
+
+/// The keep is the sync's and nothing wider: a build of a form file whose
+/// write the device refuses for want of room fails, its file is removed,
+/// and it is tried again after its backoff as a new file, which is no
+/// sync made again. The store keeps nothing: the build lands on its
+/// retry, and every call answers `Ok` throughout.
+#[test]
+fn a_form_builds_refused_write_is_tried_again_and_kept_by_nothing() {
+    let d = dir("everysync-build-write");
+    let s = cutfs::watch(&[&d]);
+    let opts = Options {
+        sync: SyncPolicy::Always,
+        seal_bytes: 4 << 10,
+        partition_bytes: Some(8 << 10),
+        zpages: supdb::ZPages::Always,
+        zpages_min_bytes: 0,
+        zpages_retry_ms: 0,
+        ..common::files(common::options())
+    };
+    let shape = Shape {
+        commits: 40,
+        fixed: false,
+    };
+    let mut armed = true;
+    s.fault(Box::new(move |w, p| {
+        let zpg = p
+            .file_name()
+            .is_some_and(|n| n.to_string_lossy().starts_with("zpg-"));
+        if armed && zpg && w.contains("write") && w != "writeback" {
+            armed = false;
+            return Some(libc::ENOSPC);
+        }
+        None
+    }));
+    let mut db = Db::create(&d, opts.clone()).unwrap();
+    for c in 0..shape.commits {
+        for j in 0..PER {
+            db.append(&shape.key(c, j), &shape.val(c, j));
+        }
+        db.commit()
+            .unwrap_or_else(|e| panic!("commit {c} beside a build's refused write: {e}"));
+    }
+    for (what, r) in [
+        ("a flush", db.flush()),
+        ("the wait for builds", db.zpages_settle()),
+        ("a settle", db.settle()),
+        ("a sync", db.sync()),
+        ("a commit", db.commit()),
+    ] {
+        r.unwrap_or_else(|e| panic!("{what} after a build's refused write: {e}"));
+    }
+    assert_eq!(s.faults(), 1, "premise: a write of a form file was refused");
+    let z = db.zpage_counts();
+    assert!(
+        z.build_failed >= 1 && z.build_retries >= 1,
+        "the build failed and was tried again: {} failed, {} tried again",
+        z.build_failed,
+        z.build_retries
+    );
+    assert!(z.builds >= 1, "a build landed after: {}", z.builds);
+    drop(db);
+    drop(s);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// A form file's bytes are synced through the handle that wrote them. A
+/// writeback that fails behind the build's writes is an error Linux
+/// reports once to each description open on the file then, and to one
+/// opened later only while no sync has yet answered it: so a build that
+/// syncs its file through a description opened after the writes answers
+/// `Ok` over the pages the device lost, as soon as any other party's sync
+/// of the file has read the error first. Here the test is that party: it
+/// syncs the file, through a description of its own, just ahead of the
+/// build's sync. The build's sync still answers the failure, which the
+/// store keeps.
+#[test]
+fn a_form_file_is_synced_through_the_handle_that_wrote_it() {
+    let d = dir("everysync-build-handle");
+    let s = cutfs::watch(&[&d]);
+    let opts = Options {
+        sync: SyncPolicy::Always,
+        seal_bytes: 4 << 10,
+        partition_bytes: Some(8 << 10),
+        zpages: supdb::ZPages::Always,
+        zpages_min_bytes: 0,
+        ..common::files(common::options())
+    };
+    let shape = Shape {
+        commits: 40,
+        fixed: false,
+    };
+    let zpg = |p: &Path| {
+        p.file_name()
+            .is_some_and(|n| n.to_string_lossy().starts_with("zpg-"))
+    };
+    // The first writeback a build starts fails behind its call.
+    let lost: Arc<Mutex<Option<PathBuf>>> = Default::default();
+    let l2 = lost.clone();
+    s.fault(Box::new(move |w, p| {
+        let mut lost = l2.lock().unwrap();
+        if lost.is_none() && w == "writeback" && zpg(p) {
+            *lost = Some(p.to_path_buf());
+            return Some(libc::EIO);
+        }
+        None
+    }));
+    // And another party reads the error ahead of the build's own sync of
+    // that file.
+    let read_first = Arc::new(Mutex::new(Vec::<std::io::ErrorKind>::new()));
+    let (l3, r2) = (lost.clone(), read_first.clone());
+    let once = AtomicBool::new(false);
+    s.before_ticket(Arc::new(move |_w: &str, p: &Path| {
+        if l3.lock().unwrap().as_deref() != Some(p) {
+            return;
+        }
+        // Once: the hook's own sync passes the hook too.
+        if once.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        if let Err(e) = std::fs::File::open(p).and_then(|f| f.sync_all()) {
+            r2.lock().unwrap().push(e.kind());
+        }
+    }));
+    let never = AtomicBool::new(true);
+    let told = workload(&d, &opts, &s, shape, &never);
+    assert!(
+        lost.lock().unwrap().is_some(),
+        "premise: a build's writeback was failed"
+    );
+    assert_eq!(
+        read_first.lock().unwrap().len(),
+        1,
+        "premise: another description's sync read the error ahead of the build's"
+    );
+    // The last calls, made once every build is collected.
+    for (what, r, _) in &told.answers[told.last.0..] {
+        match r {
+            Ok(()) => panic!(
+                "{what} answered Ok: the build's sync answered Ok over the pages its writeback lost"
+            ),
+            Err(e) => assert!(e.to_string().contains(KEPT), "{what}: {e}"),
+        }
+    }
+    drop(s);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+// -- the layer binds every call ---------------------------------------------
+
+/// The dynamic symbols of this binary that `nm` lists under `flag`.
+fn dynamic_symbols(flag: &str) -> BTreeSet<String> {
+    let exe = std::env::current_exe().unwrap();
+    let out = std::process::Command::new("nm")
+        .args(["-D", flag])
+        .arg(&exe)
+        .output()
+        .expect("nm runs (binutils)");
+    assert!(
+        out.status.success(),
+        "nm -D {flag} {}: {}",
+        exe.display(),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let v: BTreeSet<String> = String::from_utf8(out.stdout)
+        .unwrap()
+        .lines()
+        .filter_map(|l| l.split_whitespace().last())
+        .map(|s| s.split('@').next().unwrap().to_string())
+        .collect();
+    assert!(v.len() > 10, "nm -D {flag} listed {} symbols", v.len());
+    v
+}
+
+fn root() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+}
+
+/// The libc functions the door bars (`scripts/door/clippy.toml`): every
+/// one that acts on a file, by a path or by a descriptor, which
+/// tests/source.rs holds to the libc crate's declarations
+/// (`every_libc_call_that_takes_a_string_is_barred_or_said_to_touch_no_file`).
+/// The layer's catalogue is that list and no second one.
+fn door_libc() -> BTreeSet<String> {
+    let conf = std::fs::read_to_string(root().join("scripts/door/clippy.toml"))
+        .expect("scripts/door/clippy.toml reads");
+    conf.lines()
+        .map(|l| l.split('#').next().unwrap_or(""))
+        .flat_map(|l| l.split('"'))
+        .filter_map(|s| s.strip_prefix("libc::"))
+        .filter(|s| !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'))
+        .map(str::to_string)
+        .collect()
+}
+
+/// A symbol as the door's list names its call: itself, or without the
+/// `64` the large-file variant carries (`open64`, `pwrite64`).
+fn door_names(sym: &str, door: &BTreeSet<String>) -> bool {
+    door.contains(sym) || sym.strip_suffix("64").is_some_and(|s| door.contains(s))
+}
+
+/// The barred calls this binary makes through libc's own symbol, each with
+/// why it writes no file, syncs none, changes no length and no name: what
+/// the layer has no call to bind for. A reason that is a claim about the
+/// library's code names the check that holds it.
+const CHANGES_NOTHING: &[(&str, &str)] = &[
+    ("read", "reads"),
+    ("readv", "reads"),
+    ("pread64", "reads"),
+    ("lseek64", "moves a descriptor's position"),
+    ("readlink", "reads a link"),
+    ("realpath", "reads names"),
+    ("getcwd", "reads the working directory's name"),
+    ("opendir", "reads a directory"),
+    ("stat64", "reads a file's attributes"),
+    ("lstat64", "reads a file's attributes"),
+    ("fstatat64", "reads a file's attributes"),
+    ("statx", "reads a file's attributes"),
+    ("getrusage", "reads the process's counts"),
+    (
+        "getpwuid_r",
+        "reads the user database, std's home directory",
+    ),
+    ("dlsym", "resolves a symbol, std's weak symbols"),
+    ("pthread_setname_np", "names a thread"),
+    ("posix_fadvise", "advises the page cache"),
+    ("madvise", "advises a mapping"),
+    ("mincore", "reads a mapping's residency"),
+    ("munmap", "unmaps"),
+    (
+        "mprotect",
+        "protects a mapping; the_library_maps_no_file_to_write_through",
+    ),
+    ("mmap", "maps; the_library_maps_no_file_to_write_through"),
+    ("mmap64", "maps; the_library_maps_no_file_to_write_through"),
+    (
+        "mremap",
+        "remaps; the_library_maps_no_file_to_write_through",
+    ),
+    ("memfd_create", "makes a file of memory, in no directory"),
+    (
+        "ioctl",
+        "a request of a device or a directory; the_library_makes_no_raw_call_that_changes_a_file",
+    ),
+    (
+        "syscall",
+        "a raw call; the_library_makes_no_raw_call_that_changes_a_file",
+    ),
+    ("chdir", "std's spawn of a child"),
+    ("chroot", "std's spawn of a child"),
+    ("execvp", "std's spawn of a child"),
+    ("posix_spawnp", "std's spawn of a child"),
+    (
+        "posix_spawn_file_actions_addchdir_np",
+        "std's spawn of a child",
+    ),
+];
+
+/// What of `imported` the layer leaves to libc and nothing excuses, and
+/// what of the excuses names no such call.
+fn unbound(
+    imported: &BTreeSet<String>,
+    door: &BTreeSet<String>,
+    excused: &[(&str, &str)],
+) -> Result<(), String> {
+    let mut errs = Vec::new();
+    for s in imported.iter().filter(|s| door_names(s, door)) {
+        if !excused.iter().any(|(n, _)| n == s) {
+            errs.push(format!(
+                "the binary calls libc's own `{s}`, a call on a file (scripts/door/clippy.toml) \
+                 that tests/cutfs does not bind: bind it there, or say in CHANGES_NOTHING why it \
+                 changes no file"
+            ));
+        }
+    }
+    for (n, why) in excused {
+        if !imported.contains(*n) {
+            errs.push(format!("CHANGES_NOTHING: `{n}` is no call of the binary's"));
+        } else if !door_names(n, door) {
+            errs.push(format!("CHANGES_NOTHING: `{n}` is no call the door bars"));
+        }
+        if why.trim().is_empty() {
+            errs.push(format!("CHANGES_NOTHING: `{n}`: a reason"));
+        }
+    }
+    if errs.is_empty() {
+        Ok(())
+    } else {
+        Err(errs.join("\n"))
+    }
+}
+
+/// The layer is under every call of this binary that writes a file, syncs
+/// one, changes its length or changes a name: each libc function the door
+/// bars that the binary calls is the layer's own definition, or one
+/// `CHANGES_NOTHING` excuses with its reason. A call left to libc is made
+/// behind the layer's back, and a cut or a failed call then tells nothing
+/// of it. Read off the binary's own symbols, so a call std or a
+/// dependency makes is held as the library's is.
+#[test]
+fn the_layer_binds_every_call_of_the_binary_that_changes_a_file() {
+    let imported = dynamic_symbols("--undefined-only");
+    let defined = dynamic_symbols("--defined-only");
+    let door = door_libc();
+    // The premises: the door's list is read, nm reads the binary's
+    // imports, and the layer's definitions are the binary's own.
+    for n in [
+        "write",
+        "fsync",
+        "rename",
+        "open",
+        "mmap",
+        "copy_file_range",
+    ] {
+        assert!(door.contains(n), "premise: the door bars libc::{n}");
+    }
+    assert!(door.len() > 150, "premise: the door's list: {}", door.len());
+    assert!(
+        imported.contains("read") && imported.contains("mmap"),
+        "premise: the binary's imports are read: {imported:?}"
+    );
+    let bound = [
+        "fsync",
+        "fdatasync",
+        "sync_file_range",
+        "write",
+        "writev",
+        "pwrite64",
+        "pwritev",
+        "ftruncate64",
+        "fallocate",
+        "copy_file_range",
+        "sendfile64",
+        "splice",
+        "rename",
+        "unlink",
+        "unlinkat",
+        "linkat",
+        "mkdir",
+        "rmdir",
+        "open",
+        "open64",
+        "openat64",
+    ];
+    for n in bound {
+        assert!(
+            defined.contains(n) && !imported.contains(n),
+            "the layer's `{n}` is the binary's"
+        );
+        assert!(
+            door_names(n, &door),
+            "the layer binds `{n}`, a call on no file"
+        );
+    }
+    unbound(&imported, &door, CHANGES_NOTHING).unwrap_or_else(|e| panic!("{e}"));
+    // The check, held to firing: a call the layer binds left to libc, an
+    // excuse taken away, an excuse of nothing.
+    let mut loose = imported.clone();
+    loose.insert("fdatasync".into());
+    let e = unbound(&loose, &door, CHANGES_NOTHING).expect_err("fdatasync left to libc");
+    assert!(e.contains("libc's own `fdatasync`"), "{e}");
+    let less: Vec<_> = CHANGES_NOTHING
+        .iter()
+        .filter(|(n, _)| *n != "mmap")
+        .copied()
+        .collect();
+    let e = unbound(&imported, &door, &less).expect_err("mmap unexcused");
+    assert!(e.contains("libc's own `mmap`"), "{e}");
+    let mut more = CHANGES_NOTHING.to_vec();
+    more.push(("no_such_call", "r"));
+    more.push(("malloc", "r"));
+    let e = unbound(&imported, &door, &more).expect_err("excuses of nothing");
+    assert!(
+        e.contains("`no_such_call` is no call of the binary's")
+            && e.contains("`malloc` is no call the door bars"),
+        "{e}"
+    );
+}
+
+/// The library's sources, each file under `src/`, its tests with it.
+fn library_sources() -> Vec<(String, String)> {
+    fn walk(d: &Path, out: &mut Vec<PathBuf>) {
+        for e in std::fs::read_dir(d).unwrap().flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                walk(&p, out);
+            } else if p.extension().is_some_and(|x| x == "rs") {
+                out.push(p);
+            }
+        }
+    }
+    let mut files = Vec::new();
+    walk(&root().join("src"), &mut files);
+    assert!(files.len() > 10, "the library's sources: {}", files.len());
+    files
+        .into_iter()
+        .map(|p| {
+            let code = std::fs::read_to_string(&p).unwrap();
+            (p.display().to_string(), code)
+        })
+        .collect()
+}
+
+/// Each line of the library's code, comments aside, that holds `needle`.
+fn library_lines(needle: &str) -> Vec<String> {
+    library_sources()
+        .iter()
+        .flat_map(|(f, code)| {
+            code.lines()
+                .enumerate()
+                .filter(|(_, l)| !l.trim_start().starts_with("//") && l.contains(needle))
+                .map(|(i, l)| format!("{f}:{}: {}", i + 1, l.trim()))
+                .collect::<Vec<_>>()
+        })
+        .collect()
+}
+
+/// `syscall` and `ioctl` are libc's own under the layer
+/// (`CHANGES_NOTHING`), so a write, a sync or a change of names made
+/// through either would pass it by. The library names five system calls
+/// by number, none of which touches a file -- the fifth a test's, the
+/// vault's copy of its process for a snapshot's resume -- and makes one
+/// `ioctl`.
+#[test]
+fn the_library_makes_no_raw_call_that_changes_a_file() {
+    const RAW: &[&str] = &[
+        "SYS_ioprio_set",
+        "SYS_ioprio_get",
+        "SYS_membarrier",
+        "SYS_kcmp",
+        "SYS_clone",
+    ];
+    let named = library_lines("SYS_");
+    assert!(
+        named.len() >= RAW.len(),
+        "premise: the scan finds the library's raw calls: {named:?}"
+    );
+    let other: Vec<_> = named
+        .iter()
+        .filter(|l| !RAW.iter().any(|r| l.contains(r)))
+        .collect();
+    assert!(
+        other.is_empty(),
+        "a system call by number that the layer cannot see: {other:?}"
+    );
+    // The one `ioctl`: fscrypt's requests of a directory (`dirkey`), its
+    // policy and its key, which write no file's bytes and no name.
+    let ioctl = library_lines("libc::ioctl");
+    assert!(
+        ioctl.len() == 1 && ioctl[0].contains("src/db/dirkey.rs"),
+        "an ioctl the layer cannot see: {ioctl:?}"
+    );
+    // The scan, held to reading a call the library does make.
+    assert!(
+        !library_lines("libc::sync_file_range(").is_empty(),
+        "premise: the scan reads a call the library makes"
+    );
+}
+
+/// A store through a mapping it could write is a write no call makes. The
+/// library maps its files to read; what it maps to write is memory in no
+/// directory: the engine's own blocks, anonymous (`blocks`), and the
+/// memory files a store under a cipher keeps its plaintext in (`pager`,
+/// `memfd_create`).
+#[test]
+fn the_library_maps_no_file_to_write_through() {
+    const MEMORY: &[&str] = &["src/db/blocks.rs", "src/db/pager.rs"];
+    for needle in [
+        "MmapMut",
+        "map_mut(",
+        "map_copy(",
+        "RemapOptions",
+        "PROT_WRITE",
+    ] {
+        let found = library_lines(needle);
+        let elsewhere: Vec<_> = found
+            .iter()
+            .filter(|l| !MEMORY.iter().any(|m| l.contains(m)))
+            .collect();
+        assert!(
+            elsewhere.is_empty(),
+            "`{needle}`, a mapping to write through, outside {MEMORY:?}: {elsewhere:?}"
+        );
+    }
+    assert!(
+        library_lines("PROT_WRITE").len() >= 2 && !library_lines("Mmap::map(").is_empty(),
+        "premise: the scan reads the mappings the library makes"
+    );
+}
+
+/// A store opened makes its first spare run file at the segment work's
+/// first turn, behind a sync of the directory for it alone
+/// (`Maint::run_spare_look`), which no store this binary creates takes:
+/// the enumeration's are all made, and a made store's spare rides a
+/// landing's sync. That sync failed as a device fails one, with no seal
+/// in flight: the file is no spare, and the store keeps the failure,
+/// which the description that met it will not report again.
+#[test]
+fn a_reopened_stores_failed_sync_for_its_spare_run_is_kept() {
+    let d = dir("everysync-spare-look");
+    let s = cutfs::watch(&[&d]);
+    let opts = Options {
+        sync: SyncPolicy::Always,
+        ..common::files(common::options())
+    };
+    assert!(
+        opts.run_spare,
+        "premise: the store makes a run's file ahead"
+    );
+    let mut db = Db::create(&d, opts.clone()).unwrap();
+    for c in 0..4u32 {
+        db.append(format!("m{c:05}").as_bytes(), b"v");
+        db.commit().unwrap();
+    }
+    db.close().unwrap();
+    let writer = std::thread::current().id();
+    let fired = Arc::new(AtomicBool::new(false));
+    let (f2, root) = (fired.clone(), d.clone());
+    s.fault(Box::new(move |w, p| {
+        if f2.load(Ordering::SeqCst)
+            || kind(&root, writer, w, p).as_deref() != Some("fsync dir by supdb-maint")
+        {
+            return None;
+        }
+        f2.store(true, Ordering::SeqCst);
+        Some(libc::EIO)
+    }));
+    let mut db = Db::open(&d, opts).unwrap();
+    let t = std::time::Instant::now();
+    // 3: the file tried and not made (`Db::run_spare_state`).
+    while db.run_spare_state() != 3 {
+        assert!(
+            t.elapsed() < std::time::Duration::from_secs(60),
+            "the spare run file's sync was not failed: state {}, fired {}",
+            db.run_spare_state(),
+            fired.load(Ordering::SeqCst)
+        );
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    assert!(fired.load(Ordering::SeqCst), "premise: the sync failed");
+    db.append(b"z00000", b"after");
+    let answers = [
+        ("a commit", db.commit()),
+        ("a flush", db.flush()),
+        ("a settle", db.settle()),
+        ("a sync", db.sync()),
+        ("a commit after", db.commit()),
+    ];
+    let ok: Vec<&str> = answers
+        .iter()
+        .filter(|(_, r)| !matches!(r, Err(e) if e.to_string().contains(KEPT)))
+        .map(|(w, _)| *w)
+        .collect();
+    assert!(
+        ok.is_empty(),
+        "after the segment work's failed sync of the directory for a spare run file, {ok:?} \
+         answered other than the kept failure: {answers:?}"
+    );
+    s.fault(Box::new(|_, _| None));
+    drop(db);
+    drop(s);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// In a store kept in one file every seal writes the data file through a
+/// description of its own, so one seal's fdatasync can be in flight while
+/// another's no-wait writeback of the same file fails. The sync began
+/// before the failure: it is owed nothing of it, answers `Ok`, and what it
+/// had read is on the device, so the segment its landing's slot names is
+/// there at the reopen. Three seals: the first held in its fdatasync (the
+/// layer's seam, `Session::in_flight`), the second's writeback failed
+/// while it is, and a third begun after the failure, whose sync is the one
+/// laid past the loss. The second's failure is kept; the store reopens,
+/// with the first seal's segment and every commit.
+///
+/// The layer laid a failed writeback's loss from the last sync that had
+/// returned, so the pages the held sync had read were lost behind its
+/// `Ok`: the reopen refused a slot naming a segment "missing from the
+/// directory", in the enumeration under `SUPDB_TEST_ONEFILE=1` wherever
+/// the machine's load put one seal's sync across another's failed
+/// writeback.
+#[test]
+fn a_sync_in_flight_across_another_descriptions_failed_writeback_covers_what_it_read() {
+    let d = dir("everysync-inflight");
+    let s = cutfs::watch(&[&d]);
+    let opts = Options {
+        sync: SyncPolicy::Always,
+        one_file: true,
+        seal_bytes: 64 << 20,
+        l0_trigger: 1000,
+        ..common::options()
+    };
+    let one = |p: &Path| p.file_name().is_some_and(|n| n == "store.one");
+    let on_seal = || std::thread::current().name() == Some("supdb-seal");
+    // The first fdatasync of the data file by a seal's thread is held in
+    // flight until the test lets it go; each such sync is counted as it
+    // comes there and as it is answered.
+    let held = Arc::new(AtomicBool::new(false));
+    let go = Arc::new(AtomicBool::new(false));
+    let flights = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let answered = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let (h2, g2, f2) = (held.clone(), go.clone(), flights.clone());
+    s.in_flight(Arc::new(move |what, p| {
+        if what != "fdatasync" || !one(p) || !on_seal() {
+            return;
+        }
+        if f2.fetch_add(1, Ordering::SeqCst) == 0 {
+            h2.store(true, Ordering::SeqCst);
+            let t = std::time::Instant::now();
+            while !g2.load(Ordering::SeqCst) && t.elapsed() < std::time::Duration::from_secs(60) {
+                std::thread::sleep(std::time::Duration::from_micros(200));
+            }
+        }
+    }));
+    let a2 = answered.clone();
+    s.after_sync(Arc::new(move |what, p, _, _| {
+        if what == "fdatasync" && one(p) && on_seal() {
+            a2.fetch_add(1, Ordering::SeqCst);
+        }
+    }));
+    let wait = |what: &str, f: &dyn Fn() -> bool| {
+        let t = std::time::Instant::now();
+        while !f() {
+            assert!(
+                t.elapsed() < std::time::Duration::from_secs(60),
+                "{what}: never"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    };
+    let mut db = Db::create(&d, opts.clone()).unwrap();
+    let batch = |db: &mut Db, b: u32| {
+        for j in 0..40u32 {
+            db.put(format!("k{b}-{j:03}").as_bytes(), &[b as u8 + 1; 300]);
+        }
+        db.commit().unwrap();
+    };
+    // The first seal, held in its fdatasync of the data file.
+    batch(&mut db, 0);
+    db.seal().unwrap();
+    wait("the first seal's fdatasync in flight", &|| {
+        held.load(Ordering::SeqCst)
+    });
+    // The second, whose first writeback of the data file fails beside it.
+    let failed = Arc::new(AtomicBool::new(false));
+    let fl = failed.clone();
+    s.fault(Box::new(move |w, p| {
+        if w != "writeback" || !one(p) || !on_seal() || fl.swap(true, Ordering::SeqCst) {
+            return None;
+        }
+        Some(libc::EIO)
+    }));
+    batch(&mut db, 1);
+    db.seal().unwrap();
+    wait("the second seal's failed writeback", &|| {
+        failed.load(Ordering::SeqCst)
+    });
+    // Its own fdatasync hears the failure.
+    wait("the second seal's fdatasync answered", &|| {
+        answered.load(Ordering::SeqCst) >= 1
+    });
+    // The third, begun after the failure: its description is owed
+    // nothing, and its sync is laid past the loss.
+    batch(&mut db, 2);
+    db.seal().unwrap();
+    wait("the third seal's fdatasync answered", &|| {
+        answered.load(Ordering::SeqCst) >= 2
+    });
+    assert!(
+        held.load(Ordering::SeqCst) && !go.load(Ordering::SeqCst),
+        "premise: the first seal's sync is in flight still"
+    );
+    assert_eq!(s.faults(), 1, "premise: one writeback failed");
+    // The first let go: it answers `Ok`, its seal lands and a slot names
+    // its segment; the second's failure is kept behind it.
+    go.store(true, Ordering::SeqCst);
+    wait("the second seal's failure kept", &|| db.seals_wedged());
+    // The second's sync was owed the failure and answered it before it
+    // took a ticket, so two came to the seam and three were answered.
+    assert!(
+        flights.load(Ordering::SeqCst) >= 2 && answered.load(Ordering::SeqCst) >= 3,
+        "premise: three seals' syncs of the data file, the first held across the failure: {} \
+         in flight, {} answered",
+        flights.load(Ordering::SeqCst),
+        answered.load(Ordering::SeqCst)
+    );
+    assert_ne!(db.levels(), (0, 0), "premise: the first seal landed");
+    let e = db.flush().expect_err("the flush answers the kept failure");
+    assert!(e.to_string().contains(KEPT), "kept: {e}");
+    s.fault(Box::new(|_, _| None));
+    s.cut_now();
+    drop(db);
+    s.restore(cutfs::Mode::Drop);
+    let db = Db::open(&d, opts).unwrap_or_else(|e| {
+        panic!("the store does not reopen after a failed writeback beside a sync in flight: {e}")
+    });
+    for b in 0..3u32 {
+        for j in (0..40u32).step_by(7) {
+            assert_eq!(
+                read_vec(&db, format!("k{b}-{j:03}").as_bytes()),
+                vec![vec![b as u8 + 1; 300]],
+                "batch {b}, key {j}, reopened"
+            );
+        }
+    }
+    drop(db);
+    drop(s);
+    let _ = std::fs::remove_dir_all(&d);
+}

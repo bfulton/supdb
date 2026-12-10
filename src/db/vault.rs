@@ -2990,7 +2990,7 @@ impl Vault {
         }
         let out = out.file;
         if sync {
-            out.sync_all()?;
+            out.sync_all().map_err(sync_failed)?;
         } else {
             out.ride();
         }
@@ -4621,7 +4621,7 @@ impl Plain<'_> {
     #[inline]
     pub(crate) fn sync_data(&self) -> Result<()> {
         door("syncs a file");
-        self.0.sync_data()
+        self.0.sync_data().map_err(sync_failed)
     }
 
     /// `sync_data` of the file at `path`, whose first `covers` bytes were
@@ -4634,7 +4634,7 @@ impl Plain<'_> {
     #[inline]
     pub(crate) fn sync_data_at(&self, path: &Path, covers: u64) -> Result<()> {
         door("syncs a file");
-        self.0.sync_data()?;
+        self.0.sync_data().map_err(sync_failed)?;
         if tracing() {
             note_synced(path, covers);
         }
@@ -4771,8 +4771,8 @@ impl File {
     pub(crate) fn sync_data(&self) -> Result<()> {
         door("syncs a file");
         match self.kept() {
-            Kept::Os(f) => f.sync_data(),
-            Kept::Ext(x) => x.sync(),
+            Kept::Os(f) => f.sync_data().map_err(sync_failed),
+            Kept::Ext(x) => x.sync().map_err(sync_failed),
         }
     }
 
@@ -4795,8 +4795,8 @@ impl File {
     pub(crate) fn sync_all(&self) -> Result<()> {
         door("syncs a file");
         match self.kept() {
-            Kept::Os(f) => f.sync_all(),
-            Kept::Ext(x) => x.sync(),
+            Kept::Os(f) => f.sync_all().map_err(sync_failed),
+            Kept::Ext(x) => x.sync().map_err(sync_failed),
         }
     }
 
@@ -5081,7 +5081,7 @@ impl File {
                     | libc::SYNC_FILE_RANGE_WAIT_AFTER,
             );
             if rc != 0 {
-                return Err(Error::last_os_error());
+                return Err(sync_failed(Error::last_os_error()));
             }
             Ok(())
         }
@@ -5670,7 +5670,8 @@ pub(crate) fn sync_slot(
         Some(e) => Err(e),
         // A slot is a file of the directory's own.
         None => f.plain().sync_data(),
-    }?;
+    }
+    .map_err(sync_failed)?;
     note_file("sync_slot", path, f);
     Ok(())
 }
@@ -5711,7 +5712,7 @@ fn plain_copy_synced(from: &Path, to: &Path) -> Result<u64> {
     let mut src = OsFile::open(from)?;
     let mut out = OsFile::create(to)?;
     let n = std::io::copy(&mut src, &mut out)?;
-    out.sync_all()?;
+    out.sync_all().map_err(sync_failed)?;
     trace_file_synced(to);
     Ok(n)
 }
@@ -6153,8 +6154,8 @@ pub(crate) fn sync_dir(dir: impl AsRef<Path>) -> Result<()> {
     door("syncs a directory");
     let dir = dir.as_ref();
     match under(dir) {
-        Some(v) => OsFile::open(&v.real)?.sync_all()?,
-        None => OsFile::open(dir)?.sync_all()?,
+        Some(v) => OsFile::open(&v.real)?.sync_all().map_err(sync_failed)?,
+        None => OsFile::open(dir)?.sync_all().map_err(sync_failed)?,
     }
     if IO_SEAMS.load(Ordering::Relaxed) & SEAM_TRACE != 0 {
         io_trace("sync_dir", dir);
@@ -6168,7 +6169,7 @@ pub(crate) fn sync_dir(dir: impl AsRef<Path>) -> Result<()> {
 pub(crate) fn sync_file(path: impl AsRef<Path>) -> Result<()> {
     door("syncs a file");
     let path = path.as_ref();
-    open(path)?.sync_all()?;
+    open(path)?.sync_all().map_err(sync_failed)?;
     if IO_SEAMS.load(Ordering::Relaxed) & SEAM_TRACE != 0 {
         io_trace("sync_file", path);
     }
@@ -6224,9 +6225,9 @@ impl HeldDir {
         door("syncs a directory");
         let seams = IO_SEAMS.load(Ordering::Relaxed);
         if seams != 0 {
-            return self.sync_seamed(seams);
+            return self.sync_seamed(seams).map_err(sync_failed);
         }
-        self.os.sync_all()
+        self.os.sync_all().map_err(sync_failed)
     }
 
     /// A test's: this party's fsync of the directory failed in a real
@@ -6287,7 +6288,7 @@ impl Watch {
     pub(crate) fn sync_data(&mut self) -> Result<()> {
         self.f.sync_data()?;
         if IO_SEAMS.load(Ordering::Relaxed) & SEAM_MARK != 0 {
-            return heard(file_key(&self.f)?, &mut self.heard, "file");
+            return heard(file_key(&self.f)?, &mut self.heard, "file").map_err(sync_failed);
         }
         Ok(())
     }
@@ -6353,6 +6354,85 @@ fn mark_key(key: (u64, u64)) {
         None => marks.push((key, at)),
     }
     IO_SEAMS.fetch_or(SEAM_MARK, Ordering::Relaxed);
+}
+
+/// A failed sync or barrier, as whoever hears it is told: a write the
+/// device may not hold, which the store keeps until it is reopened
+/// (`Db::lost`), told apart from a failed write whose bytes are put back
+/// or dropped, which is answered once. Every sync and barrier this module
+/// and `onefile` make answers its failure so marked, a test's in a real
+/// one's place included, and a caller that rewords an error it may carry
+/// keeps the mark (`context`).
+#[derive(Debug)]
+pub(crate) struct SyncFailed(Error);
+
+impl std::fmt::Display for SyncFailed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+impl std::error::Error for SyncFailed {}
+
+/// `e`, the failure of a sync or a barrier, marked as one (`SyncFailed`):
+/// of its kind, in its own words.
+#[cold]
+#[inline(never)]
+pub(crate) fn sync_failed(e: Error) -> Error {
+    if is_sync_failure(&e) {
+        return e;
+    }
+    Error::new(e.kind(), SyncFailed(e))
+}
+
+/// Whether `e` is a failed sync or barrier (`SyncFailed`).
+pub(crate) fn is_sync_failure(e: &Error) -> bool {
+    e.get_ref().is_some_and(|r| r.is::<SyncFailed>())
+}
+
+/// `e` as the device answered it, its mark (`SyncFailed`) taken off: the
+/// failure of a sync of files the store does not keep -- a checkpoint's,
+/// in a directory of the caller's -- which loses nothing of the store and
+/// is answered once, never kept.
+#[cold]
+#[inline(never)]
+pub(crate) fn unmarked(e: Error) -> Error {
+    if !is_sync_failure(&e) {
+        return e;
+    }
+    match e.into_inner().map(|b| b.downcast::<SyncFailed>()) {
+        Some(Ok(s)) => s.0,
+        Some(Err(b)) => Error::other(b),
+        None => Error::other("a marked sync failure with no error inside it"),
+    }
+}
+
+/// `e` reworded as `what: e`, of `e`'s kind where it is a failed sync,
+/// and marked so still (`SyncFailed`); any other error as the plain error
+/// every caller made of it with the crate's `err` before
+/// (`ErrorKind::InvalidData`). With `reworded`, the ways the library words
+/// an error from a caught one (`tests/source.rs`).
+#[cold]
+#[inline(never)]
+pub(crate) fn context(e: Error, what: &str) -> Error {
+    if is_sync_failure(&e) {
+        Error::new(e.kind(), SyncFailed(Error::other(format!("{what}: {e}"))))
+    } else {
+        Error::new(std::io::ErrorKind::InvalidData, format!("{what}: {e}"))
+    }
+}
+
+/// `e` in `words`, which show it otherwise than `context` does: of `e`'s
+/// kind, and marked a failed sync where `e` is (`SyncFailed`). With `e`'s
+/// own words, a copy of it, which `io::Error` does not make.
+#[cold]
+#[inline(never)]
+pub(crate) fn reworded(e: &Error, words: String) -> Error {
+    if is_sync_failure(e) {
+        Error::new(e.kind(), SyncFailed(Error::other(words)))
+    } else {
+        Error::new(e.kind(), words)
+    }
 }
 
 /// The failure of a mark on `key` this party has not heard of, once.
@@ -8446,5 +8526,60 @@ pub(crate) mod tests {
         })
         .expect("a thread of another name is the caller's");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// Every sync and barrier this module makes answers its failure marked
+/// (`SyncFailed`), of the failure's kind, so that whoever hears it keeps it
+/// (`Db::lost`): held to a file whose fsync fails at each, `/dev/null`,
+/// whose fsync and fdatasync answer `EINVAL` as a device's error would
+/// answer `EIO`. And a rewording keeps the mark, and gives none to an
+/// error that had none (`context`).
+#[cfg(all(test, target_os = "linux"))]
+mod sync_marks {
+    use super::*;
+
+    fn marked(r: Result<()>, what: &str) {
+        let e = r.expect_err(what);
+        assert!(is_sync_failure(&e), "{what}: answered unmarked: {e}");
+        assert_eq!(
+            e.kind(),
+            ErrorKind::InvalidInput,
+            "{what}: of its kind: {e}"
+        );
+    }
+
+    #[test]
+    fn every_sync_answers_its_failure_marked() {
+        let null = Path::new("/dev/null");
+        let f = open(null).unwrap();
+        marked(f.sync_data(), "File::sync_data");
+        marked(f.sync_data_at(null), "File::sync_data_at");
+        marked(f.sync_all(), "File::sync_all");
+        marked(f.plain().sync_data(), "Plain::sync_data");
+        marked(f.plain().sync_data_at(null, 0), "Plain::sync_data_at");
+        marked(sync_slot(&f, null, None), "sync_slot");
+        marked(sync_file(null), "sync_file");
+        marked(sync_dir(null), "sync_dir");
+        marked(watch(null).unwrap().sync_data(), "Watch::sync_data");
+        marked(hold_dir(null).unwrap().sync(), "HeldDir::sync");
+    }
+
+    #[test]
+    fn a_reworded_failed_sync_keeps_its_mark_and_kind() {
+        let e = context(
+            sync_failed(Error::from(ErrorKind::StorageFull)),
+            "compact finish",
+        );
+        assert!(is_sync_failure(&e), "{e}");
+        assert_eq!(e.kind(), ErrorKind::StorageFull);
+        assert!(e.to_string().starts_with("compact finish: "), "{e}");
+        let again = sync_failed(e);
+        assert!(is_sync_failure(&again), "marked once, and still");
+        let plain = context(Error::from(ErrorKind::StorageFull), "compact finish");
+        assert!(
+            !is_sync_failure(&plain),
+            "a write's failure is not a sync's: {plain}"
+        );
     }
 }
