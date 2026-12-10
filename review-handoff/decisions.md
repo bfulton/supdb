@@ -2149,3 +2149,14 @@ Cipher memory file left after Db::crash: if the published state holds it, retire
 - RULED, T1: the property is reach (the room short of the tables); no special case by where the limit came
   from; what bounds the staleness of the top last read when the others grow and the tables do not is to be
   said, with the reach a measured quantity.
+
+## 8:02 AM ET Dec 10 — kept's cost against 80ca119 on 1d71167c is RED; the base's side read from my own count
+- Kept 7:53: `Reader::part_read_z` +2.958 an op in read_z (bound 2.600); `Reader::scan_blocks` +23.984 an op in
+  scan and scan_long (bound 5.200) and `Reader::raw_scan` +2.000; `Reader::merge_due_of` in merge and land;
+  `raw_scan` +0.255 an op and `Db::settle` +72 in land. Every other probe green; `seal_live` in no moved list.
+- The base's own rows, from my count on 9bb9bcb0 (green whole): part_read_z +2.505 (read_z), +2.000 (read_s);
+  scan_blocks +5.194; raw_scan, merge_due_of and Db::settle in no moved list. So the head carries, against the
+  base: scan_blocks about +18.79 a scan, raw_scan +2.000, part_read_z about +0.453 an op, merge_due_of, settle +72.
+  The branch's own; its count against 80ca119 had never completed before today.
+- RULED (`now`, 8:02): the onefile fix first; then one count of the red probes, head against 283d193e, read by
+  instruction; no bound, no raise; each line taken back to the base's count or brought to me named.
