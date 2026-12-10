@@ -2239,3 +2239,27 @@ Cipher memory file left after Db::crash: if the published state holds it, retire
   half failed. Replay behind (1): with a window of three, 16 of 44 banked rows call an engine cell worse.
 - FOR THE FINAL STEP: `land_readable`'s 48 and `Db::settle`'s 45 over the run are the base's against 80ca119,
   each under the slack alone; the bound lines the two pieces add cover them.
+
+## 9:11 AM ET Dec 10 — tenx: the kill split by site; what breaks the bound is growth BETWEEN readings; (i) and (ii) ruled
+- Tenx 9:05, pushed c8e8e9db (`Room::ordered`, the ask that does not wait, its litmus red with the look after
+  the unlock out: 8,221 of 1,000,000 missed; PieceBuf for the writer's buffer, which was write_all's +11.98 an op
+  in seal; `z_resident`; the watch line by site).
+- At the kill (30M under 332 MiB): engine blocks 118 MB mapped, 100 resident (jobs' arrays 21, tables and the
+  copy 97, inside the 132 the room gave them); the allocator 191 MB, 105 in use (z_resident 74), 86 free. Idle,
+  78 MB of the allocator's free pages stay resident after 83 trims: seven arenas wholly free, tops that
+  `malloc_trim` does not shrink, left by transients (the ordered index's composer 16.1 and 12.2 MB, blooms, 2 MB
+  buffers).
+- The count that tested it: thresholds pinned in the pass's environment, free pages 4.4 MB where they read
+  86-106, and the pass KILLED EARLIER, in the shuffled load's flush: the tables took the room they were given
+  (blocks 239 MB resident), and what grows after a reading and is no table (the merge's writer arrays 43 MB, the
+  kernel's charge 28, the heap) broke the sum. The census's `room_others_step` is that quantity: 36 MB by the
+  load's end, 59-65 at lag point 1.
+- RULED (`now`, 9:11): (i) the room holds back the largest step it measured (room = limit - others - kernel -
+  copies - max(reserve, step); the reach from the same number, no typed constant): build it red first; the
+  series of steps to me before the constant is trusted, since a running maximum counts a once-only standing
+  arrival twice for life; tested as a controller with its inputs fed back; priced by (c)'s sittings. (ii) the
+  large transients as mappings (the composer's buffer first), in the piece after (i): CLAUDE.md's rule that a
+  library gives its large transient buffers back; priced in core by first-touch pages and the loads' time, and
+  taken only in reach if in core it loses.
+- My ten runs of the once-red everysync test on 18ca031d under the one-file switch: 9 green of 9 finished, 0
+  "missing"; the tenth running.
