@@ -2716,3 +2716,30 @@ Cipher memory file left after Db::crash: if the published state holds it, retire
   at 10M. RULED 5:22: accepted; no fea72856 run at 30M. The unnamed wait in the 10% burst under 1.25 GiB
   (head 2 low reps of 8, 283d193e 1 of 4, 80ca119 0 of 8) is not the piece's to fix; one bounded hour of
   stallwatch to name the waiter and the holder, a line back; it goes to the final timing against 80ca119.
+
+## 5:34 PM ET Dec 10 — BENCH: the zbuild door red NAMED and fixed (unpushed); TENX: the slow burst's wait named, to ROADMAP
+- Bench 5:28 (3bcc9131, unpushed): the cause is the builder at a merge's finish (`ZFinish::build`), which
+  nobody joins: its end is a word (`ZFinishEnd`'s drop) a close waits for, and the closure's captures, the
+  store's `Arc<Shared>` among them, dropped after its guards. So it said it had ended and then let go of the
+  store; a close that went on at the word left it the last holder, and it dropped the store, files and cache,
+  on a thread no crash waited for: the door's panic under a cipher. Shown by a seam (`finish_end_pause`,
+  cfg(test)): the builder's holds at the word `(2, 1)` against `(1, 1)`. Fix at both spawn sites: the body
+  handed by value to `spent(f)`, run and dropped with every capture before the guards go (a closure called
+  in place stayed red: a temporary dropped after the locals). The other `on_thread` closures read, one line
+  each in the commit. tests/zdoor.rs gone (it showed nothing: `Db::crash` never drops the store).
+- RULED 5:34: accepted, in #89, inside the bound. At its merge of kept: K1's keep in the same function is
+  read by mechanism (the keep inside the body `spent` runs, before the word), said in the merge commit, with
+  its library test and `finish-one` eight at once on the merged tree; `cost.sh 80ca119 land seal` again
+  after the merge. My fuzz loop of that config stopped by me (two runs, exit 0 both).
+- Tenx 5:30 (df945e5e): the wait named under a watch: the writer in its own fdatasync
+  (`folio_wait_writeback`), 0.87 s of a 1.56 s burst, the holder the device's writeback while a seal's piece
+  is written out; no thread of the store's. Bursts over 1.2 s: head 3 of 14, 283d193e 1 of 4, 80ca119 0 of
+  12. T3's mutants (one survived beside its neighbours: the allocator's free bytes are the process's; the
+  fixture now under a stride nothing frees), T4 read, T5 (2037904e: the landing walked bounds for a handle
+  refused its tables; `Shared::table_handles`; red first, mutant red), T6's sentence, lists green.
+- RULED 5:34: accepted. The wait is the base's, not the room's, and 4 of 18 against 0 of 12 does not resolve
+  (about one in nine from one rate): ROADMAP.md on tenx's branch with command, watch, tally, stack and the
+  next step (a bisect by the count of fdatasyncs over a tenth of a second a burst); no bisect now. Carried
+  to the final timing against 80ca119.
+- Hosted, kept's run 48651776413 on 22277754: eight jobs green, test (ubuntu-24.04) and (ubuntu-24.04-arm)
+  running at 5:36.
