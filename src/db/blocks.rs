@@ -67,6 +67,8 @@ pub(crate) enum Site {
     /// An ordered index builder's copy of the keys and where each starts.
     IndexKeys,
     IndexStarts,
+    /// An ordered index as it is composed: a head a key.
+    IndexHeads,
     /// A merge's key list: the keys cut short and where each starts.
     ListKeys,
     ListOffs,
@@ -77,7 +79,7 @@ pub(crate) enum Site {
 
 impl Site {
     /// The sites a store's jobs have, in the order `big_maps` answers.
-    pub(crate) const ALL: [(Site, &'static str); 13] = [
+    pub(crate) const ALL: [(Site, &'static str); 14] = [
         (Site::SortRecs, "sort records"),
         (Site::SortScratch, "sort scratch"),
         (Site::SortOrder, "sort order"),
@@ -89,6 +91,7 @@ impl Site {
         (Site::Trailer, "trailer"),
         (Site::IndexKeys, "index keys"),
         (Site::IndexStarts, "index starts"),
+        (Site::IndexHeads, "index heads"),
         (Site::ListKeys, "list keys"),
         (Site::ListOffs, "list offsets"),
     ];
@@ -96,11 +99,11 @@ impl Site {
 
 /// The `BigVec` buffers that became mappings, by site, process-wide,
 /// ever: what a test holds a store's jobs to having done.
-static BIG_MAPS: [AtomicUsize; 14] = [const { AtomicUsize::new(0) }; 14];
+static BIG_MAPS: [AtomicUsize; 15] = [const { AtomicUsize::new(0) }; 15];
 
 /// The bytes of the `BigVec` mappings standing now, by site, process-wide:
 /// whose a large mapping is, read beside the blocks by length.
-static BIG_LIVE: [AtomicUsize; 14] = [const { AtomicUsize::new(0) }; 14];
+static BIG_LIVE: [AtomicUsize; 15] = [const { AtomicUsize::new(0) }; 15];
 
 /// The bytes the jobs' mappings hold standing now, by site, as `Site::ALL`
 /// names them.
@@ -1021,7 +1024,9 @@ impl<T: Copy> Drop for BigVec<T> {
     }
 }
 
-/// A segment writer's buffer of the piece it writes next: one block, a
+/// A job's buffer of bytes whose size is known as it is made -- a segment
+/// writer's of the piece it writes next, an ordered index's as it is
+/// composed: one block, a
 /// mapping of its own where the store maps its jobs' arrays and that many
 /// bytes are a mapping's, and the allocator's otherwise. A `BigVec` asks at
 /// every append and every read which of its two forms it is in, twelve
@@ -1032,6 +1037,7 @@ pub(crate) struct PieceBuf {
     len: usize,
     cap: usize,
     mapped: bool,
+    site: Site,
 }
 
 // SAFETY: a `PieceBuf` owns its block of bytes, as a `Vec<u8>` does.
@@ -1040,24 +1046,26 @@ unsafe impl Send for PieceBuf {}
 unsafe impl Sync for PieceBuf {}
 
 impl PieceBuf {
-    /// Room for `cap` bytes, none of it touched.
-    pub(crate) fn with_capacity(cap: usize, maps: impl Into<Maps>) -> PieceBuf {
+    /// Room for `cap` bytes, none of it touched, counted at `site` where
+    /// it is a mapping.
+    pub(crate) fn with_capacity(cap: usize, site: Site, maps: impl Into<Maps>) -> PieceBuf {
         let cap = cap.max(ALIGN);
         let mapped = maps.into() != Maps::Heap;
         let p = alloc(cap, false, mapped);
-        PieceBuf::count(0, cap, mapped);
+        PieceBuf::count(site, 0, cap, mapped);
         PieceBuf {
             p,
             len: 0,
             cap,
             mapped,
+            site,
         }
     }
 
-    /// The census's count of the writers' buffers that are mappings, moved
+    /// The census's count of the site's buffers that are mappings, moved
     /// from `old` bytes to `new`.
-    fn count(old: usize, new: usize, mapped: bool) {
-        let site = Site::WriterBuf as usize;
+    fn count(site: Site, old: usize, new: usize, mapped: bool) {
+        let site = site as usize;
         if maps(old, mapped) {
             BIG_LIVE[site].fetch_sub(old, Ordering::Relaxed);
         }
@@ -1094,8 +1102,27 @@ impl PieceBuf {
         // with this `mapped`, its first `self.len` written, and `self.p`
         // is replaced below.
         self.p = unsafe { regrow(self.p, self.cap, cap, self.len, self.mapped) };
-        PieceBuf::count(self.cap, cap, self.mapped);
+        PieceBuf::count(self.site, self.cap, cap, self.mapped);
         self.cap = cap;
+    }
+
+    /// `n` bytes long, the bytes past the length zero: a buffer laid out
+    /// whole before its bytes are stored into it.
+    pub(crate) fn resize_zeroed(&mut self, n: usize) {
+        if n > self.len {
+            if n > self.cap {
+                self.grow(n - self.len);
+            }
+            // SAFETY: `n` is within the capacity, and the bytes from the
+            // length to `n` are this buffer's alone.
+            unsafe { std::ptr::write_bytes(self.p.add(self.len), 0, n - self.len) };
+        }
+        self.len = n;
+    }
+
+    /// Cut to `n` bytes where it holds more.
+    pub(crate) fn truncate(&mut self, n: usize) {
+        self.len = self.len.min(n);
     }
 
     #[inline]
@@ -1124,7 +1151,7 @@ impl std::ops::DerefMut for PieceBuf {
 impl Drop for PieceBuf {
     fn drop(&mut self) {
         if maps(self.cap, self.mapped) {
-            BIG_LIVE[Site::WriterBuf as usize].fetch_sub(self.cap, Ordering::Relaxed);
+            BIG_LIVE[self.site as usize].fetch_sub(self.cap, Ordering::Relaxed);
         }
         // SAFETY: the block is `self.cap` bytes from `alloc` or `regrow`
         // with this `mapped`, and nothing reads it after.

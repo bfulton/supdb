@@ -296,6 +296,8 @@ pub struct Builder {
     starts: crate::db::blocks::BigVec<u32>,
     bytes: crate::db::blocks::BigVec<u8>,
     n: usize,
+    /// Where the index is composed at the finish, as the copies are kept.
+    maps: crate::db::blocks::Maps,
 }
 
 impl Default for Builder {
@@ -317,7 +319,14 @@ impl Builder {
             starts: crate::db::blocks::BigVec::new(crate::db::blocks::Site::IndexStarts, mapped),
             bytes: crate::db::blocks::BigVec::new(crate::db::blocks::Site::IndexKeys, mapped),
             n: 0,
+            maps: mapped,
         }
+    }
+
+    /// Where this builder keeps its copies and composes its index
+    /// (`new_in`).
+    pub(crate) fn maps(&self) -> crate::db::blocks::Maps {
+        self.maps
     }
 
     /// Room for `n` keys of about `key_bytes` in all, so the buffers do
@@ -345,22 +354,29 @@ impl Builder {
     /// The file's bytes: a header, one head a key, a checksum. Bound to no
     /// segment: an index a store opens is bound (`finish_bound`).
     pub fn finish(self) -> Vec<u8> {
-        self.finish_source(0)
+        self.finish_source(0).to_vec()
     }
 
     /// `finish`, the index bound to the segment whose key-section checksum
     /// row has the CRC-32C `row_crc` (`SOURCE_AT`).
     pub fn finish_bound(self, row_crc: u32) -> Vec<u8> {
+        self.finish_bound_in(row_crc).to_vec()
+    }
+
+    /// `finish_bound` for the store's own jobs: the bytes in the buffer
+    /// they were composed in, a mapping where the builder's arrays are.
+    pub(crate) fn finish_bound_in(self, row_crc: u32) -> IndexBytes {
         self.finish_source(SOURCE_BOUND | u64::from(row_crc))
     }
 
-    fn finish_source(mut self, source: u64) -> Vec<u8> {
+    fn finish_source(mut self, source: u64) -> IndexBytes {
         self.starts.push(self.bytes.len() as u32);
         let (starts, bytes) = (&self.starts, &self.bytes);
         Builder::finish_from_source(
             self.n,
             &|i| &bytes[starts[i] as usize..starts[i + 1] as usize],
             source,
+            self.maps,
         )
     }
 
@@ -368,18 +384,19 @@ impl Builder {
     /// order, `key_at(i)` the i-th -- through the one `Composer` `finish`
     /// also runs its own copies through, so the two produce the same bytes.
     pub fn finish_from<'a>(n: usize, key_at: &dyn Fn(usize) -> &'a [u8]) -> Vec<u8> {
-        Builder::finish_from_source(n, key_at, 0)
+        Builder::finish_from_source(n, key_at, 0, crate::db::blocks::Maps::Heap).to_vec()
     }
 
     fn finish_from_source<'a>(
         n: usize,
         key_at: &dyn Fn(usize) -> &'a [u8],
         source: u64,
-    ) -> Vec<u8> {
+        maps: crate::db::blocks::Maps,
+    ) -> IndexBytes {
         let mut c = if n == 0 {
-            Composer::new(0, &[], &[])
+            Composer::new_in(0, &[], &[], maps)
         } else {
-            Composer::new(n, key_at(0), key_at(n - 1))
+            Composer::new_in(n, key_at(0), key_at(n - 1), maps)
         };
         for i in 0..n {
             c.push(key_at(i));
@@ -387,6 +404,36 @@ impl Builder {
         c.finish_source(source)
     }
 }
+
+/// What `with_facts` asks of a finished index's bytes, so one body serves
+/// the store's buffer and a `Vec`.
+pub(crate) trait FinishedBytes: std::ops::DerefMut<Target = [u8]> {
+    fn truncate(&mut self, n: usize);
+    fn extend_from_slice(&mut self, s: &[u8]);
+}
+
+impl FinishedBytes for Vec<u8> {
+    fn truncate(&mut self, n: usize) {
+        Vec::truncate(self, n)
+    }
+    fn extend_from_slice(&mut self, s: &[u8]) {
+        Vec::extend_from_slice(self, s)
+    }
+}
+
+impl FinishedBytes for IndexBytes {
+    fn truncate(&mut self, n: usize) {
+        crate::db::blocks::PieceBuf::truncate(self, n)
+    }
+    fn extend_from_slice(&mut self, s: &[u8]) {
+        crate::db::blocks::PieceBuf::extend_from_slice(self, s)
+    }
+}
+
+/// A composed index's bytes, in the buffer they were composed in
+/// (`blocks::PieceBuf`): the allocator's, or a mapping of its own for a
+/// store's job (`Composer::new_in`).
+pub(crate) type IndexBytes = crate::db::blocks::PieceBuf;
 
 /// The index composed a key at a time from keys someone else is walking:
 /// told the count and the first and last key up front -- the common
@@ -396,7 +443,7 @@ impl Builder {
 /// each, so the builder's copy of the keys
 /// is never made.
 pub struct Composer {
-    out: Vec<u8>,
+    out: IndexBytes,
     pfx: usize,
     len0: usize,
     uniform: bool,
@@ -407,6 +454,21 @@ pub struct Composer {
 impl Composer {
     /// For `n` keys, the first and the last of them.
     pub fn new(n: usize, first: &[u8], last: &[u8]) -> Composer {
+        Composer::new_in(n, first, last, crate::db::blocks::Maps::Heap)
+    }
+
+    /// `new` for the store's own jobs: the index composed in a mapping of
+    /// its own where `maps` says the job's arrays are and the index is
+    /// large, eight bytes a key, which a seal's or a merge's thread
+    /// otherwise takes from its arena and leaves there free and resident
+    /// when the index is written -- sixteen megabytes of an arena's top at
+    /// thirty million keys, which no trim returns.
+    pub(crate) fn new_in(
+        n: usize,
+        first: &[u8],
+        last: &[u8],
+        maps: impl Into<crate::db::blocks::Maps>,
+    ) -> Composer {
         let pfx = if n == 0 {
             0
         } else {
@@ -416,8 +478,12 @@ impl Composer {
         // Laid out whole: every head has its place from here, so a push
         // is one store of eight bytes where the extend it was, of a
         // length the compiler did not see, called `memcpy` for each key.
-        let mut out = Vec::with_capacity(HEADER + n * HEAD + 4);
-        out.resize(HEADER + n * HEAD, 0);
+        let mut out = IndexBytes::with_capacity(
+            HEADER + n * HEAD + 4,
+            crate::db::blocks::Site::IndexHeads,
+            maps,
+        );
+        out.resize_zeroed(HEADER + n * HEAD);
         Composer {
             out,
             pfx,
@@ -444,21 +510,27 @@ impl Composer {
     /// The file's bytes: a header, one head a key, a checksum. Bound to no
     /// segment: an index a store opens is bound (`finish_bound`).
     pub fn finish(self) -> Vec<u8> {
-        self.finish_source(0)
+        self.finish_source(0).to_vec()
     }
 
     /// `finish`, the index bound to the segment whose key-section checksum
     /// row has the CRC-32C `row_crc` (`SOURCE_AT`).
     pub fn finish_bound(self, row_crc: u32) -> Vec<u8> {
+        self.finish_bound_in(row_crc).to_vec()
+    }
+
+    /// `finish_bound` for the store's own jobs: the bytes in the buffer
+    /// they were composed in.
+    pub(crate) fn finish_bound_in(self, row_crc: u32) -> IndexBytes {
         self.finish_source(SOURCE_BOUND | u64::from(row_crc))
     }
 
-    fn finish_source(mut self, source: u64) -> Vec<u8> {
+    fn finish_source(mut self, source: u64) -> IndexBytes {
         assert_eq!(
             self.pushed, self.n,
             "an ordered index of every key it was told of"
         );
-        let w = |out: &mut Vec<u8>, at: usize, v: u64| {
+        let w = |out: &mut IndexBytes, at: usize, v: u64| {
             out[at..at + 8].copy_from_slice(&v.to_le_bytes());
         };
         w(&mut self.out, 0, MAGIC);
@@ -494,7 +566,7 @@ impl Composer {
 /// the facts covered by it and by a checksum of their own. A step after the
 /// finish and not in it, so that an index written without facts is
 /// composed as it always was.
-pub(crate) fn with_facts(mut bytes: Vec<u8>, facts: &[u8]) -> Vec<u8> {
+pub(crate) fn with_facts<B: FinishedBytes>(mut bytes: B, facts: &[u8]) -> B {
     debug_assert!(bytes.len() >= HEADER + 4, "a finished index");
     let body = bytes.len() - 4;
     bytes.truncate(body);

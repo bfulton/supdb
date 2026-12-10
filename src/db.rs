@@ -10396,7 +10396,7 @@ impl AlignedWriter {
         }
         AlignedWriter {
             file,
-            buf: blocks::PieceBuf::with_capacity(piece, maps),
+            buf: blocks::PieceBuf::with_capacity(piece, blocks::Site::WriterBuf, maps),
             written: 0,
             stream_src: None,
             held_from: 0,
@@ -11581,7 +11581,11 @@ type ComposeFn<'a> = dyn FnMut(&SegmentWriter) -> Result<Composed> + 'a;
 /// What a piece writer's finish from a key source hands back: the
 /// segment's file, the ordered index's bytes and the landing's facts where
 /// they were composed (`PieceWriter::finish_unsynced_from`).
-type PieceFinished = (vault::File, Vec<u8>, Option<(BlockedBloom, Tombs)>);
+type PieceFinished = (
+    vault::File,
+    crate::ordindex::IndexBytes,
+    Option<(BlockedBloom, Tombs)>,
+);
 
 /// What the file of a run of ordered ingest holds up to its last good
 /// commit marker (`SegmentWriter::walk_run`): where each committed record
@@ -14593,10 +14597,10 @@ impl Walk {
 #[cold]
 #[inline(never)]
 fn ord_with_facts(
-    ord: Vec<u8>,
+    ord: crate::ordindex::IndexBytes,
     facts: Option<&(BlockedBloom, Tombs)>,
     seg: &vault::File,
-) -> Result<Vec<u8>> {
+) -> Result<crate::ordindex::IndexBytes> {
     Ok(match facts {
         Some((b, t)) => crate::ordindex::with_facts(ord, &piece_facts(b, *t, row_crc_of(seg)?)),
         None => ord,
@@ -14931,7 +14935,7 @@ impl PieceWriter {
     /// The segment, then its ordered index's bytes for the caller to write
     /// beside it. Returning them rather than writing them keeps the naming
     /// with the two callers that know the segment's final name.
-    fn finish(self) -> Result<Vec<u8>> {
+    fn finish(self) -> Result<crate::ordindex::IndexBytes> {
         let (file, ord) = self.finish_unsynced()?;
         file.sync_all()?;
         Ok(ord)
@@ -14940,9 +14944,9 @@ impl PieceWriter {
     /// `finish` with the segment's fsync left to the caller: the segment's
     /// file, complete and unsynced, and the ordered index's bytes, bound to
     /// the segment's key section (`ordindex::SOURCE_AT`).
-    fn finish_unsynced(self) -> Result<(vault::File, Vec<u8>)> {
+    fn finish_unsynced(self) -> Result<(vault::File, crate::ordindex::IndexBytes)> {
         let (file, row) = (*self.0).finish_unsynced_row(1)?;
-        Ok((file, self.1.finish_bound(row)))
+        Ok((file, self.1.finish_bound_in(row)))
     }
 
     /// `finish_unsynced` for deferred keys (`set_deferred_keys`): the
@@ -14960,14 +14964,17 @@ impl PieceWriter {
         let n = src.len();
         // The ordered index composed in the finish's own pass over the
         // keys, told each as the trailer takes it.
+        // In a mapping of its own where the writer's builder would keep
+        // its copies in one.
+        let maps = self.1.maps();
         let mut ord = if n == 0 {
-            crate::ordindex::Composer::new(0, &[], &[])
+            crate::ordindex::Composer::new_in(0, &[], &[], maps)
         } else {
-            crate::ordindex::Composer::new(n, src.key_at(0), src.key_at(n - 1))
+            crate::ordindex::Composer::new_in(n, src.key_at(0), src.key_at(n - 1), maps)
         };
         let (file, made, row) =
             (*self.0).finish_unsynced_from(1, src, &mut |k| ord.push(k), bloom)?;
-        Ok((file, ord.finish_bound(row), made.map(|b| (b, tombs))))
+        Ok((file, ord.finish_bound_in(row), made.map(|b| (b, tombs))))
     }
 
     /// `SegmentWriter::finished_len_bound`, the fence's keys from `src`
@@ -15607,7 +15614,7 @@ impl Seg {
         Seg::read_around(blob, random, || {
             Seg::for_each_key(blob, Walk::OrdRebuild, |k| b.push(k))
         })?;
-        write_ord(dir, name, &b.finish_bound(row), true)?;
+        write_ord(dir, name, &b.finish_bound_in(row), true)?;
         let ord = crate::ordindex::OrdIndex::open_bound(&path, blob.keys(), row).map_err(|e| {
             err(&format!(
                 "ordered index rebuilt after `{first}` and refused again: {e}"
@@ -15642,7 +15649,8 @@ impl Seg {
         let row = row_crc_in(blob);
         // Bound to the row as every index the store writes is
         // (`ordindex::SOURCE_AT`), or the open after refuses it.
-        let ord = crate::ordindex::with_facts(b.finish_bound(row), &piece_facts(bloom, tombs, row));
+        let ord =
+            crate::ordindex::with_facts(b.finish_bound_in(row), &piece_facts(bloom, tombs, row));
         write_ord(dir, name, &ord, true)
     }
 
@@ -27108,7 +27116,7 @@ type DirectFinished = (
     bool,
     bool,
     vault::File,
-    Vec<u8>,
+    crate::ordindex::IndexBytes,
     Option<(BlockedBloom, Tombs)>,
 );
 
