@@ -3251,6 +3251,208 @@ fn a_store_handed_to_another_key_opens_under_that_one() {
     holds(&Db::open(&dir, under(9)).unwrap(), n);
 }
 
+/// A caller's key that a test parks a call inside: the test cipher, with a
+/// call the test gives made once from inside its next wrap or its next
+/// unwrap, on the thread the store asked it on -- between the store's read
+/// of its marker and what the store does with the answer.
+#[derive(Clone)]
+struct Parked {
+    inner: std::sync::Arc<Gcm>,
+    n: u8,
+    at_wrap: Seam,
+    at_unwrap: Seam,
+}
+
+type Seam = std::sync::Arc<std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>>;
+
+impl Parked {
+    fn new(n: u8) -> Parked {
+        Parked {
+            inner: std::sync::Arc::new(Gcm::new(&[n; 32])),
+            n,
+            at_wrap: Default::default(),
+            at_unwrap: Default::default(),
+        }
+    }
+
+    fn cipher(&self) -> StoreCipher {
+        StoreCipher::new(self.clone(), Gcm::new).key_id(u64::from(self.n))
+    }
+
+    fn take(seam: &Seam) {
+        let call = seam.lock().unwrap().take();
+        if let Some(call) = call {
+            call();
+        }
+    }
+}
+
+impl supdb::crypt::KeyWrap for Parked {
+    fn wrap(&self, key: &[u8], context: &[u8]) -> std::io::Result<Vec<u8>> {
+        Parked::take(&self.at_wrap);
+        supdb::crypt::KeyWrap::wrap(&*self.inner, key, context)
+    }
+
+    fn unwrap(&self, wrapped: &[u8], context: &[u8], out: &mut [u8]) -> std::io::Result<bool> {
+        Parked::take(&self.at_unwrap);
+        supdb::crypt::KeyWrap::unwrap(&*self.inner, wrapped, context, out)
+    }
+}
+
+/// The first log file of this layout a store's marker names
+/// (`supdb.cipher`), and the marker's version.
+fn marker_bound(dir: &Path) -> (u32, u64) {
+    let m = std::fs::read(dir.join("supdb.cipher")).unwrap();
+    (
+        u32::from_le_bytes(m[8..12].try_into().unwrap()),
+        u64::from_le_bytes(m[40..48].try_into().unwrap()),
+    )
+}
+
+/// A rewrap that answered stands. An open of a store whose marker is of
+/// v0.1.0's layout wraps the marker it owes when it reads the old one and
+/// writes it once the open has decided (`Vault::finish_open`); a store
+/// handed to another key between the two (`supdb::cipher_rewrap`, which
+/// runs beside an open store) has that key's marker, and the open's,
+/// written over it, undid a rewrap that had returned: the directory
+/// opened under the old key and not the new, and a caller that retired
+/// the old key on that answer held nothing that opened the store. The
+/// rewrap is made from inside the open's wrap of the marker it owes: after
+/// its read of the old marker and before its write.
+#[test]
+fn a_rewrap_beside_an_open_that_owes_its_marker_is_not_written_over() {
+    let n = 2_000;
+    let dir = scratch("rewrap-beside-open");
+    {
+        let mut db = Db::create(&dir, under(8)).unwrap();
+        fill(&mut db, n);
+    }
+    marker_as_v2(&dir, &Gcm::new(&[8; 32]));
+    assert_eq!(marker_bound(&dir).0, 2, "the premise: v0.1.0's marker");
+    let svc = Parked::new(8);
+    let landed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (d, l) = (dir.clone(), landed.clone());
+    *svc.at_wrap.lock().unwrap() = Some(Box::new(move || {
+        supdb::cipher_rewrap(&d, &cipher(8), &cipher(9)).expect("the rewrap beside the open");
+        l.store(true, std::sync::atomic::Ordering::SeqCst);
+    }));
+    let db = Db::open(
+        &dir,
+        Options {
+            encryption: Encryption::Cipher(svc.cipher()),
+            ..small()
+        },
+    )
+    .expect("the open the rewrap ran beside");
+    assert!(
+        landed.load(std::sync::atomic::Ordering::SeqCst),
+        "the premise: the rewrap returned inside the open, after its read of the marker"
+    );
+    // The open goes on as it was: it holds the store's key already.
+    holds(&db, n);
+    drop(db);
+    assert_eq!(
+        supdb::cipher_key_id(&dir).unwrap(),
+        Some(9),
+        "the marker is the rewrap's"
+    );
+    assert!(
+        Db::open(&dir, under(8)).is_err(),
+        "the old key opens the store a rewrap handed on"
+    );
+    holds(
+        &Db::open(&dir, under(9)).expect("the key the rewrap handed the store to"),
+        n,
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// And the other way about: an open that writes its marker anew between a
+/// rewrap's read of the old one and its write. The open's marker names the
+/// first log file of this layout, past every log file the directory held,
+/// and the store begins files there: one of v0.1.0's form at or past it is
+/// refused as another history's (`Vault::log_bound`). A rewrap that wrote
+/// the marker it had made from the old one named a file past the ones the
+/// open has begun since, and gave that refusal up for them. The rewrap
+/// decides on the marker as it stands when it writes: it reads again, and
+/// keeps the file the open named. The open, a rotation of the log, a
+/// commit and a kill are made from inside the rewrap's unwrap of the old
+/// marker.
+#[test]
+fn a_rewrap_writes_over_the_marker_it_read_and_no_other() {
+    let n = 2_000;
+    let dir = scratch("rewrap-over-anew");
+    {
+        let mut db = Db::create(&dir, under(8)).unwrap();
+        fill(&mut db, n);
+    }
+    marker_as_v2(&dir, &Gcm::new(&[8; 32]));
+    let svc = Parked::new(8);
+    let named = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(u64::MAX));
+    let (d, b) = (dir.clone(), named.clone());
+    *svc.at_unwrap.lock().unwrap() = Some(Box::new(move || {
+        let opts = Options {
+            seal_rotates_wal: true,
+            ..under(8)
+        };
+        let mut db = Db::open(&d, opts).expect("the open beside the rewrap");
+        let rotations = db.seal_waits().wal_rotations;
+        db.put(b"sealed", b"before it");
+        db.commit().unwrap();
+        db.seal().unwrap();
+        db.settle().unwrap();
+        assert!(
+            db.seal_waits().wal_rotations > rotations,
+            "the premise: the open rotated its log"
+        );
+        db.put(b"beside", b"the rewrap");
+        db.commit().unwrap();
+        db.sync().unwrap();
+        // A kill: the log file the commit is in stands.
+        db.crash();
+        let (version, bound) = marker_bound(&d);
+        assert_eq!(version, 3, "the premise: the open wrote its marker anew");
+        assert!(
+            dir_names(&d)
+                .iter()
+                .filter_map(|n| n.strip_prefix("wal-")?.parse::<u64>().ok())
+                .any(|id| id >= bound),
+            "the premise: the open began a log file at or past wal-{bound:08}: {:?}",
+            dir_names(&d)
+        );
+        b.store(bound, std::sync::atomic::Ordering::SeqCst);
+    }));
+    supdb::cipher_rewrap(&dir, &svc.cipher(), &cipher(9)).expect("the rewrap");
+    let named = named.load(std::sync::atomic::Ordering::SeqCst);
+    assert_ne!(
+        named,
+        u64::MAX,
+        "the premise: the open ran inside the rewrap"
+    );
+    assert_eq!(supdb::cipher_key_id(&dir).unwrap(), Some(9));
+    assert_eq!(
+        marker_bound(&dir),
+        (3, named),
+        "the rewrap's marker names the log file the open's did"
+    );
+    assert!(Db::open(&dir, under(8)).is_err());
+    let db = Db::open(&dir, under(9)).expect("the key the rewrap handed the store to");
+    for (key, want) in [
+        (&b"sealed"[..], &b"before it"[..]),
+        (b"beside", b"the rewrap"),
+    ] {
+        let mut out: Vec<Vec<u8>> = Vec::new();
+        db.read_all(key, vf(&mut |v| out.push(v.to_vec()))).unwrap();
+        assert_eq!(out, vec![want.to_vec()], "a commit made beside the rewrap");
+    }
+    let mut seen = 0u32;
+    db.scan(b"", usize::MAX, kv(&mut |_k, _v| seen += 1))
+        .unwrap();
+    assert_eq!(seen, n + 2, "what the store held, and the two commits");
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A merge under a cipher that reads its inputs beside the store's cache
 /// (`StoreCipher::merges_beside_cache`, `pager::Stream`) decrypts them into a
 /// buffer of its own and fills nothing of them into the cache, where the

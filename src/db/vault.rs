@@ -1121,25 +1121,60 @@ fn first_bound(dir: &Path) -> Result<u64> {
 /// A store open under `from`, here or elsewhere, goes on as it was -- it
 /// holds its own key already -- and opens under `to` the next time.
 pub fn rewrap(dir: &Path, from: &StoreCipher, to: &StoreCipher) -> Result<()> {
-    let m = marker_read(&std::fs::read(dir.join(MARKER))?)?;
-    let key = marker_unwrap(&m, from.master()?)?;
-    let bound = if m.version == MARKER_V2 {
-        first_bound(dir)?
-    } else {
-        m.bound
-    };
-    let bytes = marker_bytes(
-        to,
-        &m.store_id,
-        bound,
-        &key,
-        "could not wrap the store's key",
-    )?;
-    write_marker(dir, &bytes)
+    // The caller's ciphers are asked with nothing held, and the marker is
+    // written only over the bytes the wrap was made from, read again
+    // under the exclusion its writers share (`marker_excl`): an open of a
+    // store of v0.1.0's layout writes its marker anew beside this
+    // (`Vault::finish_open`), and a marker made from the one before it
+    // would name another first log file of this layout than the one that
+    // open has begun writing. Read again where it changed; an open writes
+    // it once, so a marker that keeps changing is another's rewraps.
+    for _ in 0..MARKER_TRIES {
+        let read = std::fs::read(dir.join(MARKER))?;
+        let m = marker_read(&read)?;
+        let key = marker_unwrap(&m, from.master()?)?;
+        let bound = if m.version == MARKER_V2 {
+            first_bound(dir)?
+        } else {
+            m.bound
+        };
+        let bytes = marker_bytes(
+            to,
+            &m.store_id,
+            bound,
+            &key,
+            "could not wrap the store's key",
+        )?;
+        let _excl = marker_excl(dir)?;
+        if std::fs::read(dir.join(MARKER))? == read {
+            return write_marker(dir, &bytes);
+        }
+    }
+    Err(Error::other(
+        "the store's marker changed under every attempt to write it again: it is being \
+         handed to another key elsewhere; nothing was written",
+    ))
+}
+
+/// How many times `rewrap` reads a marker that changed under it.
+const MARKER_TRIES: usize = 4;
+
+/// The exclusion the writers of a store's marker share, held to the
+/// returned file's drop: an exclusive `flock` of the store's directory,
+/// which names no file and outlives every marker. A rewrap runs beside an
+/// open store, in this process or another, so the store's `LOCK` is not
+/// it. Under it a writer reads the marker as it stands, decides, and
+/// writes (`rewrap`, `Vault::finish_open`), and the one temporary name
+/// has one user, the sweep that removes it among them (`Vault::sweep`).
+fn marker_excl(dir: &Path) -> Result<OsFile> {
+    let d = OsFile::open(dir)?;
+    d.lock()?;
+    Ok(d)
 }
 
 /// The marker `bytes` written whole and durable: under a temporary name,
-/// synced, renamed into place, and the directory synced.
+/// synced, renamed into place, and the directory synced. By a creation,
+/// in a directory that holds no store yet, or under `marker_excl`.
 fn write_marker(dir: &Path, bytes: &[u8]) -> Result<()> {
     let tmp = dir.join(format!("{MARKER}.tmp"));
     {
@@ -1361,7 +1396,7 @@ pub(crate) struct Vault {
     /// The marker as of this release, where the store's is of v0.1.0's,
     /// wrapped where the store was opened and written once the open has
     /// decided (`finish_open`).
-    owed_marker: Mutex<Option<Vec<u8>>>,
+    owed_marker: Mutex<Option<(Vec<u8>, Vec<u8>)>>,
     /// The store's id, as its marker names it.
     store_id: [u8; 16],
     /// The first log file of this layout (`log_bound`).
@@ -2175,7 +2210,7 @@ impl Vault {
         real: &Path,
         store_key: Key,
         store_id: [u8; 16],
-        owed_marker: Option<Vec<u8>>,
+        owed_marker: Option<(Vec<u8>, Vec<u8>)>,
         cipher: &StoreCipher,
     ) -> Result<Vault> {
         let coming = Arc::new(Coming::default());
@@ -2401,14 +2436,17 @@ impl Vault {
             }
         }
         let key = marker_unwrap(&m, cipher.master()?)?;
+        // Owed with the marker it is to replace, as read: what is written
+        // is decided on the marker as it stands then (`finish_open`).
         let owed = if m.version == MARKER_V2 {
-            Some(marker_bytes(
+            let anew = marker_bytes(
                 cipher,
                 &m.store_id,
                 first_bound(real)?,
                 &key,
                 "could not wrap the store's key to write its marker anew",
-            )?)
+            )?;
+            Some((bytes, anew))
         } else {
             None
         };
@@ -2423,14 +2461,37 @@ impl Vault {
     /// open has decided the store is what it reads and before it writes
     /// anything of this layout's (`Db::open`). From then on a build of
     /// v0.1.0 refuses the store by the marker's version.
+    ///
+    /// Written only over the marker the open read, under the exclusion the
+    /// marker's writers share (`marker_excl`). A store handed to another of
+    /// the caller's keys since that read (`rewrap`, which runs beside an
+    /// open store) has a marker of this layout already, under that key,
+    /// and nothing is owed it: written over, the rewrap that had answered
+    /// was undone, and a caller that retired the old key on its answer
+    /// held a store no key of theirs opened. The store takes the first
+    /// log file of this layout that marker names.
     pub(crate) fn finish_open(&self) -> Result<()> {
         let mut owed = lock(&self.owed_marker);
-        if let Some(bytes) = owed.as_ref() {
-            write_marker(&self.real, bytes)?;
-            let bound = u64::from_le_bytes(bytes[40..48].try_into().unwrap());
-            self.bound.store(bound, Ordering::Relaxed);
-            *owed = None;
-        }
+        let Some((read, anew)) = owed.as_ref() else {
+            return Ok(());
+        };
+        let _excl = marker_excl(&self.real)?;
+        let stands = std::fs::read(&self.decoy)?;
+        let bound = if stands == *read {
+            write_marker(&self.real, anew)?;
+            u64::from_le_bytes(anew[40..48].try_into().unwrap())
+        } else {
+            let m = marker_read(&stands)?;
+            if m.store_id != self.store_id || m.version == MARKER_V2 {
+                return Err(refused(
+                    "the store's marker was changed while the store was opened, and not by a \
+                     hand over to another key; nothing was removed",
+                ));
+            }
+            m.bound
+        };
+        self.bound.store(bound, Ordering::Relaxed);
+        *owed = None;
         Ok(())
     }
 
@@ -3660,7 +3721,13 @@ impl Vault {
         };
         // The marker's temp name and a stray data file are counted only
         // as due: `swept` counts the envelopes.
-        let mut due = usize::from(gone(&self.real.join(format!("{MARKER}.tmp"))));
+        // The temporary name is a writer's while the writer holds the
+        // marker's exclusion: a rewrap beside this open is between its
+        // write and its rename.
+        let mut due = {
+            let _excl = marker_excl(&self.real)?;
+            usize::from(gone(&self.real.join(format!("{MARKER}.tmp"))))
+        };
         // A data file beside a store that is not kept in one is nobody's:
         // a creation's that never wrote its manifest. One that holds
         // anything beside no slot was refused before this
