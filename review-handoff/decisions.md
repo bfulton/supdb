@@ -2779,3 +2779,18 @@ Cipher memory file left after Db::crash: if the published state holds it, retire
   gate's exit a function under test); mutants of R1, R4, R5 all killed; `check.sh bench lists` passed; the
   library 727 of 727 three ways; the fuzz config that failed green twice; `cost.sh 80ca119 land seal` green.
   Hosted 48640187922 on 8684b536: every job but two slices done green, `quick` not started.
+
+## 6:53 PM ET Dec 10 — KEPT 7e84bb15 pushed: the guard and the layer's order; my gate on it running
+- Kept 6:33: c7cdcb7e (engine, 1-3 as ruled; no test pinned the old behaviour) and 7e84bb15 (the layer: a
+  sync in flight until the hold that records it; `Session::returned`). Fixtures: names (red before by the
+  assertion), join (red before by manifest.alt after the keep), a merge's join (red by the guard's mutant;
+  not run on the unfixed tree by itself), the layer's (page 1 reads 1 not 3). Mutants 3 of 3. Its checks:
+  `SUPDB_PR_BASE=283d193e sh scripts/check.sh build test lint` passed; `sh scripts/cost.sh 80ca119 land
+  seal` green: land -10.32 an op, `Maint::write_slot` +0.002 at its bound of 0.002, `Db::seal_live` +0.001,
+  `Maint::join_seal` 8,846 -> 704; seal -44.61 an op. An error of its own in c7cdcb7e's text (`land_merge`
+  is no function: the landing is in `join_merge`); the squash drops it. Hosted 48651776413 on 22277754 green
+  on every job; 48673496141 on 7e84bb15 running. #95's description current.
+- Mine: both commits read (the guard before the owed slot is given up; the second look between the wait and
+  the landing; the wake; the layer's removal and record under one hold). The whole gate on 7e84bb15 against
+  283d193e started 6:36 (/home/user/logs/gate-kept-7e84.log), 29 binaries green and no red at 6:53. After
+  it: the arm eight at once with a red run's directory kept, `cost.sh 80ca119 land seal`, the fuzz four ways.
