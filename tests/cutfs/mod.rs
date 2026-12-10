@@ -578,6 +578,11 @@ fn take(sid: usize, n: u64, what: String) {
         for l in &states {
             for e in l.values().filter(|e| !e.dir) {
                 cut.data.entry(e.id).or_insert_with(|| {
+                    // The last sync that returned, and no sync in flight
+                    // (`covered` is a failure's): a sync the cut finds in
+                    // flight has answered nothing, and what it was to
+                    // cover is what stands now, laid or not as the mode
+                    // lays any byte no sync covers.
                     let synced = s.images.get(&e.id).cloned().unwrap_or_default();
                     let present = paths.get(&e.id).and_then(|p| own_read("the cut", p, true));
                     (synced, present)
@@ -684,6 +689,38 @@ fn dir_writeback_failed(s: &mut Sess, name: &Path, what: &str) {
     }
 }
 
+/// The bytes of file `id` that a sync which answers `Ok` has read, as a
+/// failure made now finds them: the newest of the last sync that returned
+/// and of each still in flight, by the ticket it began under. A sync in
+/// flight began before the failure, is owed nothing of it and answers
+/// `Ok`, so what it read is on the device; one that began after it did
+/// and has returned read all of that and more. Taken from the newest in
+/// flight wherever one was, the bytes a later sync had covered and
+/// returned over were laid as lost: under load a store in one file has
+/// fdatasyncs of its data file in flight across a hundred steps.
+fn covered(s: &Sess, id: Id) -> Vec<u8> {
+    let done = s
+        .images
+        .get(&id)
+        .map(|b| (s.ticks.get(&Key::File(id)).copied().unwrap_or(0), b));
+    let flying = s
+        .inflight
+        .get(&id)
+        .and_then(|v| v.iter().max_by_key(|(t, _)| *t))
+        .map(|(t, b)| (*t, b));
+    match (done, flying) {
+        (Some((td, d)), Some((tf, f))) => {
+            if tf > td {
+                f.clone()
+            } else {
+                d.clone()
+            }
+        }
+        (Some((_, b)), None) | (None, Some((_, b))) => b.clone(),
+        (None, None) => Vec::new(),
+    }
+}
+
 /// A write the session's rule names: its writeback fails, recorded on the
 /// file as `WbFault` says.
 fn writeback_failed(fd: c_int, what: &str) {
@@ -718,18 +755,9 @@ fn writeback_lost(s: &mut Sess, fd: c_int, id: Id, what: &str, e: i32) {
         .filter_map(|e| e.file_name().to_str()?.parse::<c_int>().ok())
         .filter(|&o| id_of_fd(o) == Some(id))
         .collect();
-    // The newest bytes a sync covers or, still in flight, read, as a
-    // failed sync's are (`lose`): a sync that began before the failure is
-    // owed nothing of it and answers `Ok`, so what it read is on the
-    // device. Taken from the last sync that had returned, the pages one
-    // in flight had read were laid as lost behind its `Ok`.
-    let synced = s
-        .inflight
-        .get(&id)
-        .and_then(|v| v.iter().max_by_key(|(t, _)| *t))
-        .map(|(_, b)| b.clone())
-        .or_else(|| s.images.get(&id).cloned())
-        .unwrap_or_default();
+    // What no sync that answers `Ok` had read is lost, as at a failed
+    // sync (`covered`).
+    let synced = covered(s, id);
     s.tick += 1;
     let t = s.tick;
     s.lossy.entry(id).or_insert((t, synced, now));
@@ -778,14 +806,7 @@ fn lose(sid: usize, fd: c_int, e: i32) {
             .collect();
         let mut st = state();
         if let Some(s) = st.sessions.get_mut(sid).and_then(|s| s.as_mut()) {
-            // The newest bytes a sync covers or, still in flight, read.
-            let synced = s
-                .inflight
-                .get(&id)
-                .and_then(|v| v.iter().max_by_key(|(t, _)| *t))
-                .map(|(_, b)| b.clone())
-                .or_else(|| s.images.get(&id).cloned())
-                .unwrap_or_default();
+            let synced = covered(s, id);
             s.tick += 1;
             let t = s.tick;
             s.lossy.entry(id).or_insert((t, synced, now));

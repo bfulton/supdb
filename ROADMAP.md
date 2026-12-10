@@ -502,17 +502,21 @@ a tenth behind its comparator or behind a shape the engine already reaches.
 ## Low priority
 
 - [ ] **The layer's rule for a sync in flight, held beside a kernel's.** The
-  tests' file layer lays a sync that began before another description's
-  failed sync or failed writeback as owed nothing and covering what it read
-  (`tests/cutfs`, `lose`, `writeback_lost`), which
-  `a_sync_in_flight_across_another_descriptions_failed_writeback_covers_what_it_read`
-  holds of the layer. `tests/kernel.rs` holds the layer's answers to a
-  kernel's for a failed sync and a failed writeback between two
-  descriptions, and has no case of a sync in flight across either. The
-  layer also owes a failure by descriptor number, so a number closed since
-  the failure and given to a later open is told it once, which a kernel
-  does not do. Done when `tests/kernel.rs` has the case and the layer owes
-  by description.
+  tests' file layer lays a failure, of a sync or of a writeback, as losing
+  what no sync that answers `Ok` had read: the newest of the last sync that
+  returned and of those in flight when it was made (`tests/cutfs`,
+  `covered`), which two tests hold of the layer
+  (`a_failed_sync_loses_nothing_a_returned_sync_had_read_whatever_is_in_flight`,
+  `a_sync_in_flight_across_another_descriptions_failed_writeback_covers_what_it_read`).
+  `tests/kernel.rs` holds the layer's answers to a kernel's for a failed
+  sync and a failed writeback between two descriptions, and has no case of
+  a sync in flight across either: the layer's seam holds a sync before its
+  call is made (`Session::in_flight`), and a test has no hold on a sync
+  inside the kernel, so the case there needs a device that stalls a write
+  and fails another. The layer also owes a failure by descriptor number, so
+  a number closed since the failure and given to a later open is told it
+  once, which a kernel does not do. Done when `tests/kernel.rs` has the
+  case and the layer owes by description.
 - [ ] **The syncs an open issues, failed in turn.** `tests/everysync.rs`
   counts and fails every sync of a store it creates; the syncs an open of a
   store that stands issues are outside its count: the log it read back and
