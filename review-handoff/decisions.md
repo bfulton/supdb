@@ -1740,3 +1740,33 @@ Cipher memory file left after Db::crash: if the published state holds it, retire
   No sibling shares the shape (the other 16 tests on fail_next_seal_sync green under three widenings).
 - Not established: no deterministic test of the reverse order (mark first); directory-mark hearers not surveyed.
 - Cipher: gate on bf0d4362 green whole at 7:08 PM (no flake there). Told to cherry-pick -S 99c373f6 before its round.
+
+## 7:36 PM ET Dec 9 — cipher's head 87fa5562 read (findings 1-5 in); the kept branch read ahead of its restart
+- Cipher 7:27 PM: 53d3f0be (1: the ended file takes `links[live_wal]`, begun again as a bare file is; red first in
+  tests/power.rs through cutfs, every step of life 2 cut), 2c1f17bc (3: `write_sealed` takes `next_link()` first
+  and puts it back where the file is cut back; mutant fails three), 2f553fff (2: marker writers under an exclusive
+  flock of the store's directory, each writes only over the bytes it read; rewrap re-reads up to 4 times),
+  40ce8187 (4, 5 in ROADMAP.md), 87fa5562 (my 99c373f6). Its one round started on 87fa5562: gate, enc, fuzz x4,
+  cost vs 80ca119 alone, hosted run.
+- My read of `git diff bf0d4362 87fa5562` (engine + ROADMAP): sound by reading. RULED: one temp name
+  (`supdb.cipher.tmp`) stands, every user of it (rewrap, finish_open, the sweep) being under `marker_excl`.
+- Kept branch 3db3474d read against 4036f56d by an agent (reading only), findings checked by me where marked:
+  K1 (checked) the finish build's closure (src/db.rs:8696, `ZFinish::build`, thread supdb-zbuild) counts a failed
+     build `finish_failed` and keeps nothing: a failed fdatasync of a form file (the data file's under one_file) is
+     swallowed under the DEFAULT options (`z_finish_plan`), while both collectors of the controller's builds keep
+     it. The base's line too (4036f56d:8690) but the piece's own claim ("a failed sync of any of the store's
+     files"); everysync's arms are all `ZPages::Always` so never reach it. IN THE PIECE, red first.
+  K2 (read by me: `cut_run_at_mark`, `drop_staged_run`'s lost branch, `sync_log`, `refresh_snapshot_to`) the run
+     table's cut leaves the writer's scan snapshot standing (no reset of scan_keys/snap_added/snap_stale/blocks as
+     `drop_staged` makes), so a writer that scanned before the failed commit may scan the dropped batch after.
+     Not executed. IN THE PIECE: red test first; green means say why.
+  K3 tests/source.rs `rewordings()` cannot see `Error::new(e.kind(), format!("..{e}"))` (kind with parentheses),
+     five live sites pass unseen. The piece's own gate: IN THE PIECE (held to firing on that shape).
+  K4 `run_spare_look` drops a failed directory fsync of the segment work's description outside a seal. IN THE
+     PIECE if the red test shows an Ok after it; the comment calls it deliberate, the doc says any barrier.
+  K5 `Db::seal` (`seal_live`) reads neither the kept failure nor the wedge: a staged batch may be acknowledged
+     after a wedge. Plausible only: test first.
+  K6 `sync_owed_slot` after a keep; stale comment at ~64860. Comment in the piece, behaviour to ROADMAP.
+  K7 everysync: a run whose fault first fires at drop counts as covered with no answer checked. In the piece
+     (the count); the syncs of an open of an existing store outside the enumeration -> ROADMAP.
+  K8 `unwrite_run_batch` wording under a refused write -> ROADMAP.
