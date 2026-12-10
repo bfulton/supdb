@@ -8,6 +8,33 @@ a tenth behind its comparator or behind a shape the engine already reaches.
 
 ## High priority
 
+- [ ] **The first read after an ordered recovery, 0.85x of 80ca119.**
+  One suite over two engines, 80ca119's and 5c38c6b9's (80ca119's `bench`
+  built over each engine's `src/`, `Cargo.toml` and `Cargo.lock`), two
+  sittings of sixty rounds in opposite orders (`python3
+  bench/scripts/alternate.py run BASE HEAD OUT --first base|head --rounds
+  60 --set SUPDB_HASH_SEED=3,4 -- ab --arms supdb,lmdb --size 10000
+  --passes recover --reps 5`, then `alternate.py read`): `recover
+  first_read_us` reads 0.850x [0.812, 0.887], some 0.6 us of 4, with
+  `recover-shuffled first_read_us` at 1.012x and LMDB's two at 1.000 and
+  1.006. The suite's own window moved the other way between the two
+  commits, for every arm (one engine under the two suites: 1.14x ordered,
+  LMDB 1.11x). What the loss is not, each by a count of that one get: a
+  first-touch page (no fault on either engine, `getrusage` around it); a
+  system call (none by the reading thread, `strace -f -tt -T -y`, and the
+  opens end in the same calls); the read's instructions or the lines it
+  misses (842 against 852 instructions, 93 and 93 instruction lines, 49
+  and 48 data lines under `callgrind --cache-sim`, eleven code pages each,
+  once the table's word is taken only where a table asks; paired again it
+  read 0.867x [0.830, 0.909]); another thread (pinned to one CPU 0.93x,
+  and under `supdb-inlinemaint`, which spawns none at the open's end,
+  0.86x, medians of 180 alternated reads). What it is: a cost of the first
+  read alone, in the microseconds after the open returns. The next read,
+  of another key, is level (3.73 against 3.71 us, medians of 240), and so
+  is the first read taken 2 ms after the open (0.98x). Done when the
+  line, the page-table walk or the wait the first read meets on this
+  engine and not on 80ca119's is named by a stamp inside the read, fixed,
+  and the pairing above reads within a tenth.
 - [ ] **A form builder under a cipher out of the foreground's cores.** The
   first work after the first tag (the owner, 2026-11-29), which ships the
   builder as it is here. Under a cipher the form builder runs in the normal

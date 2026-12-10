@@ -37061,8 +37061,27 @@ impl Reader {
     /// lengths (`tests/db.rs`,
     /// `a_frozen_tables_sixteen_byte_key_is_read_beside_an_open_run`).
     #[inline(always)]
-    fn frozen_hash(fr: &MemTable, key: &[u8], kw: KeyWord) -> u64 {
-        fr.hash_with(key, kw)
+    fn frozen_hash(fr: &MemTable, key: &[u8], kw: Option<KeyWord>) -> u64 {
+        match kw {
+            Some(kw) => fr.hash_with(key, kw),
+            // A read that took no word (`table_word`): the table's own.
+            None => fr.hash(key),
+        }
+    }
+
+    /// The key's word under the live table's seed for a read over every
+    /// source (`read_sources`, `count_in`), taken only where a table will
+    /// ask for it. With the live table empty and no frozen table standing,
+    /// the store as an open or a drain leaves it, no source of the read
+    /// takes a table's word: a segment's word is under its own seed
+    /// (`Seg::word`). Taken regardless, it was a call a read for nothing,
+    /// and on the first read after an open three lines of code and three
+    /// of data nothing had loaded: of that read's 877 instructions against
+    /// 842 before seeds, with ten more lines missed, 24 and six were this
+    /// call's.
+    #[inline(always)]
+    fn table_word(st: &State, mem_empty: bool, key: &[u8]) -> Option<KeyWord> {
+        (!mem_empty || !st.frozen.is_empty()).then(|| KeyWord::of(&st.mem.head.seed, key))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -37071,7 +37090,7 @@ impl Reader {
         st: &'s State,
         l0: &[std::sync::Arc<Seg>],
         key: &[u8],
-        kw: KeyWord,
+        kw: Option<KeyWord>,
         hash: u64,
         mem_empty: bool,
         holds: impl Fn(&Seg) -> bool,
@@ -37755,11 +37774,10 @@ impl Reader {
         // the scrambled D mix's thread at a hundred and three hundred
         // thousand keys, where the unscrambled D, with no piece, put a
         // twenty-fifth on it.
-        let kw = KeyWord::of(&mem.head.seed, key);
-        let hash = if mem_empty {
-            0
-        } else {
-            mem.prefetch_hashed(mem.hash_with(key, kw))
+        let kw = Reader::table_word(st, mem_empty, key);
+        let hash = match kw {
+            Some(kw) if !mem_empty => mem.prefetch_hashed(mem.hash_with(key, kw)),
+            _ => 0,
         };
         let np = segs.partition_point(|s| s.level > 0);
         let at = st.part_of(key);
@@ -45564,11 +45582,10 @@ impl Reader {
         let mem_empty = mem.is_empty();
         // One hash for every source and their first lines asked for
         // together, as the read takes them.
-        let kw = KeyWord::of(&mem.head.seed, key);
-        let hash = if mem_empty {
-            0
-        } else {
-            mem.prefetch_hashed(mem.hash_with(key, kw))
+        let kw = Reader::table_word(st, mem_empty, key);
+        let hash = match kw {
+            Some(kw) if !mem_empty => mem.prefetch_hashed(mem.hash_with(key, kw)),
+            _ => 0,
         };
         let np = segs.partition_point(|s| s.level > 0);
         let at = st.part_of(key);
