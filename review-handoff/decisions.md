@@ -1899,3 +1899,22 @@ Cipher memory file left after Db::crash: if the published state holds it, retire
 - merge's moving total named: `Reader::sweep_retired_states` carries it on both sides (head +1,768,424 then
   -425,272 across my three counts; 80ca119's own +1,421,140 then -857,028): a function that follows the other
   threads' timing. Of the rows the log lists; the tail not read.
+
+## 1:57 AM ET Dec 10 — hosted quick RED on 283d193e, one supdb cell; READ as the sitting's, not chased
+- Job 148950540077: `REGRESSED: 1 of 3216 quantities are worse than every row in the window`: read-cold
+  supdb-ingest 300000 reads_per_s [1588188, 1614476] against prior CIs [1634926, 1773205], about 2% under the
+  window's floor.
+- The control, in the same sitting: 15 comparator cells below their windows (code no change of ours reaches):
+  rocksdb-tuned and -nosync scan 3t 30k/100k about 3% under, scan-lag 100k [6824921, 6963698] against
+  [7675467, 10918332], scan-mixed 3t, and load bytes_on_disk_per_byte 130.93 / 43.64 / 13.09 / 4.36 B/B at
+  10k/30k/100k/300k against 1.07-1.03 (a fixed size whatever the keys: the measurement's on that runner). 91 cells
+  flagged better than every prior row.
+- The other sitting of the same engine: quick on 9bb9bcb0 (ROADMAP.md and raises.txt apart, the same tree),
+  10:01 PM: success, `comparators: none below their window`, no REGRESSED line.
+- By count: the read probes read the same against 80ca119 on 4036f56d and on #85's heads (read -29.31, read_s
+  -31.00 an op in all three counts): #85 moves no instruction of a read in the clear.
+- RULED: an effect no larger than the lean of the cells the change cannot reach, in one of two sittings of one
+  engine, is the sitting's. Not rerun (a rerun is a retry), not chased. For bench (#89), whose quick gate this is:
+  the comparator's load bytes cell on that runner, and that a sitting whose comparators fall below their windows
+  still judges supdb's cells against the banked window.
+- The merge of #85 waits on the three hosted test jobs of 283d193e only.
