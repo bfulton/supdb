@@ -1871,3 +1871,17 @@ Cipher memory file left after Db::crash: if the published state holds it, retire
   `SUPDB_PR_BASE=<the base's head> sh scripts/check.sh lists`; its default (80ca119) reds by construction on any
   key raised both on the base and in the piece, until the final collapse. My two gates' `lists` on #85 were against
   80ca119: not the request's verdict. In kept's brief.
+
+## 1:24 AM ET Dec 10 — cipher's round on 9bb9bcb0 complete and GREEN; (A) confirmed for the lists red
+- Cipher's report (queued 1:19 AM): on 9bb9bcb0 the whole gate, enc, the fuzz x4 (5/5 each, with the counts that its
+  mechanisms fired) and cost against 80ca119 alone all green; fc743948 = ROADMAP.md alone over 9bb9bcb0 (+29: the
+  finish build's drop order, a fuzz that passes over a store thread's panic, `stream_hash`'s moving count), read
+  and accepted; tests/source 88/88 and lists (against 80ca119) green on it, 422 commits signed.
+- It met the hosted `lists` red itself, same three lines, and recommended (A), which is the ruling above: confirmed.
+  The couplings: `Db::cipher_mark`'s read of the store id (vault/pager method 27 -> 28), `Wal::replay_view`'s
+  PlainBuf (pager code 39 -> 40). One commit of scripts/raises.txt, then the hosted run of that head.
+- merge's total read by rows as land's was: the twelve top engine rows identical to the instruction at 4036f56d,
+  87fa5562 and 9bb9bcb0; the whole probe's total moves by about a million of 1.4 billion run to run on both sides
+  (head 1,424,933,681 / 1,426,102,380 / 1,427,122,585; 80ca119's 1,457,524,520 / 1,458,059,733 / 1,458,229,485).
+  Not established: which functions carry the head side's rise; none is a hot line's.
+- Hosted on fc743948 so far: wasm, fscrypt green, lists red (as ruled), the rest running.
