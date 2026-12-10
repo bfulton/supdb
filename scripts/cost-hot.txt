@@ -559,3 +559,70 @@ scan_at_probe::scans
 # the read behind it went down by 25 (`read_sources` -25.3 a read,
 # `count` -30 a count), the probe's total -11.6.
 ~work: work_probe::reads 0.51
+# The room (`Options::seal_room`): a table's blocks charged to it as they
+# are taken, so that the room the platform reads can be held against what
+# the tables hold, and a table sealed at the top the room gives it. None of
+# it is paid a key or a record; the counts are against 80ca119 by
+# `sh scripts/cost.sh 80ca119` whole, and the parts named as this change's
+# are against 283d193e, the base it was made on.
+#
+# A commit: four instructions against 80ca119 (400 over the run's hundred
+# commits; six against 283d193e), the charge's pointer loaded and its flag
+# loaded and tested beside the table's own flag, which a block or a
+# reading sets where the table reaches its top; the floor is asked out of
+# line there (`Db::room_floor`). A store with no room in reach reads the
+# same: its flag is never set. The room seals a table by it.
+~commit_durable,commit_buffered: supdb::db::Db::commit 0.0041
+# A block: the charge added as the block is taken, 12.7 instructions a
+# block, and given back as it is freed, 6 a block (`land` takes and frees
+# 80, ten a table; the commit probes take 6): the table's bytes known to
+# the room as they are taken. A shared table's block installed by a
+# handle is charged the same (`install_shared`, 5 and 7 blocks a run).
+~land: supdb::db::blocks::Source::alloc 0.0103
+~land: supdb::db::blocks::Source::free 0.0049
+~commit_durable,commit_buffered: supdb::db::blocks::Source::alloc 0.0008
+~shared_rmw_resized: supdb::db::ByteArena::install_shared 0.0034
+~shared_rmw_appended: supdb::db::ByteArena::install_shared 0.0049
+# A table, eight of them in `land`: its charge made (`charge_of`, 25 a
+# table) and handed to each of its sources (`new_with`, 33 a table), its
+# top read from the room or taken from the last reading where the tables
+# are out of the room's reach (`table_of`, 32 a table; `fresh_table`, 12).
+# An ordered table's constructor is out of line, once a run, so that the
+# append that opens the run does not carry its frame (209 over the commit
+# probes' run, one table).
+~land: supdb::db::MemTable::charge_of 0.0021
+~land: supdb::db::MemTable::new_with 0.0032
+~land: supdb::db::Options::table_of 0.0029
+~land: supdb::db::Db::fresh_table 0.001
+~commit_durable,commit_buffered: supdb::db::MemTable::new_ordered 0.0021
+# A table dropped: the charge given back, 770 instructions a table, with
+# no walk in it. A hashed table holds seven charged sources and an
+# ordered one six, each releasing its reference to the charge, one more
+# at each growth of the index, which clones its source; the seal's copy
+# gives its charge back with its arena; and each of a table's ten blocks
+# is subtracted as it is freed.
+~land: core::ptr::drop_glue 0.0612
+# A seal and its landing: the copy charged on the writer's thread as it
+# is made and the room read again where the tables are in its reach
+# (`seal_table`, 25 a seal, inside its bound); at the publish, the wake of
+# a writer that waits on the merges for the pieces and the room's
+# question (`publish_segs_with`, 32 a landing over ten publishes); the
+# plan a landing is owed marked before the seal is counted out
+# (`land_front`, 16 a landing against 283d193e, over the 0.002 the base
+# carries against 80ca119); and a plan's one load of a test's hold and
+# the tests of its trace (`maybe_compact_at`, 18 a plan).
+~land: supdb::db::Maint::publish_segs_with 0.0031
+~land: supdb::db::Maint::land_front 0.0026
+~land: supdb::db::Maint::maybe_compact_at 0.0015
+# A piece's file: its buffer is one mapping with its length and site
+# beside it (`blocks::PieceBuf`), taken through `blocks::alloc` (132 over
+# the run's four files) and made in `SegmentWriter::create` (12 a file
+# against 283d193e, over the 0.005 the base carries against 80ca119).
+~seal: supdb::db::blocks::alloc 0.0014
+~seal: supdb::db::SegmentWriter::create 0.0053
+# The index's probe loop is instruction for instruction 80ca119's. What
+# moves it against 80ca119 is the base's: a table's seed, which 80ca119
+# has none of, so the same inserts take 21,066 steps where 80ca119's take
+# 20,004. This change's part is 30 instructions a table against 283d193e
+# (240 over the run), with the same eight tables made in the same order.
+~land: supdb::db::MemTable::index_insert 0.0624
