@@ -2423,3 +2423,25 @@ Cipher memory file left after Db::crash: if the published state holds it, retire
   work still has a seal in hand; due is (l0_trigger - 1) x partitions. With the wake by a posted error for this
   condition by name. tests/db.rs 78 by filter. For ROADMAP: a publish walks every segment, so landings slow as
   pieces stand. The 30M run to its end is running again.
+
+## 11:50 AM ET Dec 10 — KEPT'S OWN GATE on 838a50d6: RED in stride on three tests; its head will move in src/
+- Kept 11:41 (build and test green; stopped in stride):
+  1. `a_reopened_stores_failed_sync_for_its_spare_run_is_kept` (K4's): root-caused: `run_spare_look` set the slot
+     to "tried and not made" and only then kept the failure, so a commit begun on the slot's word could answer Ok
+     between the two. 2 red of 60 beside load; 3 of 3 red with the gap held 20 ms; reordered (keep first) 3 of 3
+     green under the hold. Three lines of src/db.rs move within `Maint::run_spare_look`.
+  2. `a_form_builds_refused_write_is_tried_again_and_kept_by_nothing` (the earlier helper's): "1 failed, 0 tried
+     again", once in 105; not root-caused; its reading: the partition retired by a merge of the load still
+     running before any round asks again.
+  3. `a_runs_piece_carries_its_facts_wherever_it_is_finished` (the BASE's test): "the run a piece: (1, 0)" at
+     tests/db.rs:2315, once.
+- My gate on the same head ran all three green: low rates.
+- RULED (`now`, 11:50): 1 accepted, with a read of the same shape at the other keeps added today; 2 by its
+  phase (the fixture's if the partition was retired, the engine's to me if a retry is owed and not made); 3 is
+  MINE: the base's test, whose assert reads `levels().1 >= 1` after a flush with the segment work free to merge
+  the piece. I reproduce it on my machine after the cost count; a test fix goes to kept as a commit to cherry-pick
+  so its gate runs once.
+- Bench told at once: its gate on b8777f53 (838a50d6 merged) runs to its end as a first read; nothing after it
+  until kept's new head is merged; the hosted run of b8777f53 does not count as the request's.
+- Bench 11:44: Rust mutants all in (35 of 37 killed with the scripts'; survivors T1 a premise about cargo, E3 a
+  cost with no wrong answer).
