@@ -1709,3 +1709,21 @@ Cipher memory file left after Db::crash: if the published state holds it, retire
 - To ROADMAP.md (one paragraph each): a put_back cut short leaves a directory read as a store, and the lock given
   back before remove_dir; unseal_key words a failed Key::zeroed() as a key that does not unwrap.
 - Cipher told: finish the gate in flight, no enc/fuzz/cost on bf0d4362; one round on the head with 1-3.
+
+## 7:08 PM ET Dec 9 — a flake on bf0d4362 (the base's test), my container restarted, cipher's gate nearly through
+- My gate on bf0d4362: build, test green (57 results); STRIDE red once in tests/durable.rs
+  `a_runs_close_whose_fsync_failed_is_named_by_no_manifest` (case flush/strict, durable.rs:6928: "the flush answers
+  its seal's failure: a sync of this file failed through another description (a test's mark)"). Passed in the test
+  group of the same run, 25/25 alone under the switch, and in cipher's own gate. Test and seam are the base's
+  (words on main since #52; test not in #85's diff).
+- ROOT-CAUSING HERE (agent, /home/user/wt-flake at bf0d4362, scratch /home/user/flake): reading so far: the seam's
+  failed seal fsync (`vault::mark_failed`, src/db.rs ~52219) can land before the writer's presync of the closing run
+  through its watch (~52272) returned; the presync hears the mark and the strict flush answers the watch's words.
+  Candidate fix is the test's (hold the readable landing in the strict case); counts, the mutant, the base's reading
+  and the sibling cases owed before I believe it. The fix goes into #85 (a red on its merged tree) as a commit on
+  my branch for cipher to cherry-pick -S.
+- 7:03 PM: my container restarted (wait killed, exit 137) with the rest of the gate (onefile...) and the agent's
+  builds and two whole durable binaries running side by side: likely memory. RULE FOR ME: one heavy run at a time
+  on this machine; an agent's builds never beside a gate. Disk survived (worktrees, logs, the agent's patches).
+- Cipher (read by list_sessions): gate on bf0d4362 at 137 binaries green, in bench; my 6:25 rulings not yet
+  acknowledged (its turn is held on the gate).
