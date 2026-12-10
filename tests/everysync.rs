@@ -656,6 +656,9 @@ fn every_sync_of(arm: &Arm) {
     let mut finish_failed = 0u64;
     // The runs whose failure was first made inside the drop.
     let mut unanswered = 0u64;
+    // The runs in which a settle that began after the failure was held to
+    // answering it: the failure's a thread's that a settle joins.
+    let mut settles_held = 0u64;
     // Each kind's first, second, ... sync failed, to one past the count
     // made with nothing failed: the threads' order moves a count by a few
     // between runs, and a run that issues fewer of a kind fails none.
@@ -694,6 +697,16 @@ fn every_sync_of(arm: &Arm) {
                 continue;
             }
             finish_failed += u64::from(told.finish[1] > 0);
+            settles_held += u64::from(
+                told.created
+                    && kind_failed != GUARDED
+                    && !kind_failed.ends_with(BUILDER)
+                    && !kind_failed.ends_with(HELPER)
+                    && told
+                        .answers
+                        .iter()
+                        .any(|(what, _, fired)| *fired && what.contains("settle")),
+            );
             if kind_failed == GUARDED {
                 guarded_ok += told
                     .answers
@@ -772,6 +785,10 @@ fn every_sync_of(arm: &Arm) {
          ({unanswered} failed first inside the drop)"
     );
     assert!(
+        settles_held > 0,
+        "{name}: no settle that began after a failure was held to answering it in {runs} runs"
+    );
+    assert!(
         !*finish || finish_failed > 0,
         "{name}: no build at a merge's output finish failed in {runs} runs"
     );
@@ -783,8 +800,8 @@ fn every_sync_of(arm: &Arm) {
     );
     println!(
         "{name}: {runs} runs, a sync of each of {} kinds failed and answered; {unanswered} runs \
-         failed one first inside the drop; {guarded_ok} commits answered Ok behind the writer's \
-         guarded fsync",
+         failed one first inside the drop; in {settles_held} a settle begun after the failure \
+         was held to it; {guarded_ok} commits answered Ok behind the writer's guarded fsync",
         failed_kinds.len()
     );
 }
