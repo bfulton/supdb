@@ -27,7 +27,9 @@ type Life = (
     Vec<(Vec<u8>, usize)>,
 );
 
-fn life(name: &str) -> Life {
+/// `room`: the room the store reads through the seam (limit, others,
+/// kernel), or the platform's where none is given.
+fn life(name: &str, room: Option<(u64, u64, u64)>) -> Life {
     let d = std::env::temp_dir().join(format!(
         "supdb-next-jobsmapped-{name}-{}",
         std::process::id()
@@ -44,6 +46,11 @@ fn life(name: &str) -> Life {
         // small to be a mapping.
         seal_bytes: 1 << 30,
         seal_max_pct: 0,
+        zpages_inject: room.map(|(limit, others, kernel)| {
+            let inject = std::sync::Arc::new(supdb::ZInject::new());
+            inject.set_room(limit, others, kernel);
+            inject
+        }),
         ..opts
     };
     let maps_before = Db::job_buffers_mapped();
@@ -97,30 +104,57 @@ fn life(name: &str) -> Life {
     (files, made, read)
 }
 
-/// The seal's sort, the writers' per-key arrays and buffers, the ordered index
+/// The seal's sort, the writers' per-key arrays, the ordered index
 /// builders' keys, the merge's key list and the finishes' trailers are
 /// mappings once they are large -- counted as each becomes one -- every
 /// key reads back with its last value, and nothing stays mapped past the
 /// store's close; and a run a crash left, which the open finishes, has its
-/// trailer composed in a mapping too.
+/// trailer composed in a mapping too. A piece's own buffers, the block it
+/// is written through and its index's heads, are mappings only where the
+/// job starts with the tables in reach of their room
+/// (`Shared::job_buffers`): none is made by a store whose room is the
+/// machine's, and both are by one whose room the seam makes small, and go
+/// with the job as the rest do.
 #[test]
 fn a_jobs_large_arrays_are_mapped_and_go_with_the_job() {
     let mapped_before = Db::mapped_bytes();
-    let (files, made, read) = life("mapped");
+    let (files, made, read) = life("mapped", None);
     // Every array the store maps, each large at sixty thousand keys: the
-    // seal's sort and its order, the writer's four and its buffer of the
-    // piece it writes next, the builder's two for the piece it writes and
-    // for the merge's output and the index's heads as each is composed,
-    // the merge's key list, and a trailer at every finish.
+    // seal's sort and its order, the writer's four, the builder's two for
+    // the piece it writes and for the merge's output, the merge's key
+    // list, and a trailer at every finish. The piece's own two are the
+    // heap's: the tables are megabytes and the machine's room is not.
+    const PIECE: [&str; 2] = ["writer buffer", "index heads"];
     assert_eq!(made.len(), 14, "the sites the jobs map");
     for &(site, n) in &made {
-        assert!(n > 0, "no {site} array became a mapping: {made:?}");
+        if PIECE.contains(&site) {
+            assert_eq!(n, 0, "a {site} mapped out of the room's reach: {made:?}");
+        } else {
+            assert!(n > 0, "no {site} array became a mapping: {made:?}");
+        }
     }
     assert_eq!(
         Db::mapped_bytes(),
         mapped_before,
         "every mapping a job made went with the job"
     );
+    // The same life in a room the tables are in reach of from their first
+    // blocks: the piece's two are mappings, and go with the job.
+    let mb = |x: u64| x << 20;
+    let (_, near, read_near) = life("mapped-near", Some((mb(120), mb(30), mb(6))));
+    for site in PIECE {
+        let n = near.iter().find(|(s, _)| *s == site).map(|(_, n)| *n);
+        assert!(
+            n.is_some_and(|n| n > 0),
+            "no {site} became a mapping in reach of the room: {near:?}"
+        );
+    }
+    assert_eq!(
+        Db::mapped_bytes(),
+        mapped_before,
+        "every mapping a job in reach made went with the job"
+    );
+    assert_eq!(read_near, read, "the store in reach reads as the other");
     assert_eq!(read.len(), 60_000);
     assert!(
         read.iter().all(|(_, n)| *n == 90),

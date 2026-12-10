@@ -296,8 +296,9 @@ pub struct Builder {
     starts: crate::db::blocks::BigVec<u32>,
     bytes: crate::db::blocks::BigVec<u8>,
     n: usize,
-    /// Where the index is composed at the finish, as the copies are kept.
-    maps: crate::db::blocks::Maps,
+    /// Where the index is composed at the finish: as the copies are kept
+    /// (`new_in`), or where `composed_in` says.
+    composes: crate::db::blocks::Maps,
 }
 
 impl Default for Builder {
@@ -319,14 +320,21 @@ impl Builder {
             starts: crate::db::blocks::BigVec::new(crate::db::blocks::Site::IndexStarts, mapped),
             bytes: crate::db::blocks::BigVec::new(crate::db::blocks::Site::IndexKeys, mapped),
             n: 0,
-            maps: mapped,
+            composes: mapped,
         }
     }
 
-    /// Where this builder keeps its copies and composes its index
-    /// (`new_in`).
-    pub(crate) fn maps(&self) -> crate::db::blocks::Maps {
-        self.maps
+    /// This builder with its index composed where `maps` says, whatever
+    /// its copies are kept in: a store's piece composes in a mapping of
+    /// its own only where its room is in reach.
+    pub(crate) fn composed_in(mut self, maps: crate::db::blocks::Maps) -> Builder {
+        self.composes = maps;
+        self
+    }
+
+    /// Where this builder composes its index (`composed_in`).
+    pub(crate) fn composes_in(&self) -> crate::db::blocks::Maps {
+        self.composes
     }
 
     /// Room for `n` keys of about `key_bytes` in all, so the buffers do
@@ -376,7 +384,7 @@ impl Builder {
             self.n,
             &|i| &bytes[starts[i] as usize..starts[i + 1] as usize],
             source,
-            self.maps,
+            self.composes,
         )
     }
 

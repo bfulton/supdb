@@ -12199,7 +12199,8 @@ impl SegmentWriter {
         // Read as well as write: `finish` reads the streamed records back to
         // compute the key section's checksum row.
         let file = vault::create_rw(path)?;
-        let mut out = AlignedWriter::new(file, opts.write_piece, opts.sync_ahead, opts.maps());
+        let mut out =
+            AlignedWriter::new(file, opts.write_piece, opts.sync_ahead, opts.piece_maps());
         // The writer hashes the section's pieces itself until the helper
         // runs, as their bytes are buffered and hot.
         out.own_on = true;
@@ -12959,7 +12960,7 @@ impl SegmentWriter {
         // No helper thread and no row kept as the bytes land: the records
         // were written by another process, so the finish reads the
         // section back for its checksum row (`row_for`).
-        let mut out = AlignedWriter::new(file, opts.write_piece, 0, opts.maps());
+        let mut out = AlignedWriter::new(file, opts.write_piece, 0, opts.piece_maps());
         out.written = run.end;
         let mut w = SegmentWriter::over(out, opts);
         w.pos = run.end;
@@ -14412,6 +14413,12 @@ pub struct SegmentOptions {
     /// Off.
     #[doc(hidden)]
     pub buffers_mapped: bool,
+    /// With `buffers_mapped`: the piece's own buffers, the block it is
+    /// written through and its ordered index composed, are mappings too,
+    /// as a `Db` sets it for a job that starts with its tables in reach of
+    /// their room (`Shared::job_buffers`). Off.
+    #[doc(hidden)]
+    pub piece_mapped: bool,
     /// A test's: the most bytes a key section's records may take, past
     /// which the writer refuses the file as it refuses one past the flat
     /// index's limit (`flatindex::MAX_RECS`, the default, and the most
@@ -14437,6 +14444,12 @@ impl SegmentOptions {
     /// (`buffers_mapped`).
     fn maps(&self) -> blocks::Maps {
         self.buffers_mapped.into()
+    }
+
+    /// Where this writer's piece gets the buffer it is written through
+    /// and the one its ordered index is composed in (`piece_mapped`).
+    fn piece_maps(&self) -> blocks::Maps {
+        (self.buffers_mapped && self.piece_mapped).into()
     }
 }
 
@@ -14559,6 +14572,7 @@ impl Default for SegmentOptions {
             fail_helper_syncs: None,
             helper_fault: None,
             buffers_mapped: false,
+            piece_mapped: false,
             max_recs: flatindex::MAX_RECS,
             seed: None,
         }
@@ -14754,7 +14768,7 @@ impl PieceWriter {
         w.set_inline_max(inline_max);
         Ok(PieceWriter(
             Box::new(w),
-            crate::ordindex::Builder::new_in(opts.maps()),
+            crate::ordindex::Builder::new_in(opts.maps()).composed_in(opts.piece_maps()),
             Tombs::default(),
             false,
         ))
@@ -15005,9 +15019,9 @@ impl PieceWriter {
         let n = src.len();
         // The ordered index composed in the finish's own pass over the
         // keys, told each as the trailer takes it.
-        // In a mapping of its own where the writer's builder would keep
-        // its copies in one.
-        let maps = self.1.maps();
+        // In a mapping of its own where the writer's builder would
+        // compose its own in one.
+        let maps = self.1.composes_in();
         let mut ord = if n == 0 {
             crate::ordindex::Composer::new_in(0, &[], &[], maps)
         } else {
@@ -31124,8 +31138,19 @@ impl Shared {
     /// A job's writer told where its large arrays get their buffers, as
     /// the job starts: mappings of the engine's own once they are large,
     /// unmapped at the job's end.
+    ///
+    /// A piece's own buffers -- the block it is written through and its
+    /// ordered index composed -- are mappings only where the tables stand
+    /// within the room's reach as the job starts (`Options::room_near`,
+    /// the reading the room already holds): there the heap's free lists
+    /// are what the bound cannot take back, and a buffer given back to
+    /// the kernel whole at the piece's end is room. Out of reach they are
+    /// the allocator's, as they were: mapped, each piece's first write of
+    /// its buffer touched fresh pages, 0.006 to 0.009 a key of a load in
+    /// core.
     fn job_buffers(&self, s: &mut SegmentOptions) {
         s.buffers_mapped = true;
+        s.piece_mapped = Options::room_near(&self.table_pool);
     }
 
     /// Every scan over the store, the block path's and the merge path's:
