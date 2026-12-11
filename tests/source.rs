@@ -95,7 +95,11 @@ const FORM: &[&str] = &[
 /// sync on one, the table of a store kept in one file by
 /// its directory -- a plain store's (`one_under`) or whichever store's
 /// (`one_of`), whose callers do with it what they do for a plain store --
-/// and the I/O trace the tests read. Any other
+/// and the I/O trace the tests read, and the mark a failed sync or
+/// barrier answers with (`SyncFailed`: `sync_failed`, `is_sync_failure`,
+/// `context` and `reworded`, which keep it, and `unmarked`, which takes it
+/// off a failure of files the store does not keep), which says of a sync's answer what a
+/// party that hears it keeps. Any other
 /// `vault::name` a form writes is counted under its own name. `vault::real`
 /// is not one: it is the log's name passed through to the directory under a
 /// cipher. `File` is the type every one of those opens and creates answers,
@@ -113,6 +117,7 @@ const DOOR: &[&str] = &[
     "rename",
     "hard_link",
     "remove_file",
+    "remove_dir",
     "names",
     "len",
     "exists",
@@ -123,6 +128,7 @@ const DOOR: &[&str] = &[
     "dir_exists",
     "open_rw",
     "open_lock",
+    "is_at",
     "sync_file",
     "sync_slot",
     "hold_one",
@@ -148,6 +154,11 @@ const DOOR: &[&str] = &[
     "watch",
     "mark_failed",
     "mark_failed_dir",
+    "sync_failed",
+    "is_sync_failure",
+    "context",
+    "reworded",
+    "unmarked",
 ];
 
 /// The stages a line may name (forms.md section 4, design.md section 10).
@@ -1762,8 +1773,8 @@ fn a_renamed_re_export_at_the_crate_root_fails() {
     // The same name added inside the braces of a re-export the root has.
     let braced = |t: &str| {
         t.replacen(
-            "CipherCounts, PagerCounts,",
-            "kept as keep_named, CipherCounts, PagerCounts,",
+            "CipherMark, PagerCounts,",
+            "kept as keep_named, CipherMark, PagerCounts,",
             1,
         )
     };
@@ -1775,7 +1786,7 @@ fn a_renamed_re_export_at_the_crate_root_fails() {
     );
     let e = check(&src, &listed).expect_err("one more item re-exported from the vault");
     assert!(
-        e.contains("src/lib.rs item used from an encryption module code: 9 > 8"),
+        e.contains("src/lib.rs item used from an encryption module code: 11 > 10"),
         "{e}"
     );
 }
@@ -4723,7 +4734,8 @@ fn the_cost_job_names_its_probes_as_the_test_reads_them() {
 // scripts/check.sh's groups or set-up on the short lists below, every group
 // the script knows is run by some job or says here why not, every other
 // file under .github/workflows is listed as checking no change (CI_OTHER)
-// and runs on no change's event, and set-up writes to the job's environment
+// and runs on no change's event, or, where it deletes, is held line for
+// line besides (CI_HELD), and set-up writes to the job's environment
 // only what it lists. A cargo, a python or a script of scripts/ called from
 // the YAML, or shell there that decides a base or a verdict, is a second
 // definition of the checks.
@@ -4778,7 +4790,11 @@ const CI_ACTIONS: &[(&str, &str)] = &[
     ),
     (
         "actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9",
-        "publishes the quick row",
+        "publishes the quick row, and hands the quick gate's binaries and sittings between its jobs",
+    ),
+    (
+        "actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333",
+        "fetches what the quick gate's jobs before handed on",
     ),
 ];
 
@@ -4820,6 +4836,26 @@ const CI_WITH: &[(&str, &str, &str)] = &[
         "path",
         "what is published",
     ),
+    (
+        "actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333",
+        "name",
+        "the artifact fetched",
+    ),
+    (
+        "actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333",
+        "pattern",
+        "the artifacts fetched, every slice's sittings",
+    ),
+    (
+        "actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333",
+        "merge-multiple",
+        "the slices' sittings in one directory, each under its own name",
+    ),
+    (
+        "actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333",
+        "path",
+        "where the fetched files go",
+    ),
 ];
 
 /// The environment a workflow, a job or a step may set, matched whole,
@@ -4843,6 +4879,26 @@ const CI_ENV: &[(&str, &str, &str)] = &[
         "the quick group's keys, numbered or ids, as the person who dispatched the run named them",
     ),
     (
+        "QUICK_PHASE",
+        "build",
+        "the quick group's phase this job runs, its share of the one group: the two builds",
+    ),
+    (
+        "QUICK_PHASE",
+        "slice",
+        "the quick group's phase this job runs, its share of the one group: one slice's sittings",
+    ),
+    (
+        "QUICK_PHASE",
+        "read",
+        "the quick group's phase this job runs, its share of the one group: the verdict over every slice",
+    ),
+    (
+        "QUICK_SLICE",
+        "${{ matrix.slice }}",
+        "the slice of bench/scripts/quick-slices.txt this job of the matrix runs",
+    ),
+    (
         "SUPDB_PR_BASE",
         "${{ github.event.pull_request.base.sha }}",
         "the event's value scripts/base.sh decides the base from",
@@ -4862,6 +4918,15 @@ const CI_IF: &[(&str, &str, &str)] = &[(
     "always()",
     "actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9",
     "the quick row is published whether or not the run passed: it decides nothing",
+)];
+
+/// The one condition a job may carry, matched whole with its job: a job
+/// that `needs` others is skipped where one of them did not pass, and a
+/// verdict skipped is a verdict nobody gave.
+const CI_JOB_IF: &[(&str, &str, &str)] = &[(
+    "quick",
+    "${{ !cancelled() }}",
+    "the verdict runs where the build or a slice did not pass, and refuses for want of what they were to hand it",
 )];
 
 /// The workflow's triggers, by path under `on:` and value, matched whole
@@ -4889,6 +4954,10 @@ const CI_NOT_RUN: &[(&str, &str)] = &[
     (
         "cost",
         "most of an hour under valgrind, and red by function against a line the branch has grown apart from: run by hand, cost.yml",
+    ),
+    (
+        "pair",
+        "two builds of the suite alternated for hours, and a verdict a hosted runner's moving speed may leave unresolved: run by hand, pair.yml",
     ),
     (
         "cover",
@@ -5008,11 +5077,21 @@ type CiRead = (Vec<CiStep>, BTreeSet<String>, Vec<String>);
 /// A run's block is one command a line, a line ending in `\` going on in
 /// the next.
 fn ci_steps(yaml: &str, on: &[(&str, &str, &str)]) -> CiRead {
-    const TOP: &[&str] = &["name", "on", "permissions", "env", "jobs"];
+    const TOP: &[&str] = &["name", "on", "permissions", "concurrency", "env", "jobs"];
     const ON: &[&str] = &["push", "pull_request", "workflow_dispatch"];
-    const JOB: &[&str] = &["strategy", "runs-on", "steps", "timeout-minutes", "env"];
+    // `needs`: a job that reads what the jobs before it handed on (the
+    // quick gate's slices, its read), and runs on no verdict but theirs.
+    // `if`: on the one job CI_JOB_IF names, with the condition it names.
+    const JOB: &[&str] = &[
+        "strategy",
+        "runs-on",
+        "steps",
+        "timeout-minutes",
+        "env",
+        "needs",
+    ];
     const STEP: &[&str] = &["name", "uses", "run", "with", "env"];
-    const FLOW: &[&str] = &["branches", "tags", "runner"];
+    const FLOW: &[&str] = &["branches", "tags", "runner", "slice", "needs"];
     let lines: Vec<&str> = yaml.lines().collect();
     let (mut steps, mut cond_jobs, mut errs) = (Vec::<CiStep>::new(), BTreeSet::new(), Vec::new());
     let mut stack: Vec<(usize, String)> = Vec::new();
@@ -5123,7 +5202,10 @@ fn ci_steps(yaml: &str, on: &[(&str, &str, &str)]) -> CiRead {
                 true
             }
             ["jobs", _] => {
-                if key == "if" {
+                if key == "if" && CI_JOB_IF.iter().any(|(j, c, _)| *j == job && *c == v) {
+                    // Runs unless the run was cancelled: its checks run.
+                    true
+                } else if key == "if" {
                     cond_jobs.insert(job.clone());
                     errs.push(format!(
                         "line {ln}: a job's `if:` decides in the YAML whether its checks run: {l}"
@@ -5134,7 +5216,15 @@ fn ci_steps(yaml: &str, on: &[(&str, &str, &str)]) -> CiRead {
                 }
             }
             ["jobs", _, "strategy"] => ["fail-fast", "matrix"].contains(&key),
-            ["jobs", _, "strategy", "matrix"] => key == "runner",
+            ["jobs", _, "strategy", "matrix"] => key == "runner" || key == "slice",
+            // A pull request's run superseded by its next push is cancelled
+            // whole, and every other run is a group of its own by its id: the
+            // group and the cancel are held to these, which decide no check.
+            ["concurrency"] => (key == "group"
+                && v
+                    == "ci-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}")
+                || (key == "cancel-in-progress"
+                    && v == "${{ github.event_name == 'pull_request' }}"),
             ["env"] | ["jobs", _, "env"] | ["jobs", _, "steps", "env"] => {
                 if !CI_ENV.iter().any(|(n, x, _)| *n == key && *x == v) {
                     errs.push(format!(
@@ -5309,7 +5399,7 @@ const CI_CHECKS: &[(&str, CiOn)] = &[
 /// proposal, run by hand, on a schedule or after a merge to main. Their
 /// triggers are read and held to that (workflow_dispatch, schedule, and a
 /// push to main alone); one that runs on a change's event is a check, and
-/// belongs on CI_CHECKS.
+/// belongs on CI_CHECKS. One that deletes is held whole (CI_HELD).
 const CI_OTHER: &[(&str, &str)] = &[
     (
         ".github/workflows/bank-row.yml",
@@ -5322,6 +5412,14 @@ const CI_OTHER: &[(&str, &str)] = &[
     (
         ".github/workflows/comparators.yml",
         "a measurement of the comparators against their own tools, by hand and weekly: a finding about an arm, not about a change",
+    ),
+    (
+        ".github/workflows/pair.yml",
+        "the suite at a head paired against the suite at a base for a tenth, by hand: hours of alternated builds, a verdict a person reads",
+    ),
+    (
+        ".github/workflows/kernel.yml",
+        "the tests' file layer beside a kernel's answer on a failing device, by hand: a finding about the layer, not about a change",
     ),
     (
         ".github/workflows/cover.yml",
@@ -5352,6 +5450,73 @@ const CI_OTHER: &[(&str, &str)] = &[
         "prints which runner claimed a job, by hand",
     ),
 ];
+
+/// The workflows that delete and check nothing, each with why and with its
+/// text: every line of the file but its comments and blank lines, matched
+/// whole. Their triggers are held as CI_OTHER's are, and the rest besides:
+/// what such a workflow deletes, with which token and on whose say, is
+/// this text and changes only here.
+const CI_HELD: &[(&str, &str, &str)] = &[(
+    ".github/workflows/prune.yml",
+    "by hand alone, lists the remote's stale branches (scripts/prune.sh's rules) and, with its `delete` input set, deletes them: names removed, nothing decided about a change",
+    "name: prune
+on:
+  workflow_dispatch:
+    inputs:
+      delete:
+        description: Delete the branches (false only lists them)
+        type: boolean
+        default: false
+permissions:
+  contents: write
+  pull-requests: read
+jobs:
+  prune:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - run: sh scripts/prune.sh origin \"$GITHUB_REPOSITORY\" \"$PRUNE_DELETE\"
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PRUNE_DELETE: ${{ inputs.delete }}
+",
+)];
+
+/// A workflow on CI_HELD against its text: its lines but comments and
+/// blank ones, each matched whole, none more and none fewer.
+fn held_whole(name: &str, yaml: &str, held: &str) -> Vec<String> {
+    let got: Vec<(usize, &str)> = yaml
+        .lines()
+        .enumerate()
+        .map(|(i, l)| (i + 1, l.trim_end()))
+        .filter(|(_, l)| !l.trim_start().is_empty() && !l.trim_start().starts_with('#'))
+        .collect();
+    let want: Vec<&str> = held.lines().collect();
+    for (k, w) in want.iter().enumerate() {
+        match got.get(k) {
+            Some((_, g)) if g == w => {}
+            Some((ln, g)) => {
+                return vec![format!(
+                    "{name} line {ln}: a workflow held whole (CI_HELD) reads `{g}` where the test holds `{w}`"
+                )]
+            }
+            None => {
+                return vec![format!(
+                    "{name}: a workflow held whole (CI_HELD) ends before the test's `{w}`"
+                )]
+            }
+        }
+    }
+    match got.get(want.len()) {
+        Some((ln, g)) => vec![format!(
+            "{name} line {ln}: a workflow held whole (CI_HELD) goes on past the test's text: `{g}`"
+        )],
+        None => Vec::new(),
+    }
+}
 
 /// The triggers a workflow on CI_OTHER may have: none is a change's event.
 fn other_triggers(name: &str, yaml: &str) -> Vec<String> {
@@ -5501,9 +5666,12 @@ fn ci_check_files(
             }
         } else if CI_OTHER.iter().any(|(n, _)| n == name) {
             errs.extend(other_triggers(name, yaml));
+        } else if let Some((_, _, held)) = CI_HELD.iter().find(|(n, _, _)| n == name) {
+            errs.extend(other_triggers(name, yaml));
+            errs.extend(held_whole(name, yaml, held));
         } else {
             errs.push(format!(
-                "{name}: a workflow the test does not list: one that checks a change is held as ci.yml is (CI_CHECKS), one that does not says why (CI_OTHER)"
+                "{name}: a workflow the test does not list: one that checks a change is held as ci.yml is (CI_CHECKS), one that does not says why (CI_OTHER), and one that deletes is held whole (CI_HELD)"
             ));
         }
     }
@@ -5511,6 +5679,7 @@ fn ci_check_files(
         .iter()
         .map(|(n, _)| *n)
         .chain(CI_OTHER.iter().map(|(n, _)| *n))
+        .chain(CI_HELD.iter().map(|(n, _, _)| *n))
     {
         if !files.iter().any(|(f, _)| f == n) {
             errs.push(format!("{n}: listed by the test and not in the tree"));
@@ -5539,10 +5708,306 @@ fn ci_check_files(
             ));
         }
     }
+    for (name, yaml) in files {
+        errs.extend(ci_jobs_check(name, yaml));
+    }
     if errs.is_empty() {
         Ok(())
     } else {
         Err(errs.join("\n"))
+    }
+}
+
+/// The jobs that wait on others, with whom and why: a job's `needs` is a
+/// job that runs only once those it names passed, and nothing else may
+/// carry one.
+const CI_NEEDS: &[(&str, &str, &[&str], &str)] = &[
+    (
+        CI_YML,
+        "quick-slice",
+        &["quick-build"],
+        "a slice pairs the two binaries the build job made",
+    ),
+    (
+        CI_YML,
+        "quick",
+        &["quick-build", "quick-slice"],
+        "the verdict reads the build's binaries and every slice's sittings",
+    ),
+    (
+        ".github/workflows/bank-row.yml",
+        "propose",
+        &["row"],
+        "the proposal is of the rows the runners measured",
+    ),
+    (
+        ".github/workflows/bank-row.yml",
+        "push",
+        &["propose"],
+        "the push is of what the proposal staged",
+    ),
+    (
+        ".github/workflows/fuzz.yml",
+        "fuzz",
+        &["sets"],
+        "the matrix is the sets scripts/fuzz.sh defines, which the first job lists",
+    ),
+    (
+        ".github/workflows/quiet-bench.yml",
+        "pickup-watchdog",
+        &["check"],
+        "the watchdog runs where the check resolved a self-hosted runner",
+    ),
+    (
+        ".github/workflows/quiet-bench.yml",
+        "require-quiet-machine",
+        &["check"],
+        "the refusal runs where the check resolved a hosted runner",
+    ),
+    (
+        ".github/workflows/quiet-bench.yml",
+        "full",
+        &["check"],
+        "the sweep runs on the runner the check resolved",
+    ),
+    (
+        ".github/workflows/runner-smoke.yml",
+        "smoke",
+        &["check"],
+        "the smoke runs on the runner the check resolved",
+    ),
+];
+
+/// A workflow's jobs as the test reads them: by name, whether each has a
+/// `timeout-minutes`, its `needs`, its matrix's slices, and the values of
+/// `QUICK_PHASE` and the run commands its steps carry.
+#[derive(Default, Debug)]
+struct CiJob {
+    timeout: bool,
+    /// A call of a reusable workflow (`uses:` at the job), which GitHub
+    /// gives no `timeout-minutes`: its limit is the called jobs' own.
+    calls: bool,
+    needs: Vec<String>,
+    /// The job's own `if:`, as written.
+    cond: Option<String>,
+    slices: Option<Vec<String>>,
+    phases: Vec<String>,
+    runs: Vec<String>,
+}
+
+fn ci_jobs(yaml: &str) -> BTreeMap<String, CiJob> {
+    let mut jobs = BTreeMap::new();
+    let mut in_jobs = false;
+    let mut job: Option<String> = None;
+    let list = |v: &str| -> Vec<String> {
+        v.trim()
+            .trim_start_matches('[')
+            .trim_end_matches(']')
+            .split(',')
+            .map(|x| x.trim().to_string())
+            .filter(|x| !x.is_empty())
+            .collect()
+    };
+    for l in yaml.lines() {
+        let t = l.trim_start();
+        if t.is_empty() || t.starts_with('#') {
+            continue;
+        }
+        let indent = l.len() - t.len();
+        if indent == 0 {
+            in_jobs = t == "jobs:";
+            job = None;
+            continue;
+        }
+        if !in_jobs {
+            continue;
+        }
+        if indent == 2 {
+            if let Some(n) = t.strip_suffix(':') {
+                job = Some(n.to_string());
+                jobs.insert(n.to_string(), CiJob::default());
+            }
+            continue;
+        }
+        let Some(j) = job.as_ref().and_then(|n| jobs.get_mut(n)) else {
+            continue;
+        };
+        let t = t.strip_prefix("- ").unwrap_or(t);
+        if indent == 4 {
+            if t.starts_with("timeout-minutes:") {
+                j.timeout = true;
+            }
+            if t.starts_with("uses:") {
+                j.calls = true;
+            }
+            if let Some(v) = t.strip_prefix("needs:") {
+                j.needs = list(v);
+            }
+            if let Some(v) = t.strip_prefix("if:") {
+                j.cond = Some(v.trim().to_string());
+            }
+        }
+        if let Some(v) = t.strip_prefix("slice:") {
+            j.slices = Some(list(v));
+        }
+        if let Some(v) = t.strip_prefix("QUICK_PHASE:") {
+            j.phases.push(v.trim().to_string());
+        }
+        if let Some(v) = t.strip_prefix("run:") {
+            j.runs.push(v.trim().to_string());
+        }
+    }
+    jobs
+}
+
+/// Every job of a workflow has a limit (the repository's rule: a job with
+/// none runs to GitHub's six hours), a `needs` only where CI_NEEDS names
+/// it, and ci.yml's quick jobs have the shape the gate is: a `quick` job
+/// that runs the group's read after the build and every slice, and a
+/// matrix of exactly the slices bench/scripts/quick-slices.txt names.
+fn ci_jobs_check(name: &str, yaml: &str) -> Vec<String> {
+    let mut errs = Vec::new();
+    let jobs = ci_jobs(yaml);
+    for (j, job) in &jobs {
+        if !job.timeout && !job.calls {
+            errs.push(format!("{name}: the job `{j}` has no timeout-minutes"));
+        }
+        let want: Vec<String> = CI_NEEDS
+            .iter()
+            .find(|(f, n, _, _)| *f == name && n == j)
+            .map(|(_, _, ns, _)| ns.iter().map(|s| s.to_string()).collect())
+            .unwrap_or_default();
+        let mut got = job.needs.clone();
+        got.sort();
+        let mut w = want.clone();
+        w.sort();
+        if got != w {
+            errs.push(format!(
+                "{name}: the job `{j}` needs {:?} where CI_NEEDS says {:?}",
+                job.needs, want
+            ));
+        }
+    }
+    for (f, n, _, why) in CI_NEEDS {
+        if *f == name && !jobs.contains_key(*n) {
+            errs.push(format!("{name}: no job `{n}`, which CI_NEEDS names: {why}"));
+        }
+    }
+    if name == CI_YML {
+        match jobs.get("quick") {
+            None => errs.push(format!("{name}: no `quick` job, the quick gate's verdict")),
+            Some(q) => {
+                if q.phases != ["read"] || !q.runs.iter().any(|r| r == "sh scripts/check.sh quick")
+                {
+                    errs.push(format!(
+                        "{name}: the `quick` job runs {:?} under QUICK_PHASE {:?}, not the group's read",
+                        q.runs, q.phases
+                    ));
+                }
+                // Skipped where a slice failed or ran out its limit, the
+                // verdict job was no verdict and read as no failure.
+                if q.cond.as_deref() != Some("${{ !cancelled() }}") {
+                    errs.push(format!(
+                        "{name}: the `quick` job is skipped where a job it needs did not pass (its `if:` is {:?}): a verdict skipped is none",
+                        q.cond
+                    ));
+                }
+            }
+        }
+        let file = std::fs::read_to_string(root().join("bench/scripts/quick-slices.txt"))
+            .expect("bench/scripts/quick-slices.txt");
+        let want: Vec<String> = file
+            .lines()
+            .filter(|l| !l.trim().is_empty() && !l.trim_start().starts_with('#'))
+            .filter_map(|l| l.split_whitespace().next().map(str::to_string))
+            .collect();
+        match jobs.get("quick-slice").and_then(|j| j.slices.clone()) {
+            Some(got) if got == want => {}
+            got => errs.push(format!(
+                "{name}: the quick-slice matrix is {got:?}, where bench/scripts/quick-slices.txt names {want:?}"
+            )),
+        }
+    }
+    errs
+}
+
+/// The quick jobs' shape and every job's limit and `needs`, each held red
+/// by an edit of ci.yml that breaks it.
+#[test]
+fn ci_jobs_have_limits_and_the_quick_gates_shape() {
+    let (yaml, sh) = ci_texts();
+    ci_check(&yaml, &sh).expect("the workflow as it stands is green");
+    // The `quick` job's text: from its name to the next job's.
+    let start = yaml.find("\n  quick:\n").expect("a quick job") + 1;
+    let rest = &yaml[start..];
+    let end = rest
+        .match_indices("\n  ")
+        .map(|(i, _)| i)
+        .find(|&i| {
+            rest.as_bytes()
+                .get(i + 3)
+                .is_some_and(|c| *c != b' ' && *c != b'#')
+        })
+        .unwrap_or(rest.len());
+    let quick_job = &rest[..end + 1];
+    assert!(quick_job.contains("QUICK_PHASE: read"), "{quick_job}");
+    for (to, words) in [
+        (yaml.replacen(quick_job, "", 1), "no `quick` job"),
+        (
+            yaml.replacen(
+                quick_job,
+                &quick_job.replacen("    timeout-minutes: 15\n", "", 1),
+                1,
+            ),
+            "the job `quick` has no timeout-minutes",
+        ),
+        (
+            yaml.replacen(
+                quick_job,
+                &quick_job.replacen("QUICK_PHASE: read", "QUICK_PHASE: slice", 1),
+                1,
+            ),
+            "not the group's read",
+        ),
+        (
+            yaml.replacen(
+                quick_job,
+                &quick_job.replacen("    if: ${{ !cancelled() }}\n", "", 1),
+                1,
+            ),
+            "the `quick` job is skipped where a job it needs did not pass",
+        ),
+        (
+            yaml.replacen(
+                quick_job,
+                &quick_job.replacen("    if: ${{ !cancelled() }}\n", "    if: always()\n", 1),
+                1,
+            ),
+            "a job's `if:` decides in the YAML whether its checks run",
+        ),
+        (
+            ci_edit(&yaml, "  lists:\n", "  lists:\n    if: ${{ !cancelled() }}\n"),
+            "a job's `if:` decides in the YAML whether its checks run",
+        ),
+        (
+            ci_edit(&yaml, "  lists:\n", "  lists:\n    needs: quick-build\n"),
+            "the job `lists` needs",
+        ),
+        (
+            ci_edit(&yaml, "    needs: [quick-build, quick-slice]\n", "    needs: quick-build\n"),
+            "the job `quick` needs",
+        ),
+        (
+            ci_edit(
+                &yaml,
+                "        slice: [low-lmdb, low-rocksdb, low-buffered, top-lmdb, top-rocksdb, top-buffered]\n",
+                "        slice: [low-lmdb]\n",
+            ),
+            "the quick-slice matrix",
+        ),
+    ] {
+        let e = ci_check(&to, &sh).expect_err(words);
+        assert!(e.contains(words), "{words}: {e}");
     }
 }
 
@@ -6072,6 +6537,114 @@ fn a_workflow_the_test_does_not_hold_fails() {
         .expect_err(to);
         assert!(e.contains(other), "{to}: {e}");
     }
+    // The workflow that deletes stale branches, held whole: a check among
+    // its steps, a change's event, a default that deletes, a wider token,
+    // another remote or mode, the test's seam set, a job's condition, and a
+    // line gone.
+    let prune = ".github/workflows/prune.yml";
+    let pt = text(prune);
+    assert!(
+        CI_HELD.iter().all(|(_, why, _)| !why.trim().is_empty()),
+        "CI_HELD gives each workflow its reason"
+    );
+    for (from, to) in [
+        (
+            "      - run: sh scripts/prune.sh",
+            "      - run: cargo test\n      - run: sh scripts/prune.sh",
+        ),
+        (
+            "          PRUNE_DELETE: ${{ inputs.delete }}\n",
+            "          PRUNE_DELETE: ${{ inputs.delete }}\n      - run: cargo test\n",
+        ),
+        (
+            "on:\n  workflow_dispatch:\n",
+            "on:\n  push:\n  workflow_dispatch:\n",
+        ),
+        (
+            "on:\n  workflow_dispatch:\n",
+            "on:\n  schedule:\n    - cron: '0 0 * * *'\n  workflow_dispatch:\n",
+        ),
+        ("        default: false\n", "        default: true\n"),
+        ("        type: boolean\n", "        type: string\n"),
+        (
+            "  contents: write\n",
+            "  contents: write\n  actions: write\n",
+        ),
+        ("  pull-requests: read\n", "  pull-requests: write\n"),
+        ("contents: write", "contents: write # and more"),
+        (
+            "origin \"$GITHUB_REPOSITORY\"",
+            "upstream \"$GITHUB_REPOSITORY\"",
+        ),
+        ("\"$PRUNE_DELETE\"\n", "true\n"),
+        ("PRUNE_DELETE: ${{ inputs.delete }}", "PRUNE_DELETE: true"),
+        (
+            "          PRUNE_DELETE: ${{ inputs.delete }}\n",
+            "          PRUNE_DELETE: ${{ inputs.delete }}\n          PRUNE_RED_PULLS: /tmp\n",
+        ),
+        (
+            "GH_TOKEN: ${{ github.token }}",
+            "GH_TOKEN: ${{ secrets.ADMIN }}",
+        ),
+        (
+            "    runs-on: ubuntu-24.04\n",
+            "    if: always()\n    runs-on: ubuntu-24.04\n",
+        ),
+        ("    timeout-minutes: 10\n", ""),
+        ("          fetch-depth: 0\n", ""),
+        // A key at another depth is another key: the checkout's input
+        // made the step's own, and the token's scope made the workflow's.
+        ("          fetch-depth: 0\n", "        fetch-depth: 0\n"),
+        ("  contents: write\n", "contents: write\n"),
+        (
+            "      - run: sh scripts/prune.sh origin \"$GITHUB_REPOSITORY\" \"$PRUNE_DELETE\"\n",
+            "",
+        ),
+        (
+            "        with:\n          fetch-depth: 0\n",
+            "        continue-on-error: true\n        with:\n          fetch-depth: 0\n",
+        ),
+    ] {
+        let e =
+            ci_check_files(&with(prune, &ci_edit(&pt, from, to)), &sh, CI_NOT_RUN).expect_err(to);
+        assert!(
+            e.contains(prune) && e.contains("held whole (CI_HELD)"),
+            "{to}: {e}"
+        );
+    }
+    // Its comments and its blank lines are its own.
+    let ok = ci_edit(&pt, "\non:\n", "\n# a note\n\non:\n");
+    ci_check_files(&with(prune, &ok), &sh, CI_NOT_RUN).expect("a comment");
+    // Held whole, it is on neither other list; its triggers are ones
+    // CI_OTHER takes, and a change's event among them is refused as there.
+    assert!(
+        !CI_CHECKS.iter().any(|(n, _)| *n == prune) && !CI_OTHER.iter().any(|(n, _)| *n == prune),
+        "{prune} is on one list"
+    );
+    assert!(other_triggers(prune, &pt).is_empty(), "{prune}'s triggers");
+    let e = ci_check_files(
+        &with(
+            prune,
+            &ci_edit(
+                &pt,
+                "on:\n  workflow_dispatch:\n",
+                "on:\n  pull_request:\n  workflow_dispatch:\n",
+            ),
+        ),
+        &sh,
+        CI_NOT_RUN,
+    )
+    .expect_err("a pull request");
+    assert!(
+        e.contains("is a change's event") || e.contains("a pull request's every event"),
+        "{e}"
+    );
+    let gone: Vec<(String, String)> = files.iter().filter(|(n, _)| n != prune).cloned().collect();
+    let e = ci_check_files(&gone, &sh, CI_NOT_RUN).expect_err("prune gone");
+    assert!(
+        e.contains(&format!("{prune}: listed by the test and not in the tree")),
+        "{e}"
+    );
     // A listed workflow gone.
     let gone: Vec<(String, String)> = files.iter().filter(|(n, _)| n != other).cloned().collect();
     let e = ci_check_files(&gone, &sh, CI_NOT_RUN).expect_err("gone");
@@ -6092,6 +6665,30 @@ fn a_workflow_the_test_does_not_hold_fails() {
 fn ci_edit(yaml: &str, from: &str, to: &str) -> String {
     assert!(yaml.contains(from), "the workflow has `{from}`");
     yaml.replacen(from, to, 1)
+}
+
+/// The run's concurrency is held to its group and its cancel: a group by
+/// the ref alone would queue a push to main behind the push before it and
+/// drop the one between, a group by the commit would put a tag and a
+/// dispatch on main's head in its push's group, and a cancel of every run
+/// would cancel main's.
+#[test]
+fn ci_concurrency_is_held_to_its_group_and_its_cancel() {
+    let (yaml, sh) = ci_texts();
+    ci_check(&yaml, &sh).expect("the workflow as it stands is green");
+    for (from, to) in [
+        (
+            "  cancel-in-progress: ${{ github.event_name == 'pull_request' }}\n",
+            "  cancel-in-progress: true\n",
+        ),
+        (
+            "  group: ci-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}\n",
+            "  group: ci-${{ github.ref }}\n",
+        ),
+    ] {
+        let e = ci_check(&ci_edit(&yaml, from, to), &sh).expect_err(to);
+        assert!(e.contains("is on no list of the test"), "{to}: {e}");
+    }
 }
 
 #[test]
@@ -6261,12 +6858,12 @@ fn a_ci_step_that_checks_outside_check_sh_fails() {
             &ci_edit(
                 &yaml,
                 "  lists:\n",
-                &format!("  {name}:\n    needs: test\n"),
+                &format!("  {name}:\n    environment: test\n"),
             ),
             &sh,
         )
         .expect_err(name);
-        assert!(e.contains("the key `needs`"), "{name}: {e}");
+        assert!(e.contains("the key `environment`"), "{name}: {e}");
     }
     // An environment is read where an environment stands, and nowhere
     // else: under a strategy it is a key the test does not know.
@@ -6496,6 +7093,7 @@ src/bytes.rs    | mod whole_map_readers     | whole_map_readers
 src/bytes.rs    | Bytes::lend_at            | lend_at LendToken
 src/bytes.rs    | MmapBytes::lend_at        | lend_at LendToken
 src/bytes.rs    | Paging::base_address      | base_address BaseAddressToken
+src/bytes.rs    | CheckedMap::base_address  | base_address BaseAddressToken
 src/bytes.rs    | Paging::<item>            | base_address BaseAddressToken
 src/bytes.rs    | struct BaseAddressToken   | BaseAddressToken
 src/bytes.rs    | MmapBytes::lend_whole_map | lend_whole_map whole_map_readers
@@ -8430,5 +9028,628 @@ fn a_read_that_does_not_end_in_the_caches_check_fails() {
     assert!(
         e.contains("Reader::read_newest: a pub fn that hands records to a callback"),
         "{e}"
+    );
+}
+
+/// The names `code` binds a caught error to: the argument of a closure
+/// handed to `map_err`, `map`, `or_else`, `unwrap_or_else` or
+/// `inspect_err`, an `Err(e)` pattern, and a binding typed an `Error`
+/// (`e: std::io::Error`, `e: &Error`). `rewordings` adds the name whose
+/// kind an `Error::new` takes (`e.kind()`), however it was bound.
+fn error_bindings(code: &[char]) -> BTreeSet<String> {
+    let word_at = |mut k: usize| {
+        let from = k;
+        while k < code.len() && is_word(code[k]) {
+            k += 1;
+        }
+        (code[from..k].iter().collect::<String>(), k)
+    };
+    let mut out = BTreeSet::new();
+    for i in 0..code.len() {
+        let handed = |m: &str| {
+            let end = back_ws(code, i);
+            end >= m.len() && starts(code, end - m.len(), m)
+        };
+        if code[i] == '|'
+            && [
+                "map_err(",
+                "map(",
+                "or_else(",
+                "unwrap_or_else(",
+                "inspect_err(",
+            ]
+            .into_iter()
+            .any(handed)
+        {
+            let mut k = skip_ws(code, i + 1);
+            if starts(code, k, "mut ") {
+                k = skip_ws(code, k + 4);
+            }
+            let (w, end) = word_at(k);
+            let after = skip_ws(code, end);
+            if !w.is_empty() && matches!(code.get(after), Some('|' | ':')) {
+                out.insert(w);
+            }
+        } else if starts(code, i, "Err(") && boundary_before(code, i) {
+            let mut k = skip_ws(code, i + 4);
+            for lead in ["ref ", "mut "] {
+                if starts(code, k, lead) {
+                    k = skip_ws(code, k + lead.len());
+                }
+            }
+            let (w, end) = word_at(k);
+            if !w.is_empty() && code.get(skip_ws(code, end)) == Some(&')') {
+                out.insert(w);
+            }
+        } else if code[i] == ':' && code.get(i + 1) != Some(&':') && i > 0 && code[i - 1] != ':' {
+            // `name: Type`, the type a path that ends in `Error`.
+            let end = back_ws(code, i);
+            let mut from = end;
+            while from > 0 && is_word(code[from - 1]) {
+                from -= 1;
+            }
+            let mut k = skip_ws(code, i + 1);
+            if code.get(k) == Some(&'&') {
+                k = skip_ws(code, k + 1);
+            }
+            let ty_from = k;
+            while k < code.len() && (is_word(code[k]) || code[k] == ':') {
+                k += 1;
+            }
+            let ty: String = code[ty_from..k].iter().collect();
+            if from < end && (ty == "Error" || ty.ends_with("::Error")) {
+                out.insert(code[from..end].iter().collect());
+            }
+        }
+    }
+    out
+}
+
+/// The arguments of the call whose `(` is just before `open`, split at
+/// its own commas, and the index past its `)`: brackets counted and
+/// string literals passed over.
+fn call_args(s: &[char], open: usize) -> (Vec<(usize, usize)>, usize) {
+    let (mut depth, mut from, mut k) = (0usize, open, open);
+    let mut args = Vec::new();
+    while k < s.len() {
+        match s[k] {
+            '"' => {
+                k += 1;
+                while k < s.len() && s[k] != '"' {
+                    k += usize::from(s[k] == '\\') + 1;
+                }
+            }
+            '(' | '[' | '{' => depth += 1,
+            ')' | ']' | '}' if depth == 0 => {
+                if skip_ws(s, from) < k {
+                    args.push((from, k));
+                }
+                return (args, k + 1);
+            }
+            ')' | ']' | '}' => depth -= 1,
+            ',' if depth == 0 => {
+                args.push((from, k));
+                from = k + 1;
+            }
+            _ => {}
+        }
+        k += 1;
+    }
+    (args, k)
+}
+
+/// A site of the library that words a new `io::Error` from a caught one's
+/// words, in code outside the tests, by (file, line, words, function): the
+/// crate's `err`, `Error::other` or `Error::new`, whatever its kind
+/// argument, whose message is a `format!` that shows a caught error --
+/// inline (`{e}`, `{e:?}`) or as an argument (`{}` with `e`, or with
+/// `e.to_string()`) -- or the caught error's `to_string()` itself, the
+/// caught error under any name the function binds one to
+/// (`error_bindings`). The words are the `format!`'s literal, or the
+/// message as written. Such a site drops the mark a failed sync carries
+/// (`vault::SyncFailed`), and with it the store's keeping of the failure:
+/// every one goes through `vault::context` or `vault::reworded`, which
+/// keep the mark, or is named in `REWORDED_EXEMPT` with its reason.
+fn rewordings(src: &BTreeMap<String, String>) -> Vec<(String, usize, String, String)> {
+    let mut out = Vec::new();
+    for (file, text) in src.iter().filter(|(f, _)| f.ends_with(".rs")) {
+        let lines = regions(text);
+        let mut s: Vec<char> = Vec::new();
+        let mut line_of: Vec<usize> = Vec::new();
+        for (ln, l) in lines.iter().enumerate() {
+            let code = if l.test { "" } else { l.code.as_str() };
+            for c in code.chars().chain(std::iter::once('\n')) {
+                s.push(c);
+                line_of.push(ln);
+            }
+        }
+        // The function a site is in, and what it binds a caught error to,
+        // read from the function's start to the site.
+        let mut fn_at = 0usize;
+        let mut fn_name = String::new();
+        for i in 0..s.len() {
+            if starts(&s, i, "fn ") && boundary_before(&s, i) {
+                let k = skip_ws(&s, i + 3);
+                let mut end = k;
+                while end < s.len() && is_word(s[end]) {
+                    end += 1;
+                }
+                if end > k {
+                    fn_at = i;
+                    fn_name = s[k..end].iter().collect();
+                }
+                continue;
+            }
+            let ctor = ["Error::new(", "Error::other(", "err("]
+                .into_iter()
+                .find(|c| starts(&s, i, c));
+            let Some(ctor) = ctor else { continue };
+            if ctor == "err(" && i > 0 && (is_word(s[i - 1]) || s[i - 1] == '.') {
+                continue;
+            }
+            let (args, _) = call_args(&s, i + ctor.len());
+            if args.len() != if ctor == "Error::new(" { 2 } else { 1 } {
+                continue;
+            }
+            let (mut from, to) = *args.last().expect("counted");
+            from = skip_ws(&s, from);
+            if s.get(from) == Some(&'&') {
+                from = skip_ws(&s, from + 1);
+            }
+            let mut caught = error_bindings(&s[fn_at..i]);
+            if ctor == "Error::new(" {
+                let kind: String = s[args[0].0..args[0].1]
+                    .iter()
+                    .filter(|c| !c.is_whitespace())
+                    .collect();
+                if let Some(name) = kind.strip_suffix(".kind()") {
+                    caught.insert(name.to_string());
+                }
+            }
+            let words_of = |from: usize, to: usize| {
+                let mut words = Vec::new();
+                let mut k = from;
+                while k < to {
+                    if is_word(s[k]) {
+                        let w0 = k;
+                        while k < to && is_word(s[k]) {
+                            k += 1;
+                        }
+                        words.push(s[w0..k].iter().collect::<String>());
+                    } else {
+                        k += 1;
+                    }
+                }
+                words
+            };
+            if starts(&s, from, "format!(") {
+                let (fargs, _) = call_args(&s, from + "format!(".len());
+                let Some(&(lit_from, lit_to)) = fargs.first() else {
+                    continue;
+                };
+                let lit_from = skip_ws(&s, lit_from);
+                if s.get(lit_from) != Some(&'"') {
+                    continue;
+                }
+                let lit_to = back_ws(&s, lit_to);
+                let literal: String = s[lit_from + 1..lit_to.saturating_sub(1)].iter().collect();
+                // Shown inline: `{name}` or `{name:..}`.
+                let lc: Vec<char> = literal.chars().collect();
+                let mut shown: Vec<String> = Vec::new();
+                for (k, _) in lc.iter().enumerate().filter(|(_, c)| **c == '{') {
+                    let mut end = k + 1;
+                    while end < lc.len() && is_word(lc[end]) {
+                        end += 1;
+                    }
+                    if end > k + 1 && matches!(lc.get(end), Some('}' | ':')) {
+                        shown.push(lc[k + 1..end].iter().collect());
+                    }
+                }
+                // Or handed in: any argument that names it.
+                for &(a, b) in &fargs[1..] {
+                    shown.extend(words_of(a, b));
+                }
+                if shown.iter().any(|w| caught.contains(w)) {
+                    out.push((file.clone(), line_of[i] + 1, literal, fn_name.clone()));
+                }
+            } else {
+                let msg: String = s[from..back_ws(&s, to)].iter().collect();
+                if let Some(name) = msg.strip_suffix(".to_string()") {
+                    if caught.contains(name) {
+                        out.push((file.clone(), line_of[i] + 1, msg, fn_name.clone()));
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// The sites that word a new error from a caught one and are not to keep
+/// its mark, by file, function and the start of the words, with how many
+/// sites of the function carry those words and the reason. A site is
+/// exempt by its name and its count: a second site under a name is red
+/// until it is counted here with the first.
+///
+/// The reads are here because they are counted: a `map_err` through
+/// `vault::context` on a read's path moved the code around the call, a
+/// few instructions a key on every read and scan of a store where nothing
+/// has failed (`scripts/cost.sh` against the base: `Reader::scan_blocks`
+/// +18.79 a scan, `compact_run` +16 an op), for a mark no read can carry.
+const REWORDED_EXEMPT: &[(&str, &str, &str, usize, &str)] = &[
+    (
+        "src/db.rs",
+        "kept_copy",
+        "e.to_string()",
+        1,
+        "a copy of the kept answer, which `kept_answer` words and never marks",
+    ),
+    (
+        "src/db.rs",
+        "merge_refusal_named",
+        "{e} (a merge {shape}, over {inputs} inputs)",
+        1,
+        "a writer's refusal of a key section past its limit alone (`is_recs_refusal`), never a sync's",
+    ),
+    (
+        "src/db.rs",
+        "pending_whole",
+        "refused: the newest manifest slot names {name} pending, a segment",
+        1,
+        "an open's refusal of a segment a newer release wrote (`ErrorKind::Unsupported`), never a sync's",
+    ),
+    (
+        "src/db/vault.rs",
+        "master",
+        "the caller's cipher could not be placed in memory kept out of a core file: {e}",
+        1,
+        "the placement of the caller's key in locked memory, never a sync's",
+    ),
+    (
+        "src/db/vault.rs",
+        "step_failed",
+        "the caller's cipher {step}: {e}",
+        1,
+        "the caller's cipher's own failure to seal or open, never a sync's",
+    ),
+    (
+        "src/db/vault.rs",
+        "context",
+        "{what}: {e}",
+        2,
+        "`context` itself, which marks what it words where the caught error was marked",
+    ),
+    (
+        "src/db/zfile.rs",
+        "write_pages",
+        "z build: a page fails the reader's checks: {e}",
+        1,
+        "a page's check: the caught error is a ZError, never a sync's",
+    ),
+    (
+        "src/db/zfile.rs",
+        "write_stride",
+        "z build: the stride trailer: {e}",
+        1,
+        "the trailer's encoding: a ZError, never a sync's",
+    ),
+    (
+        "src/db/zfile.rs",
+        "sample_of",
+        "z sample: a page fails its own parse: {e}",
+        1,
+        "a page's parse: a ZError, never a sync's",
+    ),
+    (
+        "src/db/zfile.rs",
+        "sample_of",
+        "z sample: a page fails its own decode: {e}",
+        1,
+        "a group's decode: a ZError, never a sync's",
+    ),
+    (
+        "src/db/zfile.rs",
+        "sample_of",
+        "z sample: a group fails its own walk: {e}",
+        1,
+        "a group's walk: a ZError, never a sync's",
+    ),
+    (
+        "src/db.rs",
+        "compact_run",
+        "compact read: {e}",
+        2,
+        "a merge's read of an input's values, on whose path no sync is issued: never a sync's",
+    ),
+    (
+        "src/db.rs",
+        "part_via_ord",
+        "segment read: {e}",
+        1,
+        "a read of a segment's bytes, on whose path no sync is issued: never a sync's",
+    ),
+    (
+        "src/db.rs",
+        "part_read_z",
+        "segment read: {e}",
+        1,
+        "a read of a segment's bytes, on whose path no sync is issued: never a sync's",
+    ),
+    (
+        "src/db.rs",
+        "part_count_z",
+        "segment count: {e}",
+        1,
+        "a read of a segment's bytes, on whose path no sync is issued: never a sync's",
+    ),
+    (
+        "src/db.rs",
+        "part_scan_z",
+        "segment scan: {e}",
+        1,
+        "a read of a segment's bytes, on whose path no sync is issued: never a sync's",
+    ),
+    (
+        "src/db.rs",
+        "part_scan_rest",
+        "segment scan: {e}",
+        1,
+        "a read of a segment's bytes, on whose path no sync is issued: never a sync's",
+    ),
+    (
+        "src/db.rs",
+        "part_values_z",
+        "segment scan read: {e}",
+        2,
+        "a read of a segment's bytes, on whose path no sync is issued: never a sync's",
+    ),
+    (
+        "src/db.rs",
+        "raw_scan",
+        "segment scan: {e}",
+        1,
+        "a read of a segment's bytes, on whose path no sync is issued: never a sync's",
+    ),
+    (
+        "src/db.rs",
+        "cache_values",
+        "block cache read: {e}",
+        1,
+        "a read of a segment's bytes, on whose path no sync is issued: never a sync's",
+    ),
+    (
+        "src/db.rs",
+        "read_placed",
+        "segment read: {e}",
+        1,
+        "a read of a segment's bytes, on whose path no sync is issued: never a sync's",
+    ),
+    (
+        "src/db.rs",
+        "read_layers",
+        "segment read: {e}",
+        1,
+        "a read of a segment's bytes, on whose path no sync is issued: never a sync's",
+    ),
+    (
+        "src/db.rs",
+        "read_lone",
+        "segment read: {e}",
+        1,
+        "a read of a segment's bytes, on whose path no sync is issued: never a sync's",
+    ),
+    (
+        "src/db.rs",
+        "read_sources",
+        "segment read: {e}",
+        1,
+        "a read of a segment's bytes, on whose path no sync is issued: never a sync's",
+    ),
+    (
+        "src/db.rs",
+        "scan_merged",
+        "segment scan read: {e}",
+        1,
+        "a read of a segment's bytes, on whose path no sync is issued: never a sync's",
+    ),
+    (
+        "src/db.rs",
+        "count_in",
+        "segment count: {e}",
+        1,
+        "a read of a segment's bytes, on whose path no sync is issued: never a sync's",
+    ),
+    (
+        "src/db.rs",
+        "emit_over",
+        "block cache read: {e}",
+        1,
+        "a read of a segment's bytes, on whose path no sync is issued: never a sync's",
+    ),
+    (
+        "src/db.rs",
+        "scan",
+        "segment scan: {e}",
+        1,
+        "a read of a segment's bytes, on whose path no sync is issued: never a sync's",
+    ),
+    (
+        "src/db.rs",
+        "scan_until",
+        "segment scan: {e}",
+        1,
+        "a read of a segment's bytes, on whose path no sync is issued: never a sync's",
+    ),
+    (
+        "src/db.rs",
+        "values_at",
+        "block cache read: {e}",
+        1,
+        "a read of a segment's bytes, on whose path no sync is issued: never a sync's",
+    ),
+    (
+        "src/db.rs",
+        "values",
+        "segment scan read: {e}",
+        1,
+        "a read of a segment's bytes, on whose path no sync is issued: never a sync's",
+    ),
+];
+
+/// What is wrong with `hits` against `REWORDED_EXEMPT`: each site under no
+/// exemption, and each exemption that does not name as many sites as it
+/// says.
+fn rewording_faults(hits: &[(String, usize, String, String)]) -> Vec<String> {
+    let under = |f: &str, func: &str, lit: &str| {
+        REWORDED_EXEMPT
+            .iter()
+            .position(|(ef, efn, el, _, _)| *ef == f && *efn == func && lit.starts_with(el))
+    };
+    let mut out: Vec<String> = hits
+        .iter()
+        .filter(|(f, _, lit, func)| under(f, func, lit).is_none())
+        .map(|(f, ln, lit, func)| {
+            format!("{f}:{ln}: {func}: \"{lit}\": outside vault::context and vault::reworded")
+        })
+        .collect();
+    for (i, (ef, efn, el, n, why)) in REWORDED_EXEMPT.iter().enumerate() {
+        let got = hits
+            .iter()
+            .filter(|(f, _, lit, func)| under(f, func, lit) == Some(i))
+            .count();
+        if got != *n {
+            out.push(format!(
+                "{ef}: {efn}: \"{el}\": the exemption counts {n} sites and names {got} ({why})"
+            ));
+        }
+    }
+    out
+}
+
+/// Every error the library words from a caught one keeps the mark a
+/// failed sync carries: through `vault::context` or `vault::reworded`, or
+/// named exempt with its count and its reason. A site written straight
+/// with `err(&format!(".. {e}"))` would answer a failed sync once, as a
+/// plain error, where the store keeps it.
+#[test]
+fn every_error_the_library_rewords_keeps_the_sync_mark() {
+    let src = sources(&root());
+    let faults = rewording_faults(&rewordings(&src));
+    assert!(
+        faults.is_empty(),
+        "an error worded from a caught one, which drops a failed sync's mark:\n  {}",
+        faults.join("\n  ")
+    );
+}
+
+/// An exemption covers the sites it counts and no more: a second read in
+/// an exempt function, worded as the first, is red, and so is a site in a
+/// function no exemption names, a read's or not.
+#[test]
+fn a_site_planted_beside_an_exempt_one_is_red() {
+    let src = sources(&root());
+    let mut hits = rewordings(&src);
+    assert!(
+        rewording_faults(&hits).is_empty(),
+        "premise: the tree is green"
+    );
+    hits.push((
+        "src/db.rs".to_string(),
+        1,
+        "segment scan: {e}".to_string(),
+        "raw_scan".to_string(),
+    ));
+    let faults = rewording_faults(&hits);
+    assert!(
+        faults.len() == 1 && faults[0].contains("raw_scan") && faults[0].contains("names 2"),
+        "a second site under an exempt name: {faults:?}"
+    );
+    hits.pop();
+    hits.push((
+        "src/db.rs".to_string(),
+        1,
+        "segment read: {e}".to_string(),
+        "read_newest".to_string(),
+    ));
+    let faults = rewording_faults(&hits);
+    assert!(
+        faults.len() == 1 && faults[0].contains("read_newest: \"segment read: {e}\""),
+        "a read's site in a function no exemption names: {faults:?}"
+    );
+}
+
+/// The check finds a site planted in each of the shapes it reads, on one
+/// line and across lines -- the caught error shown inline, under another
+/// name, by position and through `to_string`, under a kind that is the
+/// caught error's own, and the caught error's words alone -- and none in a
+/// test module, through `context` or `reworded`, or that shows no error.
+#[test]
+fn a_planted_rewording_is_found() {
+    let planted = r#"
+fn a(e: std::io::Error) -> std::io::Error {
+    err(&format!("segment read: {e}"))
+}
+fn b(r: std::io::Result<()>) -> std::io::Result<()> {
+    r.map_err(|e| {
+        std::io::Error::other(format!(
+            "seal finish: {e:?}"
+        ))
+    })
+}
+fn c(e: std::io::Error) -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::InvalidData, format!("x: {e}"))
+}
+fn d(e: std::io::Error) -> std::io::Error {
+    vault::context(e, "segment read")
+}
+fn h(e: std::io::Error) -> std::io::Error {
+    std::io::Error::new(e.kind(), format!("of its kind: {e}"))
+}
+fn i(r: std::io::Result<()>) -> std::io::Result<()> {
+    r.map_err(|failed| err(&format!("another name: {failed}")))
+}
+fn j(e: std::io::Error) -> std::io::Error {
+    std::io::Error::other(format!("by position: {}", e))
+}
+fn k(e: &std::io::Error) -> std::io::Error {
+    err(&format!("its words: {}", e.to_string()))
+}
+fn l(held: &Option<std::io::Error>) -> std::io::Error {
+    let kept = held.as_ref().expect("one");
+    std::io::Error::new(kept.kind(), kept.to_string())
+}
+fn m(e: std::io::Error) -> std::io::Error {
+    vault::reworded(&e, format!("of its kind: {e}"))
+}
+fn n(count: u64) -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::Other, format!("{} keys", count))
+}
+fn f(n: u64) -> std::io::Error {
+    err(&format!("{n} keys: {e_count}"))
+}
+#[cfg(test)]
+mod tests {
+    fn g(e: std::io::Error) -> std::io::Error {
+        err(&format!("in a test: {e}"))
+    }
+}
+"#;
+    let src: BTreeMap<String, String> =
+        [("src/planted.rs".to_string(), planted.to_string())].into();
+    let hits = rewordings(&src);
+    let lits: Vec<&str> = hits.iter().map(|(_, _, l, _)| l.as_str()).collect();
+    assert_eq!(
+        lits,
+        vec![
+            "segment read: {e}",
+            "seal finish: {e:?}",
+            "x: {e}",
+            "of its kind: {e}",
+            "another name: {failed}",
+            "by position: {}",
+            "its words: {}",
+            "kept.to_string()"
+        ],
+        "{hits:?}"
     );
 }

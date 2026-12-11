@@ -11,6 +11,8 @@
 
 *::Aead::decrypt	-	the cipher hook for a reference to a cipher, forwarding to it: called by an envelope's reader, never by a store in the clear
 *::Aead::encrypt	-	the same hook's writer, forwarding to the cipher it borrows
+*::KeyWrap::unwrap	-	the caller's wrap of a store's key, as any Aead gives it: called where a store under a cipher opens, never by a store in the clear
+*::KeyWrap::wrap	-	the same wrap's writer, called where a store under a cipher is made, handed to another key or its marker written anew
 Reader::Drop::drop	-	a handle's end, once a handle
 Db::Drop::drop	-	the store's close, once a store
 Db::Deref::deref	-	the borrow of a Db as its Reader, a field's address taken once a call; the suite's reads take a &Reader, so the read probes count the read and not the borrow
@@ -100,6 +102,7 @@ Db::one_names	-	a test seam or a counter: reads or sets the store's bookkeeping,
 Db::one_place	-	a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
 Db::one_read	-	a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
 Db::cipher_counts	-	a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
+Db::cipher_mark	-	the mark a caller holds of a store under a cipher: two words the store keeps, read at no key, entry, block or step of an operation
 Db::restart_cipher_peak	-	a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
 Db::drop_record_pages	-	a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
 Db::create	-	makes a store, once a store
@@ -275,6 +278,7 @@ Db::fill_owed_due	-	a test seam or a counter: reads or sets the store's bookkeep
 Db::pass_steps	-	a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
 Db::convert_us	-	a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
 Db::ord_rebuilt	-	a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
+Db::ord_rebuilt_at_install	-	a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
 Db::heads_owned_counts	-	a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
 Db::writes_since_scan	-	a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
 Db::heads_retired_waiting	-	a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
@@ -335,6 +339,7 @@ Blob::advise_normal	-	advice, once a mode change
 Blob::advise_default	-	advice, once a segment's open
 Blob::advise_dontneed	-	advice, once a drop
 Blob::zero_copy	-	whether the source lends, read once an open
+Blob::advised_random	-	the reader's record of the advice it last gave, read once a walk of a key section outside the reads
 Blob::lookup	-	the engine's reader of a segment: reached through Reader::read_all and Reader::scan, whose probes count what the engine inlines of it
 Blob::lookup_full	-	the engine's reader of a segment: reached through Reader::read_all and Reader::scan, whose probes count what the engine inlines of it
 Blob::with_lookup	-	the engine's reader of a segment: reached through Reader::read_all and Reader::scan, whose probes count what the engine inlines of it
@@ -388,6 +393,7 @@ Db::block_pool_counts	-	a test seam that reads the memtables' block pool's count
 Db::block_pool_misses	-	a test seam that reads the block pool's misses, read by tests, at no key, entry, block or step of an operation
 Db::block_pool_on	-	a test seam that reads whether the block pool is on, read by tests, at no key, entry, block or step of an operation
 Db::put_batch	-	a batch of puts pinned once for all of them (upstream dbc2a2a): each is Db::put's path less its pin, which work and land count through Db::put; no probe writes a batch of puts
+Db::fix_run_seed	-	a test seam that fixes the seed every run of the writer takes, so two stores given the same writes write the same bytes, at no key, entry, block or step of an operation
 Db::puts_in_place	-	a test seam that counts the puts that overwrote in place, read by tests, at no key, entry, block or step of an operation
 Db::reader	-	makes a handle, once a handle, the writer's refusal under Options::put_in_place before it
 Db::wal_held	-	a test seam that reads what a log that holds its commits dropped, spilled and holds, read by tests, at no key, entry, block or step of an operation
@@ -453,3 +459,22 @@ Reader::own_seal_held	-	a test seam or a counter: reads or sets the store's book
 Reader::release_own_seal	-	a test seam that lets the writer's own write go from that hold, at no key, entry, block or step of an operation
 Db::put_if	-	a write on condition: a point read, which the read probes count through read_all, and Db::put's path past its pin, which work and land count through Db::put; no probe writes on condition
 Db::delete_if	-	the same write's delete: the point read, and Db::delete's path, which work counts
+Blob::key_row_crc	-	the row an ordered index is bound to, read at a segment's open and a merge input's, once a segment, at no key or step of an operation
+Reader::merge_cap_cuts	-	a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
+Reader::set_merge_cut_bytes	-	a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
+Blob::check_as_read	-	an opened segment's source made the checked one in place (KeyCheck::AtFirstRead), once a segment's open, at no key, entry, block or step of an operation
+Blob::open_checked_as_read	-	an open of a segment checked at a read's first touch (KeyCheck::AtFirstRead), once a segment's open, at no key, entry, block or step of an operation
+Db::level0_facts_walked	-	a test seam that counts the level-0 pieces an open walked for their facts, at no key, entry, block or step of an operation
+Db::segments_checked_as_read	-	a test seam that counts the segments whose open left their key sections' checks to their reads, read by tests/fuzz.rs under ZFUZZ_KEYCHECK, at no key, entry, block or step of an operation
+Blob::verify_key_pieces	-	the segment work's verify ahead of the reads under KeyCheck::AtFirstRead, a batch at a time off every read's path, at no key, entry, block or step of an operation
+Db::key_check_counts	-	a test seam that counts the segments returned to the plain mapping and the pieces verified ahead of the reads, at no key, entry, block or step of an operation
+Db::key_piece_asks	-	a test seam that counts the kernel asks a read made ahead of its first touch of pieces not yet verified, at no key, entry, block or step of an operation
+Db::pieces_hashed	-	a test seam that counts the pieces of key sections the store's checks hashed, at no key, entry, block or step of an operation
+Db::fail_next_return_rank	-	a test seam that fails the rank before the next return of a segment to the plain mapping, at no key, entry, block or step of an operation
+Db::keep_damage	-	a test seam that keeps damage for the store with no piece failed, at no key, entry, block or step of an operation
+Db::pending_checks	-	a test seam that counts the pending segments the open read back whole and those it checked again, at no key, entry, block or step of an operation
+Db::in_order_walks	-	a test seam that counts the walks of a key section in order outside the reads, at no key, entry, block or step of an operation
+Db::key_checks_routed	-	a test seam that says whether the store's handles still end their reads through the pieces' checks, at no key, entry, block or step of an operation
+Reader::reads_end_through_checks	-	a test seam that says whether a handle still ends its reads through the pieces' checks, at no key, entry, block or step of an operation
+Db::live_table_bytes	-	a probe's reading of the live table's bytes, at no key, entry, block or step of an operation
+Db::open_replayed	-	a probe's reading of what the open replayed, once an open

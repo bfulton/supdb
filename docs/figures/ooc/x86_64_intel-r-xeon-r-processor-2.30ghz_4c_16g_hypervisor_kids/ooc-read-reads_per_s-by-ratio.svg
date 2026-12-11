@@ -1,0 +1,48 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="760" height="420" viewBox="0 0 760 420" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" fill="#1b1b1b">
+<rect width="760" height="420" fill="white"/>
+<text x="72" y="28" font-size="15" font-weight="600">At 1.1× its bound supdb reads 3.7× ahead of LMDB (no readahead), 7.8× ahead of RocksDB</text>
+<text x="72" y="47" font-size="12">Point reads under a memory bound, throughput against the store's records over the bound, durable per batch</text>
+<text x="72" y="64" font-size="11" fill="#6b6b6b">x86_64/intel-r-xeon-r-processor-2.30ghz/4c/16g/hypervisor/kids · 2 rows · bounds 1024, 1280 MiB · 5488cd3 · 2026-12-02 · median and its order statistics' interval</text>
+<line x1="72" y1="372" x2="610" y2="372" stroke="#c8c8c8" stroke-width="1"/>
+<line x1="72" y1="88" x2="72" y2="372" stroke="#c8c8c8" stroke-width="1"/>
+<line x1="324.0" y1="372" x2="324.0" y2="378" stroke="#c8c8c8" stroke-width="1"/>
+<text x="324.0" y="392" font-size="11" text-anchor="middle" fill="#6b6b6b">0.5×</text>
+<line x1="531.7" y1="372" x2="531.7" y2="378" stroke="#c8c8c8" stroke-width="1"/>
+<text x="531.7" y="392" font-size="11" text-anchor="middle" fill="#6b6b6b">1×</text>
+<text x="610" y="408" font-size="11" text-anchor="end" fill="#6b6b6b">store / bound</text>
+<line x1="67" y1="372.0" x2="72" y2="372.0" stroke="#c8c8c8" stroke-width="1"/>
+<text x="63" y="376.0" font-size="11" text-anchor="end" fill="#6b6b6b">0</text>
+<line x1="67" y1="301.0" x2="72" y2="301.0" stroke="#c8c8c8" stroke-width="1"/>
+<text x="63" y="305.0" font-size="11" text-anchor="end" fill="#6b6b6b">500k</text>
+<line x1="67" y1="230.0" x2="72" y2="230.0" stroke="#c8c8c8" stroke-width="1"/>
+<text x="63" y="234.0" font-size="11" text-anchor="end" fill="#6b6b6b">1M</text>
+<line x1="67" y1="159.0" x2="72" y2="159.0" stroke="#c8c8c8" stroke-width="1"/>
+<text x="63" y="163.0" font-size="11" text-anchor="end" fill="#6b6b6b">1.5M</text>
+<line x1="67" y1="88.0" x2="72" y2="88.0" stroke="#c8c8c8" stroke-width="1"/>
+<text x="63" y="92.0" font-size="11" text-anchor="end" fill="#6b6b6b">2M</text>
+<text x="10" y="80" font-size="11" text-anchor="start" fill="#6b6b6b">reads/s</text>
+<path d="M127.2,335.8 L194.1,337.6 L487.9,356.6 L554.8,363.6 L554.8,364.1 L487.9,369.3 L194.1,346.4 L127.2,345.0 Z" fill="#8c8c8c" fill-opacity="0.10"/>
+<path d="M127.2,284.5 L194.1,273.0 L487.9,329.0 L554.8,360.6 L554.8,361.4 L487.9,329.4 L194.1,297.0 L127.2,300.1 Z" fill="#8c8c8c" fill-opacity="0.10"/>
+<path d="M127.2,180.2 L194.1,158.1 L487.9,326.3 L554.8,327.3 L554.8,337.4 L487.9,333.3 L194.1,218.0 L127.2,226.7 Z" fill="#8c8c8c" fill-opacity="0.10"/>
+<path d="M127.2,341.7 L194.1,340.3 L487.9,363.2 L554.8,366.6 L554.8,367.3 L487.9,364.2 L194.1,345.7 L127.2,345.3 Z" fill="#8c8c8c" fill-opacity="0.10"/>
+<path d="M127.2,153.0 L194.1,201.7 L487.9,328.3 L554.8,328.4 L554.8,335.8 L487.9,336.0 L194.1,231.8 L127.2,227.3 Z" fill="#2b6cb0" fill-opacity="0.10"/>
+<path d="M127.2,155.8 L194.1,209.0 L487.9,325.8 L554.8,326.2 L554.8,333.1 L487.9,337.3 L194.1,227.1 L127.2,183.1 Z" fill="#2b6cb0" fill-opacity="0.10"/>
+<path d="M127.2,147.2 L194.1,162.8 L487.9,357.4 L554.8,364.0 L554.8,364.5 L487.9,358.6 L194.1,181.5 L127.2,172.4 Z" fill="#8c8c8c" fill-opacity="0.10"/>
+<path d="M127.2,176.6 L194.1,185.7 L487.9,319.1 L554.8,329.2 L554.8,339.8 L487.9,331.6 L194.1,212.6 L127.2,192.5 Z" fill="#1b1b1b" fill-opacity="0.10"/>
+<path d="M127.2,338.9 L194.1,338.1 L487.9,369.1 L554.8,364.0 " fill="none" stroke="#8c8c8c" stroke-width="1.6" stroke-linejoin="round" stroke-linecap="round" stroke-dasharray="1,3"/>
+<path d="M127.2,285.9 L194.1,273.7 L487.9,329.3 L554.8,360.7 " fill="none" stroke="#8c8c8c" stroke-width="1.6" stroke-linejoin="round" stroke-linecap="round" stroke-dasharray="4,2"/>
+<path d="M127.2,181.5 L194.1,199.5 L487.9,328.0 L554.8,332.3 " fill="none" stroke="#8c8c8c" stroke-width="2" stroke-linejoin="round" stroke-linecap="round" stroke-dasharray="2,3"/>
+<path d="M127.2,345.3 L194.1,344.8 L487.9,363.9 L554.8,366.6 " fill="none" stroke="#8c8c8c" stroke-width="1.6" stroke-linejoin="round" stroke-linecap="round" stroke-dasharray="7,4"/>
+<path d="M127.2,205.5 L194.1,213.9 L487.9,331.6 L554.8,334.0 " fill="none" stroke="#2b6cb0" stroke-width="2" stroke-linejoin="round" stroke-linecap="round" stroke-dasharray="7,4"/>
+<path d="M127.2,171.6 L194.1,226.1 L487.9,330.2 L554.8,331.1 " fill="none" stroke="#2b6cb0" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/>
+<path d="M127.2,167.2 L194.1,165.6 L487.9,357.8 L554.8,364.4 " fill="none" stroke="#8c8c8c" stroke-width="2" stroke-linejoin="round" stroke-linecap="round" stroke-dasharray="2,3"/>
+<path d="M127.2,187.8 L194.1,207.4 L487.9,319.7 L554.8,330.0 " fill="none" stroke="#1b1b1b" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/>
+<text x="618.0" y="283.0" font-size="11" fill="#1b1b1b">supdb</text>
+<text x="618.0" y="296.0" font-size="11" fill="#2b6cb0">supdb (no advice)</text>
+<text x="618.0" y="309.0" font-size="11" fill="#8c8c8c">supdb (256 MB cache, fitted)</text>
+<text x="618.0" y="322.0" font-size="11" fill="#2b6cb0">supdb (no block cache)</text>
+<text x="618.0" y="335.0" font-size="11" fill="#8c8c8c">LMDB (no readahead)</text>
+<text x="618.0" y="348.0" font-size="11" fill="#8c8c8c">RocksDB (LZ4)</text>
+<text x="618.0" y="361.0" font-size="11" fill="#8c8c8c">supdb (no compact form)</text>
+<text x="618.0" y="374.0" font-size="11" fill="#8c8c8c">RocksDB</text>
+</svg>

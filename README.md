@@ -12,12 +12,16 @@ from either source.
   into. Batches are atomic, and `Txn` builds one.
 - A commit that returns `Err` has committed none of its batch and left none
   of it staged, so no later commit carries it: a write refused for its size
-  fails the commit that would have carried it, and a store that cannot land
-  a seal refuses a commit before anything of the batch reaches the log.
-  `rollback` drops what is staged. The one exception is a failed sync: the
-  batch is read by nothing from then on, whether a reopened store holds it
-  is not known until it is reopened, and the store answers no commit before
-  then.
+  fails the commit that would have carried it. `rollback` drops what is
+  staged. The one exception is a failed sync: the batch is read by nothing
+  from then on, but by a scan of a handle under `Isolation::Dirty` that had
+  scanned it while it was staged on an ordered run (`ROADMAP.md`), and
+  whether a reopened store holds it is not known until it is reopened.
+- A failed sync of any of the store's files, a seal that fails, and a
+  write that cannot be put back are kept: from then on the store refuses
+  every commit, `sync`, `flush` and `settle`, in the failure's own words,
+  until it is reopened, a commit before anything of its batch reaches the
+  log. Reads go on, and the reopen replays every log no manifest covers.
 - Under a policy that syncs at the commit, no other handle reads a batch
   until its sync has returned. Between the syncs of `EveryN`, and under
   `Explicit`, a handle reads a batch from its commit.
@@ -63,17 +67,34 @@ engine in the way (a durable framed append, a mapped sequential read, a
 dependent load, a fresh page). Every comparison is
 guarantee-matched, durable against durable and buffered against buffered.
 A run writes one row of raw samples; `bench figures` draws every figure
-from the committed rows, and `bench gate` fails a change whose row is worse
-than the last ten of its machine class. [`bench/DESIGN.md`](bench/DESIGN.md)
-is the specification.
+from the committed rows, and `bench gate` reads a row against the last ten
+of its machine class, which catches large drift. A change is gated by
+`sh scripts/check.sh quick`, which runs every arm of the quick row in the
+suite built at the change and at its base, a process at a time, and fails
+a cell of the engine that reads worse at a family-wise five percent; a cell
+the pairing cannot resolve is printed with what it could have seen and
+judged by nothing. [`bench/DESIGN.md`](bench/DESIGN.md) is the
+specification.
 
 What the suite's shape reaches in each engine is said there, and a row is
-read with it: every key holds one 100-byte value, half of it compressible,
-so no row reads a key of several values or a value block; the `ycsb-*`
-mixes draw their keys from a Zipfian over the key space itself, whose hot
-keys lie together, and `ycsbs-*` from YCSB's own distributions; and in the
-`quick` and `full` rows RocksDB's cells read its memtable and at most one
-file beside it, no banked row being known to have compacted its levels.
+read with it. Every key of a row holds one 100-byte value, half of it
+compressible, but in `multi`, whose keys hold eight; a row of longer values
+(`--value-size`), whose values lie in value blocks, or of values that do not
+compress (`--compress 0`) is a series of its own, as a row of ids is
+(`--keys ids`). The `ycsb-*` mixes take YCSB's proportions and draw their
+keys from a Zipfian over the key space itself, whose hot keys lie together,
+and `ycsbs-*` from YCSB's own distributions. RocksDB's write buffers are
+sized to the store and its `sync` flushes them, so its reads after a load
+are of its table files as supdb's are of its segments, and LMDB loads keys
+in order with `MDB_APPEND`. Every banked row, the figures' below among
+them, was run before both: in the `quick` and `full` rows RocksDB's cells
+read its memtable and at most one file beside it, and LMDB's loads are of
+plain puts. Each load records the p99 of a commit, and `beside` the tails
+of a read and of a commit beside the store's own rewrites, which the row
+counts; a figure draws a tail only where its samples hold its quantile. A
+held-out workload of ids, one to sixteen values a key and values of 8
+bytes to 4 KiB runs in a release's row alone, so no default is chosen on
+it.
 
 What the curves show is in the figures, drawn from the committed rows into
 [`docs/figures/`](docs/figures/) and held to them by the checks; a summary
@@ -82,20 +103,25 @@ each scale, on the host class each figure names:
 
 ![Point reads across the ladder, durable](docs/figures/full/latest/full-read-reads_per_s-durable.svg)
 
+![Ordered loads across the ladder, durable](docs/figures/full/latest/full-load-ops_per_s-durable.svg)
+
 ![Shuffled loads across the ladder, durable](docs/figures/full/latest/full-load-shuffled-ops_per_s-durable.svg)
 
-![Point reads under a memory bound](docs/figures/ooc/latest/ooc-read-reads_per_s-durable.svg)
+![Point reads against the store's ratio to its bound](docs/figures/ooc/latest/ooc-read-reads_per_s-by-ratio.svg)
 
-The bounded figure reads its rows by arm: `supdb` is the engine's defaults
-at the row's commit, `supdb-autozpages` the compact form's controller named
-on its own where it was not yet the default, and `supdb-nozpages` the raw
-form alone where it is. The default arm reads the compact form there, a
-compressed second copy of each partition that the bound nearly holds at
-these rows' values, where it holds neither the raw form nor LMDB's file;
-the rows' major faults per read say which arms leave core. The arm that
-reads as LMDB does there is `supdb-nozpages`, and what the copy costs is in
-the rows' bytes on disk per byte stored. The rest of the set, every
-workload and option, is under `docs/figures/` by scale and machine class.
+The bounded figure is drawn across rows: a point read's rate against the
+store's records over the memory bound, from the rows of one machine at one
+commit, under several bounds, one curve per arm, and the same of values
+that do not compress beside it (`ooc-read-reads_per_s-by-ratio-c0.svg`,
+where such rows are banked). `supdb` is the engine's defaults at the
+rows' commit, and `supdb-nozpages` the raw form alone: the default reads
+the compact form, a compressed second copy of each partition, which a
+bound can hold where it holds neither the raw form nor LMDB's file, and
+what the copy costs is in the rows' bytes on disk per byte stored. A
+bounded rung's read passes divide their operations by ten times its
+ratio to the bound, every arm alike. The rest of the set, every workload
+and option, is under `docs/figures/` by scale and machine class, the
+figures of ids beside the figures of numbered keys (`latest-ids/`).
 
 ### Reproducing a row
 
@@ -103,20 +129,25 @@ The quick ladder runs on a hosted runner from a fork, with no toolchain
 installed anywhere:
 
 1. Fork the repository.
-2. Under Actions, choose the `ci` workflow and run it by hand. Its `arms`
-   input takes a comma-separated list, `supdb,lmdb` for instance, and runs
-   those arms alone in a fraction of the time; empty, it runs every arm.
-3. When the `quick` job ends, download its `quick-row` artifact: one JSON
-   row under `quick/` holding the raw per-rep samples of every quantity and
-   the machine as the row records it, with the gate's verdict in the job's
-   log. [`bench/DESIGN.md`](bench/DESIGN.md) names every quantity and says
-   how it is measured.
+2. Under Actions, choose the `ci` workflow and run it by hand on a branch.
+   A run by hand has no pull request's base and no push's before, so
+   `scripts/base.sh` gives the merge-base of the branch's head and the
+   fork's `main`, and the quick jobs pair the suite built at the head
+   against the suite built there. Its `arms` input takes a comma-separated
+   list, `supdb,lmdb` for instance, and pairs those arms alone; empty, it
+   pairs every arm.
+3. When the `quick` job ends, download its `quick-row` artifact: the head's
+   rounds as rows under `drift/quick/`, one a runner's machine, holding the
+   raw samples of every quantity and the machine as the row records it,
+   and the figures drawn from them, with the pairing's verdict and the
+   series' report of drift in the job's log.
+   [`bench/DESIGN.md`](bench/DESIGN.md) names every quantity and says how
+   it is measured.
 
-A run of every arm takes twenty to thirty minutes on `ubuntu-latest`. The
-row's class is the runner's CPU model, and the hosted runners rotate between
-several, so the gate has a band for a class only once three rows of it are
-committed; the `bank-row` workflow proposes the hosted rows as a pull
-request after each merge that changes more than rows and figures, and
+The row's class is the runner's CPU model, and the hosted runners rotate
+between several, so the series has a band for a class only once three rows
+of it are committed; the `bank-row` workflow proposes the hosted rows as a
+pull request after each merge that changes more than rows and figures, and
 merging one is a person's decision.
 
 ## Usage
@@ -126,7 +157,9 @@ merging one is a person's decision.
 supdb = { git = "https://github.com/bfulton/supdb" }
 ```
 
-A store: append values to keys, commit, read them back.
+A store: append values to keys, commit, read them back. `Db::create` makes a
+store in a directory that is absent or empty and refuses any other;
+`Db::open` opens a store and refuses a directory that holds none.
 
 ```rust
 use supdb::{Db, Options};
@@ -341,10 +374,14 @@ the segments, the log and the manifest. What that hides is the store's
 contents, not its files' names or their sizes; a segment's file goes under
 a name of the store's own making, where a plain store's carries the first
 bytes of keys. Your cipher wraps one key, the
-store's own, at `create` and at each `open`, so your key can be slow to
-reach or kept elsewhere; the store draws a key for each file and makes
-their ciphers with your constructor. It needs no filesystem feature and no
-privilege. `create` wants an empty directory; `open` refuses a store that
+store's own, at `create` and unwraps it at each `open`, so your key can be
+slow to reach or kept elsewhere: it is a `supdb::crypt::KeyWrap`, which
+any `Aead` is, and which a key service implements with a wrap of its own
+form. A wrap or unwrap your service fails is the `create`'s, `open`'s or
+`cipher_rewrap`'s error, naming the step, with the directory as found. The
+store draws a key for each file and makes their ciphers with your
+constructor. It needs no filesystem feature and no
+privilege. `open` refuses a store that
 is not under the cipher it was given, and a store under a cipher is refused
 where none is given. `supdb::cipher_key_id` reads back the `key_id` of a
 directory without the key, and `supdb::cipher_rewrap` hands a store from
@@ -376,11 +413,18 @@ of yours waits only for one further past it. What the cache does not count is wh
 in the process: its unsealed writes and the block cache, which has a bound
 of its own (`Options::scan_cache_bytes`).
 
-What the store holds decrypted is the process's own memory. The kernel may
-write it to swap, and the cache is left out of a core file on Linux only as
-far as an advice goes; the store's keys are not asked out of one. Where
-either matters, the machine's swap is encrypted or off and its core files
-are kept as its keys are.
+The store's keys, and the ciphers made of them, yours included, are held
+in memory left out of a core file and locked out of swap, and zeroed where
+they are dropped (`tests/keydump.rs` reads a running store's memory and its
+core file for them). Your cipher keeps its key in its own value, or wipes
+it where it put it (`supdb::crypt::Aead`). Where the platform refuses the
+lock (`RLIMIT_MEMLOCK`), the store goes on and counts it
+(`CipherCounts::secret_unlocked`). What the store holds decrypted -- its
+cache, a run being written, a merge's stream, the log as an open replays
+it -- is left out of a core file on Linux and is not locked: the kernel may
+write it to swap, which is the machine's to encrypt or turn off. What you
+copy out, and the writes the store has not sealed, are your process's heap
+as any store's are.
 
 A file's bytes are checked where they are decrypted. What a change to the
 directory made without the key does, each held by the test named
@@ -405,7 +449,7 @@ directory made without the key does, each held by the test named
 - a byte changed in a log record: the `open` is refused where a page's
   header names the commit, and otherwise -- the last commit synced -- the
   log ends before that record, as at a torn write, and the store opens as
-  a state it acknowledged
+  a state it acknowledged, or, under a mark past it, is refused
   (`damage_to_a_paged_log_is_refused_where_a_header_names_it_under_a_cipher`,
   `a_changed_byte_is_refused_or_is_where_the_log_ends`);
 - a byte changed in a log file's header: the `open` is refused, the
@@ -416,19 +460,51 @@ directory made without the key does, each held by the test named
 - a log file put back from a history the store left behind after a cut of
   it, where a later log file holds records at the sequences it holds past
   the manifest: the `open` is refused, the directory as found
-  (`a_retired_log_put_back_from_another_history_is_refused`).
+  (`a_retired_log_put_back_from_another_history_is_refused`);
+- a log file put back from such a history where nothing after it holds
+  its sequences: each log file's header holds the tag of the last record
+  sealed before it, bound to its key, and a slot names that of the log
+  file it hands on to, so the `open` is refused
+  (`a_log_file_from_another_history_after_a_cut_is_refused`,
+  `a_log_file_from_another_history_behind_its_own_is_refused`);
+- with a mark you hold (below), another store under the same key put in
+  this one's place, and the store taken back to a copy from before the
+  mark, or its log cut at a record's end past it: the `open` is refused,
+  the directory as found
+  (`a_store_behind_the_mark_or_another_store_is_refused`).
 
-The layout of a store under a cipher is not yet one a release promises to
-read: its marker names the layout's version, and a build refuses a store
-of a version it does not read, by name, before it touches anything. An
-envelope names its version the same way, and is refused the same way.
+A store remembers nothing that says a newer copy of it existed, so you
+hold that outside it. `Db::cipher_mark` gives the store's id and the
+sequence below which every commit was durable when the last `sync`,
+`flush` or commit the policy synced returned; it never names a commit a
+crash can take. `CipherMark::to_bytes` keeps it, and
+`StoreCipher::expect` gives it back to `open`. `supdb::cipher_store_id`
+reads the id without the key.
 
-What is not detected is the store taken back to an earlier state of
-itself: the directory, or files of it, put back from an older copy, or the
-log cut at a record's end. Nothing in a directory can say that a newer one
-existed. Nor is a log file put back from a history the store left behind
-after such a cut where no later log file holds the sequences it holds, the
-newest file for one: the store can open as a mix of the two histories.
+What is not detected:
+
+- without a mark, the store taken back to an earlier state of itself: the
+  directory put back from an older copy, or the log cut at a record's end.
+  A log page's header names what was durable under a checksum anyone can
+  compute, so rewriting one gains nothing such a cut does not;
+- with a mark, a store run on from an earlier copy of itself while it was
+  opened without the mark: two histories of one store, either of which
+  can stand past the mark;
+- a copy of a running process resumed twice from one snapshot of a
+  virtual machine: on Linux 6.11 and later, whose vDSO gives each log
+  record's nonce eight bytes of the kernel's generator, two copies repeat
+  a nonce only where those bytes agree too, and in the moment before the
+  kernel handles the hypervisor's word of the copy (vmgenid), which a
+  hypervisor that maps its clock page (`/dev/vmclock0`) closes. On an
+  older kernel with no clock page, the two copies can seal under each
+  other's nonces under the key of the log file live at the snapshot and
+  under no other key; and where the hypervisor gives no word of the copy
+  at all, the salts and keys the two copies draw next can repeat too.
+
+A store made by v0.1.0 opens, and its marker is written anew at that open,
+after which v0.1.0 refuses it by the marker's version. A build refuses a
+marker of a version it does not read, by name, before it touches anything.
+An envelope names its version the same way, and is refused the same way.
 
 What it costs beside the cipher: an ordered load is written to the log as
 well as to its segment, and it is Linux only. Every option a store in the
@@ -461,7 +537,7 @@ sh scripts/deps.sh             # the pinned toolchain and what else the checks n
 cargo build --release
 cargo test --profile checked  # the release profile with overflow checks and debug assertions on
 sh scripts/check.sh            # build, test, stride, lint, wasm, bench, lists -- the default set
-sh scripts/check.sh quick      # one quick-scale measurement, on an otherwise idle machine
+sh scripts/check.sh quick      # the change paired against its base over the quick row, on an otherwise idle machine
 sh scripts/check.sh fscrypt    # a store under a key, on a filesystem scripts/fscrypt.sh makes
 sh scripts/check.sh cost       # what a store in the clear pays an operation, against the base
 sh scripts/check.sh cross-arm  # the library's tests for aarch64, under qemu-user

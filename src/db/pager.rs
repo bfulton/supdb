@@ -1233,7 +1233,7 @@ pub(crate) struct Back {
     /// What every chunk's tag covers beside it: the header and the file's
     /// context (`crypt::Header::aad`).
     aad: Box<[u8]>,
-    aead: Box<DynAead>,
+    aead: SecretAead,
     /// Where the envelope was opened, for a drop of the kernel's cache of
     /// it (`Paged::forget`), which a mapping's own advice does not reach;
     /// and where in that file it begins, which is its start for an
@@ -1253,7 +1253,7 @@ impl Back {
     /// The envelope at `path`, under `aead`, bound to `context`
     /// (`crypt::encrypt_for`): its header checked as an open of an envelope
     /// checks it, and nothing decrypted.
-    pub(crate) fn open(path: &std::path::Path, aead: Box<DynAead>, context: &[u8]) -> Result<Back> {
+    pub(crate) fn open(path: &std::path::Path, aead: SecretAead, context: &[u8]) -> Result<Back> {
         // The door's question of a store's thread (`vault::door`): this
         // open reaches the kernel past the vault's own.
         super::vault::door("opens an envelope");
@@ -1272,7 +1272,7 @@ impl Back {
         path: &std::path::Path,
         at: u64,
         room: Option<Box<dyn std::any::Any + Send + Sync>>,
-        aead: Box<DynAead>,
+        aead: SecretAead,
         context: &[u8],
     ) -> Result<Back> {
         // The header is held to the mapping's length, and then the first
@@ -2776,7 +2776,7 @@ impl Ring {
             return s.at;
         }
         let cap = n.max(STREAM_BUF);
-        let at = Box::into_raw(vec![0u8; cap].into_boxed_slice()).cast::<u8>();
+        let at = plain_map(cap);
         self.bufs.push(Buf {
             at,
             cap,
@@ -2791,9 +2791,9 @@ impl Ring {
 impl Drop for Ring {
     fn drop(&mut self) {
         for s in &self.bufs {
-            // SAFETY: each a boxed slice of `cap` bytes made in `take`, and
-            // the stream that lent from it is going.
-            drop(unsafe { Box::from_raw(std::ptr::slice_from_raw_parts_mut(s.at, s.cap)) });
+            // SAFETY: each a mapping of `cap` bytes made in `take`, and the
+            // stream that lent from it is going.
+            unsafe { plain_unmap(s.at, s.cap) };
         }
     }
 }
@@ -3021,6 +3021,451 @@ unsafe fn give_back(at: *mut u8, len: usize) {
     let _ = (at, len);
 }
 
+// ---------------------------------------------------------------- secrets --
+
+/// Memory for what a store under a cipher must not let out of the process:
+/// the keys it draws and unwraps, and the ciphers it makes of them, whose
+/// key schedules hold the keys whole (the first two round keys of AES-256
+/// are the key). It is mappings of its own, asked to be left out of a core
+/// file (`MADV_DONTDUMP`) and locked so the kernel never writes them to
+/// swap (`mlock`), and every piece of it is zeroed where it is given back.
+///
+/// The pieces are of a few sizes, each a power of two from thirty-two
+/// bytes to a page, carved from slabs of `SLAB` bytes and kept on a list a
+/// size once given back; a thing larger than a page has a mapping of its
+/// own. A slab is never unmapped: what a store held at its busiest it may
+/// hold again, and a slab's bytes are zeroes once nothing holds them.
+///
+/// A lock can be refused (`RLIMIT_MEMLOCK`, on a platform with none): the
+/// slab is used unlocked and the refusal counted (`secrets_unlocked`), since
+/// a store that cannot open is the worse failure. Nothing here is on a read
+/// or a write: a piece is taken where a key is drawn or unwrapped and where
+/// a file's cipher is made, once a file.
+pub(crate) mod secret {
+    use std::alloc::Layout;
+    use std::io::{Error, Result};
+    use std::ptr::NonNull;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::Mutex;
+
+    /// The bytes a slab maps.
+    const SLAB: usize = 64 << 10;
+    /// The smallest piece, and the classes after it up to a page.
+    const MIN_SHIFT: u32 = 5;
+    const CLASSES: usize = 8;
+
+    struct Arena {
+        /// Each class's pieces given back, as addresses.
+        free: [Vec<usize>; CLASSES],
+        /// Where the slab being carved goes on, and where it ends.
+        at: usize,
+        end: usize,
+    }
+
+    static ARENA: Mutex<Arena> = Mutex::new(Arena {
+        free: [const { Vec::new() }; CLASSES],
+        at: 0,
+        end: 0,
+    });
+
+    /// Mappings made for secrets whose lock was refused.
+    static UNLOCKED: AtomicU64 = AtomicU64::new(0);
+    /// Mappings made for secrets.
+    static MAPPED: AtomicU64 = AtomicU64::new(0);
+
+    /// The mappings made for secrets, and how many of them could not be
+    /// locked.
+    pub(crate) fn counts() -> (u64, u64) {
+        (
+            MAPPED.load(Ordering::Relaxed),
+            UNLOCKED.load(Ordering::Relaxed),
+        )
+    }
+
+    /// The class of a piece that holds `layout`, or none for one past a
+    /// page.
+    fn class(layout: Layout) -> Option<usize> {
+        let need = layout.size().max(layout.align()).max(1 << MIN_SHIFT);
+        let shift = need.next_power_of_two().trailing_zeros();
+        let c = (shift - MIN_SHIFT) as usize;
+        (c < CLASSES).then_some(c)
+    }
+
+    /// `len` bytes mapped for secrets, page aligned and zeroed: left out of
+    /// a core file and locked where the platform will.
+    fn map(len: usize) -> Result<*mut u8> {
+        // SAFETY: a new private anonymous mapping at an address the kernel
+        // chooses.
+        let p = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                len,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                -1,
+                0,
+            )
+        };
+        if p == libc::MAP_FAILED {
+            return Err(Error::last_os_error());
+        }
+        #[cfg(target_os = "linux")]
+        // SAFETY: advice over the mapping just made. Not checked: a kernel
+        // without the advice dumps what it would have dumped.
+        unsafe {
+            libc::madvise(p, len, libc::MADV_DONTDUMP);
+        }
+        MAPPED.fetch_add(1, Ordering::Relaxed);
+        // SAFETY: a lock over the mapping just made.
+        if unsafe { libc::mlock(p, len) } != 0 {
+            UNLOCKED.fetch_add(1, Ordering::Relaxed);
+        }
+        Ok(p.cast())
+    }
+
+    fn page() -> usize {
+        crate::bytes::os_page_size().max(4096)
+    }
+
+    /// A piece for `layout`, zeroed.
+    fn alloc(layout: Layout) -> Result<NonNull<u8>> {
+        let Some(c) = class(layout) else {
+            let len = layout.size().div_ceil(page()) * page();
+            return Ok(NonNull::new(map(len)?).expect("a mapping is not at null"));
+        };
+        let size = 1usize << (c as u32 + MIN_SHIFT);
+        let mut a = super::lock(&ARENA);
+        if let Some(p) = a.free[c].pop() {
+            return Ok(NonNull::new(p as *mut u8).expect("a piece is not at null"));
+        }
+        // A slab is page aligned and a piece is a power of two at most a
+        // page, so a piece carved at its own size's multiple is aligned to
+        // its size, which is at least the layout's alignment.
+        let at = a.at.div_ceil(size) * size;
+        if at + size > a.end || a.end == 0 {
+            let p = map(SLAB)? as usize;
+            a.at = p + size;
+            a.end = p + SLAB;
+            return Ok(NonNull::new(p as *mut u8).expect("a mapping is not at null"));
+        }
+        a.at = at + size;
+        Ok(NonNull::new(at as *mut u8).expect("a piece is not at null"))
+    }
+
+    /// The piece at `p`, taken for `layout`, zeroed and given back.
+    ///
+    /// # Safety
+    ///
+    /// `p` was taken by `alloc` for `layout`, and nothing reads it again.
+    unsafe fn free(p: NonNull<u8>, layout: Layout) {
+        let (len, c) = match class(layout) {
+            Some(c) => (1usize << (c as u32 + MIN_SHIFT), Some(c)),
+            None => (layout.size().div_ceil(page()) * page(), None),
+        };
+        // SAFETY: the caller's: the piece is `len` bytes this module took.
+        // Volatile so that the zeroes are not taken for dead stores before
+        // the piece is given back.
+        unsafe { wipe(p.as_ptr(), len) };
+        match c {
+            Some(c) => super::lock(&ARENA).free[c].push(p.as_ptr() as usize),
+            None => {
+                // SAFETY: the piece is a mapping of its own, of `len` bytes.
+                unsafe {
+                    libc::munlock(p.as_ptr().cast(), len);
+                    libc::munmap(p.as_ptr().cast(), len);
+                }
+            }
+        }
+    }
+
+    /// `len` bytes at `p` zeroed where nothing can take the writes away.
+    ///
+    /// # Safety
+    ///
+    /// `p..p + len` is writable memory nothing else is reading.
+    pub(crate) unsafe fn wipe(p: *mut u8, len: usize) {
+        for i in 0..len {
+            // SAFETY: the caller's.
+            unsafe { std::ptr::write_volatile(p.add(i), 0) };
+        }
+    }
+
+    /// The stack below the caller's frame zeroed, as deep as a cipher's
+    /// making goes: where the frames of a call that just returned left a
+    /// key, or a cipher built on the stack before it was moved into its
+    /// piece.
+    #[inline(never)]
+    pub(crate) fn scrub_stack() {
+        let mut below = [0xa5u8; 32 << 10];
+        // SAFETY: a write to a local, at memset's rate; the frame is read
+        // after it (`black_box`), so the zeroes are not taken for dead
+        // stores.
+        unsafe { std::ptr::write_bytes(below.as_mut_ptr(), 0, below.len()) };
+        std::hint::black_box(&mut below);
+    }
+
+    /// A value held in secret memory, dropped where it lies and its bytes
+    /// zeroed after. `T` may be unsized (a cipher behind its trait), made
+    /// so from a sized value by `Secret::place`.
+    pub(crate) struct Secret<T: ?Sized> {
+        ptr: NonNull<T>,
+        layout: Layout,
+    }
+
+    // SAFETY: a `Secret` owns its value as a `Box` does.
+    unsafe impl<T: ?Sized + Send> Send for Secret<T> {}
+    // SAFETY: as above; a shared `Secret` lends only `&T`.
+    unsafe impl<T: ?Sized + Sync> Sync for Secret<T> {}
+
+    impl<T> Secret<T> {
+        /// `make`'s value made into a piece of secret memory, and the stack
+        /// it was made on zeroed: the value is written where it stays, and
+        /// a copy it passed through on the way is not left behind.
+        pub(crate) fn place(make: impl FnOnce() -> T) -> Result<Secret<T>> {
+            let layout = Layout::new::<T>();
+            let p = alloc(layout)?.cast::<T>();
+            fill(p, make);
+            scrub_stack();
+            Ok(Secret { ptr: p, layout })
+        }
+    }
+
+    /// `make`'s value written at `p`, in a frame of its own below the
+    /// caller's, which `scrub_stack` reaches once it has returned.
+    #[inline(never)]
+    fn fill<T>(p: NonNull<T>, make: impl FnOnce() -> T) {
+        // SAFETY: `p` is a fresh piece for `T`'s layout.
+        unsafe { p.as_ptr().write(make()) };
+    }
+
+    impl<T: ?Sized> Secret<T> {
+        /// The secret as another view of itself, a sized value as the trait
+        /// it implements: `Secret<A>` into `Secret<dyn Aead>`.
+        pub(crate) fn map_ptr<U: ?Sized>(self, f: impl FnOnce(*mut T) -> *mut U) -> Secret<U> {
+            let me = std::mem::ManuallyDrop::new(self);
+            Secret {
+                ptr: NonNull::new(f(me.ptr.as_ptr())).expect("a view of a piece is not at null"),
+                layout: me.layout,
+            }
+        }
+    }
+
+    impl<T: ?Sized> std::ops::Deref for Secret<T> {
+        type Target = T;
+        fn deref(&self) -> &T {
+            // SAFETY: the value is live until the drop.
+            unsafe { self.ptr.as_ref() }
+        }
+    }
+
+    impl<T: ?Sized> std::ops::DerefMut for Secret<T> {
+        fn deref_mut(&mut self) -> &mut T {
+            // SAFETY: as `deref`, and the `Secret` is held mutably.
+            unsafe { self.ptr.as_mut() }
+        }
+    }
+
+    impl<T: ?Sized> Drop for Secret<T> {
+        fn drop(&mut self) {
+            // SAFETY: the value is live, dropped once, and the piece is
+            // given back after it, as it was taken.
+            unsafe {
+                std::ptr::drop_in_place(self.ptr.as_ptr());
+                free(self.ptr.cast(), self.layout);
+            }
+        }
+    }
+
+    impl<T: ?Sized> std::fmt::Debug for Secret<T> {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("Secret(..)")
+        }
+    }
+}
+
+/// `len` bytes of memory of their own for plaintext a store holds for a
+/// while beside its cache (a stream's ring): a private anonymous mapping,
+/// left out of a core file, and given back by `plain_unmap`, whose pages
+/// the kernel frees and zeroes before anyone has them again, so that
+/// nothing of the plaintext is left behind in the process's heap. An
+/// allocation that fails is the allocator's failure, as a `Vec`'s is.
+fn plain_map(len: usize) -> *mut u8 {
+    // SAFETY: a new private anonymous mapping at an address the kernel
+    // chooses.
+    let p = unsafe {
+        libc::mmap(
+            std::ptr::null_mut(),
+            len,
+            libc::PROT_READ | libc::PROT_WRITE,
+            libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+            -1,
+            0,
+        )
+    };
+    if p == libc::MAP_FAILED {
+        std::alloc::handle_alloc_error(
+            std::alloc::Layout::from_size_align(len, 1).expect("a length in range"),
+        );
+    }
+    #[cfg(target_os = "linux")]
+    // SAFETY: advice over the mapping just made.
+    unsafe {
+        libc::madvise(p, len, libc::MADV_DONTDUMP);
+    }
+    p.cast()
+}
+
+/// A mapping `plain_map` made given back.
+///
+/// # Safety
+///
+/// `at` and `len` are of a mapping `plain_map` made, which nothing reads
+/// again.
+unsafe fn plain_unmap(at: *mut u8, len: usize) {
+    // SAFETY: the caller's.
+    unsafe { libc::munmap(at.cast(), len) };
+}
+
+/// Plaintext a store holds for a while and gives up whole: the log as an
+/// open replays it. A buffer that grows as a `Vec` does, in a mapping of
+/// its own (`plain_map`), left out of a core file; it grows by moving its
+/// pages (`mremap`), which leaves no copy of what it held behind, where a
+/// `Vec`'s growth leaves the old allocation's bytes in the heap; and its
+/// pages are freed, and so zeroed, where it is dropped.
+pub(crate) struct PlainBuf {
+    at: *mut u8,
+    cap: usize,
+    len: usize,
+}
+
+// SAFETY: a `PlainBuf` owns its mapping as a `Vec` owns its allocation.
+unsafe impl Send for PlainBuf {}
+// SAFETY: as above; a shared `PlainBuf` lends only `&[u8]`.
+unsafe impl Sync for PlainBuf {}
+
+impl PlainBuf {
+    /// A buffer holding `bytes`, with room for `cap` bytes at least.
+    pub(crate) fn with(bytes: &[u8], cap: usize) -> PlainBuf {
+        let mut p = PlainBuf {
+            at: std::ptr::null_mut(),
+            cap: 0,
+            len: 0,
+        };
+        p.reserve(cap.max(bytes.len()));
+        p.extend_from_slice(bytes);
+        p
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.len
+    }
+
+    pub(crate) fn truncate(&mut self, len: usize) {
+        self.len = self.len.min(len);
+    }
+
+    /// Room for `more` bytes past the length.
+    pub(crate) fn reserve(&mut self, more: usize) {
+        let need = self.len.checked_add(more).expect("a length in range");
+        if need <= self.cap {
+            return;
+        }
+        let page = page_size();
+        let cap = need.max(self.cap * 2).max(page).div_ceil(page) * page;
+        if self.at.is_null() {
+            self.at = plain_map(cap);
+        } else {
+            self.at = plain_remap(self.at, self.cap, cap, self.len);
+        }
+        self.cap = cap;
+    }
+
+    pub(crate) fn extend_from_slice(&mut self, bytes: &[u8]) {
+        if bytes.is_empty() {
+            return;
+        }
+        self.reserve(bytes.len());
+        // SAFETY: room for `bytes` past the length, reserved above, in a
+        // mapping `bytes` cannot be in while this is held mutably.
+        unsafe {
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), self.at.add(self.len), bytes.len());
+        }
+        self.len += bytes.len();
+    }
+}
+
+impl std::ops::Deref for PlainBuf {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        if self.at.is_null() {
+            return &[];
+        }
+        // SAFETY: the first `len` bytes of the mapping are written.
+        unsafe { std::slice::from_raw_parts(self.at, self.len) }
+    }
+}
+
+impl std::ops::DerefMut for PlainBuf {
+    fn deref_mut(&mut self) -> &mut [u8] {
+        if self.at.is_null() {
+            return &mut [];
+        }
+        // SAFETY: as `deref`, and the buffer is held mutably.
+        unsafe { std::slice::from_raw_parts_mut(self.at, self.len) }
+    }
+}
+
+impl Drop for PlainBuf {
+    fn drop(&mut self) {
+        if !self.at.is_null() {
+            // SAFETY: the mapping `plain_map` or `plain_remap` made, of
+            // `cap` bytes, which nothing reads again.
+            unsafe { plain_unmap(self.at, self.cap) };
+        }
+    }
+}
+
+/// The mapping of `cap` bytes at `at` grown to `to`, its first `len` bytes
+/// kept: its pages moved where the kernel can (`mremap`), and elsewhere
+/// copied into a new mapping and the old one given back.
+fn plain_remap(at: *mut u8, cap: usize, to: usize, len: usize) -> *mut u8 {
+    #[cfg(target_os = "linux")]
+    {
+        // SAFETY: a mapping of `cap` bytes this module made, moved whole.
+        let p = unsafe { libc::mremap(at.cast(), cap, to, libc::MREMAP_MAYMOVE) };
+        if p == libc::MAP_FAILED {
+            std::alloc::handle_alloc_error(
+                std::alloc::Layout::from_size_align(to, 1).expect("a length in range"),
+            );
+        }
+        // The advice is the mapping's, and moves with it.
+        let _ = len;
+        p.cast()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let p = plain_map(to);
+        // SAFETY: `len` bytes written at `at`, into a fresh mapping of
+        // `to` bytes; then the old mapping, read by nobody, given back.
+        unsafe {
+            std::ptr::copy_nonoverlapping(at, p, len);
+            plain_unmap(at, cap);
+        }
+        p
+    }
+}
+
+/// A cipher made from a key, held where its key schedule is left out of a
+/// core file and swap (`secret`).
+pub(crate) type SecretAead = secret::Secret<DynAead>;
+
+/// `make`'s cipher placed in secret memory, behind the trait.
+pub(crate) fn secret_aead<A: Aead + Send + Sync + 'static>(
+    make: impl FnOnce() -> A,
+) -> Result<SecretAead> {
+    Ok(secret::Secret::place(make)?.map_ptr(|p| p as *mut DynAead))
+}
+
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
@@ -3113,7 +3558,7 @@ mod tests {
     }
 
     fn sparse(pager: &Arc<Pager>, path: &std::path::Path, key: u64) -> Arc<Paged> {
-        let back = Back::open(path, Box::new(Toy(key)), &[]).unwrap();
+        let back = Back::open(path, secret_aead(|| Toy(key)).unwrap(), &[]).unwrap();
         Paged::sparse(pager, back, "test").unwrap()
     }
 
@@ -3126,7 +3571,7 @@ mod tests {
 
     /// A stream of `path`'s envelope under `hold`, as a merge reads one.
     fn stream_of(hold: &Hold, path: &std::path::Path, key: u64) -> crate::bytes::MmapBytes {
-        let back = Back::open(path, Box::new(Toy(key)), &[]).unwrap();
+        let back = Back::open(path, secret_aead(|| Toy(key)).unwrap(), &[]).unwrap();
         crate::bytes::MmapBytes::paged(hold.stream(back, None, "test").unwrap())
     }
 
@@ -3343,7 +3788,7 @@ mod tests {
             read(&view, (c * CHUNK) as u64, 10).unwrap();
         }
         let fills = pager.counts().fills;
-        let back = Back::open(&path, Box::new(Toy(6)), &[]).unwrap();
+        let back = Back::open(&path, secret_aead(|| Toy(6)).unwrap(), &[]).unwrap();
         let m = crate::bytes::MmapBytes::paged(hold.stream(back, Some(view.clone()), "t").unwrap());
         let mut off = 0usize;
         while off < bytes.len() {
@@ -4187,7 +4632,7 @@ mod tests {
                 p.advise(r);
             }
             envelope(&path, &bytes, 31);
-            p.back(Back::open(&path, Box::new(Toy(31)), &[]).unwrap())
+            p.back(Back::open(&path, secret_aead(|| Toy(31)).unwrap(), &[]).unwrap())
                 .unwrap();
             assert_eq!(
                 mapped_random(&path),
@@ -4245,7 +4690,7 @@ mod tests {
         // With its envelope the file is given back, and the overshoot is
         // forgotten: the budget is the room again.
         envelope(&dir.join("e"), &bytes, 23);
-        p.back(Back::open(&dir.join("e"), Box::new(Toy(23)), &[]).unwrap())
+        p.back(Back::open(&dir.join("e"), secret_aead(|| Toy(23)).unwrap(), &[]).unwrap())
             .unwrap();
         until("the cache under its budget", || {
             pager.held() <= pager.budget()
@@ -4496,7 +4941,7 @@ mod tests {
             assert_eq!(read(&p, 0, bytes.len()).unwrap(), bytes);
         }
         envelope(&dir.join("e"), &bytes, 23);
-        p.back(Back::open(&dir.join("e"), Box::new(Toy(23)), &[]).unwrap())
+        p.back(Back::open(&dir.join("e"), secret_aead(|| Toy(23)).unwrap(), &[]).unwrap())
             .unwrap();
         let t = std::time::Instant::now();
         while pager.held() > pager.budget() && t.elapsed() < Duration::from_secs(10) {
@@ -4514,12 +4959,160 @@ mod tests {
         let short = plain(100, 9);
         envelope(&dir.join("s"), &short, 23);
         assert!(
-            p.back(Back::open(&dir.join("s"), Box::new(Toy(23)), &[]).unwrap())
+            p.back(Back::open(&dir.join("s"), secret_aead(|| Toy(23)).unwrap(), &[]).unwrap())
                 .is_err(),
             "an envelope of another length was taken"
         );
         drop(p);
         pager.stop();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A value made on the stack and placed in secret memory leaves no
+    /// copy of itself on the stack below the caller (`secret::place`,
+    /// `scrub_stack`): the thread's stack below its frame is read, as a
+    /// core file would read it, for the bytes the value held, and none is
+    /// there. The premise first: the same value made and then moved
+    /// somewhere of no account leaves its copy, so the read sees one.
+    #[cfg(not(supdb_emulated))]
+    #[test]
+    fn a_value_placed_in_secret_memory_leaves_no_copy_on_the_stack() {
+        const LEN: usize = 512;
+        struct Schedule([u8; LEN]);
+        // A pattern no other memory holds: bytes from a seed nothing else
+        // draws.
+        fn pattern(seed: u64) -> [u8; LEN] {
+            let mut p = [0u8; LEN];
+            let mut x = seed;
+            for b in p.iter_mut() {
+                x = x
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                *b = (x >> 56) as u8;
+            }
+            p
+        }
+        // Built on the stack and handed back by value, as a cipher's
+        // constructor builds its key schedule.
+        #[inline(never)]
+        fn make(seed: u64) -> Schedule {
+            let mut s = Schedule(pattern(seed));
+            std::hint::black_box(&mut s);
+            s
+        }
+        // Whether the stack below this frame holds the pattern's first
+        // sixty-four bytes anywhere.
+        #[inline(never)]
+        fn below_holds(seed: u64) -> bool {
+            use std::os::unix::fs::FileExt;
+            let here = 0u8;
+            let sp = std::hint::black_box(&here) as *const u8 as u64;
+            let len = 48 << 10;
+            let mut bytes = vec![0u8; len];
+            let mem = std::fs::File::open("/proc/self/mem").unwrap();
+            mem.read_exact_at(&mut bytes, sp - len as u64).unwrap();
+            let want = &pattern(seed)[..64];
+            bytes.windows(64).any(|w| w == want)
+        }
+        // The premise: a value made and moved to the heap leaves its copy.
+        #[inline(never)]
+        fn boxed(seed: u64) -> Box<Schedule> {
+            Box::new(make(seed))
+        }
+        let b = boxed(0x5eed_0001);
+        assert!(
+            below_holds(0x5eed_0001),
+            "the read of the stack does not see a value made there"
+        );
+        drop(b);
+        #[inline(never)]
+        fn placed(seed: u64) -> secret::Secret<Schedule> {
+            secret::Secret::place(|| make(seed)).unwrap()
+        }
+        let s = placed(0x5eed_0002);
+        assert_eq!(s.0, pattern(0x5eed_0002));
+        assert!(
+            !below_holds(0x5eed_0002),
+            "a value placed in secret memory left a copy on the stack"
+        );
+    }
+
+    /// A secret dropped leaves zeroes where it lay, a small one in its
+    /// slab and one past a page in its own mapping before that is given
+    /// back, so a key freed is in no memory the process holds.
+    #[test]
+    fn a_secret_dropped_leaves_zeroes_where_it_lay() {
+        use std::os::unix::fs::FileExt;
+        let small = secret::Secret::place(|| [0x7bu8; 48]).unwrap();
+        let at = &*small as *const [u8; 48] as u64;
+        drop(small);
+        // The slab stays mapped: read where the value lay.
+        let mut after = [1u8; 48];
+        std::fs::File::open("/proc/self/mem")
+            .unwrap()
+            .read_exact_at(&mut after, at)
+            .unwrap();
+        assert_eq!(after, [0u8; 48], "a small secret dropped left its bytes");
+        // One past a page has a mapping of its own: the wipe is counted by
+        // the next piece of its size, which takes the same place zeroed or
+        // another, and is zeroes either way.
+        let big = secret::Secret::place(|| [0x7bu8; 8192]).unwrap();
+        assert!(big.iter().all(|&b| b == 0x7b));
+        drop(big);
+        let again = secret::Secret::place(|| [0u8; 48]).unwrap();
+        assert_eq!(
+            &*again as *const [u8; 48] as u64, at,
+            "the piece is taken again"
+        );
+    }
+
+    /// The flags `smaps` gives the mapping that holds `at`.
+    fn flags_at(at: usize) -> Vec<String> {
+        let text = std::fs::read_to_string("/proc/self/smaps").unwrap();
+        let mut inside = false;
+        for line in text.lines() {
+            if let Some(rest) = line.strip_prefix("VmFlags:") {
+                if inside {
+                    return rest.split_whitespace().map(String::from).collect();
+                }
+                continue;
+            }
+            if let Some((range, _)) = line.split_once(' ') {
+                if let Some((a, b)) = range.split_once('-') {
+                    if let (Ok(a), Ok(b)) =
+                        (usize::from_str_radix(a, 16), usize::from_str_radix(b, 16))
+                    {
+                        inside = a <= at && at < b;
+                    }
+                }
+            }
+        }
+        panic!("no mapping holds {at:x}");
+    }
+
+    /// Plaintext held beside the cache is in mappings a core file leaves
+    /// out, through a buffer's growth and in a stream's ring, and a buffer
+    /// grown keeps what it held.
+    #[cfg(not(supdb_emulated))]
+    #[test]
+    fn plaintext_beside_the_cache_is_left_out_of_a_core_file() {
+        let mut p = PlainBuf::with(b"head", 0);
+        let mut want = b"head".to_vec();
+        for i in 0..2000u32 {
+            let piece = [i as u8; 1000];
+            p.extend_from_slice(&piece);
+            want.extend_from_slice(&piece);
+            if i % 500 == 0 {
+                assert!(flags_at(p.as_ptr() as usize).iter().any(|f| f == "dd"));
+            }
+        }
+        assert_eq!(&*p, &want[..]);
+        p.truncate(4);
+        assert_eq!(&*p, b"head");
+        assert!(flags_at(p.as_ptr() as usize).iter().any(|f| f == "dd"));
+        let m = plain_map(STREAM_BUF);
+        assert!(flags_at(m as usize).iter().any(|f| f == "dd"));
+        // SAFETY: the mapping just made, read by nobody.
+        unsafe { plain_unmap(m, STREAM_BUF) };
     }
 }

@@ -248,11 +248,13 @@ pub use bytes::{Bytes, SliceBytes, VecBytes};
 pub use db::dirkey::{self, DirKey, DirState};
 /// A live store under a cipher the caller supplies (`Encryption::Cipher`): the
 /// cipher as the store takes it, what it counts, the name a store's marker
-/// gives its key, and the store handed from one of the caller's keys to
-/// another.
+/// gives its key and the store's id, the store handed from one of the
+/// caller's keys to another, and the mark a caller holds of a store outside
+/// it.
 #[cfg(not(target_family = "wasm"))]
 pub use db::vault::{
-    key_id as cipher_key_id, rewrap as cipher_rewrap, CipherCounts, PagerCounts, StoreCipher,
+    key_id as cipher_key_id, rewrap as cipher_rewrap, store_id as cipher_store_id, CipherCounts,
+    CipherMark, PagerCounts, StoreCipher,
 };
 /// A test's counts of a store kept in one file (`Options::one_file`).
 #[cfg(not(target_family = "wasm"))]
@@ -260,7 +262,8 @@ pub use db::vault::{
 pub use db::OneCounts;
 #[cfg(not(target_family = "wasm"))]
 pub use db::{
-    BackgroundIo, CondWrite, Db, Encryption, HelperFault, Isolation, Options, Page, ReadAdvice,
-    Reader, SegmentOptions, SegmentWrite, SegmentWriter, SyncPolicy, Txn, Upkeep, ZInject, ZPages,
-    ZStride, MAX_KEY_LEN, MAX_VALUE_LEN, MERGE_AHEAD_WINDOW, STORE_FORMAT, STORE_FORMAT_OLDEST,
+    BackgroundIo, CondWrite, CreateSeam, Db, Encryption, HelperFault, Isolation, KeyCheck, Options,
+    Page, ReadAdvice, Reader, SegmentOptions, SegmentWrite, SegmentWriter, SyncPolicy, Txn, Upkeep,
+    ZInject, ZPages, ZStride, MAX_KEY_LEN, MAX_VALUE_LEN, MERGE_AHEAD_WINDOW, STORE_FORMAT,
+    STORE_FORMAT_OLDEST,
 };

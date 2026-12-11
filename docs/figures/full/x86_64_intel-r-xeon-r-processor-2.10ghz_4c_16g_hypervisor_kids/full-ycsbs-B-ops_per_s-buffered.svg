@@ -2,7 +2,7 @@
 <rect width="760" height="420" fill="white"/>
 <text x="72" y="28" font-size="15" font-weight="600">At 3×10⁶ keys supdb is 2.1× ahead of LMDB (nosync) and 6.6× ahead of RocksDB (nosync)</text>
 <text x="72" y="47" font-size="12">YCSB-B, read-mostly (95/5 read/update, scrambled zipfian), throughput, buffered, to 3×10⁶ keys</text>
-<text x="72" y="64" font-size="11" fill="#6b6b6b">x86_64/intel-r-xeon-r-processor-2.10ghz/4c/16g/hypervisor/kids · a728c4c · 2026-11-22 · median with 95% CI over 7 reps</text>
+<text x="72" y="64" font-size="11" fill="#6b6b6b">x86_64/intel-r-xeon-r-processor-2.10ghz/4c/16g/hypervisor/kids · a728c4c · 2026-11-22 · median and its 98% interval over 7 reps</text>
 <line x1="72" y1="372" x2="610" y2="372" stroke="#c8c8c8" stroke-width="1"/>
 <line x1="72" y1="88" x2="72" y2="372" stroke="#c8c8c8" stroke-width="1"/>
 <line x1="88.3" y1="372" x2="88.3" y2="378" stroke="#c8c8c8" stroke-width="1"/>
@@ -24,9 +24,9 @@
 <line x1="67" y1="88.0" x2="72" y2="88.0" stroke="#c8c8c8" stroke-width="1"/>
 <text x="63" y="92.0" font-size="11" text-anchor="end" fill="#6b6b6b">3M</text>
 <text x="10" y="80" font-size="11" text-anchor="start" fill="#6b6b6b">ops/s</text>
-<path d="M88.3,251.7 L185.7,259.4 L292.3,280.3 L389.7,307.4 L496.3,340.1 L593.7,351.5 L593.7,354.2 L496.3,344.1 L389.7,323.9 L292.3,302.2 L185.7,279.1 L88.3,273.2 Z" fill="#8c8c8c" fill-opacity="0.10"/>
-<path d="M88.3,186.8 L185.7,204.8 L292.3,230.3 L389.7,261.5 L496.3,293.2 L593.7,301.3 L593.7,313.3 L496.3,302.4 L389.7,281.8 L292.3,262.6 L185.7,243.8 L88.3,206.1 Z" fill="#8c8c8c" fill-opacity="0.10"/>
-<path d="M88.3,144.8 L185.7,117.3 L292.3,111.1 L389.7,157.5 L496.3,208.9 L593.7,236.9 L593.7,265.1 L496.3,247.5 L389.7,178.3 L292.3,154.0 L185.7,190.9 L88.3,211.5 Z" fill="#1b1b1b" fill-opacity="0.10"/>
+<path d="M88.3,251.5 L185.7,254.0 L292.3,277.9 L389.7,305.8 L496.3,339.9 L593.7,350.2 L593.7,356.7 L496.3,347.8 L389.7,325.9 L292.3,303.0 L185.7,301.4 L88.3,334.0 Z" fill="#8c8c8c" fill-opacity="0.10"/>
+<path d="M88.3,184.8 L185.7,203.3 L292.3,227.9 L389.7,254.5 L496.3,291.2 L593.7,299.9 L593.7,320.0 L496.3,305.2 L389.7,299.4 L292.3,293.9 L185.7,249.3 L88.3,207.6 Z" fill="#8c8c8c" fill-opacity="0.10"/>
+<path d="M88.3,144.3 L185.7,115.1 L292.3,99.8 L389.7,156.2 L496.3,200.5 L593.7,227.7 L593.7,265.5 L496.3,251.3 L389.7,181.7 L292.3,171.5 L185.7,200.2 L88.3,223.7 Z" fill="#1b1b1b" fill-opacity="0.10"/>
 <path d="M88.3,262.4 L185.7,266.0 L292.3,282.9 L389.7,321.5 L496.3,343.8 L593.7,352.2 " fill="none" stroke="#8c8c8c" stroke-width="1.6" stroke-linejoin="round" stroke-linecap="round" stroke-dasharray="7,4"/>
 <path d="M88.3,198.1 L185.7,210.3 L292.3,249.0 L389.7,269.1 L496.3,301.5 L593.7,310.8 " fill="none" stroke="#8c8c8c" stroke-width="1.6" stroke-linejoin="round" stroke-linecap="round"/>
 <path d="M88.3,170.0 L185.7,142.0 L292.3,131.9 L389.7,167.5 L496.3,220.7 L593.7,241.1 " fill="none" stroke="#1b1b1b" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/>

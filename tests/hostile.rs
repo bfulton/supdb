@@ -663,7 +663,7 @@ fn refused(r: std::io::Result<()>, what: &str) {
 /// of them past its limit: each refused with nothing written.
 fn handle_refuses(key: &[u8], value: &[u8]) {
     let dir = scratch("handle");
-    let mut db = supdb::Db::open(
+    let mut db = supdb::Db::create(
         &dir,
         supdb::Options {
             sync: supdb::SyncPolicy::Explicit,
@@ -715,7 +715,7 @@ fn a_key_past_65535_bytes_is_refused_at_every_write() {
             one_file,
             ..common::options()
         };
-        let mut db = supdb::Db::open(&dir, opts()).unwrap();
+        let mut db = supdb::Db::create(&dir, opts()).unwrap();
         // An ordered load first, so the last refusal below is an ordered
         // load's next key.
         for i in 0..100u32 {
@@ -812,7 +812,7 @@ fn a_value_past_4_gib_is_refused_at_every_write() {
     let big = map.slice_at(0, supdb::MAX_VALUE_LEN + 1).unwrap();
     let store = dir.join("store");
     std::fs::create_dir_all(&store).unwrap();
-    let mut db = supdb::Db::open(&store, common::options()).unwrap();
+    let mut db = supdb::Db::create(&store, common::options()).unwrap();
     db.append(b"k", big);
     refused(db.commit(), "append");
     db.put(b"k", big);
@@ -847,7 +847,7 @@ fn a_value_past_what_a_run_names_is_taken_whole() {
         ..common::options()
     };
     let long: Vec<u8> = (0..(17u32 << 20)).map(|i| (i % 251) as u8).collect();
-    let mut db = supdb::Db::open(&dir, opts.clone()).unwrap();
+    let mut db = supdb::Db::create(&dir, opts.clone()).unwrap();
     // Appends in key order into an empty store: the run's shape.
     db.append(b"a", b"short");
     db.append(b"b", &long);

@@ -25,7 +25,8 @@ fn main() {
     let root = std::env::temp_dir().join(format!("supdb-readtombs-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
     std::fs::create_dir_all(&root).unwrap();
-    let map_gb = supdb_bench::run::lmdb_map_gb(size, payload.value_size());
+    let map_gb =
+        supdb_bench::run::lmdb_map_gb(size, supdb_bench::run::KEY_SIZE + payload.value_size());
     let mut e = engines::open(&arm, &root, map_gb).unwrap();
     let mut vrng = Rng::new(0xE1);
     let mut kb = [0u8; 16];
