@@ -3579,3 +3579,19 @@ Cipher memory file left after Db::crash: if the published state holds it, retire
   count: which job wrote the failed slot and what it covered; then seed 196
   with kept slot's 867f8ee5..c5faa256 picked in, unpushed. If the failed
   slot covered the put, it is an engine wrong answer and threads'.
+
+### 1:49 PM ET, Dec 11: seed 196 is the kept-slot family; one fuzz step
+
+- threads root-caused seed 196 by count: its flush leaves a merge in
+  flight; that merge's landing slot takes the armed fdatasync failure; the
+  queue stops with the put in the live table; with no frames the put is in
+  no log, and no sync answered Ok over it. Race made wide: 2/2 red, merges
+  in flight counted at the arming. The model's, not the engine's.
+- Its proposed fix (settle before arming) refused: it takes the shape the
+  two pieces make together out of the fuzz. Kept slot's per-store
+  prediction is the one model; threads proves it covers seed 196 with the
+  race held wide and kept slot's commits picked in.
+- Ruled: kept slot lands before threads' last merge of the base; threads
+  drops the ROADMAP entry on an rmw closure's read (428b840 closes it);
+  the Explicit, no-frames note goes in docs/engine.md in one sentence.
+- kept slot: cost green on c5faa256; whole gate running.
