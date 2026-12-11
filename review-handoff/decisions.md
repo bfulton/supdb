@@ -3265,3 +3265,21 @@ Cipher memory file left after Db::crash: if the published state holds it, retire
   conflict (src/db.rs 21 hunks, src/db/blocks.rs 3, tests/cipher.rs 3,
   scripts/cost-red.sh 2, scripts/raises.txt 1). tenx lands first; threads
   merges the base again then.
+
+### 6:41 AM ET, Dec 11: three rulings: threads' stopped sweep, bench's (b), tenx's order
+
+- threads found that a stopped queue never quiet-sweeps:
+  `Maint::idle_now` answers false under `seal_wedged`, so the segment
+  work of a stopped store polls and never reaches `fall_asleep`; a retired
+  state waits for the next operation's end or the close, as on the base.
+  Not a wrong answer, nothing freed early. Ruled: ROADMAP entry with its
+  done-when and test shape, not a change in the piece.
+- bench's (b), the head against itself with and without `multi`/`beside`
+  ahead: level at 300000 (the two hosted reds 0.959 and 0.971, neither
+  resolved), a lean the reading's way at 30000, nothing resolved; an
+  unlink is paid inside the call on this device. The mechanism is not
+  shown here. #89 waits for the hosted run on 54013813; no second (a).
+- tenx's gate at ac9379ee red in `lint` (one clippy error in its
+  `Composer::fill`, 38cbbce1), fixed at d2ee7cf9. Ruled: cost alone at
+  d2ee7cf9 finishes, then 54013813 is merged before the whole gate starts,
+  so the round is one run of the tree that goes in.
