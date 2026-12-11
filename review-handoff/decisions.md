@@ -3248,3 +3248,20 @@ Cipher memory file left after Db::crash: if the published state holds it, retire
   the content it merges is the same, and it is told that the head may move
   and that tenx's landing means one more merge. Told to the owner in the
   next status.
+
+### 6:31 AM ET, Dec 11: threads merged bench's head at 5317eeb8
+
+- threads: 54013813 merged at 5317eeb8 (signed, verified), nine files
+  conflicted (src/db.rs 29 hunks). Its gate against 54013813 is running.
+  Where mechanisms met, by its report: the base's records bound moved from
+  `Slab::push_then` to `Slab::room_then`; `Db::remake_live` makes each
+  write's room first; the base's `finish_end_pause` kept over the branch's
+  `linger_finish`; both `supdb-zbuild` sites keep `spent()`.
+- Ruled: the four ROADMAP entries the branch moved before the takeover
+  (5c7e1df3, 9401ab02, a03d2542, f9a701a1/351386c6) stay as the branch has
+  them; the report names the test or count that holds each closed. I asked
+  for the mutants of `remake_live`'s room and of the hook on `room_then`.
+- Sized ahead, scratch tree, 5317eeb8 against tenx's ac9379ee: five files
+  conflict (src/db.rs 21 hunks, src/db/blocks.rs 3, tests/cipher.rs 3,
+  scripts/cost-red.sh 2, scripts/raises.txt 1). tenx lands first; threads
+  merges the base again then.
