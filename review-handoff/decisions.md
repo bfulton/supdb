@@ -3315,3 +3315,14 @@ Cipher memory file left after Db::crash: if the published state holds it, retire
   stopped store with a seal queued (polls at 10 ms until the close).
 - My brief's "push the merge once" corrected: push after every commit, the
   owner's rule. My wording, the same slip as with bench.
+
+### 7:11 AM ET, Dec 11: threads' b594b280 read: two terms out of idle_now
+
+- b594b280 (one commit over the merge): `idle_now` loses
+  `seal_wedged` and `!seal_between_phases()`. Read: the second is
+  `front landed || seals_stopped` and sits behind `sealing.is_empty()`,
+  so only its stopped half could answer there; its other callers keep it.
+  `blocks::refused` goes through `vault::reworded` (the base's sync-mark
+  test). Nine test sites `Db::create`. (A) stands as pushed; its test of
+  the writer-raised stop, the grep and the ROADMAP line follow after the
+  gate now running on b594b280.
