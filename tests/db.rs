@@ -20241,7 +20241,11 @@ fn a_landing_asks_a_trim_only_where_the_room_is_short() {
     let (short, trims, landings) =
         room_trim_asks("room-trim-short", short, Some((mb(40), mb(22), mb(4))));
     assert!(short >= 1, "a room that fell short asked {short} trims");
-    assert!(trims >= 1, "{short} asks and {trims} trims made");
+    // The trim is glibc's (`malloc_trim`): where the allocator is another,
+    // the ask is made and nothing trims for it.
+    if cfg!(all(target_os = "linux", target_env = "gnu")) {
+        assert!(trims >= 1, "{short} asks and {trims} trims made");
+    }
     assert!(
         short <= landings,
         "{short} asks, at most one a landing of {landings}"

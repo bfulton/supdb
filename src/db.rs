@@ -16473,8 +16473,18 @@ impl Room {
     /// which an asker that found the order held and a holder that found no
     /// ask as it let go would leave the ask unread
     /// (`a_reading_begins_after_every_ask`).
+    ///
+    /// The order is a lock, and a lock's own words are no fence of that
+    /// kind: its release is a store that a load after it may pass. On x86
+    /// every lock operation is a full barrier and the shape held by
+    /// accident; on arm64 the holder's load of the ask passed its release
+    /// of the order, 2 rounds in 2,797 of the litmus on Apple's. So each
+    /// side fences between its store and its load itself: the asker after
+    /// its ask and before it tries the order, the holder after it lets the
+    /// order go and before it looks for an ask.
     fn ordered(&self, read: &mut dyn FnMut()) -> bool {
         self.asked.store(true, AtomicOrdering::SeqCst);
+        std::sync::atomic::fence(AtomicOrdering::SeqCst);
         let mut mine = false;
         loop {
             let held = match self.order.try_lock() {
@@ -16493,6 +16503,7 @@ impl Room {
                 mine = true;
             }
             drop(held);
+            std::sync::atomic::fence(AtomicOrdering::SeqCst);
             if !self.asked.load(AtomicOrdering::SeqCst) {
                 return mine;
             }
