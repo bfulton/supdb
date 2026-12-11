@@ -3471,3 +3471,22 @@ Cipher memory file left after Db::crash: if the published state holds it, retire
   kept-slot shape. On to its 30M run.
 - kept slot's d449ae7f: `Db::next_seq` declared in
   tests/data/cost-entries.txt and scripts/raises.txt.
+
+### 10:59 AM ET, Dec 11: tenx's request #96 open at 2e7b19d5
+
+- tenx's report: #96 into the base at 54013813. Whole gate at d2ee7cf9 all
+  passed; `bench lint lists` at 3164b391 and `lint lists` at 2e7b19d5
+  passed; cost whole and alone at 3164b391 green; fuzz at 3164b391 three
+  ways green, onefile-vary red only by the kept-slot shape (seed 30). The
+  30M run at 3164b391 (`SUPDB_MERGE_TRACE=1 SUPDB_LAG_MARK=1
+  SUPDB_LAG_COUNTERS=1 sh bench/scripts/ooc.sh 348127232 --arms supdb --top
+  30000000 --bottom 30000000 --reps 1 --ops-div 100 --passes load,lag`):
+  exit 0, ordered load 26 s, shuffled 74 s, burst 430 s, rss max 302 MB.
+  Its ROADMAP entry corrected: the pace follows the live table's top at the
+  pass's end, and two maxima (the copy and the step) each held one slow run
+  down. In-core faults not recounted after the fill and the merges.
+- My 8:54 message to tenx never reached it, so it bisected the kept-slot
+  red before my 10:36 stopped it: my message's loss.
+- My checks of #96: whole gate on 3164b391 running (started 10:03); then
+  `lint lists` on 2e7b19d5 and cost alone; the fuzz is mine at d2ee7cf9.
+  The hosted run on 2e7b19d5 to read.
