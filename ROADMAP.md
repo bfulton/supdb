@@ -8,6 +8,39 @@ a tenth behind its comparator or behind a shape the engine already reaches.
 
 ## High priority
 
+- [ ] **The buffered arm's first burst at a hundred thousand keys, 0.95x
+  of the base on the hosted runners.** `supdb-ingest`'s `scan-lag
+  updates_per_s_lag1pct` at 100000 read 0.949x [0.920, 0.988] and 0.961x
+  [0.920, 0.993] of the request's base in the `quick` jobs of `ci` runs
+  48640187922 (at `8684b536`, base `283d193e`) and 48696080353 (at
+  `26ffb003`, base `7e84bb15`), forty rounds each; the same cell at thirty
+  and three hundred thousand keys and the ten and hundred percent bursts
+  at this rung read level in both. The cell is one burst of a thousand
+  updates a round, about a millisecond. Excluded, each at `26ffb003`
+  against `7e84bb15`: the store's sizing, by reading (`engines::Sizing`
+  reaches no option of this arm in either suite); the commit path's
+  instructions (`sh scripts/cost.sh 7e84bb15 commit_buffered work
+  load_buffered`: `commit_buffered` -0.08 an op); the burst's first
+  touches and the engine's events (`SUPDB_LAG_COUNTERS=1 bench ab --arms
+  supdb-ingest,supdb-ingest --size 100000 --passes load,lag --reps 6`,
+  each build alone: 111-141 faults on the writer's thread in the burst,
+  no seal, merge, hold or build in it, the counters identical in both
+  builds, and two shapes of burst in both, 0.8-0.9 ms and 1.1-1.7 ms,
+  that no counter separates). Paired here the cell read 0.932x [0.830,
+  1.165] at one burst a round (`alternate.py run BASE HEAD OUT --rounds 20
+  -- run --scale quick --reps 1 --top 100000 --bottom 100000 --arms
+  supdb-ingest`, both orders) and 0.998x [0.917, 1.060] at ten (`... --rounds
+  8 -- ab --arms supdb-ingest,supdb-heldnoframes --size 100000 --passes
+  load,lag --reps 10`), neither of which excludes the hosted figure. Not
+  known: whether the head's rounds on the hosted runners are the base's
+  with more of them in the slow shape, which is memory placement, or
+  every round shifted, which is a cost an update; the slice's rows by
+  round say which. Beside it, the definition: a burst of a thousand
+  updates timed once is a cell of a millisecond, and three hundred
+  updates at thirty thousand keys, so whether the one percent point is a
+  cell at these rungs is open. Done when the cell is named by a count
+  taken on a machine that shows it, or the point is a cell long enough to
+  carry its statistic, and the pairing reads it level.
 - [ ] **The first read after an ordered recovery, 0.85x of 80ca119.**
   One suite over two engines, 80ca119's and 5c38c6b9's (80ca119's `bench`
   built over each engine's `src/`, `Cargo.toml` and `Cargo.lock`), two
