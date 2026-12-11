@@ -2876,3 +2876,18 @@ Cipher memory file left after Db::crash: if the published state holds it, retire
 - Tenx 8:57 (0870cfdf): the fuzz four ways green (448, 634, 490, 746 s). RULED 9:00: the whole cost count
   from a clean start now, the zpages count held, then `cross-arm` through scripts/apt.sh as CI installs it.
 - Order from here: #89 (bench) merges next, then tenx, then threads (#91) merges the base once.
+
+## 9:22 PM ET Dec 10 — KEPT archived itself; BENCH merged the base (26ffb003); my gate on the merged tree running
+- Kept 9:10: read for itself that #95 is merged and its branch gone; archiving.
+- Bench 9:17: 26ffb003, the base at 7e84bb15 merged, signed, clean by text, pushed. Its library test of the
+  builder's holds passed; `finish-one` eight at once 24 of 24. Running its own whole gate against 7e84bb15,
+  then land and seal's counts and the cipher fuzz config twice; hosted on 26ffb003 started.
+- Mine, read at 26ffb003 (/home/user/wt-b283): the merge (kept's `shared.wedge(KEPT_SYNC, &e)` inside the
+  body `spent` runs at src/db.rs:8930, before the two guards go; verified signature on GitHub for the merge
+  and 9e5150ec, e52d4cb6, 3bcc9131, 6f5c131b, 64471d28); 3bcc9131 (`spent` at both zbuild sites; the
+  guard's own hold dropped under `_live`, which is declared first and goes last); 64471d28 (the order
+  recorded from the plan's lines or `--arms`; `moved` = comparator and rung with a cell `control worse`; the
+  ordered load of the engine arm after it withheld, round the end; the red inputs both ways).
+- Mine, started 9:13: `SUPDB_PR_BASE=7e84bb15 sh scripts/check.sh` whole on 26ffb003 in
+  /home/user/wt-merge (/home/user/logs/gate-bench-26ff.log). After it: the cost count alone, the fuzz four
+  ways (the engine moved: `spent`, the door's count), then the hosted run's verdict, then the merge of #89.
