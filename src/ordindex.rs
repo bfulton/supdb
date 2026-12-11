@@ -409,9 +409,7 @@ impl Builder {
         } else {
             Composer::new_in(n, key_at(0), key_at(n - 1), maps)
         };
-        for i in 0..n {
-            c.push(key_at(i));
-        }
+        c.fill(key_at);
         c.finish_source(source)
     }
 }
@@ -516,6 +514,26 @@ impl Composer {
         let at = HEADER + self.pushed * HEAD;
         self.out[at..at + HEAD].copy_from_slice(&head_of(key, self.pfx).to_be_bytes());
         self.pushed += 1;
+    }
+
+    /// Every key pushed, `key_at(i)` the i-th in key order, into a
+    /// composer nothing has been pushed to: `push` for each, with what the
+    /// loop reads held outside the composer -- the heads' bytes borrowed
+    /// once, the prefix, the first key's length and `uniform` in scalars
+    /// -- so the loop carries none of the buffer but where its heads are.
+    #[inline]
+    fn fill<'a>(&mut self, key_at: impl Fn(usize) -> &'a [u8]) {
+        assert_eq!(self.pushed, 0, "a fill of a composer nothing was pushed to");
+        let (n, pfx, len0) = (self.n, self.pfx, self.len0);
+        let mut uniform = self.uniform;
+        let heads = &mut self.out[HEADER..HEADER + n * HEAD];
+        for (i, head) in heads.chunks_exact_mut(HEAD).enumerate() {
+            let key = key_at(i);
+            uniform &= key.len() == len0;
+            head.copy_from_slice(&head_of(key, pfx).to_be_bytes());
+        }
+        self.uniform = uniform;
+        self.pushed = n;
     }
 
     /// The file's bytes: a header, one head a key, a checksum. Bound to no
