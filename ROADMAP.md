@@ -1106,18 +1106,6 @@ a tenth behind its comparator or behind a shape the engine already reaches.
   bisect by hunk of the branch's diff against 283d193e, hand-built since
   its halves do not compile apart, names the hunk, before the final count
   against main is read.
-- [ ] **The ordered index's finish reads two instructions a key more
-  since a piece's buffer carries its pool.** In `merge`,
-  `ordindex::Builder::finish_source` reads 15,601,240 over the probe's
-  run where it read 15,001,128 (`sh scripts/cost.sh 80ca119 merge`, at
-  `a6cb570b` and at `378814cf`), over the probe's 300,000 keys. Read in
-  the two binaries, it is the same loop with one register fewer in hand:
-  zero made again each turn for the select that keeps `uniform`, and an
-  address computed that the loop does not use. Cleared, each by a count:
-  the composer made at one site in place of two, and the buffer's two
-  small fields packed into one so that it is five values again. Held to
-  a bound in `scripts/cost-hot.txt`. Done when the value that takes the
-  register is named and the loop reads the base's count.
 - [ ] **Main's #30 to #33 held under a cipher.** Handles that write a shared
   live table (`Options::shared_writers`), drains answered at the seal's
   readable landing (`drain_answers_readable`), copies claimed by key

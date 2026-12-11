@@ -612,7 +612,7 @@ scan_at_probe::scans
 # at each growth of the index, which clones its source; the seal's copy
 # gives its charge back with its arena; and each of a table's ten blocks
 # is subtracted as it is freed.
-~land: core::ptr::drop_glue 0.0612
+~land: core::ptr::drop_glue 0.082
 # A seal and its landing: the copy charged on the writer's thread as it
 # is made and the room read again where the tables are in its reach
 # (`seal_table`, 25 a seal, inside its bound); at the publish, the wake of
@@ -637,7 +637,23 @@ scan_at_probe::scans
 # the run's four files) and made in `SegmentWriter::create` (12 a file
 # against 283d193e, over the 0.005 the base carries against 80ca119).
 ~seal: supdb::db::blocks::alloc 0.0014
-~seal: supdb::db::SegmentWriter::create 0.0053
+~seal: supdb::db::SegmentWriter::create 0.0058
+# A piece's own two buffers out of reach of the room are the store's kept
+# mappings (`blocks::PieceMaps::Kept`, `Shared::piece_pool`), taken from
+# them and given back, where they were the allocator's: counted at
+# 30b132e4 against 80ca119, each row a piece's or a landing's and none a
+# key's. Giving a buffer back is a new function, a lock, a push and three
+# counts, held at its whole count: `BlockPool::give` 2,880 over land's run
+# and 3,920 over merge's. Each buffer's drop asks its pool before it frees:
+# `drop_glue` over the engine 8,194 over land's run where it read 6,1xx
+# (the line above, 0.0612 before) and +176 over seal's, and `blocks::free`
+# +168 over land's. And the writer's choice of buffer is a match and a
+# count on the pool's `Arc` where it was a flag's load: `SegmentWriter::
+# create` +579 over seal's run where its line held 530 (the line above).
+~land: supdb::db::blocks::BlockPool::give 0.03
+~merge: supdb::db::blocks::BlockPool::give 0.02
+~seal: core::ptr::drop_glue 0.002
+~land: supdb::db::blocks::free 0.002
 # The index's probe loop is instruction for instruction 80ca119's. What
 # moves it against 80ca119 is the base's: a table's seed, which 80ca119
 # has none of, so the same inserts take 21,066 steps where 80ca119's take
