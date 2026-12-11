@@ -2931,3 +2931,28 @@ Cipher memory file left after Db::crash: if the published state holds it, retire
   base's `merge_due(trigger, false)` one instruction a plan more); taken back from its side with no bound
   moved (the trace's clock marks a cold call), `cost.sh 80ca119 land merge` green. The round is run again
   on fb438eef: cost, the whole gate, the fuzz, the 30M run, then the request.
+
+## 12:17 AM ET Dec 11 — BENCH 26ffb003: hosted `quick` RED on six engine cells; #89 HELD
+- Hosted job 149759884130 on 26ffb003 against 7e84bb15 (log read by me, /home/user/logs/hosted/quick-26ff.log):
+  the rule (i) fired as designed (238 control cells worse of lmdb, lmdb-nosync, rocksdb-tuned,
+  rocksdb-tuned-nosync; 11 engine loads withheld; `supdb-settle load 300000 0.566x [0.552, 0.611]` withheld
+  after rocksdb-tuned's pass, as predicted). "1924 engine cells: 6 worse; 1347 held within a tenth, 33
+  better by more than a tenth; 527 unresolved; 11 withheld", exit 1. The six:
+  supdb-heldnoframes recover cold_open_ms 300000 0.710x [0.608, 0.810];
+  supdb-ingest recover cold_open_firstread_ms 300000 0.755x [0.685, 0.889];
+  supdb-ingest recover first_read_us 30000 0.916x [0.731, 0.982];
+  supdb-forms recover cold_open_firstread_first_read_us 30000 0.942x [0.836, 1.000];
+  supdb-ingest scan-lag updates_per_s_lag1pct 100000 0.961x [0.920, 0.993] (0.949x on 8684b536: the same
+  cell worse in two sittings); supdb-nocache scan entries_per_s_2t 300000 0.995x [0.985, 0.999].
+  With `supdb-forms recover cold_open_first_read_us 300000 0.840x` on 8684b536, the recover family is worse
+  in both hosted sittings.
+- RULED (`now`, 12:16): they block #89 and are the piece's own (its engine side touches the open and the
+  first read: filters align(64), `TableHead`, `open_direct_table` out of line, the open split; kept's hosted
+  `quick` on the same positions was green). In order: A by reading (did the suite's `recover` or `scan-lag`
+  move; what stands between a moved comparator's pass and those phases of the arm after it); B each arm
+  alone, 7e84bb15 against 26ffb003, the prediction first; C if worse alone, the base's engine under the
+  head's suite, then by engine commit, with counts (first-touch pages, D1 misses, the open's syscalls)
+  before a fix; D the half-percent cell read from the earlier run, not chased if within there. No fix
+  before A and B are back. If the cause is the ROADMAP entry's (`recover first_read_us` 0.85x of 80ca119),
+  it is fixed here, not carried.
+- Mine on 26ffb003 otherwise all green: the whole gate, the cost count, the fuzz four ways, the reads.
