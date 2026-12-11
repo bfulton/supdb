@@ -3034,3 +3034,17 @@ Cipher memory file left after Db::crash: if the published state holds it, retire
   instruction buys. If the hosted run has ordered `recover` clean and is red only on cell 5 and cell 6, I
   merge #89 on my reading; a recover cell worse again is the engine's. Cell 5 carried to the owner and the
   final timing against 80ca119.
+
+## 1:19 AM ET Dec 11 — BENCH's final head fde44453; the `work` rows named
+- Bench 1:15: fde44453 (ROADMAP.md alone: the buffered arm's first burst at a hundred thousand keys, High,
+  with the two hosted readings, each exclusion and its command, the two sittings here, what is not known,
+  the definition question). Hosted ci 48726860924 is the run to read. The `work` rows against 7e84bb15:
+  `Reader::read_sources` +1.000 and `Reader::count` +0.167 an op are 1a291cb0 (`Reader::table_word`: a read
+  over every source asks whether a table will ask before it hashes; where none will, the hash is not taken:
+  the first get after a recovery 877 to 852 instructions); green against 80ca119 inside totals that fall
+  (`read` -29.31, `work` -11.89 an op at 65481a6c); `zselect::parse_mount` and `zfile::read_budget` are an
+  open's read of the cgroup's budget, under their own lines. Accepted 1:18.
+- Mine: fde44453 differs from the gated 26ffb003 by ROADMAP.md, bench/CLAUDE.md, bench/DESIGN.md,
+  bench/scripts/alternate.py and quick-gate.sh only (both commits verified). `SUPDB_PR_BASE=7e84bb15 sh
+  scripts/check.sh lint bench lists` on it started 1:18 (/home/user/logs/gate-bench-fde4-groups.log); the
+  whole gate, the cost count and the fuzz stand from 26ffb003.
