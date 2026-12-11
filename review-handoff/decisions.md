@@ -3428,3 +3428,20 @@ Cipher memory file left after Db::crash: if the published state holds it, retire
 - Carried to the final timing against 80ca119: cell 5; the recover
   reading's mechanism (not shown on our device); `recover first_read_us`.
 - Next to land: tenx (its tree holds 54013813), then threads, kept slot.
+
+### 9:34 AM ET, Dec 11: bench's final report and archive; kept slot's fix
+
+- bench's final report (by message): ordered `recover` on the hosted run,
+  320 engine cells none worse, median 1.001; the earlier reds now 0.965x,
+  0.985x, 1.018x, 1.028x, 1.012x. Nine loads withheld, not eleven (supdb's
+  loads after lmdb had no worse control cell this time). Cell 5 a third
+  hosted sitting at 0.950x, unresolved. Slices 66-185 minutes of 250. Open,
+  in ROADMAP: the first read after an ordered recovery against 80ca119
+  (0.85x), cell 5, and the Low entries it names. bench read the merge and
+  the branch gone for itself and archived (checked: ARCHIVED).
+- kept slot at 867f8ee5: `SlotWrite::covered` and `doc(hidden)`
+  `Db::next_seq`; `seal_step` predicts per store and re-puts on the
+  store that lost the put. Seed 141 ×80: 0 red, the case fired 3 times;
+  mutants "always held" 3/80 red, "no re-put" 5/80 red. Two tests in
+  tests/durable.rs, the merge case deterministic. Asked: the "always taken
+  back" mutant's count.
