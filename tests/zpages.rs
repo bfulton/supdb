@@ -1632,8 +1632,15 @@ fn the_default_is_the_controller_and_an_off_store_makes_nothing() {
     check_scan(&db, &model, "off");
     let c = db.zpage_counts();
     assert!(c.partitions >= 1);
+    // Nothing made, read or asked. One count is of a thing left undone
+    // and is not nothing: a landing with no block table standing leaves
+    // its pieces' bounds to the table that comes (`land_bounds_left`).
     assert_eq!(
-        supdb::db::ZCounts { partitions: 0, ..c },
+        supdb::db::ZCounts {
+            partitions: 0,
+            land_bounds_left: 0,
+            ..c
+        },
         Default::default(),
         "{c:?}"
     );
