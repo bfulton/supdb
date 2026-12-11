@@ -2920,3 +2920,14 @@ Cipher memory file left after Db::crash: if the published state holds it, retire
   four options were killed part way: started again from nothing at 11:22, their part logs removed.
 - Live heads: the base 7e84bb15, bench 26ffb003, tenx a33191ac. Hosted on 26ffb003: every job green but
   four timing slices still running (low-rocksdb, top-buffered, top-lmdb, top-rocksdb); `quick` not yet.
+
+## 11:58 PM ET Dec 10 — BENCH 26ffb003: the fuzz four ways GREEN; only the hosted `quick` owed. TENX's round
+- Mine on 26ffb003: the fuzz 24..224, 5 passed each, exit 0: cipher (670 s), onefile (748 s), cipher with
+  the four (1,246 s), onefile with the four (1,469 s) (/home/user/logs/fuzz-bench-26ff-*.log). With the
+  whole gate and the cost count against 80ca119, every check of mine on the merged tree is green. Hosted on
+  26ffb003: every job green but three timing slices running at 11:57 (top-buffered, top-lmdb, top-rocksdb).
+- Tenx 11:57 (fb438eef): its whole gate against 7e84bb15 at the merge a33191ac passed in one run; the cost
+  count red on ONE row in land, `Maint::maybe_compact_at` +156 against 150, where the two sides meet (the
+  base's `merge_due(trigger, false)` one instruction a plan more); taken back from its side with no bound
+  moved (the trace's clock marks a cold call), `cost.sh 80ca119 land merge` green. The round is run again
+  on fb438eef: cost, the whole gate, the fuzz, the 30M run, then the request.
