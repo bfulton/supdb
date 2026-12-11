@@ -3565,3 +3565,17 @@ Cipher memory file left after Db::crash: if the published state holds it, retire
   written once after merging tenx; first, its own rows more than one
   instruction an op over their lines named by instruction
   (`Db::put_pinned` land, `Reader::write_shared`, `Wal::replay_frames`).
+
+### 1:31 PM ET, Dec 11: threads' seed 196 red under the cipher
+
+- threads at 73183e52: cross-arm green (737 lib tests under qemu);
+  quiet_litmus green with both weakened shapes missing. Fuzz: cipher plain
+  5/5; cipher-vary red on seed 196, step 870, store r after a failed
+  manifest slot's fdatasync (a key's seven older values where the model
+  holds the one put over them). Seed's shape: no frames, flush_partitions
+  false (this branch's), Background(3) upkeep.
+- Held first to the kept-slot hypothesis (the model's: a merge or
+  promotion slot covering no more than the one before). The separating
+  count: which job wrote the failed slot and what it covered; then seed 196
+  with kept slot's 867f8ee5..c5faa256 picked in, unpushed. If the failed
+  slot covered the put, it is an engine wrong answer and threads'.
