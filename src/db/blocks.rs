@@ -1616,6 +1616,16 @@ mod tests {
         setter.join().unwrap();
         eprintln!("charge litmus: {rounds} rounds, {missed} missed");
         assert!(rounds > 1000, "the litmus ran {rounds} rounds");
+        // Not under qemu-user (`supdb_emulated`): it runs a guest's
+        // sequentially consistent store as the host's plain one, with no
+        // barrier before the load that follows, so on an x86 host the
+        // top's setter reads past its own store: 125 to 391,958 rounds
+        // missed in a million with the test alone under qemu-user 8.2,
+        // and none on arm64 itself, where the store and the load are
+        // ordered by the machine.
+        if cfg!(supdb_emulated) {
+            return;
+        }
         assert_eq!(
             missed, 0,
             "a table past its top that neither its block nor the top's setter marked full"
