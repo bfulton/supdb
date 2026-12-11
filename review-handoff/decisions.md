@@ -3546,3 +3546,22 @@ Cipher memory file left after Db::crash: if the published state holds it, retire
 - Still owed before #96 merges: the room's litmus wide on real arm64
   (about 30,000 rounds, fenced 0 missed, unfenced missing), and the hosted
   run on 8ed9de9d, `quick` read cell by cell.
+
+### 12:28 PM ET, Dec 11: the wide litmus counted by hosted runs; threads' cost rows
+
+- tenx by the logs: unfenced 2e7b19d5, macOS 1 run FAILED (2 in 2,797);
+  ubuntu-24.04-arm 2 runs ok. Fenced 65c3aed3: macOS 3 runs ok, arm 2
+  runs ok. No rounds knob exists, and no dispatch input reaches a test.
+  Asked for a second, throwaway branch: refused (CLAUDE.md, one branch a
+  started session). Ruled: #96 merges once the run on 8ed9de9d is green
+  with its litmus lines read; the fenced rounds keep counting in threads'
+  and kept slot's hosted runs; the final step is held to 30,000 fenced
+  rounds on real arm64 with 0 missed, by the logs.
+- threads at 73183e52: its join of the records' bound took one
+  instruction off every ordered append (`append_pinned` +5.998 against
+  6.001). Its rows: `MemTable::log_block` +192 over land's run (the base's
+  work, moved); group 2, red on the branch before the merge (since its take
+  of 95fe792a); group 3, both sides' moves. Ruled: lines at their counts,
+  written once after merging tenx; first, its own rows more than one
+  instruction an op over their lines named by instruction
+  (`Db::put_pinned` land, `Reader::write_shared`, `Wal::replay_frames`).
