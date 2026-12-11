@@ -65901,6 +65901,9 @@ struct Maint {
     /// which merges a pass ran beside, who planned them and what they
     /// rewrote.
     merge_trace: bool,
+    /// The trace's marks of a plan in the making (`plan_mark`): its start,
+    /// the due list made, the promotion look done, the capped run taken.
+    plan_marks: [f64; 4],
     /// The planner a merge starts from, for `merge_trace`: the trigger it
     /// was due at and whether a landing's chain asked; each merge in flight
     /// keeps its own (`Merging::why`).
@@ -67002,6 +67005,7 @@ impl Maint {
             z_auto,
             z_trace: std::env::var_os("SUPDB_ZPAGES_TRACE").is_some(),
             merge_trace: std::env::var_os("SUPDB_MERGE_TRACE").is_some(),
+            plan_marks: [0.0; 4],
             merge_why: (0, false),
             short_last: None,
             z_last_collect: None,
@@ -68321,9 +68325,15 @@ impl Maint {
         // range is due when it holds `l0_trigger` pieces, a piece not
         // aligned to the live ranges selects every range it overlaps, and
         // before the first partitioning the trigger counts every piece.
-        let plan_t = self.merge_trace.then(std::time::Instant::now);
+        // The trace's marks are taken out of line: a plan that is not
+        // traced pays a test at each and nothing else.
+        if self.merge_trace {
+            self.plan_mark(0);
+        }
         let due_all = self.merge_due(trigger, false);
-        let due_ms = plan_t.map_or(0.0, |t| t.elapsed().as_secs_f64() * 1e3);
+        if self.merge_trace {
+            self.plan_mark(1);
+        }
         match due_all {
             None => {
                 if self.l0_len() >= trigger {
@@ -68356,13 +68366,13 @@ impl Maint {
                     due
                 };
                 if due.is_empty() {
-                    if plan_t.is_some() {
+                    if self.merge_trace {
                         eprintln!(
                             "plantrace t={:.6} trigger {} chain {} due_ms {:.1} held-all inflight {}",
                             mono_secs(),
                             trigger,
                             self.merge_why.1,
-                            due_ms,
+                            (self.plan_marks[1] - self.plan_marks[0]) * 1e3,
                             self.compacting.len()
                         );
                     }
@@ -68378,10 +68388,13 @@ impl Maint {
                     return Ok(());
                 }
                 let rest_n = due.len();
-                let cap_t = self.merge_trace.then(std::time::Instant::now);
+                if self.merge_trace {
+                    self.plan_mark(2);
+                }
                 let due = self.cap_due(due);
-                let cap_ms = cap_t.map_or(0.0, |c| c.elapsed().as_secs_f64() * 1e3);
-                if let (Some(t), Some(c)) = (plan_t, cap_t) {
+                if self.merge_trace {
+                    self.plan_mark(3);
+                    let m = self.plan_marks;
                     // The plan's trace (`SUPDB_MERGE_TRACE`): what each
                     // step of it took, the ranges in key order with the
                     // pieces each holds, and which the capped run took.
@@ -68413,9 +68426,9 @@ impl Maint {
                         mono_secs(),
                         trigger,
                         self.merge_why.1,
-                        due_ms,
-                        (c.duration_since(t).as_secs_f64() * 1e3) - due_ms,
-                        cap_ms,
+                        (m[1] - m[0]) * 1e3,
+                        (m[2] - m[1]) * 1e3,
+                        (m[3] - m[2]) * 1e3,
                         parts.len(),
                         due_free_n,
                         rest_n,
@@ -68447,6 +68460,13 @@ impl Maint {
         } else {
             base
         }
+    }
+
+    /// A mark of the plan's trace, on the clock its lines print.
+    #[cold]
+    #[inline(never)]
+    fn plan_mark(&mut self, i: usize) {
+        self.plan_marks[i] = mono_secs();
     }
 
     /// The landing's chain and the idle plan: merges planned at `trigger`
