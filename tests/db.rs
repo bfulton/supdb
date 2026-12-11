@@ -25729,6 +25729,91 @@ fn a_store_asleep_with_a_state_held_frees_it_at_the_holders_leave() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// A store the writer stopped -- a run of ordered ingest whose presync
+/// failed at the flush, which leaves its seal queued -- with a state
+/// retired under a snapshot's pin: the segment work's loop, woken by the
+/// stop, holds nothing in flight in the seal the stop left queued
+/// (`Maint::idle_now`), so it goes quiet, sweeps, and sleeps, and the
+/// snapshot's release frees the state. The loop is asleep at the baseline,
+/// and on Linux under the controller nothing but the flush wakes it
+/// (`an_idle_store_sleeps_until_woken`), so the sleep counted after the
+/// baseline is one after the stop.
+#[test]
+fn a_store_the_writer_stopped_sleeps_and_frees_a_held_state_at_the_holders_leave() {
+    let opts = Options {
+        // The writer's stop: its presync of the run's records beside the
+        // seal thread's trailer, which a run whose commits are all synced
+        // owes only off the inline close (`a_failed_presync_is_the_flushs_answer`).
+        close_readable_inline: false,
+        ..common::options()
+    };
+    let auto = opts.zpages == supdb::ZPages::Auto
+        && opts.publish_in_background
+        && cfg!(target_os = "linux");
+    let (d, mut db, h) = store_at_rest("idle-stopped", opts);
+    let held = retire_under_a_snapshot(&mut db, &h);
+    let a = idle(&h);
+    wait_for("a quiet sweep, and a sleep after it", || {
+        let c = idle(&h);
+        c.quiet_sweeps > a.quiet_sweeps && c.sleeps + c.clock_sleeps > a.sleeps + a.clock_sleeps
+    });
+    // A run of ordered ingest past every key the store holds, its commits
+    // synced.
+    for c in 0u32..500 {
+        let mut k = vec![0xffu8];
+        k.extend_from_slice(&c.to_be_bytes());
+        db.append(&k, &c.to_le_bytes());
+        if c % 50 == 49 {
+            db.commit().unwrap();
+        }
+    }
+    let asleep = idle(&h);
+    db.fail_next_presync();
+    let e = db.flush().expect_err("the flush over the failed presync");
+    assert!(
+        e.to_string().contains("the records' sync failed"),
+        "the flush answers the failed presync: {e}"
+    );
+    // The premises: the stop is the writer's, and the snapshot holds the
+    // state.
+    assert!(db.seals_wedged(), "premise: the writer stopped the seals");
+    assert!(
+        db.retired_states() > 0,
+        "premise: the snapshot holds the state"
+    );
+    if auto {
+        assert_eq!(
+            asleep.clock_sleeps, a.clock_sleeps,
+            "premise: no clock under the controller"
+        );
+    }
+    wait_for("a quiet sweep after the stop, and a sleep after it", || {
+        let c = idle(&h);
+        c.quiet_sweeps > asleep.quiet_sweeps
+            && c.sleeps + c.clock_sleeps > asleep.sleeps + asleep.clock_sleeps
+    });
+    let taken = db.retired_found_taken();
+    held.set_isolation(Isolation::Latest);
+    if db.retired_states() != 0 {
+        // As at the store asleep unstopped: the release found the list in
+        // the loop's quiet sweep's hands and left its part to that sweep.
+        assert!(
+            db.retired_found_taken() > taken,
+            "the release swept what it held: left with no sweep holding the list"
+        );
+        wait_for("the sweep that held the list", || db.retired_states() == 0);
+    }
+    assert_eq!(
+        db.retired_states(),
+        0,
+        "the holder's leave swept what it held"
+    );
+    drop(held);
+    drop(h);
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// As `a_store_asleep_with_a_state_held_frees_it_at_the_holders_leave`, the
 /// holder dropped with its snapshot held in place of a release: the drop
 /// releases as the release does, so what the snapshot held is swept as the

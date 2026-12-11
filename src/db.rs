@@ -67348,17 +67348,22 @@ impl Maint {
     /// here is one whose change wakes the thread, or one the loop itself
     /// writes. Anything this does not know of keeps the loop polling.
     /// A stopped seal queue (`Shared::seal_wedged`, `seals_stopped`) is
-    /// nothing in flight: a seal between its phases, or one the stop left
-    /// queued, keeps the loop awake by the queue, every waiter on this
+    /// nothing in flight: a seal the stop left queued is not one, since
+    /// under the stop nothing moves the queue but the close, which joins
+    /// (`seal_phases_due` answers neither phase), every waiter on this
     /// thread reads the stop itself and is woken by its raise
-    /// (`Shared::wedge`), and a stopped store at rest sleeps, and sweeps
-    /// on its way, as any other.
+    /// (`Shared::wedge`), and the writer's `join_seal` and `settle` answer
+    /// the stop themselves. A stopped store at rest sleeps, and sweeps on
+    /// its way, as any other.
     fn idle_now(&mut self) -> bool {
         // A drain's owed scheduling (`flush_owed`) is owed to a merge in
         // flight, which the first term asks after: the last landing pays
         // it (`Maint::pay_owed`).
         debug_assert!(!self.flush_owed || !self.compacting.is_empty());
-        if !(self.sealing.is_empty()
+        // The writer's stop at a failed presync always leaves its seal
+        // queued; the one-file clause below reads the same word.
+        let stopped = self.seals_stopped || self.shared.seal_wedged.load(AtomicOrdering::Acquire);
+        if !((self.sealing.is_empty() || stopped)
             && self.compacting.is_empty()
             && self.zbuild.is_none()
             && self.zahead.is_none()
@@ -67389,9 +67394,7 @@ impl Maint {
         // The store kept in one file: a look owed, or its ride's wait.
         // Neither under a stop, where the look lists nothing and records
         // nothing (`one_look`): a look the stop forbids is not owed.
-        if let Some(one) = self.one.clone().filter(|_| {
-            !(self.seals_stopped || self.shared.seal_wedged.load(AtomicOrdering::Acquire))
-        }) {
+        if let Some(one) = self.one.clone().filter(|_| !stopped) {
             if self.one_wait.is_some() {
                 return false;
             }
