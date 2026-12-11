@@ -3445,3 +3445,19 @@ Cipher memory file left after Db::crash: if the published state holds it, retire
   mutants "always held" 3/80 red, "no re-put" 5/80 red. Two tests in
   tests/durable.rs, the merge case deterministic. Asked: the "always taken
   back" mutant's count.
+
+### 10:24 AM ET, Dec 11: three helpers' checks; my gate on tenx's head
+
+- tenx at 3164b391: `COST_BASE=80ca119 sh scripts/check.sh cost` whole and
+  alone green; fuzz four ways, three passed, the fourth running.
+- threads at 611bdd48: whole gate green in every group in one run but
+  `lists` (refused a shallow clone: "did not run"), then `lists` alone on
+  the same tree after `git fetch --unshallow`: green. (A) restated; the
+  7:02 items owed before its last round.
+- kept slot at 50cbe5c8: its new merge-case test's premise failed under
+  the whole binary's load (the flush's seal published first); fixed by
+  waiting for the merge's slot write by the watch; 54,600 of 54,600 green
+  looped beside the `durable` binary. Its whole gate running.
+- Mine: `SUPDB_PR_BASE=54013813 sh scripts/check.sh` whole on tenx's
+  3164b391, started at 10:03, ahead of its request (only a document
+  re-cite is expected after its 30M run).
