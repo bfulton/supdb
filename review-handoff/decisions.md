@@ -2860,3 +2860,19 @@ Cipher memory file left after Db::crash: if the published state holds it, retire
   and `lists` passed. The run on 64471d28 is the second sitting. Accepted 8:41; read at the merge.
 - Tenx 8:18 (0870cfdf): every default group has passed, six at 3f7be830 and `bench lists` at 0870cfdf (a
   third red, the suite's blockwatch test counting the line's parts, its own, fixed); its fuzz running.
+
+## 9:10 PM ET Dec 10 — #95 (KEPT) MERGED: the base at 7e84bb15
+- Mine on 7e84bb15, the merged tree itself (the base was its ancestor): the whole gate exit 0 (149 binaries
+  ok); `COST_BASE=80ca119 sh scripts/check.sh cost` green; the `finish-one` arm eight at once 96 of 96; the
+  fuzz 24..224, 5 passed each: cipher (629 s), cipher with the four (873 s), onefile (706 s), onefile with
+  the four (1,001 s), two at a time (/home/user/logs/fuzz-kept-7e84-*.log). Hosted 48673496141 green on all
+  ten jobs.
+- Merged by fast-forward: `git push origin 7e84bb15:refs/heads/claude/happy-meitner-3vvc5d`
+  (283d193e..7e84bb15). Verified: `gh api repos/bfulton/supdb/pulls/95` merged true at 02:09:44Z;
+  `git ls-remote` shows the base at 7e84bb15 and no `claude/review-kept-1cc5a1a4`.
+- Sent 9:10: kept to read both for itself and archive; bench the head and its go-ahead for one merge (the
+  keep inside the body `spent` runs, read by mechanism; the gate against 7e84bb15; land and seal's counts;
+  the hosted run cell by cell); tenx the head, what moved, and its final round.
+- Tenx 8:57 (0870cfdf): the fuzz four ways green (448, 634, 490, 746 s). RULED 9:00: the whole cost count
+  from a clean start now, the zpages count held, then `cross-arm` through scripts/apt.sh as CI installs it.
+- Order from here: #89 (bench) merges next, then tenx, then threads (#91) merges the base once.
