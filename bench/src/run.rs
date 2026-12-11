@@ -7862,6 +7862,7 @@ mod tests {
     /// lengths of the most bytes with its count, resident megabytes and
     /// idle blocks, the rest summed, and the resident total over every
     /// length, the rest's included.
+    /// After them, what of the mappings is a job's array, by site.
     #[test]
     fn a_blockwatch_line_carries_the_census() {
         let mut census: Vec<(usize, usize, usize, usize)> = (0..14)
@@ -7875,10 +7876,17 @@ mod tests {
         assert_eq!(w[5], "peak");
         assert_eq!(&w[6..10], &["mapped_mb", "100.0", "resident_mb", "14.0"]);
         let parts: Vec<&str> = rest.split(" | ").collect();
-        assert_eq!(parts.len(), 13, "twelve lengths and the rest: {line}");
+        assert_eq!(
+            parts.len(),
+            14,
+            "twelve lengths, the rest and the jobs' sites: {line}"
+        );
         assert_eq!(parts[0], "20.000mb x3 res 1.0 idle 1");
         assert_eq!(parts[11], "9.000mb x1 res 1.0 idle 0");
         assert_eq!(parts[12], "rest x2 15.0mb res 2.0");
+        // The jobs' mappings standing by site (`Db::mapped_by_site`), the
+        // process's own: none stands in this test's.
+        assert!(parts[13].starts_with("sites"), "{line}");
     }
 
     /// A bounded pass's start enters the row with the rest of the pass
