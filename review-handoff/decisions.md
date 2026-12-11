@@ -3394,3 +3394,19 @@ Cipher memory file left after Db::crash: if the published state holds it, retire
   alone running.
 - Both told: in onefile-vary, a red only of the kept-slot shape is reported
   and not chased; any other red is theirs.
+
+### 9:02 AM ET, Dec 11: the kept slot's cause: the fuzz's model, not the engine
+
+- kept slot, by a probe in its own worktree, seed 141 ×80 at 54013813, 9
+  red: in every red run z's failed slot was one the segment work wrote for
+  a merge or a promotion, covering no more than the slot before it; in all
+  71 green runs it covered the put's seal. The reopen read the failed slot
+  back whole every time; r's failed slot covered the put in all 80. So the
+  engine is right (H1): with no frames and a kept slot failure, nothing
+  follows the failed slot, and the put's sync answered the failure.
+- Ruled: the fuzz predicts per store whether the failed slot covered the
+  put (a `covered` field on the test seam `SlotWrite`, a `doc(hidden)`
+  accessor of the last committed sequence), and takes that store's model
+  back to the flush ahead where it did not. The stores are brought back to
+  one model after the check; two mutants (always keep, always take back)
+  each red; cost alone says the store in the clear pays nothing.
