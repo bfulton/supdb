@@ -3116,3 +3116,18 @@ Cipher memory file left after Db::crash: if the published state holds it, retire
   by lag 1 and 10), not because the tables rise. So B as ruled: the pieces' warm buffers from a pool of
   their own kind in `blocks` (a held block of at least the length asked, grown by `mremap`), on while the
   store is out of reach and emptied at the turn; its tests and counts, then the round again.
+
+## 3:46 AM ET Dec 11 — TENX: the pieces' pool stands (26ebc709), the 30M run finishes; the burst's pace open
+- Tenx 3:45: `blocks::PieceMaps` (Heap, Fresh, Kept) for `PieceBuf` alone; `BlockPool::take_least`;
+  `Shared::piece_pool` capped as the tables' pool is; `Shared::job_buffers`: in reach fresh as before with
+  the keeping turned off, which unmaps what is held; out of reach kept. tests/jobs_mapped.rs holds both
+  (out of reach held, takes and gives above zero; in reach held == 0, the premise asserted); the mutant
+  (the keeping never turned off) red by name. Its mutant was run in the main tree, against the rule, said
+  by it. Counts: the loads alone under the bound, the allocator's free bytes after the first load 34 MB (94
+  with the heap, 25 at 72f68429); the 30M run at 26ebc709 exit 0, the two standing arenas gone, rss max 275
+  (272 at 72f68429, 310 at the kill).
+- Not right yet, its own finding: the rewrite's burst took 553 s against 238: 1,270 merges against 353,
+  each taking a range at 45 to 50 pieces where 72f68429's took one at 77; the writer waited on merges 411
+  times for 389 s (49 for 39 s). The killed run showed the same rate, so not the pool's. Candidates: the
+  base's merge, or the box (its container restarted about 3:18). Control running: 72f68429 rebuilt and run
+  on this boot, same command.
