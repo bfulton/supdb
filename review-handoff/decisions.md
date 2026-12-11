@@ -3210,3 +3210,21 @@ Cipher memory file left after Db::crash: if the published state holds it, retire
   level: the engine's, C.
 - Only a request whose builds differ in the names takes this path: #89 and
   the final one into main.
+
+### 5:59 AM ET, Dec 11: the hosted run on fde44453 refused, as read; bench's fix at 54013813
+
+- Hosted run 48726860924: four slices cancelled at the 250-minute limit
+  (10:46Z), by work and not a hang: each round ran about twice as long
+  (low-lmdb's twenty rounds 163 min). `quick` refused, exit 2: "the slice
+  top-lmdb has no sitting head first". No verdict, and it says so.
+- bench's 54013813 (signed, verified): `bench run --without LIST`, the
+  row less the passes named (`Passes::of(scale).without`), the head's
+  alone through `alternate.py --head-args`; the base runs its row; a pass
+  the base alone names is refused. I read the diff against
+  `Passes::all()` this time: `threads_held` stays on, `mixes_threaded`
+  off, and `--print-plan` prints the passes. Its groups
+  (`bench lint lists`) are running on my machine.
+- tenx merged fde44453 at ac9379ee and its gate is running there. Ruled:
+  after the gate's last line it merges 54013813 (bench/ files only) and
+  runs `bench lint lists` on the merge; the other groups stand as run at
+  ac9379ee, and its report says which tree each is of.
