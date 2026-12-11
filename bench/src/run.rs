@@ -309,6 +309,75 @@ impl Passes {
             || (self.threads_held && engines::guarantee(arm) == Some(Guarantee::Memory))
     }
 
+    /// The passes a row of `scale` runs where none are named. The recovery
+    /// workloads are the in-core scales' until a bounded row is taken with
+    /// them on purpose.
+    pub fn of(scale: Scale) -> Passes {
+        if scale == Scale::Ooc {
+            Passes::paired()
+        } else {
+            Passes::all()
+        }
+    }
+
+    /// These passes less the ones `list` names (`bench run --without`): a
+    /// row's own passes with some taken out, which a list of names cannot
+    /// say, since a list turns on what it names and nothing else, the
+    /// threaded mixes for every arm among the names and the row's own
+    /// (`threads_held`) among none. For a pairing whose head names a pass
+    /// its base does not: the head runs its row less that pass, and the
+    /// base its row. A name not among `NAMES` is refused as `parse`
+    /// refuses it, and so is `mixes-threaded`, which no row runs.
+    pub fn without(mut self, list: &str) -> Result<Passes, String> {
+        let named = Passes::parse(list)?;
+        if named.mixes_threaded {
+            return Err(
+                "mixes-threaded is in no row, so there is none to take it out of".to_string(),
+            );
+        }
+        self.load &= !named.load;
+        self.read &= !named.read;
+        self.read_threaded &= !named.read_threaded;
+        self.scan &= !named.scan;
+        self.scan_threaded &= !named.scan_threaded;
+        self.mixes &= !named.mixes;
+        self.scan_mixed &= !named.scan_mixed;
+        self.mixes_scrambled &= !named.mixes_scrambled;
+        self.read_cold &= !named.read_cold;
+        self.lag &= !named.lag;
+        self.recover &= !named.recover;
+        self.beside &= !named.beside;
+        self.multi &= !named.multi;
+        Ok(self)
+    }
+
+    /// The passes that are on, by their names, with the two no list names:
+    /// `threads-held`, a row's threaded mixes for the arms of FASTER's
+    /// guarantee, and `heldout`. What `bench run --print-plan` prints.
+    pub fn on(&self) -> Vec<&'static str> {
+        [
+            (self.load, "load"),
+            (self.read, "read"),
+            (self.read_threaded, "read-threaded"),
+            (self.scan, "scan"),
+            (self.scan_threaded, "scan-threaded"),
+            (self.mixes, "mixes"),
+            (self.scan_mixed, "scan-mixed"),
+            (self.mixes_scrambled, "mixes-scrambled"),
+            (self.read_cold, "read-cold"),
+            (self.lag, "lag"),
+            (self.recover, "recover"),
+            (self.mixes_threaded, "mixes-threaded"),
+            (self.threads_held, "threads-held"),
+            (self.beside, "beside"),
+            (self.multi, "multi"),
+            (self.heldout, "heldout"),
+        ]
+        .into_iter()
+        .filter_map(|(on, name)| on.then_some(name))
+        .collect()
+    }
+
     /// A comma-separated list of `NAMES`; a name not among them is an
     /// error naming it, and an empty list is one too.
     pub fn parse(list: &str) -> Result<Passes, String> {
@@ -478,11 +547,7 @@ impl Plan {
             // The recovery workloads are the in-core scales' until a
             // bounded row is taken with them on purpose: each loads two
             // stores more a rep, and a bounded roster's hours are counted.
-            passes: if scale == Scale::Ooc {
-                Passes::paired()
-            } else {
-                Passes::all()
-            },
+            passes: Passes::of(scale),
             fresh_process: scale == Scale::Ooc,
         }
     }
@@ -10739,6 +10804,35 @@ mod tests {
         );
         assert!(!Passes::all().mixes_threaded && !Passes::paired().mixes_threaded);
         assert!(Passes::parse("mixes-threaded").unwrap().mixes_threaded);
+        // So a list of every name is not the row, and a row less some of
+        // its passes is said by what it leaves out (`without`): the row's
+        // threaded mixes stay the held arms' alone, and nothing it does
+        // not name moves.
+        let less = Passes::all().without("multi,beside").unwrap();
+        assert_eq!(
+            less,
+            Passes {
+                multi: false,
+                beside: false,
+                ..Passes::all()
+            }
+        );
+        assert!(!less.mixes_threaded && less.threads_held);
+        assert!(less.threaded_runs("supdb-heldnoframes") && !less.threaded_runs("supdb"));
+        let on = Passes::all().on();
+        assert_eq!(
+            less.on(),
+            on.iter()
+                .copied()
+                .filter(|p| !["multi", "beside"].contains(p))
+                .collect::<Vec<_>>()
+        );
+        assert!(on.contains(&"threads-held") && !on.contains(&"mixes-threaded"));
+        assert!(Passes::all().without("no-such").is_err());
+        assert!(Passes::all().without("mixes-threaded").is_err());
+        assert!(Passes::all().without("").is_err());
+        assert_eq!(Passes::of(Scale::Ooc), Passes::paired());
+        assert_eq!(Passes::of(Scale::Quick), Passes::all());
         // A row runs them for the arms of FASTER's guarantee alone, a
         // pairing and a list of passes for none unless they are named, and
         // named they run for every arm.

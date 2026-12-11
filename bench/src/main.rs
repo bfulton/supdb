@@ -16,7 +16,8 @@ const USAGE: &str = "\
 usage:
   bench run --scale quick|full [--out DIR] [--arms a,b,...] [--top KEYS] [--bottom KEYS] [--reps N]
             [--keys numbered|ids|long] [--value-size BYTES] [--compress FRACTION]
-            [--fresh-process|--one-process] [--passes a,b,...] [--release] [--print-plan]
+            [--fresh-process|--one-process] [--passes a,b,...|--without a,b,...] [--release]
+            [--print-plan]
   bench run --scale ooc --bound BYTES [--ops-div N] [the options above]
   bench run --resume DIR [--reps N] [--resume-passes]
   bench ab --arms A,B [--size KEYS] [--reps N] [--len ENTRIES] [--pairs TEXT] [--bound BYTES] [--passes a,b,...]
@@ -63,6 +64,8 @@ run    measures every arm over the size ladder and writes runs/<scale>/<utc>-<sh
                whole row; it is then written under <out>/passes/<scale>/, which neither the
                gate nor the figures read. mixes-threaded, the gets and puts from several
                threads at once, is in no row unless named here
+       --without the row's passes less the ones named, for a pairing against a build that does
+               not name them; written under <out>/passes/<scale>/ as a row of some passes is
        --resume DIR  take up the run whose ledger is DIR (<out>/inflight/<utc>-<sha7>, what a run
                that was cut leaves): the same binary, class and bound, the plan the ledger's,
                every whole rep kept and a cut rep taken again whole, its kills kept. --reps may raise the
@@ -983,9 +986,24 @@ fn cmd_run(a: Args) -> i32 {
     // and the figures read `<out>/<scale>/`, and a row there that lacks most
     // of its quantities would stand in both as one of the last ten. It is
     // written under `<out>/passes/<scale>/`, its ledger beside it.
-    let some_passes = a.get("--passes").is_some();
+    let some_passes = a.get("--passes").is_some() || a.get("--without").is_some();
     if let Some(list) = a.get("--passes") {
         match run::Passes::parse(list) {
+            Ok(p) => passes = Some(p),
+            Err(e) => {
+                eprintln!("{e}\n\n{USAGE}");
+                return 2;
+            }
+        }
+    }
+    // The row's passes less some: what a pairing's head runs where its
+    // base does not name them (`Passes::without`).
+    if let Some(list) = a.get("--without") {
+        if a.get("--passes").is_some() || a.has("--release") {
+            eprintln!("--without takes passes out of the row, and goes with neither --passes nor --release\n\n{USAGE}");
+            return 2;
+        }
+        match run::Passes::of(scale).without(list) {
             Ok(p) => passes = Some(p),
             Err(e) => {
                 eprintln!("{e}\n\n{USAGE}");
@@ -1025,6 +1043,15 @@ fn cmd_run(a: Args) -> i32 {
         // each from the records this run writes.
         println!("top {top}");
         println!("floor {floor_bytes}");
+        // The passes the run would take, `threads-held` among them where
+        // the row's threaded mixes are on.
+        println!(
+            "passes {}",
+            passes
+                .unwrap_or_else(|| run::Passes::of(scale))
+                .on()
+                .join(",")
+        );
         return 0;
     }
     let out = PathBuf::from(a.get("--out").unwrap_or("runs"));

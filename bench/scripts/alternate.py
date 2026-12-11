@@ -4,7 +4,8 @@ process at a time. The pairing gate's one implementation
 (`scripts/check.sh pair` and `quick`, through `bench/scripts/pair-gate.sh`).
 
     alternate.py run BASE_BIN HEAD_BIN OUT [--first base|head]
-                     [--rounds N] [--plan FILE] [--set VAR=VALUE ...] -- ab|run ARGS...
+                     [--rounds N] [--plan FILE] [--set VAR=VALUE ...]
+                     [--head-args "ARGS"] -- ab|run ARGS...
     alternate.py read [--removed FILE] [--itself] OUT1 OUT2 [...]
     alternate.py widths OUT1 OUT2 [...]
     alternate.py rows base|head OUTDIR OUT1 [...]
@@ -26,6 +27,9 @@ one before it left to writeback is not in its commits. Every SUPDB_
 variable and glibc's two tunables are scrubbed from both processes'
 environments, as `pair.sh` scrubs them, and each --set is given to both, so
 an option the suite reads from the environment is the same in both arms.
+--head-args are arguments the head's processes take after ARGS and the
+base's do not, for what a base cannot be asked (`bench run --without`, the
+row less the passes the base does not name); the sitting records them.
 Its exit is 0 when every round ran, 2 when a process failed.
 
 `read` reads sittings, at least two, with the order flipped between them.
@@ -400,7 +404,8 @@ def recorded(out):
         "plan": plan,
         "order": order,
         "digests": (lines.get("base_sha256"), lines.get("head_sha256")),
-        "key": (lines.get("base_sha256"), lines.get("head_sha256"), lines.get("set"), lines.get("process"), lines.get("plan")),
+        "key": (lines.get("base_sha256"), lines.get("head_sha256"), lines.get("set"), lines.get("process"), lines.get("plan"),
+                lines.get("head_args")),
     }
 
 
@@ -507,7 +512,7 @@ def sitting(out):
     return st.ratios, st.first
 
 
-def run(base, head, out, first, rounds, sets, process, plan=None, arms=None):
+def run(base, head, out, first, rounds, sets, process, plan=None, arms=None, head_args=()):
     os.makedirs(out, exist_ok=True)
     env = {k: v for k, v in os.environ.items() if not k.startswith("SUPDB_") and k not in ("GLIBC_TUNABLES", "MALLOC_ARENA_MAX")}
     for s in sets:
@@ -533,6 +538,8 @@ def run(base, head, out, first, rounds, sets, process, plan=None, arms=None):
     }
     if plan is not None:
         record["plan"] = " ".join(f"{a}:{z}" for a, z in sorted(plan))
+    if head_args:
+        record["head_args"] = " ".join(head_args)
     if arms:
         # The order the plan gives its arms, which a run takes them in:
         # what `read` needs to say which arm's pass a phase came after.
@@ -544,7 +551,8 @@ def run(base, head, out, first, rounds, sets, process, plan=None, arms=None):
         before = recorded(out)["key"]
     except Refused:
         before = None
-    now = (record["base_sha256"], record["head_sha256"], record["set"], record["process"], record.get("plan"))
+    now = (record["base_sha256"], record["head_sha256"], record["set"], record["process"], record.get("plan"),
+           record.get("head_args"))
     if before != now:
         stale = [f for f in os.listdir(out) if re.match(r"^\d+-(base|head)\.", f)]
         if stale:
@@ -563,7 +571,7 @@ def run(base, head, out, first, rounds, sets, process, plan=None, arms=None):
                     continue
             except Refused:
                 pass
-            cmd = [binary, kind] + args
+            cmd = [binary, kind] + args + (list(head_args) if name == "head" else [])
             if kind == "run":
                 shutil.rmtree(stem + ".row", ignore_errors=True)
                 if os.path.exists(stem + ".ok"):
@@ -1323,6 +1331,21 @@ def self_test():
     out = tempfile.mkdtemp()
     assert quiet(run, stub, stub, out, "base", 1, [], ["ab"]) == 0
     assert f"head_sha256 {digest(stub)}" in open(os.path.join(out, "sitting.txt")).read()
+    # Arguments for the head alone reach the head and not the base, and
+    # are on the sitting's record.
+    argv_stub = os.path.join(work, "argv.sh")
+    open(argv_stub, "w").write(open(stub).read().replace(
+        'v=$(cat', 'echo "$*" >> "$0.argv"\nv=$(cat').replace('"$0.$STUB_WHO"', '"${0%argv.sh}stub.sh.$STUB_WHO"'))
+    os.chmod(argv_stub, 0o755)
+    argv_head = os.path.join(work, "argvhead.sh")
+    open(argv_head, "w").write(open(argv_stub).read().replace("${0%argv.sh}", "${0%argvhead.sh}") + "# the head\n")
+    os.chmod(argv_head, 0o755)
+    with_args = tempfile.mkdtemp()
+    assert quiet(entry, ["alternate.py", "run", argv_stub, argv_head, with_args, "--rounds", "1",
+                         "--head-args", "--without multi,beside", "--", "ab", "--size", "10000"]) == 0
+    assert open(argv_stub + ".argv").read() == "ab --size 10000\n", open(argv_stub + ".argv").read()
+    assert open(argv_head + ".argv").read() == "ab --size 10000 --without multi,beside\n"
+    assert "\nhead_args --without multi,beside\n" in open(os.path.join(with_args, "sitting.txt")).read()
     # ... and the order its plan gives the arms, as the file has them.
     pf = os.path.join(work, "plan.txt")
     open(pf, "w").write("supdb-z 10\nlmdb 10\nsupdb-z 30\nsupdb-a 10\n")
@@ -1523,7 +1546,8 @@ def main(argv):
                 pairs = [(a, int(z)) for a, z in (l.split() for l in f if l.strip())]
             plan = set(pairs)
             order = list(dict.fromkeys(a for a, _ in pairs))
-        return run(base, headbin, out, first, int(opt("--rounds", "12")), sets, process, plan, order)
+        return run(base, headbin, out, first, int(opt("--rounds", "12")), sets, process, plan, order,
+                   opt("--head-args", "").split())
     print(__doc__, file=sys.stderr)
     return EXIT_ERROR
 

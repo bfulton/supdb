@@ -148,37 +148,41 @@ passes_of() {
     | sed -n 's/^no pass named .*; the passes are \([a-z0-9,-]*\)$/\1/p'
 }
 
-# shared_passes HEAD BASE: `--passes LIST` for a sitting's runs, the
-# passes both builds name, in the head's order; nothing where the two
-# name the same. A pass one build alone runs has no cell to pair, and it
-# changes what stands before the phases both run: the head's `multi`, a
-# store loaded and removed straight before `recover`, read as the
-# recovery's loss in a base that had none. The passes left out go to
-# OUT/left-out.txt, `PASS BUILD` a line, for the read to name.
-shared_passes() {
-  sp_h=$(passes_of "$1") sp_b=$(passes_of "$2")
-  if [ -z "$sp_h" ] || [ -z "$sp_b" ]; then
-    echo "quick-gate: a build does not say which passes it runs (head: '$sp_h', base: '$sp_b')" >&2
+# left_out HEAD BASE: `--without LIST` for the head's processes of a
+# sitting, the passes the head names and the base does not; nothing where
+# the base names every pass of the head's. The base runs its row as it
+# always has and the head its row less those passes (`bench run
+# --without`): never a list of names, which is not the row, since a list
+# turns the threaded mixes on for every arm and the row's own off. A pass
+# one build alone runs has no cell to pair, and it changes what stands
+# before the phases both run: the head's `multi`, a store loaded and
+# removed straight before `recover`, read as the recovery's loss against
+# a base that had none. A pass the base alone names cannot be taken out
+# of a base that has no such flag, and is refused. The passes left out go
+# to OUT/left-out.txt, one a line, for the read to name.
+left_out() {
+  lo_h=$(passes_of "$1") lo_b=$(passes_of "$2")
+  if [ -z "$lo_h" ] || [ -z "$lo_b" ]; then
+    echo "quick-gate: a build does not say which passes it runs (head: '$lo_h', base: '$lo_b')" >&2
+    return 2
+  fi
+  lo_gone=""
+  for lo_p in $(echo "$lo_b" | tr ',' ' '); do
+    echo ",$lo_h," | grep -q ",$lo_p," || lo_gone="$lo_gone $lo_p"
+  done
+  if [ -n "$lo_gone" ]; then
+    echo "quick-gate: the base names passes the head does not ($lo_gone): a base cannot be told to leave a pass out, and a pairing with it in the base's rounds alone would judge the phases after it" >&2
     return 2
   fi
   : > "$out/left-out.txt"
-  sp_keep=""
-  for sp_p in $(echo "$sp_h" | tr ',' ' '); do
-    if echo ",$sp_b," | grep -q ",$sp_p,"; then
-      sp_keep="$sp_keep,$sp_p"
-    else
-      echo "$sp_p head" >> "$out/left-out.txt"
+  lo_list=""
+  for lo_p in $(echo "$lo_h" | tr ',' ' '); do
+    if ! echo ",$lo_b," | grep -q ",$lo_p,"; then
+      lo_list="$lo_list,$lo_p"
+      echo "$lo_p" >> "$out/left-out.txt"
     fi
   done
-  for sp_p in $(echo "$sp_b" | tr ',' ' '); do
-    echo ",$sp_h," | grep -q ",$sp_p," || echo "$sp_p base" >> "$out/left-out.txt"
-  done
-  sp_keep=${sp_keep#,}
-  if [ -z "$sp_keep" ]; then
-    echo "quick-gate: the two builds name no pass in common" >&2
-    return 2
-  fi
-  [ -s "$out/left-out.txt" ] && echo "--passes $sp_keep"
+  [ -n "$lo_list" ] && echo "--without ${lo_list#,}"
   return 0
 }
 
@@ -199,7 +203,7 @@ cmd=$1
 shift
 case $cmd in
   run)
-    arms=$(cat "$0.roster" 2>/dev/null || echo supdb-a,supdb-b,lmdb-c) top=300000 bottom=0 out="" plan=0 passes=""
+    arms=$(cat "$0.roster" 2>/dev/null || echo supdb-a,supdb-b,lmdb-c) top=300000 bottom=0 out="" plan=0 passes="" without=""
     while [ $# -gt 0 ]; do
       case $1 in
         --arms) arms=$2; shift ;;
@@ -208,18 +212,25 @@ case $cmd in
         --out) out=$2; shift ;;
         --print-plan) plan=1 ;;
         --passes) passes=$2; shift ;;
+        --without) without=$2; shift ;;
       esac
       shift
     done
     # As `bench run` does: a pass it does not name is refused with the
     # ones it does, and a row of some passes goes under passes/.
     mine=$(cat "$0.passes" 2>/dev/null || echo load,read)
-    for p in $(echo "${passes:-}" | tr ',' ' '); do
+    for p in $(echo "$passes,$without" | tr ',' ' '); do
       echo ",$mine," | grep -q ",$p," || { echo "no pass named \"$p\"; the passes are $mine" >&2; exit 2; }
     done
     under=""
-    [ -n "${passes:-}" ] && under=/passes
-    ran=${passes:-$mine}
+    [ -n "$passes$without" ] && under=/passes
+    # A list of names is not the row: it turns the threaded mixes on for
+    # every arm, a cell of their own here. The row less some is the row's.
+    ran=$mine
+    [ -n "$passes" ] && ran="$passes,threads-all"
+    for p in $(echo "$without" | tr ',' ' '); do
+      ran=$(echo ",$ran," | sed "s/,$p,/,/" | sed 's/^,//; s/,$//')
+    done
     # As `bench run` does: an arm's name has no space in it.
     case "$arms" in *" "*) echo "no arm named $arms" >&2; exit 2 ;; esac
     rungs=""
@@ -274,6 +285,9 @@ case $cmd in
       [ -e "$0.extra" ] && [ "$arms" != supdb ] && printf ', {"workload": "read", "arm": "supdb-a", "size": 1000000, "quantity": "reads_per_s", "samples": [5.0]}'
       # A pass of its own, where the run takes it: a cell no build
       # without the pass has, and a slower read after it.
+      case ",$ran," in *,threads-all,*)
+        printf ', {"workload": "threads-A", "arm": "%s", "size": %s, "quantity": "ops_per_s", "samples": [%s]}' "${arms%%,*}" "${rungs%%,*}" "$rate" ;;
+      esac
       case ",$ran," in *,multi,*)
         printf ', {"workload": "multi", "arm": "%s", "size": %s, "quantity": "reads_per_s", "samples": [%s]}' "${arms%%,*}" "${rungs%%,*}" "$rate"
         rate=$((rate * 8 / 10)) ;;
@@ -335,35 +349,42 @@ STUB
   [ "$n" = "[20, 60]" ] || { echo "quick-gate self-test: the drift's row holds $n samples a cell" >&2; fails=1; }
   check slower 850 "$t/slices" 1
   # A pass the head alone names, which slows the read after it: the
-  # sittings leave it out, the read says so, and the read after it is
-  # paired like for like. Where the base names it too, both run it.
+  # head's rounds run its row less that pass, the base's its row, the
+  # read says so, and the read after it is paired like for like. No
+  # sitting names its passes, which would not be the row: no arm gets a
+  # threaded mix the row does not give it. Where the base names the pass
+  # too, both run it.
   # (The red input's liar is the head's source, and names what it names.)
   echo load,read,multi > "$t/bin/head.passes"
   echo load,read,multi > "$t/bin/liar.passes"
   check headpass 1000 "$t/slices" 0
   grep -q "^quick-gate: the pass multi is the head's alone: left out of the pairing" "$t/out-headpass/read.txt" \
-    && grep -q "^process run .* --passes load,read " "$t/out-headpass/slices/s1-base-first/sitting.txt" \
+    && grep -q "^head_args --without multi$" "$t/out-headpass/slices/s1-base-first/sitting.txt" \
+    && ! grep -q -e "--passes" -e "--without" -e "mixes-threaded" "$t/out-headpass/slices/s1-base-first/1-base.out" "$t/out-headpass/slices/s1-base-first/1-base.err" \
+    && ! grep -q "^process .*--passes" "$t"/out-headpass/slices/*/sitting.txt \
     && ! grep -q '"multi"' "$t"/out-headpass/slices/s1-base-first/1-head.row/passes/quick/*.json \
+    && ! grep -q '"threads-A"' "$t"/out-headpass/slices/*/1-head.row/passes/quick/*.json "$t"/out-headpass/slices/*/1-base.row/quick/*.json \
     || { echo "quick-gate self-test: a pass the head alone names was not left out and said" >&2; sed 's/^/  /' "$t/out-headpass/read.txt" >&2; fails=1; }
   echo load,read,multi > "$t/bin/base.passes"
   check bothpass 1000 "$t/slices" 0
   ! grep -q "left out of the pairing" "$t/out-bothpass/read.txt" \
-    && ! grep -q -e "--passes" "$t/out-bothpass/slices/s1-base-first/sitting.txt" \
+    && ! grep -q -e "--passes" -e "head_args" "$t/out-bothpass/slices/s1-base-first/sitting.txt" \
     && grep -q '"multi"' "$t"/out-bothpass/slices/s1-base-first/1-head.row/quick/*.json \
     || { echo "quick-gate self-test: a pass both builds name was not run" >&2; sed 's/^/  /' "$t/out-bothpass/read.txt" >&2; fails=1; }
-  # Sittings that ran other passes than the read's two builds share are
-  # no verdict: here the base has lost the pass since they ran.
+  # Sittings whose head ran other passes than this read's builds call for
+  # are no verdict: here the base has lost the pass since they ran.
   rm "$t/out-bothpass/bin/base.passes"
   QUICK_SLICES="$t/slices" QUICK_OUT="$t/out-bothpass" QUICK_ROUNDS=10 sh "$self" read > "$t/out-bothpass/read2.txt" 2>&1
-  [ $? -eq 2 ] && grep -q "ran 'every pass', where the two builds share '--passes load,read'" "$t/out-bothpass/read2.txt" \
+  [ $? -eq 2 ] && grep -q "ran its head with 'the whole row', where this read's builds want '--without multi'" "$t/out-bothpass/read2.txt" \
     || { echo "quick-gate self-test: sittings of other passes were read" >&2; sed 's/^/  /' "$t/out-bothpass/read2.txt" >&2; fails=1; }
-  # A pass the base alone names is left out the same way, and said.
+  # A pass the base alone names cannot be taken out of it: no sitting.
   rm "$t/bin/head.passes" "$t/bin/liar.passes"
   echo load,read,multi > "$t/bin/base.passes"
-  check basepass 1000 "$t/slices" 0
-  grep -q "^quick-gate: the pass multi is the base's alone: left out of the pairing" "$t/out-basepass/read.txt" \
-    && ! grep -q '"multi"' "$t"/out-basepass/slices/s1-base-first/1-base.row/passes/quick/*.json \
-    || { echo "quick-gate self-test: a pass the base alone names was not left out and said" >&2; sed 's/^/  /' "$t/out-basepass/read.txt" >&2; fails=1; }
+  o="$t/out-basepass"
+  mkdir -p "$o" && cp -r "$t/bin" "$o/bin" && echo 1000 > "$o/bin/head.rate" || exit 2
+  QUICK_SLICES="$t/slices" QUICK_OUT="$o" QUICK_ROUNDS=2 QUICK_SLICE=s2 sh "$self" slice > "$o/slice.txt" 2>&1
+  [ $? -eq 2 ] && grep -q "the base names passes the head does not ( multi)" "$o/slice.txt" \
+    || { echo "quick-gate self-test: a pass the base alone names ran" >&2; sed 's/^/  /' "$o/slice.txt" >&2; fails=1; }
   rm "$t/bin/base.passes"
   # A build that does not say its passes is no sitting.
   o="$t/out-mute"
@@ -598,15 +619,16 @@ case "${1:-}" in
     # The pairs every round's rows are held to: the slice's plan.
     mkdir -p "$out/plans" || exit 2
     plan "$out/bin/head" --top "$top" --bottom "$bottom" --arms "$arms" > "$out/plans/$name.txt" || exit 2
-    # Both builds run the passes both name (`shared_passes`).
-    both=$(shared_passes "$out/bin/head" "$out/bin/base") || exit 2
-    [ -n "$both" ] && echo "quick-gate: $name runs $both: left out, $(paste -sd, "$out/left-out.txt")" >&2
+    # The head runs its row less the passes the base does not name
+    # (`left_out`); the base runs its row.
+    less=$(left_out "$out/bin/head" "$out/bin/base") || exit 2
+    [ -n "$less" ] && echo "quick-gate: $name: the head runs $less, which the base does not name" >&2
     for first in base head; do
       echo "quick-gate: $name, $first first, $(date -u +%T)" >&2
       # shellcheck disable=SC2086
       python3 scripts/alternate.py run "$out/bin/base" "$out/bin/head" "$out/slices/$name-$first-first" \
-        --first "$first" --rounds "$rounds" --plan "$out/plans/$name.txt" \
-        -- run $common $both --top "$top" --bottom "$bottom" --arms "$arms" \
+        --first "$first" --rounds "$rounds" --plan "$out/plans/$name.txt" --head-args "$less" \
+        -- run $common --top "$top" --bottom "$bottom" --arms "$arms" \
         || { echo "quick-gate: the sitting $name, $first first, did not run" >&2; exit 2; }
     done
     ;;
@@ -734,9 +756,9 @@ print(sum(1 for x in row["measurements"] if A.engine(x["arm"]) and A.higher_is_b
     [ -n "$all" ] || { echo "quick-gate: no arm of the row is in both builds" >&2; exit 2; }
     # The passes one build alone names: left out of every sitting, and
     # said here, since the pairing judges nothing of them.
-    both=$(shared_passes "$head" "$out/bin/base") || exit 2
-    while read -r p b; do
-      [ -n "$p" ] && echo "quick-gate: the pass $p is the $b's alone: left out of the pairing, which runs what both builds run, and judged by nothing"
+    less=$(left_out "$head" "$out/bin/base") || exit 2
+    while read -r p; do
+      [ -n "$p" ] && echo "quick-gate: the pass $p is the head's alone: left out of the pairing, which runs what both builds run, and judged by nothing"
     done < "$out/left-out.txt"
     plan "$head" --arms "$all" > "$out/want-plan.txt" || exit 2
     sort "$out/want-plan.txt" > "$out/want.txt" || exit 2
@@ -751,9 +773,9 @@ print(sum(1 for x in row["measurements"] if A.engine(x["arm"]) and A.higher_is_b
         d="$out/slices/$name-$first-first"
         [ -d "$d" ] || { echo "quick-gate: the slice $name has no sitting $first first ($d)" >&2; exit 2; }
         # The sitting ran the passes this read names, by its own record.
-        ran=$(sed -n 's/^process .*--passes \([a-z0-9,-]*\).*/--passes \1/p' "$d/sitting.txt" 2>/dev/null)
-        if [ "$ran" != "$both" ]; then
-          echo "quick-gate: the sitting $d ran '${ran:-every pass}', where the two builds share '${both:-every pass}'" >&2
+        ran=$(sed -n 's/^head_args //p' "$d/sitting.txt" 2>/dev/null)
+        if [ "$ran" != "$less" ] || grep -q '^process .*--passes' "$d/sitting.txt"; then
+          echo "quick-gate: the sitting $d ran its head with '${ran:-the whole row}', where this read's builds want '${less:-the whole row}', or named its passes" >&2
           exit 2
         fi
         dirs="$dirs $d"
