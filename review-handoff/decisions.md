@@ -3188,3 +3188,25 @@ Cipher memory file left after Db::crash: if the published state holds it, retire
 - Ruled: tenx merges fde44453 (bench's final head, what the base becomes by
   fast-forward) now, reads it by mechanism and starts its round, instead of
   waiting on the hosted `quick`. If bench's head moves I say what moved.
+
+### 5:25 AM ET, Dec 11: bench's hosted run on fde44453 runs the wrong passes; my miss too
+
+- Read off the slice log (job 149795265952): the sitting ran `--passes
+  load,...,recover,mixes-threaded`, left out `beside head, multi head`.
+  `shared_passes` (e15b6a3e) keeps every name both builds list, and
+  `Passes::NAMES` is not the row: the row has `mixes_threaded: false,
+  threads_held: true`, and an explicit list turns the threaded mixes on for
+  every arm. I read e15b6a3e and accepted it without checking the list
+  against `Passes::all()`.
+- Price: low-buffered 150 min against 78 on 26ffb003, low-rocksdb 206
+  against 115, low-lmdb past 228 against 76. The limit is 250 minutes from
+  06:35:54Z, so the top slices are cut and `quick` refuses.
+- Ruled to bench: fix it in the piece (the row's passes less what one build
+  alone names, with a self-test that fails on today's script). Meanwhile,
+  on its machine, the recover reading gets its count: 7e84bb15 against the
+  head on ordered `recover` alone, twice, and the head with and without
+  `multi`/`beside` ahead, twice. Level and shown: I merge #89 on that
+  reading, the hosted run on the fixed head read after as confirmation. Not
+  level: the engine's, C.
+- Only a request whose builds differ in the names takes this path: #89 and
+  the final one into main.
