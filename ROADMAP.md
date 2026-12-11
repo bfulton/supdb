@@ -22,6 +22,37 @@ a tenth behind its comparator or behind a shape the engine already reaches.
   promotes nothing; one merge is in flight at 358 of the 387 plans where
   two or three may run. Done when the same run's burst is within twice
   the writer's CPU, with the pieces standing held as they are.
+- [ ] **The bounded rewrite's pace has two shapes, and one large copy
+  chooses the slow one.** At thirty million keys under 332 MiB
+  (`SUPDB_MERGE_TRACE=1 SUPDB_LAG_MARK=1 SUPDB_LAG_COUNTERS=1 sh bench/scripts/ooc.sh 348127232 --arms supdb --top 30000000 --bottom 30000000 --reps 1 --ops-div 100 --passes load,lag`)
+  the full rewrite's burst, between `lagmark supdb 10 end` and
+  `lagmark supdb 100 start`, is 198 and 238 s with 276 and 353 merges in
+  two runs at `72f68429`, and 553 s with 1,270 merges, each of the same
+  size, in one at `26ebc709`. The count that tells them apart is the
+  census's `room_copies_peak` at the pass's end: 44.6 and 43.2 MB in the
+  first shape, 88.9 in the second, where the pieces' allowance
+  (`room_piece_allow_n`) ends at 2,142 against 4,474 and 3,727, the
+  writer waits on the merges 411 times for 389 s against 4 and 49 times
+  for 5 and 39 s, and a range is merged at 45 to 50 pieces where the
+  first shape merges it at 77. Two mechanisms make it. The last reading
+  of the load is made during its flush, before the settle's merges have
+  grown the heap, and nothing replaces it across the settle: in the slow
+  run the table the lag passes then write into carried a top of 76.8 MB,
+  read with 68.4 MB held by the others, into a store whose others held
+  thirty more, and was copied at 88.9 MB. And the copy the next seal
+  will make is taken out of every reading as the largest any seal has
+  made (`Room::copy_most`, kept by a maximum), so one large copy holds
+  the tops down for the rest of the store's life. Two ways. The last
+  copy made in place of the largest ever: after a large copy the next
+  tables' tops are small, their copies small, and the figure comes back
+  down; what it gives up is the guard the largest-ever is, against a
+  top given with one copy standing just before a larger one is made,
+  which is a kill and not a pace, so it is held to the run several times
+  over and the copies' test fed both ways. Or a reading where the settle
+  ends, so that a table kept across it is not left with the flush's
+  top, which closes the way the large copy came in and leaves the
+  maximum as it is. Done when the run's burst reads the first shape's
+  merges in ten runs of ten, the store finishing in each.
 - [ ] **A plan's look for ranges to promote reads every due range's
   pieces.** `Maint::promote_ranges` is asked of every due range at every
   plan, and with every range due it sorts the pieces of each by keys
@@ -1075,6 +1106,18 @@ a tenth behind its comparator or behind a shape the engine already reaches.
   bisect by hunk of the branch's diff against 283d193e, hand-built since
   its halves do not compile apart, names the hunk, before the final count
   against main is read.
+- [ ] **The ordered index's finish reads two instructions a key more
+  since a piece's buffer carries its pool.** In `merge`,
+  `ordindex::Builder::finish_source` reads 15,601,240 over the probe's
+  run where it read 15,001,128 (`sh scripts/cost.sh 80ca119 merge`, at
+  `a6cb570b` and at `378814cf`), over the probe's 300,000 keys. Read in
+  the two binaries, it is the same loop with one register fewer in hand:
+  zero made again each turn for the select that keeps `uniform`, and an
+  address computed that the loop does not use. Cleared, each by a count:
+  the composer made at one site in place of two, and the buffer's two
+  small fields packed into one so that it is five values again. Held to
+  a bound in `scripts/cost-hot.txt`. Done when the value that takes the
+  register is named and the loop reads the base's count.
 - [ ] **Main's #30 to #33 held under a cipher.** Handles that write a shared
   live table (`Options::shared_writers`), drains answered at the seal's
   readable landing (`drain_answers_readable`), copies claimed by key
