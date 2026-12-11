@@ -3461,3 +3461,13 @@ Cipher memory file left after Db::crash: if the published state holds it, retire
 - Mine: `SUPDB_PR_BASE=54013813 sh scripts/check.sh` whole on tenx's
   3164b391, started at 10:03, ahead of its request (only a document
   re-cite is expected after its 30M run).
+
+### 10:35 AM ET, Dec 11: tenx's fuzz red is the kept-slot shape
+
+- tenx at 3164b391: cipher, cipher-vary, onefile 5/5 each; onefile-vary
+  red only by seed 30, step 538, "z, after a failed manifest slot's
+  fdatasync": the kept slot piece's shape (my 8:54 message to it). tenx
+  had started a bisect; stopped by me, the verdict to be reported as the
+  kept-slot shape. On to its 30M run.
+- kept slot's d449ae7f: `Db::next_seq` declared in
+  tests/data/cost-entries.txt and scripts/raises.txt.
