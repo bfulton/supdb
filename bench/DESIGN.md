@@ -2088,6 +2088,21 @@ its interval (`alternate.py run BASE HEAD OUT --first base|head --rounds 20
 -- run --scale quick --reps 1 --top 300000 --bottom 300000 --arms
 supdb-settle`, both orders, at `6f5c131b` against `283d193e`).
 
+A sitting of the quick gate runs the passes both builds name. Each build
+says its passes in its refusal of one nobody has, and where the two lists
+differ every round of both builds runs their intersection (`bench run
+--passes`), the read names each pass left out and whose it is, and a
+sitting that ran other passes than the two builds share is no verdict. A
+pass one build alone runs has no cell to pair, and it changes what stands
+before the phases both run: the head's `multi`, a store loaded, dropped and
+removed straight before the ordered `recover`, where the base went there
+from the threaded mixes. With it in the head's rounds alone the ordered
+recovery's cold opens read worse in four cells of one hosted run and one of
+the run before, never the same cell twice, one of an arm's three cold
+opens of one store at a time, and no cell of `recover-shuffled`, the same
+code after the same pass in both builds (the `quick` jobs of `ci` runs
+48640187922 at `8684b536` and 48696080353 at `26ffb003`).
+
 A cell's half-width says what judges it. A loss wider than the half-width
 reads worse here. What is narrower than it is held by the cost gate's
 count of what a store in the clear pays an operation, by function

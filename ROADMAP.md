@@ -545,6 +545,18 @@ a tenth behind its comparator or behind a shape the engine already reaches.
   arms in orders that give each arm every predecessor (a rep offset a
   round handed to `rep_order`), priced as a definition step for every
   pairing after it.
+- [ ] **A resolved loss of half a percent fails a request.** The pairing
+  calls a cell worse where its interval lies wholly below one, with no
+  floor: the tenth is the bar for "within" alone. `supdb-nocache`'s scans
+  on two threads at three hundred thousand keys read 0.995x [0.985,
+  0.999] and failed the `quick` job of `ci` run 48696080353 (at
+  `26ffb003`), where all five engine arms of its slice read that cell
+  0.993-1.000x in that run and the one before, each with a half-width near
+  one percent: a difference of the size a rebuild's layout makes
+  (`bench/CLAUDE.md`, one profile, two builds). Done when the rule says
+  what a resolved loss under the size identical code reads at is, from a
+  count of what two builds of one source read, and not from a typed
+  floor.
 - [ ] **Four places the pairing's checks stop short.** An `ab` table's
   column is a median over its reps, so above `--reps 1` a phase that did
   no operation in a minority of reps is not seen by the pairing's refusal

@@ -205,7 +205,11 @@ def nothing_measured(quantity, samples):
 def row_of(stem):
     """The one row of a `run` process under STEM.row, read whole, or a
     refusal that says what is wrong with it."""
-    found = glob.glob(os.path.join(stem + ".row", "*", "*.json"))
+    # A run of some passes files its row under passes/ (`bench run
+    # --passes`), as a pairing of two builds that do not name the same
+    # passes is run.
+    found = glob.glob(os.path.join(stem + ".row", "*", "*.json")) + glob.glob(
+        os.path.join(stem + ".row", "passes", "*", "*.json"))
     if len(found) != 1:
         raise Refused(f"{stem}.row holds {len(found)} rows, not one")
     try:

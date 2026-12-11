@@ -1267,6 +1267,20 @@ second thing under test, and a table that prints it as a control has to
 have checked; and "a predecessor every rep" holds of a pairing's rounds as
 of a row's reps.
 
+**A pass one build alone runs stands before the phases both run.** The
+same request added the `multi` pass, a store of its own loaded, dropped
+and removed, and placed it before `recover`. Its cells were printed as
+new and judged by nothing, which was right, and the ordered recovery's
+cold opens straight after it were judged against a base that came to
+them from the threaded mixes: four red cells in one hosted run and one
+in the run before, no cell twice, with `recover-shuffled`, the same code
+one phase on, level in all 316 of its cells both times. A sitting runs
+the passes both builds name now (`quick-gate.sh`, `shared_passes`) and
+says which it left out. The rule: what a pairing runs is what both sides
+can run, since a phase only one side has is a difference before every
+phase after it; and a red family is read against the same code one phase
+later before it is read as the engine's.
+
 ## One repository
 
 The suite was a separate repository carrying the engine as a submodule for
