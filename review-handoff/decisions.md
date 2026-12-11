@@ -3283,3 +3283,15 @@ Cipher memory file left after Db::crash: if the published state holds it, retire
   `Composer::fill`, 38cbbce1), fixed at d2ee7cf9. Ruled: cost alone at
   d2ee7cf9 finishes, then 54013813 is merged before the whole gate starts,
   so the round is one run of the tree that goes in.
+
+### 6:51 AM ET, Dec 11: bench's second (a) resolves at 30000
+
+- By its report, same command as the first with `--rounds 40 --reps 10`
+  at 30000: 30 engine cells, none worse, 29 held within a tenth; `recover
+  first_read_us` supdb-ingest 1.031x [0.988, 1.076] where the hosted run
+  read 0.916. At 300000 (`--rounds 8 --reps 5`) again none worse; the two
+  large hosted reds 1.025x and 0.998x. So the head's recovery, cold open
+  and first read are level with 7e84bb15's on this device in two sittings.
+  The mechanism (the passes ahead) is still not shown: the hosted run on
+  54013813 (48768649630, slices from 11:21Z) is the reading, and #89 waits
+  on it. Nothing downstream waits on #89: tenx and threads hold 54013813.
