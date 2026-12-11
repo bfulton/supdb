@@ -2835,3 +2835,28 @@ Cipher memory file left after Db::crash: if the published state holds it, retire
   and `land_bounds_left` reading 1; first bad 04d7c0b1, the branch's own from before; the test left the
   count out. RULED 7:32: the count is held to what the off store must read instead of left out, with its
   next commit, not a restart of the running gate.
+
+## 8:42 PM ET Dec 10 — KEPT 7e84bb15: cost GREEN, the arm 96 of 96; the fuzz running. BENCH: the 0.62 not the engine's, (i) pushed
+- Mine on 7e84bb15: `COST_BASE=80ca119 sh scripts/check.sh cost` alone: "cost: green", "all checks passed:
+  cost", exit 0 (/home/user/logs/cost-kept-7e84.log). The `finish-one` arm eight at once, twelve rounds, a red
+  run's directory kept (/home/user/tmp-rep/es3.sh, logs in /home/user/tmp-rep/es7e): 96 green of 96, no
+  assertion, no "missing" (2 red of 48 and 1 of 160 on 22277754). The fuzz 24..224 four ways started 8:41,
+  two at a time (/home/user/logs/fuzz-kept-7e84-*.log).
+- Bench 8:01, sitting (1), settle alone, 283d193e against 6f5c131b, 20 rounds an order both orders:
+  `load ops_per_s 300000 1.020x [0.893, 1.213]`, 0.62 far outside: the cell alone is not the engine's.
+  Command at 6f5c131b: `python3 bench/scripts/alternate.py run BASE HEAD OUT --first base|head --rounds 20
+  -- run --scale quick --reps 1 --top 300000 --bottom 300000 --arms supdb-settle`, then `alternate.py read`.
+- RULED 8:11: the other sittings cut from 20 rounds an order to 6 (five hours for a result this device may
+  not show); (3) only if (2) shows it; (i) written meanwhile in a worktree of its own.
+- Bench 8:32: sitting (2) at 6 rounds an order, the count fixed first: settle 1.075x [0.491, 1.451], nosnap
+  1.105x [0.577, 1.624], rocksdb-tuned's own load 0.912x [0.667, 1.258]: the prediction did NOT come true
+  here; the predecessor's effect not reproduced on this device (a sync answers in next to nothing). The
+  evidence is (1) and the hosted cell with its four sibling arms within. (3) not run.
+- Bench 8:36 (64471d28, pushed at once under the owner's rule, which cancelled hosted 48678043529): (i):
+  the sitting records the plan's order; where a comparator has a cell worse at a rung, the read says a
+  comparator that moved is no control of the pairing, and withholds the ordered load of the engine arm after
+  it at that rung, named and counted, the exit the judged cells'. Nine red inputs; mutants W1-W8, W10
+  killed, W9's clause gone as unreachable. DESIGN.md, bench/CLAUDE.md; (ii) in ROADMAP.md. `check.sh bench`
+  and `lists` passed. The run on 64471d28 is the second sitting. Accepted 8:41; read at the merge.
+- Tenx 8:18 (0870cfdf): every default group has passed, six at 3f7be830 and `bench lists` at 0870cfdf (a
+  third red, the suite's blockwatch test counting the line's parts, its own, fixed); its fuzz running.
