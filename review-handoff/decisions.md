@@ -3295,3 +3295,23 @@ Cipher memory file left after Db::crash: if the published state holds it, retire
   The mechanism (the passes ahead) is still not shown: the hosted run on
   54013813 (48768649630, slices from 11:21Z) is the reading, and #89 waits
   on it. Nothing downstream waits on #89: tenx and threads hold 54013813.
+
+### 7:01 AM ET, Dec 11: threads' gate red on its merge; the stopped store sleeps (A)
+
+- threads' first gate at 5317eeb8: tests/db.rs 316 passed, 18 failed.
+  Seventeen open a directory they just made, which the base's `Db::open`
+  now refuses ("no store at DIR"): `Db::create` at eight sites. One,
+  `a_failed_landing_leaves_nothing_owed`, waits for the segment work to
+  sleep after a failed landing: with #95 the failure is kept
+  (`seal_wedged`) and `Maint::idle_now` answers false under it, so the
+  loop polls for the store's life.
+- Ruled (A), replacing 6:42's ROADMAP ruling, since it is now the piece's
+  own red: take `seal_wedged` out of `idle_now`. Read at 5317eeb8
+  (src/db.rs:67321): the function's own comment says each word it reads
+  wakes the thread on change or is the loop's own, and `wedge` never wakes
+  the segment work. Held to: the test green as written and red with the
+  term; a test of the stop raised by the writer with a pin standing; a
+  grep for anything that relied on the poll; one ROADMAP line for a
+  stopped store with a seal queued (polls at 10 ms until the close).
+- My brief's "push the merge once" corrected: push after every commit, the
+  owner's rule. My wording, the same slip as with bench.
