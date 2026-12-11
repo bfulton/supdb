@@ -3694,3 +3694,21 @@ Cipher memory file left after Db::crash: if the published state holds it, retire
   replacements.
 - Kept slot is on the same model and idle, review-ready: if it cannot
   clean up after #97's merge, I archive it.
+
+### 6:31 PM ET, Dec 11: a sitting a runner; threads 2's items in
+
+- tenx slices: round times on 48835100437 (min): top-lmdb 8.33,
+  top-rocksdb 6.13, top-buffered 5.80, low-rocksdb 3.02, low-lmdb 2.00,
+  low-buffered 1.78. Local per-process times match hosted for every slice
+  but top-lmdb (96 s against 250), which places the excess on lmdb's
+  durable arm at 300k (inferred: about 280 minutes for its forty rounds
+  alone). One arm at one rung cannot be cut finer.
+- Ruled (A): each sitting on a runner of its own (`QUICK_SITTING`), the
+  matrix slice × sitting, supdb-forms moved to top-rocksdb; longest job
+  about 165 minutes; limit stays 250. Ratios stay within a host, since the
+  arms alternate within a sitting.
+- threads 2 pushed f1f53c72 (the fourth idle term and its test, red
+  without), 8c374784 (the ROADMAP entry dropped) and 98277838 (the
+  docs/engine.md sentence). Read: the term as accepted.
+- On 374a83f2 (#97 over #96): cost green; fuzz cipher 5/5, the other
+  three running.
