@@ -3326,3 +3326,20 @@ Cipher memory file left after Db::crash: if the published state holds it, retire
   test). Nine test sites `Db::create`. (A) stands as pushed; its test of
   the writer-raised stop, the grep and the ROADMAP line follow after the
   gate now running on b594b280.
+
+### 7:29 AM ET, Dec 11: tenx's cost at d2ee7cf9: four lines; bench's hosted slices run to time
+
+- tenx, `COST_BASE=80ca119 sh scripts/check.sh cost` at d2ee7cf9: red on
+  four rows. In commit_durable and commit_buffered, once a run's file:
+  `core::ptr::drop_glue` +176 over the run, `Db::segment_opts` +66,
+  `PieceWriter::create` +71, the kept pool's choice at the run's writer;
+  the probe's total 47,297,923 -> 45,742,551. In land,
+  `MemTable::new_with` 352 against its line of 320: tenx's charge and the
+  base's `TableHead` in one constructor. `finish_source` under the base.
+- Ruled: the four lines as asked (three at 0.002/0.001/0.001 for the commit
+  probes, `new_with` 0.0032 -> 0.0036), each reason saying a run's and not
+  a commit's. Order: gate's last line at d2ee7cf9, the lines, the merge of
+  54013813, `bench lint lists` and cost whole again on that tree, fuzz,
+  the 30M run.
+- bench's hosted run 48768649630: low-lmdb ended in 66 minutes (76 on
+  26ffb003), the head running `--without beside,multi`.
