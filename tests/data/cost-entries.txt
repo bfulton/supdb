@@ -474,5 +474,6 @@ Db::copies_watch	-	a test seam that reads the bytes and the count of the seals' 
 Db::hold_merge_plan	-	a test seam that holds the segment work before it plans the merges, read by tests/db.rs and tests/fences.rs; the plan's one load of the hold is counted in land (Maint::maybe_compact_at)
 Db::mapped_by_site	-	the suite's read of the jobs' mappings standing by site, process-wide, at no key, entry, block or step of an operation
 Db::merge_plan_waits	-	a test seam that reads whether the segment work waits at the plan's hold, at no key, entry, block or step of an operation
+Db::piece_pool_counts	-	a read of the store's kept mappings for its pieces' buffers, bytes held and blocks taken and given, for a test and the census, at no key, entry, block or step of an operation
 Reader::hold_merges_from_handle	-	a test seam that sets the holds on a merge's landing and on the plan from a handle, for a test whose writer is parked, at no key, entry, block or step of an operation
 Reader::plan_waits_and_retired_from_handle	-	a test seam that reads the plan hold's waiting bit and the retired states' count without entering, at no key, entry, block or step of an operation
