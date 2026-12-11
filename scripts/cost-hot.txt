@@ -199,6 +199,16 @@ supdb::db::zlz4::
 # source against itself read it at 3,680 to 3,911, moving 77 at most,
 # one turn; 3,911 and three times that, 4,142, 0.041 an op, rounded up.
 ~land: supdb::db::Maint::seal_phase_wait 0.05
+# A landing's readable step as a call or not: which of the run's landings
+# reaches `land_front_readable_as` as a step of its own is the seal's thread
+# against the segment work's loop, the scheduler's under valgrind, and it is
+# 80ca119's own count that moves. Four counts of land against 80ca119: this
+# source 1,272 in 8 calls each time, `land_front` 2,608 in 8; 80ca119 1,272
+# in 9 calls three times and once 1,113 in 8, `land_front` 2,352 -> 2,398
+# beside it, which the row reads as this source's gain of 159. The function
+# is 80ca119's byte for byte, so the bound holds its whole count here: 1,272
+# over the run, 0.013 an op, rounded up.
+~land: supdb::db::Maint::land_front_readable_as 0.013
 ~commit_durable,commit_buffered: supdb::db::AlignedWriter::landed 0.002
 # The table full by its records (`MemTable::note_records`), read at a new
 # block of its log. Counted against 80ca119 at 8354fc1a's tree, its hook
