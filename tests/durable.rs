@@ -20956,3 +20956,134 @@ fn a_created_stores_first_table_is_bound_by_its_records() {
     db.close().unwrap();
     let _ = std::fs::remove_dir_all(&d);
 }
+
+/// A store kept in one file whose held log builds no frames
+/// (`Options::held_frames` off), a manifest slot's fdatasync failed after
+/// a put: the failure is kept, no slot is written after it, and the
+/// reopen holds what the slot that failed names, which the page cache
+/// holds whole. Where that slot is the flush's seal of the put, it covers
+/// the put (`SlotWrite::covered`) and the put reads back; where it is a
+/// merge's, whose landing was held until the put was committed
+/// (`Db::hold_merge_landing`), it covers the flush ahead alone, no frame
+/// holds the put, and the reopen reads the value before it. Each
+/// prediction from the watch is read beside the reopen's measurement.
+#[test]
+fn a_kept_slot_failure_with_no_frames_reopens_to_the_failed_slot() {
+    a_kept_slot_failure_with_no_frames(false);
+}
+
+#[test]
+fn a_kept_merge_slot_failure_with_no_frames_reopens_to_the_flush_ahead() {
+    a_kept_slot_failure_with_no_frames(true);
+}
+
+fn a_kept_slot_failure_with_no_frames(merge: bool) {
+    let tag = if merge { "merge" } else { "seal" };
+    let d = dir(&format!("dur-kept-slot-noframes-{tag}"));
+    let opts = Options {
+        one_file: true,
+        sync: SyncPolicy::Explicit,
+        held_frames: false,
+        promote: false,
+        // The flush's drain leaves its merge to the background, which a
+        // held landing would otherwise park the flush behind.
+        partition_on_flush: false,
+        flush_schedules: true,
+        ..Options::default()
+    };
+    let mut db = Db::create(&d, opts.clone()).unwrap();
+    assert!(
+        db.one_counts().is_some(),
+        "{tag}: premise: the store is kept in one file"
+    );
+    let writes: std::sync::Arc<std::sync::Mutex<Vec<supdb::db::SlotWrite>>> = Default::default();
+    {
+        let writes = writes.clone();
+        db.watch_slot_writes(Some(std::sync::Arc::new(
+            move |w: &supdb::db::SlotWrite| writes.lock().unwrap().push(*w),
+        )));
+    }
+    for k in 0..2000u32 {
+        db.append(key(k).as_bytes(), b"before");
+    }
+    db.commit().unwrap();
+    db.hold_merge_landing(merge);
+    db.flush().unwrap();
+    if merge {
+        wait_for("the merge's outputs written, its landing held", || {
+            db.merge_waits_at_landing()
+        });
+    } else {
+        db.settle().unwrap();
+    }
+    let ahead = db.next_seq();
+    db.put(key(7).as_bytes(), b"after");
+    db.commit().unwrap();
+    let put_end = db.next_seq();
+    let seen = writes.lock().unwrap().len();
+    db.fail_next_slot_sync();
+    db.hold_merge_landing(false);
+    if merge {
+        // The merge's slot written before the flush is asked, so the
+        // flush's drain, which the segment work takes after the landing it
+        // is in, writes none: whichever came first took the failure.
+        wait_for("the merge's landing wrote its slot", || {
+            writes.lock().unwrap().len() > seen
+        });
+    }
+    let words = "a test failed this manifest slot's fdatasync";
+    kept_for(
+        db.flush(),
+        words,
+        &format!("{tag}: the flush after the put"),
+    );
+    kept_for(db.sync(), words, &format!("{tag}: a sync after it"));
+    db.watch_slot_writes(None);
+    let writes = writes.lock().unwrap().clone();
+    let failed = *writes
+        .last()
+        .unwrap_or_else(|| panic!("{tag}: premise: the watch saw the slot that failed"));
+    let held = failed.covered >= put_end;
+    eprintln!(
+        "{tag}: slot writes (seq, covered) {:?}; the flush ahead at {ahead}, the put's end \
+         {put_end}; predicted the put held: {held}",
+        writes
+            .iter()
+            .map(|w| (w.seq, w.covered))
+            .collect::<Vec<_>>()
+    );
+    assert!(
+        held || failed.covered <= ahead,
+        "{tag}: the slot that failed covers {} of the put's {ahead}..{put_end}",
+        failed.covered
+    );
+    assert_eq!(
+        held,
+        !merge,
+        "{tag}: premise: the slot that failed is {}",
+        if merge {
+            "the merge's"
+        } else {
+            "the put's seal"
+        }
+    );
+    drop(db);
+    let db = Db::open(&d, opts).expect("the store opens over the failed slot");
+    let got = read_vec(&db, key(7).as_bytes());
+    eprintln!("{tag}: the put's key reads {got:?} after the reopen");
+    let want: &[u8] = if held { b"after" } else { b"before" };
+    assert_eq!(
+        got,
+        vec![want.to_vec()],
+        "{tag}: the reopen holds what the slot that failed names"
+    );
+    for k in (0..2000u32).filter(|&k| k != 7) {
+        assert_eq!(
+            read_vec(&db, key(k).as_bytes()),
+            vec![b"before".to_vec()],
+            "{tag}: key {k}"
+        );
+    }
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
