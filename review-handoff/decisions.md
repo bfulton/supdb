@@ -3058,3 +3058,14 @@ Cipher memory file left after Db::crash: if the published state holds it, retire
   of the base read by mechanism (kept's wakes and the guard beside `Shared::owe` and the quiet sweep;
   bench's counted threads and `spent`; the base's new loads on the protocols' words against `src/sync.rs`
   and the loom models), then the whole gate, loom, cost, cross-arm, the fuzz, the hosted run of #91.
+
+## 1:59 AM ET Dec 11 — TENX: the flip's second face; `land_front`'s line widened to the eight landings
+- Tenx 1:58: the whole gate against 7e84bb15 at fb438eef passed in one run; the ruled line in at d877183a,
+  `check.sh lint lists` green. `sh scripts/cost.sh 80ca119 land` at d877183a RED on `Maint::land_front` +302
+  over the run against its own line of 0.0026 (260): this time the flip is on the head (`land_front_readable_as`
+  1,113 in 7 calls where it read 1,272 in 8; `land_front` 2,654 in 8 where it read 2,608): one landing took
+  its readable step without the call and left 46 in `land_front`, the base's own move in the 12:39 run. Two
+  flips in six counts of land, one on each side. `land_front_readable_as` is 80ca119's source to the byte.
+- RULED 1:59: `~land: supdb::db::Maint::land_front 0.0063` (256 steady and 46 for each of eight landings),
+  reason and counts in the file, the two lines naming each other; a third face comes to me named before any
+  line. The fuzz and the 30M run go on; the request after them.
