@@ -207,7 +207,8 @@ supdb::db::zlz4::
 # in 9 calls three times and once 1,113 in 8, `land_front` 2,352 -> 2,398
 # beside it, which the row reads as this source's gain of 159. The function
 # is 80ca119's byte for byte, so the bound holds its whole count here: 1,272
-# over the run, 0.013 an op, rounded up.
+# over the run, 0.013 an op, rounded up. A flip on this side reads in
+# `land_front`, whose line of 0.0063 below is this one's other half.
 ~land: supdb::db::Maint::land_front_readable_as 0.013
 ~commit_durable,commit_buffered: supdb::db::AlignedWriter::landed 0.002
 # The table full by its records (`MemTable::note_records`), read at a new
@@ -622,7 +623,14 @@ scan_at_probe::scans
 # carries against 80ca119); and a plan's one load of a test's hold and
 # the tests of its trace (`maybe_compact_at`, 18 a plan).
 ~land: supdb::db::Maint::publish_segs_with 0.0031
-~land: supdb::db::Maint::land_front 0.0026
+# `land_front` holds the other face of the flip `land_front_readable_as`'s
+# line above is for (the two lines stand or go together): a landing on
+# this side that takes its readable step without the call leaves 46 in
+# `land_front`, as 80ca119's own did in the count that read 1,113 in 8.
+# Counted at d877183a against 80ca119: 2,654 in 8 calls where five counts
+# read 2,608, `land_front_readable_as` 1,113 in 7 calls beside it. The
+# bound is the steady 256 and 46 for each of the run's eight landings, 624.
+~land: supdb::db::Maint::land_front 0.0063
 ~land: supdb::db::Maint::maybe_compact_at 0.0015
 # A piece's file: its buffer is one mapping with its length and site
 # beside it (`blocks::PieceBuf`), taken through `blocks::alloc` (132 over
