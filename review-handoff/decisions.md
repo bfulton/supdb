@@ -3177,3 +3177,14 @@ Cipher memory file left after Db::crash: if the published state holds it, retire
   pool not live across it); if it does not move the count, the line stands with the instructions that
   differ, the three tries, and the merge probe's total against 80ca119 beside it (a share inside a total
   that does not rise, or the rise told to me first), and a ROADMAP line.
+
+### 5:13 AM ET, Dec 11: tenx's loop is back under the base; it merges bench's final head now
+
+- tenx at d5dd5055: `ordindex::Builder::finish_source` 12,301,132 over the
+  merge probe against 80ca119's 15,001,110 (`Composer::fill`, 38cbbce1), so
+  the base's line 75.1 is not raised. Six lines in as ruled;
+  `sh scripts/cost.sh 80ca119 land merge seal` green by its report, each
+  total under 80ca119's. The line is left at 75.1 for the final re-size.
+- Ruled: tenx merges fde44453 (bench's final head, what the base becomes by
+  fast-forward) now, reads it by mechanism and starts its round, instead of
+  waiting on the hosted `quick`. If bench's head moves I say what moved.
