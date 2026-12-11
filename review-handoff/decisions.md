@@ -3049,7 +3049,7 @@ Cipher memory file left after Db::crash: if the published state holds it, retire
   scripts/check.sh lint bench lists` on it started 1:18 (/home/user/logs/gate-bench-fde4-groups.log); the
   whole gate, the cost count and the fuzz stand from 26ffb003.
 
-## 1:33 AM ET Dec 11 — BENCH fde44453: lint, bench, lists GREEN; the brief for threads drafted
+## 1:32 AM ET Dec 11 — BENCH fde44453: lint, bench, lists GREEN; the brief for threads drafted
 - Mine: `SUPDB_PR_BASE=7e84bb15 sh scripts/check.sh lint bench lists` on fde44453: "all checks passed: lint
   bench lists", exit 0 (/home/user/logs/gate-bench-fde4-groups.log). With the whole gate, the cost count and
   the fuzz four ways on 26ffb003 (the same engine and tests), every check of mine for #89 is green. Owed
