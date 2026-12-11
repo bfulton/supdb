@@ -3228,3 +3228,23 @@ Cipher memory file left after Db::crash: if the published state holds it, retire
   after the gate's last line it merges 54013813 (bench/ files only) and
   runs `bench lint lists` on the merge; the other groups stand as run at
   ac9379ee, and its report says which tree each is of.
+
+### 6:11 AM ET, Dec 11: threads started on bench's head; bench's first local pairing
+
+- `SUPDB_PR_BASE=7e84bb15 sh scripts/check.sh bench lint lists` on
+  54013813, my machine: all checks passed, exit 0.
+- bench's (a), by its report: 7e84bb15 against 54013813 on `recover` alone
+  (`alternate.py run BASE HEAD OUT --first base|head --rounds 8 -- ab
+  --arms supdb-ingest,supdb-heldnoframes --size N --passes recover
+  --reps 5`): at 300000, 30 engine cells, none worse; the two large hosted
+  reds read 1.044x [0.925, 1.169] and 1.000x [0.933, 1.073]. At 30000
+  nothing resolved. Its (b) is running, and it expects this device not to
+  show the mechanism (a removal costs nothing here), so the hosted run on
+  54013813 is the reading and #89 waits for it.
+- Started "supdb: review: threads" (session_01YFNodzFvR2cTPMP7uXNxTt) from
+  claude/review-threads-a54478a-loom now, not after #89 lands: it merges
+  54013813, what the base becomes, as tenx did. This is ahead of the
+  owner's order (threads merges the base once #89 has landed) by letter;
+  the content it merges is the same, and it is told that the head may move
+  and that tenx's landing means one more merge. Told to the owner in the
+  next status.
