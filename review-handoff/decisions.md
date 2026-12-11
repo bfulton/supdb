@@ -3002,3 +3002,15 @@ Cipher memory file left after Db::crash: if the published state holds it, retire
   sized to all eight landings at 159 each so it cannot flake, the reason in the file's form; the call count
   from the red run's callgrind output beside it if it still stands. Folded in after the running gate ends;
   then `check.sh lint lists` and `cost.sh 80ca119 land`. The base stays 7e84bb15 for its request.
+
+## 1:07 AM ET Dec 11 — TENX's row is the BASE's scheduling, by count; BENCH pushed the pairing's passes (e15b6a3e)
+- Tenx 1:02, from the red run's callgrind output: the head reads `land_front_readable_as` 1,272 in 8 calls in
+  all four counts, red and green alike; 80ca119 reads 1,272 in three counts and 1,113 in the red one (one
+  landing without the call; `join_seal` 8,044 against 6,002-6,713). The row was the base's count moving,
+  printed as the head's gain; its 12:39 reading (the head's two-step landing) was wrong. The line stands,
+  `~land: supdb::db::Maint::land_front_readable_as 0.013`, the reason corrected. Accepted 1:05.
+- Bench e15b6a3e (read by me): `quick-gate.sh` asks each build its passes by its refusal of one nobody has;
+  where they differ every round runs the passes both name, the read names each pass left out and whose, a
+  sitting of other passes is no verdict (2), a build that names none is no sitting; self-tests for the
+  head's alone, the base's alone, both, other passes, a mute build. ROADMAP: whether a resolved half
+  percent should fail. The hosted run on it is the experiment for the recover cells (about three hours).
