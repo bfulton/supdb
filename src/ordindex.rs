@@ -379,12 +379,15 @@ impl Builder {
 
     fn finish_source(mut self, source: u64) -> IndexBytes {
         self.starts.push(self.bytes.len() as u32);
+        // Taken whole, so the builder is dropped as one thing: moved out
+        // of beside the borrows below, it left a flag for the drop.
+        let maps = std::mem::replace(&mut self.composes, crate::db::blocks::PieceMaps::Heap);
         let (starts, bytes) = (&self.starts, &self.bytes);
         Builder::finish_from_source(
             self.n,
             &|i| &bytes[starts[i] as usize..starts[i + 1] as usize],
             source,
-            self.composes,
+            maps,
         )
     }
 
