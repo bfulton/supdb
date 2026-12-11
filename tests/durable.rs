@@ -21020,8 +21020,17 @@ fn a_kept_slot_failure_with_no_frames(merge: bool) {
     db.put(key(7).as_bytes(), b"after");
     db.commit().unwrap();
     let put_end = db.next_seq();
+    let seen = writes.lock().unwrap().len();
     db.fail_next_slot_sync();
     db.hold_merge_landing(false);
+    if merge {
+        // The merge's slot written before the flush is asked, so the
+        // flush's drain, which the segment work takes after the landing it
+        // is in, writes none: whichever came first took the failure.
+        wait_for("the merge's landing wrote its slot", || {
+            writes.lock().unwrap().len() > seen
+        });
+    }
     let words = "a test failed this manifest slot's fdatasync";
     kept_for(
         db.flush(),
