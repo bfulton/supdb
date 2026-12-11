@@ -3086,3 +3086,24 @@ Cipher memory file left after Db::crash: if the published state holds it, retire
   and ends in it). Ways to price before any change: (1) the property moved to "this store has a bound it
   can come into", mapped from the first piece under one; (2) the heap with the library giving its buffers
   back itself, if a trim reaches a thread arena; (3) maps always, only if both fail. The lag 0 oddity named.
+
+## 3:17 AM ET Dec 11 — TENX: the kill IS the reach gate, by count; the next property RULED
+- Tenx 3:10: the loads alone under the bound at 89697335 (the gate in, the base's merge not): the
+  allocator's free bytes 90 MB with 8 in use after the first load, as in the killed run (94 with 1), against
+  22 to 28 in the five runs before the gate. The mechanism: glibc's dynamic thresholds: with
+  `GLIBC_TUNABLES=glibc.malloc.trim_threshold=131072` free reads 3 to 7 MB. Out of reach the index heads
+  (12 MB) and the writer's buffer come from malloc, the first frees raise the thresholds, the next come from
+  the seal's and the segment work's own arenas, whose tops stand: mappings of 20.1 and 14.3 MB from the
+  first load to the kill through 161 trims. Ways priced: (1) a bound the store can come into: struck as a
+  constant between the suite's two bounds; (2a) a fixed trim threshold: process-wide, struck; (2b) out of
+  reach the buffers from the engine's block pool, reused warm, emptied where the store first comes into
+  reach: half a day by its guess; (3) maps always: finishes, and pays the in-core faults (2.63-2.71 M
+  against 2.42-2.55 M). Its recommendation: (3) now with (2b) in ROADMAP. Lag 0 (54 s against 294-444 s):
+  the same work by count, not sampled.
+- RULED 3:17: the hole is my 5:45 PM ruling's. A: one more form of (1) first: the gate's own comparison
+  with the tables' ceiling (what the store's options let the tables come to) in place of their present
+  count, against the reach: no number of the suite's; if the engine has that ceiling by name, a few lines
+  with a third test arm, the loads' heap and the in-core faults counted. B: if not, (2b) before the request:
+  the owner's rule against a regression is not mine to bend, and (3) is the fallback only as a question to
+  the owner with both counts. C: the round again on the final tree, after one more merge of the base once
+  #89 has landed. Lag 0 not chased.
