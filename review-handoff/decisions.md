@@ -3362,3 +3362,21 @@ Cipher memory file left after Db::crash: if the published state holds it, retire
   it is at the finish line by the owner's rule and is not a ROADMAP line.
   I root-cause it now on my machine; the fix's vehicle comes after the
   cause.
+
+### 8:52 AM ET, Dec 11: the kept slot piece started
+
+- Probe (uncommitted, removed) on 7e84bb15, seed 141 four at once ×20:
+  10 of 80 red. In red and green runs alike both stores reach the slot
+  step with no frames, and every call and the sync answer the failure;
+  only what z (one file) holds after the reopen differs: the put, or the
+  flush ahead's point. r held the put in every run.
+- Two causes stand: (H1) the fuzz's model for the slot row is stale since
+  #95 (it takes the model back only for `by_seal` rows); (H2) the one-file
+  store loses a slot it wrote at its close or open. The separating count
+  is in the brief (review-handoff/brief-kept-slot.md).
+- Started "supdb: review: kept slot" (session_01YFNodz1gQd1UWYftR6oBPW)
+  from 54013813 on `claude/review-kept-slot`, request into the base.
+  Against the owner's "no new sub-tasks while a piece is in flight" by
+  letter; under its exception (a wrong answer at the finish line, since
+  the finish needs the fuzz green four ways), and started now rather than
+  after #89 so it does not wait. Told to the owner in the next status.
