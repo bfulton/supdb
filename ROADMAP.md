@@ -33,7 +33,7 @@ a tenth behind its comparator or behind a shape the engine already reaches.
   whose every range is due takes no longer than its due list.
 - [ ] **The room's top asked by the test a commit already makes.** A
   commit asks whether the live table reached the top its room gave it
-  (`Db::room_due`): a load and a test of the charge's flag at every
+  (`Db::commit`, `Db::room_floor`): a load and a test of the charge's flag at every
   commit, and the floor out of line. The commit's own compare cannot
   carry it: that is the writer's count of record bytes against a figure
   made at each commit (`Reader::threshold_for`), where the top is held
@@ -42,7 +42,7 @@ a tenth behind its comparator or behind a shape the engine already reaches.
   (`MemTable::full`), so: the table marked full where its log takes a
   block (`MemTable::note_records`, `note_entries`) if its charge is at
   the top and its records at `SEAL_CAP_FLOOR`; the same asked where a
-  reading sets the top (`room_reread`); and `room_due` gone, so a store
+  reading sets the top (`room_reread`); and the commit's test gone, so a store
   with no room in reach reads what it read before the room. What stops it
   today: a table at its top by a block of its keys or its index is then
   marked at the next block of its log or the next reading, not at the
@@ -561,8 +561,71 @@ a tenth behind its comparator or behind a shape the engine already reaches.
   the options a finished or a refuted experiment left are gone or are the
   suite's own.
 
+- [ ] **A handle's scan behind a run's batch a kept failure cut.** A commit
+  on an open ordered run that answers a kept failure cuts its batch out of
+  the run's table and leaves the table live (`Db::cut_run_at_mark`,
+  `Db::drop_staged_run`). The writer drops its own scan forms there
+  (`Db::forget_cut_entries`); a handle under `Isolation::Dirty` that scanned
+  the staged batch before the cut keeps its snapshot, the state's generation
+  unmoved and the table's log no longer than the handle last read it
+  (`Reader::sync_log`), and its next scan hands the dropped batch back. Its
+  point reads, and a scan begun by a handle that had not scanned the batch,
+  read none of it (`tests/durable.rs`, `a_cut_run`). Two ways in: the cut
+  publishes a state the handle's snapshot does not stand in, or `sync_log`
+  reads a log shorter than it has seen as a cut, which is a branch on the
+  scan's path and is counted (`scripts/check.sh cost`) before it lands. Done
+  when `a_cut_run_scanned_first`, which pins the handle's scan at the whole
+  batch today, holds it to what it holds the writer to.
+
 ## Low priority
 
+- [ ] **The layer's rule for a sync in flight, held beside a kernel's.** The
+  tests' file layer lays a failure, of a sync or of a writeback, as losing
+  what no sync that answers `Ok` had read: the newest of the last sync that
+  returned and of those in flight when it was made (`tests/cutfs`,
+  `covered`), which two tests hold of the layer
+  (`a_failed_sync_loses_nothing_a_returned_sync_had_read_whatever_is_in_flight`,
+  `a_sync_in_flight_across_another_descriptions_failed_writeback_covers_what_it_read`).
+  `tests/kernel.rs` holds the layer's answers to a kernel's for a failed
+  sync and a failed writeback between two descriptions, and has no case of
+  a sync in flight across either: the layer's seam holds a sync before its
+  call is made (`Session::in_flight`), and a test has no hold on a sync
+  inside the kernel, so the case there needs a device that stalls a write
+  and fails another. The layer also owes a failure by descriptor number, so
+  a number closed since the failure and given to a later open is told it
+  once, which a kernel does not do. Done when `tests/kernel.rs` has the
+  case and the layer owes by description.
+- [ ] **The syncs an open issues, failed in turn.** `tests/everysync.rs`
+  counts and fails every sync of a store it creates; the syncs an open of a
+  store that stands issues are outside its count: the log it read back and
+  the directory that names it (`Wal::sync_replayed`), a recovery's own, the
+  sweep's, and the first spare run file's, which one test of its own fails
+  (`a_reopened_stores_failed_sync_for_its_spare_run_is_kept`). Done when the
+  enumeration opens a store its workload left, closed and cut, counts the
+  open's syncs with nothing failed, and fails each in turn: the open
+  answers it, or the store opened keeps it, and the directory reopens to
+  what the first store's calls returned.
+- [ ] **A run's batch that cannot be taken back, kept in its own words.** A
+  commit on an open run whose write the device or the writer refuses takes
+  its batch back out of the run (`Db::unwrite_run_batch`); where that fails
+  the commit's error is kept under the log's words, "the log may not hold
+  what the store acknowledged after a device error" (`KEPT_LOG`, through
+  `Db::keep_lost`), whatever the commit's error was and though no sync of a
+  log failed. Done when it is kept in words that say a write could not be
+  put back, as the README names the case, and a test reads them.
+- [ ] **The owed slot after a kept failure, held by a test.** A slot a drain
+  wrote and left unsynced is synced after a failure is kept, at the drain's
+  answer, a settle's and the close, and the logs it covers are retired
+  behind it (`Maint::sync_owed_slot`; `docs/engine.md`, a failure the store
+  keeps). No test builds that state. Done when one holds a slot owed
+  (`Db::hold_owed_slot`), keeps a failure of another seal's, and reads the
+  slot synced, its logs retired and the store reopened whole, with the
+  slot's own failed sync beside it retiring nothing.
+- [ ] **The wait for forced forms under a kept failure.** `Db::zpages_settle`
+  answers `Ok` under any form option but `ZPages::Always`, a failure kept
+  or not, where under `Always` it answers the kept failure as the settle
+  inside it does. Done when it answers one whatever the option, or is said
+  not to be among the calls that do.
 - [ ] **A creation's steps that are not syncs failed by a test.** A
   creation refused at any step after its lock puts back what it made
   (`put_back`), and `tests/power.rs` fails each of its syncs in turn. Its
@@ -997,6 +1060,21 @@ a tenth behind its comparator or behind a shape the engine already reaches.
   move are named (`--dump-instr=yes` over two runs of one binary) and the
   count is made the same run to run, or the function is held to a bound of
   its measured spread.
+- [ ] **A count that moves with its source unchanged.** In `land`,
+  `Reader::patch_block` reads one instruction a call over 283d193e's
+  (+12,465 in 12,5xx calls) with its source and the source of every
+  function it calls or inlines the base's byte for byte: the same 67 call
+  targets with the same counts in both binaries, 3,625 instructions against
+  3,631, `self` spilled at entry and the block that marks the table dirty
+  placed ahead. While the read paths' error sites stood on `vault::context`
+  the same run charged `Reader::raw_scan` two a call and `patch_block`
+  nothing; with them at the base's text it is `patch_block`'s. Cleared: the
+  field `Shared` lost (`maint_gone`) put back, and `merge_due` under one
+  name or two. It stood at f445f15, before the fixes after it. Held to a
+  bound in `scripts/cost-hot.txt`; the hunk is not named. Done when a
+  bisect by hunk of the branch's diff against 283d193e, hand-built since
+  its halves do not compile apart, names the hunk, before the final count
+  against main is read.
 - [ ] **Main's #30 to #33 held under a cipher.** Handles that write a shared
   live table (`Options::shared_writers`), drains answered at the seal's
   readable landing (`drain_answers_readable`), copies claimed by key

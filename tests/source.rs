@@ -93,7 +93,11 @@ const FORM: &[&str] = &[
 /// sync on one, the table of a store kept in one file by
 /// its directory -- a plain store's (`one_under`) or whichever store's
 /// (`one_of`), whose callers do with it what they do for a plain store --
-/// and the I/O trace the tests read. Any other
+/// and the I/O trace the tests read, and the mark a failed sync or
+/// barrier answers with (`SyncFailed`: `sync_failed`, `is_sync_failure`,
+/// `context` and `reworded`, which keep it, and `unmarked`, which takes it
+/// off a failure of files the store does not keep), which says of a sync's answer what a
+/// party that hears it keeps. Any other
 /// `vault::name` a form writes is counted under its own name. `vault::real`
 /// is not one: it is the log's name passed through to the directory under a
 /// cipher. `File` is the type every one of those opens and creates answers,
@@ -148,6 +152,11 @@ const DOOR: &[&str] = &[
     "watch",
     "mark_failed",
     "mark_failed_dir",
+    "sync_failed",
+    "is_sync_failure",
+    "context",
+    "reworded",
+    "unmarked",
 ];
 
 /// The stages a line may name (forms.md section 4, design.md section 10).
@@ -8474,5 +8483,628 @@ fn a_read_that_does_not_end_in_the_caches_check_fails() {
     assert!(
         e.contains("Reader::read_newest: a pub fn that hands records to a callback"),
         "{e}"
+    );
+}
+
+/// The names `code` binds a caught error to: the argument of a closure
+/// handed to `map_err`, `map`, `or_else`, `unwrap_or_else` or
+/// `inspect_err`, an `Err(e)` pattern, and a binding typed an `Error`
+/// (`e: std::io::Error`, `e: &Error`). `rewordings` adds the name whose
+/// kind an `Error::new` takes (`e.kind()`), however it was bound.
+fn error_bindings(code: &[char]) -> BTreeSet<String> {
+    let word_at = |mut k: usize| {
+        let from = k;
+        while k < code.len() && is_word(code[k]) {
+            k += 1;
+        }
+        (code[from..k].iter().collect::<String>(), k)
+    };
+    let mut out = BTreeSet::new();
+    for i in 0..code.len() {
+        let handed = |m: &str| {
+            let end = back_ws(code, i);
+            end >= m.len() && starts(code, end - m.len(), m)
+        };
+        if code[i] == '|'
+            && [
+                "map_err(",
+                "map(",
+                "or_else(",
+                "unwrap_or_else(",
+                "inspect_err(",
+            ]
+            .into_iter()
+            .any(handed)
+        {
+            let mut k = skip_ws(code, i + 1);
+            if starts(code, k, "mut ") {
+                k = skip_ws(code, k + 4);
+            }
+            let (w, end) = word_at(k);
+            let after = skip_ws(code, end);
+            if !w.is_empty() && matches!(code.get(after), Some('|' | ':')) {
+                out.insert(w);
+            }
+        } else if starts(code, i, "Err(") && boundary_before(code, i) {
+            let mut k = skip_ws(code, i + 4);
+            for lead in ["ref ", "mut "] {
+                if starts(code, k, lead) {
+                    k = skip_ws(code, k + lead.len());
+                }
+            }
+            let (w, end) = word_at(k);
+            if !w.is_empty() && code.get(skip_ws(code, end)) == Some(&')') {
+                out.insert(w);
+            }
+        } else if code[i] == ':' && code.get(i + 1) != Some(&':') && i > 0 && code[i - 1] != ':' {
+            // `name: Type`, the type a path that ends in `Error`.
+            let end = back_ws(code, i);
+            let mut from = end;
+            while from > 0 && is_word(code[from - 1]) {
+                from -= 1;
+            }
+            let mut k = skip_ws(code, i + 1);
+            if code.get(k) == Some(&'&') {
+                k = skip_ws(code, k + 1);
+            }
+            let ty_from = k;
+            while k < code.len() && (is_word(code[k]) || code[k] == ':') {
+                k += 1;
+            }
+            let ty: String = code[ty_from..k].iter().collect();
+            if from < end && (ty == "Error" || ty.ends_with("::Error")) {
+                out.insert(code[from..end].iter().collect());
+            }
+        }
+    }
+    out
+}
+
+/// The arguments of the call whose `(` is just before `open`, split at
+/// its own commas, and the index past its `)`: brackets counted and
+/// string literals passed over.
+fn call_args(s: &[char], open: usize) -> (Vec<(usize, usize)>, usize) {
+    let (mut depth, mut from, mut k) = (0usize, open, open);
+    let mut args = Vec::new();
+    while k < s.len() {
+        match s[k] {
+            '"' => {
+                k += 1;
+                while k < s.len() && s[k] != '"' {
+                    k += usize::from(s[k] == '\\') + 1;
+                }
+            }
+            '(' | '[' | '{' => depth += 1,
+            ')' | ']' | '}' if depth == 0 => {
+                if skip_ws(s, from) < k {
+                    args.push((from, k));
+                }
+                return (args, k + 1);
+            }
+            ')' | ']' | '}' => depth -= 1,
+            ',' if depth == 0 => {
+                args.push((from, k));
+                from = k + 1;
+            }
+            _ => {}
+        }
+        k += 1;
+    }
+    (args, k)
+}
+
+/// A site of the library that words a new `io::Error` from a caught one's
+/// words, in code outside the tests, by (file, line, words, function): the
+/// crate's `err`, `Error::other` or `Error::new`, whatever its kind
+/// argument, whose message is a `format!` that shows a caught error --
+/// inline (`{e}`, `{e:?}`) or as an argument (`{}` with `e`, or with
+/// `e.to_string()`) -- or the caught error's `to_string()` itself, the
+/// caught error under any name the function binds one to
+/// (`error_bindings`). The words are the `format!`'s literal, or the
+/// message as written. Such a site drops the mark a failed sync carries
+/// (`vault::SyncFailed`), and with it the store's keeping of the failure:
+/// every one goes through `vault::context` or `vault::reworded`, which
+/// keep the mark, or is named in `REWORDED_EXEMPT` with its reason.
+fn rewordings(src: &BTreeMap<String, String>) -> Vec<(String, usize, String, String)> {
+    let mut out = Vec::new();
+    for (file, text) in src.iter().filter(|(f, _)| f.ends_with(".rs")) {
+        let lines = regions(text);
+        let mut s: Vec<char> = Vec::new();
+        let mut line_of: Vec<usize> = Vec::new();
+        for (ln, l) in lines.iter().enumerate() {
+            let code = if l.test { "" } else { l.code.as_str() };
+            for c in code.chars().chain(std::iter::once('\n')) {
+                s.push(c);
+                line_of.push(ln);
+            }
+        }
+        // The function a site is in, and what it binds a caught error to,
+        // read from the function's start to the site.
+        let mut fn_at = 0usize;
+        let mut fn_name = String::new();
+        for i in 0..s.len() {
+            if starts(&s, i, "fn ") && boundary_before(&s, i) {
+                let k = skip_ws(&s, i + 3);
+                let mut end = k;
+                while end < s.len() && is_word(s[end]) {
+                    end += 1;
+                }
+                if end > k {
+                    fn_at = i;
+                    fn_name = s[k..end].iter().collect();
+                }
+                continue;
+            }
+            let ctor = ["Error::new(", "Error::other(", "err("]
+                .into_iter()
+                .find(|c| starts(&s, i, c));
+            let Some(ctor) = ctor else { continue };
+            if ctor == "err(" && i > 0 && (is_word(s[i - 1]) || s[i - 1] == '.') {
+                continue;
+            }
+            let (args, _) = call_args(&s, i + ctor.len());
+            if args.len() != if ctor == "Error::new(" { 2 } else { 1 } {
+                continue;
+            }
+            let (mut from, to) = *args.last().expect("counted");
+            from = skip_ws(&s, from);
+            if s.get(from) == Some(&'&') {
+                from = skip_ws(&s, from + 1);
+            }
+            let mut caught = error_bindings(&s[fn_at..i]);
+            if ctor == "Error::new(" {
+                let kind: String = s[args[0].0..args[0].1]
+                    .iter()
+                    .filter(|c| !c.is_whitespace())
+                    .collect();
+                if let Some(name) = kind.strip_suffix(".kind()") {
+                    caught.insert(name.to_string());
+                }
+            }
+            let words_of = |from: usize, to: usize| {
+                let mut words = Vec::new();
+                let mut k = from;
+                while k < to {
+                    if is_word(s[k]) {
+                        let w0 = k;
+                        while k < to && is_word(s[k]) {
+                            k += 1;
+                        }
+                        words.push(s[w0..k].iter().collect::<String>());
+                    } else {
+                        k += 1;
+                    }
+                }
+                words
+            };
+            if starts(&s, from, "format!(") {
+                let (fargs, _) = call_args(&s, from + "format!(".len());
+                let Some(&(lit_from, lit_to)) = fargs.first() else {
+                    continue;
+                };
+                let lit_from = skip_ws(&s, lit_from);
+                if s.get(lit_from) != Some(&'"') {
+                    continue;
+                }
+                let lit_to = back_ws(&s, lit_to);
+                let literal: String = s[lit_from + 1..lit_to.saturating_sub(1)].iter().collect();
+                // Shown inline: `{name}` or `{name:..}`.
+                let lc: Vec<char> = literal.chars().collect();
+                let mut shown: Vec<String> = Vec::new();
+                for (k, _) in lc.iter().enumerate().filter(|(_, c)| **c == '{') {
+                    let mut end = k + 1;
+                    while end < lc.len() && is_word(lc[end]) {
+                        end += 1;
+                    }
+                    if end > k + 1 && matches!(lc.get(end), Some('}' | ':')) {
+                        shown.push(lc[k + 1..end].iter().collect());
+                    }
+                }
+                // Or handed in: any argument that names it.
+                for &(a, b) in &fargs[1..] {
+                    shown.extend(words_of(a, b));
+                }
+                if shown.iter().any(|w| caught.contains(w)) {
+                    out.push((file.clone(), line_of[i] + 1, literal, fn_name.clone()));
+                }
+            } else {
+                let msg: String = s[from..back_ws(&s, to)].iter().collect();
+                if let Some(name) = msg.strip_suffix(".to_string()") {
+                    if caught.contains(name) {
+                        out.push((file.clone(), line_of[i] + 1, msg, fn_name.clone()));
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// The sites that word a new error from a caught one and are not to keep
+/// its mark, by file, function and the start of the words, with how many
+/// sites of the function carry those words and the reason. A site is
+/// exempt by its name and its count: a second site under a name is red
+/// until it is counted here with the first.
+///
+/// The reads are here because they are counted: a `map_err` through
+/// `vault::context` on a read's path moved the code around the call, a
+/// few instructions a key on every read and scan of a store where nothing
+/// has failed (`scripts/cost.sh` against the base: `Reader::scan_blocks`
+/// +18.79 a scan, `compact_run` +16 an op), for a mark no read can carry.
+const REWORDED_EXEMPT: &[(&str, &str, &str, usize, &str)] = &[
+    (
+        "src/db.rs",
+        "kept_copy",
+        "e.to_string()",
+        1,
+        "a copy of the kept answer, which `kept_answer` words and never marks",
+    ),
+    (
+        "src/db.rs",
+        "merge_refusal_named",
+        "{e} (a merge {shape}, over {inputs} inputs)",
+        1,
+        "a writer's refusal of a key section past its limit alone (`is_recs_refusal`), never a sync's",
+    ),
+    (
+        "src/db.rs",
+        "pending_whole",
+        "refused: the newest manifest slot names {name} pending, a segment",
+        1,
+        "an open's refusal of a segment a newer release wrote (`ErrorKind::Unsupported`), never a sync's",
+    ),
+    (
+        "src/db/vault.rs",
+        "master",
+        "the caller's cipher could not be placed in memory kept out of a core file: {e}",
+        1,
+        "the placement of the caller's key in locked memory, never a sync's",
+    ),
+    (
+        "src/db/vault.rs",
+        "step_failed",
+        "the caller's cipher {step}: {e}",
+        1,
+        "the caller's cipher's own failure to seal or open, never a sync's",
+    ),
+    (
+        "src/db/vault.rs",
+        "context",
+        "{what}: {e}",
+        2,
+        "`context` itself, which marks what it words where the caught error was marked",
+    ),
+    (
+        "src/db/zfile.rs",
+        "write_pages",
+        "z build: a page fails the reader's checks: {e}",
+        1,
+        "a page's check: the caught error is a ZError, never a sync's",
+    ),
+    (
+        "src/db/zfile.rs",
+        "write_stride",
+        "z build: the stride trailer: {e}",
+        1,
+        "the trailer's encoding: a ZError, never a sync's",
+    ),
+    (
+        "src/db/zfile.rs",
+        "sample_of",
+        "z sample: a page fails its own parse: {e}",
+        1,
+        "a page's parse: a ZError, never a sync's",
+    ),
+    (
+        "src/db/zfile.rs",
+        "sample_of",
+        "z sample: a page fails its own decode: {e}",
+        1,
+        "a group's decode: a ZError, never a sync's",
+    ),
+    (
+        "src/db/zfile.rs",
+        "sample_of",
+        "z sample: a group fails its own walk: {e}",
+        1,
+        "a group's walk: a ZError, never a sync's",
+    ),
+    (
+        "src/db.rs",
+        "compact_run",
+        "compact read: {e}",
+        2,
+        "a merge's read of an input's values, on whose path no sync is issued: never a sync's",
+    ),
+    (
+        "src/db.rs",
+        "part_via_ord",
+        "segment read: {e}",
+        1,
+        "a read of a segment's bytes, on whose path no sync is issued: never a sync's",
+    ),
+    (
+        "src/db.rs",
+        "part_read_z",
+        "segment read: {e}",
+        1,
+        "a read of a segment's bytes, on whose path no sync is issued: never a sync's",
+    ),
+    (
+        "src/db.rs",
+        "part_count_z",
+        "segment count: {e}",
+        1,
+        "a read of a segment's bytes, on whose path no sync is issued: never a sync's",
+    ),
+    (
+        "src/db.rs",
+        "part_scan_z",
+        "segment scan: {e}",
+        1,
+        "a read of a segment's bytes, on whose path no sync is issued: never a sync's",
+    ),
+    (
+        "src/db.rs",
+        "part_scan_rest",
+        "segment scan: {e}",
+        1,
+        "a read of a segment's bytes, on whose path no sync is issued: never a sync's",
+    ),
+    (
+        "src/db.rs",
+        "part_values_z",
+        "segment scan read: {e}",
+        2,
+        "a read of a segment's bytes, on whose path no sync is issued: never a sync's",
+    ),
+    (
+        "src/db.rs",
+        "raw_scan",
+        "segment scan: {e}",
+        1,
+        "a read of a segment's bytes, on whose path no sync is issued: never a sync's",
+    ),
+    (
+        "src/db.rs",
+        "cache_values",
+        "block cache read: {e}",
+        1,
+        "a read of a segment's bytes, on whose path no sync is issued: never a sync's",
+    ),
+    (
+        "src/db.rs",
+        "read_placed",
+        "segment read: {e}",
+        1,
+        "a read of a segment's bytes, on whose path no sync is issued: never a sync's",
+    ),
+    (
+        "src/db.rs",
+        "read_layers",
+        "segment read: {e}",
+        1,
+        "a read of a segment's bytes, on whose path no sync is issued: never a sync's",
+    ),
+    (
+        "src/db.rs",
+        "read_lone",
+        "segment read: {e}",
+        1,
+        "a read of a segment's bytes, on whose path no sync is issued: never a sync's",
+    ),
+    (
+        "src/db.rs",
+        "read_sources",
+        "segment read: {e}",
+        1,
+        "a read of a segment's bytes, on whose path no sync is issued: never a sync's",
+    ),
+    (
+        "src/db.rs",
+        "scan_merged",
+        "segment scan read: {e}",
+        1,
+        "a read of a segment's bytes, on whose path no sync is issued: never a sync's",
+    ),
+    (
+        "src/db.rs",
+        "count_in",
+        "segment count: {e}",
+        1,
+        "a read of a segment's bytes, on whose path no sync is issued: never a sync's",
+    ),
+    (
+        "src/db.rs",
+        "emit_over",
+        "block cache read: {e}",
+        1,
+        "a read of a segment's bytes, on whose path no sync is issued: never a sync's",
+    ),
+    (
+        "src/db.rs",
+        "scan",
+        "segment scan: {e}",
+        1,
+        "a read of a segment's bytes, on whose path no sync is issued: never a sync's",
+    ),
+    (
+        "src/db.rs",
+        "scan_until",
+        "segment scan: {e}",
+        1,
+        "a read of a segment's bytes, on whose path no sync is issued: never a sync's",
+    ),
+    (
+        "src/db.rs",
+        "values_at",
+        "block cache read: {e}",
+        1,
+        "a read of a segment's bytes, on whose path no sync is issued: never a sync's",
+    ),
+    (
+        "src/db.rs",
+        "values",
+        "segment scan read: {e}",
+        1,
+        "a read of a segment's bytes, on whose path no sync is issued: never a sync's",
+    ),
+];
+
+/// What is wrong with `hits` against `REWORDED_EXEMPT`: each site under no
+/// exemption, and each exemption that does not name as many sites as it
+/// says.
+fn rewording_faults(hits: &[(String, usize, String, String)]) -> Vec<String> {
+    let under = |f: &str, func: &str, lit: &str| {
+        REWORDED_EXEMPT
+            .iter()
+            .position(|(ef, efn, el, _, _)| *ef == f && *efn == func && lit.starts_with(el))
+    };
+    let mut out: Vec<String> = hits
+        .iter()
+        .filter(|(f, _, lit, func)| under(f, func, lit).is_none())
+        .map(|(f, ln, lit, func)| {
+            format!("{f}:{ln}: {func}: \"{lit}\": outside vault::context and vault::reworded")
+        })
+        .collect();
+    for (i, (ef, efn, el, n, why)) in REWORDED_EXEMPT.iter().enumerate() {
+        let got = hits
+            .iter()
+            .filter(|(f, _, lit, func)| under(f, func, lit) == Some(i))
+            .count();
+        if got != *n {
+            out.push(format!(
+                "{ef}: {efn}: \"{el}\": the exemption counts {n} sites and names {got} ({why})"
+            ));
+        }
+    }
+    out
+}
+
+/// Every error the library words from a caught one keeps the mark a
+/// failed sync carries: through `vault::context` or `vault::reworded`, or
+/// named exempt with its count and its reason. A site written straight
+/// with `err(&format!(".. {e}"))` would answer a failed sync once, as a
+/// plain error, where the store keeps it.
+#[test]
+fn every_error_the_library_rewords_keeps_the_sync_mark() {
+    let src = sources(&root());
+    let faults = rewording_faults(&rewordings(&src));
+    assert!(
+        faults.is_empty(),
+        "an error worded from a caught one, which drops a failed sync's mark:\n  {}",
+        faults.join("\n  ")
+    );
+}
+
+/// An exemption covers the sites it counts and no more: a second read in
+/// an exempt function, worded as the first, is red, and so is a site in a
+/// function no exemption names, a read's or not.
+#[test]
+fn a_site_planted_beside_an_exempt_one_is_red() {
+    let src = sources(&root());
+    let mut hits = rewordings(&src);
+    assert!(
+        rewording_faults(&hits).is_empty(),
+        "premise: the tree is green"
+    );
+    hits.push((
+        "src/db.rs".to_string(),
+        1,
+        "segment scan: {e}".to_string(),
+        "raw_scan".to_string(),
+    ));
+    let faults = rewording_faults(&hits);
+    assert!(
+        faults.len() == 1 && faults[0].contains("raw_scan") && faults[0].contains("names 2"),
+        "a second site under an exempt name: {faults:?}"
+    );
+    hits.pop();
+    hits.push((
+        "src/db.rs".to_string(),
+        1,
+        "segment read: {e}".to_string(),
+        "read_newest".to_string(),
+    ));
+    let faults = rewording_faults(&hits);
+    assert!(
+        faults.len() == 1 && faults[0].contains("read_newest: \"segment read: {e}\""),
+        "a read's site in a function no exemption names: {faults:?}"
+    );
+}
+
+/// The check finds a site planted in each of the shapes it reads, on one
+/// line and across lines -- the caught error shown inline, under another
+/// name, by position and through `to_string`, under a kind that is the
+/// caught error's own, and the caught error's words alone -- and none in a
+/// test module, through `context` or `reworded`, or that shows no error.
+#[test]
+fn a_planted_rewording_is_found() {
+    let planted = r#"
+fn a(e: std::io::Error) -> std::io::Error {
+    err(&format!("segment read: {e}"))
+}
+fn b(r: std::io::Result<()>) -> std::io::Result<()> {
+    r.map_err(|e| {
+        std::io::Error::other(format!(
+            "seal finish: {e:?}"
+        ))
+    })
+}
+fn c(e: std::io::Error) -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::InvalidData, format!("x: {e}"))
+}
+fn d(e: std::io::Error) -> std::io::Error {
+    vault::context(e, "segment read")
+}
+fn h(e: std::io::Error) -> std::io::Error {
+    std::io::Error::new(e.kind(), format!("of its kind: {e}"))
+}
+fn i(r: std::io::Result<()>) -> std::io::Result<()> {
+    r.map_err(|failed| err(&format!("another name: {failed}")))
+}
+fn j(e: std::io::Error) -> std::io::Error {
+    std::io::Error::other(format!("by position: {}", e))
+}
+fn k(e: &std::io::Error) -> std::io::Error {
+    err(&format!("its words: {}", e.to_string()))
+}
+fn l(held: &Option<std::io::Error>) -> std::io::Error {
+    let kept = held.as_ref().expect("one");
+    std::io::Error::new(kept.kind(), kept.to_string())
+}
+fn m(e: std::io::Error) -> std::io::Error {
+    vault::reworded(&e, format!("of its kind: {e}"))
+}
+fn n(count: u64) -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::Other, format!("{} keys", count))
+}
+fn f(n: u64) -> std::io::Error {
+    err(&format!("{n} keys: {e_count}"))
+}
+#[cfg(test)]
+mod tests {
+    fn g(e: std::io::Error) -> std::io::Error {
+        err(&format!("in a test: {e}"))
+    }
+}
+"#;
+    let src: BTreeMap<String, String> =
+        [("src/planted.rs".to_string(), planted.to_string())].into();
+    let hits = rewordings(&src);
+    let lits: Vec<&str> = hits.iter().map(|(_, _, l, _)| l.as_str()).collect();
+    assert_eq!(
+        lits,
+        vec![
+            "segment read: {e}",
+            "seal finish: {e:?}",
+            "x: {e}",
+            "of its kind: {e}",
+            "another name: {failed}",
+            "by position: {}",
+            "its words: {}",
+            "kept.to_string()"
+        ],
+        "{hits:?}"
     );
 }

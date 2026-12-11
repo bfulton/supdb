@@ -626,3 +626,37 @@ scan_at_probe::scans
 # 20,004. This change's part is 30 instructions a table against 283d193e
 # (240 over the run), with the same eight tables made in the same order.
 ~land: supdb::db::MemTable::index_insert 0.0624
+# In `land` alone, whose toggle runs nine settles in its hundred thousand
+# operations: a settle's own instructions, 72 over the run against
+# 80ca119, eight a settle. Five are the base's (283d193e reads 45 over
+# the run against 80ca119, under the toggle's slack alone, and has no row),
+# three the read of the word an open run's sync helper has stored
+# (`AlignedWriter::helper_failed`), which a settle makes because it syncs
+# nothing of the run and would answer `Ok` over the helper's failed
+# fdatasync: 450 at 283d193e, 477 with it. Neither crosses the slack; the
+# two together do, by eight. The bound is 73 over the run: 72 as a
+# decimal an operation is not held exactly.
+~land: supdb::db::Db::settle 0.00073
+# In `land` again, which makes eight seals: a seal's own instructions, 128
+# over the run against 80ca119, sixteen a seal (1,488 at the base; 1,552
+# with the first look, 1,616 with both). Eight are its look for the
+# segment work's answer before it takes its batch, as a commit looks
+# (`Shared::take_maint_err`), and eight its read of the stop's flag, as a
+# sync and a flush read it (`Shared::seal_wedged`): without the first a
+# seal behind a stop nobody had heard logged its batch and marked it
+# before it answered the failure, and without the second one that fell
+# between the flag and the answer answered `Ok`.
+~land: supdb::db::Db::seal_live 0.0013
+# In `land` again: `patch_block`, one instruction a call over 283d193e's
+# (+12,465 over the run, in 12,5xx calls; +12,468 against 80ca119), with
+# its source, and the source of every function it calls or inlines, the
+# base's byte for byte. What was read: the same 67 call targets with the
+# same counts in both binaries; 3,625 instructions at the base and 3,631
+# at the head; `self` spilled at entry and reloaded, and the block that
+# marks the table dirty placed ahead of where the base has it. With the
+# read paths' error sites moved (`vault::context`) the run charged
+# `Reader::raw_scan` two a call and this nothing. Cleared: `Shared`'s
+# lost field put back, and `merge_due` under one name or two. The hunk
+# that moves it is not named (`ROADMAP.md`, a count that moves with its
+# source unchanged).
+~land: supdb::db::Reader::patch_block 0.126

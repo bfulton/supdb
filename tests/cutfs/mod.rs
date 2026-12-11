@@ -186,6 +186,13 @@ struct Sess {
     fault: Option<Fault>,
     faults: u64,
     before_ticket: Option<Hook>,
+    /// A seam a sync of a file passes in flight: its ticket taken and the
+    /// bytes it covers read, the call itself not yet made
+    /// (`Session::in_flight`).
+    in_flight: Option<Hook>,
+    /// A seam a sync of a file passes once its call has answered `0`,
+    /// before what it covered is recorded (`Session::returned`).
+    returned: Option<Hook>,
     /// Called outside the layer's lock as a sync begins, before its step
     /// is counted or its fault asked (`Session::before_sync`).
     before_sync: Option<Hook>,
@@ -574,6 +581,11 @@ fn take(sid: usize, n: u64, what: String) {
         for l in &states {
             for e in l.values().filter(|e| !e.dir) {
                 cut.data.entry(e.id).or_insert_with(|| {
+                    // The last sync that returned, and no sync in flight
+                    // (`covered` is a failure's): a sync the cut finds in
+                    // flight has answered nothing, and what it was to
+                    // cover is what stands now, laid or not as the mode
+                    // lays any byte no sync covers.
                     let synced = s.images.get(&e.id).cloned().unwrap_or_default();
                     let present = paths.get(&e.id).and_then(|p| own_read("the cut", p, true));
                     (synced, present)
@@ -631,10 +643,10 @@ fn on_fd(fd: c_int, what: &str, real: impl FnOnce() -> c_long) -> c_long {
 }
 
 /// Whether a call writes a file's bytes: the writes, and the kernel's own
-/// copies into a file (`copy_file_range`, `sendfile`), each a write of the
+/// copies into a file (`copy_file_range`, `sendfile`, `splice`), each a write of the
 /// file it copies into.
 fn writes(what: &str) -> bool {
-    what.contains("write") || what == "copy_file_range" || what == "sendfile"
+    what.contains("write") || what == "copy_file_range" || what == "sendfile" || what == "splice"
 }
 
 /// A name change of `name` the session's rule names: its directory's
@@ -680,6 +692,38 @@ fn dir_writeback_failed(s: &mut Sess, name: &Path, what: &str) {
     }
 }
 
+/// The bytes of file `id` that a sync which answers `Ok` has read, as a
+/// failure made now finds them: the newest of the last sync that returned
+/// and of each still in flight, by the ticket it began under. A sync in
+/// flight began before the failure, is owed nothing of it and answers
+/// `Ok`, so what it read is on the device; one that began after it did
+/// and has returned read all of that and more. Taken from the newest in
+/// flight wherever one was, the bytes a later sync had covered and
+/// returned over were laid as lost: under load a store in one file has
+/// fdatasyncs of its data file in flight across a hundred steps.
+fn covered(s: &Sess, id: Id) -> Vec<u8> {
+    let done = s
+        .images
+        .get(&id)
+        .map(|b| (s.ticks.get(&Key::File(id)).copied().unwrap_or(0), b));
+    let flying = s
+        .inflight
+        .get(&id)
+        .and_then(|v| v.iter().max_by_key(|(t, _)| *t))
+        .map(|(t, b)| (*t, b));
+    match (done, flying) {
+        (Some((td, d)), Some((tf, f))) => {
+            if tf > td {
+                f.clone()
+            } else {
+                d.clone()
+            }
+        }
+        (Some((_, b)), None) | (None, Some((_, b))) => b.clone(),
+        (None, None) => Vec::new(),
+    }
+}
+
 /// A write the session's rule names: its writeback fails, recorded on the
 /// file as `WbFault` says.
 fn writeback_failed(fd: c_int, what: &str) {
@@ -698,6 +742,14 @@ fn writeback_failed(fd: c_int, what: &str) {
     if !rule(what, &p) {
         return;
     }
+    writeback_lost(s, fd, id, what, libc::EIO);
+}
+
+/// The writeback of `fd`'s file failed with `e` behind a call that has
+/// answered: the pages dirty now are lost, and every description open on
+/// the file, `fd`'s too, is owed the error, or, where none hears it, the
+/// first sync through one opened after it (`WbRecord`).
+fn writeback_lost(s: &mut Sess, fd: c_int, id: Id, what: &str, e: i32) {
     let now = own_read_fd(what, fd);
     let open_at: Vec<c_int> = std::fs::read_dir("/proc/self/fd")
         .into_iter()
@@ -706,12 +758,14 @@ fn writeback_failed(fd: c_int, what: &str) {
         .filter_map(|e| e.file_name().to_str()?.parse::<c_int>().ok())
         .filter(|&o| id_of_fd(o) == Some(id))
         .collect();
-    let synced = s.images.get(&id).cloned().unwrap_or_default();
+    // What no sync that answers `Ok` had read is lost, as at a failed
+    // sync (`covered`).
+    let synced = covered(s, id);
     s.tick += 1;
     let t = s.tick;
     s.lossy.entry(id).or_insert((t, synced, now));
     for &o in &open_at {
-        s.owed.push((o, id, libc::EIO));
+        s.owed.push((o, id, e));
     }
     s.trail.push(format!(
         "   (the layer fails the writeback of this {what}: told to the descriptors {open_at:?})"
@@ -728,6 +782,132 @@ fn writeback_failed(fd: c_int, what: &str) {
     {
         WB_LIVE.fetch_add(1, Ordering::AcqRel);
     }
+}
+
+/// A sync of `fd` failed with `e`: the pages dirty now are lost, and every
+/// other description open on the file is owed the error.
+fn lose(sid: usize, fd: c_int, e: i32) {
+    enter(|| {
+        let Some(id) = id_of_fd(fd) else { return };
+        // A directory has no bytes of its own to lose here: its names
+        // are the listing's (`hold_names`).
+        let dir = std::fs::metadata(format!("/proc/self/fd/{fd}")).is_ok_and(|m| m.is_dir());
+        let now = if dir {
+            Vec::new()
+        } else {
+            own_read_fd("a sync's fault", fd)
+        };
+        let others: Vec<c_int> = std::fs::read_dir("/proc/self/fd")
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|e| e.file_name().to_str()?.parse::<c_int>().ok())
+            // Another description, not a duplicate of this one: the
+            // kernel reports the error once to a description, and this
+            // call is its report to the one `fd` shares with its dups.
+            .filter(|&o| o != fd && id_of_fd(o) == Some(id) && !same_description(o, fd))
+            .collect();
+        let mut st = state();
+        if let Some(s) = st.sessions.get_mut(sid).and_then(|s| s.as_mut()) {
+            let synced = covered(s, id);
+            s.tick += 1;
+            let t = s.tick;
+            s.lossy.entry(id).or_insert((t, synced, now));
+            for o in others {
+                s.owed.push((o, id, e));
+            }
+        }
+    });
+}
+
+/// The error a sync of `id` through `fd` is owed, taken: the one a failed
+/// sync through another description, or a failed writeback, left this one,
+/// or a writeback error no description has been told of where `fd` was
+/// opened after it (`WbRecord`), told once.
+fn owed_error(s: &mut Sess, fd: c_int, id: Id, what: &str) -> Option<i32> {
+    if let Some(i) = s.owed.iter().position(|&(o, x, _)| o == fd && x == id) {
+        let (_, _, e) = s.owed.remove(i);
+        // Told once to the description: its dups are told by this report
+        // too.
+        s.owed
+            .retain(|&(o, x, _)| !(x == id && same_description(o, fd)));
+        if let Some(r) = s.wb.get_mut(&id) {
+            r.told = true;
+        }
+        s.trail.push(format!(
+            "   (this {what} is owed errno {e} by a failed sync of the file)"
+        ));
+        return Some(e);
+    }
+    let r = s.wb.get_mut(&id)?;
+    if r.told || r.open_at.contains(&fd) {
+        return None;
+    }
+    r.told = true;
+    s.trail.push(format!(
+        "   (this {what}, of a description opened after a writeback error no one was told of, is told it)"
+    ));
+    Some(libc::EIO)
+}
+
+/// A `sync_file_range`. With a wait (`SYNC_FILE_RANGE_WAIT_BEFORE` or
+/// `_AFTER`) it is a step named `sync_file_range` that reads the file's
+/// writeback error as an `fsync` does: a rule's failure of it loses what a
+/// failed sync loses (`lose`) and is its answer, and it answers an error
+/// owed this description (`owed_error`). With none it only starts a
+/// writeback, a step named `writeback`: Linux answers it before the device
+/// has answered anything, so a rule's failure of it is the writeback
+/// failing behind it (`writeback_lost`) -- the call answers `0`. Nothing
+/// is recorded as kept either way: the call asks the device for no flush,
+/// so it promises nothing a crash keeps.
+fn on_range(fd: c_int, flags: c_uint, real: impl FnOnce() -> c_long) -> c_long {
+    if ACTIVE.load(Ordering::Acquire) == 0 {
+        return real();
+    }
+    let waits = flags & (libc::SYNC_FILE_RANGE_WAIT_BEFORE | libc::SYNC_FILE_RANGE_WAIT_AFTER) != 0;
+    let what = if waits {
+        "sync_file_range"
+    } else {
+        "writeback"
+    };
+    let at = enter(|| {
+        let p = fd_path(fd)?;
+        let sid = find(&p)?;
+        let fault = step(sid, what, &p);
+        Some((sid, fault))
+    })
+    .flatten();
+    let Some((sid, fault)) = at else {
+        return real();
+    };
+    if let Some(e) = fault {
+        if waits {
+            lose(sid, fd, e);
+            return failed(e);
+        }
+        enter(|| {
+            let Some(id) = id_of_fd(fd) else { return };
+            let mut st = state();
+            if let Some(s) = st.sessions.get_mut(sid).and_then(|s| s.as_mut()) {
+                writeback_lost(s, fd, id, what, e);
+            }
+        });
+        return 0;
+    }
+    if waits {
+        let owed = enter(|| {
+            let id = id_of_fd(fd)?;
+            let mut st = state();
+            let s = st.sessions.get_mut(sid).and_then(|s| s.as_mut())?;
+            owed_error(s, fd, id, what)
+        })
+        .flatten();
+        if let Some(e) = owed {
+            return failed(e);
+        }
+    }
+    let _g = GATE.read().unwrap_or_else(|e| e.into_inner());
+    real()
 }
 
 /// An `fsync` or `fdatasync`: a step, and where it succeeds what it covered
@@ -780,46 +960,7 @@ fn on_sync_answered(fd: c_int, what: &str, real: impl FnOnce() -> c_long) -> c_l
         return real();
     };
     if let Some(e) = fault {
-        // The pages dirty now are lost, and every other description open on
-        // the file is owed the error.
-        enter(|| {
-            let Some(id) = id_of_fd(fd) else { return };
-            // A directory has no bytes of its own to lose here: its names
-            // are the listing's (`hold_names`).
-            let dir = std::fs::metadata(format!("/proc/self/fd/{fd}")).is_ok_and(|m| m.is_dir());
-            let now = if dir {
-                Vec::new()
-            } else {
-                own_read_fd("a sync's fault", fd)
-            };
-            let others: Vec<c_int> = std::fs::read_dir("/proc/self/fd")
-                .into_iter()
-                .flatten()
-                .flatten()
-                .filter_map(|e| e.file_name().to_str()?.parse::<c_int>().ok())
-                // Another description, not a duplicate of this one: the
-                // kernel reports the error once to a description, and this
-                // call is its report to the one `fd` shares with its dups.
-                .filter(|&o| o != fd && id_of_fd(o) == Some(id) && !same_description(o, fd))
-                .collect();
-            let mut st = state();
-            if let Some(s) = st.sessions.get_mut(sid).and_then(|s| s.as_mut()) {
-                // The newest bytes a sync covers or, still in flight, read.
-                let synced = s
-                    .inflight
-                    .get(&id)
-                    .and_then(|v| v.iter().max_by_key(|(t, _)| *t))
-                    .map(|(_, b)| b.clone())
-                    .or_else(|| s.images.get(&id).cloned())
-                    .unwrap_or_default();
-                s.tick += 1;
-                let t = s.tick;
-                s.lossy.entry(id).or_insert((t, synced, now));
-                for o in others {
-                    s.owed.push((o, id, e));
-                }
-            }
-        });
+        lose(sid, fd, e);
         return failed(e);
     }
     let hook = enter(|| {
@@ -833,7 +974,7 @@ fn on_sync_answered(fd: c_int, what: &str, real: impl FnOnce() -> c_long) -> c_l
     if let Some(h) = hook {
         h(what, &p);
     }
-    let _g = GATE.read().unwrap_or_else(|e| e.into_inner());
+    let mut gate = Some(GATE.read().unwrap_or_else(|e| e.into_inner()));
     // What the sync covers is what stood as it began, read under the
     // session's lock with a ticket, so that of two syncs of one file the
     // one that began later is the one kept, whichever returns last. The
@@ -848,32 +989,8 @@ fn on_sync_answered(fd: c_int, what: &str, real: impl FnOnce() -> c_long) -> c_l
         let id = id_of_fd(fd);
         let ticket = match st.sessions.get_mut(sid).and_then(|s| s.as_mut()) {
             Some(s) => {
-                let owed =
-                    id.and_then(|id| s.owed.iter().position(|&(o, x, _)| o == fd && x == id));
-                if let Some(i) = owed {
-                    let (_, _, e) = s.owed.remove(i);
-                    // Told once to the description: its dups are told by
-                    // this report too.
-                    s.owed
-                        .retain(|&(o, x, _)| !(x == id.unwrap_or(x) && same_description(o, fd)));
-                    if let Some(r) = id.and_then(|id| s.wb.get_mut(&id)) {
-                        r.told = true;
-                    }
-                    s.trail.push(format!(
-                        "   (this {what} is owed errno {e} by a failed sync of the file)"
-                    ));
+                if let Some(e) = id.and_then(|id| owed_error(s, fd, id, what)) {
                     return Err(e);
-                }
-                // A description opened after a writeback error no
-                // description has been told of is told it, once.
-                if let Some(r) = id.and_then(|id| s.wb.get_mut(&id)) {
-                    if !r.told && !r.open_at.contains(&fd) {
-                        r.told = true;
-                        s.trail.push(format!(
-                            "   (this {what}, of a description opened after a writeback error no one was told of, is told it)"
-                        ));
-                        return Err(libc::EIO);
-                    }
                 }
                 s.tick += 1;
                 s.tick
@@ -908,20 +1025,71 @@ fn on_sync_answered(fd: c_int, what: &str, real: impl FnOnce() -> c_long) -> c_l
         Some(Ok(x)) => Some(x),
         None => None,
     };
+    if matches!(&seen, Some((_, (false, _, _)))) {
+        let hook = enter(|| {
+            let st = state();
+            st.sessions
+                .get(sid)
+                .and_then(|s| s.as_ref())
+                .and_then(|s| s.in_flight.clone())
+        })
+        .flatten();
+        if let Some(h) = hook {
+            // Outside the gate, which is the whole process's: a test that
+            // holds a sync here would hold every cut of every session
+            // behind it, and every call of the process behind the cut that
+            // waits (a second seal's write never made, in one run of a
+            // thousand beside another test's cut). The sync makes no call
+            // while it is held, and takes the gate again for its own.
+            drop(gate.take());
+            h(what, &p);
+            gate = Some(GATE.read().unwrap_or_else(|e| e.into_inner()));
+        }
+    }
     let r = real();
-    if let Some((ticket, (_, Some((id, _)), _))) = &seen {
-        let (ticket, id) = (*ticket, *id);
+    // In flight until what it covered is recorded, under the one hold of
+    // the session's lock that records it below: a failure that falls
+    // between the call's return and that record still finds the sync among
+    // those in flight (`covered`). Taken off the list here, at the return,
+    // it was in neither place for that stretch, a failed sync of another
+    // description laid what it had read as lost, and the next sync to
+    // return was laid over that loss (`past_loss`), over a page whose own
+    // sync had answered `Ok`.
+    let flying = match &seen {
+        Some((ticket, (_, Some((id, _)), _))) => Some((*ticket, *id)),
+        _ => None,
+    };
+    let landed = |s: &mut Sess| {
+        if let Some((ticket, id)) = flying {
+            if let Some(v) = s.inflight.get_mut(&id) {
+                v.retain(|(t, _)| *t != ticket);
+            }
+        }
+    };
+    if r != 0 {
         enter(|| {
             let mut st = state();
             if let Some(s) = st.sessions.get_mut(sid).and_then(|s| s.as_mut()) {
-                if let Some(v) = s.inflight.get_mut(&id) {
-                    v.retain(|(t, _)| *t != ticket);
-                }
+                landed(s);
             }
         });
-    }
-    if r != 0 {
         return r;
+    }
+    if matches!(&seen, Some((_, (false, _, _)))) {
+        let hook = enter(|| {
+            let st = state();
+            st.sessions
+                .get(sid)
+                .and_then(|s| s.as_ref())
+                .and_then(|s| s.returned.clone())
+        })
+        .flatten();
+        if let Some(h) = hook {
+            // Outside the gate, as the seam in flight is.
+            drop(gate.take());
+            h(what, &p);
+            gate = Some(GATE.read().unwrap_or_else(|e| e.into_inner()));
+        }
     }
     let after = if std::env::var("CUTFS_DEBUG").is_ok() {
         enter(|| std::fs::read(format!("/proc/self/fd/{fd}")).ok()).flatten()
@@ -953,6 +1121,7 @@ fn on_sync_answered(fd: c_int, what: &str, real: impl FnOnce() -> c_long) -> c_l
         }
         let mut st = state();
         if let Some(s) = st.sessions.get_mut(sid).and_then(|s| s.as_mut()) {
+            landed(s);
             s.syncs += 1;
             let skip = match s.skip.as_mut() {
                 Some(f) => f(what, &p),
@@ -991,6 +1160,8 @@ fn on_sync_answered(fd: c_int, what: &str, real: impl FnOnce() -> c_long) -> c_l
             }
         }
     }
+    // The gate held to here, as it was: the record above is the call's.
+    drop(gate);
     r
 }
 
@@ -1161,6 +1332,33 @@ pub unsafe extern "C" fn fdatasync(fd: c_int) -> c_int {
 }
 
 /// # Safety
+/// libc's `sync_file_range`.
+#[no_mangle]
+pub unsafe extern "C" fn sync_file_range(fd: c_int, at: i64, len: i64, flags: c_uint) -> c_int {
+    // SAFETY: as `fsync`.
+    ret_int(on_range(fd, flags, || unsafe {
+        libc::syscall(libc::SYS_sync_file_range, fd, at, len, flags)
+    }))
+}
+
+/// # Safety
+/// libc's `splice`: a write of the file it moves bytes into.
+#[no_mangle]
+pub unsafe extern "C" fn splice(
+    from: c_int,
+    from_at: *mut i64,
+    to: c_int,
+    to_at: *mut i64,
+    n: usize,
+    flags: c_uint,
+) -> isize {
+    // SAFETY: as `fsync`.
+    on_fd(to, "splice", || unsafe {
+        libc::syscall(libc::SYS_splice, from, from_at, to, to_at, n, flags)
+    }) as isize
+}
+
+/// # Safety
 /// libc's `write`.
 #[no_mangle]
 pub unsafe extern "C" fn write(fd: c_int, buf: *const c_void, n: usize) -> isize {
@@ -1323,6 +1521,21 @@ pub unsafe extern "C" fn linkat(
     }))
 }
 
+/// # Safety
+/// libc's `rmdir`.
+#[no_mangle]
+pub unsafe extern "C" fn rmdir(path: *const c_char) -> c_int {
+    let paths = if ACTIVE.load(Ordering::Acquire) == 0 {
+        vec![]
+    } else {
+        enter(|| vec![resolve(libc::AT_FDCWD, path)]).unwrap_or_default()
+    };
+    // SAFETY: as `fsync`.
+    ret_int(on_names("rmdir", &paths, || unsafe {
+        libc::syscall(libc::SYS_unlinkat, libc::AT_FDCWD, path, libc::AT_REMOVEDIR)
+    }))
+}
+
 /// An open that may create its file: a change of names where `O_CREAT`
 /// asks for one, so that a creation is ordered among the renames and the
 /// unlinks; a plain open otherwise. The mode is read as a fixed third
@@ -1340,6 +1553,29 @@ fn on_open(dirfd: c_int, path: *const c_char, flags: c_int, mode: c_uint) -> c_i
     let paths = enter(|| vec![resolve(dirfd, path)]).unwrap_or_default();
     on_names("create", &paths, real) as c_int
 }
+
+// libc's `open` is the layer's `open64`: the compiler refuses a definition
+// of `open` that is not variadic, which a stable one cannot be, so the
+// symbol is made in assembly and jumps there with the caller's arguments
+// as they came, which on these ABIs is where a fixed third one is read.
+#[cfg(target_arch = "x86_64")]
+std::arch::global_asm!(
+    ".globl open",
+    ".type open, @function",
+    "open:",
+    "jmp {open64}",
+    ".size open, . - open",
+    open64 = sym open64,
+);
+#[cfg(target_arch = "aarch64")]
+std::arch::global_asm!(
+    ".globl open",
+    ".type open, %function",
+    "open:",
+    "b {open64}",
+    ".size open, . - open",
+    open64 = sym open64,
+);
 
 /// # Safety
 /// libc's `open64`.
@@ -1404,6 +1640,8 @@ pub fn watch(roots: &[&Path]) -> Session {
             fault: None,
             faults: 0,
             before_ticket: None,
+            in_flight: None,
+            returned: None,
             before_sync: None,
             writeback: None,
             wb: HashMap::new(),
@@ -1568,6 +1806,25 @@ impl Session {
     /// (`Hook`).
     pub fn before_ticket(&self, h: Hook) {
         self.with(|s| s.before_ticket = Some(h));
+    }
+
+    /// Calls `h` with each sync of a file in flight, outside the layer's
+    /// lock: its ticket is taken and what it covers is read, and its call
+    /// is not yet made. A test holds one thread's sync there while another
+    /// description's call on the same file is made and failed: the sync
+    /// began before the failure, is owed nothing of it, and covers what it
+    /// read.
+    pub fn in_flight(&self, h: Hook) {
+        self.with(|s| s.in_flight = Some(h));
+    }
+
+    /// Calls `h` with each sync of a file whose call has answered `0`,
+    /// outside the layer's lock, before the layer records what the sync
+    /// covered. A test holds a sync there while another description's sync
+    /// of the file fails: the held sync has answered, and what it read is
+    /// on the device.
+    pub fn returned(&self, h: Hook) {
+        self.with(|s| s.returned = Some(h));
     }
 
     /// Calls `h` with each sync's call and path as it begins, outside the

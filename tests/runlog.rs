@@ -859,6 +859,14 @@ fn a_barrier_whose_guard_fails_is_kept() {
     }
 }
 
+/// The manifest's two slots as they stand on disk, byte for byte.
+fn slots_named(d: &Path) -> Vec<Vec<u8>> {
+    names(d, "manifest")
+        .iter()
+        .map(|n| std::fs::read(d.join(n)).unwrap())
+        .collect()
+}
+
 /// The slot of the next run's file (`Db::run_spare_state`): nothing, its
 /// id reserved, the file made ahead, the file tried and not made.
 const SPARE_OFF: u8 = 0;
@@ -882,16 +890,17 @@ fn wait_for_spare(db: &Db, state: u8) {
 }
 
 /// A failure of the directory's fsync that the segment work meets outside
-/// a seal's own step, while a seal is in flight, is that seal's failure:
+/// a seal's own step, while a seal is in flight, is kept where it is met:
 /// the kernel reports a recorded error once to the segment work's one
 /// description, so the seal's own sync after it would answer `Ok` over
 /// names the failed one was to cover. Here the sync for a run's file made
-/// ahead fails while a run's close is held on its thread: the close's
-/// landing answers the failure, the seals stop, the flush after says so,
-/// and the store reopens with every commit it acknowledged. With no seal
-/// in flight the same failure costs the file alone (the test above).
+/// ahead fails while a run's close is held on its thread: the seals stop,
+/// the close never lands, the flush after says so, and the store reopens
+/// with every commit it acknowledged. With no seal in flight the same
+/// failure is kept the same way (the test below, and
+/// `tests/everysync.rs` with the sync itself failed).
 #[test]
-fn a_directory_sync_failed_beside_a_seal_in_flight_is_that_seals_failure() {
+fn a_directory_sync_failed_beside_a_seal_in_flight_is_kept_and_no_seal_lands() {
     let always = || Options {
         sync: SyncPolicy::Always,
         adaptive_shape: false,
@@ -914,19 +923,25 @@ fn a_directory_sync_failed_beside_a_seal_in_flight_is_that_seals_failure() {
     db.fail_next_spare_sync();
     db.run_spare_look_again();
     wait_for_spare(&db, SPARE_FAILED);
-    db.hold_seal_landing(false);
     let t = std::time::Instant::now();
-    while db.in_flight().0 {
-        assert!(t.elapsed().as_secs() < 60, "the close never ended");
+    while !db.seals_wedged() {
+        assert!(
+            t.elapsed().as_secs() < 60,
+            "the directory's failed sync beside a seal was not kept"
+        );
         std::thread::sleep(std::time::Duration::from_millis(1));
     }
-    assert!(
-        db.seals_wedged(),
-        "a seal landed after a directory sync had failed beside it"
-    );
+    let slots = slots_named(&d);
+    db.hold_seal_landing(false);
     assert!(
         db.flush().is_err(),
         "the flush after a directory sync failed beside a seal answered Ok"
+    );
+    assert!(db.settle().is_err(), "a settle answers the kept failure");
+    assert_eq!(
+        slots_named(&d),
+        slots,
+        "a slot was written after a directory sync had failed beside a seal"
     );
     drop(db);
     let db = Db::open(&d, always()).unwrap();
@@ -1057,7 +1072,8 @@ fn a_run_begun_in_a_file_made_ahead_asks_for_no_barrier() {
     assert_eq!((w.run_names, w.run_spares), (0, 1));
     assert_eq!(db.run_spare_state(), SPARE_WANTED);
     // That sync failing: the file it made is no spare and is gone, and
-    // the run after makes its own, with its own barrier.
+    // the store keeps the failure, as it keeps any failed sync of its
+    // files: the description that met it will not report it again.
     db.fail_next_spare_sync();
     db.run_spare_look_again();
     wait_for_spare(&db, SPARE_FAILED);
@@ -1067,28 +1083,18 @@ fn a_run_begun_in_a_file_made_ahead_asks_for_no_barrier() {
         "the file that is no spare was left"
     );
     assert_eq!(db.seal_waits().run_spares_made, made);
-    db.put(&key(2), b"closes the run");
-    db.commit().unwrap();
-    // The run closed into the log's table, which holds that write: a key
-    // above everything opens a run only once it is sealed. The landing
-    // that follows makes no file, the slot holding one tried and not
-    // made until the run it was for has begun.
-    db.hold_seal_landing(true);
-    db.seal().unwrap();
-    ordered_batch(&mut db, 5);
-    let w = db.seal_waits();
-    assert_eq!(
-        (w.run_names, w.run_spares),
-        (1, 1),
-        "the run with no file made ahead made its own barrier"
-    );
-    db.hold_seal_landing(false);
-    db.close().unwrap();
-    assert_eq!(run_files(&d), Vec::<String>::new());
+    db.put(&key(2), b"refused");
+    let e = db
+        .commit()
+        .expect_err("a commit after the spare's failed sync answered Ok");
+    assert!(e.to_string().contains("until it is reopened"), "kept: {e}");
+    assert!(db.flush().is_err(), "a flush answers the kept failure");
+    drop(db);
     let db = Db::open(&d, always()).unwrap();
-    for b in 1..=5 {
+    for b in 1..=4 {
         assert!(holds(&db, b), "batch {b} is gone");
     }
+    assert!(values(&db, &key(2)).is_empty(), "the refused write");
     db.close().unwrap();
     let _ = std::fs::remove_dir_all(&d);
 

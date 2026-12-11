@@ -2165,10 +2165,9 @@ struct StepAnswers {
     /// Whether a seal comes to it, or the next slot a flush writes.
     by_seal: bool,
     /// The first commit after the failure, with nothing staged, where no
-    /// call took it before: the segment work posts a failure it met on its
-    /// own turn for the writer once, and the first commit or flush to come
-    /// takes it, as the error itself; a stopped queue answers every flush
-    /// after with the stop, which names it.
+    /// call answered it before: the segment work leaves a failure it met
+    /// on its own turn for the writer, and a commit whose look came before
+    /// it answers `Ok`.
     first_commit: Answer,
     /// A commit, with nothing staged, after one that answered.
     commit_after: Answer,
@@ -2185,54 +2184,53 @@ struct StepAnswers {
 
 /// The kinds a test can fail (`Db::fail_next_seal_sync`,
 /// `fail_next_seal_dir_sync`, `fail_next_landing`, `fail_next_slot_sync`).
-/// A seal's step stops the seal queue for good (`Db::seals_wedged`): every
-/// flush and settle answers it, the first commit after it answers it where
-/// the segment work posted it and no flush took it, the commits after that
-/// go on, and a sync answers nothing of it
+/// Each is kept (`Db::lost`): from the call that first answers it, every
+/// commit, flush, settle and sync answers it until the store is reopened,
+/// a slot's sync as a seal's step. The first commit after the failure
+/// answers it where the segment work met it on its own turn, and `Ok`
+/// where its look came before it
 /// (tests/durable.rs: a_commit_after_a_seal_failed_on_the_segment_works_turn_answers_it,
-/// a_seal_whose_directory_fsync_failed_is_named_by_no_manifest). A slot's
-/// sync is answered once and the store writes the next slot (the os_
-/// tests there).
+/// a_seal_whose_directory_fsync_failed_is_named_by_no_manifest).
 const SEAL_STEPS: [StepAnswers; 4] = [
     StepAnswers {
         step: "seal's fsync",
         by_seal: true,
         first_commit: Answer::Either,
-        commit_after: Answer::Ok,
+        commit_after: Answer::It,
         flush_after: Answer::It,
         settle_after: Answer::It,
-        sync_after: Answer::Ok,
+        sync_after: Answer::It,
         sync_after_frameless: Answer::It,
     },
     StepAnswers {
         step: "seal's directory fsync",
         by_seal: true,
         first_commit: Answer::Either,
-        commit_after: Answer::Ok,
+        commit_after: Answer::It,
         flush_after: Answer::It,
         settle_after: Answer::It,
-        sync_after: Answer::Ok,
+        sync_after: Answer::It,
         sync_after_frameless: Answer::It,
     },
     StepAnswers {
         step: "landing",
         by_seal: true,
         first_commit: Answer::Either,
-        commit_after: Answer::Ok,
+        commit_after: Answer::It,
         flush_after: Answer::It,
         settle_after: Answer::It,
-        sync_after: Answer::Ok,
+        sync_after: Answer::It,
         sync_after_frameless: Answer::It,
     },
     StepAnswers {
         step: "manifest slot's fdatasync",
         by_seal: false,
-        first_commit: Answer::Ok,
-        commit_after: Answer::Ok,
-        flush_after: Answer::Ok,
-        settle_after: Answer::Ok,
-        sync_after: Answer::Ok,
-        sync_after_frameless: Answer::Ok,
+        first_commit: Answer::Either,
+        commit_after: Answer::It,
+        flush_after: Answer::It,
+        settle_after: Answer::It,
+        sync_after: Answer::It,
+        sync_after_frameless: Answer::It,
     },
 ];
 
