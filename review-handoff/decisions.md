@@ -3530,3 +3530,19 @@ Cipher memory file left after Db::crash: if the published state holds it, retire
 - Ruled: (A) a line at the sum naming both sides' moves, written once after
   threads merges tenx's head (whose lines move the same rows). (B) threads'
   own to bring back or name by instruction now, `append_pinned` first.
+
+### 12:24 PM ET, Dec 11: #96 at 8ed9de9d; qemu's litmus; my checks
+
+- Hosted cross-arm on 65c3aed3 red: the `Charge` litmus missed 16 of
+  739,571 under qemu-user. tenx's counts: it misses under qemu at
+  2e7b19d5 too, none natively, none on the hosted macOS runner; qemu runs
+  the guest's SC store without a barrier (tenx's reading, consistent with
+  the counts). 8ed9de9d holds the miss count off `supdb_emulated` only.
+  Accepted under CLAUDE.md's qemu rule.
+- Mine: `build test lint lists` on 65c3aed3 all passed; `lint lists` on
+  8ed9de9d passed; both litmus tests natively on 8ed9de9d passed.
+- For the final step (tenx's thought): every store-buffering hand-off with a
+  lock on one side read for a fence; only the hosted arm runners show it.
+- Still owed before #96 merges: the room's litmus wide on real arm64
+  (about 30,000 rounds, fenced 0 missed, unfenced missing), and the hosted
+  run on 8ed9de9d, `quick` read cell by cell.
