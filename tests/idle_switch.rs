@@ -16,7 +16,7 @@ fn with_the_switch_set_a_store_at_rest_never_sleeps() {
     let d = std::env::temp_dir().join(format!("supdb-next-idle-switch-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&d);
     std::fs::create_dir_all(&d).unwrap();
-    let mut db = Db::open(&d, common::options()).unwrap();
+    let mut db = Db::create(&d, common::options()).unwrap();
     for i in 0..20_000u32 {
         db.put(&i.to_be_bytes(), b"value");
     }

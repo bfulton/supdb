@@ -304,7 +304,7 @@ fn heap(len: usize, zeroed: bool) -> std::io::Result<*mut u8> {
 #[cold]
 fn refused() -> std::io::Error {
     let e = std::io::Error::last_os_error();
-    std::io::Error::new(e.kind(), format!("block: a mapping refused: {e}"))
+    super::vault::reworded(&e, format!("block: a mapping refused: {e}"))
 }
 
 /// The error a test's refusal answers (`Refusal`): the kernel's for a

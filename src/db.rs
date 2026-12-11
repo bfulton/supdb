@@ -67318,6 +67318,12 @@ impl Maint {
     /// controller (`ZPages::Auto`) at the raw gate, settled. Each word read
     /// here is one whose change wakes the thread, or one the loop itself
     /// writes. Anything this does not know of keeps the loop polling.
+    /// A stopped seal queue (`Shared::seal_wedged`, `seals_stopped`) is
+    /// nothing in flight: a seal between its phases, or one the stop left
+    /// queued, keeps the loop awake by the queue, every waiter on this
+    /// thread reads the stop itself and is woken by its raise
+    /// (`Shared::wedge`), and a stopped store at rest sleeps, and sweeps
+    /// on its way, as any other.
     fn idle_now(&mut self) -> bool {
         // A drain's owed scheduling (`flush_owed`) is owed to a merge in
         // flight, which the first term asks after: the last landing pays
@@ -67330,8 +67336,7 @@ impl Maint {
             && self.z_sampling.is_none()
             && self.z_rewarm.is_none()
             && self.spares.is_empty()
-            && self.retiring_tmps.is_empty()
-            && !self.seal_between_phases())
+            && self.retiring_tmps.is_empty())
         {
             return false;
         }
@@ -67341,7 +67346,6 @@ impl Maint {
             || sh.z_redrop_owe.load(AtomicOrdering::Acquire)
             || sh.z_finish_live.load(AtomicOrdering::Acquire) != 0
             || sh.retired_heads.len() > 0
-            || sh.seal_wedged.load(AtomicOrdering::Acquire)
         {
             return false;
         }

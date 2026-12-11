@@ -25586,7 +25586,7 @@ fn idle(h: &Reader) -> supdb::db::IdleWakes {
 /// their counts. Returns the handle the test reads through.
 fn store_at_rest(name: &str, opts: Options) -> (PathBuf, Db, Reader) {
     let d = dir(name);
-    let mut db = Db::open(&d, opts).unwrap();
+    let mut db = Db::create(&d, opts).unwrap();
     for i in 0..20_000u32 {
         db.put(&i.to_be_bytes(), b"value");
     }
@@ -25851,7 +25851,7 @@ fn a_snapshot_taken_inside_a_read_lets_the_store_sleep() {
 #[test]
 fn a_snapshot_taken_inside_a_read_keeps_the_reads_state() {
     let d = dir("snap-inside-read-state");
-    let mut db = Db::open(&d, common::options()).unwrap();
+    let mut db = Db::create(&d, common::options()).unwrap();
     for i in 0..2_000u32 {
         db.put(&i.to_be_bytes(), b"value");
     }
@@ -25901,7 +25901,7 @@ fn a_snapshot_taken_inside_a_read_keeps_the_reads_state() {
 #[test]
 fn a_snapshot_taken_inside_a_read_reads_as_of_its_taking() {
     let d = dir("snap-inside-read-asof");
-    let mut db = Db::open(&d, common::options()).unwrap();
+    let mut db = Db::create(&d, common::options()).unwrap();
     for i in 0..2_000u32 {
         db.put(&i.to_be_bytes(), b"value");
     }
@@ -25964,7 +25964,7 @@ fn a_snapshot_taken_inside_a_read_reads_as_of_its_taking() {
 #[test]
 fn a_release_inside_a_read_keeps_the_reads_state() {
     let d = dir("release-inside-read-state");
-    let mut db = Db::open(&d, common::options()).unwrap();
+    let mut db = Db::create(&d, common::options()).unwrap();
     for i in 0..2_000u32 {
         db.put(&i.to_be_bytes(), b"value");
     }
@@ -26019,7 +26019,7 @@ fn a_release_inside_a_read_keeps_the_reads_state() {
 #[test]
 fn setting_snapshot_isolation_holds_the_store_as_snapshot_does() {
     let d = dir("snap-set-isolation");
-    let mut db = Db::open(&d, common::options()).unwrap();
+    let mut db = Db::create(&d, common::options()).unwrap();
     for i in 0..2_000u32 {
         db.put(&i.to_be_bytes(), b"value");
     }
@@ -26261,7 +26261,7 @@ fn a_commit_wakes_the_upkeep_thread_asleep() {
         ..common::options()
     };
     let d = dir("idle-upkeep");
-    let mut db = Db::open(&d, opts).unwrap();
+    let mut db = Db::create(&d, opts).unwrap();
     for i in 0..20_000u32 {
         db.put(&i.to_be_bytes(), b"value");
     }
@@ -26417,7 +26417,7 @@ fn a_seal_handed_on_the_way_to_a_sleep_is_landed() {
 #[test]
 fn a_reader_past_the_tables_first_slots_is_served_and_its_pin_holds() {
     let d = dir("readers-past");
-    let mut db = Db::open(&d, Options::default()).unwrap();
+    let mut db = Db::create(&d, Options::default()).unwrap();
     db.put(b"k", b"v1");
     db.commit().unwrap();
     // The first array's 256, the first chunk's 256, and three of the
@@ -26494,7 +26494,7 @@ fn a_reader_past_the_tables_first_slots_is_served_and_its_pin_holds() {
 #[test]
 fn a_snapshot_taken_inside_a_scan_keeps_the_scans_state_to_its_last_key() {
     let d = dir("snap-inside-scan-state");
-    let mut db = Db::open(&d, common::options()).unwrap();
+    let mut db = Db::create(&d, common::options()).unwrap();
     for i in 0..20_000u32 {
         db.put(&i.to_be_bytes(), b"sealed");
     }
