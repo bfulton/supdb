@@ -3107,3 +3107,12 @@ Cipher memory file left after Db::crash: if the published state holds it, retire
   the owner's rule against a regression is not mine to bend, and (3) is the fallback only as a question to
   the owner with both counts. C: the round again on the final tree, after one more merge of the base once
   #89 has landed. Lag 0 not chased.
+
+## 3:27 AM ET Dec 11 — TENX: the ceiling fails (it scales with the room's own limit); the pool, (2b), under way
+- Tenx 3:19: the ceiling has a name (`Shared::frozen_bytes`, `Db::frozen_room`) but its default is an eighth
+  of the limit the room reads, and the room's first reach is about a third of it (100.6 MB under 332 MiB
+  against a ceiling of 41.5): the comparison answers the same at every bound. Under 332 MiB the store comes
+  into reach because the reach comes down to the tables as the other owners grow (100.6, then 8.6 and 1.5 MB
+  by lag 1 and 10), not because the tables rise. So B as ruled: the pieces' warm buffers from a pool of
+  their own kind in `blocks` (a held block of at least the length asked, grown by `mremap`), on while the
+  store is out of reach and emptied at the turn; its tests and counts, then the round again.
