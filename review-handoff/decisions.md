@@ -3513,3 +3513,20 @@ Cipher memory file left after Db::crash: if the published state holds it, retire
   machine, own TMPDIR, `CARGO_TARGET_DIR` unset: "all checks passed: build
   test stride onefile lint wasm bench lists", exit 0. Now `build test lint
   lists` on 65c3aed3.
+
+### 11:49 AM ET, Dec 11: threads' cost red on its merge; group A after tenx
+
+- threads, `COST_BASE=80ca119 sh scripts/check.sh cost` at 611bdd48: RED,
+  every probe's total under 80ca119's. (A) functions both sides moved and
+  bounded, the merged tree over the larger line within the two added
+  (`Db::put_pinned` in work and land, `Reader::patch_block`,
+  `Db::seal_live`, `Db::fresh_table`, `Maint::publish_segs_with`,
+  `Wal::replay_frames`), two with no line (`MemTable::new_with` +128,
+  `Db::open` +2,032), and `Db::create::{closure#3}` (the base's
+  `Db::create` line under the closure's name). (B) over both sides' lines:
+  `Db::append_pinned` +0.997 an op on load and commit probes, +0.266 work,
+  +0.495 merge; `MemTable::rebuild_index` +0.02/+0.07;
+  `Reader::write_shared` in shared_update_mixed.
+- Ruled: (A) a line at the sum naming both sides' moves, written once after
+  threads merges tenx's head (whose lines move the same rows). (B) threads'
+  own to bring back or name by instruction now, `append_pinned` first.
