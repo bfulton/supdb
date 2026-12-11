@@ -2903,3 +2903,13 @@ Cipher memory file left after Db::crash: if the published state holds it, retire
   commit_durable` green; `cross-arm` here 712 passed. The base merged at a33191ac, three conflicts
   (`refuse_for_maint` the base's, the room's question where a commit asks it; `maybe_compact_at` under the
   base's one name; cost-hot.txt both sides), read by mechanism. Its final round's whole gate running.
+
+## 11:04 PM ET Dec 10 — BENCH 26ffb003: my cost count GREEN; its own step 3 green; the fuzz started
+- Mine: `COST_BASE=80ca119 sh scripts/check.sh cost` alone on 26ffb003: "cost: green", "all checks passed:
+  cost", exit 0 (/home/user/logs/cost-bench-26ff.log). The fuzz 24..224 four ways started 11:04, two at a
+  time (/home/user/logs/fuzz-bench-26ff-*.log).
+- Bench 10:53, on 26ffb003: its whole gate against 7e84bb15 exit 0 (151 binaries); `sh scripts/cost.sh
+  80ca119 land seal` green (land -23.15 an op, seal -44.63; `Maint::write_slot` +0.002 at its bound, nothing
+  of its own added there); the cipher fuzz config that was red once, 5 of 5 twice; the builder's library
+  test; `finish-one` 24 of 24. #89's description current. Hosted ci 48696080353: nine jobs green, test
+  (ubuntu-24.04) and the six slices running.
