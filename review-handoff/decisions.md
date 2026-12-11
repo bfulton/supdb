@@ -2794,3 +2794,32 @@ Cipher memory file left after Db::crash: if the published state holds it, retire
   the landing; the wake; the layer's removal and record under one hold). The whole gate on 7e84bb15 against
   283d193e started 6:36 (/home/user/logs/gate-kept-7e84.log), 29 binaries green and no red at 6:53. After
   it: the arm eight at once with a red run's directory kept, `cost.sh 80ca119 land seal`, the fuzz four ways.
+
+## 7:14 PM ET Dec 10 — TENX's first gate red fixed; BENCH pushed (my "one push" was wrong); its hosted `quick` red read
+- Tenx 6:43 (b7018d72): the whole gate's first red, tests/source.rs 16 of 88, the branch's own (the lists
+  against the tree: the engine naming the cipher, three `unlent`, two seams that spawned and slept in the
+  engine, seven public seams on no line). Taken out where it could be (`vault::piece_standing_bytes`; one
+  `unlent`; the spawning seams gone), the rest declared: six seams in cost-entries.txt and one coupling
+  that stays (0 -> 2). RULED 7:03: accepted; the seven raises go to the final step's collapse against main.
+- Bench 6:51: four commits were held unpushed on my "one push" ruling. WRONG of me against the owner's rule
+  (a started session pushes after every commit). RULED 7:03: push now. Pushed 7:04, 8684b536..6f5c131b,
+  hosted 48678043529.
+- Bench 6:51, hosted 48640187922 on 8684b536: every job green but `quick`, exit 1 on three engine cells:
+  `supdb-settle load ops_per_s 300000 0.620x [0.604, 0.651]`, `supdb-forms recover
+  cold_open_first_read_us 300000 0.840x [0.701, 0.971]`, `supdb-ingest scan-lag updates_per_s_lag1pct 100000
+  0.949x [0.920, 0.988]`. The red input passed there. Corrected 7:04: 232 comparator cells read `control
+  worse`, the request's own redefinition of the RocksDB arms and LMDB's ordered load.
+- RULED 7:03: the request's own gate, red: it blocks #89 until named. Kept's hosted `quick` on 22277754 is
+  green, so it is what bench's commits add.
+- Bench 7:04, the 0.62 by reading: the arm and its clock unchanged; the four other arms on the same durable
+  ordered load read 0.98-1.00 at that rung; with one rep the roster's order is fixed, so that load is the
+  phase straight after rocksdb-tuned's whole pass in all 40 rounds of both binaries, and the head's
+  rocksdb-tuned is the redefined arm. Three sittings proposed, the prediction written first: settle alone
+  (within), the hosted order (settle worse), the two swapped (the other arm worse).
+- RULED 7:14: run the three. If settle alone is within: (i) in the piece: where a comparator's cells in a
+  slice read `control worse`, the verdict says the control is not earned for them, and the engine cell that
+  is the first timed phase after that comparator in the plan's order is withheld, named and counted apart,
+  the exit the judged cells'; a self-test both ways (withheld, and the same cell red where no comparator
+  moved). (ii) rotating the order by round: ROADMAP. If settle alone is worse: the engine's, split by
+  ddbea35e and the three engine commits. The other two cells: their second sitting is the hosted run on
+  6f5c131b, read by reps.
