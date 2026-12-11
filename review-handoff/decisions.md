@@ -3380,3 +3380,17 @@ Cipher memory file left after Db::crash: if the published state holds it, retire
   letter; under its exception (a wrong answer at the finish line, since
   the finish needs the fuzz green four ways), and started now rather than
   after #89 so it does not wait. Told to the owner in the next status.
+
+### 8:53 AM ET, Dec 11: threads' third term; tenx's merge clean; both told of the kept-slot red
+
+- threads' second gate at b594b280 red in `onefile`: under
+  `SUPDB_TEST_ONEFILE=1` tests that opened an empty directory had made
+  stores of files (only `Db::create` reads `one_file`): a switch's green
+  not earned until the base's `Db::open` refused the directory. Fixed at
+  611bdd48: `idle_now` also does not owe a one-file look under a stop; one
+  test names a store of files with its reason. Ruled: (A) as it stands.
+- tenx: whole gate at d2ee7cf9 all passed; four lines at ca60c1b6;
+  54013813 merged clean at 3164b391; `bench lint lists` passed there; cost
+  alone running.
+- Both told: in onefile-vary, a red only of the kept-slot shape is reported
+  and not chased; any other red is theirs.
