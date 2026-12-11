@@ -3490,3 +3490,19 @@ Cipher memory file left after Db::crash: if the published state holds it, retire
 - My checks of #96: whole gate on 3164b391 running (started 10:03); then
   `lint lists` on 2e7b19d5 and cost alone; the fuzz is mine at d2ee7cf9.
   The hosted run on 2e7b19d5 to read.
+
+### 11:27 AM ET, Dec 11: #96's hosted macOS run found an arm64 race; fenced at 65c3aed3
+
+- Hosted `test (macos-latest)` on 2e7b19d5 red:
+  `db::room_order::a_reading_begins_after_every_ask` "2797 rounds ... 2
+  missed". `Room::ordered` is the store-buffering hand-off with a `Mutex`
+  as one side, and a lock's release is no fence: on arm64 the holder's load
+  of the ask passed its release. On x86 every lock operation is a full
+  barrier, and qemu's cross-arm does not show it. Fixed at 65c3aed3 with a
+  SeqCst fence on each side between its store and its load; read and
+  accepted. Also: one test's trim assertion made glibc-only.
+- Not yet believed: one run of the litmus misses about one time in eight
+  unfixed. Asked: the race made wide on real arm64, about 30,000 rounds
+  with and without the fences, at no new workflow and no push to kick CI.
+- My checks for #96 move to 65c3aed3: `build test lint lists` there on top
+  of the whole gate of 3164b391.
