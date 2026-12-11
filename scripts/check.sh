@@ -85,9 +85,15 @@
 #   bench    the benchmark suite in bench/: its build, tests and lint, through
 #            its own scripts/check.sh. Builds the comparators, which is a
 #            ten-minute C++ build the first time and cached after
-#   quick    one quick-scale measurement of every arm, the gate against
-#            bench/runs/, and the figures. Not in the default set: it is a
-#            timing run and needs the machine to itself
+#   quick    the suite at HEAD against the suite at the base scripts/base.sh
+#            decides, QUICK_BASE the explicit override: every arm of the
+#            quick row, a row of one rep from each build a round, alternated
+#            a process at a time in two sittings with the order flipped, the
+#            row split into slices that CI runs on runners of their own and
+#            reads as one family (bench/scripts/quick-gate.sh); then the
+#            head's rounds as one row against bench/runs/, a report of
+#            drift, and the figures from it. Not in the default set: it is
+#            a timing run and needs the machine to itself
 #   lists    the lists that only go down (tests/data's, registered in
 #            scripts/ratchet.py) held against the commit the change is made
 #            on: scripts/ratchet-red.sh (the check shown red and green on
@@ -116,6 +122,21 @@
 #            (scripts/cost-diff.py). Not in the
 #            default set: it builds the suite's probes twice more and runs
 #            them under callgrind, most of an hour, and needs valgrind
+#   pair     the suite at HEAD against the suite at the base scripts/base.sh
+#            decides, PAIR_BASE the explicit override: two builds of the
+#            bench alternated a process at a time, two sittings with the
+#            order flipped, PAIR_ROUNDS rounds a sitting read once, the
+#            engine arms' cells one family (bench/scripts/pair-gate.sh,
+#            bench/scripts/alternate.py): exit 1 for a cell whose interval
+#            lies wholly on the worse side, every cell printed with its
+#            interval, its rounds and its half-width, and 2 for a sitting
+#            that did not run. Its red input first: a build that reports its engine
+#            arms a tenth slower (feature `liar`) fails, and the head
+#            against itself passes. What it pairs is PAIR_AB (`bench ab`'s
+#            options: arms, passes, --bound), PAIR_SIZES and PAIR_SETS
+#            (variables given to both builds). Not in the default set: it is
+#            a timing run and needs the machine to itself, and the series'
+#            own gate (`bench gate`) catches drift
 #   fscrypt  a store under a key, on a filesystem that can encrypt: the
 #            ignored half of tests/dirkey.rs, each test named and required
 #            to have run. Not in the default set: it needs that filesystem,
@@ -401,7 +422,16 @@ for g in $groups; do
       ;;
     quick)
       say "quick"
-      sh bench/scripts/check.sh quick
+      # The base the head is paired against, decided here as the cost and
+      # pair groups' is; only the phases that build need it.
+      case "${QUICK_PHASE:-all}" in
+        all | build)
+          QUICK_BASE=$(SUPDB_BASE="${QUICK_BASE:-${SUPDB_BASE:-}}" sh scripts/base.sh) || exit 1
+          echo "quick: the base is $QUICK_BASE"
+          export QUICK_BASE
+          ;;
+      esac
+      sh bench/scripts/check.sh quick || exit $?
       ;;
     enc)
       say "enc"
@@ -416,6 +446,17 @@ for g in $groups; do
       echo "cost: the base is $base"
       # shellcheck disable=SC2086
       sh scripts/cost.sh "$base" ${COST_PROBES:-} || exit 1
+      ;;
+    pair)
+      say "pair"
+      # The red input first, as the cost group's: a gate that has not
+      # failed a tenth made by hand has earned no verdict on the head.
+      # Worse (1) and did-not-run (2) are told apart here too.
+      sh bench/scripts/pair-gate.sh --red || exit $?
+      base=$(SUPDB_BASE="${PAIR_BASE:-${SUPDB_BASE:-}}" sh scripts/base.sh) || exit 1
+      echo "pair: the base is $base"
+      # Worse (1) and did-not-run (2) are told apart.
+      sh bench/scripts/pair-gate.sh "$base" || exit $?
       ;;
     lists)
       say "lists"
@@ -482,7 +523,8 @@ for g in $groups; do
         exit 2
       }
       (cd bench && cargo build --release --bin bench) || exit 1
-      m=$(./bench/target/release/bench machine) || {
+      t=$(sh bench/scripts/target.sh bench) || exit 2
+      m=$("$t/release/bench" machine) || {
         printf '%s\n' "$m"
         exit 1
       }

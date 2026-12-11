@@ -117,6 +117,66 @@ a tenth behind its comparator or behind a shape the engine already reaches.
   after a seal lands with every range due, the second merge waits for the
   first one's landing. Done when a seal's plan fills the merges' room as a
   merge's does, with `tests/fences.rs`' counts of merges landed held.
+- [ ] **The buffered arm's first burst at a hundred thousand keys, 0.95x
+  of the base on the hosted runners.** `supdb-ingest`'s `scan-lag
+  updates_per_s_lag1pct` at 100000 read 0.949x [0.920, 0.988] and 0.961x
+  [0.920, 0.993] of the request's base in the `quick` jobs of `ci` runs
+  48640187922 (at `8684b536`, base `283d193e`) and 48696080353 (at
+  `26ffb003`, base `7e84bb15`), forty rounds each; the same cell at thirty
+  and three hundred thousand keys and the ten and hundred percent bursts
+  at this rung read level in both. The cell is one burst of a thousand
+  updates a round, about a millisecond. Excluded, each at `26ffb003`
+  against `7e84bb15`: the store's sizing, by reading (`engines::Sizing`
+  reaches no option of this arm in either suite); the commit path's
+  instructions (`sh scripts/cost.sh 7e84bb15 commit_buffered work
+  load_buffered`: `commit_buffered` -0.08 an op); the burst's first
+  touches and the engine's events (`SUPDB_LAG_COUNTERS=1 bench ab --arms
+  supdb-ingest,supdb-ingest --size 100000 --passes load,lag --reps 6`,
+  each build alone: 111-141 faults on the writer's thread in the burst,
+  no seal, merge, hold or build in it, the counters identical in both
+  builds, and two shapes of burst in both, 0.8-0.9 ms and 1.1-1.7 ms,
+  that no counter separates). Paired here the cell read 0.932x [0.830,
+  1.165] at one burst a round (`alternate.py run BASE HEAD OUT --rounds 20
+  -- run --scale quick --reps 1 --top 100000 --bottom 100000 --arms
+  supdb-ingest`, both orders) and 0.998x [0.917, 1.060] at ten (`... --rounds
+  8 -- ab --arms supdb-ingest,supdb-heldnoframes --size 100000 --passes
+  load,lag --reps 10`), neither of which excludes the hosted figure. Not
+  known: whether the head's rounds on the hosted runners are the base's
+  with more of them in the slow shape, which is memory placement, or
+  every round shifted, which is a cost an update; the slice's rows by
+  round say which. Beside it, the definition: a burst of a thousand
+  updates timed once is a cell of a millisecond, and three hundred
+  updates at thirty thousand keys, so whether the one percent point is a
+  cell at these rungs is open. Done when the cell is named by a count
+  taken on a machine that shows it, or the point is a cell long enough to
+  carry its statistic, and the pairing reads it level.
+- [ ] **The first read after an ordered recovery, 0.85x of 80ca119.**
+  One suite over two engines, 80ca119's and 5c38c6b9's (80ca119's `bench`
+  built over each engine's `src/`, `Cargo.toml` and `Cargo.lock`), two
+  sittings of sixty rounds in opposite orders (`python3
+  bench/scripts/alternate.py run BASE HEAD OUT --first base|head --rounds
+  60 --set SUPDB_HASH_SEED=3,4 -- ab --arms supdb,lmdb --size 10000
+  --passes recover --reps 5`, then `alternate.py read`): `recover
+  first_read_us` reads 0.850x [0.812, 0.887], some 0.6 us of 4, with
+  `recover-shuffled first_read_us` at 1.012x and LMDB's two at 1.000 and
+  1.006. The suite's own window moved the other way between the two
+  commits, for every arm (one engine under the two suites: 1.14x ordered,
+  LMDB 1.11x). What the loss is not, each by a count of that one get: a
+  first-touch page (no fault on either engine, `getrusage` around it); a
+  system call (none by the reading thread, `strace -f -tt -T -y`, and the
+  opens end in the same calls); the read's instructions or the lines it
+  misses (842 against 852 instructions, 93 and 93 instruction lines, 49
+  and 48 data lines under `callgrind --cache-sim`, eleven code pages each,
+  once the table's word is taken only where a table asks; paired again it
+  read 0.867x [0.830, 0.909]); another thread (pinned to one CPU 0.93x,
+  and under `supdb-inlinemaint`, which spawns none at the open's end,
+  0.86x, medians of 180 alternated reads). What it is: a cost of the first
+  read alone, in the microseconds after the open returns. The next read,
+  of another key, is level (3.73 against 3.71 us, medians of 240), and so
+  is the first read taken 2 ms after the open (0.98x). Done when the
+  line, the page-table walk or the wait the first read meets on this
+  engine and not on 80ca119's is named by a stamp inside the read, fixed,
+  and the pairing above reads within a tenth.
 - [ ] **A form builder under a cipher out of the foreground's cores.** The
   first work after the first tag (the owner, 2026-11-29), which ships the
   builder as it is here. Under a cipher the form builder runs in the normal
@@ -530,56 +590,51 @@ a tenth behind its comparator or behind a shape the engine already reaches.
   the raw form nor LMDB's file; the raw form alone reads below LMDB there,
   and the copy is paid for on disk (`bench/runs/ooc/`: the point reads,
   their major faults per read and the load's bytes on disk per byte stored,
-  under `supdb`, `supdb-nozpages` and `lmdb-nordahead`). The rows are of
-  one ratio of store to bound and one compressibility, so the lead they
-  show is of a copy that fits beside a file that does not. Done when the
-  bounded roster is banked at stores of two, five and ten times the bound
-  and at values that do not compress, and `README.md`'s bounded figure is
-  drawn from that set.
-- [ ] **RocksDB read as a tree of levels.** Its tuned arms flush once two
-  128 MB write buffers have filled and compact at eight level-0 files, so
-  every `quick` cell reads its memtable and the `full` top rung one file
-  beside a memtable, and no banked row is known to have compacted
-  (`bench/DESIGN.md`, "What the suite's shape reaches in each engine"),
-  while supdb is read drained into the shape it reads best. Beside it,
-  LMDB's ordered load is made without `MDB_APPEND`, and under a bound
-  RocksDB's block cache is 256 MB whatever the bound, where supdb sizes
-  itself from the group. Done when a banked row's RocksDB store has
-  compacted before its reads, by buffers sized to the rung or by an arm
-  that compacts, an LMDB arm loads in order with `MDB_APPEND`, RocksDB's
-  cache under a bound is sized from the bound, and the figures are of those
-  cells.
+  under `supdb`, `supdb-nozpages` and `lmdb-nordahead`). The banked rows
+  are of one ratio of store to bound and one compressibility, so the lead
+  they show is of a copy that fits beside a file that does not. The suite
+  now divides a bounded rung's read passes by ten times its ratio to the
+  bound (`Plan::at_rung`) and draws a point read against that ratio
+  across rows (`figures::render_ratios`), README's bounded figure. At ten
+  times its bound supdb was killed, its own anonymous memory at 282 MB of
+  a 332 MiB bound at thirty million keys (`sh bench/scripts/ooc.sh
+  348127232 --arms supdb,lmdb-nordahead --top 30000000 --bottom 30000000
+  --reps 1`, at `77e9cd88`), the engine's to fix before that row is
+  banked. Done when
+  the bounded roster (`supdb`, `supdb-nozpages`, `lmdb-nordahead`,
+  `rocksdb-tuned`, `rocksdb-tuned-lz4`, and `supdb-heldpart` beside
+  `faster` where FASTER is built) is banked at the final tree at twice the
+  bound at ten million keys and at five and ten times it at thirty
+  million, each at the suite's values and at values that do not compress
+  (`--compress 0`), three reps, and README's bounded figure is drawn from
+  that set.
+- [ ] **RocksDB read as a tree of levels.** The tuned RocksDB arms size
+  their write buffers to the store and their `sync` waits for the
+  compactions their flushes queued, so a loaded store from thirty thousand
+  keys up is a tree of levels (`engines::rocks_write_buffer`); every LMDB
+  arm's ordered load takes `MDB_APPEND`; and under a bound RocksDB's block
+  cache and its write buffers each take a third of the bound. The row's
+  audit counts each (`appended_per_record`, `sst_levels`,
+  `sst_files_below_l0`, `block_cache_bytes`), and no banked row has them
+  yet. Done when a full row at the final tree, numbered keys and ids, is
+  banked with those counts, and the figures are drawn from it.
 - [ ] **Rows the defaults were not chosen on.** A default lands where the
-  suite reads it better (`CLAUDE.md`), and every row's keys hold one
-  100-byte value each, inline, most rows' keys an exact run of numbers at
-  one width: the stride form, the 16-byte paths of `key_hash` and
-  `fold_hash16` and `Options::inline_bytes` are shaped to that, and no row
-  reads a key of several values, a value past `inline_bytes` or a value
-  block (`bench/DESIGN.md`, the same section), which is what the store is
-  named for. Done when the roster carries a workload of keys with several
-  values, a rung of 1 KB values, and the rows of ids ("Keys that are no run
-  of numbers", below) beside every figure of numbered keys, and one
-  workload is kept out of every default's pairing and read only at a
-  release.
-- [ ] **The first mixes called what they are.** `ycsb-A..F` draw their keys
-  from a Zipfian over the key space itself, whose hot keys lie together, D
-  uniformly, and scan a fixed length; `ycsbs-A..F` is the family with
-  YCSB's distributions (`bench/src/run.rs`, `YCSB` and `YCSBS`). The rows
-  keep their names. Done when the figures' titles and `bench/DESIGN.md`
-  call only the second family YCSB's, as `README.md` does.
-- [ ] **An interval that is one, and a gate that sees a tenth.** A cell's
-  interval is a bootstrap of the median of three, five or seven samples,
-  which is the samples' range (`bench/src/lib.rs` says so), and `bench
-  gate` fails a quantity only where it is worse than every row of its
-  window with no overlap. Done when a cell's interval is of enough
-  alternated samples to exclude a tenth, by the rule `CLAUDE.md` holds a
-  pairing to, and the gate is held to failing a row made a tenth slower by
-  hand and to passing its own history.
-- [ ] **Latency past one quantity.** A row carries a one-thread read's p99
-  and no other tail: none of a commit's, of a read beside a seal or a
-  merge, or of several writers'. Done when the rows carry the tails of a
-  commit and of a read while the segment work runs, drawn as figures, with
-  the comparators' beside them.
+  suite reads it better (`CLAUDE.md`), and every banked row's keys hold one
+  100-byte value each, inline. The suite now carries keys of eight values
+  (`multi`), rows of any value length (`--value-size`, its own class), the
+  figures of ids beside the figures of numbered keys (`latest-ids/`), and
+  a held-out workload of ids, one to sixteen values a key and values of 8
+  bytes to 4 KiB, which no pairing and no row but a release's runs
+  (`bench run --release`). Done when a full row of numbered keys and one
+  of ids, a quick row of 1 KB values (`--value-size 1024`) and a release's
+  row (`--release`) are banked at the final tree, and every figure of
+  numbered keys has its figure of ids beside it.
+- [ ] **Latency past one quantity.** Each load records the p99 of its
+  commits, and `beside` the p50, p99 and p99.9 of a read and the p99 and
+  p99.9 of a commit while the arm's own handle rewrites the store, every
+  arm's, the comparators' included; no banked row has them yet. Done when
+  a full row at the final tree carries them, drawn as figures with the
+  comparators' beside them.
 - [ ] **The tests' seams behind a feature.** `Options` and `Db` carry the
   tests' seams as public items hidden from the docs: failures to inject
   (`fail_open_slot_sync`, `tear_open_slot_write`, `zpages_inject`, the
@@ -610,6 +665,57 @@ a tenth behind its comparator or behind a shape the engine already reaches.
 
 ## Low priority
 
+- [ ] **A quick slice past four fifths of its limit.** The `quick-slice`
+  jobs' limit of 250 minutes is 1.3 times the longest slice as one run
+  measured it (`ci.yml`), and the same slice of the same binaries spans
+  half again from one hosted runner to the next: `top-lmdb` took 137
+  minutes on an Intel Xeon 6975P-C in `ci` run 48180440871 and 213 on an
+  AMD EPYC 9V45 in run 48211161331, every round 5.2-5.7 minutes against
+  3.4-3.5, while `top-rocksdb` read 130 on the EPYC and 151 on the Xeon, so
+  the class does not order them. Done when every slice's limit is drawn
+  from its slowest round on the hosts the label has served, with a
+  fifth to spare, or the slices are cut so that the slowest fits.
+- [ ] **A pairing's arms have one predecessor each.** A round of the quick
+  gate is `bench run --reps 1`, and `run::rep_order` at rep one is the
+  plan's order, so across every round of both builds an arm's ordered load
+  follows the same arm's pass, and a change to what that arm leaves behind
+  reads as the next arm's loss: `supdb-settle`'s load at three hundred
+  thousand keys read 0.62x after a redefined `rocksdb-tuned` and 1.02x
+  alone (`bench/DESIGN.md`, the pairing gate). The read withholds that one
+  cell where a comparator moved; an engine arm that changes what it leaves
+  the next one is not seen at all. Done when a sitting's rounds take the
+  arms in orders that give each arm every predecessor (a rep offset a
+  round handed to `rep_order`), priced as a definition step for every
+  pairing after it.
+- [ ] **A resolved loss of half a percent fails a request.** The pairing
+  calls a cell worse where its interval lies wholly below one, with no
+  floor: the tenth is the bar for "within" alone. `supdb-nocache`'s scans
+  on two threads at three hundred thousand keys read 0.995x [0.985,
+  0.999] and failed the `quick` job of `ci` run 48696080353 (at
+  `26ffb003`), where all five engine arms of its slice read that cell
+  0.993-1.000x in that run and the one before, each with a half-width near
+  one percent: a difference of the size a rebuild's layout makes
+  (`bench/CLAUDE.md`, one profile, two builds). Done when the rule says
+  what a resolved loss under the size identical code reads at is, from a
+  count of what two builds of one source read, and not from a typed
+  floor.
+- [ ] **Four places the pairing's checks stop short.** An `ab` table's
+  column is a median over its reps, so above `--reps 1` a phase that did
+  no operation in a minority of reps is not seen by the pairing's refusal
+  (`alternate.py`, `nothing_measured`; a pairing's process runs one rep by
+  default, and the pair gate could refuse more). `pair-gate.sh
+  --self-test` holds `clear_of` and `base_tree` to firing and not that
+  `build_base` builds through them. `scripts/check.sh pair` refuses a base
+  that is the head only after its red input has run. And `read_placed`,
+  `read_layers` and `read_lone` take the table's word whether or not a
+  table will ask for it, as `read_sources` did (a cost alone). Done when
+  each is held by a test that fails without it.
+- [ ] **The bounded hosted row's gate step answers with its pipe.**
+  `ooc-hosted.yml` runs `bench gate ... | tee runs-ci/gate.txt` under
+  `set -eu`, so the step's exit is `tee`'s: a row worse than its window, a
+  killed pass and a row not judged (3) all leave the step green. Done when
+  the gate's output goes to the file and the summary and the step's exit
+  is the gate's, with 3 taken as the report it is and 1 and 2 failing.
 - [ ] **The layer's rule for a sync in flight, held beside a kernel's.** The
   tests' file layer lays a failure, of a sync or of a writeback, as losing
   what no sync that answers `Ok` had read: the newest of the last sync that

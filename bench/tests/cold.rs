@@ -55,9 +55,16 @@ fn cold_reads_whose_churn_did_not_take_are_refused() {
     let plan = Plan::new(Scale::Quick, vec![], 30_000, 4);
     let payload = Payload::new(plan.value_size, plan.compress, 0xE1);
     let size = 20_000;
-    engines::set_store_keys(size);
-    engines::set_store_bound(None);
-    let mut e = engines::open("lmdb-nosync", &root, 1).unwrap();
+    let sizing = engines::Sizing {
+        map_gb: 1,
+        keys: size,
+        bound: None,
+        value: plan.value_size as u64,
+        batch: plan.batch as u64,
+        key: 16,
+        prefix: 0,
+    };
+    let mut e = engines::open_sized("lmdb-nosync", &root, &sizing).unwrap();
     let km = plan.keymap(size);
     let mut vrng = Rng::new(0xE1);
     let mut kb = [0u8; 16];
@@ -83,7 +90,14 @@ fn cold_reads_whose_churn_did_not_take_are_refused() {
     assert_eq!((got.round, got.rounds), (COLD_ROUND, COLD_ROUNDS));
     assert_eq!(got.reads, COLD_ROUND * COLD_ROUNDS as u64);
     assert_eq!(churn_buffer_bytes(), 0, "a cell gives its buffers back");
-    assert!(got.slower * 2 > got.rounds && got.cold_ns > got.unchurned_ns);
+    // The cell stands on its pairs: its churned rounds slower than the
+    // unchurned ones beside them by the sign test, which is the premise
+    // `cold_reads` holds and a stall of one round cannot carry. The mean
+    // price of either set is no premise: a host stall of a few
+    // milliseconds inside one control round raises the unchurned mean
+    // past the cold one with every other pair unchanged
+    // (`a_stalled_control_round_leaves_the_cell_standing_on_its_pairs`).
+    assert!(cold_premise_holds(got.slower), "{got:?}");
     // An attempt whose control the churn reached, as the machine
     // disturbs one: taken again, the second attempt's control left
     // alone, and the cell stands. Churned, the first attempt's control
@@ -170,6 +184,112 @@ fn cold_reads_whose_churn_did_not_take_are_refused() {
 
 /// A cell read, or its refusal's words as the error: what a caller that
 /// keeps a refused cell out of its samples is handed either way.
+/// A store whose `stall`-th get after it is armed waits `ms`
+/// milliseconds, as a vCPU the host takes for that long does: the stall
+/// lands inside one timed round and no other.
+struct Stalling {
+    inner: Box<dyn engines::Engine>,
+    armed: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ms: u64,
+}
+
+impl engines::Engine for Stalling {
+    fn name(&self) -> &'static str {
+        "stalling"
+    }
+    fn features(&self) -> engines::Features {
+        self.inner.features()
+    }
+    fn write_batch(&mut self, items: &[(&[u8], &[u8])]) -> engines::Res<()> {
+        self.inner.write_batch(items)
+    }
+    fn get(&mut self, key: &[u8]) -> engines::Res<usize> {
+        if self.armed.swap(false, std::sync::atomic::Ordering::Relaxed) {
+            std::thread::sleep(std::time::Duration::from_millis(self.ms));
+        }
+        self.inner.get(key)
+    }
+    fn range(&mut self, from: &[u8], n: usize) -> engines::Res<usize> {
+        self.inner.range(from, n)
+    }
+    fn sync(&mut self) -> engines::Res<()> {
+        self.inner.sync()
+    }
+    fn size_bytes(&self) -> u64 {
+        self.inner.size_bytes()
+    }
+    fn thread_reader(&self) -> engines::Res<engines::ReaderOpener> {
+        self.inner.thread_reader()
+    }
+}
+
+/// The phase the cold cell's test once failed in, made on purpose: one
+/// get of one control round held 10 ms, as the host holds a vCPU. The
+/// unchurned mean rises past the cold one, 10 ms over the control's
+/// 8,192 gets, while every other pair stands as it stood, so the cell is
+/// read and stands on its pairs; a test that asked the means for more
+/// than the cell holds failed on it.
+#[test]
+fn a_stalled_control_round_leaves_the_cell_standing_on_its_pairs() {
+    let _alone = alone();
+    if cold_cache_bytes().is_none() {
+        eprintln!("the machine read no last-level cache: no cold cell to test");
+        return;
+    }
+    let root = std::env::temp_dir().join(format!("supdb-next-coldstall-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    let plan = Plan::new(Scale::Quick, vec![], 30_000, 4);
+    let payload = Payload::new(plan.value_size, plan.compress, 0xE1);
+    let size = 20_000;
+    let armed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let mut e = Stalling {
+        inner: engines::open("lmdb-nosync", &root, 1).unwrap(),
+        armed: armed.clone(),
+        ms: 10,
+    };
+    let km = plan.keymap(size);
+    let mut vrng = Rng::new(0xE1);
+    let mut kb = [0u8; 16];
+    let mut batch = Batch::with_capacity(1000, plan.value_size);
+    for i in 0..size {
+        km.key_into(i, &mut kb);
+        batch.push(&kb, payload.get(&mut vrng));
+        if batch.len() == 1000 {
+            batch.flush(&mut e).unwrap();
+        }
+    }
+    batch.flush(&mut e).unwrap();
+    engines::Engine::sync(&mut e).unwrap();
+    // The fourth control round of the first attempt, and nothing else.
+    let mut controls = 0;
+    let mut before = |step: ColdStep| {
+        if step == ColdStep::Control(0) {
+            controls += 1;
+            if controls == 4 {
+                armed.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+        churn_before_cold(step);
+    };
+    let got = read(cold_reads(
+        &mut e,
+        "lmdb-nosync",
+        size,
+        &km,
+        &plan,
+        &mut before,
+    ))
+    .unwrap_or_else(|err| panic!("a cell with one stalled control round: {err}"));
+    assert!(got.first.is_none(), "taken at its first attempt: {got:?}");
+    assert!(cold_premise_holds(got.slower), "{got:?}");
+    // The stall is the control's: its mean is past the cold one's.
+    assert!(got.unchurned_ns > got.cold_ns, "{got:?}");
+    assert!(got.unchurned_window.wall_us >= 10_000, "{got:?}");
+    drop(e);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 fn read(cell: Result<ColdCell, String>) -> Result<ColdReads, String> {
     match cell? {
         ColdCell::Read(got) => Ok(got),
@@ -216,8 +336,9 @@ fn cold_samples(dir: &Path) -> std::collections::BTreeMap<String, Vec<f64>> {
         .as_array()
         .unwrap()
         .iter()
-        .filter(|m| m["workload"] == "read-cold")
+        .filter(|m| m["workload"] == "read-cold" && m["quantity"] != "ops")
         .map(|m| {
+            // Beside the phase's operations (`ops`), its one quantity.
             assert_eq!(m["quantity"], "reads_per_s", "the cold reads' one quantity");
             (
                 m["arm"].as_str().unwrap().to_string(),

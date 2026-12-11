@@ -67,17 +67,34 @@ engine in the way (a durable framed append, a mapped sequential read, a
 dependent load, a fresh page). Every comparison is
 guarantee-matched, durable against durable and buffered against buffered.
 A run writes one row of raw samples; `bench figures` draws every figure
-from the committed rows, and `bench gate` fails a change whose row is worse
-than the last ten of its machine class. [`bench/DESIGN.md`](bench/DESIGN.md)
-is the specification.
+from the committed rows, and `bench gate` reads a row against the last ten
+of its machine class, which catches large drift. A change is gated by
+`sh scripts/check.sh quick`, which runs every arm of the quick row in the
+suite built at the change and at its base, a process at a time, and fails
+a cell of the engine that reads worse at a family-wise five percent; a cell
+the pairing cannot resolve is printed with what it could have seen and
+judged by nothing. [`bench/DESIGN.md`](bench/DESIGN.md) is the
+specification.
 
 What the suite's shape reaches in each engine is said there, and a row is
-read with it: every key holds one 100-byte value, half of it compressible,
-so no row reads a key of several values or a value block; the `ycsb-*`
-mixes draw their keys from a Zipfian over the key space itself, whose hot
-keys lie together, and `ycsbs-*` from YCSB's own distributions; and in the
-`quick` and `full` rows RocksDB's cells read its memtable and at most one
-file beside it, no banked row being known to have compacted its levels.
+read with it. Every key of a row holds one 100-byte value, half of it
+compressible, but in `multi`, whose keys hold eight; a row of longer values
+(`--value-size`), whose values lie in value blocks, or of values that do not
+compress (`--compress 0`) is a series of its own, as a row of ids is
+(`--keys ids`). The `ycsb-*` mixes take YCSB's proportions and draw their
+keys from a Zipfian over the key space itself, whose hot keys lie together,
+and `ycsbs-*` from YCSB's own distributions. RocksDB's write buffers are
+sized to the store and its `sync` flushes them, so its reads after a load
+are of its table files as supdb's are of its segments, and LMDB loads keys
+in order with `MDB_APPEND`. Every banked row, the figures' below among
+them, was run before both: in the `quick` and `full` rows RocksDB's cells
+read its memtable and at most one file beside it, and LMDB's loads are of
+plain puts. Each load records the p99 of a commit, and `beside` the tails
+of a read and of a commit beside the store's own rewrites, which the row
+counts; a figure draws a tail only where its samples hold its quantile. A
+held-out workload of ids, one to sixteen values a key and values of 8
+bytes to 4 KiB runs in a release's row alone, so no default is chosen on
+it.
 
 What the curves show is in the figures, drawn from the committed rows into
 [`docs/figures/`](docs/figures/) and held to them by the checks; a summary
@@ -86,20 +103,25 @@ each scale, on the host class each figure names:
 
 ![Point reads across the ladder, durable](docs/figures/full/latest/full-read-reads_per_s-durable.svg)
 
+![Ordered loads across the ladder, durable](docs/figures/full/latest/full-load-ops_per_s-durable.svg)
+
 ![Shuffled loads across the ladder, durable](docs/figures/full/latest/full-load-shuffled-ops_per_s-durable.svg)
 
-![Point reads under a memory bound](docs/figures/ooc/latest/ooc-read-reads_per_s-durable.svg)
+![Point reads against the store's ratio to its bound](docs/figures/ooc/latest/ooc-read-reads_per_s-by-ratio.svg)
 
-The bounded figure reads its rows by arm: `supdb` is the engine's defaults
-at the row's commit, `supdb-autozpages` the compact form's controller named
-on its own where it was not yet the default, and `supdb-nozpages` the raw
-form alone where it is. The default arm reads the compact form there, a
-compressed second copy of each partition that the bound nearly holds at
-these rows' values, where it holds neither the raw form nor LMDB's file;
-the rows' major faults per read say which arms leave core. The arm that
-reads as LMDB does there is `supdb-nozpages`, and what the copy costs is in
-the rows' bytes on disk per byte stored. The rest of the set, every
-workload and option, is under `docs/figures/` by scale and machine class.
+The bounded figure is drawn across rows: a point read's rate against the
+store's records over the memory bound, from the rows of one machine at one
+commit, under several bounds, one curve per arm, and the same of values
+that do not compress beside it (`ooc-read-reads_per_s-by-ratio-c0.svg`,
+where such rows are banked). `supdb` is the engine's defaults at the
+rows' commit, and `supdb-nozpages` the raw form alone: the default reads
+the compact form, a compressed second copy of each partition, which a
+bound can hold where it holds neither the raw form nor LMDB's file, and
+what the copy costs is in the rows' bytes on disk per byte stored. A
+bounded rung's read passes divide their operations by ten times its
+ratio to the bound, every arm alike. The rest of the set, every workload
+and option, is under `docs/figures/` by scale and machine class, the
+figures of ids beside the figures of numbered keys (`latest-ids/`).
 
 ### Reproducing a row
 
@@ -107,20 +129,25 @@ The quick ladder runs on a hosted runner from a fork, with no toolchain
 installed anywhere:
 
 1. Fork the repository.
-2. Under Actions, choose the `ci` workflow and run it by hand. Its `arms`
-   input takes a comma-separated list, `supdb,lmdb` for instance, and runs
-   those arms alone in a fraction of the time; empty, it runs every arm.
-3. When the `quick` job ends, download its `quick-row` artifact: one JSON
-   row under `quick/` holding the raw per-rep samples of every quantity and
-   the machine as the row records it, with the gate's verdict in the job's
-   log. [`bench/DESIGN.md`](bench/DESIGN.md) names every quantity and says
-   how it is measured.
+2. Under Actions, choose the `ci` workflow and run it by hand on a branch.
+   A run by hand has no pull request's base and no push's before, so
+   `scripts/base.sh` gives the merge-base of the branch's head and the
+   fork's `main`, and the quick jobs pair the suite built at the head
+   against the suite built there. Its `arms` input takes a comma-separated
+   list, `supdb,lmdb` for instance, and pairs those arms alone; empty, it
+   pairs every arm.
+3. When the `quick` job ends, download its `quick-row` artifact: the head's
+   rounds as rows under `drift/quick/`, one a runner's machine, holding the
+   raw samples of every quantity and the machine as the row records it,
+   and the figures drawn from them, with the pairing's verdict and the
+   series' report of drift in the job's log.
+   [`bench/DESIGN.md`](bench/DESIGN.md) names every quantity and says how
+   it is measured.
 
-A run of every arm takes twenty to thirty minutes on `ubuntu-latest`. The
-row's class is the runner's CPU model, and the hosted runners rotate between
-several, so the gate has a band for a class only once three rows of it are
-committed; the `bank-row` workflow proposes the hosted rows as a pull
-request after each merge that changes more than rows and figures, and
+The row's class is the runner's CPU model, and the hosted runners rotate
+between several, so the series has a band for a class only once three rows
+of it are committed; the `bank-row` workflow proposes the hosted rows as a
+pull request after each merge that changes more than rows and figures, and
 merging one is a person's decision.
 
 ## Usage
@@ -510,7 +537,7 @@ sh scripts/deps.sh             # the pinned toolchain and what else the checks n
 cargo build --release
 cargo test --profile checked  # the release profile with overflow checks and debug assertions on
 sh scripts/check.sh            # build, test, stride, lint, wasm, bench, lists -- the default set
-sh scripts/check.sh quick      # one quick-scale measurement, on an otherwise idle machine
+sh scripts/check.sh quick      # the change paired against its base over the quick row, on an otherwise idle machine
 sh scripts/check.sh fscrypt    # a store under a key, on a filesystem scripts/fscrypt.sh makes
 sh scripts/check.sh cost       # what a store in the clear pays an operation, against the base
 sh scripts/check.sh cross-arm  # the library's tests for aarch64, under qemu-user

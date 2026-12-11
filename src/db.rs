@@ -8651,11 +8651,25 @@ const BLOOM_BITS_PER_KEY: u32 = 10;
 /// below are routed by fences that cost two comparisons.
 #[derive(Clone)]
 pub(crate) struct BlockedBloom {
-    blocks: Vec<[u64; 8]>,
+    blocks: Vec<BloomBlock>,
     /// What `block_of` takes a hash's remainder by the block count with
     /// (`BlockedBloom::magic_for`).
     magic: u64,
 }
+
+/// A filter's block, aligned to the line it is: a query's probes are all in
+/// one block, so a block on a line of its own is one line a query. Held as
+/// `[u64; 8]` in a `Vec`, the blocks took what the allocator gave, sixteen
+/// bytes from glibc's heap and sixteen past a page from its own mappings,
+/// so a block lay across two lines unless the allocation fell on a line,
+/// and a query took one line or two by where its probes fell. The words a
+/// form file stores are the same either way (`BlockedBloom::words`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[repr(C, align(64))]
+struct BloomBlock([u64; 8]);
+
+const _: () =
+    assert!(std::mem::size_of::<BloomBlock>() == 64 && std::mem::align_of::<BloomBlock>() == 64);
 
 /// A Bloom built from key index words as they come (`Seg::word`): `add`
 /// takes each word,
@@ -8716,11 +8730,17 @@ impl BlockedBloom {
         (n * BLOOM_BITS_PER_KEY as usize).div_ceil(512).max(1)
     }
 
+    /// Out of its caller's line: the aligned blocks are zeroed here, with
+    /// the vector registers, and inlined into a walk that calls once a key
+    /// (`Seg::bloom_and_tombs`) the compiler cleared those registers before
+    /// every call of the walk, an instruction a key for a store made once a
+    /// filter.
+    #[inline(never)]
     fn with_capacity(n: usize) -> BlockedBloom {
-        BlockedBloom::of_blocks(vec![[0u64; 8]; BlockedBloom::blocks_for(n)])
+        BlockedBloom::of_blocks(vec![BloomBlock([0u64; 8]); BlockedBloom::blocks_for(n)])
     }
 
-    fn of_blocks(blocks: Vec<[u64; 8]>) -> BlockedBloom {
+    fn of_blocks(blocks: Vec<BloomBlock>) -> BlockedBloom {
         let magic = BlockedBloom::magic_for(blocks.len());
         BlockedBloom { blocks, magic }
     }
@@ -8790,14 +8810,14 @@ impl BlockedBloom {
     #[inline]
     fn prefetch_word(&self, h: u64) {
         let bi = self.block_of(BlockedBloom::finalize(h));
-        prefetch_lines(self.blocks[bi].as_ptr() as *const u8, 64);
+        prefetch_lines(self.blocks[bi].0.as_ptr() as *const u8, 64);
     }
 
     /// One key by its key index word, as `from_key_words` adds each.
     fn add_word(&mut self, h: u64) {
         let (bi, probes) = self.slots_of(BlockedBloom::finalize(h));
         for (w, m) in probes {
-            self.blocks[bi][w] |= m;
+            self.blocks[bi].0[w] |= m;
         }
     }
 
@@ -8824,7 +8844,7 @@ impl BlockedBloom {
     fn insert(&mut self, kh: &flatindex::KeyHash, key: &[u8]) {
         let (bi, probes) = self.slots(kh, key);
         for (w, m) in probes {
-            self.blocks[bi][w] |= m;
+            self.blocks[bi].0[w] |= m;
         }
     }
 
@@ -8848,13 +8868,13 @@ impl BlockedBloom {
     #[inline]
     fn prefetch_hash(&self, h: u64) {
         let bi = self.block_of(h);
-        prefetch_lines(self.blocks[bi].as_ptr() as *const u8, 64);
+        prefetch_lines(self.blocks[bi].0.as_ptr() as *const u8, 64);
     }
 
     #[inline]
     fn maybe_contains_hash(&self, h: u64) -> bool {
         let (bi, probes) = self.slots_of(h);
-        let b = &self.blocks[bi];
+        let b = &self.blocks[bi].0;
         probes.iter().all(|&(w, m)| b[w] & m != 0)
     }
 
@@ -8864,7 +8884,7 @@ impl BlockedBloom {
     fn words(&self) -> Vec<u8> {
         let mut v = Vec::with_capacity(self.blocks.len() * 64);
         for b in &self.blocks {
-            for w in b {
+            for w in &b.0 {
                 v.extend_from_slice(&w.to_le_bytes());
             }
         }
@@ -8886,7 +8906,7 @@ impl BlockedBloom {
                 for (w, x) in b.iter_mut().zip(c.as_chunks::<8>().0) {
                     *w = u64::from_le_bytes(*x);
                 }
-                b
+                BloomBlock(b)
             })
             .collect();
         Some(BlockedBloom::of_blocks(blocks))
@@ -9122,8 +9142,16 @@ impl ZFinish {
             builder
         };
         let spawned = builder.spawn(move || {
-                let _live = live.on_thread();
-                let _ended = ended;
+            let _live = live.on_thread();
+            let _ended = ended;
+            // What the thread drops, it drops under its count and before
+            // it says it has ended: everything else the closure captured
+            // is moved into this body, which is gone before the two
+            // guards above are (`spent`). Captured by the thread's own closure, the
+            // store's shared state and the plan outlived both: a close
+            // that went on at the word left the builder the last holder
+            // of the store, to drop it on a thread no crash waited for.
+            spent(move || {
                 #[cfg(test)]
                 if shared.panic_finish.swap(false, AtomicOrdering::AcqRel) {
                     panic!("a build at a merge's finish made to panic");
@@ -9179,7 +9207,8 @@ impl ZFinish {
                         zfile::ZEvents::add(&ev.finish_failed, 1);
                     }
                 }
-            });
+            })
+        });
         if spawned.is_err() {
             // The slot is given back by the closure's drop.
             zfile::ZEvents::add(&self.shared.z.finish_failed, 1);
@@ -9219,6 +9248,10 @@ impl Drop for ZFinishEnd {
             .z_finish_live
             .fetch_sub(1, AtomicOrdering::AcqRel);
         self.shared.z_finish_wakers.wake();
+        #[cfg(test)]
+        while self.shared.finish_end_pause.load(AtomicOrdering::Acquire) {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
     }
 }
 
@@ -9281,6 +9314,15 @@ fn z_job_end(shared: &Shared, wake: Option<std::thread::Thread>) {
     if let Some(t) = wake {
         t.unpark();
     }
+}
+
+/// `f` run and gone, with everything it captured, when this returns: for a
+/// thread whose guards have to outlive what its body holds. A closure
+/// called where it is written is a temporary of its caller's last
+/// expression, dropped after the caller's locals, its guards among them;
+/// handed here by value, it is dropped here.
+fn spent<R>(f: impl FnOnce() -> R) -> R {
+    f()
 }
 
 /// Inline, the look alone where nothing builds; the wait out of line,
@@ -14782,7 +14824,7 @@ fn piece_facts(bloom: &BlockedBloom, tombs: Tombs, row: u32) -> Vec<u8> {
     v.extend_from_slice(&(u64::from(tombs.any) | u64::from(tombs.bare) << 1).to_le_bytes());
     v.extend_from_slice(&u64::from(row).to_le_bytes());
     for b in &bloom.blocks {
-        for w in b {
+        for w in &b.0 {
             v.extend_from_slice(&w.to_le_bytes());
         }
     }
@@ -14818,9 +14860,9 @@ fn stored_facts(bytes: &[u8], keys: usize) -> Option<(BlockedBloom, Tombs, u64)>
         .0
         .iter()
         .map(|b| {
-            std::array::from_fn(|i| {
+            BloomBlock(std::array::from_fn(|i| {
                 u64::from_le_bytes(b[i * 8..i * 8 + 8].try_into().expect("a word"))
-            })
+            }))
         })
         .collect();
     Some((
@@ -15573,7 +15615,6 @@ impl Seg {
                 seq: Db::name_end_seq(name).unwrap_or(0),
                 lo,
                 hi,
-                bloom: Some(bloom),
                 ord,
                 ord_rebuilt,
                 lazy: None,
@@ -15589,6 +15630,7 @@ impl Seg {
                 key0_len,
                 slot_ask,
                 key_hash,
+                bloom: Some(bloom),
                 z_rebuilds: std::sync::atomic::AtomicU8::new(0),
                 z_retry: std::sync::Mutex::new(None),
                 z_backoff: AtomicU64::new(0),
@@ -15625,7 +15667,6 @@ impl Seg {
                 seq: Db::name_end_seq(name).unwrap_or(0),
                 lo,
                 hi,
-                bloom: None,
                 ord,
                 ord_rebuilt,
                 lazy: None,
@@ -15641,6 +15682,7 @@ impl Seg {
                 key0_len,
                 slot_ask,
                 key_hash,
+                bloom: None,
                 z_rebuilds: std::sync::atomic::AtomicU8::new(0),
                 z_retry: std::sync::Mutex::new(None),
                 z_backoff: AtomicU64::new(0),
@@ -15670,7 +15712,6 @@ impl Seg {
             seq: Db::name_end_seq(name).unwrap_or(0),
             lo: Vec::new(),
             hi: None,
-            bloom: Some(bloom),
             ord,
             ord_rebuilt,
             lazy: None,
@@ -15686,6 +15727,7 @@ impl Seg {
             key0_len,
             slot_ask,
             key_hash,
+            bloom: Some(bloom),
             z_rebuilds: std::sync::atomic::AtomicU8::new(0),
             z_retry: std::sync::Mutex::new(None),
             z_backoff: AtomicU64::new(0),
@@ -16613,19 +16655,42 @@ impl Undo {
     }
 }
 
-struct MemTable {
-    /// What the table's blocks hold while they are out, and the top a seal
-    /// of it is due at (`Options::room_top`).
-    charge: std::sync::Arc<blocks::Charge>,
+/// What a point read of a table takes from it first: the seed the probe's
+/// hash is keyed by and the index it probes, side by side at the table's
+/// start (`MemTable` is laid out in order). Apart, each was a field
+/// wherever the compiler put it, and the seed's 48 bytes lay on a line or
+/// two that nothing else of the read touched: a read's first look at a
+/// table the open had just made missed both (`KeyWord::of`). Not aligned
+/// to a line: a value aligned past sixteen bytes has every frame that
+/// holds one realign its stack, a table's constructors and the commit
+/// among them.
+#[repr(C)]
+struct TableHead {
     /// The seed the index hashes keys by (`MemTable::hash`), the store's,
     /// fixed for the table's life: every hash handed to it is under it.
+    /// First, so that its address is the table's: a read hands it to
+    /// `KeyWord::of` with no address of its own to make.
     seed: flatindex::Seed,
+    /// The hash index; null for an ordered table, which keeps none.
+    index: AtomicPtr<Index>,
+}
+
+const _: () =
+    assert!(std::mem::size_of::<TableHead>() == 56 && std::mem::offset_of!(MemTable, head) == 0);
+
+#[repr(C)]
+struct MemTable {
+    /// The seed and the index, at the table's start, where a read takes
+    /// them first.
+    head: TableHead,
+    /// What the table's blocks hold while they are out, and the top a seal
+    /// of it is due at (`Options::room_top`). Beside the head, on the
+    /// table's first line with it: a commit asks its flag.
+    charge: std::sync::Arc<blocks::Charge>,
     /// Every entry in the order it was made -- key order, when
     /// `ordered`, since ordered ingest pushes each key above the last and
     /// a lookup there is a binary search, never a probe.
     entries: Slab<MemEntry>,
-    /// Entry numbers by hash, or null when `ordered`.
-    index: AtomicPtr<Index>,
     ordered: bool,
     /// What a commit of the run does after its batch is in the run's file
     /// (`Db::commit_direct`): `RUN_LOGGED` for a store under a cipher,
@@ -19465,7 +19530,7 @@ impl MemTable {
         let (eu, ec) = self.entries.census();
         let (su, sc) = self.slim.census();
         let (lu, lc) = self.log.census();
-        let ix = self.index.load(AtomicOrdering::Acquire);
+        let ix = self.head.index.load(AtomicOrdering::Acquire);
         // SAFETY: the index is retired under the readers' epoch, and the
         // census runs pinned.
         let ix = if ix.is_null() {
@@ -19520,17 +19585,19 @@ impl MemTable {
             slots.max(INDEX_FIRST_SLOTS).next_power_of_two()
         });
         MemTable {
+            head: TableHead {
+                index: AtomicPtr::new(Box::into_raw(Box::new(Index::with_slots(
+                    slots,
+                    src().populated(index_populated).huge(huge),
+                )))),
+                seed,
+            },
             charge: charge.clone(),
-            seed,
             entries: if shared.is_some() {
                 Slab::new_shared(src())
             } else {
                 Slab::new(src())
             },
-            index: AtomicPtr::new(Box::into_raw(Box::new(Index::with_slots(
-                slots,
-                src().populated(index_populated).huge(huge),
-            )))),
             ordered: false,
             after: 0,
             stream: false,
@@ -19636,7 +19703,7 @@ impl MemTable {
             bytes += block;
         }
         // SAFETY: the index is this table's own, and nobody else's yet.
-        let slots = unsafe { &*self.index.load(AtomicOrdering::Acquire) }
+        let slots = unsafe { &*self.head.index.load(AtomicOrdering::Acquire) }
             .slots
             .len();
         let slab = Slab::<MemEntry>::block_bytes();
@@ -19772,10 +19839,12 @@ impl MemTable {
         let charge = MemTable::charge_of(tables);
         let src = || blocks::Source::new(true, pool.clone()).charged(&charge);
         MemTable {
+            head: TableHead {
+                index: AtomicPtr::new(std::ptr::null_mut()),
+                seed,
+            },
             charge: charge.clone(),
-            seed,
             entries: Slab::new(src()),
-            index: AtomicPtr::new(std::ptr::null_mut()),
             ordered: true,
             after: 0,
             stream: true,
@@ -19853,7 +19922,7 @@ impl MemTable {
     }
 
     fn index(&self) -> Option<&Index> {
-        let p = self.index.load(AtomicOrdering::Acquire);
+        let p = self.head.index.load(AtomicOrdering::Acquire);
         // SAFETY: an index the writer published, freed only past every
         // reader that could hold it.
         (!p.is_null()).then(|| unsafe { &*p })
@@ -20596,7 +20665,7 @@ impl MemTable {
             fresh.slots[i].store(Index::word(hash, id), AtomicOrdering::Relaxed);
         }
         let fresh = Box::into_raw(Box::new(fresh));
-        let old = self.index.swap(fresh, AtomicOrdering::AcqRel);
+        let old = self.head.index.swap(fresh, AtomicOrdering::AcqRel);
         let tag = rd.bump();
         // SAFETY: `old` was published by this table and is owned by it
         // until freed here or in `Drop`.
@@ -21346,7 +21415,7 @@ impl MemTable {
     /// This table's hash of `key`, under the store's seed.
     #[inline(always)]
     fn hash(&self, key: &[u8]) -> u64 {
-        self.seed.table_hash(key)
+        self.head.seed.table_hash(key)
     }
 
     /// `hash` for a key whose word the read took (`KeyWord`): that word
@@ -21355,7 +21424,7 @@ impl MemTable {
     /// draws its own.
     #[inline(always)]
     fn hash_with(&self, key: &[u8], kw: KeyWord) -> u64 {
-        if kw.seed == self.seed.words() {
+        if kw.seed == self.head.seed.words() {
             kw.h
         } else {
             self.hash(key)
@@ -22640,7 +22709,7 @@ impl KeySource for SealKeys<'_> {
 
 impl Drop for MemTable {
     fn drop(&mut self) {
-        let p = self.index.load(AtomicOrdering::Relaxed);
+        let p = self.head.index.load(AtomicOrdering::Relaxed);
         if !p.is_null() {
             // SAFETY: published by this table, owned by it.
             drop(unsafe { Box::from_raw(p) });
@@ -29868,6 +29937,11 @@ struct Shared {
     /// A test's: the next build at a merge's finish fails to spawn.
     #[cfg(test)]
     fail_finish_spawn: std::sync::atomic::AtomicBool,
+    /// A test's: a build at a merge's finish that has said it ended
+    /// (`ZFinishEnd`) stays there, its thread not yet gone, while this is
+    /// set: what the thread still holds past its word is then read.
+    #[cfg(test)]
+    finish_end_pause: std::sync::atomic::AtomicBool,
     /// The outputs those builds are of, by the name each had at its finish,
     /// from its slot taken to its thread's end: an output being built at
     /// its finish is a build in flight -- not built ahead again, and in
@@ -38118,8 +38192,27 @@ impl Reader {
     /// lengths (`tests/db.rs`,
     /// `a_frozen_tables_sixteen_byte_key_is_read_beside_an_open_run`).
     #[inline(always)]
-    fn frozen_hash(fr: &MemTable, key: &[u8], kw: KeyWord) -> u64 {
-        fr.hash_with(key, kw)
+    fn frozen_hash(fr: &MemTable, key: &[u8], kw: Option<KeyWord>) -> u64 {
+        match kw {
+            Some(kw) => fr.hash_with(key, kw),
+            // A read that took no word (`table_word`): the table's own.
+            None => fr.hash(key),
+        }
+    }
+
+    /// The key's word under the live table's seed for a read over every
+    /// source (`read_sources`, `count_in`), taken only where a table will
+    /// ask for it. With the live table empty and no frozen table standing,
+    /// the store as an open or a drain leaves it, no source of the read
+    /// takes a table's word: a segment's word is under its own seed
+    /// (`Seg::word`). Taken regardless, it was a call a read for nothing,
+    /// and on the first read after an open three lines of code and three
+    /// of data nothing had loaded: of that read's 877 instructions against
+    /// 842 before seeds, with ten more lines missed, 24 and six were this
+    /// call's.
+    #[inline(always)]
+    fn table_word(st: &State, mem_empty: bool, key: &[u8]) -> Option<KeyWord> {
+        (!mem_empty || !st.frozen.is_empty()).then(|| KeyWord::of(&st.mem.head.seed, key))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -38128,7 +38221,7 @@ impl Reader {
         st: &'s State,
         l0: &[std::sync::Arc<Seg>],
         key: &[u8],
-        kw: KeyWord,
+        kw: Option<KeyWord>,
         hash: u64,
         mem_empty: bool,
         holds: impl Fn(&Seg) -> bool,
@@ -38315,7 +38408,7 @@ impl Reader {
         {
             return None;
         }
-        let kw = KeyWord::of(&st.mem.seed, key);
+        let kw = KeyWord::of(&st.mem.head.seed, key);
         let at = st.part_of(key);
         if let Some(seg) = st.segs[..st.parts].get(at) {
             seg.prefetch_slot(key);
@@ -38420,7 +38513,7 @@ impl Reader {
         // this order and the scrambled mixes' 1.04-1.16x slower.
         let kw = match pre {
             Some((kw, _)) => kw,
-            None => KeyWord::of(&mem.seed, key),
+            None => KeyWord::of(&mem.head.seed, key),
         };
         let (at, l0) = match pre {
             Some((_, at)) => Reader::place_at(st, key, at, false),
@@ -38599,7 +38692,7 @@ impl Reader {
         if l0.len() > LAYERS_PIECES {
             return None;
         }
-        let kw = KeyWord::of(&mem.seed, key);
+        let kw = KeyWord::of(&mem.head.seed, key);
         let mh = mem.hash_with(key, kw);
         for seg in l0 {
             seg.prefetch_probe(key);
@@ -38717,7 +38810,7 @@ impl Reader {
         // The key's word, which the live table and the partition both take.
         let kw = match pre {
             Some((kw, _)) => kw,
-            None => KeyWord::of(&mem.seed, key),
+            None => KeyWord::of(&mem.head.seed, key),
         };
         // The live table over the partition: the key's chain there read
         // once, newest first to its newest tombstone, which masks the
@@ -38812,11 +38905,10 @@ impl Reader {
         // the scrambled D mix's thread at a hundred and three hundred
         // thousand keys, where the unscrambled D, with no piece, put a
         // twenty-fifth on it.
-        let kw = KeyWord::of(&mem.seed, key);
-        let hash = if mem_empty {
-            0
-        } else {
-            mem.prefetch_hashed(mem.hash_with(key, kw))
+        let kw = Reader::table_word(st, mem_empty, key);
+        let hash = match kw {
+            Some(kw) if !mem_empty => mem.prefetch_hashed(mem.hash_with(key, kw)),
+            _ => 0,
         };
         let np = segs.partition_point(|s| s.level > 0);
         let at = st.part_of(key);
@@ -46795,11 +46887,10 @@ impl Reader {
         let mem_empty = mem.is_empty();
         // One hash for every source and their first lines asked for
         // together, as the read takes them.
-        let kw = KeyWord::of(&mem.seed, key);
-        let hash = if mem_empty {
-            0
-        } else {
-            mem.prefetch_hashed(mem.hash_with(key, kw))
+        let kw = Reader::table_word(st, mem_empty, key);
+        let hash = match kw {
+            Some(kw) if !mem_empty => mem.prefetch_hashed(mem.hash_with(key, kw)),
+            _ => 0,
         };
         let np = segs.partition_point(|s| s.level > 0);
         let at = st.part_of(key);
@@ -48464,6 +48555,8 @@ impl Db {
                 panic_finish: std::sync::atomic::AtomicBool::new(false),
                 #[cfg(test)]
                 fail_finish_spawn: std::sync::atomic::AtomicBool::new(false),
+                #[cfg(test)]
+                finish_end_pause: std::sync::atomic::AtomicBool::new(false),
                 z_finish_names: std::sync::Mutex::new(Vec::new()),
                 z_finish_coded: std::sync::Mutex::new(Vec::new()),
                 z_left_seals: std::sync::Mutex::new(std::collections::HashMap::new()),
@@ -50295,6 +50388,8 @@ impl Db {
             panic_finish: std::sync::atomic::AtomicBool::new(false),
             #[cfg(test)]
             fail_finish_spawn: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(test)]
+            finish_end_pause: std::sync::atomic::AtomicBool::new(false),
             z_finish_names: std::sync::Mutex::new(Vec::new()),
             z_finish_coded: std::sync::Mutex::new(Vec::new()),
             z_left_seals: std::sync::Mutex::new(std::collections::HashMap::new()),
@@ -50698,6 +50793,31 @@ impl Db {
         }
     }
 
+    /// The empty live table replaced by an ordered one at a direct run's
+    /// first key (`append_pinned`). Out of line and cold: the append runs
+    /// for every key, and this once a run.
+    #[cold]
+    #[inline(never)]
+    fn open_direct_table(&mut self) {
+        let old = self.mem().clone();
+        let table = MemTable::new_ordered(
+            self.opts.block_shape(&self.shared.table_pool),
+            self.opts.segment.compact_records,
+        );
+        table
+            .recs_bound
+            .store(recs_bound(&self.opts), AtomicOrdering::Relaxed);
+        // Under a cipher the run's file is a memory file, and what makes a
+        // commit of it durable is the log.
+        let table = if self.vault.is_some() {
+            table.logged()
+        } else {
+            table
+        };
+        self.set_mem_with(std::sync::Arc::new(table), true);
+        self.carry_switch(&old);
+    }
+
     fn append_pinned(&mut self, key: &[u8], value: &[u8]) {
         if !self.writes_go() {
             return;
@@ -50711,23 +50831,7 @@ impl Db {
             }
             if self.goes_direct(key, value) {
                 if !self.mem().ordered {
-                    let old = self.mem().clone();
-                    let table = MemTable::new_ordered(
-                        self.opts.block_shape(&self.shared.table_pool),
-                        self.opts.segment.compact_records,
-                    );
-                    table
-                        .recs_bound
-                        .store(recs_bound(&self.opts), AtomicOrdering::Relaxed);
-                    // Under a cipher the run's file is a memory file, and
-                    // what makes a commit of it durable is the log.
-                    let table = if self.vault.is_some() {
-                        table.logged()
-                    } else {
-                        table
-                    };
-                    self.set_mem_with(std::sync::Arc::new(table), true);
-                    self.carry_switch(&old);
+                    self.open_direct_table();
                 }
                 self.max_key.clear();
                 self.max_key.extend_from_slice(key);
@@ -74248,41 +74352,47 @@ impl Maint {
             .name("supdb-zbuild".into())
             .spawn(move || {
                 let _live = live.on_thread();
-                // Derived data, built when the store is short of memory
-                // and the readers are faulting: the readers' cores first,
-                // and the device's queue too; the class the kernel reports
-                // is counted.
-                idle_io_priority();
-                io_ev
-                    .z
-                    .build_io_class
-                    .store(io_priority_class(), AtomicOrdering::Relaxed);
-                // Not for a segment read through the cache of a store
-                // under a cipher, which the build holds from its first read
-                // to its last (`pager::Hold`): the idle class runs only when
-                // nothing else wants the core, and the cache gives nothing
-                // back while a hold stands, so a builder off its core
-                // beside four busy threads held the evictor 120 to 400 ms
-                // while the segment work took a merge's outputs in whole,
-                // and the cache held five to nine times its budget.
-                if build_idle && matches!(file, zfile::SegSrc::File(_)) {
-                    idle_cpu_priority();
-                }
-                io_ev
-                    .z
-                    .build_cpu_idle
-                    .store(u64::from(cpu_class_idle()), AtomicOrdering::Relaxed);
-                let r = if zbuild_hold_wait(&hold, ZHOLD_START, Some(&io_ev.life)) {
-                    Ok(zfile::Outcome::Cancelled)
-                } else if fail {
-                    Err(err("the form file's build was made to fail"))
-                } else {
-                    zfile::build_file(file, &seg_path, &out, id, end, &plan)
-                };
-                // Counted before the wake, so that a turn the wake brings
-                // finds the job ended (`ZCounts::job_ends`).
-                z_job_end(&io_ev, wake);
-                r
+                // The thread's captures dropped under its count, as the
+                // finish's builder drops its own (`ZFinish::build`): the
+                // segment it was to read is one, never handed to a build
+                // that was cancelled or made to fail.
+                spent(move || {
+                    // Derived data, built when the store is short of memory
+                    // and the readers are faulting: the readers' cores first,
+                    // and the device's queue too; the class the kernel reports
+                    // is counted.
+                    idle_io_priority();
+                    io_ev
+                        .z
+                        .build_io_class
+                        .store(io_priority_class(), AtomicOrdering::Relaxed);
+                    // Not for a segment read through the cache of a store
+                    // under a cipher, which the build holds from its first read
+                    // to its last (`pager::Hold`): the idle class runs only when
+                    // nothing else wants the core, and the cache gives nothing
+                    // back while a hold stands, so a builder off its core
+                    // beside four busy threads held the evictor 120 to 400 ms
+                    // while the segment work took a merge's outputs in whole,
+                    // and the cache held five to nine times its budget.
+                    if build_idle && matches!(file, zfile::SegSrc::File(_)) {
+                        idle_cpu_priority();
+                    }
+                    io_ev
+                        .z
+                        .build_cpu_idle
+                        .store(u64::from(cpu_class_idle()), AtomicOrdering::Relaxed);
+                    let r = if zbuild_hold_wait(&hold, ZHOLD_START, Some(&io_ev.life)) {
+                        Ok(zfile::Outcome::Cancelled)
+                    } else if fail {
+                        Err(err("the form file's build was made to fail"))
+                    } else {
+                        zfile::build_file(file, &seg_path, &out, id, end, &plan)
+                    };
+                    // Counted before the wake, so that a turn the wake brings
+                    // finds the job ended (`ZCounts::job_ends`).
+                    z_job_end(&io_ev, wake);
+                    r
+                })
             });
         match spawned {
             Ok(handle) => {
@@ -79616,6 +79726,13 @@ mod put_index {
             let kw = KeyWord::of(&test_seed(), k);
             assert_eq!(m.hash(k), m.hash_with(k, kw), "both ends");
             assert_eq!(m.hash(k), mem_hash(k));
+            // A frozen table's hash for a read: by the read's word where
+            // it took one, under the table's seed or another's, and the
+            // table's own where the read took none (`Reader::table_word`).
+            let other = KeyWord::of(&flatindex::Seed::from_words([7, 11]), k);
+            for word in [Some(kw), Some(other), None] {
+                assert_eq!(super::Reader::frozen_hash(&m, k, word), m.hash(k));
+            }
             m.put(
                 unsafe { super::Writing::for_test() },
                 m.hash(k),
@@ -80441,6 +80558,91 @@ mod finish_coding {
             after.0 - before.0,
             after.1 - before.1
         );
+        db.close().unwrap();
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// A build at a merge's finish says it has ended (`ZFinishEnd`), which
+    /// is what a close waits for, and from that word on its thread holds
+    /// nothing of the store but the guard that said it, under the count a
+    /// crash waits on. It held its captures past the word and past the
+    /// count: a close that went on at the word dropped the store's own
+    /// hold of its shared state, and the builder, the last holder, dropped
+    /// the store's files on a thread no crash waited for, which under a
+    /// cipher the door refuses (one run in four of the fuzz past the
+    /// gate's ranges with the options varied). Held here at the word by a
+    /// seam: the thread's holds of the shared state are the guard's one,
+    /// and its count stands.
+    #[test]
+    fn a_finish_build_that_said_it_ended_holds_the_store_under_its_count_alone() {
+        let base =
+            std::env::temp_dir().join(format!("supdb-next-finish-end-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let (store, segs) = (base.join("store"), base.join("segs"));
+        std::fs::create_dir_all(&segs).unwrap();
+        let db = Db::create(&store, Options::default()).unwrap();
+        let opts = Options::default();
+        let name = Db::seg_name(7, 7);
+        let tmp = segs.join("seal-00000007.tmp");
+        let mut w =
+            PieceWriter::create(&tmp, &Db::segment_opts(&opts), 0, opts.inline_bytes).unwrap();
+        w.reserve_keys(3000, 3000 * 16);
+        for i in 0..3000u32 {
+            w.begin(format!("key-{i:08}").as_bytes()).unwrap();
+            w.value(&[i as u8; 100]);
+            w.end_with(false).unwrap();
+        }
+        drop(w.finish_unsynced().unwrap());
+        std::fs::rename(&tmp, segs.join(&name)).unwrap();
+        let mut plan = zfile::BuildPlan::new(0, false);
+        plan.coding = zpages::ZCODING_BLOCK;
+        let finish = ZFinish {
+            dir: segs.clone(),
+            plan,
+            shared: db.shared.clone(),
+            slots: 1,
+            trace: false,
+            epoch: std::time::Instant::now(),
+        };
+        let wait = |what: &str, cond: &dyn Fn() -> bool| {
+            let t = std::time::Instant::now();
+            while !cond() {
+                assert!(t.elapsed() < std::time::Duration::from_secs(60), "{what}");
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+        };
+        let holds = || std::sync::Arc::strong_count(&db.shared);
+        let jobs = || db.shared.life.jobs.load(AtomicOrdering::SeqCst);
+        let (held, counted) = (holds(), jobs());
+        db.shared
+            .finish_end_pause
+            .store(true, AtomicOrdering::Release);
+        finish.build(&name);
+        wait("the finish build says it has ended", &|| {
+            db.shared.z_finish_live.load(AtomicOrdering::Acquire) == 0
+        });
+        // The premise: the build ran, and its thread stands at its word.
+        assert_eq!(
+            db.shared
+                .z_finish_coded
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .len(),
+            1,
+            "the build was made"
+        );
+        let (at_word, counted_at_word) = (holds(), jobs());
+        db.shared
+            .finish_end_pause
+            .store(false, AtomicOrdering::Release);
+        assert_eq!(
+            (at_word - held, counted_at_word - counted),
+            (1, 1),
+            "the holds of the store's shared state a builder keeps past its word, and its count"
+        );
+        wait("the builder's thread ends", &|| {
+            holds() == held && jobs() == counted
+        });
         db.close().unwrap();
         let _ = std::fs::remove_dir_all(&base);
     }

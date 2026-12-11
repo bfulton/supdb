@@ -660,6 +660,31 @@ scan_at_probe::scans
 # 20,004. This change's part is 30 instructions a table against 283d193e
 # (240 over the run), with the same eight tables made in the same order.
 ~land: supdb::db::MemTable::index_insert 0.0624
+# The seek's source is the same with the first read's line fix as without
+# it (8ad3c6a3 against its revert): the one instruction between the two
+# builds, read by objdump, is a `nopl` the compiler pads a loop to its
+# alignment with, run once a seek (+1.0 an op in `scan` and `scan_long`).
+~scan,scan_long: supdb::db::Reader::scan_seek 1
+# The empty live table replaced by an ordered one at a direct run's first
+# key, moved out of the append into a cold function of its own
+# (`Db::open_direct_table`): `append_pinned` -358 over the run and this
+# +306 in the same count against 4036f56d, run once a run's table opens.
+~commit_durable,commit_buffered: supdb::db::Db::open_direct_table 0.004
+# A filter's blocks lie on lines of their own (`BloomBlock`, aligned to
+# 64), so their allocation and clear are the engine's, a `posix_memalign`
+# and a `memset`, where libc's `calloc` made both. Inlined into the walk
+# that fills a filter from a segment's keys, the clear's vector registers
+# had the compiler clear them before the walk's call a key
+# (`Seg::bloom_and_tombs` +1.0 an op head against 283d193e), so the
+# construction is a function of its own, run once a filter: this +0.074
+# an op in the count that put `bloom_and_tombs` back at the base's.
+~merge: supdb::db::BlockedBloom::with_capacity 0.08
+# Read by the listings of both probes, its source the same: 2,192 at
+# 80ca119, 2,240 at 283d193e and 2,304 here over the run. The last 64 are
+# two register moves a landed segment in the loop that pairs the names
+# with their filters, where the filter's clone, now an aligned
+# allocation, is inlined; the 48 before them are the base's.
+~land: supdb::db::Maint::land_readable 0.002
 # In `land` alone, whose toggle runs nine settles in its hundred thousand
 # operations: a settle's own instructions, 72 over the run against
 # 80ca119, eight a settle. Five are the base's (283d193e reads 45 over

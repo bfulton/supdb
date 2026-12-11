@@ -417,6 +417,126 @@ pub trait Engine {
         Vec::new()
     }
 
+    /// The ordered load begins (`true`) or has ended (`false`): its keys
+    /// come in increasing order, each above every key the store holds.
+    /// LMDB is told so as a user who knows it would tell it, by
+    /// `MDB_APPEND`, which writes each key at the end of the tree with no
+    /// search and leaves its pages full; nothing for an engine with no
+    /// such verb.
+    fn ordered_load(&mut self, _on: bool) -> Res<()> {
+        Ok(())
+    }
+
+    /// Turn a fresh store to the engine's own form for keys of several
+    /// values, where it has one, before anything is written: LMDB's
+    /// `MDB_DUPSORT`, a key's values its sorted duplicates, and RocksDB's
+    /// prefix seek, which the store was opened for (`Sizing::prefix`). True
+    /// where the store is in that form now and `read_all` reads it;
+    /// `multimap_rounds` says whether its keys still carry the round.
+    /// False too where the form cannot hold a value of `longest` bytes.
+    fn multimap(&mut self, _longest: usize) -> Res<bool> {
+        Ok(false)
+    }
+
+    /// Whether a store in its multimap form (`multimap`) is given each
+    /// value under its key and round, as RocksDB's prefix seek is, rather
+    /// than under its key alone, as LMDB's duplicates are.
+    fn multimap_rounds(&self) -> bool {
+        false
+    }
+
+    /// Every value of a key of several values in a store in its multimap
+    /// form (`multimap`), their bytes summed as `get`'s are: under `key`
+    /// alone, or every key of which `key` is the prefix.
+    fn read_all(&mut self, _key: &[u8]) -> Res<usize> {
+        Err("no multimap form".to_string())
+    }
+
+    /// Whether `write_batch` appends a value to its key rather than
+    /// replacing what the key holds, so a key read back hands back every
+    /// value it was given: supdb's, the store of several values a key
+    /// (`multi`). False for an engine of one value a key.
+    fn appends(&self) -> bool {
+        false
+    }
+
+    /// The count that says the ordered load took the engine's append verb:
+    /// the records the engine answered an append of with success, for an
+    /// engine that has one (LMDB, whose `MDB_APPEND` refuses a key that is
+    /// not above its tree's last).
+    fn appended(&self) -> Option<u64> {
+        None
+    }
+
+    /// The levels of a log-structured tree that hold a file, and the files
+    /// below level 0, for an engine that has them (RocksDB): a store with
+    /// any of the second has compacted, since only a compaction writes
+    /// below level 0.
+    fn sst_levels(&self) -> Option<(u64, u64)> {
+        None
+    }
+
+    /// The capacity of the engine's own block cache, for an engine that
+    /// sizes one up front (RocksDB, `rocks_block_cache`): the count that
+    /// says it was sized from the bound.
+    fn block_cache_bytes(&self) -> Option<u64> {
+        None
+    }
+
+    /// The microseconds the engine has held writes back since its store
+    /// opened, for an engine that throttles its writers (RocksDB's write
+    /// stalls): read around a load, the count that says no timed write
+    /// waited on the engine's own flushes and compactions.
+    fn write_stall_us(&self) -> Option<u64> {
+        None
+    }
+
+    /// The write buffer the engine's store was opened under, as the engine
+    /// records it (RocksDB's newest `OPTIONS` file): the count that says
+    /// the buffer was sized as the pass asked.
+    fn write_buffer_bytes(&self) -> Option<u64> {
+        None
+    }
+
+    /// The engine's own work still running in the background, by name, read
+    /// where a load's `sync` has returned and outside its clock: what the
+    /// load's cell ends before and did not pay. supdb's seal and merge in
+    /// flight (`Db::in_flight`), RocksDB's compactions and flushes running
+    /// and the compaction bytes it estimates pending; nothing for LMDB,
+    /// whose commit does all its work, nor for FASTER, whose adapter
+    /// starts no work its writes do not finish.
+    fn background(&self) -> Vec<(&'static str, u64)> {
+        Vec::new()
+    }
+
+    /// The engine's writes held back since its store opened, by the
+    /// condition that held them (RocksDB's `cf-write-stall-stats`: its
+    /// memtable limit, level 0's file count, the compaction bytes pending,
+    /// each as delays and as stops). Read at a load's end beside the time
+    /// they cost (`write_stall_us`), so a stalled rep names its cause.
+    fn stall_counts(&self) -> Vec<(&'static str, u64)> {
+        Vec::new()
+    }
+
+    /// The engine's own rewrites of its store so far, a count that only
+    /// grows: supdb's seals joined and partition merges landed
+    /// (`Db::seal_waits`), RocksDB's flushes and compactions (the `Sum`
+    /// row's `Comp(cnt)` of its compaction stats, where a flush is a job
+    /// of level 0's). Read around the rewrite's window (`beside`), so a
+    /// tail of it says whether the store rewrote itself under it. None for
+    /// an engine with no rewrite of its own (LMDB, FASTER).
+    fn rewrites(&self) -> Option<u64> {
+        None
+    }
+
+    /// The entries the engine holds in its in-memory write buffers rather
+    /// than in its table files (RocksDB's active and immutable memtables):
+    /// read after the load, the count that says the reads after it are
+    /// answered by the tables.
+    fn memtable_entries(&self) -> Option<u64> {
+        None
+    }
+
     /// PROBE: writes lent to the engine's upkeep thread and not yet filed,
     /// by its last report, read without taking anything back from it.
     fn trail(&self) -> Option<u64> {
@@ -493,6 +613,17 @@ pub trait ThreadReader {
     fn get(&mut self, key: &[u8]) -> Res<usize>;
     /// Bytes visited scanning `n` entries from `from`.
     fn range(&mut self, from: &[u8], n: usize) -> Res<usize>;
+    /// Read what was committed since this handle began reading: nothing
+    /// for an engine whose every read takes the state standing at it
+    /// (supdb's `Reader`, RocksDB, FASTER), and for LMDB a new read
+    /// transaction in place of the one held, which pins the version it
+    /// began at and every page a writer frees after it. The reads beside
+    /// a writer ask it after each commit (`run::beside_rewrite`), so every
+    /// engine's reads see the last commit and no reader holds a writer's
+    /// pages back.
+    fn fresh(&mut self) -> Res<()> {
+        Ok(())
+    }
 }
 
 /// Becomes a `ThreadReader` on the thread that calls it; see
@@ -6231,6 +6362,9 @@ impl Engine for Supdb {
         db.append_batch(items);
         db.commit().map_err(|e| e.to_string())
     }
+    fn appends(&self) -> bool {
+        true
+    }
     fn update_batch(&mut self, items: &[(&[u8], &[u8])]) -> Res<()> {
         let db = self.db.as_mut().ok_or("db closed")?;
         if self.ownhandle {
@@ -7024,6 +7158,24 @@ impl Engine for Supdb {
             })
             .collect())
     }
+    fn memtable_entries(&self) -> Option<u64> {
+        self.db.as_ref().map(|db| db.unsealed_keys() as u64)
+    }
+    fn rewrites(&self) -> Option<u64> {
+        self.db.as_ref().map(|db| {
+            let w = db.seal_waits();
+            w.joins + w.merges
+        })
+    }
+    fn background(&self) -> Vec<(&'static str, u64)> {
+        self.db.as_ref().map_or_else(Vec::new, |db| {
+            let (seal, merge) = db.in_flight();
+            vec![
+                ("seal_in_flight", u64::from(seal)),
+                ("merge_in_flight", u64::from(merge)),
+            ]
+        })
+    }
     fn sync(&mut self) -> Res<()> {
         if let Some(db) = self.db.as_mut() {
             // The default drains: commit AND seal AND partition, so the seal
@@ -7179,6 +7331,163 @@ pub struct Rocks {
     /// differs from in the Env alone.
     enc: bool,
     read: rocksdb::ReadOptions,
+    /// The bytes of the fixed prefix the store was opened to seek by
+    /// (`Sizing::prefix`), zero for none.
+    prefix: usize,
+}
+
+/// Whether `arm`'s keys of several values are kept in its engine's own form
+/// for them (`Engine::multimap`) rather than under composite keys read by
+/// an ordered scan: the form that read faster for the engine in `multi`'s
+/// shape (`bench/DESIGN.md`). LMDB's duplicates did, at every quick rung
+/// or level; RocksDB's prefix seek read slower from ten to a hundred
+/// thousand keys, and RocksDB keeps the composite keys.
+pub fn multimap_form(arm: &str) -> bool {
+    arm.starts_with("lmdb")
+}
+
+/// The commits a RocksDB write buffer holds at least: the count at which
+/// RocksDB's own stall time read zero at every quick rung, both loads and
+/// both guarantees, with the buffers merged alone (`bench/DESIGN.md`).
+const ROCKS_WB_COMMITS: u64 = 4;
+
+/// The buffers RocksDB is given where a buffer is small: enough that a
+/// load at the suite's rate never has a buffer to wait for while the ones
+/// before it flush (`bench/DESIGN.md`, the stall count).
+const ROCKS_BUFFERS: u64 = 32;
+
+/// The files level 0 holds before RocksDB compacts it, where its default is
+/// four: paired at three million keys, both loads of both arms read faster
+/// or level at eight in two sittings (`bench/DESIGN.md`).
+const ROCKS_L0_TRIGGER: i32 = 8;
+
+/// The files level 0 takes past its compaction trigger before RocksDB slows
+/// its writers, and before it stops them: RocksDB's own distances, its
+/// defaults of 20 and 36 over its trigger of 4, kept as it ships them
+/// beside the trigger the suite moved, so the trigger narrows no headroom.
+/// At eight and RocksDB's 20, its buffered shuffled load met level 0's
+/// slowdown at three million keys.
+const ROCKS_L0_SLOWDOWN_AFTER: i32 = 16;
+const ROCKS_L0_STOP_AFTER: i32 = 32;
+
+/// The bytes RocksDB's buffers hold together at most in core: the four
+/// buffers of 128 MiB the base gave every store, which the full rows ran.
+const ROCKS_BUFFERS_TOTAL: u64 = 4 * (128 << 20);
+
+/// RocksDB's write side for a store of `bytes` of records, committed
+/// `batch_bytes` at a time, under a bound of `bound` bytes (zero: none):
+/// the write buffer's bytes and the count of buffers. The buffer is a
+/// thirty-second of the store, between `ROCKS_WB_COMMITS` commits (and
+/// 64 KiB) and 128 MiB, so a load flushes about thirty-two of them
+/// whatever the rung. The count is `ROCKS_BUFFERS` while their total
+/// stays within `ROCKS_BUFFERS_TOTAL`, and falls as the buffer rises:
+/// never under four, which is what a buffer at its cap gets, so the
+/// buffers together never hold more than the base's four of 128 MiB.
+/// Under a bound they hold a third of it at most (`bound / (3 n)` a
+/// buffer), beside the block cache's third (`rocks_block_cache`), as
+/// "Setup Options and Basic Tuning" budgets a block cache at "about 1/3 of
+/// your total memory budget". `None` where the pass said no size.
+fn rocks_write_side(bytes: u64, bound: u64, batch_bytes: u64) -> Option<(u64, u64)> {
+    if bytes == 0 {
+        return None;
+    }
+    let cap = 128 << 20;
+    let least = (ROCKS_WB_COMMITS * batch_bytes).clamp(64 << 10, cap);
+    let wb = (bytes / 32).clamp(least, cap);
+    let n = (ROCKS_BUFFERS_TOTAL / wb).clamp(4, ROCKS_BUFFERS);
+    let wb = if bound == 0 {
+        wb
+    } else {
+        wb.min(bound / (3 * n)).max(64 << 10)
+    };
+    Some((wb, n))
+}
+
+/// That every open of a RocksDB store at `dir` ran under one write buffer:
+/// each open leaves an `OPTIONS-*` file naming the options it ran under,
+/// and RocksDB keeps the newest two. A store a crashed child wrote and its
+/// parent reopened (`run::recover_store`) holds both opens, so two files
+/// are required of an arm of RocksDB's, and a store of no other engine's
+/// is not read.
+pub fn opened_alike(arm: &str, dir: &Path) -> Res<()> {
+    // An arm on the encrypted Env writes its options files as ciphertext,
+    // which no read of the directory can name a write buffer from; it
+    // opens through the same `Rocks::with` and sizing as its twin in the
+    // clear, whose recovery this checks.
+    if !arm.starts_with("rocksdb") || arm.ends_with("-enc") {
+        return Ok(());
+    }
+    let sizes = options_write_buffers(dir)?;
+    if sizes.len() < 2 {
+        return Err(format!(
+            "{arm} at {}: {} options files, where a crashed store and its reopen leave two",
+            dir.display(),
+            sizes.len()
+        ));
+    }
+    if sizes.windows(2).any(|w| w[0].1 != w[1].1) {
+        return Err(format!(
+            "{arm} at {}: its opens ran under different write buffers: {sizes:?}",
+            dir.display()
+        ));
+    }
+    Ok(())
+}
+
+/// The write buffer each `OPTIONS-*` file in a RocksDB store's `dir`
+/// names, by file, oldest first: RocksDB writes one at each open and keeps
+/// the newest two.
+fn options_write_buffers(dir: &Path) -> Res<Vec<(String, String)>> {
+    let mut sizes = Vec::new();
+    for entry in std::fs::read_dir(dir).map_err(|e| format!("{}: {e}", dir.display()))? {
+        let path = entry.map_err(|e| e.to_string())?.path();
+        let named = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        if !named.starts_with("OPTIONS-") || named.ends_with(".dbtmp") {
+            continue;
+        }
+        let text =
+            std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let said: Vec<&str> = text
+            .lines()
+            .filter_map(|l| l.trim().strip_prefix("write_buffer_size="))
+            .collect();
+        match said[..] {
+            [one] => sizes.push((named.to_string(), one.to_string())),
+            _ => {
+                return Err(format!(
+                    "{named}: {} write buffer sizes, not one",
+                    said.len()
+                ))
+            }
+        }
+    }
+    // By the file's number, which RocksDB takes from the manifest's
+    // counter: zero-padded to six places, longer past them.
+    sizes.sort_by_key(|(n, _)| {
+        let num: u64 = n.trim_start_matches("OPTIONS-").parse().unwrap_or(0);
+        num
+    });
+    Ok(sizes)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Bytes a second RocksDB's background writes are held to in a test
+    /// that sets it (`Rocks::with`), none by default.
+    static ROCKS_TEST_RATE: std::cell::Cell<Option<i64>> = const { std::cell::Cell::new(None) };
+}
+
+/// RocksDB's block cache under a bound of `bound` bytes: a third of it,
+/// what RocksDB's "Setup Options and Basic Tuning" recommends a block
+/// cache be of the memory budget, where supdb sizes its own from the group
+/// it runs in. In core, and with no bound said, the 256 MB the tuned arms
+/// have always had.
+fn rocks_block_cache(bound: u64) -> u64 {
+    if bound == 0 {
+        256 << 20
+    } else {
+        bound / 3
+    }
 }
 
 impl Rocks {
@@ -7187,13 +7496,15 @@ impl Rocks {
     }
 
     /// The deployed shape rather than the shipped one, stated in full so the
-    /// claim can name it: a 256 MB LRU block cache (the canonical data is
-    /// 110 MB, so every block a read wants is in memory after the first
-    /// touch, as it is for the mapped engines), a 10-bit Bloom filter per
-    /// SST with index and filter blocks cached, four background threads,
-    /// and the write side set as RocksDB's tuning guide sets it for a bulk
-    /// load (see `with`). Not a tuning contest: one stated configuration a
-    /// reader can recognise as a deployment.
+    /// claim can name it: a 256 MB LRU block cache in core, so every block
+    /// a read wants is in memory after the first touch, as it is for the
+    /// mapped engines, and a third of the bound under one
+    /// (`rocks_block_cache`), a 10-bit Bloom filter per SST with index and
+    /// filter blocks cached and level 0's pinned, six background jobs, each
+    /// as "Setup Options and Basic Tuning" sets it, and write buffers sized
+    /// to the store (`rocks_write_side`), its memtables flushed and its
+    /// compactions waited out at `sync` (see `with`). Not a tuning contest:
+    /// one stated configuration a reader can recognise as a deployment.
     pub fn create_tuned(path: &Path) -> Res<Rocks> {
         Rocks::with(path, true, true, false, false, false)
     }
@@ -7251,29 +7562,68 @@ impl Rocks {
         } else {
             rocksdb::DBCompressionType::None
         });
+        // A store of keys of several values in RocksDB's own form for them
+        // (`Sizing::prefix`), as its "Prefix Seek" page configures one: a
+        // fixed prefix extractor, the key before its round
+        // (`NewFixedPrefixTransform(prefix_len)`); the tables' Bloom
+        // filters of prefixes alone (`whole_key_filtering = false`, "If you
+        // also need Get() to use whole key filters, leave it to true", and
+        // the store's reads are by prefix); and a prefix Bloom filter over
+        // the memtable (`memtable_prefix_bloom_size_ratio = 0.1`).
+        let prefix = if tuned { sizing().prefix as usize } else { 0 };
         if tuned {
             let mut bbo = rocksdb::BlockBasedOptions::default();
-            let cache = rocksdb::Cache::new_lru_cache(256 << 20);
+            let bound = sizing().bound.unwrap_or(0);
+            let cache = rocksdb::Cache::new_lru_cache(rocks_block_cache(bound) as usize);
             bbo.set_block_cache(&cache);
             bbo.set_bloom_filter(10.0, false);
+            if prefix > 0 {
+                bbo.set_whole_key_filtering(false);
+            }
             bbo.set_cache_index_and_filter_blocks(true);
+            // "Setup Options and Basic Tuning", Other General Options:
+            // `table_options.pin_l0_filter_and_index_blocks_in_cache = true;`.
+            bbo.set_pin_l0_filter_and_index_blocks_in_cache(true);
             o.set_block_based_table_factory(&bbo);
-            o.increase_parallelism(4);
-            o.set_max_background_jobs(4);
-            // The write side, tuned for the load the suite runs, so the
-            // load comparison is against RocksDB tuned for the load too:
-            // 128 MB write buffers, four of them, merged two
-            // at a time, and level 0 allowed eight files before a
-            // compaction -- the shape RocksDB's own tuning guide gives a
-            // bulk load, against its 64 MB / two / four defaults.
-            o.set_write_buffer_size(128 << 20);
-            o.set_max_write_buffer_number(4);
-            o.set_min_write_buffer_number_to_merge(2);
-            o.set_level_zero_file_num_compaction_trigger(8);
+            // "Setup Options and Basic Tuning", Other General Options:
+            // `opts.max_background_jobs = 6;`. RocksDB widens its thread
+            // pools to the jobs at its open.
+            o.set_max_background_jobs(6);
+            // The write side (`rocks_write_side`): buffers sized to the
+            // store, as many as the buffers' total the base allowed holds,
+            // each merged alone (RocksDB's default), so a flush starts at
+            // the first full buffer. Every other setting of it is
+            // RocksDB's default but level 0's trigger, which a pairing in
+            // the suite's shape read faster at eight (`bench/DESIGN.md`).
+            let s = sizing();
+            let key = if s.key == 0 {
+                crate::run::KEY_SIZE as u64
+            } else {
+                s.key
+            };
+            let record = key + s.value;
+            let (wb, n) = rocks_write_side(s.keys * record, bound, s.batch * record)
+                .unwrap_or((128 << 20, 4));
+            o.set_write_buffer_size(wb as usize);
+            o.set_max_write_buffer_number(n as i32);
+            o.set_level_zero_file_num_compaction_trigger(ROCKS_L0_TRIGGER);
+            o.set_level_zero_slowdown_writes_trigger(ROCKS_L0_TRIGGER + ROCKS_L0_SLOWDOWN_AFTER);
+            o.set_level_zero_stop_writes_trigger(ROCKS_L0_TRIGGER + ROCKS_L0_STOP_AFTER);
+            // A test's seam: the flushes and compactions written slowly, so
+            // that they run past the writes and the sync is what ends them.
+            #[cfg(test)]
+            if let Some(rate) = ROCKS_TEST_RATE.with(|r| r.get()) {
+                o.set_ratelimiter(rate, 10_000, 10);
+            }
+        }
+        if prefix > 0 {
+            o.set_prefix_extractor(rocksdb::SliceTransform::create_fixed_prefix(prefix));
+            o.set_memtable_prefix_bloom_ratio(0.1);
         }
         let db = rocksdb::DB::open(&o, path).map_err(|e| e.to_string())?;
         let read = rocks_read();
         Ok(Rocks {
+            prefix,
             db: std::sync::Arc::new(db),
             path: path.to_path_buf(),
             sync,
@@ -7417,6 +7767,28 @@ impl Engine for Rocks {
     fn range(&mut self, from: &[u8], n: usize) -> Res<usize> {
         rocks_range(&self.db, from, n)
     }
+    fn multimap(&mut self, _longest: usize) -> Res<bool> {
+        Ok(self.prefix > 0)
+    }
+    fn multimap_rounds(&self) -> bool {
+        true
+    }
+    fn read_all(&mut self, key: &[u8]) -> Res<usize> {
+        // RocksDB's Prefix Seek: an iterator bounded to the seek key's
+        // prefix (`prefix_same_as_start`), its seek answered through the
+        // prefix Bloom filters of the memtable and the tables.
+        let mut read = rocks_read();
+        read.set_prefix_same_as_start(true);
+        let mut it = self.db.raw_iterator_opt(read);
+        it.seek(key);
+        let mut bytes = 0usize;
+        while it.valid() {
+            bytes += it.value().map(consume).unwrap_or(0);
+            it.next();
+        }
+        it.status().map_err(|e| e.to_string())?;
+        Ok(bytes)
+    }
     fn thread_reader(&self) -> Res<ReaderOpener> {
         // The handle is shared; what a thread gets of its own is read
         // options, made where they are used.
@@ -7442,20 +7814,177 @@ impl Engine for Rocks {
     }
     fn sync(&mut self) -> Res<()> {
         // Everything written reaches the device: the WAL is fsynced, which
-        // is what the nosync arm has been deferring. The memtable stays a
-        // memtable; RocksDB reads it, so nothing more is needed for
-        // "readable", and flushing it would charge this arm a compaction
-        // the others do not pay at this point.
+        // is what the nosync arm has been deferring. A tuned store's
+        // memtables are flushed and its compactions waited out, as the
+        // engine's default `sync` seals its own live table and lands it
+        // (`Supdb::sync`): the reads after a load are of each engine's
+        // files, never of its memory tables, and the row's
+        // `memtable_entries` says so for both. The flush is the load's, in
+        // its window, as the engine's seal is.
         if self.drain {
             self.db.flush().map_err(|e| e.to_string())?;
             self.db.compact_range::<&[u8], &[u8]>(None, None);
             return Ok(());
         }
-        self.db.flush_wal(true).map_err(|e| e.to_string())
+        self.db.flush_wal(true).map_err(|e| e.to_string())?;
+        if self.tuned {
+            let mut w = rocksdb::WaitForCompactOptions::default();
+            w.set_flush(true);
+            self.db.wait_for_compact(&w).map_err(|e| e.to_string())?;
+        }
+        Ok(())
     }
     fn size_bytes(&self) -> u64 {
         dir_size(&self.path)
     }
+    fn sst_levels(&self) -> Option<(u64, u64)> {
+        // A file below level 0 is a compaction's: a flush writes level 0.
+        // RocksDB's dynamic level sizes (its default) fill the bottom
+        // level first, so a compacted store is level 0 and the last, or
+        // more.
+        let mut levels = 0;
+        let mut below = 0;
+        for n in 0..7 {
+            let files = self
+                .db
+                .property_int_value(format!("rocksdb.num-files-at-level{n}").as_str())
+                .ok()
+                .flatten()
+                .unwrap_or(0);
+            if files > 0 {
+                levels += 1;
+            }
+            if n > 0 {
+                below += files;
+            }
+        }
+        Some((levels, below))
+    }
+    fn block_cache_bytes(&self) -> Option<u64> {
+        self.db
+            .property_int_value("rocksdb.block-cache-capacity")
+            .ok()
+            .flatten()
+    }
+    fn write_stall_us(&self) -> Option<u64> {
+        // The DB's own count of the time `DelayWrite` held a writer
+        // (`kIntStatsWriteStallMicros`), kept with no statistics object,
+        // printed in the DB stats as hours, minutes and seconds to the
+        // millisecond: the one place the C API hands it out.
+        let text = self.db.property_value("rocksdb.dbstats").ok().flatten()?;
+        rocks_cumulative_stall_us(&text)
+    }
+    fn write_buffer_bytes(&self) -> Option<u64> {
+        options_write_buffers(&self.path)
+            .ok()?
+            .last()
+            .and_then(|(_, b)| b.parse().ok())
+    }
+    fn background(&self) -> Vec<(&'static str, u64)> {
+        let int = |p: &str| self.db.property_int_value(p).ok().flatten().unwrap_or(0);
+        vec![
+            (
+                "running_compactions",
+                int("rocksdb.num-running-compactions"),
+            ),
+            ("running_flushes", int("rocksdb.num-running-flushes")),
+            (
+                "pending_compaction_bytes",
+                int("rocksdb.estimate-pending-compaction-bytes"),
+            ),
+        ]
+    }
+    fn stall_counts(&self) -> Vec<(&'static str, u64)> {
+        let text = self
+            .db
+            .property_value("rocksdb.cf-write-stall-stats")
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+        rocks_stall_counts(&text)
+    }
+    fn rewrites(&self) -> Option<u64> {
+        let text = self
+            .db
+            .property_value("rocksdb.cfstats-no-file-histogram")
+            .ok()
+            .flatten()?;
+        rocks_comp_count(&text)
+    }
+    fn memtable_entries(&self) -> Option<u64> {
+        let int = |p: &str| self.db.property_int_value(p).ok().flatten();
+        Some(
+            int("rocksdb.num-entries-active-mem-table")?
+                + int("rocksdb.num-entries-imm-mem-tables")?,
+        )
+    }
+}
+
+/// The conditions RocksDB counts a stall under, as its stats name them,
+/// and as the row names them.
+const ROCKS_STALLS: [(&str, &str); 6] = [
+    ("memtable-limit-delays", "memtable_delays"),
+    ("memtable-limit-stops", "memtable_stops"),
+    ("l0-file-count-limit-delays", "l0_delays"),
+    ("l0-file-count-limit-stops", "l0_stops"),
+    ("pending-compaction-bytes-delays", "pending_bytes_delays"),
+    ("pending-compaction-bytes-stops", "pending_bytes_stops"),
+];
+
+/// Each condition of `ROCKS_STALLS` with its count in RocksDB's
+/// `Write Stall (count): name: n, ...` line, zero for one it does not name.
+fn rocks_stall_counts(text: &str) -> Vec<(&'static str, u64)> {
+    let said: Vec<(&str, u64)> = text
+        .split_once(':')
+        .map_or("", |(_, rest)| rest)
+        .split(',')
+        .filter_map(|kv| {
+            let (k, v) = kv.split_once(':')?;
+            Some((k.trim(), v.trim().parse().ok()?))
+        })
+        .collect();
+    ROCKS_STALLS
+        .iter()
+        .map(|(theirs, ours)| {
+            let n = said
+                .iter()
+                .find(|(k, _)| k == theirs)
+                .map_or(0, |(_, n)| *n);
+            (*ours, n)
+        })
+        .collect()
+}
+
+/// The `Comp(cnt)` of the first `Sum` row of RocksDB's compaction stats:
+/// the sixth field from the row's end (`PrintLevelStats`: `Comp(cnt)`,
+/// then the average, the keys in and dropped and the blob reads and
+/// writes, none with a space in it), or none where there is no such row.
+fn rocks_comp_count(text: &str) -> Option<u64> {
+    let row = text.lines().find(|l| l.trim_start().starts_with("Sum "))?;
+    let f: Vec<&str> = row.split_whitespace().collect();
+    f.len().checked_sub(6).and_then(|i| f[i].parse().ok())
+}
+
+/// The microseconds of the `Cumulative stall:` line of RocksDB's DB stats,
+/// `H:M:S` with the seconds to the millisecond (`AppendHumanMicros`, fixed
+/// format), or none where the text holds no such line.
+fn rocks_cumulative_stall_us(text: &str) -> Option<u64> {
+    let line = text
+        .lines()
+        .find_map(|l| l.trim().strip_prefix("Cumulative stall: "))?;
+    let hms = line.split_whitespace().next()?;
+    let mut parts = hms.split(':');
+    let (h, m, sec) = (parts.next()?, parts.next()?, parts.next()?);
+    if parts.next().is_some() {
+        return None;
+    }
+    let (h, m): (u64, u64) = (h.parse().ok()?, m.parse().ok()?);
+    let (whole, frac) = sec.split_once('.')?;
+    let (whole, frac): (u64, u64) = (whole.parse().ok()?, frac.parse().ok()?);
+    if frac >= 1000 || sec.split_once('.')?.1.len() != 3 {
+        return None;
+    }
+    Some(((h * 60 + m) * 60 + whole) * 1_000_000 + frac * 1_000)
 }
 
 // ------------------------------------------------------------------- lmdb --
@@ -7497,6 +8026,18 @@ pub struct Lmdb {
     /// for that regime, beside the default a user gets. Durable as the
     /// default is: the flag touches the read path alone.
     nordahead: bool,
+    /// Inside the ordered load (`Engine::ordered_load`): each key goes in
+    /// with `MDB_APPEND`, which a user loading keys in order sets, so LMDB
+    /// writes it at the tree's end with no search. LMDB compares the key
+    /// with the tree's last itself and answers `MDB_KEYEXIST` for one at or
+    /// below it before it changes anything (`_mdb_cursor_put`), and that
+    /// key is put as any other: the adapter keeps no key of its own and
+    /// compares nothing.
+    ordered: bool,
+    /// Records LMDB took by `MDB_APPEND` in the ordered loads, by its own
+    /// answer to each: the count that says the verb fired, read where the
+    /// load ends (`Engine::appended`).
+    appended: u64,
 }
 
 #[cfg(feature = "lmdb")]
@@ -7515,11 +8056,22 @@ impl Lmdb {
         Lmdb::with_flags(path, map_gb, true, true)
     }
 
+    /// The durable arm with a map of `bytes`, for a test that holds a map
+    /// to a store smaller than the gigabytes an arm is given.
+    #[cfg(test)]
+    pub(crate) fn create_bytes(path: &Path, bytes: usize) -> Res<Lmdb> {
+        Lmdb::with_map(path, bytes, true, false)
+    }
+
     fn with_flags(path: &Path, map_gb: usize, sync: bool, nordahead: bool) -> Res<Lmdb> {
+        Lmdb::with_map(path, map_gb << 30, sync, nordahead)
+    }
+
+    fn with_map(path: &Path, map_bytes: usize, sync: bool, nordahead: bool) -> Res<Lmdb> {
         std::fs::create_dir_all(path).map_err(|e| e.to_string())?;
         let env = unsafe {
             let mut o = heed::EnvOpenOptions::new();
-            o.map_size(map_gb * 1024 * 1024 * 1024).max_dbs(4);
+            o.map_size(map_bytes).max_dbs(4);
             let mut flags = heed::EnvFlags::empty();
             if !sync {
                 flags |= heed::EnvFlags::NO_SYNC;
@@ -7545,6 +8097,8 @@ impl Lmdb {
             txn: None,
             nosync: !sync,
             nordahead,
+            ordered: false,
+            appended: 0,
         })
     }
 
@@ -7618,17 +8172,39 @@ fn lmdb_range(db: LmdbDb, r: &heed::RoTxn<'_>, from: &[u8], n: usize) -> Res<usi
 /// A reader thread's LMDB: a read transaction begun on the thread, over
 /// the shared environment it holds a handle to.
 struct LmdbReader {
+    env: heed::Env,
     db: LmdbDb,
-    txn: heed::RoTxn<'static>,
+    txn: Option<heed::RoTxn<'static>>,
+}
+
+#[cfg(feature = "lmdb")]
+impl LmdbReader {
+    fn txn(&self) -> Res<&heed::RoTxn<'static>> {
+        self.txn
+            .as_ref()
+            .ok_or_else(|| "lmdb reader: no read transaction".to_string())
+    }
 }
 
 #[cfg(feature = "lmdb")]
 impl ThreadReader for LmdbReader {
     fn get(&mut self, key: &[u8]) -> Res<usize> {
-        lmdb_get(self.db, &self.txn, key)
+        lmdb_get(self.db, self.txn()?, key)
     }
     fn range(&mut self, from: &[u8], n: usize) -> Res<usize> {
-        lmdb_range(self.db, &self.txn, from, n)
+        lmdb_range(self.db, self.txn()?, from, n)
+    }
+    fn fresh(&mut self) -> Res<()> {
+        // The old transaction ends before the new one begins: a thread
+        // holds one read slot.
+        self.txn = None;
+        self.txn = Some(
+            self.env
+                .clone()
+                .static_read_txn()
+                .map_err(|e| e.to_string())?,
+        );
+        Ok(())
     }
 }
 
@@ -7692,15 +8268,75 @@ impl Engine for Lmdb {
         // to go before a write, exactly as Supdb's adapter drops its Reader.
         self.txn = None;
         let mut w = self.env.write_txn().map_err(|e| e.to_string())?;
-        for &(k, v) in items {
-            self.db.put(&mut w, k, v).map_err(|e| e.to_string())?;
+        if !self.ordered {
+            for &(k, v) in items {
+                self.db.put(&mut w, k, v).map_err(|e| e.to_string())?;
+            }
+            return w.commit().map_err(|e| e.to_string());
         }
-        w.commit().map_err(|e| e.to_string())
+        let mut appended = 0;
+        for &(k, v) in items {
+            match self.db.put_with_flags(&mut w, heed::PutFlags::APPEND, k, v) {
+                Ok(()) => appended += 1,
+                Err(heed::Error::Mdb(heed::MdbError::KeyExist)) => {
+                    self.db.put(&mut w, k, v).map_err(|e| e.to_string())?
+                }
+                Err(e) => return Err(e.to_string()),
+            }
+        }
+        w.commit().map_err(|e| e.to_string())?;
+        self.appended += appended;
+        Ok(())
+    }
+    fn ordered_load(&mut self, on: bool) -> Res<()> {
+        self.ordered = on;
+        Ok(())
+    }
+    fn appended(&self) -> Option<u64> {
+        Some(self.appended)
     }
     fn get(&mut self, key: &[u8]) -> Res<usize> {
         let db = self.db;
         let r = self.snapshot()?;
         lmdb_get(db, r, key)
+    }
+    fn multimap(&mut self, longest: usize) -> Res<bool> {
+        // A duplicate is held as a key is, so no longer than LMDB's key
+        // size (511 bytes as built): a store of longer values keeps them
+        // under composite keys.
+        if longest > self.env.max_key_size() {
+            return Ok(false);
+        }
+        // A database of its own in the environment, its keys' values
+        // sorted duplicates, and every write and read of the arm goes to it
+        // from here: the store is fresh, so nothing stands in the other.
+        self.txn = None;
+        let mut w = self.env.write_txn().map_err(|e| e.to_string())?;
+        let dup: LmdbDb = self
+            .env
+            .database_options()
+            .types::<heed::types::Bytes, heed::types::Bytes>()
+            .name("multi")
+            .flags(heed::DatabaseFlags::DUP_SORT)
+            .create(&mut w)
+            .map_err(|e| e.to_string())?;
+        w.commit().map_err(|e| e.to_string())?;
+        self.db = dup;
+        Ok(true)
+    }
+    fn read_all(&mut self, key: &[u8]) -> Res<usize> {
+        // `MDB_SET` and `MDB_NEXT_DUP` (heed's `get_duplicates`), each
+        // value lent from the mapping and copied out as `get`'s is.
+        let db = self.db;
+        let r = self.snapshot()?;
+        let mut bytes = 0usize;
+        if let Some(dups) = db.get_duplicates(r, key).map_err(|e| e.to_string())? {
+            for row in dups {
+                let (_, v) = row.map_err(|e| e.to_string())?;
+                bytes += consume(v);
+            }
+        }
+        Ok(bytes)
     }
     fn range(&mut self, from: &[u8], n: usize) -> Res<usize> {
         let db = self.db;
@@ -7716,8 +8352,12 @@ impl Engine for Lmdb {
         let env = self.env.clone();
         let db = self.db;
         Ok(Box::new(move || {
-            let txn = env.static_read_txn().map_err(|e| e.to_string())?;
-            Ok(Box::new(LmdbReader { db, txn }) as Box<dyn ThreadReader>)
+            let txn = env.clone().static_read_txn().map_err(|e| e.to_string())?;
+            Ok(Box::new(LmdbReader {
+                env,
+                db,
+                txn: Some(txn),
+            }) as Box<dyn ThreadReader>)
         }))
     }
     fn thread_writers(&mut self, n: usize) -> Res<Vec<WriterOpener<'_>>> {
@@ -7745,26 +8385,65 @@ impl Engine for Lmdb {
 
 // ----------------------------------------------------------------- faster --
 
-/// The keys a store is about to hold, set by the pass before it opens one,
-/// for an engine that sizes a table up front: FASTER's hash index takes its
-/// bucket count at open and does not grow it on its own. Zero: not said.
-static STORE_KEYS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
-/// Said by the pass before each store it opens (`run.rs`).
-pub fn set_store_keys(n: u64) {
-    STORE_KEYS.store(n, std::sync::atomic::Ordering::Relaxed);
+/// What a store is opened to hold, handed to `open_sized` and `reopen_sized` by the pass
+/// that opens it: the LMDB map in gigabytes, the keys (zero: not said), the
+/// memory bound (none in core) and each value's bytes (zero with the keys
+/// unsaid). An engine that sizes itself up front reads it at its open:
+/// FASTER's hash index and log, RocksDB's write side (`rocks_write_side`)
+/// and block cache, the shared table's slots. It is the open's own value,
+/// so every open of a store, a crashed child's and the parent's that reopens
+/// it among them, runs under the sizing its pass handed it, and two opens
+/// on two threads do not size each other's stores.
+#[derive(Clone, Copy, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct Sizing {
+    pub map_gb: usize,
+    pub keys: u64,
+    pub bound: Option<u64>,
+    pub value: u64,
+    /// The records a commit of the pass carries (zero: not said).
+    pub batch: u64,
+    /// The bytes of a key the pass writes (zero: the suite's sixteen).
+    pub key: u64,
+    /// The prefix a store of keys of several values is to seek by, the key
+    /// before its round (zero: none), where the engine's own multimap form
+    /// is chosen for it (`multimap_form`): RocksDB opens with a fixed
+    /// prefix extractor of that length and prefix Bloom filters.
+    pub prefix: u64,
 }
 
-/// The memory bound the store is about to be opened under, set by the pass
-/// beside the keys, for an engine that sizes its own memory up front:
-/// FASTER's index and the in-memory part of its log are allocated at open
-/// and read nothing of the group they run in, where supdb reads its budget
-/// from the group itself. Zero: no bound.
-static STORE_BOUND: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+impl Sizing {
+    /// A store whose size nobody said: the map alone, every engine at its
+    /// own fallbacks. For a test or a probe of no pass.
+    pub fn map(map_gb: usize) -> Sizing {
+        Sizing {
+            map_gb,
+            ..Sizing::default()
+        }
+    }
+}
 
-/// Said by the pass before each store it opens (`run.rs`), `None` in core.
-pub fn set_store_bound(bytes: Option<u64>) {
-    STORE_BOUND.store(bytes.unwrap_or(0), std::sync::atomic::Ordering::Relaxed);
+thread_local! {
+    /// The sizing of the open in progress on this thread (`open_sized`), which an
+    /// arm's constructor, a `fn(&Path)`, reads at its open (`sizing`).
+    static SIZING: std::cell::Cell<Sizing> = std::cell::Cell::new(Sizing::default());
+}
+
+/// The sizing of the open in progress, as `open_sized` set it.
+fn sizing() -> Sizing {
+    SIZING.with(|s| s.get())
+}
+
+/// `f` with `s` the sizing an arm's constructor reads, the one before put
+/// back after.
+fn sized<T>(s: &Sizing, f: impl FnOnce() -> T) -> T {
+    struct Put(Sizing);
+    impl Drop for Put {
+        fn drop(&mut self) {
+            SIZING.with(|c| c.set(self.0));
+        }
+    }
+    let _put = Put(SIZING.with(|c| c.replace(*s)));
+    f()
 }
 
 /// FASTER's sizes for a store of `keys` keys: its hash index's buckets, the
@@ -7816,7 +8495,7 @@ pub struct SharedShape {
 /// half its table is full at. At three hundred thousand keys it is a
 /// million slots, 8 MiB, half of FASTER's index for the same store.
 fn shared_index_slots() -> usize {
-    let keys = match STORE_KEYS.load(std::sync::atomic::Ordering::Relaxed) {
+    let keys = match sizing().keys {
         0 => 1 << 20,
         n => n,
     };
@@ -7835,7 +8514,7 @@ fn shared_index_slots() -> usize {
 /// at four times it would be four. A store whose size the pass did not say
 /// takes the default of a million keys, as FASTER's arm does.
 fn shared_table_bytes() -> usize {
-    let keys = match STORE_KEYS.load(std::sync::atomic::Ordering::Relaxed) {
+    let keys = match sizing().keys {
         0 => 1 << 20,
         n => n,
     };
@@ -7948,6 +8627,18 @@ unsafe impl Sync for FasterHandle {}
 
 const FASTER_VALUE: usize = 100;
 
+/// Whether `arm` takes records of `key` and `value` bytes: every arm but
+/// FASTER's, whose binding is built for the suite's 16-byte keys and
+/// 100-byte values alone (`faster_get`). A pass of other records leaves
+/// FASTER out (`multi`), a row of other keys or values leaves it out of the
+/// default roster, and a run that names it with them is refused before
+/// anything is measured (`bench run --keys`, `--value-size`); the row and
+/// the run's header say which arm went and why (`left_out`). A cell an arm
+/// cannot have is no sample.
+pub fn takes_record(arm: &str, key: usize, value: usize) -> bool {
+    arm != "faster" || (key == crate::run::KEY_SIZE && value == FASTER_VALUE)
+}
+
 #[cfg(faster)]
 thread_local! {
     /// Where a read's value lands: FASTER copies a value out under its
@@ -7961,12 +8652,11 @@ thread_local! {
 impl Faster {
     pub fn create(path: &Path) -> Res<Faster> {
         std::fs::create_dir_all(path).map_err(|e| e.to_string())?;
-        let keys = match STORE_KEYS.load(std::sync::atomic::Ordering::Relaxed) {
+        let keys = match sizing().keys {
             0 => 1 << 20,
             n => n,
         };
-        let bound = STORE_BOUND.load(std::sync::atomic::Ordering::Relaxed);
-        let (table, log, mutable) = faster_sizes(keys, (bound > 0).then_some(bound))?;
+        let (table, log, mutable) = faster_sizes(keys, sizing().bound)?;
         let dir =
             std::ffi::CString::new(path.to_string_lossy().as_bytes()).map_err(|e| e.to_string())?;
         let h = unsafe { faster_ffi::fkv_open(dir.as_ptr(), table, log, mutable) };
@@ -8854,9 +9544,9 @@ fn dense_from_env() -> usize {
         .max(1)
 }
 
-/// A supdb arm opened by its constructor, outside `open`: a `Supdb` is a
+/// A supdb arm opened by its constructor, outside `open_arm`: a `Supdb` is a
 /// few kilobytes, and the match built every arm's in a slot of its own in
-/// `open`'s frame, two megabytes at three hundred arms -- the default
+/// `open_arm`'s frame, two megabytes at three hundred arms -- the default
 /// stack of a test's thread, which the first arm past it overflowed.
 #[inline(never)]
 fn supdb_arm(make: fn(&Path) -> Res<Supdb>, dir: &Path) -> Res<Box<dyn Engine>> {
@@ -8864,7 +9554,7 @@ fn supdb_arm(make: fn(&Path) -> Res<Supdb>, dir: &Path) -> Res<Box<dyn Engine>> 
 }
 
 thread_local! {
-    /// Set while `reopen` opens an arm: the supdb arms' one constructor
+    /// Set while `reopen_sized` opens an arm: the supdb arms' one constructor
     /// (`Supdb::with_policy`) opens the store at its path where this is
     /// set and creates one where it is not. A flag and not an argument
     /// because every arm's constructor is a `fn(&Path)` that ends there.
@@ -8880,8 +9570,8 @@ thread_local! {
 /// LMDB and RocksDB open what is there by the call that made it. An arm
 /// with no store at `dir` is an error for supdb and a fresh store for the
 /// comparators, so a caller checks what it reads back.
-pub fn reopen(arm: &str, dir: &Path, map_gb: usize) -> Res<Box<dyn Engine>> {
-    reopen_with(arm, dir, map_gb, None)
+pub fn reopen_sized(arm: &str, dir: &Path, sizing: &Sizing) -> Res<Box<dyn Engine>> {
+    reopen_sized_with(arm, dir, sizing, None)
 }
 
 /// `reopen` with a supdb arm's check of its key sections
@@ -8894,6 +9584,16 @@ pub fn reopen_with(
     map_gb: usize,
     verify: Option<supdb::KeyCheck>,
 ) -> Res<Box<dyn Engine>> {
+    reopen_sized_with(arm, dir, &Sizing::map(map_gb), verify)
+}
+
+/// `reopen_with` under a pass's whole sizing (`reopen_sized`).
+pub fn reopen_sized_with(
+    arm: &str,
+    dir: &Path,
+    sizing: &Sizing,
+    verify: Option<supdb::KeyCheck>,
+) -> Res<Box<dyn Engine>> {
     struct Reset;
     impl Drop for Reset {
         fn drop(&mut self) {
@@ -8904,33 +9604,50 @@ pub fn reopen_with(
     REOPEN.with(|r| r.set(true));
     REOPEN_VERIFY.with(|r| r.set(verify));
     let _reset = Reset;
-    open(arm, dir, map_gb)
+    open_sized(arm, dir, sizing)
 }
 
-/// Whether `arm` takes keys of `len` bytes: FASTER's takes the sixteen of
-/// the numbered keys and the ids alone (`faster_get`), so a row of longer
-/// keys runs without it, and a run that names it with them is refused
-/// before anything is measured. A cell an arm cannot have is no sample.
-pub fn takes_key_len(arm: &str, len: usize) -> bool {
-    arm != "faster" || len == 16
-}
-
-/// The roster's arms a row of keys of `len` bytes runs without, each with
-/// why (`takes_key_len`): what a row of such keys and the run's header say,
-/// so that a reader of either sees why a column is missing.
-pub fn left_out(len: usize) -> Vec<(String, String)> {
+/// The roster's arms a row of keys of `key` bytes and values of `value`
+/// runs without, each with why (`takes_record`): what a row of such
+/// records and the run's header say, so that a reader of either sees why
+/// a column is missing.
+pub fn left_out(key: usize, value: usize) -> Vec<(String, String)> {
     ARMS.iter()
-        .filter(|a| !takes_key_len(a, len))
-        .map(|a| {
-            (
-                a.to_string(),
-                format!("its binding takes sixteen-byte keys, and these are {len}"),
-            )
-        })
+        .filter(|a| !takes_record(a, key, value))
+        .map(|a| (a.to_string(), why_not(key, value)))
         .collect()
 }
 
+/// Why FASTER's arm, the one `takes_record` leaves out, cannot take a
+/// record of `key` and `value` bytes.
+pub fn why_not(key: usize, value: usize) -> String {
+    format!(
+        "its binding takes {}-byte keys and {FASTER_VALUE}-byte values, and these are {key} and {value}",
+        crate::run::KEY_SIZE
+    )
+}
+
+/// Open `arm`'s store at `dir` with an LMDB map of `map_gb` and no other
+/// sizing (`Sizing::map`): the call the probes make, kept as it was before
+/// a pass handed its sizing over, since `scripts/cost.sh` builds the head's
+/// probes against the base's suite and a probe compiles against both.
 pub fn open(arm: &str, dir: &Path, map_gb: usize) -> Res<Box<dyn Engine>> {
+    open_sized(arm, dir, &Sizing::map(map_gb))
+}
+
+/// `reopen_sized` with an LMDB map of `map_gb` and no other sizing, for
+/// the reason `open` is kept.
+pub fn reopen(arm: &str, dir: &Path, map_gb: usize) -> Res<Box<dyn Engine>> {
+    reopen_sized(arm, dir, &Sizing::map(map_gb))
+}
+
+/// Open `arm`'s store at `dir` under `sizing`, its pass's.
+pub fn open_sized(arm: &str, dir: &Path, sizing: &Sizing) -> Res<Box<dyn Engine>> {
+    let map_gb = sizing.map_gb;
+    sized(sizing, || open_arm(arm, dir, map_gb))
+}
+
+fn open_arm(arm: &str, dir: &Path, map_gb: usize) -> Res<Box<dyn Engine>> {
     Ok(match arm {
         "supdb" => supdb_arm(Supdb::create, dir)?,
         "supdb-forms" => supdb_arm(Supdb::create_forms, dir)?,
@@ -9921,12 +10638,10 @@ pub fn open(arm: &str, dir: &Path, map_gb: usize) -> Res<Box<dyn Engine>> {
         // The probe's live table shared by every writer thread, over a
         // read-only base (`proto::Shared`): what a shared live table
         // costs the threaded writers' mixes, beside FASTER's.
-        "proto-shared" => Box::new(crate::proto::Shared::create(
-            match STORE_KEYS.load(std::sync::atomic::Ordering::Relaxed) {
-                0 => 1 << 20,
-                n => n,
-            },
-        )),
+        "proto-shared" => Box::new(crate::proto::Shared::create(match sizing().keys {
+            0 => 1 << 20,
+            n => n,
+        })),
         #[cfg(not(faster))]
         "faster" => return Err("faster: FASTER's C++ store is built on Linux x86-64 alone".into()),
         other => return Err(format!("no such arm: {other}")),
@@ -10632,6 +11347,393 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    /// LMDB's ordered load takes `MDB_APPEND` for every key above the
+    /// tree's greatest, and a key that is not is put as any other rather
+    /// than refused: the count is the records appended, the reads are the
+    /// records written, and the verb is off again once the load says so.
+    #[cfg(feature = "lmdb")]
+    #[test]
+    fn lmdb_appends_an_ordered_load_and_puts_what_is_not_above_it() {
+        let root = std::env::temp_dir().join(format!("supdb-bench-append-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let mut e = Lmdb::create(&root.join("lmdb"), 1).unwrap();
+        let key = |i: u64| format!("{i:016}").into_bytes();
+        let val = [7u8; 100];
+        // A store that holds a key first: LMDB compares each appended key
+        // with it.
+        e.write_batch(&[(&key(5000), &val)]).unwrap();
+        assert_eq!(e.appended(), Some(0), "no append outside an ordered load");
+        e.ordered_load(true).unwrap();
+        // 5000 is the tree's greatest: 0..5000 are below it and are put,
+        // 5001.. are above it and appended, and 5000 again is put.
+        let keys: Vec<Vec<u8>> = (0..10_000u64).map(key).collect();
+        for chunk in keys.chunks(1000) {
+            let items: Vec<(&[u8], &[u8])> =
+                chunk.iter().map(|k| (k.as_slice(), &val[..])).collect();
+            e.write_batch(&items).unwrap();
+        }
+        assert_eq!(e.appended(), Some(4999));
+        // A key below the greatest inside the load is put, not refused.
+        e.write_batch(&[(&key(3), &val), (&key(20_000), &val)])
+            .unwrap();
+        assert_eq!(e.appended(), Some(5000));
+        e.ordered_load(false).unwrap();
+        e.write_batch(&[(&key(30_000), &val)]).unwrap();
+        assert_eq!(e.appended(), Some(5000), "the verb ends with the load");
+        for i in (0..10_000u64).chain([20_000, 30_000]) {
+            assert_eq!(e.get(&key(i)).unwrap(), 100, "key {i}");
+        }
+        assert_eq!(e.range(&key(0), 20_000).unwrap(), 10_002 * 100);
+        drop(e);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// LMDB's thread reader reads the version its transaction began at
+    /// until it is asked for the last commit, and then reads that.
+    #[cfg(feature = "lmdb")]
+    #[test]
+    fn lmdbs_thread_reader_sees_a_later_commit_once_freshened() {
+        let root = std::env::temp_dir().join(format!("supdb-bench-fresh-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let mut e = Lmdb::create(&root.join("lmdb"), 1).unwrap();
+        let val = [3u8; 100];
+        e.write_batch(&[(b"a", &val)]).unwrap();
+        let mut r = (e.thread_reader().unwrap())().unwrap();
+        e.write_batch(&[(b"b", &val)]).unwrap();
+        assert_eq!(r.get(b"a").unwrap(), 100);
+        assert_eq!(r.get(b"b").unwrap(), 0, "the held version predates b");
+        r.fresh().unwrap();
+        assert_eq!(r.get(b"b").unwrap(), 100);
+        drop(r);
+        drop(e);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// FASTER's arm takes the suite's records alone; every other arm takes
+    /// any.
+    #[test]
+    fn only_fasters_arm_takes_one_record_alone() {
+        assert!(takes_record("faster", 16, 100));
+        assert!(!takes_record("faster", 20, 100));
+        assert!(!takes_record("faster", 16, 1024));
+        for arm in ["supdb", "lmdb", "rocksdb-tuned", "supdb-heldnoframes"] {
+            assert!(takes_record(arm, 20, 1024), "{arm}");
+        }
+    }
+
+    /// RocksDB's write buffers follow the store and its block cache the
+    /// bound: a buffer a thirty-second of the records, between four
+    /// commits and 128 MiB; thirty-two of them while their total stays within
+    /// the base's four of 128 MiB, fewer as the buffer rises and four at
+    /// its cap; under a bound, the buffers together a third of it; and the
+    /// block cache a third of the bound, 256 MB with none.
+    #[test]
+    fn rocksdb_is_sized_from_the_store_and_the_bound() {
+        let batch = 116_000;
+        assert_eq!(rocks_write_side(0, 0, batch), None);
+        // The quick rungs: four commits a buffer at ten and thirty
+        // thousand keys and at a hundred thousand, a thirty-second of the
+        // store at three hundred thousand; thirty-two buffers.
+        assert_eq!(rocks_write_side(1_160_000, 0, batch), Some((464_000, 32)));
+        assert_eq!(rocks_write_side(11_600_000, 0, batch), Some((464_000, 32)));
+        assert_eq!(
+            rocks_write_side(34_800_000, 0, batch),
+            Some((1_087_500, 32))
+        );
+        // A commit of no size said: 64 KiB the least.
+        assert_eq!(rocks_write_side(1 << 20, 0, 0), Some((64 << 10, 32)));
+        // The count falls as the buffer rises, the total within four of
+        // 128 MiB, and four at the cap.
+        assert_eq!(rocks_write_side(1 << 30, 0, batch), Some((32 << 20, 16)));
+        assert_eq!(rocks_write_side(2 << 30, 0, batch), Some((64 << 20, 8)));
+        assert_eq!(rocks_write_side(32 << 30, 0, batch), Some((128 << 20, 4)));
+        for bytes in [1u64 << 20, 1 << 28, 1 << 30, 3 << 30, 1 << 40] {
+            let (wb, n) = rocks_write_side(bytes, 0, batch).unwrap();
+            assert!(wb * n <= 4 * (128 << 20), "{bytes}: {wb} x {n}");
+            // Under a bound the buffers hold a third of it at most.
+            for bound in [256u64 << 20, 1 << 30, 3 << 30] {
+                let (bwb, bn) = rocks_write_side(bytes, bound, batch).unwrap();
+                assert_eq!(bn, n);
+                assert!(
+                    bwb * bn <= bound / 3 || bwb == 64 << 10,
+                    "{bytes} under {bound}"
+                );
+            }
+        }
+        assert_eq!(
+            rocks_write_side(32 << 30, 3 << 30, batch),
+            Some((128 << 20, 4))
+        );
+        assert_eq!(
+            rocks_write_side(32 << 30, 384 << 20, batch),
+            Some((32 << 20, 4))
+        );
+        assert_eq!(rocks_block_cache(0), 256 << 20);
+        assert_eq!(rocks_block_cache(3 << 30), 1 << 30);
+        // A store opened under a bound has the bound's third, as RocksDB
+        // reads its own cache's capacity; in core, 256 MB.
+        let root = std::env::temp_dir().join(format!("supdb-bench-cache-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        for (bound, cache) in [(Some(3u64 << 30), 1u64 << 30), (None, 256 << 20)] {
+            let sizing = Sizing {
+                keys: 10_000,
+                value: 100,
+                bound,
+                ..Sizing::map(1)
+            };
+            let dir = root.join(format!("{bound:?}"));
+            let r = sized(&sizing, || Rocks::create_tuned(&dir)).unwrap();
+            assert_eq!(r.block_cache_bytes(), Some(cache), "{bound:?}");
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A load's background work still running is read off the engine as
+    /// it stands: a supdb store whose merge is held at its start reads one
+    /// merge in flight, and none once it is let go and settled; a
+    /// RocksDB store reads its running work and pending bytes by name.
+    #[test]
+    fn the_background_a_load_leaves_is_read_as_it_stands() {
+        let root =
+            std::env::temp_dir().join(format!("supdb-bench-background-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let mut e = Supdb::create(&root.join("supdb")).unwrap();
+        let named = |e: &Supdb, n: &str| {
+            e.background()
+                .into_iter()
+                .find(|(k, _)| *k == n)
+                .map(|(_, v)| v)
+        };
+        assert_eq!(named(&e, "merge_in_flight"), Some(0));
+        e.db.as_ref().unwrap().hold_merge_start(true);
+        let val = [5u8; 100];
+        let mut seals = 0;
+        while e.db.as_ref().unwrap().merges_in_flight() == 0 {
+            assert!(seals < 64, "no merge started after {seals} seals");
+            let keys: Vec<Vec<u8>> = (0..200u64)
+                .map(|i| format!("{:016}", i * 64 + seals).into_bytes())
+                .collect();
+            let items: Vec<(&[u8], &[u8])> =
+                keys.iter().map(|k| (k.as_slice(), &val[..])).collect();
+            e.write_batch(&items).unwrap();
+            e.db.as_mut().unwrap().seal().unwrap();
+            seals += 1;
+        }
+        // The seals landed, the merge alone in flight.
+        let t = std::time::Instant::now();
+        while e.db.as_ref().unwrap().in_flight().0 {
+            assert!(t.elapsed().as_secs() < 30, "a seal still in flight");
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert_eq!(named(&e, "seal_in_flight"), Some(0), "the seals landed");
+        assert_eq!(
+            named(&e, "merge_in_flight"),
+            Some(1),
+            "a merge held in flight"
+        );
+        e.db.as_ref().unwrap().hold_merge_start(false);
+        e.db.as_mut().unwrap().settle().unwrap();
+        assert_eq!(named(&e, "merge_in_flight"), Some(0), "settled");
+        // Its rewrites: every seal joined and the merge landed.
+        let w = e.db.as_ref().unwrap().seal_waits();
+        assert!(w.merges >= 1, "the merge landed: {}", w.merges);
+        assert_eq!(e.rewrites(), Some(w.joins + w.merges));
+        assert!(w.joins >= seals, "{} joins of {seals} seals", w.joins);
+        assert_eq!(named(&e, "seal_in_flight"), Some(0));
+        drop(e);
+        let r = Rocks::create_tuned(&root.join("rocks")).unwrap();
+        assert_eq!(
+            r.stall_counts(),
+            ROCKS_STALLS.map(|(_, ours)| (ours, 0)).to_vec(),
+            "a fresh store held nothing back"
+        );
+        // RocksDB's count of its own jobs, read from its stats: none on a
+        // fresh store, one a flush.
+        assert_eq!(r.rewrites(), Some(0));
+        for round in 0..3u64 {
+            let key = format!("{round:016}").into_bytes();
+            r.db.put(&key, [1u8; 100]).unwrap();
+            r.db.flush().unwrap();
+        }
+        assert_eq!(r.rewrites(), Some(3), "three flushes");
+        let names: Vec<&str> = r.background().into_iter().map(|(k, _)| k).collect();
+        assert_eq!(
+            names,
+            [
+                "running_compactions",
+                "running_flushes",
+                "pending_compaction_bytes"
+            ]
+        );
+        drop(r);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A store whose flushes are held to 2 MB a second, sized for ten
+    /// thousand keys and given sixty thousand, fills its 64 KiB buffers
+    /// faster than it flushes them and stalls its writer: the time it held
+    /// writes back reads more than none, and so does a condition's count.
+    #[test]
+    fn a_rocksdb_store_that_stalls_says_so_and_why() {
+        let root = std::env::temp_dir().join(format!("supdb-bench-stalls-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let n = 60_000u64;
+        let sizing = Sizing {
+            keys: 10_000,
+            value: 100,
+            ..Sizing::map(1)
+        };
+        ROCKS_TEST_RATE.with(|r| r.set(Some(2 << 20)));
+        let mut e = sized(&sizing, || Rocks::create_tuned_nosync(&root.join("rocks"))).unwrap();
+        ROCKS_TEST_RATE.with(|r| r.set(None));
+        assert_eq!(e.write_stall_us(), Some(0));
+        let val = [9u8; 100];
+        let keys: Vec<Vec<u8>> = (0..n).map(|i| format!("{i:016}").into_bytes()).collect();
+        for chunk in keys.chunks(1000) {
+            let items: Vec<(&[u8], &[u8])> =
+                chunk.iter().map(|k| (k.as_slice(), &val[..])).collect();
+            e.write_batch(&items).unwrap();
+        }
+        let us = e.write_stall_us().unwrap();
+        let held: u64 = e.stall_counts().iter().map(|(_, c)| c).sum();
+        assert!(us > 0 && held > 0, "{us} µs held, {:?}", e.stall_counts());
+        drop(e);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// RocksDB's stall counts by condition, read from its own line.
+    #[test]
+    fn rocksdbs_stall_counts_are_read_by_condition() {
+        let line =
+            "Write Stall (count): cf-l0-file-count-limit-delays-with-ongoing-compaction: 2, \
+                    cf-l0-file-count-limit-stops-with-ongoing-compaction: 0, \
+                    l0-file-count-limit-delays: 3, l0-file-count-limit-stops: 1, \
+                    memtable-limit-delays: 16, memtable-limit-stops: 0, \
+                    pending-compaction-bytes-delays: 0, pending-compaction-bytes-stops: 0, \
+                    total-delays: 19, total-stops: 1\n";
+        assert_eq!(
+            rocks_stall_counts(line),
+            vec![
+                ("memtable_delays", 16),
+                ("memtable_stops", 0),
+                ("l0_delays", 3),
+                ("l0_stops", 1),
+                ("pending_bytes_delays", 0),
+                ("pending_bytes_stops", 0),
+            ]
+        );
+    }
+
+    /// The DB stats' stall line, as RocksDB prints it, read to the
+    /// microsecond it carries, and anything else refused.
+    #[test]
+    fn rocksdbs_stall_line_is_read_to_its_millisecond() {
+        let at = |l: &str| {
+            rocks_cumulative_stall_us(&format!(
+                "** DB Stats **\n{l}\nInterval stall: 00:00:0.000 H:M:S, 0.0 percent\n"
+            ))
+        };
+        assert_eq!(
+            at("Cumulative stall: 00:00:0.000 H:M:S, 0.0 percent"),
+            Some(0)
+        );
+        assert_eq!(
+            at("Cumulative stall: 00:00:0.004 H:M:S, 0.1 percent"),
+            Some(4_000)
+        );
+        assert_eq!(
+            at("Cumulative stall: 01:02:13.456 H:M:S, 9.0 percent"),
+            Some(3_733_456_000)
+        );
+        assert_eq!(at("Cumulative writes: 1 writes"), None);
+        assert_eq!(at("Cumulative stall: 00:0.004 M:S, 0.1 percent"), None);
+        assert_eq!(
+            at("Cumulative stall: 00:00:0.0045 H:M:S, 0.1 percent"),
+            None
+        );
+    }
+
+    /// The tuned RocksDB's loaded store is its table files when its sync
+    /// returns: its memtables flushed, as the engine's default sync seals
+    /// its live table, and nothing its writes queued, flush or compaction,
+    /// pending or running. Every key reads back through its tables.
+    #[test]
+    fn the_tuned_rocksdb_store_is_its_tables_before_its_reads() {
+        let root = std::env::temp_dir().join(format!("supdb-bench-levels-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        // A store whose one flush wrote level 0 alone: one level, and no
+        // file below it.
+        let sized_to = |keys| Sizing {
+            keys,
+            value: 100,
+            ..Sizing::map(1)
+        };
+        let mut one = sized(&sized_to(30_000), || Rocks::create_tuned(&root.join("one"))).unwrap();
+        one.write_batch(&[(b"k", &[1u8; 100][..])]).unwrap();
+        one.db.flush().unwrap();
+        assert_eq!(one.sst_levels(), Some((1, 0)));
+        drop(one);
+        // Flushes and compactions held to 8 MB a second, so they run past
+        // the writes: the sync is what waits them out.
+        let n = 60_000u64;
+        ROCKS_TEST_RATE.with(|r| r.set(Some(8 << 20)));
+        let mut e = sized(&sized_to(n), || Rocks::create_tuned(&root.join("rocks"))).unwrap();
+        ROCKS_TEST_RATE.with(|r| r.set(None));
+        let key = |i: u64| format!("{i:016}").into_bytes();
+        let val = [9u8; 100];
+        let keys: Vec<Vec<u8>> = (0..n).map(key).collect();
+        for chunk in keys.chunks(1000) {
+            let items: Vec<(&[u8], &[u8])> =
+                chunk.iter().map(|k| (k.as_slice(), &val[..])).collect();
+            e.write_batch(&items).unwrap();
+        }
+        e.sync().unwrap();
+        // Nothing the writes queued, flush or compaction, is pending or
+        // running once it returns.
+        for p in [
+            "rocksdb.compaction-pending",
+            "rocksdb.num-running-compactions",
+            "rocksdb.mem-table-flush-pending",
+            "rocksdb.num-running-flushes",
+        ] {
+            assert_eq!(e.db.property_int_value(p).unwrap(), Some(0), "{p}");
+        }
+        assert_eq!(e.memtable_entries(), Some(0), "the memtables flushed");
+        // Level 0's trigger the suite's, its slowdown and stop RocksDB's
+        // distances past it, as the store's options file names them.
+        let opts = std::fs::read_dir(root.join("rocks"))
+            .unwrap()
+            .map(|d| d.unwrap().path())
+            .filter(|p| {
+                p.file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .starts_with("OPTIONS-")
+            })
+            .max()
+            .unwrap();
+        let text = std::fs::read_to_string(opts).unwrap();
+        for (name, want) in [
+            ("level0_file_num_compaction_trigger", 8),
+            ("level0_slowdown_writes_trigger", 24),
+            ("level0_stop_writes_trigger", 40),
+        ] {
+            let got = text
+                .lines()
+                .find_map(|l| l.trim().strip_prefix(&format!("{name}=")))
+                .unwrap_or_else(|| panic!("no {name}"));
+            assert_eq!(got, want.to_string(), "{name}");
+        }
+        let (levels, _) = e.sst_levels().unwrap();
+        assert_eq!(e.block_cache_bytes(), Some(256 << 20), "no bound: 256 MB");
+        assert!(levels >= 1, "no table file");
+        for i in (0..n).step_by(997) {
+            assert_eq!(e.get(&key(i)).unwrap(), 100, "key {i}");
+        }
+        drop(e);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     /// The matching check excuses a difference by arm and axis and in one
     /// direction: FASTER's two missing features beside an arm that has
     /// them, and nothing else. The same two features missing from an arm
@@ -11193,28 +12295,38 @@ mod tests {
         );
     }
 
-    /// FASTER's arm takes sixteen-byte keys alone: a roster over the long
-    /// keys leaves it out and nothing else, and the keys of sixteen bytes
-    /// leave the roster whole.
+    /// FASTER's arm takes the suite's record alone: a roster over the long
+    /// keys or over values of another length leaves it out and nothing
+    /// else, says so with why, and the suite's records leave the roster
+    /// whole.
     #[test]
-    fn only_fasters_arm_refuses_the_long_keys() {
+    fn only_fasters_arm_refuses_the_long_keys_and_other_values() {
         use crate::workload::KeyShape;
         for shape in [KeyShape::Numbered, KeyShape::Ids] {
-            assert!(ARMS.iter().all(|a| takes_key_len(a, shape.key_len())));
+            assert!(ARMS.iter().all(|a| takes_record(a, shape.key_len(), 100)));
+            assert!(left_out(shape.key_len(), 100).is_empty());
         }
-        let refused: Vec<&str> = ARMS
-            .iter()
-            .copied()
-            .filter(|a| !takes_key_len(a, KeyShape::Long.key_len()))
-            .collect();
-        assert!(refused.iter().all(|a| *a == "faster"), "{refused:?}");
-        let said: Vec<String> = left_out(KeyShape::Long.key_len())
-            .into_iter()
-            .map(|(a, _)| a)
-            .collect();
-        assert_eq!(said, refused, "the row says what the roster left out");
-        assert!(left_out(16).is_empty());
-        assert!(!takes_key_len("faster", KeyShape::Long.key_len()));
+        for (key, value) in [(KeyShape::Long.key_len(), 100), (16, 1024)] {
+            let refused: Vec<&str> = ARMS
+                .iter()
+                .copied()
+                .filter(|a| !takes_record(a, key, value))
+                .collect();
+            assert!(refused.iter().all(|a| *a == "faster"), "{refused:?}");
+            let said = left_out(key, value);
+            assert_eq!(
+                said.iter().map(|(a, _)| a.as_str()).collect::<Vec<_>>(),
+                refused,
+                "the row says what the roster left out"
+            );
+            for (_, why) in &said {
+                assert!(
+                    why.contains(&format!("these are {key} and {value}")),
+                    "{why}"
+                );
+            }
+        }
+        assert!(!takes_record("faster", KeyShape::Long.key_len(), 100));
     }
 
     /// `supdb-nocacheordread` is the nocache policy with `ordread` alone

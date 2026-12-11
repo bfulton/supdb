@@ -46,6 +46,9 @@ jobs:
     needs: [check]
     if: needs.check.outputs.runner == 'self-hosted'
     runs-on: ubuntu-24.04
+    # The pickup window and the polls' slack: a window past 110 minutes is
+    # refused by the step, so the job's own limit never ends it first.
+    timeout-minutes: 120
     # Lists the run's jobs and cancels the run: the one job that needs
     # more than the tree. It checks out nothing and runs only `gh`.
     permissions:
@@ -62,6 +65,7 @@ jobs:
           # Digits only: bash evaluates a variable named in $(( )) as an
           # expression, and an array subscript in it runs a command.
           case "$WINDOW" in ''|*[!0-9]*) echo "pickup_timeout_minutes is whole minutes: '$WINDOW'" >&2; exit 2 ;; esac
+          [ "$WINDOW" -le 110 ] || { echo "pickup_timeout_minutes is at most 110, the job's limit less its slack: '$WINDOW'" >&2; exit 2; }
           deadline=$(( WINDOW * 2 ))   # polls, at 30s each
           for i in $(seq 1 "$deadline"); do
             job=$(gh api "repos/$REPO/actions/runs/$RUN_ID/jobs" \
@@ -94,6 +98,7 @@ jobs:
     needs: [check]
     if: needs.check.outputs.runner != 'self-hosted'
     runs-on: ubuntu-24.04
+    timeout-minutes: 5
     steps:
       - name: Refuse to measure on a hosted runner
         env:
