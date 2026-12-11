@@ -3648,3 +3648,18 @@ Cipher memory file left after Db::crash: if the published state holds it, retire
   merge.
 - #96's top three quick slices are past 3h20m (the last run's longest
   took 3h05m); limit 250 min.
+
+### 4:53 PM ET, Dec 11: the hosted quick no longer fits its slices
+
+- Run 48835100437 on 8ed9de9d: quick-slice (top-lmdb) CANCELLED at 250
+  minutes, head-first sitting at round 10 of 20. Rounds took 8.4 minutes
+  against 4.6 on run 48768649630; top-rocksdb ended at 246 minutes and
+  top-buffered at 232, past ci.yml's four fifths. Cause: on 48768649630
+  the head ran `--without beside,multi`, which the base did not name;
+  since #89 the base names them, so both arms run the threaded passes.
+  Every hosted quick against this base overruns top-lmdb.
+- It blocks #96's merge, so it is fixed in #96 (owner's rule): tenx cuts
+  the slices so the longest fits under 200 minutes by this run's round
+  times, each slice keeping a comparator, and the matrix with them. My
+  miss as well: I read #89's verdict on a run where the base lacked the
+  passes, and did not price the next run, where both arms carry them.
