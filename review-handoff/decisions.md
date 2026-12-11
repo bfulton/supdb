@@ -3663,3 +3663,18 @@ Cipher memory file left after Db::crash: if the published state holds it, retire
   times, each slice keeping a comparator, and the matrix with them. My
   miss as well: I read #89's verdict on a run where the base lacked the
   passes, and did not price the next run, where both arms carry them.
+
+### 5:46 PM ET, Dec 11: two helpers stopped at their model's limit
+
+- tenx (#96) and threads (#91) stopped at about 4:55 PM ET: "You've hit
+  your Fable limit · resets Dec 16, 12am (UTC)". Both report unpushed
+  work: threads' fourth idle term, its test, the dropped ROADMAP entry and
+  the docs/engine.md sentence; tenx, whatever it began of the slice cut
+  (my 4:55 message may not have been read). Kept slot (#97) is idle,
+  review-ready.
+- Asked the owner: switch the two sessions to another model (keeps their
+  containers and context), or start replacements from their pushed heads
+  (8ed9de9d, 73183e52), losing what is unpushed.
+- Meanwhile on 374a83f2 (#97 over #96): whole gate green
+  ("all checks passed: build test stride onefile lint wasm bench lists",
+  exit 0); cost and the fuzz four ways running.
