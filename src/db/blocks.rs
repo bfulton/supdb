@@ -635,6 +635,30 @@ impl BlockPool {
         Some(p as *mut u8)
     }
 
+    /// A held block for a buffer of `len` bytes whose length need not be
+    /// the block's (`PieceBuf`): the smallest held that is `len` or more,
+    /// or where none is the largest held, which its taker grows; with the
+    /// block's own length.
+    fn take_least(&self, len: usize) -> Option<(*mut u8, usize)> {
+        let mut held = self.held();
+        let fits = held
+            .iter()
+            .enumerate()
+            .filter(|&(_, &(_, n))| n >= len)
+            .min_by_key(|&(_, &(_, n))| n)
+            .map(|(i, _)| i);
+        let i = fits.or_else(|| {
+            held.iter()
+                .enumerate()
+                .max_by_key(|&(_, &(_, n))| n)
+                .map(|(i, _)| i)
+        })?;
+        let (p, n) = held.remove(i);
+        self.bytes.fetch_sub(n, Ordering::Relaxed);
+        self.takes.fetch_add(1, Ordering::Relaxed);
+        Some((p as *mut u8, n))
+    }
+
     /// `p`, a mapped block of `len` bytes, kept where the pool is on and
     /// has room for it; false, and nothing kept, otherwise.
     fn give(&self, p: *mut u8, len: usize) -> bool {
@@ -750,6 +774,27 @@ pub(crate) unsafe fn regrow(
 pub(crate) enum Maps {
     Heap,
     Fresh,
+}
+
+/// Where a piece's own buffer gets its block (`PieceBuf`): as `Maps` has
+/// it, or a mapping taken from the store's kept ones and given back to
+/// them at the drop (`Kept`), its pages touched already, as the
+/// allocator's would be, and the store's to give back to the kernel, as
+/// the allocator's are not.
+#[derive(Clone)]
+pub(crate) enum PieceMaps {
+    Heap,
+    Fresh,
+    Kept(std::sync::Arc<BlockPool>),
+}
+
+impl From<Maps> for PieceMaps {
+    fn from(maps: Maps) -> PieceMaps {
+        match maps {
+            Maps::Heap => PieceMaps::Heap,
+            Maps::Fresh => PieceMaps::Fresh,
+        }
+    }
 }
 
 impl From<bool> for Maps {
@@ -1037,6 +1082,9 @@ pub(crate) struct PieceBuf {
     len: usize,
     cap: usize,
     mapped: bool,
+    /// The store's kept mappings this buffer's block came from and goes
+    /// back to (`PieceMaps::Kept`); none for a block of its own.
+    kept: Option<std::sync::Arc<BlockPool>>,
     site: Site,
 }
 
@@ -1048,17 +1096,45 @@ unsafe impl Sync for PieceBuf {}
 impl PieceBuf {
     /// Room for `cap` bytes, none of it touched, counted at `site` where
     /// it is a mapping.
-    pub(crate) fn with_capacity(cap: usize, site: Site, maps: impl Into<Maps>) -> PieceBuf {
+    pub(crate) fn with_capacity(cap: usize, site: Site, maps: impl Into<PieceMaps>) -> PieceBuf {
         let cap = cap.max(ALIGN);
-        let mapped = maps.into() != Maps::Heap;
-        let p = alloc(cap, false, mapped);
+        let (mapped, kept) = match maps.into() {
+            PieceMaps::Heap => (false, None),
+            PieceMaps::Fresh => (true, None),
+            // A block too small to be a mapping is the allocator's, as a
+            // fresh one of its length is.
+            PieceMaps::Kept(pool) => (true, self::maps(cap, true).then_some(pool)),
+        };
+        let (p, cap) = match &kept {
+            Some(pool) => PieceBuf::kept_block(pool, cap),
+            None => (alloc(cap, false, mapped), cap),
+        };
         PieceBuf::count(site, 0, cap, mapped);
         PieceBuf {
             p,
             len: 0,
             cap,
             mapped,
+            kept,
             site,
+        }
+    }
+
+    /// A mapping of `cap` bytes or more out of `pool`, with its length: a
+    /// held block that long, or the largest held grown to it, its pages
+    /// kept, or where the pool holds none a fresh one.
+    #[cold]
+    #[inline(never)]
+    fn kept_block(pool: &BlockPool, cap: usize) -> (*mut u8, usize) {
+        match pool.take_least(cap) {
+            Some((p, have)) if have >= cap => (p, have),
+            // SAFETY: a mapped block of `have` bytes the pool held, no
+            // reader's since it was given back, and none of it kept.
+            Some((p, have)) => (unsafe { regrow(p, have, cap, 0, true) }, cap),
+            None => {
+                pool.missed(cap);
+                (alloc(cap, false, true), cap)
+            }
         }
     }
 
@@ -1152,6 +1228,11 @@ impl Drop for PieceBuf {
     fn drop(&mut self) {
         if maps(self.cap, self.mapped) {
             BIG_LIVE[self.site as usize].fetch_sub(self.cap, Ordering::Relaxed);
+        }
+        if let Some(pool) = &self.kept {
+            if pool.give(self.p, self.cap) {
+                return;
+            }
         }
         // SAFETY: the block is `self.cap` bytes from `alloc` or `regrow`
         // with this `mapped`, and nothing reads it after.

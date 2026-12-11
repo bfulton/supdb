@@ -298,7 +298,7 @@ pub struct Builder {
     n: usize,
     /// Where the index is composed at the finish: as the copies are kept
     /// (`new_in`), or where `composed_in` says.
-    composes: crate::db::blocks::Maps,
+    composes: crate::db::blocks::PieceMaps,
 }
 
 impl Default for Builder {
@@ -320,21 +320,21 @@ impl Builder {
             starts: crate::db::blocks::BigVec::new(crate::db::blocks::Site::IndexStarts, mapped),
             bytes: crate::db::blocks::BigVec::new(crate::db::blocks::Site::IndexKeys, mapped),
             n: 0,
-            composes: mapped,
+            composes: mapped.into(),
         }
     }
 
     /// This builder with its index composed where `maps` says, whatever
     /// its copies are kept in: a store's piece composes in a mapping of
     /// its own only where its room is in reach.
-    pub(crate) fn composed_in(mut self, maps: crate::db::blocks::Maps) -> Builder {
+    pub(crate) fn composed_in(mut self, maps: crate::db::blocks::PieceMaps) -> Builder {
         self.composes = maps;
         self
     }
 
     /// Where this builder composes its index (`composed_in`).
-    pub(crate) fn composes_in(&self) -> crate::db::blocks::Maps {
-        self.composes
+    pub(crate) fn composes_in(&self) -> crate::db::blocks::PieceMaps {
+        self.composes.clone()
     }
 
     /// Room for `n` keys of about `key_bytes` in all, so the buffers do
@@ -392,14 +392,14 @@ impl Builder {
     /// order, `key_at(i)` the i-th -- through the one `Composer` `finish`
     /// also runs its own copies through, so the two produce the same bytes.
     pub fn finish_from<'a>(n: usize, key_at: &dyn Fn(usize) -> &'a [u8]) -> Vec<u8> {
-        Builder::finish_from_source(n, key_at, 0, crate::db::blocks::Maps::Heap).to_vec()
+        Builder::finish_from_source(n, key_at, 0, crate::db::blocks::PieceMaps::Heap).to_vec()
     }
 
     fn finish_from_source<'a>(
         n: usize,
         key_at: &dyn Fn(usize) -> &'a [u8],
         source: u64,
-        maps: crate::db::blocks::Maps,
+        maps: crate::db::blocks::PieceMaps,
     ) -> IndexBytes {
         let mut c = if n == 0 {
             Composer::new_in(0, &[], &[], maps)
@@ -475,7 +475,7 @@ impl Composer {
         n: usize,
         first: &[u8],
         last: &[u8],
-        maps: impl Into<crate::db::blocks::Maps>,
+        maps: impl Into<crate::db::blocks::PieceMaps>,
     ) -> Composer {
         let pfx = if n == 0 {
             0

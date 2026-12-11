@@ -25,7 +25,13 @@ type Life = (
     BTreeMap<String, Vec<u8>>,
     Vec<(&'static str, usize)>,
     Vec<(Vec<u8>, usize)>,
+    Kept,
 );
+
+/// The store's kept mappings for its pieces' buffers as its life ends:
+/// the bytes held, and the blocks taken and given over the life
+/// (`Db::piece_pool_counts`).
+type Kept = (usize, usize, usize);
 
 /// `room`: the room the store reads through the seam (limit, others,
 /// kernel), or the platform's where none is given.
@@ -84,6 +90,7 @@ fn life(name: &str, room: Option<(u64, u64, u64)>) -> Life {
         kv(&mut |k, v| read.push((k.to_vec(), v.len()))),
     )
     .unwrap();
+    let kept = db.piece_pool_counts();
     db.close().unwrap();
     let made: Vec<(&'static str, usize)> = Db::job_buffers_mapped()
         .into_iter()
@@ -101,7 +108,7 @@ fn life(name: &str, room: Option<(u64, u64, u64)>) -> Life {
         }
     }
     let _ = std::fs::remove_dir_all(&d);
-    (files, made, read)
+    (files, made, read, kept)
 }
 
 /// The seal's sort, the writers' per-key arrays, the ordered index
@@ -110,29 +117,33 @@ fn life(name: &str, room: Option<(u64, u64, u64)>) -> Life {
 /// key reads back with its last value, and nothing stays mapped past the
 /// store's close; and a run a crash left, which the open finishes, has its
 /// trailer composed in a mapping too. A piece's own buffers, the block it
-/// is written through and its index's heads, are mappings only where the
-/// job starts with the tables in reach of their room
-/// (`Shared::job_buffers`): none is made by a store whose room is the
-/// machine's, and both are by one whose room the seam makes small, and go
-/// with the job as the rest do.
+/// is written through and its index's heads, are mappings of their own
+/// only where the job starts with the tables in reach of their room
+/// (`Shared::job_buffers`): a store whose room is the machine's takes them
+/// from the mappings it keeps and gives them back, one whose room the seam
+/// makes small keeps none and maps each fresh, and a store that comes into
+/// reach gives back what it kept at the first job that starts there.
 #[test]
 fn a_jobs_large_arrays_are_mapped_and_go_with_the_job() {
     let mapped_before = Db::mapped_bytes();
-    let (files, made, read) = life("mapped", None);
+    let (files, made, read, kept) = life("mapped", None);
     // Every array the store maps, each large at sixty thousand keys: the
     // seal's sort and its order, the writer's four, the builder's two for
     // the piece it writes and for the merge's output, the merge's key
-    // list, and a trailer at every finish. The piece's own two are the
-    // heap's: the tables are megabytes and the machine's room is not.
+    // list, and a trailer at every finish. The piece's own two are
+    // mappings too, the store's kept ones: the tables are megabytes and
+    // the machine's room is not, so each is given back to be the next
+    // piece's, and the later pieces take what the earlier gave.
     const PIECE: [&str; 2] = ["writer buffer", "index heads"];
     assert_eq!(made.len(), 14, "the sites the jobs map");
     for &(site, n) in &made {
-        if PIECE.contains(&site) {
-            assert_eq!(n, 0, "a {site} mapped out of the room's reach: {made:?}");
-        } else {
-            assert!(n > 0, "no {site} array became a mapping: {made:?}");
-        }
+        assert!(n > 0, "no {site} array became a mapping: {made:?}");
     }
+    let (held, takes, gives) = kept;
+    assert!(
+        held > 0 && gives > 0 && takes > 0,
+        "out of reach the pieces' buffers are kept and taken again: {kept:?}"
+    );
     assert_eq!(
         Db::mapped_bytes(),
         mapped_before,
@@ -141,7 +152,19 @@ fn a_jobs_large_arrays_are_mapped_and_go_with_the_job() {
     // The same life in a room the tables are in reach of from their first
     // blocks: the piece's two are mappings, and go with the job.
     let mb = |x: u64| x << 20;
-    let (_, near, read_near) = life("mapped-near", Some((mb(120), mb(30), mb(6))));
+    let (_, near, read_near, kept_near) = life("mapped-near", Some((mb(120), mb(30), mb(6))));
+    // The run of ordered ingest is no table's blocks, so its piece is
+    // written out of reach and its buffers kept; the first job that starts
+    // in reach gives them back to the kernel, and nothing is kept after.
+    let (held_near, _, gives_near) = kept_near;
+    assert!(
+        gives_near > 0,
+        "the premise: a piece written before the tables came into reach: {kept_near:?}"
+    );
+    assert_eq!(
+        held_near, 0,
+        "a store in reach of its room keeps none of its pieces' buffers: {kept_near:?}"
+    );
     for site in PIECE {
         let n = near.iter().find(|(s, _)| *s == site).map(|(_, n)| *n);
         assert!(

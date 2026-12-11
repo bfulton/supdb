@@ -4901,6 +4901,23 @@ impl Options {
     }
 }
 
+impl Options {
+    /// The store's kept mappings for its pieces' own buffers, where it
+    /// keeps a room (`Shared::job_buffers`): the tables' pool's cap
+    /// (`Options::block_pool`), a sixty-fourth of the limit the store
+    /// opens under and `BLOCK_POOL_BYTES` at most, and on from the start,
+    /// a store being out of reach of its room until a reading says so.
+    fn piece_pool(
+        &self,
+        room: &Option<std::sync::Arc<Room>>,
+    ) -> Option<std::sync::Arc<blocks::BlockPool>> {
+        room.as_ref()?;
+        let limit = zfile::read_budget().map_or(u64::MAX, |b| b.limit);
+        let cap = (BLOCK_POOL_BYTES as u64).min(limit / 64) as usize;
+        Some(blocks::BlockPool::joined(cap, true))
+    }
+}
+
 impl Default for Options {
     fn default() -> Options {
         Options {
@@ -10439,7 +10456,7 @@ struct HelperRow {
 }
 
 impl AlignedWriter {
-    fn new(file: vault::File, piece: usize, ahead: u64, maps: blocks::Maps) -> AlignedWriter {
+    fn new(file: vault::File, piece: usize, ahead: u64, maps: blocks::PieceMaps) -> AlignedWriter {
         let piece = piece.max(4096);
         // A file of a store's data file says so in the byte every write
         // and sync of the writer asks (`RUN_FILE_PLACED`), and hands its
@@ -14347,6 +14364,22 @@ pub struct SegmentWrite {
     pub sync_every: usize,
 }
 
+/// A store's kept mappings for its pieces' own buffers
+/// (`SegmentOptions::piece_kept`), or none.
+#[doc(hidden)]
+#[derive(Clone, Default)]
+pub struct PieceKept(Option<std::sync::Arc<blocks::BlockPool>>);
+
+impl std::fmt::Debug for PieceKept {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(if self.0.is_some() {
+            "PieceKept(kept)"
+        } else {
+            "PieceKept(none)"
+        })
+    }
+}
+
 /// How a segment file is written.
 ///
 /// Three settings, which is what is left of a struct that once carried
@@ -14455,6 +14488,12 @@ pub struct SegmentOptions {
     /// their room (`Shared::job_buffers`). Off.
     #[doc(hidden)]
     pub piece_mapped: bool,
+    /// The store's kept mappings, which a piece's own buffers are taken
+    /// from and given back to where `piece_mapped` is off, as a `Db` sets
+    /// it for a job that starts out of reach of its room
+    /// (`Shared::job_buffers`). None, which is the allocator's.
+    #[doc(hidden)]
+    pub piece_kept: PieceKept,
     /// A test's: the most bytes a key section's records may take, past
     /// which the writer refuses the file as it refuses one past the flat
     /// index's limit (`flatindex::MAX_RECS`, the default, and the most
@@ -14484,8 +14523,12 @@ impl SegmentOptions {
 
     /// Where this writer's piece gets the buffer it is written through
     /// and the one its ordered index is composed in (`piece_mapped`).
-    fn piece_maps(&self) -> blocks::Maps {
-        self.piece_mapped.into()
+    fn piece_maps(&self) -> blocks::PieceMaps {
+        match &self.piece_kept.0 {
+            _ if self.piece_mapped => blocks::PieceMaps::Fresh,
+            Some(kept) => blocks::PieceMaps::Kept(kept.clone()),
+            None => blocks::PieceMaps::Heap,
+        }
     }
 }
 
@@ -14609,6 +14652,7 @@ impl Default for SegmentOptions {
             helper_fault: None,
             buffers_mapped: false,
             piece_mapped: false,
+            piece_kept: PieceKept::default(),
             max_recs: flatindex::MAX_RECS,
             seed: None,
         }
@@ -29646,6 +29690,11 @@ struct Shared {
     /// The store's pool of blocks its tables gave back,
     /// turned off with the gate.
     block_pool: Option<std::sync::Arc<blocks::BlockPool>>,
+    /// The store's kept mappings for its pieces' own buffers, on while
+    /// its tables are out of reach of their room and emptied where a job
+    /// starts with them in reach (`Shared::job_buffers`); none where the
+    /// store keeps no room.
+    piece_pool: Option<std::sync::Arc<blocks::BlockPool>>,
     /// The pool beside the store's count of its tables' blocks' bytes,
     /// which every table the store makes is charged to (`blocks::Charge`).
     table_pool: TablePool,
@@ -31149,17 +31198,30 @@ impl Shared {
     /// unmapped at the job's end.
     ///
     /// A piece's own buffers -- the block it is written through and its
-    /// ordered index composed -- are mappings only where the tables stand
-    /// within the room's reach as the job starts (`Options::room_near`,
-    /// the reading the room already holds): there the heap's free lists
-    /// are what the bound cannot take back, and a buffer given back to
-    /// the kernel whole at the piece's end is room. Out of reach they are
-    /// the allocator's, as they were: mapped, each piece's first write of
-    /// its buffer touched fresh pages, 0.006 to 0.009 a key of a load in
-    /// core.
+    /// ordered index composed -- are mappings of their own only where the
+    /// tables stand within the room's reach as the job starts
+    /// (`Options::room_near`, the reading the room already holds): there a
+    /// buffer given back to the kernel whole at the piece's end is room.
+    /// Out of reach each piece's first write of a fresh mapping touched
+    /// fresh pages, 0.006 to 0.009 a key of a load in core, so there they
+    /// are the store's kept mappings (`Shared::piece_pool`), taken touched
+    /// and given back at the piece's end. Not the allocator's: freed
+    /// there they stand in the job's thread's arena, whose top no trim
+    /// returns, and a load that began out of reach under 332 MiB carried
+    /// thirty-four megabytes of them into reach, where the group killed
+    /// it. What the store keeps it gives back itself: the first job that
+    /// starts in reach turns the keeping off, which unmaps what is held,
+    /// and a block still out with a job is unmapped at its drop.
     fn job_buffers(&self, s: &mut SegmentOptions) {
         s.buffers_mapped = true;
-        s.piece_mapped = Options::room_near(&self.table_pool);
+        let near = Options::room_near(&self.table_pool);
+        s.piece_mapped = near;
+        if let Some(kept) = &self.piece_pool {
+            if kept.is_on() == near {
+                kept.set_on(!near);
+            }
+            s.piece_kept = PieceKept(Some(kept.clone()));
+        }
     }
 
     /// Every scan over the store, the block path's and the merge path's:
@@ -48414,6 +48476,7 @@ impl Db {
                 z_redrop_owe: std::sync::atomic::AtomicBool::new(false),
                 zgate: ZGate::new(opts.zpages),
                 block_pool: block_pool.0.clone(),
+                piece_pool: opts.piece_pool(&block_pool.2),
                 table_pool: block_pool.clone(),
                 asks: AskCounts::default(),
                 run_remaps: AtomicU64::new(0),
@@ -50244,6 +50307,7 @@ impl Db {
             z_redrop_owe: std::sync::atomic::AtomicBool::new(false),
             zgate: ZGate::new(opts.zpages),
             block_pool: block_pool.0.clone(),
+            piece_pool: opts.piece_pool(&block_pool.2),
             table_pool: block_pool.clone(),
             asks: AskCounts::default(),
             run_remaps: AtomicU64::new(0),
@@ -58500,6 +58564,17 @@ impl Db {
             .map_or((0, 0, 0), |p| p.counts())
     }
 
+    /// The store's kept mappings for its pieces' own buffers: the bytes
+    /// held now, and the blocks taken from them and given to them over the
+    /// store's life. Zeros where it keeps none.
+    #[doc(hidden)]
+    pub fn piece_pool_counts(&self) -> (usize, usize, usize) {
+        self.shared
+            .piece_pool
+            .as_ref()
+            .map_or((0, 0, 0), |p| p.counts())
+    }
+
     /// The blocks the store's tables asked of its pool that it held none
     /// of the length of, so mapped fresh, and their bytes, over its life.
     /// Zeros where it keeps none.
@@ -62127,6 +62202,10 @@ impl Db {
         c.push(("block_pool_gives_n".to_string(), gives as u64));
         c.push(("block_pool_misses_n".to_string(), misses as u64));
         c.push(("block_pool_missed_kib_n".to_string(), (missed >> 10) as u64));
+        let (held, takes, gives) = self.piece_pool_counts();
+        c.push(("piece_pool".to_string(), held as u64));
+        c.push(("piece_pool_takes_n".to_string(), takes as u64));
+        c.push(("piece_pool_gives_n".to_string(), gives as u64));
         c
     }
 
