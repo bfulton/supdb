@@ -3618,3 +3618,17 @@ Cipher memory file left after Db::crash: if the published state holds it, retire
 - kept slot: whole gate and cost green on c5faa256; fuzz running; its
   request opens when the four ways are green.
 - #96: three quick slices still running (started 12:42 PM ET).
+
+### 3:45 PM ET, Dec 11: kept slot's request #97; its merged tree
+
+- kept slot's report: request #97 (head c5faa256). Cause H1 by count (9/9
+  red runs' failed slot a merge's or promotion's, covering no more than
+  the one before; 71/71 green covered the put). Mutants on seed 141 ×80:
+  always held 3 red; no re-put 5 red; always taken back 80 red. Fix 0/80
+  at 867f8ee5 and c5faa256. Its whole gate, cost and the fuzz four ways
+  green on c5faa256.
+- Read the diff: the engine gains test seams only (`SlotWrite::covered`,
+  read in the watch's cold body past its look; `Db::next_seq`).
+- Merged tree 374a83f2 (unpushed): c5faa256 over 8ed9de9d, signed;
+  scripts/raises.txt conflicted, both sides' lines kept. Whole gate
+  running with SUPDB_PR_BASE=8ed9de9d; cost and the fuzz four ways next.
