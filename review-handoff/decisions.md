@@ -2989,3 +2989,16 @@ Cipher memory file left after Db::crash: if the published state holds it, retire
   hour; the hosted run after the pairing fix is the experiment instead.
 - RULED 12:39: the count, plus the engine's own counters across the burst in both builds (what that rung
   crosses that 30k and 300k do not); one hour on cell 5, then what is named and what is not comes to me.
+
+## 12:48 AM ET Dec 11 — TENX: a cost row that moved between two counts of one tree; a bound line RULED
+- Tenx 12:39 (fb438eef): `COST_BASE=80ca119 sh scripts/check.sh cost` alone: every probe green but one row
+  in land, `HOT GAINED: Maint::land_front_readable_as +0.002 an op, +159 over the run` (0 at 80ca119), with
+  `Maint::land_front` +0.002 where every earlier count of the same tree read +0.003 and no such row (six
+  counts). By reading: the function is 80ca119's own, phase R of a seal landed as a step of its own where
+  the segment work's turn finds the front seal readable and its thread not ended; which landing takes it is
+  the scheduler's under valgrind; one of the probe's eight landings took it. Not established: whether the
+  head makes the interleaving likelier (one of seven against none of eight).
+- RULED 12:48: a `~land:` line for `land_front_readable_as` now, not on a repeat (a recount is a retry),
+  sized to all eight landings at 159 each so it cannot flake, the reason in the file's form; the call count
+  from the red run's callgrind output beside it if it still stands. Folded in after the running gate ends;
+  then `check.sh lint lists` and `cost.sh 80ca119 land`. The base stays 7e84bb15 for its request.
