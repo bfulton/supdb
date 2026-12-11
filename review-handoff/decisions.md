@@ -3148,3 +3148,16 @@ Cipher memory file left after Db::crash: if the published state holds it, retire
   the two shapes, the count that separates them, both mechanisms, both ways. bench/DESIGN.md's figure
   re-cited from the round's run with the two shapes said. (2b) accepted at 26ebc709. Then its lists, cost
   land and merge, the in-core faults at 10M beside 80ca119's; the round waits for the base's head.
+
+## 4:33 AM ET Dec 11 — TENX: the pool's cost rows; the merge loop's 2 a key to be taken back, not bounded
+- Tenx 4:30: lists for `Db::piece_pool_counts` (fb5f28f7), tests/source.rs 91 passed; `sh scripts/cost.sh
+  80ca119 land merge seal` RED on the pool's rows: merge `ordindex::Builder::finish_source` over its bound
+  (16,501,348 over the run, back to 15,601,240 at 30b132e4 by a replace; the 600,112 left are 2
+  instructions a key of 300,000, the loop one register short: a `mov $0` each turn and an unused `lea`);
+  land `drop_glue` +8,194 against 6,100, `BlockPool::give` +2,880 (new), `blocks::free` +168; merge
+  `give` +3,920, `Db::open` +2,002 (the pool reads the limit again); seal `SegmentWriter::create` +579
+  against 530. None on a read or a commit. The in-core faults being counted.
+- RULED 4:33: the piece's and the open's rows as `~` lines sized by their counts once the faults read
+  level, pre-ruled; the open's second read taken back; the loop's 2 a key is a per-key cost in a hot loop
+  and is taken back, not bounded (the loop's values in scalars, the buffer's choice out of what the loop
+  reads through); after an hour without it, the two loops' assembly and its price in time come to me.
