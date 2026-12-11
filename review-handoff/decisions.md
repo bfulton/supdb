@@ -3678,3 +3678,19 @@ Cipher memory file left after Db::crash: if the published state holds it, retire
 - Meanwhile on 374a83f2 (#97 over #96): whole gate green
   ("all checks passed: build test stride onefile lint wasm bench lists",
   exit 0); cost and the fuzz four ways running.
+
+### 5:48 PM ET, Dec 11: replacements started on another model
+
+- The owner chose replacements. Started from the pushed heads, each
+  taking over its branch and request:
+  - "supdb: review: tenx slices" (session_01YFNodze9P4YnUBQCS4Hght), #96 at
+    8ed9de9d, brief-tenx-3.md: the slice re-cut and the hosted quick.
+  - "supdb: review: threads 2" (session_01YFNody77YzGAcq8vVUac9d), #91 at
+    73183e52, brief-threads-3.md: redo the four lost items, then the last
+    merge of the base.
+- The stopped sessions (tenx session_01YFNodwzty3cNB35YfocxrJ, threads
+  session_01YFNodzFvR2cTPMP7uXNxTt) are left unarchived, their work being
+  unpushed. They are not to be resumed: their branches now belong to the
+  replacements.
+- Kept slot is on the same model and idle, review-ready: if it cannot
+  clean up after #97's merge, I archive it.
