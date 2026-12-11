@@ -3117,7 +3117,7 @@ Cipher memory file left after Db::crash: if the published state holds it, retire
   their own kind in `blocks` (a held block of at least the length asked, grown by `mremap`), on while the
   store is out of reach and emptied at the turn; its tests and counts, then the round again.
 
-## 3:46 AM ET Dec 11 — TENX: the pieces' pool stands (26ebc709), the 30M run finishes; the burst's pace open
+## 3:45 AM ET Dec 11 — TENX: the pieces' pool stands (26ebc709), the 30M run finishes; the burst's pace open
 - Tenx 3:45: `blocks::PieceMaps` (Heap, Fresh, Kept) for `PieceBuf` alone; `BlockPool::take_least`;
   `Shared::piece_pool` capped as the tables' pool is; `Shared::job_buffers`: in reach fresh as before with
   the keeping turned off, which unmaps what is held; out of reach kept. tests/jobs_mapped.rs holds both
