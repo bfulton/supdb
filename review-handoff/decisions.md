@@ -2956,3 +2956,24 @@ Cipher memory file left after Db::crash: if the published state holds it, retire
   before A and B are back. If the cause is the ROADMAP entry's (`recover first_read_us` 0.85x of 80ca119),
   it is fixed here, not carried.
 - Mine on 26ffb003 otherwise all green: the whole gate, the cost count, the fuzz four ways, the reads.
+
+## 12:30 AM ET Dec 11 — BENCH's reading of the six cells; the pairing runs what both builds run
+- Bench 12:19, by reading (the sittings' rows are on a host its network does not allow; from the two logs
+  and the source): `recover`'s clock and cold open unchanged; what changed is the pass before it: the head's
+  suite runs `multi` (a store of its own, loaded, dropped, removed) between the threaded mixes and ordered
+  `recover`, the base's does not. Every red recover cell, in both hosted runs, is in ordered `recover`; none
+  in `recover-shuffled` (316 engine cells a run, the same code). An arm's three cold opens disagree
+  (heldnoframes 0.710 / 0.946 / 0.999; ingest 1.182 / 0.992 / 0.755 at 300k); no cell repeats between the
+  runs (the two reds read 1.001 and 1.000 with +-0.3% on 8684b536). Not the ROADMAP entry's cause (that was
+  one suite, two engines, `--passes recover`). Cell 5 (scan-lag lag1pct at 100k, both runs): not explained;
+  one rung and one burst only; the head opens the store through `open_sized` with the pass's sizing where
+  the base called `open`. Cell 6: 0.993-0.996 and 0.995-1.000 across all five arms of the slice in both
+  runs, a rebuild's layout.
+- RULED 12:29: (1) cell 5 alone at 100000, 20 rounds an order; if worse, the base's engine under the head's
+  suite at once and the count that names the threshold; a sizing the suite changed comes to me, not tuned.
+  (2) The recover family: a paired sitting runs what both builds run: the head leaves out a pass the base's
+  binary does not have, the verdict names it, with a self-test; in the piece if some tens of lines. The
+  hosted run after it is the experiment, the prediction written first (ordered `recover` as
+  `recover-shuffled`, none worse); a recover cell worse again is the engine's. (3) Here, one sitting only:
+  supdb-ingest alone at 300000, head against the base's engine under the head's suite. (4) Cell 6 accepted,
+  not chased; a ROADMAP line on whether a resolved loss far under a tenth should fail a request.
