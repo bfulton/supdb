@@ -3506,3 +3506,10 @@ Cipher memory file left after Db::crash: if the published state holds it, retire
   with and without the fences, at no new workflow and no push to kick CI.
 - My checks for #96 move to 65c3aed3: `build test lint lists` there on top
   of the whole gate of 3164b391.
+
+### 11:40 AM ET, Dec 11: my whole gate of tenx's 3164b391 passed
+
+- `SUPDB_PR_BASE=54013813 sh scripts/check.sh` whole on 3164b391, my
+  machine, own TMPDIR, `CARGO_TARGET_DIR` unset: "all checks passed: build
+  test stride onefile lint wasm bench lists", exit 0. Now `build test lint
+  lists` on 65c3aed3.
