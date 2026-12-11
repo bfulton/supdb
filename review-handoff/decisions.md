@@ -3069,3 +3069,20 @@ Cipher memory file left after Db::crash: if the published state holds it, retire
 - RULED 1:59: `~land: supdb::db::Maint::land_front 0.0063` (256 steady and 46 for each of eight landings),
   reason and counts in the file, the two lines naming each other; a third face comes to me named before any
   line. The fuzz and the 30M run go on; the request after them.
+
+## 2:58 AM ET Dec 11 — TENX: the 30M run KILLED on the final head; the reach gate (my ruling) the suspect
+- Tenx (its stamp 3:12, reached me 2:56): the lines in at 378814cf, `cost.sh 80ca119 land` green, `check.sh
+  lint lists` passed; the fuzz four ways at d877183a 5 passed each (473, 694, 514, 772 s). The 30M run under
+  332 MiB at 378814cf: exit 137, killed 258 s into the rewrite burst (the finished run at 72f68429 took 238 s
+  there). By count against the finished run: in use the same (127 against 121 MB), pieces lower, the
+  allocator's heap 214 MB against 169, its free bytes 110 against 69, rss 310 against 248; two more arenas
+  standing (20 and 14 MB). It begins at the first load: heap 94 MB with 1 MB in use after the ordered load
+  against 22 to 28 in five earlier runs; the load's census names no `big_writer_buffer` or `big_index_heads`
+  among mapped blocks. Its reading, not yet counted: the reach gate (dacd489d, 89697335): out of reach the
+  writer's buffer and index heads come from the heap, are freed into thread arenas and stand. The base's
+  merge is the other candidate (lag 0 took 54 s against 294 to 444 s, unnamed).
+- RULED 2:57: no request until settled; the loads alone with `piece_mapped` forced true, heap after the
+  first load. If it is the gate, the hole is my 5:45 PM ruling's (a load under a bound begins out of reach
+  and ends in it). Ways to price before any change: (1) the property moved to "this store has a bound it
+  can come into", mapped from the first piece under one; (2) the heap with the library giving its buffers
+  back itself, if a trim reaches a thread arena; (3) maps always, only if both fail. The lag 0 oddity named.
