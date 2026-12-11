@@ -3070,7 +3070,7 @@ Cipher memory file left after Db::crash: if the published state holds it, retire
   reason and counts in the file, the two lines naming each other; a third face comes to me named before any
   line. The fuzz and the 30M run go on; the request after them.
 
-## 2:58 AM ET Dec 11 — TENX: the 30M run KILLED on the final head; the reach gate (my ruling) the suspect
+## 2:57 AM ET Dec 11 — TENX: the 30M run KILLED on the final head; the reach gate (my ruling) the suspect
 - Tenx (its stamp 3:12, reached me 2:56): the lines in at 378814cf, `cost.sh 80ca119 land` green, `check.sh
   lint lists` passed; the fuzz four ways at d877183a 5 passed each (473, 694, 514, 772 s). The 30M run under
   332 MiB at 378814cf: exit 137, killed 258 s into the rewrite burst (the finished run at 72f68429 took 238 s
