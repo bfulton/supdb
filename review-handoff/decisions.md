@@ -3595,3 +3595,14 @@ Cipher memory file left after Db::crash: if the published state holds it, retire
   drops the ROADMAP entry on an rmw closure's read (428b840 closes it);
   the Explicit, no-frames note goes in docs/engine.md in one sentence.
 - kept slot: cost green on c5faa256; whole gate running.
+
+### 2:33 PM ET, Dec 11: one fuzz model; #96's tests green
+
+- threads (2:08, crossing my 1:50): the settle let onefile-vary go red on
+  141, 159 and 188 (the look's slot), so it wrote a second model in
+  tests/fuzz.rs (`seal_put_again`). Refused as a check written twice:
+  kept slot's 867f8ee5..c5faa256 is that model. threads proves it covers
+  seeds 141, 159, 188 and 196, with its merge-holding seam, unpushed.
+- #96 hosted on 8ed9de9d (run 48835100437): every test job, cross-arm,
+  tsan, enc, fscrypt, wasm and lists green; the quick slices running.
+- kept slot on c5faa256: build, test and stride green; onefile running.
