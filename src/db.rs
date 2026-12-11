@@ -22755,6 +22755,9 @@ impl SlotChoice {
 pub struct SlotWrite {
     /// The publish sequence being written.
     pub seq: u64,
+    /// The log sequence the slot says its segments cover: every commit
+    /// below it is in a segment it names.
+    pub covered: u64,
     /// The slot file it goes to: an index into `["manifest", "manifest.alt"]`.
     pub slot: usize,
     /// Written without its fdatasync, the sync owed: a drain's
@@ -60589,6 +60592,14 @@ impl Db {
         self.shared.manifest_seq.load(AtomicOrdering::Acquire)
     }
 
+    /// A test's: the log sequence the next commit takes, which a manifest
+    /// slot covers once its `covered` (`SlotWrite::covered`) is past every
+    /// commit before it.
+    #[doc(hidden)]
+    pub fn next_seq(&self) -> u64 {
+        self.wal.seq
+    }
+
     /// Direct runs whose segment mapping the writer grew past the file's
     /// end for a recycled record stream, over this store's life.
     pub fn run_remaps(&self) -> u64 {
@@ -65823,7 +65834,7 @@ impl Maint {
                 c.max(Db::name_end_seq(n).unwrap_or(0))
             });
             let to = self.slot.next();
-            self.watch_slot(to, self.manifest_seq, true);
+            self.watch_slot(to, self.manifest_seq, covered, true);
             // No slot is owed its fdatasync here: under this shape a drain
             // leaves one owed only where its landing found no pending name
             // (`land_durable`), and a seal that lands a segment makes one,
@@ -67144,7 +67155,7 @@ impl Maint {
         // still owed its sync from before is already in: written over, it
         // was never the only newer manifest on the device.
         let to = self.slot.next();
-        self.watch_slot(to, self.manifest_seq, true);
+        self.watch_slot(to, self.manifest_seq, self.covered_seq, true);
         let live = self.live_names();
         let (f, _) = self.write_slot(to, self.covered_seq, &live, &[])?;
         if self.shared.seal_hold.load(AtomicOrdering::Relaxed) & SEAL_HOLD_OWED_SLOT != 0 {
@@ -67334,8 +67345,9 @@ impl Maint {
         f.plain().sync_data().map_err(|e| self.slot_failed(e))
     }
 
-    /// A test's: the slot watch told of the write of `seq` into `slot`.
-    fn watch_slot(&self, slot: usize, seq: u64, deferred: bool) {
+    /// A test's: the slot watch told of the write of `seq`, covering
+    /// `covered`, into `slot`.
+    fn watch_slot(&self, slot: usize, seq: u64, covered: u64, deferred: bool) {
         if self.shared.slot_watching.load(AtomicOrdering::Relaxed) & SLOT_TOLD_TEST == 0 {
             return;
         }
@@ -67349,6 +67361,7 @@ impl Maint {
             let synced = [0, 1].map(|i| self.shared.slot_synced[i].load(AtomicOrdering::Acquire));
             w(&SlotWrite {
                 seq,
+                covered,
                 slot,
                 deferred,
                 synced,
@@ -67479,7 +67492,7 @@ impl Maint {
         // Into the slot the last durable publish did not write, which
         // is the one a slot owed its sync is in.
         let to = self.slot.next();
-        self.watch_slot(to, self.manifest_seq, false);
+        self.watch_slot(to, self.manifest_seq, self.covered_seq, false);
         let live = self.live_names();
         // A slot owed its sync is superseded by this one, and what
         // waited behind it retires once this one is durable.
