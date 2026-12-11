@@ -3343,3 +3343,22 @@ Cipher memory file left after Db::crash: if the published state holds it, retire
   the 30M run.
 - bench's hosted run 48768649630: low-lmdb ended in 66 minutes (76 on
   26ffb003), the head running `--without beside,multi`.
+
+### 8:45 AM ET, Dec 11: a wrong answer on the base, from #95: a one-file store after a kept slot failure
+
+- My fuzz of tenx's d2ee7cf9 four ways: onefile-vary RED,
+  `fuzz_range_under_a_cipher_with_the_compact_form`, seeds 30 and 141:
+  "z, after a failed manifest slot's fdatasync: read of key ...: a present
+  key read as empty" (and its count). The check is after both stores are
+  dropped and reopened (tests/fuzz.rs `seal_step`'s caller).
+- Counted, seed 141 alone, onefile-vary, four at once on my machine:
+  d2ee7cf9 5 of 40 red; 54013813 6 of 80; 7e84bb15 (the base) 4 of 80,
+  one of them "got 2, want 1"; 283d193e (the base before #95) 0 of 80.
+  Not tenx's, not bench's: it came with #95, which made a slot's failed
+  fdatasync kept (the store stops) where it had been answered once and
+  the next slot written. My fuzz runs of 26ffb003 and 7e84bb15 were green
+  by chance (about one run in fifteen of this seed alone).
+- It is a wrong answer, and the finish needs the fuzz green four ways, so
+  it is at the finish line by the owner's rule and is not a ROADMAP line.
+  I root-cause it now on my machine; the fix's vehicle comes after the
+  cause.
