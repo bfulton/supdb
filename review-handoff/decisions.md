@@ -3014,3 +3014,23 @@ Cipher memory file left after Db::crash: if the published state holds it, retire
   sitting of other passes is no verdict (2), a build that names none is no sitting; self-tests for the
   head's alone, the base's alone, both, other passes, a mute build. ROADMAP: whether a resolved half
   percent should fail. The hosted run on it is the experiment for the recover cells (about three hours).
+
+## 1:17 AM ET Dec 11 — BENCH: cell 5 counted level here, no cause; carried to ROADMAP and the final timing
+- Bench 1:04: `sh scripts/cost.sh 7e84bb15 commit_buffered work load_buffered`: commit_buffered -0.08 an
+  op, load_buffered -7.44; `work` reads +2.08 an op against this base (`Reader::read_sources` +1.000,
+  `Reader::count` +0.167, a startup read +0.55), none on a commit. The burst by the sweep's counters on both
+  binaries (`SUPDB_LAG_COUNTERS=1 bench ab --arms supdb-ingest,supdb-ingest --size 100000 --passes load,lag
+  --reps 6`): 0.8 to 1.7 ms for a thousand updates, 111-141 first-touch faults, the engine's counters
+  identical in both builds, two shapes in both that no counter separates.
+- Bench 1:08: the two binaries alternated on `bench ab --arms supdb-ingest,supdb-heldnoframes --size 100000
+  --passes load,lag --reps 10`, 8 rounds an order: `scan-lag updates_per_s_lag1pct 100000 0.998x [0.917,
+  1.060]`, within; its lower end does not exclude the hosted 0.95.
+- Its predictions for hosted on e15b6a3e, written first: ordered `recover` clean; the 11 loads withheld
+  again; cell 5 worse again near 0.95; possibly cell 6's half percent.
+- RULED 1:16: the piece is not held for a cause this box cannot show. Cell 5 goes into ROADMAP.md now, one
+  push so the hosted run restarts once on the final tree: the cell, what was excluded with each command,
+  what is not known (the by-round rows), the definition question (a burst of a millisecond timed once).
+  The `work` rows against 7e84bb15 named to me: which commit, which bound against 80ca119, what a per-read
+  instruction buys. If the hosted run has ordered `recover` clean and is red only on cell 5 and cell 6, I
+  merge #89 on my reading; a recover cell worse again is the engine's. Cell 5 carried to the owner and the
+  final timing against 80ca119.
