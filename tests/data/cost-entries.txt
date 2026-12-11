@@ -277,6 +277,7 @@ Db::memory_census	-	a test seam or a counter: reads or sets the store's bookkeep
 Db::forms_by_partition	-	the writer's handle on the same probe's listing, never inside a pass
 Db::forms_drop_reasons	-	a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
 Db::manifest_seq	-	a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
+Db::next_seq	-	a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
 Db::run_remaps	-	a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
 Db::stream_recycled	-	a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
 Db::direct_runs	-	a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
