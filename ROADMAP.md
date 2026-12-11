@@ -22,37 +22,40 @@ a tenth behind its comparator or behind a shape the engine already reaches.
   promotes nothing; one merge is in flight at 358 of the 387 plans where
   two or three may run. Done when the same run's burst is within twice
   the writer's CPU, with the pieces standing held as they are.
-- [ ] **The bounded rewrite's pace has two shapes, and one large copy
-  chooses the slow one.** At thirty million keys under 332 MiB
+- [ ] **The bounded rewrite's pace moves two and a half times between
+  runs, with the top two maxima leave it.** At thirty million keys under
+  332 MiB
   (`SUPDB_MERGE_TRACE=1 SUPDB_LAG_MARK=1 SUPDB_LAG_COUNTERS=1 sh bench/scripts/ooc.sh 348127232 --arms supdb --top 30000000 --bottom 30000000 --reps 1 --ops-div 100 --passes load,lag`)
   the full rewrite's burst, between `lagmark supdb 10 end` and
   `lagmark supdb 100 start`, is 198 and 238 s with 276 and 353 merges in
-  two runs at `72f68429`, and 553 s with 1,270 merges, each of the same
-  size, in one at `26ebc709`. The count that tells them apart is the
-  census's `room_copies_peak` at the pass's end: 44.6 and 43.2 MB in the
-  first shape, 88.9 in the second, where the pieces' allowance
-  (`room_piece_allow_n`) ends at 2,142 against 4,474 and 3,727, the
-  writer waits on the merges 411 times for 389 s against 4 and 49 times
-  for 5 and 39 s, and a range is merged at 45 to 50 pieces where the
-  first shape merges it at 77. Two mechanisms make it. The last reading
-  of the load is made during its flush, before the settle's merges have
-  grown the heap, and nothing replaces it across the settle: in the slow
-  run the table the lag passes then write into carried a top of 76.8 MB,
-  read with 68.4 MB held by the others, into a store whose others held
-  thirty more, and was copied at 88.9 MB. And the copy the next seal
-  will make is taken out of every reading as the largest any seal has
-  made (`Room::copy_most`, kept by a maximum), so one large copy holds
-  the tops down for the rest of the store's life. Two ways. The last
-  copy made in place of the largest ever: after a large copy the next
-  tables' tops are small, their copies small, and the figure comes back
-  down; what it gives up is the guard the largest-ever is, against a
-  top given with one copy standing just before a larger one is made,
-  which is a kill and not a pace, so it is held to the run several times
-  over and the copies' test fed both ways. Or a reading where the settle
-  ends, so that a table kept across it is not left with the flush's
-  top, which closes the way the large copy came in and leaves the
-  maximum as it is. Done when the run's burst reads the first shape's
-  merges in ten runs of ten, the store finishing in each.
+  two runs at `72f68429`, 430 s with 777 at `3164b391`, and 553 s with
+  1,270 at `26ebc709`, each merge of the same size and the store
+  finishing in each. The count the pace follows is the live table's top
+  at the pass's end (`room_top` in the census, the pieces' allowance
+  `room_piece_allow_n` being that over a piece's bytes): 26.2 and 21.8 MB
+  in the two fast runs, 15.7 and 12.6 in the two slow, where the writer
+  waits on the merges 254 and 411 times for 265 and 389 s against 4 and
+  49 times for 5 and 39 s, and a range is merged at 45 to 50 pieces
+  where the fast runs merge it at 77. Two figures the room takes out of
+  every reading are maxima that only rise, and each held one slow run's
+  top down. The step, the most the others grew between two readings
+  (`room_step`): 68.3 MB from the load on in the run at `3164b391`
+  against 48.0 and 55.0 in the fast two. And the copy the next seal
+  will make, taken as the largest any seal has made (`Room::copy_most`,
+  `room_copies_peak`): 88.9 MB in the run at `26ebc709` against 44.6
+  and 43.2, made of a table that carried a top of 76.8 MB across the
+  load's settle, the last reading having been made during the flush
+  with 68.4 MB held by the others and nothing having read again after
+  the settle's merges had grown the heap by thirty. The ways. The last
+  copy made in place of the largest ever, and the step let fall as
+  readings come in under it: each comes back down by itself, and what
+  each gives up is a guard against a kill and not a pace (a top given
+  just before a larger copy is made, or before the others grow by as
+  much again), so either is held to the run several times over and its
+  test fed both ways. Or a reading where the settle ends, which closes
+  the way the large copy came in and leaves both maxima as they are.
+  Done when the run's burst reads the fast runs' merges in ten runs of
+  ten, the store finishing in each.
 - [ ] **A plan's look for ranges to promote reads every due range's
   pieces.** `Maint::promote_ranges` is asked of every due range at every
   plan, and with every range due it sorts the pieces of each by keys

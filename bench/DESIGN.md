@@ -1539,10 +1539,14 @@ the writer waits for a merge's landing, or for the plan a landing is
 owed, before it hands another seal (`Db::pieces_over`), parked holding
 no state. The price is the burst's wall time. At thirty million keys
 under 332 MiB, a store of ten times its bound, the full rewrite's burst
-takes 238 s, 21 of them the writer's CPU, with 49 waits of 39 s between
-them and at most 3,798 pieces standing (`SUPDB_MERGE_TRACE=1 SUPDB_LAG_MARK=1 SUPDB_LAG_COUNTERS=1 sh bench/scripts/ooc.sh 348127232 --arms supdb --top 30000000 --bottom 30000000 --reps 1 --ops-div 100 --passes load,lag`,
-at `72f68429`). What it buys is the pass: at `80ca119` the same command
-is killed by the bound in the shuffled load.
+takes 430 s, 26 of them the writer's CPU, with 254 waits of 265 s
+between them and at most 3,122 pieces standing (`SUPDB_MERGE_TRACE=1 SUPDB_LAG_MARK=1 SUPDB_LAG_COUNTERS=1 sh bench/scripts/ooc.sh 348127232 --arms supdb --top 30000000 --bottom 30000000 --reps 1 --ops-div 100 --passes load,lag`,
+at `3164b391`). The pace is not one figure: the same burst has run in
+198 s, and which a run takes follows the top its tables are left
+(`room_top` at the pass's end, 15.7 MB in this run; `ROADMAP.md`, the
+bounded rewrite's pace). The loads ahead of it in that run, the ordered
+and the shuffled, take 26 and 74 s. What it buys is the pass: at
+`80ca119` the same command is killed by the bound in the shuffled load.
 
 The bound is the pass's and nothing else's: the engine and the workload
 driving it get `--bound` bytes, the run's floors, ledger and samples
