@@ -3015,7 +3015,7 @@ Cipher memory file left after Db::crash: if the published state holds it, retire
   head's alone, the base's alone, both, other passes, a mute build. ROADMAP: whether a resolved half
   percent should fail. The hosted run on it is the experiment for the recover cells (about three hours).
 
-## 1:17 AM ET Dec 11 — BENCH: cell 5 counted level here, no cause; carried to ROADMAP and the final timing
+## 1:14 AM ET Dec 11 — BENCH: cell 5 counted level here, no cause; carried to ROADMAP and the final timing
 - Bench 1:04: `sh scripts/cost.sh 7e84bb15 commit_buffered work load_buffered`: commit_buffered -0.08 an
   op, load_buffered -7.44; `work` reads +2.08 an op against this base (`Reader::read_sources` +1.000,
   `Reader::count` +0.167, a startup read +0.55), none on a commit. The burst by the sweep's counters on both
@@ -3027,7 +3027,7 @@ Cipher memory file left after Db::crash: if the published state holds it, retire
   1.060]`, within; its lower end does not exclude the hosted 0.95.
 - Its predictions for hosted on e15b6a3e, written first: ordered `recover` clean; the 11 loads withheld
   again; cell 5 worse again near 0.95; possibly cell 6's half percent.
-- RULED 1:16: the piece is not held for a cause this box cannot show. Cell 5 goes into ROADMAP.md now, one
+- RULED 1:14 (my message stamped 1:16, two minutes ahead of the clock): the piece is not held for a cause this box cannot show. Cell 5 goes into ROADMAP.md now, one
   push so the hosted run restarts once on the final tree: the cell, what was excluded with each command,
   what is not known (the by-round rows), the definition question (a burst of a millisecond timed once).
   The `work` rows against 7e84bb15 named to me: which commit, which bound against 80ca119, what a per-read
