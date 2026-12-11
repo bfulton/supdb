@@ -5,8 +5,8 @@ name: ci
 # `bench` group in the same matrix says whether the suite in bench/ still
 # builds and passes its own tests against this engine, and the `quick` jobs
 # measure: the suite at the run's head against the suite at its base, every
-# arm of a quick row alternated a process at a time on runners a slice of
-# the row each, read as one family (bench/scripts/quick-gate.sh); the head's
+# arm of a quick row alternated a process at a time on runners a sitting
+# of a slice of the row each, read as one family (bench/scripts/quick-gate.sh); the head's
 # rounds then read against the committed series in bench/runs/ as a report
 # of drift, with the figures drawn from them.
 
@@ -170,23 +170,32 @@ jobs:
           path: bench/quick-gate/bin/
 
   quick-slice:
-    # One slice of the quick row, the two builds alternated a process at a
-    # time on this runner in two sittings with the order flipped; a runner
-    # a slice, so that the row's rounds fit a job.
+    # One sitting of one slice of the quick row, the two builds alternated
+    # a process at a time on this runner; the slice's other sitting, the
+    # order flipped, on a runner of its own, so that a sitting fits a job.
+    # Within a sitting both builds run on one host, so the host's speed is
+    # common to both sides of every round's ratio, and the read holds the
+    # two sittings to lean the same way.
     needs: quick-build
     runs-on: ubuntu-24.04
-    # Measured on run 48013774788: a round took 1.7 minutes (low-lmdb) to
-    # 4.8 (top-rocksdb), so the longest slice's forty rounds are about 192
-    # minutes; the limit is 1.3 times that, so a slice past four fifths of
-    # it is a finding before it is a timeout.
+    # Measured on run 48835100437, both builds running the threaded
+    # passes: a round took 1.8 minutes (low-buffered) to 8.3 (top-lmdb), and
+    # a sitting is about 21 rounds. The durable LMDB arm at 300,000 keys is
+    # about 200 s a process there, inferred as the slice's time less its
+    # supdb arms', not timed alone; its forty rounds would not fit one job.
+    # Expected minutes a job: top-lmdb (supdb-forms moved out) 165,
+    # top-rocksdb 140, top-buffered 122, low-rocksdb 64, low-lmdb 42,
+    # low-buffered 38. A job past four fifths of the limit is a finding
+    # before it is a timeout.
     timeout-minutes: 250
     strategy:
       fail-fast: false
       matrix:
         # bench/scripts/quick-slices.txt's names: a name it lacks is refused
-        # by the slice, and a slice of it missing here is a read refused
-        # for want of its sittings.
+        # by the slice, and a slice or a sitting of it missing here is a
+        # read refused for want of its sittings.
         slice: [low-lmdb, low-rocksdb, low-buffered, top-lmdb, top-rocksdb, top-buffered]
+        sitting: [base, head]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -198,17 +207,18 @@ jobs:
         with:
           name: quick-bin
           path: bench/quick-gate/bin
-      - name: The slice's sittings
+      - name: The slice's sitting
         env:
           QUICK_PHASE: slice
           QUICK_SLICE: ${{ matrix.slice }}
+          QUICK_SITTING: ${{ matrix.sitting }}
           ARMS: ${{ inputs.arms }}
           KEYS: ${{ inputs.keys }}
         run: sh scripts/check.sh quick
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
-          name: quick-slice-${{ matrix.slice }}
+          name: quick-slice-${{ matrix.slice }}-${{ matrix.sitting }}
           if-no-files-found: ignore
           path: bench/quick-gate/slices/
 

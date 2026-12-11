@@ -2140,18 +2140,26 @@ The quick gate (`scripts/check.sh quick`, `bench/scripts/quick-gate.sh`) is
 this pairing over the quick row: each round's process is a quick row of
 one rep of every arm, `bench run --scale quick --reps 1`, so the pairing
 holds every arm and every rung the row does. The row is split into slices
-of arms and rungs (`bench/scripts/quick-slices.txt`), each paired on a
-runner of its own in CI, twenty rounds a sitting, and read as one family;
+of arms and rungs (`bench/scripts/quick-slices.txt`), each paired in CI
+twenty rounds a sitting, each sitting on a runner of its own, and read as
+one family: within a sitting both builds alternate on one host, so the
+host's speed is common to both sides of every round's ratio, and the read
+holds the two sittings to lean the same way;
 the slices are held first to being the whole row, by the arms and rungs
 each build's own run plans (`bench run --print-plan`). The head's rounds,
 as one row, are then read against the banked rows by the series' gate, a
 report of drift, and the figures are drawn from them. On the hosted
-runners a round of a slice took from 1.7 minutes (`low-lmdb`, the lower
-rungs) to 4.8 (`top-rocksdb`, the top rung), one process of each build,
-so the longest slice's forty rounds are about three hours and a slice's
-limit is 250 minutes (the `quick-slice` jobs' logs of `ci` run
-48013774788, at `fb646733`, each sitting's `alternate: round N of 20`
-lines).
+runners, with both builds running the threaded passes, a round of a slice
+took from 1.8 minutes (`low-buffered`, the lower rungs) to 8.3
+(`top-lmdb`, the top rung, where the durable LMDB arm is about 200
+seconds a process, inferred as the slice's time less its supdb arms',
+which the other slices time there as a Firecracker guest does, and not
+timed alone), one process of each build, and a sitting is about
+twenty-one rounds, so the longest sitting is under three hours and a
+job's limit is 250 minutes (the `quick-slice` jobs' logs of `ci` run
+48835100437, at `8ed9de9d`, each sitting's `alternate: round N of 20`
+lines). The durable LMDB arm's forty rounds at the top rung are longer
+than a job allows, which is why a slice's two sittings are two jobs.
 
 A cell's interval is the signed-rank interval of the centre of its
 rounds' log ratios over both sittings. Its level is exact for the rounds

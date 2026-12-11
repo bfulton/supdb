@@ -2,14 +2,19 @@
 # The quick gate: the suite built at the head against the suite built at
 # its base, each round a quick row of one rep from each build, alternated a
 # process at a time, in two sittings with the order flipped
-# (`scripts/alternate.py`), the row split into slices that each run on a
-# machine of their own (`scripts/quick-slices.txt`) and read as one family.
+# (`scripts/alternate.py`), the row split into slices whose sittings each
+# run on a machine of their own (`scripts/quick-slices.txt`) and read as
+# one family. Within a sitting both builds alternate on one machine, so its
+# speed is common to both sides of every round's ratio, and the read holds
+# the two sittings to lean the same way.
 # Called as `scripts/check.sh quick`, which decides the base; CI runs its
 # phases as jobs of their own.
 #
 #   QUICK_BASE=SHA sh scripts/quick-gate.sh build   # both binaries, to OUT/bin
 #   sh scripts/quick-gate.sh slices                 # the slices' names
 #   QUICK_SLICE=NAME sh scripts/quick-gate.sh slice # one slice's two sittings
+#   QUICK_SLICE=NAME QUICK_SITTING=base|head sh scripts/quick-gate.sh slice
+#                                                   # one of them, base or head first
 #   sh scripts/quick-gate.sh red                    # the red input: the liar worse, the head against itself not
 #   sh scripts/quick-gate.sh read                   # the red input, then the verdict, the drift, the figures
 #   QUICK_BASE=SHA sh scripts/quick-gate.sh all     # every phase, on this machine
@@ -471,6 +476,29 @@ STUB
   check doubled 1000 "$t/doubled" 2
   grep -q "in two: .*supdb-a 300000" "$t/out-doubled/read.txt" || { echo "quick-gate self-test: the doubled pair not named" >&2; fails=1; }
   check unrun 1000 "$t/slices" 2 s2
+  # Each sitting on a machine of its own reads as both on one; a slice
+  # whose second sitting never ran is no verdict, and a sitting the gate
+  # has no name for runs nothing.
+  o="$t/out-apart"
+  mkdir -p "$o" && cp -r "$t/bin" "$o/bin" && echo 1000 > "$o/bin/head.rate" || exit 2
+  for name in $(QUICK_SLICES="$t/slices" QUICK_OUT="$o" sh "$self" slices); do
+    for first in head base; do
+      QUICK_SLICES="$t/slices" QUICK_OUT="$o" QUICK_ROUNDS=10 QUICK_SLICE=$name QUICK_SITTING=$first sh "$self" slice > "$o/slice-$name-$first.txt" 2>&1 \
+        || { echo "quick-gate self-test: the sitting $name, $first first, did not run" >&2; sed 's/^/  /' "$o/slice-$name-$first.txt" >&2; exit 2; }
+      n=$(grep -c "^quick-gate: $name, .* first" "$o/slice-$name-$first.txt")
+      [ "$n" = 1 ] && grep -q "^quick-gate: $name, $first first" "$o/slice-$name-$first.txt" \
+        || { echo "quick-gate self-test: QUICK_SITTING=$first ran $n sittings of $name" >&2; fails=1; }
+    done
+  done
+  QUICK_SLICES="$t/slices" QUICK_OUT="$o" QUICK_ROUNDS=10 sh "$self" read > "$o/read.txt" 2>&1
+  [ $? -eq 0 ] || { echo "quick-gate self-test: sittings run apart were not read" >&2; sed 's/^/  /' "$o/read.txt" >&2; fails=1; }
+  rm -rf "$o/slices/s2-head-first" || exit 2
+  QUICK_SLICES="$t/slices" QUICK_OUT="$o" QUICK_ROUNDS=10 sh "$self" read > "$o/read2.txt" 2>&1
+  [ $? -eq 2 ] && grep -q "the slice s2 has no sitting head first" "$o/read2.txt" \
+    || { echo "quick-gate self-test: a slice short of a sitting run apart was read" >&2; sed 's/^/  /' "$o/read2.txt" >&2; fails=1; }
+  QUICK_SLICES="$t/slices" QUICK_OUT="$o" QUICK_ROUNDS=2 QUICK_SLICE=s2 QUICK_SITTING=both sh "$self" slice > "$o/slice-bad.txt" 2>&1
+  [ $? -eq 2 ] && grep -q "no sitting named 'both'" "$o/slice-bad.txt" && [ ! -d "$o/slices/s2-head-first" ] \
+    || { echo "quick-gate self-test: a sitting with no name ran" >&2; fails=1; }
   grep -q "the slice s2 has no sitting" "$t/out-unrun/read.txt" || { echo "quick-gate self-test: the unrun slice not named" >&2; fails=1; }
   # A rung past the row's top is a pair outside the row.
   printf 's1 10000 100000 supdb-a,lmdb-c\ns2 10000 100000 supdb-b\ns3 300000 1000000 supdb-a,supdb-b,lmdb-c\n' > "$t/outside"
@@ -604,6 +632,16 @@ case "${1:-}" in
   slice)
     name=${QUICK_SLICE:-}
     line=$(grep "^$name " "$slices") || { echo "quick-gate: no slice named '$name' in $slices" >&2; exit 2; }
+    # Both sittings, or the one QUICK_SITTING names, on a machine of its
+    # own: the read takes a slice's two sittings from wherever they ran.
+    case "${QUICK_SITTING:-}" in
+      '') sittings="base head" ;;
+      base | head) sittings=$QUICK_SITTING ;;
+      *)
+        echo "quick-gate: no sitting named '$QUICK_SITTING' (base or head, first)" >&2
+        exit 2
+        ;;
+    esac
     for b in base head; do
       [ -x "$out/bin/$b" ] || { echo "quick-gate: no $b binary at $out/bin/$b (the build phase)" >&2; exit 2; }
     done
@@ -623,7 +661,7 @@ case "${1:-}" in
     # (`left_out`); the base runs its row.
     less=$(left_out "$out/bin/head" "$out/bin/base") || exit 2
     [ -n "$less" ] && echo "quick-gate: $name: the head runs $less, which the base does not name" >&2
-    for first in base head; do
+    for first in $sittings; do
       echo "quick-gate: $name, $first first, $(date -u +%T)" >&2
       # shellcheck disable=SC2086
       python3 scripts/alternate.py run "$out/bin/base" "$out/bin/head" "$out/slices/$name-$first-first" \
