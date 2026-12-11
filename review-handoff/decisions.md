@@ -3632,3 +3632,19 @@ Cipher memory file left after Db::crash: if the published state holds it, retire
 - Merged tree 374a83f2 (unpushed): c5faa256 over 8ed9de9d, signed;
   scripts/raises.txt conflicted, both sides' lines kept. Whole gate
   running with SUPDB_PR_BASE=8ed9de9d; cost and the fuzz four ways next.
+
+### 4:12 PM ET, Dec 11: threads: a stopped store with a seal queued sleeps
+
+- threads' test of a writer-raised stop with a pin standing was red on
+  73183e52: a writer's stop at a failed presync always leaves its seal
+  queued, so (A) as pushed never quiet-swept that store (idle_now's terms
+  under the stop, 119 looks: sealing 1, all else 0). Its fourth term: a
+  seal the stop left queued is not in flight. Test green with it, red
+  without; the grep found nothing that leaned on the poll. Accepted; no
+  ROADMAP line, as the case is closed.
+- Its three own-looking cost rows, named by instruction: all the base's
+  seeded hash (8c6c64b, e0cd9bb), inlined where its lines were counted
+  before it took the base. Accepted; lines cite the counts after the last
+  merge.
+- #96's top three quick slices are past 3h20m (the last run's longest
+  took 3h05m); limit 250 min.
