@@ -2823,3 +2823,15 @@ Cipher memory file left after Db::crash: if the published state holds it, retire
   moved). (ii) rotating the order by round: ROADMAP. If settle alone is worse: the engine's, split by
   ddbea35e and the three engine commits. The other two cells: their second sitting is the hosted run on
   6f5c131b, read by reps.
+
+## 8:01 PM ET Dec 10 — KEPT 7e84bb15: my whole gate GREEN; hosted green on every job; the cost count running
+- Mine: `SUPDB_PR_BASE=283d193e sh scripts/check.sh` on 7e84bb15 in /home/user/wt-merge, own TMPDIR,
+  CARGO_TARGET_DIR unset: "all checks passed: build test stride onefile lint wasm bench lists", exit 0, 149
+  binaries ok, 0 FAILED, 53 commits signed (/home/user/logs/gate-kept-7e84.log). `COST_BASE=80ca119 sh
+  scripts/check.sh cost` alone started 7:42, its self-tests green so far.
+- Kept 7:46: hosted 48673496141 on 7e84bb15 success on every job (quick, fscrypt, tsan, wasm, lists,
+  cross-arm, enc, test on three machines).
+- Tenx 7:22 (3f7be830): the gate's second red, tests/zpages.rs, an off store's counts compared whole to zero
+  and `land_bounds_left` reading 1; first bad 04d7c0b1, the branch's own from before; the test left the
+  count out. RULED 7:32: the count is held to what the off store must read instead of left out, with its
+  next commit, not a restart of the running gate.
