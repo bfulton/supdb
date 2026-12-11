@@ -26345,7 +26345,11 @@ fn a_store_with_no_controller_keeps_the_memory_looks_clock() {
 /// sleep with no deadline, and the seal landed never.
 #[test]
 fn a_seal_handed_on_the_way_to_a_sleep_is_landed() {
-    let opts = common::options();
+    // A store of files: kept in one file, the writer's seal moves the
+    // state a look is owed for (`Maint::one_look`), so the loop is not at
+    // rest where the hold lets it go and takes the seal at its next turn,
+    // never past the flag.
+    let opts = common::files(common::options());
     // A sleep with no deadline is the controller's (`an_idle_store_sleeps_until_woken`):
     // elsewhere the loop keeps the memory look's clock, and a job read over
     // waits for the clock's next look, which the premise below would not

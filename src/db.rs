@@ -67358,7 +67358,11 @@ impl Maint {
             return false;
         }
         // The store kept in one file: a look owed, or its ride's wait.
-        if let Some(one) = self.one.clone() {
+        // Neither under a stop, where the look lists nothing and records
+        // nothing (`one_look`): a look the stop forbids is not owed.
+        if let Some(one) = self.one.clone().filter(|_| {
+            !(self.seals_stopped || self.shared.seal_wedged.load(AtomicOrdering::Acquire))
+        }) {
             if self.one_wait.is_some() {
                 return false;
             }
