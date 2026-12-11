@@ -2977,3 +2977,15 @@ Cipher memory file left after Db::crash: if the published state holds it, retire
   `recover-shuffled`, none worse); a recover cell worse again is the engine's. (3) Here, one sitting only:
   supdb-ingest alone at 300000, head against the base's engine under the head's suite. (4) Cell 6 accepted,
   not chased; a ROADMAP line on whether a resolved loss far under a tenth should fail a request.
+
+## 12:39 AM ET Dec 11 — BENCH: cell 5 unresolved alone here, the sizing cleared; the hosted artifact's host refused
+- Bench 12:33: supdb-ingest alone at 100000, 7e84bb15 against 26ffb003, 20 rounds an order: `scan-lag
+  updates_per_s_lag1pct 100000 0.932x [0.830, 1.165]`, unresolved (the centre where the hosted runs put
+  it, the rounds five times too wide here). Its suspect cleared by reading: `open_sized`'s sizing reaches
+  FASTER, RocksDB and the shared-table arms only, not supdb-ingest. Next: `sh scripts/cost.sh 7e84bb15
+  commit_buffered work load_buffered`, then first-touch pages and D1 misses over the burst.
+- Mine: the artifact it asked for (quick-slice-top-buffered, id 16489501139 of run 48696080353) is refused
+  by my network settings too (productionresultssa8.blob.core.windows.net); not asked of the owner at this
+  hour; the hosted run after the pairing fix is the experiment instead.
+- RULED 12:39: the count, plus the engine's own counters across the burst in both builds (what that rung
+  crosses that 30k and 300k do not); one hour on cell 5, then what is named and what is not comes to me.
