@@ -3161,3 +3161,19 @@ Cipher memory file left after Db::crash: if the published state holds it, retire
   level, pre-ruled; the open's second read taken back; the loop's 2 a key is a per-key cost in a hot loop
   and is taken back, not bounded (the loop's values in scalars, the buffer's choice out of what the loop
   reads through); after an hour without it, the two loops' assembly and its price in time come to me.
+
+## 4:52 AM ET Dec 11 — TENX: the pool's in-core faults LEVEL with 80ca119; six bound lines ruled, the loop one more try
+- Tenx 4:44: `bench run --scale quick --top 3000000 --bottom 3000000 --reps 3 --passes load --arms supdb`,
+  minor faults of the process, head 30b132e4 and 80ca119 alternated three times: head 2,492,344 /
+  2,507,567 / 2,488,161; 80ca119 2,500,822 / 2,507,933 / 2,475,049 (the mapped path read 2.63-2.71 M; its
+  label "at 10M" was wrong: three reps at 3M). `Db::open`'s second read of the limit taken back. The
+  loop in `ordindex::Builder::finish_source`: 15,601,170 to 15,601,240 over the merge probe's run against
+  15,001,128 before the pool; two tries counted and reverted (one making of the composer; the buffer's
+  fields packed). Rows for lines: `BlockPool::give` land 0.03 and merge 0.02 (new); `drop_glue` land
+  0.0612 -> 0.082 and seal 0.002; `blocks::free` land 0.002; `SegmentWriter::create` seal 0.0053 ->
+  0.0058; `finish_source` merge 75.1 -> 78.1.
+- RULED 4:52: the six piece's and landing's lines as written. `finish_source`: one more try, thirty
+  minutes, of another kind (the loop in a function of its own over scalars and slices, the buffer and its
+  pool not live across it); if it does not move the count, the line stands with the instructions that
+  differ, the three tries, and the merge probe's total against 80ca119 beside it (a share inside a total
+  that does not rise, or the rise told to me first), and a ROADMAP line.
