@@ -2913,3 +2913,10 @@ Cipher memory file left after Db::crash: if the published state holds it, retire
   of its own added there); the cipher fuzz config that was red once, 5 of 5 twice; the builder's library
   test; `finish-one` 24 of 24. #89's description current. Hosted ci 48696080353: nine jobs green, test
   (ubuntu-24.04) and the six slices running.
+
+## 11:23 PM ET Dec 10 — my container restarted mid-fuzz; the first pair green, the varied pair run again
+- The worker was restarted at about 11:15; files, worktrees and logs stood. On 26ffb003 the fuzz under
+  ZFUZZ_CIPHER=1 (670 s) and ZFUZZ_ONEFILE=1 (748 s) had ended, 5 passed each, exit 0. The two runs with the
+  four options were killed part way: started again from nothing at 11:22, their part logs removed.
+- Live heads: the base 7e84bb15, bench 26ffb003, tenx a33191ac. Hosted on 26ffb003: every job green but
+  four timing slices still running (low-rocksdb, top-buffered, top-lmdb, top-rocksdb); `quick` not yet.
