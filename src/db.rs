@@ -18356,37 +18356,39 @@ impl<T> Slab<T> {
     /// the error of the block the kernel or the allocator will not give,
     /// with nothing taken.
     #[inline(always)]
-    fn room(&self, w: Writing<'_>) -> std::io::Result<()> {
-        self.room_then(w, || {})
-    }
-
-    /// `room`, with `grew` run where it makes a block the slab had not
-    /// allocated: the branch every room already takes, at one push in a
-    /// block's.
-    #[inline(always)]
-    fn room_then(&self, _: Writing<'_>, grew: impl FnOnce()) -> std::io::Result<()> {
+    fn room(&self, _: Writing<'_>) -> std::io::Result<()> {
         let b = self.len.load(AtomicOrdering::Relaxed) >> SLAB_SHIFT;
         assert!(
             b < SLAB_BLOCKS,
             "memtable: more entries than the slab addresses"
         );
         if self.blocks[b].load(AtomicOrdering::Relaxed).is_null() {
-            return self.grow(b, grew);
+            return self.grow(b);
         }
         Ok(())
     }
 
-    /// Block `b` made and published, and `grew` run: not zeroed, since an
-    /// entry is read only below `len`, and each is written whole before
-    /// `len` covers it. See the arena. Freed by `Drop`. Out of the room's
-    /// line, which a hook run there took two registers more of at every
-    /// write (`MemTable::room`).
+    /// Writer: whether the next push begins a block the slab has not made,
+    /// the test `room` makes: for a caller with something to do past the
+    /// block's making, which it does out of its line (`MemTable::log_block`).
+    #[inline(always)]
+    fn begins_block(&self) -> bool {
+        let b = self.len.load(AtomicOrdering::Relaxed) >> SLAB_SHIFT;
+        assert!(
+            b < SLAB_BLOCKS,
+            "memtable: more entries than the slab addresses"
+        );
+        self.blocks[b].load(AtomicOrdering::Relaxed).is_null()
+    }
+
+    /// Block `b` made and published: not zeroed, since an entry is read
+    /// only below `len`, and each is written whole before `len` covers it.
+    /// See the arena. Freed by `Drop`.
     #[cold]
     #[inline(never)]
-    fn grow(&self, b: usize, grew: impl FnOnce()) -> std::io::Result<()> {
+    fn grow(&self, b: usize) -> std::io::Result<()> {
         let p = self.src.alloc(Self::block_bytes(), false)? as *mut T;
         self.blocks[b].store(p, AtomicOrdering::Release);
-        grew();
         Ok(())
     }
 
@@ -20304,7 +20306,9 @@ impl MemTable {
         self.vals.room(w.by_ref(), chunks)?;
         self.keys.room(w.by_ref(), klen)?;
         self.entries.room(w.by_ref())?;
-        self.log.room_then(w.by_ref(), || self.note_records())?;
+        if self.log.begins_block() {
+            self.log_block(w.by_ref())?;
+        }
         let idx = self.index().expect("a hashed table has an index");
         if index_full(self.len() + 1, idx.slots.len()) {
             self.rebuild_index(w, rd)?;
@@ -20572,7 +20576,9 @@ impl MemTable {
             key.len() <= usize::from(u16::MAX),
             "a key fits a record's length word"
         );
-        self.slim.room_then(w.by_ref(), || self.note_entries())?;
+        if self.slim.begins_block() {
+            self.slim_block(w.by_ref())?;
+        }
         let (off, rec) = self.push_record(w.by_ref(), key, value)?;
         // The key where the record holds it, unless it runs across two
         // blocks or past the bias: then a copy.
@@ -21604,6 +21610,29 @@ impl MemTable {
     /// the owner's cue to freeze it.
     fn full(&self) -> bool {
         self.full.load(AtomicOrdering::Relaxed)
+    }
+
+    /// Writer: the write log's next block made (`Slab::room`), and the
+    /// table's records read against their bound past it (`note_records`).
+    /// Out of the room's line, which a hook run there took an instruction
+    /// more of at every write: the room tests the block and calls this at
+    /// one write in a block's.
+    #[cold]
+    #[inline(never)]
+    fn log_block(&self, w: Writing<'_>) -> std::io::Result<()> {
+        self.log.room(w)?;
+        self.note_records();
+        Ok(())
+    }
+
+    /// `log_block` for an ordered table, whose entries are its log: the
+    /// slim slab's next block, and `note_entries` past it.
+    #[cold]
+    #[inline(never)]
+    fn slim_block(&self, w: Writing<'_>) -> std::io::Result<()> {
+        self.slim.room(w)?;
+        self.note_entries();
+        Ok(())
     }
 
     /// Writer: at a new block of a table's entries, where they are its log
