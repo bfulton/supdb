@@ -1274,12 +1274,23 @@ new and judged by nothing, which was right, and the ordered recovery's
 cold opens straight after it were judged against a base that came to
 them from the threaded mixes: four red cells in one hosted run and one
 in the run before, no cell twice, with `recover-shuffled`, the same code
-one phase on, level in all 316 of its cells both times. A sitting runs
-the passes both builds name now (`quick-gate.sh`, `shared_passes`) and
-says which it left out. The rule: what a pairing runs is what both sides
+one phase on, level in all 316 of its cells both times. The head's rounds
+run its row less the passes its base does not name now (`quick-gate.sh`,
+`left_out`; `bench run --without`) and the read says which. The first fix
+handed both builds the list of names they shared, and a list of names is
+not the row: `--passes` turns on what it names, `mixes-threaded` for every
+arm among them, and cannot name the row's own threaded mixes at all, so
+every arm of every round ran a pass the row gives two arms, the slices ran
+twice as long and four of six were cut by their limit, on a head whose
+change was meant to make the two builds' rounds alike. Its self-test had
+stand-ins whose passes were two names and no default, so nothing in it
+could differ from a row. The rules: what a pairing runs is what both sides
 can run, since a phase only one side has is a difference before every
-phase after it; and a red family is read against the same code one phase
-later before it is read as the engine's.
+phase after it; a red family is read against the same code one phase
+later before it is read as the engine's; a default is changed by saying
+what is taken from it, never by restating it; and a change to what a run
+does is held to the run's own plan printed both ways, on the real binary,
+before it is pushed.
 
 ## One repository
 

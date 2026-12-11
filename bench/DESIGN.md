@@ -2088,11 +2088,18 @@ its interval (`alternate.py run BASE HEAD OUT --first base|head --rounds 20
 -- run --scale quick --reps 1 --top 300000 --bottom 300000 --arms
 supdb-settle`, both orders, at `6f5c131b` against `283d193e`).
 
-A sitting of the quick gate runs the passes both builds name. Each build
-says its passes in its refusal of one nobody has, and where the two lists
-differ every round of both builds runs their intersection (`bench run
---passes`), the read names each pass left out and whose it is, and a
-sitting that ran other passes than the two builds share is no verdict. A
+A sitting of the quick gate runs what both builds run. Each build says its
+passes in its refusal of one nobody has, and where the head names a pass
+the base does not, the head's rounds run its row less that pass (`bench run
+--without`) and the base's run its row; the read names each pass left out,
+and a sitting whose record shows its head run otherwise is no verdict. The
+row less some passes is said by what it leaves out and never by a list of
+names: a list turns on what it names and nothing else, the threaded mixes
+for every arm among the names and the row's own, for the arms of FASTER's
+guarantee, among none, and the first version, which handed both builds the
+names they shared, ran the threaded mixes for every arm in every round, a
+slice twice as long and a phase before `recover` no row has. A pass the base
+alone names cannot be taken out of a base, and is refused. A
 pass one build alone runs has no cell to pair, and it changes what stands
 before the phases both run: the head's `multi`, a store loaded, dropped and
 removed straight before the ordered `recover`, where the base went there
