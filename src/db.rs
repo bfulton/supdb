@@ -14413,8 +14413,9 @@ pub struct SegmentOptions {
     /// Off.
     #[doc(hidden)]
     pub buffers_mapped: bool,
-    /// With `buffers_mapped`: the piece's own buffers, the block it is
-    /// written through and its ordered index composed, are mappings too,
+    /// The piece's own buffers, the block it is written through and its
+    /// ordered index composed, are mappings as the large arrays are
+    /// under `buffers_mapped`, and read alone where a writer is made,
     /// as a `Db` sets it for a job that starts with its tables in reach of
     /// their room (`Shared::job_buffers`). Off.
     #[doc(hidden)]
@@ -14449,7 +14450,7 @@ impl SegmentOptions {
     /// Where this writer's piece gets the buffer it is written through
     /// and the one its ordered index is composed in (`piece_mapped`).
     fn piece_maps(&self) -> blocks::Maps {
-        (self.buffers_mapped && self.piece_mapped).into()
+        self.piece_mapped.into()
     }
 }
 
