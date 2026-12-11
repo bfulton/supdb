@@ -3131,3 +3131,20 @@ Cipher memory file left after Db::crash: if the published state holds it, retire
   times for 389 s (49 for 39 s). The killed run showed the same rate, so not the pool's. Candidates: the
   base's merge, or the box (its container restarted about 3:18). Control running: 72f68429 rebuilt and run
   on this boot, same command.
+
+## 4:04 AM ET Dec 11 — TENX: the slow burst named (the room's own); to ROADMAP, not changed at the finish line
+- Tenx 3:59: the control (72f68429 rebuilt, same boot, same command): exit 0, burst 198 s, 276 merges, 4
+  waits. So 26ebc709's 553 s and 1,270 merges are that run's: `room_copies_peak` 88.9 MB where the three
+  other runs read 43.2, 44.6 and 33.4; `Room::copy_most` is kept by `fetch_max` and taken out of the room
+  at every reading while fewer than two copies stand, so the top stays at 12.6 MB (26.2, 21.8), the
+  allowance at 2,142 pieces (4,474, 3,727), the writer pinned at it (411 waits, 389 s). The 88.9 came from
+  a top read during the second load's flush (76.8 MB) that nothing replaced through the settle and two lag
+  passes. Neither the pool nor the base's merge. Ways: (a) `copy_most` the last copy, not the largest
+  ever (one line; gives up the guard against a larger copy made just after); (b) a reading where the settle
+  ends; (c) neither now. Its recommendation (a).
+- RULED 4:04: (c). `copy_most` is a term of the room's safety and what the maximum guards is a kill, not a
+  pace; one run after the change proves nothing about one kill in several; the bar (30M finishes where
+  80ca119 is killed) holds; the pace is no regression against a base that does not finish. ROADMAP.md, High:
+  the two shapes, the count that separates them, both mechanisms, both ways. bench/DESIGN.md's figure
+  re-cited from the round's run with the two shapes said. (2b) accepted at 26ebc709. Then its lists, cost
+  land and merge, the in-core faults at 10M beside 80ca119's; the round waits for the base's head.
