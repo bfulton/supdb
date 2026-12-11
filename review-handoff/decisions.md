@@ -2891,3 +2891,15 @@ Cipher memory file left after Db::crash: if the published state holds it, retire
 - Mine, started 9:13: `SUPDB_PR_BASE=7e84bb15 sh scripts/check.sh` whole on 26ffb003 in
   /home/user/wt-merge (/home/user/logs/gate-bench-26ff.log). After it: the cost count alone, the fuzz four
   ways (the engine moved: `spent`, the door's count), then the hosted run's verdict, then the merge of #89.
+
+## 10:21 PM ET Dec 10 — BENCH 26ffb003: my whole gate GREEN; the cost count started. TENX merged the base
+- Mine: `SUPDB_PR_BASE=7e84bb15 sh scripts/check.sh` on 26ffb003 in /home/user/wt-merge, own TMPDIR,
+  CARGO_TARGET_DIR unset: "all checks passed: build test stride onefile lint wasm bench lists", exit 0, 151
+  binaries ok, 0 FAILED, 123 commits signed (/home/user/logs/gate-bench-26ff.log). `COST_BASE=80ca119 sh
+  scripts/check.sh cost` alone started 10:21; the fuzz four ways after it.
+- Tenx 10:00 (a33191ac): the zpages count held (`land_bounds_left == 1`, one landing); the whole cost count
+  red on ONE row, `SegmentWriter::create` +535 against its bound of 530 in seal: the mapping gate's two
+  flags joined in the writer; taken back with no bound moved (89697335: +527), `cost.sh 80ca119 seal land
+  commit_durable` green; `cross-arm` here 712 passed. The base merged at a33191ac, three conflicts
+  (`refuse_for_maint` the base's, the room's question where a commit asks it; `maybe_compact_at` under the
+  base's one name; cost-hot.txt both sides), read by mechanism. Its final round's whole gate running.
