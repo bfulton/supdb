@@ -918,6 +918,11 @@ ten and a hundred percent of the store. What FASTER keeps is the update
 beside a get of the same keys -- F and the scrambled D and F -- and the
 bursts, which update the whole store at the rate its log appends.
 
+With no frames a commit is in no log. Once a failure is kept (a merge's
+failed manifest slot as much as a seal's step), every flush and sync
+answers it, and the commits after the last flush that answered `Ok` are
+lost when the store is dropped.
+
 #### A record asked for at its slot
 
 The segment read is three loads, each waiting on the one before: the hash
