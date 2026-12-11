@@ -527,10 +527,10 @@ impl Composer {
         let (n, pfx, len0) = (self.n, self.pfx, self.len0);
         let mut uniform = self.uniform;
         let heads = &mut self.out[HEADER..HEADER + n * HEAD];
-        for (i, head) in heads.chunks_exact_mut(HEAD).enumerate() {
+        for (i, head) in heads.as_chunks_mut::<HEAD>().0.iter_mut().enumerate() {
             let key = key_at(i);
             uniform &= key.len() == len0;
-            head.copy_from_slice(&head_of(key, pfx).to_be_bytes());
+            *head = head_of(key, pfx).to_be_bytes();
         }
         self.uniform = uniform;
         self.pushed = n;
