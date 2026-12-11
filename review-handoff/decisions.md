@@ -3410,3 +3410,21 @@ Cipher memory file left after Db::crash: if the published state holds it, retire
   back to the flush ahead where it did not. The stores are brought back to
   one model after the check; two mutants (always keep, always take back)
   each red; cost alone says the store in the clear pays nothing.
+
+### 9:32 AM ET, Dec 11: #89 merged
+
+- Hosted run 48768649630 on 54013813: every job passed. `quick`: "all
+  checks passed: quick"; 1924 engine cells, 0 worse, 1233 within a tenth,
+  682 unresolved, 9 loads withheld by rule (i). No ordered `recover` cell
+  worse (lowest 0.88-0.93, unresolved). Cell 5 (`supdb-ingest scan-lag
+  updates_per_s_lag1pct 100000`) 0.950x [0.899, 1.003] unresolved; cell 6
+  within. bench's predictions held. All 126 commits 7e84bb15..54013813
+  verified signed on GitHub.
+- Merged by fast-forward: 7e84bb15..54013813 onto
+  claude/happy-meitner-3vvc5d; `gh api pulls/89` merged=true at
+  2026-12-11T14:31:38Z; the branch gone. My checks of the merged tree:
+  whole gate, cost and fuzz four ways at 26ffb003; `lint bench lists` at
+  fde44453 and at 54013813 (the difference touches bench/ and docs only).
+- Carried to the final timing against 80ca119: cell 5; the recover
+  reading's mechanism (not shown on our device); `recover first_read_us`.
+- Next to land: tenx (its tree holds 54013813), then threads, kept slot.
