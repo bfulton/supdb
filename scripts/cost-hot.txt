@@ -602,7 +602,7 @@ scan_at_probe::scans
 # append that opens the run does not carry its frame (209 over the commit
 # probes' run, one table).
 ~land: supdb::db::MemTable::charge_of 0.0021
-~land: supdb::db::MemTable::new_with 0.0032
+~land: supdb::db::MemTable::new_with 0.0036
 ~land: supdb::db::Options::table_of 0.0029
 ~land: supdb::db::Db::fresh_table 0.001
 ~commit_durable,commit_buffered: supdb::db::MemTable::new_ordered 0.0021
@@ -654,6 +654,20 @@ scan_at_probe::scans
 ~merge: supdb::db::blocks::BlockPool::give 0.02
 ~seal: core::ptr::drop_glue 0.002
 ~land: supdb::db::blocks::free 0.002
+# The same choice and the same drop where a run of ordered ingest opens
+# its file, in the commit probes: a run's, once a file, and none a
+# commit's. Counted at d2ee7cf9 against 80ca119 over the run's 100,000
+# commits: `drop_glue` over the engine +176 (147,929 -> 148,105),
+# `Db::segment_opts` +66 and `PieceWriter::create` 71 where the base
+# reads none; `Db::commit` within its own line and the probe's total
+# 47,297,923 -> 45,742,551.
+~commit_durable,commit_buffered: core::ptr::drop_glue 0.002
+~commit_durable,commit_buffered: supdb::db::Db::segment_opts 0.001
+~commit_durable,commit_buffered: supdb::db::PieceWriter::create 0.001
+# `MemTable::new_with` above, 0.0032 before: two halves in one constructor,
+# 352 over land's run at d2ee7cf9. The room's charge handed to each of a
+# table's sources, the 320 the line held; and the table's head, its seed
+# and index together at its start (`TableHead`), built there, 32.
 # The index's probe loop is instruction for instruction 80ca119's. What
 # moves it against 80ca119 is the base's: a table's seed, which 80ca119
 # has none of, so the same inserts take 21,066 steps where 80ca119's take
