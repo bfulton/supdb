@@ -684,6 +684,11 @@ impl BlockPool {
         }
     }
 
+    /// The most bytes the pool keeps.
+    pub(crate) fn cap(&self) -> usize {
+        self.cap
+    }
+
     /// Whether the pool keeps blocks now.
     pub(crate) fn is_on(&self) -> bool {
         self.on.load(Ordering::Relaxed)

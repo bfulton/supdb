@@ -4903,17 +4903,14 @@ impl Options {
 
 impl Options {
     /// The store's kept mappings for its pieces' own buffers, where it
-    /// keeps a room (`Shared::job_buffers`): the tables' pool's cap
+    /// keeps a room (`Shared::job_buffers`): at the tables' pool's cap
     /// (`Options::block_pool`), a sixty-fourth of the limit the store
-    /// opens under and `BLOCK_POOL_BYTES` at most, and on from the start,
-    /// a store being out of reach of its room until a reading says so.
-    fn piece_pool(
-        &self,
-        room: &Option<std::sync::Arc<Room>>,
-    ) -> Option<std::sync::Arc<blocks::BlockPool>> {
-        room.as_ref()?;
-        let limit = zfile::read_budget().map_or(u64::MAX, |b| b.limit);
-        let cap = (BLOCK_POOL_BYTES as u64).min(limit / 64) as usize;
+    /// opens under and `BLOCK_POOL_BYTES` at most, which the tables' pool
+    /// has read; and on from the start, a store being out of reach of its
+    /// room until a reading says so.
+    fn piece_pool(&self, tables: &TablePool) -> Option<std::sync::Arc<blocks::BlockPool>> {
+        tables.2.as_ref()?;
+        let cap = tables.0.as_ref()?.cap();
         Some(blocks::BlockPool::joined(cap, true))
     }
 }
@@ -48476,7 +48473,7 @@ impl Db {
                 z_redrop_owe: std::sync::atomic::AtomicBool::new(false),
                 zgate: ZGate::new(opts.zpages),
                 block_pool: block_pool.0.clone(),
-                piece_pool: opts.piece_pool(&block_pool.2),
+                piece_pool: opts.piece_pool(&block_pool),
                 table_pool: block_pool.clone(),
                 asks: AskCounts::default(),
                 run_remaps: AtomicU64::new(0),
@@ -50307,7 +50304,7 @@ impl Db {
             z_redrop_owe: std::sync::atomic::AtomicBool::new(false),
             zgate: ZGate::new(opts.zpages),
             block_pool: block_pool.0.clone(),
-            piece_pool: opts.piece_pool(&block_pool.2),
+            piece_pool: opts.piece_pool(&block_pool),
             table_pool: block_pool.clone(),
             asks: AskCounts::default(),
             run_remaps: AtomicU64::new(0),
