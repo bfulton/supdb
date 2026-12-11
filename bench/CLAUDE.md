@@ -1250,6 +1250,23 @@ enter; and the process's count is still printed beside the device's
 (`SUPDB_LOAD_PHASES`), since where they part says which pages were
 written twice.
 
+**A comparator the change redefined is no control, and the arm after it
+pays.** This request's own quick gate went red on one engine cell,
+`supdb-settle`'s ordered load at three hundred thousand keys at 0.62x over
+forty rounds, with the arm and its clock unchanged and the four other
+arms on the same load path in the slice at 0.98-1.00x. The request had
+redefined RocksDB's arm, so its cells differed between the builds, 232 of
+them worse and each printed as a control; and a round is one rep, whose
+order is the plan's, so in every round of both builds that load ran
+straight after `rocksdb-tuned`'s pass, the old arm's in one build and the
+new one's in the other. Alone the cell read 1.02x. The read now says a
+moved comparator is no control and withholds the ordered load of the arm
+after it (`DESIGN.md`, the pairing gate); the order by round is open
+(`ROADMAP.md`). The rules: a control is one code in both arms or it is a
+second thing under test, and a table that prints it as a control has to
+have checked; and "a predecessor every rep" holds of a pairing's rounds as
+of a row's reps.
+
 ## One repository
 
 The suite was a separate repository carrying the engine as a submodule for

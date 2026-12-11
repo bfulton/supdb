@@ -2062,6 +2062,32 @@ and a base built under the head's `bench/` would carry the head's flags. An arm 
 the base names is removed: each is printed and judged by nothing, having
 no build to be paired with.
 
+The comparators are the pairing's control while they are one code in
+both builds, and a change that redefines a comparator's arm ends that.
+With one rep a round every arm's ordered load, its first timed phase, runs
+straight after one other arm's whole pass in every round of both builds
+(`run::rep_order` at rep one is the plan's order, as the warmup's is, and
+the first arm follows the last's warmup), so the two builds hand the arm
+after a redefined comparator a different machine. Where a comparator has a
+cell worse at a rung, the read says in words that the comparators are no
+control of this pairing, and the ordered load's cells of the engine arm
+that follows that comparator in the order the sitting recorded are
+withheld at that rung: printed with their intervals, named with the
+comparator, counted apart on the count line, and judged neither way. The
+exit is the judged cells'. Nothing else is withheld: the same cell with no
+comparator moved, a later phase, an arm further down the order and a
+comparator moved at another rung are judged as ever, and a sitting that
+recorded no order withholds nothing and says so. A cell withheld is
+covered by the arm paired alone, where it has no predecessor. The rule's
+case: with RocksDB's arm redefined, `supdb-settle`'s ordered load at three
+hundred thousand keys read 0.62x in the slice that runs it after
+`rocksdb-tuned`, forty rounds, where the four other arms on the same load
+path in that slice read 0.98-1.00x (the `quick` job of `ci` run
+48640187922, at `8684b536`), and alone it read 1.02x with 0.62 far outside
+its interval (`alternate.py run BASE HEAD OUT --first base|head --rounds 20
+-- run --scale quick --reps 1 --top 300000 --bottom 300000 --arms
+supdb-settle`, both orders, at `6f5c131b` against `283d193e`).
+
 A cell's half-width says what judges it. A loss wider than the half-width
 reads worse here. What is narrower than it is held by the cost gate's
 count of what a store in the clear pays an operation, by function

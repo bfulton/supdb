@@ -59,6 +59,22 @@ gives the median and the widest half-width of the unresolved ones; the
 line after it is the verdict's. A pass (0) claims that the rounds saw no
 loss, and a tenth only of the cells the count line holds.
 
+The comparators are the pairing's control only while they are one code in
+both builds. A change that redefines a comparator's arm moves its cells
+between the builds, and with one rep a round every arm's first timed
+phase, its ordered load, runs straight after one other arm's whole pass
+in every round of both builds (`run::rep_order`; the first arm's after
+the last arm's warmup). So where a comparator has a cell at a rung that
+reads worse, the read says that the comparators are no control of this
+pairing, and an engine cell of the ordered load of the arm that follows
+that comparator in the order the sitting recorded (`order`: the plan
+file's lines, or a `run`'s --arms) is withheld at that rung: printed with
+its interval, named with the comparator, counted apart, and judged
+neither way, since the two builds handed it a different machine. It is
+the one cell withheld: the same cell with no comparator moved, or a
+later phase, or an arm further down the order, is judged as any other.
+A sitting that recorded no order withholds nothing, and says so.
+
 Every cell is printed, worst median first. A cell only the head's rows
 hold is printed as new and judged by nothing; one the base's rows hold
 and the head's hold in no round is a check that did not run, unless
@@ -108,6 +124,9 @@ EXIT_WORSE, EXIT_ERROR = 1, 2
 # The workload of the cold point reads, whose cell a row may refuse in a
 # round and say so (`run::COLD_WORKLOAD`).
 COLD_WORKLOAD = "read-cold"
+# The first timed phase of an arm's pass, the one that runs straight
+# after the pass of the arm before it (`run::pass_w`).
+FIRST_PHASE = "load"
 ALPHA = 0.05
 
 
@@ -362,12 +381,20 @@ def recorded(out):
     plan = None
     if "plan" in lines:
         plan = {(a, int(z)) for a, z in (p.split(":") for p in lines["plan"].split())}
+    # The order the arms ran in, where the sitting says: the line it
+    # recorded, or the --arms of a `run` that was given no plan.
+    order = None
+    if lines.get("order"):
+        order = lines["order"].split(",")
+    elif words[:1] == ["run"] and "--arms" in words[:-1]:
+        order = words[words.index("--arms") + 1].split(",")
     return {
         "first": lines.get("first", ""),
         "kind": words[0] if words else "",
         "args": words[1:],
         "rounds": rounds,
         "plan": plan,
+        "order": order,
         "digests": (lines.get("base_sha256"), lines.get("head_sha256")),
         "key": (lines.get("base_sha256"), lines.get("head_sha256"), lines.get("set"), lines.get("process"), lines.get("plan")),
     }
@@ -383,6 +410,7 @@ class Sitting:
         # The two binaries' contents as the sitting recorded them, none
         # where it recorded none.
         self.digests = rec["digests"]
+        self.order = rec["order"]
         size = ab_size(rec["args"]) if rec["kind"] == "ab" else None
         nums = sorted({int(f.split("-")[0]) for f in os.listdir(out) if re.match(r"^\d+-(base|head)\.(out|ok)$", f)})
         self.ratios = {}
@@ -475,7 +503,7 @@ def sitting(out):
     return st.ratios, st.first
 
 
-def run(base, head, out, first, rounds, sets, process, plan=None):
+def run(base, head, out, first, rounds, sets, process, plan=None, arms=None):
     os.makedirs(out, exist_ok=True)
     env = {k: v for k, v in os.environ.items() if not k.startswith("SUPDB_") and k not in ("GLIBC_TUNABLES", "MALLOC_ARENA_MAX")}
     for s in sets:
@@ -501,6 +529,10 @@ def run(base, head, out, first, rounds, sets, process, plan=None):
     }
     if plan is not None:
         record["plan"] = " ".join(f"{a}:{z}" for a, z in sorted(plan))
+    if arms:
+        # The order the plan gives its arms, which a run takes them in:
+        # what `read` needs to say which arm's pass a phase came after.
+        record["order"] = ",".join(arms)
     # A round is kept only where the sitting before was of the same two
     # binaries, the same variables, the same process and the same plan:
     # anything else under OUT is another pairing's, and goes.
@@ -660,6 +692,7 @@ def held_cells(dirs, removed=None, itself=None):
     for k, e in excused.items():
         e["of"] = sum(s.whole for s in sittings)
     notes = {
+        "orders": [s.order for s in sittings],
         "new": sorted(head - base),
         "removed": sorted(k for k in base - head),
         "excused": excused,
@@ -691,6 +724,26 @@ def read(dirs, removed_path=None, itself=False):
         if not engine(k[0]):
             verd = "control " + verd
         rows_out.append((median([x for r in rs for x in r]), k, verd, iv, sum(len(r) for r in rs)))
+    # A comparator with a cell worse at a rung is not one code in both
+    # builds there, and the ordered load of the engine arm that follows it
+    # in a sitting's order ran after a different pass in each build:
+    # withheld, and named with the comparator.
+    moved = {(k[0], k[2]) for _, k, verd, _, _ in rows_out if verd == "control worse" and k[2]}
+    after = {}
+    for order in notes["orders"]:
+        if not order or len(order) < 2:
+            continue
+        for i, arm in enumerate(order):
+            if engine(arm):
+                after.setdefault(arm, set()).add(order[i - 1])
+    withheld = {}
+    for i, (med, k, verd, iv, n) in enumerate(rows_out):
+        if not engine(k[0]) or k[1].split(" ", 1)[0] != FIRST_PHASE:
+            continue
+        by = sorted(c for c in after.get(k[0], ()) if (c, k[2]) in moved)
+        if by:
+            withheld[k] = by
+            rows_out[i] = (med, k, "withheld", iv, n)
     rows_out.sort(key=lambda r: (r[0], r[1]))
     print(f"{len(family)} engine cells, each interval at {conf:.7f} (family-wise {ALPHA}, {estimator}); "
           f"{len(held) - len(family)} control cells beside them at the same level")
@@ -706,6 +759,8 @@ def read(dirs, removed_path=None, itself=False):
         ivs = f"[{iv[0]:.3f}, {iv[1]:.3f}]" if iv else "[none]"
         hw = f"{100 * half_width(iv):6.1f}%" if iv else "   none"
         mark = {"worse": "  WORSE", "better": "  BETTER BY A TENTH"}.get(verd, "")
+        if verd == "withheld":
+            mark = f", its load after {', '.join(withheld[k])}'s pass"
         print(f"{k[0]:<22} {k[1]:<40} {k[2]:>8} {med:7.3f}x {ivs:>17} {hw:>7} {n:>4}  {verd}{mark}")
     for word, ks in (("new, with no base to pair it with", notes["new"]), ("removed, declared", notes["removed"])):
         if ks:
@@ -717,6 +772,17 @@ def read(dirs, removed_path=None, itself=False):
               f"the rounds each build's row refused them in:")
         for k, e in sorted(notes["excused"].items()):
             print(f"  {k[0]:<22} {k[1]:<40} {k[2]:>8}  base {e['base']}, head {e['head']} of {e['of']}")
+    if moved:
+        arms = sorted({a for a, _ in moved})
+        print(f"\n{tally.get('control worse', 0)} control cells read worse, of {', '.join(arms)}: a comparator that "
+              f"moved between the builds is no control of this pairing")
+        if withheld:
+            print(f"{len(withheld)} engine cells withheld, judged neither way: the ordered load timed straight after "
+                  f"such a comparator's pass, which the two builds ran after different passes")
+            for k in sorted(withheld):
+                print(f"  {k[0]:<22} {k[1]:<40} {k[2]:>8}  after {', '.join(withheld[k])}")
+        if not all(notes["orders"]):
+            print("a sitting recorded no order of its arms: nothing of it is withheld")
     print()
     pct = lambda h: "no interval" if h == math.inf else f"{100 * h:.1f}%"
     widths_said = ""
@@ -725,7 +791,8 @@ def read(dirs, removed_path=None, itself=False):
         widths_said = (f", a loss under their half-widths not seen: median {pct(loose[(len(loose) - 1) // 2])}, "
                        f"widest {pct(loose[-1])}")
     print(f"{len(family)} engine cells: {tally.get('worse', 0)} worse; {tally.get('within', 0)} held within a tenth, "
-          f"{tally.get('better', 0)} better by more than a tenth; {tally.get('unresolved', 0)} unresolved{widths_said}")
+          f"{tally.get('better', 0)} better by more than a tenth; {tally.get('unresolved', 0)} unresolved{widths_said}"
+          + (f"; {len(withheld)} withheld" if withheld else ""))
     if tally.get("worse"):
         return EXIT_WORSE
     # One build against itself is a control: its pass claims that no cell
@@ -1028,7 +1095,7 @@ def self_test():
 
     # Sittings of rows, written here as a `run` would leave them: a cell's
     # head and base values a round each, a plan, and a row's other fields.
-    def row_sittings(base, head, rounds=10, plan=True, extra=None, text=None):
+    def row_sittings(base, head, rounds=10, plan=True, extra=None, text=None, order=None):
         """BASE and HEAD: {(workload, arm, size, quantity): value} or a
         function of the round to it; EXTRA: fields of the head's row;
         TEXT: a function (name, round) -> raw text in place of a row."""
@@ -1040,6 +1107,8 @@ def self_test():
             rec = f"first {first}\nrounds {rounds}\nprocess run --scale quick\n"
             if plan:
                 rec += "plan " + " ".join(f"{a}:{z}" for a, z in pl) + "\n"
+            if order:
+                rec += "order " + ",".join(order) + "\n"
             open(os.path.join(d, "sitting.txt"), "w").write(rec)
             for r in range(1, rounds + 1):
                 for name, src in (("base", base), ("head", head)):
@@ -1084,6 +1153,54 @@ def self_test():
     for h in ({cell: 1000.0, ctl: 500.0}, {cell: 1000.0, ctl: 500.0, count: [None]}, {cell: 1000.0, ctl: 500.0, count: float("nan")}):
         said = said_by(read, row_sittings({**both, count: 1.0}, h, plan=False))
         assert "the head never did" in said and "read_seal_in_flight" in said, (h, said)
+    # A comparator that moved between the builds, and the ordered load of
+    # the arm after it: withheld, named, counted apart, and the exit the
+    # other cells'. The same cell red is the engine's, exit 1, where no
+    # comparator moved, where the arm is not the one after it, where the
+    # comparator moved at another rung, and where the sitting recorded no
+    # order; a later phase of the same arm is never withheld; and a
+    # pairing with nothing left judged is no verdict.
+    ld = ("load", "supdb", 10000, "ops_per_s")
+    ld2 = ("load", "supdb-b", 10000, "ops_per_s")
+    rd2 = ("read", "supdb-b", 10000, "reads_per_s")
+    ctl_far = ("read", "lmdb", 30000, "reads_per_s")
+    wb = {cell: 1000.0, ctl: 500.0, ld: 1000.0, ld2: 1000.0, rd2: 1000.0}
+    def wh(ctl_x=1.0, ld_x=1.0, cell_x=1.0, ld2_x=1.0):
+        return lambda r: {cell: 1000.0 * cell_x * jit(r), ctl: 500.0 * ctl_x * jit(r), ld: 1000.0 * ld_x * jit(r),
+                          ld2: 1000.0 * ld2_x * jit(r), rd2: 1000.0 * jit(r)}
+    o = ["lmdb", "supdb", "supdb-b"]
+    said = said_by(read, row_sittings(wb, wh(ctl_x=0.5, ld_x=0.6), order=o))
+    assert "withheld, its load after lmdb's pass" in said and "1 engine cells withheld" in said, said
+    assert "0 worse" in said and "; 1 withheld" in said and "no control of this pairing" in said, said
+    assert quiet(read, row_sittings(wb, wh(ctl_x=0.5, ld_x=0.6), order=o)) == 0
+    # ... and round the order's end: the first arm follows the last.
+    assert quiet(read, row_sittings(wb, wh(ctl_x=0.5, ld_x=0.6), order=["supdb", "supdb-b", "lmdb"])) == 0
+    for h, kw in (
+        (wh(ld_x=0.6), {"order": o}),
+        (wh(ctl_x=0.5, ld2_x=0.6), {"order": o}),
+        (wh(ctl_x=0.5, cell_x=0.6), {"order": o}),
+        (wh(ctl_x=0.5, ld_x=0.6), {}),
+        (wh(ctl_x=0.5, ld_x=0.6), {"order": ["lmdb", "supdb-b", "supdb"]}),
+    ):
+        said = said_by(read, row_sittings(wb, h, **kw))
+        assert "WORSE" in said and "1 worse" in said, said
+        assert quiet(read, row_sittings(wb, h, **kw)) == EXIT_WORSE, kw
+    assert "recorded no order" in said_by(read, row_sittings(wb, wh(ctl_x=0.5, ld_x=0.6)))
+    far_b = {**wb, ctl_far: 500.0}
+    far_h = lambda r: {**wh(ld_x=0.6)(r), ctl_far: 250.0 * jit(r)}
+    assert quiet(read, row_sittings(far_b, far_h, order=o)) == EXIT_WORSE
+    only = {ctl: 500.0, ld: 1000.0}
+    only_h = lambda r: {ctl: 250.0 * jit(r), ld: 600.0 * jit(r)}
+    said = said_by(read, row_sittings(only, only_h, order=["lmdb", "supdb"]))
+    assert "not judged to a tenth" in said and "1 withheld" in said, said
+    assert quiet(read, row_sittings(only, only_h, order=["lmdb", "supdb"])) == EXIT_ERROR
+    # The order a `run` was given with no plan is its --arms.
+    d = row_sittings(wb, wh(ctl_x=0.5, ld_x=0.6), plan=False)
+    for x in d:
+        t = open(os.path.join(x, "sitting.txt")).read().replace("run --scale quick", "run --scale quick --arms lmdb,supdb,supdb-b")
+        open(os.path.join(x, "sitting.txt"), "w").write(t)
+    assert quiet(read, d) == 0
+
     # Against the plan the sitting recorded, a row without the arm is not
     # the plan, in either build.
     said = said_by(read, row_sittings(both, {ctl: 500.0}))
@@ -1202,6 +1319,12 @@ def self_test():
     out = tempfile.mkdtemp()
     assert quiet(run, stub, stub, out, "base", 1, [], ["ab"]) == 0
     assert f"head_sha256 {digest(stub)}" in open(os.path.join(out, "sitting.txt")).read()
+    # ... and the order its plan gives the arms, as the file has them.
+    pf = os.path.join(work, "plan.txt")
+    open(pf, "w").write("supdb-z 10\nlmdb 10\nsupdb-z 30\nsupdb-a 10\n")
+    planned = tempfile.mkdtemp()
+    assert quiet(entry, ["alternate.py", "run", stub, twin, planned, "--plan", pf, "--rounds", "1", "--", "ab"]) == 0
+    assert "\norder supdb-z,lmdb,supdb-a\n" in open(os.path.join(planned, "sitting.txt")).read()
     assert quiet(run, stub, stub, out, "base", 9, [], ["ab"]) == 0
     assert len([f for f in os.listdir(out) if f.endswith("-head.out")]) == 9
     # A round already whole is kept: a sitting taken up again runs only
@@ -1390,11 +1513,13 @@ def main(argv):
             print("--first takes base or head", file=sys.stderr)
             return EXIT_ERROR
         sets = [rest[i + 1] for i, a in enumerate(rest) if a == "--set"]
-        plan = None
+        plan = order = None
         if "--plan" in rest:
             with open(opt("--plan", "")) as f:
-                plan = {(a, int(z)) for a, z in (l.split() for l in f if l.strip())}
-        return run(base, headbin, out, first, int(opt("--rounds", "12")), sets, process, plan)
+                pairs = [(a, int(z)) for a, z in (l.split() for l in f if l.strip())]
+            plan = set(pairs)
+            order = list(dict.fromkeys(a for a, _ in pairs))
+        return run(base, headbin, out, first, int(opt("--rounds", "12")), sets, process, plan, order)
     print(__doc__, file=sys.stderr)
     return EXIT_ERROR
 

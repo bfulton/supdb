@@ -533,6 +533,18 @@ a tenth behind its comparator or behind a shape the engine already reaches.
   the class does not order them. Done when every slice's limit is drawn
   from its slowest round on the hosts the label has served, with a
   fifth to spare, or the slices are cut so that the slowest fits.
+- [ ] **A pairing's arms have one predecessor each.** A round of the quick
+  gate is `bench run --reps 1`, and `run::rep_order` at rep one is the
+  plan's order, so across every round of both builds an arm's ordered load
+  follows the same arm's pass, and a change to what that arm leaves behind
+  reads as the next arm's loss: `supdb-settle`'s load at three hundred
+  thousand keys read 0.62x after a redefined `rocksdb-tuned` and 1.02x
+  alone (`bench/DESIGN.md`, the pairing gate). The read withholds that one
+  cell where a comparator moved; an engine arm that changes what it leaves
+  the next one is not seen at all. Done when a sitting's rounds take the
+  arms in orders that give each arm every predecessor (a rep offset a
+  round handed to `rep_order`), priced as a definition step for every
+  pairing after it.
 - [ ] **Four places the pairing's checks stop short.** An `ab` table's
   column is a median over its reps, so above `--reps 1` a phase that did
   no operation in a minority of reps is not seen by the pairing's refusal
