@@ -3606,3 +3606,15 @@ Cipher memory file left after Db::crash: if the published state holds it, retire
 - #96 hosted on 8ed9de9d (run 48835100437): every test job, cross-arm,
   tsan, enc, fscrypt, wasm and lists green; the quick slices running.
 - kept slot on c5faa256: build, test and stride green; onefile running.
+
+### 3:27 PM ET, Dec 11: threads clear of a fuzz model; lost messages
+
+- threads, kept slot's four commits picked in (unpushed): both varied
+  ranges whole green (one-file 5/5, cipher 5/5); kept slot's count
+  [25, 1, 0] and [26, 0, 0]. It carries nothing of its own in fuzz.rs.
+- My messages to threads sent with priority "next" (12:30, 1:14, 1:50,
+  2:52) said delivered and never reached it; "now" did. Its rulings went
+  again in one message at "now". To threads, "now" from here on.
+- kept slot: whole gate and cost green on c5faa256; fuzz running; its
+  request opens when the four ways are green.
+- #96: three quick slices still running (started 12:42 PM ET).
