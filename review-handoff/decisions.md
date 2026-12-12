@@ -3876,3 +3876,25 @@ Cipher memory file left after Db::crash: if the published state holds it, retire
   worse only against 80ca119, lie on the base branch's line: they go to
   the final step's timing against 80ca119, not to #96. tenx slices
   counts the open in both binaries before any change.
+
+### 2:05 AM ET, Dec 12: the recover open named; a hang in #96's test
+
+- tenx slices, by callgrind on the heldnoframes shuffled reopen (54013813
+  against 01d893a0, 10k and 100k): the reopened store is about 12 KB, so
+  the open is fixed cost; the head runs +11.1% and +10.4% instructions per
+  open, against the hosted 12%. The difference is one more read of the
+  platform's budget through `table_of` -> `room_for` -> `room_top` ->
+  `Room::ordered` (cdd4fd81, a3b07eae), and the cgroup's usage file read
+  at each: five reads where the base had four, 69 more syscalls an open.
+- Ruled: the open reads the budget once and hands that reading to its
+  callers as a value, with no memo that outlives the open; the usage file
+  is read only where the room is asked; reads outside the open stay fresh.
+  Priced by callgrind and syscalls per open, then a pairing.
+- The dispatch's `test (ubuntu-24.04)` was cancelled at its limit: in
+  `stride`, `due_ranges_are_each_merged_once_before_any_is_merged_twice`
+  (new in #96, d821d3a8) printed its 60-second line and nothing for 77
+  minutes, no watchdog line. It blocks #96: tenx slices root-causes it
+  (phase chosen under stride beside load, stallwatch at the hang) and
+  reports the cause before a fix, and gives the test an end.
+- Meanwhile here, the final step's read-cold and ycsbs-D question: a
+  local pairing of 80ca119 against 54013813, two sittings.
