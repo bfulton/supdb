@@ -3781,3 +3781,18 @@ Cipher memory file left after Db::crash: if the published state holds it, retire
   `build test lint bench lists` green; hosted run on it in flight.
 - threads 2 pushed 650b854a: the ROADMAP entry as ruled, idle_now's doc
   narrowed to what its test holds.
+
+### 8:44 PM ET, Dec 11: #97's cells read here: no loss
+
+- Two sittings, base 54013813 against head c5faa256, 12 rounds each,
+  order flipped (the command in the entry above, read by
+  `alternate.py read`): "472 engine cells: 0 worse; 145 held within a
+  tenth, 0 better by more than a tenth; 327 unresolved ... no loss the
+  rounds can see". The hosted run's four: scan entries_per_s_3t 10000
+  supdb 1.003x [0.865, 1.087], supdb-forms 0.990x [0.852, 1.062],
+  supdb-nozpages 1.022x [0.907, 1.190] within; ycsbs-E 30000
+  supdb-nocache 1.019x [0.962, 1.167] within.
+- Ruled: #97's hosted quick read as the sitting's lean, not the change's
+  (its controls leaned further there, it is not reproduced in two
+  sittings here, and the change moves no function's count). #97 merges
+  over #96 once #96 lands.
