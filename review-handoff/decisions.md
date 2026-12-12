@@ -3814,3 +3814,19 @@ Cipher memory file left after Db::crash: if the published state holds it, retire
 - This blocks #96's merge. tenx slices is to reproduce it here and name it
   by a count (Dirty and Writeback, the device's stat, strace of the open,
   mapped and anon bytes) before any change.
+
+### 11:52 PM ET, Dec 11: the recover red does not reproduce here
+
+- tenx slices, both binaries in the suite's shape (two sittings, six
+  rounds): lmdb recover open_ms 0.82-1.08 by sitting, heldnoframes'
+  recover-shuffled open_ms signs flip between sittings. Counts beside
+  each open: Dirty, Writeback, device bytes, RssAnon and RssFile alike in
+  both builds; strace shows LMDB's recovery open makes no sync, with the
+  same syscalls in both.
+- Ruled: (c) a second hosted sitting, a workflow_dispatch of ci on #96's
+  branch with `arms` limited to the recover arms and their controls; no
+  workflow change; the artifact host not asked for. Here, the hypothesis
+  of the mmap lock: anything of the head's supdb outliving its store (a
+  thread, a pool's trim, madvise or munmap) while LMDB maps 8 GiB, counted
+  as threads, VmSize and mappings at each open in both binaries, and the
+  runner's kernel beside this one's.
