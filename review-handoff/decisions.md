@@ -3969,3 +3969,22 @@ Cipher memory file left after Db::crash: if the published state holds it, retire
 - Sent to tenx slices: the hot list names what does the work now, the
   bounds moved by the count or the cost taken back, each raise declared;
   cost run alone on its head and kept in its own gate. #96 waits for it.
+
+### 8:00 AM ET, Dec 12: two cipher crash-state seeds, older than #96
+
+- tenx slices' fuzz past the ranges on 3ae67049 (`FUZZ_FROM=1000
+  FUZZ_MINUTES=10 sh scripts/check.sh fuzz`): cipher seed 1236 ("z after
+  a power cut, Tear before step 138 ... holds none of the 39 states from
+  the one promised on") and cipher-rollback seed 1475 ("open r after a
+  power cut, Drop before step 109 (write ...oidx.tmp): a run of ordered
+  ingest starts inside the sequence the log's frames hold"); both also at
+  01d893a0, before its engine commits.
+- Here, one seed a run, six runs: on e66c9919 (#96 + #97) 1475 with the
+  vary flags failed 6 of 6 and 1236 2 of 6; on a checked build from a
+  tree with none of #96's commits (wt-kept, 2026-12-11 13:48 UTC) 1475
+  failed 6 of 6 and 1236 1 of 6. They predate #96 and #97 does not cure
+  them. tenx slices confirms at 54013813.
+- Ruled: they do not block #96 or #97. A crash state that loses a
+  promised write is at the finish line: ROADMAP now, root-caused as a
+  piece of the final step once the three pieces have merged.
+- The fuzz four ways on e66c9919: cipher 5 passed (24..224).
