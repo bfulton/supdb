@@ -10863,7 +10863,10 @@ pub fn read_room_budget() -> Option<Budget> {
 
 /// `read_budget` over the files `read` gives, so a test can hand it a
 /// machine this host is not; the group's usage read where `usage` is.
+/// Inlined into each reading, as with one caller it was: the cost gate
+/// holds the reading's work under `read_budget` (scripts/cost-hot.txt).
 #[cfg(target_os = "linux")]
+#[inline(always)]
 fn budget_from(read: &dyn Fn(&Path) -> Option<String>, usage: bool) -> Option<Budget> {
     #[cfg(test)]
     BUDGET_READS.with(|n| n.set(n.get() + 1));
