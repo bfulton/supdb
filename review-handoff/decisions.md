@@ -4035,3 +4035,13 @@ Cipher memory file left after Db::crash: if the published state holds it, retire
 - Accepted: the three bounds in scripts/cost-hot.txt with their counts
   beside them (ratchet.py's registry does not hold cost-hot.txt). The
   official cost, the whole gate and the hosted run follow on 7e233541.
+
+### 11:43 AM ET, Dec 12: cda93e61 gated; #96's cost green
+
+- tenx slices: `COST_BASE=80ca119 sh scripts/check.sh cost` on 7e233541,
+  alone: "all checks passed: cost". The whole gate running there; the
+  hosted run 48991082521 (pull_request) started 10:23 AM ET.
+- Here: cda93e61 (#97 over 102d8ce6) `SUPDB_PR_BASE=102d8ce6 sh
+  scripts/check.sh`: "all checks passed: build test stride onefile lint
+  wasm bench lists". The fuzz four ways on it next; 7e233541 moves only
+  scripts/cost-hot.txt, so the final merge takes cost and lists again.
