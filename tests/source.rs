@@ -4883,7 +4883,7 @@ const CI_ENV: &[(&str, &str, &str)] = &[
     (
         "QUICK_PHASE",
         "slice",
-        "the quick group's phase this job runs, its share of the one group: one slice's sittings",
+        "the quick group's phase this job runs, its share of the one group: one sitting of a slice",
     ),
     (
         "QUICK_PHASE",
@@ -4894,6 +4894,11 @@ const CI_ENV: &[(&str, &str, &str)] = &[
         "QUICK_SLICE",
         "${{ matrix.slice }}",
         "the slice of bench/scripts/quick-slices.txt this job of the matrix runs",
+    ),
+    (
+        "QUICK_SITTING",
+        "${{ matrix.sitting }}",
+        "the sitting of the slice this job of the matrix runs, base or head first",
     ),
     (
         "SUPDB_PR_BASE",
@@ -5088,7 +5093,7 @@ fn ci_steps(yaml: &str, on: &[(&str, &str, &str)]) -> CiRead {
         "needs",
     ];
     const STEP: &[&str] = &["name", "uses", "run", "with", "env"];
-    const FLOW: &[&str] = &["branches", "tags", "runner", "slice", "needs"];
+    const FLOW: &[&str] = &["branches", "tags", "runner", "slice", "sitting", "needs"];
     let lines: Vec<&str> = yaml.lines().collect();
     let (mut steps, mut cond_jobs, mut errs) = (Vec::<CiStep>::new(), BTreeSet::new(), Vec::new());
     let mut stack: Vec<(usize, String)> = Vec::new();
@@ -5213,7 +5218,9 @@ fn ci_steps(yaml: &str, on: &[(&str, &str, &str)]) -> CiRead {
                 }
             }
             ["jobs", _, "strategy"] => ["fail-fast", "matrix"].contains(&key),
-            ["jobs", _, "strategy", "matrix"] => key == "runner" || key == "slice",
+            ["jobs", _, "strategy", "matrix"] => {
+                key == "runner" || key == "slice" || key == "sitting"
+            }
             // A pull request's run superseded by its next push is cancelled
             // whole, and every other run is a group of its own by its id: the
             // group and the cancel are held to these, which decide no check.
@@ -5776,7 +5783,7 @@ const CI_NEEDS: &[(&str, &str, &[&str], &str)] = &[
 ];
 
 /// A workflow's jobs as the test reads them: by name, whether each has a
-/// `timeout-minutes`, its `needs`, its matrix's slices, and the values of
+/// `timeout-minutes`, its `needs`, its matrix's slices and sittings, and the values of
 /// `QUICK_PHASE` and the run commands its steps carry.
 #[derive(Default, Debug)]
 struct CiJob {
@@ -5788,6 +5795,7 @@ struct CiJob {
     /// The job's own `if:`, as written.
     cond: Option<String>,
     slices: Option<Vec<String>>,
+    sittings: Option<Vec<String>>,
     phases: Vec<String>,
     runs: Vec<String>,
 }
@@ -5846,6 +5854,9 @@ fn ci_jobs(yaml: &str) -> BTreeMap<String, CiJob> {
         }
         if let Some(v) = t.strip_prefix("slice:") {
             j.slices = Some(list(v));
+        }
+        if let Some(v) = t.strip_prefix("sitting:") {
+            j.sittings = Some(list(v));
         }
         if let Some(v) = t.strip_prefix("QUICK_PHASE:") {
             j.phases.push(v.trim().to_string());
@@ -5922,6 +5933,14 @@ fn ci_jobs_check(name: &str, yaml: &str) -> Vec<String> {
             Some(got) if got == want => {}
             got => errs.push(format!(
                 "{name}: the quick-slice matrix is {got:?}, where bench/scripts/quick-slices.txt names {want:?}"
+            )),
+        }
+        // Each slice's two sittings, a job each: one missing is a read
+        // refused for want of it, after hours of the others.
+        match jobs.get("quick-slice").and_then(|j| j.sittings.clone()) {
+            Some(got) if got == ["base", "head"] => {}
+            got => errs.push(format!(
+                "{name}: the quick-slice matrix's sittings are {got:?}, where the gate reads base first and head first"
             )),
         }
     }
@@ -6001,6 +6020,10 @@ fn ci_jobs_have_limits_and_the_quick_gates_shape() {
                 "        slice: [low-lmdb]\n",
             ),
             "the quick-slice matrix",
+        ),
+        (
+            ci_edit(&yaml, "        sitting: [base, head]\n", "        sitting: [base]\n"),
+            "the quick-slice matrix's sittings",
         ),
     ] {
         let e = ci_check(&to, &sh).expect_err(words);

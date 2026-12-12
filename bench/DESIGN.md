@@ -1529,6 +1529,25 @@ under a bound every rep costs what the first does (`run::first_rep`).
 In core the arms share the process as they always have, so the quick
 and full rows' conditions are unchanged.
 
+Where the store is many times its bound, the full rewrite's burst runs
+at the merges' pace, and the design is willing to lose that. A seal
+leaves a piece in every partition, and a piece standing is a file the
+kernel holds and a segment the heap holds, which no table's share of the
+bound makes room for: a writer that outruns its merges takes the bound in
+pieces. So once the pieces standing cost more than one table's share,
+the writer waits for a merge's landing, or for the plan a landing is
+owed, before it hands another seal (`Db::pieces_over`), parked holding
+no state. The price is the burst's wall time. At thirty million keys
+under 332 MiB, a store of ten times its bound, the full rewrite's burst
+takes 430 s, 26 of them the writer's CPU, with 254 waits of 265 s
+between them and at most 3,122 pieces standing (`SUPDB_MERGE_TRACE=1 SUPDB_LAG_MARK=1 SUPDB_LAG_COUNTERS=1 sh bench/scripts/ooc.sh 348127232 --arms supdb --top 30000000 --bottom 30000000 --reps 1 --ops-div 100 --passes load,lag`,
+at `3164b391`). The pace is not one figure: the same burst has run in
+198 s, and which a run takes follows the top its tables are left
+(`room_top` at the pass's end, 15.7 MB in this run; `ROADMAP.md`, the
+bounded rewrite's pace). The loads ahead of it in that run, the ordered
+and the shuffled, take 26 and 74 s. What it buys is the pass: at
+`80ca119` the same command is killed by the bound in the shuffled load.
+
 The bound is the pass's and nothing else's: the engine and the workload
 driving it get `--bound` bytes, the run's floors, ledger and samples
 come out of no pass's bound, and no pass starts with what one before it
@@ -2121,18 +2140,26 @@ The quick gate (`scripts/check.sh quick`, `bench/scripts/quick-gate.sh`) is
 this pairing over the quick row: each round's process is a quick row of
 one rep of every arm, `bench run --scale quick --reps 1`, so the pairing
 holds every arm and every rung the row does. The row is split into slices
-of arms and rungs (`bench/scripts/quick-slices.txt`), each paired on a
-runner of its own in CI, twenty rounds a sitting, and read as one family;
+of arms and rungs (`bench/scripts/quick-slices.txt`), each paired in CI
+twenty rounds a sitting, each sitting on a runner of its own, and read as
+one family: within a sitting both builds alternate on one host, so the
+host's speed is common to both sides of every round's ratio, and the read
+holds the two sittings to lean the same way;
 the slices are held first to being the whole row, by the arms and rungs
 each build's own run plans (`bench run --print-plan`). The head's rounds,
 as one row, are then read against the banked rows by the series' gate, a
 report of drift, and the figures are drawn from them. On the hosted
-runners a round of a slice took from 1.7 minutes (`low-lmdb`, the lower
-rungs) to 4.8 (`top-rocksdb`, the top rung), one process of each build,
-so the longest slice's forty rounds are about three hours and a slice's
-limit is 250 minutes (the `quick-slice` jobs' logs of `ci` run
-48013774788, at `fb646733`, each sitting's `alternate: round N of 20`
-lines).
+runners, with both builds running the threaded passes, a round of a slice
+took from 1.8 minutes (`low-buffered`, the lower rungs) to 8.3
+(`top-lmdb`, the top rung, where the durable LMDB arm is about 200
+seconds a process, inferred as the slice's time less its supdb arms',
+which the other slices time there as a Firecracker guest does, and not
+timed alone), one process of each build, and a sitting is about
+twenty-one rounds, so the longest sitting is under three hours and a
+job's limit is 250 minutes (the `quick-slice` jobs' logs of `ci` run
+48835100437, at `8ed9de9d`, each sitting's `alternate: round N of 20`
+lines). The durable LMDB arm's forty rounds at the top rung are longer
+than a job allows, which is why a slice's two sittings are two jobs.
 
 A cell's interval is the signed-rank interval of the centre of its
 rounds' log ratios over both sittings. Its level is exact for the rounds

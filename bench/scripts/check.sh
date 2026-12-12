@@ -17,8 +17,8 @@
 #        split into slices read as one family (scripts/quick-gate.sh, which
 #        says what it fails); then the head's rounds as one row against
 #        runs/, a report of drift, and the figures from it. A timing run:
-#        nothing else may be running on the machine. QUICK_PHASE and
-#        QUICK_SLICE run one phase, as CI's jobs do; ARMS=a,b runs those
+#        nothing else may be running on the machine. QUICK_PHASE,
+#        QUICK_SLICE and QUICK_SITTING run one phase, as CI's jobs do; ARMS=a,b runs those
 #        arms alone, and KEYS=ids the row over random ids
 # enc    the encrypted comparators (Cargo.toml, feature `enc`): the binary
 #        built with LMDB's 1.0 line and RocksDB's encrypted Env in the

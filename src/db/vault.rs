@@ -2128,6 +2128,41 @@ fn locate(path: &Path) -> Option<(Arc<Vault>, String)> {
     Some((vault, path.file_name()?.to_str()?.to_string()))
 }
 
+/// What a level-0 piece costs the process while it stands unmerged
+/// (the room's allowance of them, in `db`), in
+/// bytes the kernel cannot take back and no top can make room for: two
+/// files' inodes and dentries and their mappings in the kernel, and the
+/// segment's own structures on the heap. Counted over the full rewrite of
+/// thirty million keys under 332 MiB (729dc91, ext4): 21,568 pieces
+/// standing beside 81 MB more of the group's kernel memory and 53 MB more
+/// of heap in use than the settled store held, 3.75 KB and 2.5 KB a piece.
+/// A property of the platform's structures and the engine's, not of a
+/// workload: the store's own reading of it cannot resolve six kilobytes a
+/// piece under a step of tens of megabytes, so the reading is printed
+/// beside this in the census (`room_piece_bytes_n`) and used for nothing.
+///
+/// And of the store's mode, which decides what a piece is to the kernel
+/// (`piece_standing_bytes`): counted the same way a piece, 3,360 of them
+/// standing over 56 partitions, the group's kernel memory and the heap in
+/// use before and after (`tests/cipher.rs`,
+/// `a_pieces_standing_cost_by_mode`, which prints each beside its
+/// figure here): 6.1 KB in a directory in the clear, 4.0 KB where the
+/// store is one file and a piece an extent of it, 12.3 KB under a cipher,
+/// whose pieces are envelopes with their plaintext's units beside them,
+/// and 9.1 KB under a cipher in one file.
+pub(crate) const PIECE_STANDING_BYTES: u64 = 6 << 10;
+
+/// `PIECE_STANDING_BYTES` by the store's mode: under a cipher, which is
+/// a store that holds a vault, or not, in one file or a directory.
+pub(crate) fn piece_standing_bytes(held: Option<&Held>, one_file: bool) -> u64 {
+    match (held.is_some(), one_file) {
+        (false, false) => PIECE_STANDING_BYTES,
+        (false, true) => 4 << 10,
+        (true, false) => 12 << 10,
+        (true, true) => 9 << 10,
+    }
+}
+
 /// A store under a cipher held open: the registration its engine's file
 /// operations find it by, given up at the drop.
 pub(crate) struct Held(Arc<Vault>);

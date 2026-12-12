@@ -18971,6 +18971,1431 @@ fn the_frozen_tables_bound_is_taken_from_the_memory_available() {
     }
 }
 
+/// A caller's handle claimed where the block tables it would make, beside
+/// those standing, pass the block cache's budget keeps none
+/// (`Reader::tables_refused`): its scans take the merge path and answer
+/// as the writer's, and the tables standing are the writer's alone. Under
+/// a budget that holds both, a handle claimed the same way makes its own
+/// and gives them back at its drop. The writer's tables are held to
+/// standing at the fixture, or the budget would refuse nothing of theirs.
+#[test]
+fn a_handle_whose_tables_pass_the_cache_budget_scans_without_them() {
+    for (name, budget, refused) in [
+        ("tables-refused", 1usize << 10, true),
+        ("tables-made", 1usize << 30, false),
+    ] {
+        let (db, m, _) = partitions_under_a_piece(
+            name,
+            Options {
+                scan_cache_bytes: budget,
+                ..common::options()
+            },
+        );
+        m.check(&db, &format!("{name}: the writer"));
+        let (writer_tables, r0) = db.tables_held();
+        assert!(writer_tables > 0, "{name}: the writer's scans made tables");
+        // Each block at its vectors' bytes: two pointers, three words of
+        // four bytes, a flag and a list's header.
+        let census: BTreeMap<String, u64> = db.memory_census().into_iter().collect();
+        assert_eq!(
+            writer_tables,
+            census["tab_blocks"] * (2 * 8 + 3 * 4 + 1 + 24),
+            "{name}: the writer's tables at their blocks' bytes"
+        );
+        let off0 = db.forms_off_counts()[2];
+        let r = db.reader().unwrap();
+        m.check(&r, &format!("{name}: the handle"));
+        let (now, refusals) = db.tables_held();
+        let off = db.forms_off_counts()[2] - off0;
+        if refused {
+            assert_eq!(refusals - r0, 1, "{name}: the handle refused its tables");
+            assert_eq!(now, writer_tables, "{name}: the writer's tables alone");
+            assert!(off > 0, "{name}: the handle's scans took the merge path");
+        } else {
+            assert_eq!(refusals - r0, 0, "{name}: nothing refused");
+            assert!(now > writer_tables, "{name}: the handle made its own");
+            assert_eq!(off, 0, "{name}: every scan on the block path");
+            drop(r);
+            assert_eq!(
+                db.tables_held().0,
+                writer_tables,
+                "{name}: the handle's tables given back at its drop"
+            );
+        }
+    }
+}
+
+/// The budget a handle's tables are held to is met exactly: a handle
+/// whose tables, beside the writer's, come to the budget makes them, and
+/// one a byte over keeps none (`Reader::tables_refused`), under a budget
+/// given and under the store's own (`Options::scan_cache_auto_bytes`).
+/// The writer's tables over every partition, and a handle's the same
+/// bytes, are held to that at the fixture.
+#[test]
+fn a_handles_tables_are_held_to_the_cache_budget_to_the_byte() {
+    let total = |name: &str| -> u64 {
+        let (db, m, _) = partitions_under_a_piece(name, common::options());
+        m.check(&db, name);
+        let (w, _) = db.tables_held();
+        let r = db.reader().unwrap();
+        m.check(&r, name);
+        let (both, refused) = db.tables_held();
+        assert_eq!(refused, 0, "{name}: no budget binds");
+        assert_eq!(
+            both,
+            2 * w,
+            "{name}: the handle's tables are the writer's bytes"
+        );
+        both
+    };
+    let both = total("tables-byte-free") as usize;
+    for (name, given, auto, refused) in [
+        ("tables-byte-at", both, 0, false),
+        ("tables-byte-over", both - 1, 0, true),
+        ("tables-byte-auto-at", 0, both, false),
+        ("tables-byte-auto-over", 0, both - 1, true),
+    ] {
+        let (db, m, _) = partitions_under_a_piece(
+            name,
+            Options {
+                scan_cache_bytes: given,
+                scan_cache_auto_bytes: auto,
+                ..common::options()
+            },
+        );
+        m.check(&db, name);
+        let (_, r0) = db.tables_held();
+        let r = db.reader().unwrap();
+        m.check(&r, name);
+        let (_, r1) = db.tables_held();
+        assert_eq!(r1 - r0, u64::from(refused), "{name}");
+    }
+}
+
+/// A handle refused its tables (`Reader::tables_refused`) is no reader of
+/// the bounds a landing walks: it makes no table for its life, so a seal
+/// that lands near its scans, in a store where no table stands, walks
+/// none for it and leaves them to whoever comes
+/// (`Maint::rank_before_publish`). Counted with the handles that keep
+/// tables, it had every landing walk the bounds of pieces nobody read.
+/// A handle within the budget beside it is the control: its landing
+/// walks.
+#[test]
+fn a_landing_walks_no_bounds_for_a_handle_refused_its_tables() {
+    for (name, budget, refused) in [("bounds-kept", 0usize, false), ("bounds-refused", 1, true)] {
+        let d = dir(name);
+        let mut db = Db::create(
+            &d,
+            Options {
+                zpages: supdb::ZPages::Off,
+                partition_bytes: Some(64 << 10),
+                seal_bytes: 1 << 30,
+                l0_trigger: 1 << 20,
+                scan_block_cache: true,
+                scan_cache_bytes: budget,
+                upkeep: supdb::Upkeep::Inline,
+                ..common::options()
+            },
+        )
+        .unwrap();
+        let key = |k: u32| format!("key-{k:05}").into_bytes();
+        for k in 0..6000u32 {
+            db.append(&key(k), b"loaded");
+        }
+        db.commit().unwrap();
+        db.flush().unwrap();
+        assert!(db.levels().0 > 4, "{name}: partitions: {:?}", db.levels());
+        let (_, r0) = db.tables_held();
+        let h = db.reader().unwrap();
+        let (_, r1) = db.tables_held();
+        assert_eq!(r1 - r0, u64::from(refused), "{name}: the premise");
+        // The handle's scan, so the seal after it lands near reads; the
+        // writer scans nothing and has no table.
+        let mut n = 0u32;
+        h.scan(b"", usize::MAX, kv(&mut |_, _| n += 1)).unwrap();
+        assert_eq!(n, 6000, "{name}");
+        for k in (0..6000u32).step_by(7) {
+            db.put(&key(k), b"again");
+        }
+        db.commit().unwrap();
+        let before = db.zpage_counts();
+        db.seal().unwrap();
+        db.settle().unwrap();
+        assert!(db.levels().1 > 0, "{name}: a piece stands");
+        let after = db.zpage_counts();
+        let (walked, left) = (
+            after.land_bound_walks - before.land_bound_walks,
+            after.land_bounds_left - before.land_bounds_left,
+        );
+        if refused {
+            assert_eq!(
+                (walked, left > 0),
+                (0, true),
+                "{name}: the landing walked bounds for a handle that keeps no table"
+            );
+        } else {
+            assert!(
+                walked > 0,
+                "{name}: the control's landing walked none: {after:?}"
+            );
+        }
+        drop(h);
+        drop(db);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
+/// A store's load under the room's seam (`ZInject::set_room`), the seam
+/// left to the platform where `room` is `None`, and its seals: the seals
+/// joined by the flush and a settle, the flush's own among them, those the
+/// room's top made due under the threshold,
+/// and the tops the live table was made with, read off the census after
+/// every commit, each change once.
+fn room_load(
+    name: &str,
+    room: Option<Option<(u64, u64, u64)>>,
+    seal_bytes: usize,
+    keys: u32,
+    value: usize,
+) -> (u64, u64, Vec<(u64, u64)>) {
+    let d = dir(name);
+    let inject = std::sync::Arc::new(supdb::ZInject::new());
+    match room {
+        Some(Some((limit, others, kernel))) => inject.set_room(limit, others, kernel),
+        Some(None) => inject.set_room_unread(),
+        None => {}
+    }
+    let mut db = Db::create(
+        &d,
+        Options {
+            seal_bytes,
+            // The share of the store's size no table of these loads would
+            // pass; off, so that the threshold is `seal_bytes`.
+            seal_max_pct: 0,
+            zpages_inject: Some(inject),
+            ..common::options()
+        },
+    )
+    .unwrap();
+    // The top and the reserve the room it was read from left out for a
+    // merge's cuts, as one: the census reads both off the live table.
+    let top = |db: &Db| {
+        let c = db.memory_census();
+        let get = |name: &str| c.iter().find(|(k, _)| k == name).map(|(_, v)| *v);
+        get("room_top").map(|t| (t, get("room_reserve").unwrap_or(0)))
+    };
+    let mut tops = Vec::new();
+    tops.extend(top(&db));
+    let v = vec![b'v'; value];
+    for k in 0..keys {
+        // Out of order, so that the hashed table takes every key and no
+        // run of ordered ingest does: an odd multiplier is one to one on
+        // the 32-bit words.
+        let key = k.wrapping_mul(2_654_435_761);
+        db.append(format!("key-{key:010}").as_bytes(), &v);
+        if k % 100 == 99 {
+            db.commit().unwrap();
+            if let Some(t) = top(&db) {
+                if tops.last() != Some(&t) {
+                    tops.push(t);
+                }
+            }
+        }
+    }
+    db.commit().unwrap();
+    // Every seal joined, the flush's own among them: a flush is answered
+    // before its seal is joined, and the settle joins it.
+    db.flush().unwrap();
+    db.settle().unwrap();
+    let w = db.seal_waits();
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+    (w.joins, w.room_seals, tops)
+}
+
+/// A fresh table's top is the room read as it is made, over the tables
+/// that may stand (`Options::room_top`): the limit less the process's
+/// other owners and the kernel's charge, over three, whatever the store's
+/// own tables hold at the time -- the seam reads them into the group's
+/// anonymous bytes as the platform does, so a rule that left them in would
+/// read a top that falls as tables are made. Each of the three moved both
+/// ways moves the top by its share, and every table of a load of several
+/// is made with the same one.
+#[test]
+fn a_tables_top_is_the_room_over_the_tables_that_may_stand() {
+    let mb = |x: u64| x << 20;
+    // A room the tables stand in reach of from the first: out of reach a
+    // table takes the top last read, whatever the others did since
+    // (`a_landing_out_of_reach_of_the_room_reads_nothing`).
+    let (limit, others, kernel) = (mb(60), mb(18), mb(6));
+    let at = |name: &str, l: u64, o: u64, k: u64| {
+        let (seals, _, tops) = room_load(name, Some(Some((l, o, k))), 1 << 20, 20_000, 400);
+        assert!(seals >= 3, "{name}: the load seals {seals} tables");
+        assert!(!tops.is_empty(), "{name}: no table read a top");
+        for &(t, r) in &tops {
+            // The others never grow here, so no step is measured, and the
+            // room holds back what they hold, or the reserve where it is
+            // more.
+            assert_eq!(
+                t,
+                (l - o - k - r.max(o + k)) / 3,
+                "{name}: every table's top"
+            );
+        }
+        // The first table is the open's, which reads no merge's keys; a
+        // later one reads the keys the merges walk.
+        assert_eq!(tops[0].1, 0, "{name}: the open's table");
+        assert!(
+            tops.iter().any(|&(_, r)| r > 0),
+            "{name}: no table read a merge's keys"
+        );
+        // A merge holds at most `FENCE_MAX` bytes of a key beside its
+        // offset, 24 a key, and no more keys than the load wrote.
+        for &(_, r) in &tops {
+            assert_eq!(r % 24, 0, "{name}: {r} bytes a whole count of keys");
+            assert!(r <= 20_000 * 24, "{name}: {r} bytes past every key");
+        }
+        tops[0].0
+    };
+    let base = at("room-top-base", limit, others, kernel);
+    assert_eq!(base, mb(4));
+    assert!(at("room-top-limit-up", limit + mb(3), others, kernel) > base);
+    assert!(at("room-top-limit-down", limit - mb(3), others, kernel) < base);
+    assert!(at("room-top-others-up", limit, others + mb(3), kernel) < base);
+    assert!(at("room-top-others-down", limit, others - mb(3), kernel) > base);
+    assert!(at("room-top-kernel-up", limit, others, kernel + mb(1)) < base);
+    assert!(at("room-top-kernel-down", limit, others, kernel - mb(1)) > base);
+}
+
+/// The room is read again at every landing, not only as a table is made
+/// (`Maint::publish_segs_with`): a seal's landing held while the other
+/// owners' reading grows, the live table made before it keeps the top it
+/// was made with until the landing, and takes the grown room's at it.
+#[test]
+fn a_landing_reads_the_room_again_and_shrinks_the_live_tables_top() {
+    let mb = |x: u64| x << 20;
+    // A room the tables stand in reach of: out of reach a landing reads
+    // nothing (`a_landing_out_of_reach_of_the_room_reads_nothing`).
+    let (limit, kernel) = (mb(60), mb(6));
+    let d = dir("room-landing");
+    let inject = std::sync::Arc::new(supdb::ZInject::new());
+    inject.set_room(limit, mb(18), kernel);
+    let mut db = Db::create(
+        &d,
+        Options {
+            seal_bytes: 1 << 20,
+            seal_max_pct: 0,
+            zpages_inject: Some(inject.clone()),
+            ..common::options()
+        },
+    )
+    .unwrap();
+    let room = |db: &Db| {
+        let c = db.memory_census();
+        // The census leaves a zero out: no reserve is a reserve of none.
+        let get = |name: &str| c.iter().find(|(k, _)| k == name).map(|(_, v)| *v);
+        (get("room_top").unwrap(), get("room_reserve").unwrap_or(0))
+    };
+    db.hold_readable_landing(true);
+    let v = vec![b'v'; 400];
+    let mut k = 0u32;
+    // One seal: a table past the threshold frozen, its landing held, and
+    // a fresh one made, whose top reads the room as it stands.
+    let frozen = |db: &Db| {
+        db.memory_census()
+            .iter()
+            .any(|(k, v)| (k == "mem_frozen_n" || k == "mem_handed_n") && *v > 0)
+    };
+    while !frozen(&db) {
+        for _ in 0..100 {
+            let key = k.wrapping_mul(2_654_435_761);
+            db.append(format!("key-{key:010}").as_bytes(), &v);
+            k += 1;
+        }
+        db.commit().unwrap();
+        assert!(k < 20_000, "no seal in {k} keys");
+    }
+    let (before, r0) = room(&db);
+    assert_eq!(
+        before,
+        (limit - mb(18) - kernel - r0.max(mb(18) + kernel)) / 3,
+        "the fresh table's top"
+    );
+    inject.set_room(limit, mb(33), kernel);
+    assert_eq!(
+        room(&db).0,
+        before,
+        "nothing reads the room before the landing"
+    );
+    db.hold_readable_landing(false);
+    db.settle().unwrap();
+    let (after, r1) = room(&db);
+    assert_eq!(
+        after,
+        // The others grew by 15 MiB between the two readings, which the
+        // room holds back from here, past the reserve.
+        (limit - mb(33) - kernel - r1.max(mb(15))) / 3,
+        "the landing's top"
+    );
+    assert!(
+        after < before,
+        "the grown reading shrank the top: {before} -> {after}"
+    );
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// The trims a store's landings asked for over a load of several seals,
+/// before its flush, whose seal's copy is a reading of its own; the trims
+/// made by the end; and its landings: under the room `room` sets through the
+/// seam, `Some(None)` for no limit read, or under the platform's own
+/// reading where it is `None`.
+fn room_trim_asks(
+    name: &str,
+    room: Option<Option<(u64, u64, u64)>>,
+    grown: Option<(u64, u64, u64)>,
+) -> (u64, u64, u64) {
+    let d = dir(name);
+    let inject = room.map(|r| {
+        let inject = std::sync::Arc::new(supdb::ZInject::new());
+        match r {
+            Some((l, o, k)) => inject.set_room(l, o, k),
+            None => inject.set_room_unread(),
+        }
+        inject
+    });
+    let mut db = Db::create(
+        &d,
+        Options {
+            seal_bytes: 1 << 20,
+            seal_max_pct: 0,
+            // A stride no test beside this one frees: the allocator's free
+            // bytes are the process's, and under the default stride a
+            // neighbour's free memory made the trim this fixture counts
+            // whether or not the room's ask did.
+            forms_trim_bytes: 1 << 40,
+            zpages_inject: inject.clone(),
+            ..common::options()
+        },
+    )
+    .unwrap();
+    let v = vec![b'v'; 400];
+    for k in 0..40_000u32 {
+        let key = k.wrapping_mul(2_654_435_761);
+        db.append(format!("key-{key:010}").as_bytes(), &v);
+        if k % 100 == 99 {
+            db.commit().unwrap();
+        }
+        // Half way, the others' reading as `grown` has it.
+        if let (20_000, Some(inject), Some((l, o, kn))) = (k, &inject, grown) {
+            inject.set_room(l, o, kn);
+        }
+    }
+    db.commit().unwrap();
+    let get = |db: &Db, name: &str| {
+        db.memory_census()
+            .iter()
+            .find(|(k, _)| k == name)
+            .map_or(0, |(_, v)| *v)
+    };
+    // The load's seals landed, and nothing drained yet.
+    db.settle().unwrap();
+    let asks = get(&db, "room_trim_asks_n");
+    db.flush().unwrap();
+    db.settle().unwrap();
+    // An ask is a trim made at the trim thread's next turn, whatever the
+    // allocator holds free: waited for where one was asked.
+    if get(&db, "room_trim_asks_n") > 0 {
+        for _ in 0..400 {
+            if get(&db, "trims_n") > 0 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+    let trims = get(&db, "trims_n");
+    // Every landing, a seal's, a merge's or a promotion's, publishes
+    // once.
+    let landings = db.seal_waits().publishes;
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+    (asks, trims, landings)
+}
+
+/// The seal's copy of a frozen table is charged as the seal is handed off:
+/// counted among the copies standing and in the tables' bytes, and out of
+/// the room the live table's top is read from, before the seal lands; and
+/// given back when the table is freed. Held at the seal's landing with the
+/// copy made (`Options::seal_snapshot_far`).
+#[test]
+fn a_seals_copy_is_charged_and_out_of_the_room_as_it_is_made() {
+    let mb = |x: u64| x << 20;
+    let (limit, others, kernel) = (mb(60), mb(18), mb(6));
+    let d = dir("room-copy");
+    let inject = std::sync::Arc::new(supdb::ZInject::new());
+    inject.set_room(limit, others, kernel);
+    let mut db = Db::create(
+        &d,
+        Options {
+            seal_bytes: 1 << 20,
+            seal_max_pct: 0,
+            seal_snapshot_far: true,
+            zpages_inject: Some(inject),
+            ..common::options()
+        },
+    )
+    .unwrap();
+    let get = |db: &Db, name: &str| {
+        db.memory_census()
+            .iter()
+            .find(|(k, _)| k == name)
+            .map_or(0, |(_, v)| *v)
+    };
+    let copies = db.copies_watch();
+    assert_eq!(copies(), (0, 0), "no seal, no copy");
+    let charged_before = get(&db, "mem_charged");
+    db.hold_readable_landing(true);
+    let v = vec![b'v'; 400];
+    let mut k = 0u32;
+    while get(&db, "mem_frozen_n") + get(&db, "mem_handed_n") == 0 {
+        for _ in 0..100 {
+            let key = k.wrapping_mul(2_654_435_761);
+            db.append(format!("key-{key:010}").as_bytes(), &v);
+            k += 1;
+        }
+        db.commit().unwrap();
+        assert!(k < 20_000, "no seal in {k} keys");
+    }
+    // The seal is handed off inside the commit that froze the table, and
+    // its landing is held: the copy is charged, whether or not the seal's
+    // thread has written it yet.
+    let (bytes, n) = copies();
+    assert_eq!(n, 1, "one seal's copy standing");
+    // The keys, the values with their twelve-byte headers and a run's
+    // header a key.
+    assert!(
+        bytes >= u64::from(k) * 400,
+        "a copy of {k} keys of 400 bytes charged {bytes}"
+    );
+    assert_eq!(get(&db, "room_copies"), bytes);
+    assert!(
+        get(&db, "mem_charged") >= charged_before + bytes,
+        "the tables' bytes count the copy"
+    );
+    let reserve = get(&db, "room_reserve");
+    assert_eq!(
+        get(&db, "room_top"),
+        // The copy standing, and the next seal's ahead of it, taken as
+        // the largest made so far, which is this one.
+        (limit - others - kernel - reserve.max(others + kernel) - 2 * bytes) / 3,
+        "the live table's top leaves the copy out of the room, before the landing"
+    );
+    db.hold_readable_landing(false);
+    db.settle().unwrap();
+    db.flush().unwrap();
+    db.settle().unwrap();
+    assert_eq!(copies(), (0, 0), "the landed tables freed their copies");
+    assert_eq!(
+        get(&db, "room_copies_peak"),
+        bytes.max(get(&db, "room_copies_peak"))
+    );
+    assert!(get(&db, "room_copies_peak_n") >= 1);
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// A copy's charge goes with its table on the paths that free one without
+/// a landing: a seal whose landing failed leaves its table, and its copy,
+/// standing and charged, and the store's close frees both.
+#[test]
+fn a_failed_seals_copy_is_given_back_when_the_store_closes() {
+    let mb = |x: u64| x << 20;
+    let d = dir("room-copy-failed");
+    let inject = std::sync::Arc::new(supdb::ZInject::new());
+    inject.set_room(mb(60), mb(18), mb(6));
+    let mut db = Db::create(
+        &d,
+        Options {
+            seal_bytes: 1 << 30,
+            seal_snapshot_far: true,
+            adaptive_shape: true,
+            zpages_inject: Some(inject),
+            ..common::options()
+        },
+    )
+    .unwrap();
+    let copies = db.copies_watch();
+    let v = vec![b'v'; 400];
+    // Descending, so the batch is a hashed table and not an ordered run.
+    for k in (0..3000u32).rev() {
+        db.append(format!("key-{k:05}").as_bytes(), &v);
+    }
+    db.commit().unwrap();
+    db.hold_seal_landing(true);
+    db.seal().unwrap();
+    assert_eq!(copies().1, 1, "the held seal's copy charged");
+    db.fail_next_landing();
+    db.hold_seal_landing(false);
+    assert!(db.settle().is_err(), "the landing failed");
+    assert_eq!(
+        copies().1,
+        1,
+        "the table stands unsealed, and its copy with it"
+    );
+    drop(db);
+    assert_eq!(copies(), (0, 0), "the close freed the table and its copy");
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// The holds on a merge's landing and on the plan let go from a thread of
+/// the test's own, `after` from now, through a handle: for a test whose
+/// writer waits on what a hold keeps from happening.
+fn merge_holds_off_after(db: &Db, after: std::time::Duration) -> std::thread::JoinHandle<()> {
+    let h = db.reader().unwrap();
+    std::thread::spawn(move || {
+        std::thread::sleep(after);
+        h.hold_merges_from_handle(false, false);
+    })
+}
+
+/// The pieces a store's seals make stand as bytes no top makes room for,
+/// and a writer that outruns its merges would take the room in them: once
+/// the pieces standing cost more than one table's share, the live table's
+/// top, the writer waits for a merge's landing before it hands another
+/// seal (`Db::pieces_over`), and is woken by it; with no merge in flight
+/// nothing would retire a piece, and it goes on. The room's reading is fed
+/// back through the seam: the others hold four megabytes more a piece
+/// standing, so the top falls as the pieces stand and is nothing at eight
+/// of them, where the first four's merge is in flight.
+#[test]
+fn the_writer_waits_on_the_merges_once_the_pieces_cost_more_than_a_tables_share() {
+    let mb = |x: u64| x << 20;
+    let census = |db: &Db, name: &str| {
+        db.memory_census()
+            .iter()
+            .find(|(k, _)| k == name)
+            .map_or(0, |(_, v)| *v)
+    };
+    for (name, merges) in [("room-pieces", true), ("room-pieces-unmerged", false)] {
+        let d = dir(name);
+        let inject = std::sync::Arc::new(supdb::ZInject::new());
+        inject.set_room(mb(60), mb(18), mb(6));
+        inject.set_room_piece(mb(4));
+        let mut db = Db::create(
+            &d,
+            Options {
+                seal_bytes: 1 << 20,
+                seal_max_pct: 0,
+                // With no merge due the pieces stand under the trigger,
+                // and nothing is in flight to retire one.
+                l0_trigger: if merges { 4 } else { 1000 },
+                zpages_inject: Some(inject),
+                ..common::options()
+            },
+        )
+        .unwrap();
+        let watch = Watchdog::arm("a seal beside pieces over the allowance never returned");
+        // A merge held before its landing: in flight for as long as the
+        // test says.
+        db.hold_merge_landing(merges);
+        let v = vec![b'v'; 400];
+        let mut k = 0u32;
+        let mut load = |db: &mut Db| {
+            for _ in 0..100 {
+                let key = k.wrapping_mul(2_654_435_761);
+                db.append(format!("key-{key:010}").as_bytes(), &v);
+                k += 1;
+            }
+            db.commit().unwrap();
+        };
+        let mut most = 0;
+        // Five times over where merges run: a merge held in flight, the
+        // writer loading until it waits on it, the merge let go half way
+        // through the wait. The pieces are held each time; the loop does
+        // not walk.
+        let cycles = if merges { 5 } else { 1 };
+        for cycle in 1..=cycles {
+            db.hold_merge_landing(merges);
+            let mut released = None;
+            for round in 0..2000 {
+                load(&mut db);
+                let pieces = census(&db, "room_pieces_n");
+                most = most.max(pieces);
+                if merges && released.is_none() && db.merges_in_flight() > 0 {
+                    // The merge let go a fifth of a second on: a seal that
+                    // waits on it meanwhile is woken by its landing.
+                    released = Some(merge_holds_off_after(
+                        &db,
+                        std::time::Duration::from_millis(200),
+                    ));
+                }
+                if census(&db, "room_piece_waits_n") >= cycle || (!merges && pieces > 24) {
+                    break;
+                }
+                assert!(
+                    round < 1999,
+                    "{name}: cycle {cycle}: no wait in {k} keys, {pieces} pieces"
+                );
+            }
+            if let Some(r) = released {
+                r.join().unwrap();
+            }
+            // The merges in flight landed before the next is held.
+            db.settle().unwrap();
+        }
+        drop(watch);
+        let waits = census(&db, "room_piece_waits_n");
+        if merges {
+            assert_eq!(
+                waits, cycles,
+                "{name}: the writer waited on each held merge"
+            );
+            assert!(
+                census(&db, "room_piece_wait_max_ms_n") >= 100,
+                "{name}: woken by the merge's landing, not before it"
+            );
+            // Eight pieces take the top to nothing; the seal that made the
+            // ninth was handed before its landing read so.
+            assert!(most <= 10, "{name}: {most} pieces stood at most");
+            assert!(
+                census(&db, "room_top") > 0,
+                "{name}: with the pieces retired the top is a table's again"
+            );
+        } else {
+            assert_eq!(waits, 0, "{name}: nothing in flight, nothing waited for");
+            assert!(most > 24, "{name}: the pieces stood past the allowance");
+            assert_eq!(db.merges_in_flight(), 0, "{name}");
+            // And a top under the floor is counted, not squeezed for.
+            assert_eq!(census(&db, "room_top"), 0, "{name}");
+            assert!(census(&db, "room_under_floor_n") > 0, "{name}");
+        }
+        db.hold_merge_landing(false);
+        db.flush().unwrap();
+        db.settle().unwrap();
+        drop(db);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
+/// Between a landing and the plan it is owed nothing is in flight, and a
+/// writer over the pieces' allowance that read "no merge in flight" there
+/// would hand a seal into every such gap: it waits for the plan
+/// (`Db::pieces_past`, the mark a landing leaves). Both landings, each
+/// with the plan after it held: a seal's, whose piece makes the first
+/// merge due, and a merge's, with pieces sealed beside it standing due.
+/// At each the store holds no merge and no seal in flight; the writer's
+/// next seal waits until the plan is let go, a fifth of a second on.
+#[test]
+fn the_writer_waits_through_the_plan_a_landing_is_owed() {
+    let mb = |x: u64| x << 20;
+    let census = |db: &Db, name: &str| {
+        db.memory_census()
+            .iter()
+            .find(|(k, _)| k == name)
+            .map_or(0, |(_, v)| *v)
+    };
+    let d = dir("room-plan-owed");
+    let inject = std::sync::Arc::new(supdb::ZInject::new());
+    // A room with nothing to spare: every landing reads it, and a piece
+    // standing is past the allowance.
+    inject.set_room(mb(32), mb(18), mb(6));
+    inject.set_room_piece(mb(4));
+    let mut db = Db::create(
+        &d,
+        Options {
+            seal_bytes: 1 << 30,
+            seal_max_pct: 0,
+            // One merge at a time over one range of several, so a landed
+            // merge leaves none in flight and the other ranges' pieces due.
+            partition_bytes: Some(256 << 10),
+            merge_parallel: 1,
+            merge_parallel_quiet: 1,
+            merge_bytes_cap: 1,
+            zpages_inject: Some(inject),
+            ..common::options()
+        },
+    )
+    .unwrap();
+    let watch = Watchdog::arm("a seal behind a held plan never returned");
+    let v = vec![b'v'; 400];
+    let k = std::cell::Cell::new(0u32);
+    let piece = |db: &mut Db| {
+        for _ in 0..1000 {
+            let key = k.get().wrapping_mul(2_654_435_761);
+            db.append(format!("key-{key:010}").as_bytes(), &v);
+            k.set(k.get() + 1);
+        }
+        db.commit().unwrap();
+        db.seal()
+    };
+    let until = |what: &str, f: &dyn Fn() -> bool| {
+        let t = std::time::Instant::now();
+        while !f() {
+            assert!(t.elapsed() < WAKE_DEADLINE, "never: {what}");
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    };
+    let hold = std::time::Duration::from_millis(200);
+    // What the writer's next seal does behind the held plan.
+    let behind = |db: &mut Db, what: &str| {
+        assert_eq!(db.merges_in_flight(), 0, "{what}: no merge in flight");
+        let pieces = census(db, "room_pieces_n");
+        if pieces <= census(db, "room_piece_allow_n") {
+            // The segment work let go before the test ends on its premise.
+            db.hold_merge_plan(false);
+            panic!(
+                "{what}: {pieces} pieces within the allowance: {:?}",
+                db.memory_census()
+                    .iter()
+                    .filter(|(k, _)| k.starts_with("room_"))
+                    .collect::<Vec<_>>()
+            );
+        }
+        let waits = census(db, "room_piece_waits_n");
+        let release = merge_holds_off_after(db, hold);
+        let t = std::time::Instant::now();
+        piece(db).unwrap();
+        let waited = t.elapsed();
+        release.join().unwrap();
+        assert!(
+            waited >= hold * 3 / 4,
+            "{what}: the seal was handed {waited:?} on, the plan unmade"
+        );
+        assert!(
+            census(db, "room_piece_waits_n") > waits,
+            "{what}: the wait was the pieces'"
+        );
+    };
+
+    // A seal's landing. Three pieces stand under the trigger; the fourth
+    // makes the first merge due, and its plan is held.
+    for _ in 0..3 {
+        piece(&mut db).unwrap();
+        db.settle().unwrap();
+    }
+    assert_eq!(census(&db, "room_piece_waits_n"), 0);
+    db.hold_merge_plan(true);
+    piece(&mut db).unwrap();
+    until("the fourth seal's plan", &|| db.merge_plan_waits());
+    behind(&mut db, "after a seal's landing");
+    db.settle().unwrap();
+
+    // A merge's landing. The store is partitions now, and a seal leaves a
+    // piece in each: three seals' stand under the trigger, the fourth
+    // makes every range due, and the merge of the first is held in flight
+    // until the plan after it is held too.
+    for _ in 0..3 {
+        piece(&mut db).unwrap();
+        db.settle().unwrap();
+    }
+    db.hold_merge_landing(true);
+    piece(&mut db).unwrap();
+    until("the first range's merge", &|| db.merges_in_flight() == 1);
+    // A scan, so the merge's landing plans the next (`merge_chains`).
+    let mut n = 0;
+    db.scan(b"", 10, kv(&mut |_, _| n += 1)).unwrap();
+    db.hold_merge_plan(true);
+    db.hold_merge_landing(false);
+    until("the merge's plan", &|| db.merge_plan_waits());
+    behind(&mut db, "after a merge's landing");
+
+    drop(watch);
+    db.flush().unwrap();
+    db.settle().unwrap();
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// A writer parked for the merges holds no state: its pin is given up
+/// for the park (`Reader::unpinned`), so a state a landing retires while
+/// it waits is freed while it still waits. Pinned through the park it
+/// kept every state the landings it waited for retired, and the merged
+/// pieces only those states held. The writer waits on a merge held in
+/// flight; the merge lands with its plan held, the plan starts the next
+/// merge, held in flight in its turn, and the state the landing retired
+/// is gone with the writer parked throughout.
+#[test]
+fn a_state_retired_while_the_writer_is_parked_is_freed_while_it_is_parked() {
+    let mb = |x: u64| x << 20;
+    let d = dir("room-parked-unpinned");
+    let inject = std::sync::Arc::new(supdb::ZInject::new());
+    inject.set_room(mb(32), mb(18), mb(6));
+    inject.set_room_piece(mb(4));
+    let mut db = Db::create(
+        &d,
+        Options {
+            publish_in_background: true,
+            seal_bytes: 1 << 30,
+            seal_max_pct: 0,
+            partition_bytes: Some(256 << 10),
+            merge_parallel: 1,
+            merge_parallel_quiet: 1,
+            merge_bytes_cap: 1,
+            zpages_inject: Some(inject),
+            ..common::options()
+        },
+    )
+    .unwrap();
+    let watch = Watchdog::arm("a writer parked for the merges never returned");
+    let v = vec![b'v'; 400];
+    let k = std::cell::Cell::new(0u32);
+    let piece = |db: &mut Db| {
+        for _ in 0..1000 {
+            let key = k.get().wrapping_mul(2_654_435_761);
+            db.append(format!("key-{key:010}").as_bytes(), &v);
+            k.set(k.get() + 1);
+        }
+        db.commit().unwrap();
+        db.seal()
+    };
+    let until = |what: &str, f: &dyn Fn() -> bool| {
+        let t = std::time::Instant::now();
+        while !f() {
+            assert!(t.elapsed() < WAKE_DEADLINE, "never: {what}");
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    };
+    // Partitions, then three seals' pieces under the trigger and a fourth
+    // that makes every range due: the first range's merge held in flight.
+    for _ in 0..5 {
+        piece(&mut db).unwrap();
+        db.settle().unwrap();
+    }
+    for _ in 0..3 {
+        piece(&mut db).unwrap();
+        db.settle().unwrap();
+    }
+    db.hold_merge_landing(true);
+    piece(&mut db).unwrap();
+    until("the first range's merge", &|| db.merges_in_flight() == 1);
+    until("the fourth seal's landing", &|| !db.in_flight().0);
+
+    let parks = db.wake_counts().room.0;
+    let h = db.reader().unwrap();
+    let returned = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let back = returned.clone();
+    let beside = std::thread::spawn(move || {
+        let wait = |what: &str, f: &dyn Fn() -> bool| {
+            let t = std::time::Instant::now();
+            while !f() && t.elapsed() < WAKE_DEADLINE {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            assert!(f(), "never: {what}");
+        };
+        wait("the writer's park", &|| h.wake_counts().room.0 > parks);
+        // A scan, so the merge's landing plans the next (`merge_chains`).
+        let mut n = 0;
+        h.scan(b"", 10, kv(&mut |_, _| n += 1)).unwrap();
+        // The baseline, read before the landing is caused.
+        let before = h.plan_waits_and_retired_from_handle().1;
+        h.hold_merges_from_handle(false, true);
+        wait("the plan after the merge's landing", &|| {
+            h.plan_waits_and_retired_from_handle().0
+        });
+        let landed = h.plan_waits_and_retired_from_handle().1;
+        // The plan let go with the merge it starts held: the writer waits
+        // on, and the segment work leaves the turn that retired the state.
+        h.hold_merges_from_handle(true, false);
+        let t = std::time::Instant::now();
+        let mut after = h.plan_waits_and_retired_from_handle().1;
+        while after > before && t.elapsed() < std::time::Duration::from_secs(3) {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+            after = h.plan_waits_and_retired_from_handle().1;
+        }
+        let parked = !back.load(std::sync::atomic::Ordering::SeqCst);
+        h.hold_merges_from_handle(false, false);
+        (before, landed, after, parked)
+    });
+    piece(&mut db).unwrap();
+    returned.store(true, std::sync::atomic::Ordering::SeqCst);
+    let (before, landed, after, parked) = beside.join().unwrap();
+    drop(watch);
+    assert!(
+        landed > before,
+        "the premise: the landing retired a state ({before} before, {landed} at the plan)"
+    );
+    assert!(parked, "the premise: the writer waited throughout");
+    assert!(
+        after <= before,
+        "{after} retired states stood with the writer parked, {before} before the landing"
+    );
+    db.flush().unwrap();
+    db.settle().unwrap();
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// The writer's wait on the merges for the pieces ends at the segment
+/// work's error as its wait for room in the frozen list does, the error's
+/// post waking it (`Shared::put_maint_err`): a merge that fails posts so,
+/// and a failure is kept and answered, never slept on. The merge it waits
+/// on is held in flight throughout, so no landing comes.
+#[test]
+fn a_writers_wait_on_the_merges_is_answered_by_the_segment_works_error() {
+    let mb = |x: u64| x << 20;
+    let d = dir("room-pieces-error");
+    let inject = std::sync::Arc::new(supdb::ZInject::new());
+    inject.set_room(mb(60), mb(18), mb(6));
+    inject.set_room_piece(mb(4));
+    let mut db = Db::create(
+        &d,
+        Options {
+            publish_in_background: true,
+            seal_bytes: 1 << 20,
+            seal_max_pct: 0,
+            zpages_inject: Some(inject),
+            ..common::options()
+        },
+    )
+    .unwrap();
+    let watch = Watchdog::arm("a seal waiting on a held merge was never answered");
+    db.hold_merge_landing(true);
+    db.set_wait_floor(WAKE_FLOOR);
+    let before = db.wake_counts().room;
+    let h = db.reader().unwrap();
+    let post = std::thread::spawn(move || {
+        let t = std::time::Instant::now();
+        while h.wake_counts().room.0 <= before.0 && t.elapsed() < WAKE_DEADLINE {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        h.put_segment_work_err("a merge failed (posted by the test)");
+        h
+    });
+    let v = vec![b'v'; 400];
+    let mut k = 0u32;
+    let mut answer = Ok(());
+    while answer.is_ok() {
+        for _ in 0..100 {
+            let key = k.wrapping_mul(2_654_435_761);
+            db.append(format!("key-{key:010}").as_bytes(), &v);
+            k += 1;
+        }
+        answer = db.commit();
+        assert!(k < 200_000, "no wait and no answer in {k} keys");
+    }
+    drop(watch);
+    let h = post.join().unwrap();
+    let after = db.wake_counts().room;
+    let (parks, woken) = (after.0 - before.0, after.1 - before.1);
+    assert!(
+        answer
+            .as_ref()
+            .is_err_and(|e| e.to_string().contains("a merge failed")),
+        "the error answered the wait: {answer:?}"
+    );
+    assert!(parks > 0, "a seal waited on the merge for the pieces");
+    assert!(
+        woken >= 1,
+        "the error's post woke the writer: {parks} parks, {woken} wakes"
+    );
+    h.hold_merges_from_handle(false, false);
+    drop(h);
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// Where the room is in reach the frozen list's allowance is the live
+/// table's top (`Db::frozen_room`): beside a frozen table whose seal has
+/// not landed, the writer's next seal waits for that landing and freezes
+/// its table with none ahead, so one frozen table stands at a time; with no
+/// room kept (`Options::seal_room` off) the count alone bounds the list and
+/// the second table is frozen beside the first at once.
+#[test]
+fn a_second_table_is_frozen_once_the_first_has_landed_where_the_room_is_in_reach() {
+    let mb = |x: u64| x << 20;
+    for (name, room) in [("room-freeze", true), ("room-freeze-off", false)] {
+        let d = dir(name);
+        let inject = std::sync::Arc::new(supdb::ZInject::new());
+        inject.set_room(mb(60), mb(18), mb(6));
+        let mut db = Db::create(
+            &d,
+            Options {
+                seal_bytes: 1 << 20,
+                seal_max_pct: 0,
+                seal_room: room,
+                // The open's figure out of the way: the count, or the top.
+                frozen_bytes: usize::MAX,
+                zpages_inject: Some(inject),
+                ..common::options()
+            },
+        )
+        .unwrap();
+        let watch = Watchdog::arm("a seal beside a frozen table never returned");
+        db.hold_seal_landing(true);
+        let v = vec![b'v'; 400];
+        let mut k = 0u32;
+        let mut load = |db: &mut Db| {
+            for _ in 0..100 {
+                let key = k.wrapping_mul(2_654_435_761);
+                db.append(format!("key-{key:010}").as_bytes(), &v);
+                k += 1;
+            }
+            db.commit().unwrap();
+        };
+        while db.frozen_tables() == 0 {
+            load(&mut db);
+        }
+        assert_eq!(db.frozen_tables(), 1, "{name}: the first seal, held");
+        let w0 = db.seal_waits();
+        // The landing let go half a second on: a writer that waits for it
+        // is woken by it.
+        let release = db.release_seal_landing_after(std::time::Duration::from_millis(500));
+        let mut most = 1;
+        let seals = |db: &Db| db.seal_waits().joins + db.frozen_tables() as u64;
+        let before = seals(&db);
+        // Until the next table is sealed, beside the first or after it.
+        while seals(&db) == before && db.seal_waits().frozen_byte_waits == w0.frozen_byte_waits {
+            load(&mut db);
+            most = most.max(db.frozen_tables());
+        }
+        let w = db.seal_waits();
+        release.join().unwrap();
+        drop(watch);
+        assert_eq!(
+            (most, w.frozen_byte_waits - w0.frozen_byte_waits),
+            if room { (1, 1) } else { (2, 0) },
+            "{name}: the most tables frozen at once, and the writer's waits: {w:?}"
+        );
+        db.hold_seal_landing(false);
+        db.flush().unwrap();
+        db.settle().unwrap();
+        drop(db);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
+/// The room holds back the most the other owners have grown between two of
+/// its readings (`Room`): a landing that finds them ten megabytes up leaves
+/// that much out of the top beside what they hold now, and the next
+/// reading, with nothing grown, leaves it out still, since what grew once
+/// between two readings may again before the next.
+#[test]
+fn the_room_holds_back_the_others_largest_step_between_two_readings() {
+    let mb = |x: u64| x << 20;
+    let (limit, kernel) = (mb(60), mb(6));
+    let d = dir("room-step");
+    let inject = std::sync::Arc::new(supdb::ZInject::new());
+    inject.set_room(limit, mb(18), kernel);
+    let mut db = Db::create(
+        &d,
+        Options {
+            seal_bytes: 1 << 20,
+            seal_max_pct: 0,
+            zpages_inject: Some(inject.clone()),
+            ..common::options()
+        },
+    )
+    .unwrap();
+    let get = |db: &Db, name: &str| {
+        db.memory_census()
+            .iter()
+            .find(|(k, _)| k == name)
+            .map_or(0, |(_, v)| *v)
+    };
+    let v = vec![b'v'; 400];
+    let mut k = 0u32;
+    // One seal, its landing held.
+    let mut seal = |db: &mut Db| {
+        db.hold_readable_landing(true);
+        while get(db, "mem_frozen_n") + get(db, "mem_handed_n") == 0 {
+            for _ in 0..100 {
+                let key = k.wrapping_mul(2_654_435_761);
+                db.append(format!("key-{key:010}").as_bytes(), &v);
+                k += 1;
+            }
+            db.commit().unwrap();
+            assert!(k < 40_000, "no seal in {k} keys");
+        }
+    };
+    seal(&mut db);
+    assert_eq!(
+        get(&db, "room_step"),
+        0,
+        "no reading has found the others grown"
+    );
+    let before = get(&db, "room_top");
+    // With no step measured the room holds back what the others hold.
+    assert_eq!(before, (limit - 2 * (mb(18) + kernel)) / 3);
+    // The others grown by ten megabytes while the seal runs.
+    inject.set_room(limit, mb(28), kernel);
+    db.hold_readable_landing(false);
+    db.settle().unwrap();
+    assert_eq!(
+        get(&db, "room_step"),
+        mb(10),
+        "the landing's reading measured the step"
+    );
+    // A merge's keys are a few hundred kilobytes here: the step is the
+    // larger, and is what the room leaves out.
+    assert!(get(&db, "room_reserve") < mb(10));
+    let stepped = (limit - mb(28) - kernel - mb(10)) / 3;
+    assert_eq!(
+        get(&db, "room_top"),
+        stepped,
+        "the step left out of the room"
+    );
+    // And the pieces' allowance is that top, one table's share, over what
+    // a piece standing costs (`Db::pieces_over`).
+    let piece = get(&db, "room_piece_const_n");
+    assert!(piece > 0 && stepped / piece > 0);
+    assert_eq!(
+        get(&db, "room_piece_allow_n"),
+        stepped / piece,
+        "the pieces' allowance is one table's share"
+    );
+    // Another seal with nothing grown: the step stands.
+    seal(&mut db);
+    db.hold_readable_landing(false);
+    db.settle().unwrap();
+    assert_eq!(get(&db, "room_step"), mb(10));
+    assert_eq!(
+        get(&db, "room_top"),
+        stepped,
+        "held back at the next reading too"
+    );
+    // And the kernel's charge grown counts as the others' does.
+    seal(&mut db);
+    inject.set_room(limit, mb(28), kernel + mb(12));
+    db.hold_readable_landing(false);
+    db.settle().unwrap();
+    assert_eq!(
+        get(&db, "room_step"),
+        mb(12),
+        "the kernel's growth is a step"
+    );
+    assert_eq!(
+        get(&db, "room_top"),
+        (limit - mb(28) - kernel - mb(12) - mb(12)) / 3
+    );
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// A store whose tables stand far out of reach of the room it read at its
+/// open reads it once: no freeze and no landing of a load of several seals
+/// reads the platform again, whatever the other owners do meanwhile.
+#[test]
+fn a_landing_out_of_reach_of_the_room_reads_nothing() {
+    let d = dir("room-far");
+    let inject = std::sync::Arc::new(supdb::ZInject::new());
+    inject.set_room(1 << 40, 1 << 20, 1 << 20);
+    let mut db = Db::create(
+        &d,
+        Options {
+            seal_bytes: 1 << 20,
+            seal_max_pct: 0,
+            zpages_inject: Some(inject.clone()),
+            ..common::options()
+        },
+    )
+    .unwrap();
+    let reads = |db: &Db| {
+        db.memory_census()
+            .iter()
+            .find(|(k, _)| k == "room_reads_n")
+            .map_or(0, |(_, v)| *v)
+    };
+    assert_eq!(reads(&db), 1, "the open's reading");
+    let v = vec![b'v'; 400];
+    for k in 0..40_000u32 {
+        let key = k.wrapping_mul(2_654_435_761);
+        db.append(format!("key-{key:010}").as_bytes(), &v);
+        if k % 100 == 99 {
+            db.commit().unwrap();
+        }
+        if k == 20_000 {
+            // The others grown by a gigabyte: still far from the limit.
+            inject.set_room(1 << 40, 1 << 30, 1 << 20);
+        }
+    }
+    db.flush().unwrap();
+    db.settle().unwrap();
+    let w = db.seal_waits();
+    assert!(
+        w.joins >= 4 && w.publishes >= 4,
+        "the fixture seals and lands"
+    );
+    assert_eq!(reads(&db), 1, "no freeze and no landing read again");
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// A landing that finds the room no longer holding the live table asks the
+/// trim thread for a look (`Options::forms_trim_bytes`), once a landing;
+/// a store that read no limit asks none, however it loads.
+#[test]
+fn a_landing_asks_a_trim_only_where_the_room_is_short() {
+    let mb = |x: u64| x << 20;
+    let (unread, trims, landings) = room_trim_asks("room-trim-unread", Some(None), None);
+    assert!(landings >= 4, "the fixture lands {landings} times");
+    assert_eq!((unread, trims), (0, 0), "no limit read, no trim asked");
+    // A room the tables stand in reach of whose others hold steady: every
+    // landing reads it and none finds the top lower, so none asks.
+    let short = Some(Some((mb(40), mb(10), mb(4))));
+    let (steady, _, landings) = room_trim_asks("room-trim-steady", short, None);
+    assert!(landings >= 4, "the fixture lands {landings} times");
+    assert_eq!(steady, 0, "a top that never fell asked {steady} trims");
+    // The same room with the others twelve megabytes up half way: the
+    // landing that reads them there finds the top lower and asks, and the
+    // trim thread trims for the ask, under any stride.
+    let (short, trims, landings) =
+        room_trim_asks("room-trim-short", short, Some((mb(40), mb(22), mb(4))));
+    assert!(short >= 1, "a room that fell short asked {short} trims");
+    // The trim is glibc's (`malloc_trim`): where the allocator is another,
+    // the ask is made and nothing trims for it.
+    if cfg!(all(target_os = "linux", target_env = "gnu")) {
+        assert!(trims >= 1, "{short} asks and {trims} trims made");
+    }
+    assert!(
+        short <= landings,
+        "{short} asks, at most one a landing of {landings}"
+    );
+}
+
+/// A room that holds the tables asks no trim, whatever its reading does
+/// between two landings: a limit far past anything the tables take, and
+/// the platform's own reading on a machine whose memory holds the load,
+/// where the reserve for a merge's cuts grows at every seal's landing and
+/// lowers the top a little each time.
+#[test]
+fn a_landing_asks_no_trim_where_the_room_holds_the_tables() {
+    let (roomy, _, landings) = room_trim_asks(
+        "room-trim-roomy",
+        Some(Some((1 << 40, 1 << 20, 1 << 20))),
+        // And the others a gigabyte up half way: still far from the limit.
+        Some((1 << 40, 1 << 30, 1 << 20)),
+    );
+    assert!(landings >= 4, "the fixture lands {landings} times");
+    assert_eq!(roomy, 0, "a room of a terabyte asked {roomy} trims");
+    let (platform, _, landings) = room_trim_asks("room-trim-platform", None, None);
+    assert!(landings >= 4, "the fixture lands {landings} times");
+    assert_eq!(platform, 0, "the platform's room asked {platform} trims");
+}
+
+/// A live table the handles write (`Options::share_on_write`) counts
+/// nothing toward the writer's bytes, and is sealed by the room all the
+/// same: under a top its blocks pass and a threshold it never reaches, the
+/// writer's commits seal it at the top, each such seal the room's.
+#[test]
+fn a_small_room_seals_a_table_the_handles_write() {
+    let mb = |x: u64| x << 20;
+    let d = dir("room-shared");
+    let inject = std::sync::Arc::new(supdb::ZInject::new());
+    inject.set_room(mb(80), mb(4), mb(4));
+    let mut db = Db::create(
+        &d,
+        Options {
+            seal_bytes: 256 << 20,
+            seal_max_pct: 0,
+            zpages_inject: Some(inject),
+            share_on_write: true,
+            // Sharing is a held log's with no frames.
+            sync: supdb::SyncPolicy::Explicit,
+            held_frames: false,
+            adaptive_shape: false,
+            ..common::options()
+        },
+    )
+    .unwrap();
+    assert!(db.shares(), "the premise: the store shares on demand");
+    let h = db.writer().unwrap();
+    let v = vec![b'v'; 400];
+    let mut shared = 0u32;
+    for k in 0..120_000u32 {
+        let key = k.wrapping_mul(2_654_435_761);
+        let key = format!("key-{key:010}");
+        // A write a full table refused is made again after the commit
+        // that freezes it.
+        while !h.put(key.as_bytes(), &v).unwrap() {
+            db.commit().unwrap();
+        }
+        shared += 1;
+        if k % 100 == 99 {
+            db.commit().unwrap();
+        }
+    }
+    assert_eq!(shared, 120_000, "the premise: every write the handle's");
+    db.commit().unwrap();
+    db.flush().unwrap();
+    db.settle().unwrap();
+    let w = db.seal_waits();
+    assert!(
+        w.room_seals >= 2,
+        "the room sealed {} of {} tables the handle wrote",
+        w.room_seals,
+        w.joins
+    );
+    drop(h);
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// Where the room holds the tables the threshold makes, the room seals
+/// nothing and the seals are the ones a store with no limit read makes,
+/// by count; with no limit read a table has no top at all.
+#[test]
+fn a_room_with_space_leaves_the_seals_the_threshold_makes() {
+    let (unread, unread_room, unread_tops) =
+        room_load("room-space-unread", Some(None), 2 << 20, 40_000, 400);
+    assert!(
+        unread_tops.is_empty(),
+        "no limit read, no top: {unread_tops:?}"
+    );
+    assert_eq!(unread_room, 0);
+    assert!(unread >= 4, "the fixture seals {unread} tables");
+    let (roomy, roomy_room, tops) = room_load(
+        "room-space",
+        Some(Some((1 << 40, 1 << 20, 1 << 20))),
+        2 << 20,
+        40_000,
+        400,
+    );
+    assert!(!tops.is_empty());
+    assert_eq!(roomy_room, 0, "the room sealed none");
+    assert_eq!(roomy, unread, "the threshold's seals, by count");
+}
+
+/// Where the room's top is below the tables the threshold makes, a table
+/// is sealed once its blocks reach the top, each seal the room's; where
+/// the top is below what a table's first blocks take, a table is still
+/// not sealed before it holds `SEAL_CAP_FLOOR` of records -- a megabyte
+/// of keys and values here is never sealed by the room, two are.
+#[test]
+fn a_small_room_seals_a_table_at_its_top_and_no_sooner_than_the_floor() {
+    let mb = |x: u64| x << 20;
+    // A threshold of 256 MiB no table of this load reaches; a top of 24
+    // MiB each table's blocks pass.
+    let (seals, room, _) = room_load(
+        "room-small",
+        Some(Some((mb(80), mb(4), mb(4)))),
+        256 << 20,
+        120_000,
+        400,
+    );
+    assert!(room >= 2, "the small room sealed {room} of {seals}");
+    // The same load with no limit read seals at the flush alone: the
+    // room's seals are every seal but the flush's.
+    let (unread, unread_room, _) =
+        room_load("room-small-unread", Some(None), 256 << 20, 120_000, 400);
+    assert_eq!((unread, unread_room), (1, 0), "the threshold seals nothing");
+    assert_eq!(seals, room + 1, "every seal the room's but the flush's");
+    // A top of a few kilobytes, which the table's first blocks pass at its
+    // first write: a megabyte's records less a little are never sealed, two
+    // megabytes' are, by the floor.
+    let tiny = Some(Some((mb(10), mb(5), mb(5) - (12 << 10))));
+    let (under, under_room, _) = room_load("room-floor-under", tiny, 256 << 20, 2_000, 400);
+    assert_eq!(
+        (under, under_room),
+        (1, 0),
+        "under the floor the flush alone seals"
+    );
+    let (over, over_room, _) = room_load("room-floor-over", tiny, 256 << 20, 6_000, 400);
+    assert!(
+        over_room >= 1,
+        "past the floor the room seals: {over} {over_room}"
+    );
+}
+
 /// A table `sync` handed to a seal is frozen at the writer's next write
 /// once the list has room, and room is the bytes' too: beside one frozen
 /// table whose seal is held, past the bytes, the write waits for the

@@ -8,6 +8,118 @@ a tenth behind its comparator or behind a shape the engine already reaches.
 
 ## High priority
 
+- [ ] **The full rewrite of a store ten times its bound at the writer's
+  pace.** Under a bound the writer waits on the merges once the pieces
+  standing cost more than a table's share (`Db::pieces_over`;
+  `bench/DESIGN.md`, the bounded rewrite, an acceptable loss), and at
+  thirty million keys under 332 MiB the full rewrite's burst is 238 s for
+  21 s of the writer's CPU (`SUPDB_MERGE_TRACE=1 SUPDB_LAG_MARK=1 SUPDB_LAG_COUNTERS=1 sh bench/scripts/ooc.sh 348127232 --arms supdb --top 30000000 --bottom 30000000 --reps 1 --ops-div 100 --passes load,lag`,
+  at `72f68429`). What the merges wait on there, by the plan's trace of
+  the same run: a plan starts one merge of one range (`merge_bytes_cap`),
+  387 of them in the burst, and each plan's look for ranges to promote
+  (`Maint::promote_ranges`) takes 402 ms at the median and 946 at most
+  with some four thousand pieces standing, 150 s of the burst, and
+  promotes nothing; one merge is in flight at 358 of the 387 plans where
+  two or three may run. Done when the same run's burst is within twice
+  the writer's CPU, with the pieces standing held as they are.
+- [ ] **The bounded rewrite's pace moves two and a half times between
+  runs, with the top two maxima leave it.** At thirty million keys under
+  332 MiB
+  (`SUPDB_MERGE_TRACE=1 SUPDB_LAG_MARK=1 SUPDB_LAG_COUNTERS=1 sh bench/scripts/ooc.sh 348127232 --arms supdb --top 30000000 --bottom 30000000 --reps 1 --ops-div 100 --passes load,lag`)
+  the full rewrite's burst, between `lagmark supdb 10 end` and
+  `lagmark supdb 100 start`, is 198 and 238 s with 276 and 353 merges in
+  two runs at `72f68429`, 430 s with 777 at `3164b391`, and 553 s with
+  1,270 at `26ebc709`, each merge of the same size and the store
+  finishing in each. The count the pace follows is the live table's top
+  at the pass's end (`room_top` in the census, the pieces' allowance
+  `room_piece_allow_n` being that over a piece's bytes): 26.2 and 21.8 MB
+  in the two fast runs, 15.7 and 12.6 in the two slow, where the writer
+  waits on the merges 254 and 411 times for 265 and 389 s against 4 and
+  49 times for 5 and 39 s, and a range is merged at 45 to 50 pieces
+  where the fast runs merge it at 77. Two figures the room takes out of
+  every reading are maxima that only rise, and each held one slow run's
+  top down. The step, the most the others grew between two readings
+  (`room_step`): 68.3 MB from the load on in the run at `3164b391`
+  against 48.0 and 55.0 in the fast two. And the copy the next seal
+  will make, taken as the largest any seal has made (`Room::copy_most`,
+  `room_copies_peak`): 88.9 MB in the run at `26ebc709` against 44.6
+  and 43.2, made of a table that carried a top of 76.8 MB across the
+  load's settle, the last reading having been made during the flush
+  with 68.4 MB held by the others and nothing having read again after
+  the settle's merges had grown the heap by thirty. The ways. The last
+  copy made in place of the largest ever, and the step let fall as
+  readings come in under it: each comes back down by itself, and what
+  each gives up is a guard against a kill and not a pace (a top given
+  just before a larger copy is made, or before the others grow by as
+  much again), so either is held to the run several times over and its
+  test fed both ways. Or a reading where the settle ends, which closes
+  the way the large copy came in and leaves both maxima as they are.
+  Done when the run's burst reads the fast runs' merges in ten runs of
+  ten, the store finishing in each.
+- [ ] **A plan's look for ranges to promote reads every due range's
+  pieces.** `Maint::promote_ranges` is asked of every due range at every
+  plan, and with every range due it sorts the pieces of each by keys
+  read from their files: 402 ms a plan at the median in the run the item
+  above cites, beside 5.8 ms for the due list (`Reader::merge_due`) and
+  0.3 ms for the capped run (`Maint::cap_due`). A range whose pieces
+  overlap, which a shuffled writer's always do, can be refused from what
+  the pieces' names and facts already say. Done when a plan over a store
+  whose every range is due takes no longer than its due list.
+- [ ] **The room's top asked by the test a commit already makes.** A
+  commit asks whether the live table reached the top its room gave it
+  (`Db::commit`, `Db::room_floor`): a load and a test of the charge's flag at every
+  commit, and the floor out of line. The commit's own compare cannot
+  carry it: that is the writer's count of record bytes against a figure
+  made at each commit (`Reader::threshold_for`), where the top is held
+  against the table's charged blocks, which any thread that takes one
+  moves. What the commit does test already is the table's flag
+  (`MemTable::full`), so: the table marked full where its log takes a
+  block (`MemTable::note_records`, `note_entries`) if its charge is at
+  the top and its records at `SEAL_CAP_FLOOR`; the same asked where a
+  reading sets the top (`room_reread`); and the commit's test gone, so a store
+  with no room in reach reads what it read before the room. What stops it
+  today: a table at its top by a block of its keys or its index is then
+  marked at the next block of its log or the next reading, not at the
+  next commit; the floor becomes the table's count of its records, not
+  the writer's; and a shared table has no such hook, its handles taking
+  blocks inside `ByteArena::reserve_shared`, so a shared table at its top
+  with no landing coming is marked by nothing
+  (`a_small_room_seals_a_table_the_handles_write`). For the shared table:
+  `reserve_shared` tells its caller of a new block, priced on the shared
+  probes; or the commit keeps its question for shared tables alone; or
+  the shared case stays as it is. Done when a commit's instructions are
+  `80ca119`'s by `sh scripts/cost.sh 80ca119 commit_durable
+  commit_buffered`, with the room's tests and the thirty-million-key run
+  under 332 MiB as they are.
+- [ ] **A commit's sync that waits most of a second in the ten-percent
+  burst under a bound.** At ten million keys under 1.25 GiB
+  (`SUPDB_LAG_MARK=1 SUPDB_LAG_COUNTERS=1 sh bench/scripts/ooc.sh
+  1342177280 --arms supdb --top 10000000 --bottom 10000000 --reps 1
+  --ops-div 10 --passes load,lag`), the lag sweep's ten-percent burst
+  takes over 1.2 s in some passes where it takes 0.6 to 0.8 in the rest,
+  for the same CPU of the writer's: 3 passes of 14 at `d4d51e48`, 1 of 4
+  at `283d193e`, none of 12 at `80ca119`, which is a split one rate
+  gives about one time in nine. In a slow pass, with every thread's
+  state, CPU and kernel stack read from `/proc` every 10 ms and cut to
+  the burst (between `lagmark supdb 1 end` and `lagmark supdb 10 start`),
+  the writer is in its own `fdatasync` for 0.87 s of a burst of 1.56,
+  0.66 s of it one call (`folio_wait_writeback`,
+  `__filemap_fdatawait_range`, `file_write_and_wait_range`,
+  `generic_buffers_fsync_noflush`, `ext4_sync_file`), while a seal's
+  thread writes its piece out and the segment work, the upkeep and the
+  trim are parked; one sample has the segment work in
+  `blkdev_issue_discard` under `ext4_truncate`. The room is out of the
+  tables' reach in these passes and asks nothing. Next: enough passes at
+  each of the three commits to resolve the rate, then a bisect of the
+  base's history by the count of fdatasyncs over a tenth of a second a
+  burst. Done when the burst's passes over 1.2 s are as many as
+  `80ca119`'s, or the wait is shown to be the host's at all three.
+- [ ] **A seal's plan starts one merge.** A seal's landing plans through
+  `Maint::maybe_compact`, once, where a merge's landing plans through
+  `Maint::plan_merges` until as many run as may (`Options::merge_parallel`):
+  after a seal lands with every range due, the second merge waits for the
+  first one's landing. Done when a seal's plan fills the merges' room as a
+  merge's does, with `tests/fences.rs`' counts of merges landed held.
 - [ ] **The buffered arm's first burst at a hundred thousand keys, 0.95x
   of the base on the hosted runners.** `supdb-ingest`'s `scan-lag
   updates_per_s_lag1pct` at 100000 read 0.949x [0.920, 0.988] and 0.961x
@@ -563,9 +675,15 @@ a tenth behind its comparator or behind a shape the engine already reaches.
   minutes on an Intel Xeon 6975P-C in `ci` run 48180440871 and 213 on an
   AMD EPYC 9V45 in run 48211161331, every round 5.2-5.7 minutes against
   3.4-3.5, while `top-rocksdb` read 130 on the EPYC and 151 on the Xeon, so
-  the class does not order them. Done when every slice's limit is drawn
-  from its slowest round on the hosts the label has served, with a
-  fifth to spare, or the slices are cut so that the slowest fits.
+  the class does not order them. With a sitting a job of its own, one
+  slice's two sittings land on two runners: in `ci` run 48911760141 (at
+  `01d893a0`) `low-buffered` took 2.91 minutes a round in one and 1.63 in
+  the other, 1.8 times, while `top-lmdb` took 6.1-6.2, and a `top-lmdb`
+  sitting of about twenty rounds at run 48835100437's 7.8 minutes a round
+  on a runner that much slower is near 290 minutes, past the limit. Done
+  when every slice's limit is drawn from its slowest round on the hosts
+  the label has served, with a fifth to spare, or the slices are cut so
+  that the slowest fits.
 - [ ] **A pairing's arms have one predecessor each.** A round of the quick
   gate is `bench run --reps 1`, and `run::rep_order` at rep one is the
   plan's order, so across every round of both builds an arm's ordered load

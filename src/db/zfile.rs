@@ -10126,6 +10126,20 @@ pub struct ZInject {
     /// the drops (`ZInject::skip_drops`): a drop that takes nothing, as one
     /// over pages dirty, under writeback, locked or mapped leaves its range.
     pub drop_skips: AtomicU64,
+    /// The group's limit the seal's room reads (`Options::room_top`), bytes;
+    /// 0 for the platform's reading, and with it the two below, and
+    /// `u64::MAX` for a platform that says nothing.
+    pub room_limit: AtomicU64,
+    /// The anonymous bytes of the process's other owners the room reads:
+    /// the seam reads the group's anonymous bytes as these and the store's
+    /// tables' own bytes beside them, as the platform's reading holds both.
+    pub room_others: AtomicU64,
+    /// The kernel's charge the room reads.
+    pub room_kernel: AtomicU64,
+    /// What the others hold more for every level-0 piece standing, in the
+    /// room's reading: the reading fed back with what the store's own
+    /// seals make (`set_room_piece`).
+    pub room_piece: AtomicU64,
 }
 
 impl Default for ZInject {
@@ -10144,6 +10158,10 @@ impl Default for ZInject {
             late_ask_ms: AtomicU64::new(0),
             convert_price_ns: AtomicU64::new(0),
             drop_skips: AtomicU64::new(0),
+            room_limit: AtomicU64::new(0),
+            room_others: AtomicU64::new(0),
+            room_kernel: AtomicU64::new(0),
+            room_piece: AtomicU64::new(0),
         }
     }
 }
@@ -10172,6 +10190,47 @@ impl ZInject {
 
     pub fn set_slack(&self, bytes: u64) {
         self.slack.store(bytes, Ordering::Release);
+    }
+
+    /// The seal's room read as a group limited at `limit` bytes, the
+    /// process's other owners at `others` anonymous bytes beside the
+    /// store's tables, and the kernel's charge at `kernel`.
+    pub fn set_room(&self, limit: u64, others: u64, kernel: u64) {
+        self.room_others.store(others, Ordering::Release);
+        self.room_kernel.store(kernel, Ordering::Release);
+        self.room_limit.store(limit, Ordering::Release);
+    }
+
+    /// The room's reading of the others raised by `bytes` for every level-0
+    /// piece standing at it: a store whose pieces stand as the kernel's
+    /// and the heap's bytes, as they do, fed back through the seam.
+    pub fn set_room_piece(&self, bytes: u64) {
+        self.room_piece.store(bytes, Ordering::Release);
+    }
+
+    /// What the reading holds more a piece standing (`set_room_piece`).
+    pub(crate) fn room_piece(&self) -> u64 {
+        self.room_piece.load(Ordering::Acquire)
+    }
+
+    /// The seal's room read as a platform that says nothing of a limit.
+    pub fn set_room_unread(&self) {
+        self.room_limit.store(u64::MAX, Ordering::Release);
+    }
+
+    /// The room's reading as set, `None` for the platform's: the limit,
+    /// the other owners' anonymous bytes and the kernel's charge, or
+    /// nothing read.
+    pub(crate) fn room(&self) -> Option<Option<(u64, u64, u64)>> {
+        match self.room_limit.load(Ordering::Acquire) {
+            0 => None,
+            u64::MAX => Some(None),
+            limit => Some(Some((
+                limit,
+                self.room_others.load(Ordering::Acquire),
+                self.room_kernel.load(Ordering::Acquire),
+            ))),
+        }
     }
 
     /// The next `drops` drops a build asks of its own output, where it
@@ -10775,17 +10834,48 @@ pub(super) fn time_file_decodes(
 /// `MemAvailable` less the margin (`Budget::within_available`), since
 /// neither a group's limit nor the machine's total sees the other processes
 /// beside the store. Off Linux there is no reading.
+///
+/// The group's usage, which only the room's top reads (`Budget::kernel`),
+/// is read where `usage` says (`Usage::Read`), and left out otherwise.
+///
+/// One function for both readings, so that the reading's body has one
+/// caller and is inlined into it, as it was before the room's reading
+/// came: the cost gate holds the reading's work under `read_budget`
+/// (scripts/cost-hot.txt), and a second caller took the body out of line.
 // The door (tests/data/door.txt): /proc and cgroup reads (G3: Memory).
 #[allow(clippy::disallowed_methods)]
 #[cfg(target_os = "linux")]
-pub fn read_budget() -> Option<Budget> {
-    budget_from(&|p: &Path| std::fs::read_to_string(p).ok())
+pub fn read_budget(usage: Usage) -> Option<Budget> {
+    budget_from(
+        &|p: &Path| std::fs::read_to_string(p).ok(),
+        usage == Usage::Read,
+    )
+}
+
+/// Whether a reading of the platform (`read_budget`) takes the group's
+/// usage: the room's top alone asks for it (`Options::room_top`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Usage {
+    /// Left out: every reading but the room's.
+    Left,
+    /// Read beside the rest, so the reading carries what the kernel holds
+    /// charged (`Budget::kernel`).
+    Read,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The platform's readings taken on this thread, each `budget_from`:
+    /// what a test holds an open to (`Platform`).
+    pub(crate) static BUDGET_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// `read_budget` over the files `read` gives, so a test can hand it a
-/// machine this host is not.
+/// machine this host is not; the group's usage read where `usage` is.
 #[cfg(target_os = "linux")]
-fn budget_from(read: &dyn Fn(&Path) -> Option<String>) -> Option<Budget> {
+fn budget_from(read: &dyn Fn(&Path) -> Option<String>, usage: bool) -> Option<Budget> {
+    #[cfg(test)]
+    BUDGET_READS.with(|n| n.set(n.get() + 1));
     let meminfo = read(Path::new("/proc/meminfo"))?;
     let total = parse_meminfo_total(&meminfo)?;
     let available = parse_meminfo_available(&meminfo);
@@ -10800,10 +10890,15 @@ fn budget_from(read: &dyn Fn(&Path) -> Option<String>) -> Option<Budget> {
                     .filter(|l| *l < V1_NO_LIMIT)
                     .unwrap_or(total)
                     .min(total);
+                let usage = usage
+                    .then(|| read(&dir.join("memory.usage_in_bytes")))
+                    .flatten()
+                    .and_then(|t| t.trim().parse::<u64>().ok());
                 return Some(
                     Budget::of(limit, st.rss.saturating_add(st.rss_huge), st.refaults)
                         .with_cache(st.cache)
                         .with_shmem(st.shmem)
+                        .with_usage(usage)
                         .within_available(available),
                 );
             }
@@ -10830,10 +10925,15 @@ fn budget_from(read: &dyn Fn(&Path) -> Option<String>) -> Option<Budget> {
                         _ => break,
                     }
                 }
+                let usage = usage
+                    .then(|| read(&leaf.join("memory.current")))
+                    .flatten()
+                    .and_then(|t| t.trim().parse::<u64>().ok());
                 return Some(
                     Budget::of(limit, st.anon, st.refaults)
                         .with_cache(st.file)
                         .with_shmem(st.shmem)
+                        .with_usage(usage)
                         .within_available(available),
                 );
             }
@@ -10855,7 +10955,7 @@ fn budget_from(read: &dyn Fn(&Path) -> Option<String>) -> Option<Budget> {
 }
 
 #[cfg(not(target_os = "linux"))]
-pub fn read_budget() -> Option<Budget> {
+pub fn read_budget(_usage: Usage) -> Option<Budget> {
     None
 }
 
@@ -10873,7 +10973,7 @@ pub fn read_budget() -> Option<Budget> {
 /// less `blocks::mapped_resident_bytes`). `None` where the platform gives
 /// no reading.
 pub(crate) fn unreclaimable_slack(held: u64) -> Option<i64> {
-    let b = read_budget()?;
+    let b = read_budget(Usage::Left)?;
     let coming =
         super::blocks::mapped_bytes().saturating_sub(super::blocks::mapped_resident_bytes());
     Some(slack_of(&b, held, coming as u64))
@@ -10983,6 +11083,57 @@ mod tests {
         }
     }
 
+    /// The group's usage is read where the reading is the room's, and only
+    /// there: the plain reading opens no usage file and carries no kernel
+    /// figure, and the room's opens it and carries one, in either group.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_groups_usage_is_read_for_the_room_alone() {
+        use std::cell::RefCell;
+        let gib = 1u64 << 30;
+        for (name, v1, v2, usage) in [
+            ("v1", Some(4 * gib), None, "/cg/g/memory.usage_in_bytes"),
+            ("v2", None, Some(4 * gib), "/cg2/g/memory.current"),
+        ] {
+            let base = machine(Some(16 * gib), v1, v2);
+            let asked = RefCell::new(Vec::<String>::new());
+            let read = |p: &Path| {
+                asked.borrow_mut().push(p.display().to_string());
+                if p == Path::new(usage) {
+                    return Some(format!("{}\n", 600u64 << 20));
+                }
+                // The group's page cache, which the kernel's figure is
+                // taken beside (`Budget::with_usage`).
+                match p.to_str()? {
+                    "/cg/g/memory.stat" => base(p).map(|t| t + "cache 0\n"),
+                    "/cg2/g/memory.stat" => base(p).map(|t| t + "file 0\n"),
+                    _ => base(p),
+                }
+            };
+            let plain = budget_from(&read, false).expect(name);
+            assert!(
+                !asked.borrow().iter().any(|p| p == usage),
+                "{name}: {:?}",
+                asked.borrow()
+            );
+            assert_eq!(plain.kernel, None, "{name}");
+            asked.borrow_mut().clear();
+            let room = budget_from(&read, true).expect(name);
+            assert!(
+                asked.borrow().iter().any(|p| p == usage),
+                "{name}: {:?}",
+                asked.borrow()
+            );
+            assert!(room.kernel.is_some(), "{name}");
+            // The rest of the reading is the plain one's.
+            assert_eq!(
+                (room.limit, room.anon, room.budget),
+                (plain.limit, plain.anon, plain.budget),
+                "{name}"
+            );
+        }
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn every_reading_is_held_under_what_the_machine_has_available() {
@@ -10997,12 +11148,12 @@ mod tests {
             ("host", None, None, 16 * gib),
         ];
         for (name, v1, v2, limit) in cases {
-            let roomy = budget_from(&machine(Some(16 * gib), v1, v2)).expect(name);
+            let roomy = budget_from(&machine(Some(16 * gib), v1, v2), true).expect(name);
             assert_eq!(roomy.limit, limit, "{name}");
             assert_eq!(roomy.budget, limit - anon - margin(limit), "{name}");
-            let unsaid = budget_from(&machine(None, v1, v2)).expect(name);
+            let unsaid = budget_from(&machine(None, v1, v2), true).expect(name);
             assert_eq!(unsaid, roomy, "{name}");
-            let crowded = budget_from(&machine(Some(2 * gib), v1, v2)).expect(name);
+            let crowded = budget_from(&machine(Some(2 * gib), v1, v2), true).expect(name);
             assert_eq!(crowded.budget, 2 * gib - margin(limit), "{name}");
             assert_eq!(
                 (crowded.limit, crowded.anon),
@@ -11015,7 +11166,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn the_platform_gives_a_reading_on_this_host() {
-        let b = read_budget().expect("linux reads /proc/meminfo at least");
+        let b = read_budget(Usage::Left).expect("linux reads /proc/meminfo at least");
         assert!(b.limit > 0 && b.budget < b.limit, "{b:?}");
         assert!(b.anon < b.limit, "{b:?}");
     }

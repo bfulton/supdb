@@ -689,6 +689,130 @@ fn stored_bytes(dir: &Path) -> u64 {
         .sum()
 }
 
+/// A writer parked for the merges under a cipher holds nothing of the
+/// cache: it waits unpinned (`Reader::unpinned`), and the cache of
+/// plaintext, which gives nothing back that a pinned reader could have
+/// been lent, turns over within its budget while a handle reads the
+/// store through beside it. The writer waits on a merge held in flight,
+/// over the pieces' allowance of a room with nothing to spare; the store
+/// is several times its cache.
+#[test]
+fn a_writer_parked_for_the_merges_holds_none_of_the_cache() {
+    let _quiet = one_at_a_time();
+    let mb = |x: u64| x << 20;
+    let cache: u64 = 2 << 20;
+    let slack: u64 = 8 << 20;
+    let dir = scratch("parked-writer");
+    let inject = std::sync::Arc::new(supdb::ZInject::new());
+    inject.set_room(mb(32), mb(18), mb(6));
+    inject.set_room_piece(mb(4));
+    let mut db = Db::create(
+        &dir,
+        Options {
+            encryption: Encryption::Cipher(cipher(17).cache_bytes(cache)),
+            publish_in_background: true,
+            seal_bytes: 1 << 30,
+            seal_max_pct: 0,
+            l0_trigger: 4,
+            merge_parallel: 1,
+            merge_parallel_quiet: 1,
+            merge_bytes_cap: 1,
+            zpages_inject: Some(inject),
+            ..small()
+        },
+    )
+    .unwrap();
+    let watch =
+        common::Watchdog::arm("a writer parked for the merges under a cipher never returned");
+    let val = vec![b'v'; 400];
+    let next = std::cell::Cell::new(0u32);
+    let piece = |db: &mut Db, n: u32| {
+        for _ in 0..n {
+            let key = next.get().wrapping_mul(2_654_435_761);
+            db.append(format!("key-{key:010}").as_bytes(), &val);
+            next.set(next.get() + 1);
+        }
+        db.commit().unwrap();
+        db.seal()
+    };
+    let until = |what: &str, f: &dyn Fn() -> bool| {
+        let t = std::time::Instant::now();
+        while !f() {
+            assert!(t.elapsed().as_secs() < 30, "never: {what}");
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    };
+    // The store, partitioned; three seals' pieces under the trigger and a
+    // fourth that makes every range due, the first range's merge held.
+    for _ in 0..7 {
+        piece(&mut db, 8000).unwrap();
+        db.settle().unwrap();
+    }
+    db.flush().unwrap();
+    db.settle().unwrap();
+    let size = stored_bytes(&dir);
+    assert!(
+        size > 2 * (cache + slack),
+        "the store is {size} bytes, not several times its cache of {cache} and the slack"
+    );
+    for _ in 0..3 {
+        piece(&mut db, 1000).unwrap();
+        db.settle().unwrap();
+    }
+    db.hold_merge_landing(true);
+    piece(&mut db, 1000).unwrap();
+    until("the first range's merge", &|| db.merges_in_flight() == 1);
+    until("the fourth seal's landing", &|| !db.in_flight().0);
+
+    let parks = db.wake_counts().room.0;
+    let keys = next.get();
+    let h = db.reader().unwrap();
+    let returned = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let back = returned.clone();
+    let beside = std::thread::spawn(move || {
+        let t = std::time::Instant::now();
+        while h.wake_counts().room.0 <= parks && t.elapsed().as_secs() < 30 {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        let parked_at = h.wake_counts().room.0 > parks;
+        // The store read through twice beside the parked writer: several
+        // times the cache, which gives back as the scans go or holds them
+        // at its second line.
+        let mut seen = 0u32;
+        for _ in 0..2 {
+            h.scan(b"", usize::MAX, kv(&mut |_k, _v| seen += 1))
+                .unwrap();
+        }
+        let parked = parked_at && !back.load(std::sync::atomic::Ordering::SeqCst);
+        h.hold_merges_from_handle(false, false);
+        (seen, parked)
+    });
+    // The cache's counts from here: what it gives back and the most it
+    // holds are the scans', made while the writer is parked.
+    db.restart_cipher_peak();
+    let before = db.cipher_counts().unwrap().cache.evicted_units;
+    piece(&mut db, 1000).unwrap();
+    returned.store(true, std::sync::atomic::Ordering::SeqCst);
+    let (seen, parked) = beside.join().unwrap();
+    let c = db.cipher_counts().unwrap().cache;
+    drop(watch);
+    assert!(parked, "the premise: the writer waited through the reads");
+    assert!(
+        seen >= 2 * (keys - 1000),
+        "the scans read the store: {seen} of {keys} keys twice"
+    );
+    assert!(c.evicted_units > before, "nothing was given back: {c:?}");
+    assert!(
+        c.peak < cache + slack,
+        "the cache held {} bytes of a budget of {cache}: {c:?}",
+        c.peak
+    );
+    db.flush().unwrap();
+    db.settle().unwrap();
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A snapshot under a cipher holds a state and nothing of the cache. Its
 /// handle is pinned for the snapshot's life, and the cache of plaintext
 /// gives nothing back that a pinned reader could have been lent, so the
@@ -5350,4 +5474,145 @@ fn a_bare_log_file_after_a_cut_is_begun_again_where_the_store_goes_on() {
     assert_eq!(got.last(), Some(&v(0, 9999)));
     drop(db);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// What a level-0 piece standing costs by the store's mode, measured
+/// beside the figure the room divides a table's share by
+/// (`piece_standing_bytes`): the allocator's bytes in use and the group's
+/// kernel memory before and after 3,360 pieces are left standing over 56
+/// partitions, a piece. Both are the process's and its group's, so it is
+/// run alone and by name, and asserts nothing of them:
+///
+///     cargo test --profile checked --test cipher -- --ignored a_pieces_standing_cost_by_mode --nocapture
+#[test]
+#[ignore = "a measurement: run it alone, by name, with --ignored --nocapture"]
+fn a_pieces_standing_cost_by_mode() {
+    let _quiet = one_at_a_time();
+    let census = |db: &Db, name: &str| {
+        db.memory_census()
+            .iter()
+            .find(|(k, _)| k == name)
+            .map_or(0, |(_, v)| *v)
+    };
+    let kmem = || -> i64 {
+        let g = std::fs::read_to_string("/proc/self/cgroup").unwrap();
+        let path = g
+            .lines()
+            .find_map(|l| {
+                l.split(':')
+                    .nth(1)
+                    .filter(|c| *c == "memory")
+                    .and(l.split(':').nth(2))
+            })
+            .unwrap()
+            .to_string();
+        std::fs::read_to_string(format!(
+            "/sys/fs/cgroup/memory{path}/memory.kmem.usage_in_bytes"
+        ))
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap()
+    };
+    let heap = || -> i64 {
+        // SAFETY: reads the allocator's own counts.
+        let m = unsafe { libc::mallinfo2() };
+        (m.uordblks + m.hblkhd) as i64
+    };
+    for (name, one, enc) in [
+        ("plain", false, false),
+        ("onefile", true, false),
+        ("cipher", false, true),
+        ("cipheronefile", true, true),
+    ] {
+        let dir = scratch(&format!("piece-cost-{name}"));
+        let mut db = Db::create(
+            &dir,
+            Options {
+                encryption: if enc {
+                    Encryption::Cipher(cipher(23))
+                } else {
+                    Encryption::None
+                },
+                one_file: one,
+                seal_bytes: 1 << 30,
+                partition_bytes: Some(256 << 10),
+                l0_trigger: 1 << 20,
+                ..common::options()
+            },
+        )
+        .unwrap();
+        let key = |i: u32| format!("key-{i:08}").into_bytes();
+        let val = vec![b'v'; 100];
+        for i in 0..100_000u32 {
+            db.append(&key(i), &val);
+            if i % 1000 == 999 {
+                db.commit().unwrap();
+            }
+        }
+        db.commit().unwrap();
+        db.flush().unwrap();
+        db.settle().unwrap();
+        let (parts, p0) = db.levels();
+        let figure = census(&db, "room_piece_const_n");
+        // SAFETY: gives back the allocator's free pages.
+        unsafe { libc::malloc_trim(0) };
+        let (h0, k0) = (heap(), kmem());
+        for round in 0..60u32 {
+            for i in (round % 97..100_000u32).step_by(97) {
+                db.put(&key(i), &val);
+            }
+            db.commit().unwrap();
+            db.seal().unwrap();
+            db.settle().unwrap();
+        }
+        let (_, p1) = db.levels();
+        unsafe { libc::malloc_trim(0) };
+        let (h1, k1) = (heap(), kmem());
+        let n = (p1 - p0) as i64;
+        eprintln!(
+            "piececost {name}: partitions {parts} pieces {n} heap {} B a piece, kmem {} B a piece, both {}, the room's figure {figure}",
+            (h1 - h0) / n,
+            (k1 - k0) / n,
+            (h1 - h0 + k1 - k0) / n
+        );
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// The room's figure for a piece standing is its store's mode's
+/// (`piece_standing_bytes`): a directory or one file, in the clear or
+/// under a cipher, each as it was counted.
+#[test]
+fn the_rooms_figure_for_a_piece_is_its_stores_modes() {
+    for (name, one, enc, figure) in [
+        ("plain", false, false, 6u64 << 10),
+        ("onefile", true, false, 4 << 10),
+        ("cipher", false, true, 12 << 10),
+        ("cipheronefile", true, true, 9 << 10),
+    ] {
+        let dir = scratch(&format!("piece-figure-{name}"));
+        let db = Db::create(
+            &dir,
+            Options {
+                encryption: if enc {
+                    Encryption::Cipher(cipher(29))
+                } else {
+                    Encryption::None
+                },
+                one_file: one,
+                ..common::options()
+            },
+        )
+        .unwrap();
+        let got = db
+            .memory_census()
+            .iter()
+            .find(|(k, _)| k == "room_piece_const_n")
+            .map(|(_, v)| *v);
+        assert_eq!(got, Some(figure), "{name}");
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

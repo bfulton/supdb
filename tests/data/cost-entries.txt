@@ -292,6 +292,7 @@ Db::look_after_a_landing	-	a test seam or a counter: reads or sets the store's b
 Db::look_inside_a_freeze	-	a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
 Db::look_inside_a_freeze_held	-	a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
 Db::let_the_look_go	-	a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
+Db::tables_held	-	a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
 Db::tables_landed	-	a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
 Db::upkeep_abandons	-	a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
 Db::upkeep_abandons_pinned	-	a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
@@ -469,3 +470,10 @@ Db::key_checks_routed	-	a test seam that says whether the store's handles still 
 Reader::reads_end_through_checks	-	a test seam that says whether a handle still ends its reads through the pieces' checks, at no key, entry, block or step of an operation
 Db::live_table_bytes	-	a probe's reading of the live table's bytes, at no key, entry, block or step of an operation
 Db::open_replayed	-	a probe's reading of what the open replayed, once an open
+Db::copies_watch	-	a test seam that reads the bytes and the count of the seals' copies standing, charged to their room, at no key, entry, block or step of an operation
+Db::hold_merge_plan	-	a test seam that holds the segment work before it plans the merges, read by tests/db.rs and tests/fences.rs; the plan's one load of the hold is counted in land (Maint::maybe_compact_at)
+Db::mapped_by_site	-	the suite's read of the jobs' mappings standing by site, process-wide, at no key, entry, block or step of an operation
+Db::merge_plan_waits	-	a test seam that reads whether the segment work waits at the plan's hold, at no key, entry, block or step of an operation
+Db::piece_pool_counts	-	a read of the store's kept mappings for its pieces' buffers, bytes held and blocks taken and given, for a test and the census, at no key, entry, block or step of an operation
+Reader::hold_merges_from_handle	-	a test seam that sets the holds on a merge's landing and on the plan from a handle, for a test whose writer is parked, at no key, entry, block or step of an operation
+Reader::plan_waits_and_retired_from_handle	-	a test seam that reads the plan hold's waiting bit and the retired states' count without entering, at no key, entry, block or step of an operation

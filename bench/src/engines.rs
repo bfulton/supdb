@@ -1029,6 +1029,11 @@ pub struct Supdb {
     /// (`Options::frozen_bytes` at `usize::MAX`): `supdb-frozencount`, and
     /// `supdb-heldpartfrozencount` under the held log.
     frozencount: bool,
+    /// The store keeps no room for its tables (`Options::seal_room` off):
+    /// no top read from the platform's limit, no reading at a freeze or a
+    /// landing, no copy charged and no trim asked for one: `supdb-noroom`,
+    /// the arm the room is priced against.
+    noroom: bool,
     /// The settle's apply deaf to the ask to give the forms up
     /// (`Options::settle_apply_looks` off): `supdb-applydeaf`, and
     /// `supdb-heldpartapplydeaf` under the held log.
@@ -1602,6 +1607,8 @@ struct Policy {
     copythree: bool,
     /// The frozen tables bounded by their count alone: `...frozencount`.
     frozencount: bool,
+    /// No room kept for the tables: `supdb-noroom`.
+    noroom: bool,
     /// The settle's apply deaf to the ask: `...applydeaf`.
     applydeaf: bool,
     /// The writer's copy line from `DENSEFROM`: `...densefrom`.
@@ -1879,6 +1886,7 @@ impl Default for Policy {
             identityblob: false,
             copythree: false,
             frozencount: false,
+            noroom: false,
             applydeaf: false,
             densefrom: 0,
             convert16: false,
@@ -4554,6 +4562,7 @@ impl Supdb {
             identityblob,
             copythree,
             frozencount,
+            noroom,
             applydeaf,
             densefrom,
             convert16,
@@ -4820,6 +4829,7 @@ impl Supdb {
             identity_by_keys: !identityblob,
             copy_packed: !copythree,
             frozen_bytes: if frozencount { usize::MAX } else { 0 },
+            seal_room: !noroom,
             settle_apply_looks: !applydeaf,
             forms_convert_from: if densefrom > 0 {
                 densefrom
@@ -4964,6 +4974,15 @@ impl Supdb {
                 merge_stream: cipher_merge_stream,
             },
         );
+        // PROBE: `SUPDB_PROBE_FROZEN_BYTES` sets the frozen tables' bytes,
+        // the frozen list's allowance, so a store in core takes the waits
+        // a bound would give it at a larger rung; never set for a row.
+        if let Some(b) = std::env::var("SUPDB_PROBE_FROZEN_BYTES")
+            .ok()
+            .and_then(|v| v.parse().ok())
+        {
+            opts.frozen_bytes = b;
+        }
         let db = if REOPEN.with(|r| r.get()) {
             if let Some(v) = REOPEN_VERIFY.with(|r| r.get()) {
                 opts.key_check = v;
@@ -5055,6 +5074,7 @@ impl Supdb {
             identityblob,
             copythree,
             frozencount,
+            noroom,
             applydeaf,
             densefrom,
             convert16,
@@ -6025,6 +6045,9 @@ impl Engine for Supdb {
         if self.frozencount {
             return "supdb-frozencount";
         }
+        if self.noroom {
+            return "supdb-noroom";
+        }
         if self.applydeaf {
             return "supdb-applydeaf";
         }
@@ -6492,6 +6515,9 @@ impl Engine for Supdb {
             ("seals", db.seal_waits().joins as f64),
             ("publishes", db.seal_waits().publishes as f64),
             ("seals_idle", db.seal_waits().idle_seals as f64),
+            // Seals the room's top made due under the threshold
+            // (`Options::room_top`).
+            ("seals_room", db.seal_waits().room_seals as f64),
             // Flushes answered at their seal's readable landing
             // (`Options::drain_answers_readable`).
             ("drains_early", db.seal_waits().drains_early as f64),
@@ -6828,6 +6854,7 @@ impl Engine for Supdb {
             ("bounds_records", z.bounds_records as f64),
             ("land_bound_walks", z.land_bound_walks as f64),
             ("land_bounds_left", z.land_bounds_left as f64),
+            ("bounds_walks", z.bounds_walks as f64),
             ("zpage_group_aheads", z.group_aheads as f64),
             ("zpage_declined_small", z.declined_small as f64),
             ("zpage_declined_small_bytes", z.declined_small_bytes as f64),
@@ -7159,10 +7186,72 @@ impl Engine for Supdb {
             // reads go through its memtable and level 0, so against it the
             // drain is a residual the engine pays alone. `supdb-nodrain`
             // is the arm matched to that; both are measured.
+            // PROBE: with `SUPDB_SYNC_CENSUS` set, the census by owner and
+            // the allocator's totals before the flush, after it, after a
+            // settle and after the form files (`synccensus`); never set
+            // for a row.
+            let census = std::env::var_os("SUPDB_SYNC_CENSUS").is_some();
+            let line = |db: &supdb::Db, at: &str| {
+                if !census {
+                    return;
+                }
+                #[cfg(all(target_os = "linux", target_env = "gnu"))]
+                // SAFETY: mallinfo2 reads the allocator's own totals.
+                let mi = unsafe { libc::mallinfo2() };
+                #[cfg(all(target_os = "linux", target_env = "gnu"))]
+                let (inuse, free) = (mi.uordblks as u64 >> 20, mi.fordblks as u64 >> 20);
+                #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+                let (inuse, free) = (0u64, 0u64);
+                let fields: Vec<String> = db
+                    .memory_census()
+                    .iter()
+                    .filter(|(_, v)| *v > 0)
+                    .map(|(k, v)| {
+                        if k.ends_with("_n") {
+                            format!("{k} {v}")
+                        } else {
+                            format!("{k} {:.1}", *v as f64 / (1u64 << 20) as f64)
+                        }
+                    })
+                    .collect();
+                eprintln!(
+                    "synccensus {at} inuse_mb {inuse} free_mb {free} mapped_mb {} | {}",
+                    supdb::Db::mapped_bytes() >> 20,
+                    fields.join(" ")
+                );
+                #[cfg(feature = "alloc-census")]
+                crate::alloc_census::report("syncthreads", "supdb", at);
+            };
+            line(db, "before");
+            if census {
+                crate::run::lag_arenas("syncarenas", "supdb", "before");
+            }
+            // PROBE: with `SUPDB_SYNC_TRIM` set, the allocator's free bytes
+            // handed back before the flush starts the closing merge, and
+            // the process's anonymous bytes either side (`synctrim`);
+            // never set for a row.
+            #[cfg(all(target_os = "linux", target_env = "gnu"))]
+            if std::env::var_os("SUPDB_SYNC_TRIM").is_some() {
+                let a0 = crate::run::anon_resident_bytes().unwrap_or(0);
+                // SAFETY: malloc_trim takes the allocator's own locks.
+                unsafe {
+                    libc::malloc_trim(0);
+                }
+                let a1 = crate::run::anon_resident_bytes().unwrap_or(0);
+                eprintln!("synctrim anon_mb {} after_mb {}", a0 >> 20, a1 >> 20);
+                if census {
+                    crate::run::lag_arenas("syncarenas", "supdb", "trimmed");
+                }
+            }
             if self.drain {
                 db.flush().map_err(|e| e.to_string())?;
             } else {
                 db.sync().map_err(|e| e.to_string())?;
+            }
+            line(db, "flushed");
+            if census {
+                db.settle().map_err(|e| e.to_string())?;
+                line(db, "settled");
             }
             // The second form, forced: a flush is answered before the
             // segment work's later steps, and the arm would read the raw
@@ -7170,6 +7259,7 @@ impl Engine for Supdb {
             // Their build is in the load window, and so is the arm's.
             if self.zpages {
                 db.zpages_settle().map_err(|e| e.to_string())?;
+                line(db, "zsettled");
             }
         }
         Ok(())
@@ -9311,6 +9401,7 @@ pub fn guarantee(arm: &str) -> Option<Guarantee> {
         | "supdb-copythree"
         | "supdb-ingestcopythree"
         | "supdb-frozencount"
+        | "supdb-noroom"
         | "supdb-applydeaf"
         | "supdb-densefrom"
         | "supdb-ingestdensefrom"
@@ -10006,6 +10097,18 @@ fn open_arm(arm: &str, dir: &Path, map_gb: usize) -> Res<Box<dyn Engine>> {
                     d,
                     Policy {
                         frozencount: true,
+                        ..Policy::default()
+                    },
+                )
+            },
+            dir,
+        )?,
+        "supdb-noroom" => supdb_arm(
+            |d| {
+                Supdb::with_policy(
+                    d,
+                    Policy {
+                        noroom: true,
                         ..Policy::default()
                     },
                 )
@@ -13026,6 +13129,18 @@ mod tests {
                 assert_eq!(z.features(), base.features());
                 let o = z.db.as_ref().unwrap().options();
                 assert!(o.frozen_bytes == usize::MAX && b.frozen_bytes == 0);
+                let z = Supdb::with_policy(
+                    &dir("noroom"),
+                    Policy {
+                        noroom: true,
+                        ..Policy::default()
+                    },
+                )
+                .unwrap();
+                assert_eq!(z.name(), "supdb-noroom");
+                assert_eq!(z.features(), base.features());
+                let o = z.db.as_ref().unwrap().options();
+                assert!(!o.seal_room && b.seal_room);
                 let z = Supdb::with_policy(
                     &dir("heldpartfrozencount"),
                     Policy {

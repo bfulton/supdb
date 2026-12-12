@@ -1,14 +1,16 @@
 # The quick gate's slices (scripts/quick-gate.sh): NAME BOTTOM TOP ARMS.
-# Each slice is a pairing of its own on a runner of its own, its rows the
-# arms it names over the quick ladder's rungs from BOTTOM to TOP; together
-# they are the row, every arm at every rung once, which the gate checks
-# against the run's own plan before it reads a verdict. Each has a
-# comparator, its sitting's control. Sized by a rep of the hosted quick
-# job (47894801944): at 300,000 keys LMDB's arm takes about 80 s, each
-# RocksDB arm about 50 and each supdb arm about 6.
+# Each slice is a pairing of its own, each of its two sittings on a runner
+# of its own, its rows the arms it names over the quick ladder's rungs
+# from BOTTOM to TOP; together they are the row, every arm at every rung
+# once, which the gate checks against the run's own plan before it reads a
+# verdict. Each has a comparator, its sitting's control. Sized by the
+# rounds of hosted run 48835100437, both builds running the threaded
+# passes: a sitting is about 21 rounds, and the durable LMDB arm at
+# 300,000 keys about 200 s a process there, inferred as its slice's time
+# less the supdb arms' 14-20 s each, not timed alone.
 low-lmdb        10000   100000  lmdb,supdb,supdb-nozpages,supdb-forms
 low-rocksdb     10000   100000  rocksdb-tuned,supdb-settle,supdb-nosnap,supdb-noadvice,supdb-nocache,supdb-cache256
 low-buffered    10000   100000  rocksdb-tuned-nosync,supdb-ingest,lmdb-nosync,supdb-heldnoframes,faster
-top-lmdb        300000  300000  lmdb,supdb,supdb-nozpages,supdb-forms
-top-rocksdb     300000  300000  rocksdb-tuned,supdb-settle,supdb-nosnap,supdb-noadvice,supdb-nocache,supdb-cache256
+top-lmdb        300000  300000  lmdb,supdb,supdb-nozpages
+top-rocksdb     300000  300000  rocksdb-tuned,supdb-settle,supdb-nosnap,supdb-noadvice,supdb-nocache,supdb-cache256,supdb-forms
 top-buffered    300000  300000  rocksdb-tuned-nosync,supdb-ingest,lmdb-nosync,supdb-heldnoframes,faster

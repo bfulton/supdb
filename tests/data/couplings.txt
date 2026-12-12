@@ -154,6 +154,9 @@ src/db.rs	Maint::z_sample_start	vault::hold	code	1	S1	vault::hold -> pin::hold
 src/db.rs	MemTable::logged	run logged	code	2	S4 (conditional; else stays)	
 src/db.rs	MergeRest::<item>	MergeRest/NoRest	code	1	R4	the lease
 src/db.rs	NoRest::<item>	MergeRest/NoRest	code	2	R4	Free
+src/db.rs	<item:merge_join_tests>	MergeRest/NoRest	test	2	R4	the model test of a merge walk that joins its inputs at their first key (merge_join_tests): the walks are generic over the rest, so the test names the plain store's (NoRest) and a rest every few steps of its own (impl MergeRest for Every), which is what holds a waiting input's key read again after a rest
+src/db.rs	Every::<item>	MergeRest/NoRest	test	1	R4	the model test of a merge walk that joins its inputs at their first key (merge_join_tests): the walks are generic over the rest, so the test names the plain store's (NoRest) and a rest every few steps of its own (impl MergeRest for Every), which is what holds a waiting input's key read again after a rest
+src/db.rs	walk_both	MergeRest/NoRest	test	2	R4	the model test of a merge walk that joins its inputs at their first key (merge_join_tests): the walks are generic over the rest, so the test names the plain store's (NoRest) and a rest every few steps of its own (impl MergeRest for Every), which is what holds a waiting input's key read again after a rest
 src/db.rs	Options::<item>	cipher	code	2	S5	zpages_under_cipher
 src/db.rs	Options::<item>	crypt	code	2	stays	Options.encryption
 src/db.rs	Options::default	cipher	code	2	S5	zpages_under_cipher
@@ -490,3 +493,5 @@ src/db/vault.rs	a_state_resumed_twice_seals_under_nonces_of_its_own	log record	t
 src/db/vault.rs	first_bound	file name prefix/suffix	code	1	stays	the vault's own sealed log and slot, and the plaintext buffer it reads a log into
 src/db.rs	checkpoint_file	vault::copy_synced	code	1	stays	a checkpoint's copy of a file the store renames, its bytes and its sync through the one description that wrote them (vault::copy_synced), where a copy then a sync by name answered Ok over a writeback the copy's own description was told
 src/db.rs	the_output_a_cut_opens_keeps_the_mark_of_the_key_it_is_cut_ahead_of	MergeRest/NoRest	test	1	R4	the test drives a merge's emitter directly over a store in the clear, whose walk rests on nothing (NoRest)
+src/db.rs	Db::create	vault::piece_standing_bytes	code	1	stays	the room's figure for a piece standing is its store's mode's, which the vault knows (vault::piece_standing_bytes): read once where the store is made, Db::create and Db::open, and handed to the room as a number
+src/db.rs	Db::open	vault::piece_standing_bytes	code	1	stays	the room's figure for a piece standing is its store's mode's, which the vault knows (vault::piece_standing_bytes): read once where the store is made, Db::create and Db::open, and handed to the room as a number

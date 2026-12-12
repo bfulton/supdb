@@ -4023,7 +4023,20 @@ fn pass_in_child(
     let text = serde_json::to_vec(&spec).map_err(|e| format!("the pass's spec: {e}"))?;
     std::fs::write(&spec_path, text).map_err(|e| format!("writing the pass's spec: {e}"))?;
     let exe = std::env::current_exe().map_err(|e| format!("this binary's own path: {e}"))?;
-    let mut cmd = std::process::Command::new(&exe);
+    // PROBE: `SUPDB_PASS_WRAP` names a command the pass's process is
+    // started under, its words split at spaces (a heap profiler's, say),
+    // inside the pass's group; never set for a row.
+    let wrap: Vec<String> = std::env::var("SUPDB_PASS_WRAP")
+        .map(|w| w.split_whitespace().map(str::to_string).collect())
+        .unwrap_or_default();
+    let mut cmd = match wrap.split_first() {
+        Some((first, rest)) => {
+            let mut c = std::process::Command::new(first);
+            c.args(rest).arg(&exe);
+            c
+        }
+        None => std::process::Command::new(&exe),
+    };
     cmd.arg("one-pass")
         .arg(&spec_path)
         .stdin(std::process::Stdio::null());
@@ -5965,7 +5978,7 @@ fn census_line(tag: &str, arm: &str, point: &str, e: &dyn Engine, detail: bool) 
 /// engine, so it takes nothing back from the upkeep; it still takes each
 /// arena's lock to walk its free chunks, so where a burst ends it is
 /// asked for (`SUPDB_LAG_ARENAS`) and not given.
-fn lag_arenas(tag: &str, arm: &str, point: &str) {
+pub(crate) fn lag_arenas(tag: &str, arm: &str, point: &str) {
     let mb = |b: u64| b as f64 / (1u64 << 20) as f64;
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     let mi = {
@@ -7345,6 +7358,13 @@ fn load_w<const N: usize>(
     let mut commits = Hist::new();
     let flt0 = minflt_self();
     let cpu0 = thread_cpu_us();
+    // PROBE: with `SUPDB_LOAD_CENSUS=N`, the engine's census by owner
+    // every N commits of the load (`loadcensus`), inside its timed region;
+    // never set for a row.
+    let load_census: usize = std::env::var("SUPDB_LOAD_CENSUS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0);
     phase_mark(e.name(), "load", "start");
     for i in 0..size {
         km.key_into(order(i), &mut kb);
@@ -7361,6 +7381,9 @@ fn load_w<const N: usize>(
             tmax = tmax.max(d);
             tc += d;
             nc += 1;
+            if load_census > 0 && nc.is_multiple_of(load_census) {
+                census_line("loadcensus", e.name(), &nc.to_string(), &*e, false);
+            }
         }
     }
     let t0 = Instant::now();
@@ -8727,6 +8750,14 @@ fn blocks_watch_line(
             mb(rest.iter().map(|e| e.2).sum())
         ));
     }
+    // The jobs' arrays among them, by site: what is left of the mapped
+    // bytes is the tables' blocks, the seals' copies and the pool's.
+    let sites: Vec<String> = supdb::Db::mapped_by_site()
+        .into_iter()
+        .filter(|&(_, b)| b > 0)
+        .map(|(site, b)| format!("{} {:.1}", site.replace(' ', "_"), mb(b)))
+        .collect();
+    parts.push(format!("sites {}", sites.join(" ")));
     format!(
         "blockwatch {pid} {arm} {rep} {}.{:09} {why} mapped_mb {:.1} resident_mb {:.1} anon_mb {} heap_mb {:.1} inuse_mb {:.1} free_mb {:.1} mmapped_mb {:.1} | {}",
         ts.tv_sec,
@@ -8745,7 +8776,7 @@ fn blocks_watch_line(
 /// This process's anonymous resident bytes (Linux `RssAnon`): the memory
 /// a bound charges that the page cache cannot give back. `resident_bytes`
 /// counts the mapped segments' pages too.
-fn anon_resident_bytes() -> Option<u64> {
+pub(crate) fn anon_resident_bytes() -> Option<u64> {
     let status = std::fs::read_to_string("/proc/self/status").ok()?;
     let line = status.lines().find(|l| l.starts_with("RssAnon:"))?;
     let kb: u64 = line.split_whitespace().nth(1)?.parse().ok()?;
@@ -8790,6 +8821,7 @@ mod tests {
     /// lengths of the most bytes with its count, resident megabytes and
     /// idle blocks, the rest summed, and the resident total over every
     /// length, the rest's included.
+    /// After them, what of the mappings is a job's array, by site.
     #[test]
     fn a_blockwatch_line_carries_the_census() {
         let mut census: Vec<(usize, usize, usize, usize)> = (0..14)
@@ -8803,10 +8835,17 @@ mod tests {
         assert_eq!(w[5], "peak");
         assert_eq!(&w[6..10], &["mapped_mb", "100.0", "resident_mb", "14.0"]);
         let parts: Vec<&str> = rest.split(" | ").collect();
-        assert_eq!(parts.len(), 13, "twelve lengths and the rest: {line}");
+        assert_eq!(
+            parts.len(),
+            14,
+            "twelve lengths, the rest and the jobs' sites: {line}"
+        );
         assert_eq!(parts[0], "20.000mb x3 res 1.0 idle 1");
         assert_eq!(parts[11], "9.000mb x1 res 1.0 idle 0");
         assert_eq!(parts[12], "rest x2 15.0mb res 2.0");
+        // The jobs' mappings standing by site (`Db::mapped_by_site`), the
+        // process's own: none stands in this test's.
+        assert!(parts[13].starts_with("sites"), "{line}");
     }
 
     /// A bounded pass's start enters the row with the rest of the pass
