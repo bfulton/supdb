@@ -3766,3 +3766,18 @@ Cipher memory file left after Db::crash: if the published state holds it, retire
   (`shape_if_read` leaving `unshaped_wake` set; a merge held at its
   landing under a stop). Ruled: one ROADMAP entry, stated as read and
   not counted, and idle_now's doc held to what its test holds.
+
+### 8:26 PM ET, Dec 11: pricing #97's cells here; #96 at 01d893a0
+
+- Binaries: base 54013813 and head c5faa256 (`bench stamp` each), built
+  in wt-kept. Two sittings of 12 rounds, base first then head first, the
+  quick row's shape at 10,000 and 30,000 keys, arms lmdb (control),
+  supdb, supdb-forms, supdb-nozpages, supdb-nocache:
+  `python3 scripts/alternate.py run BASE HEAD OUT --first base|head
+  --rounds 12 -- run --scale quick --reps 1 --top 30000 --bottom 10000
+  --arms lmdb,supdb,supdb-forms,supdb-nozpages,supdb-nocache`, then
+  `alternate.py read` over both.
+- tenx slices pushed 01d893a0 (tests/source.rs reads the sittings), its
+  `build test lint bench lists` green; hosted run on it in flight.
+- threads 2 pushed 650b854a: the ROADMAP entry as ruled, idle_now's doc
+  narrowed to what its test holds.
