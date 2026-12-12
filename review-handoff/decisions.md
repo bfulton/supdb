@@ -3796,3 +3796,21 @@ Cipher memory file left after Db::crash: if the published state holds it, retire
   (its controls leaned further there, it is not reproduced in two
   sittings here, and the change moves no function's count). #97 merges
   over #96 once #96 lands.
+
+### 10:53 PM ET, Dec 11: #96's quick red on recover opens
+
+- Run 48911760141 on 01d893a0: every test job, cross-arm, tsan, enc,
+  fscrypt, wasm and lists green; all 12 sittings ran (longest under the
+  limit). `quick` RED: "2404 engine cells: 20 worse; 1566 held within a
+  tenth, 0 better by more than a tenth; 810 unresolved ...; 8 withheld".
+- All 20 worse are recover-shuffled opens: supdb-heldnoframes 16 cells
+  at every rung, 0.864-0.921x; supdb-nocache 0.941x and 0.946x, ingest
+  0.947x and nosnap 0.951x, at 10000.
+- Control: durable lmdb's recover and recover-shuffled open_ms at 10k-100k
+  0.087-0.178x and cold_open_ms 0.19-0.64x, while lmdb-nosync is within
+  everywhere. LMDB's code is the same in both binaries, and the sittings
+  were on separate hosts with 40 rounds agreeing, so the cause is
+  something the head's engine leaves behind for the next durable open.
+- This blocks #96's merge. tenx slices is to reproduce it here and name it
+  by a count (Dirty and Writeback, the device's stat, strace of the open,
+  mapped and anon bytes) before any change.
