@@ -4022,3 +4022,16 @@ Cipher memory file left after Db::crash: if the published state holds it, retire
   bounds move, each declared in raises.txt with that reason; otherwise
   taken back.
 - cda93e61: #97 merged over 102d8ce6; the whole gate running on it.
+
+### 10:23 AM ET, Dec 12: the bounds moved at 7e233541
+
+- Counts (tenx slices, `sh scripts/cost.sh 01d893a0 merge load_durable`
+  and `sh scripts/cost.sh 80ca119` at 102d8ce6): Db::open over merge's
+  run 8,758 / 10,780 / 10,844 at 80ca119 / 01d893a0 / 102d8ce6, with
+  read_budget 763,987 -> 447,095 in the same probe: the one reading
+  moved in. The rest of its rise was already at 01d893a0 under the
+  probe's slack, which is why 374a83f2 read no row. fresh_table 288 /
+  384 / 400; Db::create's closure 1,409 against a bound of 1,400.
+- Accepted: the three bounds in scripts/cost-hot.txt with their counts
+  beside them (ratchet.py's registry does not hold cost-hot.txt). The
+  official cost, the whole gate and the hosted run follow on 7e233541.
