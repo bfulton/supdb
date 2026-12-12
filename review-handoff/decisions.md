@@ -3927,3 +3927,22 @@ Cipher memory file left after Db::crash: if the published state holds it, retire
   the same shape listed; a test at the race made wide by seams, failed by
   the old path. (b) drop guards on the hold-setting tests, so a failure
   ends. Then gate, fuzz four ways, a pairing, a hosted run.
+
+### 3:49 AM ET, Dec 12: the race fixed at 57dd81ba
+
+- A plan whose `start_compact` collects a landing gives up and owes a
+  replan (`Maint::replan_owed`), paid at once by `maybe_compact_at`'s
+  loop through the plan hold. Read here: `drain`, `drain_round` and
+  `shape_if_read` reach `start_compact` with nothing in flight, so the
+  debt is not left unpaid there; tenx slices listed every collect.
+- tests/replan.rs holds it at the race made wide by seams, in a binary
+  of its own; the old path fails it 3 of 3. fences.rs' hold-setting tests
+  hold their store in `Held`, whose drop lets every hold go; a forced
+  failure ends with it and hangs to a timeout without it.
+- Found on the way, the test's own: a_piece_cut_at_fences_... set its
+  start hold on a merge counted before its start check; 1 of 120 failed
+  without the engine change too. It now waits for the merge at its
+  landing: 0 of 120.
+- Under stride beside load, by count: the hung test 60/60, replan 60/60,
+  fences 20/20, the db binary 7/7. Whole gate running on 57dd81ba; then
+  the fuzz four ways, a pairing, a hosted run.
