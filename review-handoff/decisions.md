@@ -3830,3 +3830,14 @@ Cipher memory file left after Db::crash: if the published state holds it, retire
   thread, a pool's trim, madvise or munmap) while LMDB maps 8 GiB, counted
   as threads, VmSize and mappings at each open in both binaries, and the
   runner's kernel beside this one's.
+
+### 12:10 AM ET, Dec 12: the mmap-lock hypothesis not supported here
+
+- At each of durable lmdb's recover opens the process has one thread in
+  both builds (VmSize and maps alike); in the buffered slice the threads
+  are RocksDB's and none ran across a recover window. Not supported here.
+  A sampler reading /proc/PID/maps moved LMDB's open several-fold, so the
+  class of cause stands; the hosted kernel is not in any log.
+- The second hosted sitting: run 48933121749 (dispatch, arms limited).
+  Its `lists` is red against 80ca119, the dispatch having no PR base: the
+  final step's two raises, not new.
