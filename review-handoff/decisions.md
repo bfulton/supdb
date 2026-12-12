@@ -3749,3 +3749,20 @@ Cipher memory file left after Db::crash: if the published state holds it, retire
 - Ruled: fixed and pushed now (the run is red, its quick lost either way),
   the shape test holding slice × sitting, its mutant failing it, then
   `build test lint bench lists` whole before the push.
+
+### 8:05 PM ET, Dec 11: #97's hosted quick red; threads 2's two read shapes
+
+- kept slot: run 48867592211 on c5faa256, quick FAILED. 4 engine cells
+  worse: `scan entries_per_s_3t` 10000 for supdb, supdb-forms and
+  supdb-nozpages (0.979-0.980x), and supdb-nocache `ycsbs-E` 30000
+  (0.989x); the comparators leaned further in the same pairing (lmdb
+  `reads_per_s_3t` 0.948x, 0.953x, 0.964x; rocksdb-tuned 0.986x,
+  0.993x). The change reaches no read path (a cold test seam; cost green,
+  no function moved).
+- Not taken on the hosted read alone (cells under a tenth, one pairing):
+  I price the four cells by alternating base 54013813 and head c5faa256
+  binaries in two sittings with the order flipped, here, the machine idle.
+- threads 2 read two shapes where a stopped store still cannot sleep
+  (`shape_if_read` leaving `unshaped_wake` set; a merge held at its
+  landing under a stop). Ruled: one ROADMAP entry, stated as read and
+  not counted, and idle_now's doc held to what its test holds.
