@@ -66179,6 +66179,12 @@ struct Maint {
     /// was due at and whether a landing's chain asked; each merge in flight
     /// keeps its own (`Merging::why`).
     merge_why: (usize, bool),
+    /// A plan that gave up owes another (`Maint::start_compact`): it read
+    /// its due ranges before a landing it then collected, so what it would
+    /// have started was planned against a store that landing rewrote. Paid
+    /// where it was left, by `maybe_compact_at`, with a plan of the
+    /// landed store.
+    replan_owed: bool,
     /// When the store's shortness of memory was last looked at
     /// (`Maint::short_look`).
     short_last: Option<std::time::Instant>,
@@ -67278,6 +67284,7 @@ impl Maint {
             merge_trace: std::env::var_os("SUPDB_MERGE_TRACE").is_some(),
             plan_marks: [0.0; 4],
             merge_why: (0, false),
+            replan_owed: false,
             short_last: None,
             z_last_collect: None,
             z_epoch: std::time::Instant::now(),
@@ -68582,6 +68589,21 @@ impl Maint {
     /// `maybe_compact` with the trigger given: a range is due at `trigger`
     /// pieces.
     fn maybe_compact_at(&mut self, trigger: usize) -> Result<()> {
+        // A plan that collected a landing before it could act gave up and
+        // owes another (`replan_owed`): made at once, against the store
+        // as that landing left it, through the hold as every plan is. A
+        // landing is collected at most once, so the merges in flight
+        // bound the plans made here.
+        loop {
+            self.plan_once(trigger)?;
+            if !std::mem::take(&mut self.replan_owed) {
+                return Ok(());
+            }
+        }
+    }
+
+    /// One plan of the merges `maybe_compact_at` makes.
+    fn plan_once(&mut self, trigger: usize) -> Result<()> {
         self.merge_why.0 = trigger;
         // Collect a finished merge BEFORE deciding. Its outputs are the
         // partitions the decision depends on, and deciding first meant
@@ -75100,7 +75122,17 @@ impl Maint {
                     .fetch_and(!MERGE_HOLD_JOINING, AtomicOrdering::AcqRel);
                 joined?;
             } else {
+                // A landing collected here came after the plan that called
+                // read its due ranges: they may name a range it just
+                // rewrote, and would merge it again ahead of the ranges
+                // still waiting. That plan is given up and owed again
+                // (`replan_owed`), not acted on.
+                let flying = self.compacting.len();
                 self.join_finished()?;
+                if self.compacting.len() < flying {
+                    self.replan_owed = true;
+                    return Ok(());
+                }
             }
             // Merges still running, as many as may run, or one at all for
             // the first partitioning. Deferring rather than blocking keeps

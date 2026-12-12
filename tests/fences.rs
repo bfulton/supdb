@@ -10,40 +10,10 @@
 use std::path::PathBuf;
 use supdb::{Db, Options};
 
+mod capped;
 mod common;
+use capped::{capped_store, hold_to, merging, piece_in, scratch, until, Fences, Held};
 use common::{kv, partition_fences, seg_names, vf};
-
-fn scratch(name: &str) -> PathBuf {
-    let d = std::env::temp_dir().join(format!("supdb-next-fences-{name}-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&d);
-    std::fs::create_dir_all(&d).unwrap();
-    d
-}
-
-/// Every key reads back its one value through the writer, and a scan of
-/// the whole store lists the keys in order, once each.
-fn hold_to(db: &Db, keys: &[Vec<u8>]) {
-    for k in keys {
-        let mut n = 0;
-        db.read_all(k, vf(&mut |_| n += 1))
-            .unwrap_or_else(|e| panic!("read of {:?}: {e}", String::from_utf8_lossy(k)));
-        assert_eq!(n, 1, "key {:?}", String::from_utf8_lossy(k));
-    }
-    let mut seen: Vec<Vec<u8>> = Vec::new();
-    db.scan(
-        b"",
-        usize::MAX,
-        kv(&mut |k, _| {
-            if seen.last().map(|l| l.as_slice()) != Some(k) {
-                seen.push(k.to_vec());
-            }
-        }),
-    )
-    .unwrap();
-    let mut want = keys.to_vec();
-    want.sort();
-    assert_eq!(seen, want, "the scan's keys");
-}
 
 /// A merge planned with fences a landing old. The planner takes the
 /// ranges due from the partitions standing, and the merge it starts
@@ -91,6 +61,8 @@ fn a_merge_planned_with_fences_a_landing_old_takes_the_partitions_standing_after
     // second piece's landing starts the merge, which is held before its
     // landing; the third's landing finds the range due again, its pieces
     // the merge's inputs, and plans a merge it must wait for.
+    // Every hold let go on any way out of the test, a failed assertion's unwind included (`Held`).
+    let mut db = Held::new(db);
     db.hold_merge_landing(true);
     let mut joins_from = None;
     for round in 0..3u32 {
@@ -635,6 +607,8 @@ fn a_store_read_with_no_merge_in_flight_plans_one_in_its_loop() {
             let (lo, _) = &fences[r];
             [lo.as_slice(), format!("-{round}{i:03}").as_bytes()].concat()
         };
+        // Every hold let go on any way out of the test, a failed assertion's unwind included (`Held`).
+        let mut db = Held::new(db);
         db.hold_merge_landing(true);
         let rounds = [1usize, 1, 2, 2];
         for (round, &r) in rounds.iter().enumerate() {
@@ -782,6 +756,8 @@ fn a_merges_landing_plans_the_next_and_a_cap_lands_a_range_at_a_time() {
         // The merge's thread waits before returning while held, so the merge
         // the second seal's landing plans is in flight through the seals
         // after it, whose landings find it running and plan nothing.
+        // Every hold let go on any way out of the test, a failed assertion's unwind included (`Held`).
+        let mut db = Held::new(db);
         db.hold_merge_landing(true);
         let rounds: Vec<Vec<usize>> = if at_once {
             vec![vec![1, 2], vec![1, 2]]
@@ -850,68 +826,6 @@ fn a_merges_landing_plans_the_next_and_a_cap_lands_a_range_at_a_time() {
     }
 }
 
-/// A store of several partitions for the capped run's tests, one merge at
-/// a time and a range a merge (`Options::merge_bytes_cap` of a byte), with
-/// its partitions' fences.
-type Fences = Vec<(Vec<u8>, Option<Vec<u8>>)>;
-fn capped_store(name: &str) -> (std::path::PathBuf, Db, Vec<Vec<u8>>, Fences) {
-    let d = scratch(name);
-    let mut db = Db::create(
-        &d,
-        Options {
-            seal_bytes: 32 << 10,
-            partition_bytes: Some(32 << 10),
-            l0_trigger: 2,
-            merge_bytes_cap: 1,
-            merge_parallel: 1,
-            merge_parallel_quiet: 0,
-            ..common::options()
-        },
-    )
-    .unwrap();
-    let keys: Vec<Vec<u8>> = (0..3000u32)
-        .map(|k| format!("key-{k:05}").into_bytes())
-        .collect();
-    for k in &keys {
-        db.append(k, b"0");
-    }
-    db.commit().unwrap();
-    db.flush().unwrap();
-    db.settle().unwrap();
-    let fences = partition_fences(&d);
-    assert!(fences.len() >= 4, "partitions: {fences:?}");
-    (d, db, keys, fences)
-}
-
-/// A seal that leaves one piece in each of `ranges`: the range's first
-/// hundred keys written over, so that a merge leaves its partition the
-/// size it was and cuts no range in two.
-fn piece_in(db: &mut Db, fences: &Fences, ranges: &[usize], keys: &[Vec<u8>]) {
-    for &r in ranges {
-        let (lo, hi) = &fences[r];
-        let mut n = 0;
-        for k in keys
-            .iter()
-            .filter(|k| *k >= lo && hi.as_ref().is_none_or(|h| *k < h))
-            .take(100)
-        {
-            db.put(k, b"n");
-            n += 1;
-        }
-        assert_eq!(n, 100, "range {r} holds a hundred keys");
-    }
-    db.commit().unwrap();
-    db.seal().unwrap();
-}
-
-fn until(what: &str, f: &dyn Fn() -> bool) {
-    let t = std::time::Instant::now();
-    while !f() {
-        assert!(t.elapsed().as_secs() < 30, "never: {what}");
-        std::thread::sleep(std::time::Duration::from_millis(1));
-    }
-}
-
 /// The pieces on disk cut at range `r`'s fences, by their names.
 fn pieces_of(d: &std::path::Path, fences: &Fences, r: usize) -> usize {
     let hex = |b: &[u8]| b.iter().map(|x| format!("{x:02x}")).collect::<String>();
@@ -927,50 +841,6 @@ fn pieces_of(d: &std::path::Path, fences: &Fences, r: usize) -> usize {
         .count()
 }
 
-/// The range, of `ranges`, a merge in flight has written anew: the
-/// partition files not in `seen`, by the fences in their names; waited
-/// for, and added to `seen`.
-fn merging(
-    d: &std::path::Path,
-    fences: &Fences,
-    ranges: &[usize],
-    seen: &mut std::collections::HashSet<String>,
-) -> usize {
-    let fresh = |seen: &std::collections::HashSet<String>| -> Vec<String> {
-        seg_names(d)
-            .into_iter()
-            .filter(|n| n.starts_with("par-") && !seen.contains(n))
-            .collect()
-    };
-    let t = std::time::Instant::now();
-    while fresh(seen).is_empty() {
-        assert!(t.elapsed().as_secs() < 30, "no merge wrote a partition");
-        std::thread::sleep(std::time::Duration::from_millis(1));
-    }
-    // A merge may cut its range in two: every partition it wrote lies in
-    // one of the ranges as they stood, found by its lower fence.
-    let new = fresh(seen);
-    let unhex = |h: &str| -> Vec<u8> {
-        (0..h.len() / 2)
-            .map(|i| u8::from_str_radix(&h[i * 2..i * 2 + 2], 16).unwrap())
-            .collect()
-    };
-    let of = |name: &String| -> usize {
-        let lo = unhex(name.trim_end_matches(".sup").split('-').nth(3).unwrap());
-        *ranges
-            .iter()
-            .find(|&&r| {
-                let (rlo, rhi) = &fences[r];
-                lo >= *rlo && rhi.as_ref().is_none_or(|h| lo < *h)
-            })
-            .unwrap_or_else(|| panic!("{name} is in none of {ranges:?}"))
-    };
-    let r = of(&new[0]);
-    assert!(new.iter().all(|n| of(n) == r), "one range a merge: {new:?}");
-    seen.extend(new);
-    r
-}
-
 /// The capped run of due ranges a merge takes starts at the range that
 /// holds the most pieces (`Maint::cap_due`), not at the lowest key: of two
 /// ranges due at one plan, the higher, with four pieces, is merged before
@@ -978,8 +848,10 @@ fn merging(
 /// two are made due, and its landing's plan is the one read.
 #[test]
 fn a_capped_merge_takes_the_range_that_holds_the_most_pieces() {
-    let (d, mut db, keys, fences) = capped_store("cap-most");
+    let (d, db, keys, fences) = capped_store("cap-most");
     let merges0 = db.seal_waits().merges;
+    // Every hold let go on any way out of the test, a failed assertion's unwind included (`Held`).
+    let mut db = Held::new(db);
     db.hold_merge_landing(true);
     let piece = |db: &mut Db, ranges: &[usize], keys: &[Vec<u8>]| {
         piece_in(db, &fences, ranges, keys);
@@ -1042,10 +914,12 @@ fn a_capped_merge_takes_the_range_that_holds_the_most_pieces() {
 /// range each time it reached the trigger and never reached the others.
 #[test]
 fn due_ranges_are_each_merged_once_before_any_is_merged_twice() {
-    let (d, mut db, keys, fences) = capped_store("cap-starve");
+    let (d, db, keys, fences) = capped_store("cap-starve");
     let all = [1usize, 2, 3];
     let merges0 = db.seal_waits().merges;
     let mut seen: std::collections::HashSet<String> = seg_names(&d).into_iter().collect();
+    // Every hold let go on any way out of the test, a failed assertion's unwind included (`Held`).
+    let mut db = Held::new(db);
     db.hold_merge_landing(true);
     let piece = |db: &mut Db, keys: &[Vec<u8>]| piece_in(db, &fences, &all, keys);
     // Two seals make all three due, and the first merge is held in flight
@@ -1236,6 +1110,8 @@ fn a_burst_the_writers_forms_cover_is_not_chained_through() {
             }
             k
         };
+        // Every hold let go on any way out of the test, a failed assertion's unwind included (`Held`).
+        let mut db = Held::new(db);
         db.hold_merge_landing(true);
         let rounds = [1usize, 1, 2, 2];
         for (round, &r) in rounds.iter().enumerate() {
@@ -1392,6 +1268,8 @@ fn a_third_merge_runs_only_in_a_stretch_of_writes_nobody_reads() {
             k
         };
         let handle = db.reader().unwrap();
+        // Every hold let go on any way out of the test, a failed assertion's unwind included (`Held`).
+        let mut db = Held::new(db);
         db.hold_merge_landing(true);
         // Ranges 1, 2 and 3 twice each: each second seal makes one due.
         let rounds = [1usize, 1, 2, 2, 3, 3];
@@ -1519,6 +1397,8 @@ fn a_second_merge_runs_beside_the_first_over_ranges_it_does_not_hold() {
         };
         // Range 1 twice, which starts the first merge, held; range 2 twice,
         // due beside it; range 1 twice more, due again under the first.
+        // Every hold let go on any way out of the test, a failed assertion's unwind included (`Held`).
+        let mut db = Held::new(db);
         db.hold_merge_landing(true);
         let rounds = [1usize, 1, 2, 2, 1, 1];
         for (round, &r) in rounds.iter().enumerate() {
@@ -1639,12 +1519,14 @@ fn a_piece_cut_at_fences_a_re_cut_replaced_reads_older_than_the_pieces_after_it(
         direct_ingest: false,
         ..common::options()
     };
-    let mut db = Db::create(&d, opts()).unwrap();
+    let db = Db::create(&d, opts()).unwrap();
     let n = 4000u32;
     let key = |k: u32| format!("key-{k:05}").into_bytes();
     let val = |tag: &str| format!("{tag:-<64}").into_bytes();
     // Two pieces of every key, a scrambled order, and the second piece's
     // landing starts the first partitioning, held before its landing.
+    // Every hold let go on any way out of the test, a failed assertion's unwind included (`Held`).
+    let mut db = Held::new(db);
     db.hold_merge_landing(true);
     for tag in ["a", "b"] {
         for i in 0..n {
@@ -1653,7 +1535,13 @@ fn a_piece_cut_at_fences_a_re_cut_replaced_reads_older_than_the_pieces_after_it(
         db.commit().unwrap();
         db.seal().unwrap();
     }
-    wait_for("the first partitioning", || db.merges_in_flight() == 1);
+    // At its landing's hold, and so past the hold at its start that the
+    // re-cut sets below: counted in flight, a merge's thread may not yet
+    // have reached that hold, and one that had not was held at its start
+    // for good, the planner's join waiting on it.
+    wait_for("the first partitioning, at its landing", || {
+        db.merges_in_flight() == 1 && db.merge_waits_at_landing()
+    });
     // A third piece, sealed with the store unpartitioned: its landing plans
     // the first partitioning again and joins the one in flight first.
     for i in (0..n).step_by(97) {
@@ -2355,6 +2243,8 @@ fn a_kill_leaves_partitions_under_short_names_that_the_open_sweeps_or_keeps_by_t
     assert!(standing.iter().all(|n| n.len() < 64), "{standing:?}");
 
     // A merge over every range, held at its landing, and the kill there.
+    // Every hold let go on any way out of the test, a failed assertion's unwind included (`Held`).
+    let mut db = Held::new(db);
     db.hold_merge_landing(true);
     for j in (0..3000u32).step_by(2) {
         let k = key(j);
