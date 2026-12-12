@@ -4004,3 +4004,21 @@ Cipher memory file left after Db::crash: if the published state holds it, retire
   about 4.
 - The fuzz four ways on e66c9919 (24..224): cipher, onefile, cipher-vary
   and onefile-vary each 5 passed.
+
+### 10:14 AM ET, Dec 12: the cost fix at 102d8ce6
+
+- tenx slices tried `#[inline(always)]` (82d658b7): the parsers went out
+  of line instead, red. 102d8ce6: one `read_budget(Usage)`, so
+  `budget_from` has one caller and inlines as at the base;
+  `read_room_budget` gone with its door and raise lines; `Platform` by
+  reference; the owed replan a cold function out of line. The replan
+  mutant still fails tests/replan.rs.
+- What stays over a bound against 80ca119: `fresh_table` +112 over the
+  run (bound 100) and `Db::open` +2,012 in merge. tenx slices read both
+  as older than 871dbf8c; here 374a83f2 (its source before 871dbf8c,
+  with #97) was green against 80ca119 with no `Db::open` row, so both
+  are 871dbf8c..102d8ce6's. Ruled: if the count shows the open's one
+  reading moved into `Db::open` (read_budget falling beside it), the
+  bounds move, each declared in raises.txt with that reason; otherwise
+  taken back.
+- cda93e61: #97 merged over 102d8ce6; the whole gate running on it.
