@@ -159,6 +159,87 @@ const REC_ALIGN: usize = 4;
 /// Bytes per extent record: five little-endian u32s, `Ext`'s layout.
 const EXT_BYTES: usize = std::mem::size_of::<Ext>();
 
+/// The alignment a section's bytes are read at in place: the block table's
+/// entries (`BlockRec`) and a record's extents (`Ext`) are viewed where they
+/// lie, and a view of bytes not aligned for them is refused
+/// (`MappedBlocks::parse`, `parse_record_tail`). The writer places every
+/// section at a multiple of it in the file, so a mapping lends them
+/// aligned; a reader holds a section it copies, or one lent at another
+/// address, in [`Aligned`].
+pub(crate) const SECTION_ALIGN: usize = {
+    let (b, e) = (
+        std::mem::align_of::<BlockRec>(),
+        std::mem::align_of::<Ext>(),
+    );
+    if b > e {
+        b
+    } else {
+        e
+    }
+};
+
+/// Whether `bytes`, the file's from offset `off`, lie in memory as the file
+/// lays them out to [`SECTION_ALIGN`]: where they do, every entry and extent
+/// the writer aligned in the file is aligned where it is read.
+#[inline]
+pub(crate) fn placed_as_in_file(bytes: &[u8], off: u64) -> bool {
+    (bytes.as_ptr() as usize)
+        .wrapping_sub(off as usize)
+        .is_multiple_of(SECTION_ALIGN)
+}
+
+/// Bytes at [`SECTION_ALIGN`] by their type: words, read as bytes. A
+/// `Vec<u8>` is aligned as its allocator chooses, which is sixteen under a
+/// native `malloc` and one under Miri, and a section read from one would
+/// have its block table refused and its extents read as no record.
+#[derive(Clone)]
+pub(crate) struct Aligned {
+    words: Vec<u64>,
+    len: usize,
+}
+
+const _: () = assert!(std::mem::align_of::<u64>() >= SECTION_ALIGN);
+
+/// A test's section, laid in memory as a file lays it out: the fixture's
+/// premise, which a `Vec<u8>` holds only by its allocator's choice, held by
+/// type and asserted here.
+#[cfg(test)]
+pub(crate) fn as_in_file(bytes: &[u8]) -> Aligned {
+    let mut a = Aligned::zeroed(bytes.len());
+    a.copy_from_slice(bytes);
+    assert!(
+        placed_as_in_file(&a, 0),
+        "a fixture's section lies in memory as in the file"
+    );
+    a
+}
+
+impl Aligned {
+    /// `len` zeroed bytes.
+    pub(crate) fn zeroed(len: usize) -> Aligned {
+        Aligned {
+            words: vec![0u64; len.div_ceil(8)],
+            len,
+        }
+    }
+}
+
+impl std::ops::Deref for Aligned {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        // SAFETY: `words` holds at least `len` initialised bytes, any bit
+        // pattern is a byte, and the borrow is `self`'s.
+        unsafe { std::slice::from_raw_parts(self.words.as_ptr().cast::<u8>(), self.len) }
+    }
+}
+
+impl std::ops::DerefMut for Aligned {
+    fn deref_mut(&mut self) -> &mut [u8] {
+        // SAFETY: as `deref`, borrowed uniquely through `&mut self`.
+        unsafe { std::slice::from_raw_parts_mut(self.words.as_mut_ptr().cast::<u8>(), self.len) }
+    }
+}
+
 /// Hash slots for `keys`: the smallest power of two that keeps the table at
 /// or under `HASH_MAX_LOAD`.
 ///
@@ -3615,7 +3696,7 @@ impl FlatIndex {
         true
     }
 
-    fn search<'a, S: Sect<'a>>(&self, sec: S, key: &[u8], mut lo: usize, mut hi: usize) -> usize {
+    fn search<'a, S: Sect<'a>>(&self, sec: S, key: &[u8], lo: usize, hi: usize) -> usize {
         // The two regions once, before the loop, and `key_at`'s body over
         // them in it: resolved at every probe, the section's base was one
         // more value the loop kept across each compare's call. A region
@@ -3629,21 +3710,32 @@ impl FlatIndex {
         ) else {
             return lo;
         };
-        while lo < hi {
-            let mid = lo + (hi - lo) / 2;
-            let at = if mid < self.nkeys {
-                dir.u32_at(mid * 4).and_then(|off| recs.key(off as usize))
+        // Every caller's window ends at or before the last key (`seek_with`,
+        // `fence_window`), so a probe never asks past it; `u32_at` and `key`
+        // bound each probe to the section all the same.
+        debug_assert!(lo <= hi && hi <= self.nkeys, "a search past the keys");
+        // The window as where it starts and how many keys it holds: the
+        // fewer values the loop keeps across each compare's call, the fewer
+        // it reloads after it.
+        let mut base = lo;
+        let mut len = hi - lo;
+        while len > 0 {
+            let half = len / 2;
+            let mid = base + half;
+            // A record that will not decode sorts as "not less", which
+            // keeps the search terminating on damaged input.
+            let less = dir
+                .u32_at(mid * 4)
+                .and_then(|off| recs.key(off as usize))
+                .is_some_and(|k| k < key);
+            if less {
+                base = mid + 1;
+                len -= half + 1;
             } else {
-                None
-            };
-            match at.map(|k| k.cmp(key)) {
-                Some(std::cmp::Ordering::Less) => lo = mid + 1,
-                // A record that will not decode sorts as "not less", which
-                // keeps the search terminating on damaged input.
-                _ => hi = mid,
+                len = half;
             }
         }
-        lo
+        base
     }
 }
 
@@ -3749,9 +3841,12 @@ mod fill_tests {
     /// alignment.
     #[test]
     fn the_sections_length_is_the_composers() {
-        for n in [
-            0usize, 1, 2, 3, 15, 16, 17, 47, 48, 49, 255, 256, 257, 4097, 20_000,
-        ] {
+        // Miri stops short of the two largest, which it would take more
+        // than half an hour to compose.
+        let sizes: &[usize] = &[
+            0, 1, 2, 3, 15, 16, 17, 47, 48, 49, 255, 256, 257, 4097, 20_000,
+        ];
+        for &n in &sizes[..sizes.len() - if cfg!(miri) { 2 } else { 0 }] {
             for (spread, recs_pad) in [(1usize, 0usize), (41, 1), (13, 3), (7, 6)] {
                 let keys: Vec<Vec<u8>> = (0..n)
                     .map(|i| (0..(i * 7 + n) % spread).map(|b| b as u8).collect())
@@ -3931,6 +4026,7 @@ mod compact_tests {
                 let mut out = Vec::new();
                 let wrote = stream_record(&mut out, key, &[e], &run).expect("a record");
                 assert_eq!(wrote, out.len());
+                let out = as_in_file(&out);
                 assert_eq!(
                     wrote,
                     segment_record_len(key.len(), run.len(), true, true),
@@ -4018,10 +4114,10 @@ mod tests {
         all.iter().map(|(k, e)| (k.as_slice(), e)).collect()
     }
 
-    fn padded(x: (Vec<u8>, usize)) -> Vec<u8> {
+    fn padded(x: (Vec<u8>, usize)) -> Aligned {
         let (mut v, reserve) = x;
         v.resize(reserve, 0);
-        v
+        as_in_file(&v)
     }
 
     /// The seed the tests' sections are keyed by.
@@ -4222,17 +4318,65 @@ mod tests {
         assert_eq!(ix.seek_with(&sec[..], b"\xff", true), all.len());
     }
 
+    /// The search's window ends at or before the last key for every index
+    /// the parse takes (its fence count is the keys over the stride, so the
+    /// last window starts inside them and `fence_window` clamps its end):
+    /// a seek of every key, and of keys between and past them, over key
+    /// counts that are and are not a multiple of the stride, each in the
+    /// checked profile, where a window past the keys is refused.
+    #[test]
+    fn every_seek_searches_inside_the_keys() {
+        for n in [
+            1usize, 2, 3, 15, 16, 17, 63, 64, 65, 255, 257, 500, 999, 1025,
+        ] {
+            let all = corpus(n);
+            let sec = padded(encode(&refs(&all), 1, None, H, 0, false).unwrap());
+            let ix = FlatIndex::parse(&sec).unwrap();
+            for (i, (k, _)) in all.iter().enumerate() {
+                assert_eq!(ix.seek_with(&sec[..], k, true), i, "{n} keys, key {i}");
+                let mut past = k.clone();
+                past.push(0);
+                assert_eq!(
+                    ix.seek_with(&sec[..], &past, true),
+                    i + 1,
+                    "{n} keys, past key {i}"
+                );
+            }
+            assert_eq!(
+                ix.seek_with(&sec[..], b"\xff", true),
+                n,
+                "{n} keys, past the last"
+            );
+        }
+    }
+
+    /// A window past the keys is a caller's mistake the checked profile
+    /// refuses, never a read past the directory's keys.
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "a search past the keys")]
+    fn a_search_past_the_keys_is_refused() {
+        let all = corpus(100);
+        let sec = padded(encode(&refs(&all), 1, None, H, 0, false).unwrap());
+        let ix = FlatIndex::parse(&sec).unwrap();
+        let _ = ix.search(&sec[..], b"\xff", 0, ix.len() + 1);
+    }
+
     /// The reason this module exists rather than a struct with a `decode`:
     /// a damaged section must cost the caller an answer, never the process.
     #[test]
     fn damage_never_panics() {
-        let all = corpus(300);
+        // Under Miri a section of twenty keys: every byte of its header,
+        // records, hash, directory and fence is still damaged in turn.
+        let all = corpus(if cfg!(miri) { 20 } else { 300 });
         let sec = padded(encode(&refs(&all), 1, None, H, 0, false).unwrap());
+        let mut d = sec.clone();
         for i in 0..sec.len() {
             for bit in [0x01u8, 0x80] {
-                let mut d = sec.clone();
                 d[i] ^= bit;
-                if let Some(ix) = FlatIndex::parse(&d) {
+                let parsed = FlatIndex::parse(&d);
+                d[i] ^= bit;
+                if let Some(ix) = parsed {
                     for (k, _) in all.iter().take(40) {
                         let _ = ix.lookup(&sec[..], k);
                     }
@@ -4527,7 +4671,7 @@ mod block_tests {
             })
             .collect();
         let rows = crc_rows(blocks.len());
-        let sec = encode_blocks(&blocks, &rows);
+        let sec = as_in_file(&encode_blocks(&blocks, &rows));
         let meta = MappedBlocks::parse(&sec).expect("parse");
         assert_eq!(meta.len(), blocks.len());
         for (i, row) in rows.iter().enumerate() {
@@ -4578,7 +4722,7 @@ mod block_tests {
     #[test]
     fn every_block_round_trips() {
         let blocks = corpus(5000);
-        let sec = encode_blocks(&blocks, &crc_rows(blocks.len()));
+        let sec = as_in_file(&encode_blocks(&blocks, &crc_rows(blocks.len())));
         let m = MappedBlocks::parse(&sec).expect("parse");
         assert_eq!(m.len(), blocks.len());
         for (i, b) in blocks.iter().enumerate() {
@@ -4613,10 +4757,12 @@ mod block_tests {
     /// the compiler is entitled to assume impossible.
     #[test]
     fn damage_never_produces_an_invalid_bool() {
-        let blocks = corpus(200);
-        let sec = encode_blocks(&blocks, &crc_rows(blocks.len()));
-        for i in 0..sec.len() {
-            let mut d = sec.clone();
+        // Under Miri, which interprets every byte compare, a table of six
+        // blocks: every byte of the header, of an entry and of a row is
+        // still damaged in turn.
+        let blocks = corpus(if cfg!(miri) { 6 } else { 200 });
+        let mut d = as_in_file(&encode_blocks(&blocks, &crc_rows(blocks.len())));
+        for i in 0..d.len() {
             d[i] ^= 0xff;
             if let Some(m) = MappedBlocks::parse(&d) {
                 for j in 0..m.len().min(200) {
@@ -4625,13 +4771,15 @@ mod block_tests {
                     }
                 }
             }
+            d[i] ^= 0xff;
         }
     }
 
     #[test]
     fn truncation_is_rejected_not_misread() {
-        let blocks = corpus(100);
-        let sec = encode_blocks(&blocks, &crc_rows(blocks.len()));
+        // Every cut of a smaller table under Miri, as above.
+        let blocks = corpus(if cfg!(miri) { 6 } else { 100 });
+        let sec = as_in_file(&encode_blocks(&blocks, &crc_rows(blocks.len())));
         for cut in 0..sec.len() {
             if let Some(m) = MappedBlocks::parse(&sec[..cut]) {
                 for j in 0..m.len() {

@@ -73,6 +73,7 @@ const FORM: &[&str] = &[
     "src/block.rs",
     "src/db.rs",
     "src/db/blocks.rs",
+    "src/db/loom_models.rs",
     "src/db/zfile.rs",
     "src/db/zlz4.rs",
     "src/db/zpages.rs",
@@ -82,6 +83,7 @@ const FORM: &[&str] = &[
     "src/index.rs",
     "src/ordindex.rs",
     "src/reserve.rs",
+    "src/sync.rs",
     "src/wasmapi.rs",
 ];
 
@@ -2669,7 +2671,7 @@ fn foreign_blocks(lines: &[lex::Line]) -> Vec<usize> {
 fn door_cfg(name: &str, value: Option<&str>) -> Option<bool> {
     match (name, value) {
         ("debug_assertions" | "unix", None) => Some(true),
-        ("test" | "windows" | "doc" | "miri" | "supdb_emulated" | "supdb_tsan", None) => {
+        ("test" | "windows" | "doc" | "miri" | "loom" | "supdb_emulated" | "supdb_tsan", None) => {
             Some(false)
         }
         (k, Some(v)) => {
@@ -3958,6 +3960,7 @@ fn a_cfg_predicate_is_read_as_the_doors_build_reads_it() {
         ("miri", Some(false)),
         ("supdb_emulated", Some(false)),
         ("supdb_tsan", Some(false)),
+        ("loom", Some(false)),
         ("all(target_arch = \"x86_64\", not(supdb_tsan))", Some(true)),
         ("target_family = \"unix\"", Some(true)),
         ("target_family = \"windows\"", Some(false)),
@@ -8438,6 +8441,146 @@ fn the_sequence_locks_copies_are_atomic_on_both_sides() {
     let text = std::fs::read_to_string(root().join("src/db.rs")).unwrap();
     if let Err(e) = racy_check(&text) {
         panic!("{e}\nEach copy of a value a shared table overwrites in place is made by its atomic copy (US-1).");
+    }
+}
+
+/// The store-buffering pair a snapshot's release and the quiet sweep's
+/// look make (src/db.rs, `Readers::unpin_snapshot`): each side's publish
+/// and then its read, all four sequentially consistent. The release half
+/// has a processor test that fails without it (`db::quiet_litmus`); the
+/// look half has none, nor a model, so its orderings are held here by
+/// their text: each site's one ordering, by name.
+const SB_RELEASE_SITES: &[&str] = &[
+    "Readers::unpin_snapshot",
+    "RetireList::len_quiet",
+    "RetireList::push",
+    "Readers::read_in_flight",
+];
+
+/// Where a site of the pair names an ordering other than `SeqCst`, or
+/// none, or is no longer there.
+fn sb_release_check(db_rs: &str) -> Result<(), String> {
+    let lines = lex::regions(db_rs);
+    let mut bad = Vec::new();
+    for scope in SB_RELEASE_SITES {
+        let body: String = lines
+            .iter()
+            .filter(|l| !l.test && l.scope == *scope)
+            .map(|l| format!("{}\n", l.code))
+            .collect();
+        if body.is_empty() {
+            bad.push(format!("{scope}: no such scope in src/db.rs"));
+            continue;
+        }
+        if !body.contains("AtomicOrdering::SeqCst") {
+            bad.push(format!("{scope}: no sequentially consistent access"));
+        }
+        for weak in ["Relaxed", "Release", "Acquire", "AcqRel"] {
+            if body.contains(&format!("AtomicOrdering::{weak}")) {
+                bad.push(format!("{scope}: an access weakened to {weak}"));
+            }
+        }
+    }
+    if bad.is_empty() {
+        Ok(())
+    } else {
+        Err(bad.join("\n"))
+    }
+}
+
+#[test]
+fn a_snapshots_release_and_the_quiet_sweeps_look_stay_sequentially_consistent() {
+    let text = std::fs::read_to_string(root().join("src/db.rs")).unwrap();
+    if let Err(e) = sb_release_check(&text) {
+        panic!("{e}\nThe release's unpin and read and the look's push and read are a store-buffering pair, each access sequentially consistent.");
+    }
+}
+
+/// The quiet sweep's look issues its own barrier before it reads the pins
+/// (src/db.rs, `sweep_quiet_lists`): under fenced pins a read's pin is a
+/// plain store the barrier makes seen, and the sweeps before the look may
+/// issue none. `db::quiet_litmus` shows the pair missing without the
+/// barrier on the processors and never with it; this holds the engine's
+/// own look to calling it, before its read of the pins.
+fn quiet_look_barrier_check(db_rs: &str) -> Result<(), String> {
+    let start = db_rs
+        .find("\nfn sweep_quiet_lists(")
+        .ok_or("sweep_quiet_lists: no such function in src/db.rs")?;
+    let body = &db_rs[start..];
+    let body = &body[..body.find("\n}\n").ok_or("sweep_quiet_lists: no end")?];
+    let look = body
+        .find("rd.read_in_flight(")
+        .ok_or("sweep_quiet_lists: no look at the pins")?;
+    match body.find("rd.sync_pins();") {
+        Some(at) if at < look => Ok(()),
+        Some(_) => Err("sweep_quiet_lists: the barrier after the look at the pins".into()),
+        None => Err("sweep_quiet_lists: no barrier before the look at the pins".into()),
+    }
+}
+
+#[test]
+fn the_quiet_sweeps_look_fences_for_the_pins_it_reads() {
+    let text = std::fs::read_to_string(root().join("src/db.rs")).unwrap();
+    if let Err(e) = quiet_look_barrier_check(&text) {
+        panic!("{e}\nUnder fenced pins the look's barrier is what makes a read's pin seen (db::quiet_litmus).");
+    }
+}
+
+/// The check's red input: the look's barrier taken away.
+#[test]
+fn a_quiet_look_without_its_barrier_fails() {
+    let text = std::fs::read_to_string(root().join("src/db.rs")).unwrap();
+    let from = "    rd.sync_pins();\n    if rd.read_in_flight(below, snapshot) {";
+    assert_eq!(text.matches(from).count(), 1, "the red input's text, once");
+    let e = quiet_look_barrier_check(&text.replacen(
+        from,
+        "    if rd.read_in_flight(below, snapshot) {",
+        1,
+    ))
+    .expect_err("the look without its barrier passed");
+    assert!(e.contains("no barrier before the look"), "{e}");
+}
+
+/// The check's red inputs: each of the four sites weakened in turn, the
+/// failure naming that site.
+#[test]
+fn a_weakened_access_of_the_release_and_look_pair_fails_by_its_site() {
+    let text = std::fs::read_to_string(root().join("src/db.rs")).unwrap();
+    let swaps = [
+        (
+            "Readers::unpin_snapshot",
+            "        s.epoch.store(u64::MAX, AtomicOrdering::SeqCst);",
+            "        s.epoch.store(u64::MAX, AtomicOrdering::Release);",
+        ),
+        (
+            "RetireList::len_quiet",
+            "        self.len.load(AtomicOrdering::SeqCst)",
+            "        self.len.load(AtomicOrdering::Relaxed)",
+        ),
+        (
+            "RetireList::push",
+            "        self.len.fetch_add(1, AtomicOrdering::SeqCst);",
+            "        self.len.fetch_add(1, AtomicOrdering::Relaxed);",
+        ),
+        (
+            "Readers::read_in_flight",
+            "            let e = s.epoch.load(AtomicOrdering::SeqCst);\n            e != 0 && e != u64::MAX && e < below && !snapshot(i)",
+            "            let e = s.epoch.load(AtomicOrdering::Relaxed);\n            e != 0 && e != u64::MAX && e < below && !snapshot(i)",
+        ),
+    ];
+    for (scope, from, to) in swaps {
+        assert_eq!(
+            text.matches(from).count(),
+            1,
+            "{scope}: the red input's text, once"
+        );
+        let e = sb_release_check(&text.replacen(from, to, 1))
+            .expect_err(&format!("{scope} weakened passed"));
+        assert!(
+            e.lines().all(|l| l.starts_with(scope)),
+            "{scope} weakened: the failure names another site: {e}"
+        );
+        assert!(e.contains("weakened"), "{scope}: {e}");
     }
 }
 

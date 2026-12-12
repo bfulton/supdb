@@ -99,6 +99,7 @@ fn workload_noun(w: &str) -> &'static str {
         "scan-mixed" => "Ordered scans on the store the mixes leave",
         "scan-lag" => "Ordered scans against merge lag",
         "lag-burst" => "The lag sweep's bursts",
+        "snapshot-hold" => "A snapshot held across a rewrite of the store",
         "recover" => "Recovery after a crash at the end of an ordered load",
         "recover-shuffled" => "Recovery after a crash at the end of a shuffled load",
         "beside" => "Point reads and commits while the store rewrites itself",
@@ -1155,6 +1156,8 @@ fn message(
         "handed_bytes_per_byte" => "bytes handed the kernel per byte".to_string(),
         "fs_bytes_per_byte" => "filesystem's own bytes per byte".to_string(),
         "bytes_on_disk_per_byte" => "bytes on disk per byte".to_string(),
+        "held_disk_bytes_per_byte" => "bytes on disk kept per byte".to_string(),
+        "held_memory_bytes_per_byte" => "anonymous bytes kept per byte".to_string(),
         q => match crate::run::threads_of(q) {
             Some(t) => format!("aggregate throughput on {t} threads"),
             None => q.to_string(),

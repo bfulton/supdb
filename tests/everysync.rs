@@ -442,9 +442,6 @@ fn arms() -> Vec<Arm> {
         "wide",
         Options {
             zpages_stride: supdb::ZStride::Forced,
-            // The builder in the store's own scheduling class, so that a
-            // conversion asked for is made beside the test's threads.
-            zpages_build_idle: false,
             segment: supdb::SegmentOptions {
                 sync_ahead: 4096,
                 ..base(SyncPolicy::Always).segment

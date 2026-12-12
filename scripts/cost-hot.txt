@@ -306,6 +306,58 @@ supdb::db::zlz4::
 ~land: supdb::blob::Blob::key_row_crc 0.022
 ~seal: supdb::block::crc32_from 0.009
 ~seal: supdb::flatindex::Header::parse 0.002
+# In `land`, the open of each segment a landing publishes holds both its
+# sections to where the source lends them (`blob::Sec::read`): a lend that
+# would misalign the block table's entries or the records' extents is
+# copied into `flatindex::Aligned`, a few instructions a section, which
+# `Sec::read` counted +100 over the run at 9401ab02 against 80ca119, 42
+# calls of it. And `Maint::publish_segs_with`, into which `Sec::len` and
+# `Blob::index_bytes` are inlined, matches on the copy's arm, whose bytes
+# carry their length beside their words: +116 over the run there. A layout
+# of the arm in a vector's own size moved the reads' and scans' lent arm
+# instead (`read` +0.69 an op, `scan` +1 to +201).
+~land: supdb::blob::Sec::read 0.0015
+~land: supdb::db::Maint::publish_segs_with 0.0015
+# The reader table grown past its first 256 slots (a858520, d42e310,
+# c4e69e6): each walk of the table asks whether a chunk was made, a load,
+# a test and a branch (`Grown::grew`), 312 instructions over the land
+# probe's run in `oldest_walk`, a walk a sweep makes; and the seal's
+# handle resolves its slot's address once as it is made, sixteen
+# instructions a seal, 128 over the run in `seal_table` (eight seals).
+# Counted by instruction against 076aa7e4, the base with keyed hashes
+# (callgrind --dump-instr on cost.sh's land probe). The probe's total is
+# lower with them: 357,111,195 at the merged head against 359,864,213 at
+# 076aa7e4. Each bound is its count over the run's operations, rounded up
+# at the last place.
+~land: supdb::db::Readers::oldest_walk 0.0032
+~land: supdb::db::Db::seal_table 0.0013
+# `Reader::patch_block`: one instruction a call, 12,459 over the run in
+# land and in no other probe, the key's length (its sixth argument) spilled
+# at the function's entry where 80ca119 spilled it on a path the run takes
+# three times. Its source and every accessor it inlines are as they were;
+# the move is the allocator's, bisected to 5b2e4ed, which made the reader
+# table and `Shared::write_counts` tables that grow (`Grown`, 16 bytes to
+# some 184 inside `Shared`) and so moved the offsets of the `Shared` fields
+# the function reads, and touched nothing in its call tree (counted at
+# 5b2e4ed and at its parent a54478a: 12,459 and none). Land's total is
+# lower with it (357,102,527 at the merged head against 359,760,687 at
+# 076aa7e4).
+~land: supdb::db::Reader::patch_block 0.1247
+# The same field in the writer's round: `Reader::scan` one instruction a
+# scan more there, 9,995 over the run (`sh scripts/cost.sh 80ca119 work`),
+# where the scan probes read it seven fewer a scan, the round sixteen fewer
+# an operation in all.
+~work: supdb::db::Reader::scan 0.04
+# A read-modify-write's closure runs with its stripe marked on its thread
+# (`STRIPE_MARK`): a store before the closure and one after, which the
+# probes read in `Reader::rmw` at one instruction an rmw (20,008 over the
+# run) and, where the key's chain was appended to, 2.26 (45,286), the
+# rest of the mark folded into what the hold already did; every rmw probe
+# reads fewer instructions in all, the handle's slot reached by address
+# (`sh scripts/cost.sh 80ca119 shared_rmw shared_rmw_resized
+# shared_rmw_appended`).
+~shared_rmw,shared_rmw_resized: supdb::db::Reader::rmw 1.01
+~shared_rmw_appended: supdb::db::Reader::rmw 2.3
 # A library function a `~` line names, under a toggle, is held to its bound
 # in place of the library tests (scripts/cost-diff.py): here glibc's, whose
 # counts follow the heap the run has left and the addresses that gives its
@@ -491,7 +543,12 @@ scan_at_probe::scans
 # settle inlines the table's hash (`settle_each` +0.875, `put_pinned`
 # -1.547).
 ~land: supdb::db::Reader::settle_each 0.9
-~land: supdb::db::MemTable::index_insert 0.06
+# `index_insert`: the keyed hash's price on the base, 5,894 over the run
+# (accepted by the owner with keyed hashes, 076aa7e4), and the reader
+# table's walk inlined through `rebuild_index`'s retire, three
+# instructions an index growth (`Grown::grew`), 120 over the run in forty
+# growths (a858520): 6,014 together, 0.0601 an op.
+~land: supdb::db::MemTable::index_insert 0.061
 ~land,seal: supdb::flatindex::Seed::draw 0.015
 ~land: supdb::db::BuildCtx::materialize 0.01
 ~land: supdb::db::Reader::build_settled 0.01
@@ -618,3 +675,105 @@ scan_at_probe::scans
 # that moves it is not named (`ROADMAP.md`, a count that moves with its
 # source unchanged).
 ~land: supdb::db::Reader::patch_block 0.126
+# A refused block is an error (the maps branch): a write's room is made
+# before its log's append (`MemTable::room`, `append_ordered`), so a write
+# refused a block leaves the log and the table as they were found. The
+# tests that made each block where a write took it moved from the
+# reservation into the write: the bounds hold the moves, each the count
+# observed in `COST_BASE=80ca119 sh scripts/check.sh cost` at 639c1edc, and
+# each line names the functions the tests left, with their drop in the
+# same run. Totals there: work +0.20 an op, loads -2.13 and -3.00, commits
+# -1.40, merge -9.95, land -17.64, shared_rmw_appended -16.15.
+# put_pinned: work +10.665, land +31.990; left ByteArena::reserve -15.517
+# and -38.006, MemTable::log_write -1.300 and -12.001, MemTable::write
+# -2.717 (work).
+~work: supdb::db::Db::put_pinned 10.665
+~land: supdb::db::Db::put_pinned 31.990
+# append_pinned: loads and commits +6.001, work +7.200, merge +28.502;
+# left ByteArena::reserve_contig -6.007 and MemTable::log_write -10.000
+# (loads), ByteArena::reserve -15.517 (work), MemTable::index_insert
+# -33.653, ByteArena::reserve -19.003 and MemTable::log_write -11.000
+# (merge).
+~load_durable,load_buffered,commit_durable,commit_buffered: supdb::db::Db::append_pinned 6.001
+~work: supdb::db::Db::append_pinned 7.201
+~merge: supdb::db::Db::append_pinned 28.502
+# delete: work +1.117; left ByteArena::reserve -15.517 (work).
+~work: supdb::db::Db::delete 1.117
+# push_record: loads and commits +10.001, merge +3.500 (the stream's room,
+# the slim slab's and the key's, ahead of the record); left
+# MemTable::log_write -10.000 and ByteArena::reserve_contig -6.007 (loads),
+# ByteArena::reserve_contig -3.001 and MemTable::new_entry -4.500 (merge).
+~load_durable,load_buffered,commit_durable,commit_buffered: supdb::db::MemTable::push_record 10.002
+~merge: supdb::db::MemTable::push_record 3.501
+# rebuild_index: work +13.178, merge +19.650, land +38.960, the doubling
+# the base inlined into index_insert, now made by the room ahead of the
+# append; left MemTable::index_insert -13.180, -33.653 and -38.987. On
+# land the doubling carries the reader table's walk, inlined where its
+# reclaim asks the oldest pin, which the readers' line above prices at 120
+# over the run in index_insert: here in rebuild_index, 3,896,072 over the
+# run where it read 3,895,952 before the readers' merge
+# (`sh scripts/cost.sh 80ca119 land`), the bound its count rounded up.
+~work: supdb::db::MemTable::rebuild_index 13.178
+~merge: supdb::db::MemTable::rebuild_index 19.651
+~land: supdb::db::MemTable::rebuild_index 38.962
+# Wal::replay_frames: merge +5.060, a replayed record's room inlined into
+# the replay; left as above in the same run.
+~merge: supdb::db::Wal::replay_frames 5.060
+# chunks_shared: shared_rmw_appended +0.683, the shared reservation inlined
+# into it now that a refusal is handed to its caller's closure; left
+# ByteArena::reserve_shared -15.206.
+~shared_rmw_appended: supdb::db::MemTable::chunks_shared 0.683
+# The growth branches, out of line and cold where the room calls them
+# (commits, land, merge): each under 0.03 an op; left the reservations
+# above.
+~commit_durable,commit_buffered: supdb::db::ByteArena::block_at 0.007
+~commit_durable,commit_buffered: supdb::db::ByteArena::contig_blocks 0.004
+~commit_durable,commit_buffered,land: supdb::db::ByteArena::grow_tail 0.009
+~commit_durable,commit_buffered,land: supdb::db::Slab::grow 0.004
+~commit_durable,commit_buffered,land,merge: supdb::db::blocks::Refusal::ask 0.027
+~commit_durable,commit_buffered,land: supdb::db::blocks::Source::alloc 0.007
+~commit_durable,commit_buffered: core::result::Result::expect 0.001
+# The price of a refusal where there was a panic, accepted as such: the
+# scan answers a snapshot refused a block in the let-else that replaced
+# its `expect("scan snapshot")`, one instruction a scan (scan, scan_long
+# +1.001 at 639c1edc against 80ca119); the seal's path makes the fresh
+# table before the freeze and the snapshot's build answers a Result, tens
+# of instructions a seal (land: drop_glue +0.049, freeze_table_under
+# +0.010, freeze +0.003, build_over +0.004, snapshot_to +0.002,
+# SnapArena::make +0.002, fresh_table, seal_live, land_readable and
+# blocks::alloc +0.001 each).
+~scan,scan_long: supdb::db::Reader::scan 1.002
+~land: core::ptr::drop_glue (over the engine) 0.049
+~land: supdb::db::Db::freeze_table_under 0.010
+~land: supdb::db::Db::freeze 0.003
+~land: supdb::db::Reader::build_over 0.004
+~land: supdb::db::Reader::snapshot_to 0.002
+~land: supdb::db::SnapArena::make 0.003
+~land: supdb::db::Db::fresh_table 0.001
+~land: supdb::db::Db::seal_live 0.001
+~land: supdb::db::Maint::land_readable 0.001
+~land: supdb::db::blocks::alloc 0.002
+# The seal probe's loop, +4.001 an op at 639c1edc against 80ca119, with the
+# segment writer's source unchanged. Read by instruction (callgrind
+# --dump-instr=yes on seal_probe at both sides): the same unrolled FNV of
+# the sixteen-byte key on both, and per key a test of the key's length
+# (`cmp $0x10` and its branch) and two reloads of spilled locals the base
+# held in registers, the frame's slots moved by eight -- fat LTO's one
+# codegen unit placing the loop anew. Bisected: +2.0 from 280c6df and
+# +4.0 from 5062ab6b; 280c6df's BigVec region alone over bd8ef95 reads
+# +0.00, and 5062ab6b with BigVec's impl put back to the base's +4.0.
+~seal: seal_probe::seal 4.002
+~seal: alloc::raw_vec::RawVecInner::reserve::do_reserve_and_handle 0.004
+# A handle's write on the mixed shared probe, +0.449 an op at 59ed842e
+# against 80ca119, with the lean overwrite's source unchanged. Bisected:
+# +0.779 from 280c6df (the shared insert's room before its claim), +0.448
+# once e4f7002e answered a refusal through the Full arm. Read by
+# instruction (callgrind --dump-instr=yes, shared_copy::updates at both
+# sides): the head inlines the record lock's acquire (`lock cmpxchg`) and
+# three per-handle counters where the base called out, its frame 0x30
+# larger and its locals moved between registers; no line of the lean path
+# changed, and no source shape there reaches it -- the insert path's
+# growth under fat LTO's one codegen unit. Counted in the probe's toggle
+# (callgrind_annotate at 59ed842e): no line of the insert path runs -- every
+# update a lean overwrite in place, `l.rewrites += 1` 20,000.
+~shared_update_mixed: supdb::db::Reader::write_shared 0.449

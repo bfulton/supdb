@@ -2637,9 +2637,14 @@ struct Memo {
     free: Vec<GroupBuf>,
     /// The cell a decoded group is kept in under
     /// `Options::zpages_memo_slab`, in bytes, or zero for buffers of the
-    /// allocator's; and the slab of them, made at the first decode.
+    /// allocator's; and the slab of them, made at the first decode. A
+    /// slab the kernel will not map leaves the memo the allocator's
+    /// buffers, as it is without one.
     slab_cell: usize,
     slab: Option<super::blocks::Slab>,
+    /// A test's: the slab's mapping refused (`blocks::Refusal`), the memo's
+    /// own.
+    slab_refusal: super::blocks::Refusal,
     hits: u64,
     misses: u64,
     /// E2's footprint (design 4.7): while the handle reads the compact form
@@ -2807,6 +2812,7 @@ impl Memo {
             free: Vec::new(),
             slab_cell: 0,
             slab: None,
+            slab_refusal: Default::default(),
             hits: 0,
             misses: 0,
             track: false,
@@ -2966,10 +2972,24 @@ impl Memo {
         if self.slab_cell == 0 {
             return GroupBuf::default();
         }
-        let (cell, cells) = (self.slab_cell, self.n + ZMEMO_FREE + ZMEMO_HELD);
-        let slab = self
-            .slab
-            .get_or_insert_with(|| super::blocks::Slab::new(cell, cells));
+        if self.slab.is_none() {
+            let (cell, cells) = (self.slab_cell, self.n + ZMEMO_FREE + ZMEMO_HELD);
+            let made = self
+                .slab_refusal
+                .ask(super::blocks::FOR_SLAB, super::blocks::BY_MAP)
+                .and_then(|()| super::blocks::Slab::new(cell, cells));
+            match made {
+                Ok(slab) => self.slab = Some(slab),
+                Err(_) => {
+                    // The allocator's buffers from here: a decode that
+                    // asked the kernel again each time would pay a refused
+                    // system call a miss.
+                    self.slab_cell = 0;
+                    return GroupBuf::default();
+                }
+            }
+        }
+        let slab = self.slab.as_ref().expect("made above");
         slab.take().map(GroupBuf::in_cell).unwrap_or_default()
     }
 
@@ -6537,6 +6557,9 @@ pub(super) struct ZEvents {
     pub cross_raw_asks: AtomicU64,
     /// Crossings made at a buy (`ZCounts::buy_crosses`).
     pub buy_crosses: AtomicU64,
+    /// The land look's readings of the platform's budget
+    /// (`ZCounts::land_budget_reads`).
+    pub land_budget_reads: AtomicU64,
     /// Ordered indexes dropped a second time, and their bytes resident
     /// before and after (`ZCounts::raw_redrops`).
     pub raw_redrops: AtomicU64,
@@ -6552,6 +6575,11 @@ pub(super) struct ZEvents {
     /// The I/O class the kernel reported for the last build thread
     /// (`ZCounts::build_io_class`).
     pub build_io_class: AtomicU64,
+    /// The level within it (`ZCounts::build_io_level`).
+    pub build_io_level: AtomicU64,
+    /// The last warm thread's (`ZCounts::warm_io_class`, `warm_io_level`).
+    pub warm_io_class: AtomicU64,
+    pub warm_io_level: AtomicU64,
     /// Whether the kernel reported the last build thread in the idle
     /// scheduling class (`ZCounts::build_cpu_idle`).
     pub build_cpu_idle: AtomicU64,
@@ -11380,7 +11408,7 @@ mod tests {
             let dir = dir(name);
             let seg = dir.join("par-00000007-0000000000000099--.sup");
             write(&seg, &recs);
-            let blob = Blob::open(MmapBytes::open(&seg).unwrap()).unwrap();
+            let blob = Blob::open(MmapBytes::open_store(&seg).unwrap()).unwrap();
             Fixture {
                 out: dir.join(zpg_name(ID, END)),
                 dir,
@@ -13108,6 +13136,33 @@ mod tests {
         assert!(!plain.take_free().is_cell());
     }
 
+    /// A memo whose slab the kernel will not map keeps its groups in the
+    /// allocator's buffers, as a memo with no slab does, and asks the
+    /// kernel no more: the refusal is the memo's last ask.
+    #[test]
+    fn a_memo_refused_its_slab_keeps_its_groups_in_buffers() {
+        let cell = memo_cell_bytes(ZGROUP_BYTES).expect("a cell for the shipped cut");
+        let mut m = Memo::new(4, 3 * 2000);
+        m.slab_cell = cell;
+        m.slab_refusal.arm(
+            super::super::blocks::FOR_SLAB,
+            super::super::blocks::BY_MAP,
+            0,
+            1,
+        );
+        let b = m.take_free();
+        assert!(!b.is_cell(), "the allocator's buffer");
+        assert_eq!(m.slab_refusal.refused(), 1, "the slab was asked for");
+        assert!(
+            m.slab.is_none() && m.slab_cell == 0,
+            "and is asked for no more"
+        );
+        m.put(1, 0, 0, false, Arc::new(b), 2000, 0, 1);
+        assert!(m.get(1, 0, 0, false).is_some(), "the group kept");
+        assert!(!m.take_free().is_cell());
+        assert_eq!(m.slab_refusal.refused(), 1, "nothing asked again");
+    }
+
     /// The memo: a direct-mapped table under a byte cap. An entry put is
     /// found until displaced, another form file's same page is not it, a put
     /// that passes the cap displaces others until the bytes held fit with
@@ -14396,7 +14451,7 @@ mod tests {
         // a search would answer wrong from. The build fails, and the failure
         // leaves neither the form file nor its temp name.
         let fx = Fixture::new("order", suite(3000, 63), 256);
-        let map = MmapBytes::open(&fx.seg).unwrap();
+        let map = MmapBytes::open_store(&fx.seg).unwrap();
         let base = map.slice_at(0, 1).unwrap().as_ptr() as usize;
         let blob = Blob::open(map).unwrap();
         let (_, dir) = whole_records(&blob);
@@ -14452,7 +14507,7 @@ mod tests {
             let p = fx.dir.join(name);
             std::fs::copy(&fx.seg, &p).unwrap();
             evict(&p);
-            let m = MmapBytes::open(&p).unwrap();
+            let m = MmapBytes::open_store(&p).unwrap();
             let (res, all) = pages(&m);
             assert!(
                 res < all / 4,
@@ -14496,7 +14551,7 @@ mod tests {
         let n = 64usize;
         std::fs::write(&p, vec![7u8; n * ZPAGE]).unwrap();
         let file = super::super::vault::open(&p).unwrap();
-        let map = MmapBytes::open(&p).unwrap();
+        let map = MmapBytes::open_store(&p).unwrap();
         let base = map.addr();
         let mut pm = std::fs::File::open("/proc/self/pagemap").unwrap();
         let mut mapped = || -> Vec<bool> {
@@ -14538,7 +14593,7 @@ mod tests {
         };
         let page = crate::bytes::os_page_size();
         let pages = |p: &Path| {
-            let m = MmapBytes::open(p).unwrap();
+            let m = MmapBytes::open_store(p).unwrap();
             let len = m.len() as usize;
             let all = len.div_ceil(page);
             let share = m.resident_share(0, len).expect("the kernel says");
@@ -15294,7 +15349,7 @@ mod tests {
         // others: (resident, counted) over a run.
         let sampled = sample_pages(pages);
         let resident = |from: usize, n: usize| -> (usize, usize) {
-            let m = MmapBytes::open(&fx.out).unwrap();
+            let m = MmapBytes::open_store(&fx.out).unwrap();
             let (mut res, mut all) = (0, 0);
             for p in from..from + n {
                 if sampled.contains(&p) {
@@ -15470,7 +15525,7 @@ mod tests {
         // build crosses: a piece smaller than the file, a window smaller than
         // the records, a piece that is not a whole number of pages.
         let fx = Fixture::new("plans", suite(6000, 71), 256);
-        let map = MmapBytes::open(&fx.seg).unwrap();
+        let map = MmapBytes::open_store(&fx.seg).unwrap();
         let base = map.slice_at(0, 1).unwrap().as_ptr() as usize;
         let blob = Blob::open(map).unwrap();
         let (recs, dir) = whole_records(&blob);
@@ -16816,7 +16871,7 @@ mod tests {
     fn a_key_out_of_its_place_is_a_hole_at_its_rank() {
         let recs = stride_recs(600, 100, 0x58);
         let fx = Fixture::new("stride-out-of-place", recs, 1 << 16);
-        let map = MmapBytes::open(&fx.seg).unwrap();
+        let map = MmapBytes::open_store(&fx.seg).unwrap();
         let base = map.slice_at(0, 1).unwrap().as_ptr() as usize;
         let blob = Blob::open(map).unwrap();
         let (recs, dir) = whole_records(&blob);
@@ -16967,7 +17022,7 @@ mod tests {
     #[test]
     fn a_stride_file_is_the_same_bytes_whatever_the_piece_and_the_window() {
         let fx = Fixture::new("stride-plans", stride_recs(4000, 100, 0x5b), 1 << 16);
-        let map = MmapBytes::open(&fx.seg).unwrap();
+        let map = MmapBytes::open_store(&fx.seg).unwrap();
         let base = map.slice_at(0, 1).unwrap().as_ptr() as usize;
         let blob = Blob::open(map).unwrap();
         let (recs, dir) = whole_records(&blob);
@@ -17100,7 +17155,7 @@ mod tests {
         let v = recs[mid].1[0].clone();
         recs[mid].1.push(v);
         let fx = Fixture::new("stride-no-drop", recs, 1 << 16);
-        let map = MmapBytes::open(&fx.seg).unwrap();
+        let map = MmapBytes::open_store(&fx.seg).unwrap();
         let base = map.slice_at(0, 1).unwrap().as_ptr() as usize;
         let blob = Blob::open(map).unwrap();
         let (recs, dir) = whole_records(&blob);
@@ -18331,7 +18386,7 @@ mod tests {
     static HELD_MAPPING: std::sync::Mutex<Option<MmapBytes>> = std::sync::Mutex::new(None);
 
     fn hold_a_page_mapped(tmp: &Path) {
-        let map = MmapBytes::open(tmp).unwrap();
+        let map = MmapBytes::open_store(tmp).unwrap();
         std::hint::black_box(map.slice_at(ZPAGE as u64, 1).unwrap()[0]);
         *HELD_MAPPING.lock().unwrap() = Some(map);
     }

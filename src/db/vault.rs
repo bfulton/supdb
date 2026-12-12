@@ -1576,7 +1576,10 @@ impl PlatformRoom {
         // it: what the store holds, and its share of how much more the
         // process may hold, or less by its share of what has to go.
         let (mut all, mut sharing) = (0u64, 0i64);
-        for v in lock(&REGISTRY).iter().filter(|v| v.follows) {
+        for v in door_lock(&REGISTRY, "the door's stores under a cipher")
+            .iter()
+            .filter(|v| v.follows)
+        {
             all += v.pager.held();
             sharing += 1;
         }
@@ -1646,7 +1649,7 @@ fn trace_room(slack: i64) {
         ms % 1000,
         slack >> 20
     );
-    for v in lock(&REGISTRY).iter() {
+    for v in door_lock(&REGISTRY, "the door's stores under a cipher").iter() {
         let c = v.pager.counts();
         line.push_str(&format!(
             " | held {} unbacked {} budget {} passes {} stalls {} waited_ms {}",
@@ -1659,7 +1662,7 @@ fn trace_room(slack: i64) {
         ));
         // Each memory file once, by the name it was first met under.
         let mut seen: Vec<(*const Descriptor, &str, u64, bool)> = Vec::new();
-        let files = lock(&v.files);
+        let files = v.files();
         for (name, e) in files.iter() {
             let Some(mem) = &e.mem else { continue };
             let at = Arc::as_ptr(mem);
@@ -1744,6 +1747,13 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// `lock` of a lock every store's file operations take, by a thread of the
+/// normal scheduling class (`onefile::idle_class_refused`): `what` names it.
+fn door_lock<'a, T>(m: &'a Mutex<T>, what: &str) -> MutexGuard<'a, T> {
+    onefile::idle_class_refused(what);
+    lock(m)
+}
+
 /// The stores open in this process whose files the door finds somewhere
 /// other than under their names in a directory: the stores under a cipher,
 /// found by the directory each gave its engine (`REGISTRY`), and the stores
@@ -1765,7 +1775,7 @@ impl OneHeld {
 
 impl Drop for OneHeld {
     fn drop(&mut self) {
-        let mut reg = lock(&ONES);
+        let mut reg = door_lock(&ONES, "the door's stores in one file");
         if let Some(i) = reg.iter().position(|o| Arc::ptr_eq(o, &self.0)) {
             reg.swap_remove(i);
             VAULTS.fetch_sub(1, Ordering::AcqRel);
@@ -1776,7 +1786,7 @@ impl Drop for OneHeld {
 /// `one` registered as the table of the store in its directory, until the
 /// answer is dropped.
 pub(crate) fn hold_one(one: Arc<One>) -> OneHeld {
-    lock(&ONES).push(one.clone());
+    door_lock(&ONES, "the door's stores in one file").push(one.clone());
     VAULTS.fetch_add(1, Ordering::AcqRel);
     OneHeld(one)
 }
@@ -1792,7 +1802,10 @@ pub(crate) fn one_under(dir: &Path) -> Option<Arc<One>> {
     if none_held() {
         return None;
     }
-    lock(&ONES).iter().find(|o| o.dir == dir).cloned()
+    door_lock(&ONES, "the door's stores in one file")
+        .iter()
+        .find(|o| o.dir == dir)
+        .cloned()
 }
 
 /// The table of the store kept in one file in `dir`, plain or under a
@@ -1806,10 +1819,13 @@ pub(crate) fn one_of(dir: &Path) -> Option<Arc<One>> {
     if none_held() {
         return None;
     }
-    if let Some(o) = lock(&ONES).iter().find(|o| o.dir == dir) {
+    if let Some(o) = door_lock(&ONES, "the door's stores in one file")
+        .iter()
+        .find(|o| o.dir == dir)
+    {
         return Some(o.clone());
     }
-    lock(&REGISTRY)
+    door_lock(&REGISTRY, "the door's stores under a cipher")
         .iter()
         .find(|v| v.decoy == dir || v.real == dir)
         .and_then(|v| v.one().cloned())
@@ -1852,10 +1868,8 @@ pub(crate) fn crash(dir: &Path) {
         // reads on. Each is closed through its one description, so every
         // party holding it finds it closed; and outside the table's lock,
         // which a job reading through one may wait for.
-        let mut mems: Vec<Arc<Descriptor>> = lock(&v.files)
-            .values()
-            .filter_map(|e| e.mem.clone())
-            .collect();
+        let mut mems: Vec<Arc<Descriptor>> =
+            v.files().values().filter_map(|e| e.mem.clone()).collect();
         mems.extend(lock(&v.mapped).iter().map(|m| m.mem.clone()));
         for m in mems {
             m.close();
@@ -1870,7 +1884,7 @@ pub(crate) fn crash(dir: &Path) {
 /// which `crash` takes out of the door's reach.
 pub(crate) fn kill_one(dir: &Path) {
     let gone = {
-        let mut reg = lock(&ONES);
+        let mut reg = door_lock(&ONES, "the door's stores in one file");
         reg.iter().position(|o| o.dir == dir).map(|i| {
             VAULTS.fetch_sub(1, Ordering::AcqRel);
             reg.swap_remove(i)
@@ -2009,10 +2023,16 @@ pub(crate) fn stored(dir: &Path) -> Stored {
 
 #[cold]
 fn stored_slow(dir: &Path) -> Stored {
-    if let Some(o) = lock(&ONES).iter().find(|o| o.dir == dir) {
+    if let Some(o) = door_lock(&ONES, "the door's stores in one file")
+        .iter()
+        .find(|o| o.dir == dir)
+    {
         return Stored::One(o.clone());
     }
-    match lock(&REGISTRY).iter().find(|v| v.decoy == dir) {
+    match door_lock(&REGISTRY, "the door's stores under a cipher")
+        .iter()
+        .find(|v| v.decoy == dir)
+    {
         Some(v) => Stored::Vault(v.clone()),
         None => Stored::Files,
     }
@@ -2072,7 +2092,10 @@ fn behind_slow(path: &Path) -> Behind {
     if only_long {
         return fitted();
     }
-    if let Some(o) = lock(&ONES).iter().find(|o| o.dir == dir) {
+    if let Some(o) = door_lock(&ONES, "the door's stores in one file")
+        .iter()
+        .find(|o| o.dir == dir)
+    {
         // A file its table holds is the table's, under its whole name;
         // any other is the directory's own.
         if name.len() > NAME_FITS && !o.holds(name) {
@@ -2080,7 +2103,10 @@ fn behind_slow(path: &Path) -> Behind {
         }
         return Behind::One(o.clone(), name.to_string());
     }
-    match lock(&REGISTRY).iter().find(|v| v.decoy == dir) {
+    match door_lock(&REGISTRY, "the door's stores under a cipher")
+        .iter()
+        .find(|v| v.decoy == dir)
+    {
         Some(v) => Behind::Vault(v.clone(), name.to_string()),
         None => fitted(),
     }
@@ -2116,7 +2142,10 @@ pub(crate) fn under(dir: &Path) -> Option<Arc<Vault>> {
     if none_held() {
         return None;
     }
-    lock(&REGISTRY).iter().find(|v| v.decoy == dir).cloned()
+    door_lock(&REGISTRY, "the door's stores under a cipher")
+        .iter()
+        .find(|v| v.decoy == dir)
+        .cloned()
 }
 
 /// The store and the name for a path the engine made in its directory.
@@ -2147,7 +2176,7 @@ impl Drop for Held {
     fn drop(&mut self) {
         self.0.pager.stop();
         self.0.pager.set_grace(None);
-        let mut reg = lock(&REGISTRY);
+        let mut reg = door_lock(&REGISTRY, "the door's stores under a cipher");
         if let Some(i) = reg.iter().position(|v| Arc::ptr_eq(v, &self.0)) {
             reg.swap_remove(i);
             VAULTS.fetch_sub(1, Ordering::AcqRel);
@@ -2206,6 +2235,13 @@ impl Write for Ahead {
 }
 
 impl Vault {
+    /// The table of the store's files, taken by a thread of the normal
+    /// scheduling class (`onefile::idle_class_refused`): every open, persist
+    /// and read of the store's files waits on it.
+    fn files(&self) -> MutexGuard<'_, HashMap<String, Entry>> {
+        door_lock(&self.files, "a vault's table of files")
+    }
+
     fn new(
         real: &Path,
         store_key: Key,
@@ -2338,7 +2374,7 @@ impl Vault {
     }
 
     fn register(self) -> Result<Held> {
-        let mut reg = lock(&REGISTRY);
+        let mut reg = door_lock(&REGISTRY, "the door's stores under a cipher");
         if reg.iter().any(|v| v.decoy == self.decoy) {
             return Err(Error::new(
                 ErrorKind::AlreadyExists,
@@ -2508,10 +2544,7 @@ impl Vault {
 
     /// What the store has done with its cipher, and what it holds.
     pub(crate) fn counts(&self) -> CipherCounts {
-        let files = lock(&self.files)
-            .values()
-            .filter(|e| e.mem.is_some())
-            .count();
+        let files = self.files().values().filter(|e| e.mem.is_some()).count();
         self.counts.read(files as u64, self.pager.counts())
     }
 
@@ -2608,7 +2641,7 @@ impl Vault {
         // Over a name that exists, as a create truncates: the entry before
         // is forgotten, and an envelope it had is the sweep's at the next
         // open unless a persist writes over it first.
-        lock(&self.files).insert(
+        self.files().insert(
             name.to_string(),
             Entry {
                 mem: Some(Arc::new(Descriptor::new(mem))),
@@ -2621,7 +2654,7 @@ impl Vault {
 
     /// `name`, a file just made, is to hold `bytes` (`Coming`).
     fn expect(&self, name: &str, bytes: u64) {
-        let mem = lock(&self.files).get(name).and_then(|e| e.mem.clone());
+        let mem = self.files().get(name).and_then(|e| e.mem.clone());
         if let Some(mem) = mem {
             self.coming.expect(&mem, bytes);
             Counts::add(&self.counts.expected, bytes);
@@ -2643,7 +2676,7 @@ impl Vault {
     /// has not, and is read through the cache.
     fn stream_of(&self, name: &str, hold: &pager::Hold) -> Result<Option<Arc<pager::Stream>>> {
         let (disk, cached) = {
-            let files = lock(&self.files);
+            let files = self.files();
             let e = files
                 .get(name)
                 .ok_or_else(|| Error::from(ErrorKind::NotFound))?;
@@ -2667,7 +2700,7 @@ impl Vault {
     /// its envelope; a file known by its envelope alone starts with
     /// nothing present. Every name over the file takes the one view.
     fn page_of(&self, name: &str) -> Result<Arc<Paged>> {
-        let mut files = lock(&self.files);
+        let mut files = self.files();
         let e = files
             .get(name)
             .cloned()
@@ -2709,7 +2742,7 @@ impl Vault {
 
     fn len(&self, name: &str) -> Result<u64> {
         let disk = {
-            let files = lock(&self.files);
+            let files = self.files();
             let e = files
                 .get(name)
                 .ok_or_else(|| Error::from(ErrorKind::NotFound))?;
@@ -2751,7 +2784,7 @@ impl Vault {
     }
 
     fn remove(&self, name: &str) -> Result<()> {
-        let mut files = lock(&self.files);
+        let mut files = self.files();
         let e = files
             .remove(name)
             .ok_or_else(|| Error::from(ErrorKind::NotFound))?;
@@ -2783,7 +2816,7 @@ impl Vault {
     }
 
     fn rename(&self, from: &str, to: &str) -> Result<()> {
-        let mut files = lock(&self.files);
+        let mut files = self.files();
         let e = files
             .remove(from)
             .ok_or_else(|| Error::from(ErrorKind::NotFound))?;
@@ -2792,7 +2825,7 @@ impl Vault {
     }
 
     fn link(&self, from: &str, to: &str) -> Result<()> {
-        let mut files = lock(&self.files);
+        let mut files = self.files();
         if files.contains_key(to) {
             return Err(Error::from(ErrorKind::AlreadyExists));
         }
@@ -2809,7 +2842,7 @@ impl Vault {
     /// against. One that has its envelope is refused, as `reopen_written`
     /// refuses it: it is read through the cache's view.
     fn map_written(&self, name: &str) -> Result<(OsFile, Arc<Descriptor>)> {
-        let files = lock(&self.files);
+        let files = self.files();
         let mem = files
             .get(name)
             .ok_or_else(|| Error::from(ErrorKind::NotFound))?
@@ -2840,7 +2873,7 @@ impl Vault {
     /// cache's to give back. A view that cannot be given its envelope
     /// stays whole in memory, which is what it was.
     fn unmapped(&self, mem: &Arc<Descriptor>) {
-        let _files = lock(&self.files);
+        let _files = self.files();
         let mut mapped = lock(&self.mapped);
         let Some(i) = mapped.iter().position(|m| Arc::ptr_eq(&m.mem, mem)) else {
             return;
@@ -2861,7 +2894,7 @@ impl Vault {
     /// would say so.
     fn rewrite(&self, name: &str, append: bool) -> Result<OsFile> {
         let mem = {
-            let files = lock(&self.files);
+            let files = self.files();
             let e = files
                 .get(name)
                 .ok_or_else(|| Error::from(ErrorKind::NotFound))?;
@@ -2883,7 +2916,8 @@ impl Vault {
     /// memory file. A file with its envelope is read through its mapping
     /// (`map`) and has no descriptor to hand out.
     fn reopen_written(&self, name: &str) -> Result<OsFile> {
-        let mem = lock(&self.files)
+        let mem = self
+            .files()
             .get(name)
             .ok_or_else(|| Error::from(ErrorKind::NotFound))?
             .mem
@@ -2901,7 +2935,7 @@ impl Vault {
     /// The kept names, and the names in the directory the engine seals
     /// itself.
     fn names(&self) -> Result<Vec<String>> {
-        let mut out: Vec<String> = lock(&self.files).keys().cloned().collect();
+        let mut out: Vec<String> = self.files().keys().cloned().collect();
         for entry in std::fs::read_dir(&self.real)? {
             let name = entry?.file_name().to_string_lossy().into_owned();
             if passes(&name) {
@@ -3007,7 +3041,8 @@ impl Vault {
     /// one that does not leaves a merge's output to be read from its
     /// envelope, by the chunk, when something wants it.
     fn keeps(&self, mem: &Arc<Descriptor>) -> bool {
-        let viewed = lock(&self.files)
+        let viewed = self
+            .files()
             .values()
             .any(|e| e.page.is_some() && e.mem.as_ref().is_some_and(|m| Arc::ptr_eq(m, mem)));
         viewed || mem.metadata().is_ok_and(|m| self.pager.room_for(m.len()))
@@ -3129,7 +3164,7 @@ impl Vault {
         let mut out = Vec::with_capacity(pairs.len());
         let mut made = false;
         for (seg, ord) in pairs {
-            let Some(entry) = lock(&self.files).get(seg).cloned() else {
+            let Some(entry) = self.files().get(seg).cloned() else {
                 if named {
                     return Err(Error::new(
                         ErrorKind::NotFound,
@@ -3182,7 +3217,7 @@ impl Vault {
                     if named {
                         Counts::add(&self.counts.late, 1);
                     }
-                    let mut files = lock(&self.files);
+                    let mut files = self.files();
                     // Every name over the same memory file: a link made
                     // before the envelope was.
                     let mut held = false;
@@ -3228,7 +3263,7 @@ impl Vault {
             // envelope, which an open that found none makes.
             if let Some(ord) = ord {
                 let waits = matches!(
-                    lock(&self.files).get(ord),
+                    self.files().get(ord),
                     Some(Entry {
                         mem: Some(_),
                         disk: None,
@@ -3272,7 +3307,7 @@ impl Vault {
         disk: &Disk,
         key: &Key,
     ) -> Result<Option<(Arc<Descriptor>, Disk, bool)>> {
-        let e = lock(&self.files).get(ord).cloned();
+        let e = self.files().get(ord).cloned();
         let Some(Entry {
             mem: Some(mem),
             disk: None,
@@ -3300,7 +3335,7 @@ impl Vault {
         odisk: &Disk,
         keep: bool,
     ) -> Result<()> {
-        let mut files = lock(&self.files);
+        let mut files = self.files();
         let mut held = false;
         if let Some(e) = files.get_mut(ord) {
             if e.mem.as_ref().is_some_and(|m| Arc::ptr_eq(m, mem)) {
@@ -3352,7 +3387,7 @@ impl Vault {
         // builder's, and its envelope, megabytes on a thread at idle
         // priority, is not to stand in front of a seal's.
         let (sdisk, mem) = {
-            let files = lock(&self.files);
+            let files = self.files();
             let Some(sdisk) = self.standing_disk(&files, seg) else {
                 // A segment still a memory file, its persist on its way on
                 // another thread -- a seal's or a run's, which publish the
@@ -3418,7 +3453,7 @@ impl Vault {
         self.env_rename(&tmp, &name).inspect_err(|_| {
             self.env_remove(&tmp);
         })?;
-        let mut files = lock(&self.files);
+        let mut files = self.files();
         let held = match files.get_mut(form) {
             Some(e) if e.mem.as_ref().is_some_and(|m| Arc::ptr_eq(m, &mem)) => {
                 e.disk = Some(zdisk.clone());
@@ -3496,7 +3531,7 @@ impl Vault {
     /// them has a form file but the file. Whether the store holds `form`
     /// now.
     fn companion(&self, seg: &str, form: &str) -> bool {
-        let mut files = lock(&self.files);
+        let mut files = self.files();
         if files.contains_key(form) {
             return true;
         }
@@ -3534,7 +3569,7 @@ impl Vault {
     /// ordered index where the directory holds one: known to the store
     /// from here, and decrypted when something first reads it.
     fn adopt(&self, seg: &str, token: Token, wrapped: Wrapped, ord: Option<&str>) {
-        let mut files = lock(&self.files);
+        let mut files = self.files();
         let disk = Disk {
             token,
             wrapped,
@@ -3615,7 +3650,7 @@ impl Vault {
     /// Whether `name`'s envelope -- the one a slot read named for it -- is
     /// in the directory.
     fn on_device(&self, name: &str) -> bool {
-        lock(&self.files)
+        self.files()
             .get(name)
             .and_then(|e| e.disk.clone())
             .is_some_and(|d| match self.one() {
@@ -3646,7 +3681,7 @@ impl Vault {
     /// them, for the segment work's look at what no manifest lists yet
     /// (`Maint::one_look`).
     pub(crate) fn beside<'a>(&self, segs: impl Iterator<Item = &'a str>) -> Vec<String> {
-        let files = lock(&self.files);
+        let files = self.files();
         segs.filter_map(|s| {
             files
                 .get(s)
@@ -3665,7 +3700,7 @@ impl Vault {
     /// read and their segments made known (`adopt`), when no index was
     /// there to be found.
     pub(crate) fn adopt_ords(&self, segs: &[(String, Option<String>)]) {
-        let mut files = lock(&self.files);
+        let mut files = self.files();
         for (seg, ord) in segs {
             let (Some(ord), Some(disk)) = (ord, files.get(seg).and_then(|e| e.disk.clone())) else {
                 continue;
@@ -3735,7 +3770,7 @@ impl Vault {
         if self.one().is_none() {
             due += usize::from(gone(&self.real.join(onefile::NAME)));
         }
-        let files = lock(&self.files);
+        let files = self.files();
         let mut swept = 0;
         for entry in std::fs::read_dir(&self.real)? {
             let name = entry?.file_name().to_string_lossy().into_owned();
@@ -6041,7 +6076,7 @@ pub(crate) fn exists(path: impl AsRef<Path>) -> bool {
         Behind::Fitted(p) => exists(p),
         Behind::Plain => path.exists(),
         Behind::Vault(v, name) if passes(&name) => v.real.join(name).exists(),
-        Behind::Vault(v, name) => lock(&v.files).contains_key(&name),
+        Behind::Vault(v, name) => v.files().contains_key(&name),
         Behind::One(o, name) => o.holds(&name) || path.exists(),
     }
 }
@@ -6065,7 +6100,7 @@ pub(crate) fn on_device(path: impl AsRef<Path>) -> bool {
 /// since the engine's names carry keys.
 pub(crate) fn shown(dir: impl AsRef<Path>, name: &str) -> String {
     match under(dir.as_ref()) {
-        Some(v) => label(name, lock(&v.files).get(name).and_then(|e| e.disk.as_ref())),
+        Some(v) => label(name, v.files().get(name).and_then(|e| e.disk.as_ref())),
         None => name.to_string(),
     }
 }
@@ -6107,7 +6142,7 @@ pub(crate) fn is_file(path: impl AsRef<Path>) -> bool {
         Behind::Fitted(p) => is_file(p),
         Behind::Plain => path.is_file(),
         Behind::Vault(v, name) if passes(&name) => v.real.join(name).is_file(),
-        Behind::Vault(v, name) => lock(&v.files).contains_key(&name),
+        Behind::Vault(v, name) => v.files().contains_key(&name),
         Behind::One(o, name) => o.holds(&name) || path.is_file(),
     }
 }
@@ -6749,10 +6784,10 @@ pub(crate) fn map_clear(path: impl AsRef<Path>) -> Result<MmapBytes> {
     let path = path.as_ref();
     match behind(path) {
         Behind::Fitted(p) => map_clear(p),
-        Behind::Plain => MmapBytes::open(path),
+        Behind::Plain => MmapBytes::open_store(path),
         Behind::One(o, name) => match o.map(&name) {
             Some(m) => m,
-            None => MmapBytes::open(path),
+            None => MmapBytes::open_store(path),
         },
         Behind::Vault(..) => Err(Error::new(
             ErrorKind::NotFound,
@@ -6770,12 +6805,12 @@ pub(crate) fn map(path: impl AsRef<Path>) -> Result<MmapBytes> {
     let path = path.as_ref();
     match behind(path) {
         Behind::Fitted(p) => round(&p, |p| map(p)),
-        Behind::Plain => MmapBytes::open(path),
-        Behind::Vault(v, name) if passes(&name) => MmapBytes::open(&v.real.join(name)),
+        Behind::Plain => MmapBytes::open_store(path),
+        Behind::Vault(v, name) if passes(&name) => MmapBytes::open_store(&v.real.join(name)),
         Behind::Vault(v, name) => Ok(MmapBytes::paged(v.page_of(&name)?)),
         Behind::One(o, name) => match o.map(&name) {
             Some(m) => m,
-            None => MmapBytes::open(path),
+            None => MmapBytes::open_store(path),
         },
     }
 }
@@ -7077,6 +7112,120 @@ pub(crate) mod tests {
         drop(held);
     }
 
+    /// The calling thread put in the scheduling class `policy`, as
+    /// a form builder once put itself in the idle one.
+    #[cfg(debug_assertions)]
+    fn set_policy(policy: libc::c_int) {
+        // SAFETY: a parameter block owned here, for the calling thread.
+        let r = unsafe {
+            let param: libc::sched_param = std::mem::zeroed();
+            libc::sched_setscheduler(0, policy, &param)
+        };
+        assert_eq!(r, 0, "sched_setscheduler: {}", Error::last_os_error());
+        // SAFETY: a read of the calling thread's policy.
+        assert_eq!(unsafe { libc::sched_getscheduler(0) }, policy);
+    }
+
+    /// The calling thread put in the idle I/O class, as a seal or a merge
+    /// once put itself under `BackgroundIo` (`db::low_io_priority`).
+    #[cfg(debug_assertions)]
+    fn set_io_idle() {
+        // SAFETY: calls that take no pointer, on the calling thread's own
+        // I/O priority (IOPRIO_WHO_PROCESS = 1, who = 0 is this thread).
+        let (set, got) = unsafe {
+            let set = libc::syscall(
+                libc::SYS_ioprio_set,
+                1 as libc::c_int,
+                0 as libc::c_int,
+                (3 << 13) as libc::c_int,
+            );
+            (
+                set,
+                libc::syscall(libc::SYS_ioprio_get, 1 as libc::c_int, 0 as libc::c_int),
+            )
+        };
+        assert_eq!(set, 0, "ioprio_set: {}", Error::last_os_error());
+        assert_eq!(got >> 13, 3);
+    }
+
+    /// A thread of the idle scheduling class, or of the idle I/O class,
+    /// takes none of the locks a
+    /// store's file operations take (`onefile::idle_class_refused`): the
+    /// door's registry of stores in one file and of stores under a cipher,
+    /// a vault's table of files and a data file's table, each refused at
+    /// its taking by a path that takes it first, and each taken as before
+    /// by a thread of the normal class. Under debug assertions, which the
+    /// tests run with.
+    #[cfg(debug_assertions)]
+    #[test]
+    fn a_thread_of_the_idle_class_takes_none_of_the_doors_locks() {
+        let real = dir("idle-vault");
+        let held = Vault::create(&real, &cipher(5)).unwrap();
+        let decoy = held.dir();
+        let v = held.vault().clone();
+        let d = dir("idle-one");
+        let one = One::create(&d).unwrap();
+        let one_held = hold_one(one.clone());
+        type Take = Box<dyn FnOnce() + Send>;
+        let takes = || -> Vec<(&'static str, Take)> {
+            let (d, decoy, v, one) = (d.clone(), decoy.clone(), v.clone(), one.clone());
+            vec![
+                (
+                    "the door's stores in one file",
+                    Box::new(move || assert!(one_under(&d).is_some())),
+                ),
+                (
+                    "the door's stores under a cipher",
+                    Box::new(move || assert!(under(&decoy).is_some())),
+                ),
+                (
+                    "a vault's table of files",
+                    Box::new(move || drop(v.names().unwrap())),
+                ),
+                (
+                    "a store's table of files in one data file",
+                    Box::new(move || assert!(!one.holds("none"))),
+                ),
+            ]
+        };
+        // In the idle scheduling class, and then in the idle I/O class.
+        for (cpu, class) in [(true, "idle scheduling class"), (false, "idle I/O class")] {
+            for (what, take) in takes() {
+                let r = std::thread::spawn(move || {
+                    if cpu {
+                        set_policy(libc::SCHED_IDLE);
+                    } else {
+                        set_io_idle();
+                    }
+                    take();
+                })
+                .join();
+                let e = r.expect_err(what);
+                let said = e
+                    .downcast_ref::<String>()
+                    .cloned()
+                    .or_else(|| e.downcast_ref::<&str>().map(|s| s.to_string()))
+                    .unwrap_or_default();
+                assert!(
+                    said.contains(&format!("{class} holds {what}")),
+                    "{what}: {said}"
+                );
+            }
+        }
+        for (_, take) in takes() {
+            std::thread::spawn(move || {
+                set_policy(libc::SCHED_OTHER);
+                take();
+            })
+            .join()
+            .unwrap();
+        }
+        drop(one_held);
+        drop(held);
+        let _ = std::fs::remove_dir_all(&real);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
     fn pair(seg: &str, ord: Option<&str>) -> Vec<(String, Option<String>)> {
         vec![(seg.to_string(), ord.map(str::to_string))]
     }
@@ -7216,7 +7365,7 @@ pub(crate) mod tests {
         hard_link(d.join(open), d.join(fenced)).unwrap();
         remove_file(d.join(open)).unwrap();
         {
-            let files = lock(&v.files);
+            let files = v.files();
             assert!(
                 !files.contains_key(open) && files.get(fenced).is_some_and(|e| e.disk.is_some()),
                 "the premise: the segment under its new name alone, with its envelope"
@@ -7225,7 +7374,7 @@ pub(crate) mod tests {
         let renamed = |v: &Vault| v.counts.forms_renamed.load(Ordering::Relaxed);
         assert!(v.persist_form(open, form, false, None).unwrap().0);
         assert_eq!(renamed(v), 1);
-        let e = lock(&v.files).get(form).cloned().unwrap();
+        let e = v.files().get(form).cloned().unwrap();
         assert!(
             e.disk.is_some() && e.mem.is_none(),
             "the form file has its envelope"
@@ -7235,7 +7384,7 @@ pub(crate) mod tests {
         // beside the segment under its new name.
         assert!(e.disk.unwrap().same(&Disk {
             kind: Kind::Form,
-            ..lock(&v.files).get(fenced).unwrap().disk.clone().unwrap()
+            ..v.files().get(fenced).unwrap().disk.clone().unwrap()
         }));
         // Retired, under no name: nobody's, and no envelope.
         let gone = "zpg-00000024-0000000000190000.zpg";
@@ -7246,7 +7395,7 @@ pub(crate) mod tests {
                 .0
         );
         assert_eq!(renamed(v), 2);
-        assert!(lock(&v.files).get(gone).is_some_and(|e| e.disk.is_none()));
+        assert!(v.files().get(gone).is_some_and(|e| e.disk.is_none()));
         let _ = std::fs::remove_dir_all(&real);
     }
 

@@ -91,6 +91,40 @@ impl Site {
     ];
 }
 
+/// The `BigVec` buffers whose mapping the kernel refused, which went on
+/// as the allocator's (`BigVec::fell_back`), process-wide, ever.
+static FALLBACKS: AtomicUsize = AtomicUsize::new(0);
+
+#[cfg(test)]
+thread_local! {
+    /// A unit test's: the next mappings of a `BigVec` on this thread
+    /// refused, as many as it holds; a thread's own, so no other test's
+    /// arrays meet it.
+    static REFUSE_JOB_MAPS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// A `BigVec`'s mapping asked of a unit test's refusal on this thread
+/// (`REFUSE_JOB_MAPS`); nothing outside the unit tests.
+#[inline]
+fn job_map_refused() -> bool {
+    #[cfg(test)]
+    {
+        let n = REFUSE_JOB_MAPS.with(|c| c.get());
+        if n > 0 {
+            REFUSE_JOB_MAPS.with(|c| c.set(n - 1));
+            return true;
+        }
+    }
+    false
+}
+
+/// The count of `BigVec` buffers that went on as the allocator's for a
+/// mapping refused.
+#[cfg(test)]
+pub(crate) fn job_fallbacks() -> usize {
+    FALLBACKS.load(Ordering::Relaxed)
+}
+
 /// The `BigVec` buffers that became mappings, by site, process-wide,
 /// ever: what a test holds a store's jobs to having done.
 static BIG_MAPS: [AtomicUsize; 13] = [const { AtomicUsize::new(0) }; 13];
@@ -231,16 +265,25 @@ fn maps(len: usize, mapped: bool) -> bool {
 
 /// `len` bytes, aligned to a cache line, zeroed where `zeroed` (a mapping
 /// is zero already), from a mapping where `maps(len, mapped)` and from the
-/// global allocator otherwise. Never null: a store out of memory is not a
-/// store that can go on. Freed by `free` with the same `len` and `mapped`.
-pub(crate) fn alloc(len: usize, zeroed: bool, mapped: bool) -> *mut u8 {
+/// global allocator otherwise. A mapping the kernel refuses is the
+/// kernel's error (`vm.max_map_count`, `RLIMIT_AS`, the overcommit policy,
+/// each with memory free), and an allocator's null is `OutOfMemory`: the
+/// caller's to answer, with nothing taken. Freed by `free` with the same
+/// `len` and `mapped`.
+pub(crate) fn alloc(len: usize, zeroed: bool, mapped: bool) -> std::io::Result<*mut u8> {
     assert!(len > 0, "a block of no bytes");
     if maps(len, mapped) {
-        let p = map(len);
+        let p = map(len).ok_or_else(refused)?;
         MAPPED.fetch_add(len, Ordering::Relaxed);
         live().push((p as usize, len));
-        return p;
+        return Ok(p);
     }
+    heap(len, zeroed)
+}
+
+/// `len` bytes from the global allocator, aligned to a cache line and
+/// zeroed where asked; its null an error.
+fn heap(len: usize, zeroed: bool) -> std::io::Result<*mut u8> {
     let layout = std::alloc::Layout::from_size_align(len, ALIGN).expect("block layout");
     // SAFETY: a non-zero layout.
     let p = unsafe {
@@ -250,8 +293,102 @@ pub(crate) fn alloc(len: usize, zeroed: bool, mapped: bool) -> *mut u8 {
             std::alloc::alloc(layout)
         }
     };
-    assert!(!p.is_null(), "block: out of memory");
-    p
+    if p.is_null() {
+        return Err(out_of_memory());
+    }
+    Ok(p)
+}
+
+/// The error of a mapping the kernel refused, read off `errno` where the
+/// refusal left it.
+#[cold]
+fn refused() -> std::io::Error {
+    let e = std::io::Error::last_os_error();
+    super::vault::reworded(&e, format!("block: a mapping refused: {e}"))
+}
+
+/// The error a test's refusal answers (`Refusal`): the kernel's for a
+/// mapping it will not make, `ENOMEM`, as `refused` reads it.
+#[cold]
+fn injected() -> std::io::Error {
+    std::io::Error::new(
+        std::io::ErrorKind::OutOfMemory,
+        "block: a mapping refused (injected)",
+    )
+}
+
+/// What a block is for, as a test's refusal names it (`Refusal::arm`):
+/// a table's arena, a table's slab, a table's index, a scan's snapshot,
+/// a segment's heads.
+pub(crate) const FOR_ARENA: u8 = 1 << 0;
+pub(crate) const FOR_SLAB: u8 = 1 << 1;
+pub(crate) const FOR_INDEX: u8 = 1 << 2;
+pub(crate) const FOR_SNAP: u8 = 1 << 3;
+/// The ordered index's heads copied out of their mapping (`own_heads`).
+pub(crate) const FOR_HEADS: u8 = 1 << 4;
+/// How a block is made, as a test's refusal names it: mapped (`map`),
+/// mapped on huge pages (`map_huge`), from the allocator (`heap`).
+pub(crate) const BY_MAP: u8 = 1 << 0;
+pub(crate) const BY_HUGE: u8 = 1 << 1;
+pub(crate) const BY_HEAP: u8 = 1 << 2;
+
+/// A test's: the makings of one store's blocks refused, as the kernel
+/// refuses a mapping with memory free (`vm.max_map_count`, `RLIMIT_AS`,
+/// the overcommit policy) -- of the roles and the ways asked, the first
+/// `after` let through, the `times` after them refused. The store's own,
+/// in its pool (`BlockPool::refusal`), so a test's arming fails no other
+/// store of the binary. Asked only where a block is made, a branch no
+/// operation takes but the one that grows a structure.
+#[derive(Default)]
+pub(crate) struct Refusal {
+    armed: Mutex<Option<(u8, u8, u64, u64)>>,
+    refused: AtomicUsize,
+}
+
+impl Refusal {
+    /// Of the blocks for `roles` made by `ways`, the first `after` made and
+    /// the next `times` refused; nothing refused from then on.
+    pub(crate) fn arm(&self, roles: u8, ways: u8, after: u64, times: u64) {
+        *self.armed.lock().unwrap_or_else(|e| e.into_inner()) = Some((roles, ways, after, times));
+    }
+
+    /// The makings refused so far.
+    pub(crate) fn refused(&self) -> usize {
+        self.refused.load(Ordering::Relaxed)
+    }
+
+    /// A block for `role` made by `way`: refused, or let through.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn ask(&self, role: u8, way: u8) -> std::io::Result<()> {
+        let mut armed = self.armed.lock().unwrap_or_else(|e| e.into_inner());
+        let Some((roles, ways, after, times)) = armed.as_mut() else {
+            return Ok(());
+        };
+        if *roles & role == 0 || *ways & way == 0 {
+            return Ok(());
+        }
+        if *after > 0 {
+            *after -= 1;
+            return Ok(());
+        }
+        if *times == 0 {
+            *armed = None;
+            return Ok(());
+        }
+        *times -= 1;
+        self.refused.fetch_add(1, Ordering::Relaxed);
+        Err(injected())
+    }
+}
+
+/// The error of an allocation the allocator could not make.
+#[cold]
+fn out_of_memory() -> std::io::Error {
+    std::io::Error::new(
+        std::io::ErrorKind::OutOfMemory,
+        "block: the allocator is out of memory",
+    )
 }
 
 /// The pages of the `len` bytes at `p`, a fresh mapping, populated for
@@ -322,6 +459,9 @@ pub(crate) struct Source {
     /// (`map_huge`), and neither taken from the
     /// pool nor given to it, whose blocks of its length are not.
     huge: bool,
+    /// What its blocks are for (`FOR_ARENA` and the rest), as a test's
+    /// refusal names them (`Refusal`).
+    role: u8,
 }
 
 impl Source {
@@ -331,6 +471,29 @@ impl Source {
             pool,
             populate: false,
             huge: false,
+            role: 0,
+        }
+    }
+
+    /// The store's pool, where the source has one.
+    pub(crate) fn pool(&self) -> Option<&std::sync::Arc<BlockPool>> {
+        self.pool.as_ref()
+    }
+
+    /// This source with its blocks named as for `role` (`FOR_ARENA` and
+    /// the rest).
+    pub(crate) fn role(mut self, role: u8) -> Source {
+        self.role = role;
+        self
+    }
+
+    /// A block made `way` asked of the store's refusal, where a test armed
+    /// one (`Refusal`).
+    #[inline]
+    fn ask(&self, way: u8) -> std::io::Result<()> {
+        match &self.pool {
+            Some(pool) => pool.refusal.ask(self.role, way),
+            None => Ok(()),
         }
     }
 
@@ -363,17 +526,23 @@ impl Source {
 
     /// `alloc(len, zeroed, mapped)`, a pooled block of the length first:
     /// its pages touched already, and zeroed here where asked, since a
-    /// pooled block holds what its last table wrote.
-    pub(crate) fn alloc(&self, len: usize, zeroed: bool) -> *mut u8 {
+    /// pooled block holds what its last table wrote. A block the kernel or
+    /// the allocator will not give is `alloc`'s error, and nothing is
+    /// taken.
+    pub(crate) fn alloc(&self, len: usize, zeroed: bool) -> std::io::Result<*mut u8> {
         if self.maps_huge(len) {
-            let p = alloc_huge(len);
+            self.ask(BY_HUGE)?;
+            let p = alloc_huge(len)?;
             if zeroed && self.populate {
                 // SAFETY: the `len` bytes just mapped, nobody's yet.
                 unsafe { populate_write(p, len) };
             }
-            return p;
+            return Ok(p);
         }
         if maps(len, self.mapped) {
+            // Asked before the pool, so a test's refusal meets every block
+            // a structure asks for, pooled or not.
+            self.ask(BY_MAP)?;
             if let Some(pool) = &self.pool {
                 if let Some(p) = pool.take(len) {
                     if zeroed {
@@ -381,17 +550,18 @@ impl Source {
                         // reader's since it was given back.
                         unsafe { std::ptr::write_bytes(p, 0, len) };
                     }
-                    return p;
+                    return Ok(p);
                 }
                 pool.missed(len);
             }
-            let p = alloc(len, zeroed, true);
+            let p = alloc(len, zeroed, true)?;
             if zeroed && self.populate {
                 // SAFETY: the `len` bytes just mapped, nobody's yet.
                 unsafe { populate_write(p, len) };
             }
-            return p;
+            return Ok(p);
         }
+        self.ask(BY_HEAP)?;
         alloc(len, zeroed, self.mapped)
     }
 
@@ -440,6 +610,8 @@ pub(crate) struct BlockPool {
     /// pages are each a fault at the first touch.
     misses: AtomicUsize,
     missed_bytes: AtomicUsize,
+    /// A test's: the store's blocks refused (`Refusal`).
+    pub(crate) refusal: Refusal,
 }
 
 impl BlockPool {
@@ -466,6 +638,7 @@ impl BlockPool {
             gives: AtomicUsize::new(0),
             misses: AtomicUsize::new(0),
             missed_bytes: AtomicUsize::new(0),
+            refusal: Refusal::default(),
         }
     }
 
@@ -566,26 +739,30 @@ unsafe impl Sync for BlockPool {}
 /// `used` bytes kept and the rest unwritten: a mapping moved by the kernel
 /// where both lengths are mappings (`mremap`, the pages changing address
 /// and never copied), and otherwise a new block, the bytes copied and the
-/// old one freed. Never null, as `alloc` is.
+/// old one freed. A block the kernel or the allocator will not give is
+/// `alloc`'s error, with `p` left as it was, still the caller's.
 ///
 /// # Safety
 /// `p` came from `alloc` or `regrow` with `old` and this `mapped`, `used`
-/// is no more than `old`, and nothing reads `p` after.
+/// is no more than `old`, and nothing reads `p` after a success.
 pub(crate) unsafe fn regrow(
     p: *mut u8,
     old: usize,
     new: usize,
     used: usize,
     mapped: bool,
-) -> *mut u8 {
+) -> std::io::Result<*mut u8> {
     debug_assert!(new > old && used <= old, "a block grown");
     #[cfg(target_os = "linux")]
     {
         if maps(old, mapped) && maps(new, mapped) {
             // SAFETY: `p` is a mapping of `old` bytes made by `map` or by
-            // this; the kernel moves it where it cannot grow in place.
+            // this; the kernel moves it where it cannot grow in place, and
+            // leaves it where it was where it refuses.
             let q = unsafe { libc::mremap(p as *mut libc::c_void, old, new, libc::MREMAP_MAYMOVE) };
-            assert!(q != libc::MAP_FAILED, "block: out of memory (mremap)");
+            if q == libc::MAP_FAILED {
+                return Err(refused());
+            }
             {
                 let mut l = live();
                 if let Some(i) = l.iter().position(|&(a, n)| a == p as usize && n == old) {
@@ -593,10 +770,10 @@ pub(crate) unsafe fn regrow(
                 }
             }
             MAPPED.fetch_add(new - old, Ordering::Relaxed);
-            return q as *mut u8;
+            return Ok(q as *mut u8);
         }
     }
-    let q = alloc(new, false, mapped);
+    let q = alloc(new, false, mapped)?;
     // SAFETY: `used` bytes of `p` are the caller's to read, `q` is `new`
     // bytes just allocated and apart from `p`, and `p` is freed as it was
     // made.
@@ -604,7 +781,7 @@ pub(crate) unsafe fn regrow(
         std::ptr::copy_nonoverlapping(p, q, used);
         free(p, old, mapped);
     }
-    q
+    Ok(q)
 }
 
 /// Where a job's large array gets its buffer once the buffer is large
@@ -651,7 +828,8 @@ pub(crate) struct BigVec<T: Copy> {
     map: *mut T,
     len: usize,
     cap: usize,
-    /// The mapping's length in bytes: `cap` values.
+    /// The mapping's length in bytes: `cap` values. Zero with `map` set
+    /// where the buffer is the allocator's after all (`on_heap`).
     bytes: usize,
     mapped: bool,
     site: Site,
@@ -704,13 +882,25 @@ impl<T: Copy> BigVec<T> {
     /// Whether the buffer is a mapping as it stands.
     #[cfg(test)]
     pub(crate) fn is_mapped(&self) -> bool {
-        !self.map.is_null()
+        !self.map.is_null() && !self.on_heap()
+    }
+
+    /// Whether the buffer `map` points at is the allocator's after all: a
+    /// growth the kernel refused moved the values there (`leave_for_heap`),
+    /// and the vector goes on through the same pointer, freed as a `Vec`
+    /// at its drop. Said by `bytes`, zero for no mapping, so the vector
+    /// carries no word more than it did.
+    #[inline]
+    fn on_heap(&self) -> bool {
+        self.bytes == 0
     }
 
     /// The allocator's buffer left for a mapping of `cap` values, where
     /// `mapped` says so and that many are `MAP_FROM` bytes or more:
     /// whether it was. The values move once, here; the mapping's own
-    /// growths after this copy nothing.
+    /// growths after this copy nothing. A mapping the kernel refuses
+    /// leaves the values where they are, and the vector the allocator's
+    /// from then on (`fell_back`).
     #[cold]
     fn become_mapping(&mut self, cap: usize) -> bool {
         debug_assert!(self.map.is_null());
@@ -719,7 +909,16 @@ impl<T: Copy> BigVec<T> {
         if !maps(bytes, self.mapped) {
             return false;
         }
-        let p = alloc(bytes, false, true) as *mut T;
+        let made = if job_map_refused() {
+            Err(injected())
+        } else {
+            alloc(bytes, false, true)
+        };
+        let Ok(p) = made else {
+            self.fell_back();
+            return false;
+        };
+        let p = p as *mut T;
         // SAFETY: `p` is `cap` values mapped, `cap` at least the `Vec`'s
         // length by every caller's choice of it, and apart from the
         // `Vec`'s buffer.
@@ -748,27 +947,89 @@ impl<T: Copy> BigVec<T> {
     }
 
     /// The mapping grown to hold at least `want` values, and at least
-    /// twice what it held, so pushes are amortised as a `Vec`'s are.
+    /// twice what it held, so pushes are amortised as a `Vec`'s are. Where
+    /// the kernel refuses the growth, the values move to a buffer of the
+    /// allocator's of that size and the mapping is given back
+    /// (`leave_for_heap`): a job's array is a mapping to give its pages
+    /// back at its drop, never to be had at all, so a refusal costs the job
+    /// a copy and the store nothing. glibc's allocator takes its large
+    /// chunks from `brk` where `mmap` is refused, so the heap can answer
+    /// where the mapping could not; a null there is the `Vec`'s own abort,
+    /// as for any `Vec` of the library's.
     #[cold]
+    #[inline(never)]
     fn grow_map(&mut self, want: usize) {
         let size = std::mem::size_of::<T>();
         let cap = want.max(self.cap.saturating_mul(2));
+        if self.on_heap() {
+            return self.grow_heap(cap);
+        }
         let bytes = cap.checked_mul(size).expect("BigVec: capacity overflow");
-        // SAFETY: the mapping is `self.bytes` bytes from `alloc` or
-        // `regrow`, mapped, its first `self.len` values
-        // written, and `self.map` is replaced below.
-        let p = unsafe {
-            regrow(
-                self.map as *mut u8,
-                self.bytes,
-                bytes,
-                self.len * size,
-                true,
-            )
+        let grown = if job_map_refused() {
+            Err(injected())
+        } else {
+            // SAFETY: the mapping is `self.bytes` bytes from `alloc` or
+            // `regrow`, mapped, its first `self.len` values written, and
+            // `self.map` is replaced below; where the growth is refused it
+            // is left as it was.
+            unsafe {
+                regrow(
+                    self.map as *mut u8,
+                    self.bytes,
+                    bytes,
+                    self.len * size,
+                    true,
+                )
+            }
         };
-        self.map = p as *mut T;
-        self.cap = cap;
-        self.bytes = bytes;
+        match grown {
+            Ok(p) => {
+                self.map = p as *mut T;
+                self.cap = cap;
+                self.bytes = bytes;
+            }
+            Err(_) => self.leave_for_heap(cap),
+        }
+    }
+
+    /// The values moved out of the mapping into a buffer of the
+    /// allocator's of `cap` values, the mapping given back, and the vector
+    /// on through the buffer (`on_heap`), its `bytes` zero.
+    #[cold]
+    #[inline(never)]
+    fn leave_for_heap(&mut self, cap: usize) {
+        let mut heap: Vec<T> = Vec::with_capacity(cap);
+        heap.extend_from_slice(&self[..]);
+        // SAFETY: the mapping is `self.bytes` bytes from `alloc` or
+        // `regrow`, mapped, and its values are copied out above.
+        unsafe { free(self.map as *mut u8, self.bytes, true) };
+        let mut heap = std::mem::ManuallyDrop::new(heap);
+        self.map = heap.as_mut_ptr();
+        self.cap = heap.capacity();
+        self.bytes = 0;
+        self.fell_back();
+    }
+
+    /// The allocator's buffer `on_heap` names, grown to `cap` values.
+    #[cold]
+    #[inline(never)]
+    fn grow_heap(&mut self, cap: usize) {
+        // SAFETY: `map` is a `Vec`'s buffer of `self.cap` values, the
+        // first `self.len` written (`leave_for_heap`), given up here and
+        // taken back below.
+        let mut heap = unsafe { Vec::from_raw_parts(self.map, self.len, self.cap) };
+        heap.reserve_exact(cap - self.len);
+        let mut heap = std::mem::ManuallyDrop::new(heap);
+        self.map = heap.as_mut_ptr();
+        self.cap = heap.capacity();
+    }
+
+    /// A mapping refused: the vector is the allocator's from here, and the
+    /// refusal counted (`job_fallbacks`).
+    #[cold]
+    fn fell_back(&mut self) {
+        self.mapped = false;
+        FALLBACKS.fetch_add(1, Ordering::Relaxed);
     }
 
     /// Room for `more` values past the length.
@@ -878,6 +1139,12 @@ impl<T: Copy> std::ops::DerefMut for BigVec<T> {
 impl<T: Copy> Drop for BigVec<T> {
     fn drop(&mut self) {
         if !self.map.is_null() {
+            if self.on_heap() {
+                // SAFETY: a `Vec`'s buffer of `self.cap` values, the first
+                // `self.len` written (`leave_for_heap`), dropped once.
+                drop(unsafe { Vec::from_raw_parts(self.map, self.len, self.cap) });
+                return;
+            }
             // SAFETY: the mapping is `self.bytes` bytes from `alloc` or
             // `regrow`, mapped, and nothing reads it after.
             unsafe { free(self.map as *mut u8, self.bytes, true) }
@@ -964,13 +1231,15 @@ impl SlabInner {
 impl Slab {
     /// `cells` cells of `cell` bytes, the size rounded up to a cache line
     /// so that every cell is aligned to one; zeroed, nothing touched.
-    pub(crate) fn new(cell: usize, cells: usize) -> Slab {
+    /// A block the kernel or the allocator will not give is `alloc`'s
+    /// error.
+    pub(crate) fn new(cell: usize, cells: usize) -> std::io::Result<Slab> {
         let cell = cell.max(1).next_multiple_of(ALIGN);
         let cells = cells.max(1);
         let bytes = cell.checked_mul(cells).expect("slab: size overflow");
-        Slab {
+        Ok(Slab {
             inner: std::sync::Arc::new(SlabInner {
-                p: alloc(bytes, true, true),
+                p: alloc(bytes, true, true)?,
                 bytes,
                 cell,
                 cells,
@@ -979,7 +1248,7 @@ impl Slab {
                     free: Vec::new(),
                 }),
             }),
-        }
+        })
     }
 
     /// A cell: one handed back before, else the next never handed out,
@@ -1047,8 +1316,10 @@ impl crate::flatindex::TrailerBuf for BigVec<u8> {
     }
 }
 
+/// `len` bytes, an anonymous private mapping; `None` where the kernel
+/// refuses it, with `errno` left for the caller.
 #[cfg(unix)]
-fn map(len: usize) -> *mut u8 {
+fn map(len: usize) -> Option<*mut u8> {
     // SAFETY: an anonymous private mapping of `len` bytes, no file, no
     // address asked for; the kernel rounds the length up to its pages
     // and `unmap` gives it the same length.
@@ -1062,8 +1333,7 @@ fn map(len: usize) -> *mut u8 {
             0,
         )
     };
-    assert!(p != libc::MAP_FAILED, "block: out of memory (mmap)");
-    p as *mut u8
+    (p != libc::MAP_FAILED).then_some(p as *mut u8)
 }
 
 /// A transparent huge page's bytes, the alignment `map_huge` maps at.
@@ -1075,9 +1345,10 @@ pub(crate) const HUGE: usize = 2 << 20;
 /// kernel chose leaves to the extents that happen to be aligned. Mapped
 /// `HUGE` longer and the excess on either side unmapped, so the mapping is
 /// exactly `[p, p + len)` and `unmap` gives it back as `map`'s. The advice
-/// is advice: a kernel without huge pages leaves the pages small.
+/// is advice: a kernel without huge pages leaves the pages small. `None`
+/// where the kernel refuses the mapping, with `errno` left for the caller.
 #[cfg(unix)]
-fn map_huge(len: usize) -> *mut u8 {
+fn map_huge(len: usize) -> Option<*mut u8> {
     // SAFETY: an anonymous private mapping of `len + HUGE` bytes, no file,
     // no address asked for.
     let p = unsafe {
@@ -1090,7 +1361,9 @@ fn map_huge(len: usize) -> *mut u8 {
             0,
         )
     };
-    assert!(p != libc::MAP_FAILED, "block: out of memory (mmap)");
+    if p == libc::MAP_FAILED {
+        return None;
+    }
     let (a, head, tail) = huge_trim(p as usize);
     // SAFETY: the parts of the mapping just made outside `[a, a + len)`,
     // which nothing has seen, and the advice over the rest.
@@ -1104,7 +1377,7 @@ fn map_huge(len: usize) -> *mut u8 {
         #[cfg(target_os = "linux")]
         libc::madvise(a as *mut libc::c_void, len, libc::MADV_HUGEPAGE);
     }
-    a as *mut u8
+    Some(a as *mut u8)
 }
 
 /// Of a mapping `HUGE` bytes longer than the block it is cut for at `p`, the
@@ -1119,17 +1392,17 @@ fn huge_trim(p: usize) -> (usize, usize, usize) {
 }
 
 #[cfg(not(unix))]
-fn map_huge(len: usize) -> *mut u8 {
+fn map_huge(len: usize) -> Option<*mut u8> {
     map(len)
 }
 
 /// `alloc(len, true, true)`'s mapping by `map_huge`, counted as `alloc`
 /// counts a mapping and freed by `free` as one.
-fn alloc_huge(len: usize) -> *mut u8 {
-    let p = map_huge(len);
+fn alloc_huge(len: usize) -> std::io::Result<*mut u8> {
+    let p = map_huge(len).ok_or_else(refused)?;
     MAPPED.fetch_add(len, Ordering::Relaxed);
     live().push((p as usize, len));
-    p
+    Ok(p)
 }
 
 #[cfg(unix)]
@@ -1140,12 +1413,11 @@ unsafe fn unmap(p: *mut u8, len: usize) {
 }
 
 #[cfg(not(unix))]
-fn map(len: usize) -> *mut u8 {
+fn map(len: usize) -> Option<*mut u8> {
     let layout = std::alloc::Layout::from_size_align(len, ALIGN).expect("block layout");
     // SAFETY: a non-zero layout.
     let p = unsafe { std::alloc::alloc_zeroed(layout) };
-    assert!(!p.is_null(), "block: out of memory");
-    p
+    (!p.is_null()).then_some(p)
 }
 
 #[cfg(not(unix))]
@@ -1203,7 +1475,7 @@ mod tests {
         {
             let src = Source::new(true, None).populated(populate);
             assert_eq!(src.clone().populates(), populate, "a clone keeps it");
-            let p = src.alloc(len, zeroed);
+            let p = src.alloc(len, zeroed).unwrap();
             assert_eq!(
                 resident_of(p, len),
                 resident,
@@ -1218,7 +1490,7 @@ mod tests {
             unsafe { src.free(p, len) };
         }
         let small = Source::new(true, None).populated(true);
-        let p = small.alloc(MAP_FROM / 2, true);
+        let p = small.alloc(MAP_FROM / 2, true).unwrap();
         // SAFETY: the bytes just allocated, from the heap under `MAP_FROM`.
         let s = unsafe { std::slice::from_raw_parts(p, MAP_FROM / 2) };
         assert!(s.iter().all(|&b| b == 0), "a heap block zeroed");
@@ -1262,11 +1534,11 @@ mod tests {
         let huge = Source::new(true, Some(pool.clone())).huge(true);
         let plain = Source::new(true, Some(pool.clone()));
         // A plain block given to the pool, which a huge source must not take.
-        let q = plain.alloc(len, false);
+        let q = plain.alloc(len, false).unwrap();
         // SAFETY: from this source's `alloc` with this length.
         unsafe { plain.free(q, len) };
         assert_eq!(pool.held().len(), 1, "a plain block pooled");
-        let p = huge.alloc(len, false);
+        let p = huge.alloc(len, false).unwrap();
         assert_ne!(p, q, "a huge block taken from the pool");
         assert_eq!(p as usize % HUGE, 0, "a huge block aligned");
         if thp {
@@ -1281,7 +1553,7 @@ mod tests {
         unsafe { huge.free(p, len) };
         assert_eq!(pool.held().len(), 1, "a huge block given to the pool");
         // A block under `HUGE` from the huge source is the pool's as any.
-        let small = huge.alloc(HUGE / 2, false);
+        let small = huge.alloc(HUGE / 2, false).unwrap();
         if thp {
             assert!(
                 !vm_flags(small).split_whitespace().any(|f| f == "hg"),
@@ -1291,7 +1563,7 @@ mod tests {
         // SAFETY: as above.
         unsafe { huge.free(small, HUGE / 2) };
         assert_eq!(pool.held().len(), 2, "a small block pooled");
-        let r = plain.alloc(len, false);
+        let r = plain.alloc(len, false).unwrap();
         assert_eq!(r, q, "the plain block, from the pool");
         if thp {
             assert!(
@@ -1301,6 +1573,118 @@ mod tests {
         }
         // SAFETY: as above.
         unsafe { plain.free(r, len) };
+    }
+
+    /// A petabyte: past any process's address space on the machines the
+    /// gate runs (47 bits of user space on x86-64, 48 on arm64), so the
+    /// kernel refuses a mapping of it and the allocator answers null
+    /// whatever the overcommit policy.
+    const PAST_ANY: usize = 1 << 50;
+
+    /// A mapping the kernel refuses is `None` from the primitive, with
+    /// `errno` left for the caller, and the error of the kernel's kind
+    /// from `alloc`, with nothing counted as mapped; a null of the
+    /// allocator's is `OutOfMemory`; the refusals are real ones, a size no
+    /// kernel maps.
+    #[test]
+    fn a_refused_mapping_and_a_null_are_errors() {
+        assert!(map(PAST_ANY).is_none(), "map");
+        let e = std::io::Error::last_os_error();
+        assert_eq!(e.raw_os_error(), Some(libc::ENOMEM), "errno left: {e}");
+        assert!(map_huge(PAST_ANY).is_none(), "map_huge");
+        let e = alloc(PAST_ANY, false, true).expect_err("a mapping refused");
+        assert_eq!(e.kind(), std::io::ErrorKind::OutOfMemory, "{e}");
+        assert!(e.to_string().contains("refused"), "{e}");
+        let e = alloc(PAST_ANY, true, false).expect_err("a null");
+        assert_eq!(e.kind(), std::io::ErrorKind::OutOfMemory, "{e}");
+        let e = alloc_huge(PAST_ANY).expect_err("a huge mapping refused");
+        assert_eq!(e.kind(), std::io::ErrorKind::OutOfMemory, "{e}");
+        let src = Source::new(true, None).huge(true);
+        assert!(src.alloc(PAST_ANY, false).is_err(), "a source's huge block");
+        let src = Source::new(true, None);
+        assert!(
+            src.alloc(PAST_ANY, false).is_err(),
+            "a source's mapped block"
+        );
+        assert!(Slab::new(64, PAST_ANY / 64).is_err(), "a slab's block");
+    }
+
+    /// A growth the kernel refuses leaves the block where it was, the
+    /// caller's still, its bytes as they were: `mremap` between mappings,
+    /// and a fresh block for one from the allocator.
+    #[test]
+    fn a_refused_growth_leaves_the_block_as_it_was() {
+        for (len, mapped) in [(MAP_FROM, true), (4096, false)] {
+            let p = alloc(len, true, mapped).unwrap();
+            // SAFETY: `len` bytes just allocated.
+            unsafe { p.write(9) };
+            // SAFETY: from `alloc` with these arguments, one byte used.
+            let r = unsafe { regrow(p, len, PAST_ANY, 1, mapped) };
+            assert!(r.is_err(), "{len} {mapped}: refused");
+            // SAFETY: the block is still the caller's after a refusal.
+            assert_eq!(unsafe { p.read() }, 9, "{len} {mapped}: its bytes kept");
+            // SAFETY: as above, freed as it was made.
+            unsafe { free(p, len, mapped) };
+        }
+    }
+
+    /// A job's array whose mapping the kernel refuses goes on as the
+    /// allocator's, its values kept, and counts the fallback; refused at
+    /// its first mapping and at a growth of one.
+    #[test]
+    fn a_jobs_array_refused_its_mapping_goes_on_from_the_heap() {
+        let before = job_fallbacks();
+        // Its first mapping, asked for past any address space: the
+        // kernel's own refusal.
+        let mut v: BigVec<u8> = BigVec::new(Site::Test, true);
+        v.extend_from_slice(&[1, 2, 3]);
+        assert!(!v.become_mapping(PAST_ANY), "refused");
+        assert!(
+            !v.is_mapped() && v[..] == [1, 2, 3],
+            "the values where they were"
+        );
+        v.push(4);
+        assert_eq!(v[..], [1, 2, 3, 4], "and it goes on");
+        // A growth of a mapping, refused.
+        let mut w: BigVec<u64> = BigVec::with_capacity(MAP_FROM / 8, Site::Test, true);
+        assert!(w.is_mapped(), "the premise, a mapping");
+        w.extend_from_slice(&[5, 6, 7]);
+        REFUSE_JOB_MAPS.with(|c| c.set(1));
+        w.grow_map(2 * w.cap);
+        assert!(
+            !w.is_mapped() && w[..] == [5, 6, 7],
+            "its values on the heap"
+        );
+        w.push(8);
+        w.resize(5, 9);
+        assert_eq!(w[..], [5, 6, 7, 8, 9]);
+        assert!(job_fallbacks() >= before + 2, "both counted");
+    }
+
+    /// A test's refusal names its roles and ways, lets the first `after`
+    /// through, refuses the `times` after them and nothing more, and counts
+    /// what it refused; one never armed refuses nothing.
+    #[test]
+    fn a_refusal_refuses_what_it_names_and_no_more() {
+        let r = Refusal::default();
+        assert!(r.ask(FOR_ARENA, BY_MAP).is_ok(), "unarmed");
+        r.arm(FOR_ARENA, BY_MAP, 1, 2);
+        assert!(r.ask(FOR_SLAB, BY_MAP).is_ok(), "another role");
+        assert!(r.ask(FOR_ARENA, BY_HEAP).is_ok(), "another way");
+        assert!(r.ask(FOR_ARENA, BY_MAP).is_ok(), "the first, let through");
+        assert!(r.ask(FOR_ARENA, BY_MAP).is_err(), "the second");
+        assert!(r.ask(FOR_ARENA, BY_MAP).is_err(), "the third");
+        assert!(r.ask(FOR_ARENA, BY_MAP).is_ok(), "no more");
+        assert_eq!(r.refused(), 2);
+        let pool = std::sync::Arc::new(BlockPool::new(0, false));
+        let src = Source::new(true, Some(pool.clone())).role(FOR_INDEX);
+        pool.refusal.arm(FOR_INDEX, BY_HEAP, 0, 1);
+        let p = src.alloc(MAP_FROM, false).expect("a mapping, not named");
+        // SAFETY: from this source's `alloc` with this length.
+        unsafe { src.free(p, MAP_FROM) };
+        let e = src.alloc(64, false).expect_err("a heap block, named");
+        assert_eq!(e.kind(), std::io::ErrorKind::OutOfMemory, "{e}");
+        assert_eq!(pool.refusal.refused(), 1);
     }
 
     /// A block of either kind is cache-line aligned, zero where asked,
@@ -1318,7 +1702,7 @@ mod tests {
             (64usize, true, false),
             (MAP_FROM, false, false),
         ] {
-            let p = alloc(len, zeroed, mapped);
+            let p = alloc(len, zeroed, mapped).unwrap();
             assert_eq!(p as usize % ALIGN, 0, "{len} {zeroed} {mapped}");
             // SAFETY: `len` bytes just allocated.
             let s = unsafe { std::slice::from_raw_parts_mut(p, len) };
@@ -1366,9 +1750,9 @@ mod tests {
         const LEN: usize = 4 * MAP_FROM;
         let pool = std::sync::Arc::new(BlockPool::new(2 * LEN + MAP_FROM, true));
         let src = Source::new(true, Some(pool.clone()));
-        let a = src.alloc(LEN, false);
-        let b = src.alloc(LEN, false);
-        let c = src.alloc(MAP_FROM, false);
+        let a = src.alloc(LEN, false).unwrap();
+        let b = src.alloc(LEN, false).unwrap();
+        let c = src.alloc(MAP_FROM, false).unwrap();
         // SAFETY: blocks of these lengths, just allocated.
         unsafe {
             a.write(7);
@@ -1389,13 +1773,13 @@ mod tests {
         }
         assert_eq!(pool.counts(), (2 * LEN + MAP_FROM, 0, 3), "all three held");
         // A fourth over the cap: unmapped, not held.
-        let d = src.alloc(MAP_FROM, false);
+        let d = src.alloc(MAP_FROM, false).unwrap();
         assert_eq!(pool.counts().1, 1, "the third block given back out");
         assert_eq!(pool.misses().0, 3, "a block taken is no miss");
         assert_eq!(d, c, "the same block");
         // SAFETY: as above.
         assert_eq!(unsafe { d.read() }, 9, "what its last owner wrote");
-        let e = alloc(MAP_FROM, false, true);
+        let e = alloc(MAP_FROM, false, true).unwrap();
         // SAFETY: as above.
         unsafe {
             src.free(d, MAP_FROM);
@@ -1407,21 +1791,21 @@ mod tests {
             "the pool full, the block past its cap unmapped"
         );
         // The most recent of a length first, and zeroed where asked.
-        let f = src.alloc(LEN, true);
+        let f = src.alloc(LEN, true).unwrap();
         assert_eq!(f, b, "the block given last");
         // SAFETY: a block of `LEN` bytes.
         let bytes = unsafe { std::slice::from_raw_parts(f, LEN) };
         assert!(bytes.iter().all(|&x| x == 0), "zeroed where asked");
         // No block of a length it does not hold, longer or shorter: a
         // longer block given out would be freed at the shorter length.
-        let g = src.alloc(2 * LEN, false);
+        let g = src.alloc(2 * LEN, false).unwrap();
         assert_eq!(pool.counts().1, 2, "no block of twice the length");
-        let short = src.alloc(2 * MAP_FROM, false);
+        let short = src.alloc(2 * MAP_FROM, false).unwrap();
         assert_eq!(pool.counts().1, 2, "no block of a shorter length");
         // SAFETY: as above.
         unsafe { src.free(short, 2 * MAP_FROM) };
         assert_eq!(pool.counts().2, 5, "the short block held at its own length");
-        let again = src.alloc(2 * MAP_FROM, false);
+        let again = src.alloc(2 * MAP_FROM, false).unwrap();
         assert_eq!(again, short, "and given back at it");
         assert_eq!(
             pool.misses(),
@@ -1432,9 +1816,9 @@ mod tests {
         unsafe { src.free(again, 2 * MAP_FROM) };
         // A block too small to map, and a source that does not map.
         let small = Source::new(true, Some(pool.clone()));
-        let h = small.alloc(64, false);
+        let h = small.alloc(64, false).unwrap();
         let unmapped = Source::new(false, Some(pool.clone()));
-        let i = unmapped.alloc(LEN, false);
+        let i = unmapped.alloc(LEN, false).unwrap();
         assert_eq!(pool.misses().0, 5, "a block the pool never sees is no miss");
         let held = pool.counts();
         // SAFETY: as above.
@@ -1454,7 +1838,7 @@ mod tests {
         }
         assert_eq!(pool.counts().0, 0, "nothing kept while off");
         pool.set_on(true);
-        let j = src.alloc(LEN, false);
+        let j = src.alloc(LEN, false).unwrap();
         // SAFETY: as above.
         unsafe { src.free(j, LEN) };
         assert_eq!(pool.counts().0, LEN, "on again, held again");
@@ -1570,7 +1954,7 @@ mod tests {
     /// it; and the block outlives the slab for as long as a cell is held.
     #[test]
     fn a_slabs_cells_are_disjoint_and_come_back() {
-        let slab = Slab::new(2240, 300);
+        let slab = Slab::new(2240, 300).unwrap();
         let mut cells: Vec<SlabCell> = (0..300).map(|_| slab.take().unwrap()).collect();
         assert!(slab.take().is_none(), "every cell is out");
         let mut at: Vec<usize> = cells.iter().map(|c| c.as_ptr() as usize).collect();
@@ -1613,7 +1997,7 @@ mod tests {
         drop(again);
         drop(cells);
         // A slab under `MAP_FROM` is the allocator's, and works the same.
-        let small = Slab::new(100, 3);
+        let small = Slab::new(100, 3).unwrap();
         let a = small.take().unwrap();
         let b = small.take().unwrap();
         assert!(a.len() == 128 && b.as_ptr() as usize - a.as_ptr() as usize == 128);
@@ -1631,14 +2015,14 @@ mod tests {
             (4096 + 128, 8192 + 64, true),
             (MAP_FROM + 9 * 4096, 2 * MAP_FROM + 11 * 4096, false),
         ] {
-            let p = alloc(old, false, mapped);
+            let p = alloc(old, false, mapped).unwrap();
             // SAFETY: `old` bytes just allocated.
             let s = unsafe { std::slice::from_raw_parts_mut(p, old) };
             for (i, b) in s.iter_mut().enumerate() {
                 *b = (i % 251) as u8;
             }
             // SAFETY: from `alloc` with these arguments, `p` read no more.
-            let q = unsafe { regrow(p, old, new, old, mapped) };
+            let q = unsafe { regrow(p, old, new, old, mapped).unwrap() };
             assert_eq!(q as usize % ALIGN, 0);
             // The registry the resident count walks names the block as it
             // is now, and no longer as it was.
@@ -1684,8 +2068,8 @@ mod tests {
         // Joined as a store's pool is, where the store makes it.
         let pool = BlockPool::joined(4 * len, true);
         let src = Source::new(true, Some(pool.clone()));
-        let a = src.alloc(len, false);
-        let b = src.alloc(len, false);
+        let a = src.alloc(len, false).unwrap();
+        let b = src.alloc(len, false).unwrap();
         // SAFETY: `len` bytes just mapped, three of their pages written.
         unsafe {
             for i in 0..3 {
@@ -1702,7 +2086,7 @@ mod tests {
         unsafe { src.free(a, len) };
         assert_eq!(pool.counts().0, len, "the pool kept it");
         assert_eq!(at(len), (2, touched, 1), "kept, and so idle");
-        let c = src.alloc(len, false);
+        let c = src.alloc(len, false).unwrap();
         assert_eq!(c, a, "the kept block taken again");
         assert_eq!(at(len), (2, touched, 0), "in a table's hands again");
         pool.set_on(false);
@@ -1723,7 +2107,7 @@ mod tests {
     #[test]
     fn a_mapped_blocks_resident_bytes_are_the_pages_it_touched() {
         let len = 64 * 4096;
-        let p = alloc(len, false, true);
+        let p = alloc(len, false, true).unwrap();
         assert_eq!(resident_of(p, len), 0, "fresh pages are resident nowhere");
         // SAFETY: `len` bytes just allocated.
         let s = unsafe { std::slice::from_raw_parts_mut(p, len) };

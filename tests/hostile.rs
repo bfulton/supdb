@@ -267,7 +267,7 @@ fn every_reader(b: &[u8], m: &Model) -> Vec<(&'static str, Verdict, usize)> {
         std::thread::current().id()
     ));
     std::fs::write(&path, b).unwrap();
-    let mapped = MmapBytes::open(&path);
+    let mapped = unsafe { MmapBytes::open(&path) };
     let _ = std::fs::remove_file(&path);
     let mut out = Vec::new();
     let mut run = |name: &'static str, f: &mut dyn FnMut() -> Verdict| {
@@ -808,7 +808,7 @@ fn a_value_past_4_gib_is_refused_at_every_write() {
     let f = std::fs::File::create(&path).unwrap();
     f.set_len(supdb::MAX_VALUE_LEN as u64 + 1).unwrap();
     drop(f);
-    let map = MmapBytes::open(&path).unwrap();
+    let map = unsafe { MmapBytes::open(&path) }.unwrap();
     let big = map.slice_at(0, supdb::MAX_VALUE_LEN + 1).unwrap();
     let store = dir.join("store");
     std::fs::create_dir_all(&store).unwrap();

@@ -80,8 +80,8 @@ struct Segment {
 /// the pages `fill_group` builds over them, each decoded and held to its
 /// images and to the check a reader's first decode makes.
 fn check_segment(path: &Path) -> Segment {
-    let src = MmapBytes::open(path).unwrap();
-    let blob = Blob::open(MmapBytes::open(path).unwrap()).unwrap();
+    let src = unsafe { MmapBytes::open(path) }.unwrap();
+    let blob = Blob::open(unsafe { MmapBytes::open(path) }.unwrap()).unwrap();
     let off = blob.index_offset();
     let sec = src.slice_at(off, (src.len() - off) as usize).unwrap();
     let idx = FlatIndex::parse(sec).expect("a flat index");
@@ -1901,9 +1901,9 @@ struct Regions {
 /// as it left it.
 #[cfg(target_os = "linux")]
 fn regions_of(seg: &Path) -> Regions {
-    let src = MmapBytes::open(seg).unwrap();
+    let src = unsafe { MmapBytes::open(seg) }.unwrap();
     let blob = Blob::open_with(
-        MmapBytes::open(seg).unwrap(),
+        unsafe { MmapBytes::open(seg) }.unwrap(),
         supdb::BlobOptions {
             verify_checksums: false,
             verify_index: false,
@@ -1932,11 +1932,11 @@ fn regions_of(seg: &Path) -> Regions {
 
 #[cfg(target_os = "linux")]
 #[test]
-fn the_forms_build_thread_takes_the_idle_io_class_and_records_it() {
-    // The build and the warm take the device at the idle I/O class, and the
-    // build thread reads its class back from the kernel and counts it: so
-    // the class is held to what the kernel says, not to what the thread
-    // asked.
+fn the_forms_build_thread_takes_the_lowest_best_effort_io_and_records_it() {
+    // The build and the warm take the device at the best-effort class's
+    // lowest level, seven, and the build thread reads its class and level
+    // back from the kernel and counts them: so they are held to what the
+    // kernel says, not to what the thread asked.
     let dir = scratch("ioclass-true");
     let mut db = Db::create(&dir, forced(|_| {})).unwrap();
     let _model = ordered_load(&mut db, 8000, 0xD21);
@@ -1945,31 +1945,37 @@ fn the_forms_build_thread_takes_the_idle_io_class_and_records_it() {
     assert_eq!(c.form_files, 1);
     assert!(c.build_starts >= 1, "a build ran");
     assert_eq!(
-        c.build_io_class, 3,
-        "the build thread's class, as the kernel reports it"
+        (c.build_io_class, c.build_io_level),
+        (2, 7),
+        "the build thread's class and level, as the kernel reports them"
     );
 }
 
 #[cfg(target_os = "linux")]
 #[test]
-fn the_forms_build_thread_takes_the_idle_scheduling_class_unless_told_to_keep_its_stores() {
-    // The build thread of a store in the clear takes the idle scheduling
-    // class, and reads its class back from the kernel and counts it; told
-    // not to (`Options::zpages_build_idle`, a test's seam), it keeps the
-    // class of the store's threads, which is this test's.
-    for (idle, name) in [(true, "cpuclass-idle"), (false, "cpuclass-kept")] {
+fn the_forms_build_thread_keeps_the_stores_scheduling_class() {
+    // The build thread never takes the idle scheduling class, whose
+    // threads run only when nothing else wants their core, since it takes
+    // locks the store's other threads wait on; it reads its class back
+    // from the kernel and counts it. Told to keep the store's I/O class
+    // too (`Options::zpages_build_low_io`, a test's seam), it asks the
+    // block layer nothing, and reports this test's thread's class.
+    for (low, name) in [(true, "cpuclass-low"), (false, "cpuclass-kept")] {
         let dir = scratch(name);
-        // In files of its own: a store in one file is read through the
-        // vault, whose builder keeps its class whatever the option says.
-        let mut db = Db::create(&dir, forced_files(|o| o.zpages_build_idle = idle)).unwrap();
+        let mut db = Db::create(&dir, forced_files(|o| o.zpages_build_low_io = low)).unwrap();
         let _model = ordered_load(&mut db, 8000, 0xD22);
         db.zpages_settle().unwrap();
         let c = db.zpage_counts();
-        assert!(c.build_starts >= 1, "premise: a build ran, idle {idle}");
+        assert!(c.build_starts >= 1, "premise: a build ran, low {low}");
         assert_eq!(
-            c.build_cpu_idle,
-            u64::from(idle),
-            "the build thread's scheduling class, as the kernel reports it, idle {idle}"
+            c.build_cpu_idle, 0,
+            "the build thread's scheduling class, as the kernel reports it, low {low}"
+        );
+        let want = if low { (2, 7) } else { (0, 0) };
+        assert_eq!(
+            (c.build_io_class, c.build_io_level),
+            want,
+            "the build thread's I/O class and level, low {low}"
         );
     }
 }
@@ -3521,6 +3527,79 @@ fn a_partitions_heads_are_given_back_where_a_form_file_serves_it() {
         "freed once no reader is pinned before them"
     );
     check(&db, "the copies freed");
+    db.close().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A copy of a partition's heads the kernel will not map is no copy: the
+/// partition goes on read through its mapping, as it is before any copy,
+/// the reads right, and the next look asks again and copies once the
+/// kernel gives the block (`own_heads`; the store's refusal stands in for
+/// the kernel's, `Db::refuse_blocks`).
+#[cfg(target_os = "linux")]
+#[test]
+fn a_heads_copy_refused_leaves_the_partition_on_its_mapping() {
+    let dir = scratch("heads-refused");
+    let mut db = Db::create(
+        &dir,
+        forced(|o| {
+            o.partition_bytes = Some(160 << 10);
+            o.scan_block_cache = true;
+        }),
+    )
+    .unwrap();
+    let model = ordered_load(&mut db, 4000, 0x3B111);
+    db.zpages_settle().unwrap();
+    let check = |db: &Db, what: &str| {
+        for start in [b"".to_vec(), spaced_key(1000), spaced_key(2500)] {
+            for limit in [1usize, 57, 300] {
+                same_window(
+                    &scanned(db, &start, limit),
+                    &window(&model, &start, limit),
+                    &format!(
+                        "{what}, from {:?} for {limit}",
+                        String::from_utf8_lossy(&start)
+                    ),
+                );
+            }
+        }
+    };
+    let c = db.zpage_counts();
+    assert!(c.partitions >= 2, "the premise, partitions to copy: {c:?}");
+    // Scans near, so a look copies (`scans_near`), and nothing copied
+    // under the form files.
+    check(&db, "covered");
+    assert_eq!(db.heads_owned_counts(), (0, 0, 0), "nothing copied yet");
+    // Every copy refused while the gate leaves the form: each look asks
+    // for every partition's and is refused.
+    db.refuse_blocks(supdb::db::BlockSite::Heads, 0, u64::MAX);
+    db.zgate_set(1);
+    let t = std::time::Instant::now();
+    while db.blocks_refused() < 2 * c.partitions as usize && t.elapsed().as_secs() < 20 {
+        check(&db, "while refused");
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    assert!(
+        db.blocks_refused() >= 2 * c.partitions as usize,
+        "two looks refused at every partition: {} refused",
+        db.blocks_refused()
+    );
+    assert_eq!(db.heads_owned_counts(), (0, 0, 0), "no copy made");
+    check(&db, "the copies refused");
+    // The refusal lifted: the next look copies every partition's.
+    db.refuse_blocks(supdb::db::BlockSite::Heads, 0, 0);
+    let t = std::time::Instant::now();
+    while db.heads_owned_counts().0 < c.partitions && t.elapsed().as_secs() < 20 {
+        check(&db, "the refusal lifted");
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    let (made, _, bytes) = db.heads_owned_counts();
+    assert_eq!(
+        made, c.partitions,
+        "every partition's heads copied once given"
+    );
+    assert_eq!(bytes, 8 * model.len() as u64, "eight bytes a key");
+    check(&db, "the copies made");
     db.close().unwrap();
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -5616,6 +5695,13 @@ fn the_second_forms_settle_is_woken_by_a_warms_end() {
         "warms and no build: {c:?}"
     );
     assert!(c.job_ends > ends, "the warms' ends counted: {c:?}");
+    // A thread's I/O class is Linux's: elsewhere the counts read zeros.
+    #[cfg(target_os = "linux")]
+    assert_eq!(
+        (c.warm_io_class, c.warm_io_level),
+        (2, 7),
+        "the warm thread's I/O class and level, as the kernel reports them"
+    );
     assert!(parks > 0, "the settle waited for the held warm");
     assert!(
         woken >= 1,
@@ -6488,7 +6574,7 @@ fn an_attached_form_file_is_warmed_once_per_process_unless_the_warm_is_off() {
     };
     let page = supdb::bytes::os_page_size();
     let resident = |p: &Path| -> (usize, usize) {
-        let m = MmapBytes::open(p).unwrap();
+        let m = unsafe { MmapBytes::open(p) }.unwrap();
         let len = m.len() as usize;
         let all = len.div_ceil(page);
         let share = m.resident_share(0, len).expect("the kernel says");
@@ -7168,7 +7254,7 @@ fn populations_of(dir: &Path) -> (u64, u64, u64) {
         let r = regions_of(&p);
         hash += r.hash.1 as u64;
         records += r.rec.1 as u64;
-        let blob = Blob::open(MmapBytes::open(&p).unwrap()).unwrap();
+        let blob = Blob::open(unsafe { MmapBytes::open(&p) }.unwrap()).unwrap();
         sections += blob.index_bytes() as u64;
     }
     (hash, records, sections)
@@ -7217,6 +7303,105 @@ fn the_models_populations_are_the_hash_region_and_the_record_region() {
     assert!(
         sections > hash + records && hash < records / 4,
         "hash {hash} records {records} sections {sections}"
+    );
+    db.close().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The land look reads the platform's budget once a model's period at
+/// most where its partitions have not moved, and at once at the tick after
+/// a landing that moved them (`Options::zpages_land_pct`,
+/// `ZCounts::land_budget_reads`). A store at rest ticks ten times a
+/// second, and each look read the group's files for a population that had
+/// not moved. The budget is the platform's, which the look reads; the
+/// clock the injected one, which the tick reads.
+#[test]
+#[cfg(target_os = "linux")]
+fn the_land_look_reads_the_budget_once_a_period_at_rest_and_at_once_after_a_landing() {
+    let dir = scratch("land-look-reads");
+    let inject = std::sync::Arc::new(supdb::ZInject::new());
+    inject.set_refault_rate(0.0);
+    inject.advance(std::time::Duration::from_millis(1));
+    let mut db = Db::create(
+        &dir,
+        Options {
+            zpages: ZPages::Auto,
+            zpages_min_bytes: 0,
+            zpages_inject: Some(inject.clone()),
+            ..Options::default()
+        },
+    )
+    .unwrap();
+    assert!(
+        db.options().zpages_land_pct > 0,
+        "premise: the land look is on"
+    );
+    let _model = ordered_load(&mut db, 20_000, 0x5AC);
+    db.settle().unwrap();
+    let step = supdb::db::zselect::CENSUS_INTERVAL;
+    let period = supdb::db::zselect::S1_PERIOD;
+    let per = u32::try_from(period.as_nanos() / step.as_nanos()).unwrap();
+    assert_eq!(
+        period,
+        step * per,
+        "premise: a period is a whole count of steps"
+    );
+    // The step after the load reads: its partitions are not those of the
+    // reading the store's first step made, before the load.
+    let was = db.zpage_counts().land_budget_reads;
+    advance_tick(&db, step);
+    let first = db.zpage_counts();
+    assert!(
+        first.partitions >= 1,
+        "premise: partitions to look at: {first:?}"
+    );
+    assert_eq!(
+        first.land_budget_reads,
+        was + 1,
+        "premise: the look ran and read the platform: {first:?}"
+    );
+    // At rest: no reading until a period after the last, then one.
+    for reads in (first.land_budget_reads..).take(2) {
+        for _ in 1..per {
+            advance_tick(&db, step);
+            assert_eq!(
+                db.zpage_counts().land_budget_reads,
+                reads,
+                "a step at rest within the period read the budget again"
+            );
+        }
+        advance_tick(&db, step);
+        assert_eq!(
+            db.zpage_counts().land_budget_reads,
+            reads + 1,
+            "the step a period after the last reading read it once"
+        );
+    }
+    // A landing moves the partitions: the next step reads at once.
+    let partitions = |d: &Path| -> Vec<String> {
+        common::store_names(d)
+            .into_iter()
+            .filter(|n| n.starts_with("par-"))
+            .collect()
+    };
+    let names_before = partitions(&dir);
+    for i in 20_000..40_000usize {
+        db.append(&spaced_key(i), b"later");
+    }
+    db.commit().unwrap();
+    db.flush().unwrap();
+    db.settle().unwrap();
+    assert_ne!(
+        partitions(&dir),
+        names_before,
+        "premise: the landing moved the partitions"
+    );
+    let read = db.zpage_counts().land_budget_reads;
+    advance_tick(&db, step);
+    assert_eq!(
+        db.zpage_counts().land_budget_reads,
+        read + 1,
+        "the step after a landing read the budget at once"
     );
     db.close().unwrap();
     let _ = std::fs::remove_dir_all(&dir);
@@ -7662,9 +7847,9 @@ fn wait_tick_past(db: &Db, was: u64) {
 }
 
 /// How long a wait gives a job of the controller's the wall before it is
-/// read as stuck. The builder's builds and warms run at the idle CPU class
-/// (`idle_cpu_priority`), which runs only when no other thread wants the
-/// core, so on a host whose every core is busy -- four copies of this
+/// read as stuck. The builder's builds and warms ran at the idle CPU class,
+/// which runs only when no other thread wants the core, when this was
+/// measured: on a host whose every core is busy -- four copies of this
 /// binary at once -- a build of milliseconds took thirteen seconds, and one
 /// waited for by the wall still ran past thirty.
 const JOB_WALL: std::time::Duration = std::time::Duration::from_secs(300);

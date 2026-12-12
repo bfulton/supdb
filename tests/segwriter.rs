@@ -128,7 +128,7 @@ fn write_bulk_with(
 }
 
 fn open(path: &Path) -> Blob<MmapBytes> {
-    Blob::open(MmapBytes::open(path).expect("map")).expect("open")
+    Blob::open(unsafe { MmapBytes::open(path) }.expect("map")).expect("open")
 }
 
 /// Everything a reader can ask, asked of both and compared.
@@ -613,7 +613,7 @@ fn a_run_of_one_width_is_stored_without_prefixes_and_reads_the_same() {
     w.end().unwrap();
     w.finish(1).unwrap();
 
-    let blob = Blob::open(MmapBytes::open(&path).unwrap()).unwrap();
+    let blob = Blob::open(unsafe { MmapBytes::open(&path) }.unwrap()).unwrap();
     let ef = blob.lookup(b"fixed").unwrap();
     assert_eq!(ef.len(), 1);
     assert!(ef[0].is_fixed(), "a uniform run must be flagged fixed");
@@ -671,7 +671,7 @@ fn a_run_of_one_width_is_stored_without_prefixes_and_reads_the_same() {
     }
     w2.end().unwrap();
     w2.finish(1).unwrap();
-    let b2 = Blob::open(MmapBytes::open(&dir.join("seg2.sup")).unwrap()).unwrap();
+    let b2 = Blob::open(unsafe { MmapBytes::open(&dir.join("seg2.sup")) }.unwrap()).unwrap();
     let common = (0u32..3000).filter(|i| i % 15 == 0).count() as u64;
     assert_eq!(b2.intersect_fixed(b"a", b"b", 4).unwrap(), common);
     assert_eq!(b2.intersect_fixed(b"a", b"missing", 4).unwrap(), 0);
@@ -724,7 +724,7 @@ fn every_flip_in_the_key_section_fails_the_open_with(compact: bool) {
         std::fs::write(&path, &bytes).unwrap();
         tried += 1;
         assert!(
-            Blob::open(MmapBytes::open(&path).unwrap()).is_err(),
+            Blob::open(unsafe { MmapBytes::open(&path) }.unwrap()).is_err(),
             "a flip at section offset {} opened cleanly",
             at - key_off
         );
@@ -740,7 +740,7 @@ fn every_flip_in_the_key_section_fails_the_open_with(compact: bool) {
         verify_index: false,
         ..Default::default()
     };
-    assert!(Blob::open_with(MmapBytes::open(&path).unwrap(), opts).is_ok());
+    assert!(Blob::open_with(unsafe { MmapBytes::open(&path) }.unwrap(), opts).is_ok());
     std::fs::write(&path, &clean).unwrap();
     let _ = std::fs::remove_dir_all(&dir);
 }

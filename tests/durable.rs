@@ -7074,6 +7074,230 @@ fn a_seal_whose_directory_fsync_failed_is_named_by_no_manifest() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// A close joins a merge in flight and lands nothing of it (`Maint::stop`):
+/// the merge's outputs, renamed under their final names, are named by no
+/// manifest when the store is closed, and the next open removes each of
+/// them as an orphan, and nothing a manifest names, with every
+/// acknowledged write read back. The merge is held at its landing, its
+/// outputs written and their directory fsynced, and the drop lifts the
+/// hold. The segment work inline, where the drop's own thread runs the
+/// stop: no turn of the loop can land the merge between the hold's lift
+/// and the stop.
+#[test]
+fn a_merge_a_close_joined_leaves_orphans_the_next_open_removes() {
+    let d = dir("dur-close-merge-orphans");
+    let mut model = SsModel::new();
+    let opts = Options {
+        seal_bytes: 1 << 20,
+        partition_bytes: Some(64 << 20),
+        l0_trigger: 2,
+        publish_in_background: false,
+        ..common::files(base())
+    };
+    let mut db = Db::create(&d, opts.clone()).unwrap();
+    for k in 0..400_000 {
+        ss_put(&mut db, &mut model, &ss_key(k), "p");
+    }
+    db.commit().unwrap();
+    db.flush().unwrap();
+    assert_eq!(db.levels(), (1, 0), "one partition over every key");
+    db.hold_merge_landing(true);
+    for (tag, base) in [("a", 1000u32), ("b", 2000u32)] {
+        for i in 0..10 {
+            ss_put(&mut db, &mut model, &ss_key(base + i), tag);
+            ss_put(&mut db, &mut model, &ss_between(base, i), tag);
+        }
+        db.commit().unwrap();
+        // A seal, not a flush: a flush's drain joins the held merge.
+        db.seal().unwrap();
+        let t = std::time::Instant::now();
+        while db.in_flight().0 {
+            assert!(
+                t.elapsed() < std::time::Duration::from_secs(60),
+                "the seal's landing: the case was not reached"
+            );
+            // Inline, the segment work lands and plans at a commit.
+            db.commit().unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
+    let t = std::time::Instant::now();
+    while !db.merge_waits_at_landing() {
+        assert!(
+            t.elapsed() < std::time::Duration::from_secs(60),
+            "the merge at its landing hold: the case was not reached"
+        );
+        db.commit().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    assert_eq!(db.levels(), (1, 2), "premise: the two pieces unmerged");
+    drop(db);
+    // The close joined the merge and landed nothing of it.
+    let (_, _, named) = ss_newest(&d).expect("a manifest");
+    let named: Vec<String> = named.into_iter().map(|(n, _)| n).collect();
+    let on_disk = seg_names(&d);
+    let orphans: Vec<&String> = on_disk.iter().filter(|n| !named.contains(n)).collect();
+    assert!(
+        !orphans.is_empty(),
+        "premise: the merge's outputs on disk, named by no manifest: {on_disk:?} named {named:?}"
+    );
+    assert!(
+        named.iter().all(|n| on_disk.contains(n)),
+        "every name the manifest holds on disk: {on_disk:?} named {named:?}"
+    );
+    let db = Db::open(&d, opts).expect("the store opens after the close");
+    let after = seg_names(&d);
+    let removed = on_disk.iter().filter(|n| !after.contains(n)).count();
+    assert_eq!(
+        removed,
+        orphans.len(),
+        "the open removed the merge's outputs and nothing else: before {on_disk:?}, after {after:?}"
+    );
+    assert!(
+        orphans.iter().all(|n| !after.contains(n)),
+        "an orphan the open kept: {after:?}"
+    );
+    ss_check(&db, &model, "reopened after a close that joined a merge");
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// A flush that does not partition and finds a merge in flight answers at
+/// its seal's landing and leaves what it schedules owed to the merge's
+/// landing (`Maint::flush_owed`); a store dropped before that landing,
+/// without its `close`, joins the merge, lands nothing of it, and drops
+/// what was owed with it. The next open removes the merge's outputs as
+/// orphans, names nothing twice and reads every acknowledged write back.
+/// The merge is held at its landing, and the segment work inline, as in
+/// the test above. A `close` settles, and pays what was owed
+/// (`a_settle_after_a_drain_that_owed_leaves_nothing_owed`, tests/db.rs).
+#[test]
+fn a_drop_between_a_flushs_drain_and_the_merges_landing_drops_what_was_owed() {
+    let d = dir("dur-drop-owed-flush");
+    let mut model = SsModel::new();
+    let opts = Options {
+        seal_bytes: 1 << 20,
+        partition_bytes: Some(64 << 20),
+        l0_trigger: 2,
+        publish_in_background: false,
+        partition_on_flush: false,
+        ..common::files(base())
+    };
+    assert!(
+        opts.compact && opts.flush_schedules,
+        "premise: a flush that does not partition schedules"
+    );
+    let mut db = Db::create(&d, opts.clone()).unwrap();
+    for k in 0..400_000 {
+        ss_put(&mut db, &mut model, &ss_key(k), "p");
+    }
+    db.commit().unwrap();
+    db.flush().unwrap();
+    db.settle().unwrap();
+    assert_eq!(db.levels(), (1, 0), "one partition over every key");
+    db.hold_merge_landing(true);
+    for (tag, base) in [("a", 1000u32), ("b", 2000u32)] {
+        for i in 0..10 {
+            ss_put(&mut db, &mut model, &ss_key(base + i), tag);
+            ss_put(&mut db, &mut model, &ss_between(base, i), tag);
+        }
+        db.commit().unwrap();
+        db.seal().unwrap();
+        let t = std::time::Instant::now();
+        while db.in_flight().0 {
+            assert!(
+                t.elapsed() < std::time::Duration::from_secs(60),
+                "the seal's landing: the case was not reached"
+            );
+            db.commit().unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
+    let t = std::time::Instant::now();
+    while !db.merge_waits_at_landing() {
+        assert!(
+            t.elapsed() < std::time::Duration::from_secs(60),
+            "the merge at its landing hold: the case was not reached"
+        );
+        db.commit().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    // The flush: its seal lands, the merge stays held, and what the drain
+    // would schedule is owed to the merge's landing.
+    let waits = db.seal_waits();
+    for i in 0..10 {
+        ss_put(&mut db, &mut model, &ss_key(3000 + i), "c");
+    }
+    db.commit().unwrap();
+    db.flush().unwrap();
+    let after_flush = db.seal_waits();
+    assert_eq!(
+        after_flush.drains_owed,
+        waits.drains_owed + 1,
+        "premise: the flush's drain found the merge in flight and owed"
+    );
+    assert_eq!(
+        after_flush.flush_owed_paid, waits.flush_owed_paid,
+        "nothing paid yet"
+    );
+    assert!(db.merge_waits_at_landing(), "premise: the merge still held");
+    // What the store leaves the background to merge, as the suite reads it
+    // at a load's sync: the one merge, and its inputs' bytes, which are
+    // files the manifest names.
+    assert_eq!(db.merges_in_flight(), 1, "one merge in flight");
+    let (_, _, named) = ss_newest(&d).expect("a manifest");
+    let named_bytes: u64 = named
+        .iter()
+        .map(|(n, _)| std::fs::metadata(d.join(n)).map_or(0, |m| m.len()))
+        .sum();
+    let in_flight = db.merge_in_flight_bytes();
+    assert!(
+        in_flight > 0 && in_flight <= named_bytes,
+        "the merge's inputs' bytes {in_flight} within the named files' {named_bytes}"
+    );
+    drop(db);
+    let (_, _, named) = ss_newest(&d).expect("a manifest");
+    let named: Vec<String> = named.into_iter().map(|(n, _)| n).collect();
+    let on_disk = seg_names(&d);
+    let orphans: Vec<&String> = on_disk.iter().filter(|n| !named.contains(n)).collect();
+    assert!(
+        !orphans.is_empty(),
+        "premise: the merge's outputs on disk, named by no manifest: {on_disk:?} named {named:?}"
+    );
+    let db = Db::open(&d, opts).expect("the store opens after the close");
+    let after = seg_names(&d);
+    assert!(
+        orphans.iter().all(|n| !after.contains(n)),
+        "an orphan the open kept: {after:?}"
+    );
+    assert_eq!(
+        on_disk.iter().filter(|n| !after.contains(n)).count(),
+        orphans.len(),
+        "the open removed the merge's outputs and nothing else: before {on_disk:?}, after {after:?}"
+    );
+    let (_, _, named) = ss_newest(&d).expect("a manifest after the open");
+    let mut names: Vec<String> = named.into_iter().map(|(n, _)| n).collect();
+    let all = names.len();
+    names.sort();
+    names.dedup();
+    assert_eq!(
+        names.len(),
+        all,
+        "a name the manifest holds twice: {names:?}"
+    );
+    assert!(
+        names.iter().all(|n| after.contains(n)),
+        "every name the manifest holds on disk: {after:?} named {names:?}"
+    );
+    ss_check(
+        &db,
+        &model,
+        "reopened after a drop between the drain and the landing",
+    );
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// A seal whose step that makes its data durable fails after its readable
 /// landing has published segments whose bytes may not be on the device.
 /// The store writes no manifest that names them or covers their sequence
@@ -15193,7 +15417,7 @@ fn a_writer_whose_helper_cannot_open_its_file_writes_without_one() {
             "marked {marked}: the writer asks for the helper's open once, and goes on without one"
         );
         // The open verifies the key section's checksum row.
-        let blob = supdb::Blob::open(supdb::bytes::MmapBytes::open(&path).unwrap())
+        let blob = supdb::Blob::open(unsafe { supdb::bytes::MmapBytes::open(&path) }.unwrap())
             .unwrap_or_else(|e| panic!("marked {marked}: the segment opens whole: {e}"));
         assert_eq!(blob.count(&hkey(0)).unwrap(), 1);
         assert_eq!(blob.count(&hkey(2999)).unwrap(), 1);
@@ -20588,7 +20812,10 @@ fn a_merge_over_records_of_two_sizes_is_cut_below_the_limit() {
                     })
                     .collect()
             }
-            let mapped = by(&supdb::Blob::open(supdb::MmapBytes::open(&path).unwrap()).unwrap());
+            // SAFETY: the file is this test's, written above and not
+            // written again while the mapping lives.
+            let mapped =
+                by(&supdb::Blob::open(unsafe { supdb::MmapBytes::open(&path) }.unwrap()).unwrap());
             let copying = by(&supdb::Blob::open(common::Copying(raw.clone())).unwrap());
             let sparse_blob = supdb::SparseBlob::open(supdb::VecBytes(raw)).unwrap();
             let mut sparse = Vec::new();

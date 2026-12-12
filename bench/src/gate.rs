@@ -80,6 +80,8 @@ pub fn higher_is_better(quantity: &str) -> Option<bool> {
         "p999_us" | "commit_p99_us" | "commit_p999_us" => false,
         "updates_per_s" => true,
         "handed_bytes_per_byte" | "fs_bytes_per_byte" => false,
+        // What a snapshot held across a rewrite kept (`run::snapshot_hold`).
+        "held_disk_bytes_per_byte" | "held_memory_bytes_per_byte" => false,
         // The recovery workloads': the open of a crashed store, and the
         // first read through it.
         // And a buffered arm's batches that went with its process.
@@ -256,6 +258,7 @@ pub fn machine_dependent(quantity: &str) -> bool {
             | "handed_bytes_per_byte"
             | "fs_bytes_per_byte"
             | "bytes_on_disk_per_byte"
+            | "held_disk_bytes_per_byte"
     )
 }
 

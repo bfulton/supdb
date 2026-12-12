@@ -199,6 +199,7 @@ src/db.rs	Readers::page_back	pager	code	1	stays	pager::debug_pinned hook
 src/db.rs	Readers::page_idle	pager	code	1	stays	pager::debug_pinned hook in the reader table
 src/db.rs	Readers::pin	pager	code	1	stays	pager::debug_pinned hook
 src/db.rs	Readers::unpin	pager	code	1	stays	pager::debug_pinned hook
+src/db.rs	Readers::unpin_snapshot	pager	code	1	stays	pager::debug_pinned hook
 src/db.rs	RunMap::<item>	vault::Mapped	code	1	S1	vault::Mapped becomes the door's mapped backing (design 2); add to the door list then
 src/db.rs	RunMap::open	vault::open_mapped	code	1	S1	vault::open_mapped becomes a door verb (design 2)
 src/db.rs	Seg::open_full	vault::shown	code	1	stays	a segment the manifest names and the store does not hold, named by its label under a cipher

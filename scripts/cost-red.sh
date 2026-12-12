@@ -30,7 +30,10 @@
 #      under a toggle one that names libc's function holds it to the bound
 #      in place of the library tests, red past it where the tests read noise
 #      and green under it where they read red, while a library function no
-#      line names in the probe is held to the tests beside it. A listing whose functions do not sum to its program total,
+#      line names in the probe is held to the tests beside it; a `~` line
+#      may name a library function's monomorphs over the engine's types,
+#      `<path> (over the engine)`, and holds them to its bound both ways.
+#      A listing whose functions do not sum to its program total,
 #      or that has none, is red, and a mode the comparator does not know is
 #      refused.
 #   G. the group: `check.sh cost` exits non-zero where cost-red.sh fails, and
@@ -45,7 +48,10 @@
 #      differing between the two sides.
 #   S. the job over a scratch copy of this tree as it stands, against HEAD:
 #      exit 0, `cost: green`, the two sides' probe binaries the same bytes,
-#      and no hot function of the point read's toggle moved by one
+#      both sides' read probe counted under SUPDB_IDLE_SLEEP=off by the
+#      engine's line at its close (`supdb-idle off=1 sleeps=0`, and none run
+#      without it), and
+#      no hot function of the point read's toggle moved by one
 #      instruction -- the two sides are built at one path in one target, so
 #      a head whose engine is the base's builds nothing the base did not,
 #      and a count that moves is the engine's and not the build's. libc's
@@ -302,6 +308,20 @@ base_rows 3,000,000 2,500,000 48,000,000 1,000,000 1,000,000 1,000,000 1,000,000
     fail "A: under a toggle, beside a ~ line's library function, one no line names was not held to the library tests"
 [ "$(diffs a21 toggle "$OWN")" = 1 ] && grep -q 'LIBRARY GAINED: __memcpy_avx_unaligned_erms ' "$R/fx/a21.out" ||
     fail "A: under a toggle, a library function in a probe its ~ line does not name was not held to the library tests"
+# A `~` line may name a library function's monomorphs over the engine's
+# types as the comparator keys them, `<path> (over the engine)`: it holds
+# them to its bound, red past it and green under it, and is no line the
+# comparator refuses.
+printf '%s\n' 'supdb::db::Reader::read_all' \
+    '~a32,a33: alloc::raw_vec::RawVec::grow_one (over the engine) 3' >"$hot"
+m='<alloc::raw_vec::RawVec<supdb::db::Seg>>::grow_one'
+{ row 4,000,000 'supdb::db::Reader::read_all'; row 1,000,000 "$m" "$STD"; } >"$R/fx/base"
+{ row 4,000,000 'supdb::db::Reader::read_all'; row 1,250,000 "$m" "$STD"; } >"$R/fx/a32"
+{ row 4,000,000 'supdb::db::Reader::read_all'; row 1,400,000 "$m" "$STD"; } >"$R/fx/a33"
+[ "$(diffs a32 toggle "$OWN")" = 0 ] ||
+    fail "A: under a toggle, a library monomorph over the engine under its ~ line's bound was not green: $(cat "$R/fx/a32.out")"
+[ "$(diffs a33 toggle "$OWN")" = 1 ] && grep -q 'grow_one (over the engine)' "$R/fx/a33.out" ||
+    fail "A: under a toggle, a library monomorph over the engine past its ~ line's bound was not red: $(cat "$R/fx/a33.out")"
 # A listing cut short of its program total: callgrind_annotate's default
 # threshold leaves out the functions under it, and a cost added to one of
 # them would read as nothing on both sides.
@@ -372,6 +392,17 @@ tail -1 "$R/S.log" | grep -qx 'cost: green' || fail "S: the verdict line is not 
     fail "S: the tree against itself built probe binaries that differ between the sides"
 grep -q '^== read (toggle)' "$R/S.log" && grep -q 'on no line), 0 of them moved, ' "$R/S.log" ||
     fail "S: the tree against itself moved a hot function under the toggle"
+# Counted under SUPDB_IDLE_SLEEP=off on both sides, by the engine's own
+# line at each close; and the line is the switch's: the probe run natively
+# without it prints none.
+for side in base head; do
+    grep -qx 'supdb-idle off=1 sleeps=0' "$R/w/out/$side.read.vg" ||
+        fail "S: the $side read probe did not count with its store's threads kept awake"
+done
+probe=/tmp/supdb-cost/t/release/examples/read_only
+[ -x "$probe" ] || fail "S: no read probe at $probe to run without the switch"
+! (cd "$R" && env -u SUPDB_IDLE_SLEEP "$probe" supdb 2000 1 n-none 2>&1) | grep -q '^supdb-idle ' ||
+    fail "S: without SUPDB_IDLE_SLEEP the read probe's store still printed the switch's line"
 echo "cost-red: S ok"
 rm -rf "$R/h"
 }
@@ -527,10 +558,10 @@ same_as_head K
 copy "$R/h"
 edit "$R/h/src/db.rs" \
     '                let mem = self.r.mem();
-                mem.append_ordered(self.wkey.writing(), key, value);' \
+                if let Err(e) = mem.append_ordered(self.wkey.writing(), key, value) {' \
     '                let mem = self.r.mem();
                 cost_red_step(key.len());
-                mem.append_ordered(self.wkey.writing(), key, value);'
+                if let Err(e) = mem.append_ordered(self.wkey.writing(), key, value) {'
 printf '\n/// cost-red step K: a step of every key, out of line.\n#[inline(never)]\nfn cost_red_step(i: usize) {\n    std::hint::black_box(i);\n}\n' >>"$R/h/src/db.rs"
 st=$(job "$R/h" K load_durable)
 if anchored; then echo "cost-red: K's edits apply"; rm -rf "$R/h"; return 0; fi

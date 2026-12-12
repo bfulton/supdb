@@ -184,18 +184,6 @@ a tenth behind its comparator or behind a shape the engine already reaches.
   thousand keys reads 0.85x of FASTER and the full rewrite at a hundred
   thousand 0.96x in the quick row at `33bc663`. Done when both read level
   or ahead in both orders.
-- [ ] **The held log's shuffled load reads two shapes.** At three million
-  keys under `supdb-heldnoframes` the shuffled load ends in 1.1 to 1.3 s or
-  in 2.4 to 3.0 s, at `80ca119` and at `31a8362` alike, ten loads of
-  thirty-six the short one in each: the commits take 0.53 to 0.65 s in both
-  shapes, and the closing `sync` waits a quarter to two fifths of a second
-  or one and a half to two, with under fifty milliseconds of the writer's
-  own CPU (`bench/scripts/pair.sh SUPDB_LOAD_PHASES=1 supdb-heldnoframes
-  supdb-heldnoframes 3000000 --passes load --reps 8`, its `loadphases`
-  lines). The ordered load beside it ends in 0.58 to 0.85 s in every one.
-  Done when what the closing `sync` waits for is counted beside the shapes,
-  and the load ends in the short shape or the wait is shown to be work the
-  sync owes.
 - [ ] **The buffered arm against LMDB without sync.** The quick row at
   `33bc663` reads its scan pass at 0.93x to 0.96x, its scrambled E at
   0.89x and the pass after a full rewrite at 0.88x at three hundred
@@ -1182,13 +1170,6 @@ a tenth behind its comparator or behind a shape the engine already reaches.
   (`Db::ord_rebuilt`): the cache takes only a form file as one it can do
   without (`pager.rs`, `regenerable`). Done when a failed tag on an ordered
   index is answered by a rebuild, held by a test with a changed byte.
-- [ ] **A segment lent from an unaligned buffer.** The block table's parse
-  and a record tail's refuse bytes not aligned for `BlockRec` or `Ext`
-  (`src/flatindex.rs`), so a valid segment lent from a buffer at an odd
-  address is refused at open ("the block table is not readable"), and six
-  `flatindex` tests fail under Miri for it. Done when the table is read
-  unaligned, or copied where it is not aligned, and a segment opens at every
-  offset of eight.
 - [ ] **`Db::crash` gives back the store's memory.** The tests' crash keeps
   mappings of each store it ends, for good, and a process that crashes
   stores by the thousand runs out of them
@@ -1214,9 +1195,12 @@ a tenth behind its comparator or behind a shape the engine already reaches.
   data races, so nothing fails. Done when `close` and `Drop` join both, or
   each is said detached where it is spawned.
 - [ ] **Miri in a gate.** Miri found the memtable's index freed under a live
-  borrow, fixed since, and runs in no gate. Four tests need their case counts
-  cut under `cfg(miri)`, eight ran out of their ten minutes and were not run
-  again, and two tests of the put index have no verdict
+  borrow, fixed since, and runs in no gate. Every `flatindex` test and
+  `blob::tests::a_segment_reads_wherever_its_bytes_lie` read ok under it, one
+  process a test with `-Zmiri-disable-isolation`, four of them over smaller
+  cases under `cfg(miri)`. The tests of `db::zlz4`, `reserve`, `db::radix`,
+  `db::lockfree`, `db::put_index` and `crypt` that ran out of their ten
+  minutes were not run again, and two tests of the put index have no verdict
   (`release/findings/unsafe/miri.sh` and `release/findings/unsafe.md` at
   `07dec03b`). Done when a group of `scripts/check.sh` outside the default set
   runs the lib's tests under Miri and is green.
@@ -1396,18 +1380,16 @@ a tenth behind its comparator or behind a shape the engine already reaches.
   the check on and off, and the default is chosen by them: verified at the
   open, or at a block's first read with the open's cost flat in the store's
   size.
-- [ ] **A snapshot's hold, counted, and a table of readers that says when
-  it is full.** A reader's pin holds every state retired after it, whatever
-  the reader goes on to read, and the readers' table is `READER_SLOTS`,
-  256. Done when the bytes a held snapshot keeps beside a rewrite of the
-  store are a quantity of a row, and the reader past the table's last slot
-  is served, or refused by words a test holds.
-- [ ] **The pins and the stripes under a model checker.** The epoch scheme,
-  the sequence locks and the retire lists are held by stress tests and by
-  reading; ThreadSanitizer runs over the shared table alone
-  (`scripts/tsan.sh`) and Miri in no gate ("Miri in a gate", above). Done
-  when the pin, the publish and a stripe's hold are models `loom` explores
-  in a group of the gate, each with the mutant that breaks it failing.
+- [ ] **A snapshot's hold against the comparators.** The `snapshot-hold`
+  cell reads what a snapshot held across a rewrite of the store keeps, and
+  the comparators keep less: at a hundred thousand keys supdb kept 5.4
+  bytes on disk and 5.0 anonymous bytes a byte stored, LMDB 1.2 and none,
+  RocksDB 1.0 and none (`bench run --scale quick --top 100000 --bottom
+  100000 --reps 1 --passes load,lag --arms supdb,lmdb,rocksdb-tuned --out
+  DIR`, at `29bb04a0`). A reader's pin holds every state retired after
+  it, whatever the reader goes on to read. Done when the cell is no worse
+  than the comparators' at every rung, or `bench/DESIGN.md` states what is
+  kept as the price of something.
 - [ ] **A library's manners in a host process.** The upkeep thread wakes
   every 10 ms for the life of a store (`MAINT_POLL`); the store trims the
   host's heap from a thread of its own (`malloc_trim`); a segment is read
@@ -1419,6 +1401,38 @@ a tenth behind its comparator or behind a shape the engine already reaches.
   memory, `MmapBytes::open` is `unsafe` or the crate's own, and a file cut
   short is an error at the read that reaches it, or stays the README's
   contract with the reason it costs a read to answer.
+- [ ] **A stopped store that cannot sleep.** Two shapes, found by reading
+  at `98277838` and not counted, keep the segment work's loop polling for
+  the life of the open once the seal queue is stopped (`Shared::wedge`):
+  under `Options::adaptive_shape`, `Maint::shape_if_read` returns early
+  under the stop and leaves `unshaped_wake` set, so a read after the stop
+  holds `Maint::idle_now` false; and a merge that finishes under the stop
+  is held at its landing (`seal_between_phases` reads `seals_stopped`), so
+  `compacting` stays non-empty until the close joins it. Neither gives a
+  wrong answer: only the sleep is lost. Done when a count says whether each
+  shape keeps the loop awake, and a stopped store in either sleeps, each
+  held by a test red without its fix.
+- [ ] **The forms in the store's own memory.** Branch
+  `claude/review-threads-a54478a-forms`, head `f0fdefde`. The forms'
+  buffers (`FormVec`) live in a heap of the store's own
+  (`db::formheap`), not the global allocator: chunks of a mebibyte, runs of
+  256-byte granules that grow and shrink where they stand, slabs up to 224
+  bytes, dirty and clean free runs apart, and a purge that gives back the
+  whole pages inside free runs, so the store has no need to trim the
+  host's heap. At `f4346b2a` it met the page faults and the resident peak
+  of the lag sweep's full rewrite and missed `convert_build_us`: fitted
+  927 to 1,094 ms (+18%), `supdb-nozpages` 361 to 416 ms (+15%), the cost
+  the allocator's CPU, an ordered set searched and rebalanced at every take
+  and free of a run. `f0fdefde` keeps free runs of up to 64 granules in
+  exact-length bins instead, intrusive lists through each chunk's
+  bookkeeping, dirty and clean apart, a word's bits finding the shortest
+  non-empty bin, with a model test of the reuse order whose four mutants
+  fail it; it is not yet priced. Done when the bins' counts of the
+  allocator's operations, then `convert_build_us` against `f4346b2a` and
+  its base (alternated, two sittings), lag0 and the cost group, read the
+  bar met, and the branch is merged onto the base with the whole gate;
+  if the bins miss, the owner decides between the global allocator with
+  the trim and this heap with the counts of each.
 - [ ] **The clear store's price held by its types.** "A store in the clear
   pays nothing for encryption" is held by counting instructions by function
   (`cost`), a group outside the default set whose verdict moves with
@@ -1459,10 +1473,3 @@ a tenth behind its comparator or behind a shape the engine already reaches.
   `tests/common` has the one helper, a coverage run names the engine's
   lines no test reaches, and a scheduled job runs the fuzz for hours under
   each switch and banks what it finds.
-- [ ] **A read-modify-write's closure that reads the store.** `Reader::rmw`
-  runs its closure inside the hold of the key's stripe where the live table
-  holds the key whole, and a read or a write of that key from the closure
-  waits for that hold for good: the doc says the closure must not, and
-  nothing refuses it, since a check on the read path is an instruction
-  every read pays. Done when a build with debug assertions refuses it by
-  words a test holds and `cost` reads the release build no dearer.

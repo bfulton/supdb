@@ -52,17 +52,20 @@
 //!
 //! ```compile_fail
 //! fn whole(p: &std::path::Path) -> std::io::Result<usize> {
-//!     Ok(supdb::MmapBytes::open(p)?.as_slice().len())
+//!     // SAFETY: nothing changes the file while it is mapped.
+//!     Ok(unsafe { supdb::MmapBytes::open(p) }?.as_slice().len())
 //! }
 //! ```
 //! ```compile_fail
 //! fn whole(p: &std::path::Path) -> std::io::Result<usize> {
-//!     Ok(supdb::MmapBytes::open(p)?.lend_whole_map().len())
+//!     // SAFETY: nothing changes the file while it is mapped.
+//!     Ok(unsafe { supdb::MmapBytes::open(p) }?.lend_whole_map().len())
 //! }
 //! ```
 //! ```no_run
 //! fn whole(p: &std::path::Path) -> std::io::Result<usize> {
-//!     Ok(supdb::Bytes::len(&supdb::MmapBytes::open(p)?) as usize)
+//!     // SAFETY: nothing changes the file while it is mapped.
+//!     Ok(supdb::Bytes::len(&unsafe { supdb::MmapBytes::open(p) }?) as usize)
 //! }
 //! ```
 //!
@@ -182,6 +185,10 @@
 /// Not owned by any writer -- two of them exist and three readers parse what
 /// either produced.
 mod format;
+// The atomics of the lock-free protocols: std's, or loom's under `cfg(loom)`.
+// The engine's alone, which wasm does not compile.
+#[cfg(not(target_family = "wasm"))]
+mod sync;
 
 /// Blocks: the unit a segment's values are packed and checksummed in. On
 /// wasm its writer half (`BlockBuilder`, `compress`, the chunk writer and
