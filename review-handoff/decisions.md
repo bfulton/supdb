@@ -3712,3 +3712,14 @@ Cipher memory file left after Db::crash: if the published state holds it, retire
   docs/engine.md sentence). Read: the term as accepted.
 - On 374a83f2 (#97 over #96): cost green; fuzz cipher 5/5, the other
   three running.
+
+### 7:01 PM ET, Dec 11: #97's merged tree checked whole
+
+- On 374a83f2 (c5faa256 over 8ed9de9d): whole gate green, cost against
+  80ca119 green ("all checks passed: cost", exit 0), the fuzz four ways
+  each 5 passed (cipher 463 s, onefile 505 s, cipher-vary 655 s,
+  onefile-vary 712 s; onefile-vary was red on the base by the kept-slot
+  shape).
+- #96 moved to 5620073c (the sittings a job each), which touches only
+  ci.yml and bench/: the engine checks on 374a83f2 carry. When #96 lands,
+  #97 is merged over it signed, with `bench lint lists` on that tree.
