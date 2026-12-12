@@ -3956,3 +3956,16 @@ Cipher memory file left after Db::crash: if the published state holds it, retire
   The same merge over 57dd81ba stopped at `lint` on replan.rs' imports
   off Linux, which 3ae67049 gates. `cost` against 80ca119 and the fuzz
   four ways follow; if #96's head moves again, the merge is made again.
+
+### 7:50 AM ET, Dec 12: cost red on #96's new functions
+
+- `COST_BASE=80ca119 sh scripts/check.sh cost` on e66c9919: RED. HOT
+  GAINED `zfile::budget_from` (+2.0 to +3.7 an op in load_durable,
+  load_buffered, work and land), where `read_budget` fell by more
+  (-4.4 an op in load_durable): the work moved into a function the hot
+  list does not name (871dbf8c). In land, `Db::fresh_table` +136 over
+  the run against a bound of 100 and `Maint::maybe_compact_at` +286
+  against 200 (the replan loop, 57dd81ba).
+- Sent to tenx slices: the hot list names what does the work now, the
+  bounds moved by the count or the cost taken back, each raise declared;
+  cost run alone on its head and kept in its own gate. #96 waits for it.
