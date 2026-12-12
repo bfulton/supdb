@@ -3988,3 +3988,19 @@ Cipher memory file left after Db::crash: if the published state holds it, retire
   promised write is at the finish line: ROADMAP now, root-caused as a
   piece of the final step once the three pieces have merged.
 - The fuzz four ways on e66c9919: cipher 5 passed (24..224).
+
+### 8:36 AM ET, Dec 12: the recover cell turned; the seeds at the base
+
+- tenx slices, `QUICK_SLICE=rec sh bench/scripts/quick-gate.sh slice`
+  (rec 10000 30000, the recover arms, 8 rounds a sitting, two sittings),
+  3ae67049's engine against 54013813: 0 worse in either; heldnoframes'
+  recover-shuffled open_ms 1.180x and 1.187x, then 1.146x and 1.180x,
+  where it read 0.874-0.903x before 871dbf8c.
+- At 54013813 exactly: 1475 with the vary flags failed 4 of 6 with the
+  same words; 1236 0 of 6. The seeds predate #96, as ruled.
+- The cost fix: `budget_from` was inlined into its one caller at the
+  base; a second caller took it out of line. Ruled `#[inline(always)]`,
+  which keeps read_budget's bound of 2.5 counting it, over a new line at
+  about 4.
+- The fuzz four ways on e66c9919 (24..224): cipher, onefile, cipher-vary
+  and onefile-vary each 5 passed.
