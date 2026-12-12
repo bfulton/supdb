@@ -675,9 +675,15 @@ a tenth behind its comparator or behind a shape the engine already reaches.
   minutes on an Intel Xeon 6975P-C in `ci` run 48180440871 and 213 on an
   AMD EPYC 9V45 in run 48211161331, every round 5.2-5.7 minutes against
   3.4-3.5, while `top-rocksdb` read 130 on the EPYC and 151 on the Xeon, so
-  the class does not order them. Done when every slice's limit is drawn
-  from its slowest round on the hosts the label has served, with a
-  fifth to spare, or the slices are cut so that the slowest fits.
+  the class does not order them. With a sitting a job of its own, one
+  slice's two sittings land on two runners: in `ci` run 48911760141 (at
+  `01d893a0`) `low-buffered` took 2.91 minutes a round in one and 1.63 in
+  the other, 1.8 times, while `top-lmdb` took 6.1-6.2, and a `top-lmdb`
+  sitting of about twenty rounds at run 48835100437's 7.8 minutes a round
+  on a runner that much slower is near 290 minutes, past the limit. Done
+  when every slice's limit is drawn from its slowest round on the hosts
+  the label has served, with a fifth to spare, or the slices are cut so
+  that the slowest fits.
 - [ ] **A pairing's arms have one predecessor each.** A round of the quick
   gate is `bench run --reps 1`, and `run::rep_order` at rep one is the
   plan's order, so across every round of both builds an arm's ordered load
