@@ -3841,3 +3841,27 @@ Cipher memory file left after Db::crash: if the published state holds it, retire
 - The second hosted sitting: run 48933121749 (dispatch, arms limited).
   Its `lists` is red against 80ca119, the dispatch having no PR base: the
   final step's two raises, not new.
+
+### 1:44 AM ET, Dec 12: the second sitting is red; the recover open is #96's
+
+- Run 48933121749 on 01d893a0: 744 engine cells, 25 worse, 9 better, 95
+  unresolved, 2 withheld.
+- supdb-heldnoframes' recover-shuffled open_ms reads worse at every rung
+  in both sittings (0.864-0.903x, then 0.874-0.887x), intervals tight,
+  while durable lmdb's recover opens, worse by ten in the first sitting,
+  read level in the second. Two sittings agree and the control does not
+  lean: this regression is #96's engine's and blocks its merge. The
+  smaller recover-shuffled cells of supdb, nosnap and ingest at 10k-100k
+  (0.91-0.98x) lean the same way in both sittings.
+- read-cold at 100k and 300k (0.958-0.972x) and ycsbs-D at 100k and 300k
+  (0.933-0.948x) are worse in the second sitting and within in the first
+  (0.99-1.02x): under a tenth and split by sitting, so unresolved, not
+  #96's yet. ycsbs-E 10k for ingest (0.931x and 0.935x) is wide both
+  times. These are read in the pairing after the fix and settled by its
+  hosted run, the third sitting.
+- Ruled: tenx slices names the recover open's cost by count before any
+  lever: callgrind toggled on the open in both binaries over the
+  heldnoframes recover-shuffled store, divided by the open's own work,
+  and, if the counts are level, `strace -f -tt -T -y` of the open and
+  faults per open in both, since a wait is blind to callgrind. It reports
+  the count before changing anything.
