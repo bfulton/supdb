@@ -3723,3 +3723,18 @@ Cipher memory file left after Db::crash: if the published state holds it, retire
 - #96 moved to 5620073c (the sittings a job each), which touches only
   ci.yml and bench/: the engine checks on 374a83f2 carry. When #96 lands,
   #97 is merged over it signed, with `bench lint lists` on that tree.
+
+### 7:19 PM ET, Dec 11: #96 at 5620073c
+
+- tenx slices pushed 5620073c, as ruled: QUICK_SITTING=base|head, the
+  matrix slice × sitting, artifacts quick-slice-<slice>-<sitting> (the
+  verdict job's pattern quick-slice-* with merge-multiple gathers them),
+  supdb-forms moved to top-rocksdb. Self-test arms: sittings apart read
+  0; a slice short of its head sitting 2; QUICK_SITTING=both 2; each with
+  its mutant failing it. Its `bench lint lists` green against 54013813.
+- Carried to the final step: against 80ca119, `lists` is red on raises
+  already on the branch line, not this piece's: `src/db.rs MergeRest/NoRest
+  test 0 -> 6` undeclared, and `vault/pager method code` declared 27->28
+  but observed 26->28. scripts/raises.txt's collapse at the end takes them.
+- My own `bench lint lists` on 5620073c running; the hosted run on it
+  started at about 6:53 PM ET.
