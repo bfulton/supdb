@@ -4618,7 +4618,7 @@ impl Options {
         cap: usize,
         segs: &[std::sync::Arc<Seg>],
         landings: &AtomicU64,
-        platform: Platform,
+        platform: Platform<'_>,
     ) -> MemTable {
         self.table_of(self.shared_writers, pool, cap, segs, landings, platform)
     }
@@ -4639,7 +4639,7 @@ impl Options {
         cap: usize,
         segs: &[std::sync::Arc<Seg>],
         landings: &AtomicU64,
-        platform: Platform,
+        platform: Platform<'_>,
     ) -> MemTable {
         let t = if shared {
             MemTable::new_shared(
@@ -4694,7 +4694,7 @@ impl Options {
         t: &MemTable,
         segs: &[std::sync::Arc<Seg>],
         landings: &AtomicU64,
-        platform: Platform,
+        platform: Platform<'_>,
     ) {
         let Some(room) = pool.2.as_ref() else {
             return;
@@ -4765,7 +4765,7 @@ impl Options {
         reserve: u64,
         landings: u64,
         pieces: usize,
-        platform: Platform,
+        platform: Platform<'_>,
     ) -> usize {
         let Some(kept) = pool.2.as_ref() else {
             return usize::MAX;
@@ -4903,7 +4903,7 @@ impl Options {
     /// each, so a pool at its whole cap would hold a sixteenth of the
     /// bound through the load, where the loads at ten million keys have
     /// been killed for less.
-    fn block_pool(&self, platform: Platform) -> Option<std::sync::Arc<blocks::BlockPool>> {
+    fn block_pool(&self, platform: Platform<'_>) -> Option<std::sync::Arc<blocks::BlockPool>> {
         let limit = platform.budget().map_or(u64::MAX, |b| b.limit);
         let cap = (BLOCK_POOL_BYTES as u64).min(limit / 64) as usize;
         Some(blocks::BlockPool::joined(
@@ -16255,34 +16255,37 @@ type TablePool = (
 
 /// The platform's budget as a caller hands it down: the one reading an
 /// open or a create takes and gives every part of itself that asks
-/// (`Platform::of`), or none, where the asker reads its own. The reading
+/// (`Platform::read`), or none, where the asker reads its own. The reading
 /// is the files under `/proc` and the group's, parsed, a tenth of an
-/// empty store's open when it was taken once for each part, and it is a
-/// value: nothing of it outlives the open that took it.
+/// empty store's open when it was taken once for each part; nothing of it
+/// outlives the open that took it. Handed down by reference, so that it
+/// is a word: a freeze's and a landing's table, which pass `Unread`, pay
+/// no copy of a reading they do not hold (`Db::fresh_table`).
 #[derive(Clone, Copy)]
-enum Platform {
+enum Platform<'a> {
     /// A reading taken by the caller, `None` where the platform gave none.
-    Read(Option<zselect::Budget>),
+    Read(&'a Option<zselect::Budget>),
     /// No reading in hand: whoever asks reads.
     Unread,
 }
 
-impl Platform {
-    /// The one reading for an open of `opts`: with the group's usage
-    /// where the store keeps a room, whose top is the one asker of it.
-    fn of(opts: &Options) -> Platform {
-        Platform::Read(if opts.seal_room {
-            zfile::read_room_budget()
+impl Platform<'_> {
+    /// The one reading for an open of `opts`, handed down as
+    /// `Platform::Read`: with the group's usage where the store keeps a
+    /// room, whose top is the one asker of it.
+    fn read(opts: &Options) -> Option<zselect::Budget> {
+        zfile::read_budget(if opts.seal_room {
+            zfile::Usage::Read
         } else {
-            zfile::read_budget()
+            zfile::Usage::Left
         })
     }
 
     /// The budget: the reading in hand, or one read now.
     fn budget(self) -> Option<zselect::Budget> {
         match self {
-            Platform::Read(b) => b,
-            Platform::Unread => zfile::read_budget(),
+            Platform::Read(b) => *b,
+            Platform::Unread => zfile::read_budget(zfile::Usage::Left),
         }
     }
 
@@ -16290,8 +16293,8 @@ impl Platform {
     /// the reading in hand, or one read now.
     fn room(self) -> Option<zselect::Budget> {
         match self {
-            Platform::Read(b) => b,
-            Platform::Unread => zfile::read_room_budget(),
+            Platform::Read(b) => *b,
+            Platform::Unread => zfile::read_budget(zfile::Usage::Read),
         }
     }
 }
@@ -42513,7 +42516,7 @@ impl Reader {
             .checked
             .is_none_or(|t| now.duration_since(t) >= SETTLE_ROOM_PERIOD)
         {
-            let platform = zfile::read_budget();
+            let platform = zfile::read_budget(zfile::Usage::Left);
             let refaults = platform.and_then(|b| b.refaults);
             if let (Some(n), Some(n0), Some(t0)) = (refaults, r.refaults, r.checked) {
                 let (grew, over) = (n.saturating_sub(n0), now.duration_since(t0));
@@ -42920,7 +42923,9 @@ impl Reader {
         if seam.is_none() && self.opts.scan_cache_auto_bytes > 0 {
             return false;
         }
-        let Some(page_cache) = seam.or_else(|| zfile::read_budget().map(|b| b.budget)) else {
+        let Some(page_cache) =
+            seam.or_else(|| zfile::read_budget(zfile::Usage::Left).map(|b| b.budget))
+        else {
             return false;
         };
         let room = self.settle_room_bytes(page_cache);
@@ -43014,7 +43019,9 @@ impl Reader {
             {
                 fs.credit_looked.set(Some(now));
                 let seam = self.opts.zpages_inject.as_ref().and_then(|i| i.budget());
-                if let Some(b) = seam.or_else(|| zfile::read_budget().map(|b| b.budget)) {
+                if let Some(b) =
+                    seam.or_else(|| zfile::read_budget(zfile::Usage::Left).map(|b| b.budget))
+                {
                     self.hold_copies_place(b);
                 }
             }
@@ -48506,7 +48513,8 @@ impl Db {
             manifest_make_slots(dir, false, false)?;
             let segs: Vec<std::sync::Arc<Seg>> = Vec::new();
             // The platform's one reading for the whole create (`Platform`).
-            let platform = Platform::of(&opts);
+            let reading = Platform::read(&opts);
+            let platform = Platform::Read(&reading);
             let block_pool: TablePool = (
                 opts.block_pool(platform),
                 Some(Default::default()),
@@ -49917,7 +49925,8 @@ impl Db {
         }
         wal_ids.sort_unstable();
         // The platform's one reading for the whole open (`Platform`).
-        let platform = Platform::of(&opts);
+        let reading = Platform::read(&opts);
+        let platform = Platform::Read(&reading);
         let block_pool: TablePool = (
             opts.block_pool(platform),
             Some(Default::default()),
@@ -55916,7 +55925,7 @@ impl Db {
     /// `Options::scan_cache_auto` resolved: zero where the store has a
     /// budget of its own or none at all, else as given or an eighth of the
     /// memory available, and zero where that cannot be read.
-    fn resolve_auto_cache(opts: &Options, platform: Platform) -> usize {
+    fn resolve_auto_cache(opts: &Options, platform: Platform<'_>) -> usize {
         if !opts.scan_cache_auto || opts.scan_cache_bytes > 0 || !opts.scan_block_cache {
             return 0;
         }
@@ -55928,7 +55937,7 @@ impl Db {
 
     /// `Options::upkeep_keep_bytes` resolved: as given, or an eighth of
     /// the memory available, or no bound where that cannot be read.
-    fn resolve_keep_bytes(opts: &Options, platform: Platform) -> u64 {
+    fn resolve_keep_bytes(opts: &Options, platform: Platform<'_>) -> u64 {
         if opts.upkeep_keep_bytes > 0 {
             return opts.upkeep_keep_bytes as u64;
         }
@@ -55936,7 +55945,7 @@ impl Db {
     }
 
     /// `Options::frozen_bytes` resolved against the memory available.
-    fn resolve_frozen_bytes(opts: &Options, platform: Platform) -> u64 {
+    fn resolve_frozen_bytes(opts: &Options, platform: Platform<'_>) -> u64 {
         Db::frozen_bytes_of(opts.frozen_bytes, platform.budget().map(|b| b.limit))
     }
 
@@ -68589,20 +68598,29 @@ impl Maint {
     /// `maybe_compact` with the trigger given: a range is due at `trigger`
     /// pieces.
     fn maybe_compact_at(&mut self, trigger: usize) -> Result<()> {
-        // A plan that collected a landing before it could act gave up and
-        // owes another (`replan_owed`): made at once, against the store
-        // as that landing left it, through the hold as every plan is. A
-        // landing is collected at most once, so the merges in flight
-        // bound the plans made here.
-        loop {
-            self.plan_once(trigger)?;
-            if !std::mem::take(&mut self.replan_owed) {
-                return Ok(());
-            }
+        self.plan_once(trigger)?;
+        if self.replan_owed {
+            return self.replan(trigger);
         }
+        Ok(())
     }
 
-    /// One plan of the merges `maybe_compact_at` makes.
+    /// A plan that collected a landing before it could act gave up and
+    /// owes another (`replan_owed`): made at once, against the store as
+    /// that landing left it, through the hold as every plan is. A landing
+    /// is collected at most once, so the merges in flight bound how deep
+    /// this goes. Out of line, so that a plan that owes nothing pays one
+    /// test for it.
+    #[cold]
+    #[inline(never)]
+    fn replan(&mut self, trigger: usize) -> Result<()> {
+        self.replan_owed = false;
+        self.maybe_compact_at(trigger)
+    }
+
+    /// One plan of the merges `maybe_compact_at` makes: its body, inlined
+    /// there, its one caller, as it was before the plan could be owed.
+    #[inline(always)]
     fn plan_once(&mut self, trigger: usize) -> Result<()> {
         self.merge_why.0 = trigger;
         // Collect a finished merge BEFORE deciding. Its outputs are the
@@ -70616,7 +70634,8 @@ impl Maint {
         // the budget, else from the platform.
         let (budget, slack) = match inject.as_ref().and_then(|i| i.budget()) {
             Some(b) => (Some(b), inject.as_ref().and_then(|i| i.slack())),
-            None => zfile::read_budget().map_or((None, None), |b| (Some(b.budget), b.slack())),
+            None => zfile::read_budget(zfile::Usage::Left)
+                .map_or((None, None), |b| (Some(b.budget), b.slack())),
         };
         struct Part {
             seg: std::sync::Arc<Seg>,
@@ -71303,7 +71322,7 @@ impl Maint {
                 .iter()
                 .map(|(_, r, b)| format!("{:.2}/{}", r, b >> 20))
                 .collect();
-            let slack = zfile::read_budget().and_then(|b| b.slack());
+            let slack = zfile::read_budget(zfile::Usage::Left).and_then(|b| b.slack());
             eprintln!(
                 "zrewarm t={:.1} files {} line {line} of_all {:.3}/{} life {life} room_mb {} resident {}",
                 now.as_secs_f64(),
@@ -71411,7 +71430,7 @@ impl Maint {
         let inject = self.opts.zpages_inject.as_ref();
         match inject.and_then(|i| i.budget()) {
             Some(_) => inject.and_then(|i| i.slack()),
-            None => zfile::read_budget().and_then(|b| b.slack()),
+            None => zfile::read_budget(zfile::Usage::Left).and_then(|b| b.slack()),
         }
     }
 
@@ -73188,7 +73207,7 @@ impl Maint {
         if let Some(b) = self.opts.zpages_inject.as_ref().and_then(|i| i.budget()) {
             return Some(b);
         }
-        let b = zfile::read_budget()?;
+        let b = zfile::read_budget(zfile::Usage::Left)?;
         let peak = self.z_anon_note(b.anon);
         Some(if self.opts.zpages_stride_convert {
             b.held_at(peak)
@@ -73843,7 +73862,7 @@ impl Maint {
         let refaults = match inject.as_ref().and_then(|i| i.refault_rate()) {
             Some(rate) => Some((rate * zselect::CENSUS_INTERVAL.as_secs_f64()).round() as u64),
             None => {
-                let r = zfile::read_budget().and_then(|b| b.refaults);
+                let r = zfile::read_budget(zfile::Usage::Left).and_then(|b| b.refaults);
                 let delta = match (r, self.z_census_refaults) {
                     (Some(r), Some(r0)) => Some(r.saturating_sub(r0)),
                     (Some(_), None) => Some(0),
@@ -73945,7 +73964,7 @@ impl Maint {
             .zpages_inject
             .as_ref()
             .and_then(|i| i.budget())
-            .or_else(|| zfile::read_budget().map(|b| b.budget))
+            .or_else(|| zfile::read_budget(zfile::Usage::Left).map(|b| b.budget))
     }
 
     /// The model's reading (S1): the cache budget from the injection or the
@@ -73954,7 +73973,7 @@ impl Maint {
     /// where the platform gives no budget.
     fn z_model(&mut self, now: std::time::Duration) -> Option<zselect::Model> {
         let inject = self.opts.zpages_inject.clone();
-        let platform = zfile::read_budget();
+        let platform = zfile::read_budget(zfile::Usage::Left);
         if let Some(b) = &platform {
             self.z_anon_note(b.anon);
         }

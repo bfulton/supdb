@@ -10836,12 +10836,31 @@ pub(super) fn time_file_decodes(
 /// beside the store. Off Linux there is no reading.
 ///
 /// The group's usage, which only the room's top reads (`Budget::kernel`),
-/// is left out: `read_room_budget` is the reading with it.
+/// is read where `usage` says (`Usage::Read`), and left out otherwise.
+///
+/// One function for both readings, so that the reading's body has one
+/// caller and is inlined into it, as it was before the room's reading
+/// came: the cost gate holds the reading's work under `read_budget`
+/// (scripts/cost-hot.txt), and a second caller took the body out of line.
 // The door (tests/data/door.txt): /proc and cgroup reads (G3: Memory).
 #[allow(clippy::disallowed_methods)]
 #[cfg(target_os = "linux")]
-pub fn read_budget() -> Option<Budget> {
-    budget_from(&|p: &Path| std::fs::read_to_string(p).ok(), false)
+pub fn read_budget(usage: Usage) -> Option<Budget> {
+    budget_from(
+        &|p: &Path| std::fs::read_to_string(p).ok(),
+        usage == Usage::Read,
+    )
+}
+
+/// Whether a reading of the platform (`read_budget`) takes the group's
+/// usage: the room's top alone asks for it (`Options::room_top`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Usage {
+    /// Left out: every reading but the room's.
+    Left,
+    /// Read beside the rest, so the reading carries what the kernel holds
+    /// charged (`Budget::kernel`).
+    Read,
 }
 
 #[cfg(test)]
@@ -10851,22 +10870,9 @@ thread_local! {
     pub(crate) static BUDGET_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// `read_budget` with the group's usage read beside it, so the reading
-/// carries what the kernel holds charged (`Budget::kernel`): the room's
-/// reading (`Options::room_top`), the one caller that reads it.
-// The door (tests/data/door.txt): /proc and cgroup reads (G3: Memory).
-#[allow(clippy::disallowed_methods)]
-#[cfg(target_os = "linux")]
-pub fn read_room_budget() -> Option<Budget> {
-    budget_from(&|p: &Path| std::fs::read_to_string(p).ok(), true)
-}
-
 /// `read_budget` over the files `read` gives, so a test can hand it a
 /// machine this host is not; the group's usage read where `usage` is.
-/// Inlined into each reading, as with one caller it was: the cost gate
-/// holds the reading's work under `read_budget` (scripts/cost-hot.txt).
 #[cfg(target_os = "linux")]
-#[inline(always)]
 fn budget_from(read: &dyn Fn(&Path) -> Option<String>, usage: bool) -> Option<Budget> {
     #[cfg(test)]
     BUDGET_READS.with(|n| n.set(n.get() + 1));
@@ -10949,12 +10955,7 @@ fn budget_from(read: &dyn Fn(&Path) -> Option<String>, usage: bool) -> Option<Bu
 }
 
 #[cfg(not(target_os = "linux"))]
-pub fn read_budget() -> Option<Budget> {
-    None
-}
-
-#[cfg(not(target_os = "linux"))]
-pub fn read_room_budget() -> Option<Budget> {
+pub fn read_budget(_usage: Usage) -> Option<Budget> {
     None
 }
 
@@ -10972,7 +10973,7 @@ pub fn read_room_budget() -> Option<Budget> {
 /// less `blocks::mapped_resident_bytes`). `None` where the platform gives
 /// no reading.
 pub(crate) fn unreclaimable_slack(held: u64) -> Option<i64> {
-    let b = read_budget()?;
+    let b = read_budget(Usage::Left)?;
     let coming =
         super::blocks::mapped_bytes().saturating_sub(super::blocks::mapped_resident_bytes());
     Some(slack_of(&b, held, coming as u64))
@@ -11165,7 +11166,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn the_platform_gives_a_reading_on_this_host() {
-        let b = read_budget().expect("linux reads /proc/meminfo at least");
+        let b = read_budget(Usage::Left).expect("linux reads /proc/meminfo at least");
         assert!(b.limit > 0 && b.budget < b.limit, "{b:?}");
         assert!(b.anon < b.limit, "{b:?}");
     }
