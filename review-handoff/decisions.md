@@ -3899,7 +3899,7 @@ Cipher memory file left after Db::crash: if the published state holds it, retire
 - Meanwhile here, the final step's read-cold and ycsbs-D question: a
   local pairing of 80ca119 against 54013813, two sittings.
 
-### 2:21 AM ET, Dec 12: the local look at the base line's ycsbs-D
+### 2:10 AM ET, Dec 12: the local look at the base line's ycsbs-D
 
 - 80ca119 against 54013813, `--passes read,mixes-scrambled`, 100k and
   300k, two sittings of eight rounds: "80 engine cells: 0 worse; 23 held
