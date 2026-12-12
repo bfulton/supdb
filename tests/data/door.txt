@@ -50,6 +50,7 @@ allow	src/db.rs	Maint::checkpoint_into	1	the caller's destination, made and remo
 # The compact form's builder and reader.
 allow	src/db/zfile.rs	thread_major_faults	1	getrusage (G3: Memory)
 allow	src/db/zfile.rs	read_budget	1	/proc and cgroup reads (G3: Memory)
+allow	src/db/zfile.rs	read_room_budget	1	/proc and cgroup reads with the group's usage, the room's reading (G3: Memory)
 # Paths written outside the door's modules.
 literal	src/db.rs	llc_bytes	1	/sys/devices/system/cpu (G3: Memory)
 literal	src/db.rs	resident_beyond_use	1	/proc/self/status (G3: Memory)
@@ -82,6 +83,7 @@ cfgout	src/db/zfile.rs	<file>	2	not Linux: drop_behind and ask_ahead do nothing
 cfgout	src/db/zfile.rs	ask_file	1	not Linux: nothing asked
 cfgout	src/db/zfile.rs	drop_written_range	1	not Linux: nothing dropped
 cfgout	src/db/zfile.rs	read_budget	1	not Linux: no budget
+cfgout	src/db/zfile.rs	read_room_budget	1	not Linux: no budget
 cfgout	src/db/zfile.rs	swap_ahead	1	not Linux: nothing swapped
 cfgout	src/db/zlz4.rs	fast_turn	1	not x86_64: the wide decodes' arm falls to the flat loop
 cfgout	src/flatindex.rs	FlatIndex::ask_record	1	not x86_64: no prefetch

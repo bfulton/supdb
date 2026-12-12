@@ -4618,8 +4618,9 @@ impl Options {
         cap: usize,
         segs: &[std::sync::Arc<Seg>],
         landings: &AtomicU64,
+        platform: Platform,
     ) -> MemTable {
-        self.table_of(self.shared_writers, pool, cap, segs, landings)
+        self.table_of(self.shared_writers, pool, cap, segs, landings, platform)
     }
 
     /// A fresh live table of the kind asked for: `shared`, the handles'
@@ -4630,6 +4631,7 @@ impl Options {
     /// Its top is the room's, read here where the tables that stand are in
     /// reach of the top last read (`room_near`) over `segs`, the set a merge
     /// would walk (`merge_reserve`); out of reach it is the top last read.
+    /// An open hands down the one reading it took (`Platform`).
     fn table_of(
         &self,
         shared: bool,
@@ -4637,6 +4639,7 @@ impl Options {
         cap: usize,
         segs: &[std::sync::Arc<Seg>],
         landings: &AtomicU64,
+        platform: Platform,
     ) -> MemTable {
         let t = if shared {
             MemTable::new_shared(
@@ -4654,7 +4657,7 @@ impl Options {
             MemTable::new(self.block_shape(pool))
         };
         if Options::room_near(pool) {
-            self.room_for(pool, &t, segs, landings);
+            self.room_for(pool, &t, segs, landings, platform);
         } else if let Some(room) = &pool.2 {
             t.charge.set_room(
                 room.top.load(AtomicOrdering::Relaxed),
@@ -4691,6 +4694,7 @@ impl Options {
         t: &MemTable,
         segs: &[std::sync::Arc<Seg>],
         landings: &AtomicU64,
+        platform: Platform,
     ) {
         let Some(room) = pool.2.as_ref() else {
             return;
@@ -4702,6 +4706,7 @@ impl Options {
                 reserve,
                 landings.load(AtomicOrdering::Relaxed),
                 pieces_standing(segs),
+                platform,
             );
             t.charge.set_room(top, reserve);
         });
@@ -4754,7 +4759,14 @@ impl Options {
     /// between two readings of this store (`Room`).
     #[cold]
     #[inline(never)]
-    fn room_top(&self, pool: &TablePool, reserve: u64, landings: u64, pieces: usize) -> usize {
+    fn room_top(
+        &self,
+        pool: &TablePool,
+        reserve: u64,
+        landings: u64,
+        pieces: usize,
+        platform: Platform,
+    ) -> usize {
         let Some(kept) = pool.2.as_ref() else {
             return usize::MAX;
         };
@@ -4797,7 +4809,7 @@ impl Options {
                 )
             }
             Some(None) => return unread(),
-            None => match zfile::read_budget() {
+            None => match platform.room() {
                 Some(b) => (
                     b.limit,
                     b.anon.saturating_add(b.shmem.unwrap_or(0)),
@@ -4891,8 +4903,8 @@ impl Options {
     /// each, so a pool at its whole cap would hold a sixteenth of the
     /// bound through the load, where the loads at ten million keys have
     /// been killed for less.
-    fn block_pool(&self) -> Option<std::sync::Arc<blocks::BlockPool>> {
-        let limit = zfile::read_budget().map_or(u64::MAX, |b| b.limit);
+    fn block_pool(&self, platform: Platform) -> Option<std::sync::Arc<blocks::BlockPool>> {
+        let limit = platform.budget().map_or(u64::MAX, |b| b.limit);
         let cap = (BLOCK_POOL_BYTES as u64).min(limit / 64) as usize;
         Some(blocks::BlockPool::joined(
             cap,
@@ -16241,6 +16253,49 @@ type TablePool = (
     Option<std::sync::Arc<Room>>,
 );
 
+/// The platform's budget as a caller hands it down: the one reading an
+/// open or a create takes and gives every part of itself that asks
+/// (`Platform::of`), or none, where the asker reads its own. The reading
+/// is the files under `/proc` and the group's, parsed, a tenth of an
+/// empty store's open when it was taken once for each part, and it is a
+/// value: nothing of it outlives the open that took it.
+#[derive(Clone, Copy)]
+enum Platform {
+    /// A reading taken by the caller, `None` where the platform gave none.
+    Read(Option<zselect::Budget>),
+    /// No reading in hand: whoever asks reads.
+    Unread,
+}
+
+impl Platform {
+    /// The one reading for an open of `opts`: with the group's usage
+    /// where the store keeps a room, whose top is the one asker of it.
+    fn of(opts: &Options) -> Platform {
+        Platform::Read(if opts.seal_room {
+            zfile::read_room_budget()
+        } else {
+            zfile::read_budget()
+        })
+    }
+
+    /// The budget: the reading in hand, or one read now.
+    fn budget(self) -> Option<zselect::Budget> {
+        match self {
+            Platform::Read(b) => b,
+            Platform::Unread => zfile::read_budget(),
+        }
+    }
+
+    /// The budget with the group's usage, as the room's top reads it:
+    /// the reading in hand, or one read now.
+    fn room(self) -> Option<zselect::Budget> {
+        match self {
+            Platform::Read(b) => b,
+            Platform::Unread => zfile::read_room_budget(),
+        }
+    }
+}
+
 /// What a store keeps of the room its tables were last given
 /// (`Options::room_top`): the top that reading left a table, the reserve it
 /// left out, and the reach, the tables' bytes at which a freeze or a
@@ -16597,6 +16652,8 @@ fn room_reread(
             reserve,
             shared.seal_counts.publishes.load(AtomicOrdering::Relaxed),
             pieces_standing(segs),
+            // A freeze's or a landing's reading is its own, taken now.
+            Platform::Unread,
         );
         if top == usize::MAX {
             return;
@@ -48448,8 +48505,10 @@ impl Db {
             }
             manifest_make_slots(dir, false, false)?;
             let segs: Vec<std::sync::Arc<Seg>> = Vec::new();
+            // The platform's one reading for the whole create (`Platform`).
+            let platform = Platform::of(&opts);
             let block_pool: TablePool = (
-                opts.block_pool(),
+                opts.block_pool(platform),
                 Some(Default::default()),
                 opts.room(vault::piece_standing_bytes(held.as_ref(), opts.one_file)),
             );
@@ -48481,8 +48540,13 @@ impl Db {
                     // (`MemTable::recs_bound`): the first table of a store is
                     // no exception to the key section's limit.
                     // A store made empty: no merge has keys to hold.
-                    let mem =
-                        opts.live_table(&block_pool, opts.seal_bytes, &[], &AtomicU64::new(0));
+                    let mem = opts.live_table(
+                        &block_pool,
+                        opts.seal_bytes,
+                        &[],
+                        &AtomicU64::new(0),
+                        platform,
+                    );
                     mem.recs_bound
                         .store(recs_bound(&opts), AtomicOrdering::Relaxed);
                     std::sync::Arc::new(mem)
@@ -48503,7 +48567,7 @@ impl Db {
                 parts_scan,
                 layout,
             };
-            let frozen_bytes = Db::resolve_frozen_bytes(&opts);
+            let frozen_bytes = Db::resolve_frozen_bytes(&opts, platform);
             let shared = std::sync::Arc::new(Shared {
                 state: AtomicPtr::new(Box::into_raw(Box::new(state))),
                 pager: held.as_ref().map(|h| h.vault().pager().clone()),
@@ -48686,10 +48750,10 @@ impl Db {
                 resume_forms: std::sync::atomic::AtomicBool::new(false),
                 upkeep: Lend::default(),
                 upkeep_lives: AtomicU64::new(u64::MAX),
-                keep_bytes: Db::resolve_keep_bytes(&opts),
+                keep_bytes: Db::resolve_keep_bytes(&opts, platform),
                 frozen_bytes,
                 seal_div: Db::seal_div_of(&opts),
-                auto_cache_bytes: Db::resolve_auto_cache(&opts),
+                auto_cache_bytes: Db::resolve_auto_cache(&opts, platform),
                 tables_bytes: Default::default(),
                 tables_refusals: AtomicU64::new(0),
                 cache_bindings: AtomicU64::new(0),
@@ -49852,8 +49916,10 @@ impl Db {
             }
         }
         wal_ids.sort_unstable();
+        // The platform's one reading for the whole open (`Platform`).
+        let platform = Platform::of(&opts);
         let block_pool: TablePool = (
-            opts.block_pool(),
+            opts.block_pool(platform),
             Some(Default::default()),
             opts.room(vault::piece_standing_bytes(held.as_ref(), opts.one_file)),
         );
@@ -49865,7 +49931,14 @@ impl Db {
         // the shared table from the start (below).
         // Before the segments are opened: the open's first table reads no
         // merge's keys, and the tables after it read them.
-        let mem = opts.table_of(false, &block_pool, opts.seal_bytes, &[], &AtomicU64::new(0));
+        let mem = opts.table_of(
+            false,
+            &block_pool,
+            opts.seal_bytes,
+            &[],
+            &AtomicU64::new(0),
+            platform,
+        );
         mem.from.store(sealed, AtomicOrdering::Relaxed);
         mem.recs_bound
             .store(recs_bound(&opts), AtomicOrdering::Relaxed);
@@ -50043,7 +50116,13 @@ impl Db {
         mem.commit(wkey.writing());
         let seal_replayed = opts.shared_writers && !mem.is_empty();
         let mem = if opts.shared_writers && mem.is_empty() {
-            opts.live_table(&block_pool, opts.seal_bytes, &[], &AtomicU64::new(0))
+            opts.live_table(
+                &block_pool,
+                opts.seal_bytes,
+                &[],
+                &AtomicU64::new(0),
+                platform,
+            )
         } else {
             mem
         };
@@ -50338,7 +50417,7 @@ impl Db {
             parts_scan,
             layout,
         };
-        let frozen_bytes = Db::resolve_frozen_bytes(&opts);
+        let frozen_bytes = Db::resolve_frozen_bytes(&opts, platform);
         let shared = std::sync::Arc::new(Shared {
             state: AtomicPtr::new(Box::into_raw(Box::new(state))),
             pager: held.as_ref().map(|h| h.vault().pager().clone()),
@@ -50517,10 +50596,10 @@ impl Db {
             resume_forms: std::sync::atomic::AtomicBool::new(false),
             upkeep: Lend::default(),
             upkeep_lives: AtomicU64::new(u64::MAX),
-            keep_bytes: Db::resolve_keep_bytes(&opts),
+            keep_bytes: Db::resolve_keep_bytes(&opts, platform),
             frozen_bytes,
             seal_div: Db::seal_div_of(&opts),
-            auto_cache_bytes: Db::resolve_auto_cache(&opts),
+            auto_cache_bytes: Db::resolve_auto_cache(&opts, platform),
             tables_bytes: Default::default(),
             tables_refusals: AtomicU64::new(0),
             cache_bindings: AtomicU64::new(0),
@@ -54279,6 +54358,7 @@ impl Db {
             self.shared.shared_cap.load(AtomicOrdering::Relaxed),
             &self.state().segs,
             &self.shared.seal_counts.publishes,
+            Platform::Unread,
         );
         // Where it begins in the log: nothing is staged when a table is
         // made, so every record past this number is the new table's.
@@ -55836,28 +55916,28 @@ impl Db {
     /// `Options::scan_cache_auto` resolved: zero where the store has a
     /// budget of its own or none at all, else as given or an eighth of the
     /// memory available, and zero where that cannot be read.
-    fn resolve_auto_cache(opts: &Options) -> usize {
+    fn resolve_auto_cache(opts: &Options, platform: Platform) -> usize {
         if !opts.scan_cache_auto || opts.scan_cache_bytes > 0 || !opts.scan_block_cache {
             return 0;
         }
         if opts.scan_cache_auto_bytes > 0 {
             return opts.scan_cache_auto_bytes;
         }
-        zfile::read_budget().map_or(0, |b| (b.limit / 8) as usize)
+        platform.budget().map_or(0, |b| (b.limit / 8) as usize)
     }
 
     /// `Options::upkeep_keep_bytes` resolved: as given, or an eighth of
     /// the memory available, or no bound where that cannot be read.
-    fn resolve_keep_bytes(opts: &Options) -> u64 {
+    fn resolve_keep_bytes(opts: &Options, platform: Platform) -> u64 {
         if opts.upkeep_keep_bytes > 0 {
             return opts.upkeep_keep_bytes as u64;
         }
-        zfile::read_budget().map_or(u64::MAX, |b| b.limit / 8)
+        platform.budget().map_or(u64::MAX, |b| b.limit / 8)
     }
 
     /// `Options::frozen_bytes` resolved against the memory available.
-    fn resolve_frozen_bytes(opts: &Options) -> u64 {
-        Db::frozen_bytes_of(opts.frozen_bytes, zfile::read_budget().map(|b| b.limit))
+    fn resolve_frozen_bytes(opts: &Options, platform: Platform) -> u64 {
+        Db::frozen_bytes_of(opts.frozen_bytes, platform.budget().map(|b| b.limit))
     }
 
     /// `Shared::seal_div` for these options.
@@ -68247,6 +68327,7 @@ impl Maint {
                 // out.
                 &segs,
                 &m.shared.seal_counts.publishes,
+                Platform::Unread,
             );
             t.recs_bound
                 .store(recs_bound(&m.opts), AtomicOrdering::Relaxed);
@@ -82769,5 +82850,50 @@ mod merges_refused {
         assert!(left.is_empty(), "a set of retired inputs kept: {left:?}");
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod platform_reading {
+    use super::*;
+
+    fn fresh(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("supdb-next-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// The platform's readings an open takes on its own thread.
+    fn reads_of(f: impl FnOnce() -> Db) -> (Db, usize) {
+        let before = zfile::BUDGET_READS.with(|n| n.get());
+        let db = f();
+        (db, zfile::BUDGET_READS.with(|n| n.get()) - before)
+    }
+
+    /// An open reads the platform's budget once and hands that reading to
+    /// every part of itself that asks -- the block pool, the frozen tables'
+    /// and the upkeep's bytes, the scan cache, the first table's room --
+    /// where it read it once for each; a create the same; with a room and
+    /// without one. A read once a part was the open's largest cost on a
+    /// store with nothing to replay (the held log's crash, `recover`).
+    #[test]
+    fn an_open_reads_the_platform_once() {
+        for room in [true, false] {
+            let d = fresh(&format!("platform-once-{room}"));
+            let opts = Options {
+                seal_room: room,
+                ..Options::default()
+            };
+            let (mut db, created) = reads_of(|| Db::create(&d, opts.clone()).unwrap());
+            assert_eq!(created, 1, "a create, room {room}");
+            db.put(b"k", b"v");
+            db.sync().unwrap();
+            drop(db);
+            let (db, opened) = reads_of(|| Db::open(&d, opts.clone()).unwrap());
+            assert_eq!(opened, 1, "an open, room {room}");
+            drop(db);
+            let _ = std::fs::remove_dir_all(&d);
+        }
     }
 }

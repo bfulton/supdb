@@ -10834,17 +10834,39 @@ pub(super) fn time_file_decodes(
 /// `MemAvailable` less the margin (`Budget::within_available`), since
 /// neither a group's limit nor the machine's total sees the other processes
 /// beside the store. Off Linux there is no reading.
+///
+/// The group's usage, which only the room's top reads (`Budget::kernel`),
+/// is left out: `read_room_budget` is the reading with it.
 // The door (tests/data/door.txt): /proc and cgroup reads (G3: Memory).
 #[allow(clippy::disallowed_methods)]
 #[cfg(target_os = "linux")]
 pub fn read_budget() -> Option<Budget> {
-    budget_from(&|p: &Path| std::fs::read_to_string(p).ok())
+    budget_from(&|p: &Path| std::fs::read_to_string(p).ok(), false)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The platform's readings taken on this thread, each `budget_from`:
+    /// what a test holds an open to (`Platform`).
+    pub(crate) static BUDGET_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// `read_budget` with the group's usage read beside it, so the reading
+/// carries what the kernel holds charged (`Budget::kernel`): the room's
+/// reading (`Options::room_top`), the one caller that reads it.
+// The door (tests/data/door.txt): /proc and cgroup reads (G3: Memory).
+#[allow(clippy::disallowed_methods)]
+#[cfg(target_os = "linux")]
+pub fn read_room_budget() -> Option<Budget> {
+    budget_from(&|p: &Path| std::fs::read_to_string(p).ok(), true)
 }
 
 /// `read_budget` over the files `read` gives, so a test can hand it a
-/// machine this host is not.
+/// machine this host is not; the group's usage read where `usage` is.
 #[cfg(target_os = "linux")]
-fn budget_from(read: &dyn Fn(&Path) -> Option<String>) -> Option<Budget> {
+fn budget_from(read: &dyn Fn(&Path) -> Option<String>, usage: bool) -> Option<Budget> {
+    #[cfg(test)]
+    BUDGET_READS.with(|n| n.set(n.get() + 1));
     let meminfo = read(Path::new("/proc/meminfo"))?;
     let total = parse_meminfo_total(&meminfo)?;
     let available = parse_meminfo_available(&meminfo);
@@ -10859,7 +10881,9 @@ fn budget_from(read: &dyn Fn(&Path) -> Option<String>) -> Option<Budget> {
                     .filter(|l| *l < V1_NO_LIMIT)
                     .unwrap_or(total)
                     .min(total);
-                let usage = read(&dir.join("memory.usage_in_bytes"))
+                let usage = usage
+                    .then(|| read(&dir.join("memory.usage_in_bytes")))
+                    .flatten()
                     .and_then(|t| t.trim().parse::<u64>().ok());
                 return Some(
                     Budget::of(limit, st.rss.saturating_add(st.rss_huge), st.refaults)
@@ -10892,8 +10916,10 @@ fn budget_from(read: &dyn Fn(&Path) -> Option<String>) -> Option<Budget> {
                         _ => break,
                     }
                 }
-                let usage =
-                    read(&leaf.join("memory.current")).and_then(|t| t.trim().parse::<u64>().ok());
+                let usage = usage
+                    .then(|| read(&leaf.join("memory.current")))
+                    .flatten()
+                    .and_then(|t| t.trim().parse::<u64>().ok());
                 return Some(
                     Budget::of(limit, st.anon, st.refaults)
                         .with_cache(st.file)
@@ -10921,6 +10947,11 @@ fn budget_from(read: &dyn Fn(&Path) -> Option<String>) -> Option<Budget> {
 
 #[cfg(not(target_os = "linux"))]
 pub fn read_budget() -> Option<Budget> {
+    None
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn read_room_budget() -> Option<Budget> {
     None
 }
 
@@ -11048,6 +11079,57 @@ mod tests {
         }
     }
 
+    /// The group's usage is read where the reading is the room's, and only
+    /// there: the plain reading opens no usage file and carries no kernel
+    /// figure, and the room's opens it and carries one, in either group.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_groups_usage_is_read_for_the_room_alone() {
+        use std::cell::RefCell;
+        let gib = 1u64 << 30;
+        for (name, v1, v2, usage) in [
+            ("v1", Some(4 * gib), None, "/cg/g/memory.usage_in_bytes"),
+            ("v2", None, Some(4 * gib), "/cg2/g/memory.current"),
+        ] {
+            let base = machine(Some(16 * gib), v1, v2);
+            let asked = RefCell::new(Vec::<String>::new());
+            let read = |p: &Path| {
+                asked.borrow_mut().push(p.display().to_string());
+                if p == Path::new(usage) {
+                    return Some(format!("{}\n", 600u64 << 20));
+                }
+                // The group's page cache, which the kernel's figure is
+                // taken beside (`Budget::with_usage`).
+                match p.to_str()? {
+                    "/cg/g/memory.stat" => base(p).map(|t| t + "cache 0\n"),
+                    "/cg2/g/memory.stat" => base(p).map(|t| t + "file 0\n"),
+                    _ => base(p),
+                }
+            };
+            let plain = budget_from(&read, false).expect(name);
+            assert!(
+                !asked.borrow().iter().any(|p| p == usage),
+                "{name}: {:?}",
+                asked.borrow()
+            );
+            assert_eq!(plain.kernel, None, "{name}");
+            asked.borrow_mut().clear();
+            let room = budget_from(&read, true).expect(name);
+            assert!(
+                asked.borrow().iter().any(|p| p == usage),
+                "{name}: {:?}",
+                asked.borrow()
+            );
+            assert!(room.kernel.is_some(), "{name}");
+            // The rest of the reading is the plain one's.
+            assert_eq!(
+                (room.limit, room.anon, room.budget),
+                (plain.limit, plain.anon, plain.budget),
+                "{name}"
+            );
+        }
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn every_reading_is_held_under_what_the_machine_has_available() {
@@ -11062,12 +11144,12 @@ mod tests {
             ("host", None, None, 16 * gib),
         ];
         for (name, v1, v2, limit) in cases {
-            let roomy = budget_from(&machine(Some(16 * gib), v1, v2)).expect(name);
+            let roomy = budget_from(&machine(Some(16 * gib), v1, v2), true).expect(name);
             assert_eq!(roomy.limit, limit, "{name}");
             assert_eq!(roomy.budget, limit - anon - margin(limit), "{name}");
-            let unsaid = budget_from(&machine(None, v1, v2)).expect(name);
+            let unsaid = budget_from(&machine(None, v1, v2), true).expect(name);
             assert_eq!(unsaid, roomy, "{name}");
-            let crowded = budget_from(&machine(Some(2 * gib), v1, v2)).expect(name);
+            let crowded = budget_from(&machine(Some(2 * gib), v1, v2), true).expect(name);
             assert_eq!(crowded.budget, 2 * gib - margin(limit), "{name}");
             assert_eq!(
                 (crowded.limit, crowded.anon),
