@@ -3865,3 +3865,14 @@ Cipher memory file left after Db::crash: if the published state holds it, retire
   and, if the counts are level, `strace -f -tt -T -y` of the open and
   faults per open in both, since a wait is blind to callgrind. It reports
   the count before changing anything.
+
+### 1:55 AM ET, Dec 12: what the second sitting paired
+
+- tenx slices reads the run: a dispatch has no PR base, so `quick-build`
+  took scripts/base.sh's 80ca119, and both builds ran without the
+  threaded passes. The first sitting was against 54013813 with them.
+- So the heldnoframes recover open, about 12% worse against both bases,
+  lies in 54013813..01d893a0: #96's. The ycsbs-D and read-cold cells,
+  worse only against 80ca119, lie on the base branch's line: they go to
+  the final step's timing against 80ca119, not to #96. tenx slices
+  counts the open in both binaries before any change.
