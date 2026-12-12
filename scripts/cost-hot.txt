@@ -273,7 +273,16 @@ supdb::db::zlz4::
 # one that fails is put back (`put_back`): moved out of Db::create into its
 # closure, once a creation (load_durable and load_buffered 0 -> 1,335 over
 # the run, 0.013 an op, where Db::create gave up the same).
-~load_durable,load_buffered: supdb::db::Db::create 0.014
+~load_durable,load_buffered: supdb::db::Db::create 0.0145
+# A store's open takes the platform's one reading (`Platform::read`) and
+# hands it to the block pool, the tables, the upkeep's and the cache's
+# sizes, in place of the five readings they took: Db::open (its closures
+# with it) 8,758 over the merge's run at 80ca119, 10,780 at 01d893a0 and
+# 10,844 at 102d8ce6, the reading's own +64, beside read_budget's fall
+# from 763,987 to 447,095 in the same probe against 01d893a0; and the
+# creation's the same, Db::create 1,669 to 1,685 over load_durable's run,
+# whose closure read 1,409 against 80ca119 where its bound was 1,400.
+~merge: supdb::db::Db::open 0.011
 # The ordered index bound to its segment's key section
 # (`ordindex::SOURCE_AT`), counted against 80ca119 at 945ffaf4's tree. Its
 # finishes and its open moved under new names, one function a caller where
@@ -604,7 +613,11 @@ scan_at_probe::scans
 ~land: supdb::db::MemTable::charge_of 0.0021
 ~land: supdb::db::MemTable::new_with 0.0036
 ~land: supdb::db::Options::table_of 0.0029
-~land: supdb::db::Db::fresh_table 0.001
+# A fresh table made where no reading of the platform is in hand passes
+# `Platform::Unread`, a word (`Db::fresh_table`): 288 over land's run at
+# 80ca119, 384 at 01d893a0 and 400 at 102d8ce6, two a table, 112 against
+# the base where the bound was 100.
+~land: supdb::db::Db::fresh_table 0.0012
 ~commit_durable,commit_buffered: supdb::db::MemTable::new_ordered 0.0021
 # A table dropped: the charge given back, 770 instructions a table, with
 # no walk in it. A hashed table holds seven charged sources and an
