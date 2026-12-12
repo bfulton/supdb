@@ -3877,7 +3877,7 @@ Cipher memory file left after Db::crash: if the published state holds it, retire
   the final step's timing against 80ca119, not to #96. tenx slices
   counts the open in both binaries before any change.
 
-### 2:05 AM ET, Dec 12: the recover open named; a hang in #96's test
+### 2:03 AM ET, Dec 12: the recover open named; a hang in #96's test
 
 - tenx slices, by callgrind on the heldnoframes shuffled reopen (54013813
   against 01d893a0, 10k and 100k): the reopened store is about 12 KB, so
@@ -3898,3 +3898,12 @@ Cipher memory file left after Db::crash: if the published state holds it, retire
   reports the cause before a fix, and gives the test an end.
 - Meanwhile here, the final step's read-cold and ycsbs-D question: a
   local pairing of 80ca119 against 54013813, two sittings.
+
+### 2:21 AM ET, Dec 12: the local look at the base line's ycsbs-D
+
+- 80ca119 against 54013813, `--passes read,mixes-scrambled`, 100k and
+  300k, two sittings of eight rounds: "80 engine cells: 0 worse; 23 held
+  within a tenth; 57 unresolved, median 21.7%". ycsbs-D's intervals are
+  17-48% wide at one rep a round, and read-cold is not in the `read`
+  pass. Nothing settled: the question stays with the final step's timing
+  against 80ca119, at a width that resolves a 5% cell.
