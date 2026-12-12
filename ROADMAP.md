@@ -1401,6 +1401,17 @@ a tenth behind its comparator or behind a shape the engine already reaches.
   memory, `MmapBytes::open` is `unsafe` or the crate's own, and a file cut
   short is an error at the read that reaches it, or stays the README's
   contract with the reason it costs a read to answer.
+- [ ] **A stopped store that cannot sleep.** Two shapes, found by reading
+  at `98277838` and not counted, keep the segment work's loop polling for
+  the life of the open once the seal queue is stopped (`Shared::wedge`):
+  under `Options::adaptive_shape`, `Maint::shape_if_read` returns early
+  under the stop and leaves `unshaped_wake` set, so a read after the stop
+  holds `Maint::idle_now` false; and a merge that finishes under the stop
+  is held at its landing (`seal_between_phases` reads `seals_stopped`), so
+  `compacting` stays non-empty until the close joins it. Neither gives a
+  wrong answer: only the sleep is lost. Done when a count says whether each
+  shape keeps the loop awake, and a stopped store in either sleeps, each
+  held by a test red without its fix.
 - [ ] **The forms in the store's own memory.** Branch
   `claude/review-threads-a54478a-forms`, head `f0fdefde`. The forms'
   buffers (`FormVec`) live in a heap of the store's own

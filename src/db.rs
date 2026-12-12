@@ -67353,8 +67353,12 @@ impl Maint {
     /// (`seal_phases_due` answers neither phase), every waiter on this
     /// thread reads the stop itself and is woken by its raise
     /// (`Shared::wedge`), and the writer's `join_seal` and `settle` answer
-    /// the stop themselves. A stopped store at rest sleeps, and sweeps on
-    /// its way, as any other.
+    /// the stop themselves. A stopped store with its seal queued and
+    /// nothing else in flight or owed sleeps, and sweeps on its way
+    /// (`a_store_the_writer_stopped_sleeps_and_frees_a_held_state_at_the_holders_leave`);
+    /// a merge held at its landing by the stop, or a read's wake to shape
+    /// the stop leaves set, keeps it polling (ROADMAP, "A stopped store
+    /// that cannot sleep").
     fn idle_now(&mut self) -> bool {
         // A drain's owed scheduling (`flush_owed`) is owed to a merge in
         // flight, which the first term asks after: the last landing pays
