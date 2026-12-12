@@ -3946,3 +3946,13 @@ Cipher memory file left after Db::crash: if the published state holds it, retire
 - Under stride beside load, by count: the hung test 60/60, replan 60/60,
   fences 20/20, the db binary 7/7. Whole gate running on 57dd81ba; then
   the fuzz four ways, a pairing, a hosted run.
+
+### 6:50 AM ET, Dec 12: #97 over #96's head, gated ahead
+
+- e66c9919: c5faa256 merged signed over 3ae67049 (#96's head), raises.txt
+  kept both sides as before (`Db::next_seq` before
+  `Db::piece_pool_counts`). `SUPDB_PR_BASE=3ae67049 sh scripts/check.sh`:
+  "all checks passed: build test stride onefile lint wasm bench lists".
+  The same merge over 57dd81ba stopped at `lint` on replan.rs' imports
+  off Linux, which 3ae67049 gates. `cost` against 80ca119 and the fuzz
+  four ways follow; if #96's head moves again, the merge is made again.
