@@ -3738,3 +3738,14 @@ Cipher memory file left after Db::crash: if the published state holds it, retire
   but observed 26->28. scripts/raises.txt's collapse at the end takes them.
 - My own `bench lint lists` on 5620073c running; the hosted run on it
   started at about 6:53 PM ET.
+
+### 7:38 PM ET, Dec 11: #96's run red on tests/source.rs
+
+- Run 48901460851 on 5620073c: test (ubuntu, arm, macOS) FAILED on
+  `--test source`, 7 of 93: tests/source.rs holds ci.yml to known keys,
+  and the matrix's `sitting: [base, head]` (a flow value) and
+  `QUICK_SITTING` are on none of its lists. My miss: I named
+  `bench lint lists` for a ci.yml change that a test in `test` reads.
+- Ruled: fixed and pushed now (the run is red, its quick lost either way),
+  the shape test holding slice × sitting, its mutant failing it, then
+  `build test lint bench lists` whole before the push.
