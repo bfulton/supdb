@@ -3907,3 +3907,23 @@ Cipher memory file left after Db::crash: if the published state holds it, retire
   17-48% wide at one rep a round, and read-cold is not in the `read`
   pass. Nothing settled: the question stays with the final step's timing
   against 80ca119, at a width that resolves a 5% cell.
+
+### 2:40 AM ET, Dec 12: the open's fix counted; the hang is an engine race
+
+- 871dbf8c (tenx slices): an open takes one reading of the platform and
+  hands it as a value; only the room reads the group's usage. Callgrind
+  on the heldnoframes reopen: 690k instructions per open against the
+  base's 957k and the old head's 1,064k; 391 syscalls against 504 and
+  573. Mutants on both new tests fail them.
+- The hang: `due_ranges_are_each_merged_once_before_any_is_merged_twice`
+  failed an assertion while it held the merge plan, and the Db's drop
+  joined an upkeep parked on that hold. The assertion is an engine race:
+  a plan computes `due`, then `start_compact`'s non-join path collects a
+  landing (`join_finished`) and merges over the `due` taken before it,
+  merging a range twice and starting a merge under the plan hold. Counted:
+  5 of 30 runs under stride beside load, each with the stale collect.
+- Ruled: (a) the stale plan does not start; the replan it leaves is
+  recorded owed where it is left, or counted in the test; every path of
+  the same shape listed; a test at the race made wide by seams, failed by
+  the old path. (b) drop guards on the hold-setting tests, so a failure
+  ends. Then gate, fuzz four ways, a pairing, a hosted run.
