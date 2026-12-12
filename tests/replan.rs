@@ -1,7 +1,8 @@
 //! A plan that collects a landing before it acts plans again from the
 //! landed store. A binary of its own: it waits for a merge's thread to end
 //! by the kernel's list of the process's threads, which every merge of
-//! every test in one binary would share.
+//! every test in one binary would share. Linux's, where that list is.
+#![cfg(target_os = "linux")]
 
 mod capped;
 mod common;
@@ -12,7 +13,6 @@ use supdb::Db;
 /// Whether a merge's thread is alive in this process: by its name in the
 /// kernel's list of the process's threads, where a thread that has ended
 /// is no longer.
-#[cfg(target_os = "linux")]
 fn merge_threads() -> bool {
     std::fs::read_dir("/proc/self/task")
         .map(|tasks| {
@@ -34,7 +34,6 @@ fn merge_threads() -> bool {
 /// Acting on what it read, it merged the range the landing had just
 /// rewritten, ahead of two that held more pieces; given up and planned
 /// again, the next merge takes one of those.
-#[cfg(target_os = "linux")]
 #[test]
 fn a_plan_that_collects_a_landing_plans_again_from_the_landed_store() {
     let (d, db, keys, fences) = capped_store("cap-replan");
