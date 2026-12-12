@@ -73,11 +73,16 @@ jobs:
     runs-on: ${{ matrix.runner }}
     # Every job here has a limit, since one without runs to GitHub's six
     # hours: `cross-arm` sat that long in its `apt-get` once, and the run
-    # stayed open until the limit cancelled it. Each is a few times its
-    # job's longest run on a hosted runner: this one takes twenty-five to
-    # thirty-five minutes, and fifty-five on a macOS runner three times
-    # slower than usual at RocksDB's build.
-    timeout-minutes: 120
+    # stayed open until the limit cancelled it. Each is drawn from its
+    # job's longest run on a hosted runner. This one is the Linux leg's: it
+    # passed in 61 to 109 minutes on ubuntu-24.04 (runs 48961136427 and
+    # 48835100437), and twice ran out at 120, once at 01d893a0 (run
+    # 48933121749) and once at 7e233541 (run 48991082521), whose groups ran
+    # 1.0 to 1.8 times their passing run's, binary by binary, the
+    # fsync-heavy ones the most, and the same binaries timed alike at both
+    # commits on one machine; that run would have ended near 145 minutes,
+    # and the limit holds it with a fifth to spare.
+    timeout-minutes: 180
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
