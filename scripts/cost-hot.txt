@@ -990,3 +990,12 @@ scan_at_probe::scans
 # `rmw_handle_refusal`).
 ~work: supdb::db::Db::put_pinned 12.416
 ~shared_update_mixed: supdb::db::Reader::write_shared 25.358
+# Source::alloc (merge), the merge's own sum on a whole probe: 71 calls on
+# each side, 82.6 instructions a call at 80ca119 and 118.6 on the merged
+# tree (+2,554 over the run, 0.0128 an op), the base's charge of each
+# block (e242edd1 +776 over 80ca119) and the branch's role asked of the
+# store's refusal (+754 over 54013813), at one sitting each. Which way a
+# call goes, a pool's block or a fresh one, follows the clock the spares
+# are swept on: 80ca119 read 6,514 and 5,866 at two sittings, the merged
+# tree 7,844 and 8,420.
+~merge: supdb::db::blocks::Source::alloc 0.0128
