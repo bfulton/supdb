@@ -4776,6 +4776,11 @@ const CI_SETUP: &[(&str, &str)] = &[
         "the pinned toolchain and the target the cross-arm group builds for",
     ),
     (
+        "sh scripts/deps.sh oldest",
+        "installs the toolchain the manifests' rust-version names, beside the pinned one, for \
+         the msrv group; checks nothing and writes nothing to the job's environment",
+    ),
+    (
         "sh scripts/tsan.sh --install",
         "installs the dated nightly scripts/tsan.sh names, with its sources, for the tsan group; \
          checks nothing and writes nothing to the job's environment",

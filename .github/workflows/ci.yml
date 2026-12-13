@@ -451,10 +451,12 @@ jobs:
         with:
           persist-credentials: false
       # The toolchain rust-toolchain.toml names, which the group's own
-      # scripts run under; the oldest one is the group's to install, through
-      # scripts/toolchain.sh, so that no workflow names a version.
+      # scripts run under, and the oldest one beside it, through
+      # scripts/deps.sh, so that no workflow names a version.
       - name: The pinned toolchain
         run: sh scripts/toolchain.sh
+      - name: The oldest supported toolchain
+        run: sh scripts/deps.sh oldest
       - name: libclang, for bindgen
         run: sh bench/scripts/libclang.sh
       # FASTER is a comparator too, and not a crate: the suite's build needs

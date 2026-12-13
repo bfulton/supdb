@@ -516,10 +516,17 @@ for g in $groups; do
       ;;
     msrv)
       say "msrv"
-      # The manifests' `rust-version`, installed beside the pinned
-      # toolchain; the script refuses manifests that name two or none, and
-      # an install that is not that version.
-      old=$(sh scripts/toolchain.sh --oldest) || exit 1
+      # The manifests' `rust-version`, installed beside the pinned toolchain
+      # by `sh scripts/deps.sh oldest` and never here, as the tsan group's
+      # nightly is by its own install: a group that installs what it checks
+      # with has checked the install. Where it is missing, the group did not
+      # run (exit 2), which is no pass. The script refuses manifests that
+      # name two versions or none.
+      old=$(sh scripts/toolchain.sh --oldest-name) || exit 1
+      RUSTUP_AUTO_INSTALL=0 rustc +"$old" --version >/dev/null 2>&1 || {
+        echo "msrv: no toolchain $old, the manifests' rust-version: sh scripts/deps.sh oldest" >&2
+        exit 2
+      }
       # `cargo +NAME` and not the environment: a `+` rustup has no
       # toolchain for installs one unasked, so the builds below would be
       # of whatever that fetched, and this is the one the script held to
