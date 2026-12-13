@@ -32,7 +32,8 @@ pub fn scratch_in(root: &std::path::Path, name: &str) -> std::path::PathBuf {
     d
 }
 
-fn scratch_name_in(root: &std::path::Path, name: &str) -> std::path::PathBuf {
+/// `scratch_name` under another root than the temp directory.
+pub fn scratch_name_in(root: &std::path::Path, name: &str) -> std::path::PathBuf {
     static ASKS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let n = ASKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     root.join(format!("supdb-next-{name}.{n}-{}", std::process::id()))
@@ -42,9 +43,27 @@ fn scratch_name_in(root: &std::path::Path, name: &str) -> std::path::PathBuf {
 /// well under it, whatever the load beside it.
 pub const WAIT: std::time::Duration = std::time::Duration::from_secs(60);
 
+/// Waits until `count` stands past `base`, and returns the count it read;
+/// fails the test with `what` if it does not within `WAIT`. `base` is the
+/// count read before the event was caused, and is passed, so that the wait
+/// is for the event's own mark: a count read only after the event stands
+/// where the event left it, and a wait past it never ends.
+pub fn wait_past(what: &str, base: u64, mut count: impl FnMut() -> u64) -> u64 {
+    let mut seen = base;
+    wait_for_with(
+        || {
+            seen = count();
+            seen > base
+        },
+        || format!("{what}: the count stands at {seen}, not past {base}"),
+    );
+    seen
+}
+
 /// Waits until `done` holds, and fails the test with `what` if it does not
-/// within `WAIT`. `done` reads the count the awaited event leaves; its
-/// baseline is read by the caller before the event is caused.
+/// within `WAIT`: for a state a seam holds, or a count reaching a mark the
+/// test fixed before it caused the event. An event's count that moves from
+/// wherever it stood is waited for by `wait_past`, with its baseline.
 pub fn wait_for(what: &str, done: impl FnMut() -> bool) {
     wait_for_with(done, || what.to_string());
 }

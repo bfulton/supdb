@@ -170,6 +170,21 @@ def unreached(text, path):
     return out
 
 
+def sleeps(text, path):
+    # file scope count reason: the sleeps a test keeps, by the scope they
+    # lie in, each with why no count can stand in for it. A key is (file,
+    # scope), so a sleep moved to another function is a new one.
+    out = {}
+    for n, c in rows(text, path, 4):
+        k = f"{c[0]} {c[1]}"
+        if k in out:
+            raise ValueError(f"{path} line {n}: a scope listed twice: {k}")
+        if not c[3].strip():
+            raise ValueError(f"{path} line {n}: {k} gives no reason")
+        out[k] = number(path, n, c[2])
+    return out
+
+
 # Every list that only goes down: its path, how a line's key and number are
 # read, and why it is held.
 REGISTRY = {
@@ -188,6 +203,10 @@ REGISTRY = {
     "tests/data/cost-entries.txt": (
         cost_entries,
         "the cost job (tests/source.rs, scripts/cost.sh): each entry point with a reason in place of a probe is uncounted",
+    ),
+    "tests/data/sleeps.txt": (
+        sleeps,
+        "the sleeps (tests/source.rs): each sleep a test keeps is a wait no count stands in for",
     ),
     "tests/data/unreached.txt": (
         unreached,

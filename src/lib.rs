@@ -285,7 +285,26 @@ pub(crate) fn wait_for_with(mut done: impl FnMut() -> bool, what: impl FnOnce() 
     }
 }
 
-/// `wait_for_with`, its failure's words fixed.
+/// Waits until `count` stands past `base`, the count read before the event
+/// was caused, and returns the count it read: `tests/common`'s
+/// `wait_past`. The baseline is passed so the wait is for the event's own
+/// mark; one read after the event never moves.
+#[cfg(test)]
+pub(crate) fn wait_past(what: &str, base: u64, mut count: impl FnMut() -> u64) -> u64 {
+    let mut seen = base;
+    wait_for_with(
+        || {
+            seen = count();
+            seen > base
+        },
+        || format!("{what}: the count stands at {seen}, not past {base}"),
+    );
+    seen
+}
+
+/// `wait_for_with`, its failure's words fixed: for a state a seam holds,
+/// or a count reaching a mark fixed before the event; an event's count
+/// that moves from wherever it stood is waited for by `wait_past`.
 #[cfg(test)]
 pub(crate) fn wait_for(what: &str, done: impl FnMut() -> bool) {
     wait_for_with(done, || what.to_string());

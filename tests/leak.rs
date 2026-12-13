@@ -58,9 +58,7 @@ static ALLOC: Counting = Counting;
 /// them retired and not yet swept, as a pass's closing threaded scans
 /// leave it.
 fn a_store_life(name: &str) {
-    let d = std::env::temp_dir().join(format!("supdb-next-leak-{name}-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&d);
-    std::fs::create_dir_all(&d).unwrap();
+    let d = common::scratch(&format!("leak-{name}"));
     let opts = Options {
         seal_bytes: 32 << 20,
         partition_bytes: Some(64 << 20),
@@ -111,9 +109,7 @@ fn a_store_life(name: &str) {
 /// joined at the close and landed by no one, and its job owns the table
 /// it wrote.
 fn a_handed_life(name: &str) {
-    let d = std::env::temp_dir().join(format!("supdb-next-leak-{name}-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&d);
-    std::fs::create_dir_all(&d).unwrap();
+    let d = common::scratch(&format!("leak-{name}"));
     let opts = Options {
         adaptive_shape: true,
         seal_bytes: 1 << 20,
@@ -162,9 +158,7 @@ fn a_handed_life(name: &str) {
 /// writer and a handle built over them. The close lifts the hold and
 /// joins the seals, and every table and snapshot goes with the store.
 fn a_three_frozen_life(name: &str) {
-    let d = std::env::temp_dir().join(format!("supdb-next-leak-{name}-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&d);
-    std::fs::create_dir_all(&d).unwrap();
+    let d = common::scratch(&format!("leak-{name}"));
     let opts = Options {
         seal_bytes: 1 << 30,
         partition_bytes: Some(64 << 10),
@@ -221,9 +215,7 @@ fn a_three_frozen_life(name: &str) {
 /// what a pin held goes with the pin; on Linux the process's mappings say
 /// so, read from the kernel after each.
 fn a_zpages_life(name: &str) {
-    let d = std::env::temp_dir().join(format!("supdb-next-leak-{name}-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&d);
-    std::fs::create_dir_all(&d).unwrap();
+    let d = common::scratch(&format!("leak-{name}"));
     let opts = Options {
         zpages: supdb::ZPages::Always,
         zpages_min_bytes: 0,
@@ -403,9 +395,7 @@ fn a_zpages_life(name: &str) {
 /// with the pin held, so nothing sweeps: the handle's drop frees what the
 /// list held, and nothing of the directory stays mapped after it.
 fn a_stride_life(name: &str) {
-    let d = std::env::temp_dir().join(format!("supdb-next-leak-{name}-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&d);
-    std::fs::create_dir_all(&d).unwrap();
+    let d = common::scratch(&format!("leak-{name}"));
     let opts = Options {
         zpages: supdb::ZPages::Always,
         zpages_stride: supdb::ZStride::Forced,
@@ -556,9 +546,7 @@ fn data_file_mappings(d: &std::path::Path) -> usize {
 /// it: the table, an entry a file and the hold a mapping keeps on its
 /// file are what this life adds to the count.
 fn a_one_file_life(name: &str) {
-    let d = std::env::temp_dir().join(format!("supdb-next-leak-{name}-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&d);
-    std::fs::create_dir_all(&d).unwrap();
+    let d = common::scratch(&format!("leak-{name}"));
     let opts = Options {
         one_file: true,
         zpages: supdb::ZPages::Always,
@@ -653,9 +641,7 @@ fn a_one_file_life(name: &str) {
 /// second handle's shared table live at the drop, with `left` a table
 /// frozen and still on its way to a segment beside it.
 fn a_sharing_life(name: &str, left: bool) {
-    let d = std::env::temp_dir().join(format!("supdb-next-leak-{name}-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&d);
-    std::fs::create_dir_all(&d).unwrap();
+    let d = common::scratch(&format!("leak-{name}"));
     let opts = Options {
         sync: supdb::SyncPolicy::Explicit,
         held_frames: false,

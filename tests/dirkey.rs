@@ -47,12 +47,6 @@ fn small() -> Options {
     }
 }
 
-fn scratch(name: &str) -> PathBuf {
-    let d = std::env::temp_dir().join(format!("supdb-next-dirkey-{name}-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&d);
-    d
-}
-
 fn names(dir: &Path) -> Vec<String> {
     let mut v: Vec<String> = std::fs::read_dir(dir)
         .unwrap()
@@ -121,7 +115,7 @@ fn holds(db: &Db, n: u32) {
 /// directory it made -- and an empty one empty and in the clear.
 #[test]
 fn a_store_given_a_key_where_none_can_be_set_writes_nothing() {
-    let dir = scratch("nowhere");
+    let dir = common::scratch("nowhere");
     assert!(!dir.exists(), "the premise: no directory");
     match Db::create(&dir, under(&key(1))) {
         Err(e) => {
@@ -150,7 +144,7 @@ fn a_store_given_a_key_where_none_can_be_set_writes_nothing() {
 /// believes otherwise.
 #[test]
 fn a_key_given_to_a_store_in_the_clear_is_refused_and_changes_nothing() {
-    let dir = scratch("clear");
+    let dir = common::scratch("clear");
     let mut db = Db::create(&dir, small()).unwrap();
     fill(&mut db, 2_000);
     db.close().unwrap();

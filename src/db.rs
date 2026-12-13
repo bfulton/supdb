@@ -61829,6 +61829,10 @@ impl<T> IdCache<T> {
         loop {
             // SAFETY: this call's until the swap publishes it.
             unsafe { (*node).next = head };
+            // A test's: another put lands between the read of the head
+            // and the swap (`race_held`).
+            #[cfg(test)]
+            race_held::id_cache_before_swap();
             match self.head.compare_exchange_weak(
                 head,
                 node,
@@ -63253,6 +63257,10 @@ impl Lend {
         let mut waited: Option<std::time::Instant> = None;
         loop {
             let s = self.state.load(AtomicOrdering::Acquire);
+            // A test's: the thread's move between the writer's read of the
+            // word and its swap (`race_held`).
+            #[cfg(test)]
+            race_held::lend_seam(self, race_held::TakeAt::Read);
             debug_assert!(s & LEND_LENT != 0, "the writer's upkeep is lent");
             if s & LEND_BUSY == 0 {
                 // In the cell: taken by clearing the word, which also
@@ -63289,9 +63297,13 @@ impl Lend {
             // finds it; one that ended before shows here as no pass.
             waited.get_or_insert_with(std::time::Instant::now);
             self.set_waiter(std::thread::current());
+            #[cfg(test)]
+            race_held::lend_seam(self, race_held::TakeAt::Ask);
             if self.state.fetch_or(LEND_WANT, AtomicOrdering::AcqRel) & LEND_BUSY == 0 {
                 continue;
             }
+            #[cfg(test)]
+            race_held::lend_seam(self, race_held::TakeAt::Park);
             std::thread::park_timeout(std::time::Duration::from_millis(1));
         }
     }
@@ -79592,28 +79604,29 @@ mod cipher_looks {
                 db.commit().unwrap();
                 db.seal().unwrap();
             }
-            let t = std::time::Instant::now();
-            while db.merges_in_flight() == 0 {
-                assert!(
-                    t.elapsed() < std::time::Duration::from_secs(60),
-                    "away {away}: no merge started over the pieces"
-                );
-                // The segment work inline lands and plans at a commit.
-                db.commit().unwrap();
-                std::thread::sleep(std::time::Duration::from_millis(2));
-            }
+            crate::wait_for_with(
+                || {
+                    if db.merges_in_flight() > 0 {
+                        return true;
+                    }
+                    // The segment work inline lands and plans at a commit.
+                    db.commit().unwrap();
+                    false
+                },
+                || format!("away {away}: a merge started over the pieces"),
+            );
             let pager = db.shared.pager.clone().expect("a store under a cipher");
             // The cache back under its budget with nothing reading, and
             // its peak started again there: what follows is the drop's.
-            let t = std::time::Instant::now();
-            while pager.held() > pager.budget() {
-                assert!(
-                    t.elapsed() < std::time::Duration::from_secs(20),
-                    "away {away}: the cache stayed over its budget before the drop: {:?}",
-                    pager.counts()
-                );
-                std::thread::sleep(std::time::Duration::from_millis(2));
-            }
+            crate::wait_for_with(
+                || pager.held() <= pager.budget(),
+                || {
+                    format!(
+                        "away {away}: the cache back under its budget before the drop: {:?}",
+                        pager.counts()
+                    )
+                },
+            );
             pager.restart_peak();
             let before = pager.counts();
             drop(db);
@@ -79689,9 +79702,9 @@ mod cipher_looks {
                 let decoy = decoy.clone();
                 std::thread::spawn(move || {
                     let t = std::time::Instant::now();
-                    while owed(&decoy) == 0 && t.elapsed() < std::time::Duration::from_secs(20) {
-                        std::thread::sleep(std::time::Duration::from_millis(2));
-                    }
+                    crate::wait_for("a form owed to the held envelope, or the bound", || {
+                        owed(&decoy) > 0 || t.elapsed() >= std::time::Duration::from_secs(20)
+                    });
                     drop(gate);
                 })
             };
@@ -79829,24 +79842,14 @@ mod cipher_looks {
             db.commit().unwrap();
             db.seal().unwrap();
         }
-        let wait = |what: &str, done: &dyn Fn() -> bool| {
-            let t = std::time::Instant::now();
-            while !done() {
-                assert!(
-                    t.elapsed() < std::time::Duration::from_secs(60),
-                    "waiting for {what}"
-                );
-                std::thread::sleep(std::time::Duration::from_millis(2));
-            }
-        };
         // A merge held before it reads, and no seal left to write an
         // envelope of its own.
-        wait("a merge over the pieces and the seals' landings", &|| {
+        crate::wait_for("a merge over the pieces and the seals' landings", || {
             db.in_flight() == (false, true)
         });
         let gate = vault::tests::gate_persists(&dir);
         db.hold_merge_start(false);
-        wait("the merge's first output at its envelope", &|| {
+        crate::wait_for("the merge's first output at its envelope", || {
             vault::tests::persist_gate_reached(&dir)
         });
         let pager = db.shared.pager.clone().expect("a store under a cipher");
@@ -79875,12 +79878,18 @@ mod cipher_looks {
         );
         // The merge still stands at its gate, and the cache has given back
         // what the handle read past the budget, or does so now.
-        let t = std::time::Instant::now();
         let gave = || pager.counts().evicted_bytes - before.evicted_bytes;
-        while gave() < read - 2 * cache && t.elapsed() < std::time::Duration::from_secs(10) {
-            std::thread::sleep(std::time::Duration::from_millis(5));
-        }
-        let (gave, c) = (gave(), pager.counts());
+        crate::wait_for_with(
+            || gave() >= read - 2 * cache,
+            || {
+                format!(
+                    "the cache to give back the {read} bytes a handle read while a merge wrote \
+                     an envelope, all but twice its budget: it gave back {}: {:?}",
+                    gave(),
+                    pager.counts()
+                )
+            },
+        );
         // The output at the gate was announced where it was opened
         // (`vault::expect`): its share of the inputs' bytes, a partition's
         // worth, which the file holds by now.
@@ -79891,11 +79900,6 @@ mod cipher_looks {
         assert!(
             (128 << 10..=1 << 20).contains(&said),
             "a merge's first output announced as {said} bytes"
-        );
-        assert!(
-            gave >= read - 2 * cache,
-            "the cache gave back {gave} bytes of the {read} a handle read while a merge wrote \
-             an envelope: {c:?}"
         );
         // The merge goes on from where it stood, over inputs whose pages
         // the cache gave back under it meanwhile: every key it was lent
@@ -79947,16 +79951,6 @@ mod cipher_looks {
     #[test]
     fn a_merge_and_a_seal_under_a_cipher_hear_of_a_directory_fsync_failed_while_they_wrote() {
         let heard = "a sync of this directory failed through another description";
-        let wait = |what: &str, done: &dyn Fn() -> bool| {
-            let t = std::time::Instant::now();
-            while !done() {
-                assert!(
-                    t.elapsed() < std::time::Duration::from_secs(60),
-                    "waiting for {what}"
-                );
-                std::thread::sleep(std::time::Duration::from_millis(2));
-            }
-        };
         let key = |i: u32| format!("k{i:08}").into_bytes();
         let opts = Options {
             encryption: Encryption::Cipher(vault::tests::cipher(6)),
@@ -79991,12 +79985,12 @@ mod cipher_looks {
             db.commit().unwrap();
             db.seal().unwrap();
         }
-        wait("a merge held before it reads, every seal landed", &|| {
+        crate::wait_for("a merge held before it reads, every seal landed", || {
             db.in_flight() == (false, true)
         });
         let gate = vault::tests::gate_persists(&dir);
         db.hold_merge_start(false);
-        wait("the merge's first output at its envelope", &|| {
+        crate::wait_for("the merge's first output at its envelope", || {
             vault::tests::persist_gate_reached(&dir)
         });
         vault::mark_failed_dir(&dir);
@@ -80020,13 +80014,13 @@ mod cipher_looks {
         db.commit().unwrap();
         let gate = vault::tests::gate_persists(&dir);
         db.seal().unwrap();
-        wait(
+        crate::wait_for(
             "the seal's readable landing and its envelope at the gate",
-            &|| db.levels() != (0, 0) && vault::tests::persist_gate_reached(&dir),
+            || db.levels() != (0, 0) && vault::tests::persist_gate_reached(&dir),
         );
         vault::mark_failed_dir(&dir);
         drop(gate);
-        wait("the seal's end", &|| !db.in_flight().0);
+        crate::wait_for("the seal's end", || !db.in_flight().0);
         assert!(
             db.seals_wedged(),
             "the seal named its envelope over a failed fsync it never heard of"
@@ -80133,16 +80127,16 @@ mod cipher_looks {
                 );
             }
             let pager = db.shared.pager.clone().expect("a store under a cipher");
-            let t = std::time::Instant::now();
-            while pager.held() > pager.budget() {
-                assert!(
-                    t.elapsed() < std::time::Duration::from_secs(20),
-                    "handle {through_handle}: the cache stayed over its budget before the \
-                     scan: {:?}",
-                    pager.counts()
-                );
-                std::thread::sleep(std::time::Duration::from_millis(2));
-            }
+            crate::wait_for_with(
+                || pager.held() <= pager.budget(),
+                || {
+                    format!(
+                        "handle {through_handle}: the cache back under its budget before the \
+                         scan: {:?}",
+                        pager.counts()
+                    )
+                },
+            );
             // The evictor's time off its core so far, by the kernel's count
             // of the thread's wait to run, beside the pager's own waits for
             // the readers' pins.
@@ -84211,14 +84205,9 @@ mod finish_coding {
             epoch: std::time::Instant::now(),
         };
         finish.build(&name);
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
-        while db.shared.z_finish_live.load(AtomicOrdering::Acquire) > 0 {
-            assert!(
-                std::time::Instant::now() < deadline,
-                "the finish build ends"
-            );
-            std::thread::sleep(std::time::Duration::from_millis(5));
-        }
+        crate::wait_for("the finish build ends", || {
+            db.shared.z_finish_live.load(AtomicOrdering::Acquire) == 0
+        });
         let coded = db
             .shared
             .z_finish_coded
@@ -84248,14 +84237,9 @@ mod finish_coding {
             ..finish
         };
         finish.build(&name);
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
-        while db.shared.z_finish_live.load(AtomicOrdering::Acquire) > 0 {
-            assert!(
-                std::time::Instant::now() < deadline,
-                "the finish build ends"
-            );
-            std::thread::sleep(std::time::Duration::from_millis(5));
-        }
+        crate::wait_for("the finish build ends", || {
+            db.shared.z_finish_live.load(AtomicOrdering::Acquire) == 0
+        });
         let bytes = std::fs::read(segs.join(zfile::zpg_name(id, end))).unwrap();
         assert_eq!(
             zpages::trailer_magic(&bytes[bytes.len() - zpages::ZTRAILER..]),
@@ -84324,10 +84308,9 @@ mod finish_coding {
         let shared = db.shared.clone();
         let lift = std::thread::spawn(move || {
             let t = std::time::Instant::now();
-            while shared.z_finish_wakers.counts().0 <= before.0 && t.elapsed() < WAKE_TEST_DEADLINE
-            {
-                std::thread::sleep(std::time::Duration::from_millis(1));
-            }
+            crate::wait_for("the wait's park, or the deadline", || {
+                shared.z_finish_wakers.counts().0 > before.0 || t.elapsed() >= WAKE_TEST_DEADLINE
+            });
             shared
                 .zbuild_hold
                 .fetch_and(!ZHOLD_START, AtomicOrdering::AcqRel);
@@ -84388,13 +84371,6 @@ mod finish_coding {
             trace: false,
             epoch: std::time::Instant::now(),
         };
-        let wait = |what: &str, cond: &dyn Fn() -> bool| {
-            let t = std::time::Instant::now();
-            while !cond() {
-                assert!(t.elapsed() < std::time::Duration::from_secs(60), "{what}");
-                std::thread::sleep(std::time::Duration::from_millis(1));
-            }
-        };
         let holds = || std::sync::Arc::strong_count(&db.shared);
         let jobs = || db.shared.life.jobs.load(AtomicOrdering::SeqCst);
         let (held, counted) = (holds(), jobs());
@@ -84402,7 +84378,7 @@ mod finish_coding {
             .finish_end_pause
             .store(true, AtomicOrdering::Release);
         finish.build(&name);
-        wait("the finish build says it has ended", &|| {
+        crate::wait_for("the finish build says it has ended", || {
             db.shared.z_finish_live.load(AtomicOrdering::Acquire) == 0
         });
         // The premise: the build ran, and its thread stands at its word.
@@ -84424,7 +84400,7 @@ mod finish_coding {
             (1, 1),
             "the holds of the store's shared state a builder keeps past its word, and its count"
         );
-        wait("the builder's thread ends", &|| {
+        crate::wait_for("the builder's thread ends", || {
             holds() == held && jobs() == counted
         });
         db.close().unwrap();
@@ -84503,14 +84479,9 @@ mod finish_coding {
             .store(true, AtomicOrdering::Release);
         finish.build(&Db::seg_name(7, 7));
         drop(finish);
-        let t = std::time::Instant::now();
-        while db.shared.z_finish_live.load(AtomicOrdering::Acquire) != 0 {
-            assert!(
-                t.elapsed() < std::time::Duration::from_secs(60),
-                "the build's end"
-            );
-            std::thread::sleep(std::time::Duration::from_millis(1));
-        }
+        crate::wait_for("the build's end", || {
+            db.shared.z_finish_live.load(AtomicOrdering::Acquire) == 0
+        });
         let shared = db.shared.clone();
         let (tx, rx) = std::sync::mpsc::channel();
         let closing = std::thread::spawn(move || {
@@ -84519,14 +84490,9 @@ mod finish_coding {
         });
         // The close at its join of the build's thread, which lingers: a
         // close that only waited for the count never comes to it.
-        let t = std::time::Instant::now();
-        while !shared.finish_joining.load(AtomicOrdering::Acquire) {
-            assert!(
-                t.elapsed() < std::time::Duration::from_secs(60),
-                "the close never joined the build's thread"
-            );
-            std::thread::sleep(std::time::Duration::from_millis(1));
-        }
+        crate::wait_for("the close's join of the build's thread", || {
+            shared.finish_joining.load(AtomicOrdering::Acquire)
+        });
         assert!(
             rx.try_recv().is_err(),
             "the close returned with a build's thread running"
@@ -84684,13 +84650,6 @@ mod finish_coding {
             ..Options::default()
         };
         let mut db = Db::create(&dir, opts).unwrap();
-        let wait = |what: &str, f: &dyn Fn() -> bool| {
-            let t = std::time::Instant::now();
-            while !f() {
-                assert!(t.elapsed().as_secs() < 60, "{what} never came");
-                std::thread::sleep(std::time::Duration::from_millis(1));
-            }
-        };
         // One partition over every key, then two pieces inside it: the
         // second's landing plans their merge.
         for j in 0..4000u32 {
@@ -84706,9 +84665,9 @@ mod finish_coding {
             }
             db.commit().unwrap();
             db.seal().unwrap();
-            wait("the seal's landing", &|| !db.in_flight().0);
+            crate::wait_for("the seal's landing", || !db.in_flight().0);
         }
-        wait("the merge at its directory's sync", &|| {
+        crate::wait_for("the merge at its directory's sync", || {
             db.merge_waits_at_sync()
         });
         assert_eq!(
@@ -85749,17 +85708,6 @@ mod one_file_marks {
     use std::sync::atomic::AtomicBool;
     use std::sync::Arc;
 
-    fn wait(what: &str, f: impl Fn() -> bool) {
-        let t = std::time::Instant::now();
-        while !f() {
-            assert!(
-                t.elapsed() < std::time::Duration::from_secs(60),
-                "{what}: never"
-            );
-            std::thread::sleep(std::time::Duration::from_millis(1));
-        }
-    }
-
     fn key(k: u32) -> Vec<u8> {
         format!("key-{k:06}").into_bytes()
     }
@@ -85825,9 +85773,9 @@ mod one_file_marks {
             }
             db.commit().unwrap();
             db.seal().unwrap();
-            wait("the seal's landing", || !db.in_flight().0);
+            crate::wait_for("the seal's landing", || !db.in_flight().0);
         }
-        wait("the merge's start", || db.in_flight().1);
+        crate::wait_for("the merge's start", || db.in_flight().1);
         before(&mut db);
         let one = vault::one_under(&d).expect("the store's table");
         let armed = Arc::new(AtomicBool::new(true));
@@ -85846,7 +85794,7 @@ mod one_file_marks {
         }
         let p = Parked { go, one };
         db.hold_merge_start(false);
-        wait("the merge's output at its sync", || {
+        crate::wait_for("the merge's output at its sync", || {
             parked.load(AtomicOrdering::Acquire)
         });
         (db, d, opts, p, model)
@@ -85916,13 +85864,13 @@ mod one_file_marks {
             }
             db.commit().unwrap();
             db.seal().unwrap();
-            wait("the third seal's freeze", || db.segments() > segs);
+            crate::wait_for("the third seal's freeze", || db.segments() > segs);
         });
         model.extend(third);
         let heard = p.one.heard();
         db.fail_next_one_sync(true);
         db.hold_seal_durable(false);
-        wait("the queue's stop", || db.seals_wedged());
+        crate::wait_for("the queue's stop", || db.seals_wedged());
         assert!(
             !db.one_sync_fault_pending(),
             "premise: the seal's sync took the failure, the merge parked in its own"
@@ -85933,7 +85881,7 @@ mod one_file_marks {
             "premise: nothing heard before the merge's sync goes on"
         );
         p.release();
-        wait("the merge's sync hearing of the seal's failure", || {
+        crate::wait_for("the merge's sync hearing of the seal's failure", || {
             p.one.heard() > heard
         });
         assert_eq!(
@@ -85989,13 +85937,13 @@ mod one_file_marks {
             "premise: nothing heard before the merge's sync goes on"
         );
         p.release();
-        wait("the merge's end", || !db.in_flight().1);
+        crate::wait_for("the merge's end", || !db.in_flight().1);
         // The count falls where the segment work takes the merge up, before
         // it has the thread's answer (`Maint::join_merge`): a commit between
         // the two answered `Ok`, once in a gate, and every run with that
         // join held there. What the commit below reads is the answer left
         // for the writer.
-        wait("the merge's failure left for the writer", || {
+        crate::wait_for("the merge's failure left for the writer", || {
             !db.shared.maint_err.load(AtomicOrdering::Acquire).is_null()
         });
         assert!(
@@ -86263,10 +86211,9 @@ mod wakes {
         let _ = db.hand_seal(
             move |_| {
                 let t = std::time::Instant::now();
-                while shared.seal_wakers.counts().0 <= before.0 && t.elapsed() < WAKE_TEST_DEADLINE
-                {
-                    std::thread::sleep(std::time::Duration::from_millis(1));
-                }
+                crate::wait_for("the join's park, or the deadline", || {
+                    shared.seal_wakers.counts().0 > before.0 || t.elapsed() >= WAKE_TEST_DEADLINE
+                });
                 Err(err("a seal that fails before it names anything"))
             },
             table,

@@ -34,6 +34,7 @@
 //! count silent. `SUPDB_WALL_ROOT` reads another tree than this crate's, for
 //! a red input made by a script.
 
+mod common;
 mod lex;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -6359,9 +6360,7 @@ fn a_set_up_step_that_writes_the_environment_unlisted_fails() {
 
 #[test]
 fn every_file_under_the_workflows_is_read() {
-    let r = PathBuf::from(std::env::var_os("TMPDIR").unwrap_or_else(|| "/tmp".into()))
-        .join(format!("supdb-next-workflows-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&r);
+    let r = common::scratch_name("workflows");
     let w = r.join(".github/workflows");
     std::fs::create_dir_all(w.join("nested/deeper")).expect("dirs");
     for (f, t) in [
@@ -9866,4 +9865,130 @@ fn every_sleep_in_a_test_is_listed_with_its_reason() {
     if let Err(e) = sleeps_check(&all_sources(&root), &sleeps_listed(&root)) {
         panic!("the sleeps:\n{e}");
     }
+}
+
+// ---------------------------------------------------------------------------
+// The scratch directory: one helper (`tests/common`'s `scratch`), unique by
+// construction. No other file under `tests/` names the temp directory or
+// spells a store's scratch name by hand, so no file keeps a copy of its own.
+// ---------------------------------------------------------------------------
+
+/// The lines of `src` (the tests' files) that make a scratch place by hand.
+fn scratch_copies(src: &BTreeMap<String, String>) -> Vec<String> {
+    let home = "tests/common/mod.rs";
+    // Spelled in two pieces, so this file's own text is not a hit.
+    let prefix = ["supdb", "next-"].join("-");
+    let mut out = Vec::new();
+    for (f, text) in src.iter().filter(|(f, _)| f.ends_with(".rs") && *f != home) {
+        for (i, l) in regions(text).iter().enumerate() {
+            let c: Vec<char> = l.flat.chars().collect();
+            if words(&c).iter().any(|(_, w)| w == "temp_dir") {
+                out.push(format!(
+                    "{f}:{}: the temp directory named outside tests/common: make a scratch place with common::scratch",
+                    i + 1
+                ));
+            } else if l.code.contains(&prefix) {
+                out.push(format!(
+                    "{f}:{}: a scratch name spelled by hand: make it with common::scratch",
+                    i + 1
+                ));
+            }
+        }
+    }
+    out
+}
+
+#[test]
+fn the_tests_make_scratch_places_through_the_one_helper() {
+    let copies = scratch_copies(&test_sources(&root()));
+    assert!(copies.is_empty(), "{}", copies.join("\n"));
+}
+
+#[test]
+fn a_helper_of_a_files_own_fails_the_scratch_check() {
+    let helper = "fn dir(name: &str) -> PathBuf {\n    let d = std::env::temp_dir().join(name);\n    let _ = std::fs::remove_dir_all(&d);\n    d\n}\n";
+    for (f, planted) in [
+        ("tests/planted.rs", helper.to_string()),
+        (
+            "tests/planted.rs",
+            format!(
+                "fn d() -> String {{ format!(\"{}x-{{}}\", std::process::id()) }}\n",
+                ["supdb", "next-"].join("-")
+            ),
+        ),
+        (
+            "tests/common/other.rs",
+            "use std::env::temp_dir;\nfn d() { let _ = temp_dir(); }\n".to_string(),
+        ),
+    ] {
+        let mut src = test_sources(&root());
+        src.insert(f.to_string(), planted.clone());
+        let e = scratch_copies(&src);
+        assert!(
+            e.iter().any(|l| l.starts_with(&format!("{f}:"))),
+            "{planted}: {e:?}"
+        );
+    }
+    // The helper's own file is the one place the temp directory is named.
+    assert!(test_sources(&root())["tests/common/mod.rs"].contains("temp_dir"));
+}
+
+#[test]
+fn an_unlisted_sleep_fails_and_a_listed_one_passes() {
+    let root = root();
+    let listed = sleeps_listed(&root);
+    // A sleep put first in a test of tests/db.rs, which lists none for it.
+    let probe = "a_sleep_planted_for_the_check";
+    let planted = |body: &str| {
+        let mut src = all_sources(&root);
+        let t = src["tests/db.rs"].clone();
+        src.insert(
+            "tests/db.rs".into(),
+            format!("{t}\n#[test]\nfn {probe}() {{\n{body}\n}}\n"),
+        );
+        src
+    };
+    for body in [
+        "    std::thread::sleep(std::time::Duration::from_millis(1));",
+        "    thread::sleep(D);",
+        "    let f = std::thread::sleep;\n    f(D);",
+        "    [D].into_iter().for_each(std::thread::sleep);",
+    ] {
+        let e = sleeps_check(&planted(body), &listed).expect_err(body);
+        assert!(
+            e.contains(&format!("tests/db.rs {probe}: 1 > 0 listed")),
+            "{body}: {e}"
+        );
+    }
+    // Brought in by a use: refused, whatever it is called by.
+    for body in [
+        "    use std::thread::sleep;\n    sleep(D);",
+        "    use std::thread::{sleep as nap};\n    nap(D);",
+        "    use std::thread::{\n        self,\n        sleep,\n    };\n    sleep(D);",
+    ] {
+        let e = sleeps_check(&planted(body), &listed).expect_err(body);
+        assert!(e.contains("a use that brings a sleep in"), "{body}: {e}");
+    }
+    // Listed, it passes; a method or a definition of the name is no sleep.
+    let src = planted("    std::thread::sleep(D);");
+    let more = format!("{listed}tests/db.rs\t{probe}\t1\ta reason\n");
+    sleeps_check(&src, &more).expect("listed");
+    let src = planted("    gate.sleep();\n    fn sleep() {}");
+    sleeps_check(&src, &listed).expect("a method and a definition");
+    // In the library, test code counts and the engine's does not.
+    let mut src = all_sources(&root);
+    let t = src["src/db/zselect.rs"].clone();
+    src.insert(
+        "src/db/zselect.rs".into(),
+        format!("{t}\nfn engine_pause() {{ std::thread::sleep(D); }}\n#[cfg(test)]\nmod planted_sleeps {{\n    fn {probe}() {{ std::thread::sleep(D); }}\n}}\n"),
+    );
+    let e = sleeps_check(&src, &listed).expect_err("a unit test's sleep");
+    assert!(
+        e.contains(&format!("src/db/zselect.rs {probe}: 1 > 0 listed")) && !e.contains("engine_pause"),
+        "{e}"
+    );
+    // A listed one gone: the file is lowered.
+    let more = format!("{listed}tests/db.rs\t{probe}\t1\ta reason\n");
+    let e = sleeps_check(&all_sources(&root), &more).expect_err("lowered");
+    assert!(e.contains("lower tests/data/sleeps.txt"), "{e}");
 }

@@ -20,7 +20,6 @@
 #![cfg(target_os = "linux")]
 
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
 use supdb::{Db, Options, SyncPolicy};
 
 mod common;
@@ -35,14 +34,10 @@ fn env_dir(name: &str) -> PathBuf {
 
 /// The driver's mark `name`, waited for.
 fn wait_for(ctl: &Path, name: &str) {
-    let t = Instant::now();
-    while !ctl.join(name).exists() {
-        assert!(
-            t.elapsed() < Duration::from_secs(300),
-            "the driver never made {name}"
-        );
-        std::thread::sleep(Duration::from_millis(20));
-    }
+    common::wait_for_with(
+        || ctl.join(name).exists(),
+        || format!("the driver never made {name}"),
+    );
 }
 
 fn mark(ctl: &Path, name: &str) {
@@ -132,9 +127,7 @@ fn the_log(d: &Path) -> PathBuf {
 
 fn layer(ctl: &Path) {
     for case in CASES {
-        let d = std::env::temp_dir().join(format!("supdb-kernel-{case}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&d);
-        std::fs::create_dir_all(&d).unwrap();
+        let d = common::scratch(&format!("kernel-{case}"));
         let s = cutfs::watch(&[&d]);
         let mut db = Db::create(&d, opts()).unwrap();
         let mut answers = batches(&mut db, 0, 5);
@@ -210,9 +203,7 @@ fn write(ctl: &Path, dev: &Path, case: &str) {
 /// the caches are dropped where the kernel's are, and a description opened
 /// then syncs (`Ok`: line 4). The answers, in that order.
 fn layer_wb(ctl: &Path) {
-    let d = std::env::temp_dir().join(format!("supdb-kernel-wb-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&d);
-    std::fs::create_dir_all(&d).unwrap();
+    let d = common::scratch("kernel-wb");
     let s = cutfs::watch(&[&d]);
     let armed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let at = armed.clone();

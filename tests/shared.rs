@@ -11,14 +11,7 @@ use std::sync::{Arc, Mutex};
 use supdb::{Db, Options, SyncPolicy, Upkeep};
 
 mod common;
-use common::{kv, vf, Watchdog};
-
-fn scratch(name: &str) -> PathBuf {
-    let d = std::env::temp_dir().join(format!("supdb-next-shared-{name}-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&d);
-    std::fs::create_dir_all(&d).unwrap();
-    d
-}
+use common::{kv, scratch, vf, wait_for, Watchdog};
 
 /// A store whose live table every handle writes, with a table small enough
 /// that a test's writes fill it many times over.
@@ -1397,9 +1390,7 @@ fn a_handles_rmw_that_another_write_comes_between_reads_again() {
                     .unwrap());
                 (got, a)
             });
-            while !b.cond_insert_held() {
-                std::thread::sleep(std::time::Duration::from_millis(1));
-            }
+            wait_for("the first's insert held", || b.cond_insert_held());
             assert!(b.put(key, b"from b").unwrap(), "{what}: the other's put");
             hold(false);
             h.join().unwrap()
@@ -1869,9 +1860,7 @@ fn a_conditional_insert_that_loses_its_slot_is_checked_again() {
                 };
                 (r, a)
             });
-            while !b.cond_insert_held() {
-                std::thread::sleep(std::time::Duration::from_millis(1));
-            }
+            wait_for("the first's insert held", || b.cond_insert_held());
             assert_eq!(
                 b.put_if(key, expect, b"from b").unwrap(),
                 supdb::CondWrite::Applied,

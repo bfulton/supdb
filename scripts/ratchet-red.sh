@@ -151,7 +151,7 @@ L=$R/l
 mkdir -p "$L/tests/data" "$L/scripts"
 git init -q "$L"
 cp "$ROOT"/tests/data/couplings.txt "$ROOT"/tests/data/door.txt "$ROOT"/tests/data/cost-entries.txt \
-  "$ROOT"/tests/data/unreached.txt "$ROOT"/tests/data/crypt-v2.bin "$L/tests/data/"
+  "$ROOT"/tests/data/unreached.txt "$ROOT"/tests/data/sleeps.txt "$ROOT"/tests/data/crypt-v2.bin "$L/tests/data/"
 # A file of each path the tree's NOT_HELD names, since the fixture runs the
 # tree's registry and a path it names that is not there is red.
 python3 -B -c 'import sys; sys.path.insert(0, sys.argv[1]); import ratchet; print("\n".join(ratchet.NOT_HELD))' \
@@ -287,6 +287,14 @@ has l_unreached_kind "a kind the list does not have: unlucky"
 at "$c1"; printf 'src/x.rs\tfn new_here\t3\trace\n' >>"$L/tests/data/unreached.txt"
 expect l_unreached_reason 2 check "$c1"
 has l_unreached_reason "src/x.rs fn new_here is race and gives no reason"
+# sleeps: a sleep kept in a new scope is growth; one with no reason is
+# no list.
+at "$c1"; printf 'tests/x.rs\tnew_here\t1\ta clock the test cannot move\n' >>"$L/tests/data/sleeps.txt"
+expect l_sleep_new 1 check "$c1"
+has l_sleep_new "tests/data/sleeps.txt: tests/x.rs new_here: 0 -> 1"
+at "$c1"; printf 'tests/x.rs\tnew_here\t1\t \n' >>"$L/tests/data/sleeps.txt"
+expect l_sleep_reason 2 check "$c1"
+has l_sleep_reason "tests/x.rs new_here gives no reason"
 # cost-entries: a probe given up for a reason is red; a new entry with a probe is not.
 at "$c1"; awk -F'\t' -v OFS='\t' '!/^#/ && NF==2 && !done {$2="-"; $3="a reason now"; done=1} {print}' "$L/tests/data/cost-entries.txt" >"$L/t" && mv "$L/t" "$L/tests/data/cost-entries.txt"
 expect l_entry_reason 1 check "$c1"
