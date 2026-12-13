@@ -176,7 +176,6 @@ Options::zpages_land_pct	arm	supdb-cache256tofitnotrim, supdb-cache64tofitautozp
 Options::zpages_land_scans_far	experiment	set by no arm: to be sorted
 Options::zpages_memo	arm	supdb-nocachezpagesnomemo
 Options::zpages_memo_slab	arm	supdb-zmemoslab, supdb-zstrideallslab
-Options::zpages_min_bytes	experiment	set by no arm: to be sorted
 Options::zpages_point_filter	arm	supdb-nocachezpagesnofilter, supdb-znofilter
 Options::zpages_point_keys	arm	supdb-znopointkeys
 Options::zpages_point_part	experiment	set by no arm: to be sorted

@@ -1647,6 +1647,10 @@ const ZPAGES_AHEAD_BUILDERS: usize = 2;
 /// the field, under `testing`.
 const ZPAGES_RETRY_MS: u64 = 60_000;
 
+/// `Options::zpages_min_bytes` as the library ships it; a test sets
+/// the field, under `testing`.
+const ZPAGES_MIN_BYTES: usize = zfile::ZMIN_RECS;
+
 #[derive(Clone, Debug)]
 pub struct Options {
     /// When a commit is made durable (`SyncPolicy`): `Always`, the default,
@@ -1898,6 +1902,7 @@ pub struct Options {
     /// The record bytes below which `ZPages::Always` declines a partition
     /// and writes no file. A test's: it lowers the floor to build form files
     /// of partitions a test can afford to write.
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub zpages_min_bytes: usize,
     /// Whether a form file's build drops the raw records and directory it
@@ -5004,6 +5009,15 @@ impl Options {
     /// its accessor, which is the field under the feature and nothing in a
     /// build without it, where the option does not exist.
     #[cfg(feature = "testing")]
+    pub(crate) fn zpages_min_bytes(&self) -> usize {
+        self.zpages_min_bytes
+    }
+    #[cfg(not(feature = "testing"))]
+    #[inline(always)]
+    pub(crate) fn zpages_min_bytes(&self) -> usize {
+        ZPAGES_MIN_BYTES
+    }
+    #[cfg(feature = "testing")]
     pub(crate) fn zpages_retry_ms(&self) -> u64 {
         self.zpages_retry_ms
     }
@@ -5318,7 +5332,8 @@ impl Default for Options {
             asym_pins: false,
             point_via_ord: false,
             zpages: ZPages::Auto,
-            zpages_min_bytes: zfile::ZMIN_RECS,
+            #[cfg(feature = "testing")]
+            zpages_min_bytes: ZPAGES_MIN_BYTES,
             zpages_drop_behind: true,
             #[cfg(feature = "testing")]
             zpages_retry_ms: ZPAGES_RETRY_MS,
@@ -61682,7 +61697,7 @@ impl Db {
         } else {
             zfile::build(&self.dir.join(&seg.name), &out, id, end, &{
                 let mut plan =
-                    zfile::BuildPlan::new(self.opts.zpages_min_bytes, self.opts.zpages_drop_behind);
+                    zfile::BuildPlan::new(self.opts.zpages_min_bytes(), self.opts.zpages_drop_behind);
                 plan.rides = self.opts.one_file;
                 plan.sync = self.opts.z_build_syncs(plan.drop_output);
                 plan.ahead = ZBUILD_AHEAD;
@@ -75384,7 +75399,7 @@ impl Maint {
             let _op = self.op();
             self.z_generation()
         };
-        let floor = self.opts.zpages_min_bytes;
+        let floor = self.opts.zpages_min_bytes();
         let group_bytes = zpages::ZGROUP_BYTES;
         let coding = self.opts.z_coding();
         let raw_tails = self.opts.zpages_raw_tails;
@@ -76758,7 +76773,7 @@ impl Maint {
         }
         let past = installed || self.z_land_past;
         let mut plan = zfile::BuildPlan::new(
-            self.opts.zpages_min_bytes,
+            self.opts.zpages_min_bytes(),
             self.opts.zpages_drop_behind && past,
         );
         plan.rides = self.opts.one_file;
@@ -77732,7 +77747,7 @@ impl Maint {
             self.z_past_budget
         };
         let mut plan = zfile::BuildPlan::new(
-            self.opts.zpages_min_bytes,
+            self.opts.zpages_min_bytes(),
             self.opts.zpages_drop_behind && (!dormant || past),
         );
         plan.rides = self.opts.one_file;
