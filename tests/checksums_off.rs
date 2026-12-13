@@ -248,7 +248,10 @@ fn a_superblock_flag_this_reader_does_not_know_is_refused() {
 /// says it has none.
 #[test]
 fn two_stores_one_without_checksums_seal_and_merge_side_by_side() {
-    let (loud, quiet) = (common::scratch("ck-side-on"), common::scratch("ck-side-off"));
+    let (loud, quiet) = (
+        common::scratch("ck-side-on"),
+        common::scratch("ck-side-off"),
+    );
     const ROUNDS: u32 = 40;
     const KEYS: u32 = 200;
     // Each store's writer says it is at work, so each counts the rounds the

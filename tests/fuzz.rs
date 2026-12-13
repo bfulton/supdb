@@ -3598,7 +3598,10 @@ fn run_seed_inner(seed: u64, want_cache: bool, verbose: bool) -> Result<Stats, S
         },
         if ZPAGES.get() { "z" } else { "" }
     );
-    let (dz, dr) = (common::scratch(&format!("{tag}-z")), common::scratch(&format!("{tag}-r")));
+    let (dz, dr) = (
+        common::scratch(&format!("{tag}-z")),
+        common::scratch(&format!("{tag}-r")),
+    );
     if verbose {
         eprintln!("seed {seed}{}: {cfg:?}", pin_note());
     }

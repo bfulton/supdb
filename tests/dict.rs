@@ -16,7 +16,6 @@ use supdb::blob::{open_probe, open_sparse_fence_ranges, open_sparse_ranges};
 use supdb::SegmentWriter;
 use supdb::{Blob, Bytes, MmapBytes, SegmentOptions, SparseBlob};
 
-
 /// A byte source that cannot lend and remembers every read.
 struct Recording {
     data: Vec<u8>,
@@ -591,8 +590,14 @@ fn a_source_that_serves_only_what_was_ensured_is_enough() {
 fn a_resident_directory_plans_no_first_phase_and_agrees() {
     let all = keys_and_values(700);
     for (shape, path) in [
-        ("blocks", common::scratch("resident-blocks").join("index.supdb")),
-        ("segment", common::scratch("resident-seg").join("index.supdb")),
+        (
+            "blocks",
+            common::scratch("resident-blocks").join("index.supdb"),
+        ),
+        (
+            "segment",
+            common::scratch("resident-seg").join("index.supdb"),
+        ),
     ] {
         if shape == "blocks" {
             build_blocks(&path, &all);

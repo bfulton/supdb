@@ -79706,9 +79706,10 @@ mod cipher_looks {
                 let decoy = decoy.clone();
                 std::thread::spawn(move || {
                     let t = std::time::Instant::now();
-                    crate::bytes::wait_for("a form owed to what the gate holds, or the bound", || {
-                        owed(&decoy) > 0 || t.elapsed() >= std::time::Duration::from_secs(20)
-                    });
+                    crate::bytes::wait_for(
+                        "a form owed to what the gate holds, or the bound",
+                        || owed(&decoy) > 0 || t.elapsed() >= std::time::Duration::from_secs(20),
+                    );
                     drop(gate);
                 })
             };

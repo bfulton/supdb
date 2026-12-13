@@ -9984,7 +9984,8 @@ fn an_unlisted_sleep_fails_and_a_listed_one_passes() {
     );
     let e = sleeps_check(&src, &listed).expect_err("a unit test's sleep");
     assert!(
-        e.contains(&format!("src/db/zselect.rs {probe}: 1 > 0 listed")) && !e.contains("engine_pause"),
+        e.contains(&format!("src/db/zselect.rs {probe}: 1 > 0 listed"))
+            && !e.contains("engine_pause"),
         "{e}"
     );
     // A listed one gone: the file is lowered.

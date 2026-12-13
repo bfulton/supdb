@@ -23,7 +23,6 @@ use supdb::bytes::{Bytes, MmapBytes, VecBytes};
 use supdb::SegmentWriter;
 use supdb::{Blob, BlobOptions, SegmentOptions};
 
-
 /// A key-multivalue segment shaped like a term index: a few thousand
 /// keys, wildly uneven run lengths, values grouped by key.
 ///
@@ -2149,7 +2148,8 @@ fn a_scan_hands_out_the_bytes_read_all_does() {
             "scan-bytes-lz4"
         } else {
             "scan-bytes"
-        }).join("segment.supdb");
+        })
+        .join("segment.supdb");
         let want = build(&path, 400, compress);
         let blob = Blob::open(unsafe { MmapBytes::open(&path) }.expect("map")).expect("open");
 

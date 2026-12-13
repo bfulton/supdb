@@ -35,7 +35,6 @@ use supdb::bytes::Bytes;
 use supdb::SegmentWriter;
 use supdb::{Blob, SegmentOptions};
 
-
 /// A byte source that cannot lend and remembers every read.
 ///
 /// Cannot lend on purpose: this is the browser's shape (`supdb_host_read`

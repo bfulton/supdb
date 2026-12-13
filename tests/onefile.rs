@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 use supdb::{Db, Options};
 
 mod common;
-use common::{kv, scratch, vf, wait_for, wait_for_with, wait_past};
+use common::{kv, scratch, vf, wait_for, wait_past};
 
 /// A store in one file that seals and merges at a few tens of kilobytes,
 /// the segment work on a thread of its own or inline.
@@ -1425,7 +1425,7 @@ fn a_failed_sync_of_the_tables_description_lists_nothing_it_was_for() {
         forms(&db)
     );
     let listed = before.listed;
-    wait_for_with(
+    common::wait_for_with(
         || !db.one_sync_fault_pending(),
         || {
             format!(
