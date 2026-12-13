@@ -36,7 +36,6 @@ src/blob.rs	impl<B:Bytes>Blob<B>::fn run_slice	9	untested
 src/blob.rs	fn pick_super	7	untested
 src/blob.rs	impl<B:Bytes>Blob<B>::fn open_with	7	untested
 src/blob.rs	impl<B:Bytes>Blob<B>::fn scan_pieces	6	untested
-src/blob.rs	impl<B:Bytes>Blob<B>::fn block_extents	5	untested
 src/blob.rs	fn ask_window	4	untested
 src/blob.rs	fn open_head	4	untested
 src/blob.rs	impl<B:Bytes>Blob<B>::fn prefetch_slot	4	untested
@@ -44,11 +43,8 @@ src/blob.rs	impl<B:Bytes>Blob<B>::fn verify	4	untested
 src/blob.rs	impl<B:Bytes>Blob<B>::fn read_block_run	3	untested
 src/blob.rs	fn open_sparse_fence_ranges_opts	2	untested
 src/blob.rs	fn open_sparse_ranges_opts	2	untested
-src/blob.rs	fn sparse_fence_ranges_via	2	untested
-src/blob.rs	fn sparse_open_ranges_via	2	untested
 src/blob.rs	fn varint_len	2	untested
 src/blob.rs	impl Sec::fn read	2	untested
-src/blob.rs	impl<B:Bytes>Blob<B>::fn block_table_bytes	2	untested
 src/blob.rs	impl<B:Bytes>Blob<B>::fn fixed_runs	2	untested
 src/blob.rs	impl<B:Bytes>Blob<B>::fn read_exts_inline	2	untested
 src/blob.rs	impl<B:Bytes>SparseBlob<B>::fn index_bytes	2	untested
@@ -144,7 +140,6 @@ src/db.rs	impl Maint::fn z_start	19	untested
 src/db.rs	impl Db::fn close_run	18	untested
 src/db.rs	impl Reader::fn carry_snapshot	18	untested
 src/db.rs	impl Reader::fn scan_blocks	18	untested
-src/db.rs	impl Reader::fn block_cache_layout	17	untested
 src/db.rs	impl AlignedWriter::fn read_section	16	untested
 src/db.rs	impl Db::fn zpages_settle_with	16	untested
 src/db.rs	impl MemTable::fn stream_rec_off_of	16	untested
@@ -181,7 +176,6 @@ src/db.rs	impl Maint::fn z_join_asks	8	untested
 src/db.rs	impl Maint::fn z_sample_refresh	8	untested
 src/db.rs	impl MergeSteps::fn print	8	untested
 src/db.rs	impl Reader::fn part_values_z	8	untested
-src/db.rs	impl Reader::fn refill_forms	8	untested
 src/db.rs	fn thread_majflt	7	untested
 src/db.rs	fn thread_minflt	7	untested
 src/db.rs	impl Db::fn log_named_past_runs	7	race	its count differs between whole runs of the group on one engine: 7, 7 and 6 lines in three runs (8095aeb, 2b2ed14, 508c266); a branch a schedule reaches, held at the largest until a seam holds it or the reason is accepted
@@ -226,7 +220,6 @@ src/db.rs	impl Maint::fn z_reading_from_files	4	untested
 src/db.rs	impl Reader::fn build_ahead_job	4	untested
 src/db.rs	impl Reader::fn forget_form_unretracted	4	untested
 src/db.rs	impl Reader::fn forms_off_trace	4	untested
-src/db.rs	impl Reader::fn splice_bounds	4	untested
 src/db.rs	impl SegmentWriter::fn mark	4	untested
 src/db.rs	impl SegmentWriter::fn mark_stream	4	untested
 src/db.rs	impl SlotSet::fn contains	4	untested
@@ -273,7 +266,6 @@ src/db.rs	impl Reader::fn leave_idle	3	untested
 src/db.rs	impl Reader::fn scan_tick	3	untested
 src/db.rs	impl Reader::fn shed	3	untested
 src/db.rs	impl Reader::fn snapshot_stands	3	untested
-src/db.rs	impl Reader::fn state_gen	3	untested
 src/db.rs	impl Reader::fn uncount_scan	3	untested
 src/db.rs	impl Reader::fn zwindow_close	3	untested
 src/db.rs	impl Seg::fn open_ord	3	untested
@@ -293,7 +285,6 @@ src/db.rs	impl AlignedWriter::fn patch_head	2	untested
 src/db.rs	impl Db::fn checkpoint	2	untested
 src/db.rs	impl Db::fn delete	2	untested
 src/db.rs	impl Db::fn drop_record_pages	2	untested
-src/db.rs	impl Db::fn fail_next_run_writes_twice	2	untested
 src/db.rs	impl Db::fn fill_runs	2	untested
 src/db.rs	impl Db::fn finish_run	2	untested
 src/db.rs	impl Db::fn forms_by_partition	2	untested
@@ -334,7 +325,6 @@ src/db.rs	impl Reader::fn build_rest_unless	2	untested
 src/db.rs	impl Reader::fn build_settled	2	untested
 src/db.rs	impl Reader::fn cache_seek_exact	2	untested
 src/db.rs	impl Reader::fn convert_settled	2	untested
-src/db.rs	impl Reader::fn form_choices	2	untested
 src/db.rs	impl Reader::fn forms_trim_looks	2	untested
 src/db.rs	impl Reader::fn forms_trim_us	2	untested
 src/db.rs	impl Reader::fn may_write_shared	2	untested
@@ -356,7 +346,6 @@ src/db.rs	impl Reader::fn scan_partitions	2	untested
 src/db.rs	impl Reader::fn set_isolation	2	untested
 src/db.rs	impl Reader::fn settle_density	2	untested
 src/db.rs	impl Reader::fn signal_scan	2	untested
-src/db.rs	impl Reader::fn upkeep_passes_begun	2	untested
 src/db.rs	impl Readers::fn sync_pins	2	untested
 src/db.rs	impl Seg::fn open_full	2	untested
 src/db.rs	impl Seg::fn own_heads	2	untested
@@ -528,7 +517,6 @@ src/db.rs	impl SegmentWriter::fn write_out_with	1	untested
 src/db.rs	impl SegmentWriter::fn write_sorted	1	untested
 src/db.rs	impl SeqTo::fn load	1	untested
 src/db.rs	impl Shared::fn put_maint_err	1	untested
-src/db.rs	impl Shared::fn wedged_err	1	untested
 src/db.rs	impl Since::fn file	1	untested
 src/db.rs	impl Since::fn meets	1	untested
 src/db.rs	impl Slab<MemEntry>::fn peek_shared_head	1	untested
@@ -837,29 +825,19 @@ src/db/zselect.rs	fn parse_stat_v1	1	untested
 src/db/zselect.rs	fn secs	1	untested
 src/db/zselect.rs	impl FormPart::fn density	1	untested
 src/flatindex.rs	fn encode_inline	55	untested
-src/flatindex.rs	impl FlatIndex::fn slot_for_insert	18	untested
 src/flatindex.rs	impl FlatIndex::fn slot_of	18	untested
-src/flatindex.rs	impl FlatIndex::fn dir_slot_of	8	untested
 src/flatindex.rs	impl FlatIndex::fn reserve	8	untested
-src/flatindex.rs	impl FlatIndex::fn spare_dir	8	untested
-src/flatindex.rs	fn decode_blocks	6	untested
-src/flatindex.rs	impl FlatIndex::fn slot_value	4	untested
 src/flatindex.rs	impl KeyHash::fn seed	4	untested
 src/flatindex.rs	fn plan_inline	3	untested
 src/flatindex.rs	fn section_layout	3	untested
 src/flatindex.rs	impl FlatIndex::fn parse_head	3	untested
 src/flatindex.rs	impl Seed::fn draw	3	untested
 src/flatindex.rs	impl<'a, B:crate::bytes::Bytes + ?Sized>Pieces<'a, B>::fn window	3	untested
-src/flatindex.rs	fn is_block_section	2	untested
 src/flatindex.rs	fn plan	2	untested
 src/flatindex.rs	impl FlatIndex::fn bump	2	untested
-src/flatindex.rs	impl FlatIndex::fn dir_entries	2	untested
 src/flatindex.rs	impl FlatIndex::fn dir_state	2	untested
-src/flatindex.rs	impl FlatIndex::fn rank_for	2	untested
 src/flatindex.rs	impl FlatIndex::fn record	2	untested
 src/flatindex.rs	impl FlatIndex::fn search	2	untested
-src/flatindex.rs	impl FlatIndex::fn set_bump	2	untested
-src/flatindex.rs	impl<'a>FenceView<'a>::fn region_len	2	untested
 src/flatindex.rs	impl<B:?Sized>Clone for Pieces<'_, B>::fn clone	2	untested
 src/flatindex.rs	fn compact_fixed_tomb_at	1	untested
 src/flatindex.rs	fn enc_phase	1	untested

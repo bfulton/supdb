@@ -1433,11 +1433,6 @@ impl<'a> FenceView<'a> {
         })
     }
 
-    /// Bytes the fence region spans: offsets plus blob.
-    pub fn region_len(&self) -> usize {
-        self.offs.len() + self.blob.len()
-    }
-
     fn key(&self, i: usize) -> Option<&'a [u8]> {
         let a = rd_u32(self.offs, i * 4)? as usize;
         let b = rd_u32(self.offs, (i + 1) * 4)? as usize;
@@ -3235,23 +3230,6 @@ impl FlatIndex {
         None
     }
 
-    /// Where an insertion would write the next directory, and how big a set it
-    /// may hold. `None` when this index was built without room to insert.
-    ///
-    /// The inactive buffer, always: the live one is being read.
-    pub fn spare_dir(&self) -> Option<(usize, usize)> {
-        if self.dir_cap == 0 {
-            return None;
-        }
-        let second = self.dir_base + self.dir_cap * 4;
-        let spare = if self.dir.0 == self.dir_base {
-            second
-        } else {
-            self.dir_base
-        };
-        Some((spare, self.dir_cap))
-    }
-
     /// The word that publishes a directory: which buffer, and how many keys.
     pub fn dir_state(at: usize, nkeys: usize) -> u64 {
         ((at as u64) << 32) | nkeys as u64
@@ -3420,76 +3398,6 @@ impl FlatIndex {
         recs.record(off).map(|(k, e, t, _)| (k, e, t))
     }
 
-    /// Where a key that is *not* present would claim a hash slot.
-    ///
-    /// The probe stops at the first empty slot, which is where a lookup for
-    /// this key would give up, so storing there is what makes it findable.
-    /// Returns None if the key is already present -- the caller wants
-    /// `slot_of` for that -- or if the table is too full to take another,
-    /// which is the load factor `plan` sizes for.
-    pub fn slot_for_insert(&self, sec: &[u8], key: &[u8]) -> Option<usize> {
-        let hash = sec.get(self.hash.0..self.hash.1)?;
-        let h = self.key_hash.hash(key);
-        let tag = ((h >> 56) | 1) & 0xff;
-        let mut s = first_slot(h, self.mask);
-        for _ in 0..self.hash_cap {
-            let at = s * SLOT;
-            let packed = rd_u64(hash, at)?;
-            if packed == 0 {
-                return Some(self.hash.0 + at);
-            }
-            if packed >> 56 == tag {
-                let off = (packed & 0x00ff_ffff_ffff_ffff) as usize;
-                if let Some((k, _)) = self.record(sec, off) {
-                    if k == key {
-                        return None;
-                    }
-                }
-            }
-            s = (s + 1) & self.mask;
-            crate::flatindex::count_step(crate::flatindex::Steps::Lookup);
-        }
-        None
-    }
-
-    /// The rank a key sits at, or would be inserted at to keep the order.
-    pub fn rank_for<'a, S: Sect<'a>>(&self, sec: S, key: &[u8]) -> usize {
-        self.seek_with(sec, key, true).min(self.nkeys)
-    }
-
-    /// The live directory's entries, for building the next one.
-    pub fn dir_entries<'a>(&self, sec: &'a [u8]) -> Option<&'a [u8]> {
-        sec.get(self.dir.0..self.dir.0 + self.nkeys * 4)
-    }
-
-    /// Where in the section a key's *directory* entry lives, if it is present.    /// Where in the section a key's *directory* entry lives, if it is present.
-    ///
-    /// The flat index carries two ways to reach a record: the hash, for a
-    /// point lookup, and a rank-ordered directory of record offsets, for a
-    /// scan. An in-place update writes a new record into the slack and
-    /// republishes it by storing its offset -- and it has to store that offset
-    /// in *both*, or the two disagree.
-    ///
-    /// They did. `checkpoint_in_place` updated the hash and not the directory,
-    /// so after any in-place checkpoint `read_all` returned the new value and
-    /// `scan` returned the old one, silently, for every key updated that way.
-    /// A reduced reproducer is `a_scan_sees_what_an_in_place_checkpoint_wrote`.
-    ///
-    /// The rank is unchanged by an update -- only an insertion moves ranks,
-    /// and `checkpoint_in_place` declines those -- so this is a search for
-    /// where the key already sits, not a re-sort.
-    pub fn dir_slot_of(&self, sec: &[u8], key: &[u8]) -> Option<usize> {
-        let rank = self.seek_with(sec, key, true);
-        if rank >= self.nkeys {
-            return None;
-        }
-        let k = self.key_at(sec, rank)?;
-        if k != key {
-            return None;
-        }
-        Some(self.dir.0 + rank * 4)
-    }
-
     /// Where in the section a key's hash slot lives, if the key is present.    /// Where in the section a key's hash slot lives, if the key is present.
     ///
     /// The one thing an incremental update needs: the address of the word to
@@ -3521,10 +3429,6 @@ impl FlatIndex {
 
     pub fn bump(&self) -> usize {
         self.bump
-    }
-
-    pub fn set_bump(&mut self, at: usize) {
-        self.bump = at.clamp(0, self.recs_cap);
     }
 
     /// Serialize one record, for writing into the slack.
@@ -3605,13 +3509,6 @@ impl FlatIndex {
 
     /// The header word holding the bump cursor, so the writer can publish it.
     pub const BUMP_AT: usize = 112;
-
-    /// What a slot must contain to point at `rel` for `key`.
-    pub fn slot_value(&self, key: &[u8], rel: u32) -> u64 {
-        let h = self.key_hash.hash(key);
-        let tag = ((h >> 56) | 1) & 0xff;
-        (tag << 56) | rel as u64
-    }
 
     /// Position of the first key at or after `key`.
     /// The fence key at entry `i`, borrowed from the blob.
@@ -4545,33 +4442,6 @@ pub fn encode_blocks(
 pub struct MappedBlocks {
     off: usize,
     n: usize,
-}
-
-/// Is this section the flat block table rather than the varint one?
-///
-/// The reader used to decide by "uncompressed, so probably flat", and fall
-/// back to the varint decoder for anything the flat parser refused. That
-/// fallback cannot tell "this is the older format" from "this is the newer
-/// format and I would not read it", so it answered a scan of a perfectly good
-/// store with 83 blocks where the table held 91 -- a wrong answer, not an
-/// error. The magic is the discriminator; whether to *map* it is a separate
-/// question.
-pub fn is_block_section(sec: &[u8]) -> bool {
-    rd_ne_u32(sec, 0) == Some(BLK_MAGIC)
-}
-
-/// The flat block table copied out into an owned Vec.
-///
-/// The same bytes `MappedBlocks` borrows, so the two are a fair pair to
-/// measure against each other: one open that copies, against a borrow that
-/// revalidates per access.
-pub fn decode_blocks(sec: &[u8]) -> Option<Vec<crate::block::BlockLoc>> {
-    let meta = MappedBlocks::parse(sec)?;
-    let mut out = Vec::with_capacity(meta.len());
-    for i in 0..meta.len() {
-        out.push(meta.get(sec, i)?);
-    }
-    Some(out)
 }
 
 impl MappedBlocks {

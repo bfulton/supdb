@@ -1531,11 +1531,6 @@ impl<B: Bytes> Blob<B> {
         }
     }
 
-    /// Bytes of block table this reader addresses.
-    pub fn block_table_bytes(&self) -> usize {
-        self.blk.len()
-    }
-
     pub fn blocks(&self) -> usize {
         self.blocks.len()
     }
@@ -2307,26 +2302,6 @@ impl<B: Bytes> Blob<B> {
             "an extent names block {id} but the table has {}",
             self.blocks.len()
         )))
-    }
-
-    /// Byte ranges holding block payload, as (offset, stored length).
-    ///
-    /// Diagnostic. A corruption experiment that picks byte offsets uniformly
-    /// mostly lands in padding or in an index section, so a "how much damage
-    /// goes unnoticed" figure taken that way says more about the file's
-    /// layout than about the engine's integrity checking. This lets a caller
-    /// aim at bytes that actually carry data. An fsck-style tool would want
-    /// the same thing.
-    ///
-    /// Every block in a segment's table is live: a segment is written once and
-    /// nothing in it is ever superseded, so unlike a store there is no
-    /// orphaned block whose damage would be undetectable and correctly so.
-    pub fn block_extents(&self) -> Vec<(u64, u64)> {
-        (0..self.blocks.len() as u32)
-            .filter_map(|id| self.loc_of(id).ok())
-            .filter(|loc| loc.stored > 0)
-            .map(|loc| (loc.off, loc.stored as u64))
-            .collect()
     }
 
     /// Has chunk `j` of block `i` already been checksummed by this reader?
@@ -3829,23 +3804,10 @@ fn fence_region(h: &flatindex::Header, sec_len: usize) -> Result<(usize, usize)>
     Ok(flatindex::fence_span(h, sec_len))
 }
 
-/// `open_sparse_ranges`, reading the superblock through the source. For a
-/// host whose bytes are reached only by offset -- the wasm module -- so the
-/// two open plans need no bytes carried across the boundary.
-pub fn sparse_open_ranges_via<B: Bytes>(src: &B) -> Result<Vec<(u64, u64)>> {
-    sparse_open_ranges_via_opts(src, false)
-}
-
 pub fn sparse_open_ranges_via_opts<B: Bytes>(src: &B, directory: bool) -> Result<Vec<(u64, u64)>> {
     let mut head = vec![0u8; (open_probe()).min(src.len()) as usize];
     src.read_at(0, &mut head)?;
     open_sparse_ranges_opts(&head, src.len(), directory)
-}
-
-/// `open_sparse_fence_ranges`, reading the superblock and the index header
-/// through the source; the first plan must be resident.
-pub fn sparse_fence_ranges_via<B: Bytes>(src: &B) -> Result<Vec<(u64, u64)>> {
-    sparse_fence_ranges_via_opts(src, false)
 }
 
 pub fn sparse_fence_ranges_via_opts<B: Bytes>(src: &B, directory: bool) -> Result<Vec<(u64, u64)>> {

@@ -38850,17 +38850,6 @@ impl Reader {
         out
     }
 
-    /// A test's: the splice bounds of block `b` of the `part`th partition
-    /// (`block_bounds`), the keys a builder's install bounds a block by;
-    /// `None` past the partitions or the partition's blocks.
-    #[cfg(feature = "testing")]
-    #[doc(hidden)]
-    pub fn splice_bounds(&self, part: usize, b: usize) -> Option<BlockBounds> {
-        let _entered = self.enter();
-        let seg = self.segs().iter().take_while(|s| s.level > 0).nth(part)?;
-        (b < seg.blocks()).then(|| self.block_bounds(seg, b))
-    }
-
     /// A test's: the bounds every level-0 piece holds against every
     /// partition (`block_bounds_of`), as the partition's place among the
     /// partitions, the piece's among the pieces, and the bounds; nothing
@@ -39191,15 +39180,6 @@ impl Reader {
     #[doc(hidden)]
     pub fn upkeep_passes_ended(&self) -> u64 {
         self.shared.upkeep.passes.load(AtomicOrdering::Relaxed)
-    }
-
-    /// A test's: the passes the store's upkeep thread has begun. Where it
-    /// equals `upkeep_passes_ended`, read after it, no pass is in flight,
-    /// so a count of the passes taken then is of every pass begun before.
-    #[cfg(feature = "testing")]
-    #[doc(hidden)]
-    pub fn upkeep_passes_begun(&self) -> u64 {
-        self.shared.upkeep.begun.load(AtomicOrdering::Acquire)
     }
 
     /// Of the layered reads `point_lean_reads` counts, the ones the read
@@ -43587,14 +43567,6 @@ impl Reader {
         })
     }
 
-    /// EXPERIMENT: what the reads chose: blocks promoted to a copy
-    /// beside their cheap form, copies dropped by a write, block walks
-    /// over a copy, block walks over the cheap form, and the bytes the
-    /// copies hold now.
-    pub fn form_choices(&self) -> [u64; 5] {
-        self.fs().choices.get()
-    }
-
     /// Block walks that stopped at the last key of a window cut short of
     /// its sources, keys a delete left no value of among the window's, and
     /// resumed the scan above it (`Overlay::cut`).
@@ -47623,53 +47595,6 @@ impl Reader {
         (claimed, holds)
     }
 
-    /// PROTOTYPE: the copies' layout, for a measurement: bytes of their
-    /// value arrays no entry points at, and entries whose run does not
-    /// start where the entry before it ends -- runs a patch appended
-    /// rather than laid in key order.
-    #[cfg(feature = "testing")]
-    #[doc(hidden)]
-    pub fn block_cache_layout(&self) -> (usize, usize, usize) {
-        let _e = self.enter();
-        let (mut dead, mut scattered, mut ents) = (0usize, 0usize, 0usize);
-        for t in self.fs().tables.borrow().iter() {
-            for c in t.borrow().iter().flat_map(|t| t.slots.iter()).flatten() {
-                if let Cached::Block(b) = &**c {
-                    // A packed copy is its entries in order and no dead
-                    // byte.
-                    if b.fixed.is_some() {
-                        ents += b.len();
-                        continue;
-                    }
-                    let live: usize = b.ents.iter().map(|e| e[3] as usize).sum();
-                    dead += b.vals.len() - live;
-                    ents += b.ents.len();
-                    scattered += b
-                        .ents
-                        .windows(2)
-                        .filter(|w| w[1][2] != w[0][2] + w[0][3])
-                        .count();
-                }
-            }
-        }
-        (dead, scattered, ents)
-    }
-
-    /// PROTOTYPE: the writer's tables dropped and made again from the
-    /// store as it stands, for a measurement of a form's layout: the
-    /// same content laid out by a build rather than by the patches.
-    #[cfg(feature = "testing")]
-    #[doc(hidden)]
-    pub fn refill_forms(&mut self) -> Result<()> {
-        std::mem::forget(self.enter());
-        let op = Op(self);
-        self.drop_blocks_for(3);
-        self.fs().publish_due.set(true);
-        let done = self.maintain_forms();
-        drop(op);
-        done
-    }
-
     /// A test's: the writer's block forms dropped as a look whose rebase
     /// is refused drops them (`drop_blocks`), in an operation of its own.
     #[cfg(feature = "testing")]
@@ -49009,16 +48934,6 @@ impl Reader {
     pub fn unsealed_keys(&self) -> usize {
         let _entered = self.enter();
         self.mem().len() + self.frozen().iter().map(|f| f.len()).sum::<usize>()
-    }
-
-    /// Live segment count by level: (partitioned, L0). The compaction
-    /// experiment reports both, because "how many segments does a read
-    /// touch" is the whole question.
-    #[cfg(feature = "testing")]
-    #[doc(hidden)]
-    pub fn state_gen(&self) -> u64 {
-        let _e = self.enter();
-        self.state().gen
     }
 
     pub fn levels(&self) -> (usize, usize) {
@@ -60619,15 +60534,6 @@ impl Db {
     #[doc(hidden)]
     pub fn fail_next_run_write_partial(&mut self) {
         self.run_fault(RUN_FAULT_PARTIAL);
-    }
-
-    /// A test's: the next two writes of the direct run's file (as
-    /// `fail_next_run_write` names it) fail having written nothing, as a
-    /// device whose failure outlasts the first retry would.
-    #[cfg(feature = "testing")]
-    #[doc(hidden)]
-    pub fn fail_next_run_writes_twice(&mut self) {
-        self.run_fault(RUN_FAULT_TWICE);
     }
 
     /// A test's: the next write of the direct run's file (as
