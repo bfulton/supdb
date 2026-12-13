@@ -81,10 +81,12 @@ for g in $groups; do
       say enc
       # A target directory of its own: the two builds differ in their
       # features, and one written over the other is `lmdb` refused, or the
-      # encrypted arms refused, in the middle of somebody's pairing.
-      cargo build --release --no-default-features --features enc --target-dir target-enc --bin bench
-      cargo clippy --release --no-default-features --features enc --target-dir target-enc --lib --bins -- -D warnings
-      out=$(cargo test --profile checked --no-default-features --features enc,testing --target-dir target-enc --lib enc:: 2>&1) || {
+      # encrypted arms refused, in the middle of somebody's pairing. With
+      # the engine's cipher (`cipher`): the roster's `supdb-cipher` is the
+      # engine under one, which a build without it refuses.
+      cargo build --release --no-default-features --features enc,cipher --target-dir target-enc --bin bench
+      cargo clippy --release --no-default-features --features enc,cipher --target-dir target-enc --lib --bins -- -D warnings
+      out=$(cargo test --profile checked --no-default-features --features enc,cipher,testing --target-dir target-enc --lib enc:: 2>&1) || {
         printf '%s\n' "$out"
         exit 1
       }

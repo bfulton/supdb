@@ -437,6 +437,30 @@ jobs:
       - name: Build the reader and the floor, and test the decrypter
         run: sh scripts/check.sh wasm
 
+  cipher:
+    # Every test on the library built with its cipher (`cipher`), the
+    # feature off as the library ships: the `test` job's whole run on the
+    # other build, on each Linux architecture, where alone a store under a
+    # cipher is made. The `test` job's stride and onefile groups run on
+    # this build already; this is the plain run beside them.
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    # The test group took 17.5 minutes of the x86 leg's run at 261404f,
+    # with its build before it; this group runs the same binaries on the
+    # other build, and a build from no cache of its own.
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: The pinned toolchain
+        run: sh scripts/toolchain.sh
+      - name: Every test on the library built with its cipher
+        run: sh scripts/check.sh cipher
+
   msrv:
     # The crates built with the oldest toolchain the manifests say they
     # support (`rust-version`): the library with its tests and examples,

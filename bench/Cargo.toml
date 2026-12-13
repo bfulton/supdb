@@ -123,7 +123,7 @@ lmdb = ["dep:heed"]
 # twins. A build of its own, since LMDB's two lines cannot be linked
 # together, and one that needs OpenSSL's headers on the host:
 #
-#   cargo build --release --no-default-features --features enc --bin bench
+#   cargo build --release --no-default-features --features enc,cipher --bin bench
 #
 # Every other arm is in that binary as it is in the default one, so a
 # pairing against `supdb-cipher`, or against the plain arms, is one process.

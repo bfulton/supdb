@@ -1249,7 +1249,7 @@ off:
   tables are the plain arm's: thirty-eight after the ordered load at three
   hundred thousand keys and eight after the shuffled, forty-three and eight
   at three million (the same example in the encrypted build, `cargo run
-  --release --no-default-features --features enc --target-dir target-enc
+  --release --no-default-features --features enc,cipher --target-dir target-enc
   --example check_reach -- SIZE rocksdb-tuned-enc`, at the commit that
   wrote this sentence).
 - LMDB. Nothing: its pages carry no checksum. `lmdb3-enc` checks a page's
@@ -1367,10 +1367,13 @@ other two stores authenticate every byte, and the arm says so rather than
 being given a tag RocksDB's mechanism does not have. Both ciphers are
 OpenSSL's, a context a thread keyed once, the shape their deployments run;
 each has a buffered twin (`-nosync`). They are a build of their own,
-`--no-default-features --features enc`, since LMDB's two lines define the
-same C symbols and one binary links one of them: in that build the `lmdb`
+`--no-default-features --features enc,cipher`, since LMDB's two lines define
+the same C symbols and one binary links one of them: in that build the `lmdb`
 arms are refused by name and every other arm is as it is in the default
 one, so a pairing against `supdb-cipher` or the plain arms is one process.
+The engine's cipher (`cipher`) is in that build and in no default one: the
+default binary links the engine as it ships, and refuses a cipher arm by
+name (`engines::CIPHER_REFUSED`).
 `bench run --arms enc` is the encrypted roster, both guarantee groups, each
 encrypted store beside its plain twin; its rows are no part of the
 standing series, whose class they would otherwise share, so they are

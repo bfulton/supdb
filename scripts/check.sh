@@ -31,7 +31,8 @@
 #
 # Groups:
 #   build    the crate, release
-#   test     cargo test (unit and integration, every target), optimized
+#   test     cargo test (unit and integration, every target) on the library
+#            as it ships, its cipher off, optimized
 #            with overflow and invariant checks on, and a bounded seed
 #            range of the differential fuzz with handles that write
 #            (ZFUZZ_SHARE), failing a range whose stores never went to the
@@ -39,11 +40,15 @@
 #            rollback, a failed commit and a refused write, and steps of
 #            the segment work failed and answered (ZFUZZ_ROLLBACK), in the
 #            clear and under a cipher, failing a range that dropped none
-#            out of a table or failed no step of a kind, and one with the
+#            out of a table or failed no step of a kind (the cipher's range
+#            on the build with it, `cipher`), and one with the
 #            `z` store's key sections checked as they are read
 #            (ZFUZZ_KEYCHECK), failing a range whose reopens left no
 #            segment on its checks or returned none to the plain mapping
-#   stride   the tests again with the stride form forced (an EXPERIMENT,
+#   stride   on the library built with its cipher (`cipher`), where with
+#            onefile the tests of a store under a cipher run, each group
+#            held to having run three of tests/cipher.rs's by name: the
+#            tests again with the stride form forced (an EXPERIMENT,
 #            `Options::zpages_stride`): every test that forces the compact
 #            form or names no form, under SUPDB_TEST_STRIDE (tests/common),
 #            and bounded seed ranges of the differential fuzz and of its
@@ -57,7 +62,8 @@
 #            between two hand runs: the adaptations it made of other tests,
 #            and the stride form under threads and under a checkpoint, ran
 #            in no gate
-#   onefile  the tests again with their stores kept in one file (an
+#   onefile  on the library built with its cipher, as stride is: the
+#            tests again with their stores kept in one file (an
 #            EXPERIMENT, `Options::one_file`): every test that takes its
 #            options from tests/common, under SUPDB_TEST_ONEFILE, so that
 #            its seals, merges, form builds and opens go through the
@@ -72,10 +78,11 @@
 #            segment on its checks. The test group's binaries. Its
 #            own group for the stride group's reason: a switch only a
 #            hand ran holds nothing between two hand runs
-#   lint     clippy at -D warnings, for this host and for the macOS target
-#            (the library alone from a host that is not a Mac), and for the
-#            library as it ships, without the tests' seams and reading no
-#            environment (scripts/shipped/clippy.toml), the format
+#   lint     clippy at -D warnings, for this host and for the macOS target,
+#            each with the cipher and without, and for the library as it
+#            ships, without the tests' seams and reading no environment
+#            (scripts/shipped/clippy.toml), with its cipher and without;
+#            rustdoc both ways; the format
 #            gate, on Linux the door (scripts/door: the
 #            library's file, mapping and advice calls by symbol) with its
 #            red input, and the seal's red input (scripts/seal-red.sh: the
@@ -199,6 +206,12 @@
 #            set: it is that host's alone, and refuses any other.
 #            .github/workflows/apple-silicon.yml runs it on a macOS runner
 #            where a pull request changes the capture
+#   cipher   every test on the library built with its cipher: the test
+#            group's whole run on the other build, then three of
+#            tests/cipher.rs's asked for by name. Not in the default set:
+#            the default set's stride and onefile groups run on that build
+#            already, and this is the plain run beside them, which CI runs
+#            as a job of its own on each Linux architecture
 #   msrv     the crates built with the oldest toolchain they say they
 #            support, the manifests' `rust-version`: the library with its
 #            binaries, tests and examples, the library for the browser
@@ -261,6 +274,31 @@ groups="${*:-$ALL}"
 
 say() { printf '\n=== %s ===\n' "$1"; }
 
+# The count that a group on the library built with its cipher ran the
+# tests of a store under one, under the group's own switches (its second
+# argument, as `env` takes them): three of tests/cipher.rs's, which make a
+# store under a cipher and read it back, each asked for by name, since a
+# test renamed is a test the group stopped running and a run of none is
+# green. Off Linux no store under a cipher is made, and none is asked for.
+CIPHER_NAMED="a_store_under_a_cipher_reads_as_itself_and_is_ciphertext_in_its_directory
+a_store_under_a_cipher_opens_under_no_other
+a_snapshot_under_a_cipher_holds_its_state_and_none_of_the_cache"
+cipher_ran() {
+  [ "$(uname -s)" = Linux ] || return 0
+  # shellcheck disable=SC2086
+  out=$(env $2 cargo test --profile checked --features cipher --test cipher -- --exact \
+    $CIPHER_NAMED 2>&1) || {
+    printf '%s\n' "$out"
+    exit 1
+  }
+  for t in $CIPHER_NAMED; do
+    printf '%s\n' "$out" | grep -q "^test $t \.\.\. ok" || {
+      echo "$1: the cipher's test $t did not run" >&2
+      exit 1
+    }
+  done
+}
+
 for g in $groups; do
   case "$g" in
     build)
@@ -295,10 +333,13 @@ for g in $groups; do
       # Linux, the one platform a store under a cipher is made on (its
       # plaintext is in memory files), as the fuzz's own ranges under a
       # cipher are.
+      # The library built with its cipher (`cipher`), the stride and
+      # onefile groups' build, so that the gate builds the fuzz once more
+      # and no more.
       if [ "$(uname -s)" = Linux ]; then
         ZFUZZ_CIPHER=1 ZFUZZ_ROLLBACK=1 ZFUZZ_CACHE=all ZFUZZ_OPTVARY=1 \
           ZFUZZ_SYNCVARY=1 ZFUZZ_FROM=0 ZFUZZ_TO=24 \
-          cargo test --profile checked --test fuzz fuzz_range -- --exact
+          cargo test --profile checked --features cipher --test fuzz fuzz_range -- --exact
       fi
       # The differential fuzz with the `z` store's key sections checked as
       # they are read (`KeyCheck::AtFirstRead`) against `r` checking them
@@ -310,18 +351,24 @@ for g in $groups; do
       ;;
     stride)
       say "stride"
-      SUPDB_TEST_STRIDE=1 cargo test --profile checked --no-fail-fast
+      # On the library built with its cipher (`cipher`): the test group runs
+      # every test on the library as it ships, and this group and onefile
+      # are where the tests of a store under a cipher run, each held to
+      # having run (`cipher_ran`).
+      SUPDB_TEST_STRIDE=1 cargo test --profile checked --features cipher --no-fail-fast
       ZFUZZ_ZPAGES=1 ZFUZZ_STRIDE=1 ZFUZZ_FROM=0 ZFUZZ_TO=24 \
-        cargo test --profile checked --test fuzz fuzz_range -- --exact
+        cargo test --profile checked --features cipher --test fuzz fuzz_range -- --exact
       ZFUZZ_ZPAGES=1 ZFUZZ_STRIDE=1 ZFUZZ_FROM=0 ZFUZZ_TO=4 \
-        cargo test --profile checked --test fuzz concurrent_range -- --exact
+        cargo test --profile checked --features cipher --test fuzz concurrent_range -- --exact
       ZFUZZ_ZPAGES=1 ZFUZZ_STRIDE=1 ZFUZZ_CONVERT=1 ZFUZZ_FROM=0 ZFUZZ_TO=24 \
-        cargo test --profile checked --test fuzz fuzz_range -- --exact
+        cargo test --profile checked --features cipher --test fuzz fuzz_range -- --exact
       ZFUZZ_ZPAGES=1 ZFUZZ_STRIDE=1 ZFUZZ_CONVERT=1 ZFUZZ_FROM=0 ZFUZZ_TO=4 \
-        cargo test --profile checked --test fuzz concurrent_range -- --exact
+        cargo test --profile checked --features cipher --test fuzz concurrent_range -- --exact
+      cipher_ran stride SUPDB_TEST_STRIDE=1
       ;;
     onefile)
       say "onefile"
+      # On the library built with its cipher, as the stride group is.
       # The group's stores in a temp directory of its own, removed where
       # the group passes. A store in one file reserves its data file's
       # growth from the device, so a test's store of a few hundred
@@ -334,12 +381,12 @@ for g in $groups; do
       one_tmp=$(mktemp -d "${TMPDIR:-/tmp}/supdb-onefile.XXXXXX")
       one_tmp=$(cd "$one_tmp" && pwd -P)
       TMPDIR="$one_tmp" SUPDB_TEST_ONEFILE=1 \
-        cargo test --profile checked --no-fail-fast
+        cargo test --profile checked --features cipher --no-fail-fast
       # The fault binary builds on a helper of its own (tests/durable.rs,
       # `base`), its one link to the switch: its count that a store it
       # builds is in one file, asked for by name, so a helper gone back to
       # the default fails here and not by holding nothing.
-      out=$(TMPDIR="$one_tmp" SUPDB_TEST_ONEFILE=1 cargo test --profile checked \
+      out=$(TMPDIR="$one_tmp" SUPDB_TEST_ONEFILE=1 cargo test --profile checked --features cipher \
         --test durable the_stores_here_are_kept_in_one_file_under_the_switch -- --exact 2>&1) || {
         printf '%s\n' "$out"
         exit 1
@@ -350,27 +397,32 @@ for g in $groups; do
         exit 1
       }
       TMPDIR="$one_tmp" ZFUZZ_ONEFILE=1 ZFUZZ_FROM=0 ZFUZZ_TO=24 \
-        cargo test --profile checked --test fuzz fuzz_range -- --exact
+        cargo test --profile checked --features cipher --test fuzz fuzz_range -- --exact
       TMPDIR="$one_tmp" ZFUZZ_ONEFILE=1 ZFUZZ_FROM=0 ZFUZZ_TO=4 \
-        cargo test --profile checked --test fuzz concurrent_range -- --exact
+        cargo test --profile checked --features cipher --test fuzz concurrent_range -- --exact
       TMPDIR="$one_tmp" ZFUZZ_ONEFILE=1 ZFUZZ_CACHE=all ZFUZZ_OPTVARY=1 \
         ZFUZZ_FROM=0 ZFUZZ_TO=24 \
-        cargo test --profile checked --test fuzz fuzz_range -- --exact
+        cargo test --profile checked --features cipher --test fuzz fuzz_range -- --exact
       TMPDIR="$one_tmp" ZFUZZ_ONEFILE=1 ZFUZZ_ZPAGES=1 ZFUZZ_FROM=0 ZFUZZ_TO=24 \
-        cargo test --profile checked --test fuzz fuzz_range -- --exact
+        cargo test --profile checked --features cipher --test fuzz fuzz_range -- --exact
       TMPDIR="$one_tmp" ZFUZZ_ONEFILE=1 ZFUZZ_KEYCHECK=1 ZFUZZ_FROM=0 ZFUZZ_TO=24 \
-        cargo test --profile checked --test fuzz fuzz_range -- --exact
+        cargo test --profile checked --features cipher --test fuzz fuzz_range -- --exact
+      cipher_ran onefile "TMPDIR=$one_tmp SUPDB_TEST_ONEFILE=1"
       rm -rf "$one_tmp"
       ;;
     lint)
       say "lint"
       cargo clippy --release --all-targets -- -D warnings
+      # And built with its cipher (`cipher`), every target: the stand-ins of
+      # the build without it are the other side of every guard.
+      cargo clippy --release --all-targets --features cipher -- -D warnings
       # The library as it ships: no tests' seams (the `testing` feature,
       # which every target above turns on through the crate's dev-dependency
       # on itself), and no read of its environment, by clippy's disallowed
       # methods under a configuration of its own (scripts/shipped).
       say "lint: the library as it ships"
       CLIPPY_CONF_DIR="$PWD/scripts/shipped" cargo clippy --release --lib -- -D warnings
+      CLIPPY_CONF_DIR="$PWD/scripts/shipped" cargo clippy --release --lib --features cipher -- -D warnings
       # The macOS side of the tree's cfg guards, type-checked: every target
       # -- the library, its binaries, its unit and integration tests, its
       # examples -- as the macOS leg of CI lints them, which no Linux lint
@@ -397,6 +449,9 @@ for g in $groups; do
         CC_aarch64_apple_darwin="$cc_mac" \
           CFLAGS_aarch64_apple_darwin="-ffreestanding -I$PWD/scripts/macos-headers" \
           cargo clippy --release --all-targets --target "$mac" -- -D warnings
+        CC_aarch64_apple_darwin="$cc_mac" \
+          CFLAGS_aarch64_apple_darwin="-ffreestanding -I$PWD/scripts/macos-headers" \
+          cargo clippy --release --all-targets --features cipher --target "$mac" -- -D warnings
       fi
       sh scripts/fmt.sh --check
       # The crate's docs, built with rustdoc's warnings denied: a link from
@@ -404,6 +459,7 @@ for g in $groups; do
       # is refused here. Clippy and the format read no doc link.
       say "rustdoc"
       RUSTDOCFLAGS="-D warnings" cargo doc --no-deps
+      RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --features cipher
       # The door, by symbol, and its red input (scripts/door/run.sh).
       say "door"
       sh scripts/door/run.sh || exit 1
@@ -513,6 +569,15 @@ for g in $groups; do
     fuzz)
       say "fuzz"
       sh scripts/fuzz.sh || exit 1
+      ;;
+    cipher)
+      say "cipher"
+      # Every test on the library built with its cipher (`cipher`): the
+      # test group's whole run on the other build, so that a test the
+      # feature reaches into, a store in the clear's among them, is run on
+      # both. Then the count that the build's own tests ran.
+      cargo test --profile checked --features cipher --no-fail-fast
+      cipher_ran cipher ""
       ;;
     msrv)
       say "msrv"
@@ -635,7 +700,7 @@ for g in $groups; do
       ;;
     *)
       echo "unknown group: $g" >&2
-      echo "groups: $ALL (the default), quick cost fscrypt cross-arm tsan loom machine enc cover fuzz msrv" >&2
+      echo "groups: $ALL (the default), quick cost fscrypt cross-arm tsan loom machine enc cover fuzz msrv cipher" >&2
       exit 2
       ;;
   esac
