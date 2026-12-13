@@ -1631,6 +1631,10 @@ const SCAN_FORMS_OFF_GHOST_BITS: u32 = 10;
 /// the field, under `testing`.
 const SCAN_FORMS_OFF_STALE_WRITES: u32 = 512;
 
+/// `Options::scan_forms_off_window` as the library ships it; a test sets
+/// the field, under `testing`.
+const SCAN_FORMS_OFF_WINDOW: u32 = 512;
+
 #[derive(Clone, Debug)]
 pub struct Options {
     /// When a commit is made durable (`SyncPolicy`): `Always`, the default,
@@ -3180,6 +3184,7 @@ pub struct Options {
     pub scan_forms_off_stale_writes: u32,
     /// The scans a window of `scan_forms_off_unreused`'s share is taken
     /// over. A test sets a few.
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub scan_forms_off_window: u32,
     /// The slots of `scan_forms_off_unreused`'s table of recent start
@@ -4984,6 +4989,15 @@ impl Options {
     /// its accessor, which is the field under the feature and nothing in a
     /// build without it, where the option does not exist.
     #[cfg(feature = "testing")]
+    pub(crate) fn scan_forms_off_window(&self) -> u32 {
+        self.scan_forms_off_window
+    }
+    #[cfg(not(feature = "testing"))]
+    #[inline(always)]
+    pub(crate) fn scan_forms_off_window(&self) -> u32 {
+        SCAN_FORMS_OFF_WINDOW
+    }
+    #[cfg(feature = "testing")]
     pub(crate) fn scan_forms_off_stale_writes(&self) -> u32 {
         self.scan_forms_off_stale_writes
     }
@@ -5365,7 +5379,8 @@ impl Default for Options {
             scan_forms_off_counts_built: false,
             #[cfg(feature = "testing")]
             scan_forms_off_stale_writes: SCAN_FORMS_OFF_STALE_WRITES,
-            scan_forms_off_window: 512,
+            #[cfg(feature = "testing")]
+            scan_forms_off_window: SCAN_FORMS_OFF_WINDOW,
             #[cfg(feature = "testing")]
             scan_forms_off_ghost_bits: SCAN_FORMS_OFF_GHOST_BITS,
             scan_forms_off_flip: false,
@@ -43265,7 +43280,7 @@ impl Reader {
         if self.opts.scan_forms_off_flip {
             let off = self.fs().forms_off.get();
             let (n, _) = self.fs().reuse.get();
-            if n + 1 < self.opts.scan_forms_off_window.max(1) {
+            if n + 1 < self.opts.scan_forms_off_window().max(1) {
                 self.fs().reuse.set((n + 1, 0));
             } else {
                 self.fs().reuse.set((0, 0));
@@ -43298,7 +43313,7 @@ impl Reader {
         let hit = hit || (self.opts.scan_forms_off_counts_built && self.block_built(pi, b));
         let (n, hits) = self.fs().reuse.get();
         let (n, hits) = (n + 1, hits + u32::from(hit));
-        if n < self.opts.scan_forms_off_window.max(1) {
+        if n < self.opts.scan_forms_off_window().max(1) {
             self.fs().reuse.set((n, hits));
             return off;
         }

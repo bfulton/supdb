@@ -118,7 +118,6 @@ Options::scan_cache_copies_fit	experiment	set by no arm: to be sorted
 Options::scan_forms_off_counts_built	arm	supdb-formsoffbuilt
 Options::scan_forms_off_flip	experiment	set by no arm: to be sorted
 Options::scan_forms_off_unreused	arm	supdb-formson
-Options::scan_forms_off_window	experiment	set by no arm: to be sorted
 Options::scan_timers	arm	supdb-ingesttimers, supdb-timers
 Options::seal_idle	arm	supdb-idle, supdb-shapeidle
 Options::seal_lays_runs	arm	supdb-ingestsealputone, supdb-sealputone
