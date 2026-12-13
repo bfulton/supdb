@@ -181,7 +181,6 @@ Options::zpages_point_filter	arm	supdb-nocachezpagesnofilter, supdb-znofilter
 Options::zpages_point_keys	arm	supdb-znopointkeys
 Options::zpages_point_part	experiment	set by no arm: to be sorted
 Options::zpages_raw_tails	arm	supdb-nocachezpagesrecordraw
-Options::zpages_retry_ms	experiment	set by no arm: to be sorted
 Options::zpages_rewarm_every_turn	arm	supdb-zrewarmturn
 Options::zpages_rewarm_trims	arm	supdb-rewarmtrim
 Options::zpages_scan_cursor	experiment	set by no arm: to be sorted

@@ -1643,6 +1643,10 @@ const UPKEEP_KEEP_BYTES: usize = 0;
 /// the field, under `testing`.
 const ZPAGES_AHEAD_BUILDERS: usize = 2;
 
+/// `Options::zpages_retry_ms` as the library ships it; a test sets
+/// the field, under `testing`.
+const ZPAGES_RETRY_MS: u64 = 60_000;
+
 #[derive(Clone, Debug)]
 pub struct Options {
     /// When a commit is made durable (`SyncPolicy`): `Always`, the default,
@@ -1910,6 +1914,7 @@ pub struct Options {
     /// again, in milliseconds; doubled at each failure up to an hour. A
     /// disk that was full or a transient error is not the segment's for
     /// life. A test's knob at zero: the next settle tries again.
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub zpages_retry_ms: u64,
     /// A test's: the store opens with the builder's holds set
@@ -4999,6 +5004,15 @@ impl Options {
     /// its accessor, which is the field under the feature and nothing in a
     /// build without it, where the option does not exist.
     #[cfg(feature = "testing")]
+    pub(crate) fn zpages_retry_ms(&self) -> u64 {
+        self.zpages_retry_ms
+    }
+    #[cfg(not(feature = "testing"))]
+    #[inline(always)]
+    pub(crate) fn zpages_retry_ms(&self) -> u64 {
+        ZPAGES_RETRY_MS
+    }
+    #[cfg(feature = "testing")]
     pub(crate) fn zpages_ahead_builders(&self) -> usize {
         self.zpages_ahead_builders
     }
@@ -5306,7 +5320,8 @@ impl Default for Options {
             zpages: ZPages::Auto,
             zpages_min_bytes: zfile::ZMIN_RECS,
             zpages_drop_behind: true,
-            zpages_retry_ms: 60_000,
+            #[cfg(feature = "testing")]
+            zpages_retry_ms: ZPAGES_RETRY_MS,
             #[cfg(feature = "testing")]
             zpages_hold_build: false,
             #[cfg(feature = "testing")]
@@ -61686,7 +61701,7 @@ impl Db {
         let failed = |why: u8| {
             zfile::ZEvents::add(&ev.build_failed, 1);
             seg.z_declined.store(why, AtomicOrdering::Relaxed);
-            seg.z_schedule_retry(self.opts.zpages_retry_ms);
+            seg.z_schedule_retry(self.opts.zpages_retry_ms());
         };
         if let Ok(o) = &made {
             o.note_stride(&seg.z_stride_no);
@@ -77648,7 +77663,7 @@ impl Maint {
             self.z_warm(seg, id, end);
             return;
         }
-        let retry_ms = self.opts.zpages_retry_ms;
+        let retry_ms = self.opts.zpages_retry_ms();
         match kind {
             ZKind::Rebuild => {
                 if let Some(dead) = z_retire_cell(&shared, &self.dir, &seg) {
@@ -77961,7 +77976,7 @@ impl Maint {
         let (Some(id), Some(end)) = (Db::name_id(&seg.name), Db::name_end_seq(&seg.name)) else {
             return;
         };
-        let retry_ms = self.opts.zpages_retry_ms;
+        let retry_ms = self.opts.zpages_retry_ms();
         let out = self.dir.join(zfile::zpg_name(id, end));
         let live: Option<std::sync::Arc<Seg>> = self
             .segs()
