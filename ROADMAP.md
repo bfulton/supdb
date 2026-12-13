@@ -1559,6 +1559,19 @@ a tenth behind its comparator or behind a shape the engine already reaches.
   wrong answer: only the sleep is lost. Done when a count says whether each
   shape keeps the loop awake, and a stopped store in either sleeps, each
   held by a test red without its fix.
+- [ ] **A cost count that follows the pool's held list.** The merge
+  probe's count of `blocks::Source::alloc` moves between sittings of one
+  binary: `BlockPool::take`, inlined into it, walks the pool's held list
+  for a block of the length asked, and how many blocks the list holds at
+  each ask, and whether one of the length is there, follows when the
+  store's other threads gave theirs back. Eight sittings of `80ca119` and
+  eleven of the merged tree (`34664bc5` and the two counts before it, by
+  `sh scripts/cost.sh 80ca119 merge` and the probe again under callgrind
+  with the page cache dropped) read 5,866 to 6,514 and 7,838 to 8,492,
+  so `scripts/cost-hot.txt` holds the function to the widest gain
+  measured, a bound the walk could pass. Done
+  when the probe's count of the pool is the same at every sitting of one
+  binary, or the walk costs the same whatever the list holds.
 - [ ] **The forms in the store's own memory.** Branch
   `claude/review-threads-a54478a-forms`, head `f0fdefde`. The forms'
   buffers (`FormVec`) live in a heap of the store's own

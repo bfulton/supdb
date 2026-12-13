@@ -991,11 +991,17 @@ scan_at_probe::scans
 ~work: supdb::db::Db::put_pinned 12.416
 ~shared_update_mixed: supdb::db::Reader::write_shared 25.358
 # Source::alloc (merge), the merge's own sum on a whole probe: 71 calls on
-# each side, 82.6 instructions a call at 80ca119 and 118.6 on the merged
-# tree (+2,554 over the run, 0.0128 an op), the base's charge of each
-# block (e242edd1 +776 over 80ca119) and the branch's role asked of the
-# store's refusal (+754 over 54013813), at one sitting each. The count a
-# call moves between sittings with the source unchanged, its cause not
-# yet read: 80ca119 read 6,514 and 5,866 at two sittings, the merged tree
-# 7,844 and 8,420; the line is at the wider of the two gains.
-~merge: supdb::db::blocks::Source::alloc 0.0128
+# each side, +36 instructions a call on the merged tree over 80ca119, the
+# base's charge of each block (e242edd1 +776 over 80ca119 at one sitting)
+# and the branch's role asked of the store's refusal (+754 over 54013813).
+# Its count moves between sittings of one binary, on both sides alike:
+# `BlockPool::take`, inlined into it (blocks.rs, `take`'s `rposition`),
+# walks the pool's held list for a block of the length asked, so a sitting
+# reads as many steps as the list held at each ask -- 79 more at one than
+# at another -- and a take or a miss where a block of the length was given
+# back in time or not, which the store's other threads decide. Eight
+# sittings of 80ca119 read 5,866 to 6,514, eleven of the merged tree
+# 7,838 to 8,492 (ROADMAP's entry says where); the
+# line at the widest gain, 2,626 over the run (ROADMAP, "A cost count that
+# follows the pool's held list").
+~merge: supdb::db::blocks::Source::alloc 0.0132
