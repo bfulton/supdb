@@ -22348,11 +22348,21 @@ fn a_closed_wal_outlives_a_seal_between_its_phases_and_a_crash_there() {
 /// both arms of the segment work, and with every key read back after.
 /// A strict flush waits out the hold (`Options::drain_answers_readable`
 /// off); one whose writes were durable before it returns without, where
-/// the segment work has a thread of its own to land the rest.
+/// the segment work has a thread of its own to land the rest. `wide`
+/// holds the flush between handing its seal and asking for the drain
+/// (`Reader::hold_drain_ask`) until the segment is published: the window
+/// in which a seal landed whole before the ask leaves nothing to answer
+/// early for, which the early arm's hold, standing until the answer,
+/// keeps shut.
 #[test]
 fn a_flush_publishes_its_seal_before_the_seal_is_durable() {
-    for (background, early) in [(true, false), (true, true), (false, true)] {
-        let d = scratch(&format!("flush-readable-{background}-{early}"));
+    for (background, early, wide) in [
+        (true, false, false),
+        (true, true, false),
+        (false, true, false),
+        (true, true, true),
+    ] {
+        let d = scratch(&format!("flush-readable-{background}-{early}-{wide}"));
         let mut db = Db::create(
             &d,
             Options {
@@ -22371,7 +22381,24 @@ fn a_flush_publishes_its_seal_before_the_seal_is_durable() {
         }
         db.commit().unwrap();
         let handle = db.reader().unwrap();
+        let asker = db.reader().unwrap();
         db.hold_seal_durable(true);
+        asker.hold_drain_ask(wide);
+        // The ask let go once the segment is published under the held
+        // fsyncs, the flush held at it.
+        let opener = std::thread::spawn(move || {
+            if !wide {
+                return true;
+            }
+            let held = wait_then_go_on(|| {
+                wait_for("the flush held at its ask, the segment published", || {
+                    asker.drain_ask_held() && asker.unsealed_keys() == 0
+                })
+            });
+            asker.hold_drain_ask(false);
+            asker.release_drain_ask();
+            held
+        });
         // The seal's fsyncs held until a handle has seen the segment
         // published, and let go then from the handle's thread: published
         // under the hold, or never, which ends the wait at its own bound.
@@ -22405,6 +22432,10 @@ fn a_flush_publishes_its_seal_before_the_seal_is_durable() {
         let answered_after_lift = lifted.load(std::sync::atomic::Ordering::Acquire);
         answered.store(true, std::sync::atomic::Ordering::Release);
         let seen = watcher.join().unwrap();
+        assert!(
+            opener.join().unwrap(),
+            "the premise: the flush held at its ask with the segment published"
+        );
         assert!(
             seen,
             "background {background}, early {early}: the segment was not published while its \

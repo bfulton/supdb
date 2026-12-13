@@ -17377,6 +17377,10 @@ const COND_HELD: u8 = 2;
 const HOLD_RMW_READ: u8 = 4;
 const HOLD_OWN_SEAL: u8 = 8;
 const OWN_SEAL_HELD: u8 = 16;
+/// The writer's flush held between handing its seal and asking for the
+/// drain (`Reader::hold_drain_ask`), with the bit it sets while it waits.
+const HOLD_DRAIN_ASK: u8 = 32;
+const DRAIN_ASK_HELD: u8 = 64;
 
 /// A test's: the wait of the holds `Shared::cond_hold` keeps
 /// (`Reader::hold_cond`, `Db::hold_own_seal`), while any of `bits` is set,
@@ -34750,6 +34754,38 @@ impl Reader {
     #[doc(hidden)]
     pub fn hold_own_seals(&self, on: bool) {
         Db::set_hold_bit(&self.shared.cond_hold, HOLD_OWN_SEAL, on);
+    }
+
+    /// A test's: while `on`, a flush waits between handing its seal to the
+    /// segment work and asking for the drain, until `release_drain_ask`:
+    /// the window in which the seal may land, readable and then whole,
+    /// before the ask is taken. Through a handle, since the writer is
+    /// inside its flush.
+    #[doc(hidden)]
+    pub fn hold_drain_ask(&self, on: bool) {
+        Db::set_hold_bit(&self.shared.cond_hold, HOLD_DRAIN_ASK, on);
+    }
+
+    /// A test's: whether a flush waits in a hold of `hold_drain_ask`.
+    #[doc(hidden)]
+    pub fn drain_ask_held(&self) -> bool {
+        self.shared.cond_hold.load(AtomicOrdering::Acquire) & DRAIN_ASK_HELD != 0
+    }
+
+    /// A test's: the flush that waits in a hold of `hold_drain_ask` let go,
+    /// to ask for its drain.
+    #[doc(hidden)]
+    pub fn release_drain_ask(&self) {
+        self.shared
+            .cond_hold
+            .fetch_and(!DRAIN_ASK_HELD, AtomicOrdering::AcqRel);
+    }
+
+    /// A test's: whether a seal is in flight, handed to the segment work
+    /// and not yet durable (`Db::in_flight`), read from a handle.
+    #[doc(hidden)]
+    pub fn seal_in_flight(&self) -> bool {
+        self.shared.in_seal.load(AtomicOrdering::Acquire) > 0
     }
 
     /// A test's: whether the writer's own write waits in a hold of
@@ -54088,6 +54124,15 @@ impl Db {
         }
     }
 
+    /// A test's: the flush waits until the test lets it go
+    /// (`Reader::release_drain_ask`).
+    #[cold]
+    fn hold_drain_ask(&self) {
+        let h = &self.shared.cond_hold;
+        h.fetch_or(DRAIN_ASK_HELD, AtomicOrdering::AcqRel);
+        cond_hold_wait(h, DRAIN_ASK_HELD);
+    }
+
     /// A test's: the writer's own write waits until the test lets it go
     /// (`Reader::release_own_seal`).
     #[cold]
@@ -57302,6 +57347,9 @@ impl Db {
         // the ask, which lands it or stops the queue.
         let sealed = self.seal().and_then(|_| {
             self.shared.drain_steps.stamp(1);
+            if self.shared.cond_hold.load(AtomicOrdering::Relaxed) & HOLD_DRAIN_ASK != 0 {
+                self.hold_drain_ask();
+            }
             // Asked once the seal is handed: a drain owed nothing here --
             // no frame, file or run behind no sync (`owes_sync`), and the
             // drain's own run, which its close keeps aside rather than
