@@ -8501,34 +8501,26 @@ fn a_partition_asked_for_or_released_raw_is_not_dropped_again() {
 /// Under `Auto` with the raw drop, a partition whose form file attaches
 /// while the gate still sends reads to the raw form keeps its raw pages for
 /// those reads, and the install drops every attached partition's at once
-/// (`Options::zpages_drop_at_install`); each partition is dropped once
-/// either way, those attached after the install at their attach. Off, each
-/// attach drops its own and the install drops nothing.
+/// (`z_drop_now`); each partition is dropped once, those attached after
+/// the install at their attach.
 #[cfg(target_os = "linux")]
 #[test]
 fn auto_drops_the_raw_pages_at_the_install_and_not_at_each_attach() {
-    for at_install in [true, false] {
-        let (dir, db, model, _inject, r, keys, _) =
-            compact_store_with(&format!("auto-drop-install-{at_install}"), 1 << 20, |o| {
-                o.zpages_drop_raw = true;
-                o.zpages_drop_at_install = at_install;
-            });
-        let c = db.zpage_counts();
-        assert_eq!(c.raw_dropped, c.form_files, "each partition once: {c:?}");
-        if at_install {
-            assert!(
-                c.raw_dropped_at_install >= 1,
-                "the install dropped the partitions attached before it: {c:?}"
-            );
-        } else {
-            assert_eq!(c.raw_dropped_at_install, 0, "{c:?}");
-        }
-        let some: Vec<Vec<u8>> = keys.iter().step_by(97).cloned().collect();
-        check(&r, &model, &some, "after the drop");
-        drop(r);
-        db.close().unwrap();
-        let _ = std::fs::remove_dir_all(&dir);
-    }
+    let (dir, db, model, _inject, r, keys, _) =
+        compact_store_with("auto-drop-install", 1 << 20, |o| {
+            o.zpages_drop_raw = true;
+        });
+    let c = db.zpage_counts();
+    assert_eq!(c.raw_dropped, c.form_files, "each partition once: {c:?}");
+    assert!(
+        c.raw_dropped_at_install >= 1,
+        "the install dropped the partitions attached before it: {c:?}"
+    );
+    let some: Vec<Vec<u8>> = keys.iter().step_by(97).cloned().collect();
+    check(&r, &model, &some, "after the drop");
+    drop(r);
+    db.close().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// The model says blocked and the census agrees, on faulting reads: the
@@ -9407,7 +9399,6 @@ fn a_drop_of_a_partitions_raw_pages_under_a_cipher_gives_its_plaintext_back() {
             forced(|o| {
                 o.encryption = supdb::Encryption::Cipher(cipher);
                 o.partition_bytes = Some(400 << 10);
-                o.zpages_drop_at_install = false;
             }),
         )
         .unwrap();

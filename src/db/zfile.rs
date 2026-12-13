@@ -6714,7 +6714,7 @@ pub(super) struct ZEvents {
     /// install (`Options::zpages_drop_raw`).
     pub raw_dropped: AtomicU64,
     /// Of those, the ones dropped at the gate's turn to the form rather
-    /// than at their attach (`Options::zpages_drop_at_install`).
+    /// than at their attach.
     pub raw_dropped_at_install: AtomicU64,
     /// The builds' wall, their threads' CPU and their major faults
     /// (`Built::wall_us`).

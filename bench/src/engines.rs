@@ -12985,7 +12985,6 @@ mod tests {
     fn the_auto_drop_arm_differs_from_its_base_in_the_drop_alone() {
         let root = std::env::temp_dir().join(format!("supdb-bench-zdrop-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
-        assert!(supdb::Options::default().zpages_drop_at_install);
         let (name, base_name) = (
             "supdb-cache64tofitautozpagesdrop",
             "supdb-cache64tofitautozpages",
@@ -13003,11 +13002,7 @@ mod tests {
             arm.db.as_ref().unwrap().options(),
             base.db.as_ref().unwrap().options(),
         );
-        assert_eq!(
-            (a.zpages_drop_raw, a.zpages_drop_at_install),
-            (true, true),
-            "{name}: the drop's options"
-        );
+        assert!(a.zpages_drop_raw, "{name}: the drop's option");
         assert_eq!(
             (a.zpages, a.scan_cache_bytes, a.forms_to_fit),
             (b.zpages, b.scan_cache_bytes, b.forms_to_fit),

@@ -1380,7 +1380,7 @@ pub struct ZCounts {
     /// install (`Options::zpages_drop_raw`).
     pub raw_dropped: u64,
     /// Of those, dropped at the gate's turn to the form
-    /// (`Options::zpages_drop_at_install`).
+    /// (`z_drop_now`).
     pub raw_dropped_at_install: u64,
     /// The builds' wall, their threads' CPU and their major faults, summed
     /// over the builds collected (`zfile::Built::wall_us`).
@@ -2430,7 +2430,7 @@ pub struct Options {
     /// reads and scans never touch, while the form four partitions
     /// raw-tailed faulted 0.013 a read for its last 21 MB. A raw read after
     /// it -- a merge's, the controller's trial -- reads them back from the
-    /// device. Under `Auto` at its install (`zpages_drop_at_install`), five
+    /// device. Under `Auto` at its install (`z_drop_now`), five
     /// million keys under 640 MiB in both orders: the mixes after the
     /// install read C 1.24-1.43x, D 1.41-1.69x and E 1.20-1.35x, A level,
     /// their faults gone from 0.001-0.018 an operation to none, and the
@@ -2440,18 +2440,6 @@ pub struct Options {
     /// it; the suite's other arms follow the engine.
     #[doc(hidden)]
     pub zpages_drop_raw: bool,
-    /// Under the raw drop (`zpages_drop_raw`), a partition's raw pages are
-    /// dropped once the gate serves its form: at the attach where the gate
-    /// already does (`Always`, `Auto` in COMPACT), and for every attached
-    /// partition at the gate's turn to the form where it does not --
-    /// `Auto`'s build, whose reads go to the raw form until the install at
-    /// nine tenths of the footprint, and the return from a trial, whose
-    /// reads refilled them. Off, the attach drops them whatever the gate:
-    /// an `Auto` build's first partitions then read back the pages it had
-    /// just dropped for the rest of the build, and a trial's refill stayed
-    /// beside the form it returned to.
-    #[doc(hidden)]
-    pub zpages_drop_at_install: bool,
     /// Whether the controller buys its first form at SUSPECT on the model's
     /// prediction, once the sampler has priced it and the partitions have
     /// stood for `zselect::EAGER_SETTLE` with nothing of the segment work in
@@ -5176,7 +5164,6 @@ impl Default for Options {
             zpages_build_at_finish: true,
             zpages_raw_tails: false,
             zpages_drop_raw: true,
-            zpages_drop_at_install: true,
             zpages_build_eager: false,
             #[cfg(feature = "testing")]
             zpages_inject: None,
@@ -31304,10 +31291,13 @@ impl ZGate {
 }
 
 /// Whether a partition's raw pages go at its attach
-/// (`Options::zpages_drop_raw`): only where the gate serves the form, or
-/// with the drop at the install off; otherwise the gate's turn drops them.
+/// (`Options::zpages_drop_raw`): only where the gate serves the form, at
+/// the attach where the gate already does (`Always`, `Auto` in COMPACT);
+/// otherwise the gate's turn to the form drops every attached partition's
+/// at once -- `Auto`'s build, whose reads go to the raw form until the
+/// install, and the return from a trial, whose reads refilled them.
 fn z_drop_now(opts: &Options, shared: &Shared) -> bool {
-    opts.zpages_drop_raw && (!opts.zpages_drop_at_install || shared.zgate.is_z())
+    opts.zpages_drop_raw && shared.zgate.is_z()
 }
 
 /// Whether `ZPages::Auto` cannot run under these options and behaves as
@@ -77202,13 +77192,8 @@ impl Maint {
             pool.set_on(d.gate == zselect::GATE_RAW);
         }
         // The raw pages of every partition the form now serves, where the
-        // attaches left them for the reads the gate kept raw
-        // (`Options::zpages_drop_at_install`).
-        if was != zselect::GATE_Z
-            && d.gate == zselect::GATE_Z
-            && self.opts.zpages_drop_raw
-            && self.opts.zpages_drop_at_install
-        {
+        // attaches left them for the reads the gate kept raw (`z_drop_now`).
+        if was != zselect::GATE_Z && d.gate == zselect::GATE_Z && self.opts.zpages_drop_raw {
             let segs: Vec<std::sync::Arc<Seg>> = {
                 let _op = self.op();
                 self.segs()

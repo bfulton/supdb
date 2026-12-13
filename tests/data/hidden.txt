@@ -173,7 +173,6 @@ Options::zpages_cross_asks_raw	arm	supdb-zcrossraw, supdb-zloadend, supdb-znoask
 Options::zpages_cursor_steps	arm	supdb-zcursorsteps
 Options::zpages_drive_at_job_end	arm	supdb-zdriveend, supdb-zloadend, supdb-znoaskdropped
 Options::zpages_drop_again	arm	supdb-zdropagain, supdb-zstridealldropagain, supdb-zstrideallslab
-Options::zpages_drop_at_install	experiment	set by no arm: to be sorted
 Options::zpages_drop_behind	arm	supdb-nocachezpagesnodrop
 Options::zpages_drop_raw	arm	supdb-cache256tofitnotrim, supdb-cache64tofitautozpages, supdb-cache64tofitautozpagesdropland100
 Options::zpages_eager	arm	supdb-nocachezpagessettle
