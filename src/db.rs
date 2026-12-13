@@ -1591,6 +1591,9 @@ pub enum KeyCheck {
     Never,
 }
 
+/// `Options::ahead_in_core_scans_div` as the library ships it: a test's setter is the field, under `testing`.
+const AHEAD_IN_CORE_SCANS_DIV: u64 = 8;
+
 #[derive(Clone, Debug)]
 pub struct Options {
     /// When a commit is made durable (`SyncPolicy`): `Always`, the default,
@@ -2736,6 +2739,7 @@ pub struct Options {
     /// keys (`docs/engine.md`). Out of core `ahead_out_of_core_scans` is
     /// the count. Zero starts it at a state's first scan, a seam the tests
     /// start the builder with.
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub ahead_in_core_scans_div: u64,
     /// EXPERIMENT: the range-read structure written at ingest. The writer
@@ -4934,6 +4938,15 @@ impl Options {
     /// its accessor, which is the field under the feature and nothing in a
     /// build without it, where the option does not exist.
     #[cfg(feature = "testing")]
+    pub(crate) fn ahead_in_core_scans_div(&self) -> u64 {
+        self.ahead_in_core_scans_div
+    }
+    #[cfg(not(feature = "testing"))]
+    #[inline(always)]
+    pub(crate) fn ahead_in_core_scans_div(&self) -> u64 {
+        AHEAD_IN_CORE_SCANS_DIV
+    }
+    #[cfg(feature = "testing")]
     pub(crate) fn zpages_stride_trust_built(&self) -> bool {
         self.zpages_stride_trust_built
     }
@@ -5197,7 +5210,8 @@ impl Default for Options {
             forms_copy_hot_wide: true,
             scan_cache_ahead_min_blocks: 1024,
             ahead_out_of_core_scans: 100_000,
-            ahead_in_core_scans_div: 8,
+            #[cfg(feature = "testing")]
+            ahead_in_core_scans_div: AHEAD_IN_CORE_SCANS_DIV,
             commit_forms: true,
             forms_from_reader_scans: 0,
             commit_forms_build: true,
@@ -59110,7 +59124,7 @@ impl Reader {
     /// partitions' blocks (`Options::ahead_in_core_scans_div`). Out of
     /// core the builder's own count decides (`start_ahead`).
     fn ahead_scanned(&self) -> bool {
-        let div = self.opts.ahead_in_core_scans_div;
+        let div = self.opts.ahead_in_core_scans_div();
         if div == 0 || !self.shared.zgate.is_raw() {
             return true;
         }
