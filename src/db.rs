@@ -1607,6 +1607,10 @@ const DIRECT_MAP_BYTES: usize = 0;
 /// the field, under `testing`.
 const FORMS_SETTLE_BACKLOG_PCT: usize = 2;
 
+/// `Options::merge_bytes_cap` as the library ships it; a test sets
+/// the field, under `testing`.
+const MERGE_BYTES_CAP: u64 = 64 << 20;
+
 #[derive(Clone, Debug)]
 pub struct Options {
     /// When a commit is made durable (`SyncPolicy`): `Always`, the default,
@@ -3628,6 +3632,7 @@ pub struct Options {
     /// without the chain, the one merge in flight through the whole of it.
     /// Zero, a test's, takes every due range. A wide piece's ranges stay
     /// one merge whatever the cap (`Maint::cover_inputs`).
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub merge_bytes_cap: u64,
     /// The most partition merges in flight at once, each over ranges no
@@ -4954,6 +4959,15 @@ impl Options {
     /// its accessor, which is the field under the feature and nothing in a
     /// build without it, where the option does not exist.
     #[cfg(feature = "testing")]
+    pub(crate) fn merge_bytes_cap(&self) -> u64 {
+        self.merge_bytes_cap
+    }
+    #[cfg(not(feature = "testing"))]
+    #[inline(always)]
+    pub(crate) fn merge_bytes_cap(&self) -> u64 {
+        MERGE_BYTES_CAP
+    }
+    #[cfg(feature = "testing")]
     pub(crate) fn forms_settle_backlog_pct(&self) -> usize {
         self.forms_settle_backlog_pct
     }
@@ -5306,7 +5320,8 @@ impl Default for Options {
             merge_chains: true,
             merge_chains_writes: true,
             merge_plan_idle: true,
-            merge_bytes_cap: 64 << 20,
+            #[cfg(feature = "testing")]
+            merge_bytes_cap: MERGE_BYTES_CAP,
             merge_parallel: 2,
             merge_parallel_quiet: 3,
             bounds_by_heads: true,
@@ -71974,7 +71989,7 @@ impl Maint {
     /// pieces. A store that keeps up merges in the order it did: its due
     /// ranges hold the trigger's count, and the tie is the lowest key's.
     fn cap_due(&self, due: Vec<Fence>) -> Vec<Fence> {
-        let cap = self.opts.merge_bytes_cap;
+        let cap = self.opts.merge_bytes_cap();
         if cap == 0 || !self.opts.merge_chains || due.len() <= 1 {
             return due;
         }
