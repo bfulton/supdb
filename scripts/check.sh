@@ -80,8 +80,9 @@
 #            whole borrows of the read path refused by the compiler outside
 #            their readers)
 #   wasm     the browser reader and its floor, built for wasm32-unknown-unknown
-#            by web/build.sh, and the browser's decrypter held under Node to
-#            the envelope the Rust tests hold the writer to
+#            by web/build.sh, the browser's decrypter held under Node to
+#            the envelope the Rust tests hold the writer to, and the browser
+#            reader held to the segments of tests/data/v4
 #   bench    the benchmark suite in bench/: its build, tests and lint, through
 #            its own scripts/check.sh. Builds the comparators, which is a
 #            ten-minute C++ build the first time and cached after
@@ -433,6 +434,10 @@ for g in $groups; do
       }
       node web/hostile.test.mjs web/supdb.wasm "$hd" || exit 1
       rm -rf "$hd"
+      # The browser reader held to the stores of this release's formats
+      # checked in under tests/data/v4: every segment of a store of files
+      # read against the list the engine's reader made of it.
+      node web/fixture.test.mjs web/supdb.wasm || exit 1
       ;;
     bench)
       say "bench"

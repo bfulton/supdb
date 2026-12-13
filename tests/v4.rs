@@ -363,3 +363,91 @@ fn a_clean_store_of_files_segments_read_as_written() {
 fn a_killed_store_of_files_segments_read_as_written() {
     segments_read_as_written("files-crashed");
 }
+
+/// The superblock's checksum (`docs/layout.md`, 1.1): FNV-1a over the
+/// slot's first 136 bytes, under the multiplier the format gives.
+fn superblock_sum(slot: &[u8]) -> u64 {
+    let mut h: u64 = 0xCBF2_9CE4_8422_2325;
+    for &b in &slot[..136] {
+        h = (h ^ u64::from(b)).wrapping_mul(0x0000_1000_0000_01B3);
+    }
+    h
+}
+
+/// The timestamp of each superblock slot (field 2) set to `ts`, and each
+/// slot's checksum made again over it.
+fn with_timestamp(mut seg: Vec<u8>, ts: u64) -> Vec<u8> {
+    for slot in [0usize, 512] {
+        seg[slot + 16..slot + 24].copy_from_slice(&ts.to_le_bytes());
+        let sum = superblock_sum(&seg[slot..slot + 144]);
+        seg[slot + 136..slot + 144].copy_from_slice(&sum.to_le_bytes());
+    }
+    seg
+}
+
+/// Today's seal held to the segment it wrote when `tests/data/v4/seal.sup`
+/// was checked in, byte for byte but for the superblock's clock, which is
+/// read against the seal's own time and then carried over. The store's
+/// own writer, under a seed the options fix (`Options::hash_seed`): the
+/// keys and values of `files-clean`, and deletes of keys it does not hold,
+/// sealed into one segment of a new store. `SUPDB_V4_SEAL_WRITE=1` writes
+/// the file again where a change of the format is meant.
+#[test]
+fn todays_seal_writes_the_checked_in_segment_byte_for_byte() {
+    let e = expected("files-clean");
+    let d = std::env::temp_dir().join(format!("supdb-next-v4-seal-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    let opts = Options {
+        hash_seed: Some([0x5eed_0004, 0x5eed_0005]),
+        direct_ingest: false,
+        l0_trigger: 1000,
+        seal_bytes: 64 << 20,
+        zpages: supdb::ZPages::Off,
+        ..Options::default()
+    };
+    let mut db = Db::create(&d, opts).unwrap();
+    for (k, vs) in &e.keys {
+        for v in vs {
+            db.append(k, v);
+        }
+    }
+    for i in 0..40u32 {
+        db.delete(format!("gone:{i:03}").as_bytes());
+    }
+    db.commit().unwrap();
+    let from = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    db.seal().unwrap();
+    db.settle().unwrap();
+    let to = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let segs: Vec<PathBuf> = std::fs::read_dir(&d)
+        .unwrap()
+        .map(|f| f.unwrap().path())
+        .filter(|p| p.extension().is_some_and(|x| x == "sup"))
+        .collect();
+    assert_eq!(segs.len(), 1, "premise: one segment: {segs:?}");
+    let got = std::fs::read(&segs[0]).unwrap();
+    drop(db);
+    std::fs::remove_dir_all(&d).unwrap();
+    let ts = u64::from_le_bytes(got[16..24].try_into().unwrap());
+    assert!((from..=to).contains(&ts), "the clock: {ts} outside {from}..={to}");
+    let path = fixture_dir("seal.sup");
+    if std::env::var_os("SUPDB_V4_SEAL_WRITE").is_some() {
+        std::fs::write(&path, &got).unwrap();
+    }
+    let want = std::fs::read(&path).unwrap();
+    let kept = u64::from_le_bytes(want[16..24].try_into().unwrap());
+    let got = with_timestamp(got, kept);
+    assert_eq!(got.len(), want.len(), "the segment's length");
+    if let Some(at) = (0..got.len()).find(|&i| got[i] != want[i]) {
+        panic!("the segment differs from the checked-in one first at byte {at}");
+    }
+    // The premise: what is held holds every key and every tombstone.
+    let b = Blob::open(VecBytes(want)).unwrap();
+    assert_eq!(b.keys(), e.keys.len() + 40);
+}
