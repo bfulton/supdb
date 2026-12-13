@@ -180,15 +180,13 @@ Reader::shared_fall_asks	statistic	read by the suite's counters
 Reader::shared_lean_ops	statistic	read by the suite's counters
 Reader::shared_rmw_below	statistic	read by the suite's counters
 Reader::zpage_heat	statistic	read by the suite's counters
-SegmentOptions::buffers_mapped	experiment	set by no arm: to be sorted
-SegmentOptions::piece_kept	internal	the store's kept mappings handed to its writers; set by the store, never by a caller
-SegmentOptions::piece_mapped	experiment	set by no arm: to be sorted
+SegmentOptions::job_buffers	internal	where a store's job gets its writers' buffers, mapped or kept; set by the store, never by a caller, whose default is the allocator's
 StoreCipher::cache_bytes_set	statistic	read by the suite's counters
 StoreCipher::merges_beside_cache	statistic	read by the suite's counters
 StoreCipher::merges_beside_cache_set	statistic	read by the suite's counters
 blob::ZSource	internal	what a form file's build reads of a segment (Blob::z_source_facts), named across the crate's modules
 crate::db::OneCounts	internal	what Db::one_counts gives the suite
-db::PieceKept	internal	the type of SegmentOptions::piece_kept, which a public struct carries
+db::JobBuffers	internal	the type of SegmentOptions::job_buffers, which a public struct carries, its fields the crate's
 db::ZCounts	internal	the compact form's counts the suite reads (Reader::zpage_counts)
 db::ZHeat	internal	what Reader::zpage_heat gives the suite
 db::ZRound	internal	a settle's round, named by Db::zpages_settle_with

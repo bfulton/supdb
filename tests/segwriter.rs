@@ -353,7 +353,7 @@ fn the_write_piece_changes_how_a_segment_is_written_and_not_what() {
 }
 
 /// Where the writer's per-key arrays and its trailer live
-/// (`SegmentOptions::buffers_mapped`) changes nothing of the segment: in
+/// (`SegmentOptions::set_buffers_mapped`) changes nothing of the segment: in
 /// either layout, with enough keys that every one of the arrays is a
 /// mapping where the option says so, the file is the same bytes; and the
 /// arrays did become mappings there, and none anywhere else in this
@@ -391,9 +391,10 @@ fn where_the_writers_arrays_live_changes_nothing_of_the_segment() {
             write_bulk_with(
                 &path,
                 &data,
-                SegmentOptions {
-                    buffers_mapped: mapped,
-                    ..opts()
+                {
+                    let mut o = opts();
+                    o.set_buffers_mapped(mapped);
+                    o
                 },
                 inline,
             );

@@ -12889,7 +12889,7 @@ pub struct SegmentWriter {
     /// the arrays, as a seal's writer does.
     deferred: Option<usize>,
     last_key: Vec<u8>,
-    /// `SegmentOptions::buffers_mapped`: where the
+    /// `JobBuffers::mapped`: where the
     /// per-key arrays above and the finish's trailer live once they are
     /// large.
     buffers_mapped: blocks::Maps,
@@ -15203,19 +15203,39 @@ pub struct SegmentWrite {
     pub sync_every: usize,
 }
 
-/// A store's kept mappings for its pieces' own buffers
-/// (`SegmentOptions::piece_kept`), or none.
+/// Where a store's job gets its writers' buffers
+/// (`SegmentOptions::job_buffers`), set by the store for each job
+/// (`Shared::job_buffers`, `Db::segment_opts`) and by no caller: what it
+/// holds is the crate's own, so a caller's `SegmentOptions { ..,
+/// ..Default::default() }` keeps the default, every buffer the
+/// allocator's.
 #[doc(hidden)]
 #[derive(Clone, Default)]
-pub struct PieceKept(Option<std::sync::Arc<blocks::BlockPool>>);
+pub struct JobBuffers {
+    /// The writer's per-key arrays, the ordered index builder's and the
+    /// trailer's buffer are the engine's mappings once they are large
+    /// (`blocks::BigVec`), as a store sets it for its jobs.
+    mapped: bool,
+    /// The piece's own buffers, the block it is written through and its
+    /// ordered index composed, are mappings as the large arrays are under
+    /// `mapped`, and read alone where a writer is made, as a store sets it
+    /// for a job that starts with its tables in reach of their room
+    /// (`Shared::job_buffers`).
+    piece_mapped: bool,
+    /// The store's kept mappings, which a piece's own buffers are taken
+    /// from and given back to where `piece_mapped` is off, as a store sets
+    /// it for a job that starts out of reach of its room
+    /// (`Shared::job_buffers`). None, which is the allocator's.
+    kept: Option<std::sync::Arc<blocks::BlockPool>>,
+}
 
-impl std::fmt::Debug for PieceKept {
+impl std::fmt::Debug for JobBuffers {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(if self.0.is_some() {
-            "PieceKept(kept)"
-        } else {
-            "PieceKept(none)"
-        })
+        f.debug_struct("JobBuffers")
+            .field("mapped", &self.mapped)
+            .field("piece_mapped", &self.piece_mapped)
+            .field("kept", &self.kept.is_some())
+            .finish()
     }
 }
 
@@ -15316,25 +15336,10 @@ pub struct SegmentOptions {
     #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub helper_fault: Option<std::sync::Arc<HelperFault>>,
-    /// EXPERIMENT: the writer's per-key arrays, the ordered index
-    /// builder's and the trailer's buffer are the engine's mappings once
-    /// they are large (`blocks::BigVec`), as a `Db` sets it for its jobs.
-    /// Off.
+    /// Where a store's job gets its writers' buffers (`JobBuffers`): the
+    /// store's to set, the allocator's for every buffer by default.
     #[doc(hidden)]
-    pub buffers_mapped: bool,
-    /// The piece's own buffers, the block it is written through and its
-    /// ordered index composed, are mappings as the large arrays are
-    /// under `buffers_mapped`, and read alone where a writer is made,
-    /// as a `Db` sets it for a job that starts with its tables in reach of
-    /// their room (`Shared::job_buffers`). Off.
-    #[doc(hidden)]
-    pub piece_mapped: bool,
-    /// The store's kept mappings, which a piece's own buffers are taken
-    /// from and given back to where `piece_mapped` is off, as a `Db` sets
-    /// it for a job that starts out of reach of its room
-    /// (`Shared::job_buffers`). None, which is the allocator's.
-    #[doc(hidden)]
-    pub piece_kept: PieceKept,
+    pub job_buffers: JobBuffers,
     /// A test's: the most bytes a key section's records may take, past
     /// which the writer refuses the file as it refuses one past the flat
     /// index's limit (`flatindex::MAX_RECS`, the default, and the most
@@ -15370,19 +15375,28 @@ impl SegmentOptions {
 
 impl SegmentOptions {
     /// Where this writer's large arrays get their buffers
-    /// (`buffers_mapped`).
+    /// (`JobBuffers::mapped`).
     fn maps(&self) -> blocks::Maps {
-        self.buffers_mapped.into()
+        self.job_buffers.mapped.into()
     }
 
     /// Where this writer's piece gets the buffer it is written through
-    /// and the one its ordered index is composed in (`piece_mapped`).
+    /// and the one its ordered index is composed in
+    /// (`JobBuffers::piece_mapped`).
     fn piece_maps(&self) -> blocks::PieceMaps {
-        match &self.piece_kept.0 {
-            _ if self.piece_mapped => blocks::PieceMaps::Fresh,
+        match &self.job_buffers.kept {
+            _ if self.job_buffers.piece_mapped => blocks::PieceMaps::Fresh,
             Some(kept) => blocks::PieceMaps::Kept(kept.clone()),
             None => blocks::PieceMaps::Heap,
         }
+    }
+
+    /// A test's: the writer's large arrays the engine's mappings, as a
+    /// store's jobs have them (`JobBuffers::mapped`), or the allocator's.
+    #[cfg(feature = "testing")]
+    #[doc(hidden)]
+    pub fn set_buffers_mapped(&mut self, on: bool) {
+        self.job_buffers.mapped = on;
     }
 }
 
@@ -15547,9 +15561,7 @@ impl Default for SegmentOptions {
             fail_helper_syncs: None,
             #[cfg(feature = "testing")]
             helper_fault: None,
-            buffers_mapped: false,
-            piece_mapped: false,
-            piece_kept: PieceKept::default(),
+            job_buffers: JobBuffers::default(),
             #[cfg(feature = "testing")]
             max_recs: flatindex::MAX_RECS,
             seed: None,
@@ -33469,14 +33481,14 @@ impl Shared {
     /// starts in reach turns the keeping off, which unmaps what is held,
     /// and a block still out with a job is unmapped at its drop.
     fn job_buffers(&self, s: &mut SegmentOptions) {
-        s.buffers_mapped = true;
+        s.job_buffers.mapped = true;
         let near = Options::room_near(&self.table_pool);
-        s.piece_mapped = near;
+        s.job_buffers.piece_mapped = near;
         if let Some(kept) = &self.piece_pool {
             if kept.is_on() == near {
                 kept.set_on(!near);
             }
-            s.piece_kept = PieceKept(Some(kept.clone()));
+            s.job_buffers.kept = Some(kept.clone());
         }
     }
 
@@ -50757,7 +50769,7 @@ impl Db {
     fn segment_opts(opts: &Options) -> SegmentOptions {
         let mut s = opts.segment.clone();
         // A store's jobs map their large arrays whatever its memory.
-        s.buffers_mapped = true;
+        s.job_buffers.mapped = true;
         // A seed of the writer's own, drawn as its keys are about to be
         // fixed: a seal's, a merge's and a run's alike.
         s.seed = Some(opts.draw_seed());
