@@ -433,7 +433,6 @@ mod sys {
 #[cfg(not(target_os = "linux"))]
 mod sys {
     use super::{DirKey, DirState};
-    use std::io::Result;
     use std::path::Path;
 
     const NONE: &str = "a key was given, and this platform has no directory encryption supdb can \
@@ -443,13 +442,13 @@ mod sys {
         Ok(DirState::Plain)
     }
     pub fn protect(dir: &Path, _key: &DirKey) -> crate::Result<()> {
-        Err(super::refused(dir, NONE))
+        Err(super::refused(dir, NONE).into())
     }
     pub fn unlock(dir: &Path, _key: &DirKey) -> crate::Result<()> {
-        Err(super::refused(dir, NONE))
+        Err(super::refused(dir, NONE).into())
     }
     pub fn lock(dir: &Path, _key: &DirKey) -> crate::Result<bool> {
-        Err(super::refused(dir, NONE))
+        Err(super::refused(dir, NONE).into())
     }
 }
 

@@ -4,6 +4,8 @@
 //! every later call with the same code under it. A binary of its own: the
 //! limit it lowers is the process's, and every other test would meet it.
 
+#![cfg(target_os = "linux")]
+
 use supdb::{Db, ErrorKind, Options, Upkeep};
 
 mod common;
@@ -50,7 +52,6 @@ fn lift((was, held): (libc::rlimit, Vec<std::fs::File>)) {
     assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &was) }, 0);
 }
 
-#[cfg(target_os = "linux")]
 #[test]
 fn a_step_out_of_descriptors_answers_the_systems_kind_and_code() {
     let dir = std::env::temp_dir().join(format!("supdb-next-nofile-{}", std::process::id()));
