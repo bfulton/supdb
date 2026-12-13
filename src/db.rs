@@ -51597,13 +51597,19 @@ impl Db {
             // (`RUN_NOTE_CHAINED`): then what is missing before it was
             // promised, a record lost and not a tail a crash may take, and
             // the open refuses as it refuses a gap at a chained file of
-            // the log. Every run left is asked before any is removed, so a
-            // refusal takes nothing with it.
-            for (&start, (_, _, chained)) in &runs {
+            // the log. A run inside the log's frames that holds no commit
+            // claims no number: an open before this one removed it and a
+            // cut lost the removal, and it goes with the rest. Every run
+            // left is asked before any is removed, so a refusal takes
+            // nothing with it.
+            for (&start, (id, tmp, chained)) in &runs {
                 if start < at {
-                    return Err(err(
-                        "a run of ordered ingest starts inside the sequence the log's frames hold",
-                    ));
+                    if !Db::run_walked(&mut run_walks, *id, tmp)?.is_empty() {
+                        return Err(err(
+                            "a run of ordered ingest starts inside the sequence the log's frames hold",
+                        ));
+                    }
+                    continue;
                 }
                 if *chained {
                     return Err(std::io::Error::new(
@@ -53626,8 +53632,13 @@ impl Db {
                     "a run of ordered ingest holds more records than the log leaves it numbers",
                 ));
             }
+            // A run that holds no commit, removed durably before the store
+            // takes a write: the log's frames take its numbers from here,
+            // and a cut that lost the removal would bring the run back
+            // inside them, as it would a log past the end of history.
             if run.is_empty() {
-                let _ = vault::remove_file(&tmp);
+                vault::remove_file(&tmp)?;
+                vault::sync_dir(dir)?;
                 break;
             }
             Db::finish_run(

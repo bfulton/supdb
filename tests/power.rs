@@ -2658,6 +2658,182 @@ fn a_log_past_the_end_of_history_stays_gone() {
     }
 }
 
+/// A run of ordered ingest the open finds holding no commit stays gone. A
+/// crash left a run whose writes reached no marker; the open removes it,
+/// and this life's commits take its numbers through the log, synced. A cut
+/// that lost the removal brought the run back inside the log's frames,
+/// where the next open refused the store (fuzz seed 1475): the removal is
+/// behind a barrier before the open returns, and such a run, which holds no
+/// number, is let go by the open that finds it.
+#[test]
+fn an_empty_run_the_open_removes_stays_gone() {
+    let name = "empty-run";
+    let opts = every(1 << 20);
+    // Life 0: a run closed by a key below it and that key's commit through
+    // the log, synced and sealed; then a run opened past them, crashed.
+    let state = dir(name);
+    let mut db = Db::create(&state, opts.clone()).unwrap();
+    db.append(b"m", b"run");
+    db.commit().unwrap();
+    db.put(b"a", b"log");
+    db.commit().unwrap();
+    db.sync().unwrap();
+    db.flush().unwrap();
+    for i in 0..16u32 {
+        db.append(format!("z{i:04}").as_bytes(), &[b'L'; 64]);
+        db.commit().unwrap();
+    }
+    db.sync().unwrap();
+    db.crash();
+    // The run cut back to its first page: its note stands and no marker,
+    // the run the fuzz met (seed 1475). That it holds no commit is held
+    // below: the open removes it and no write of it reads.
+    let run: Vec<String> = names(&state)
+        .into_iter()
+        .filter(|n| n.starts_with("direct-"))
+        .collect();
+    assert_eq!(run.len(), 1, "premise: one run left: {:?}", names(&state));
+    let run = run[0].clone();
+    let f = std::fs::OpenOptions::new()
+        .write(true)
+        .open(state.join(&run))
+        .unwrap();
+    assert!(
+        f.metadata().unwrap().len() > 4096,
+        "premise: the run wrote past its first page"
+    );
+    f.set_len(4096).unwrap();
+    drop(f);
+    let has_run = |d: &Path| names(d).contains(&run);
+    let run_bytes = std::fs::read(state.join(&run)).unwrap();
+    let saved = dir(&format!("{name}-state"));
+    for n in names(&state) {
+        std::fs::copy(state.join(&n), saved.join(&n)).unwrap();
+    }
+    let _ = std::fs::remove_dir_all(&state);
+    // Life 1 from that state, cut at each of its steps: the open removes the
+    // run, and commits of its own through the log go past its start, synced.
+    let d = dir(&format!("{name}-cut"));
+    let lay = || {
+        for e in std::fs::read_dir(&d).unwrap().flatten() {
+            std::fs::remove_file(e.path()).unwrap();
+        }
+        for n in names(&saved) {
+            std::fs::copy(saved.join(&n), d.join(&n)).unwrap();
+            std::fs::File::open(d.join(&n)).unwrap().sync_all().unwrap();
+        }
+        sync_dir(&d);
+    };
+    let n = 24usize;
+    let life1 = |s: &cutfs::Session, opened: &mut u64| -> bool {
+        let mut db = Db::open(&d, opts.clone()).unwrap();
+        *opened = s.steps();
+        if !s.taken() {
+            assert!(
+                !has_run(&d),
+                "premise: the open removed the run: {:?}",
+                names(&d)
+            );
+        }
+        for k in 0..n {
+            db.put(
+                format!("b{k:04}").as_bytes(),
+                &format!("w{k:04}").into_bytes(),
+            );
+            db.commit().unwrap();
+        }
+        db.sync().unwrap();
+        let acked = !s.taken();
+        drop(db);
+        acked
+    };
+    let holds = |db: &Db, what: &str| {
+        let r = db.reader().unwrap();
+        assert_eq!(
+            read_vec(&r, b"m"),
+            vec![b"run".to_vec()],
+            "{what}: life 0's run"
+        );
+        assert_eq!(
+            read_vec(&r, b"a"),
+            vec![b"log".to_vec()],
+            "{what}: life 0's log"
+        );
+        for i in 0..64u32 {
+            assert!(
+                read_vec(&r, format!("z{i:04}").as_bytes()).is_empty(),
+                "{what}: a write of the run no marker covered"
+            );
+        }
+        for k in 0..n {
+            assert_eq!(
+                read_vec(&r, format!("b{k:04}").as_bytes()),
+                vec![format!("w{k:04}").into_bytes()],
+                "{what}: life 1's commit {k}"
+            );
+        }
+    };
+    lay();
+    let s = cutfs::watch(&[&d]);
+    let mut opened = 0;
+    life1(&s, &mut opened);
+    let total = s.steps();
+    drop(s);
+    assert!(
+        opened > 0 && opened < total,
+        "premise: life 1 writes past its open"
+    );
+    let mut past_open = 0;
+    for at in 1..=total + 1 {
+        lay();
+        let s = cutfs::watch(&[&d]);
+        s.cut_at(at);
+        let acked = life1(&s, &mut opened);
+        let cut = s.cut_step();
+        s.restore(Mode::Drop);
+        // A cut past the open's return keeps its removal.
+        if at > opened {
+            past_open += 1;
+            assert!(
+                !has_run(&d),
+                "cut at {cut:?}, past the open's return: the run's removal was lost: {:?}",
+                names(&d)
+            );
+        }
+        let db = Db::open(&d, opts.clone())
+            .unwrap_or_else(|e| panic!("cut at {cut:?}: the open refused: {e}"));
+        if acked {
+            holds(&db, &format!("cut at {cut:?}"));
+        }
+        db.close().unwrap();
+        drop(s);
+    }
+    assert!(past_open > 0, "premise: some cut came past the open");
+    // A store whose open removed the run without a barrier, as one before
+    // this did, and a cut that lost the removal: the run is back inside the
+    // log's frames, holding no number, and the open lets it go.
+    lay();
+    let mut db = Db::open(&d, opts.clone()).unwrap();
+    for k in 0..n {
+        db.put(
+            format!("b{k:04}").as_bytes(),
+            &format!("w{k:04}").into_bytes(),
+        );
+        db.commit().unwrap();
+    }
+    db.sync().unwrap();
+    db.crash();
+    std::fs::write(d.join(&run), &run_bytes).unwrap();
+    let db = Db::open(&d, opts.clone())
+        .unwrap_or_else(|e| panic!("the run brought back: the open refused: {e}"));
+    assert!(!has_run(&d), "the run brought back stays: {:?}", names(&d));
+    holds(&db, "the run brought back");
+    db.close().unwrap();
+    for p in [&d, &saved] {
+        let _ = std::fs::remove_dir_all(p);
+    }
+}
+
 // -- a reopen that writes, under a cipher ----------------------------------
 
 /// Every file of `d` with its bytes, by name.
