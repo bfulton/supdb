@@ -228,7 +228,10 @@
 #![allow(clippy::disallowed_methods, clippy::disallowed_types)]
 
 use crate::bytes::MmapBytes;
-use crate::crypt::{self, random, Aead, EncryptOptions, KeyWrap, NONCE, TAG};
+#[cfg(feature = "cipher")]
+use crate::crypt::{self, random, EncryptOptions};
+use crate::crypt::{Aead, KeyWrap, NONCE, TAG};
+#[cfg(feature = "cipher")]
 use std::collections::HashMap;
 use std::fs::{File as OsFile, OpenOptions};
 use std::io::{Error, ErrorKind, Read, Result, Write};
@@ -238,8 +241,17 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use super::onefile::{self, Descriptor, ExtFile, One};
 use super::pager::secret::Secret;
+#[cfg(feature = "cipher")]
+use super::pager::Back;
+#[cfg(feature = "cipher")]
+use super::pager::Paged;
+#[cfg(feature = "cipher")]
+use super::pager::Pager;
 pub use super::pager::PagerCounts;
-use super::pager::{self, Back, Paged, Pager, PlainBuf, SecretAead};
+#[cfg(feature = "cipher")]
+use super::pager::PlainBuf;
+use super::pager::{self, SecretAead};
+#[cfg(feature = "cipher")]
 use crate::bytes::Paging;
 
 /// The length of a key the store draws for itself or for a file.
@@ -272,11 +284,13 @@ pub(crate) struct Wrapped {
 
 impl Wrapped {
     /// The wrap's bytes.
+    #[cfg(feature = "cipher")]
     pub(crate) fn bytes(&self) -> &[u8] {
         &self.b[..usize::from(self.len)]
     }
 
     /// `b` as a wrap, where it is one's length in either form.
+    #[cfg(feature = "cipher")]
     pub(crate) fn read(b: &[u8]) -> Option<Wrapped> {
         if b.len() != WRAPPED && b.len() != WRAPPED_V2 {
             return None;
@@ -301,12 +315,14 @@ pub(crate) type Token = [u8; 16];
 
 /// A slot opened: its manifest, the files behind it, and the oldest log file
 /// it needs with that file's link, where the slot says (`seal_manifest`).
+#[cfg(feature = "cipher")]
 pub(crate) type SlotOpened = (Vec<u8>, Vec<FileKey>, Option<(u64, Link)>);
 
 /// What a manifest holds of each segment it names: the token its envelope
 /// is under, and its key wrapped under the store's.
 pub(crate) type FileKey = (Token, Wrapped);
 
+#[cfg(feature = "cipher")]
 type DynAead = dyn Aead + Send + Sync;
 /// A cipher made from a key the store drew, placed where its key schedule
 /// is left out of a core file and swap (`pager::secret`).
@@ -517,6 +533,7 @@ impl Clone for StoreCipher {
 
 impl StoreCipher {
     /// The mark the caller holds, if it gave one.
+    #[cfg(feature = "cipher")]
     pub(crate) fn expected(&self) -> Option<CipherMark> {
         self.expect.as_deref().copied()
     }
@@ -590,6 +607,7 @@ impl CipherMark {
     }
 }
 
+#[cfg(feature = "cipher")]
 fn hex16(b: &[u8; 16]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
 }
@@ -607,12 +625,14 @@ impl Key {
         Secret::place(|| [0u8; KEY]).map(Key)
     }
 
+    #[cfg(feature = "cipher")]
     fn draw() -> Result<Key> {
         let mut k = Key::zeroed()?;
         random(&mut k.0[..])?;
         Ok(k)
     }
 
+    #[cfg(feature = "cipher")]
     fn bytes(&self) -> &[u8; KEY] {
         &self.0
     }
@@ -642,6 +662,7 @@ fn refused(msg: &str) -> Error {
 /// same count, and a nonce each seals under the live log file's key is the
 /// other's: under that key alone, since every other key the store seals
 /// under is drawn where it is used, or derived from a salt drawn there.
+#[cfg(feature = "cipher")]
 struct Nonces {
     prefix: [u8; 8],
     next: u32,
@@ -664,6 +685,7 @@ struct Nonces {
 /// migrated machine runs again, read by one load from a mapping made once
 /// a process. Zero where the platform has no such page. Under a cipher
 /// only: nothing else asks.
+#[cfg(feature = "cipher")]
 fn generation() -> u64 {
     static PAGE: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
     let at = *PAGE.get_or_init(|| vmclock_page(Path::new("/dev/vmclock0")));
@@ -671,6 +693,7 @@ fn generation() -> u64 {
 }
 
 /// The disruption marker of the clock page mapped at `p` (`vmclock_page`).
+#[cfg(feature = "cipher")]
 fn vmclock_marker(p: usize) -> u64 {
     // SAFETY: a page mapped read-only for the process's life and never
     // unmapped here; the marker is an aligned word of it, which the
@@ -687,6 +710,7 @@ fn vmclock_marker(p: usize) -> u64 {
     target_os = "linux",
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
+#[cfg(feature = "cipher")]
 static COUNTED_ONLY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 #[cfg(all(
@@ -694,6 +718,7 @@ static COUNTED_ONLY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBo
     target_os = "linux",
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
+#[cfg(feature = "cipher")]
 fn counted_only() -> bool {
     COUNTED_ONLY.load(Ordering::Relaxed)
 }
@@ -703,6 +728,7 @@ fn counted_only() -> bool {
     target_os = "linux",
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
+#[cfg(feature = "cipher")]
 #[inline(always)]
 fn counted_only() -> bool {
     false
@@ -710,14 +736,17 @@ fn counted_only() -> bool {
 
 /// What a test moves in the platform's place: the copies of a process a
 /// test makes see the generation move as a resumed snapshot's do.
+#[cfg(feature = "cipher")]
 #[cfg(test)]
 static GENERATION_SEAM: AtomicU64 = AtomicU64::new(0);
 
+#[cfg(feature = "cipher")]
 #[cfg(test)]
 fn generation_seam() -> u64 {
     GENERATION_SEAM.load(Ordering::Relaxed)
 }
 
+#[cfg(feature = "cipher")]
 #[cfg(not(test))]
 #[inline(always)]
 fn generation_seam() -> u64 {
@@ -726,12 +755,15 @@ fn generation_seam() -> u64 {
 
 /// `struct vmclock_abi` (include/uapi/linux/vmclock-abi.h): its magic, and
 /// where its disruption marker lies.
+#[cfg(feature = "cipher")]
 #[cfg(target_os = "linux")]
 const VMCLOCK_MAGIC: u32 = 0x4b4c_4356;
+#[cfg(feature = "cipher")]
 const VMCLOCK_DISRUPTION: usize = 16;
 
 /// The hypervisor's clock page at `path` mapped read-only, where the
 /// platform has one that says it is one.
+#[cfg(feature = "cipher")]
 fn vmclock_page(path: &Path) -> Option<usize> {
     #[cfg(target_os = "linux")]
     {
@@ -770,8 +802,10 @@ fn vmclock_page(path: &Path) -> Option<usize> {
 
 /// How many times a process of this line has been the child of a `fork`,
 /// raised in each child before `fork` returns there (`pthread_atfork`).
+#[cfg(feature = "cipher")]
 static FORKS: AtomicU64 = AtomicU64::new(0);
 
+#[cfg(feature = "cipher")]
 extern "C" fn forked() {
     FORKS.fetch_add(1, Ordering::Relaxed);
 }
@@ -784,6 +818,7 @@ extern "C" fn forked() {
 /// `multiprocessing` default). One made by the `clone` system call
 /// directly, past the library, does not, and goes on from its parent's
 /// count, as a copy of the process the process cannot see does.
+#[cfg(feature = "cipher")]
 fn forks() -> Result<u64> {
     static ASKED: std::sync::OnceLock<i32> = std::sync::OnceLock::new();
     // SAFETY: a handler that only adds to an atomic, which is what a child
@@ -797,7 +832,9 @@ fn forks() -> Result<u64> {
     Ok(FORKS.load(Ordering::Relaxed))
 }
 
+#[cfg(feature = "cipher")]
 impl Nonces {
+    #[cfg(feature = "cipher")]
     fn new() -> Result<Nonces> {
         let forks = forks()?;
         let generation = generation();
@@ -820,6 +857,7 @@ impl Nonces {
         })
     }
 
+    #[cfg(feature = "cipher")]
     fn take(&mut self) -> Result<[u8; NONCE]> {
         let forks = FORKS.load(Ordering::Relaxed);
         let generation = generation();
@@ -859,6 +897,7 @@ impl Nonces {
 }
 
 /// `plain` sealed under `aead`: `nonce | ciphertext | tag`.
+#[cfg(feature = "cipher")]
 fn seal(aead: &DynAead, nonce: [u8; NONCE], aad: &[u8], plain: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(NONCE + plain.len() + TAG);
     out.extend_from_slice(&nonce);
@@ -871,6 +910,7 @@ fn seal(aead: &DynAead, nonce: [u8; NONCE], aad: &[u8], plain: &[u8]) -> Vec<u8>
 /// What `seal` sealed, or nothing where the tag does not hold: zeroed
 /// where it is dropped, since what is sealed is keys, and a manifest that
 /// names the store's files by their fences.
+#[cfg(feature = "cipher")]
 fn unseal(aead: &DynAead, aad: &[u8], sealed: &[u8]) -> Option<crypt::Wiped> {
     let body = sealed.len().checked_sub(NONCE + TAG)?;
     let nonce: [u8; NONCE] = sealed[..NONCE].try_into().unwrap();
@@ -885,6 +925,7 @@ fn unseal(aead: &DynAead, aad: &[u8], sealed: &[u8]) -> Option<crypt::Wiped> {
 /// The key `seal` sealed, or nothing where the tag does not hold or what
 /// it held is not a key: copied straight into a `Key`, and the unsealed
 /// bytes zeroed.
+#[cfg(feature = "cipher")]
 fn unseal_key(aead: &DynAead, aad: &[u8], sealed: &[u8]) -> Option<Key> {
     if sealed.len() != NONCE + KEY + TAG {
         return None;
@@ -1190,12 +1231,20 @@ fn write_marker(dir: &Path, bytes: &[u8]) -> Result<()> {
 
 /// A store opened with no cipher: refused where the directory is under
 /// one, since its files would read as damage, or as nothing.
+/// The words an open of a store under a cipher is refused with where it is
+/// given none: where the library has the cipher, the option to give; where
+/// it has not, the feature it was built without.
+#[cfg(feature = "cipher")]
+const MARKED_REFUSAL: &str =
+    "the store is kept under a cipher and none was given (Encryption::Cipher)";
+#[cfg(not(feature = "cipher"))]
+const MARKED_REFUSAL: &str =
+    "the store is kept under a cipher, and this build of the library has no cipher: \
+     build supdb with its `cipher` feature to open it";
+
 pub(crate) fn refuse_marked(dir: &Path) -> Result<()> {
     if dir.join(MARKER).exists() {
-        return Err(Error::new(
-            ErrorKind::PermissionDenied,
-            "the store is kept under a cipher and none was given (Encryption::Cipher)",
-        ));
+        return Err(Error::new(ErrorKind::PermissionDenied, MARKED_REFUSAL));
     }
     Ok(())
 }
@@ -1207,6 +1256,7 @@ pub(crate) fn refuse_marked(dir: &Path) -> Result<()> {
 ///
 /// The discriminants are the kinds' bytes in an envelope's context, and
 /// part of the layout (`MARKER_VERSION`).
+#[cfg(feature = "cipher")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 enum Kind {
@@ -1217,13 +1267,16 @@ enum Kind {
     Form = 2,
 }
 
+#[cfg(feature = "cipher")]
 impl Kind {
     /// The kind's byte in an envelope's context (`Disk::context`): its
     /// discriminant, which is the layout's.
+    #[cfg(feature = "cipher")]
     fn byte(self) -> u8 {
         self as u8
     }
 
+    #[cfg(feature = "cipher")]
     fn suffix(self) -> &'static str {
         match self {
             Kind::Seg => "",
@@ -1234,6 +1287,7 @@ impl Kind {
 }
 
 /// Where a kept file's envelope is, and the key it is under.
+#[cfg(feature = "cipher")]
 #[derive(Clone)]
 struct Disk {
     token: Token,
@@ -1242,11 +1296,14 @@ struct Disk {
     kind: Kind,
 }
 
+#[cfg(feature = "cipher")]
 impl Disk {
+    #[cfg(feature = "cipher")]
     fn name(&self) -> String {
         disk_name(&self.token, self.kind)
     }
 
+    #[cfg(feature = "cipher")]
     fn same(&self, other: &Disk) -> bool {
         self.token == other.token && self.kind == other.kind
     }
@@ -1256,11 +1313,13 @@ impl Disk {
     /// its token. A segment, its ordered index and its form file are under
     /// one key, and this is what keeps one from opening as another, or as
     /// a file of another segment's.
+    #[cfg(feature = "cipher")]
     fn context(&self) -> [u8; 17] {
         envelope_context(&self.token, self.kind)
     }
 }
 
+#[cfg(feature = "cipher")]
 fn envelope_context(token: &Token, kind: Kind) -> [u8; 17] {
     let mut c = [0u8; 17];
     c[0] = kind.byte();
@@ -1268,6 +1327,7 @@ fn envelope_context(token: &Token, kind: Kind) -> [u8; 17] {
     c
 }
 
+#[cfg(feature = "cipher")]
 fn disk_name(token: &Token, kind: Kind) -> String {
     let mut s = String::with_capacity(36);
     s.push_str("x-");
@@ -1280,10 +1340,12 @@ fn disk_name(token: &Token, kind: Kind) -> String {
 
 /// The name an envelope is written under before it has its own
 /// (`Vault::persist_form`), which a crash leaves for the sweep.
+#[cfg(feature = "cipher")]
 const ENVELOPE_TMP: &str = ".tmp";
 
 /// The token and kind an envelope's name carries, or nothing for a name
 /// that is not one.
+#[cfg(feature = "cipher")]
 fn disk_parse(name: &str) -> Option<(Token, Kind)> {
     let rest = name.strip_prefix("x-")?;
     let (hex, kind) = if let Some(h) = rest.strip_suffix(".o") {
@@ -1312,8 +1374,9 @@ fn disk_parse(name: &str) -> Option<(Token, Kind)> {
 /// written, from the memory file where the cache has room for it and from
 /// the envelope alone where it has not. A file with its envelope has no
 /// memory file: its plaintext is the cache's, to hold and to give back.
+#[cfg(feature = "cipher")]
 #[derive(Clone, Default)]
-struct Entry {
+pub(crate) struct Entry {
     /// Held as one description by every party holding it -- a name, a
     /// writer's mapping (`Mapped`), a job writing its envelope -- so that
     /// a crash closes it for all of them (`crash`).
@@ -1325,6 +1388,7 @@ struct Entry {
 /// The names of the envelopes kept beside the segment's under `token`,
 /// which a store makes again where they are missing: its ordered index's
 /// and its form file's.
+#[cfg(feature = "cipher")]
 fn riders(token: &[u8; 16]) -> [String; 2] {
     [disk_name(token, Kind::Ord), disk_name(token, Kind::Form)]
 }
@@ -1340,6 +1404,7 @@ fn passes(name: &str) -> bool {
 }
 
 /// What a store under a cipher counts of its own work.
+#[cfg(feature = "cipher")]
 #[derive(Default)]
 pub(crate) struct Counts {
     /// Envelopes written, and the plaintext bytes in them.
@@ -1369,6 +1434,7 @@ pub(crate) struct Counts {
 /// A segment's identity, which a promotion's rename keeps: the id and the
 /// covered sequence its name carries, as its ordered index's name is made
 /// of them (`Db::ord_name_for`).
+#[cfg(feature = "cipher")]
 fn seg_ident(name: &str) -> Option<String> {
     crate::db::Db::ord_name_for(name)
 }
@@ -1376,6 +1442,7 @@ fn seg_ident(name: &str) -> Option<String> {
 /// A form file owed its envelope by its segment's persist: the segment's
 /// identity (`Db::ord_name_for`, which a promotion's rename keeps), the
 /// form's name, and the sync and the drop its build asked for.
+#[cfg(feature = "cipher")]
 struct OwedForm {
     ident: String,
     form: String,
@@ -1384,6 +1451,7 @@ struct OwedForm {
 }
 
 /// A store under a cipher: its directory, its key, and its files.
+#[cfg(feature = "cipher")]
 pub(crate) struct Vault {
     /// The directory the envelopes, the log and the manifest are in.
     real: PathBuf,
@@ -1433,12 +1501,198 @@ pub(crate) struct Vault {
     pub(crate) counts: Counts,
 }
 
+/// A store's vault as the engine holds it: shared under the cipher, and a
+/// type nothing makes in a build without it (`cipher`), so that every
+/// branch on one is a branch the compiler removes.
+#[cfg(feature = "cipher")]
+pub(crate) type VaultArc = Arc<Vault>;
+#[cfg(not(feature = "cipher"))]
+pub(crate) type VaultArc = Vault;
+
+/// Whether two of the engine's holds on a vault are one vault.
+#[cfg(feature = "cipher")]
+fn same_vault(a: &VaultArc, b: &VaultArc) -> bool {
+    Arc::ptr_eq(a, b)
+}
+#[cfg(feature = "cipher")]
+#[cfg(not(feature = "cipher"))]
+fn same_vault(a: &VaultArc, _: &VaultArc) -> bool {
+    match *a {}
+}
+
+/// No build without the cipher has a vault (`cipher`).
+#[cfg(not(feature = "cipher"))]
+#[derive(Clone, Debug)]
+pub(crate) enum Vault {}
+
+#[cfg(feature = "cipher")]
+impl Vault {
+    pub(crate) fn real(&self) -> &PathBuf {
+        &self.real
+    }
+    pub(crate) fn decoy(&self) -> &PathBuf {
+        &self.decoy
+    }
+    pub(crate) fn mapped(&self) -> &Mutex<Vec<MappedFile>> {
+        &self.mapped
+    }
+    pub(crate) fn follows(&self) -> bool {
+        self.follows
+    }
+    pub(crate) fn coming(&self) -> &Arc<Coming> {
+        &self.coming
+    }
+}
+
+#[cfg(not(feature = "cipher"))]
+impl Vault {
+    pub(crate) fn store_id(&self) -> [u8; 16] {
+        match *self {}
+    }
+    #[cfg(feature = "cipher")]
+    pub(crate) fn adopt_all(
+        &self,
+        _segs: &[(String, Option<String>)],
+        _files: Vec<FileKey>,
+    ) -> Result<()> {
+        match *self {}
+    }
+    pub(crate) fn adopt_ords(&self, _segs: &[(String, Option<String>)]) {
+        match *self {}
+    }
+    pub(crate) fn beside<'a>(&self, _segs: impl Iterator<Item = &'a str>) -> Vec<String> {
+        match *self {}
+    }
+    pub(crate) fn companion(&self, _seg: &str, _form: &str) -> bool {
+        match *self {}
+    }
+    pub(crate) fn counts(&self) -> CipherCounts {
+        match *self {}
+    }
+    #[cfg(feature = "cipher")]
+    pub(crate) fn expect(&self, _name: &str, _bytes: u64) {
+        match *self {}
+    }
+    pub(crate) fn finish_open(&self) -> Result<()> {
+        match *self {}
+    }
+    pub(crate) fn holds_segments(&self) -> Result<bool> {
+        match *self {}
+    }
+    pub(crate) fn keep_in(&self, _one: Arc<One>) {
+        match *self {}
+    }
+    #[cfg(feature = "cipher")]
+    pub(crate) fn len(&self, _name: &str) -> Result<u64> {
+        match *self {}
+    }
+    #[cfg(feature = "cipher")]
+    pub(crate) fn link(&self, _from: &str, _to: &str) -> Result<()> {
+        match *self {}
+    }
+    #[cfg(feature = "cipher")]
+    pub(crate) fn make(&self, _name: &str) -> Result<OsFile> {
+        match *self {}
+    }
+    #[cfg(feature = "cipher")]
+    pub(crate) fn map_written(&self, _name: &str) -> Result<(OsFile, Arc<Descriptor>)> {
+        match *self {}
+    }
+    pub(crate) fn names(&self) -> Result<Vec<String>> {
+        match *self {}
+    }
+    #[cfg(feature = "cipher")]
+    pub(crate) fn on_device(&self, _name: &str) -> bool {
+        match *self {}
+    }
+    pub(crate) fn one(&self) -> Option<&Arc<One>> {
+        match *self {}
+    }
+    pub(crate) fn persist(
+        &self,
+        _pairs: &[(String, Option<String>)],
+        _named: bool,
+    ) -> Result<Vec<FileKey>> {
+        match *self {}
+    }
+    pub(crate) fn persist_form(
+        &self,
+        _seg: &str,
+        _form: &str,
+        _sync: bool,
+        _cold: Option<&dyn Fn() -> bool>,
+    ) -> Result<(bool, Dropped)> {
+        match *self {}
+    }
+    pub(crate) fn persist_with(
+        &self,
+        _pairs: &[(String, Option<String>)],
+        _named: bool,
+        _dir_sync: bool,
+    ) -> Result<Vec<FileKey>> {
+        match *self {}
+    }
+    #[cfg(feature = "cipher")]
+    pub(crate) fn places(&self, _seq: u64, _files: &[FileKey]) -> Result<Option<Vec<u8>>> {
+        match *self {}
+    }
+    pub(crate) fn real_dir(&self) -> &Path {
+        match *self {}
+    }
+    pub(crate) fn remove(&self, _name: &str) -> Result<()> {
+        match *self {}
+    }
+    #[cfg(feature = "cipher")]
+    pub(crate) fn rename(&self, _from: &str, _to: &str) -> Result<()> {
+        match *self {}
+    }
+    #[cfg(feature = "cipher")]
+    pub(crate) fn reopen_written(&self, _name: &str) -> Result<OsFile> {
+        match *self {}
+    }
+    #[cfg(feature = "cipher")]
+    pub(crate) fn rewrite(&self, _name: &str, _append: bool) -> Result<OsFile> {
+        match *self {}
+    }
+    #[cfg(feature = "cipher")]
+    pub(crate) fn store_id(&self) -> [u8; 16] {
+        match *self {}
+    }
+    pub(crate) fn sweep(&self) -> Result<usize> {
+        match *self {}
+    }
+    pub(crate) fn sweep_due(&self) -> bool {
+        match *self {}
+    }
+    pub(crate) fn unmapped(&self, _mem: &Arc<Descriptor>) {
+        match *self {}
+    }
+    pub(crate) fn real(&self) -> &PathBuf {
+        match *self {}
+    }
+    pub(crate) fn decoy(&self) -> &PathBuf {
+        match *self {}
+    }
+    pub(crate) fn pager(&self) -> &pager::PagerRef {
+        match *self {}
+    }
+    #[cfg(feature = "cipher")]
+    pub(crate) fn follows(&self) -> bool {
+        match *self {}
+    }
+    #[cfg(feature = "cipher")]
+    pub(crate) fn coming(&self) -> &Arc<Coming> {
+        match *self {}
+    }
+}
+
 /// A memory file with mappings of its own outside the cache: an ordered
 /// run's, which the run's table reads its committed records through
 /// (`db::RunMap`). The cache's view of a file is a mapping of the same
 /// memory, and what the cache gives back it takes out of that memory, so
 /// while a mapping here stands the file is not the cache's to give back.
-struct MappedFile {
+#[cfg(feature = "cipher")]
+pub(crate) struct MappedFile {
     /// The memory file, kept open: its identity for as long as it is
     /// mapped.
     mem: Arc<Descriptor>,
@@ -1456,7 +1710,7 @@ struct MappedFile {
 /// once the file has its envelope and give back by the megabyte, out of
 /// the memory this mapping reads; dropped with the mapping, this is what
 /// says the mapping has gone.
-pub(crate) struct Mapped(Option<(Arc<Vault>, Arc<Descriptor>)>);
+pub(crate) struct Mapped(Option<(VaultArc, Arc<Descriptor>)>);
 
 impl Mapped {
     /// A mapping of the file this holds, under a cipher, asked to be left
@@ -1503,15 +1757,18 @@ impl Drop for Mapped {
 /// before two readings of its room had passed. Said where the file is
 /// opened, the bytes still to come are out of the room from then, and the
 /// cache gives way ahead of them.
+#[cfg(feature = "cipher")]
 #[derive(Default)]
-struct Coming {
+pub(crate) struct Coming {
     files: Mutex<Vec<(std::sync::Weak<Descriptor>, u64)>>,
     /// Every byte announced, ever: what the cache gives way to at once,
     /// between two readings of its room (`Room::claimed`).
     said: AtomicU64,
 }
 
+#[cfg(feature = "cipher")]
 impl Coming {
+    #[cfg(feature = "cipher")]
     fn expect(&self, mem: &Arc<Descriptor>, bytes: u64) {
         lock(&self.files).push((Arc::downgrade(mem), bytes));
         self.said.fetch_add(bytes, Ordering::Relaxed);
@@ -1522,6 +1779,7 @@ impl Coming {
     /// its envelope is the cache's own, and one removed is nobody's:
     /// either way its memory file has gone from the table, and with the
     /// last writer's handle from here.
+    #[cfg(feature = "cipher")]
     fn bytes(&self) -> u64 {
         let mut c = lock(&self.files);
         c.retain(|(f, _)| f.strong_count() > 0);
@@ -1537,8 +1795,10 @@ impl Coming {
 /// The room a store's cache follows where its cipher names no size: the
 /// platform's, or the one a test handed it (`StoreCipher::cache_room`),
 /// less what the store's writers have said is coming (`Coming`).
+#[cfg(feature = "cipher")]
 struct PlatformRoom(Option<Arc<RoomFn>>, Arc<Coming>);
 
+#[cfg(feature = "cipher")]
 impl super::pager::Room for PlatformRoom {
     fn read(&self, held: u64) -> Option<u64> {
         let room = match &self.0 {
@@ -1570,8 +1830,10 @@ impl super::pager::Room for PlatformRoom {
     }
 }
 
+#[cfg(feature = "cipher")]
 impl PlatformRoom {
     /// The platform's room for a store that holds `held`.
+    #[cfg(feature = "cipher")]
     fn platform(held: u64) -> Option<u64> {
         // The platform's room is the process's, and every store of the
         // process that follows it takes an equal share of what is left of
@@ -1580,9 +1842,9 @@ impl PlatformRoom {
         let (mut all, mut sharing) = (0u64, 0i64);
         for v in door_lock(&REGISTRY, "the door's stores under a cipher")
             .iter()
-            .filter(|v| v.follows)
+            .filter(|v| v.follows())
         {
-            all += v.pager.held();
+            all += v.pager().held();
             sharing += 1;
         }
         // A store reads its room before it is registered: itself alone.
@@ -1604,12 +1866,14 @@ impl PlatformRoom {
 
 /// Whether the room's readings are traced (`SUPDB_PAGER_TRACE`), read
 /// once, under the tests' seams alone (`testing`).
+#[cfg(feature = "cipher")]
 #[cfg(feature = "testing")]
 fn room_traced() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("SUPDB_PAGER_TRACE").is_some())
 }
 
+#[cfg(feature = "cipher")]
 #[cfg(not(feature = "testing"))]
 const fn room_traced() -> bool {
     false
@@ -1634,6 +1898,7 @@ const fn room_traced() -> bool {
 /// its room at every turn, so a trace that stops while the store runs is
 /// the evictor inside one pass's wait for a reader -- which is how the
 /// close's pin was found (`Db::drop`).
+#[cfg(feature = "cipher")]
 fn trace_room(slack: i64) {
     static LAST: AtomicU64 = AtomicU64::new(0);
     let mut ts = libc::timespec {
@@ -1659,11 +1924,11 @@ fn trace_room(slack: i64) {
         slack >> 20
     );
     for v in door_lock(&REGISTRY, "the door's stores under a cipher").iter() {
-        let c = v.pager.counts();
+        let c = v.pager().counts();
         line.push_str(&format!(
             " | held {} unbacked {} budget {} passes {} stalls {} waited_ms {}",
             mib(c.held),
-            mib(v.pager.unbacked()),
+            mib(v.pager().unbacked()),
             mib(c.budget),
             c.passes,
             c.stalls,
@@ -1691,8 +1956,8 @@ fn trace_room(slack: i64) {
             " | writing {wn} {} viewed {vn} {} mapped {} coming {}",
             mib(wb),
             mib(vb),
-            lock(&v.mapped).len(),
-            mib(v.coming.bytes())
+            lock(v.mapped()).len(),
+            mib(v.coming().bytes())
         ));
         // The views, by the first field of the name each was met under,
         // for what the cache holds present of each kind of file.
@@ -1727,7 +1992,7 @@ fn trace_room(slack: i64) {
                 None => by.push((field.clone(), held, given)),
             }
         }
-        for (field, given) in v.pager.given_gone() {
+        for (field, given) in v.pager().given_gone() {
             match by.iter_mut().find(|(f, _, _)| *f == field) {
                 Some((_, _, g)) => *g += given,
                 None => by.push((field, 0, given)),
@@ -1750,6 +2015,7 @@ fn trace_room(slack: i64) {
 
 /// The least a cache that follows the platform's room is given: sixty-four
 /// mebibytes.
+#[cfg(feature = "cipher")]
 const ROOM_FLOOR: u64 = 64 << 20;
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -1769,7 +2035,7 @@ fn door_lock<'a, T>(m: &'a Mutex<T>, what: &str) -> MutexGuard<'a, T> {
 /// kept in one file, found by their own (`ONES`). The count is of both and
 /// is read first, so a process with neither pays a load a file operation.
 static VAULTS: AtomicUsize = AtomicUsize::new(0);
-static REGISTRY: Mutex<Vec<Arc<Vault>>> = Mutex::new(Vec::new());
+static REGISTRY: Mutex<Vec<VaultArc>> = Mutex::new(Vec::new());
 static ONES: Mutex<Vec<Arc<One>>> = Mutex::new(Vec::new());
 
 /// A store kept in one file held open: the registration the door finds its
@@ -1836,7 +2102,7 @@ pub(crate) fn one_of(dir: &Path) -> Option<Arc<One>> {
     }
     door_lock(&REGISTRY, "the door's stores under a cipher")
         .iter()
-        .find(|v| v.decoy == dir || v.real == dir)
+        .find(|v| v.decoy() == dir || v.real() == dir)
         .and_then(|v| v.one().cloned())
 }
 
@@ -1854,12 +2120,15 @@ pub(crate) fn one_of(dir: &Path) -> Option<Arc<One>> {
 /// forgotten store keeps its vault, its memory files with it, which no
 /// open after it finds: what they held and no envelope did is lost, as a
 /// dead process's is. Nothing for a store in the clear.
+#[cfg(not(feature = "cipher"))]
+pub(crate) fn crash(_: &Path) {}
+#[cfg(feature = "cipher")]
 pub(crate) fn crash(dir: &Path) {
     if let Some(v) = under(dir) {
-        v.pager.stop();
+        v.pager().stop();
         {
             let mut reg = lock(&REGISTRY);
-            if let Some(i) = reg.iter().position(|r| Arc::ptr_eq(r, &v)) {
+            if let Some(i) = reg.iter().position(|r| same_vault(r, &v)) {
                 reg.swap_remove(i);
                 VAULTS.fetch_sub(1, Ordering::AcqRel);
             }
@@ -1879,7 +2148,7 @@ pub(crate) fn crash(dir: &Path) {
         // which a job reading through one may wait for.
         let mut mems: Vec<Arc<Descriptor>> =
             v.files().values().filter_map(|e| e.mem.clone()).collect();
-        mems.extend(lock(&v.mapped).iter().map(|m| m.mem.clone()));
+        mems.extend(lock(v.mapped()).iter().map(|m| m.mem.clone()));
         for m in mems {
             m.close();
         }
@@ -2017,7 +2286,8 @@ pub(crate) static ONE_NAME_IN: Mutex<Option<PathBuf>> = Mutex::new(None);
 /// under a cipher, or in one file. One load for a store of files.
 pub(crate) enum Stored {
     Files,
-    Vault(Arc<Vault>),
+    #[cfg(feature = "cipher")]
+    Vault(VaultArc),
     One(Arc<One>),
 }
 
@@ -2040,9 +2310,12 @@ fn stored_slow(dir: &Path) -> Stored {
     }
     match door_lock(&REGISTRY, "the door's stores under a cipher")
         .iter()
-        .find(|v| v.decoy == dir)
+        .find(|v| v.decoy() == dir)
     {
+        #[cfg(feature = "cipher")]
         Some(v) => Stored::Vault(v.clone()),
+        #[cfg(not(feature = "cipher"))]
+        Some(v) => match *v {},
         None => Stored::Files,
     }
 }
@@ -2052,7 +2325,8 @@ fn stored_slow(dir: &Path) -> Stored {
 /// in one file, which holds some of its directory's names and not others.
 enum Behind {
     Plain,
-    Vault(Arc<Vault>, String),
+    #[cfg(feature = "cipher")]
+    Vault(VaultArc, String),
     One(Arc<One>, String),
     /// A file of a directory's own whose name is past what a directory
     /// takes (`NAME_FITS`), as the path the directory holds it under
@@ -2114,9 +2388,12 @@ fn behind_slow(path: &Path) -> Behind {
     }
     match door_lock(&REGISTRY, "the door's stores under a cipher")
         .iter()
-        .find(|v| v.decoy == dir)
+        .find(|v| v.decoy() == dir)
     {
+        #[cfg(feature = "cipher")]
         Some(v) => Behind::Vault(v.clone(), name.to_string()),
+        #[cfg(not(feature = "cipher"))]
+        Some(v) => match *v {},
         None => fitted(),
     }
 }
@@ -2147,18 +2424,18 @@ fn own(path: &Path) -> std::borrow::Cow<'_, Path> {
 }
 
 /// The store under a cipher whose engine was given `dir`, if `dir` is one.
-pub(crate) fn under(dir: &Path) -> Option<Arc<Vault>> {
+pub(crate) fn under(dir: &Path) -> Option<VaultArc> {
     if none_held() {
         return None;
     }
     door_lock(&REGISTRY, "the door's stores under a cipher")
         .iter()
-        .find(|v| v.decoy == dir)
+        .find(|v| v.decoy() == dir)
         .cloned()
 }
 
 /// The store and the name for a path the engine made in its directory.
-fn locate(path: &Path) -> Option<(Arc<Vault>, String)> {
+fn locate(path: &Path) -> Option<(VaultArc, String)> {
     if none_held() {
         return None;
     }
@@ -2203,19 +2480,20 @@ pub(crate) fn piece_standing_bytes(held: Option<&Held>, one_file: bool) -> u64 {
 
 /// A store under a cipher held open: the registration its engine's file
 /// operations find it by, given up at the drop.
-pub(crate) struct Held(Arc<Vault>);
+pub(crate) struct Held(VaultArc);
 
 impl Held {
     /// The directory the engine is to name its files in.
     pub(crate) fn dir(&self) -> PathBuf {
-        self.0.decoy.clone()
+        self.0.decoy().clone()
     }
 
-    pub(crate) fn vault(&self) -> &Arc<Vault> {
+    pub(crate) fn vault(&self) -> &VaultArc {
         &self.0
     }
 }
 
+#[cfg(feature = "cipher")]
 impl Drop for Held {
     fn drop(&mut self) {
         self.0.pager.stop();
@@ -2228,11 +2506,13 @@ impl Drop for Held {
     }
 }
 
+#[cfg(feature = "cipher")]
 use pager::memfile;
 
 /// Another handle on a memory file with a position of its own, as a second
 /// open of a file has: through the process's descriptor table, and where
 /// that cannot be read, a duplicate, which shares the position.
+#[cfg(feature = "cipher")]
 fn reopen(mem: &OsFile, write: bool, append: bool) -> Result<OsFile> {
     use std::os::fd::AsRawFd;
     let path = format!("/proc/self/fd/{}", mem.as_raw_fd());
@@ -2257,12 +2537,14 @@ fn reopen(mem: &OsFile, write: bool, append: bool) -> Result<OsFile> {
 /// (`AlignedWriter`); without it an envelope's sync was
 /// the whole file's device time after the whole file's cipher time, end to
 /// end.
+#[cfg(feature = "cipher")]
 struct Ahead {
     file: File,
     at: u64,
     hint: bool,
 }
 
+#[cfg(feature = "cipher")]
 impl Write for Ahead {
     fn write(&mut self, data: &[u8]) -> Result<usize> {
         self.file.write_all_at(data, self.at)?;
@@ -2278,6 +2560,7 @@ impl Write for Ahead {
     }
 }
 
+#[cfg(feature = "cipher")]
 impl Vault {
     /// The table of the store's files, taken by a thread of the normal
     /// scheduling class (`onefile::idle_class_refused`): every open, persist
@@ -4036,11 +4319,14 @@ impl Vault {
     }
 }
 
+#[cfg(feature = "cipher")]
 impl Counts {
+    #[cfg(feature = "cipher")]
     fn add(c: &AtomicU64, n: u64) {
         c.fetch_add(n, Ordering::Relaxed);
     }
 
+    #[cfg(feature = "cipher")]
     fn read(&self, files: u64, cache: pager::PagerCounts) -> CipherCounts {
         let get = |c: &AtomicU64| c.load(Ordering::Relaxed);
         CipherCounts {
@@ -4100,12 +4386,16 @@ pub struct CipherCounts {
     pub cache: PagerCounts,
 }
 
+#[cfg(feature = "cipher")]
 const SLOT_MAGIC: &[u8; 9] = b"SUPDBMAE\x02";
 /// v0.1.0's slot: sealed under the store's key itself, each file's wrap of
 /// sixty bytes and no length before it.
+#[cfg(feature = "cipher")]
 const SLOT_MAGIC_V1: &[u8; 9] = b"SUPDBMAE\x01";
+#[cfg(feature = "cipher")]
 const SLOT_HEAD: usize = 9 + 8 + 4;
 
+#[cfg(feature = "cipher")]
 fn slot_aad(seq: u64) -> [u8; 16] {
     let mut a = [0u8; 16];
     a[..8].copy_from_slice(b"manifest");
@@ -4115,6 +4405,7 @@ fn slot_aad(seq: u64) -> [u8; 16] {
 
 /// What a log file's wrapped key is bound to: the file's id, and the kind
 /// its header says, which decides what a gap at the file's start means.
+#[cfg(feature = "cipher")]
 fn log_aad(id: u64, kind: u8) -> [u8; 13] {
     let mut a = [0u8; 13];
     a[..4].copy_from_slice(b"log\0");
@@ -4125,6 +4416,7 @@ fn log_aad(id: u64, kind: u8) -> [u8; 13] {
 
 /// What a log file of this layout's wrapped key is bound to: as
 /// `log_aad`, and the file's link to the one before it (`Link`).
+#[cfg(feature = "cipher")]
 fn log_aad_bound(id: u64, kind: u8, link: &Link) -> [u8; 29] {
     let mut a = [0u8; 29];
     a[..4].copy_from_slice(b"logb");
@@ -4142,6 +4434,7 @@ fn log_aad_bound(id: u64, kind: u8, link: &Link) -> [u8; 29] {
 pub(crate) type Link = [u8; TAG];
 
 /// What precedes a record's ciphertext in a log: its length and its nonce.
+#[cfg(feature = "cipher")]
 pub(crate) const RECORD_HEAD: usize = 4 + NONCE;
 
 /// A sealed log's stream as its records are read: a file's bytes as they
@@ -4153,6 +4446,7 @@ pub(crate) const RECORD_HEAD: usize = 4 + NONCE;
 /// A paged log was first read as a copy of its stream, a buffer the size
 /// of the file ahead of the buffer its records are opened into, and an
 /// open paid a fresh page's fault for every page of it.
+#[cfg(feature = "cipher")]
 pub(crate) struct LogStream<'a> {
     file: &'a [u8],
     /// `(head, page, skip)` of a paged file.
@@ -4160,8 +4454,10 @@ pub(crate) struct LogStream<'a> {
     len: usize,
 }
 
+#[cfg(feature = "cipher")]
 impl<'a> LogStream<'a> {
     /// The stream that is `file`.
+    #[cfg(feature = "cipher")]
     pub(crate) fn whole(file: &'a [u8]) -> LogStream<'a> {
         LogStream {
             file,
@@ -4171,6 +4467,7 @@ impl<'a> LogStream<'a> {
     }
 
     /// The stream of `file`, laid in pages.
+    #[cfg(feature = "cipher")]
     pub(crate) fn laid(file: &'a [u8], head: usize, page: usize, skip: usize) -> LogStream<'a> {
         let mut len = head.min(file.len());
         let mut f = head + skip;
@@ -4187,11 +4484,13 @@ impl<'a> LogStream<'a> {
     }
 
     /// The stream's length.
+    #[cfg(feature = "cipher")]
     pub(crate) fn len(&self) -> usize {
         self.len
     }
 
     /// Where in the file the stream's byte at `s` stands.
+    #[cfg(feature = "cipher")]
     fn spot(&self, s: usize) -> usize {
         let Some((head, page, skip)) = self.paged else {
             return s;
@@ -4209,6 +4508,7 @@ impl<'a> LogStream<'a> {
 
     /// Where the stretch of stream that holds the file's offset `f` ends
     /// in the file: at the file's own header's end, a page's, or the file's.
+    #[cfg(feature = "cipher")]
     fn stretch(&self, f: usize) -> usize {
         match self.paged {
             None => self.file.len(),
@@ -4219,6 +4519,7 @@ impl<'a> LogStream<'a> {
 
     /// The stream from `a` to `b`, which it holds, handed to `out` a
     /// stretch at a time.
+    #[cfg(feature = "cipher")]
     fn extend(&self, a: usize, b: usize, out: &mut dyn FnMut(&[u8])) {
         let skip = self.paged.map_or(0, |(_, _, skip)| skip);
         let (mut f, mut n) = (self.spot(a), b - a);
@@ -4232,6 +4533,7 @@ impl<'a> LogStream<'a> {
     }
 
     /// `N` bytes of the stream at `s`, which it holds.
+    #[cfg(feature = "cipher")]
     fn get<const N: usize>(&self, s: usize) -> [u8; N] {
         let f = self.spot(s);
         if f + N <= self.stretch(f) {
@@ -4244,12 +4546,14 @@ impl<'a> LogStream<'a> {
 
     /// The tag of the record that ends at the stream's `end`, which it
     /// holds.
+    #[cfg(feature = "cipher")]
     pub(crate) fn tag_before(&self, end: usize) -> Link {
         self.get::<TAG>(end - TAG)
     }
 
     /// The stream whole: the file where it is the stream, and a copy of it
     /// from between its headers where it is paged.
+    #[cfg(feature = "cipher")]
     fn all(&self) -> std::borrow::Cow<'a, [u8]> {
         if self.paged.is_none() {
             return std::borrow::Cow::Borrowed(self.file);
@@ -4260,9 +4564,38 @@ impl<'a> LogStream<'a> {
     }
 }
 
+/// No build without the cipher seals its log (`cipher`): a log's cipher is
+/// a type nothing makes there, and every branch on one is removed.
+#[cfg(not(feature = "cipher"))]
+#[derive(Debug)]
+pub(crate) enum LogCipher {}
+
+#[cfg(not(feature = "cipher"))]
+impl LogCipher {
+    pub(crate) fn chained(&self) -> &[u8] {
+        match *self {}
+    }
+    pub(crate) fn id(&self) -> u64 {
+        match *self {}
+    }
+    pub(crate) fn link(&self) -> Option<Link> {
+        match *self {}
+    }
+    pub(crate) fn next_link(&self) -> Link {
+        match *self {}
+    }
+    pub(crate) fn refused(&self) -> Result<()> {
+        match *self {}
+    }
+    pub(crate) fn resume_after(&mut self, _tag: Link) {
+        match *self {}
+    }
+}
+
 /// A log file's cipher: the file's own key, and the nonces of the records
 /// this open of it writes -- eight bytes drawn at the open and a count, so
 /// a file reopened after a crash never meets a nonce its torn tail used.
+#[cfg(feature = "cipher")]
 pub(crate) struct LogCipher {
     aead: SecretAead,
     id: u64,
@@ -4281,7 +4614,9 @@ pub(crate) struct LogCipher {
     pager: Arc<Pager>,
 }
 
+#[cfg(feature = "cipher")]
 impl LogCipher {
+    #[cfg(feature = "cipher")]
     fn new(
         aead: SecretAead,
         id: u64,
@@ -4386,6 +4721,7 @@ impl LogCipher {
         let mut o = Opened {
             ends: Vec::new(),
             stop: from,
+            #[cfg(feature = "cipher")]
             last: None,
         };
         self.open_on_from(file, &mut o, plain);
@@ -4572,16 +4908,21 @@ impl LogCipher {
 /// What `open_records` read of a log file: each record's ends in the
 /// plaintext and in the file, the place the first that did not open
 /// stands at, and where the last that did begins.
+#[cfg(feature = "cipher")]
 pub(crate) struct Opened {
     pub(crate) ends: Vec<(usize, u64)>,
     stop: usize,
+    #[cfg(feature = "cipher")]
+    #[cfg(feature = "cipher")]
     last: Option<usize>,
 }
 
+#[cfg(feature = "cipher")]
 impl Opened {
     /// Whether the stream holds room for a record where the walk stopped:
     /// where it does not, the log ends where its records do, and nothing
     /// stands past them to look for (`LogCipher::open_past`).
+    #[cfg(feature = "cipher")]
     pub(crate) fn room_past(&self, file: &LogStream<'_>) -> bool {
         file.len() - self.stop >= RECORD_HEAD + TAG
     }
@@ -4589,6 +4930,7 @@ impl Opened {
 
 /// Where the record whose head is at `p` ends by its length, if the file
 /// holds that much.
+#[cfg(feature = "cipher")]
 fn record_end(file: &LogStream<'_>, p: usize) -> Option<usize> {
     if file.len().checked_sub(p)? < RECORD_HEAD + TAG {
         return None;
@@ -5557,7 +5899,9 @@ pub(crate) fn create(path: impl AsRef<Path>) -> Result<File> {
     let f = match behind(path) {
         Behind::Fitted(p) => return create(p),
         Behind::Plain => OsFile::create(path),
-        Behind::Vault(v, name) if passes(&name) => OsFile::create(v.real.join(name)),
+        #[cfg(feature = "cipher")]
+        Behind::Vault(v, name) if passes(&name) => OsFile::create(v.real().join(name)),
+        #[cfg(feature = "cipher")]
         Behind::Vault(v, name) => v.make(&name),
         Behind::One(o, name) if onefile::takes(&name) => return o.make(&name).and_then(File::ext),
         Behind::One(..) => OsFile::create(path),
@@ -5574,6 +5918,7 @@ pub(crate) fn expect(path: impl AsRef<Path>, bytes: u64) {
     match behind(path) {
         Behind::Fitted(_) => {}
         Behind::Plain => {}
+        #[cfg(feature = "cipher")]
         Behind::Vault(v, name) => {
             if !passes(&name) {
                 v.expect(&name, bytes);
@@ -5599,7 +5944,9 @@ pub(crate) fn create_rw(path: impl AsRef<Path>) -> Result<File> {
     let f = match behind(path) {
         Behind::Fitted(p) => return create_rw(p),
         Behind::Plain => plain(path),
-        Behind::Vault(v, name) if passes(&name) => plain(&v.real.join(name)),
+        #[cfg(feature = "cipher")]
+        Behind::Vault(v, name) if passes(&name) => plain(&v.real().join(name)),
+        #[cfg(feature = "cipher")]
         Behind::Vault(v, name) => v.make(&name),
         Behind::One(o, name) if onefile::takes(&name) => return o.make(&name).and_then(File::ext),
         Behind::One(..) => plain(path),
@@ -5614,7 +5961,9 @@ pub(crate) fn open(path: impl AsRef<Path>) -> Result<File> {
     let f = match behind(path) {
         Behind::Fitted(p) => return open(p),
         Behind::Plain => OsFile::open(path),
-        Behind::Vault(v, name) if passes(&name) => OsFile::open(v.real.join(name)),
+        #[cfg(feature = "cipher")]
+        Behind::Vault(v, name) if passes(&name) => OsFile::open(v.real().join(name)),
+        #[cfg(feature = "cipher")]
         Behind::Vault(v, name) => v.reopen_written(&name),
         Behind::One(o, name) => match o.reopen(&name, false) {
             Some(r) => return r.and_then(File::ext),
@@ -5633,7 +5982,9 @@ pub(crate) fn open_write(path: impl AsRef<Path>) -> Result<File> {
     let f = match behind(path) {
         Behind::Fitted(p) => return open_write(p),
         Behind::Plain => plain(path),
-        Behind::Vault(v, name) if passes(&name) => plain(&v.real.join(name)),
+        #[cfg(feature = "cipher")]
+        Behind::Vault(v, name) if passes(&name) => plain(&v.real().join(name)),
+        #[cfg(feature = "cipher")]
         Behind::Vault(v, name) => v.rewrite(&name, false),
         Behind::One(o, name) => match o.reopen(&name, true) {
             Some(r) => return r.and_then(File::ext),
@@ -5652,7 +6003,9 @@ pub(crate) fn open_rw(path: impl AsRef<Path>) -> Result<File> {
     let f = match behind(path) {
         Behind::Fitted(p) => return open_rw(p),
         Behind::Plain => plain(path),
-        Behind::Vault(v, name) if passes(&name) => plain(&v.real.join(name)),
+        #[cfg(feature = "cipher")]
+        Behind::Vault(v, name) if passes(&name) => plain(&v.real().join(name)),
+        #[cfg(feature = "cipher")]
         Behind::Vault(v, name) => v.rewrite(&name, false),
         Behind::One(o, name) => match o.reopen(&name, true) {
             Some(r) => return r.and_then(File::ext),
@@ -5680,7 +6033,9 @@ pub(crate) fn open_append(path: impl AsRef<Path>) -> Result<File> {
     let f = match behind(path) {
         Behind::Fitted(p) => return open_append(p),
         Behind::Plain => plain(path),
-        Behind::Vault(v, name) if passes(&name) => plain(&v.real.join(name)),
+        #[cfg(feature = "cipher")]
+        Behind::Vault(v, name) if passes(&name) => plain(&v.real().join(name)),
+        #[cfg(feature = "cipher")]
         Behind::Vault(v, name) => match v.rewrite(&name, true) {
             Err(e) if e.kind() == ErrorKind::NotFound => v.make(&name),
             r => r,
@@ -5725,7 +6080,9 @@ pub(crate) fn open_slot(path: impl AsRef<Path>) -> Result<File> {
     let f = match behind(path) {
         Behind::Fitted(p) => return round(&p, |p| open_slot(p)),
         Behind::Plain => plain(path),
-        Behind::Vault(v, name) if passes(&name) => plain(&v.real.join(name)),
+        #[cfg(feature = "cipher")]
+        Behind::Vault(v, name) if passes(&name) => plain(&v.real().join(name)),
+        #[cfg(feature = "cipher")]
         Behind::Vault(v, name) => match v.rewrite(&name, false) {
             Err(e) if e.kind() == ErrorKind::NotFound => v.make(&name),
             r => r,
@@ -5758,6 +6115,7 @@ pub(crate) fn sync_slot(
 }
 
 /// `std::fs::read`: the file's bytes. The tests' only.
+#[cfg(feature = "cipher")]
 #[cfg(all(test, target_os = "linux"))]
 pub(crate) fn read(path: impl AsRef<Path>) -> Result<Vec<u8>> {
     use crate::bytes::Bytes;
@@ -5765,7 +6123,9 @@ pub(crate) fn read(path: impl AsRef<Path>) -> Result<Vec<u8>> {
     match behind(path) {
         Behind::Fitted(p) => read(p),
         Behind::Plain => std::fs::read(path),
+        #[cfg(feature = "cipher")]
         Behind::Vault(v, name) if passes(&name) => std::fs::read(v.real.join(name)),
+        #[cfg(feature = "cipher")]
         Behind::Vault(v, name) => {
             let page = v.page_of(&name)?;
             let _held = v.pager.hold();
@@ -5935,7 +6295,7 @@ fn unguard(path: &Path) -> Result<()> {
     let g = guard_path(path);
     let r = match locate(&g) {
         None => std::fs::remove_file(&g),
-        Some((v, name)) if passes(&name) => std::fs::remove_file(v.real.join(name)),
+        Some((v, name)) if passes(&name) => std::fs::remove_file(v.real().join(name)),
         Some((v, name)) => v.remove(&name),
     };
     match r {
@@ -5965,11 +6325,12 @@ pub(crate) fn rename(from: impl AsRef<Path>, to: impl AsRef<Path>) -> Result<()>
         (Behind::Fitted(f), _) => rename(f, to),
         (_, Behind::Fitted(t)) => rename(from, t),
         (Behind::Plain, Behind::Plain) => std::fs::rename(from, to),
+        #[cfg(feature = "cipher")]
         (Behind::Vault(v, a), Behind::Vault(w, b))
-            if Arc::ptr_eq(&v, &w) && passes(&a) == passes(&b) =>
+            if same_vault(&v, &w) && passes(&a) == passes(&b) =>
         {
             if passes(&a) {
-                std::fs::rename(v.real.join(a), v.real.join(b))
+                std::fs::rename(v.real().join(a), v.real().join(b))
             } else {
                 v.rename(&a, &b)
             }
@@ -5991,6 +6352,7 @@ pub(crate) fn rename(from: impl AsRef<Path>, to: impl AsRef<Path>) -> Result<()>
             ErrorKind::Unsupported,
             "a rename of a file of the store's data file out of the store",
         )),
+        #[cfg(feature = "cipher")]
         _ => Err(Error::new(
             ErrorKind::Unsupported,
             "a rename between a store under a cipher and somewhere else",
@@ -6008,9 +6370,11 @@ pub(crate) fn open_mapped(path: impl AsRef<Path>) -> Result<(File, Mapped)> {
     match behind(path) {
         Behind::Fitted(p) => open_mapped(p),
         Behind::Plain => Ok((File::os(OsFile::open(path)?), Mapped(None))),
+        #[cfg(feature = "cipher")]
         Behind::Vault(v, name) if passes(&name) => {
-            Ok((File::os(OsFile::open(v.real.join(name))?), Mapped(None)))
+            Ok((File::os(OsFile::open(v.real().join(name))?), Mapped(None)))
         }
+        #[cfg(feature = "cipher")]
         Behind::Vault(v, name) => {
             let (file, mem) = v.map_written(&name)?;
             Ok((File::os(file), Mapped(Some((v, mem)))))
@@ -6036,11 +6400,12 @@ pub(crate) fn hard_link(from: impl AsRef<Path>, to: impl AsRef<Path>) -> Result<
         (Behind::Fitted(f), _) => hard_link(f, to),
         (_, Behind::Fitted(t)) => hard_link(from, t),
         (Behind::Plain, Behind::Plain) => std::fs::hard_link(from, to),
+        #[cfg(feature = "cipher")]
         (Behind::Vault(v, a), Behind::Vault(w, b))
-            if Arc::ptr_eq(&v, &w) && passes(&a) == passes(&b) =>
+            if same_vault(&v, &w) && passes(&a) == passes(&b) =>
         {
             if passes(&a) {
-                std::fs::hard_link(v.real.join(a), v.real.join(b))
+                std::fs::hard_link(v.real().join(a), v.real().join(b))
             } else {
                 v.link(&a, &b)
             }
@@ -6060,6 +6425,7 @@ pub(crate) fn hard_link(from: impl AsRef<Path>, to: impl AsRef<Path>) -> Result<
             ErrorKind::Unsupported,
             "a link to a file of the store's data file from outside the store",
         )),
+        #[cfg(feature = "cipher")]
         _ => Err(Error::new(
             ErrorKind::Unsupported,
             "a link between a store under a cipher and somewhere else",
@@ -6083,7 +6449,9 @@ pub(crate) fn remove_file(path: impl AsRef<Path>) -> Result<()> {
     match behind(path) {
         Behind::Fitted(p) => remove_file(p),
         Behind::Plain => std::fs::remove_file(path),
-        Behind::Vault(v, name) if passes(&name) => std::fs::remove_file(v.real.join(name)),
+        #[cfg(feature = "cipher")]
+        Behind::Vault(v, name) if passes(&name) => std::fs::remove_file(v.real().join(name)),
+        #[cfg(feature = "cipher")]
         Behind::Vault(v, name) => v.remove(&name),
         Behind::One(o, name) => match o.remove(&name) {
             Some(()) => Ok(()),
@@ -6122,7 +6490,9 @@ pub(crate) fn exists(path: impl AsRef<Path>) -> bool {
     match behind(path) {
         Behind::Fitted(p) => exists(p),
         Behind::Plain => path.exists(),
-        Behind::Vault(v, name) if passes(&name) => v.real.join(name).exists(),
+        #[cfg(feature = "cipher")]
+        Behind::Vault(v, name) if passes(&name) => v.real().join(name).exists(),
+        #[cfg(feature = "cipher")]
         Behind::Vault(v, name) => v.files().contains_key(&name),
         Behind::One(o, name) => o.holds(&name) || path.exists(),
     }
@@ -6136,7 +6506,9 @@ pub(crate) fn on_device(path: impl AsRef<Path>) -> bool {
     match behind(path) {
         Behind::Fitted(p) => on_device(p),
         Behind::Plain => path.exists(),
-        Behind::Vault(v, name) if passes(&name) => v.real.join(name).exists(),
+        #[cfg(feature = "cipher")]
+        Behind::Vault(v, name) if passes(&name) => v.real().join(name).exists(),
+        #[cfg(feature = "cipher")]
         Behind::Vault(v, name) => v.on_device(&name),
         Behind::One(o, name) => o.on_device(&name).unwrap_or_else(|| path.exists()),
     }
@@ -6147,7 +6519,10 @@ pub(crate) fn on_device(path: impl AsRef<Path>) -> bool {
 /// since the engine's names carry keys.
 pub(crate) fn shown(dir: impl AsRef<Path>, name: &str) -> String {
     match under(dir.as_ref()) {
+        #[cfg(feature = "cipher")]
         Some(v) => label(name, v.files().get(name).and_then(|e| e.disk.as_ref())),
+        #[cfg(not(feature = "cipher"))]
+        Some(v) => match v {},
         None => name.to_string(),
     }
 }
@@ -6161,6 +6536,7 @@ pub(crate) fn shown(dir: impl AsRef<Path>, name: &str) -> String {
 /// what it gave back by kind, `pager::Paged`'s test of a form file),
 /// around the envelope's name in the directory, which says nothing the
 /// directory does not.
+#[cfg(feature = "cipher")]
 fn label(name: &str, disk: Option<&Disk>) -> String {
     let field = name.split('-').next().unwrap_or_default();
     let ext = name
@@ -6188,7 +6564,9 @@ pub(crate) fn is_file(path: impl AsRef<Path>) -> bool {
     match behind(path) {
         Behind::Fitted(p) => is_file(p),
         Behind::Plain => path.is_file(),
-        Behind::Vault(v, name) if passes(&name) => v.real.join(name).is_file(),
+        #[cfg(feature = "cipher")]
+        Behind::Vault(v, name) if passes(&name) => v.real().join(name).is_file(),
+        #[cfg(feature = "cipher")]
         Behind::Vault(v, name) => v.files().contains_key(&name),
         Behind::One(o, name) => o.holds(&name) || path.is_file(),
     }
@@ -6200,7 +6578,11 @@ pub(crate) fn len(path: impl AsRef<Path>) -> Result<u64> {
     match behind(path) {
         Behind::Fitted(p) => len(p),
         Behind::Plain => Ok(std::fs::metadata(path)?.len()),
-        Behind::Vault(v, name) if passes(&name) => Ok(std::fs::metadata(v.real.join(name))?.len()),
+        #[cfg(feature = "cipher")]
+        Behind::Vault(v, name) if passes(&name) => {
+            Ok(std::fs::metadata(v.real().join(name))?.len())
+        }
+        #[cfg(feature = "cipher")]
         Behind::Vault(v, name) => v.len(&name),
         Behind::One(o, name) => match o.len(&name) {
             Some(n) => Ok(n),
@@ -6236,7 +6618,7 @@ pub(crate) fn sync_dir(dir: impl AsRef<Path>) -> Result<()> {
     door("syncs a directory");
     let dir = dir.as_ref();
     match under(dir) {
-        Some(v) => OsFile::open(&v.real)?.sync_all().map_err(sync_failed)?,
+        Some(v) => OsFile::open(v.real())?.sync_all().map_err(sync_failed)?,
         None => OsFile::open(dir)?.sync_all().map_err(sync_failed)?,
     }
     if IO_SEAMS.load(Ordering::Relaxed) & SEAM_TRACE != 0 {
@@ -6287,7 +6669,7 @@ pub(crate) struct HeldDir {
 pub(crate) fn hold_dir(dir: impl AsRef<Path>) -> Result<HeldDir> {
     let dir = dir.as_ref();
     let os = match under(dir) {
-        Some(v) => OsFile::open(&v.real)?,
+        Some(v) => OsFile::open(v.real())?,
         None => OsFile::open(dir)?,
     };
     let key = inode_key(&os.metadata()?);
@@ -6546,11 +6928,12 @@ pub(crate) fn mark_failed(f: &File) {
 
 /// A test's: a sync of the directory failed in a real one's place, marked
 /// as the kernel would have recorded it (`MARKS`).
+#[cfg(feature = "cipher")]
 #[cfg(all(test, target_os = "linux"))]
 #[cold]
 pub(crate) fn mark_failed_dir(dir: &Path) {
     let real = match under(dir) {
-        Some(v) => v.real.clone(),
+        Some(v) => v.real().clone(),
         None => dir.to_path_buf(),
     };
     if let Ok(m) = std::fs::metadata(real) {
@@ -6709,7 +7092,8 @@ pub(crate) fn real(path: impl AsRef<Path>) -> PathBuf {
     let path = path.as_ref();
     match behind(path) {
         Behind::Fitted(p) => p,
-        Behind::Vault(v, name) if passes(&name) => v.real.join(name),
+        #[cfg(feature = "cipher")]
+        Behind::Vault(v, name) if passes(&name) => v.real().join(name),
         _ => path.to_path_buf(),
     }
 }
@@ -6820,6 +7204,7 @@ pub(crate) fn clear_file(path: impl AsRef<Path>) -> bool {
         Behind::Fitted(p) => clear_file(p),
         Behind::Plain => path.is_file(),
         Behind::One(o, name) => o.holds(&name) || path.is_file(),
+        #[cfg(feature = "cipher")]
         Behind::Vault(..) => false,
     }
 }
@@ -6838,6 +7223,7 @@ pub(crate) fn map_clear(path: impl AsRef<Path>) -> Result<MmapBytes> {
             Some(m) => m,
             None => MmapBytes::open_store(path),
         },
+        #[cfg(feature = "cipher")]
         Behind::Vault(..) => Err(Error::new(
             ErrorKind::NotFound,
             "a file of a store under a cipher mapped as it lies",
@@ -6855,7 +7241,9 @@ pub(crate) fn map(path: impl AsRef<Path>) -> Result<MmapBytes> {
     match behind(path) {
         Behind::Fitted(p) => round(&p, |p| map(p)),
         Behind::Plain => MmapBytes::open_store(path),
-        Behind::Vault(v, name) if passes(&name) => MmapBytes::open_store(&v.real.join(name)),
+        #[cfg(feature = "cipher")]
+        Behind::Vault(v, name) if passes(&name) => MmapBytes::open_store(&v.real().join(name)),
+        #[cfg(feature = "cipher")]
         Behind::Vault(v, name) => Ok(MmapBytes::paged(v.page_of(&name)?)),
         Behind::One(o, name) => match o.map(&name) {
             Some(m) => m,
@@ -6868,6 +7256,11 @@ pub(crate) fn map(path: impl AsRef<Path>) -> Result<MmapBytes> {
 /// the store's cache (`pager::Stream`): a merge's input. A file with no
 /// envelope yet is read through the cache, which holds it whole, and a
 /// plain store's file is its mapping, as `map` answers.
+#[cfg(not(feature = "cipher"))]
+pub(crate) fn stream(_: impl AsRef<Path>, hold: &pager::Hold) -> Result<MmapBytes> {
+    match *hold {}
+}
+#[cfg(feature = "cipher")]
 pub(crate) fn stream(path: impl AsRef<Path>, hold: &pager::Hold) -> Result<MmapBytes> {
     let path = path.as_ref();
     if let Some((v, name)) = locate(path) {
@@ -6885,7 +7278,7 @@ pub(crate) fn stream(path: impl AsRef<Path>, hold: &pager::Hold) -> Result<MmapB
 /// nothing for a plain store, whose reads fail where they are made.
 pub(crate) fn check(dir: impl AsRef<Path>) -> Result<()> {
     match under(dir.as_ref()) {
-        Some(v) => v.pager.check(),
+        Some(v) => v.pager().check(),
         None => Ok(()),
     }
 }
@@ -6894,7 +7287,7 @@ pub(crate) fn check(dir: impl AsRef<Path>) -> Result<()> {
 /// that reads the store's files with no slot of its reader table pinned:
 /// nothing for a plain store, whose mappings are the kernel's to page.
 pub(crate) fn hold(dir: impl AsRef<Path>) -> Option<pager::Hold> {
-    under(dir.as_ref()).map(|v| v.pager.hold())
+    under(dir.as_ref()).map(|v| v.pager().hold())
 }
 
 #[cfg(all(test, target_os = "linux"))]
@@ -6948,6 +7341,7 @@ pub(crate) mod tests {
             dir.join(format!("{short}{GUARD_SUFFIX}"))
         );
     }
+    #[cfg(feature = "cipher")]
     use crate::bytes::Bytes;
 
     /// A test's: the next `remove_file` of this path fails between its
@@ -6959,12 +7353,15 @@ pub(crate) mod tests {
     /// A test's: a store's directory whose next segment envelope waits,
     /// just before it is written, until the test lets it go; whether one
     /// has got there; and whether it has been let go. One store at a time.
+    #[cfg(feature = "cipher")]
     static PERSIST_GATE: std::sync::Mutex<Option<(PathBuf, bool, bool)>> =
         std::sync::Mutex::new(None);
+    #[cfg(feature = "cipher")]
     static PERSIST_GATE_MOVED: std::sync::Condvar = std::sync::Condvar::new();
 
     /// The gate's wait, in the writer of a segment's envelope
     /// (`Vault::persist_with`): nothing for a store no test has gated.
+    #[cfg(feature = "cipher")]
     pub(crate) fn persist_gate(real: &Path) {
         let mut g = PERSIST_GATE.lock().unwrap_or_else(|e| e.into_inner());
         let shut =
@@ -6990,14 +7387,17 @@ pub(crate) mod tests {
     /// assertions, and a failed assertion left a merge standing there and
     /// the store's drop waiting for it, a test that hung where it should
     /// have failed.
+    #[cfg(feature = "cipher")]
     pub(crate) fn gate_persists(real: &Path) -> PersistGate {
         *PERSIST_GATE.lock().unwrap_or_else(|e| e.into_inner()) =
             Some((real.to_path_buf(), false, false));
         PersistGate(real.to_path_buf())
     }
 
+    #[cfg(feature = "cipher")]
     pub(crate) struct PersistGate(PathBuf);
 
+    #[cfg(feature = "cipher")]
     impl Drop for PersistGate {
         fn drop(&mut self) {
             open_persist_gate(&self.0);
@@ -7005,6 +7405,7 @@ pub(crate) mod tests {
     }
 
     /// Whether an envelope of the gated store is waiting at the gate.
+    #[cfg(feature = "cipher")]
     pub(crate) fn persist_gate_reached(real: &Path) -> bool {
         PERSIST_GATE
             .lock()
@@ -7014,6 +7415,7 @@ pub(crate) mod tests {
     }
 
     /// The gate opened for good: the waiting envelope and every one after.
+    #[cfg(feature = "cipher")]
     fn open_persist_gate(real: &Path) {
         let mut g = PERSIST_GATE.lock().unwrap_or_else(|e| e.into_inner());
         if g.as_ref().is_some_and(|g| g.0 == real) {
@@ -7066,8 +7468,10 @@ pub(crate) mod tests {
     /// A cipher for the tests: a keystream and a tag that are functions of
     /// the key, the nonce, the associated data and the bytes, and nothing
     /// anybody should use.
+    #[cfg(feature = "cipher")]
     struct Toy(u64);
 
+    #[cfg(feature = "cipher")]
     fn mix(mut h: u64, bytes: &[u8]) -> u64 {
         for &b in bytes {
             h = (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3);
@@ -7075,10 +7479,13 @@ pub(crate) mod tests {
         h ^ (h >> 29)
     }
 
+    #[cfg(feature = "cipher")]
     impl Toy {
+        #[cfg(feature = "cipher")]
         fn of(key: &[u8; KEY]) -> Toy {
             Toy(mix(0x9E37_79B9_7F4A_7C15, key))
         }
+        #[cfg(feature = "cipher")]
         fn stream(&self, nonce: &[u8; NONCE], buf: &mut [u8]) {
             let mut s = mix(self.0 | 1, nonce);
             for b in buf {
@@ -7088,6 +7495,7 @@ pub(crate) mod tests {
                 *b ^= s as u8;
             }
         }
+        #[cfg(feature = "cipher")]
         fn tag(&self, nonce: &[u8; NONCE], aad: &[u8], body: &[u8]) -> [u8; TAG] {
             let a = mix(mix(mix(self.0, nonce), aad), body);
             let b = mix(a, &(aad.len() as u64).to_le_bytes());
@@ -7098,6 +7506,7 @@ pub(crate) mod tests {
         }
     }
 
+    #[cfg(feature = "cipher")]
     impl Aead for Toy {
         fn encrypt(&self, nonce: &[u8; NONCE], aad: &[u8], buf: &mut [u8]) -> [u8; TAG] {
             self.stream(nonce, buf);
@@ -7118,6 +7527,7 @@ pub(crate) mod tests {
 
     /// A store's cipher over the stand-in, for this module's tests and for
     /// the engine's own (`db::cipher_looks`).
+    #[cfg(feature = "cipher")]
     pub(crate) fn cipher(key: u8) -> StoreCipher {
         StoreCipher::new(Toy::of(&[key; KEY]), Toy::of).key_id(u64::from(key))
     }
@@ -7129,6 +7539,7 @@ pub(crate) mod tests {
         d
     }
 
+    #[cfg(feature = "cipher")]
     fn put(path: &Path, bytes: &[u8]) {
         create(path).unwrap().write_all(bytes).unwrap();
     }
@@ -7163,6 +7574,7 @@ pub(crate) mod tests {
 
     /// The calling thread put in the scheduling class `policy`, as
     /// a form builder once put itself in the idle one.
+    #[cfg(feature = "cipher")]
     #[cfg(debug_assertions)]
     fn set_policy(policy: libc::c_int) {
         // SAFETY: a parameter block owned here, for the calling thread.
@@ -7177,6 +7589,7 @@ pub(crate) mod tests {
 
     /// The calling thread put in the idle I/O class, as a seal or a merge
     /// once put itself under `BackgroundIo` (`db::low_io_priority`).
+    #[cfg(feature = "cipher")]
     #[cfg(debug_assertions)]
     fn set_io_idle() {
         // SAFETY: calls that take no pointer, on the calling thread's own
@@ -7207,6 +7620,7 @@ pub(crate) mod tests {
     /// tests run with.
     #[cfg(debug_assertions)]
     #[test]
+    #[cfg(feature = "cipher")]
     fn a_thread_of_the_idle_class_takes_none_of_the_doors_locks() {
         let real = dir("idle-vault");
         let held = Vault::create(&real, &cipher(5)).unwrap();
@@ -7275,11 +7689,13 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(&d);
     }
 
+    #[cfg(feature = "cipher")]
     fn pair(seg: &str, ord: Option<&str>) -> Vec<(String, Option<String>)> {
         vec![(seg.to_string(), ord.map(str::to_string))]
     }
 
     /// Every file in the directory, by name, with its bytes.
+    #[cfg(feature = "cipher")]
     fn on_disk(real: &Path) -> Vec<(String, Vec<u8>)> {
         let mut v: Vec<(String, Vec<u8>)> = std::fs::read_dir(real)
             .unwrap()
@@ -7295,6 +7711,7 @@ pub(crate) mod tests {
         v
     }
 
+    #[cfg(feature = "cipher")]
     fn holds(hay: &[u8], needle: &[u8]) -> bool {
         hay.windows(needle.len()).any(|w| w == needle)
     }
@@ -7305,6 +7722,7 @@ pub(crate) mod tests {
     /// write after it: a merge the forgotten store left running would
     /// write into room the store opened after it has given away.
     #[test]
+    #[cfg(feature = "cipher")]
     fn a_crashed_store_leaves_the_registry_and_its_table_takes_no_write() {
         let real = dir("crashed");
         let held = Vault::create(&real, &cipher(5)).unwrap();
@@ -7332,6 +7750,7 @@ pub(crate) mod tests {
     /// through its description after answers an error.
     #[cfg(target_os = "linux")]
     #[test]
+    #[cfg(feature = "cipher")]
     fn a_crash_closes_a_mapped_runs_memory_file_and_its_mapping_reads_on() {
         use std::os::unix::fs::MetadataExt;
         let real = dir("crashmapped");
@@ -7395,6 +7814,7 @@ pub(crate) mod tests {
     /// under no name of the store, retired, still takes no form file, and
     /// a segment with the same id and another covered sequence is not its.
     #[test]
+    #[cfg(feature = "cipher")]
     fn a_form_file_finds_its_segment_renamed_by_a_promotion() {
         let real = dir("formrenamed");
         let held = Vault::create(&real, &cipher(4)).unwrap();
@@ -7456,6 +7876,7 @@ pub(crate) mod tests {
     /// none of them passes its tag. And the name the first is kept under
     /// meanwhile takes the envelope with it only when it is the last.
     #[test]
+    #[cfg(feature = "cipher")]
     fn a_form_file_written_again_leaves_the_view_over_the_first_reading_the_first() {
         let real = dir("formagain");
         // A cache with no room: a file is read from its envelope, by the
@@ -7519,6 +7940,7 @@ pub(crate) mod tests {
     /// own store's alone and the platform's the buffers the process has
     /// mapped as well; and a reading is less what is still to come.
     #[test]
+    #[cfg(feature = "cipher")]
     fn a_room_carries_what_its_store_announces() {
         use super::super::pager::Room;
         let coming = Arc::new(Coming::default());
@@ -7558,6 +7980,7 @@ pub(crate) mod tests {
     /// test's, one figure, and the cache holds nothing, so its budget is
     /// the room less what is coming.
     #[test]
+    #[cfg(feature = "cipher")]
     fn a_file_announced_is_out_of_the_room_until_it_is_written() {
         const MIB: u64 = 1 << 20;
         let real = dir("coming");
@@ -7617,6 +8040,7 @@ pub(crate) mod tests {
     /// directory: only a persist does, as an envelope whose name and bytes
     /// say nothing of the file's.
     #[test]
+    #[cfg(feature = "cipher")]
     fn a_kept_file_lives_in_memory_and_reaches_the_directory_as_an_envelope() {
         let real = dir("kept");
         let held = Vault::create(&real, &cipher(1)).unwrap();
@@ -7730,6 +8154,7 @@ pub(crate) mod tests {
     /// A file operation that did not come through the door finds no
     /// directory to act in, and writes nothing.
     #[test]
+    #[cfg(feature = "cipher")]
     fn a_path_the_door_is_not_in_front_of_writes_nothing() {
         let real = dir("decoy");
         let held = Vault::create(&real, &cipher(1)).unwrap();
@@ -7750,6 +8175,7 @@ pub(crate) mod tests {
     /// The log and the manifest are the directory's own files, under their
     /// own names: the engine seals what it writes into them.
     #[test]
+    #[cfg(feature = "cipher")]
     fn the_log_and_the_manifest_pass_to_the_directory() {
         let real = dir("pass");
         let held = Vault::create(&real, &cipher(1)).unwrap();
@@ -7779,6 +8205,7 @@ pub(crate) mod tests {
     /// wrapped key, reads it back as it was written, and sweeps an envelope
     /// no manifest named; a file with an envelope is not written again.
     #[test]
+    #[cfg(feature = "cipher")]
     fn a_reopened_store_reads_what_was_named_and_sweeps_what_was_not() {
         let real = dir("reopen");
         let body: Vec<u8> = (0..300_000u32).map(|i| (i * 7 + i / 251) as u8).collect();
@@ -7843,6 +8270,7 @@ pub(crate) mod tests {
     /// A byte changed anywhere in an envelope, or a wrapped key that is
     /// another file's, refuses the file.
     #[test]
+    #[cfg(feature = "cipher")]
     fn a_changed_envelope_is_refused() {
         let real = dir("damage");
         let body = vec![7u8; 9000];
@@ -7890,6 +8318,7 @@ pub(crate) mod tests {
     /// byte, a store that has none, a directory that holds something, a
     /// store open already; and it gives the key's name without the key.
     #[test]
+    #[cfg(feature = "cipher")]
     fn the_marker_refuses_what_is_not_the_store() {
         let real = dir("marker");
         assert_eq!(key_id(&real).unwrap(), None);
@@ -7960,6 +8389,7 @@ pub(crate) mod tests {
     /// longer under the old, with the new key's name, and what it wrote
     /// under the old reads back, since no file's key moved.
     #[test]
+    #[cfg(feature = "cipher")]
     fn a_rewrapped_store_opens_under_the_new_key_alone() {
         let real = dir("rewrap");
         let (token, wrapped) = {
@@ -8004,6 +8434,7 @@ pub(crate) mod tests {
     /// first: a header changed to say more is refused, and so is the read
     /// after it, at its tag.
     #[test]
+    #[cfg(feature = "cipher")]
     fn a_length_read_before_any_tag_is_held_to_the_envelope() {
         let real = dir("len");
         let name = "seg-1.sup";
@@ -8112,6 +8543,7 @@ pub(crate) mod tests {
     /// A manifest sealed opens to what was sealed, and a byte changed, a
     /// sequence changed, a slot cut or another store's slot does not.
     #[test]
+    #[cfg(feature = "cipher")]
     fn a_sealed_manifest_opens_whole_or_not_at_all() {
         let real = dir("slot");
         let held = Vault::create(&real, &cipher(1)).unwrap();
@@ -8186,6 +8618,7 @@ pub(crate) mod tests {
     /// A log's records open in order to what was sealed, and stop at the
     /// first that was changed, moved, cut, or is another file's.
     #[test]
+    #[cfg(feature = "cipher")]
     fn a_log_opens_to_its_records_and_ends_at_the_first_that_fails() {
         let real = dir("log");
         let held = Vault::create(&real, &cipher(1)).unwrap();
@@ -8282,6 +8715,7 @@ pub(crate) mod tests {
     /// record whose length was changed is found past by its nonce, which
     /// the search of a paged file makes over a copy of its stream.
     #[test]
+    #[cfg(feature = "cipher")]
     fn a_log_laid_in_pages_opens_as_its_stream_does() {
         const HEAD: usize = 68;
         const PAGE: usize = 128;
@@ -8415,6 +8849,7 @@ pub(crate) mod tests {
 
     /// Nonces under one key never repeat, across the count's end too.
     #[test]
+    #[cfg(feature = "cipher")]
     fn nonces_do_not_repeat() {
         let mut n = Nonces::new().unwrap();
         let (a, b) = (n.take().unwrap(), n.take().unwrap());
@@ -8437,6 +8872,7 @@ pub(crate) mod tests {
     /// A child of a fork draws a prefix of its own before its first nonce:
     /// the parent's next nonce and the child's are not one nonce.
     #[test]
+    #[cfg(feature = "cipher")]
     fn a_forked_child_takes_no_nonce_its_parent_takes() {
         let mut n = Nonces::new().unwrap();
         let _ = n.take().unwrap();
@@ -8494,6 +8930,7 @@ pub(crate) mod tests {
     /// seals under a prefix of its own, drawn from the kernel's generator.
     #[cfg(not(supdb_emulated))]
     #[test]
+    #[cfg(feature = "cipher")]
     fn a_state_resumed_twice_seals_under_nonces_of_its_own() {
         let real = dir("resume");
         let held = Vault::create(&real, &cipher(1)).unwrap();
@@ -8569,6 +9006,7 @@ pub(crate) mod tests {
     /// stands in for the device, which this machine's kernel has no
     /// driver for.
     #[test]
+    #[cfg(feature = "cipher")]
     fn the_clock_page_is_read_where_it_says_it_is_one() {
         let d = dir("vmclock");
         let page = d.join("vmclock0");
@@ -8602,6 +9040,7 @@ pub(crate) mod tests {
     /// own key as v0.1.0 sealed its wraps, and each opens as itself. So
     /// does a slot.
     #[test]
+    #[cfg(feature = "cipher")]
     fn a_wrap_draws_a_salt_of_its_own_and_is_sealed_under_its_derived_key() {
         let real = dir("salted");
         let held = Vault::create(&real, &cipher(1)).unwrap();
@@ -8639,6 +9078,7 @@ pub(crate) mod tests {
         any(target_arch = "x86_64", target_arch = "aarch64")
     ))]
     #[test]
+    #[cfg(feature = "cipher")]
     fn a_log_record_draws_its_nonce_from_the_vdso_where_the_kernel_gives_one() {
         let fast = crypt::vdso::present();
         eprintln!("the vDSO gives getrandom: {fast}");

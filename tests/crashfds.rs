@@ -31,6 +31,7 @@ fn a_crashed_store_holds_no_descriptor() {
         partition_bytes: Some(8 << 10),
         ..common::options()
     };
+    #[cfg(feature = "cipher")]
     let cipher = |o: Options| Options {
         encryption: supdb::Encryption::Cipher(supdb::StoreCipher::new(
             common::Gcm::new(&[0x5a; 32]),
@@ -54,15 +55,25 @@ fn a_crashed_store_holds_no_descriptor() {
                 ..base()
             },
         ),
-        ("cipher", cipher(common::files(base()))),
-        (
-            "cipher-one",
-            cipher(Options {
-                one_file: true,
-                ..base()
-            }),
-        ),
-    ] {
+    ]
+    .into_iter()
+    .chain({
+        // The forms under a cipher, where the library has one.
+        #[cfg(feature = "cipher")]
+        let under = vec![
+            ("cipher", cipher(common::files(base()))),
+            (
+                "cipher-one",
+                cipher(Options {
+                    one_file: true,
+                    ..base()
+                }),
+            ),
+        ];
+        #[cfg(not(feature = "cipher"))]
+        let under: Vec<(&str, Options)> = Vec::new();
+        under
+    }) {
         let d =
             std::env::temp_dir().join(format!("supdb-next-crashfds-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);

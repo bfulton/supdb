@@ -2153,6 +2153,7 @@ fn keys_that_tie_past_a_word_read_right_on_either_side_of_a_fence() {
 /// alone and no directory holds one.
 #[test]
 #[cfg(target_os = "linux")]
+#[cfg(feature = "cipher")]
 fn keys_that_tie_past_a_word_read_right_under_a_cipher() {
     let opts = || Options {
         encryption: supdb::Encryption::Cipher(

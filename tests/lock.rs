@@ -48,7 +48,7 @@ fn dir(name: &str) -> PathBuf {
 #[test]
 fn a_store_closed_while_a_forked_child_holds_its_lock_opens_again() {
     for cipher in [false, true] {
-        if cipher && !cfg!(target_os = "linux") {
+        if cipher && !(cfg!(target_os = "linux") && cfg!(feature = "cipher")) {
             continue;
         }
         closed_beside_a_forked_child(cipher);
@@ -56,14 +56,20 @@ fn a_store_closed_while_a_forked_child_holds_its_lock_opens_again() {
 }
 
 fn opts(cipher: bool) -> supdb::Options {
-    let mut o = common::options();
-    if cipher {
-        o.encryption = supdb::Encryption::Cipher(supdb::StoreCipher::new(
+    let o = common::options();
+    if !cipher {
+        return o;
+    }
+    #[cfg(feature = "cipher")]
+    return supdb::Options {
+        encryption: supdb::Encryption::Cipher(supdb::StoreCipher::new(
             common::Gcm::new(&[7; 32]),
             common::Gcm::new,
-        ));
-    }
-    o
+        )),
+        ..o
+    };
+    #[cfg(not(feature = "cipher"))]
+    unreachable!("an arm under a cipher in a build of the library without one")
 }
 
 fn closed_beside_a_forked_child(cipher: bool) {

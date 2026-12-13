@@ -6700,6 +6700,7 @@ fn an_attached_form_file_is_warmed_once_per_process_unless_the_warm_is_off() {
 /// a file of none, and warmed and skipped nothing.
 #[cfg(target_os = "linux")]
 #[test]
+#[cfg(feature = "cipher")]
 fn a_warm_under_a_cipher_asks_for_the_envelope_and_decrypts_nothing() {
     use std::os::unix::io::AsRawFd;
     let cipher = || {
@@ -8806,6 +8807,7 @@ fn the_gate_decides_the_form_under_auto_as_under_always() {
 /// finds the form files beside their segments.
 #[cfg(target_os = "linux")]
 #[test]
+#[cfg(feature = "cipher")]
 fn the_controller_buys_builds_and_installs_the_form_under_a_cipher() {
     let cipher = || {
         supdb::Encryption::Cipher(supdb::StoreCipher::new(
@@ -9242,6 +9244,7 @@ fn form_files_on_disk_are_dormant_under_auto_and_attached_when_the_form_is_wante
 /// reads.
 #[cfg(target_os = "linux")]
 #[test]
+#[cfg(feature = "cipher")]
 fn the_controller_leaves_a_store_under_a_cipher_raw_where_it_is_told_to() {
     let dir = scratch("auto-cipher-off");
     let inject = std::sync::Arc::new(supdb::ZInject::new());
@@ -9303,6 +9306,7 @@ fn the_controller_leaves_a_store_under_a_cipher_raw_where_it_is_told_to() {
 /// hundred where they do not.
 #[cfg(target_os = "linux")]
 #[test]
+#[cfg(feature = "cipher")]
 fn a_form_build_under_a_cipher_says_what_its_file_is_to_hold() {
     let cipher = || {
         supdb::Encryption::Cipher(supdb::StoreCipher::new(
@@ -9389,6 +9393,7 @@ fn a_form_build_under_a_cipher_says_what_its_file_is_to_hold() {
 /// evictor has had the whole of the other store's wait to turn in.
 #[cfg(target_os = "linux")]
 #[test]
+#[cfg(feature = "cipher")]
 fn a_drop_of_a_partitions_raw_pages_under_a_cipher_gives_its_plaintext_back() {
     let mut kept = None;
     for keep in [true, false] {
@@ -9475,6 +9480,7 @@ fn a_drop_of_a_partitions_raw_pages_under_a_cipher_gives_its_plaintext_back() {
 /// nor attached before the form is wanted, and the buy is its attach.
 #[cfg(target_os = "linux")]
 #[test]
+#[cfg(feature = "cipher")]
 fn form_files_an_earlier_open_left_under_a_cipher_are_dormant_and_then_attached() {
     let cipher = || {
         supdb::Encryption::Cipher(supdb::StoreCipher::new(
@@ -10022,6 +10028,7 @@ fn two_builds_ahead_run_beside_each_other_and_build_each_partition_once() {
 /// held drops met its bound.
 #[cfg(target_os = "linux")]
 #[test]
+#[cfg(feature = "cipher")]
 fn builds_ahead_under_a_cipher_seal_their_form_files_and_keep_them_cold() {
     #[derive(Clone, Copy, Debug, PartialEq)]
     enum Seam {
@@ -10117,6 +10124,7 @@ fn builds_ahead_under_a_cipher_seal_their_form_files_and_keep_them_cold() {
 /// for where the store's cache has given them up, so none is cold here.
 #[cfg(target_os = "linux")]
 #[test]
+#[cfg(feature = "cipher")]
 fn builds_ahead_under_a_cipher_start_past_the_percent_of_the_stores_own_cache() {
     for (pct, cache, builds) in [
         (25, 1u64 << 20, true),
@@ -10612,6 +10620,7 @@ fn a_merges_outputs_have_their_form_files_when_it_lands() {
 /// while the merge waits. Its hold left standing, it gives back nothing.
 #[cfg(target_os = "linux")]
 #[test]
+#[cfg(feature = "cipher")]
 fn a_merge_waiting_for_a_build_slot_holds_nothing_of_a_ciphers_cache() {
     let cache: u64 = 256 << 10;
     let (dir, mut db, mut model, inject, raw) =
@@ -13752,6 +13761,7 @@ fn a_settle_asks_for_the_cold_raw_files_and_the_scans_after_a_quiet_stretch_do_n
 /// cannot exist and asks for nothing.
 #[cfg(target_os = "linux")]
 #[test]
+#[cfg(feature = "cipher")]
 fn a_settles_raw_rewarm_under_a_cipher_asks_for_the_envelopes_and_decrypts_nothing() {
     for (room, late) in [(1u64 << 30, false), (1 << 30, true), (0, false)] {
         let what = format!("raw rewarm under a cipher room {room} late {late}");
@@ -15978,6 +15988,7 @@ fn the_oracle_holds_with_the_stride_form_forced() {
 /// asked for again once the cache has given it back -- which it has to
 /// have done, a run in a cache that gave nothing back being the test in
 /// the clear. The store beside it stays in the clear and in the raw form.
+#[cfg(feature = "cipher")]
 #[cfg(target_os = "linux")]
 #[test]
 fn the_oracle_holds_with_the_stride_form_forced_under_a_cipher() {
@@ -15988,6 +15999,7 @@ fn the_oracle_holds_with_the_stride_form_forced_under_a_cipher() {
 /// stride partition under a cipher through the cursor's stride position,
 /// and its builders rest between two blocks, after which what they read
 /// is asked for again.
+#[cfg(feature = "cipher")]
 #[cfg(target_os = "linux")]
 #[test]
 fn the_oracle_holds_with_the_stride_form_forced_and_the_block_cache_on_under_a_cipher() {
@@ -16026,10 +16038,13 @@ fn stride_oracle(name: &str, cache: bool, cipher: Option<u64>) {
         // The store under test under a cipher, in a cache of `budget`
         // bytes of plaintext; the store beside it in the clear.
         encryption: match cipher.filter(|_| on) {
+            #[cfg(feature = "cipher")]
             Some(budget) => supdb::Encryption::Cipher(
                 supdb::StoreCipher::new(common::Gcm::new(&[0x5d; 32]), common::Gcm::new)
                     .cache_bytes(budget),
             ),
+            #[cfg(not(feature = "cipher"))]
+            Some(_) => unreachable!("an oracle under a cipher in a build without one"),
             None => supdb::Encryption::None,
         },
         zpages: if on { ZPages::Always } else { ZPages::Off },
@@ -19927,6 +19942,7 @@ fn a_settle_of_the_form_takes_a_conversion_asked_in_either_home() {
 /// reads read.
 #[cfg(target_os = "linux")]
 #[test]
+#[cfg(feature = "cipher")]
 fn a_settle_waiting_for_a_conversions_build_holds_nothing_of_the_cache() {
     let n = 240_000;
     let cache: u64 = 1 << 20;

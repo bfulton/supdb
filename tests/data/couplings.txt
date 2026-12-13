@@ -315,7 +315,8 @@ src/db/onefile.rs	One::section_crc	path out of the encryption modules	code	2	sta
 src/db/pager.rs	Paged::make	file name prefix/suffix	code	1	S1	regenerable by the form file's name; R8 makes a form file's failure its own with the layer (decision 19)
 src/db/pager.rs	Paged::make	kind of form file	code	1	S1	regenerable by the form file's name; R8 makes a form file's failure its own with the layer (decision 19)
 src/db/vault.rs	Kind::suffix	kind of form file	code	5	S6	envelope naming by kind, the persist and companion cascade, the sweep rule
-src/db/vault.rs	LogCipher::<item>	log record	code	2	S6	
+src/db/vault.rs	LogCipher::<item>	log record	code	3	S6	one of them the impl of the build without the cipher, whose log cipher is a type nothing makes
+src/db/vault.rs	enum LogCipher	log record	code	1	S6	the build without the cipher: a log's cipher a type nothing makes, so every branch on one folds away
 src/db/vault.rs	LogCipher::new	log record	code	2	S6	
 src/db/vault.rs	LogCipher::by_nonce	log record	code	2	S6	the record behind the one that failed, found by a nonce of this open's past the last's, where what the failed one held was covered
 src/db/vault.rs	LogCipher::open_past	log record	code	1	S6	the walk gone on past a record that failed, where what it held was covered

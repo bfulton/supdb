@@ -12,6 +12,7 @@
 //! Linux only, as the store under a cipher is: elsewhere the binary holds
 //! no test.
 
+#![cfg(feature = "cipher")]
 #![cfg(target_os = "linux")]
 
 use std::collections::BTreeMap;

@@ -119,7 +119,7 @@ fn copy_as(name: &str, test: &str) -> PathBuf {
 
 /// The test cipher, as `tests/cipher.rs` makes it today and v0.1.0's
 /// `tests/cipher.rs` made it.
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", feature = "cipher"))]
 fn cipher(n: u8) -> supdb::StoreCipher {
     supdb::StoreCipher::new(common::Gcm::new(&[n; 32]), common::Gcm::new).key_id(u64::from(n))
 }
@@ -128,12 +128,12 @@ fn options(one_file: bool, n: u8) -> Options {
     let encryption = if n == 0 {
         Encryption::None
     } else {
-        #[cfg(target_os = "linux")]
+        #[cfg(all(target_os = "linux", feature = "cipher"))]
         {
             Encryption::Cipher(cipher(n))
         }
-        #[cfg(not(target_os = "linux"))]
-        unreachable!("a store under a cipher is opened on Linux alone")
+        #[cfg(not(all(target_os = "linux", feature = "cipher")))]
+        unreachable!("a store under a cipher is opened on Linux alone, by a build with the cipher")
     };
     Options {
         one_file,

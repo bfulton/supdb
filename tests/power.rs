@@ -916,6 +916,35 @@ fn base() -> Options {
     }
 }
 
+/// The arms of `arms` under a cipher, where the library has one; none
+/// where it has not.
+fn ciphered<const N: usize>(arms: [(&'static str, Options); N]) -> Vec<(&'static str, Options)> {
+    #[cfg(feature = "cipher")]
+    return arms.into_iter().map(|(n, o)| (n, cipher(o))).collect();
+    #[cfg(not(feature = "cipher"))]
+    {
+        let _ = arms;
+        Vec::new()
+    }
+}
+
+/// `ciphered`, for arms that carry something beside their options.
+fn ciphered_with<T, const N: usize>(
+    arms: [(&'static str, Options, T); N],
+) -> Vec<(&'static str, Options, T)> {
+    #[cfg(feature = "cipher")]
+    return arms
+        .into_iter()
+        .map(|(n, o, t)| (n, cipher(o), t))
+        .collect();
+    #[cfg(not(feature = "cipher"))]
+    {
+        let _ = arms;
+        Vec::new()
+    }
+}
+
+#[cfg(feature = "cipher")]
 fn cipher(o: Options) -> Options {
     Options {
         encryption: supdb::Encryption::Cipher(supdb::StoreCipher::new(
@@ -989,10 +1018,12 @@ fn every_step_of_a_held_log_dropping_what_it_overwrote_in_place_reopens_to_what_
         IN_PLACE_DROPS.load(std::sync::atomic::Ordering::Relaxed) > at,
         "premise: a dropped batch overwrote in place"
     );
+    #[cfg(feature = "cipher")]
     every_step("cut-in-place-cipher", in_place(cipher(held())), 24, 1);
 }
 
 #[test]
+#[cfg(feature = "cipher")]
 fn every_step_under_a_cipher_reopens_to_what_returned() {
     every_step("cut-cipher", cipher(base()), 24, 2);
     every_step("cut-cipher-held", cipher(held()), 24, 1);
@@ -1001,6 +1032,7 @@ fn every_step_under_a_cipher_reopens_to_what_returned() {
 /// Under a cipher, a sync every few commits, beside `Always` and a held
 /// log.
 #[test]
+#[cfg(feature = "cipher")]
 fn every_step_under_a_cipher_by_count_reopens_to_what_a_sync_promised() {
     every_step("cut-cipher-every", cipher(every(3)), 24, 1);
 }
@@ -1012,18 +1044,18 @@ fn every_step_in_one_file_reopens_to_what_returned() {
 }
 
 #[test]
+#[cfg(feature = "cipher")]
 fn every_step_in_one_file_under_a_cipher_reopens_to_what_returned() {
     every_step("cut-one-cipher", one(cipher(base())), 24, 2);
 }
 
-/// The forms the matrices run in, each with a control of its own.
-fn forms() -> [(&'static str, Options); 4] {
-    [
-        ("files", base()),
-        ("cipher", cipher(base())),
-        ("one", one(base())),
-        ("one-cipher", one(cipher(base()))),
-    ]
+/// The forms the matrices run in, each with a control of its own: under a
+/// cipher too, where the library has one.
+fn forms() -> Vec<(&'static str, Options)> {
+    [("files", base()), ("one", one(base()))]
+        .into_iter()
+        .chain(ciphered([("cipher", base()), ("one-cipher", one(base()))]))
+        .collect()
 }
 
 /// The control: the log's syncs taken as not made, and the same history
@@ -1080,8 +1112,10 @@ fn a_creation_names_its_temp_behind_a_barrier_and_its_first_slot_whole_at_every_
     for (name, opts) in [
         ("create-order-files", base()),
         ("create-order-one", one(base())),
-        ("create-order-cipher", cipher(base())),
-    ] {
+    ]
+    .into_iter()
+    .chain(ciphered([("create-order-cipher", base())]))
+    {
         let d = dir(name);
         let s = cutfs::watch(&[&d]);
         let db = Db::create(&d, opts.clone()).unwrap();
@@ -1346,12 +1380,13 @@ fn a_creation_cut_before_its_slot_is_no_store_and_is_made_again() {
             one(base()),
             vec!["LOCK", "manifest.tmp", "store.one"],
         ),
-        (
-            "cut-create-cipher",
-            cipher(base()),
-            vec!["LOCK", "supdb.cipher", "manifest.tmp"],
-        ),
-    ] {
+    ]
+    .into_iter()
+    .chain(ciphered_with([(
+        "cut-create-cipher",
+        base(),
+        vec!["LOCK", "supdb.cipher", "manifest.tmp"],
+    )])) {
         let d = dir(name);
         for n in &left {
             std::fs::write(d.join(n), b"").unwrap();
@@ -1392,9 +1427,12 @@ fn a_creation_cut_before_its_slot_is_no_store_and_is_made_again() {
     for n in ["LOCK", "manifest.tmp", "notes.txt"] {
         std::fs::write(d.join(n), b"").unwrap();
     }
-    let e = Db::create(&d, cipher(base())).err().expect("refused");
-    assert!(e.to_string().contains("empty directory"), "{e}");
-    assert!(names(&d).iter().any(|n| n == "notes.txt"));
+    #[cfg(feature = "cipher")]
+    {
+        let e = Db::create(&d, cipher(base())).err().expect("refused");
+        assert!(e.to_string().contains("empty directory"), "{e}");
+        assert!(names(&d).iter().any(|n| n == "notes.txt"));
+    }
     let _ = std::fs::remove_dir_all(&d);
 }
 
@@ -2320,10 +2358,13 @@ fn a_run_cut_beside_its_log_and_its_name_lost_reopens_to_what_returned() {
 fn a_spare_holding_a_lost_lifes_log_is_not_read_as_the_log_it_becomes() {
     for (name, opts) in [
         ("spare-life", every(64)),
-        ("spare-life-cipher", cipher(every(64))),
         ("spare-life-one", one(every(64))),
-        ("spare-life-one-cipher", cipher(one(every(64)))),
-    ] {
+    ]
+    .into_iter()
+    .chain(ciphered([
+        ("spare-life-cipher", every(64)),
+        ("spare-life-one-cipher", one(every(64))),
+    ])) {
         for past in [false, true] {
             lost_life_in_a_spare(&format!("{name}-{past}"), &opts, past);
         }
@@ -2849,6 +2890,7 @@ fn files_of(d: &Path) -> Vec<(String, Vec<u8>)> {
 
 /// `d` made to hold exactly `files`, each synced and the names with them:
 /// what the layer takes as on the device.
+#[cfg(feature = "cipher")]
 fn lay(d: &Path, files: &[(String, Vec<u8>)]) {
     use std::io::Write;
     for e in std::fs::read_dir(d).unwrap().flatten() {
@@ -2865,6 +2907,7 @@ fn lay(d: &Path, files: &[(String, Vec<u8>)]) {
 /// A reopen of the store `found` is, and `n` commits past the `from` it
 /// holds, with a sync every fourth: the commits a call that returned
 /// before the cut promised, and the ones that returned at all.
+#[cfg(feature = "cipher")]
 fn reopened_history(
     d: &Path,
     opts: &Options,
@@ -2900,6 +2943,7 @@ fn reopened_history(
 /// it, cut, dropped and torn: every open after reads the `from` commits
 /// the store held and what a call promised since. The calls the cuts
 /// were taken before, each once.
+#[cfg(feature = "cipher")]
 fn every_step_of_a_reopen(
     name: &str,
     opts: &Options,
@@ -2949,6 +2993,7 @@ fn every_step_of_a_reopen(
 
 /// A store under a cipher made and closed outside the layer, `n` commits
 /// in it under `opts`: its files.
+#[cfg(feature = "cipher")]
 fn closed_store(name: &str, opts: &Options, n: usize) -> (PathBuf, Vec<(String, Vec<u8>)>) {
     let d = dir(name);
     let mut db = Db::create(&d, opts.clone()).unwrap();
@@ -2975,6 +3020,7 @@ fn closed_store(name: &str, opts: &Options, n: usize) -> (PathBuf, Vec<(String, 
 /// count: cuts were taken before the temp name's write, its sync and its
 /// rename.
 #[test]
+#[cfg(feature = "cipher")]
 fn a_marker_written_anew_at_an_open_holds_the_store_at_every_cut() {
     let opts = cipher(base());
     let (fix, _) = closed_store("cut-marker-anew-made", &opts, 9);
@@ -3052,6 +3098,7 @@ fn a_marker_written_anew_at_an_open_holds_the_store_at_every_cut() {
 /// promised since: the file cut to nothing and no header is a log with
 /// nothing in it. Held to a count: cuts were taken before the file's
 /// truncation and before the write of its header.
+#[cfg(feature = "cipher")]
 #[test]
 fn a_bare_log_file_begun_again_holds_the_store_at_every_cut() {
     let opts = Options {
@@ -3120,6 +3167,7 @@ fn a_bare_log_file_begun_again_holds_the_store_at_every_cut() {
 /// file the rotation began as it stood, whose header's link is the tag of
 /// a record the cut took and whose first frame lies past the gap. The
 /// files, `k`, and the second log file's name.
+#[cfg(feature = "cipher")]
 fn ended_at_a_loose_boundary(
     name: &str,
     opts: &Options,
@@ -3171,10 +3219,12 @@ fn ended_at_a_loose_boundary(
 }
 
 /// A sealed log file's header and its first page's.
+#[cfg(feature = "cipher")]
 const SEALED_BARE: usize = 108 + 16;
 
 /// The options of the stores `ended_at_a_loose_boundary` makes: a log that
 /// rotates by size with nothing of it synced but by the caller's word.
+#[cfg(feature = "cipher")]
 fn loose_rotations() -> Options {
     Options {
         seal_rotates_wal: false,
@@ -3198,6 +3248,7 @@ fn loose_rotations() -> Options {
 /// promised since. Held to a count: the file was begun again, and cuts
 /// were taken before its truncation and before the write of its header.
 #[test]
+#[cfg(feature = "cipher")]
 fn a_log_ended_at_a_loose_boundary_under_a_cipher_is_begun_again_after_what_the_walk_kept() {
     let opts = loose_rotations();
     let (found, k, live) = ended_at_a_loose_boundary("cut-ended-made", &opts);
@@ -3266,6 +3317,7 @@ fn a_log_ended_at_a_loose_boundary_under_a_cipher_is_begun_again_after_what_the_
 /// after walks both files, and with it landed, where the slot hands the
 /// log on.
 #[test]
+#[cfg(feature = "cipher")]
 fn a_log_ended_at_a_loose_boundary_under_a_cipher_and_rotated_at_once_opens_after() {
     let made = loose_rotations();
     let (found, k, live) = ended_at_a_loose_boundary("cut-ended-rot-made", &made);
@@ -3317,6 +3369,7 @@ fn a_log_ended_at_a_loose_boundary_under_a_cipher_and_rotated_at_once_opens_afte
 /// step of the call leaves a store that opens under one key or the other,
 /// with every commit it held.
 #[test]
+#[cfg(feature = "cipher")]
 fn a_rewrap_cut_at_every_step_opens_under_one_key_and_one_that_returned_under_the_new() {
     let under = |seed: u8| Options {
         encryption: supdb::Encryption::Cipher(supdb::StoreCipher::new(
@@ -3457,14 +3510,20 @@ fn kill_shapes(of: &[(&str, Options)]) -> Vec<(String, Options, bool)> {
 /// reopened under the same policy and under `Always`.
 #[test]
 fn a_reopen_past_a_kill_with_no_run_to_take_holds_what_its_policy_promised() {
-    let shapes = kill_shapes(&[
-        ("kill-log-every", no_runs(every(u32::MAX))),
-        ("kill-log-held", no_runs(spilling(held()))),
-        ("kill-log-one", one(no_runs(every(u32::MAX)))),
-        ("kill-cipher-every", cipher(every(u32::MAX))),
-        ("kill-cipher-held", cipher(spilling(held()))),
-        ("kill-cipher-one", one(cipher(every(u32::MAX)))),
-    ]);
+    let shapes = kill_shapes(
+        &[
+            ("kill-log-every", no_runs(every(u32::MAX))),
+            ("kill-log-held", no_runs(spilling(held()))),
+            ("kill-log-one", one(no_runs(every(u32::MAX)))),
+        ]
+        .into_iter()
+        .chain(ciphered([
+            ("kill-cipher-every", every(u32::MAX)),
+            ("kill-cipher-held", spilling(held())),
+            ("kill-cipher-one", one(every(u32::MAX))),
+        ]))
+        .collect::<Vec<_>>(),
+    );
     let names: Vec<String> = shapes.iter().map(|s| s.0.clone()).collect();
     each_in_a_process_of_its_own(
         "a_reopen_past_a_kill_with_no_run_to_take_holds_what_its_policy_promised",
@@ -3493,10 +3552,12 @@ fn a_reopen_past_a_kill_with_no_run_to_take_holds_what_its_policy_promised() {
 /// what was promised at a cut, in the clear and under a cipher.
 #[test]
 fn a_reopen_past_a_kill_without_the_logs_sync_where_its_policy_puts_it_fails_the_cut() {
-    let shapes = kill_shapes(&[
-        ("kill-log-nosync", no_runs(every(u32::MAX))),
-        ("kill-cipher-nosync", cipher(every(u32::MAX))),
-    ]);
+    let shapes = kill_shapes(
+        &[("kill-log-nosync", no_runs(every(u32::MAX)))]
+            .into_iter()
+            .chain(ciphered([("kill-cipher-nosync", every(u32::MAX))]))
+            .collect::<Vec<_>>(),
+    );
     let names: Vec<String> = shapes.iter().map(|s| s.0.clone()).collect();
     each_in_a_process_of_its_own(
         "a_reopen_past_a_kill_without_the_logs_sync_where_its_policy_puts_it_fails_the_cut",
@@ -3552,8 +3613,10 @@ fn an_open_syncs_what_it_replays_where_its_policy_does_and_the_first_sync_where_
         ("open-syncs-log", no_runs(every(u32::MAX))),
         ("open-syncs-held", no_runs(spilling(held()))),
         ("open-syncs-one", one(no_runs(every(u32::MAX)))),
-        ("open-syncs-cipher", cipher(every(u32::MAX))),
-    ] {
+    ]
+    .into_iter()
+    .chain(ciphered([("open-syncs-cipher", every(u32::MAX))]))
+    {
         for always in [false, true] {
             let name = format!("{name}{}", if always { "-always" } else { "" });
             let reopen = if always {
@@ -3847,18 +3910,17 @@ fn c_of(db: &Db, most: usize) -> usize {
 /// life under a policy that syncs nothing left.
 #[test]
 fn an_open_that_cannot_sync_what_it_replayed_fails_and_leaves_the_directory_as_found() {
-    for (name, opts, due) in [
-        (
-            "open-sync-fails",
-            no_runs(every(u32::MAX)),
-            "seal-00009998.tmp",
-        ),
-        (
-            "open-sync-fails-cipher",
-            cipher(every(u32::MAX)),
-            "supdb.cipher.tmp",
-        ),
-    ] {
+    for (name, opts, due) in [(
+        "open-sync-fails",
+        no_runs(every(u32::MAX)),
+        "seal-00009998.tmp",
+    )]
+    .into_iter()
+    .chain(ciphered_with([(
+        "open-sync-fails-cipher",
+        every(u32::MAX),
+        "supdb.cipher.tmp",
+    )])) {
         for (what, words) in [
             ("log", "the open could not make durable wal-"),
             (
@@ -3932,11 +3994,12 @@ fn an_open_that_cannot_sync_what_it_replayed_fails_and_leaves_the_directory_as_f
 /// the crashed store runs or is registered. A store that is open still
 /// refuses a second open.
 #[test]
+#[cfg(feature = "cipher")]
 fn a_crashed_store_under_a_cipher_opens_again_in_its_process_and_a_live_one_refuses() {
-    for (name, opts) in [
-        ("crash-cipher", cipher(base())),
-        ("crash-cipher-one", one(cipher(base()))),
-    ] {
+    for (name, opts) in [("crash-cipher-one", one(cipher(base())))]
+        .into_iter()
+        .chain(ciphered([("crash-cipher", base())]))
+    {
         let d = dir(name);
         let mut db = Db::create(&d, opts.clone()).unwrap();
         for i in 0..30 {
@@ -3994,12 +4057,13 @@ fn holds_the_commit(d: &Path, opts: &Options, what: &str) {
 /// same, and no `LOCK` is made where there was none.
 #[test]
 fn a_creation_over_anything_but_nothing_or_an_unfinished_creation_is_refused() {
-    for (name, opts) in [
-        ("over-files", base()),
-        ("over-cipher", cipher(base())),
-        ("over-one", one(base())),
-        ("over-one-cipher", cipher(one(base()))),
-    ] {
+    for (name, opts) in [("over-files", base()), ("over-one", one(base()))]
+        .into_iter()
+        .chain(ciphered([
+            ("over-cipher", base()),
+            ("over-one-cipher", one(base())),
+        ]))
+    {
         let d = dir(name);
         store_with_a_commit(&d, &opts);
         let before = listing(&d);
@@ -4033,10 +4097,10 @@ fn a_creation_over_anything_but_nothing_or_an_unfinished_creation_is_refused() {
     );
     let _ = std::fs::remove_dir_all(&d);
     // A file of another: refused, and no lock made beside it.
-    for (name, opts) in [
-        ("over-foreign", base()),
-        ("over-foreign-cipher", cipher(base())),
-    ] {
+    for (name, opts) in [("over-foreign", base())]
+        .into_iter()
+        .chain(ciphered([("over-foreign-cipher", base())]))
+    {
         let d = dir(name);
         std::fs::write(d.join("notes.txt"), b"mine").unwrap();
         let e = Db::create(&d, opts).err().expect("refused");
@@ -4059,12 +4123,13 @@ fn a_creation_over_anything_but_nothing_or_an_unfinished_creation_is_refused() {
 /// own.)
 #[test]
 fn a_creation_failed_after_its_lock_leaves_the_directory_as_found() {
-    for (name, opts) in [
-        ("lockfail", base()),
-        ("lockfail-cipher", cipher(base())),
-        ("lockfail-one", one(base())),
-        ("lockfail-one-cipher", cipher(one(base()))),
-    ] {
+    for (name, opts) in [("lockfail", base()), ("lockfail-one", one(base()))]
+        .into_iter()
+        .chain(ciphered([
+            ("lockfail-cipher", base()),
+            ("lockfail-one-cipher", one(base())),
+        ]))
+    {
         let mut failed: Vec<PathBuf> = Vec::new();
         let mut k = 0;
         let root = loop {
@@ -4167,11 +4232,10 @@ fn root_names(root: &Path) -> Vec<String> {
 /// creation is refused and sweeps nothing.
 #[test]
 fn a_creation_decides_under_the_lock() {
-    for (name, opts) in [
-        ("race-files", base()),
-        ("race-cipher", cipher(base())),
-        ("race-one", one(base())),
-    ] {
+    for (name, opts) in [("race-files", base()), ("race-one", one(base()))]
+        .into_iter()
+        .chain(ciphered([("race-cipher", base())]))
+    {
         // Finished and closed in the window.
         let d = dir(name);
         let inner = opts.clone();
@@ -4264,11 +4328,10 @@ fn a_creation_decides_under_the_lock() {
 /// made; a store from before manifests, its segments alone, still opens.
 #[test]
 fn an_open_makes_no_store() {
-    for (name, opts) in [
-        ("open-empty", base()),
-        ("open-empty-cipher", cipher(base())),
-        ("open-empty-one", one(base())),
-    ] {
+    for (name, opts) in [("open-empty", base()), ("open-empty-one", one(base()))]
+        .into_iter()
+        .chain(ciphered([("open-empty-cipher", base())]))
+    {
         let d = dir(name);
         let e = Db::open(&d, opts.clone()).err().expect("no store");
         assert_eq!(e.kind(), std::io::ErrorKind::NotFound, "{name}: {e}");

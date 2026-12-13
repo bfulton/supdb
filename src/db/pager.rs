@@ -88,13 +88,23 @@
 // mappings and their advice.
 #![allow(clippy::disallowed_methods, clippy::disallowed_types)]
 
+#[cfg(feature = "cipher")]
 use crate::bytes::Paging;
-use crate::crypt::{self, Aead, Header, TAG};
+use crate::crypt::Aead;
+#[cfg(feature = "cipher")]
+use crate::crypt::{self, Header, TAG};
 use std::cell::Cell;
+#[cfg(feature = "cipher")]
 use std::fs::File;
-use std::io::{Error, ErrorKind, Result};
+use std::io::Result;
+#[cfg(feature = "cipher")]
+use std::io::{Error, ErrorKind};
+#[cfg(feature = "cipher")]
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicU8, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, RwLock, Weak};
+#[cfg(feature = "cipher")]
+use std::sync::{Arc, Condvar, OnceLock, RwLock, Weak};
+use std::sync::{Mutex, MutexGuard};
+#[cfg(feature = "cipher")]
 use std::time::Duration;
 
 type DynAead = dyn Aead + Send + Sync;
@@ -103,27 +113,38 @@ type DynAead = dyn Aead + Send + Sync;
 /// asks; `HOT` is one asked for since the evictor last looked. `DYING` is
 /// a chunk present in a unit the evictor has marked: not lent until the
 /// unit is taken back.
+#[cfg(feature = "cipher")]
 const EMPTY: u8 = 0;
+#[cfg(feature = "cipher")]
 const BUSY: u8 = 1;
+#[cfg(feature = "cipher")]
 const COLD: u8 = 2;
+#[cfg(feature = "cipher")]
 const HOT: u8 = 3;
+#[cfg(feature = "cipher")]
 const DYING: u8 = 4;
 
 /// A unit's states: lent from, marked and waiting out its readers, and its
 /// pages going.
+#[cfg(feature = "cipher")]
 const LIVE: u8 = 0;
+#[cfg(feature = "cipher")]
 const EVICTING: u8 = 1;
+#[cfg(feature = "cipher")]
 const FREEING: u8 = 2;
 
 /// The stored chunk a store's envelopes are written in, and the plaintext
 /// in one: `crypt`'s default, which is what `Vault::write_envelope` writes.
+#[cfg(feature = "cipher")]
 pub(crate) const CHUNK_SHIFT: u32 = crypt::DEFAULT_CHUNK_SHIFT;
+#[cfg(feature = "cipher")]
 pub(crate) const CHUNK: usize = (1 << CHUNK_SHIFT) - TAG;
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+#[cfg(feature = "cipher")]
 fn page_size() -> usize {
     crate::bytes::os_page_size().max(4096)
 }
@@ -132,6 +153,7 @@ fn page_size() -> usize {
 /// chunk is `2^12 - 16` bytes, so 256 of them are 255 pages of four
 /// kilobytes, and on a machine of larger pages as many times that as the
 /// page is larger.
+#[cfg(feature = "cipher")]
 fn unit_chunks() -> usize {
     256 * (page_size() / 4096)
 }
@@ -147,12 +169,35 @@ thread_local! {
     static PINS: Cell<u32> = const { Cell::new(0) };
 }
 
+/// No build without the cipher pins a cache (`cipher`): a hold is a type
+/// nothing makes there, and every branch on one is removed.
+#[cfg(not(feature = "cipher"))]
+#[derive(Debug)]
+pub(crate) enum Hold {}
+
+#[cfg(not(feature = "cipher"))]
+impl Hold {
+    pub(crate) fn beside(&self) -> bool {
+        match *self {}
+    }
+    pub(crate) fn idle<T>(&self, _wait: impl FnOnce() -> T) -> T {
+        match *self {}
+    }
+    pub(crate) fn rest(&self) {
+        match *self {}
+    }
+    pub(crate) fn took_idle(&self) -> bool {
+        match *self {}
+    }
+}
+
 /// A thread's reads of a store's paged files protected for as long as this
 /// lives: what a thread with no slot in the store's reader table holds
 /// while it reads them -- a merge over its inputs, an open over its
 /// segments. It stands at the era the pager was in when it was taken, and
 /// the evictor, having marked what it means to give back, moves the era on
 /// and waits for every hold to be at the new one or gone.
+#[cfg(feature = "cipher")]
 pub(crate) struct Hold {
     pager: Arc<Pager>,
     at: Arc<AtomicU64>,
@@ -167,6 +212,7 @@ pub(crate) struct Hold {
     _thread: std::marker::PhantomData<*const ()>,
 }
 
+#[cfg(feature = "cipher")]
 impl Hold {
     /// The hold at the era as it stands: a store, and the era read again,
     /// so an era the evictor moved between the two is not the one left
@@ -242,6 +288,7 @@ impl Hold {
     /// A view of the file whose envelope is `back`, read in order under
     /// this hold and kept out of the store's cache (`Stream`), taking the
     /// chunks the cache's view `cached` holds from it.
+    #[cfg(feature = "cipher")]
     pub(crate) fn stream(
         &self,
         back: Back,
@@ -252,6 +299,7 @@ impl Hold {
     }
 }
 
+#[cfg(feature = "cipher")]
 impl Drop for Hold {
     fn drop(&mut self) {
         debug_pinned(false);
@@ -272,6 +320,7 @@ impl Drop for Hold {
 /// class again without a privilege the store does not ask for, so a
 /// thread that will hold stays out of it, and no thread of the store
 /// enters it (`db::low_io_priority`).
+#[cfg(feature = "cipher")]
 #[inline]
 fn idle_class_holds_nothing() {
     super::onefile::idle_class_refused(
@@ -300,17 +349,21 @@ pub(crate) fn debug_pinned(taken: bool) {
 
 /// The store's reader table, as the evictor needs it: a new epoch, and the
 /// oldest epoch a reader is pinned at (`db::Readers`).
+#[cfg(feature = "cipher")]
 pub(crate) trait Grace: Send + Sync {
     /// Move the epoch on and answer the new one: a reader that pins from
     /// here on pins at it or later.
+    #[cfg(feature = "cipher")]
     fn bump(&self) -> u64;
     /// The oldest epoch a reader is pinned at, `u64::MAX` when none is.
+    #[cfg(feature = "cipher")]
     fn oldest(&self) -> u64;
 }
 
 // ------------------------------------------------------------------ pager --
 
 /// What a pager counts of its own work.
+#[cfg(feature = "cipher")]
 #[derive(Default)]
 struct Counts {
     fills: AtomicU64,
@@ -334,6 +387,7 @@ struct Counts {
 }
 
 /// The longest a reader waits for a crowded cache (`Pager::breathe`).
+#[cfg(feature = "cipher")]
 const BREATH: Duration = Duration::from_millis(20);
 
 /// A pager's counts, read.
@@ -404,6 +458,7 @@ pub struct PagerCounts {
 /// at the open as it was, or a store killed in its first burst of writes;
 /// one that follows the room holds what there is and gives way as the
 /// process grows.
+#[cfg(feature = "cipher")]
 pub(crate) trait Room: Send + Sync {
     /// The bytes this cache's plaintext may hold now, `held` being what it
     /// holds: the limit in effect less the process's own memory, less
@@ -411,14 +466,17 @@ pub(crate) trait Room: Send + Sync {
     /// several stores of the process follow the room, this one's share.
     /// `None` where the platform does not say, which leaves the budget as
     /// it stands.
+    #[cfg(feature = "cipher")]
     fn read(&self, held: u64) -> Option<u64>;
     /// The least the cache is given, whatever the room: under it a store
     /// reads at the rate of its misses however little there is.
+    #[cfg(feature = "cipher")]
     fn floor(&self) -> u64;
     /// A count that rises with memory the process is about to take: the
     /// bytes of large buffers it has mapped. Read at every turn of the
     /// evictor, which is a load, where `read` is files; a rise since the
     /// last reading comes off the budget at once.
+    #[cfg(feature = "cipher")]
     fn claimed(&self) -> u64;
 }
 
@@ -427,22 +485,28 @@ pub(crate) trait Room: Send + Sync {
 /// dozen small files, a cache far under its budget has nothing to give
 /// way with, and a store left open and idle should not be read fifty
 /// times a second for it.
+#[cfg(feature = "cipher")]
 const ROOM_EVERY: Duration = Duration::from_millis(20);
+#[cfg(feature = "cipher")]
 const ROOM_SELDOM: Duration = Duration::from_millis(200);
 
 /// How long a following cache's evictor waits with nothing to do while
 /// the cache is near its budget, where `claimed` is what it is waiting to
 /// see move: a seal's copy of its table is a hundred megabytes mapped and
 /// filled in tens of milliseconds.
+#[cfg(feature = "cipher")]
 const ROOM_WATCH: Duration = Duration::from_millis(5);
 
 /// How far past its budget a following cache may hold before the store's
 /// own work waits, and before a caller's read does, at most: the lines of
 /// a cache whose budget is the room are drawn inside the margin the room
 /// leaves, where a fixed budget's are shares of the budget.
+#[cfg(feature = "cipher")]
 const ROOM_HARD: u64 = 16 << 20;
+#[cfg(feature = "cipher")]
 const ROOM_SWAMP: u64 = 32 << 20;
 
+#[cfg(feature = "cipher")]
 struct Follow {
     room: Box<dyn Room>,
     at: Mutex<Followed>,
@@ -453,6 +517,7 @@ struct Follow {
 }
 
 /// Where a following cache stands with its room.
+#[cfg(feature = "cipher")]
 #[derive(Default)]
 struct Followed {
     /// When the room was last read, and what was claimed then.
@@ -476,10 +541,74 @@ struct Followed {
 /// was past its budget a moment ago, by a file being written that it could
 /// not give back or a reader it waited for, will be again. A tenth of a
 /// second under the unit tests, which wait for it to be forgotten.
+#[cfg(feature = "cipher")]
 const ROOM_OVER_SPAN: Duration = Duration::from_millis(if cfg!(test) { 100 } else { 2000 });
+
+/// The cache as a store holds it: shared under the cipher, and a type
+/// nothing makes in a build without it (`cipher`), so that every branch on
+/// a store's cache is one the compiler removes.
+#[cfg(feature = "cipher")]
+pub(crate) type PagerRef = Arc<Pager>;
+#[cfg(not(feature = "cipher"))]
+pub(crate) type PagerRef = NoPager;
+
+/// No build without the cipher has a cache of plaintext (`cipher`).
+#[cfg(not(feature = "cipher"))]
+#[derive(Clone, Debug)]
+pub(crate) enum NoPager {}
+
+#[cfg(not(feature = "cipher"))]
+impl NoPager {
+    #[cfg(feature = "testing")]
+    pub(crate) fn restart_peak(&self) {
+        match *self {}
+    }
+    pub(crate) fn breathe_swamped(&self) {
+        match *self {}
+    }
+    pub(crate) fn breathe_unless(&self, _leave: impl Fn() -> bool) {
+        match *self {}
+    }
+    pub(crate) fn budget(&self) -> u64 {
+        match *self {}
+    }
+    pub(crate) fn check(&self) -> Result<()> {
+        match *self {}
+    }
+    #[cfg(feature = "cipher")]
+    pub(crate) fn counts(&self) -> PagerCounts {
+        match *self {}
+    }
+    pub(crate) fn crowded(&self) -> bool {
+        match *self {}
+    }
+    #[cfg(feature = "cipher")]
+    pub(crate) fn given_gone(&self) -> Vec<(String, u64)> {
+        match *self {}
+    }
+    #[cfg(feature = "cipher")]
+    pub(crate) fn held(&self) -> u64 {
+        match *self {}
+    }
+    pub(crate) fn hold(&self) -> Hold {
+        match *self {}
+    }
+    #[cfg(feature = "cipher")]
+    pub(crate) fn stop(&self) {
+        match *self {}
+    }
+    pub(crate) fn swamped(&self) -> bool {
+        match *self {}
+    }
+    #[cfg(feature = "cipher")]
+    pub(crate) fn unbacked(&self) -> u64 {
+        match *self {}
+    }
+}
 
 /// A store's cache of plaintext: its budget, what it holds, and the thread
 /// that gives back.
+#[cfg(feature = "cipher")]
 pub(crate) struct Pager {
     /// Where the cache is `crowded`: its budget and the slack past it,
     /// worked out where the budget is set, since every read of the store
@@ -536,9 +665,11 @@ pub(crate) struct Pager {
     counts: Counts,
 }
 
+#[cfg(feature = "cipher")]
 impl Pager {
     /// A cache that may hold `limit` bytes of plaintext, with its evictor
     /// started.
+    #[cfg(feature = "cipher")]
     pub(crate) fn new(limit: u64) -> Arc<Pager> {
         Pager::make(limit, None)
     }
@@ -546,6 +677,7 @@ impl Pager {
     /// A cache whose budget is what `room` says, read again as the process
     /// runs (`Room`), with its evictor started. A gibibyte until the
     /// platform first says.
+    #[cfg(feature = "cipher")]
     pub(crate) fn following(room: Box<dyn Room>) -> Arc<Pager> {
         Pager::following_from(room, false)
     }
@@ -567,6 +699,7 @@ impl Pager {
         }
     }
 
+    #[cfg(feature = "cipher")]
     fn following_from(room: Box<dyn Room>, _held: bool) -> Arc<Pager> {
         let p = Pager::make(
             1 << 30,
@@ -581,6 +714,7 @@ impl Pager {
         p
     }
 
+    #[cfg(feature = "cipher")]
     fn make(limit: u64, follow: Option<Follow>) -> Arc<Pager> {
         let p = Arc::new(Pager {
             hard: AtomicU64::new(0),
@@ -629,6 +763,7 @@ impl Pager {
     /// least; a following cache's are those held inside the margin its
     /// room leaves (`ROOM_HARD`, `ROOM_SWAMP`), since half of a budget
     /// that is the room is past the limit the room was read from.
+    #[cfg(feature = "cipher")]
     fn set_budget(&self, limit: u64) {
         let unit = (unit_chunks() * CHUNK) as u64;
         let (hard, swamp) = ((limit / 16).max(4 * unit), (limit / 2).max(6 * unit));
@@ -656,6 +791,7 @@ impl Pager {
     /// a file being written is held whole and a reader is waited for, and
     /// a budget that is all of the room leaves that overshoot nowhere to
     /// be but past the limit. The evictor's, at every turn of it.
+    #[cfg(feature = "cipher")]
     fn follow_room(&self) {
         let Some(f) = &self.follow else {
             return;
@@ -726,12 +862,14 @@ impl Pager {
     }
 
     /// Whether the cache is within a line of its budget (`ROOM_SWAMP`).
+    #[cfg(feature = "cipher")]
     fn near_budget(&self) -> bool {
         self.held().saturating_add(ROOM_SWAMP) >= self.budget()
     }
 
     /// How long the evictor waits with nothing to give back: a following
     /// cache within a line of its budget watches what the process claims.
+    #[cfg(feature = "cipher")]
     fn idle_wait(&self) -> Duration {
         match self.follow {
             Some(_) if self.near_budget() => ROOM_WATCH,
@@ -740,6 +878,7 @@ impl Pager {
     }
 
     /// Hold this thread's reads of the store's files (`Hold`).
+    #[cfg(feature = "cipher")]
     pub(crate) fn hold(self: &Arc<Pager>) -> Hold {
         let at = Arc::new(AtomicU64::new(0));
         lock(&self.holds).push(at.clone());
@@ -756,6 +895,7 @@ impl Pager {
     }
 
     /// Whether every hold is at `era` or past it.
+    #[cfg(feature = "cipher")]
     fn holds_past(&self, era: u64) -> bool {
         lock(&self.holds).iter().all(|a| {
             let at = a.load(Ordering::SeqCst);
@@ -764,25 +904,30 @@ impl Pager {
     }
 
     /// The store's reader table, once the store has one.
+    #[cfg(feature = "cipher")]
     pub(crate) fn set_grace(&self, g: Option<Arc<dyn Grace>>) {
         *self.grace.write().unwrap_or_else(|e| e.into_inner()) = g;
     }
 
+    #[cfg(feature = "cipher")]
     pub(crate) fn budget(&self) -> u64 {
         self.limit.load(Ordering::Relaxed)
     }
 
+    #[cfg(feature = "cipher")]
     pub(crate) fn held(&self) -> u64 {
         self.held.load(Ordering::Relaxed)
     }
 
     /// Of `held`, the bytes of files with no envelope yet, which nothing
     /// can give back (`could_give`).
+    #[cfg(feature = "cipher")]
     pub(crate) fn unbacked(&self) -> u64 {
         self.unbacked.load(Ordering::Relaxed)
     }
 
     /// Whether `bytes` more would fit under the budget.
+    #[cfg(feature = "cipher")]
     pub(crate) fn room_for(&self, bytes: u64) -> bool {
         self.held().saturating_add(bytes) <= self.budget()
     }
@@ -805,22 +950,26 @@ impl Pager {
 
     /// Whether a merge reads its inputs beside the cache
     /// (`StoreCipher::merges_beside_cache`).
+    #[cfg(feature = "cipher")]
     pub(crate) fn merge_beside(&self, on: bool) {
         self.beside.store(on, Ordering::Relaxed);
     }
 
     /// What the evictor gave back of files since dropped, by the first
     /// field of each one's name (`given_gone`).
+    #[cfg(feature = "cipher")]
     pub(crate) fn given_gone(&self) -> Vec<(String, u64)> {
         lock(&self.given_gone).clone()
     }
 
     /// Whether a drop of a file's pages leaves its plaintext here
     /// (`StoreCipher::drops_keep_plaintext`).
+    #[cfg(feature = "cipher")]
     pub(crate) fn drops_keep(&self, keep: bool) {
         self.drops_keep.store(keep, Ordering::Relaxed);
     }
 
+    #[cfg(feature = "cipher")]
     pub(crate) fn counts(&self) -> PagerCounts {
         let c = &self.counts;
         let r = |a: &AtomicU64| a.load(Ordering::Relaxed);
@@ -867,6 +1016,7 @@ impl Pager {
 
     /// The evictor stopped and joined: for the store's close. What the
     /// cache holds stays lent until its files go.
+    #[cfg(feature = "cipher")]
     pub(crate) fn stop(&self) {
         self.stop.store(true, Ordering::SeqCst);
         self.nudge();
@@ -887,6 +1037,7 @@ impl Pager {
     }
 
     /// The failure a read met, if one has.
+    #[cfg(feature = "cipher")]
     #[inline]
     pub(crate) fn check(&self) -> Result<()> {
         if !self.poisoned.load(Ordering::Relaxed) {
@@ -895,6 +1046,7 @@ impl Pager {
         self.failed()
     }
 
+    #[cfg(feature = "cipher")]
     #[cold]
     fn failed(&self) -> Result<()> {
         let what = lock(&self.poison).clone().unwrap_or_default();
@@ -938,6 +1090,7 @@ impl Pager {
         }
     }
 
+    #[cfg(feature = "cipher")]
     fn over(&self) -> u64 {
         self.held().saturating_sub(self.budget())
     }
@@ -948,6 +1101,7 @@ impl Pager {
     /// reading on (`breathe`), and whoever reads in bulk for something the
     /// store can do without rests, and stops if it is crowded still
     /// (`Reader::build_rest`, `Db::same_blocks`).
+    #[cfg(feature = "cipher")]
     #[inline]
     pub(crate) fn crowded(&self) -> bool {
         self.could_give() > self.hard.load(Ordering::Relaxed)
@@ -960,6 +1114,7 @@ impl Pager {
     /// output in flight read as a cache past every line for as long as the
     /// seal took to sync, each merge beside it slept a breath at every
     /// rest, and the builders gave their forms up.
+    #[cfg(feature = "cipher")]
     #[inline]
     fn could_give(&self) -> u64 {
         self.held()
@@ -974,6 +1129,7 @@ impl Pager {
     /// milliseconds, the readers beside it fill past the first line in
     /// that time, and a read that waited there slept twenty milliseconds
     /// for an overshoot of megabytes.
+    #[cfg(feature = "cipher")]
     #[inline]
     pub(crate) fn swamped(&self) -> bool {
         self.could_give() > self.swamp.load(Ordering::Relaxed)
@@ -981,6 +1137,7 @@ impl Pager {
 
     /// `breathe` for a caller's read: a wait for a cache that is `swamped`
     /// to be so no longer, or for a breath.
+    #[cfg(feature = "cipher")]
     pub(crate) fn breathe_swamped(&self) {
         if !self.swamped() {
             return;
@@ -1003,12 +1160,14 @@ impl Pager {
     /// the bound buys is that a cache nobody can empty grows by what each
     /// reader reads between two waits, a breath apart, and not by what the
     /// cipher can decrypt.
+    #[cfg(feature = "cipher")]
     pub(crate) fn breathe(&self) {
         self.breathe_unless(|| false);
     }
 
     /// `breathe` for a waiter someone may be waiting for in turn: the
     /// wait ends as well where `leave` says so, looked at between naps.
+    #[cfg(feature = "cipher")]
     pub(crate) fn breathe_unless(&self, leave: impl Fn() -> bool) {
         if !self.crowded() {
             return;
@@ -1023,6 +1182,7 @@ impl Pager {
 
     // -- the evictor ---------------------------------------------------
 
+    #[cfg(feature = "cipher")]
     fn run(me: Weak<Pager>) {
         #[cfg(target_os = "linux")]
         if let Some(p) = me.upgrade() {
@@ -1065,6 +1225,7 @@ impl Pager {
     /// the marked hold covers what it is over by and a little more; the
     /// readers waited out once for all of them, and whichever were not
     /// taken back meanwhile given back. False when nothing was marked.
+    #[cfg(feature = "cipher")]
     fn pass(&self) -> bool {
         let (mut marked, dropped) = self.mark_dropped();
         let over = self.over();
@@ -1094,6 +1255,7 @@ impl Pager {
     /// The units a drop asked to be given back (`Paged::forget`), whatever
     /// the budget, each marked unless a chunk of it was read since the
     /// drop, and the plaintext they hold.
+    #[cfg(feature = "cipher")]
     fn mark_dropped(&self) -> (Vec<(Arc<Paged>, usize)>, u64) {
         let mut marked = Vec::new();
         let mut bytes = 0u64;
@@ -1120,6 +1282,7 @@ impl Pager {
     /// have been lent a byte of them has gone, unless a reader took a unit
     /// back meanwhile, those a drop asked for counted apart. Nothing is
     /// given back where the store is closing.
+    #[cfg(feature = "cipher")]
     fn give(&self, marked: &[(Arc<Paged>, usize)]) {
         // Every reader that could have been lent a byte of a marked unit
         // pinned before now. The epoch and the era move after the marks,
@@ -1178,6 +1341,7 @@ impl Pager {
     /// round: a unit with a chunk read since the hand last passed it has
     /// its chunks marked unread and is passed over, and a unit with none
     /// is marked, until the marked hold `goal` bytes.
+    #[cfg(feature = "cipher")]
     fn mark(&self, goal: u64) -> Vec<(Arc<Paged>, usize)> {
         let files: Vec<Arc<Paged>> = {
             let mut list = lock(&self.files);
@@ -1218,6 +1382,7 @@ impl Pager {
     }
 }
 
+#[cfg(feature = "cipher")]
 impl Counts {
     fn bump(c: &AtomicU64) {
         c.fetch_add(1, Ordering::Relaxed);
@@ -1228,6 +1393,7 @@ impl Counts {
 
 /// A file's envelope: where its ciphertext lies, and the cipher under the
 /// file's key.
+#[cfg(feature = "cipher")]
 pub(crate) struct Back {
     map: memmap2::Mmap,
     hdr: Header,
@@ -1250,10 +1416,12 @@ pub(crate) struct Back {
     _room: Option<Box<dyn std::any::Any + Send + Sync>>,
 }
 
+#[cfg(feature = "cipher")]
 impl Back {
     /// The envelope at `path`, under `aead`, bound to `context`
     /// (`crypt::encrypt_for`): its header checked as an open of an envelope
     /// checks it, and nothing decrypted.
+    #[cfg(feature = "cipher")]
     pub(crate) fn open(path: &std::path::Path, aead: SecretAead, context: &[u8]) -> Result<Back> {
         // The door's question of a store's thread (`vault::door`): this
         // open reaches the kernel past the vault's own.
@@ -1268,6 +1436,7 @@ impl Back {
     /// The envelope `map` is a mapping of, under `aead` and bound to
     /// `context`: the file at `path` from its byte `at` on, held where it
     /// lies by `room` for as long as this stands.
+    #[cfg(feature = "cipher")]
     pub(crate) fn over(
         map: memmap2::Mmap,
         path: &std::path::Path,
@@ -1315,6 +1484,7 @@ impl Back {
         })
     }
 
+    #[cfg(feature = "cipher")]
     pub(crate) fn plain_len(&self) -> u64 {
         self.hdr.plain_len()
     }
@@ -1322,6 +1492,7 @@ impl Back {
     /// The envelope named in what its failures say, in place of the label
     /// of the view it backs: a view made before its file had an envelope
     /// has a label that names none.
+    #[cfg(feature = "cipher")]
     pub(crate) fn named(mut self, name: String) -> Back {
         self.named = Some(name);
         self
@@ -1330,6 +1501,7 @@ impl Back {
     /// Chunk `c`'s plaintext into `dst`, its length: `stored` is the
     /// chunk's ciphertext and tag as the envelope holds them. A chunk that
     /// fails its check leaves `dst` zeroed.
+    #[cfg(feature = "cipher")]
     fn open_chunk(&self, c: usize, stored: &[u8], dst: &mut [u8], label: &str) -> Result<()> {
         let label = self.named.as_deref().unwrap_or(label);
         let n = dst.len();
@@ -1355,6 +1527,7 @@ impl Back {
 
     /// Chunk `c`'s ciphertext and tag, `n` bytes of plaintext long, as the
     /// envelope holds them.
+    #[cfg(feature = "cipher")]
     fn stored(&self, c: usize, n: usize, label: &str) -> Result<&[u8]> {
         let label = self.named.as_deref().unwrap_or(label);
         let at = self.hdr.stored_off(c as u64) as usize;
@@ -1368,6 +1541,7 @@ impl Back {
 }
 
 /// One file of a store under a cipher, read by the piece.
+#[cfg(feature = "cipher")]
 pub(crate) struct Paged {
     pager: Arc<Pager>,
     base: *mut u8,
@@ -1421,6 +1595,7 @@ pub(crate) struct Paged {
 /// under debug assertions: a memory file has one view (`Vault::settled`),
 /// since a page given back through one mapping of it is gone from every
 /// mapping of it, with nothing in the other's states to say so.
+#[cfg(feature = "cipher")]
 #[cfg(debug_assertions)]
 static VIEWED: Mutex<std::collections::BTreeSet<u64>> =
     Mutex::new(std::collections::BTreeSet::new());
@@ -1429,7 +1604,9 @@ static VIEWED: Mutex<std::collections::BTreeSet<u64>> =
 // written by the one thread that moved the chunk to `BUSY` and read only
 // once it is present, and its pages are given back only past every reader
 // that could hold a borrow (the module's docs).
+#[cfg(feature = "cipher")]
 unsafe impl Send for Paged {}
+#[cfg(feature = "cipher")]
 unsafe impl Sync for Paged {}
 
 /// `SUPDB_PAGER_TRACE=1`: a `pagerback` line on stderr where a view is
@@ -1438,6 +1615,7 @@ unsafe impl Sync for Paged {}
 /// envelope by its address is laid to the file it holds: by the
 /// envelope's name where it is a file of the directory, and by its place
 /// where every envelope is a range of one data file.
+#[cfg(feature = "cipher")]
 fn trace_back(label: &str, back: &Back) {
     if pager_traced() {
         let env = back
@@ -1458,6 +1636,7 @@ fn trace_back(label: &str, back: &Back) {
 /// The page cache's clean pages of `len` bytes of the file at `path` from
 /// `from` dropped (`POSIX_FADV_DONTNEED`): Linux's advice, and nothing
 /// elsewhere, where no store under a cipher is made (`memfile`).
+#[cfg(feature = "cipher")]
 #[cfg(target_os = "linux")]
 fn drop_cached(path: &std::path::Path, from: usize, len: usize) {
     super::vault::door("opens an envelope");
@@ -1485,6 +1664,7 @@ fn drop_cached(_path: &std::path::Path, _from: usize, _len: usize) {}
 /// # Safety
 /// `p` is the start of a page of a mapping of at least `len` bytes that
 /// lives through the call; the advice changes no byte.
+#[cfg(feature = "cipher")]
 #[cfg(target_os = "linux")]
 unsafe fn populate_read(p: *const u8, len: usize) -> bool {
     // SAFETY: the caller's, above.
@@ -1498,6 +1678,7 @@ unsafe fn populate_read(_p: *const u8, _len: usize) -> bool {
     false
 }
 
+#[cfg(feature = "cipher")]
 #[cfg(target_os = "linux")]
 pub(crate) fn memfile() -> Result<File> {
     use std::os::fd::FromRawFd;
@@ -1519,7 +1700,9 @@ pub(crate) fn memfile() -> Result<File> {
     ))
 }
 
+#[cfg(feature = "cipher")]
 impl Paged {
+    #[cfg(feature = "cipher")]
     fn make(
         pager: &Arc<Pager>,
         mem: &File,
@@ -1578,6 +1761,7 @@ impl Paged {
     /// A file just written, whole in its memory file `mem`: every chunk
     /// present, and nothing of it given back until it has its envelope
     /// (`back`).
+    #[cfg(feature = "cipher")]
     pub(crate) fn adopt(
         pager: &Arc<Pager>,
         mem: &File,
@@ -1621,6 +1805,7 @@ impl Paged {
 
     /// A file known by its envelope alone: nothing of it present, and each
     /// chunk decrypted where it is first asked for.
+    #[cfg(feature = "cipher")]
     pub(crate) fn sparse(pager: &Arc<Pager>, back: Back, label: &str) -> Result<Arc<Paged>> {
         let len = back.plain_len();
         let mem = memfile()?;
@@ -1641,6 +1826,7 @@ impl Paged {
 
     /// The file's envelope, written: from here its chunks may be given
     /// back, since there is somewhere to read them again from.
+    #[cfg(feature = "cipher")]
     pub(crate) fn back(&self, back: Back) -> Result<()> {
         if back.plain_len() != self.len {
             return Err(Error::new(
@@ -1934,6 +2120,7 @@ impl Paged {
     /// The evictor's look at unit `u`: its chunks read since the last look
     /// marked unread and nothing else, or, with none read, the unit marked
     /// and every chunk present in it dying. The bytes marked.
+    #[cfg(feature = "cipher")]
     fn mark(&self, u: usize) -> u64 {
         let lo = u * self.unit_chunks;
         let hi = (lo + self.unit_chunks).min(self.state.len());
@@ -1984,12 +2171,14 @@ impl Paged {
     }
 
     /// A mark lifted with nothing given back.
+    #[cfg(feature = "cipher")]
     fn unmark(&self, u: usize) {
         let _ = self.unit[u].compare_exchange(EVICTING, LIVE, Ordering::SeqCst, Ordering::SeqCst);
     }
 
     /// Unit `u`'s pages given back, unless a reader took the unit back
     /// since it was marked. The bytes given back.
+    #[cfg(feature = "cipher")]
     fn free(&self, u: usize) -> u64 {
         if self.unit[u]
             .compare_exchange(EVICTING, FREEING, Ordering::SeqCst, Ordering::SeqCst)
@@ -2117,6 +2306,7 @@ impl Paged {
     }
 }
 
+#[cfg(feature = "cipher")]
 impl Drop for Paged {
     fn drop(&mut self) {
         #[cfg(debug_assertions)]
@@ -2145,6 +2335,7 @@ impl Drop for Paged {
     }
 }
 
+#[cfg(feature = "cipher")]
 impl Paging for Paged {
     fn base_address(&self, _: crate::bytes::BaseAddressToken) -> *const u8 {
         self.base
@@ -2460,6 +2651,7 @@ impl Paging for Paged {
 ///
 /// One thread's: the hold it was made under is, and a stream is used by
 /// that thread alone (checked under debug assertions).
+#[cfg(feature = "cipher")]
 pub(crate) struct Stream {
     pager: Arc<Pager>,
     back: Back,
@@ -2483,6 +2675,7 @@ pub(crate) struct Stream {
 
 /// This thread, as a stream's debug check of its reader tells threads
 /// apart: the address of a value of the thread's own.
+#[cfg(feature = "cipher")]
 #[cfg(debug_assertions)]
 fn this_thread() -> usize {
     thread_local!(static MARK: u8 = const { 0 });
@@ -2492,9 +2685,11 @@ fn this_thread() -> usize {
 // SAFETY: a stream is read by the one thread whose hold made it (checked
 // under debug assertions); `base` is address space nothing reads and the
 // ring's buffers are the stream's own.
+#[cfg(feature = "cipher")]
 unsafe impl Send for Stream {}
 // SAFETY: as above; `Paging` asks for `Sync` because the cache's views are
 // shared, and a stream is not.
+#[cfg(feature = "cipher")]
 unsafe impl Sync for Stream {}
 
 /// What a stream has decrypted over its holder's last two stretches
@@ -2507,6 +2702,7 @@ unsafe impl Sync for Stream {}
 /// decrypted again. A rest is a promise that nothing lent before it is
 /// read, so a buffer of the stretch before is not written while a lend of
 /// it could be wanted, and nothing of it is read that was not lent again.
+#[cfg(feature = "cipher")]
 struct Ring {
     /// The holder's rests as the ring last saw them: the stretch it is in.
     rest: u64,
@@ -2522,6 +2718,7 @@ struct Ring {
     newest: usize,
 }
 
+#[cfg(feature = "cipher")]
 #[derive(Clone, Copy)]
 struct Buf {
     at: *mut u8,
@@ -2530,6 +2727,7 @@ struct Buf {
     rest: u64,
 }
 
+#[cfg(feature = "cipher")]
 #[derive(Clone, Copy)]
 struct Run {
     first: u64,
@@ -2539,7 +2737,9 @@ struct Run {
     rest: u64,
 }
 
+#[cfg(feature = "cipher")]
 impl Run {
+    #[cfg(feature = "cipher")]
     const NONE: Run = Run {
         first: 0,
         end: 0,
@@ -2549,6 +2749,7 @@ impl Run {
     };
 
     /// Lent from in stretch `rest`: written in it or the one before.
+    #[cfg(feature = "cipher")]
     fn lends(&self, rest: u64) -> bool {
         !self.at.is_null() && self.rest + 1 >= rest
     }
@@ -2557,13 +2758,17 @@ impl Run {
 /// The runs a stream remembers: an input of a merge is asked for at a key,
 /// its extents and its values, a few places a step, and the runs since the
 /// last rest are few.
+#[cfg(feature = "cipher")]
 const STREAM_RUNS: usize = 8;
 
 /// A stream's buffer: what a merge reads of one input between two rests is
 /// a few chunks, and a range longer than this has a buffer of its own.
+#[cfg(feature = "cipher")]
 const STREAM_BUF: usize = 64 << 10;
 
+#[cfg(feature = "cipher")]
 impl Stream {
+    #[cfg(feature = "cipher")]
     fn new(
         pager: &Arc<Pager>,
         back: Back,
@@ -2733,9 +2938,11 @@ impl Stream {
     }
 }
 
+#[cfg(feature = "cipher")]
 impl Ring {
     /// The holder has rested: the stretch it was in is now the one before,
     /// lent from still, and what was written before it is free.
+    #[cfg(feature = "cipher")]
     fn restart(&mut self, rest: u64) {
         self.rest = rest;
         if guard_on() {
@@ -2754,6 +2961,7 @@ impl Ring {
     /// `n` bytes of buffer nothing lent in this stretch or the one before
     /// lies in: the rest of the buffer being written, a free one, or a new
     /// one. The buffer it is in is marked as written in this stretch.
+    #[cfg(feature = "cipher")]
     fn take(&mut self, n: usize) -> *mut u8 {
         let rest = self.rest;
         if let Some(s) = self.bufs.get_mut(self.buf) {
@@ -2788,6 +2996,7 @@ impl Ring {
     }
 }
 
+#[cfg(feature = "cipher")]
 impl Drop for Ring {
     fn drop(&mut self) {
         for s in &self.bufs {
@@ -2798,6 +3007,7 @@ impl Drop for Ring {
     }
 }
 
+#[cfg(feature = "cipher")]
 impl Drop for Stream {
     fn drop(&mut self) {
         if self.mapped > 0 {
@@ -2807,6 +3017,7 @@ impl Drop for Stream {
     }
 }
 
+#[cfg(feature = "cipher")]
 impl Paging for Stream {
     fn base_address(&self, _: crate::bytes::BaseAddressToken) -> *const u8 {
         // Address space with no access: a stream lends by `place` alone.
@@ -2910,6 +3121,7 @@ impl Paging for Stream {
     }
 }
 
+#[cfg(feature = "cipher")]
 impl Stream {
     /// The envelope's whole pages for the chunks of `len` bytes at `off`.
     fn stored_span(&self, off: u64, len: usize) -> Option<(usize, usize)> {
@@ -2926,6 +3138,7 @@ impl Stream {
     }
 }
 
+#[cfg(feature = "cipher")]
 impl Paged {
     /// The envelope and the pages of it that hold the chunks of `len`
     /// bytes at `off`: the pages wholly inside those chunks' stored bytes
@@ -2952,6 +3165,7 @@ impl Paged {
 }
 
 /// `len` bytes of `mem` mapped shared and writable.
+#[cfg(feature = "cipher")]
 fn map_shared(mem: &File, len: usize) -> Result<*mut u8> {
     use std::os::fd::AsRawFd;
     // SAFETY: a new mapping of a descriptor this call borrows, at an
@@ -2995,12 +3209,14 @@ fn map_shared(mem: &File, len: usize) -> Result<*mut u8> {
 /// (`Paged::slow`): one seed in three hundred of the fuzz under a cache of
 /// sixteen kilobytes, four seeds at a time, and a fault in the first run
 /// with this set.
+#[cfg(feature = "cipher")]
 #[cfg(all(debug_assertions, feature = "testing"))]
 fn guard_on() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("SUPDB_PAGER_GUARD").is_some())
 }
 
+#[cfg(feature = "cipher")]
 #[cfg(not(all(debug_assertions, feature = "testing")))]
 const fn guard_on() -> bool {
     false
@@ -3009,12 +3225,14 @@ const fn guard_on() -> bool {
 /// Whether the pager's units are traced (`SUPDB_PAGER_TRACE`), read once,
 /// under the tests' seams alone (`testing`): the library as it ships reads
 /// no environment.
+#[cfg(feature = "cipher")]
 #[cfg(feature = "testing")]
 fn pager_traced() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("SUPDB_PAGER_TRACE").is_some())
 }
 
+#[cfg(feature = "cipher")]
 #[cfg(not(feature = "testing"))]
 const fn pager_traced() -> bool {
     false
@@ -3025,6 +3243,7 @@ const fn pager_traced() -> bool {
 /// # Safety
 /// `at..at + len` is whole pages of a shared, writable mapping of a memory
 /// file, and nothing reads them until they are filled again.
+#[cfg(feature = "cipher")]
 unsafe fn give_back(at: *mut u8, len: usize) {
     #[cfg(target_os = "linux")]
     // SAFETY: the caller's.
@@ -3089,6 +3308,7 @@ pub(crate) mod secret {
 
     /// The mappings made for secrets, and how many of them could not be
     /// locked.
+    #[cfg(feature = "cipher")]
     pub(crate) fn counts() -> (u64, u64) {
         (
             MAPPED.load(Ordering::Relaxed),
@@ -3303,6 +3523,7 @@ pub(crate) mod secret {
 /// the kernel frees and zeroes before anyone has them again, so that
 /// nothing of the plaintext is left behind in the process's heap. An
 /// allocation that fails is the allocator's failure, as a `Vec`'s is.
+#[cfg(feature = "cipher")]
 fn plain_map(len: usize) -> *mut u8 {
     // SAFETY: a new private anonymous mapping at an address the kernel
     // chooses.
@@ -3335,6 +3556,7 @@ fn plain_map(len: usize) -> *mut u8 {
 ///
 /// `at` and `len` are of a mapping `plain_map` made, which nothing reads
 /// again.
+#[cfg(feature = "cipher")]
 unsafe fn plain_unmap(at: *mut u8, len: usize) {
     // SAFETY: the caller's.
     unsafe { libc::munmap(at.cast(), len) };
@@ -3346,6 +3568,7 @@ unsafe fn plain_unmap(at: *mut u8, len: usize) {
 /// pages (`mremap`), which leaves no copy of what it held behind, where a
 /// `Vec`'s growth leaves the old allocation's bytes in the heap; and its
 /// pages are freed, and so zeroed, where it is dropped.
+#[cfg(feature = "cipher")]
 pub(crate) struct PlainBuf {
     at: *mut u8,
     cap: usize,
@@ -3353,12 +3576,16 @@ pub(crate) struct PlainBuf {
 }
 
 // SAFETY: a `PlainBuf` owns its mapping as a `Vec` owns its allocation.
+#[cfg(feature = "cipher")]
 unsafe impl Send for PlainBuf {}
 // SAFETY: as above; a shared `PlainBuf` lends only `&[u8]`.
+#[cfg(feature = "cipher")]
 unsafe impl Sync for PlainBuf {}
 
+#[cfg(feature = "cipher")]
 impl PlainBuf {
     /// A buffer holding `bytes`, with room for `cap` bytes at least.
+    #[cfg(feature = "cipher")]
     pub(crate) fn with(bytes: &[u8], cap: usize) -> PlainBuf {
         let mut p = PlainBuf {
             at: std::ptr::null_mut(),
@@ -3370,15 +3597,18 @@ impl PlainBuf {
         p
     }
 
+    #[cfg(feature = "cipher")]
     pub(crate) fn len(&self) -> usize {
         self.len
     }
 
+    #[cfg(feature = "cipher")]
     pub(crate) fn truncate(&mut self, len: usize) {
         self.len = self.len.min(len);
     }
 
     /// Room for `more` bytes past the length.
+    #[cfg(feature = "cipher")]
     pub(crate) fn reserve(&mut self, more: usize) {
         let need = self.len.checked_add(more).expect("a length in range");
         if need <= self.cap {
@@ -3394,6 +3624,7 @@ impl PlainBuf {
         self.cap = cap;
     }
 
+    #[cfg(feature = "cipher")]
     pub(crate) fn extend_from_slice(&mut self, bytes: &[u8]) {
         if bytes.is_empty() {
             return;
@@ -3408,6 +3639,7 @@ impl PlainBuf {
     }
 }
 
+#[cfg(feature = "cipher")]
 impl std::ops::Deref for PlainBuf {
     type Target = [u8];
     fn deref(&self) -> &[u8] {
@@ -3419,6 +3651,7 @@ impl std::ops::Deref for PlainBuf {
     }
 }
 
+#[cfg(feature = "cipher")]
 impl std::ops::DerefMut for PlainBuf {
     fn deref_mut(&mut self) -> &mut [u8] {
         if self.at.is_null() {
@@ -3429,6 +3662,7 @@ impl std::ops::DerefMut for PlainBuf {
     }
 }
 
+#[cfg(feature = "cipher")]
 impl Drop for PlainBuf {
     fn drop(&mut self) {
         if !self.at.is_null() {
@@ -3442,6 +3676,7 @@ impl Drop for PlainBuf {
 /// The mapping of `cap` bytes at `at` grown to `to`, its first `len` bytes
 /// kept: its pages moved where the kernel can (`mremap`), and elsewhere
 /// copied into a new mapping and the old one given back.
+#[cfg(feature = "cipher")]
 fn plain_remap(at: *mut u8, cap: usize, to: usize, len: usize) -> *mut u8 {
     #[cfg(target_os = "linux")]
     {
@@ -3480,7 +3715,7 @@ pub(crate) fn secret_aead<A: Aead + Send + Sync + 'static>(
     Ok(secret::Secret::place(make)?.map_ptr(|p| p as *mut DynAead))
 }
 
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(all(test, target_os = "linux", feature = "cipher"))]
 mod tests {
     use super::*;
     use crate::crypt::{EncryptOptions, NONCE};

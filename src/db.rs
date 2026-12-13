@@ -1525,6 +1525,7 @@ pub enum Encryption {
     /// makes a store under the cipher in an empty directory; `Db::open`
     /// refuses a store that is not under it, and a store under a cipher is
     /// refused where none is given.
+    #[cfg(feature = "cipher")]
     Cipher(vault::StoreCipher),
 }
 
@@ -5534,6 +5535,7 @@ struct Wal {
     /// The sequence after the last commit handed to the file.
     handed: u64,
     /// The bytes of a write laid around its page headers.
+    #[cfg(feature = "cipher")]
     laid: Vec<u8>,
     /// The page headers this file has laid, a count.
     pages: u64,
@@ -5550,6 +5552,7 @@ struct Wal {
     heads: Vec<[u8; WAL_PAGE_HEAD]>,
     /// Under a cipher, the most plaintext one log record seals
     /// (`write_sealed`): what its 32-bit length names, less a test's.
+    #[cfg(feature = "cipher")]
     record_max: usize,
     /// Sequence of the next record to be written.
     seq: u64,
@@ -5623,6 +5626,7 @@ struct Wal {
     /// frames a plain log holds and walks those.
     enc: Option<vault::LogCipher>,
     /// The record being sealed.
+    #[cfg(feature = "cipher")]
     sealed: Vec<u8>,
     /// A test's (`Db::fail_next_wal_write`): the next `write` hands the
     /// file the first this-many bytes of what it writes and then fails, as
@@ -5636,6 +5640,7 @@ struct Wal {
     /// A test's (`Db::fail_wal_record`): under a cipher, the record of
     /// the next sealed write at this place among its records fails to be
     /// written, the ones before it on the file.
+    #[cfg(feature = "cipher")]
     fail_record: Option<usize>,
     /// A failed write's bytes are on the file past `written` and could not
     /// be cut back off it (`put_back`): a write after them would land
@@ -5766,6 +5771,7 @@ const WAL_SEALED_LEN_V2: usize = WAL_SEALED_ID + 8 + vault::WRAPPED_V2;
 
 /// The length of the sealed header of the file whose cipher is `enc`:
 /// of this layout where the file has a link, and v0.1.0's where not.
+#[cfg(feature = "cipher")]
 fn wal_sealed_len(enc: &vault::LogCipher) -> usize {
     if enc.link().is_some() {
         WAL_SEALED_LEN
@@ -5852,6 +5858,7 @@ fn wal_pages_durable(file: &[u8], id: u64, head: Option<usize>) -> u64 {
 /// A paged file's offset `f`, where the stream's bytes stand, as an offset
 /// of the stream: the file's offset less the page headers before it. The
 /// stream begins where an unpaged file's frames do, past the file's header.
+#[cfg(any(feature = "cipher", test))]
 fn wal_stream_at(f: u64) -> u64 {
     let (k, o) = (f / WAL_PAGE, f % WAL_PAGE);
     f - WAL_PAGE_HEAD as u64 * (k + u64::from(o != 0))
@@ -5860,6 +5867,7 @@ fn wal_stream_at(f: u64) -> u64 {
 /// The file's offset of the end of a stream's first `s` bytes in a paged
 /// file whose own header is `head` long: `wal_stream_at`'s inverse, an end
 /// at a page's end being that page's end and not the next page's stream.
+#[cfg(any(feature = "cipher", test))]
 fn wal_file_end(s: u64, head: u64) -> u64 {
     let room = WAL_PAGE - WAL_PAGE_HEAD as u64;
     if s <= head {
@@ -5890,6 +5898,7 @@ fn wal_page_from(at: u64, head: u64) -> u64 {
 /// it rode from before them not among them, and `header` written at its
 /// page's start where it rode (`Wal::ride`). The sealed log's; the plain
 /// log's write keeps its own (`Wal::put_out`).
+#[cfg(feature = "cipher")]
 #[inline]
 fn wal_keep_tail(
     tail: &mut Vec<u8>,
@@ -5971,6 +5980,7 @@ static WAL_ZEROS: [u8; zselect::PAGE as usize] = [0; zselect::PAGE as usize];
 /// `bytes` of the stream laid into `out` at the paged file's offset `at`:
 /// a page header before the first byte of each page they begin, naming
 /// `durable`. The file's offset where they end, and the headers laid.
+#[cfg(any(feature = "cipher", test))]
 fn wal_lay(out: &mut Vec<u8>, at: u64, bytes: &[u8], id: u64, durable: u64) -> (u64, u64) {
     let mut f = at;
     let mut i = 0;
@@ -6233,6 +6243,7 @@ fn wal_seed(id: u64) -> u32 {
 }
 /// What a sealed log's header holds (`Wal::sealed`), `C` the file's
 /// cipher.
+#[cfg(feature = "cipher")]
 enum Sealed<C> {
     /// A header a power loss tore before its first barrier: a log with
     /// nothing in it.
@@ -6244,6 +6255,7 @@ enum Sealed<C> {
     Another,
 }
 
+#[cfg(feature = "cipher")]
 fn not_this_log() -> std::io::Error {
     err("not this store's log: the header is not a sealed log's, or was changed")
 }
@@ -6270,6 +6282,7 @@ const FAIL_SYNC_DIR: u8 = 4;
 const WATCH_SYNC_LIVE: u8 = 8;
 
 /// The most plaintext one sealed log record holds: its length's word.
+#[cfg(feature = "cipher")]
 const RECORD_MAX: usize = u32::MAX as usize;
 
 /// What the store answers once it has kept a failure it cannot take back
@@ -6304,6 +6317,7 @@ const WAL_DEL: u8 = 1;
 const WAL_COMMIT: u8 = 2;
 
 /// `Wal::fail_next`'s value for a test's failed seal under a cipher.
+#[cfg(feature = "cipher")]
 const SEAL_FAILS: usize = usize::MAX;
 
 /// One frame appended to `pending` (`Wal::frame` says the layout), under
@@ -6425,6 +6439,7 @@ impl Wal {
         let (enc, head) = Wal::begin(path, id, kind, durable, link)?;
         file.write_all(&head)?;
         Ok(Wal {
+            #[cfg(feature = "cipher")]
             record_max: RECORD_MAX,
             file,
             path: path.to_path_buf(),
@@ -6432,6 +6447,7 @@ impl Wal {
             paged: true,
             durable,
             handed: durable,
+            #[cfg(feature = "cipher")]
             laid: Vec::new(),
             pages: 0,
             named: (0, durable),
@@ -6456,9 +6472,11 @@ impl Wal {
             dropped: 0,
             head: head.len() as u64,
             enc,
+            #[cfg(feature = "cipher")]
             sealed: Vec::new(),
             fail_next: None,
             fail_cut: false,
+            #[cfg(feature = "cipher")]
             fail_record: None,
             heads: Vec::new(),
             stray: false,
@@ -6491,15 +6509,24 @@ impl Wal {
             head.extend_from_slice(&page);
             return Ok((None, head));
         };
-        let (enc, wrapped) = v.log_begin(id, kind | WAL_PAGED, WAL_CHAINED | WAL_PAGED, link)?;
-        let mut head = Vec::with_capacity(WAL_SEALED_LEN + WAL_PAGE_HEAD);
-        head.extend_from_slice(WAL_HEAD_SEALED);
-        head.push(kind | WAL_PAGED);
-        head.extend_from_slice(&id.to_le_bytes());
-        head.extend_from_slice(&link);
-        head.extend_from_slice(wrapped.bytes());
-        head.extend_from_slice(&page);
-        Ok((Some(enc), head))
+        #[cfg(not(feature = "cipher"))]
+        {
+            let _ = link;
+            match v {}
+        }
+        #[cfg(feature = "cipher")]
+        return {
+            let (enc, wrapped) =
+                v.log_begin(id, kind | WAL_PAGED, WAL_CHAINED | WAL_PAGED, link)?;
+            let mut head = Vec::with_capacity(WAL_SEALED_LEN + WAL_PAGE_HEAD);
+            head.extend_from_slice(WAL_HEAD_SEALED);
+            head.push(kind | WAL_PAGED);
+            head.extend_from_slice(&id.to_le_bytes());
+            head.extend_from_slice(&link);
+            head.extend_from_slice(wrapped.bytes());
+            head.extend_from_slice(&page);
+            Ok((Some(enc), head))
+        };
     }
 
     /// What the sealed log of id `id` whose whole bytes, or whose header,
@@ -6517,6 +6544,7 @@ impl Wal {
     /// read as nobody's, the file's acknowledged commits would be dropped.
     /// A header of another id is another file's only where it opens as
     /// that file's: the store wrote it, for a file it retired.
+    #[cfg(feature = "cipher")]
     fn sealed(v: &vault::Vault, id: u64, buf: &[u8]) -> Result<Sealed<vault::LogCipher>> {
         // Which layout the name says: this one's, with a link, or
         // v0.1.0's.
@@ -6659,6 +6687,7 @@ impl Wal {
             file.write_all(&head)?;
             vault::rename(spare, path)?;
             return Ok(Wal {
+                #[cfg(feature = "cipher")]
                 record_max: RECORD_MAX,
                 file,
                 path: path.to_path_buf(),
@@ -6666,6 +6695,7 @@ impl Wal {
                 paged: true,
                 durable,
                 handed: durable,
+                #[cfg(feature = "cipher")]
                 laid: Vec::new(),
                 pages: 0,
                 named: (0, durable),
@@ -6690,9 +6720,11 @@ impl Wal {
                 dropped: 0,
                 head: head.len() as u64,
                 enc: Some(enc),
+                #[cfg(feature = "cipher")]
                 sealed: Vec::new(),
                 fail_next: None,
                 fail_cut: false,
+                #[cfg(feature = "cipher")]
                 fail_record: None,
                 heads: Vec::new(),
                 stray: false,
@@ -6712,6 +6744,7 @@ impl Wal {
         file.seek(SeekFrom::Start(0))?;
         file.write_all(&head)?;
         let wal = Wal {
+            #[cfg(feature = "cipher")]
             record_max: RECORD_MAX,
             file,
             path: path.to_path_buf(),
@@ -6719,6 +6752,7 @@ impl Wal {
             paged: true,
             durable,
             handed: durable,
+            #[cfg(feature = "cipher")]
             laid: Vec::new(),
             pages: 0,
             named: (0, durable),
@@ -6750,9 +6784,11 @@ impl Wal {
             ahead_wait_ns: 0,
             head: head.len() as u64,
             enc: None,
+            #[cfg(feature = "cipher")]
             sealed: Vec::new(),
             fail_next: None,
             fail_cut: false,
+            #[cfg(feature = "cipher")]
             fail_record: None,
             heads: Vec::new(),
             stray: false,
@@ -6827,7 +6863,11 @@ impl Wal {
         // unsynced tail of the file before it -- is begun again after that
         // history, so that what this open writes in it is held to the
         // history it follows (`Wal::replay_view`).
+        #[cfg(not(feature = "cipher"))]
+        let sealed = None;
+        #[cfg(feature = "cipher")]
         let mut sealed = None;
+        #[cfg(feature = "cipher")]
         if let (true, Some(v)) = (written > 0, path.parent().and_then(vault::under)) {
             let mut h = [0u8; WAL_SEALED_LEN];
             let h = &mut h[..(written as usize).min(WAL_SEALED_LEN)];
@@ -6863,20 +6903,21 @@ impl Wal {
             loose = kind != WAL_CHAINED;
             after_run = kind == WAL_LOOSE_RUN;
             paged = true;
-        } else if let Some((mut e, kind, h)) = sealed {
+        } else if let Some((e, kind, h)) = sealed {
+            let kind: u8 = kind;
             paged = kind & WAL_PAGED != 0;
             let kind = kind & !WAL_PAGED;
             loose = kind != WAL_CHAINED;
             after_run = kind == WAL_LOOSE_RUN;
             head = h;
+            enc = Some(e);
             // Appended after the last record the open's walk kept, whose
             // tag the next file's link is; a file with no record follows
             // what its own link says, which is that history where it was
             // not begun again above.
-            if let Some(t) = after {
+            if let (Some(t), Some(e)) = (after, enc.as_mut()) {
                 e.resume_after(t);
             }
-            enc = Some(e);
         } else {
             // The kind replay accepted, kept so a sync by policy knows
             // whether the header is to be rewritten chained.
@@ -6907,6 +6948,7 @@ impl Wal {
             written
         };
         Ok(Wal {
+            #[cfg(feature = "cipher")]
             record_max: RECORD_MAX,
             file,
             path: path.to_path_buf(),
@@ -6914,6 +6956,7 @@ impl Wal {
             paged,
             durable,
             handed: durable,
+            #[cfg(feature = "cipher")]
             laid: Vec::new(),
             pages: 0,
             named: (u64::MAX, 0),
@@ -6938,9 +6981,11 @@ impl Wal {
             dropped: 0,
             head,
             enc,
+            #[cfg(feature = "cipher")]
             sealed: Vec::new(),
             fail_next: None,
             fail_cut: false,
+            #[cfg(feature = "cipher")]
             fail_record: None,
             heads: Vec::new(),
             stray: false,
@@ -7210,6 +7255,7 @@ impl Wal {
         }
         // Whatever fails below fails before `written` moves, and is put
         // back (`put_back`): the reach written, the frames written.
+        #[cfg(feature = "cipher")]
         if self.enc.is_some() {
             return self.write_sealed(from);
         }
@@ -7456,6 +7502,7 @@ impl Wal {
     /// is lost whole where a record of it fails, as a batch is. Sealed as
     /// one, such a write was refused at its seal, put back, and refused
     /// again at every commit after it, every one of which closed it.
+    #[cfg(feature = "cipher")]
     #[cold]
     #[inline(never)]
     fn write_sealed(&mut self, from: usize) -> Result<()> {
@@ -7650,6 +7697,7 @@ impl Wal {
     /// The page of the file's end read from the file, after a failed write
     /// cut it back past what `keep_tail` kept; what its header names not
     /// known, so the next write names it again.
+    #[cfg(feature = "cipher")]
     #[cold]
     #[inline(never)]
     fn load_tail(&mut self) -> Result<()> {
@@ -7930,126 +7978,131 @@ impl Wal {
             let paged = buf.len() >= WAL_MAGIC.len() && wal_paged(buf);
             return Wal::replay_frames(buf, paged, id, from, floor, first, apply, fill);
         };
-        // Under a cipher: the records unsealed, one after another to the
-        // first that fails its check, into the frames a plain log holds
-        // behind a plain header of the file's kind; those walked as a plain
-        // log's are; and the length answered in the file's own bytes, the
-        // end of the last record the walk kept all of.
-        let (enc, kind) = match Wal::sealed(&v, id, buf)? {
-            Sealed::Open(enc, kind) => (enc, kind),
-            Sealed::Torn | Sealed::Another => {
-                *link = follows;
-                return Ok((from, 0, false));
-            }
-        };
-        let head = wal_sealed_len(&enc);
-        // A paged file's records read where they lie, around its page
-        // headers (`vault::LogStream`), into the frames they open to.
-        let paged = kind & WAL_PAGED != 0;
-        let buf = if paged {
-            vault::LogStream::laid(buf, head, WAL_PAGE as usize, WAL_PAGE_HEAD)
-        } else {
-            vault::LogStream::whole(buf)
-        };
-        let file_end = |s: u64| {
-            if paged {
-                wal_file_end(s, head as u64)
+        #[cfg(not(feature = "cipher"))]
+        match v {}
+        #[cfg(feature = "cipher")]
+        return {
+            // Under a cipher: the records unsealed, one after another to the
+            // first that fails its check, into the frames a plain log holds
+            // behind a plain header of the file's kind; those walked as a plain
+            // log's are; and the length answered in the file's own bytes, the
+            // end of the last record the walk kept all of.
+            let (enc, kind) = match Wal::sealed(&v, id, buf)? {
+                Sealed::Open(enc, kind) => (enc, kind),
+                Sealed::Torn | Sealed::Another => {
+                    *link = follows;
+                    return Ok((from, 0, false));
+                }
+            };
+            let head = wal_sealed_len(&enc);
+            // A paged file's records read where they lie, around its page
+            // headers (`vault::LogStream`), into the frames they open to.
+            let paged = kind & WAL_PAGED != 0;
+            let buf = if paged {
+                vault::LogStream::laid(buf, head, WAL_PAGE as usize, WAL_PAGE_HEAD)
             } else {
-                s
+                vault::LogStream::whole(buf)
+            };
+            let file_end = |s: u64| {
+                if paged {
+                    wal_file_end(s, head as u64)
+                } else {
+                    s
+                }
+            };
+            // The log's plaintext, in memory of its own that a core file does
+            // not take and that is freed whole where the replay is done
+            // (`pager::PlainBuf`); room for all of it from the start, since no
+            // record opens to more than it is sealed as.
+            let mut frames = pager::PlainBuf::with(&wal_header(kind), WAL_MAGIC.len() + buf.len());
+            let mut opened = enc.open_records(&buf, head, &mut frames);
+            // A record that fails its tag where the first record of this
+            // file's behind it that begins a batch begins it at `from` or
+            // below: what failed held only sequences below that one's, which
+            // this file does not apply -- the slot covers them, or they are an
+            // overlap, which the walk refuses wherever it meets one it can
+            // read (`Wal::overlap`) -- so nothing is lost by it and the walk
+            // goes on from that record, as if the ones between were not
+            // there. A record that begins no batch is the rest of a write
+            // sealed as several (`Wal::write_sealed`), whose first bytes are
+            // no frame's, and is passed over: what it held is below too. A
+            // record that opens is this file's, at its place, under its key,
+            // so no caller's bytes can stand for one. The look's work is held
+            // to what a log's own tail asks, and stops there.
+            let seed = wal_seed(id);
+            let mut budget = WalBudget::of(buf.len());
+            loop {
+                // A log that ends where its records do holds nothing past them
+                // to take, and nothing is cut for it: the cut reads every frame
+                // the walk holds, a pass of checksums over the whole log that an
+                // open after a kill paid for a look that found nothing, 14
+                // million instructions of an open of 391 million.
+                if !opened.room_past(&buf) {
+                    break;
+                }
+                // What the records walked hold cut back to their last whole
+                // batch first: where the record that failed was a piece of a
+                // write sealed as several, the pieces before it left that
+                // write's head in `frames`, and a record taken behind it would
+                // be read as its rest, the walk ending at the cut. Every
+                // sequence the cut batch holds is below the first the taken
+                // record holds, which is covered, so nothing the open applies
+                // goes with it.
+                let whole = wal_whole_end(&frames, seed);
+                frames.truncate(whole);
+                opened.ends.retain(|&(plain_end, _)| plain_end <= whole);
+                match enc.open_past(
+                    &buf,
+                    &mut opened,
+                    &mut |n| budget.spend(n),
+                    &mut frames,
+                    |plain| wal_batch_first(plain, seed).map(|s| s <= from),
+                ) {
+                    Ok(true) => continue,
+                    Ok(false) => break,
+                    Err(_) if budget.spent() => break,
+                    Err(e) => return Err(e),
+                }
             }
+            let (next, valid, ended) =
+                Wal::replay_frames(&frames, false, id, from, floor, first, apply, fill)?;
+            // The file's link held to the history it is walked after, where
+            // the walk goes on past it: a file of another history of the store
+            // -- put back from a copy taken before a cut, or written after one
+            // -- whose records open under its key as readily as the history's
+            // own, and whose sequences may line up with the files around it,
+            // does not splice its commits into this one. A file the log ended
+            // at applies nothing, and is not held to it: the loose tail before
+            // it a power loss took is the reason its link differs. Nor is a
+            // file that applies nothing past where the walk stands: a header
+            // over no record, after a power loss took the unsynced tail of the
+            // file before it, which a rotation under a policy that held its
+            // frames left. Such a file says nothing of the state, and an open
+            // that goes on in it begins it again after the history it follows
+            // (`Wal::open_append`).
+            let mismatched = matches!((follows, enc.link()), (Some(w), Some(h)) if w != h);
+            if mismatched && next != from && !ended {
+                return Err(err(&format!(
+                    "refused: wal-{id:08} was not written after the history the log holds \
+                     before it: a log file of another history of the store; nothing was removed"
+                )));
+            }
+            // What follows the file is the last record the walk kept, which
+            // the open cuts the file back to and the writer appends after: the
+            // tag the writer sealed last, in a file a later one was begun
+            // after.
+            let kept = opened
+                .ends
+                .iter()
+                .rev()
+                .find(|&&(plain_end, _)| plain_end as u64 <= valid)
+                .map(|&(_, end)| end);
+            *link = kept
+                .map(|end| buf.tag_before(end as usize))
+                .or(if mismatched { follows } else { enc.link() });
+            let valid = kept.unwrap_or(head as u64);
+            Ok((next, file_end(valid), ended))
         };
-        // The log's plaintext, in memory of its own that a core file does
-        // not take and that is freed whole where the replay is done
-        // (`pager::PlainBuf`); room for all of it from the start, since no
-        // record opens to more than it is sealed as.
-        let mut frames = pager::PlainBuf::with(&wal_header(kind), WAL_MAGIC.len() + buf.len());
-        let mut opened = enc.open_records(&buf, head, &mut frames);
-        // A record that fails its tag where the first record of this
-        // file's behind it that begins a batch begins it at `from` or
-        // below: what failed held only sequences below that one's, which
-        // this file does not apply -- the slot covers them, or they are an
-        // overlap, which the walk refuses wherever it meets one it can
-        // read (`Wal::overlap`) -- so nothing is lost by it and the walk
-        // goes on from that record, as if the ones between were not
-        // there. A record that begins no batch is the rest of a write
-        // sealed as several (`Wal::write_sealed`), whose first bytes are
-        // no frame's, and is passed over: what it held is below too. A
-        // record that opens is this file's, at its place, under its key,
-        // so no caller's bytes can stand for one. The look's work is held
-        // to what a log's own tail asks, and stops there.
-        let seed = wal_seed(id);
-        let mut budget = WalBudget::of(buf.len());
-        loop {
-            // A log that ends where its records do holds nothing past them
-            // to take, and nothing is cut for it: the cut reads every frame
-            // the walk holds, a pass of checksums over the whole log that an
-            // open after a kill paid for a look that found nothing, 14
-            // million instructions of an open of 391 million.
-            if !opened.room_past(&buf) {
-                break;
-            }
-            // What the records walked hold cut back to their last whole
-            // batch first: where the record that failed was a piece of a
-            // write sealed as several, the pieces before it left that
-            // write's head in `frames`, and a record taken behind it would
-            // be read as its rest, the walk ending at the cut. Every
-            // sequence the cut batch holds is below the first the taken
-            // record holds, which is covered, so nothing the open applies
-            // goes with it.
-            let whole = wal_whole_end(&frames, seed);
-            frames.truncate(whole);
-            opened.ends.retain(|&(plain_end, _)| plain_end <= whole);
-            match enc.open_past(
-                &buf,
-                &mut opened,
-                &mut |n| budget.spend(n),
-                &mut frames,
-                |plain| wal_batch_first(plain, seed).map(|s| s <= from),
-            ) {
-                Ok(true) => continue,
-                Ok(false) => break,
-                Err(_) if budget.spent() => break,
-                Err(e) => return Err(e),
-            }
-        }
-        let (next, valid, ended) =
-            Wal::replay_frames(&frames, false, id, from, floor, first, apply, fill)?;
-        // The file's link held to the history it is walked after, where
-        // the walk goes on past it: a file of another history of the store
-        // -- put back from a copy taken before a cut, or written after one
-        // -- whose records open under its key as readily as the history's
-        // own, and whose sequences may line up with the files around it,
-        // does not splice its commits into this one. A file the log ended
-        // at applies nothing, and is not held to it: the loose tail before
-        // it a power loss took is the reason its link differs. Nor is a
-        // file that applies nothing past where the walk stands: a header
-        // over no record, after a power loss took the unsynced tail of the
-        // file before it, which a rotation under a policy that held its
-        // frames left. Such a file says nothing of the state, and an open
-        // that goes on in it begins it again after the history it follows
-        // (`Wal::open_append`).
-        let mismatched = matches!((follows, enc.link()), (Some(w), Some(h)) if w != h);
-        if mismatched && next != from && !ended {
-            return Err(err(&format!(
-                "refused: wal-{id:08} was not written after the history the log holds \
-                 before it: a log file of another history of the store; nothing was removed"
-            )));
-        }
-        // What follows the file is the last record the walk kept, which
-        // the open cuts the file back to and the writer appends after: the
-        // tag the writer sealed last, in a file a later one was begun
-        // after.
-        let kept = opened
-            .ends
-            .iter()
-            .rev()
-            .find(|&&(plain_end, _)| plain_end as u64 <= valid)
-            .map(|&(_, end)| end);
-        *link = kept
-            .map(|end| buf.tag_before(end as usize))
-            .or(if mismatched { follows } else { enc.link() });
-        let valid = kept.unwrap_or(head as u64);
-        Ok((next, file_end(valid), ended))
     }
 
     /// What log file `id` must follow, by the slot the open took, as a
@@ -8462,6 +8515,7 @@ impl Wal {
 /// whole batches while they fit (`Wal::write_sealed`), so a record that
 /// fails its tag takes no batch with it that a record before it holds,
 /// and one too large for a record begins records of its own.
+#[cfg(feature = "cipher")]
 fn wal_whole_batches(pending: &[u8], at: usize, room: usize) -> (usize, usize) {
     if pending.len() - at <= room {
         return (pending.len(), pending.len());
@@ -8495,6 +8549,7 @@ thread_local! {
 /// header, as `replay_frames` reads them), ends under `seed`: past the last
 /// commit frame whose own CRC and whose batch's verify, read along the
 /// frames' lengths from the header to the first that does not.
+#[cfg(feature = "cipher")]
 fn wal_whole_end(plain: &[u8], seed: u32) -> usize {
     #[cfg(test)]
     WHOLE_ENDS.with(|n| n.set(n.get() + 1));
@@ -8526,6 +8581,7 @@ fn wal_whole_end(plain: &[u8], seed: u32) -> usize {
 
 /// The sequence of the commit frame at `q` in `buf` where it is one whose
 /// own CRC verifies under `seed`.
+#[cfg(feature = "cipher")]
 fn wal_commit_at(buf: &[u8], q: usize, seed: u32) -> Option<u64> {
     let body = buf.get(q + FRAME_HEADER..q + FRAME_HEADER + WAL_COMMIT_BODY)?;
     let len = u32::from_le_bytes(buf[q..q + 4].try_into().unwrap()) as usize;
@@ -8539,6 +8595,7 @@ fn wal_commit_at(buf: &[u8], q: usize, seed: u32) -> Option<u64> {
 /// whose batch's verify -- the sequence of its first frame: the least the
 /// record holds, a file's sequences rising. None for a record that begins
 /// no batch, whose first bytes may be no frame's.
+#[cfg(feature = "cipher")]
 fn wal_batch_first(plain: &[u8], seed: u32) -> Option<u64> {
     let mut q = 0;
     while plain.len() - q >= FRAME_HEADER {
@@ -8566,12 +8623,15 @@ fn wal_batch_first(plain: &[u8], seed: u32) -> Option<u64> {
 /// none, and a file made so that every offset leads to a long trial would
 /// otherwise cost the square of its length (`vault::LogCipher::open_past`).
 /// Spent, it ends the look, and the walk ends where it stands.
+#[cfg(feature = "cipher")]
 pub(crate) struct WalBudget {
     left: u64,
     spent: bool,
 }
 
+#[cfg(feature = "cipher")]
 impl WalBudget {
+    #[cfg(feature = "cipher")]
     fn of(len: usize) -> WalBudget {
         WalBudget {
             left: 4 * len as u64 + (1 << 20),
@@ -8580,12 +8640,14 @@ impl WalBudget {
     }
 
     /// Whether a spend was refused.
+    #[cfg(feature = "cipher")]
     fn spent(&self) -> bool {
         self.spent
     }
 
     /// `n` more bytes spent, or, once the budget is, an error that ends
     /// the look (`spent`).
+    #[cfg(feature = "cipher")]
     pub(crate) fn spend(&mut self, n: usize) -> Result<()> {
         match self.left.checked_sub(n as u64) {
             Some(left) if !self.spent => {
@@ -19413,8 +19475,10 @@ impl<T> Drop for Slab<T> {
 /// epoch on, and gives back once no reader is pinned before the move --
 /// the rule a retired state is freed by. Weak, since the cache is held by
 /// the segments the shared state holds.
+#[cfg(feature = "cipher")]
 struct PagerGrace(std::sync::Weak<Shared>);
 
+#[cfg(feature = "cipher")]
 impl pager::Grace for PagerGrace {
     fn bump(&self) -> u64 {
         self.0.upgrade().map_or(0, |s| s.readers.bump())
@@ -20087,6 +20151,7 @@ impl Readers {
     /// operation of the slot left, since the epoch only rises and a rest
     /// comes after the pin it rests: it is read as the pin, so nothing
     /// has to clear it when an operation ends.
+    #[cfg(any(feature = "cipher", test))]
     fn oldest_lent(&self) -> u64 {
         self.sync_pins();
         self.slots
@@ -24187,6 +24252,7 @@ const RUN_LOGGED: u8 = 2;
 /// is told to leave it (`Options::zpages_under_cipher` off): the raw form
 /// whatever the store measures. The form itself builds, seals and reads
 /// there under `ZPages::Always` either way.
+#[cfg(feature = "cipher")]
 fn cipher_controller(opts: &mut Options) {
     if opts.zpages == ZPages::Auto && !opts.zpages_under_cipher {
         opts.zpages = ZPages::Off;
@@ -25215,6 +25281,7 @@ fn manifest_image(
             names,
             pending,
         )),
+        #[cfg(feature = "cipher")]
         vault::Stored::Vault(v) => {
             // Every segment's envelope first. Where the store is kept in
             // one file the manifest is a store in one file's, with the
@@ -25272,11 +25339,16 @@ fn manifest_open(dir: &Path, buf: &[u8]) -> Result<Manifest> {
     let Some(v) = vault::under(dir) else {
         return manifest_parse(buf);
     };
-    let (plain, files, log_link) = v.open_manifest(buf)?;
-    let mut m = manifest_parse(&plain)?;
-    v.adopt_all(&Db::with_ords(&m.names), files)?;
-    m.log_link = log_link;
-    Ok(m)
+    #[cfg(not(feature = "cipher"))]
+    match v {}
+    #[cfg(feature = "cipher")]
+    return {
+        let (plain, files, log_link) = v.open_manifest(buf)?;
+        let mut m = manifest_parse(&plain)?;
+        v.adopt_all(&Db::with_ords(&m.names), files)?;
+        m.log_link = log_link;
+        Ok(m)
+    };
 }
 
 /// The manifest of sequence `seq` written into its slot in place and
@@ -31313,7 +31385,7 @@ struct Shared {
     /// (`pager::Pager`), and nothing for any other store: what a read asks
     /// at its end, since a file that did not read answers as a key that
     /// is not there (`Reader::sound`).
-    pager: Option<std::sync::Arc<pager::Pager>>,
+    pager: Option<pager::PagerRef>,
     /// The reader table: slots for reader handles, and the epoch the
     /// writer bumps at each publish.
     readers: Readers,
@@ -33320,7 +33392,17 @@ pub struct Reader {
 const ATTN_CENSUS: u8 = 1;
 const ATTN_OPEN: u8 = 1;
 /// The cipher's bit in both.
+///
+/// No bit at all in a build without the cipher (`cipher`), where no store
+/// is under one: every test of it reads a constant there, and the branch
+/// behind it is removed.
 const ATTN_PAGED: u8 = 2;
+
+/// Whether `attn` holds `ATTN_PAGED`: never in a build without the cipher
+/// (`cipher`), where no store is paged and the question folds away.
+fn attn_paged(attn: u8) -> bool {
+    cfg!(feature = "cipher") && attn & ATTN_PAGED != 0
+}
 /// `Reader::attn_open`'s operation stamped onto the census's window: set
 /// at the operation's start for the operations the window's stride
 /// stamps, cleared at its end (`zcensus_end`).
@@ -37118,7 +37200,7 @@ impl Reader {
     /// merge's overshoot.
     #[cold]
     #[inline(never)]
-    fn paged_begin(&self, p: &pager::Pager, snap: bool) {
+    fn paged_begin(&self, p: &pager::PagerRef, snap: bool) {
         let slot = self.slot.or(self.pin_slot);
         let Some(_) = slot else {
             return;
@@ -37157,7 +37239,7 @@ impl Reader {
     /// cipher its fills' looks are rests, and so are the understudy's,
     /// which is lent the same forms (`REST_HERE`).
     fn writer_rests(mut self) -> Reader {
-        if self.attn.get() & ATTN_PAGED != 0 {
+        if attn_paged(self.attn.get()) {
             self.looks = LOOKS_WRITER_RESTS;
             self.fs().abandoned.set(REST_HERE);
         }
@@ -37166,7 +37248,7 @@ impl Reader {
 
     /// The forms' word for no ask to give them up (`FormsState::abandoned`).
     fn not_asked(&self) -> u64 {
-        if self.attn.get() & ATTN_PAGED != 0 {
+        if attn_paged(self.attn.get()) {
             REST_HERE
         } else {
             u64::MAX
@@ -37179,7 +37261,7 @@ impl Reader {
     /// between two rests were sixty-four blocks' records the cache could
     /// not give back.
     fn look_mask(&self) -> usize {
-        if self.attn.get() & ATTN_PAGED != 0 {
+        if attn_paged(self.attn.get()) {
             0
         } else {
             63
@@ -37225,7 +37307,7 @@ impl Reader {
         // but for a snapshot's handle or a cache far past its budget,
         // which two loads tell.
         let mut outer = false;
-        if self.attn.get() & ATTN_PAGED != 0 {
+        if attn_paged(self.attn.get()) {
             if self.depth.get() == 1 {
                 outer = true;
                 if let Some(p) = self.shared.pager.as_ref() {
@@ -37606,7 +37688,7 @@ impl Reader {
         self.shared.write_counts[slot]
             .1
             .store(true, AtomicOrdering::SeqCst);
-        if self.attn.get() & ATTN_PAGED != 0 {
+        if attn_paged(self.attn.get()) {
             self.page_snap.set(true);
             self.shared.readers.page_idle_at(self.own());
         }
@@ -37648,7 +37730,7 @@ impl Reader {
         self.isolation.set(Isolation::Latest);
         // Released inside the operation it was taken in: nothing owed.
         self.snap_owed.set(false);
-        let snap = self.attn.get() & ATTN_PAGED != 0 && self.page_snap.replace(false);
+        let snap = attn_paged(self.attn.get()) && self.page_snap.replace(false);
         if snap && self.shared.readers.page_is_idle_at(self.own()) {
             // The count the idle took back, for the unpin to take.
             pager::debug_pinned(true);
@@ -50261,7 +50343,10 @@ impl Db {
         // it, the first slot included. Ok would claim a durable store whose
         // slot's or directory's sync failed.
         let mut lock = None;
+        #[cfg(feature = "cipher")]
         let mut held = None;
+        #[cfg(not(feature = "cipher"))]
+        let held = None;
         let made = (|| -> Result<()> {
             // The key or the cipher is taken out of the options here and
             // is not kept in them. Under the kernel's key the directory is
@@ -50285,6 +50370,7 @@ impl Db {
                     vault::refuse_marked(dir)?;
                     dirkey::protect(dir, &key)?;
                 }
+                #[cfg(feature = "cipher")]
                 Encryption::Cipher(cipher) => {
                     lock = Some(go_ahead(dir)?);
                     cipher_controller(&mut opts);
@@ -50300,7 +50386,10 @@ impl Db {
             // else of the store is made: every state a crash leaves before
             // the first slot lands holds it, and is read as no store
             // (`Db::open`) and taken again (above).
+            #[cfg(feature = "cipher")]
             let decoy = held.as_ref().map(|h| h.dir());
+            #[cfg(not(feature = "cipher"))]
+            let decoy: Option<PathBuf> = None;
             let at = decoy.as_deref().unwrap_or(dir);
             vault::create(at.join(CREATE_TEMP))?;
             vault::sync_dir(at)
@@ -50311,6 +50400,7 @@ impl Db {
         };
         if let Err(e) = made {
             // The vault let go first: its directory is the real one again.
+            #[cfg(feature = "cipher")]
             drop(held);
             return Err(put_back(dir, found, lock, e));
         }
@@ -50696,6 +50786,7 @@ impl Db {
             // (`PagerGrace`), before any thread of the store exists to read
             // under a pin: set after them, a thread started in between read
             // under a pin nobody waited for.
+            #[cfg(feature = "cipher")]
             if let Some(p) = &shared.pager {
                 p.set_grace(Some(std::sync::Arc::new(PagerGrace(
                     std::sync::Arc::downgrade(&shared),
@@ -51012,8 +51103,9 @@ impl Db {
         // where it is given anything else.
         // The mark the caller holds of the store, which the walk of the log
         // holds where the history ends to (`StoreCipher::expect`).
-        let expect = match &opts.encryption {
-            Encryption::Cipher(c) => c.expected(),
+        let expect_seq: Option<u64> = match &opts.encryption {
+            #[cfg(feature = "cipher")]
+            Encryption::Cipher(c) => c.expected().map(|mark| mark.seq()),
             _ => None,
         };
         let held = match std::mem::take(&mut opts.encryption) {
@@ -51029,6 +51121,7 @@ impl Db {
                 vault::refuse_marked(dir)?;
                 None
             }
+            #[cfg(feature = "cipher")]
             Encryption::Cipher(cipher) => {
                 dirkey::refuse_locked(dir)?;
                 lock_taken = Db::open_verdict(dir)?;
@@ -51376,7 +51469,7 @@ impl Db {
             held.is_some(),
             acts,
             slot_link,
-            expect.map(|m| m.seq()),
+            expect_seq,
             sync_replays.then_some(&mut replays),
         )?;
         // What the walk found the replay will apply is made durable here,
@@ -51982,7 +52075,7 @@ impl Db {
         }
         // A store behind the mark the caller holds, where no walk ahead of
         // the replay was made to say so (`log_named_past_runs`).
-        Wal::behind_mark(from, expect.map(|m| m.seq()))?;
+        Wal::behind_mark(from, expect_seq)?;
         // What the replay applied it read back, out of the page cache as
         // readily as off the device. Under `SyncPolicy::Always` it is made
         // durable here, each file it applied a frame of and the directory
@@ -52582,6 +52675,7 @@ impl Db {
         // (`PagerGrace`), before any thread of the store exists to read
         // under a pin: set after them, a thread started in between read
         // under a pin nobody waited for.
+        #[cfg(feature = "cipher")]
         if let Some(p) = &shared.pager {
             p.set_grace(Some(std::sync::Arc::new(PagerGrace(
                 std::sync::Arc::downgrade(&shared),
@@ -59213,7 +59307,7 @@ impl Reader {
         // The builder's word (`AHEAD_STOP`): to go on, or, under a cipher,
         // to rest at each block.
         let stop = std::sync::Arc::new(std::sync::atomic::AtomicU8::new(
-            if self.attn.get() & ATTN_PAGED != 0 {
+            if attn_paged(self.attn.get()) {
                 AHEAD_REST
             } else {
                 0
@@ -60231,6 +60325,7 @@ impl Db {
     /// A test's: under a cipher, the live log's next record fails to
     /// seal, as a commit too large for one record would, and nothing of
     /// it is written. The commit that makes the write answers the error.
+    #[cfg(feature = "cipher")]
     #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn fail_next_wal_seal(&mut self) {
@@ -60386,6 +60481,7 @@ impl Db {
     /// records of the live log's next sealed write fails to be written,
     /// those before it on the file, as a write refused part way through a
     /// commit sealed as several records would be (`log_records_at_most`).
+    #[cfg(feature = "cipher")]
     #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn fail_wal_record(&mut self, record: usize) {
@@ -60395,6 +60491,7 @@ impl Db {
     /// A test's: the most plaintext a sealed log record of the live log
     /// file holds (`Wal::write_sealed`), so that a write past it is sealed
     /// as several records as one past 4 GiB is.
+    #[cfg(feature = "cipher")]
     #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn log_records_at_most(&mut self, bytes: usize) {
@@ -79633,7 +79730,7 @@ mod snap_arena {
     }
 }
 
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(all(test, target_os = "linux", feature = "cipher"))]
 mod cipher_looks {
     use super::*;
 
@@ -85438,7 +85535,7 @@ mod wal_frames {
     /// killed store's does, and one over a log with a record changed
     /// behind others.
     #[test]
-    #[cfg(target_os = "linux")]
+    #[cfg(all(target_os = "linux", feature = "cipher"))]
     fn an_open_under_a_cipher_cuts_its_frames_only_where_a_record_may_stand_past() {
         let dir = std::env::temp_dir().join(format!("supdb-next-walcut-{}", std::process::id()));
         let opts = || Options {

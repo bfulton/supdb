@@ -595,6 +595,7 @@ impl Sha256 {
 /// held to RFC 4231's vectors. Its state is on the stack, zeroed as it is
 /// finished: a caller that keys it with a secret scrubs the stack after
 /// (`pager::secret::scrub_stack`).
+#[cfg(any(feature = "cipher", test))]
 #[cfg_attr(target_family = "wasm", allow(dead_code))]
 pub(crate) fn hmac_sha256(key: &[u8], parts: &[&[u8]]) -> [u8; 32] {
     let mut k = [0u8; 64];
@@ -632,6 +633,7 @@ pub(crate) fn hmac_sha256(key: &[u8], parts: &[&[u8]]) -> [u8; 32] {
 /// HKDF-SHA-256 (RFC 5869): `out` filled with the key `ikm` gives under
 /// `salt` for `info`, held to RFC 5869's vectors. At most 255 blocks of
 /// output, as the RFC allows.
+#[cfg(any(feature = "cipher", test))]
 #[cfg_attr(target_family = "wasm", allow(dead_code))]
 pub(crate) fn hkdf_sha256(salt: &[u8], ikm: &[u8], info: &[u8], out: &mut [u8]) {
     assert!(out.len() <= 255 * 32, "HKDF gives at most 255 blocks");
@@ -722,11 +724,14 @@ where
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 pub(crate) mod vdso {
+    #[cfg(feature = "cipher")]
     use std::sync::OnceLock;
 
+    #[cfg(feature = "cipher")]
     type Vgetrandom = unsafe extern "C" fn(*mut u8, usize, u32, *mut u8, usize) -> isize;
 
     /// `struct vgetrandom_opaque_params` (include/uapi/linux/random.h).
+    #[cfg(feature = "cipher")]
     #[repr(C)]
     #[derive(Default)]
     struct Params {
@@ -736,6 +741,7 @@ pub(crate) mod vdso {
         reserved: [u32; 13],
     }
 
+    #[cfg(feature = "cipher")]
     struct Found {
         f: Vgetrandom,
         size: usize,
@@ -743,22 +749,26 @@ pub(crate) mod vdso {
         flags: i32,
     }
 
+    #[cfg(feature = "cipher")]
     #[cfg(target_arch = "x86_64")]
     const NAME: &[u8] = b"__vdso_getrandom";
     #[cfg(target_arch = "aarch64")]
     const NAME: &[u8] = b"__kernel_getrandom";
 
+    #[cfg(feature = "cipher")]
     fn found() -> Option<&'static Found> {
         static F: OnceLock<Option<Found>> = OnceLock::new();
         F.get_or_init(find).as_ref()
     }
 
     /// Whether the vDSO gives `getrandom` here: a test's premise.
+    #[cfg(feature = "cipher")]
     #[cfg(test)]
     pub(crate) fn present() -> bool {
         found().is_some()
     }
 
+    #[cfg(feature = "cipher")]
     fn find() -> Option<Found> {
         // SAFETY: a read of the process's auxiliary vector.
         let base = unsafe { libc::getauxval(libc::AT_SYSINFO_EHDR) } as usize;
@@ -794,6 +804,7 @@ pub(crate) mod vdso {
 
     /// The address of the vDSO's dynamic symbol `name`, by the image's
     /// section headers, which the kernel maps with it.
+    #[cfg(feature = "cipher")]
     fn lookup(base: usize, name: &[u8]) -> Option<usize> {
         // SAFETY: reads within the vDSO's image, whose header says where
         // its tables are; every offset below is the image's own.
@@ -843,16 +854,20 @@ pub(crate) mod vdso {
     }
 
     /// A state of the vDSO's generator, one thread's at a time.
+    #[cfg(feature = "cipher")]
     pub(crate) struct State {
         at: *mut u8,
         len: usize,
     }
 
     // SAFETY: the state is a mapping this owns, used through `&mut`.
+    #[cfg(feature = "cipher")]
     unsafe impl Send for State {}
 
+    #[cfg(feature = "cipher")]
     impl State {
         /// A state of the generator's, where the vDSO has one.
+        #[cfg(feature = "cipher")]
         pub(crate) fn new() -> Option<State> {
             let f = found()?;
             let page = crate::bytes::os_page_size().max(4096);
@@ -867,6 +882,7 @@ pub(crate) mod vdso {
         }
 
         /// `buf` filled; false where the generator would not.
+        #[cfg(feature = "cipher")]
         pub(crate) fn fill(&mut self, buf: &mut [u8]) -> bool {
             let Some(f) = found() else { return false };
             // SAFETY: the vDSO's call over a buffer this borrows and the
@@ -876,6 +892,7 @@ pub(crate) mod vdso {
         }
     }
 
+    #[cfg(feature = "cipher")]
     impl Drop for State {
         fn drop(&mut self) {
             // SAFETY: the mapping `new` made, used by nothing after.

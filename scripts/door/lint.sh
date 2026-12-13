@@ -4,10 +4,11 @@
 
 # door_lint CRATE CONFDIR TARGETDIR: the door over the library of the crate
 # at CRATE, under the checked profile (the code under
-# `cfg(debug_assertions)` is linted too), twice: with the tests' seams (the
-# `testing` feature: library code like any other) and without them, as the
-# library ships, so that what either build compiles is linted (the code
-# under `not(feature = "testing")` included), with the config in CONFDIR. The
+# `cfg(debug_assertions)` is linted too), twice: with every feature (the
+# tests' seams, `testing`, and the cipher, `cipher`: library code like any
+# other) and with none, as the library ships by default, so that what
+# either build compiles is linted (the code under `not(feature = ..)`
+# included), with the config in CONFDIR. The
 # output, stdout and stderr, is the caller's; the status is clippy's. The
 # output is read by pattern (door_config_diag, red.sh's `missing`), so it is
 # in no colour whatever the environment asks: CI sets CARGO_TERM_COLOR to
@@ -15,7 +16,7 @@
 # `error`, and red.sh read every line it had placed as missing.
 door_lint() {
   (cd "$1" && CLIPPY_CONF_DIR="$2" cargo clippy --color never --profile checked --lib \
-    --features testing --target-dir "$3" -- -D warnings 2>&1 &&
+    --features testing,cipher --target-dir "$3" -- -D warnings 2>&1 &&
     CLIPPY_CONF_DIR="$2" cargo clippy --color never --profile checked --lib \
       --target-dir "$3" -- -D warnings 2>&1)
 }

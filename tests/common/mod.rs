@@ -86,6 +86,19 @@ pub fn one_file_switch() -> bool {
 /// `o` as a store of files, whatever the switch says: for a test of the
 /// directory's own files.
 #[allow(dead_code)]
+/// Whether `o` is a store under a cipher (`Encryption::Cipher`): never,
+/// in a build of the library without the `cipher` feature, which has no
+/// such variant.
+pub fn is_cipher(o: &supdb::Options) -> bool {
+    #[cfg(feature = "cipher")]
+    return matches!(o.encryption, supdb::Encryption::Cipher(_));
+    #[cfg(not(feature = "cipher"))]
+    {
+        let _ = o;
+        false
+    }
+}
+
 pub fn files(o: supdb::Options) -> supdb::Options {
     supdb::Options {
         one_file: false,

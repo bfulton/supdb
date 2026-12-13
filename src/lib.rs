@@ -272,7 +272,7 @@ pub use db::dirkey::{self, DirKey, DirState};
 /// gives its key and the store's id, the store handed from one of the
 /// caller's keys to another, and the mark a caller holds of a store outside
 /// it.
-#[cfg(not(target_family = "wasm"))]
+#[cfg(all(not(target_family = "wasm"), feature = "cipher"))]
 pub use db::vault::{
     key_id as cipher_key_id, rewrap as cipher_rewrap, store_id as cipher_store_id, CipherCounts,
     CipherMark, PagerCounts, StoreCipher,

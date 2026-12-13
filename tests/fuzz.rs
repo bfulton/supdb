@@ -1064,16 +1064,28 @@ fn opts_z(c: &Cfg) -> Options {
 
 /// `o` under a cipher where the thread's seeds run so (`under_cipher`), and
 /// as it is otherwise.
-fn with_cipher(mut o: Options) -> Options {
+fn with_cipher(o: Options) -> Options {
     if under_cipher() {
+        // A run under the switch in a build without the cipher is refused,
+        // never run in the clear under its name.
+        #[cfg(not(feature = "cipher"))]
+        panic!("ZFUZZ_CIPHER asks for a store under a cipher, and this build has none: --features cipher");
+        #[cfg(feature = "cipher")]
+        let mut o = o;
+        #[cfg(feature = "cipher")]
         let mut c = supdb::StoreCipher::new(common::Gcm::new(&[0x5a; 32]), common::Gcm::new);
         // The cache the store reads its files through, where the run names
         // one: a few kilobytes is less than any store here holds, so every
         // read is of a chunk decrypted for it and given back behind it.
+        #[cfg(feature = "cipher")]
         if let Some(bytes) = cipher_cache() {
             c = c.cache_bytes(bytes);
         }
-        o.encryption = supdb::Encryption::Cipher(c);
+        #[cfg(feature = "cipher")]
+        {
+            o.encryption = supdb::Encryption::Cipher(c);
+            return o;
+        }
     }
     o
 }

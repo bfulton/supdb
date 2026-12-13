@@ -11072,6 +11072,7 @@ pub fn read_budget(_usage: Usage) -> Option<Budget> {
 /// process's memory sees until they are written (`blocks::mapped_bytes`
 /// less `blocks::mapped_resident_bytes`). `None` where the platform gives
 /// no reading.
+#[cfg(feature = "cipher")]
 pub(crate) fn unreclaimable_slack(held: u64) -> Option<i64> {
     let b = read_budget(Usage::Left)?;
     let coming =
@@ -11081,6 +11082,7 @@ pub(crate) fn unreclaimable_slack(held: u64) -> Option<i64> {
 
 /// `unreclaimable_slack` over a reading: `coming` the bytes mapped and not
 /// yet touched.
+#[cfg(any(feature = "cipher", test))]
 fn slack_of(b: &Budget, held: u64, coming: u64) -> i64 {
     let signed = |v: u64| i64::try_from(v).unwrap_or(i64::MAX);
     let by_limit = b
@@ -11093,6 +11095,7 @@ fn slack_of(b: &Budget, held: u64, coming: u64) -> i64 {
 /// The bytes of large buffers the store has mapped (`blocks::mapped_bytes`):
 /// what rises as the process is about to take memory, read where a load is
 /// all there is time for.
+#[cfg(feature = "cipher")]
 pub(crate) fn buffers_mapped() -> u64 {
     super::blocks::mapped_bytes() as u64
 }

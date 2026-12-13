@@ -457,6 +457,7 @@ impl Descriptor {
         }
     }
 
+    #[cfg(feature = "cipher")]
     pub(crate) fn metadata(&self) -> Result<std::fs::Metadata> {
         self.with(|f| f.metadata())
     }
@@ -1187,6 +1188,7 @@ impl One {
     /// (`pager::Back`): the mapping, what holds the file's room for as long
     /// as the reader keeps it, and where in the data file the file begins.
     /// `None` where it is no file of the table.
+    #[cfg(feature = "cipher")]
     #[allow(clippy::type_complexity)]
     pub(crate) fn map_held(
         self: &Arc<One>,
@@ -1201,6 +1203,7 @@ impl One {
 
     /// The data file's path, for an advice by a descriptor of the caller's
     /// own over a range of it.
+    #[cfg(feature = "cipher")]
     pub(crate) fn data_path(&self) -> &Path {
         &self.path
     }

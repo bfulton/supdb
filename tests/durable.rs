@@ -14,13 +14,16 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use supdb::{
-    Db, Encryption, HelperFault, Options, Reader, SegmentOptions, SegmentWriter, StoreCipher,
-    SyncPolicy,
-};
+#[cfg(feature = "cipher")]
+use supdb::Encryption;
+#[cfg(feature = "cipher")]
+use supdb::StoreCipher;
+use supdb::{Db, HelperFault, Options, Reader, SegmentOptions, SegmentWriter, SyncPolicy};
 
 mod common;
-use common::{kv, seg_names, vf, Gcm};
+#[cfg(feature = "cipher")]
+use common::Gcm;
+use common::{kv, seg_names, vf};
 
 /// The options the tests here build on: the default, and the store kept in
 /// one file under the switch (`common::one_file_switch`), so that the
@@ -203,9 +206,20 @@ fn key(k: u32) -> String {
     format!("key-{k:06}")
 }
 
+/// The arm under a cipher of a test that runs a store in the clear and one
+/// under a cipher, where the library has the cipher and the system the
+/// memory files it keeps its plaintext in (Linux); none otherwise.
+fn cipher_arm() -> Option<(&'static str, Options)> {
+    #[cfg(all(feature = "cipher", target_os = "linux"))]
+    return Some(("cipher", under_cipher()));
+    #[cfg(not(all(feature = "cipher", target_os = "linux")))]
+    None
+}
+
 /// A store under a cipher keeps its plaintext in memory files
 /// (`pager::memfile`), which Linux alone has, so every test of one is
 /// compiled there and the macOS leg runs the rest.
+#[cfg(feature = "cipher")]
 fn under_cipher() -> Options {
     let c = StoreCipher::new(Gcm::new(&[7; 32]), Gcm::new).key_id(7);
     Options {
@@ -564,6 +578,7 @@ fn a_put_after_a_delete_survives_a_crash_before_the_deletes_seal_writes() {
 /// greatest key says; the test holds that it stays so.
 #[cfg(target_os = "linux")]
 #[test]
+#[cfg(feature = "cipher")]
 fn an_append_after_a_delete_survives_a_crash_under_a_cipher() {
     for held in [SealHeld::BeforeWrite, SealHeld::BetweenPhases] {
         delete_then_write_crash_while_sealing(
@@ -939,7 +954,10 @@ fn a_failed_write_drops_its_batch(tag: &str, opts: Options, after: usize, reopen
         db
     };
     if after == SEAL {
+        #[cfg(feature = "cipher")]
         db.fail_next_wal_seal();
+        #[cfg(not(feature = "cipher"))]
+        unreachable!("{tag}: a sealed log is the cipher's");
     } else {
         db.fail_next_wal_write(after);
     }
@@ -1038,6 +1056,7 @@ fn a_log_write_that_failed_part_way_in_a_reopened_store_loses_no_commit_acknowle
 /// sealed record: a record cut part way and one never written.
 #[cfg(target_os = "linux")]
 #[test]
+#[cfg(feature = "cipher")]
 fn a_failed_log_write_loses_no_commit_acknowledged_after_it_under_a_cipher() {
     for after in [0usize, 5, 40] {
         a_failed_write_drops_its_batch(&format!("cipher-{after}"), under_cipher(), after, false);
@@ -1057,6 +1076,7 @@ fn a_failed_log_write_loses_no_commit_acknowledged_after_it_under_a_cipher() {
 /// the record before it, and none of it reaches the file.
 #[cfg(target_os = "linux")]
 #[test]
+#[cfg(feature = "cipher")]
 fn a_log_record_that_fails_to_seal_loses_no_commit_acknowledged_after_it() {
     a_failed_write_drops_its_batch("cipher-seal", under_cipher(), SEAL, false);
 }
@@ -1066,10 +1086,7 @@ fn a_log_record_that_fails_to_seal_loses_no_commit_acknowledged_after_it() {
 /// its `Ok` was that batch's durability, the caller's commit of nothing.
 #[test]
 fn a_commit_with_nothing_staged_after_a_failed_write_commits_nothing() {
-    let mut arms = vec![("plain", base())];
-    if cfg!(target_os = "linux") {
-        arms.push(("cipher", under_cipher()));
-    }
+    let arms = std::iter::once(("plain", base())).chain(cipher_arm());
     for (tag, opts) in arms {
         let d = dir(&format!("dur-walwrite-retry-{tag}"));
         let crash = dir(&format!("dur-walwrite-retry-{tag}-crash"));
@@ -1109,6 +1126,7 @@ fn a_commit_with_nothing_staged_after_a_failed_write_commits_nothing() {
 /// holds the run's commits before it and none of the batch. The batch was
 /// marked before its log write once, read from the commit that failed,
 /// and written by whichever call came next.
+#[cfg(feature = "cipher")]
 #[cfg(target_os = "linux")]
 fn a_runs_batch_whose_log_write_failed_is_dropped(tag: &str, opts: Options) {
     let d = dir(&format!("dur-walwrite-run-{tag}"));
@@ -1175,6 +1193,7 @@ fn a_runs_batch_whose_log_write_failed_is_dropped(tag: &str, opts: Options) {
 
 #[cfg(target_os = "linux")]
 #[test]
+#[cfg(feature = "cipher")]
 fn a_runs_batch_whose_log_write_failed_under_a_cipher_is_dropped_and_the_store_goes_on() {
     a_runs_batch_whose_log_write_failed_is_dropped("always", under_cipher());
     a_runs_batch_whose_log_write_failed_is_dropped(
@@ -1430,6 +1449,7 @@ fn a_write_that_cannot_be_put_back_is_kept_by_a_seal() {
 
 #[cfg(target_os = "linux")]
 #[test]
+#[cfg(feature = "cipher")]
 fn a_write_that_cannot_be_put_back_is_kept_by_a_runs_commit_under_a_cipher() {
     a_stray_write_is_kept("run", under_cipher(), true, |db| db.commit());
 }
@@ -1496,6 +1516,7 @@ fn a_commit_answered_ok_after_a_failed_log_sync_survives_a_crash() {
 
 #[cfg(target_os = "linux")]
 #[test]
+#[cfg(feature = "cipher")]
 fn a_commit_answered_ok_after_a_failed_log_sync_survives_a_crash_under_a_cipher() {
     a_commit_after_a_failed_sync("cipher", under_cipher());
 }
@@ -2344,6 +2365,7 @@ fn a_failed_sync_of_the_log_directory_is_made_by_a_guard() {
 /// commit after the barrier.
 #[cfg(target_os = "linux")]
 #[test]
+#[cfg(feature = "cipher")]
 fn a_failed_sync_of_the_log_directory_under_a_cipher_is_made_by_a_guard() {
     let d = dir("dur-walsync-dir-cipher");
     let opts = Options {
@@ -3348,6 +3370,7 @@ fn a_run_cut_by_a_refused_commit_is_written_over_no_entry_a_reader_holds() {
 
 #[cfg(target_os = "linux")]
 #[test]
+#[cfg(feature = "cipher")]
 fn a_run_cut_under_a_cipher_is_written_over_no_entry_a_reader_holds() {
     a_cut_run("sync-cipher", under_cipher(), RunCut::FailedSync, true);
     a_cut_run("refused-cipher", under_cipher(), RunCut::Refused, true);
@@ -3701,6 +3724,7 @@ fn a_run_whose_fdatasync_failed_is_not_closed_into_a_named_segment() {
 /// and the batch after it and none of the batch.
 #[cfg(target_os = "linux")]
 #[test]
+#[cfg(feature = "cipher")]
 fn a_run_write_that_failed_under_a_cipher_drops_its_batch_unlogged() {
     let tag = "cipher";
     let d = dir(&format!("dur-runwrite-{tag}"));
@@ -3766,6 +3790,7 @@ fn a_run_write_that_failed_under_a_cipher_drops_its_batch_unlogged() {
 /// nothing of the batch, and the store goes on.
 #[cfg(target_os = "linux")]
 #[test]
+#[cfg(feature = "cipher")]
 fn a_buffered_run_write_that_failed_under_a_cipher_drops_its_batch() {
     let d = dir("dur-runwrite-cipher-buffered");
     let opts = Options {
@@ -3808,6 +3833,7 @@ fn a_buffered_run_write_that_failed_under_a_cipher_drops_its_batch() {
 /// in the clear: nothing is retried.
 #[cfg(target_os = "linux")]
 #[test]
+#[cfg(feature = "cipher")]
 fn a_failed_run_fdatasync_is_kept_under_a_cipher() {
     let d = dir("dur-runsync-cipher");
     let mut db = Db::create(&d, under_cipher()).unwrap();
@@ -4374,6 +4400,7 @@ fn a_sync_after_a_reopen_makes_the_replayed_writes_durable_always() {
 /// where no sync covered it, and here life 1's sync did.
 #[cfg(target_os = "linux")]
 #[test]
+#[cfg(feature = "cipher")]
 fn a_sync_after_a_reopen_makes_the_replayed_writes_durable_under_a_cipher() {
     let o = Options {
         sync: SyncPolicy::EveryN(u32::MAX),
@@ -4459,6 +4486,7 @@ fn a_flush_after_a_reopen_is_answered_only_once_its_writes_are_durable_always() 
 /// slot names it, and the log's sealed records are what the flush covers.
 #[cfg(target_os = "linux")]
 #[test]
+#[cfg(feature = "cipher")]
 fn a_flush_after_a_reopen_is_answered_only_once_its_writes_are_durable_under_a_cipher() {
     let o = Options {
         sync: SyncPolicy::EveryN(u32::MAX),
@@ -5001,6 +5029,7 @@ fn a_store_just_created_opens_after_a_power_cut_loses_its_logs_unsynced_header()
 
 #[cfg(target_os = "linux")]
 #[test]
+#[cfg(feature = "cipher")]
 fn a_store_just_created_opens_after_a_power_cut_loses_its_logs_unsynced_header_under_a_cipher() {
     a_store_just_created("cipher", under_cipher());
 }
@@ -5137,6 +5166,7 @@ fn a_flush_survives_a_power_cut_that_loses_the_first_page_of_a_never_synced_log(
 
 #[cfg(target_os = "linux")]
 #[test]
+#[cfg(feature = "cipher")]
 fn a_flush_survives_a_power_cut_that_loses_the_first_page_of_a_never_synced_log_under_a_cipher() {
     a_flush_survives_a_lost_first_page("cipher", under_cipher());
 }
@@ -5515,6 +5545,7 @@ fn a_zeroed_older_log_file_before_a_chained_one_is_refused_as_damage() {
 
 #[cfg(target_os = "linux")]
 #[test]
+#[cfg(feature = "cipher")]
 fn a_zeroed_older_log_file_before_a_chained_one_is_refused_as_damage_under_a_cipher() {
     a_zero_older_file_before_a_chained_one("cipher", under_cipher());
 }
@@ -5570,6 +5601,7 @@ fn a_reopen_that_cuts_a_torn_tail_makes_the_replayed_writes_durable() {
 
 #[cfg(target_os = "linux")]
 #[test]
+#[cfg(feature = "cipher")]
 fn a_reopen_that_cuts_a_torn_tail_makes_the_replayed_writes_durable_under_a_cipher() {
     let o = Options {
         sync: SyncPolicy::EveryN(u32::MAX),
@@ -5646,6 +5678,7 @@ fn a_failed_sync_of_a_loose_log_file_leaves_the_live_header_loose() {
 
 #[cfg(target_os = "linux")]
 #[test]
+#[cfg(feature = "cipher")]
 fn a_failed_sync_of_a_loose_log_file_leaves_the_live_header_loose_under_a_cipher() {
     a_failed_loose_sync_leaves_the_header("cipher", under_cipher());
 }
@@ -6139,6 +6172,7 @@ fn a_sync_that_hands_an_open_run_to_a_seal_has_put_its_commits_on_the_file() {
 /// what its syncs covered -- every commit before the sync reads back.
 #[cfg(target_os = "linux")]
 #[test]
+#[cfg(feature = "cipher")]
 fn a_sync_makes_an_open_runs_logged_commits_survive_a_power_cut_under_a_cipher() {
     let mut failures = Vec::new();
     for (pol, sync) in SR_POLICIES {
@@ -6404,6 +6438,7 @@ fn a_flush_after_a_run_closed_into_a_seal_makes_the_runs_commits_durable() {
 /// every commit before the sync reads back, under both policies.
 #[cfg(target_os = "linux")]
 #[test]
+#[cfg(feature = "cipher")]
 fn a_sync_after_a_run_closed_into_a_seal_covers_its_logged_commits_under_a_cipher() {
     let mut failures = Vec::new();
     for (pol, sync) in SR_POLICIES {
@@ -7475,6 +7510,7 @@ fn a_later_seal_names_no_seal_whose_fsync_failed_and_retires_none_of_its_log() {
 /// none writes the envelope late.
 #[cfg(target_os = "linux")]
 #[test]
+#[cfg(feature = "cipher")]
 fn a_seal_whose_envelope_failed_under_a_cipher_is_made_durable_by_no_manifest() {
     let d = dir("dur-ss-cipher");
     let mut model = SsModel::new();
@@ -8005,10 +8041,10 @@ fn sy_hashed(step: SyHashed) {
 fn sy_hashed_as(step: SyHashed, laid: bool) {
     let tag = format!("{step:?}-{}", if laid { "laid" } else { "records" }).to_lowercase();
     let d = dir(&format!("dur-sy-hashed-{tag}"));
-    let base = if step == SyHashed::Envelope {
-        under_cipher()
-    } else {
-        base()
+    let base = match step {
+        #[cfg(feature = "cipher")]
+        SyHashed::Envelope => under_cipher(),
+        _ => base(),
     };
     // Above both batches together, so the seal below is the only one: a
     // commit past it seals as well, and the failure armed for the next
@@ -8208,7 +8244,7 @@ fn a_hashed_seal_failed_at_its_data_fsync_is_kept_by_every_sync_after_it() {
     sy_hashed(SyHashed::Data);
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", feature = "cipher"))]
 #[test]
 fn a_hashed_seal_failed_at_its_envelope_is_kept_by_every_sync_after_it() {
     sy_hashed(SyHashed::Envelope);
@@ -8744,6 +8780,7 @@ fn a_run_closed_after_its_kept_sync_failure_answers_the_device_and_reads_on() {
 
 #[cfg(target_os = "linux")]
 #[test]
+#[cfg(feature = "cipher")]
 fn a_run_closed_after_its_kept_sync_failure_under_a_cipher_answers_the_device_and_reads_on() {
     ss_run_lost("cipher", under_cipher(), true);
 }
@@ -10192,6 +10229,7 @@ fn a_publish_after_a_drains_owed_slot_never_overwrites_the_last_durable_slot() {
 /// vault's door.
 #[cfg(target_os = "linux")]
 #[test]
+#[cfg(feature = "cipher")]
 fn a_publish_after_a_drains_owed_slot_never_overwrites_the_last_durable_slot_under_a_cipher() {
     a_publish_after_an_owed_slot("cipher", under_cipher());
 }
@@ -10214,6 +10252,7 @@ fn every_arm_that_writes_a_slot_keeps_the_last_durable_one() {
         os_round,
         OsTracker::reached_pending,
     );
+    #[cfg(feature = "cipher")]
     if cfg!(target_os = "linux") {
         a_publish_after_a_slot(
             "pending-cipher",
@@ -10379,6 +10418,7 @@ fn an_open_that_takes_an_unsynced_slot_never_overwrites_the_durable_one() {
 
 #[cfg(target_os = "linux")]
 #[test]
+#[cfg(feature = "cipher")]
 fn an_open_that_takes_an_unsynced_slot_never_overwrites_the_durable_one_under_a_cipher() {
     an_open_over_an_owed_slot("cipher", under_cipher());
 }
@@ -10657,6 +10697,7 @@ fn an_open_makes_the_slot_it_takes_durable() {
 
 #[cfg(target_os = "linux")]
 #[test]
+#[cfg(feature = "cipher")]
 fn an_open_makes_the_slot_it_takes_durable_under_a_cipher() {
     an_open_syncs_its_slot("cipher", under_cipher());
 }
@@ -10695,6 +10736,7 @@ fn a_drain_after_an_owed_slot_was_synced_keeps_that_slot() {
 
 #[cfg(target_os = "linux")]
 #[test]
+#[cfg(feature = "cipher")]
 fn a_drain_after_an_owed_slot_was_synced_keeps_that_slot_under_a_cipher() {
     drains_after_an_owed_sync("synced-cipher", under_cipher());
 }
@@ -10852,6 +10894,7 @@ fn a_slot_write_torn_over_an_owed_slot_is_kept_and_named_durable_by_nothing() {
 
 #[cfg(target_os = "linux")]
 #[test]
+#[cfg(feature = "cipher")]
 fn a_slot_write_torn_over_an_owed_slot_is_kept_and_named_durable_by_nothing_under_a_cipher() {
     a_torn_write_over_an_owed_slot("cipher", under_cipher());
 }
@@ -10883,7 +10926,7 @@ fn os_files(d: &Path) -> BTreeMap<String, Vec<u8>> {
 fn an_open_whose_slot_sync_fails(tag: &str, base: Options) {
     // A store of files: it lists the files the open removes.
     let base = common::files(base);
-    let under = matches!(base.encryption, Encryption::Cipher(_));
+    let under = common::is_cipher(&base);
     let opts = os_opts(&base);
     let reopen = opts.clone();
     let d = dir(&format!("os-opensync-{tag}"));
@@ -11054,6 +11097,7 @@ fn an_open_whose_slot_sync_fails_leaves_the_directory_as_it_found_it() {
 
 #[cfg(target_os = "linux")]
 #[test]
+#[cfg(feature = "cipher")]
 fn an_open_whose_slot_sync_fails_leaves_the_directory_as_it_found_it_under_a_cipher() {
     an_open_whose_slot_sync_fails("cipher", under_cipher());
 }
@@ -11287,6 +11331,7 @@ fn a_seals_publish_whose_slot_sync_fails_is_kept_under_the_slots() {
 
 #[cfg(target_os = "linux")]
 #[test]
+#[cfg(feature = "cipher")]
 fn a_seals_publish_whose_slot_sync_fails_is_kept_under_the_slots_and_a_cipher() {
     a_seal_publish_slot_sync_fails_under_the_slots("cipher", under_cipher());
 }
@@ -11298,6 +11343,7 @@ fn a_slot_whose_fdatasync_failed_is_kept_and_no_slot_is_written_after_it() {
 
 #[cfg(target_os = "linux")]
 #[test]
+#[cfg(feature = "cipher")]
 fn a_slot_whose_fdatasync_failed_is_kept_and_no_slot_is_written_after_it_under_a_cipher() {
     a_failed_slot_sync("cipher", under_cipher(), false);
 }
@@ -11309,6 +11355,7 @@ fn a_slot_whose_owed_fdatasync_failed_is_kept_and_no_slot_is_written_after_it() 
 
 #[cfg(target_os = "linux")]
 #[test]
+#[cfg(feature = "cipher")]
 fn a_slot_whose_owed_fdatasync_failed_is_kept_and_no_slot_is_written_after_it_under_a_cipher() {
     a_failed_slot_sync("owed-cipher", under_cipher(), true);
 }
@@ -11392,6 +11439,7 @@ fn a_second_seals_slot_torn_over_an_owed_slot_is_not_named_durable_by_the_owed_s
 
 #[cfg(target_os = "linux")]
 #[test]
+#[cfg(feature = "cipher")]
 fn a_second_seals_slot_torn_over_an_owed_slot_is_not_named_durable_by_the_owed_sync_under_a_cipher()
 {
     a_torn_second_seal_slot("cipher", under_cipher());
@@ -11494,6 +11542,7 @@ fn a_pending_slot_whose_fdatasync_failed_stops_the_slots_until_a_reopen() {
 
 #[cfg(target_os = "linux")]
 #[test]
+#[cfg(feature = "cipher")]
 fn a_pending_slot_whose_fdatasync_failed_stops_the_slots_until_a_reopen_under_a_cipher() {
     a_failed_pending_slot_sync("cipher", under_cipher());
 }
@@ -11637,6 +11686,7 @@ fn the_first_publish_after_create_keeps_off_the_slot_create_wrote() {
 
 #[cfg(target_os = "linux")]
 #[test]
+#[cfg(feature = "cipher")]
 fn the_first_publish_after_create_keeps_off_the_slot_create_wrote_under_a_cipher() {
     the_first_publish_after_create("cipher", under_cipher());
 }
@@ -12617,6 +12667,7 @@ fn a_fallback_onto_a_slot_naming_files_gone_is_refused_before_anything_is_remove
 
 #[cfg(target_os = "linux")]
 #[test]
+#[cfg(feature = "cipher")]
 fn a_fallback_onto_a_slot_naming_files_gone_is_refused_under_a_cipher() {
     a_fallback_onto_a_slot_naming_files_gone("cipher", under_cipher());
 }
@@ -12660,6 +12711,7 @@ fn an_open_whose_newest_slot_names_a_file_gone_refuses_and_leaves_every_file() {
 /// opens again with every acknowledged write.
 #[cfg(target_os = "linux")]
 #[test]
+#[cfg(feature = "cipher")]
 fn an_open_under_a_cipher_adopts_a_pending_segment_and_opens_again() {
     let d = dir("oo-pend-cipher");
     let c = dir("oo-pend-cipher-kill");
@@ -13061,6 +13113,7 @@ fn an_open_with_both_slots_zeroed_refuses_and_leaves_every_file() {
 /// file left.
 #[cfg(target_os = "linux")]
 #[test]
+#[cfg(feature = "cipher")]
 fn an_open_with_no_readable_slot_beside_envelopes_refuses_under_a_cipher() {
     let d = dir("oo-noslot-cipher");
     // A store of files: it lists the envelopes' files.
@@ -13893,6 +13946,7 @@ fn a_torn_publish_over_an_owed_slot_survives_a_power_cut_after_the_reopen() {
 
 #[cfg(target_os = "linux")]
 #[test]
+#[cfg(feature = "cipher")]
 fn a_torn_publish_over_an_owed_slot_survives_a_power_cut_after_the_reopen_under_a_cipher() {
     a_torn_publish_over_an_owed_slot("cipher", under_cipher());
 }
@@ -13971,6 +14025,7 @@ fn an_open_makes_no_slot_file_it_does_not_find() {
 
 #[cfg(target_os = "linux")]
 #[test]
+#[cfg(feature = "cipher")]
 fn an_open_makes_no_slot_file_it_does_not_find_under_a_cipher() {
     an_absent_other_slot("cipher", under_cipher());
 }
@@ -14058,6 +14113,7 @@ fn a_crossing_slots_open_fsyncs_the_directory_around_the_slot_file_it_makes() {
 
 #[cfg(target_os = "linux")]
 #[test]
+#[cfg(feature = "cipher")]
 fn a_crossing_slots_open_fsyncs_the_directory_around_the_slot_file_it_makes_under_a_cipher() {
     a_crossing_slots_open("cipher", under_cipher());
 }
@@ -14392,6 +14448,7 @@ fn a_runs_due_commit_over_a_log_that_owes_nothing_syncs_no_log() {
 /// log a second time ahead of the run's own frames.
 #[cfg(target_os = "linux")]
 #[test]
+#[cfg(feature = "cipher")]
 fn a_runs_due_commit_under_a_cipher_syncs_the_log_once_behind_its_frames() {
     let d = dir("dur-duelog-cipher");
     let crash = dir("dur-duelog-cipher-crash");
@@ -14749,6 +14806,7 @@ fn a_runs_commits_its_close_synced_before_a_due_one_outlive_older_log_frames() {
 /// and a power cut after it keeps every commit before it.
 #[cfg(target_os = "linux")]
 #[test]
+#[cfg(feature = "cipher")]
 fn a_runs_due_commit_under_a_cipher_beside_a_loose_log_file_syncs_it_behind_its_frames() {
     a_due_commit_beside_a_log_that_owes("loose-cipher", under_cipher(), LogOwes::Loose, false);
 }
@@ -15321,6 +15379,7 @@ fn a_run_commit_beside_a_helper_sync_that_met_an_error_answers_it() {
 /// commit's.
 #[cfg(target_os = "linux")]
 #[test]
+#[cfg(feature = "cipher")]
 fn a_run_commit_beside_a_helper_sync_that_met_an_error_answers_it_under_a_cipher() {
     a_run_commit_beside_a_helper_sync_that_met_an_error("cipher", under_cipher());
 }
@@ -16044,6 +16103,7 @@ fn a_drain_names_its_runs_segment_durable_before_it_answers_inline() {
 /// slot is sealed, so the flush's work is read back by a reopen.
 #[cfg(target_os = "linux")]
 #[test]
+#[cfg(feature = "cipher")]
 fn a_drain_lands_its_run_under_a_cipher() {
     let d = dir("dur-do-lands-cipher");
     let opts = under_cipher();
@@ -16485,6 +16545,7 @@ fn an_open_opens_each_slot_file_once() {
 
 #[cfg(target_os = "linux")]
 #[test]
+#[cfg(feature = "cipher")]
 fn an_open_opens_each_slot_file_once_under_a_cipher() {
     an_open_reads_each_slot_once("cipher", under_cipher());
 }
@@ -16532,6 +16593,7 @@ fn a_plain_open_finds_its_named_segments_in_its_listing() {
 /// directory, one by one. Held, not fixed: it passes before and after.
 #[cfg(target_os = "linux")]
 #[test]
+#[cfg(feature = "cipher")]
 fn an_open_under_a_cipher_looks_for_each_named_envelope() {
     an_open_looks_for_named_segments("cipher", under_cipher(), true);
 }
@@ -17350,6 +17412,7 @@ fn a_merge_hears_of_a_failed_barrier_made_while_its_outputs_were_named() {
 
 /// What a store opened at the end of `forty_batches` holds: the keys of
 /// the first `n` batches, and none after.
+#[cfg(feature = "cipher")]
 #[cfg(target_os = "linux")]
 fn holds_the_first(db: &Db, n: u32, what: &str) {
     for i in 0..40u32 {
@@ -17371,6 +17434,7 @@ fn holds_the_first(db: &Db, n: u32, what: &str) {
 /// which no header names yet.
 #[cfg(target_os = "linux")]
 #[test]
+#[cfg(feature = "cipher")]
 fn a_sealed_log_with_a_covered_record_changed_reads_past_it() {
     let d = dir("dur-sealed-covered");
     let opts = Options {
@@ -18733,6 +18797,7 @@ fn every_honest_power_cut_of_a_paged_log_opens_under_explicit() {
 
 #[cfg(target_os = "linux")]
 #[test]
+#[cfg(feature = "cipher")]
 fn every_honest_power_cut_of_a_paged_log_opens_under_a_cipher() {
     cut_matrix(
         "cipher",
@@ -18798,6 +18863,7 @@ fn every_honest_power_cut_of_a_paged_log_opens_with_a_slot_landed_inside_a_sync(
 
 #[cfg(target_os = "linux")]
 #[test]
+#[cfg(feature = "cipher")]
 fn every_honest_power_cut_of_a_paged_log_opens_beside_a_parked_seal_under_a_cipher() {
     for (tag, policy, landing, seed) in [
         (
@@ -18948,6 +19014,7 @@ fn damage_to_a_paged_log_is_refused_where_a_header_names_it_in_one_file() {
 
 #[cfg(target_os = "linux")]
 #[test]
+#[cfg(feature = "cipher")]
 fn damage_to_a_paged_log_is_refused_where_a_header_names_it_under_a_cipher() {
     damage_matrix("cipher", under_cipher());
 }
@@ -20019,7 +20086,10 @@ fn a_held_logs_failed_commit_drops_its_batch() {
 /// a cipher; the store goes on, and reopens to what it read.
 #[test]
 fn a_batch_that_overwrote_in_place_is_dropped_and_the_table_made_from_the_log() {
-    for (tag, cipher) in [("clear", false), ("cipher", cfg!(target_os = "linux"))] {
+    for (tag, cipher) in [
+        ("clear", false),
+        ("cipher", cfg!(all(target_os = "linux", feature = "cipher"))),
+    ] {
         let d = dir(&format!("dur-contract-in-place-{tag}"));
         let o = Options {
             sync: SyncPolicy::Explicit,
@@ -20030,7 +20100,7 @@ fn a_batch_that_overwrote_in_place_is_dropped_and_the_table_made_from_the_log() 
             seal_bytes: 16 << 10,
             ..logged()
         };
-        let opts = if cipher { ciphered(o) } else { o };
+        let opts = ciphered_if(cipher, o);
         let mut db = Db::create(&d, opts.clone()).unwrap();
         // Values a seal took out of the live table, which a replay from
         // anywhere before the table began would make again in it.
@@ -20160,7 +20230,10 @@ fn a_drop_whose_log_does_not_reach_the_last_commit_is_kept_as_a_failure() {
 /// hold is made again in it.
 #[test]
 fn a_batch_that_overwrote_in_place_after_an_open_is_dropped_from_where_the_open_began() {
-    for (tag, cipher) in [("clear", false), ("cipher", cfg!(target_os = "linux"))] {
+    for (tag, cipher) in [
+        ("clear", false),
+        ("cipher", cfg!(all(target_os = "linux", feature = "cipher"))),
+    ] {
         let d = dir(&format!("dur-in-place-open-{tag}"));
         let o = Options {
             sync: SyncPolicy::Explicit,
@@ -20171,7 +20244,7 @@ fn a_batch_that_overwrote_in_place_after_an_open_is_dropped_from_where_the_open_
             seal_bytes: 16 << 10,
             ..logged()
         };
-        let opts = if cipher { ciphered(o) } else { o };
+        let opts = ciphered_if(cipher, o);
         let mut db = Db::create(&d, opts.clone()).unwrap();
         for i in 0..40u32 {
             db.append(format!("s{i:03}").as_bytes(), &[b's'; 600]);
@@ -20217,6 +20290,19 @@ fn a_batch_that_overwrote_in_place_after_an_open_is_dropped_from_where_the_open_
 }
 
 /// `o` under a cipher.
+/// `o` under the test cipher where `cipher`, and as it is otherwise; never
+/// under one in a build of the library without the cipher, whose arms
+/// pass `false`.
+fn ciphered_if(cipher: bool, o: Options) -> Options {
+    #[cfg(feature = "cipher")]
+    if cipher {
+        return ciphered(o);
+    }
+    assert!(!cipher || cfg!(feature = "cipher"));
+    o
+}
+
+#[cfg(feature = "cipher")]
 fn ciphered(o: Options) -> Options {
     Options {
         encryption: under_cipher().encryption,
@@ -20447,6 +20533,7 @@ fn a_merge_past_the_limit_is_refused_once_until_its_inputs_change() {
 /// The same under a cipher, whose files are envelopes the door names.
 #[cfg(target_os = "linux")]
 #[test]
+#[cfg(feature = "cipher")]
 fn a_merge_past_the_limit_under_a_cipher_is_refused_once() {
     let mut o = capped(72 << 10, false);
     o.encryption =
@@ -20547,7 +20634,7 @@ fn the_smallest_records_are_cut_below_the_limit_and_never_refused() {
     let mut one = capped(CAP, false);
     one.one_file = true;
     forms.push(("one", one));
-    #[cfg(target_os = "linux")]
+    #[cfg(all(target_os = "linux", feature = "cipher"))]
     {
         let mut c = capped(CAP, false);
         c.encryption =
@@ -21005,6 +21092,7 @@ fn a_records_limit_no_largest_record_fits_is_refused_at_create_and_open() {
 /// key and value reads, and a scan of the store walks them in order.
 #[cfg(target_os = "linux")]
 #[test]
+#[cfg(feature = "cipher")]
 fn a_cut_under_a_cipher_whose_cache_holds_little_writes_the_key_it_cut_ahead_of() {
     let mut opts = base();
     opts.encryption = supdb::Encryption::Cipher(

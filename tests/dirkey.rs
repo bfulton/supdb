@@ -397,6 +397,7 @@ fn a_directory_under_one_key_refuses_a_store_under_another() {
 /// kernel's key or by nothing: it is the cipher's.
 #[test]
 #[ignore = "needs a filesystem that can encrypt: scripts/check.sh fscrypt"]
+#[cfg(feature = "cipher")]
 fn a_store_kept_one_way_is_refused_the_other() {
     let (outer, key) = (on_the_filesystem("ways"), key(16));
     let sealed = || Options {

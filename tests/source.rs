@@ -880,6 +880,10 @@ fn cipher_tokens_in(code: &str, aliases: &[String]) -> Vec<(String, usize)> {
             out.push((name.to_string(), n));
         }
     };
+    // The build's feature named in a `cfg` is the build's word, not the
+    // cipher's: a form compiled out of a build without it names nothing of
+    // the encryption by saying so.
+    let code = &code.replace("feature = \"cipher\"", "");
     add("cipher", count_ci(code, "cipher"));
     add("crypt", count_ci(code, "crypt"));
     add("envelope", count_ci(code, "envelope"));
@@ -2664,14 +2668,15 @@ fn foreign_blocks(lines: &[lex::Line]) -> Vec<usize> {
 }
 
 /// Whether `name` (or `name = "value"`) holds in a door's build: the
-/// library under the `checked` profile on Linux x86_64 with glibc, with the
-/// tests' seams (`feature = "testing"`) where `testing` says, the two builds
+/// library under the `checked` profile on Linux x86_64 with glibc, with
+/// every feature (the tests' seams, `testing`, and the cipher, `cipher`)
+/// where `testing` says and with none where not, the two builds
 /// `scripts/door/run.sh` lints. `None` for a name the door's builds do not
 /// decide here (another feature, a `--cfg` of somebody's), which is read as
 /// compiled out.
 fn door_cfg(name: &str, value: Option<&str>, testing: bool) -> Option<bool> {
     match (name, value) {
-        ("feature", Some("testing")) => Some(testing),
+        ("feature", Some("testing" | "cipher")) => Some(testing),
         ("debug_assertions" | "unix", None) => Some(true),
         ("test" | "windows" | "doc" | "miri" | "loom" | "supdb_emulated" | "supdb_tsan", None) => {
             Some(false)
@@ -3999,6 +4004,13 @@ fn a_cfg_predicate_is_read_as_the_doors_build_reads_it() {
             Some(false),
         ),
         ("all(feature = \"testing\", windows)", Some(false)),
+        // The cipher, as the tests' seams: in the build of every feature.
+        ("feature = \"cipher\"", Some(true)),
+        ("not(feature = \"cipher\")", Some(true)),
+        (
+            "all(feature = \"cipher\", not(feature = \"testing\"))",
+            Some(false),
+        ),
     ] {
         assert_eq!(cfg_eval(p), want, "{p}");
     }

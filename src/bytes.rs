@@ -502,6 +502,7 @@ pub(crate) trait Paging: Send + Sync {
     /// `len` bytes at `off` made present; false where they cannot be (a
     /// range past the end, bytes that fail their check, a read that
     /// failed), in which case nothing of the range may be read.
+    #[cfg(any(feature = "cipher", test))]
     fn ensure(&self, off: u64, len: usize) -> bool;
     /// `len` bytes at `off` made present, and where they lie: in the
     /// mapping at its base and `off` for the pager's cache, which a range
@@ -605,6 +606,7 @@ impl Paging for CheckedMap {
     fn size(&self) -> u64 {
         self.map.len
     }
+    #[cfg(any(feature = "cipher", test))]
     fn ensure(&self, off: u64, len: usize) -> bool {
         self.place(off, len).is_some()
     }
@@ -854,6 +856,7 @@ impl MmapBytes {
 
     /// How many bytes from the start the mapping lends whole: a test's
     /// look, which holds a paged mapping to none whatever its bytes are.
+    #[cfg(feature = "cipher")]
     #[cfg(all(test, target_os = "linux"))]
     pub(crate) fn lends(&self) -> u64 {
         self.lend

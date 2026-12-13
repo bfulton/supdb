@@ -376,6 +376,7 @@ const KINDS_ONE: &[&str] = &[
 
 /// Under a cipher a file is written in memory and reaches the directory
 /// as an envelope, synced by whoever wrote it.
+#[cfg(feature = "cipher")]
 const KINDS_CIPHER: &[&str] = &[
     "fsync x by supdb-seal",
     "fsync x by supdb-merge",
@@ -398,6 +399,7 @@ fn arms() -> Vec<Arm> {
         zpages_min_bytes: 0,
         ..common::options()
     };
+    #[cfg(feature = "cipher")]
     let cipher = |o: Options| Options {
         encryption: supdb::Encryption::Cipher(supdb::StoreCipher::new(
             common::Gcm::new(&[0x5a; 32]),
@@ -476,6 +478,8 @@ fn arms() -> Vec<Arm> {
         finish.shape.fixed = true;
         v.push(finish);
     }
+    // The arms under a cipher, where the library has one.
+    #[cfg(feature = "cipher")]
     for (name, o) in [
         ("cipher", cipher(base(SyncPolicy::Always))),
         (

@@ -16,6 +16,7 @@
 //! store under a cipher is, and not under qemu-user, which takes the
 //! advice and the lock as no-ops (`supdb_emulated`).
 
+#![cfg(feature = "cipher")]
 #![cfg(all(target_os = "linux", not(supdb_emulated)))]
 
 use std::collections::HashMap;

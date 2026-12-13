@@ -53,10 +53,21 @@ supdb = { path = ".", features = ["testing"] }
 # dev-dependency above, and the suite's tests through its own `testing`.
 [features]
 testing = []
+# A store under a cipher of the caller's (`Encryption::Cipher`): the cipher's
+# whole mechanism, its plaintext cache, its sealed files and their names.
+# Off, the library has none of it, a store in the clear pays nothing for
+# it by construction, and an open of a store under a cipher is refused,
+# naming this feature.
+cipher = []
 
 # The model checker the `loom` group of scripts/check.sh runs the lock-free
 # protocols under (`src/sync.rs`, `db::loom_models`): a dependency only of a
 # build with `--cfg loom`, which nothing else makes.
+# The examples of a store under a cipher, built where the library has one.
+[[example]]
+name = "cipher_store"
+required-features = ["cipher"]
+
 [target.'cfg(loom)'.dev-dependencies]
 loom = "0.7.3"
 

@@ -164,6 +164,7 @@ fn room_a_merge_retires_is_written_over_and_the_file_stops_growing() {
 
 #[cfg(target_os = "linux")]
 #[test]
+#[cfg(feature = "cipher")]
 fn room_a_merge_retires_is_written_over_and_the_file_stops_growing_under_a_cipher() {
     room_a_merge_retires_is_written_over_and_the_file_stops_growing_in(sealed_small, "sealed-");
 }
@@ -211,6 +212,7 @@ fn a_reader_holding_a_retired_segment_reads_it_whatever_was_written_since() {
 
 #[cfg(target_os = "linux")]
 #[test]
+#[cfg(feature = "cipher")]
 fn a_reader_holding_a_retired_segment_reads_it_whatever_was_written_since_under_a_cipher() {
     a_reader_holding_a_retired_segment_reads_it_whatever_was_written_since_in(
         sealed_small,
@@ -267,6 +269,7 @@ fn a_store_killed_at_a_landing_reads_every_commit() {
 
 #[cfg(target_os = "linux")]
 #[test]
+#[cfg(feature = "cipher")]
 fn a_store_killed_at_a_landing_reads_every_commit_under_a_cipher() {
     a_store_killed_at_a_landing_reads_every_commit_in(sealed_small, "sealed-");
 }
@@ -301,6 +304,7 @@ fn a_slot_that_names_room_since_written_over_is_refused() {
 
 #[cfg(target_os = "linux")]
 #[test]
+#[cfg(feature = "cipher")]
 fn a_slot_that_names_room_since_written_over_is_refused_under_a_cipher() {
     a_slot_that_names_room_since_written_over_is_refused_in(sealed_small, "sealed-");
 }
@@ -382,6 +386,7 @@ fn the_option_is_refused_beside_the_manifest_shapes_it_cannot_keep() {
 
 #[cfg(target_os = "linux")]
 #[test]
+#[cfg(feature = "cipher")]
 fn the_option_is_refused_beside_the_manifest_shapes_it_cannot_keep_under_a_cipher() {
     the_option_is_refused_beside_the_manifest_shapes_it_cannot_keep_in(sealed_small, "sealed-");
 }
@@ -459,6 +464,7 @@ fn a_seal_cut_between_its_landing_and_its_sync_leaves_room_nobody_names() {
 
 #[cfg(target_os = "linux")]
 #[test]
+#[cfg(feature = "cipher")]
 fn a_seal_cut_between_its_landing_and_its_sync_leaves_room_nobody_names_under_a_cipher() {
     a_seal_cut_between_its_landing_and_its_sync_leaves_room_nobody_names_in(
         sealed_small,
@@ -532,6 +538,7 @@ fn a_data_file_cut_under_a_place_its_manifest_names_is_refused() {
 
 #[cfg(target_os = "linux")]
 #[test]
+#[cfg(feature = "cipher")]
 fn a_data_file_cut_under_a_place_its_manifest_names_is_refused_under_a_cipher() {
     a_data_file_cut_under_a_place_its_manifest_names_is_refused_in(sealed_small, "sealed-");
 }
@@ -576,6 +583,7 @@ fn a_data_file_beside_no_slot_is_refused_and_a_creations_alone_is_swept() {
 
 #[cfg(target_os = "linux")]
 #[test]
+#[cfg(feature = "cipher")]
 fn a_data_file_beside_no_slot_is_refused_and_a_creations_alone_is_swept_under_a_cipher() {
     a_data_file_beside_no_slot_is_refused_and_a_creations_alone_is_swept_in(
         sealed_small,
@@ -635,6 +643,7 @@ fn a_store_of_files_stays_one_whatever_the_option_says() {
 
 #[cfg(target_os = "linux")]
 #[test]
+#[cfg(feature = "cipher")]
 fn a_store_of_files_stays_one_whatever_the_option_says_under_a_cipher() {
     a_store_of_files_stays_one_whatever_the_option_says_in(sealed_small, "sealed-");
 }
@@ -670,6 +679,7 @@ fn a_store_in_one_file_is_refused_under_the_manifest_shapes_it_cannot_keep() {
 
 #[cfg(target_os = "linux")]
 #[test]
+#[cfg(feature = "cipher")]
 fn a_store_in_one_file_is_refused_under_the_manifest_shapes_it_cannot_keep_under_a_cipher() {
     a_store_in_one_file_is_refused_under_the_manifest_shapes_it_cannot_keep_in(
         sealed_small,
@@ -728,6 +738,7 @@ fn form_files_are_kept_in_the_data_file_and_found_by_the_open_after_a_kill() {
 
 #[cfg(target_os = "linux")]
 #[test]
+#[cfg(feature = "cipher")]
 fn form_files_are_kept_in_the_data_file_and_found_by_the_open_after_a_kill_under_a_cipher() {
     form_files_are_kept_in_the_data_file_and_found_by_the_open_after_a_kill_in(
         sealed_small,
@@ -775,13 +786,13 @@ fn form_files_are_kept_in_the_data_file_and_found_by_the_open_after_a_kill_in(
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", feature = "cipher"))]
 fn cipher(n: u8) -> supdb::StoreCipher {
     supdb::StoreCipher::new(common::Gcm::new(&[n; 32]), common::Gcm::new).key_id(u64::from(n))
 }
 
 /// `small` under a cipher: the store's envelopes in its data file.
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", feature = "cipher"))]
 fn sealed(background: bool, n: u8) -> Options {
     Options {
         encryption: supdb::Encryption::Cipher(cipher(n)),
@@ -791,13 +802,14 @@ fn sealed(background: bool, n: u8) -> Options {
 
 /// `sealed` under one key, as a body two tests run takes its options: the
 /// plain store's `small`, or this.
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", feature = "cipher"))]
 fn sealed_small(background: bool) -> Options {
     sealed(background, 31)
 }
 
 /// Whether `needle` is anywhere in the files of `d`, the data file among
 /// them.
+#[cfg(feature = "cipher")]
 #[cfg(target_os = "linux")]
 fn on_device(d: &Path, needle: &[u8]) -> bool {
     std::fs::read_dir(d).unwrap().flatten().any(|e| {
@@ -816,6 +828,7 @@ fn on_device(d: &Path, needle: &[u8]) -> bool {
 /// cipher are; and a wrong key is refused as it is for a store of files.
 #[cfg(target_os = "linux")]
 #[test]
+#[cfg(feature = "cipher")]
 fn a_store_under_a_cipher_is_kept_in_one_file_and_reads_as_itself() {
     for background in [true, false] {
         let d = dir(if background {
@@ -892,6 +905,7 @@ fn a_store_under_a_cipher_is_kept_in_one_file_and_reads_as_itself() {
 /// grows twice.
 #[cfg(target_os = "linux")]
 #[test]
+#[cfg(feature = "cipher")]
 fn an_envelope_is_given_the_room_it_fills() {
     let d = dir("sealed-room");
     let opts = Options {
@@ -1004,6 +1018,7 @@ fn an_index_is_named_by_the_manifest_that_names_its_segment() {
 
 #[cfg(target_os = "linux")]
 #[test]
+#[cfg(feature = "cipher")]
 fn an_index_is_named_by_the_manifest_that_names_its_segment_under_a_cipher() {
     an_index_is_named_by_the_manifest_that_names_its_segment_in(sealed_small, "sealed-");
 }
@@ -1077,6 +1092,7 @@ fn a_close_lists_what_was_built_since_the_last_landing() {
 
 #[cfg(target_os = "linux")]
 #[test]
+#[cfg(feature = "cipher")]
 fn a_close_lists_what_was_built_since_the_last_landing_under_a_cipher() {
     a_close_lists_what_was_built_since_the_last_landing_in(sealed_small, "sealed-");
 }
@@ -1126,6 +1142,7 @@ fn a_place_holding_another_files_first_page_is_refused_by_its_row() {
 
 #[cfg(target_os = "linux")]
 #[test]
+#[cfg(feature = "cipher")]
 fn a_place_holding_another_files_first_page_is_refused_by_its_row_under_a_cipher() {
     a_place_holding_another_files_first_page_is_refused_by_its_row_in(sealed_small, "sealed-");
 }
@@ -1222,6 +1239,7 @@ fn a_seal_whose_data_file_sync_fails_is_named_by_no_manifest() {
 
 #[cfg(target_os = "linux")]
 #[test]
+#[cfg(feature = "cipher")]
 fn a_seal_whose_data_file_sync_fails_is_named_by_no_manifest_under_a_cipher() {
     a_seal_whose_data_file_sync_fails_is_named_by_no_manifest_in(sealed_small, "sealed-");
 }
@@ -1639,6 +1657,7 @@ fn a_seal_the_data_file_has_no_room_for_stops_the_queue() {
 /// of forty or so it was the seal, which stops the queue.
 #[cfg(target_os = "linux")]
 #[test]
+#[cfg(feature = "cipher")]
 fn a_flush_under_a_cipher_with_no_room_answers_it_until_there_is() {
     a_data_file_with_no_room_to_grow_is_answered_in(sealed_small, "sealed-", Refused::Flush);
 }
@@ -1654,6 +1673,7 @@ fn a_merge_the_data_file_has_no_room_for_is_answered_once() {
 
 #[cfg(target_os = "linux")]
 #[test]
+#[cfg(feature = "cipher")]
 fn a_merge_the_data_file_has_no_room_for_is_answered_once_under_a_cipher() {
     a_data_file_with_no_room_to_grow_is_answered_in(sealed_small, "sealed-", Refused::Merge);
 }
