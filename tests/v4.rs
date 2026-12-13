@@ -1,0 +1,361 @@
+//! Stores of this release's formats, written by the engine at
+//! `tests/data/v4/COMMIT` and opened by today's engine.
+//!
+//! `tests/data/v4/` holds four stores (`make.sh` rebuilds them, `gen.rs` is
+//! the program it runs): of files (format 4) and in one file (format 5),
+//! each closed clean and killed. Each holds partitions with their ordered
+//! indexes and form files, both the compact and the stride form. A killed
+//! one also holds a level-0 piece over them, log frames past the last seal
+//! under a seal that never landed, and a run of ordered ingest its writer
+//! was killed in with SIGKILL. `expected.txt` beside each says every key's
+//! values and which batches of the run returned from their commit;
+//! `segments.txt`, beside a store of files, says what each segment file
+//! holds as the engine's reader read it when the store was made.
+//!
+//! Each test opens a copy of a store, reads every key against what is
+//! expected, holds the killed run to every commit that returned and the
+//! one in flight to whole or absent, then writes, reopens and reads again.
+//! `docs/layout.md` gives these files to the byte, and
+//! `scripts/layout.py` reads them from that document alone.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+use supdb::{Blob, Db, Options, VecBytes};
+
+mod common;
+use common::{kv, vf};
+
+type Values = BTreeMap<Vec<u8>, Vec<Vec<u8>>>;
+
+/// A batch of the run: whether its commit returned, and its keys and values.
+type Batch = (bool, Vec<(Vec<u8>, Vec<u8>)>);
+
+/// What `expected.txt` says of a store.
+struct Expected {
+    /// The key byte of the test cipher, 0 for a store in the clear.
+    cipher: u8,
+    /// Every key and its values, from commits that returned before the
+    /// run began.
+    keys: Values,
+    /// The run's batches in order. The last one began and may not have
+    /// returned.
+    batches: Vec<Batch>,
+}
+
+fn unhex(s: &str) -> Vec<u8> {
+    if s == "-" {
+        return Vec::new();
+    }
+    (0..s.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
+        .collect()
+}
+
+fn fixture_dir(name: &str) -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/data/v4")
+        .join(name)
+}
+
+fn expected(name: &str) -> Expected {
+    let text = std::fs::read_to_string(fixture_dir(name).join("expected.txt")).unwrap();
+    let mut e = Expected {
+        cipher: u8::MAX,
+        keys: Values::new(),
+        batches: Vec::new(),
+    };
+    for line in text.lines().filter(|l| !l.starts_with('#')) {
+        let mut w = line.split(' ');
+        match w.next().unwrap() {
+            "cipher" => e.cipher = w.next().unwrap().parse().unwrap(),
+            "key" => {
+                let k = unhex(w.next().unwrap());
+                let vs = w.map(unhex).collect();
+                assert!(e.keys.insert(k, vs).is_none(), "a key listed twice");
+            }
+            "batch" => {
+                let n: usize = w.next().unwrap().parse().unwrap();
+                assert_eq!(n, e.batches.len(), "batches in order");
+                let acked = match w.next().unwrap() {
+                    "acked" => true,
+                    "maybe" => false,
+                    s => panic!("a batch {s}"),
+                };
+                let kvs = w
+                    .map(|p| {
+                        let (k, v) = p.split_once('=').unwrap();
+                        (unhex(k), unhex(v))
+                    })
+                    .collect();
+                e.batches.push((acked, kvs));
+            }
+            s => panic!("a line of {s}"),
+        }
+    }
+    // The premise: the fixture says what the test holds it to.
+    assert_eq!(e.cipher, 0, "a store in the clear");
+    assert!(e.keys.len() > 500, "{} keys", e.keys.len());
+    let acked = e.batches.iter().filter(|b| b.0).count();
+    assert!(acked >= 1, "no batch of the run returned");
+    assert!(
+        e.batches[..acked].iter().all(|b| b.0) && e.batches[acked..].iter().all(|b| !b.0),
+        "the returned batches, then the one in flight, last"
+    );
+    assert_eq!(
+        e.batches.len() - acked,
+        usize::from(name.ends_with("crashed")),
+        "a batch in flight in a killed store alone"
+    );
+    e
+}
+
+/// A copy of the fixture's store, since an open writes to it.
+fn copy(name: &str) -> PathBuf {
+    copy_as(name, name)
+}
+
+/// `copy` to a directory named for `test`, for a second test of one store.
+fn copy_as(name: &str, test: &str) -> PathBuf {
+    let d = std::env::temp_dir().join(format!("supdb-next-v4-{test}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).unwrap();
+    for f in std::fs::read_dir(fixture_dir(name).join("store")).unwrap() {
+        let f = f.unwrap();
+        std::fs::copy(f.path(), d.join(f.file_name())).unwrap();
+    }
+    d
+}
+
+fn options(one_file: bool) -> Options {
+    Options {
+        one_file,
+        ..common::options()
+    }
+}
+
+/// Every key of `want` reads its values, and a scan of the whole store
+/// lists exactly `want`'s keys and values in order.
+fn hold_to(db: &Db, want: &Values, what: &str) {
+    for (k, vs) in want {
+        let mut got = Vec::new();
+        db.read_all(k, vf(&mut |v| got.push(v.to_vec())))
+            .unwrap_or_else(|e| panic!("{what}: read of {k:02x?}: {e}"));
+        assert_eq!(&got, vs, "{what}: the values of {k:02x?}");
+    }
+    let mut seen = Values::new();
+    let mut order = Vec::new();
+    db.scan(
+        b"",
+        usize::MAX,
+        kv(&mut |k, v| {
+            if order.last().map(Vec::as_slice) != Some(k) {
+                order.push(k.to_vec());
+            }
+            seen.entry(k.to_vec()).or_default().push(v.to_vec());
+        }),
+    )
+    .unwrap();
+    assert!(
+        order.windows(2).all(|w| w[0] < w[1]),
+        "{what}: the scan's keys in order, once each"
+    );
+    assert_eq!(seen.len(), want.len(), "{what}: the scan's count of keys");
+    for ((sk, sv), (wk, wv)) in seen.iter().zip(want) {
+        assert_eq!((sk, sv), (wk, wv), "{what}: the scan");
+    }
+}
+
+/// The store's premise as the names of its directory show it, and the
+/// version its manifest slots record in their magic.
+fn premise(dir: &Path, one_file: bool, crashed: bool) {
+    let names: Vec<String> = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    let has = |p: &str| names.iter().any(|f| f.starts_with(p));
+    let count = |p: &str| names.iter().filter(|f| f.starts_with(p)).count();
+    assert!(has("wal-"), "no log: {names:?}");
+    for slot in ["manifest", "manifest.alt"] {
+        let b = std::fs::read(dir.join(slot)).unwrap();
+        assert_eq!(&b[..9], b"SUPDBMAN\x04", "{slot}: a version-4 slot");
+    }
+    assert_eq!(
+        names
+            .iter()
+            .any(|f| f.starts_with("direct-") && f.ends_with(".tmp")),
+        crashed,
+        "the run's file in a killed store alone: {names:?}"
+    );
+    if one_file {
+        assert!(has("store.one"), "{names:?}");
+        assert!(!has("par-") && !has("ord-") && !has("zpg-"), "{names:?}");
+    } else {
+        // Partitions with their ordered indexes and form files, and a
+        // level-0 piece over them where the store was killed.
+        assert!(count("par-") >= 2, "{names:?}");
+        assert!(count("ord-") >= count("par-"), "{names:?}");
+        assert!(has("zpg-"), "{names:?}");
+        assert_eq!(has("pcs-"), crashed, "{names:?}");
+        let zpg: Vec<Vec<u8>> = names
+            .iter()
+            .filter(|f| f.starts_with("zpg-"))
+            .map(|f| std::fs::read(dir.join(f)).unwrap())
+            .collect();
+        let holds = |b: &[u8], m: &[u8]| b.windows(m.len()).any(|w| w == m);
+        assert!(zpg.iter().any(|b| holds(b, b"SUPDZPG2")), "a compact form");
+        if crashed {
+            assert!(zpg.iter().any(|b| holds(b, b"SUPDZST1")), "a stride form");
+        }
+    }
+}
+
+/// Each segment file of a store of files read whole by the engine's
+/// reader, against what `segments.txt` says it held when it was written:
+/// its count of keys and every pair a scan hands over.
+fn segments_read_as_written(fixture: &str) {
+    let text = std::fs::read_to_string(fixture_dir(fixture).join("segments.txt")).unwrap();
+    let mut want: Vec<(String, usize, Vec<(Vec<u8>, Vec<u8>)>)> = Vec::new();
+    for line in text.lines().filter(|l| !l.starts_with('#')) {
+        let w: Vec<&str> = line.split(' ').collect();
+        match w[0] {
+            "seg" => want.push((w[1].to_string(), w[2].parse().unwrap(), Vec::new())),
+            "kv" => want.last_mut().unwrap().2.push((unhex(w[1]), unhex(w[2]))),
+            "unread" => assert!(w[1].starts_with("direct-"), "{line}"),
+            s => panic!("a line of {s}"),
+        }
+    }
+    assert!(want.len() >= 2, "premise: segments listed");
+    for (name, keys, pairs) in want {
+        let bytes = std::fs::read(fixture_dir(fixture).join("store").join(&name)).unwrap();
+        let b = Blob::open(VecBytes(bytes)).unwrap_or_else(|e| panic!("{name}: {e}"));
+        assert_eq!(b.keys(), keys, "{name}: its keys");
+        let mut got = Vec::new();
+        b.scan(b"", usize::MAX, |k, v| got.push((k.to_vec(), v.to_vec())))
+            .unwrap();
+        assert_eq!(got, pairs, "{name}: its pairs");
+    }
+}
+
+/// The store read under each check of its key sections (`KeyCheck`): its
+/// segments' ordered indexes carry no facts, and under `AtFirstRead` its
+/// level-0 pieces are opened verified and their facts written back.
+fn reads_the_v4_store(name: &str, one_file: bool) {
+    for check in [
+        supdb::KeyCheck::AtOpen,
+        supdb::KeyCheck::AtFirstRead,
+        supdb::KeyCheck::Never,
+    ] {
+        reads_the_v4_store_under(name, one_file, check);
+    }
+}
+
+fn reads_the_v4_store_under(fixture: &str, one_file: bool, check: supdb::KeyCheck) {
+    let e = expected(fixture);
+    let d = copy(fixture);
+    let name = &format!("{fixture} under {check:?}");
+    premise(&d, one_file, fixture.ends_with("crashed"));
+    let opts = || Options {
+        key_check: check,
+        ..options(one_file)
+    };
+
+    let mut db = Db::open(&d, opts()).unwrap_or_else(|err| panic!("{name}: open: {err}"));
+    let mut want = e.keys.clone();
+    // A clean store has no batch in flight, and its last batch returned.
+    let none: Batch = (false, Vec::new());
+    let (flight, acked) = match e.batches.split_last().unwrap() {
+        (last, _) if last.0 => (&none, e.batches.as_slice()),
+        split => split,
+    };
+    for (_, kvs) in acked {
+        for (k, v) in kvs {
+            assert!(want.insert(k.clone(), vec![v.clone()]).is_none());
+        }
+    }
+    // The batch in flight at the kill: whole or absent.
+    let present = flight
+        .1
+        .iter()
+        .filter(|(k, _)| db.read_all(k, vf(&mut |_| {})).unwrap() > 0)
+        .count();
+    assert!(
+        present == 0 || present == flight.1.len(),
+        "{name}: the batch in flight is {present} of {} keys",
+        flight.1.len()
+    );
+    if present > 0 {
+        for (k, v) in &flight.1 {
+            want.insert(k.clone(), vec![v.clone()]);
+        }
+    }
+    hold_to(&db, &want, &format!("{name}: opened"));
+
+    // Writes over every part: a partition's key, the level-0 piece's, the
+    // log's, the run's, the empty key, and a key above all of them.
+    let mut writes: Vec<(Vec<u8>, Option<Vec<u8>>)> = Vec::new();
+    for (i, k) in want.keys().step_by(29).enumerate() {
+        let v = if i % 3 == 2 {
+            None
+        } else {
+            Some(format!("today-{i}").into_bytes())
+        };
+        writes.push((k.clone(), v));
+    }
+    writes.push((Vec::new(), Some(b"today-empty".to_vec())));
+    writes.push((acked[0].1[0].0.clone(), Some(b"today-run".to_vec())));
+    let mut above = want.keys().next_back().unwrap().clone();
+    above.extend_from_slice(b"-today");
+    writes.push((above, Some(b"today-above".to_vec())));
+    for (k, v) in writes {
+        match v {
+            Some(v) => {
+                db.append(&k, &v);
+                want.entry(k).or_default().push(v);
+            }
+            None => {
+                db.delete(&k);
+                want.remove(&k);
+            }
+        }
+    }
+    db.commit().unwrap();
+    hold_to(&db, &want, &format!("{name}: written"));
+    db.close().unwrap();
+
+    let db = Db::open(&d, opts()).unwrap_or_else(|err| panic!("{name}: reopen: {err}"));
+    hold_to(&db, &want, &format!("{name}: reopened"));
+    db.close().unwrap();
+    std::fs::remove_dir_all(&d).unwrap();
+}
+
+#[test]
+fn a_clean_store_of_files_reads_and_writes() {
+    reads_the_v4_store("files-clean", false);
+}
+
+#[test]
+fn a_killed_store_of_files_reads_and_writes() {
+    reads_the_v4_store("files-crashed", false);
+}
+
+#[test]
+fn a_clean_store_in_one_file_reads_and_writes() {
+    reads_the_v4_store("onefile-clean", true);
+}
+
+#[test]
+fn a_killed_store_in_one_file_reads_and_writes() {
+    reads_the_v4_store("onefile-crashed", true);
+}
+
+#[test]
+fn a_clean_store_of_files_segments_read_as_written() {
+    segments_read_as_written("files-clean");
+}
+
+#[test]
+fn a_killed_store_of_files_segments_read_as_written() {
+    segments_read_as_written("files-crashed");
+}

@@ -93,7 +93,10 @@ fn base() -> Vec<(Vec<u8>, Vec<Vec<u8>>)> {
     // One run of numbers at one width, each with one eight-byte value:
     // partitions of these take the stride form.
     for i in 0..1200u64 {
-        out.push((format!("n{i:011}").into_bytes(), vec![i.to_le_bytes().to_vec()]));
+        out.push((
+            format!("n{i:011}").into_bytes(),
+            vec![i.to_le_bytes().to_vec()],
+        ));
     }
     // Keys of 16 bytes: partitions fenced by whole keys.
     for i in 0..300 {
@@ -307,7 +310,11 @@ fn segments(dir: &Path, out: &Path) {
     names.sort();
     let mut f = std::fs::File::create(out).unwrap();
     writeln!(f, "# each segment as Blob reads it: seg <file> <keys>,").unwrap();
-    writeln!(f, "# then kv <key> <value> in hex for each pair a scan hands over").unwrap();
+    writeln!(
+        f,
+        "# then kv <key> <value> in hex for each pair a scan hands over"
+    )
+    .unwrap();
     for n in names {
         let bytes = std::fs::read(dir.join(&n)).unwrap();
         let Ok(b) = Blob::open(VecBytes(bytes)) else {
@@ -376,7 +383,12 @@ fn main() {
     }
 
     let mut f = std::fs::File::create(out.join("expected.txt")).unwrap();
-    writeln!(f, "# supdb store format 4 or 5 fixture: {} {}", args[2], args[3]).unwrap();
+    writeln!(
+        f,
+        "# supdb store format 4 or 5 fixture: {} {}",
+        args[2], args[3]
+    )
+    .unwrap();
     writeln!(f, "# key <hex> then its values in order; - is empty").unwrap();
     writeln!(
         f,
