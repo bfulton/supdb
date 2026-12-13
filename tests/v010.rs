@@ -349,13 +349,13 @@ fn a_v010_store_in_one_file_reads_and_writes() {
     reads_the_v010_store("onefile-clear", true);
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", feature = "cipher"))]
 #[test]
 fn a_v010_store_of_files_under_a_cipher_reads_and_writes() {
     reads_the_v010_store("files-cipher", false);
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", feature = "cipher"))]
 #[test]
 fn a_v010_store_in_one_file_under_a_cipher_reads_and_writes() {
     reads_the_v010_store("onefile-cipher", true);
