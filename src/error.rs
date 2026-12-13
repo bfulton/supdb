@@ -120,6 +120,7 @@ impl std::error::Error for Marked {
 
 /// `e` marked as answered by `kind`: of its own `io::ErrorKind`, its words
 /// and its source.
+#[cfg(not(target_family = "wasm"))]
 #[cold]
 pub(crate) fn marked(kind: ErrorKind, e: std::io::Error) -> std::io::Error {
     std::io::Error::new(e.kind(), Marked(kind, e))

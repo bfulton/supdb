@@ -1006,11 +1006,11 @@ fn marker_key_id(bytes: &[u8]) -> Result<u64> {
 
 /// The caller's name for the key of the store in `dir`, read without the
 /// key; `None` for a directory that holds no store under a cipher.
-pub fn key_id(dir: &Path) -> Result<Option<u64>> {
+pub fn key_id(dir: &Path) -> crate::Result<Option<u64>> {
     match std::fs::read(dir.join(MARKER)) {
-        Ok(bytes) => marker_key_id(&bytes).map(Some),
+        Ok(bytes) => marker_key_id(&bytes).map(Some).map_err(crate::Error::from),
         Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(e),
+        Err(e) => Err(crate::Error::from(e)),
     }
 }
 
@@ -1018,11 +1018,13 @@ pub fn key_id(dir: &Path) -> Result<Option<u64>> {
 /// beside a mark of the store (`CipherMark`); `None` for a directory that
 /// holds no store under a cipher. Drawn at random where the store is made
 /// and never changed, a copy of the store's directory included.
-pub fn store_id(dir: &Path) -> Result<Option<[u8; 16]>> {
+pub fn store_id(dir: &Path) -> crate::Result<Option<[u8; 16]>> {
     match std::fs::read(dir.join(MARKER)) {
-        Ok(bytes) => marker_read(&bytes).map(|m| Some(m.store_id)),
+        Ok(bytes) => marker_read(&bytes)
+            .map(|m| Some(m.store_id))
+            .map_err(crate::Error::from),
         Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(e),
+        Err(e) => Err(crate::Error::from(e)),
     }
 }
 
@@ -1120,7 +1122,7 @@ fn first_bound(dir: &Path) -> Result<u64> {
 ///
 /// A store open under `from`, here or elsewhere, goes on as it was -- it
 /// holds its own key already -- and opens under `to` the next time.
-pub fn rewrap(dir: &Path, from: &StoreCipher, to: &StoreCipher) -> Result<()> {
+pub fn rewrap(dir: &Path, from: &StoreCipher, to: &StoreCipher) -> crate::Result<()> {
     // The caller's ciphers are asked with nothing held, and the marker is
     // written only over the bytes the wrap was made from, read again
     // under the exclusion its writers share (`marker_excl`): an open of a
@@ -1147,13 +1149,13 @@ pub fn rewrap(dir: &Path, from: &StoreCipher, to: &StoreCipher) -> Result<()> {
         )?;
         let _excl = marker_excl(dir)?;
         if std::fs::read(dir.join(MARKER))? == read {
-            return write_marker(dir, &bytes);
+            return write_marker(dir, &bytes).map_err(crate::Error::from);
         }
     }
-    Err(Error::other(
+    Err(crate::Error::from(Error::other(
         "the store's marker changed under every attempt to write it again: it is being \
          handed to another key elsewhere; nothing was written",
-    ))
+    )))
 }
 
 /// How many times `rewrap` reads a marker that changed under it.

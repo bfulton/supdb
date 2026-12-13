@@ -9090,13 +9090,13 @@ fn a_read_that_does_not_end_in_the_caches_check_fails() {
             "Reader::read_values: line ",
         ),
         (
-            "        let r = self.scan_in(from, limit, f);\n        entered.finish(r)\n",
-            "        let r = self.scan_in(from, limit, f);\n        drop(entered);\n        r\n",
+            "        let r = self.scan_in(from, limit, f);\n        entered.finish(r).map_err(crate::Error::from)\n",
+            "        let r = self.scan_in(from, limit, f);\n        drop(entered);\n        r.map_err(crate::Error::from)\n",
             "Reader::scan: line ",
         ),
         (
-            "        let r = self.count_in(key);\n        entered.finish(r)\n",
-            "        let r = self.count_in(key);\n        drop(entered);\n        r\n",
+            "        let r = self.count_in(key);\n        entered.finish(r).map_err(crate::Error::from)\n",
+            "        let r = self.count_in(key);\n        drop(entered);\n        r.map_err(crate::Error::from)\n",
             "Reader::count: line ",
         ),
         (
@@ -9129,7 +9129,7 @@ fn a_read_that_does_not_end_in_the_caches_check_fails() {
         let e = read_ends_check(&text.replacen(from, to, 1)).expect_err(says);
         assert!(e.contains(says), "{says}: {e}");
     }
-    let at = "    pub fn scan<F: FnMut(&[u8], &[u8])>(&self, from: &[u8], limit: usize, f: F) -> Result<usize> {\n";
+    let at = "    pub fn scan<F: FnMut(&[u8], &[u8])>(\n";
     assert_eq!(text.matches(at).count(), 1, "the red input's anchor");
     let new = "    pub fn read_first<F: FnMut(&[u8])>(&self, key: &[u8], mut f: F) -> Result<u64> {\n        \
                let _e = self.enter();\n        let st = self.state();\n        \

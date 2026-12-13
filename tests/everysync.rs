@@ -105,7 +105,7 @@ impl Shape {
 struct Told {
     /// Each call by name, its answer, and whether the failure had been
     /// made when the call began.
-    answers: Vec<(String, std::io::Result<()>, bool)>,
+    answers: Vec<(String, supdb::Result<()>, bool)>,
     /// The commits a call that returned `Ok` promised a crash keeps.
     acked: usize,
     /// The commits that may stand: each that answered `Ok` before any call
@@ -131,7 +131,7 @@ struct Told {
 impl Told {
     /// A call's answer taken in: `promises` where its `Ok` says a crash
     /// keeps every commit made so far.
-    fn call(&mut self, what: String, promises: bool, before: bool, r: std::io::Result<()>) {
+    fn call(&mut self, what: String, promises: bool, before: bool, r: supdb::Result<()>) {
         match &r {
             Ok(()) if promises && !self.failed => self.acked = self.done,
             Ok(()) => {}

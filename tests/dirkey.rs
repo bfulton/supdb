@@ -534,7 +534,7 @@ fn a_creation_over_a_store_under_a_key_is_refused_and_changes_nothing() {
         let before = listing(&dir);
         let state = dirkey::state(&dir).unwrap();
         let e = Db::create(&dir, opts).err().expect(what);
-        assert_eq!(e.kind(), std::io::ErrorKind::AlreadyExists, "{what}: {e}");
+        assert_eq!(e.kind(), supdb::ErrorKind::Exists, "{what}: {e}");
         assert!(
             e.to_string()
                 .contains("a store is created only in an empty directory"),

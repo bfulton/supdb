@@ -264,12 +264,17 @@ impl Header {
     /// A header for `plain_len` bytes of plaintext in stored chunks of
     /// `1 << chunk_shift`. Refuses a shift outside the bounds and a length
     /// whose chunks a thirty-two-bit index cannot count.
-    pub fn new(plain_len: u64, chunk_shift: u32, id: [u8; 16], key_id: u64) -> Result<Header> {
+    pub fn new(
+        plain_len: u64,
+        chunk_shift: u32,
+        id: [u8; 16],
+        key_id: u64,
+    ) -> crate::Result<Header> {
         if !(MIN_CHUNK_SHIFT..=MAX_CHUNK_SHIFT).contains(&chunk_shift) {
-            return Err(refused(&format!(
+            return Err(crate::Error::from(refused(&format!(
                 "an encrypted object's chunk shift is {chunk_shift}, outside \
                  {MIN_CHUNK_SHIFT}..={MAX_CHUNK_SHIFT}"
-            )));
+            ))));
         }
         let mut prefix = [0u8; 8];
         prefix.copy_from_slice(&sha256(&id)[..8]);
@@ -289,7 +294,7 @@ impl Header {
             ))
         };
         if h.chunks() > 1 << 32 {
-            return Err(too_long());
+            return Err(crate::Error::from(too_long()));
         }
         DATA_START
             .checked_add(plain_len)
@@ -299,20 +304,24 @@ impl Header {
     }
 
     /// The header the first `Header::LEN` bytes of a stored object hold.
-    pub fn parse(bytes: &[u8]) -> Result<Header> {
+    pub fn parse(bytes: &[u8]) -> crate::Result<Header> {
         let Some(b) = bytes.get(..Header::LEN) else {
-            return Err(refused("too short to be an encrypted object"));
+            return Err(crate::Error::from(refused(
+                "too short to be an encrypted object",
+            )));
         };
         if b[..8] != MAGIC {
-            return Err(refused("not an encrypted object: the magic does not match"));
+            return Err(crate::Error::from(refused(
+                "not an encrypted object: the magic does not match",
+            )));
         }
         let u32_at = |at: usize| u32::from_le_bytes(b[at..at + 4].try_into().unwrap());
         let u64_at = |at: usize| u64::from_le_bytes(b[at..at + 8].try_into().unwrap());
         let version = u32_at(8);
         if version != VERSION {
-            return Err(refused(&format!(
+            return Err(crate::Error::from(refused(&format!(
                 "an encrypted object of version {version}; this reader reads version {VERSION}"
-            )));
+            ))));
         }
         Header::new(
             u64_at(16),
@@ -325,10 +334,12 @@ impl Header {
     /// The header of the object `src` holds, read without a key: what a
     /// caller that keeps several keys, or derives one per object, reads
     /// first.
-    pub fn read<B: Bytes + ?Sized>(src: &B) -> Result<Header> {
+    pub fn read<B: Bytes + ?Sized>(src: &B) -> crate::Result<Header> {
         let mut b = [0u8; Header::LEN];
         if src.len() < Header::LEN as u64 {
-            return Err(refused("too short to be an encrypted object"));
+            return Err(crate::Error::from(refused(
+                "too short to be an encrypted object",
+            )));
         }
         src.read_at(0, &mut b)?;
         Header::parse(&b)
@@ -678,7 +689,12 @@ impl Default for EncryptOptions {
 /// Publishing it is the caller's: written under a temporary name and renamed
 /// into place, as any object a reader may already hold open is replaced.
 #[cfg(unix)]
-pub fn encrypt<S, W, A>(src: &S, out: &mut W, aead: &A, opts: &EncryptOptions) -> Result<Header>
+pub fn encrypt<S, W, A>(
+    src: &S,
+    out: &mut W,
+    aead: &A,
+    opts: &EncryptOptions,
+) -> crate::Result<Header>
 where
     S: Bytes + ?Sized,
     W: Write + ?Sized,
@@ -700,7 +716,7 @@ pub fn encrypt_for<S, W, A>(
     aead: &A,
     opts: &EncryptOptions,
     context: &[u8],
-) -> Result<Header>
+) -> crate::Result<Header>
 where
     S: Bytes + ?Sized,
     W: Write + ?Sized,
@@ -931,7 +947,7 @@ pub fn encrypt_with_id<S, W, A>(
     opts: &EncryptOptions,
     id: [u8; 16],
     context: &[u8],
-) -> Result<Header>
+) -> crate::Result<Header>
 where
     S: Bytes + ?Sized,
     W: Write + ?Sized,
@@ -1008,7 +1024,7 @@ fn chunk_refused(c: u64) -> Error {
 /// writes to a place it discards on an error.
 ///
 /// The object is named by no context: `decrypt_for` with an empty one.
-pub fn decrypt<S, W, A>(src: &S, out: &mut W, aead: &A) -> Result<Header>
+pub fn decrypt<S, W, A>(src: &S, out: &mut W, aead: &A) -> crate::Result<Header>
 where
     S: Bytes + ?Sized,
     W: Write + ?Sized,
@@ -1019,7 +1035,7 @@ where
 
 /// `decrypt` of the object the writer bound to `context`
 /// (`encrypt_for`): another object's envelope fails its first tag.
-pub fn decrypt_for<S, W, A>(src: &S, out: &mut W, aead: &A, context: &[u8]) -> Result<Header>
+pub fn decrypt_for<S, W, A>(src: &S, out: &mut W, aead: &A, context: &[u8]) -> crate::Result<Header>
 where
     S: Bytes + ?Sized,
     W: Write + ?Sized,
@@ -1047,7 +1063,7 @@ where
             }
         }
         if !aead.decrypt(&hdr.nonce(c), &aad, &mut buf[at..], &tag) {
-            return Err(chunk_refused(c));
+            return Err(crate::Error::from(chunk_refused(c)));
         }
         if buf.len() >= WRITE_PIECE {
             out.write_all(buf)?;
@@ -1388,7 +1404,7 @@ pub struct Encrypted<B: Bytes, A: Aead> {
 impl<B: Bytes, A: Aead> Encrypted<B, A> {
     /// Open the object `src` holds, keeping every chunk it decrypts
     /// (`ReadOptions::default`).
-    pub fn open(src: B, aead: A) -> Result<Encrypted<B, A>> {
+    pub fn open(src: B, aead: A) -> crate::Result<Encrypted<B, A>> {
         Encrypted::open_with(src, aead, &ReadOptions::default())
     }
 
@@ -1397,7 +1413,7 @@ impl<B: Bytes, A: Aead> Encrypted<B, A> {
     /// a changed header and a length that is not the header's are refused
     /// here and not at some later read. The object is named by no context:
     /// `open_for` with an empty one.
-    pub fn open_with(src: B, aead: A, opts: &ReadOptions) -> Result<Encrypted<B, A>> {
+    pub fn open_with(src: B, aead: A, opts: &ReadOptions) -> crate::Result<Encrypted<B, A>> {
         Encrypted::open_for(src, aead, &[], opts)
     }
 
@@ -1410,7 +1426,7 @@ impl<B: Bytes, A: Aead> Encrypted<B, A> {
         aead: A,
         context: &[u8],
         opts: &ReadOptions,
-    ) -> Result<Encrypted<B, A>> {
+    ) -> crate::Result<Encrypted<B, A>> {
         let hdr = checked_header(&src)?;
         #[cfg(target_family = "wasm")]
         let _ = opts;
@@ -1816,7 +1832,7 @@ mod tests {
 
     fn open<B: Bytes>(src: B, key: u64, keep: u64) -> Result<Encrypted<B, Toy>> {
         let opts = ReadOptions { keep_bytes: keep };
-        Encrypted::open_with(src, Toy::new(key), &opts)
+        Ok(Encrypted::open_with(src, Toy::new(key), &opts)?)
     }
 
     fn plain(n: usize) -> Vec<u8> {

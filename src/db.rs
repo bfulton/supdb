@@ -12263,7 +12263,7 @@ impl SegmentWriter {
         opts: &SegmentOptions,
         write: &SegmentWrite,
         reserve: usize,
-    ) -> Result<SegmentWriter> {
+    ) -> crate::Result<SegmentWriter> {
         let mut w = SegmentWriter::create(path, opts)?;
         // Every field of `SegmentWrite`, and the reserve. If a setter is
         // added to this writer without a field beside it here, this stops
@@ -12303,7 +12303,7 @@ impl SegmentWriter {
         write: &SegmentWrite,
         generation: u64,
         items: &[(&[u8], &[&[u8]])],
-    ) -> Result<usize> {
+    ) -> crate::Result<usize> {
         let lengths: Vec<(usize, usize)> = items
             .iter()
             .map(|(k, vals)| {
@@ -12346,7 +12346,7 @@ impl SegmentWriter {
     /// tests' seams beside them took registers from that caller's loop, a
     /// spill a key of the seal probe's.
     #[inline(never)]
-    pub fn create(path: &Path, opts: &SegmentOptions) -> Result<SegmentWriter> {
+    pub fn create(path: &Path, opts: &SegmentOptions) -> crate::Result<SegmentWriter> {
         // Read as well as write: `finish` reads the streamed records back to
         // compute the key section's checksum row.
         let file = vault::create_rw(path)?;
@@ -12480,17 +12480,21 @@ impl SegmentWriter {
     /// A commit marker after the records so far, in the records-first
     /// layout: what `recover_direct` cuts at. A batch of a direct segment
     /// ends with one, before its sync, so a crash leaves whole batches.
-    pub fn mark(&mut self) -> Result<()> {
+    pub fn mark(&mut self) -> crate::Result<()> {
         if self.open_key.is_some() {
-            return Err(err("segment writer: mark while a key is open"));
+            return Err(crate::Error::from(err(
+                "segment writer: mark while a key is open",
+            )));
         }
         if self.layout()? != Layout::RecordsFirst {
-            return Err(err(
+            return Err(crate::Error::from(err(
                 "segment writer: a marker needs the records-first layout",
-            ));
+            )));
         }
         if !self.marks {
-            return Err(err("segment writer: mark on a writer not set to mark"));
+            return Err(crate::Error::from(err(
+                "segment writer: mark on a writer not set to mark",
+            )));
         }
         // The batch's records, hashed and written as one; the CRC of the
         // concatenation is the CRC the records chained one by one gave.
@@ -12739,14 +12743,14 @@ impl SegmentWriter {
         self.out.file_written()
     }
 
-    pub fn sync(&mut self) -> Result<()> {
+    pub fn sync(&mut self) -> crate::Result<()> {
         // One compare for everything a sync may have to answer first
         // (`AlignedWriter::fault`): a test's seam, a write that failed
         // since the last sync, a sync that failed.
         if self.out.fault != 0 {
-            return self.sync_attended();
+            return self.sync_attended().map_err(crate::Error::from);
         }
-        self.sync_with(false, true)
+        self.sync_with(false, true).map_err(crate::Error::from)
     }
 
     /// A sync whose writer has something to answer (`AlignedWriter::fault`):
@@ -12893,7 +12897,7 @@ impl SegmentWriter {
     /// The keys and values a direct segment's stream holds up to its last
     /// commit marker, in order: what a crash left acknowledged
     /// (`walk_run`), each copied out.
-    pub fn recover_direct(path: &Path) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
+    pub fn recover_direct(path: &Path) -> crate::Result<Vec<(Vec<u8>, Vec<u8>)>> {
         let run = SegmentWriter::walk_run(path)?;
         Ok((0..run.len())
             .map(|i| {
@@ -13219,7 +13223,7 @@ impl SegmentWriter {
     /// The sequence the merge's output in `path` says it covers; none for a
     /// file that is no merge's output (`merge_note_end`).
     #[doc(hidden)]
-    pub fn merge_end_of(path: &Path) -> Result<Option<u64>> {
+    pub fn merge_end_of(path: &Path) -> crate::Result<Option<u64>> {
         Ok(merge_note_end(&SegmentWriter::head_of(path)?))
     }
 
@@ -13348,23 +13352,27 @@ impl SegmentWriter {
     /// writer refuses anything else rather than build an index whose
     /// directory disagrees with its records, and refuses a key longer than
     /// [`MAX_KEY_LEN`] bytes.
-    pub fn begin(&mut self, key: &[u8]) -> Result<()> {
+    pub fn begin(&mut self, key: &[u8]) -> crate::Result<()> {
         if self.deferred.is_some() {
-            return Err(err(
+            return Err(crate::Error::from(err(
                 "segment writer: a writer whose keys are deferred takes streamed records only",
-            ));
+            )));
         }
         if self.open_key.is_some() {
-            return Err(err("segment writer: begin while a key is open"));
+            return Err(crate::Error::from(err(
+                "segment writer: begin while a key is open",
+            )));
         }
         if key.len() > u16::MAX as usize {
-            return Err(err("segment writer: key longer than 65,535 bytes"));
+            return Err(crate::Error::from(err(
+                "segment writer: key longer than 65,535 bytes",
+            )));
         }
         if let Some(&(s, l)) = self.spans.last() {
             if key <= &self.key_arena[s..s + l] {
-                return Err(err(
+                return Err(crate::Error::from(err(
                     "segment writer: keys must arrive in strictly increasing order",
-                ));
+                )));
             }
         }
         self.layout()?;
@@ -13391,13 +13399,13 @@ impl SegmentWriter {
     }
 
     /// Close the open key: place its run in a block and record the extent.
-    pub fn end(&mut self) -> Result<()> {
+    pub fn end(&mut self) -> crate::Result<()> {
         self.end_with(false)
     }
 
     /// `end`, with the extent flagged as a tombstone: this run supersedes
     /// every older value of the key, in every older segment.
-    pub fn end_with(&mut self, tombstone: bool) -> Result<()> {
+    pub fn end_with(&mut self, tombstone: bool) -> crate::Result<()> {
         let (start, len) = self
             .open_key
             .take()
@@ -13408,11 +13416,15 @@ impl SegmentWriter {
         // since `value` took each length as 32 bits and a run's offsets are
         // 32 bits too, and the run, prefixed, after.
         if self.raw.len() > self.max_extent {
-            return self.end_cut(start, len, tombstone);
+            return self
+                .end_cut(start, len, tombstone)
+                .map_err(crate::Error::from);
         }
         let (last, flag) = crate::index::encode_run(&self.raw, &self.lens, &mut self.run);
         if self.run.len() > self.max_extent {
-            return self.end_cut(start, len, tombstone);
+            return self
+                .end_cut(start, len, tombstone)
+                .map_err(crate::Error::from);
         }
         self.last = last as usize;
         // A put is its key and value and a delete its key and sixteen, as
@@ -13425,9 +13437,9 @@ impl SegmentWriter {
         self.lens.clear();
         let n = self.run.len();
         if self.records >= Ext::FIXED {
-            return Err(err(
+            return Err(crate::Error::from(err(
                 "segment writer: a key's values exceed the extent's count",
-            ));
+            )));
         }
         let count = self.records | flag | if tombstone { Ext::TOMBSTONE } else { 0 };
         let layout = self.layout()?;
@@ -13504,7 +13516,7 @@ impl SegmentWriter {
                 self.recs_len += wrote;
                 self.hashes.push(self.seed.hash(key));
                 if self.recs_len > flatindex::MAX_RECS {
-                    return Err(err(RECS_REFUSED));
+                    return Err(crate::Error::from(err(RECS_REFUSED)));
                 }
             }
             Layout::BlocksFirst => {
@@ -13675,11 +13687,11 @@ impl SegmentWriter {
     /// carry inline, an empty one, or a blocks-first layout take the three
     /// calls. A key or a value past the limits
     /// `begin` and `value` name is refused as they refuse it.
-    pub fn put_one(&mut self, key: &[u8], value: &[u8]) -> Result<()> {
+    pub fn put_one(&mut self, key: &[u8], value: &[u8]) -> crate::Result<()> {
         if self.deferred.is_some() {
-            return Err(err(
+            return Err(crate::Error::from(err(
                 "segment writer: a writer whose keys are deferred takes streamed records only",
-            ));
+            )));
         }
         if value.is_empty() || !inlines(self.inline_max, value.len()) {
             self.begin(key)?;
@@ -13687,16 +13699,20 @@ impl SegmentWriter {
             return self.end();
         }
         if self.open_key.is_some() {
-            return Err(err("segment writer: begin while a key is open"));
+            return Err(crate::Error::from(err(
+                "segment writer: begin while a key is open",
+            )));
         }
         if key.len() > u16::MAX as usize {
-            return Err(err("segment writer: key longer than 65,535 bytes"));
+            return Err(crate::Error::from(err(
+                "segment writer: key longer than 65,535 bytes",
+            )));
         }
         if let Some(&(s, l)) = self.spans.last() {
             if key <= &self.key_arena[s..s + l] {
-                return Err(err(
+                return Err(crate::Error::from(err(
                     "segment writer: keys must arrive in strictly increasing order",
-                ));
+                )));
             }
         }
         let layout = self.layout()?;
@@ -13740,7 +13756,7 @@ impl SegmentWriter {
         self.recs_len += wrote;
         self.hashes.push(self.seed.hash(key));
         if self.recs_len > flatindex::MAX_RECS {
-            return Err(err(RECS_REFUSED));
+            return Err(crate::Error::from(err(RECS_REFUSED)));
         }
         self.spans.push((start, key.len()));
         Ok(())
@@ -13972,8 +13988,10 @@ impl SegmentWriter {
     // by an instruction a key (the seal probe, +102,550 over 100,000 keys
     // against 1ebd01f2; -99,984 with this).
     #[inline(never)]
-    pub fn finish(self, generation: u64) -> Result<()> {
-        self.finish_unsynced(generation)?.sync_all()
+    pub fn finish(self, generation: u64) -> crate::Result<()> {
+        self.finish_unsynced(generation)?
+            .sync_all()
+            .map_err(crate::Error::from)
     }
 
     /// `finish` with the fsync left to the caller, which gets the file
@@ -15043,7 +15061,7 @@ impl PieceWriter {
         // already are, sorted: 2.2ns a key against the 20.2ns a later pass
         // spends reading them back out of the finished segment.
         self.1.push(k);
-        self.0.begin(k)
+        self.0.begin(k).map_err(std::io::Error::from)
     }
 
     /// Infallible at the call so it can sit inside a read callback.
@@ -15070,7 +15088,7 @@ impl PieceWriter {
             self.2.any = true;
             self.2.bare |= self.0.records == 0;
         }
-        self.0.end_with(tombstone)
+        self.0.end_with(tombstone).map_err(std::io::Error::from)
     }
 
     /// `begin`, one `value` and `end` as one call
@@ -15078,7 +15096,7 @@ impl PieceWriter {
     /// `begin` puts it.
     fn put_one(&mut self, k: &[u8], v: &[u8]) -> Result<()> {
         self.1.push(k);
-        self.0.put_one(k, v)
+        self.0.put_one(k, v).map_err(std::io::Error::from)
     }
 
     /// `SegmentWriter::one_len`.
@@ -15180,7 +15198,7 @@ impl PieceWriter {
         self.0.set_merge_output(end_seq)
     }
     fn sync(&mut self) -> Result<()> {
-        self.0.sync()
+        self.0.sync().map_err(std::io::Error::from)
     }
 
     fn write_out(&mut self) -> Result<()> {
@@ -15628,7 +15646,7 @@ impl Seg {
                 ..Default::default()
             },
         )
-        .map_err(|e| Seg::refused(dir, name, e))?;
+        .map_err(|e| Seg::refused(dir, name, std::io::Error::from(e)))?;
         // A plain segment opened outside a phase of point reads keeps
         // the kernel's default advice, which reads around a fault; a
         // paged mapping's envelope is opened advised for reads far
@@ -15884,7 +15902,7 @@ impl Seg {
         write_ord(dir, name, &b.finish_bound_in(row), true)?;
         let ord = crate::ordindex::OrdIndex::open_bound(&path, blob.keys(), row).map_err(|e| {
             vault::context(
-                e,
+                std::io::Error::from(e),
                 &format!("ordered index rebuilt after `{first}` and refused again"),
             )
         })?;
@@ -16051,7 +16069,7 @@ impl Seg {
                 },
                 carried,
             )
-            .map_err(|e| Seg::refused(dir, name, e))?;
+            .map_err(|e| Seg::refused(dir, name, std::io::Error::from(e)))?;
         if let Some(c) = &checks {
             c.keep_for(damage.clone(), name);
         }
@@ -26397,7 +26415,7 @@ mod store_format {
         let e = Db::open(&d, Options::default())
             .err()
             .expect("a newer store refused");
-        assert_eq!(e.kind(), std::io::ErrorKind::Unsupported, "{e}");
+        assert_eq!(e.kind(), crate::ErrorKind::Unsupported, "{e}");
         assert!(e.to_string().contains("a newer release's"), "{e}");
         assert_eq!(
             the_directory(&d),
@@ -26442,7 +26460,7 @@ mod store_format {
         std::fs::write(d.join(slot_after(&m, m.seq + 1)), newer).unwrap();
         let before = the_directory(&d);
         let e = Db::open(&d, Options::default()).err().expect("refused");
-        assert_eq!(e.kind(), std::io::ErrorKind::Unsupported, "{e}");
+        assert_eq!(e.kind(), crate::ErrorKind::Unsupported, "{e}");
         let version = format!("manifest version {}", MANIFEST_MAGIC[8] + 1);
         assert!(e.to_string().contains(&version), "{e}");
         assert_eq!(the_directory(&d), before);
@@ -28325,7 +28343,7 @@ fn compact_run<R: MergeRest>(plan: MergePlan, rest: R) -> Result<MergeOut> {
                 for &(i, rank) in &tied[start..] {
                     blobs[i]
                         .values_at(rank, |v| w.value(v))
-                        .map_err(|e| vault::context(e, "compact read"))?;
+                        .map_err(|e| vault::context(std::io::Error::from(e), "compact read"))?;
                 }
                 Ok(())
             })
@@ -28360,7 +28378,7 @@ fn compact_run<R: MergeRest>(plan: MergePlan, rest: R) -> Result<MergeOut> {
                 for &(i, exts, tail) in &found[start..] {
                     blobs[i]
                         .read_exts(&exts, tail, |v| w.value(v))
-                        .map_err(|e| vault::context(e, "compact read"))?;
+                        .map_err(|e| vault::context(std::io::Error::from(e), "compact read"))?;
                 }
                 Ok(())
             })?;
@@ -28466,6 +28484,7 @@ fn merge_open_inputs<R: MergeRest>(
             // Damage the input's own checks found is the input's
             // (`InputDamage`); any other failure is worded keeping a
             // failed sync's mark (`vault::context`).
+            let e = std::io::Error::from(e);
             let input = format!("{what} input {}", vault::shown(dir, name));
             if e.kind() == std::io::ErrorKind::InvalidData && !vault::is_sync_failure(&e) {
                 InputDamage::error(name, format!("{input}: {e}"))
@@ -34441,7 +34460,7 @@ impl Cursor<'_> {
     /// with the answer a scan's end gives (a failure a store under a cipher
     /// met while it was read). An error ends the cursor: every call after
     /// it answers `None`.
-    pub fn next_value(&mut self) -> Result<Option<(&[u8], &[u8])>> {
+    pub fn next_value(&mut self) -> crate::Result<Option<(&[u8], &[u8])>> {
         if self.at == self.bufs.items.len() {
             self.fill()?;
             if self.at == self.bufs.items.len() {
@@ -34678,18 +34697,21 @@ impl Reader {
     /// `commit` freezes it, and the write is made again after that.
     /// `InvalidInput`, with nothing written, for a key longer than
     /// [`MAX_KEY_LEN`] or a value longer than [`MAX_VALUE_LEN`].
-    pub fn put(&self, key: &[u8], value: &[u8]) -> Result<bool> {
+    pub fn put(&self, key: &[u8], value: &[u8]) -> crate::Result<bool> {
         self.write_shared(key, SharedWrite::Put(value))
+            .map_err(crate::Error::from)
     }
 
     /// `value` added to `key`'s values, as `put` writes: see there.
-    pub fn append(&self, key: &[u8], value: &[u8]) -> Result<bool> {
+    pub fn append(&self, key: &[u8], value: &[u8]) -> crate::Result<bool> {
         self.write_shared(key, SharedWrite::Append(value))
+            .map_err(crate::Error::from)
     }
 
     /// Every value of `key` ended, as `put` writes: see there.
-    pub fn delete(&self, key: &[u8]) -> Result<bool> {
+    pub fn delete(&self, key: &[u8]) -> crate::Result<bool> {
         self.write_shared(key, SharedWrite::Delete)
+            .map_err(crate::Error::from)
     }
 
     /// `put` on condition: `value` put over `key` only where the key's
@@ -34699,13 +34721,20 @@ impl Reader {
     /// handles lose no write between a read and a put. `Refused`, with
     /// nothing written, where the newest value is another; `Full` where
     /// `put` would answer `false`.
-    pub fn put_if(&self, key: &[u8], expect: Option<&[u8]>, value: &[u8]) -> Result<CondWrite> {
+    pub fn put_if(
+        &self,
+        key: &[u8],
+        expect: Option<&[u8]>,
+        value: &[u8],
+    ) -> crate::Result<CondWrite> {
         self.write_shared_if(key, expect, SharedWrite::Put(value))
+            .map_err(crate::Error::from)
     }
 
     /// `delete` on condition, as `put_if` writes: see there.
-    pub fn delete_if(&self, key: &[u8], expect: Option<&[u8]>) -> Result<CondWrite> {
+    pub fn delete_if(&self, key: &[u8], expect: Option<&[u8]>) -> crate::Result<CondWrite> {
         self.write_shared_if(key, expect, SharedWrite::Delete)
+            .map_err(crate::Error::from)
     }
 
     /// A handle's conditional write: in the live table where it holds the
@@ -35186,7 +35215,7 @@ impl Reader {
     /// the values as they stood before it. `false` where the live table is
     /// full, as `put` answers, nothing written, and what `f` was given then
     /// no read of the key's.
-    pub fn rmw(&self, key: &[u8], value: &[u8], mut f: impl FnMut(&[u8])) -> Result<bool> {
+    pub fn rmw(&self, key: &[u8], value: &[u8], mut f: impl FnMut(&[u8])) -> crate::Result<bool> {
         // As `put` refuses a key or a value past its limit.
         write_fits(key, value)?;
         self.may_write_shared()?;
@@ -35235,7 +35264,7 @@ impl Reader {
                 // Full, or refused under this thread's own hold.
                 SharedRmw::Whole(false) => {
                     return match stripe_refusal() {
-                        Some(e) => Err(e),
+                        Some(e) => Err(crate::Error::from(e)),
                         None => Ok(false),
                     };
                 }
@@ -35251,6 +35280,7 @@ impl Reader {
         }
         drop(l);
         self.rmw_spread(st, hash, key, value, hint, &mut f)
+            .map_err(crate::Error::from)
     }
 
     /// Whether this handle may write the shared live table, its slot among
@@ -39229,7 +39259,7 @@ impl Reader {
             Some(true) if seg.raw().key_at(rank) == Some(key) => Some(
                 seg.raw()
                     .values_at(rank, &mut *f)
-                    .map_err(|e| vault::context(e, "segment read"))?,
+                    .map_err(|e| vault::context(std::io::Error::from(e), "segment read"))?,
             ),
             _ => None,
         };
@@ -39440,7 +39470,7 @@ impl Reader {
         let raw = || {
             seg.raw()
                 .count(key)
-                .map_err(|e| vault::context(e, "segment count"))
+                .map_err(|e| vault::context(std::io::Error::from(e), "segment count"))
         };
         if !self.z_on() {
             return raw();
@@ -39622,7 +39652,7 @@ impl Reader {
         let raw = |f: &mut F| {
             seg.raw()
                 .values_at(rank, &mut *f)
-                .map_err(|e| vault::context(e, "segment scan read"))
+                .map_err(|e| vault::context(std::io::Error::from(e), "segment scan read"))
         };
         if !self.z_on() {
             return raw(f);
@@ -39731,7 +39761,7 @@ impl Reader {
         } else {
             seg.raw()
                 .values_at(rank, &mut *f)
-                .map_err(|e| vault::context(e, "block cache read"))
+                .map_err(|e| vault::context(std::io::Error::from(e), "block cache read"))
         }
     }
 
@@ -40178,9 +40208,9 @@ impl Reader {
     /// Every value `key` holds, each handed to `f` in the order it was
     /// written. Returns the number of values handed: zero for a key that
     /// holds none, absent or deleted.
-    pub fn read_all<F: FnMut(&[u8])>(&self, key: &[u8], f: F) -> Result<u64> {
+    pub fn read_all<F: FnMut(&[u8])>(&self, key: &[u8], f: F) -> crate::Result<u64> {
         let _entered = self.enter();
-        self.read_all_in::<F, false>(key, f)
+        (self.read_all_in::<F, false>(key, f)).map_err(crate::Error::from)
     }
 
     /// A read's answer where a piece of a key section of the store has
@@ -40529,7 +40559,9 @@ impl Reader {
                     .read_all_fixed_hashed(key, self.placed_word(seg, key), f)
                 {
                     Ok(k) => n += k,
-                    Err(e) => return Some(Err(vault::context(e, "segment read"))),
+                    Err(e) => {
+                        return Some(Err(vault::context(std::io::Error::from(e), "segment read")))
+                    }
                 }
             }
         }
@@ -40652,7 +40684,9 @@ impl Reader {
                     .read_all_fixed_hashed(key, self.placed_word(seg, key), f)
                 {
                     Ok(k) => n += k,
-                    Err(e) => return Some(Err(vault::context(e, "segment read"))),
+                    Err(e) => {
+                        return Some(Err(vault::context(std::io::Error::from(e), "segment read")))
+                    }
                 }
             }
         }
@@ -40742,7 +40776,9 @@ impl Reader {
                     .read_all_fixed_hashed(key, self.placed_word(seg, key), f)
                 {
                     Ok(k) => below = k,
-                    Err(e) => return Some(Err(vault::context(e, "segment read"))),
+                    Err(e) => {
+                        return Some(Err(vault::context(std::io::Error::from(e), "segment read")))
+                    }
                 }
             }
         }
@@ -40865,7 +40901,7 @@ impl Reader {
         let seg_read = |seg: &Seg, f: &mut F| {
             seg.raw()
                 .read_all_fixed_hashed(key, seg.word(key), f)
-                .map_err(|e| vault::context(e, "segment read"))
+                .map_err(|e| vault::context(std::io::Error::from(e), "segment read"))
         };
         if start == 0 {
             if let Some(seg) = part {
@@ -41106,10 +41142,15 @@ impl Reader {
     /// handed over. A key counts toward the limit only where it holds a
     /// value: a key a delete left no value of is no key of a scan's,
     /// wherever the delete and the values it took lie.
-    pub fn scan<F: FnMut(&[u8], &[u8])>(&self, from: &[u8], limit: usize, f: F) -> Result<usize> {
+    pub fn scan<F: FnMut(&[u8], &[u8])>(
+        &self,
+        from: &[u8],
+        limit: usize,
+        f: F,
+    ) -> crate::Result<usize> {
         let entered = self.enter();
         let r = self.scan_in(from, limit, f);
-        entered.finish(r)
+        entered.finish(r).map_err(crate::Error::from)
     }
 
     /// `scan` as one page of a walk taken a page at a time: the keys it
@@ -41123,7 +41164,7 @@ impl Reader {
         from: &[u8],
         limit: usize,
         mut f: F,
-    ) -> Result<Page> {
+    ) -> crate::Result<Page> {
         if limit == 0 {
             return Ok(Page {
                 keys: 0,
@@ -47643,14 +47684,14 @@ impl Reader {
     /// store as it stands, for a measurement of a form's layout: the
     /// same content laid out by a build rather than by the patches.
     #[doc(hidden)]
-    pub fn refill_forms(&mut self) -> Result<()> {
+    pub fn refill_forms(&mut self) -> crate::Result<()> {
         std::mem::forget(self.enter());
         let op = Op(self);
         self.drop_blocks_for(3);
         self.fs().publish_due.set(true);
         let done = self.maintain_forms();
         drop(op);
-        done
+        done.map_err(crate::Error::from)
     }
 
     /// A test's: the writer's block forms dropped as a look whose rebase
@@ -48844,10 +48885,9 @@ impl Reader {
             for (j, c) in l0.iter_mut().enumerate() {
                 if c.key == Some(key) {
                     if j + 1 >= start {
-                        c.seg
-                            .raw()
-                            .values_at(c.rank, &mut emit)
-                            .map_err(|e| vault::context(e, "segment scan read"))?;
+                        c.seg.raw().values_at(c.rank, &mut emit).map_err(|e| {
+                            vault::context(std::io::Error::from(e), "segment scan read")
+                        })?;
                     }
                     c.rank += 1;
                     c.key = c.seg.raw().key_at(c.rank);
@@ -48883,10 +48923,10 @@ impl Reader {
     /// Values of `key` across every source. O(extents) per segment touched:
     /// each extent carries its record count (`Ext::count`, format v5), so no
     /// block is read. The memtable keeps a live count per key.
-    pub fn count(&self, key: &[u8]) -> Result<u64> {
+    pub fn count(&self, key: &[u8]) -> crate::Result<u64> {
         let entered = self.enter();
         let r = self.count_in(key);
-        entered.finish(r)
+        entered.finish(r).map_err(crate::Error::from)
     }
 
     #[inline(always)]
@@ -48912,7 +48952,7 @@ impl Reader {
         let raw_count = |s: &Seg| {
             s.raw()
                 .count_hashed(key, s.word(key))
-                .map_err(|e| vault::context(e, "segment count"))
+                .map_err(|e| vault::context(std::io::Error::from(e), "segment count"))
         };
         let part = segs[..np].get(at).filter(|s| holds(s));
         let l0 = st.pieces_over(np, at);
@@ -50284,7 +50324,7 @@ impl Db {
     /// the log, the reader table and the run's spare -- took registers from
     /// that caller's loop, two moves an operation of the merge probe's.
     #[inline(never)]
-    pub fn create(dir: &Path, mut opts: Options) -> Result<Db> {
+    pub fn create(dir: &Path, mut opts: Options) -> crate::Result<Db> {
         check_options(&opts)?;
         hold_seal_under_recs(&mut opts);
         let starts_random = opts.read_advice.starts_random();
@@ -50310,7 +50350,7 @@ impl Db {
         let names = vault::names(dir)?;
         let first = dir_verdict(&names);
         if matches!(first, DirVerdict::Store | DirVerdict::Other) {
-            return Err(create_refused(dir, &names, &first));
+            return Err(crate::Error::from(create_refused(dir, &names, &first)));
         }
         if let Some(seam) = &opts.create_seam {
             (seam.0)();
@@ -50388,7 +50428,7 @@ impl Db {
         if let Err(e) = made {
             // The vault let go first: its directory is the real one again.
             drop(held);
-            return Err(put_back(dir, found, lock, e));
+            return Err(crate::Error::from(put_back(dir, found, lock, e)));
         }
         let mut lock = Some(lock.expect("the creation's lock, taken above"));
         let real = dir.to_path_buf();
@@ -50967,6 +51007,7 @@ impl Db {
             Ok(db)
         })();
         made.map_err(|e| put_back(&real, found, lock.take(), e))
+            .map_err(crate::Error::from)
     }
 
     /// An open's verdict on `dir` before it reads a store there
@@ -51061,7 +51102,7 @@ impl Db {
     /// A store with one slot file, which the shape before the slots left,
     /// gets the other, the directory fsynced before it is made and after,
     /// before the open removes anything.
-    pub fn open(dir: &Path, mut opts: Options) -> Result<Db> {
+    pub fn open(dir: &Path, mut opts: Options) -> crate::Result<Db> {
         check_options(&opts)?;
         hold_seal_under_recs(&mut opts);
         // An open opens a store and never makes one: a directory with no
@@ -51252,7 +51293,9 @@ impl Db {
                     ))
                 };
                 if opts.manifest_pending {
-                    return Err(refused("which opens under no manifest_pending".into()));
+                    return Err(crate::Error::from(refused(
+                        "which opens under no manifest_pending".into(),
+                    )));
                 }
                 match &held {
                     None => {
@@ -51750,7 +51793,9 @@ impl Db {
                 }
                 Some((start, chained)) => {
                     if runs.insert(start, (id, tmp, chained)).is_some() {
-                        return Err(err("two runs of ordered ingest start at one sequence"));
+                        return Err(crate::Error::from(err(
+                            "two runs of ordered ingest start at one sequence",
+                        )));
                     }
                 }
             }
@@ -51833,20 +51878,20 @@ impl Db {
             for (&start, (id, tmp, chained)) in &runs {
                 if start < at {
                     if !Db::run_walked(&mut run_walks, *id, tmp)?.is_empty() {
-                        return Err(err(
+                        return Err(crate::Error::from(err(
                             "a run of ordered ingest starts inside the sequence the log's frames hold",
-                        ));
+                        )));
                     }
                     continue;
                 }
                 if *chained {
-                    return Err(std::io::Error::new(
+                    return Err(crate::Error::from(std::io::Error::new(
                         std::io::ErrorKind::InvalidData,
                         format!(
                             "a record is lost: the history ends at sequence {at}, and a run of \
                              ordered ingest that began at {start} says everything before it was synced"
                         ),
-                    ));
+                    )));
                 }
             }
             let cut = !runs.is_empty() || !noteless.is_empty();
@@ -52024,7 +52069,7 @@ impl Db {
             )?;
             links.push(link);
             if let Some(e) = refused.take() {
-                return Err(e);
+                return Err(crate::Error::from(e));
             }
             // A file the log ended at answers no frame of its own applied
             // (`replay_frames`), and the sequence the fill reached.
@@ -52049,7 +52094,7 @@ impl Db {
             from = run_held(from, u64::MAX)?;
         }
         if named > from {
-            return Err(Wal::named_past(named, from));
+            return Err(crate::Error::from(Wal::named_past(named, from)));
         }
         // A store behind the mark the caller holds, where no walk ahead of
         // the replay was made to say so (`log_named_past_runs`).
@@ -54224,13 +54269,20 @@ impl Db {
     /// a store whose handles write a shared live table
     /// (`Options::shared_writers`) the check and the write are made in one
     /// hold of the key, as a handle's `put_if` makes them.
-    pub fn put_if(&mut self, key: &[u8], expect: Option<&[u8]>, value: &[u8]) -> Result<bool> {
+    pub fn put_if(
+        &mut self,
+        key: &[u8],
+        expect: Option<&[u8]>,
+        value: &[u8],
+    ) -> crate::Result<bool> {
         self.write_if(key, expect, SharedWrite::Put(value))
+            .map_err(crate::Error::from)
     }
 
     /// `delete` on condition, as `put_if` writes: see there.
-    pub fn delete_if(&mut self, key: &[u8], expect: Option<&[u8]>) -> Result<bool> {
+    pub fn delete_if(&mut self, key: &[u8], expect: Option<&[u8]>) -> crate::Result<bool> {
         self.write_if(key, expect, SharedWrite::Delete)
+            .map_err(crate::Error::from)
     }
 
     fn write_if(&mut self, key: &[u8], expect: Option<&[u8]>, w: SharedWrite<'_>) -> Result<bool> {
@@ -54377,7 +54429,7 @@ impl Db {
             }
             if let Err(e) = self.seal() {
                 self.shared_local = l;
-                self.pending_err.get_or_insert(e);
+                self.pending_err.get_or_insert(std::io::Error::from(e));
                 return;
             }
             self.own_seal_hold();
@@ -54482,13 +54534,13 @@ impl Db {
     /// (`Options::shared_writers`, or a table shared on demand) stages
     /// nothing: each write is in the table as it lands, as a handle's is,
     /// and a commit's `Err` there is of a write the store did not take.
-    pub fn commit(&mut self) -> Result<()> {
+    pub fn commit(&mut self) -> crate::Result<()> {
         let _op = self.op();
         if let Some(e) = self.pending_err.take() {
-            return Err(self.refuse_commit(e));
+            return Err(crate::Error::from(self.refuse_commit(e)));
         }
         if let Some(e) = self.shared.take_maint_err() {
-            return Err(self.refuse_for_maint(e));
+            return Err(crate::Error::from(self.refuse_for_maint(e)));
         }
         // Nothing is staged after a hand-off -- the sync that handed the
         // table committed everything, and a write since would have taken
@@ -54510,7 +54562,7 @@ impl Db {
             self.commit_direct()?;
         } else {
             if let Err(e) = self.log_commit() {
-                return Err(self.fail_staged(e));
+                return Err(crate::Error::from(self.fail_staged(e)));
             }
             self.unsynced = self.unsynced.saturating_add(1);
             let due = match self.opts.sync {
@@ -54536,7 +54588,7 @@ impl Db {
             }
             if due {
                 if let Err(e) = self.sync_wal() {
-                    return Err(self.sync_failed(e));
+                    return Err(crate::Error::from(self.sync_failed(e)));
                 }
                 // The mark, behind the sync where the commit syncs: what
                 // a handle reads as committed is what the policy has made
@@ -54554,7 +54606,11 @@ impl Db {
             ($e:expr) => {
                 match $e {
                     Ok(v) => v,
-                    Err(e) => return self.owed(e),
+                    Err(e) => {
+                        return self
+                            .owed(std::io::Error::from(e))
+                            .map_err(crate::Error::from)
+                    }
                 }
             };
         }
@@ -54582,7 +54638,7 @@ impl Db {
             }
             let lent = if background {
                 if let Some(e) = self.shared.upkeep.take_err() {
-                    return self.owed(e);
+                    return self.owed(e).map_err(crate::Error::from);
                 }
                 tail!(self.finish_hand())
             } else {
@@ -54937,7 +54993,7 @@ impl Db {
     /// (`Options::shared_writers`, or a table shared on demand) stages
     /// nothing, and there is nothing for this to drop: each write is in
     /// the table as it lands.
-    pub fn rollback(&mut self) -> Result<()> {
+    pub fn rollback(&mut self) -> crate::Result<()> {
         let _op = self.op();
         let pending = self.pending_err.take();
         let refusal = std::mem::take(&mut self.pending_refusal);
@@ -54945,11 +55001,11 @@ impl Db {
         if let Some(l) = &self.lost {
             let e = kept_copy(l);
             self.pending_err = Some(kept_copy(l));
-            return Err(e);
+            return Err(crate::Error::from(e));
         }
         match pending {
-            Some(e) if !refusal => Err(e),
-            _ => dropped,
+            Some(e) if !refusal => Err(crate::Error::from(e)),
+            _ => dropped.map_err(crate::Error::from),
         }
     }
 
@@ -56165,8 +56221,8 @@ impl Db {
     /// backpressure); a table a `sync` handed without a freeze
     /// (`hand_tail`) is a seal in flight beside them, holding no place in
     /// the list, and the seals land in the order they were handed.
-    pub fn seal(&mut self) -> Result<()> {
-        self.seal_live(false)
+    pub fn seal(&mut self) -> crate::Result<()> {
+        self.seal_live(false).map_err(crate::Error::from)
     }
 
     /// `seal`, and with `force` of a live table that reads empty too: a
@@ -57240,20 +57296,20 @@ impl Db {
     /// A failure the store keeps (`SyncPolicy`, `Db::lost`) is the answer
     /// of the settle that meets it and of every settle after it until the
     /// store is reopened, which waits for nothing.
-    pub fn settle(&mut self) -> Result<()> {
+    pub fn settle(&mut self) -> crate::Result<()> {
         let _op = self.op();
         // The writer's kept failure first (`Db::lost`); the segment
         // work's, which the writer may not yet have looked at, is the
         // first answer of its join below (`Maint::join_seal`), kept as it
         // comes back (`Db::heard`).
         if let Some(l) = &self.lost {
-            return Err(kept_copy(l));
+            return Err(crate::Error::from(kept_copy(l)));
         }
         // A failed fdatasync of the open run's file by the writer's helper,
         // which the writer hears at its next sync of the run and a settle
         // syncs nothing of: kept here as that sync keeps it (`run_failed`).
         if let Some(e) = self.direct.as_mut().and_then(|d| d.w.0.helper_failed()) {
-            return Err(self.run_failed(e));
+            return Err(crate::Error::from(self.run_failed(e)));
         }
         // The upkeep first: every join after it touches the writer's
         // upkeep, and a touch takes it back from the thread untouched.
@@ -57269,7 +57325,7 @@ impl Db {
         // Checked at first read, a settle's `Ok` is every piece verified
         // (`bench/DESIGN.md`): a store that kept a failed piece answers it.
         if let Some(why) = self.shared.store_checks.damage() {
-            return Err(err(why));
+            return Err(crate::Error::from(err(why)));
         }
         Ok(())
     }
@@ -57304,7 +57360,7 @@ impl Db {
     /// names the barrier is for guarded as after a failed barrier of the
     /// writer's own: `Ok` once the guards are durable, the kept failure
     /// where they cannot be made.
-    pub fn sync(&mut self) -> Result<()> {
+    pub fn sync(&mut self) -> crate::Result<()> {
         // With no frames, nothing but a segment holds a commit: the sync's
         // promise is the drain's (`Options::held_frames`).
         if self.wal.frameless {
@@ -57501,7 +57557,7 @@ impl Db {
     /// sync or barrier of the store's files -- is the answer of the flush
     /// that meets it and of every flush after it until the store is
     /// reopened, which seals nothing.
-    pub fn flush(&mut self) -> Result<()> {
+    pub fn flush(&mut self) -> crate::Result<()> {
         self.flush_drain()?;
         // Every commit so far is in a segment a slot on the device names:
         // what a mark may say (`cipher_mark`).
@@ -57561,6 +57617,7 @@ impl Db {
                 && !self.owes_sync()
                 && self.drain_run.is_none();
             self.maint_request(MaintAsk::Drain { early })
+                .map_err(crate::Error::from)
         });
         self.draining = false;
         self.shared.drain_steps.stamp(13);
@@ -57586,7 +57643,7 @@ impl Db {
         if presync.is_some() {
             return Err(self.keep_wedged());
         }
-        let sealed = sealed.map_err(|e| self.heard(e));
+        let sealed = sealed.map_err(|e| self.heard(std::io::Error::from(e)));
         if sealed.is_ok() {
             // Every seal handed before the drain has landed with its
             // fsyncs done, or the drain was answered at its seal's readable
@@ -57628,7 +57685,7 @@ impl Db {
     /// or `dest` is looked at.
     // The door (tests/data/door.txt): the caller's destination; refused under a cipher above it.
     #[allow(clippy::disallowed_methods)]
-    pub fn checkpoint(&mut self, dest: &Path) -> Result<()> {
+    pub fn checkpoint(&mut self, dest: &Path) -> crate::Result<()> {
         // A checkpoint links or copies the store's files into a directory
         // of the caller's, which is neither under the store's cipher -- its
         // files are envelopes the store's slots name, and memory files --
@@ -57636,20 +57693,20 @@ impl Db {
         // directory fails and the copy behind it writes the plaintext out.
         // Refused, until a checkpoint is made for either.
         if self.vault.is_some() || dirkey::state(&self.dir)? != dirkey::DirState::Plain {
-            return Err(std::io::Error::new(
+            return Err(crate::Error::from(std::io::Error::new(
                 std::io::ErrorKind::Unsupported,
                 "a checkpoint is of a store in the clear: this one is encrypted, and a \
                  checkpoint would write it out as it is read",
-            ));
+            )));
         }
         if dest.symlink_metadata().is_ok() {
-            return Err(std::io::Error::new(
+            return Err(crate::Error::from(std::io::Error::new(
                 std::io::ErrorKind::AlreadyExists,
                 format!(
                     "a checkpoint is made at a path that does not exist, and {} does",
                     dest.display()
                 ),
-            ));
+            )));
         }
         // Refused before the store is drained for it: a name to be made
         // under, in a directory that is there.
@@ -57660,12 +57717,13 @@ impl Db {
         self.flush()?;
         let unsealed = self.unsealed_keys();
         if unsealed != 0 {
-            return Err(err(&format!(
+            return Err(crate::Error::from(err(&format!(
                 "a checkpoint is of a drained store, and the flush left {unsealed} keys unsealed"
-            )));
+            ))));
         }
         let _op = self.op();
         self.maint_request(MaintAsk::Checkpoint(dest.to_path_buf()))
+            .map_err(crate::Error::from)
     }
 
     /// The state the writer's operation holds moved to whatever is
@@ -58379,7 +58437,7 @@ impl Db {
     /// `false` until the writer's next commit, and what installing a
     /// table costs is paid here, where a thread is given its handle, and
     /// not inside its first operation.
-    pub fn writer(&mut self) -> Result<Reader> {
+    pub fn writer(&mut self) -> crate::Result<Reader> {
         let r = self.reader()?;
         r.may_write_shared()?;
         self.commit()?;
@@ -58393,15 +58451,15 @@ impl Db {
     /// committed. A put overwrites nothing while a handle is live
     /// (`Db::put_pinned`), so what a handle claimed after a commit reads
     /// was committed, and stays as it read it.
-    pub fn reader(&self) -> Result<Reader> {
+    pub fn reader(&self) -> crate::Result<Reader> {
         if self.opts.put_in_place {
             let _e = self.enter();
             let mem = self.mem();
             if !mem.ordered && mem.log_len() > mem.committed_at().0 {
-                return Err(err(
+                return Err(crate::Error::from(err(
                     "put_in_place: a handle is claimed with nothing staged, since a \
                      staged put may have overwritten a committed value; commit first",
-                ));
+                )));
             }
         }
         self.r.reader()
@@ -58732,9 +58790,9 @@ impl Reader {
     /// thread reads through it at a time, and a thread that wants its
     /// own asks for its own. The table grows past its first 256 slots as
     /// handles come (`Grown`), and the first 256 pin as cheaply as ever.
-    pub fn reader(&self) -> Result<Reader> {
+    pub fn reader(&self) -> crate::Result<Reader> {
         let _e = self.enter();
-        self.new_reader(true)
+        self.new_reader(true).map_err(crate::Error::from)
     }
 
     /// A handle for the store's segment work (`Maint`): the writer's view,
@@ -61208,8 +61266,8 @@ impl Db {
     /// their headers: what the log held is in segments. A store dropped
     /// without its close is not closed: under `SyncPolicy::Explicit` what
     /// its log held goes to the file as it drops, unsynced.
-    pub fn close(mut self) -> Result<()> {
-        self.close_inner()
+    pub fn close(mut self) -> crate::Result<()> {
+        self.close_inner().map_err(crate::Error::from)
     }
 
     fn close_inner(&mut self) -> Result<()> {
@@ -61552,7 +61610,7 @@ impl Db {
     /// it a flush returns before the segment work's later steps, and the
     /// arm would measure the raw form.
     #[doc(hidden)]
-    pub fn zpages_settle(&mut self) -> Result<()> {
+    pub fn zpages_settle(&mut self) -> crate::Result<()> {
         self.zpages_settle_with(&mut |_, _| {})
     }
 
@@ -61562,7 +61620,10 @@ impl Db {
     /// schedule of the segment work makes happen on purpose. It is not
     /// called by a round that has nothing to give.
     #[doc(hidden)]
-    pub fn zpages_settle_with(&mut self, between: &mut dyn FnMut(&mut Db, ZRound)) -> Result<()> {
+    pub fn zpages_settle_with(
+        &mut self,
+        between: &mut dyn FnMut(&mut Db, ZRound),
+    ) -> crate::Result<()> {
         if self.opts.zpages != ZPages::Always {
             return Ok(());
         }
@@ -61573,7 +61634,7 @@ impl Db {
         if matches!(self.maint, MaintHome::Away(_)) {
             self.settle()?;
             self.maint_request(MaintAsk::ZSettle)?;
-            return self.z_settle_end();
+            return self.z_settle_end().map_err(crate::Error::from);
         }
         for _ in 0..ZSETTLE_ROUNDS {
             self.settle()?;
@@ -61684,7 +61745,7 @@ impl Db {
         // A build that finished after the landing that retired its segment
         // wrote a file nothing claims, and so did a build the rounds ran
         // out before.
-        self.z_settle_end()
+        self.z_settle_end().map_err(crate::Error::from)
     }
 
     /// The end of `zpages_settle`, whichever home the segment work has: the
@@ -61996,7 +62057,12 @@ impl Txn<'_> {
     /// (`Options::shared_writers`) a handle's write of the key in between
     /// is not seen by the check, which `Db::put_if` and `Reader::put_if`
     /// make in one hold of the key.
-    pub fn put_if(&mut self, key: &[u8], expect: Option<&[u8]>, value: &[u8]) -> Result<bool> {
+    pub fn put_if(
+        &mut self,
+        key: &[u8],
+        expect: Option<&[u8]>,
+        value: &[u8],
+    ) -> crate::Result<bool> {
         if !self.holds_newest(key, expect)? {
             return Ok(false);
         }
@@ -62006,7 +62072,7 @@ impl Txn<'_> {
     }
 
     /// A delete staged on condition, as `put_if` stages a put: see there.
-    pub fn delete_if(&mut self, key: &[u8], expect: Option<&[u8]>) -> Result<bool> {
+    pub fn delete_if(&mut self, key: &[u8], expect: Option<&[u8]>) -> crate::Result<bool> {
         if !self.holds_newest(key, expect)? {
             return Ok(false);
         }
@@ -62042,7 +62108,7 @@ impl Txn<'_> {
     /// indexes the staged operations by key, and the staging after it keeps
     /// the index, so a read finds its key's operations without passing the
     /// others.
-    pub fn read_all<F: FnMut(&[u8])>(&self, key: &[u8], mut f: F) -> Result<u64> {
+    pub fn read_all<F: FnMut(&[u8])>(&self, key: &[u8], mut f: F) -> crate::Result<u64> {
         let staged = self.staged.get_or_init(|| Staged::build(&self.ops));
         let Some(e) = staged.keys.get(key) else {
             return self.db.read_all(key, f);
@@ -62062,7 +62128,7 @@ impl Txn<'_> {
 
     /// The key's values as this transaction sees them, counted as
     /// `read_all` reads them.
-    pub fn count(&self, key: &[u8]) -> Result<u64> {
+    pub fn count(&self, key: &[u8]) -> crate::Result<u64> {
         let staged = self.staged.get_or_init(|| Staged::build(&self.ops));
         match staged.keys.get(key) {
             None => self.db.count(key),
@@ -62075,7 +62141,7 @@ impl Txn<'_> {
     /// transaction with a key longer than [`MAX_KEY_LEN`] or a value longer
     /// than [`MAX_VALUE_LEN`] is refused whole with `InvalidInput`, before
     /// any of it is applied.
-    pub fn commit(self) -> Result<()> {
+    pub fn commit(self) -> crate::Result<()> {
         let Txn { db, ops, .. } = self;
         ops.iter()
             .try_for_each(|(k, v)| write_fits(k, v.as_deref().unwrap_or(&[])))?;
@@ -66474,7 +66540,7 @@ impl<'s> BuildCtx<'s> {
         let held = &ov.held[o.pieces.start as usize..o.pieces.end as usize];
         let nc = src.l0.len();
         let key = o.key;
-        let read = |e: std::io::Error| vault::context(e, "block cache read");
+        let read = |e: crate::Error| vault::context(e.into(), "block cache read");
         // A key no partition record of its own and one source holds emits
         // that source whatever the search finds: the search names the
         // oldest source to emit, and a lone source is at or past it. The
@@ -67475,7 +67541,10 @@ impl PWalk<'_> {
     /// The values at the position, handed to `f`.
     fn values<F: FnMut(&[u8])>(&self, f: &mut F) -> Result<u64> {
         match self {
-            PWalk::Raw { seg, rank, .. } => seg.raw().values_at(*rank, &mut *f),
+            PWalk::Raw { seg, rank, .. } => seg
+                .raw()
+                .values_at(*rank, &mut *f)
+                .map_err(std::io::Error::from),
             PWalk::Z(c) => c.values(f),
         }
         .map_err(|e| vault::context(e, "segment scan read"))

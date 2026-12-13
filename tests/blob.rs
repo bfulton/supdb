@@ -1940,7 +1940,7 @@ fn a_truncated_object_is_refused_at_open() {
         Err(e) => e,
     };
     assert!(
-        err.to_string().contains("truncated") || err.kind() == std::io::ErrorKind::InvalidData,
+        err.to_string().contains("truncated") || err.kind() == supdb::ErrorKind::Damaged,
         "unhelpful error: {err}"
     );
 }

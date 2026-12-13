@@ -853,7 +853,7 @@ const KEPT: &str = "the store refuses every commit, sync, flush and settle until
 /// `put` and not `append`: an `append` of a key above the store's greatest
 /// opens a direct run, whose commits never reach a plain store's log, and
 /// `put` stays in the log under the default options.
-fn put_commit(db: &mut Db, k: &str, v: &str) -> std::io::Result<()> {
+fn put_commit(db: &mut Db, k: &str, v: &str) -> supdb::Result<()> {
     db.put(k.as_bytes(), v.as_bytes());
     db.commit()
 }
@@ -879,7 +879,7 @@ fn guard_of(p: &Path) -> PathBuf {
     PathBuf::from(g)
 }
 
-fn kept(r: std::io::Result<()>, what: &str) {
+fn kept(r: supdb::Result<()>, what: &str) {
     match r {
         Ok(()) => panic!("{what}: answered Ok after the log's device error"),
         Err(e) => assert!(
@@ -891,10 +891,15 @@ fn kept(r: std::io::Result<()>, what: &str) {
 
 /// `kept`, of the kind the error that was kept had: a caller that tells
 /// a device out of space from one that failed reads the same kind from
-/// every answer after it.
-fn kept_as(r: std::io::Result<()>, kind: std::io::ErrorKind, what: &str) {
+/// every answer after it, under the kept answer's own.
+fn kept_as(r: supdb::Result<()>, kind: std::io::ErrorKind, what: &str) {
     if let Err(e) = &r {
-        assert_eq!(e.kind(), kind, "{what}: the kept error's kind: {e}");
+        assert_eq!(
+            e.kind(),
+            supdb::ErrorKind::Kept,
+            "{what}: a kept answer: {e}"
+        );
+        assert_eq!(e.as_io().kind(), kind, "{what}: the kept error's kind: {e}");
     }
     kept(r, what);
 }
@@ -1371,7 +1376,7 @@ fn a_stray_write_is_kept(
     tag: &str,
     opts: Options,
     run: bool,
-    call: fn(&mut Db) -> std::io::Result<()>,
+    call: fn(&mut Db) -> supdb::Result<()>,
 ) {
     let d = dir(&format!("dur-walwrite-stray-{tag}"));
     let mut db = Db::create(&d, opts.clone()).unwrap();
@@ -1670,7 +1675,7 @@ fn held_value(k: &str) -> String {
     format!("{k}-{}", "h".repeat(600))
 }
 
-fn held_commit(db: &mut Db, k: &str) -> std::io::Result<()> {
+fn held_commit(db: &mut Db, k: &str) -> supdb::Result<()> {
     put_commit(db, k, &held_value(k))
 }
 
@@ -1680,7 +1685,7 @@ fn held_reads(db: &Reader, k: &str, what: &str) {
 
 /// An answer that is an error and not the kept one: a write put back,
 /// which the next write of the log makes again.
-fn put_back(r: std::io::Result<()>, what: &str) {
+fn put_back(r: supdb::Result<()>, what: &str) {
     match r {
         Ok(()) => panic!("{what}: answered Ok over the injected write failure"),
         Err(e) => assert!(
@@ -2617,7 +2622,7 @@ fn rw_power_cut(
     power_cut(db, d, cut, ino, cut_at.unwrap_or(synced));
 }
 
-fn injected(r: std::io::Result<()>, what: &str) {
+fn injected(r: supdb::Result<()>, what: &str) {
     match r {
         Ok(()) => panic!("{what}: answered Ok over the run's failed write"),
         Err(e) => assert!(
@@ -5430,7 +5435,7 @@ fn a_foreign_log_header_is_refused() {
         match Db::open(&d, opts) {
             Ok(_) => panic!("{tag}: a foreign log header opened"),
             Err(e) if tag == "other-kind" => assert!(
-                e.kind() == std::io::ErrorKind::Unsupported
+                e.kind() == supdb::ErrorKind::Unsupported
                     && e.to_string().contains("of kind 9")
                     && e.to_string()
                         .contains("an older format or a newer release's"),
@@ -6777,7 +6782,7 @@ fn a_writer_beside_segment_work_that_panicked_answers_its_failure() {
 const SS_WEDGED: &str = "a seal failed to make its segments durable";
 
 /// `r` the kept failure (`KEPT`), in the failure's own words (`cause`).
-fn kept_for(r: std::io::Result<()>, cause: &str, what: &str) {
+fn kept_for(r: supdb::Result<()>, cause: &str, what: &str) {
     match r {
         Ok(()) => panic!("{what}: answered Ok after the store kept a failure"),
         Err(e) => {
@@ -6893,7 +6898,7 @@ fn ss_merge_landed_or_held(db: &Db) {
 }
 
 /// `r` an error carrying the wedge's words and the failure's own (`cause`).
-fn ss_wedged(r: std::io::Result<()>, cause: &str, what: &str) {
+fn ss_wedged(r: supdb::Result<()>, cause: &str, what: &str) {
     match r {
         Ok(()) => panic!("{what}: answered Ok after a seal failed to make its segments durable"),
         Err(e) => {
@@ -6911,7 +6916,7 @@ fn ss_wedged(r: std::io::Result<()>, cause: &str, what: &str) {
 /// commits with nothing staged until one answers it, since the work stops
 /// the queue before it leaves its error for the writer (`seals_wedged`
 /// reads true a moment before a commit can answer).
-fn ss_commit_answer(db: &mut Db) -> std::io::Error {
+fn ss_commit_answer(db: &mut Db) -> supdb::Error {
     let t = std::time::Instant::now();
     loop {
         match db.commit() {
@@ -7953,13 +7958,13 @@ fn a_runs_close_whose_fsync_failed_is_named_by_no_manifest() {
 /// cannot take back (`Db::lost`).
 const SY_LOST: &str = KEPT;
 
-fn sy_ok(r: std::io::Result<()>, what: &str) {
+fn sy_ok(r: supdb::Result<()>, what: &str) {
     if let Err(e) = r {
         panic!("{what}: answered a failure that reaches nothing it promises: {e}");
     }
 }
 
-fn sy_lost(r: std::io::Result<()>, what: &str) {
+fn sy_lost(r: supdb::Result<()>, what: &str) {
     match r {
         Ok(()) => panic!("{what}: answered Ok over a run whose file failed to sync"),
         Err(e) => assert!(
@@ -9470,8 +9475,9 @@ fn a_store_keeps_the_first_of_two_failures() {
             s.contains(KEPT) && s.contains(first) && !s.contains(second),
             "{what}: answers the first failure, not the one after it: {s:?}"
         );
+        assert_eq!(e.kind(), supdb::ErrorKind::Kept, "{what}: kept");
         assert_eq!(
-            e.kind(),
+            e.as_io().kind(),
             std::io::ErrorKind::StorageFull,
             "{what}: of the first failure's kind"
         );
@@ -9630,7 +9636,12 @@ fn a_settle_after_the_logs_failed_sync_answers_it() {
         ("a settle after", db.settle()),
     ] {
         let e = r.expect_err(what);
-        assert_eq!(e.kind(), std::io::ErrorKind::StorageFull, "{what}: {e}");
+        assert_eq!(e.kind(), supdb::ErrorKind::Kept, "{what}: {e}");
+        assert_eq!(
+            e.as_io().kind(),
+            std::io::ErrorKind::StorageFull,
+            "{what}: {e}"
+        );
         kept_for(Err(e), first, what);
     }
     ss_check(&db, &model, "after the failure");
@@ -10035,7 +10046,7 @@ fn os_tail_round_until_refused(
     tag: &str,
     from: u32,
     count: u32,
-) -> std::io::Result<()> {
+) -> supdb::Result<()> {
     let mut batch = Vec::new();
     for (n, i) in (from..from + count).rev().enumerate() {
         let k = format!("tail-{i:010}").into_bytes();
@@ -11067,7 +11078,7 @@ fn os_round_until_refused(
     tag: &str,
     from: u32,
     count: u32,
-) -> std::io::Result<()> {
+) -> supdb::Result<()> {
     let mut batch = Vec::new();
     for i in from..from + count {
         let k = os_key(i);
@@ -14286,7 +14297,7 @@ fn a_due_commit_beside_a_log_that_owes(
 }
 
 /// Keys `from..to` appended to the run in one commit, its answer returned.
-fn sr_commits_answer(db: &mut Db, from: u32, to: u32) -> std::io::Result<()> {
+fn sr_commits_answer(db: &mut Db, from: u32, to: u32) -> supdb::Result<()> {
     for k in from..to {
         db.append(&sr_key(k), &sr_val(k));
     }
@@ -14885,7 +14896,7 @@ fn a_runs_due_commit_whose_log_sync_could_not_open_a_loose_file_after_a_reopen_d
         match r {
             Ok(()) => panic!("the due commit answered Ok where the loose file would not open"),
             Err(e) => assert_ne!(
-                e.kind(),
+                e.as_io().kind(),
                 std::io::ErrorKind::NotFound,
                 "the premise, an error of the open that is not an absence: {e}"
             ),
@@ -14949,7 +14960,7 @@ fn a_runs_due_commit_whose_log_sync_could_not_open_a_loose_file_after_a_reopen_d
 /// values hold `pad` bytes between them past one each, none longer than
 /// a run's record takes, so that the batch's length moves by a byte for a
 /// byte of `pad`.
-fn dw_batch(db: &mut Db, from: u32, pad: usize) -> std::io::Result<()> {
+fn dw_batch(db: &mut Db, from: u32, pad: usize) -> supdb::Result<()> {
     for k in from..from + 10 {
         db.append(&sr_key(k), &sr_val(k));
     }
@@ -15042,7 +15053,7 @@ fn dw_whole_batch_cut(tag: &str, sync: SyncPolicy, before: u32) {
                 panic!("{tag}: the due commit answered Ok where the loose file would not open")
             }
             Err(e) => assert_ne!(
-                e.kind(),
+                e.as_io().kind(),
                 std::io::ErrorKind::NotFound,
                 "{tag}: the premise, an error of the open that is not an absence: {e}"
             ),
@@ -19291,7 +19302,7 @@ fn a_refused_write_fails_its_whole_batch(tag: &str, opts: Options, refuse: impl 
     let e = db.commit().expect_err("a refused write fails its commit");
     assert_eq!(
         e.kind(),
-        std::io::ErrorKind::InvalidInput,
+        supdb::ErrorKind::Refused,
         "{tag}: the refusal is the answer: {e}"
     );
     assert_eq!(
@@ -19384,8 +19395,9 @@ fn a_failed_sync_shows_no_handle_its_batch(tag: &str, opts: Options, commits_bef
     db.append(b"never-durable", b"x");
     keys.push(b"never-durable");
     let e = db.commit().expect_err("the injected sync failure");
+    assert_eq!(e.kind(), supdb::ErrorKind::Kept, "{tag}: kept: {e}");
     assert_eq!(
-        e.kind(),
+        e.as_io().kind(),
         std::io::ErrorKind::StorageFull,
         "{tag}: the commit's answer is the sync's: {e}"
     );
@@ -19408,7 +19420,12 @@ fn a_failed_sync_shows_no_handle_its_batch(tag: &str, opts: Options, commits_bef
     // Kept: nothing is committed after it.
     db.append(b"after", b"y");
     let e2 = db.commit().expect_err("a commit after a failed sync");
-    assert_eq!(e2.kind(), std::io::ErrorKind::StorageFull, "{tag}: {e2}");
+    assert_eq!(e2.kind(), supdb::ErrorKind::Kept, "{tag}: {e2}");
+    assert_eq!(
+        e2.as_io().kind(),
+        std::io::ErrorKind::StorageFull,
+        "{tag}: {e2}"
+    );
     assert_eq!(
         rd.count(b"after").unwrap(),
         0,
@@ -19455,10 +19472,7 @@ fn a_handle_reads_no_batch_before_its_commits_sync_returned() {
 #[test]
 fn a_sync_a_flush_and_a_seal_show_no_handle_a_batch_whose_sync_failed() {
     for (tag, call) in [
-        (
-            "sync",
-            (|db| db.sync()) as fn(&mut Db) -> std::io::Result<()>,
-        ),
+        ("sync", (|db| db.sync()) as fn(&mut Db) -> supdb::Result<()>),
         ("flush", |db| db.flush()),
         ("seal", |db| db.seal()),
     ] {

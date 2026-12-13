@@ -96,7 +96,7 @@ fn own_want(t: usize, i: usize) -> Vec<Vec<u8>> {
 
 /// A handle's write made, the table frozen by the writer's commit and the
 /// write made again wherever a full table refused it.
-fn write(db: &Mutex<Db>, mut once: impl FnMut() -> std::io::Result<bool>) {
+fn write(db: &Mutex<Db>, mut once: impl FnMut() -> supdb::Result<bool>) {
     loop {
         if once().unwrap() {
             return;
@@ -2094,7 +2094,6 @@ fn a_log_written_by_one_writer_replays_into_a_store_opened_shared() {
 /// watchdog ends the test.
 #[test]
 fn an_rmws_closure_is_served_its_reads_and_refused_its_writes_of_its_key() {
-    use std::io::ErrorKind;
     let _w = Watchdog::arm("a write or a read inside an rmw's closure waited on its own hold");
     let d = scratch("rmw-inside");
     let mut db = Db::create(&d, options(1 << 20)).unwrap();
@@ -2117,22 +2116,22 @@ fn an_rmws_closure_is_served_its_reads_and_refused_its_writes_of_its_key() {
                 assert_eq!(handle_values(&other, key), vec![first.to_vec()], "{what}");
                 assert_eq!(handle_values(&r, key), vec![first.to_vec()], "{what}");
                 let e = other.put(key, b"inside").unwrap_err();
-                assert_eq!(e.kind(), ErrorKind::Deadlock, "{what}");
+                assert_eq!(e.kind(), supdb::ErrorKind::Refused, "{what}");
                 assert_eq!(
                     e.to_string(),
                     "the closure wrote a key whose stripe it holds",
                     "{what}"
                 );
                 let e = other.put(key, b"another length inside").unwrap_err();
-                assert_eq!(e.kind(), ErrorKind::Deadlock, "{what}");
+                assert_eq!(e.kind(), supdb::ErrorKind::Refused, "{what}");
                 let e = other.delete(key).unwrap_err();
-                assert_eq!(e.kind(), ErrorKind::Deadlock, "{what}");
+                assert_eq!(e.kind(), supdb::ErrorKind::Refused, "{what}");
                 let e = other.put_if(key, Some(first), b"cond").unwrap_err();
-                assert_eq!(e.kind(), ErrorKind::Deadlock, "{what}");
+                assert_eq!(e.kind(), supdb::ErrorKind::Refused, "{what}");
                 let e = other.rmw(key, b"nested", |_| ()).unwrap_err();
-                assert_eq!(e.kind(), ErrorKind::Deadlock, "{what}");
+                assert_eq!(e.kind(), supdb::ErrorKind::Refused, "{what}");
                 let e = r.put(b"some other key", b"x").unwrap_err();
-                assert_eq!(e.kind(), ErrorKind::Deadlock, "{what}");
+                assert_eq!(e.kind(), supdb::ErrorKind::Refused, "{what}");
                 assert_eq!(
                     e.to_string(),
                     "the closure wrote through the handle whose read-modify-write it runs in",
@@ -2150,7 +2149,7 @@ fn an_rmws_closure_is_served_its_reads_and_refused_its_writes_of_its_key() {
             "{what}: premise, the path this case is for"
         );
         let e = db.commit().unwrap_err();
-        assert_eq!(e.kind(), ErrorKind::Deadlock, "{what}");
+        assert_eq!(e.kind(), supdb::ErrorKind::Refused, "{what}");
         assert_eq!(
             e.to_string(),
             "the closure wrote a key whose stripe it holds",

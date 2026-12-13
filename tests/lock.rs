@@ -139,11 +139,7 @@ fn closed_beside_a_forked_child(cipher: bool) {
     // A second open in this process is refused: by the lock in the clear,
     // and under a cipher by the store's registry of its open vaults, which
     // the open asks before it reaches the lock.
-    let refused = if cipher {
-        std::io::ErrorKind::AlreadyExists
-    } else {
-        std::io::ErrorKind::WouldBlock
-    };
+    let refused = supdb::ErrorKind::Locked;
     assert_eq!(
         second,
         Some(Some(refused)),

@@ -200,7 +200,7 @@ enum Verdict {
     Misread(String),
 }
 
-fn blob_verdict<B: Bytes>(open: std::io::Result<Blob<B>>, m: &Model) -> Verdict {
+fn blob_verdict<B: Bytes>(open: supdb::Result<Blob<B>>, m: &Model) -> Verdict {
     let Ok(blob) = open else {
         return Verdict::Refused;
     };
@@ -237,7 +237,7 @@ fn blob_verdict<B: Bytes>(open: std::io::Result<Blob<B>>, m: &Model) -> Verdict 
     Verdict::Answered
 }
 
-fn sparse_verdict<B: Bytes>(open: std::io::Result<SparseBlob<B>>, m: &Model) -> Verdict {
+fn sparse_verdict<B: Bytes>(open: supdb::Result<SparseBlob<B>>, m: &Model) -> Verdict {
     let Ok(sp) = open else {
         return Verdict::Refused;
     };
@@ -653,9 +653,9 @@ fn scanned(db: &supdb::Db) -> Vec<(usize, usize)> {
     out
 }
 
-fn refused(r: std::io::Result<()>, what: &str) {
+fn refused(r: supdb::Result<()>, what: &str) {
     let e = r.expect_err(what);
-    assert_eq!(e.kind(), std::io::ErrorKind::InvalidInput, "{what}: {e}");
+    assert_eq!(e.kind(), supdb::ErrorKind::Refused, "{what}: {e}");
     assert!(e.to_string().contains("longer than"), "{what}: {e}");
 }
 
@@ -690,7 +690,7 @@ fn handle_refuses(key: &[u8], value: &[u8]) {
     }
     for r in answers {
         let e = r.expect_err("a handle's write");
-        assert_eq!(e.kind(), std::io::ErrorKind::InvalidInput, "{e}");
+        assert_eq!(e.kind(), supdb::ErrorKind::Refused, "{e}");
     }
     drop(h);
     db.commit().unwrap();

@@ -359,7 +359,7 @@ fn envelope_now() -> Vec<u8> {
 }
 
 /// What a reader makes of a recorded envelope under `context`.
-fn read_record(recorded: &[u8], context: &[u8]) -> std::io::Result<Vec<u8>> {
+fn read_record(recorded: &[u8], context: &[u8]) -> supdb::Result<Vec<u8>> {
     let (_, key, ..) = on_record();
     let e = Encrypted::open_for(
         VecBytes(recorded.to_vec()),

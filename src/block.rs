@@ -417,13 +417,14 @@ pub fn compress(src: &[u8]) -> Option<Vec<u8>> {
 }
 
 /// Decompress into a caller-owned buffer, allocating nothing.
-pub fn decompress_into(src: &[u8], dst: &mut Vec<u8>, uncompressed: usize) -> std::io::Result<()> {
+pub fn decompress_into(src: &[u8], dst: &mut Vec<u8>, uncompressed: usize) -> crate::Result<()> {
     if dst.len() < uncompressed {
         dst.resize(uncompressed, 0);
     }
-    lz4_flex::block::decompress_into(src, &mut dst[..uncompressed])
+    (lz4_flex::block::decompress_into(src, &mut dst[..uncompressed])
         .map(|_| ())
-        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e)))
+    .map_err(crate::Error::from)
 }
 
 /// A block compressed in independently-decodable chunks.
@@ -538,7 +539,7 @@ pub fn read_chunked_range(
     b: usize,
     dst: &mut [u8],
     verify: bool,
-) -> std::io::Result<()> {
+) -> crate::Result<()> {
     // These bytes may not be a chunk directory at all -- under Retain::Reclaim
     // the space a superseded value occupied can have been written over. Decode
     // defensively and report it, rather than trusting a length read out of
@@ -550,16 +551,16 @@ pub fn read_chunked_range(
         )
     };
     if blk.len() < 8 {
-        return Err(bad("truncated header"));
+        return Err(crate::Error::from(bad("truncated header")));
     }
     let cs = u32::from_le_bytes(blk[0..4].try_into().unwrap()) as usize;
     let n = u32::from_le_bytes(blk[4..8].try_into().unwrap()) as usize;
     if cs == 0 || n == 0 || n > (1 << 20) {
-        return Err(bad("implausible chunk directory"));
+        return Err(crate::Error::from(bad("implausible chunk directory")));
     }
     let header = chunk_header_len(n);
     if blk.len() < header {
-        return Err(bad("directory extends past the block"));
+        return Err(crate::Error::from(bad("directory extends past the block")));
     }
     let start = |i: usize| -> usize {
         u32::from_le_bytes(blk[8 + 4 * i..12 + 4 * i].try_into().unwrap()) as usize
@@ -577,14 +578,14 @@ pub fn read_chunked_range(
     for i in first..=last.min(n - 1) {
         let (s0, s1) = (start(i), start(i + 1));
         if s1 < s0 || header + s1 > blk.len() {
-            return Err(bad("chunk offsets out of range"));
+            return Err(crate::Error::from(bad("chunk offsets out of range")));
         }
         let raw = &blk[header + s0..header + s1];
         // Verify before decoding. LZ4 decodes many corrupted inputs into
         // plausible bytes, so a successful decompression is not evidence that
         // the bytes are the ones that were written.
         if verify && crc32(raw) != stored_crc(i) {
-            return Err(bad("chunk checksum mismatch"));
+            return Err(crate::Error::from(bad("chunk checksum mismatch")));
         }
         let lo = i * cs;
         let hi = ((i + 1) * cs).min(uncompressed);

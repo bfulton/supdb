@@ -4,7 +4,7 @@
 //! every later call with the same code under it. A binary of its own: the
 //! limit it lowers is the process's, and every other test would meet it.
 
-use supdb::{Db, Options, Upkeep};
+use supdb::{Db, ErrorKind, Options, Upkeep};
 
 mod common;
 
@@ -50,21 +50,6 @@ fn lift((was, held): (libc::rlimit, Vec<std::fs::File>)) {
     assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &was) }, 0);
 }
 
-/// The system's code on `e` or under it, by `source()`.
-fn code(e: &std::io::Error) -> Option<i32> {
-    let mut at: Option<&(dyn std::error::Error + 'static)> = Some(e);
-    while let Some(s) = at {
-        if let Some(c) = s
-            .downcast_ref::<std::io::Error>()
-            .and_then(std::io::Error::raw_os_error)
-        {
-            return Some(c);
-        }
-        at = s.source();
-    }
-    None
-}
-
 #[cfg(target_os = "linux")]
 #[test]
 fn a_step_out_of_descriptors_answers_the_systems_kind_and_code() {
@@ -94,10 +79,14 @@ fn a_step_out_of_descriptors_answers_the_systems_kind_and_code() {
     sealed.expect("the seal is handed, not made, on the writer's call");
     let e = settled.expect_err("the premise: a seal with no descriptor to make its file fails");
     let emfile = std::io::Error::from_raw_os_error(libc::EMFILE);
-    assert_eq!(e.kind(), emfile.kind(), "the system's kind: {e}");
-    assert_ne!(e.kind(), std::io::ErrorKind::InvalidData, "{e}");
+    assert_eq!(e.kind(), ErrorKind::Kept, "the seal's failure, kept: {e}");
     assert_eq!(
-        code(&e),
+        e.as_io().kind(),
+        emfile.kind(),
+        "the system's kind inside: {e}"
+    );
+    assert_eq!(
+        e.raw_os_error(),
         Some(libc::EMFILE),
         "the system's code under it: {e}"
     );
@@ -108,9 +97,10 @@ fn a_step_out_of_descriptors_answers_the_systems_kind_and_code() {
     // Kept: every call after it answers the same, the code under it, with
     // the descriptors back.
     let after = db.commit().expect_err("the failure is kept");
-    assert_eq!(after.kind(), emfile.kind(), "{after}");
+    assert_eq!(after.kind(), ErrorKind::Kept, "{after}");
+    assert_eq!(after.as_io().kind(), emfile.kind(), "{after}");
     assert_eq!(
-        code(&after),
+        after.raw_os_error(),
         Some(libc::EMFILE),
         "a kept answer's code: {after}"
     );

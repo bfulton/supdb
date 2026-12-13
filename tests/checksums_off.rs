@@ -26,7 +26,7 @@ fn dir(name: &str) -> PathBuf {
     d
 }
 
-fn read_vec(db: &Db, key: &[u8]) -> std::io::Result<Vec<Vec<u8>>> {
+fn read_vec(db: &Db, key: &[u8]) -> supdb::Result<Vec<Vec<u8>>> {
     let mut out = Vec::new();
     db.read_all(key, vf(&mut |v| out.push(v.to_vec())))?;
     Ok(out)
@@ -231,7 +231,7 @@ fn a_superblock_flag_this_reader_does_not_know_is_refused() {
         let e = Blob::open(VecBytes(b))
             .err()
             .expect("an unknown flag must be refused");
-        assert_eq!(e.kind(), std::io::ErrorKind::Unsupported, "{e}");
+        assert_eq!(e.kind(), supdb::ErrorKind::Unsupported, "{e}");
         assert!(e.to_string().contains("flags"), "unhelpful error: {e}");
     }
     let mut b = clean.clone();

@@ -1363,7 +1363,10 @@ impl<'a> ZCursor<'a> {
         );
         match self.group {
             Group::None => Ok(0),
-            Group::Raw => self.raw().values_at(self.rank, &mut *f),
+            Group::Raw => self
+                .raw()
+                .values_at(self.rank, &mut *f)
+                .map_err(std::io::Error::from),
             Group::Stride(body) => self.stride_values(body, f),
             Group::Coded(payload, count) => {
                 // The record where it lies, or decoded on its own into a
@@ -1391,18 +1394,23 @@ impl<'a> ZCursor<'a> {
                     Ok(n)
                 } else {
                     self.zfile.fail(self.page);
-                    self.raw().values_at(self.rank, &mut *f)
+                    self.raw()
+                        .values_at(self.rank, &mut *f)
+                        .map_err(std::io::Error::from)
                 }
             }
             Group::Page(_) | Group::Buf(_) | Group::Memo(..) => {
                 match parse_record(self.group(), self.off) {
-                    Some((_, exts, tail, _)) => self.raw().read_exts_inline(&exts, tail, &mut *f),
+                    Some((_, exts, tail, _)) => (self.raw().read_exts_inline(&exts, tail, &mut *f))
+                        .map_err(std::io::Error::from),
                     None => {
                         // The first decode walked every record of the group
                         // whole, so this is a group changed under the mapping:
                         // the page out of service and the raw form's values.
                         self.zfile.fail(self.page);
-                        self.raw().values_at(self.rank, &mut *f)
+                        self.raw()
+                            .values_at(self.rank, &mut *f)
+                            .map_err(std::io::Error::from)
                     }
                 }
             }
@@ -2195,7 +2203,10 @@ impl<'a> ZCursor<'a> {
     fn stride_values<F: FnMut(&[u8])>(&self, body: &StrideBody, f: &mut F) -> Result<u64> {
         let zfile = self.zfile;
         if zfile.damaged() {
-            return self.raw().values_at(self.rank, &mut *f);
+            return self
+                .raw()
+                .values_at(self.rank, &mut *f)
+                .map_err(std::io::Error::from);
         }
         let memo = self.memo;
         let file = zfile.stride_bytes();
@@ -2215,7 +2226,10 @@ impl<'a> ZCursor<'a> {
             // A page whose check failed, which took it and the file out of
             // service (`ZFile::stride_page`); never `Absent` inside the
             // run, where the position is. The raw form's values.
-            StrideAt::Bad(_) | StrideAt::Absent => self.raw().values_at(self.rank, &mut *f),
+            StrideAt::Bad(_) | StrideAt::Absent => self
+                .raw()
+                .values_at(self.rank, &mut *f)
+                .map_err(std::io::Error::from),
         }
     }
 
@@ -4860,7 +4874,7 @@ impl ZFile {
             },
         };
         put_buf(buf);
-        r
+        r.map_err(std::io::Error::from)
     }
 
     /// How many values `key` has in this partition: the dispatch's two
@@ -5317,7 +5331,7 @@ impl ZFile {
             },
         };
         put_buf(buf);
-        r
+        r.map_err(std::io::Error::from)
     }
 
     /// `Blob::key_at` through the form file: the key of the record at `rank`

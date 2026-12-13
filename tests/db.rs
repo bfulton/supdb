@@ -7007,7 +7007,7 @@ fn a_store_checked_at_first_read_refuses_the_read_that_meets_damage() {
         vec![b"value-00010".to_vec()],
         "a record in a sound piece reads"
     );
-    let refused = |what: &str, r: std::io::Result<u64>| {
+    let refused = |what: &str, r: supdb::Result<u64>| {
         let e = r
             .err()
             .unwrap_or_else(|| panic!("{what}: the damage was answered"));
@@ -23222,7 +23222,7 @@ fn a_segment_of_a_newer_writers_flags_is_refused_or_swept_by_where_it_stands() {
             Ok(_) => panic!("{at}: a segment of a newer writer's flags opened"),
             Err(e) => {
                 assert_ne!(at, "unnamed", "an unnamed segment refused the store: {e}");
-                assert_eq!(e.kind(), std::io::ErrorKind::Unsupported, "{at}: {e}");
+                assert_eq!(e.kind(), supdb::ErrorKind::Unsupported, "{at}: {e}");
                 assert!(e.to_string().contains(&seg), "{at}: names {seg}: {e}");
                 assert!(
                     dir_files(&d) == found,
@@ -25410,13 +25410,13 @@ fn a_second_open_of_a_store_is_refused_until_the_first_is_gone() {
         (
             "open",
             Db::open(&d, opts()).err(),
-            std::io::ErrorKind::WouldBlock,
+            supdb::ErrorKind::Locked,
             "LOCK",
         ),
         (
             "create",
             Db::create(&d, opts()).err(),
-            std::io::ErrorKind::AlreadyExists,
+            supdb::ErrorKind::Exists,
             "holds a store",
         ),
     ] {
@@ -25724,7 +25724,7 @@ fn a_store_open_in_one_process_is_refused_to_another() {
     const TEST: &str = "a_store_open_in_one_process_is_refused_to_another";
     if let Some(p) = std::env::var_os(PROBE) {
         let code = match Db::open(std::path::Path::new(&p), common::options()) {
-            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => 3,
+            Err(e) if e.kind() == supdb::ErrorKind::Locked => 3,
             Err(_) => 4,
             Ok(_) => 5,
         };
@@ -28559,7 +28559,7 @@ fn a_merges_refusal_under_never_is_kept_and_answered_by_the_settle() {
                     .any(|w| w == b"key-11501")
         })
         .expect("premise: the damaged piece");
-    let words = |what: &str, r: std::io::Result<()>| {
+    let words = |what: &str, r: supdb::Result<()>| {
         let e = r.expect_err(what).to_string();
         assert!(
             e.contains(&format!("compact input {piece}"))

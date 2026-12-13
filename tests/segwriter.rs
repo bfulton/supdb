@@ -1853,7 +1853,7 @@ fn a_key_with_no_values_and_nothing_inline_reads_in_every_reader() {
             "{block_size}/{compress}: the sparse reader against what was written"
         );
         for (key, vals) in &data {
-            let read = |b: &dyn Fn(&mut Vec<Vec<u8>>) -> std::io::Result<u64>| {
+            let read = |b: &dyn Fn(&mut Vec<Vec<u8>>) -> supdb::Result<u64>| {
                 let mut got = Vec::new();
                 let n =
                     b(&mut got).unwrap_or_else(|e| panic!("{block_size}/{compress}: {key:?}: {e}"));

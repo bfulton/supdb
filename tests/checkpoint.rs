@@ -262,7 +262,7 @@ fn a_checkpoint_at_a_path_that_exists_is_refused_and_nothing_changes() {
     std::os::unix::fs::symlink(root_of(&d).join("nowhere"), &dangling).unwrap();
     for dest in [&c, &file, &dangling, &d] {
         let e = db.checkpoint(dest).unwrap_err();
-        assert_eq!(e.kind(), std::io::ErrorKind::AlreadyExists, "{dest:?}: {e}");
+        assert_eq!(e.kind(), supdb::ErrorKind::Exists, "{dest:?}: {e}");
     }
     assert_eq!(
         files(&c),

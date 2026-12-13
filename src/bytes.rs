@@ -340,7 +340,7 @@ pub fn take<'a, B: Bytes + ?Sized>(
     off: u64,
     len: usize,
     scratch: &'a mut Vec<u8>,
-) -> Result<&'a [u8]> {
+) -> crate::Result<&'a [u8]> {
     if src.slice_at(off, len).is_some() {
         // Re-borrowed rather than returned from the `if`, because the borrow
         // checker cannot see that the `Some` arm does not also need `scratch`.
@@ -353,7 +353,7 @@ pub fn take<'a, B: Bytes + ?Sized>(
         .checked_add(len as u64)
         .is_none_or(|end| end > src.len())
     {
-        return Err(short(off, len, src.len()));
+        return Err(crate::Error::from(short(off, len, src.len())));
     }
     scratch.clear();
     scratch.resize(len, 0);

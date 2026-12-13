@@ -1599,7 +1599,7 @@ fn try_load(
     model: &mut BTreeMap<Vec<u8>, Vec<u8>>,
     n: u32,
     tag: &str,
-) -> std::io::Result<()> {
+) -> supdb::Result<()> {
     let mut staged = Vec::new();
     for j in 0..n {
         let i = (j.wrapping_mul(7919)) % n;

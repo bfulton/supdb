@@ -407,8 +407,8 @@ fn refused_as_found(
     dir: &Path,
     good: &[(String, Vec<u8>)],
     bad: &[(String, Vec<u8>)],
-    opens: &dyn Fn() -> std::io::Result<Db>,
-    refused: &dyn Fn() -> std::io::Result<Db>,
+    opens: &dyn Fn() -> supdb::Result<Db>,
+    refused: &dyn Fn() -> supdb::Result<Db>,
     words: &str,
 ) {
     let list = |s: &[(String, Vec<u8>)]| {
@@ -466,7 +466,7 @@ fn a_store_under_a_cipher_opens_under_no_other() {
         fill(&mut db, n);
     }
     let before = snapshot(&dir);
-    let refused = |r: std::io::Result<Db>, what: &str| {
+    let refused = |r: supdb::Result<Db>, what: &str| {
         let e = r.err().unwrap_or_else(|| panic!("{what} was not refused"));
         assert_eq!(snapshot(&dir), before, "{what} changed the directory");
         e.to_string()
@@ -529,7 +529,7 @@ fn a_sealed_manifest_of_a_newer_layout_is_refused_and_not_taken_for_torn() {
         let e = Db::open(&dir, under(1))
             .err()
             .unwrap_or_else(|| panic!("{slot}: opened"));
-        assert_eq!(e.kind(), std::io::ErrorKind::Unsupported, "{slot}: {e}");
+        assert_eq!(e.kind(), supdb::ErrorKind::Unsupported, "{slot}: {e}");
         assert!(
             e.to_string().contains(
                 "sealed manifest version 3 is a newer release's; this release reads up to 2"
@@ -617,7 +617,7 @@ fn digest_of(db: &Db) -> u64 {
 }
 
 /// `digest_of` for a store whose files may not read.
-fn read_digest(db: &Db) -> std::io::Result<u64> {
+fn read_digest(db: &Db) -> supdb::Result<u64> {
     let mut h = 0xcbf2_9ce4_8422_2325u64;
     db.scan(
         b"",
@@ -1477,7 +1477,7 @@ fn a_changed_byte_is_refused_or_is_where_the_log_ends() {
             bad[at] ^= 1;
             std::fs::write(dir.join(name), &bad).unwrap();
             let db = match Db::open(&dir, tiny(3)) {
-                Err(e) if refused_for_its_bytes(&e) => {
+                Err(e) if refused_for_its_bytes(e.as_io()) => {
                     refused += 1;
                     continue;
                 }
@@ -1571,7 +1571,7 @@ fn a_poisoned_store_answers_every_operation(tag: &str, sync: supdb::SyncPolicy) 
             std::fs::write(dir.join(name), &bad).unwrap();
             let db = match Db::open(&dir, opts()) {
                 Ok(db) => db,
-                Err(e) if refused_for_its_bytes(&e) => {
+                Err(e) if refused_for_its_bytes(e.as_io()) => {
                     walked.push(format!(
                         "{name}, byte {at} of {}: refused: {e}",
                         bytes.len()
@@ -1600,7 +1600,7 @@ fn a_poisoned_store_answers_every_operation(tag: &str, sync: supdb::SyncPolicy) 
     // failure, where a pass of it read the changed byte, is answered once
     // by whichever call comes first.
     let mut other = Vec::new();
-    let mut poisoned = |r: std::io::Result<()>, what: &str| match r {
+    let mut poisoned = |r: supdb::Result<()>, what: &str| match r {
         Ok(()) => panic!("{tag}: {name}, byte {at}: {what} answered Ok after a read failed"),
         Err(e) if e.to_string().contains("did not read") => {}
         Err(e) => other.push(format!("{what}: {e}")),
@@ -1691,7 +1691,7 @@ fn a_conditional_write_answers_the_failure_its_read_met() {
 
 /// A write of key `i` on what the store reads of it, through the writer or
 /// a handle: whether it was made as on the key's value, and what it said.
-type WriteOnARead = dyn Fn(&mut Db, &supdb::Reader, u32) -> std::io::Result<(bool, String)>;
+type WriteOnARead = dyn Fn(&mut Db, &supdb::Reader, u32) -> supdb::Result<(bool, String)>;
 
 /// `write` made of every key of a store under a cipher, its live table
 /// shared, a byte changed at each of many places in each envelope: each
@@ -3999,7 +3999,7 @@ fn a_refused_second_open_leaves_the_markers_temp_name_and_the_open_after_clears_
     let tmp = d.join("supdb.cipher.tmp");
     std::fs::write(&tmp, b"a rewrap's half-written marker").unwrap();
     let e = Db::open(&d, under(3)).err().expect("a second open refused");
-    assert_eq!(e.kind(), std::io::ErrorKind::AlreadyExists, "{e}");
+    assert_eq!(e.kind(), supdb::ErrorKind::Locked, "{e}");
     assert!(
         e.to_string().contains("open in this process already"),
         "{e}"
@@ -4477,7 +4477,7 @@ fn a_checkpoint_under_a_cipher_is_refused_and_nothing_changes() {
     assert!(unsealed > 0, "the premise: a key the log holds unsealed");
     let before = names(&d);
     let e = db.checkpoint(&dest).unwrap_err();
-    assert_eq!(e.kind(), std::io::ErrorKind::Unsupported, "{e}");
+    assert_eq!(e.kind(), supdb::ErrorKind::Unsupported, "{e}");
     assert!(
         e.to_string()
             .contains("a checkpoint is of a store in the clear"),
@@ -4971,7 +4971,7 @@ fn a_key_service_that_fails_is_answered_at_each_step_and_changes_nothing() {
     let n = 2_000;
     let dir = scratch("service");
     let svc = Service::new(41, true);
-    let words = |e: std::io::Error| (e.kind(), e.to_string());
+    let words = |e: supdb::Error| (e.as_io().kind(), e.to_string());
 
     // create: the service's wrap fails, and the directory is left empty.
     std::fs::create_dir_all(&dir).unwrap();

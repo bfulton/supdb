@@ -467,7 +467,7 @@ pub fn open_probe() -> u64 {
 /// checkpoint, a truncated object, compressed sections, an unreplayed redo
 /// log -- so a caller that gets ranges back knows the open will not stumble
 /// on the header either.
-pub fn open_ranges(head: &[u8], object_len: u64) -> Result<Vec<(u64, u64)>> {
+pub fn open_ranges(head: &[u8], object_len: u64) -> crate::Result<Vec<(u64, u64)>> {
     let sb = pick_super(head, object_len)?;
     let mut v = vec![
         (0, open_probe()),
@@ -1338,11 +1338,11 @@ impl<B: Bytes> Blob<B> {
         self.block_sums
     }
 
-    pub fn open(src: B) -> Result<Blob<B>> {
+    pub fn open(src: B) -> crate::Result<Blob<B>> {
         Blob::open_with(src, BlobOptions::default())
     }
 
-    pub fn open_with(src: B, opts: BlobOptions) -> Result<Blob<B>> {
+    pub fn open_with(src: B, opts: BlobOptions) -> crate::Result<Blob<B>> {
         let sb = open_head(&src)?;
         let opts = opts.for_file(&sb);
         let key = Sec::read(&src, sb.key_off, sb.key_stored as usize)?;
@@ -1399,9 +1399,9 @@ impl<B: Bytes> Blob<B> {
                         },
                     );
                     if let Err(p) = verdict {
-                        return Err(corrupt(&format!(
+                        return Err(crate::Error::from(corrupt(&format!(
                             "key index checksum mismatch in piece {p}"
-                        )));
+                        ))));
                     }
                 }
             }
@@ -2125,13 +2125,13 @@ impl<B: Bytes> Blob<B> {
     /// every source. A hash probe per key per source is what an ordered
     /// read must not pay, and it is the whole difference between a scan
     /// and a sequence of lookups.
-    pub fn values_at<F: FnMut(&[u8])>(&self, rank: usize, mut f: F) -> Result<u64> {
+    pub fn values_at<F: FnMut(&[u8])>(&self, rank: usize, mut f: F) -> crate::Result<u64> {
         // The reader by the piece through a call of its own, and not as
         // `indexed`'s second arm: this is inlined into the engine's scans
         // several times over, and with that arm written into it the walk
         // of the unsealed keys paid an instruction an entry in spills.
         let Some((sec, idx)) = self.flat() else {
-            return self.values_at_pieces(rank, f);
+            return self.values_at_pieces(rank, f).map_err(crate::Error::from);
         };
         let read = idx.with_record_at(sec, rank, |exts, tail| -> Result<u64> {
             let mut n = 0u64;
@@ -2142,7 +2142,7 @@ impl<B: Bytes> Blob<B> {
             }
             Ok(n)
         });
-        read.unwrap_or(Ok(0))
+        read.unwrap_or(Ok(0)).map_err(crate::Error::from)
     }
 
     /// `values_at` for a reader that does not hold its key section whole.
@@ -2200,7 +2200,7 @@ impl<B: Bytes> Blob<B> {
     /// Sorted, merged (overlapping and adjacent), absolute. Empty for a key
     /// that is not there: no extents, no bytes, and the read will answer zero
     /// values without touching the source.
-    pub fn ranges_for(&self, key: &[u8]) -> Result<Vec<(u64, u64)>> {
+    pub fn ranges_for(&self, key: &[u8]) -> crate::Result<Vec<(u64, u64)>> {
         let mut v = Vec::new();
         self.plan_key(key, &mut v)?;
         merge_ranges(&mut v);
@@ -2210,7 +2210,7 @@ impl<B: Bytes> Blob<B> {
     /// One plan for a set of keys: the union of each key's ranges, deduped
     /// and merged. This is the form a range fetcher wants -- two keys in the
     /// same block cost one fetch, and adjacent blocks cost one request.
-    pub fn ranges_for_many(&self, keys: &[&[u8]]) -> Result<Vec<(u64, u64)>> {
+    pub fn ranges_for_many(&self, keys: &[&[u8]]) -> crate::Result<Vec<(u64, u64)>> {
         let mut v = Vec::new();
         for key in keys {
             self.plan_key(key, &mut v)?;
@@ -2229,7 +2229,7 @@ impl<B: Bytes> Blob<B> {
     /// The data ranges these extents reach: every block a non-inline one
     /// names, as the whole stored block. For a caller that already holds a
     /// key's extents -- a dictionary range walk -- and wants its values next.
-    pub fn ranges_for_exts(&self, exts: &[Ext]) -> Result<Vec<(u64, u64)>> {
+    pub fn ranges_for_exts(&self, exts: &[Ext]) -> crate::Result<Vec<(u64, u64)>> {
         let mut v = Vec::new();
         self.plan_exts(exts, &mut v)?;
         merge_ranges(&mut v);
@@ -2553,7 +2553,7 @@ impl<B: Bytes> Blob<B> {
     /// has been read as a count more than once -- the requirements document
     /// this work was written against says "read_all returns a count", and it
     /// does not.
-    pub fn read_all<F: FnMut(&[u8])>(&self, key: &[u8], f: F) -> Result<u64> {
+    pub fn read_all<F: FnMut(&[u8])>(&self, key: &[u8], f: F) -> crate::Result<u64> {
         self.with_lookup(key, |exts, tail| self.read_exts(exts, tail, f))
             .unwrap_or(Ok(0))
     }
@@ -2561,7 +2561,7 @@ impl<B: Bytes> Blob<B> {
     /// `read_all` for a key whose index hash (`Blob::key_hash`) the
     /// caller has taken: a point read over a partition and its pieces
     /// hashes the key once for all of them.
-    pub fn read_all_hashed<F: FnMut(&[u8])>(&self, key: &[u8], h: u64, f: F) -> Result<u64> {
+    pub fn read_all_hashed<F: FnMut(&[u8])>(&self, key: &[u8], h: u64, f: F) -> crate::Result<u64> {
         let Some((sec, idx)) = self.flat() else {
             return self.read_all(key, f);
         };
@@ -2580,13 +2580,14 @@ impl<B: Bytes> Blob<B> {
         key: &[u8],
         h: u64,
         f: &mut F,
-    ) -> Result<u64> {
+    ) -> crate::Result<u64> {
         if let Some((sec, idx)) = self.flat() {
             if let Some(n) = idx.read_fixed_hashed(sec, key, h, f) {
                 return Ok(n);
             }
         }
         self.read_all_hashed_apart(key, h, f)
+            .map_err(crate::Error::from)
     }
 
     /// A key's record where it is the common one
@@ -2610,6 +2611,7 @@ impl<B: Bytes> Blob<B> {
     #[inline(never)]
     fn read_all_hashed_apart<F: FnMut(&[u8])>(&self, key: &[u8], h: u64, f: &mut F) -> Result<u64> {
         self.read_all_hashed(key, h, f)
+            .map_err(std::io::Error::from)
     }
 
     /// How the key index hashes a key (`flatindex::KeyHash`): the hash a
@@ -2661,7 +2663,12 @@ impl<B: Bytes> Blob<B> {
     /// `lookup_full` or `exts_at_full` returned, handed back so a caller that
     /// has already resolved a key and looked at its flags does not resolve it
     /// again. Returns how many.
-    pub fn read_exts<F: FnMut(&[u8])>(&self, exts: &[Ext], tail: &[u8], mut f: F) -> Result<u64> {
+    pub fn read_exts<F: FnMut(&[u8])>(
+        &self,
+        exts: &[Ext],
+        tail: &[u8],
+        mut f: F,
+    ) -> crate::Result<u64> {
         let mut n = 0u64;
         for e in exts {
             n += self.with_run(*e, tail, |run| {
@@ -2686,7 +2693,7 @@ impl<B: Bytes> Blob<B> {
         exts: &[Ext],
         tail: &[u8],
         mut f: F,
-    ) -> Result<u64> {
+    ) -> crate::Result<u64> {
         let mut n = 0u64;
         for e in exts {
             n += if e.is_inline() {
@@ -2717,7 +2724,7 @@ impl<B: Bytes> Blob<B> {
     /// holding a common trigram's hundreds of thousands of postings wants
     /// across a boundary that charges per allocation: fixed-width values come
     /// back as one array.
-    pub fn read_concat(&self, key: &[u8], out: &mut Vec<u8>) -> Result<u64> {
+    pub fn read_concat(&self, key: &[u8], out: &mut Vec<u8>) -> crate::Result<u64> {
         self.read_all(key, |v| out.extend_from_slice(v))
     }
 
@@ -2728,7 +2735,7 @@ impl<B: Bytes> Blob<B> {
     /// ascending value order (postings are) and the source must lend its
     /// bytes; anything else falls back to decoding both lists, so the
     /// answer is right either way and only the speed differs.
-    pub fn intersect_fixed(&self, a: &[u8], b: &[u8], width: usize) -> Result<u64> {
+    pub fn intersect_fixed(&self, a: &[u8], b: &[u8], width: usize) -> crate::Result<u64> {
         let (Some((ea, ta)), Some((eb, tb))) = (self.lookup_full(a), self.lookup_full(b)) else {
             return Ok(0);
         };
@@ -2854,7 +2861,7 @@ impl<B: Bytes> Blob<B> {
     /// 2,493 ns against 2,516 to read every value: skipping a payload
     /// does not skip the cache lines it sits in. The count moved into the
     /// extent record with format v5, for four bytes an extent.
-    pub fn count(&self, key: &[u8]) -> Result<u64> {
+    pub fn count(&self, key: &[u8]) -> crate::Result<u64> {
         let Some(exts) = self.lookup(key) else {
             return Ok(0);
         };
@@ -2863,7 +2870,7 @@ impl<B: Bytes> Blob<B> {
 
     /// `count` for a key whose index hash (`Blob::key_hash`) the
     /// caller has taken.
-    pub fn count_hashed(&self, key: &[u8], h: u64) -> Result<u64> {
+    pub fn count_hashed(&self, key: &[u8], h: u64) -> crate::Result<u64> {
         let Some(exts) = self.lookup_hashed(key, h) else {
             return Ok(0);
         };
@@ -2929,7 +2936,7 @@ impl<B: Bytes> Blob<B> {
         from: &[u8],
         limit: usize,
         mut f: F,
-    ) -> Result<usize> {
+    ) -> crate::Result<usize> {
         let mut rank = self.seek(from);
         let mut seen = 0usize;
         let walk = self
@@ -2999,7 +3006,7 @@ impl<B: Bytes> Blob<B> {
         limit: usize,
         width: u32,
         mut f: F,
-    ) -> Result<usize> {
+    ) -> crate::Result<usize> {
         let stride = width as u64 + varint_len(width as u64);
         let mut rank = self.seek(from);
         let mut seen = 0usize;
@@ -3060,7 +3067,7 @@ impl<B: Bytes> Blob<B> {
     /// and the walk would have had to read them anyway.
     ///
     /// Inline runs plan nothing, because they are in the record.
-    pub fn prefetch_scan(&self, from: &[u8], limit: usize) -> Result<u64> {
+    pub fn prefetch_scan(&self, from: &[u8], limit: usize) -> crate::Result<u64> {
         let mut ranges: Vec<(u64, u64)> = Vec::new();
         let mut rank = self.seek(from);
         let mut seen = 0usize;
@@ -3095,12 +3102,18 @@ impl<B: Bytes> Blob<B> {
     /// segments older than this one (`SegmentWriter::end_with`) -- is no key
     /// of a scan's, as it is none of a store's. A walk from a rank
     /// (`scan_at`) counts records instead.
-    pub fn scan<F: FnMut(&[u8], &[u8])>(&self, from: &[u8], limit: usize, f: F) -> Result<usize> {
+    pub fn scan<F: FnMut(&[u8], &[u8])>(
+        &self,
+        from: &[u8],
+        limit: usize,
+        f: F,
+    ) -> crate::Result<usize> {
         let rank = self.seek(from);
         if B::ASK_PIECES && self.src.piecewise() {
-            return self.scan_pieces::<true, F>(rank, limit, f);
+            return (self.scan_pieces::<true, F>(rank, limit, f)).map_err(crate::Error::from);
         }
-        self.scan_at_in::<true, F>(self.walk_regions(), rank, limit, f)
+        (self.scan_at_in::<true, F>(self.walk_regions(), rank, limit, f))
+            .map_err(crate::Error::from)
     }
 
     /// `scan_at`'s walk of the common record for a reader that holds its
@@ -3216,11 +3229,11 @@ impl<B: Bytes> Blob<B> {
         rank: usize,
         limit: usize,
         f: F,
-    ) -> Result<usize> {
+    ) -> crate::Result<usize> {
         if B::ASK_PIECES && self.src.piecewise() {
-            return self.scan_pieces::<false, F>(rank, limit, f);
+            return (self.scan_pieces::<false, F>(rank, limit, f)).map_err(crate::Error::from);
         }
-        self.scan_whole(rank, limit, f)
+        self.scan_whole(rank, limit, f).map_err(crate::Error::from)
     }
 
     /// `scan_at` for a caller that keeps its callback, whatever the source
@@ -3426,7 +3439,7 @@ mod tests {
             Ok(_) => panic!("a zeroed object is not a checkpoint"),
             Err(e) => e,
         };
-        assert_eq!(e.kind(), ErrorKind::InvalidData);
+        assert_eq!(e.kind(), crate::ErrorKind::Damaged);
     }
 
     type Want = Vec<(Vec<u8>, Vec<Vec<u8>>)>;
@@ -3671,7 +3684,7 @@ mod tests {
 /// key index *header*, the block table and the redo-log word. The fence
 /// follows in a second plan (`open_sparse_fence_ranges`) once the header is
 /// resident, because the header is what says where the fence is.
-pub fn open_sparse_ranges(head: &[u8], object_len: u64) -> Result<Vec<(u64, u64)>> {
+pub fn open_sparse_ranges(head: &[u8], object_len: u64) -> crate::Result<Vec<(u64, u64)>> {
     open_sparse_ranges_opts(head, object_len, false)
 }
 
@@ -3685,7 +3698,7 @@ pub fn open_sparse_ranges_opts(
     head: &[u8],
     object_len: u64,
     directory: bool,
-) -> Result<Vec<(u64, u64)>> {
+) -> crate::Result<Vec<(u64, u64)>> {
     let sb = pick_super(head, object_len)?;
     let mut v = vec![(0, open_probe())];
     match decode_super_ext(head, sb.generation) {
@@ -3734,7 +3747,7 @@ pub fn open_sparse_fence_ranges(
     head: &[u8],
     object_len: u64,
     index_header: &[u8],
-) -> Result<Vec<(u64, u64)>> {
+) -> crate::Result<Vec<(u64, u64)>> {
     open_sparse_fence_ranges_opts(head, object_len, index_header, false)
 }
 
@@ -3746,7 +3759,7 @@ pub fn open_sparse_fence_ranges_opts(
     object_len: u64,
     index_header: &[u8],
     directory: bool,
-) -> Result<Vec<(u64, u64)>> {
+) -> crate::Result<Vec<(u64, u64)>> {
     let sb = pick_super(head, object_len)?;
     if decode_super_ext(head, sb.generation).is_some() {
         return Ok(Vec::new());
@@ -3832,11 +3845,14 @@ fn fence_region(h: &flatindex::Header, sec_len: usize) -> Result<(usize, usize)>
 /// `open_sparse_ranges`, reading the superblock through the source. For a
 /// host whose bytes are reached only by offset -- the wasm module -- so the
 /// two open plans need no bytes carried across the boundary.
-pub fn sparse_open_ranges_via<B: Bytes>(src: &B) -> Result<Vec<(u64, u64)>> {
+pub fn sparse_open_ranges_via<B: Bytes>(src: &B) -> crate::Result<Vec<(u64, u64)>> {
     sparse_open_ranges_via_opts(src, false)
 }
 
-pub fn sparse_open_ranges_via_opts<B: Bytes>(src: &B, directory: bool) -> Result<Vec<(u64, u64)>> {
+pub fn sparse_open_ranges_via_opts<B: Bytes>(
+    src: &B,
+    directory: bool,
+) -> crate::Result<Vec<(u64, u64)>> {
     let mut head = vec![0u8; (open_probe()).min(src.len()) as usize];
     src.read_at(0, &mut head)?;
     open_sparse_ranges_opts(&head, src.len(), directory)
@@ -3844,11 +3860,14 @@ pub fn sparse_open_ranges_via_opts<B: Bytes>(src: &B, directory: bool) -> Result
 
 /// `open_sparse_fence_ranges`, reading the superblock and the index header
 /// through the source; the first plan must be resident.
-pub fn sparse_fence_ranges_via<B: Bytes>(src: &B) -> Result<Vec<(u64, u64)>> {
+pub fn sparse_fence_ranges_via<B: Bytes>(src: &B) -> crate::Result<Vec<(u64, u64)>> {
     sparse_fence_ranges_via_opts(src, false)
 }
 
-pub fn sparse_fence_ranges_via_opts<B: Bytes>(src: &B, directory: bool) -> Result<Vec<(u64, u64)>> {
+pub fn sparse_fence_ranges_via_opts<B: Bytes>(
+    src: &B,
+    directory: bool,
+) -> crate::Result<Vec<(u64, u64)>> {
     let mut head = vec![0u8; (open_probe()).min(src.len()) as usize];
     src.read_at(0, &mut head)?;
     let sb = pick_super(&head, src.len())?;
@@ -3885,16 +3904,18 @@ pub struct SparseBlob<B: Bytes> {
 }
 
 impl<B: Bytes> SparseBlob<B> {
-    pub fn open(src: B) -> Result<SparseBlob<B>> {
+    pub fn open(src: B) -> crate::Result<SparseBlob<B>> {
         SparseBlob::open_with(src, BlobOptions::default())
     }
 
-    pub fn open_with(src: B, opts: BlobOptions) -> Result<SparseBlob<B>> {
+    pub fn open_with(src: B, opts: BlobOptions) -> crate::Result<SparseBlob<B>> {
         let sb = open_head(&src)?;
         let opts = opts.for_file(&sb);
         let sec_len = sb.key_stored as usize;
         if sec_len < flatindex::HEADER_BYTES {
-            return Err(corrupt("the key index is shorter than its header"));
+            return Err(crate::Error::from(corrupt(
+                "the key index is shorter than its header",
+            )));
         }
         // The superblock page whole: a segment's extension, when present,
         // carries the section header and every offset the open needs, so
@@ -3926,9 +3947,9 @@ impl<B: Bytes> SparseBlob<B> {
             || !fits(hdr.dir_off, hdr.nkeys.saturating_mul(4))
             || !fits(hdr.recs_off, hdr.bump)
         {
-            return Err(corrupt(
+            return Err(crate::Error::from(corrupt(
                 "the key index header names a region outside its section",
-            ));
+            )));
         }
         let (foff, flen) = fence_region(&hdr, sec_len)?;
         // The fence: from the head reserve's copy when the writer left one,
@@ -3940,9 +3961,9 @@ impl<B: Bytes> SparseBlob<B> {
             if l as usize == flen && flen > 0 {
                 src.read_at(o, &mut fence)?;
                 if block::crc32(&fence) != crc {
-                    return Err(corrupt(
+                    return Err(crate::Error::from(corrupt(
                         "the fence copy in the head reserve does not match its checksum",
-                    ));
+                    )));
                 }
                 fence_from_section = false;
             }
@@ -3978,9 +3999,9 @@ impl<B: Bytes> SparseBlob<B> {
                 Some((o, crc)) => {
                     src.read_at(o, &mut raw)?;
                     if block::crc32(&raw) != crc {
-                        return Err(corrupt(
+                        return Err(crate::Error::from(corrupt(
                             "the directory copy in the head reserve does not match its checksum",
-                        ));
+                        )));
                     }
                     dir_from_section = false;
                 }
@@ -4217,7 +4238,11 @@ impl<B: Bytes> SparseBlob<B> {
 
     /// Phase two: the record bytes for `lo..hi`. Needs phase one's bytes
     /// resident, and reads exactly them. Absolute, merged.
-    pub fn dictionary_plan_records(&self, lo: &[u8], hi: Option<&[u8]>) -> Result<Vec<(u64, u64)>> {
+    pub fn dictionary_plan_records(
+        &self,
+        lo: &[u8],
+        hi: Option<&[u8]>,
+    ) -> crate::Result<Vec<(u64, u64)>> {
         let (r0, r1) = self.rank_window(lo, hi);
         let d = self.dir_slice(r0, r1)?;
         let (abs, len, _) = self.record_span(r0, r1, &d)?;
@@ -4235,7 +4260,7 @@ impl<B: Bytes> SparseBlob<B> {
         lo: &[u8],
         hi: Option<&[u8]>,
         mut f: F,
-    ) -> Result<usize> {
+    ) -> crate::Result<usize> {
         let (r0, r1) = self.rank_window(lo, hi);
         let d = self.dir_slice(r0, r1)?;
         let (abs, len, base) = self.record_span(r0, r1, &d)?;
@@ -4262,7 +4287,9 @@ impl<B: Bytes> SparseBlob<B> {
             let (key, exts, tail, _) = flatindex::parse_record(buf, off)
                 .ok_or_else(|| corrupt("a dictionary record does not decode"))?;
             if prev.is_some_and(|p| p >= key) {
-                return Err(corrupt("the dictionary is out of key order"));
+                return Err(crate::Error::from(corrupt(
+                    "the dictionary is out of key order",
+                )));
             }
             prev = Some(key);
             if key < lo {
@@ -4288,7 +4315,7 @@ impl<B: Bytes> SparseBlob<B> {
         lo: &[u8],
         hi: Option<&[u8]>,
         mut f: F,
-    ) -> Result<usize> {
+    ) -> crate::Result<usize> {
         let mut handed = 0usize;
         self.dictionary_walk(lo, hi, |k, exts, _| {
             let n: u64 = exts.iter().map(|e| u64::from(e.records())).sum();
@@ -4302,11 +4329,16 @@ impl<B: Bytes> SparseBlob<B> {
     }
 
     /// The data ranges a key's extents reach; `read_exts` then reads them.
-    pub fn ranges_for_exts(&self, exts: &[Ext]) -> Result<Vec<(u64, u64)>> {
+    pub fn ranges_for_exts(&self, exts: &[Ext]) -> crate::Result<Vec<(u64, u64)>> {
         self.blob.ranges_for_exts(exts)
     }
 
-    pub fn read_exts<F: FnMut(&[u8])>(&self, exts: &[Ext], tail: &[u8], f: F) -> Result<u64> {
+    pub fn read_exts<F: FnMut(&[u8])>(
+        &self,
+        exts: &[Ext],
+        tail: &[u8],
+        f: F,
+    ) -> crate::Result<u64> {
         self.blob.read_exts(exts, tail, f)
     }
 }
@@ -4360,7 +4392,7 @@ impl Blob<crate::bytes::MmapBytes> {
     pub fn open_checked_as_read(
         src: crate::bytes::MmapBytes,
         opts: BlobOptions,
-    ) -> Result<(Self, Option<std::sync::Arc<flatindex::PieceChecks>>)> {
+    ) -> crate::Result<(Self, Option<std::sync::Arc<flatindex::PieceChecks>>)> {
         // Opened unverified, then its source made the checked one in place
         // (`check_as_read`): `open_with` stays the one open, whose callers
         // are what they were.
@@ -4494,7 +4526,7 @@ impl Blob<crate::bytes::MmapBytes> {
         &mut self,
         opts: BlobOptions,
         carried: Option<std::sync::Arc<flatindex::PieceChecks>>,
-    ) -> Result<Option<std::sync::Arc<flatindex::PieceChecks>>> {
+    ) -> crate::Result<Option<std::sync::Arc<flatindex::PieceChecks>>> {
         let (off, len, idx) = match &self.index {
             Index::Flat { key, idx } if idx.crc_off != 0 && opts.verify_index => {
                 (key.off(), key.len(), idx)
@@ -4524,7 +4556,7 @@ impl Blob<crate::bytes::MmapBytes> {
             .ok_or_else(|| short(off, len, self.src.len()))?;
         for (a, b) in ranges {
             if !checks.ensure(sec, a, b, |_, _| false) {
-                return Err(mismatch(&checks));
+                return Err(crate::Error::from(mismatch(&checks)));
             }
         }
         let check = std::sync::Arc::new(KeyPieces {
@@ -4539,7 +4571,7 @@ impl Blob<crate::bytes::MmapBytes> {
                 .slice_at(off, len)
                 .ok_or_else(|| short(off, len, self.src.len()))?;
             if !checks.ensure(sec, 0, crc_off, |_, _| false) {
-                return Err(mismatch(&checks));
+                return Err(crate::Error::from(mismatch(&checks)));
             }
             return Ok(None);
         }

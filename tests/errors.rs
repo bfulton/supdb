@@ -26,7 +26,7 @@ fn k(i: u32) -> Vec<u8> {
 }
 
 /// The errors under `e`, by `source()`, outermost first.
-fn chain(e: &std::io::Error) -> Vec<String> {
+fn chain(e: &supdb::Error) -> Vec<String> {
     let mut out = Vec::new();
     let mut at = e.source();
     while let Some(s) = at {
@@ -98,7 +98,7 @@ fn a_read_of_a_changed_byte_is_damage_with_the_refusal_under_it() {
         }
     }
     let e = found.expect("the premise: a changed byte a read refuses and the open does not");
-    assert_eq!(e.kind(), std::io::ErrorKind::InvalidData, "{e}");
+    assert_eq!(e.kind(), supdb::ErrorKind::Damaged, "{e}");
     let words = e.to_string();
     assert!(
         words.starts_with("segment ") || words.starts_with("block cache read"),
@@ -151,11 +151,19 @@ fn a_segment_the_open_cannot_map_is_that_failure_and_not_a_missing_one() {
     let e = Db::open(&dir, plain())
         .err()
         .expect("an open of a directory for a segment");
-    assert_ne!(e.kind(), std::io::ErrorKind::InvalidData, "{e}");
+    assert_eq!(
+        e.kind(),
+        supdb::ErrorKind::Io,
+        "the system's refusal to map: {e}"
+    );
     assert!(!e.to_string().contains("not in the store"), "{e}");
     assert!(e.to_string().contains(&seg), "the segment named: {e}");
     let under = e.source().and_then(|s| s.downcast_ref::<std::io::Error>());
-    assert_eq!(under.map(std::io::Error::kind), Some(e.kind()), "{e}");
+    assert_eq!(
+        under.map(std::io::Error::kind),
+        Some(e.as_io().kind()),
+        "{e}"
+    );
     assert_eq!(
         under.and_then(std::io::Error::raw_os_error),
         Some(libc::ENODEV),
@@ -177,7 +185,7 @@ fn an_open_refusing_a_segment_carries_the_refusal() {
     let e = Db::open(&dir, plain())
         .err()
         .expect("the premise: the open refuses the byte");
-    assert_eq!(e.kind(), std::io::ErrorKind::InvalidData, "{e}");
+    assert_eq!(e.kind(), supdb::ErrorKind::Damaged, "{e}");
     let words = e.to_string();
     assert!(words.starts_with(&format!("segment {seg}: ")), "{words}");
     let under = chain(&e);

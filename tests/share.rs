@@ -109,7 +109,7 @@ fn hold(db: &Db, model: &Model, when: &str) {
 
 /// A handle's write made, the writer's commit asked wherever it was
 /// refused, as a caller's remedy for a full table is.
-fn write(db: &mut Db, mut once: impl FnMut() -> std::io::Result<bool>) {
+fn write(db: &mut Db, mut once: impl FnMut() -> supdb::Result<bool>) {
     for _ in 0..8 {
         if once().unwrap() {
             return;
@@ -276,7 +276,7 @@ fn a_handles_write_shares_the_table_and_the_writer_takes_it_back() {
 
 /// A handle's write of a key, asking the writer behind `db` wherever it
 /// is refused, from a thread that shares the writer with others.
-fn write_locked(db: &Mutex<Db>, mut once: impl FnMut() -> std::io::Result<bool>) {
+fn write_locked(db: &Mutex<Db>, mut once: impl FnMut() -> supdb::Result<bool>) {
     for _ in 0..1000 {
         if once().unwrap() {
             return;

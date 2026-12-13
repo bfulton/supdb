@@ -663,14 +663,14 @@ fn history_with(
 
 /// A seal whose thread waits before its durable phase until `land_held`
 /// (`history_with`).
-fn held_seal(db: &mut Db) -> std::io::Result<()> {
+fn held_seal(db: &mut Db) -> supdb::Result<()> {
     db.hold_seal_durable(true);
     db.seal()
 }
 
 /// The hold `held_seal` took lifted, whatever the seal answered, and the
 /// seal landed: a flush, a settle or the next seal waits for the lift.
-fn land_held(db: &mut Db) -> std::io::Result<()> {
+fn land_held(db: &mut Db) -> supdb::Result<()> {
     db.hold_seal_durable(false);
     db.settle()
 }
@@ -708,7 +708,7 @@ fn holds_a_prefix_but(
         Ok(db) => db,
         // A cut inside the creation, which never returned: no store, said
         // so, and the creation takes the directory again.
-        Err(e) if at_least == 0 && e.kind() == std::io::ErrorKind::NotFound => {
+        Err(e) if at_least == 0 && e.kind() == supdb::ErrorKind::NoStore => {
             if !e.to_string().contains("no store at") {
                 return Err(format!("open: {e}"));
             }
@@ -1159,7 +1159,7 @@ fn a_creation_names_its_temp_behind_a_barrier_and_its_first_slot_whole_at_every_
                         assert_eq!(held, 0, "{name}: cut before step {at}, {mode:?}");
                     }
                     Err(e) => assert!(
-                        e.kind() == std::io::ErrorKind::NotFound
+                        e.kind() == supdb::ErrorKind::NoStore
                             && e.to_string().contains("no store at"),
                         "{name}: cut before step {at}, {mode:?}: {e}"
                     ),
@@ -1292,7 +1292,7 @@ fn a_form_builds_failed_sync_in_one_file_fails_the_build_and_is_kept() {
             && f.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0)
             .then_some(libc::EIO)
     }));
-    let kept = |what: &str, r: std::io::Result<()>| match r {
+    let kept = |what: &str, r: supdb::Result<()>| match r {
         Ok(()) => panic!("{what} answered Ok after a build's failed sync of the data file"),
         Err(e) => assert!(
             e.to_string().contains(
@@ -1363,12 +1363,12 @@ fn a_creation_cut_before_its_slot_is_no_store_and_is_made_again() {
             let held = std::fs::File::open(d.join("LOCK")).unwrap();
             held.try_lock().unwrap();
             let e = Db::open(&d, opts.clone()).err().expect("held");
-            assert_eq!(e.kind(), std::io::ErrorKind::WouldBlock, "{name}: {e}");
+            assert_eq!(e.kind(), supdb::ErrorKind::Locked, "{name}: {e}");
             assert!(e.to_string().contains("LOCK is held"), "{name}: {e}");
             assert_eq!(names(&d), before, "{name}: the open changed the directory");
         }
         let e = Db::open(&d, opts.clone()).err().expect("no store");
-        assert_eq!(e.kind(), std::io::ErrorKind::NotFound, "{name}: {e}");
+        assert_eq!(e.kind(), supdb::ErrorKind::NoStore, "{name}: {e}");
         assert!(e.to_string().contains("no store at"), "{name}: {e}");
         assert_eq!(names(&d), before, "{name}: the open changed the directory");
         let mut db = Db::create(&d, opts.clone()).unwrap();
@@ -1743,7 +1743,7 @@ fn a_full_device_fails_a_write_and_the_store_commits_once_space_is_freed() {
         }));
         let e = batch(&mut db, 20).expect_err("the full device");
         assert_eq!(s.faults(), 1, "{tag}: premise, the write failed");
-        assert_eq!(e.kind(), std::io::ErrorKind::StorageFull, "{tag}: {e}");
+        assert_eq!(e.kind(), supdb::ErrorKind::Io, "{tag}: {e}");
         assert_eq!(db.count(&k(20, 0)).unwrap(), 0, "{tag}: the failed batch");
         for b in 21..30 {
             batch(&mut db, b)
@@ -4004,7 +4004,7 @@ fn a_creation_over_anything_but_nothing_or_an_unfinished_creation_is_refused() {
         store_with_a_commit(&d, &opts);
         let before = listing(&d);
         let e = Db::create(&d, opts.clone()).err().expect("refused");
-        assert_eq!(e.kind(), std::io::ErrorKind::AlreadyExists, "{name}: {e}");
+        assert_eq!(e.kind(), supdb::ErrorKind::Exists, "{name}: {e}");
         assert!(
             e.to_string().contains("holds a store")
                 && e.to_string().contains("nothing was removed"),
@@ -4026,7 +4026,7 @@ fn a_creation_over_anything_but_nothing_or_an_unfinished_creation_is_refused() {
     std::fs::write(d.join("manifest"), &slot).unwrap();
     let before = listing(&d);
     let e = Db::create(&d, base()).err().expect("refused");
-    assert_eq!(e.kind(), std::io::ErrorKind::AlreadyExists, "{e}");
+    assert_eq!(e.kind(), supdb::ErrorKind::Exists, "{e}");
     assert!(
         listing(&d) == before,
         "the creation changed a damaged store"
@@ -4040,7 +4040,7 @@ fn a_creation_over_anything_but_nothing_or_an_unfinished_creation_is_refused() {
         let d = dir(name);
         std::fs::write(d.join("notes.txt"), b"mine").unwrap();
         let e = Db::create(&d, opts).err().expect("refused");
-        assert_eq!(e.kind(), std::io::ErrorKind::AlreadyExists, "{name}: {e}");
+        assert_eq!(e.kind(), supdb::ErrorKind::Exists, "{name}: {e}");
         assert!(e.to_string().contains("files of another"), "{name}: {e}");
         assert_eq!(names(&d), vec!["notes.txt"], "{name}");
         let _ = std::fs::remove_dir_all(&d);
@@ -4183,7 +4183,7 @@ fn a_creation_decides_under_the_lock() {
             ..opts.clone()
         };
         let e = Db::create(&d, seamed).err().expect("refused");
-        assert_eq!(e.kind(), std::io::ErrorKind::AlreadyExists, "{name}: {e}");
+        assert_eq!(e.kind(), supdb::ErrorKind::Exists, "{name}: {e}");
         holds_the_commit(&d, &opts, name);
         let _ = std::fs::remove_dir_all(&d);
         // Held open in the window: the lock's refusal, and one store.
@@ -4203,7 +4203,7 @@ fn a_creation_decides_under_the_lock() {
         assert!(
             matches!(
                 e.kind(),
-                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::AlreadyExists
+                supdb::ErrorKind::Locked | supdb::ErrorKind::Exists
             ),
             "{name}: {e}"
         );
@@ -4224,7 +4224,7 @@ fn a_creation_decides_under_the_lock() {
         ..base()
     };
     let e = Db::create(&d, seamed).err().expect("refused");
-    assert_eq!(e.kind(), std::io::ErrorKind::AlreadyExists, "{e}");
+    assert_eq!(e.kind(), supdb::ErrorKind::Exists, "{e}");
     assert_eq!(
         names(&d),
         vec!["LOCK", "manifest.tmp", "notes.txt", "wal-00000000"],
@@ -4271,7 +4271,7 @@ fn an_open_makes_no_store() {
     ] {
         let d = dir(name);
         let e = Db::open(&d, opts.clone()).err().expect("no store");
-        assert_eq!(e.kind(), std::io::ErrorKind::NotFound, "{name}: {e}");
+        assert_eq!(e.kind(), supdb::ErrorKind::NoStore, "{name}: {e}");
         assert!(e.to_string().contains("no store at"), "{name}: {e}");
         assert!(
             names(&d).is_empty(),
@@ -4280,7 +4280,7 @@ fn an_open_makes_no_store() {
         );
         std::fs::write(d.join("notes.txt"), b"mine").unwrap();
         let e = Db::open(&d, opts.clone()).err().expect("no store");
-        assert_eq!(e.kind(), std::io::ErrorKind::NotFound, "{name}: {e}");
+        assert_eq!(e.kind(), supdb::ErrorKind::NoStore, "{name}: {e}");
         assert!(e.to_string().contains("files of another"), "{name}: {e}");
         assert_eq!(names(&d), vec!["notes.txt"], "{name}");
         let _ = std::fs::remove_dir_all(&d);

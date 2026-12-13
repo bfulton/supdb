@@ -1600,7 +1600,7 @@ fn power_hist(k: usize) -> Model {
 
 /// `d`, which holds `from`, brought to `to` by one batch: every key whose
 /// values differ deleted and its values appended again.
-fn bring(d: &mut Db, from: &Model, to: &Model) -> std::io::Result<()> {
+fn bring(d: &mut Db, from: &Model, to: &Model) -> supdb::Result<()> {
     let keys: BTreeSet<&Vec<u8>> = from.keys().chain(to.keys()).collect();
     for k in keys {
         let (a, b) = (from.get(k), to.get(k));
@@ -1657,7 +1657,7 @@ fn count_share(st: &mut Stats, z: &Db, r: &Db) {
 /// One write through the handle `h` of the store `d`: asked of the
 /// writer's commit wherever the table refuses it, the one writer's table
 /// to ask for a shared one and a shared one that is full to be frozen.
-fn handle_write(d: &mut Db, h: &Reader, op: &Op) -> std::io::Result<()> {
+fn handle_write(d: &mut Db, h: &Reader, op: &Op) -> supdb::Result<()> {
     for _ in 0..16 {
         let done = match op {
             Op::Append(k, v) => h.append(k, v)?,
@@ -1669,9 +1669,7 @@ fn handle_write(d: &mut Db, h: &Reader, op: &Op) -> std::io::Result<()> {
         }
         d.commit()?;
     }
-    Err(std::io::Error::other(
-        "a handle's write refused past every commit",
-    ))
+    Err(std::io::Error::other("a handle's write refused past every commit").into())
 }
 
 /// Under `ZFUZZ_SHARE`, one conditional write made on both stores over one
@@ -1905,7 +1903,7 @@ fn cond_answer(
 /// A handle's conditional write, made again past the writer's commit where
 /// the live table is full, as `handle_write` makes a plain one: whether it
 /// applied.
-fn handle_cond(d: &mut Db, h: &Reader, op: &Op, expect: Option<&[u8]>) -> std::io::Result<bool> {
+fn handle_cond(d: &mut Db, h: &Reader, op: &Op, expect: Option<&[u8]>) -> supdb::Result<bool> {
     for _ in 0..16 {
         let done = match op {
             Op::Put(k, v) => h.put_if(k, expect, v)?,
@@ -1918,15 +1916,13 @@ fn handle_cond(d: &mut Db, h: &Reader, op: &Op, expect: Option<&[u8]>) -> std::i
             supdb::CondWrite::Full => d.commit()?,
         }
     }
-    Err(std::io::Error::other(
-        "a handle's conditional write refused past every commit",
-    ))
+    Err(std::io::Error::other("a handle's conditional write refused past every commit").into())
 }
 
 /// A handle's read-modify-write, made again past the writer's commit where
 /// the live table is full: the values it read, the read its put was made
 /// over.
-fn handle_rmw(d: &mut Db, h: &Reader, k: &[u8], v: &[u8]) -> std::io::Result<Vec<Vec<u8>>> {
+fn handle_rmw(d: &mut Db, h: &Reader, k: &[u8], v: &[u8]) -> supdb::Result<Vec<Vec<u8>>> {
     for _ in 0..16 {
         let mut got = Vec::new();
         if h.rmw(k, v, common::vf(&mut |x| got.push(x.to_vec())))? {
@@ -1934,9 +1930,7 @@ fn handle_rmw(d: &mut Db, h: &Reader, k: &[u8], v: &[u8]) -> std::io::Result<Vec
         }
         d.commit()?;
     }
-    Err(std::io::Error::other(
-        "a handle's read-modify-write refused past every commit",
-    ))
+    Err(std::io::Error::other("a handle's read-modify-write refused past every commit").into())
 }
 
 /// `ZFUZZ_ROLLBACK`: what is staged dropped on both stores, one of three
@@ -2127,7 +2121,7 @@ fn drop_batch(
                     _ => d.delete(&long),
                 }
                 match d.commit() {
-                    Err(e) if e.kind() == std::io::ErrorKind::InvalidInput => {}
+                    Err(e) if e.kind() == supdb::ErrorKind::Refused => {}
                     other => {
                         return Err(format!(
                             "a commit of a batch with a refused write answered {other:?}"
@@ -2321,7 +2315,7 @@ fn seal_step(
         // The calls that bring the segment work to the step, an inline
         // upkeep's included, in turn, each with what its row says it
         // answers once the failure was: `None` where any answer will do.
-        let mut answers: Vec<(&str, Option<Answer>, std::io::Result<()>)> = Vec::new();
+        let mut answers: Vec<(&str, Option<Answer>, supdb::Result<()>)> = Vec::new();
         if row.by_seal {
             answers.push(("a seal", None, d.seal()));
         }
@@ -2331,8 +2325,8 @@ fn seal_step(
         answers.push(("the flush after", Some(row.flush_after), d.flush()));
         answers.push(("the commit after", Some(row.commit_after), d.commit()));
         answers.push(("the commit after that", Some(row.commit_after), d.commit()));
-        let said = |a: &std::io::Result<()>| matches!(a, Err(e) if e.to_string().contains(&words));
-        let shown = |answers: &[(&str, Option<Answer>, std::io::Result<()>)]| {
+        let said = |a: &supdb::Result<()>| matches!(a, Err(e) if e.to_string().contains(&words));
+        let shown = |answers: &[(&str, Option<Answer>, supdb::Result<()>)]| {
             answers
                 .iter()
                 .map(|(w, _, a)| format!("{w}: {a:?}"))
@@ -2361,7 +2355,7 @@ fn seal_step(
                 // Whether the failure posted for the writer was taken: by a
                 // commit that answered it, or by a call that answered the
                 // error itself rather than the stop.
-                let took = |w: &str, a: &std::io::Result<()>| matches!(a, Err(e) if (w.contains("commit") && said(a)) || e.to_string() == words);
+                let took = |w: &str, a: &supdb::Result<()>| matches!(a, Err(e) if (w.contains("commit") && said(a)) || e.to_string() == words);
                 let mut taken = took(answers[f].0, &answers[f].2);
                 for (w, want, a) in &answers[f + 1..] {
                     let mut want = *want;

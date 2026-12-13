@@ -9327,7 +9327,9 @@ impl Engine for Segment {
         let Some(w) = self.writer.take() else {
             return Ok(());
         };
-        let e = |e: std::io::Error| e.to_string();
+        fn e(e: impl std::fmt::Display) -> String {
+            e.to_string()
+        }
         let plain = self.plain.clone();
         w.finish(1).map_err(e)?;
         if self.envelope == Envelope::None {
