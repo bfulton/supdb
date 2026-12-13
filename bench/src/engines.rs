@@ -12321,7 +12321,8 @@ mod tests {
     #[cfg(feature = "cipher")]
     fn the_dirkey_arm_asks_the_kernel_and_the_cipher_arms_a_cipher() {
         use supdb::Encryption;
-        let encryption_of = |k, c, b, s| encryption_of(k, c, b, s).expect("a build with the cipher");
+        let encryption_of =
+            |k, c, b, s| encryption_of(k, c, b, s).expect("a build with the cipher");
         assert!(matches!(
             encryption_of(true, false, 0, CipherShape::default()),
             Encryption::Kernel(_)
