@@ -109,7 +109,9 @@
 #            cited at (scripts/cited.py); every link in the tracked Markdown
 #            resolving to a file of the tree, and to a heading where it
 #            names one (scripts/links.py); and the glossary's and the
-#            design's names held to the source (scripts/named.py). Needs the
+#            design's names held to the source (scripts/named.py); and the
+#            stores of tests/data/v4 read by a second reader written from
+#            docs/layout.md alone (scripts/layout.py). Needs the
 #            history back to the base (no shallow clone), the pull
 #            requests' refs (git fetch origin
 #            '+refs/pull/*/head:refs/remotes/pull/*') and python3
@@ -505,6 +507,13 @@ for g in $groups; do
       # source (scripts/named.py).
       python3 scripts/named.py --red || exit 1
       python3 scripts/named.py || exit 1
+      # The second reader, written from docs/layout.md alone, reads every
+      # store of tests/data/v4 to what its expected.txt says, its red input
+      # (a byte of a key section flipped) first (scripts/layout.py).
+      for f in files-clean files-crashed onefile-clean onefile-crashed; do
+        python3 scripts/layout.py --red "tests/data/v4/$f" || exit 1
+        python3 scripts/layout.py "tests/data/v4/$f" || exit 1
+      done
       # The script the prune workflow runs (.github/workflows/prune.yml)
       # deletes branches, and no change's check runs it: its red input, a
       # remote with a branch for each rule and each refusal, is its only

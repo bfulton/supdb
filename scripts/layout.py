@@ -1338,6 +1338,12 @@ class Store:
                 need(fitted_name(nm) in self.names, "%s is not in the directory" % nm)
             seg = Segment(self.file_of(s, nm), nm)
             self.segs.append((nm, seg))
+        # Section 3.2: MANIFEST_CLEAN says no named partition (par-) holds a
+        # record with no value. Pieces (pcs-) may; the fixtures' do.
+        if s["checks"] & 1:
+            for nm, seg in self.segs:
+                if nm.startswith("par-"):
+                    need(all(v for _, v, _ in seg.kv), "%s holds a record with no value under MANIFEST_CLEAN" % nm)
         if self.format == 5:
             for nm, base, ln, hc in self.table_rows:
                 if nm.startswith(("ord-", "zpg-")):
@@ -1389,6 +1395,10 @@ class Store:
                 # Inside a file sequences rise by one; a run's records may sit between batches.
                 if nxt is not None and first != nxt:
                     need(first > nxt, "log %d: sequence goes back from %d to %d" % (i, nxt, first))
+                    # Section 5.4: a run's records take numbers between two
+                    # batches. Accept a gap only where a run begins.
+                    need(any(note[1] == nxt for _, note, _, _ in self.runs),
+                         "log %d: sequences jump from %d to %d and no run starts at %d" % (i, nxt, first, nxt))
                     self.log_seqs.append(("gap", nxt, first))
                 seqs = [r[0] for r in recs] + [cseq]
                 need(seqs == list(range(first, first + len(seqs))), "log %d: sequences in a batch do not run on" % i)
@@ -1539,8 +1549,8 @@ def run(target, verbose=False):
     st = Store(sdir)
     st.open()
     st.check_sidecars()
-    reached = st.walk_logs()
     st.walk_runs()
+    reached = st.walk_logs()
     # Section 5.6: a verified page header naming a durable past the walk refuses the open.
     for dur in st.durables:
         need(dur <= max(reached, st.slot["covered"]) or any(
