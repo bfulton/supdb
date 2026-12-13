@@ -439,7 +439,11 @@ A failure is kept, never retried. Linux reports a writeback error once and
 marks the pages clean, so a second sync would answer `Ok` over bytes the
 device never took. A failed sync or barrier of any of the store's files, a
 seal that fails at any step, and a write that cannot be put back are kept
-(`Db::lost`): the seal queue stops, no manifest is written, and every
+(`Db::lost`). The one barrier answered otherwise is the directory's for a
+new log file's or run's name: each such name is given a second entry, a
+guard, and the directory is synced again; only where that fails too is the
+failure kept. Once a failure is kept the seal queue stops, no manifest is
+written, and every
 commit, `sync`, `flush` and `settle` after it answers the first failure in
 its own words until the store is reopened. Reads go on. The reopen reads
 what the device holds, and a commit is promised only by a call that

@@ -41,8 +41,12 @@ where the word is defined in the source, by the item's name;
   index. Everything sealed is in segments (`Blob` reads one,
   `SegmentWriter` writes one).
 - **superblock.** A segment's first 4,096 bytes: the header, written in
-  two slots, and an extension that says where every region lies
-  (`format::SUPER`, `format::SLOT`).
+  two slots, an extension that says where every region lies, and a run's
+  note (`format::SUPER`, `format::SLOT`).
+- **records first.** The order of a segment a store writes: the
+  superblock page, the key section, the blocks, the block table last
+  (`Layout::RecordsFirst`). A reader also reads the shapes a store does
+  not write, by offset.
 - **magic.** The bytes at the head of a file that say what it is and at
   which version. A magic moves when an older reader would misread the file
   rather than refuse it (`format::MAGIC`).
@@ -85,14 +89,29 @@ where the word is defined in the source, by the item's name;
   one-file store's data file, which no extent is given (`onefile::HEAD`).
 - **head reserve.** Room left after the superblock for the block table, the
   checksum row and copies of the fence and directory, so a reader over a
-  network opens in one round trip (`SegmentWriter::set_head_reserve`,
+  network opens in one round trip. A segment written for publishing may
+  carry one; a store's own carry none (`SegmentWriter::set_head_reserve`,
   `reserve::Planner`).
 - **probe, wave.** A sparse reader's *probe* is the leading bytes its open
   must see; a *wave* is one round of range fetches. An open that the head
   reserve covers is one wave (`blob::open_probe`, `SparseBlob`).
 - **Bloom filter.** A blocked filter over a level-0 piece's keys, so a read
-  skips a piece that does not hold its key. Partitions carry none
+  skips a piece that does not hold its key. It is held in memory: handed
+  over by the piece's writer at its landing, made by a walk of the piece at
+  open, or taken from its ordered index's facts. Partitions carry none
   (`BlockedBloom`).
+- **facts.** What a level-0 piece's ordered index carries where the store
+  checks its keys at first read: the piece's Bloom, its tombstone flags and
+  its checksum row's CRC, so the open need not walk the piece unverified
+  (`piece_facts`).
+- **key check.** When a key section's checksum row is verified: at the
+  open, piece by piece at the first read that touches each, or never
+  (`KeyCheck`, `Options::key_check`).
+- **seed.** (1) Two words a segment's key section carries, under which its
+  keys hash, so keys cannot be chosen in advance to share a slot
+  (`flatindex::Seed`). (2) A log file's, drawn from its id, which every
+  commit frame's check and every page header's is xored with, so a frame
+  of another file, or of the file's last life, fails there (`wal_seed`).
 - **the three readers.** `Blob` over a source that lends, `Blob` over one
   that copies, and `SparseBlob`, which fetches only what a read plans. They
   are tested against each other (`tests/blob.rs`).
@@ -138,8 +157,17 @@ where the word is defined in the source, by the item's name;
   other slot (`Sealed::Torn`).
 - **loose, chained.** A log file is *loose* when the file before it still
   held frames no sync had covered when it began, and *chained* when
-  everything before it was synced. The last byte of the file's magic says
-  which (`WAL_LOOSE`, `WAL_CHAINED`).
+  everything before it was synced; *loose behind a run* when a run closed
+  before it with records no sync covered. The kind byte after the file's
+  magic says which, and so what a gap at the file's start means
+  (`WAL_LOOSE`, `WAL_CHAINED`, `WAL_LOOSE_RUN`).
+- **recycle, spare.** A retired log file kept (a *spare*, `spare-<id>`)
+  and taken again as a later log file, its header written over its last
+  life's, and under `SyncPolicy::Always` written ahead of the commits, so
+  a commit's sync writes over blocks already allocated
+  (`Options::recycle_wal`, `Options::wal_ahead_bytes`).
+- **aside.** A copy of a log file whose first sector read zero, kept beside
+  the store and never replayed (`wal-<id>.aside`).
 - **rotation.** The live log file swapped for the next one, by size
   (`Db::rotate_wal`).
 - **sync policy.** When a commit syncs: at every commit, at every n-th, or
@@ -158,7 +186,15 @@ where the word is defined in the source, by the item's name;
   file is a *run* until it closes and joins as a piece
   (`Options::direct_ingest`, `Direct`).
 - **commit marker.** What closes a batch inside a run's file, as a commit
-  frame closes one in the log (`DIRECT_MARK_NAMED`).
+  frame closes one in the log. Each names what a returned sync of the file
+  had covered, so an open refuses a run cut short of it
+  (`DIRECT_MARK_NAMED`).
+- **run note.** The 32 bytes in a run's superblock page, twice, that say
+  the sequence the run starts at, its seed and whether everything before it
+  was synced as it began (`run_note`).
+- **coverage file.** An empty file, `cov-<a>-<b>`, that says a piece an
+  open took from a run holds the sequences from `a` to below `b`
+  (`Db::cov_name`).
 - **greatest key.** The largest key the store has been written, deletes
   included; a key must be above it to join a run (`Db::max_key`).
 - **replay.** At open, applying every batch of the log that no manifest
@@ -197,9 +233,21 @@ where the word is defined in the source, by the item's name;
   (`Maint::retire_covered`, `Maint::retire_seg`, `RetireList`).
 - **owed.** Left for a later step and recorded where it was left: a sync
   not yet made, a fill not yet done (`Db::owes_sync`).
-- **kept, lost.** A failed sync, barrier or seal step is *kept*: stored and
-  answered to every later commit, sync and flush until the store is
-  reopened. Nothing is retried (`Db::lost`, `Db::keep_lost`).
+- **kept, lost.** A failed sync or barrier of any of the store's files, a
+  seal that fails at any step, or a write of the log that cannot be cut
+  back is *kept*: stored as the store's lost durability and answered, in
+  the first failure's words, to every later commit, `sync`, `flush` and
+  `settle` until the store is reopened. Nothing is retried; reads go on
+  (`Db::lost`, `Db::keep_lost`, `KEPT_SYNC`).
+- **wedge.** The segment work's kept failure: its seal queue stops, no
+  manifest is written, and the writer takes the failure as its own at its
+  next look (`Shared::wedge`, `Db::keep_wedged`).
+- **guard, dir-lost.** Where the directory's sync a new log file's or
+  run's name needs fails, each such name is given a *guard*, a hard link
+  `<name>.guard`, and the directory is synced again; an open gives a
+  guarded file whose own name a cut took its name back. Where no guard can
+  be made, the failure is kept, and the empty file `dir-lost` asks the next
+  open to guard and sync (`Db::guard_names`, `DIR_LOST_MARK`).
 
 ## The manifest and the open
 
@@ -209,11 +257,25 @@ where the word is defined in the source, by the item's name;
 - **slot.** One of the two files, `manifest` and `manifest.alt`, a manifest
   is written to. A publish never writes the slot holding the newest
   manifest known durable (`SlotChoice`).
+- **pending.** Of a name in a slot: a segment named at its seal's landing
+  before its sync, which the open takes only once it reads back whole. An
+  arm (`Options::manifest_pending`).
+- **needs log.** The oldest log file a slot needs; an open refuses a store
+  that lacks it (`Manifest::needs_log`).
 - **fall back.** An open taking the older slot because the newer fails its
   check (`MANIFEST_SLOTS`, `Db::open`).
 - **store format version.** One number for the layout of a store's files,
-  recorded in every manifest. An open refuses a version outside the range
-  it reads, naming both (`STORE_FORMAT`, `STORE_FORMAT_OLDEST`).
+  recorded in every manifest slot: 4 for a store of files, 5 for one kept
+  in one file. An open reads 2 and 3, the same two before them, and
+  rewrites their slots at 4 or 5; it refuses any other, version 1 and a
+  store with no slot among them, with an error that names the store's
+  version and the ones it reads, before it changes anything
+  (`STORE_FORMAT`, `STORE_FORMAT_ONE`, `STORE_FORMAT_OLDEST`,
+  `MANIFEST_VERSIONS_OF_1`). `docs/layout.md` gives formats 4 and 5 to the
+  byte.
+- **refused.** Of an open: ended with an error that names what it found,
+  before anything in the directory is changed, so the directory is left as
+  found (`check_store_format`, `Wal::behind_mark`).
 - **lock.** The file `LOCK`, held under `flock` while a store is open
   (`StoreLock`).
 - **checkpoint.** The store as of the call, made a store of its own at
@@ -221,8 +283,11 @@ where the word is defined in the source, by the item's name;
 - **crash.** For tests: the store left as a killed process leaves it
   (`Db::crash`).
 - **one-file.** A store whose segments, ordered indexes and form files are
-  extents of one *data file*, `store.one`, and not files of their own; an
-  experiment (`Options::one_file`, `onefile::One`).
+  extents of one *data file*, `store.one`, listed by each slot's *table of
+  places*, and not files of their own; an experiment
+  (`Options::one_file`, `onefile::One`).
+- **fitted name.** A short name the door gives a file whose name is too
+  long for a directory; the manifest holds the whole name (`vault::fitted`).
 
 ## Forms
 
@@ -348,6 +413,13 @@ where the word is defined in the source, by the item's name;
   until it is finished and has its envelope (`Vault::persist`).
 - **rewrap.** Hand a store from one of the caller's keys to another by
   rewriting the one wrapped key (`vault::rewrap`).
+- **key wrap.** How the caller's key protects the store's own key: any
+  cipher of the caller's, or a key service's wrap (`crypt::KeyWrap`).
+- **mark.** (1) A *cipher mark*: the store's id and a sequence below which
+  every commit was durable when a call that promised it returned, kept by
+  the caller and handed back to the open, which refuses a store taken back
+  past it or another store (`CipherMark`, `StoreCipher::expect`). (2) The
+  file `supdb.cipher`: see *marker*.
 - **key id.** The caller's name for its key, stored unencrypted
   (`vault::key_id`).
 
@@ -368,6 +440,23 @@ where the word is defined in the source, by the item's name;
   the default in one process (`Options`). (2) In the suite: see below.
 - **experiment, prototype.** Marks in an option's doc, `EXPERIMENT` and
   `PROTOTYPE`: not a default, and not promised.
+- **cut, power cut.** The tests' file layer under the whole test binary
+  keeps of each file and directory only what a sync covered; a *cut* at a
+  step lays in the store's directory a state a power cut could leave,
+  dropped or torn by 512-byte sector. It fails a sync as Linux does
+  (`tests/cutfs`, `Session::cut_at`, `Mode::Tear`, `tests/power.rs`).
+- **step.** A call the cut layer numbers: a write, a truncation, a sync, a
+  rename, an unlink, a link or a `mkdir` (`Session::steps`).
+- **model, litmus.** A *model* runs a lock-free protocol's own code under
+  the model checker across every interleaving its bounds admit
+  (`src/db/loom_models.rs`, `sh scripts/check.sh loom`); a *litmus* is a
+  test of one ordering that fails without the fence it holds
+  (`quiet_litmus`).
+- **fixture.** A store checked in under `tests/data` to be read by each
+  release: `tests/data/v0.1.0` of format 2, `tests/data/v4` of formats 4
+  and 5, clean and killed.
+- **second reader.** A reader of a store written from `docs/layout.md`
+  alone, which reads the fixtures in the `lists` group (`scripts/layout.py`).
 
 ## The suite
 
