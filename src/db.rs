@@ -34781,13 +34781,6 @@ impl Reader {
             .fetch_and(!DRAIN_ASK_HELD, AtomicOrdering::AcqRel);
     }
 
-    /// A test's: whether a seal is in flight, handed to the segment work
-    /// and not yet durable (`Db::in_flight`), read from a handle.
-    #[doc(hidden)]
-    pub fn seal_in_flight(&self) -> bool {
-        self.shared.in_seal.load(AtomicOrdering::Acquire) > 0
-    }
-
     /// A test's: whether the writer's own write waits in a hold of
     /// `hold_own_seals`.
     #[doc(hidden)]
