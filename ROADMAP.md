@@ -665,6 +665,35 @@ a tenth behind its comparator or behind a shape the engine already reaches.
   scan's path and is counted (`scripts/check.sh cost`) before it lands. Done
   when `a_cut_run_scanned_first`, which pins the handle's scan at the whole
   batch today, holds it to what it holds the writer to.
+- [ ] **`ycsbs-E` at ten thousand keys behind `80ca119` on `supdb-ingest`,
+  where the mixes follow the load with nothing between.** The quick gate
+  against `80ca119` reads it worse at `01d893a0` (0.931, interval 0.885
+  to 0.983) and at `bd9bc7f1` (0.891, 0.831 to 0.932), and `54013813`
+  against `80ca119` reads it level (1.007). Locally, both builds from
+  `QUICK_BASE=80ca119 sh bench/scripts/quick-gate.sh build`, each
+  process `bench run --scale quick --reps 1 --top 10000 --bottom 10000
+  --arms supdb-ingest`, the head's with `--without beside,multi` as the
+  gate runs it, alternated a process at a time for 30 rounds: the head's
+  rate over the base's is 0.955 and 0.861 at the median in two sittings,
+  the head behind in 20 and 28 rounds, `ycsb-E`, `ycsbs-D` and `ycsbs-C`
+  beside it level. The mix is 1,666 operations, 1,585 scans of 50 and
+  81 inserts in one commit, about 1.3 ms. Level between the two by
+  count: instructions a scan 3,533 and 3,548 and an insert 2,937 and
+  2,930 (callgrind cut at `phase_mark`), first-touch faults (3 to 19 on
+  the reader, none on the upkeep), scan walks (2,825), TLB and call
+  interrupts, and the window's syscalls (`strace -f -tt -T -y`). The
+  time is the reader's own (its thread's CPU clock equals its wall on
+  the first scan), the scans after the first 2 to 7% slower, and the
+  first scan two-moded (about 30 or 100 to 135 µs) on both sides. With
+  `beside` run before the mixes, the scans after the first are level
+  against `54013813`. Taken away and still behind: both builds with their
+  functions aligned to 64 bytes (`-Cllvm-args=-align-all-functions=6`),
+  0.924; the upkeep's tick and the platform's reading held while a mix
+  runs (the reads inside the mixes 10 to 1), 0.890. What is left
+  uncounted is the memory side, which this guest has no counter for;
+  callgrind's cache model doubles the instruction misses across the scan
+  loop on equal instructions. Done when the final timing against
+  `80ca119` reads the cell within.
 
 ## Low priority
 
