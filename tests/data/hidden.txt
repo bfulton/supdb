@@ -117,7 +117,6 @@ Options::scan_cache_auto_room	experiment	set by no arm: to be sorted
 Options::scan_cache_copies_fit	experiment	set by no arm: to be sorted
 Options::scan_forms_off_counts_built	arm	supdb-formsoffbuilt
 Options::scan_forms_off_flip	experiment	set by no arm: to be sorted
-Options::scan_forms_off_ghost_bits	experiment	set by no arm: to be sorted
 Options::scan_forms_off_stale_writes	experiment	set by no arm: to be sorted
 Options::scan_forms_off_unreused	arm	supdb-formson
 Options::scan_forms_off_window	experiment	set by no arm: to be sorted

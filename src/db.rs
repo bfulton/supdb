@@ -1623,6 +1623,10 @@ const SCAN_CACHE_AHEAD_MIN_BLOCKS: usize = 1024;
 /// the field, under `testing`.
 const SCAN_CACHE_AUTO_BYTES: usize = 0;
 
+/// `Options::scan_forms_off_ghost_bits` as the library ships it; a test sets
+/// the field, under `testing`.
+const SCAN_FORMS_OFF_GHOST_BITS: u32 = 10;
+
 #[derive(Clone, Debug)]
 pub struct Options {
     /// When a commit is made durable (`SyncPolicy`): `Always`, the default,
@@ -3178,6 +3182,7 @@ pub struct Options {
     /// of a hundred thousand blocks or more hits a hundredth of the time
     /// at most and a Zipfian's hot head fills. A test's store, of a few
     /// thousand blocks, sets fewer.
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub scan_forms_off_ghost_bits: u32,
     /// A test's: `scan_forms_off_unreused` flips at the end of every
@@ -4974,6 +4979,15 @@ impl Options {
     /// its accessor, which is the field under the feature and nothing in a
     /// build without it, where the option does not exist.
     #[cfg(feature = "testing")]
+    pub(crate) fn scan_forms_off_ghost_bits(&self) -> u32 {
+        self.scan_forms_off_ghost_bits
+    }
+    #[cfg(not(feature = "testing"))]
+    #[inline(always)]
+    pub(crate) fn scan_forms_off_ghost_bits(&self) -> u32 {
+        SCAN_FORMS_OFF_GHOST_BITS
+    }
+    #[cfg(feature = "testing")]
     pub(crate) fn scan_cache_auto_bytes(&self) -> usize {
         self.scan_cache_auto_bytes
     }
@@ -5337,7 +5351,8 @@ impl Default for Options {
             scan_forms_off_counts_built: false,
             scan_forms_off_stale_writes: 512,
             scan_forms_off_window: 512,
-            scan_forms_off_ghost_bits: 10,
+            #[cfg(feature = "testing")]
+            scan_forms_off_ghost_bits: SCAN_FORMS_OFF_GHOST_BITS,
             scan_forms_off_flip: false,
             upkeep_keep_bytes: 0,
             frozen_bytes: 0,
@@ -43253,7 +43268,7 @@ impl Reader {
         let Some(b) = seg.ord.floor_stride(from) else {
             return off;
         };
-        let bits = self.opts.scan_forms_off_ghost_bits.clamp(1, 20);
+        let bits = self.opts.scan_forms_off_ghost_bits().clamp(1, 20);
         let id = (seg.blob.id() << 32) ^ b as u64;
         let slot = (id.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> (64 - bits)) as usize;
         let hit = {
