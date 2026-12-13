@@ -3859,7 +3859,14 @@ pub struct Options {
     /// and the pass after built the store; and its wait for the pass in
     /// flight was the one place the writer still waited on work done for
     /// the reads. On, a test's seam: the settling freeze stands a scan over
-    /// carried forms with no snapshot of its state.
+    /// carried forms with no snapshot of its state. Its own code, the
+    /// settling freeze (`Db::freeze_settling`, `freeze_prepare`,
+    /// `freeze_carry`), is compiled only under `testing`; what it shares
+    /// with the default is the frozen state's publish over a fresh table
+    /// (`frozen_over`, `close_shared`, `ask_abandon`), the carry of the
+    /// published forms and of the snapshot a look also makes
+    /// (`carry_published`, `carry_snapshot`), and the backlog's settle
+    /// (`settle_pending`, `publish_dirty`).
     #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub freeze_settles: bool,
@@ -42349,9 +42356,13 @@ impl Reader {
                 return self.refuse_rebase(4);
             }
             Vec::new()
-        } else if self.opts.freeze_settles() {
-            return self.refuse_rebase(5);
         } else {
+            // The settling freeze carries the tables itself, so a change
+            // of the live table since the look is none it left to it.
+            #[cfg(feature = "testing")]
+            if self.opts.freeze_settles() {
+                return self.refuse_rebase(5);
+            }
             let replaced = st.replaced();
             let Some(at) = replaced.len().checked_sub(changes) else {
                 return self.refuse_rebase(6);
@@ -58281,10 +58292,10 @@ impl Db {
     /// The live memtable frozen and a fresh one live, in one publish;
     /// the frozen one returned for the seal.
     ///
-    /// With `Options::freeze_settles` off the forms are carried by whoever
-    /// next looks at the log, as across a landing: the freeze waits for no
-    /// pass and files nothing. With it on, the default, the freeze carries
-    /// them itself: the writer's backlog is filed and published into the state the freeze
+    /// The forms are carried by whoever next looks at the log, as across a
+    /// landing: the freeze waits for no pass and files nothing. With
+    /// `Options::freeze_settles` on, a test's seam, the freeze carries
+    /// them itself (`freeze_settling`): the writer's backlog is filed and published into the state the freeze
     /// replaces, so every form there is current to the frozen table's
     /// whole log, and the new state takes copies of them current to its
     /// own log's start. Only over that state: a publish another thread
@@ -58339,9 +58350,24 @@ impl Db {
             table.len(),
             table.committed_at().1
         );
-        if !self.opts.freeze_settles() {
-            return self.freeze_swap(table, fresh);
+        #[cfg(feature = "testing")]
+        if self.opts.freeze_settles() {
+            return self.freeze_settling(table, fresh);
         }
+        self.freeze_swap(table, fresh)
+    }
+
+    /// `freeze_table_under` as the settling freeze makes it
+    /// (`Options::freeze_settles`, a test's seam): the backlog filed and
+    /// published into the state the freeze replaces, and the writer's
+    /// tables and snapshot carried across (`freeze_prepare`,
+    /// `freeze_carry`). In the tests' build alone.
+    #[cfg(feature = "testing")]
+    fn freeze_settling(
+        &mut self,
+        table: &std::sync::Arc<MemTable>,
+        fresh: std::sync::Arc<MemTable>,
+    ) -> bool {
         let settled = self.freeze_prepare();
         let settled_at = self.state() as *const State;
         let from = self.kept_from(&fresh);
@@ -58681,7 +58707,8 @@ impl Db {
     /// Whether the freeze carries the forms (`Options::freeze_settles`), with
     /// what it needs done first: the log read, which carries the writer's
     /// tables to the state it holds, then the backlog settled and every
-    /// dirty form published into it.
+    /// dirty form published into it. In the tests' build alone.
+    #[cfg(feature = "testing")]
     fn freeze_prepare(&self) -> bool {
         if !(self.opts.commit_forms() && self.opts.scan_block_cache) {
             return false;
@@ -58717,7 +58744,9 @@ impl Db {
     /// wide forms, the copies, the lists of keys filed since the snapshot
     /// -- and walk the pieces' bounds again; the snapshot's live entries
     /// become frozen ones (`carry_snapshot`); the log is the new table's,
-    /// read from its start.
+    /// read from its start. In the tests' build alone
+    /// (`Options::freeze_settles`).
+    #[cfg(feature = "testing")]
     fn freeze_carry(&self, cur: &State) {
         let next = self.state();
         let np = next.segs.partition_point(|s| s.level > 0);
