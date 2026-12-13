@@ -9423,7 +9423,7 @@ const REWORDED_EXEMPT: &[(&str, &str, &str, usize, &str)] = &[
         "src/db.rs",
         "compact_run",
         "compact read: {e}",
-        2,
+        1,
         "a merge's read of an input's values, on whose path no sync is issued: never a sync's",
     ),
     (
