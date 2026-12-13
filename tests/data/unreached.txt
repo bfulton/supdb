@@ -170,7 +170,7 @@ src/db.rs	impl PieceWriter::fn put_encoded	10	untested
 src/db.rs	impl Reader::fn settle_each	10	untested
 src/db.rs	impl MemTable::fn stream_read_contig	9	untested
 src/db.rs	impl Reader::fn part_cut_z	9	untested
-src/db.rs	impl Reader::fn part_scan_rest	9	race	its count differs between whole runs of the group on one engine: 9, 1 and 9 lines in three runs (8095aeb, 2b2ed14, 508c266); a branch a schedule reaches, held at the largest until a seam holds it or the reason is accepted
+src/db.rs	impl Reader::fn part_scan_rest	1	failure	a segment scan's read error (its map_err): no seam fails a segment's read mid-walk
 src/db.rs	impl Reader::fn part_seek_z	9	untested
 src/db.rs	impl SegmentWriter::fn end_with	9	untested
 src/db.rs	impl Wal::fn write_sealed	9	untested
@@ -184,7 +184,7 @@ src/db.rs	impl Reader::fn part_values_z	8	untested
 src/db.rs	impl Reader::fn refill_forms	8	untested
 src/db.rs	fn thread_majflt	7	untested
 src/db.rs	fn thread_minflt	7	untested
-src/db.rs	impl Db::fn log_named_past_runs	7	race	its count differs between whole runs of the group on one engine: 7, 7 and 6 lines in three runs (8095aeb, 2b2ed14, 508c266); a branch a schedule reaches, held at the largest until a seam holds it or the reason is accepted
+src/db.rs	impl Db::fn log_named_past_runs	2	untested
 src/db.rs	impl Maint::fn z_stride_fits	7	untested
 src/db.rs	impl MemTable::fn stream_prefetch	7	untested
 src/db.rs	impl Snapshot::fn push_folded	7	untested
@@ -197,7 +197,7 @@ src/db.rs	impl Maint::fn z_redrop_look	6	untested
 src/db.rs	impl Maint::fn z_repick	6	untested
 src/db.rs	impl MergeSteps::fn step	6	untested
 src/db.rs	impl Reader::fn fill_forms	6	untested
-src/db.rs	impl Reader::fn part_scan_z	6	race	its count differs between whole runs of the group on one engine: 6, 3 and 6 lines in three runs (8095aeb, 2b2ed14, 508c266); a branch a schedule reaches, held at the largest until a seam holds it or the reason is accepted
+src/db.rs	impl Reader::fn part_scan_z	1	failure	a segment scan's read error (its map_err): no seam fails a segment's read mid-walk
 src/db.rs	impl Reader::fn settle_room	6	untested
 src/db.rs	impl<'a>PartReader<'a>::fn cursor_at	6	untested
 src/db.rs	fn raw_rewarm_ask	5	untested
@@ -207,7 +207,7 @@ src/db.rs	impl Db::fn wal_owed	5	untested
 src/db.rs	impl Maint::fn publish_segs_with	5	untested
 src/db.rs	impl Maint::fn z_drive	5	untested
 src/db.rs	impl Maint::fn z_raw_settle	5	untested
-src/db.rs	impl Reader::fn install_ahead	5	race	its count differs between whole runs of the group on one engine: 4, 5 and 4 lines in three runs (8095aeb, 2b2ed14, 508c266); a branch a schedule reaches, held at the largest until a seam holds it or the reason is accepted
+src/db.rs	impl Reader::fn install_ahead	4	untested
 src/db.rs	impl Reader::fn start_ahead	5	untested
 src/db.rs	impl Readers::fn oldest_walk	5	untested
 src/db.rs	impl Readers::fn pin	5	untested
@@ -216,7 +216,6 @@ src/db.rs	fn manifest_parse	4	untested
 src/db.rs	impl ByteArena::fn block_at	4	untested
 src/db.rs	impl Db::fn commit_run_batch	4	untested
 src/db.rs	impl Db::fn next_wal_file	4	untested
-src/db.rs	impl Db::fn release_seal_landing_once_taken	4	race	its count differs between whole runs of the group on one engine: 4, 4 and 2 lines in three runs (8095aeb, 2b2ed14, 508c266); a branch a schedule reaches, held at the largest until a seam holds it or the reason is accepted
 src/db.rs	impl Db::fn seal_table	4	untested
 src/db.rs	impl KeyList::fn push_last_again	4	untested
 src/db.rs	impl Maint::fn drain	4	untested
@@ -255,7 +254,7 @@ src/db.rs	impl Db::fn take_fresh_mem	3	untested
 src/db.rs	impl Db::fn wal_ahead_counts	3	untested
 src/db.rs	impl Db::fn write_shared_own	3	untested
 src/db.rs	impl DrainSteps::fn stamp	3	untested
-src/db.rs	impl Lend::fn take_back	3	race	its count differs between whole runs of the group on one engine: 2, 2 and 3 lines in three runs (8095aeb, 2b2ed14, 508c266); a branch a schedule reaches, held at the largest until a seam holds it or the reason is accepted
+src/db.rs	impl Lend::fn take_back	1	failure	the lent upkeep's panic resumed on the writer: no test panics the upkeep inside a lend
 src/db.rs	impl Maint::fn answer	3	untested
 src/db.rs	impl Maint::fn partitions_tile	3	untested
 src/db.rs	impl Maint::fn promote_ranges	3	untested
@@ -263,7 +262,6 @@ src/db.rs	impl Maint::fn run_spare_make	3	untested
 src/db.rs	impl Maint::fn shape_if_read	3	untested
 src/db.rs	impl Maint::fn z_sample_start	3	untested
 src/db.rs	impl Maint::fn z_warm	3	untested
-src/db.rs	impl MemTable::fn rmw_shared	3	race	its count differs between whole runs of the group on one engine: 3, 3 and 0 lines in three runs (8095aeb, 2b2ed14, 508c266); a branch a schedule reaches, held at the largest until a seam holds it or the reason is accepted
 src/db.rs	impl Reader::fn block_state	3	untested
 src/db.rs	impl Reader::fn cache_key_at	3	untested
 src/db.rs	impl Reader::fn emit_unsealed	3	untested
@@ -278,7 +276,6 @@ src/db.rs	impl Reader::fn uncount_scan	3	untested
 src/db.rs	impl Reader::fn zwindow_close	3	untested
 src/db.rs	impl Seg::fn open_ord	3	untested
 src/db.rs	impl SegmentWriter::fn compose_from	3	untested
-src/db.rs	impl Since::fn settle	3	race	its count differs between whole runs of the group on one engine: 3, 3 and 0 lines in three runs (8095aeb, 2b2ed14, 508c266); a branch a schedule reaches, held at the largest until a seam holds it or the reason is accepted
 src/db.rs	impl Wal::fn replay_frames	3	untested
 src/db.rs	impl<'s>BuildCtx<'s>::fn overlay_runs	3	untested
 src/db.rs	mod heap::fn set_mmap_threshold	3	untested
@@ -417,7 +414,6 @@ src/db.rs	impl Db::fn hold_within	1	untested
 src/db.rs	impl Db::fn join_upkeep	1	untested
 src/db.rs	impl Db::fn leave_direct	1	untested
 src/db.rs	impl Db::fn log_run	1	untested
-src/db.rs	impl Db::fn look_after_a_landing	1	race	its count differs between whole runs of the group on one engine: 0, 1 and 0 lines in three runs (8095aeb, 2b2ed14, 508c266); a branch a schedule reaches, held at the largest until a seam holds it or the reason is accepted
 src/db.rs	impl Db::fn maint_request	1	untested
 src/db.rs	impl Db::fn note_loose_run	1	untested
 src/db.rs	impl Db::fn run_commit_failed	1	untested
@@ -547,7 +543,7 @@ src/db.rs	impl WriterHelper::fn run	1	untested
 src/db.rs	impl<'a>PartReader<'a>::fn values_at	1	untested
 src/db.rs	impl<'a>Slicer<'a>::fn finish	1	untested
 src/db.rs	impl<'s>BuildCtx<'s>::fn copy_block	1	untested
-src/db.rs	impl<'s>BuildCtx<'s>::fn copy_from_deltas	1	race	its count differs between whole runs of the group on one engine: 1, 0 and 1 lines in three runs (8095aeb, 2b2ed14, 508c266); a branch a schedule reaches, held at the largest until a seam holds it or the reason is accepted
+src/db.rs	impl<'s>BuildCtx<'s>::fn copy_from_deltas	1	race	the copy fitted (blk.fit) only where the forms fit, which a store's bound or shortage of memory decides by schedule: counted 1 in two whole runs on one tree (24bb2129, 879532a6); held by a test once a copy's fitting can be read (a seam that says a converted copy holds no slack)
 src/db.rs	impl<'s>BuildCtx<'s>::fn deltas_for	1	untested
 src/db.rs	impl<'s>BuildCtx<'s>::fn materialize	1	untested
 src/db.rs	impl<'s>BuildCtx<'s>::fn materialize_with	1	untested
@@ -560,7 +556,6 @@ src/db.rs	impl<'s>BuildCtx<'s>::fn overlay_window	1	untested
 src/db.rs	impl<'s>BuildCtx<'s>::fn snap_bounds	1	untested
 src/db.rs	impl<'s>BuildCtx<'s>::fn table_bounds	1	untested
 src/db.rs	impl<R:MergeRest>Emitter<'_, R>::fn finish	1	untested
-src/db.rs	impl<T>IdCache<T>::fn put	1	race	its count differs between whole runs of the group on one engine: 0, 0 and 1 lines in three runs (8095aeb, 2b2ed14, 508c266); a branch a schedule reaches, held at the largest until a seam holds it or the reason is accepted
 src/db/blocks.rs	fn populate_write	4	untested
 src/db/blocks.rs	fn map_huge	1	untested
 src/db/dirkey.rs	mod sys::fn filesystem_root	13	untested
@@ -724,10 +719,10 @@ src/db/vault.rs	impl Vault::fn unmapped	1	untested
 src/db/vault.rs	impl std::io::Seek for&File::fn seek	1	untested
 src/db/zfile.rs	impl ZFile::fn scan_in	23	untested
 src/db/zfile.rs	impl<'a>ZCursor<'a>::fn advance_until	22	untested
-src/db/zfile.rs	impl ZFile::fn locate	19	race	its count differs between whole runs of the group on one engine: 19, 18 and 19 lines in three runs (8095aeb, 2b2ed14, 508c266); a branch a schedule reaches, held at the largest until a seam holds it or the reason is accepted
+src/db/zfile.rs	impl ZFile::fn locate	18	failure	a form file's damage met at a point read, at each of its checks: page, entry, page bytes, the page's check, payload, decode
 src/db/zfile.rs	fn sample_of	18	untested
 src/db/zfile.rs	impl ZFile::fn open_group_with	13	untested
-src/db/zfile.rs	fn build_file_seen	11	race	its count differs between whole runs of the group on one engine: 10, 11 and 10 lines in three runs (8095aeb, 2b2ed14, 508c266); a branch a schedule reaches, held at the largest until a seam holds it or the reason is accepted
+src/db/zfile.rs	fn build_file_seen	11	failure	a form file's build refused: no checksum row, records not resident, no directory, no kept file under a cipher, a segment of the wrong kind
 src/db/zfile.rs	impl ZFile::fn seek	11	untested
 src/db/zfile.rs	impl<'a>ZCursor<'a>::fn seek	10	untested
 src/db/zfile.rs	impl<'a>ZCursor<'a>::fn walk_inner	9	untested
