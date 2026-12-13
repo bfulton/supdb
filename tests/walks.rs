@@ -63,7 +63,7 @@ fn reads_whole(db: &Db) {
 }
 
 /// The kind's walks and the ones under random advice, since `before`.
-fn walked(before: &[[u64; 2]; 5], kind: usize) -> [u64; 2] {
+fn walked(before: &[[u64; 2]; 4], kind: usize) -> [u64; 2] {
     let now = Db::in_order_walks();
     [
         now[kind][0] - before[kind][0],

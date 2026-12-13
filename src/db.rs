@@ -1712,11 +1712,6 @@ pub struct Options {
     /// the flush promotes what it can by link and leaves the rest to the
     /// background merges, which start once a range holds `l0_trigger` pieces.
     pub partition_on_flush: bool,
-    /// Find the keys a merge writes by a k-way walk of the inputs' rank
-    /// order (the default) rather than by collecting, sorting and probing
-    /// them. The probe path is kept as the comparison arm.
-    #[doc(hidden)]
-    pub cursor_merge: bool,
     /// REFUTED: the store's open fixes glibc's mmap threshold for the
     /// process at this many bytes (`mallopt(M_MMAP_THRESHOLD)`), where
     /// zero leaves the process's policy alone. The threshold starts at
@@ -5117,7 +5112,6 @@ impl Default for Options {
             key_check: KeyCheck::AtOpen,
             compact: true,
             partition_on_flush: true,
-            cursor_merge: true,
             malloc_mmap_threshold: 0,
             merge_read_ahead_cipher: MERGE_AHEAD_WINDOW,
             merge_ahead_shares: true,
@@ -9715,7 +9709,7 @@ fn z_dead_rename(shared: &Shared, dir: &Path, seg: &Seg) -> Option<PathBuf> {
 /// `grep -n '\.raw()' src/db.rs` is the list of the deliberate reads, in
 /// these groups: the raw side of each dispatch, which the form file's answer
 /// (none, out of service, a check failed, a record no page holds) falls to;
-/// the `cursor_merge` arm, which walks every segment raw; the pieces'
+/// the pieces'
 /// cursors and the tombstone pre-pass over them, since a piece has no
 /// form file; the raw side of the block cache's reads of a partition
 /// (`Reader::cache_scan`, `cache_values`, `cache_cut`, `cache_seek_exact`,
@@ -15067,13 +15061,11 @@ pub(crate) enum Walk {
     WriteFacts,
     /// A partition walked for a record with no value (`Seg::walk_bare`).
     Bare,
-    /// A merge's walk of its inputs' keys, over mappings of its own.
-    MergeKeys,
 }
 
 /// `Walk`'s count: the walks of each kind, and of those the ones made
 /// under random advice.
-static IN_ORDER_WALKS: [[AtomicU64; 2]; 5] = [const { [AtomicU64::new(0), AtomicU64::new(0)] }; 5];
+static IN_ORDER_WALKS: [[AtomicU64; 2]; 4] = [const { [AtomicU64::new(0), AtomicU64::new(0)] }; 4];
 
 impl Walk {
     /// This walk, over `blob`, counted.
@@ -26941,7 +26933,6 @@ struct MergePlan {
     fences: Option<Vec<Fence>>,
     max_keys: usize,
     opts: SegmentOptions,
-    cursors: bool,
     background_io: BackgroundIo,
     sync_every: usize,
     inline_max: usize,
@@ -28407,7 +28398,6 @@ fn compact_run<R: MergeRest>(plan: MergePlan, rest: R) -> Result<MergeOut> {
         fences,
         max_keys,
         opts,
-        cursors,
         background_io,
         sync_every,
         inline_max,
@@ -28467,24 +28457,10 @@ fn compact_run<R: MergeRest>(plan: MergePlan, rest: R) -> Result<MergeOut> {
     // Pass one: every distinct key once, in order, into the slicer, which
     // holds only what the slices are taken from (`Slicer`).
     let mut slicer = Slicer::new(fences.as_deref(), parts, max_keys, opts.maps());
-    let all: Vec<Vec<u8>> = if cursors {
-        merge_keys(&blobs, &ords, rest, |k, _| {
-            slicer.push(k);
-            Ok(())
-        })?;
-        Vec::new()
-    } else {
-        let mut all: Vec<Vec<u8>> = Vec::new();
-        for b in &blobs {
-            Seg::for_each_key(b, Walk::MergeKeys, |k| all.push(k.to_vec()))?;
-        }
-        all.sort_unstable();
-        all.dedup();
-        for k in &all {
-            slicer.push(k);
-        }
-        all
-    };
+    merge_keys(&blobs, &ords, rest, |k, _| {
+        slicer.push(k);
+        Ok(())
+    })?;
     let Some((slices, given, total)) = slicer.finish() else {
         return Ok(MergeOut::default());
     };
@@ -28561,74 +28537,37 @@ fn compact_run<R: MergeRest>(plan: MergePlan, rest: R) -> Result<MergeOut> {
     // The inputs that are partitions: a key none of them holds is one the
     // output's range did not have (`Emitter::fresh`).
     let from_partition: Vec<bool> = inputs.iter().map(|n| n.starts_with("par-")).collect();
-    if cursors {
-        merge_ranks(&blobs, rest, |k, tied| {
-            let mut start = 0usize;
-            let mut live = 0u64;
-            for (j, &(i, rank)) in tied.iter().enumerate() {
-                if let Some(a) = ahead.as_mut() {
-                    a.at(&blobs, i, rank);
-                }
-                let Some((_, exts)) = blobs[i].exts_at(rank) else {
-                    return Err(err("segment key walk: a rank the index does not have"));
-                };
-                if exts.iter().any(|e| e.is_tombstone()) {
-                    start = j;
-                    live = 0;
-                }
-                live += exts.iter().map(|e| u64::from(e.records())).sum::<u64>();
+    merge_ranks(&blobs, rest, |k, tied| {
+        let mut start = 0usize;
+        let mut live = 0u64;
+        for (j, &(i, rank)) in tied.iter().enumerate() {
+            if let Some(a) = ahead.as_mut() {
+                a.at(&blobs, i, rank);
             }
-            if live == 0 {
-                return em.skip();
+            let Some((_, exts)) = blobs[i].exts_at(rank) else {
+                return Err(err("segment key walk: a rank the index does not have"));
+            };
+            if exts.iter().any(|e| e.is_tombstone()) {
+                start = j;
+                live = 0;
             }
-            if !tied.iter().any(|&(i, _)| from_partition[i]) {
-                em.fresh();
-            }
-            em.key(k, |w| {
-                for &(i, rank) in &tied[start..] {
-                    blobs[i]
-                        .values_at(rank, |v| w.value(v))
-                        .map_err(|e| err(&format!("compact read: {e}")))?;
-                }
-                Ok(())
-            })
-        })?;
-    } else {
-        for (n, k) in all.iter().enumerate() {
-            // Nothing read for the key before is read again.
-            let _ = rest.step(n);
-            let k = k.as_slice();
-            let mut found: Vec<(usize, crate::index::Exts<'_>, &[u8])> =
-                Vec::with_capacity(blobs.len());
-            let mut start = 0usize;
-            let mut live = 0u64;
-            for (i, b) in blobs.iter().enumerate() {
-                if let Some((exts, tail)) = b.lookup_full(k) {
-                    if exts.iter().any(|e| e.is_tombstone()) {
-                        start = found.len();
-                        live = 0;
-                    }
-                    live += exts.iter().map(|e| u64::from(e.records())).sum::<u64>();
-                    found.push((i, exts, tail));
-                }
-            }
-            if live == 0 {
-                em.skip()?;
-                continue;
-            }
-            if !found.iter().any(|&(i, ..)| from_partition[i]) {
-                em.fresh();
-            }
-            em.key(k, |w| {
-                for &(i, exts, tail) in &found[start..] {
-                    blobs[i]
-                        .read_exts(&exts, tail, |v| w.value(v))
-                        .map_err(|e| err(&format!("compact read: {e}")))?;
-                }
-                Ok(())
-            })?;
+            live += exts.iter().map(|e| u64::from(e.records())).sum::<u64>();
         }
-    }
+        if live == 0 {
+            return em.skip();
+        }
+        if !tied.iter().any(|&(i, _)| from_partition[i]) {
+            em.fresh();
+        }
+        em.key(k, |w| {
+            for &(i, rank) in &tied[start..] {
+                blobs[i]
+                    .values_at(rank, |v| w.value(v))
+                    .map_err(|e| err(&format!("compact read: {e}")))?;
+            }
+            Ok(())
+        })
+    })?;
     steps.step("values");
     if let Some(c) = &counts {
         c.merge_syncs.fetch_add(em.syncs, AtomicOrdering::Relaxed);
@@ -64753,13 +64692,12 @@ impl Db {
     /// The process's walks of a segment's key section in order outside the
     /// reads, by kind (`Walk`: a level-0 piece's walk for its facts at its
     /// open, an ordered index's rebuild, a piece's index written again with
-    /// its facts, a partition's walk for a record with no value, a merge's
-    /// walk of its inputs' keys), each with the ones made under random
+    /// its facts, a partition's walk for a record with no value), each with the ones made under random
     /// advice, which no walk makes, and which a build without debug
     /// assertions does not count. The process's, every store's in it.
     #[cfg(feature = "testing")]
     #[doc(hidden)]
-    pub fn in_order_walks() -> [[u64; 2]; 5] {
+    pub fn in_order_walks() -> [[u64; 2]; 4] {
         std::array::from_fn(|i| {
             [
                 IN_ORDER_WALKS[i][0].load(AtomicOrdering::Relaxed),
@@ -78538,7 +78476,6 @@ impl Maint {
         };
         let dir = self.dir.clone();
         let opts = self.merge_opts();
-        let cursors = self.opts.cursor_merge;
         let background_io = self.opts.background_io;
         let sync_every = self.opts.seal_sync_every;
         let inline_max = self.opts.inline_bytes;
@@ -78584,7 +78521,6 @@ impl Maint {
                 fences,
                 max_keys,
                 opts,
-                cursors,
                 background_io,
                 sync_every,
                 inline_max,
@@ -79407,16 +79343,16 @@ mod walk_count {
         drop(w.finish_unsynced().unwrap());
         let blob = Blob::open_with(vault::map(&tmp).unwrap(), Default::default()).unwrap();
         let random = |w: Walk| Db::in_order_walks()[w as usize][1];
-        let before = random(Walk::MergeKeys);
-        Seg::for_each_key(&blob, Walk::MergeKeys, |_| {}).unwrap();
-        assert_eq!(random(Walk::MergeKeys), before, "a walk unadvised");
+        let before = random(Walk::Bare);
+        Seg::for_each_key(&blob, Walk::Bare, |_| {}).unwrap();
+        assert_eq!(random(Walk::Bare), before, "a walk unadvised");
         blob.advise_random();
-        Seg::for_each_key(&blob, Walk::MergeKeys, |_| {}).unwrap();
-        assert_eq!(random(Walk::MergeKeys), before + 1, "a walk advised random");
+        Seg::for_each_key(&blob, Walk::Bare, |_| {}).unwrap();
+        assert_eq!(random(Walk::Bare), before + 1, "a walk advised random");
         blob.advise_normal();
-        Seg::for_each_key(&blob, Walk::MergeKeys, |_| {}).unwrap();
+        Seg::for_each_key(&blob, Walk::Bare, |_| {}).unwrap();
         assert_eq!(
-            random(Walk::MergeKeys),
+            random(Walk::Bare),
             before + 1,
             "a walk advised normal again"
         );

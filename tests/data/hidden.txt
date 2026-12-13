@@ -67,7 +67,6 @@ Options::commit_forms_build	arm	supdb-settle
 Options::compact	experiment	set by no arm: to be sorted
 Options::copy_packed	arm	supdb-copythree, supdb-ingestcopythree
 Options::copy_prefetch_span	arm	supdb-copyspan, supdb-ingestcopyspan
-Options::cursor_merge	experiment	set by no arm: to be sorted
 Options::direct_ingest	arm	supdb-advicerandom, supdb-cipher, supdb-cipher64
 Options::direct_map_bytes	experiment	set by no arm: to be sorted
 Options::drain_answers_readable	arm	supdb-drainstrict

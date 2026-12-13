@@ -377,14 +377,10 @@ fn reopen_after_seal_serves_both_old_and_new_writes() {
     );
 }
 
-fn oracle(cursors: bool, upkeep: supdb::Upkeep) {
+fn oracle(upkeep: supdb::Upkeep) {
     let _ = oracle_in(
-        &format!(
-            "oracle-{}-{upkeep:?}",
-            if cursors { "cursors" } else { "probes" }
-        ),
+        &format!("oracle-cursors-{upkeep:?}"),
         Options {
-            cursor_merge: cursors,
             upkeep,
             ..common::options()
         },
@@ -495,21 +491,21 @@ fn apply(model: &mut HashMap<Vec<u8>, Vec<Vec<u8>>>, batch: &mut Vec<(Vec<u8>, O
 
 #[test]
 fn model_oracle_over_random_ops_and_crashes() {
-    oracle(true, supdb::Upkeep::Inline);
+    oracle(supdb::Upkeep::Inline);
 }
 
 /// The same oracle with the writer's upkeep on a thread: every reopen is
 /// a drop, which stops the thread with the upkeep lent or home.
 #[test]
 fn the_oracle_holds_with_the_upkeep_on_a_thread() {
-    oracle(true, supdb::Upkeep::Background(3));
+    oracle(supdb::Upkeep::Background(3));
 }
 
 /// And at the level that ships, where no commit holds: the thread's
 /// passes run beside the writer's commits rather than between them.
 #[test]
 fn the_oracle_holds_with_the_upkeep_never_held_for() {
-    oracle(true, supdb::Upkeep::Background(1));
+    oracle(supdb::Upkeep::Background(1));
 }
 
 /// And with the freeze that swaps the tables and leaves their carry to
@@ -1712,13 +1708,6 @@ fn a_fill_left_for_a_later_pass_is_made_by_a_pass_with_nothing_to_file() {
         check(&h, "through a handle after the writes");
     };
     run("fill-owed-near", 100);
-}
-
-/// The probe merge stays behind `cursor_merge` as the comparison arm -- and
-/// a path only one arm exercises is a path nothing tests.
-#[test]
-fn the_probe_merge_arm_passes_the_same_oracle() {
-    oracle(false, supdb::Upkeep::Inline);
 }
 
 /// The oracle with seals that take their end from the live WAL

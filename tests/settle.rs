@@ -2105,17 +2105,15 @@ fn merged_past(db: &mut Db, before: u64) {
 /// the file its build read, the claim was lost at every merge of the
 /// partition for the copy's life, and every scan's start in the block and
 /// every patch of it searched from then on (`Options::identity_by_keys`;
-/// off is that shape, and reads the same answers by the search). Under
-/// either way a merge finds its keys (`Options::cursor_merge`).
+/// off is that shape, and reads the same answers by the search).
 #[test]
 fn a_copys_identity_outlives_a_merge_that_kept_its_partitions_keys() {
-    for (by_keys, cursors) in [(true, true), (true, false), (false, true)] {
-        let dir = scratch(&format!("copy-identity-kept-{by_keys}-{cursors}"));
+    for by_keys in [true, false] {
+        let dir = scratch(&format!("copy-identity-kept-{by_keys}"));
         let (mut db, keys, mut want, inside) = copies_of_records(
             &dir,
             Options {
                 identity_by_keys: by_keys,
-                cursor_merge: cursors,
                 ..common::options()
             },
         );
@@ -2367,19 +2365,12 @@ fn a_merge_that_drops_a_key_writes_a_key_sequence_of_its_own() {
 /// key folded in -- as many keys as before -- in the first partition and
 /// in the last, the last's folded key the store's greatest, the last the
 /// merge writes. Those two outputs are key sequences of their own and
-/// every output between them is its partition's. Under either way a merge
-/// finds its keys (`Options::cursor_merge`).
+/// every output between them is its partition's.
 #[test]
 fn a_key_folded_in_is_its_own_outputs_and_no_other_outputs() {
-    for cursors in [true, false] {
-        let dir = scratch(&format!("copy-identity-folded-{cursors}"));
-        let (mut db, keys, mut want, _) = copies_of_records(
-            &dir,
-            Options {
-                cursor_merge: cursors,
-                ..common::options()
-            },
-        );
+    {
+        let dir = scratch("copy-identity-folded");
+        let (mut db, keys, mut want, _) = copies_of_records(&dir, common::options());
         let partitions = partition_fences(&dir).len() as u64;
         let merges_before = db.seal_waits().merges;
         let kept_before = db.seal_waits().keyseqs_kept;
