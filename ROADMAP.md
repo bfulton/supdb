@@ -251,22 +251,6 @@ such citation to its commit.
   segment published on its own is called. Done when the default is set where
   the suite reads it better and the gate passes, or the layout is refuted.
   Design: `scratch/onefile/design.md` at `5b81772`.
-- [ ] **A settled layout on record.** `README.md` says the layout is not
-  settled, and nothing yet holds a later release to this one's stores.
-  `tests/data` has no store: the upgrade path is tested on files this tree
-  writes with a marker rewritten, and a layout changed with no magic moved
-  passes every test. Spare fields are not checked on read, so none can be
-  given a meaning without a magic moved. An open upgrades an older store in
-  place, for good, and says nothing. `STORE_FORMAT_OLDEST` is 1, a promise of
-  versions no release wrote and no fixture holds. The one-file layout's
-  version, 3, is on the line a plain store's next version would take, and
-  its head's version word is read by no open
-  (`release/findings/format.md` at `07dec03b`: F2, F4, F8, F11, F12). Done,
-  with the store in one file, when a clean store and a crashed one of the
-  settled version are checked in and read by a test and by `web/`; today's
-  writer is held to a checked-in segment byte for byte; each spare field is
-  checked zero or has a written rule; the oldest version promised is one a
-  fixture holds; and `README.md` says what an open does to an older store.
 - [ ] **`flatindex`'s in-place variants out of the public API.** `plan`,
   `plan_inline`, `encode` and `encode_inline` are public and take
   `insert_slack` and `record_slack`, the knobs of a store updated in place,
@@ -1607,10 +1591,6 @@ such citation to its commit.
   compiled out of a store in the clear by a type or a feature, so that the
   property is the build's, and the count is of a whole operation, held to
   a hundredth.
-- [ ] **The layout written down.** With "A settled layout on record",
-  above: nothing describes a store's files outside the code. Done when a
-  document gives each file's layout to the byte and a second reader written
-  from it alone reads the checked-in store.
 - [ ] **A design a newcomer can read.** `docs/engine.md` is the record of
   the measurements each decision cites, and the words the code, the tests
   and the errors share (form, stride, landing, settle, look, door) are
