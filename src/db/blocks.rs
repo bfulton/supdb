@@ -150,6 +150,7 @@ pub(crate) fn big_live() -> Vec<(&'static str, usize)> {
 
 /// The count of `BigVec` buffers that have become mappings, by site, as
 /// `Site::ALL` names them.
+#[cfg(feature = "testing")]
 pub(crate) fn big_maps() -> Vec<(&'static str, usize)> {
     Site::ALL
         .iter()
@@ -367,11 +368,13 @@ pub(crate) struct Refusal {
 impl Refusal {
     /// Of the blocks for `roles` made by `ways`, the first `after` made and
     /// the next `times` refused; nothing refused from then on.
+    #[cfg(feature = "testing")]
     pub(crate) fn arm(&self, roles: u8, ways: u8, after: u64, times: u64) {
         *self.armed.lock().unwrap_or_else(|e| e.into_inner()) = Some((roles, ways, after, times));
     }
 
     /// The makings refused so far.
+    #[cfg(feature = "testing")]
     pub(crate) fn refused(&self) -> usize {
         self.refused.load(Ordering::Relaxed)
     }
@@ -1604,6 +1607,7 @@ impl<T: Copy> Plain<T> for BigVec<T> {
 static SLAB_CELLS: AtomicUsize = AtomicUsize::new(0);
 
 /// The count of cells slabs have handed out.
+#[cfg(feature = "testing")]
 pub(crate) fn slab_cells() -> usize {
     SLAB_CELLS.load(Ordering::Relaxed)
 }

@@ -790,6 +790,7 @@ impl Pager {
     /// Start the peak again from what the cache holds now: for a test
     /// that holds one phase of a store's life to a line, where an earlier
     /// phase was held to another (`Db::restart_cipher_peak`).
+    #[cfg(feature = "testing")]
     pub(crate) fn restart_peak(&self) {
         self.peak.store(self.held(), Ordering::Relaxed);
     }
@@ -1438,8 +1439,7 @@ unsafe impl Sync for Paged {}
 /// envelope's name where it is a file of the directory, and by its place
 /// where every envelope is a range of one data file.
 fn trace_back(label: &str, back: &Back) {
-    static ON: OnceLock<bool> = OnceLock::new();
-    if *ON.get_or_init(|| std::env::var_os("SUPDB_PAGER_TRACE").is_some()) {
+    if pager_traced() {
         let env = back
             .path
             .file_name()
@@ -2995,14 +2995,28 @@ fn map_shared(mem: &File, len: usize) -> Result<*mut u8> {
 /// (`Paged::slow`): one seed in three hundred of the fuzz under a cache of
 /// sixteen kilobytes, four seeds at a time, and a fault in the first run
 /// with this set.
-#[cfg(debug_assertions)]
+#[cfg(all(debug_assertions, feature = "testing"))]
 fn guard_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("SUPDB_PAGER_GUARD").is_some())
 }
 
-#[cfg(not(debug_assertions))]
+#[cfg(not(all(debug_assertions, feature = "testing")))]
 const fn guard_on() -> bool {
+    false
+}
+
+/// Whether the pager's units are traced (`SUPDB_PAGER_TRACE`), read once,
+/// under the tests' seams alone (`testing`): the library as it ships reads
+/// no environment.
+#[cfg(feature = "testing")]
+fn pager_traced() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("SUPDB_PAGER_TRACE").is_some())
+}
+
+#[cfg(not(feature = "testing"))]
+const fn pager_traced() -> bool {
     false
 }
 

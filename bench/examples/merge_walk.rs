@@ -28,7 +28,7 @@ fn opts(pieces: usize) -> Options {
         l0_trigger: pieces,
         // In core, as a store of this size is here: no form file.
         zpages: supdb::ZPages::Off,
-        ..Options::default()
+        ..pinned()
     }
 }
 
@@ -56,6 +56,41 @@ fn shuffle(order: &mut [u64]) {
         order.swap(i, (x % (i as u64 + 1)) as usize);
     }
 }
+
+
+/// The engine's defaults with the count's pins (scripts/cost.sh) where the
+/// engine takes them as options (`cfg(supdb_testing)`): every seed the
+/// store draws (`SUPDB_HASH_SEED`) and its threads kept from sleeping
+/// (`SUPDB_IDLE_SLEEP=off`), read by the suite. A tree before it reads
+/// both from the environment in the library.
+#[cfg(supdb_testing)]
+fn pinned() -> Options {
+    Options {
+        hash_seed: supdb_bench::engines::hash_seed_env(),
+        idle_sleep: supdb_bench::engines::idle_sleep_env(),
+        ..Options::default()
+    }
+}
+#[cfg(not(supdb_testing))]
+fn pinned() -> Options {
+    Options::default()
+}
+
+
+/// The process's sleeps said at its end, where the engine takes the count's
+/// pins as options (`cfg(supdb_testing)`, which scripts/cost.sh sets on a
+/// tree whose library has the `testing` feature): its stores' threads kept
+/// from sleeping by the suite (`engines::idle_sleep_env`), and the count
+/// held to none. A tree before it reads the switch in the library, which
+/// says so at each close.
+#[cfg(supdb_testing)]
+fn idle_said() {
+    if !supdb_bench::engines::idle_sleep_env() {
+        eprintln!("supdb-idle off=1 sleeps={}", supdb::db::idle_process_sleeps());
+    }
+}
+#[cfg(not(supdb_testing))]
+fn idle_said() {}
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
@@ -123,4 +158,5 @@ fn main() {
     }
     let _ = std::fs::remove_dir_all(&base);
     let _ = std::fs::remove_dir_all(&trial);
+    idle_said();
 }

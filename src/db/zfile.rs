@@ -816,7 +816,7 @@ impl<'a> ZCursor<'a> {
     /// replaces that no count saw.
     #[inline]
     fn raw(&self) -> &'a Blob<MmapBytes> {
-        #[cfg(debug_assertions)]
+        #[cfg(all(debug_assertions, feature = "testing"))]
         if self.zfile.is_stride() {
             self.zfile.raw_reads.fetch_add(1, Ordering::Relaxed);
         }
@@ -3555,6 +3555,7 @@ pub(super) struct ZFile {
     /// open.
     file: Option<super::vault::File>,
     /// The mapping was advised random (`ZFile::advised`).
+    #[cfg(feature = "testing")]
     advised: bool,
     /// Heap copies of the resident part's tables, never evicted.
     fence: ZFence,
@@ -3666,6 +3667,7 @@ pub(super) struct ZFile {
     /// touches are the only other count: a cursor that served the raw
     /// form's records passed every test that held the store to no touch.
     /// `Reader::raw_touches` sums it beside them.
+    #[cfg(feature = "testing")]
     raw_reads: AtomicU64,
     /// The counted decodes are timed (`Options::z_times_decodes`).
     pub(super) time_decodes: bool,
@@ -3736,6 +3738,7 @@ struct Assembly {
     asks: bool,
     map: MmapBytes,
     file: Option<super::vault::File>,
+    #[cfg(feature = "testing")]
     advise: bool,
     fence: ZFence,
     filter: ZFilter,
@@ -3886,6 +3889,7 @@ impl ZFile {
                     asks,
                     map,
                     file,
+                    #[cfg(feature = "testing")]
                     advise,
                     fence: ZFence::new(),
                     filter: ZFilter::None,
@@ -3961,6 +3965,7 @@ impl ZFile {
                 asks,
                 map,
                 file,
+                #[cfg(feature = "testing")]
                 advise,
                 fence,
                 filter,
@@ -4005,6 +4010,7 @@ impl ZFile {
             asked_ok: (0..asked_words).map(|_| AtomicU64::new(0)).collect(),
             map: a.map,
             file: a.file,
+            #[cfg(feature = "testing")]
             advised: a.advise,
             fence: a.fence,
             filter: a.filter,
@@ -4031,6 +4037,7 @@ impl ZFile {
                     .max(1)
                     .ilog2() as u8,
             },
+            #[cfg(feature = "testing")]
             raw_reads: AtomicU64::new(0),
             stride_heat: std::sync::atomic::AtomicBool::new(false),
             time_decodes: false,
@@ -5597,6 +5604,7 @@ impl ZFile {
     }
 
     /// Whether the mapping was advised random at attach.
+    #[cfg(feature = "testing")]
     pub(super) fn advised(&self) -> bool {
         self.advised
     }
@@ -5871,6 +5879,7 @@ impl ZFile {
     /// (`ZFile::raw_reads`): none in a build without debug assertions, and
     /// none over a block file, where the door reads a run no page holds and
     /// a value that lies in a block on purpose.
+    #[cfg(feature = "testing")]
     pub(super) fn raw_reads(&self) -> u64 {
         self.raw_reads.load(Ordering::Relaxed)
     }
@@ -7706,9 +7715,7 @@ impl BuildPlan {
     /// Whether a drop this build holds to the kernel's count is one a
     /// test's seam keeps from being asked (`ZInject::skip_drops`).
     fn drop_skipped(&self) -> bool {
-        self.inject
-            .as_ref()
-            .is_some_and(|i| take_one(&i.drop_skips))
+        self.inject.as_ref().is_some_and(|i| i.take_drop_skip())
     }
 
     /// The test's hold before the rename waited out, or `true` where the
@@ -10078,6 +10085,7 @@ use super::zselect::{
 };
 use std::time::Duration;
 
+#[cfg(feature = "testing")]
 /// A test's seam for the quantities the controller reads from the platform
 /// (`Options::zpages_inject`), one per store and never a process-wide
 /// static, since a test binary runs many stores as threads of one process:
@@ -10170,6 +10178,7 @@ pub struct ZInject {
     pub room_piece: AtomicU64,
 }
 
+#[cfg(feature = "testing")]
 impl Default for ZInject {
     fn default() -> ZInject {
         ZInject {
@@ -10195,6 +10204,7 @@ impl Default for ZInject {
 }
 
 /// One taken off a test's count of things to do, where any is left.
+#[cfg(feature = "testing")]
 fn take_one(n: &AtomicU64) -> bool {
     let mut now = n.load(Ordering::Acquire);
     while now > 0 {
@@ -10206,6 +10216,7 @@ fn take_one(n: &AtomicU64) -> bool {
     false
 }
 
+#[cfg(feature = "testing")]
 impl ZInject {
     pub fn new() -> ZInject {
         ZInject::default()
@@ -10289,6 +10300,11 @@ impl ZInject {
             0 => None,
             ms => Some(Duration::from_millis(ms)),
         }
+    }
+
+    /// One skipped drop taken, if any is left (`skip_drops`).
+    pub(super) fn take_drop_skip(&self) -> bool {
+        take_one(&self.drop_skips)
     }
 
     /// One held look taken, if any is left.
@@ -10420,6 +10436,62 @@ impl ZInject {
             u64::MAX => None,
             bits => Some(f64::from_bits(bits)),
         }
+    }
+}
+
+/// No build but the tests' has the seam: a store reads the platform. The
+/// readers the engine asks of `Options::zpages_inject`, of a type nothing
+/// makes, so that every one of them is a branch the compiler removes.
+#[cfg(not(feature = "testing"))]
+#[derive(Debug)]
+pub(crate) enum ZInject {}
+
+#[cfg(not(feature = "testing"))]
+impl ZInject {
+    pub(crate) fn room_piece(&self) -> u64 {
+        match *self {}
+    }
+    pub(crate) fn room(&self) -> Option<Option<(u64, u64, u64)>> {
+        match *self {}
+    }
+    pub(super) fn late_ask(&self) -> Option<Duration> {
+        match *self {}
+    }
+    pub(super) fn take_asked_hold(&self) -> bool {
+        match *self {}
+    }
+    pub(super) fn take_drop_skip(&self) -> bool {
+        match *self {}
+    }
+    pub(crate) fn slack(&self) -> Option<u64> {
+        match *self {}
+    }
+    pub(crate) fn budget(&self) -> Option<u64> {
+        match *self {}
+    }
+    pub(crate) fn refault_rate(&self) -> Option<f64> {
+        match *self {}
+    }
+    pub(crate) fn clock(&self) -> Option<Duration> {
+        match *self {}
+    }
+    pub(crate) fn faults(&self) -> Option<u64> {
+        match *self {}
+    }
+    pub(crate) fn op_wall(&self) -> Option<Duration> {
+        match *self {}
+    }
+    pub(crate) fn fault_cost(&self) -> Option<Duration> {
+        match *self {}
+    }
+    pub(crate) fn convert_price(&self) -> Option<Duration> {
+        match *self {}
+    }
+    pub(crate) fn decode_cost(&self) -> Option<Duration> {
+        match *self {}
+    }
+    pub(crate) fn records_resident(&self) -> Option<f64> {
+        match *self {}
     }
 }
 

@@ -4356,6 +4356,7 @@ impl Blob<crate::bytes::MmapBytes> {
     /// the piece, or a section with no row, is opened as `open_with` opens
     /// it, with no checks. Its reader is the engine's: scanned through
     /// `scan_either`, as a paged mapping is, where `scan` refuses it.
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn open_checked_as_read(
         src: crate::bytes::MmapBytes,

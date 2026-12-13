@@ -104,6 +104,11 @@ cc = "1"
 
 [features]
 default = ["lmdb"]
+# The engine with its tests' seams (`supdb`'s `testing`): for this
+# workspace's tests and its lint alone (scripts/check.sh), never for a
+# binary the suite times or a probe the count builds, which link the
+# library as it ships. Its tests refuse a build without it (`src/lib.rs`).
+testing = ["supdb/testing"]
 # LMDB as released, through `heed`: the `lmdb` arms.
 lmdb = ["dep:heed"]
 # The encrypted comparators, in LMDB's place: `lmdb3` and `lmdb3-enc` (LMDB

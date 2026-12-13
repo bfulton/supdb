@@ -40,6 +40,19 @@ libc = "0.2.189"
 # (`examples/crypt_cost.rs` prints the rate of the one linked).
 [dev-dependencies]
 ring = "0.17"
+# The crate itself with its tests' seams (`testing`, below): every test,
+# example and benchmark of this package links the library with them, and a
+# build of the library alone (`cargo build --lib`, a dependant, the wasm
+# module) links it without.
+supdb = { path = ".", features = ["testing"] }
+
+# `testing` compiles in what the tests reach the engine through and a caller
+# never should: failures to inject, holds, counters only a test reads, and
+# the environment's switches (traces, the fence target). Off for every build
+# of the library as it ships; the tests turn it on through the
+# dev-dependency above, and the suite's tests through its own `testing`.
+[features]
+testing = []
 
 # The model checker the `loom` group of scripts/check.sh runs the lock-free
 # protocols under (`src/sync.rs`, `db::loom_models`): a dependency only of a

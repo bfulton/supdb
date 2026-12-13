@@ -51,11 +51,17 @@ for g in $groups; do
       # tests, and each links RocksDB into a binary of a third of a
       # gigabyte, twenty of them, which filled this host's disk allowance;
       # `lint` compiles every one of them under clippy (`--all-targets`).
-      cargo test --profile checked --lib --bins --tests
+      # Under `testing`, the engine's seams: a test here holds a merge
+      # (`Db::hold_merge_start`), and the library refuses its tests without
+      # the feature.
+      cargo test --profile checked --features testing --lib --bins --tests
       ;;
     lint)
       say lint
-      cargo clippy --release --all-targets -- -D warnings
+      cargo clippy --release --features testing --all-targets -- -D warnings
+      # And the suite as it is timed: the library and the binary on the
+      # engine as it ships, without its seams.
+      cargo clippy --release --lib --bins -- -D warnings
       sh scripts/fmt.sh --check
       sh scripts/workflows.sh
       python3 scripts/policy_defaults.py
@@ -78,7 +84,7 @@ for g in $groups; do
       # encrypted arms refused, in the middle of somebody's pairing.
       cargo build --release --no-default-features --features enc --target-dir target-enc --bin bench
       cargo clippy --release --no-default-features --features enc --target-dir target-enc --lib --bins -- -D warnings
-      out=$(cargo test --profile checked --no-default-features --features enc --target-dir target-enc --lib enc:: 2>&1) || {
+      out=$(cargo test --profile checked --no-default-features --features enc,testing --target-dir target-enc --lib enc:: 2>&1) || {
         printf '%s\n' "$out"
         exit 1
       }

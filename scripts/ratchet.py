@@ -119,6 +119,18 @@ def door_libc(text, path):
     return out
 
 
+def hidden(text, path):
+    # item class note: each item the library as it ships carries hidden from
+    # its docs. A key is the item; a new one is growth, whatever its class.
+    out = {}
+    for n, c in rows(text, path, 3):
+        k = c[0]
+        if k in out:
+            raise ValueError(f"{path} line {n}: {c[0]} listed twice")
+        out[k] = 1
+    return out
+
+
 def cost_entries(text, path):
     # Type::fn probes | Type::fn - reason: an entry point counted by a probe
     # is held by the cost job; one with a reason in place of a probe is an
@@ -188,6 +200,10 @@ REGISTRY = {
     "tests/data/cost-entries.txt": (
         cost_entries,
         "the cost job (tests/source.rs, scripts/cost.sh): each entry point with a reason in place of a probe is uncounted",
+    ),
+    "tests/data/hidden.txt": (
+        hidden,
+        "the hidden set (tests/source.rs): each item the library as it ships carries hidden from its docs",
     ),
     "tests/data/unreached.txt": (
         unreached,

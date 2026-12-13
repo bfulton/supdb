@@ -18,7 +18,7 @@ use supdb_bench::workload::{db_key_into, Payload, Rng};
 /// One segment of `keys` keys at `path`: what the toggle collects.
 #[inline(never)]
 fn seal(path: &Path, keys: &[[u8; 16]], vals: &[Vec<u8>], write: &SegmentWrite) -> u64 {
-    let opts = SegmentOptions::default();
+    let opts = seg_opts();
     let mut w = SegmentWriter::create_with(path, &opts, write, 0).expect("the writer opens");
     for (k, v) in keys.iter().zip(vals) {
         w.begin(k).expect("a key in order");
@@ -27,6 +27,22 @@ fn seal(path: &Path, keys: &[[u8; 16]], vals: &[Vec<u8>], write: &SegmentWrite) 
     }
     w.finish(1).expect("the segment finishes");
     keys.len() as u64
+}
+
+
+/// The segment's seed pinned for the count (scripts/cost.sh) where the
+/// engine takes it as an option (`cfg(supdb_testing)`), from
+/// `SUPDB_HASH_SEED`; a tree before it reads that in the library.
+#[cfg(supdb_testing)]
+fn seg_opts() -> SegmentOptions {
+    SegmentOptions {
+        seed: supdb_bench::engines::hash_seed_env().map(supdb::flatindex::Seed::from_words),
+        ..SegmentOptions::default()
+    }
+}
+#[cfg(not(supdb_testing))]
+fn seg_opts() -> SegmentOptions {
+    SegmentOptions::default()
 }
 
 fn main() {

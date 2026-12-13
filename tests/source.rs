@@ -2663,13 +2663,15 @@ fn foreign_blocks(lines: &[lex::Line]) -> Vec<usize> {
     out
 }
 
-/// Whether `name` (or `name = "value"`) holds in the door's build: the
-/// library under the `checked` profile on Linux x86_64 with glibc, which is
-/// what `scripts/door/run.sh` lints. `None` for a name the door's build does
-/// not decide here (a feature, a `--cfg` of somebody's), which is read as
+/// Whether `name` (or `name = "value"`) holds in a door's build: the
+/// library under the `checked` profile on Linux x86_64 with glibc, with the
+/// tests' seams (`feature = "testing"`) where `testing` says, the two builds
+/// `scripts/door/run.sh` lints. `None` for a name the door's builds do not
+/// decide here (another feature, a `--cfg` of somebody's), which is read as
 /// compiled out.
-fn door_cfg(name: &str, value: Option<&str>) -> Option<bool> {
+fn door_cfg(name: &str, value: Option<&str>, testing: bool) -> Option<bool> {
     match (name, value) {
+        ("feature", Some("testing")) => Some(testing),
         ("debug_assertions" | "unix", None) => Some(true),
         ("test" | "windows" | "doc" | "miri" | "loom" | "supdb_emulated" | "supdb_tsan", None) => {
             Some(false)
@@ -2713,13 +2715,27 @@ fn cfg_args(p: &str) -> Vec<String> {
     out
 }
 
-/// A `cfg` predicate's value in the door's build, `None` where it is not
-/// decided there.
+/// A `cfg` predicate's value in the door's builds, `None` where it is not
+/// decided there: true where either build compiles what it guards, since
+/// the door lints both, and false where neither does.
 fn cfg_eval(p: &str) -> Option<bool> {
+    match (cfg_eval_in(p, true), cfg_eval_in(p, false)) {
+        (Some(true), _) | (_, Some(true)) => Some(true),
+        (Some(false), Some(false)) => Some(false),
+        _ => None,
+    }
+}
+
+/// A `cfg` predicate's value in one of the door's builds, with or without
+/// the tests' seams.
+fn cfg_eval_in(p: &str, testing: bool) -> Option<bool> {
     let p: String = p.chars().filter(|c| !c.is_whitespace()).collect();
     for op in ["all(", "any(", "not("] {
         if let Some(inner) = p.strip_prefix(op).and_then(|r| r.strip_suffix(')')) {
-            let vals: Vec<Option<bool>> = cfg_args(inner).iter().map(|a| cfg_eval(a)).collect();
+            let vals: Vec<Option<bool>> = cfg_args(inner)
+                .iter()
+                .map(|a| cfg_eval_in(a, testing))
+                .collect();
             return match op {
                 "all(" if vals.contains(&Some(false)) => Some(false),
                 "all(" if vals.iter().all(|v| *v == Some(true)) => Some(true),
@@ -2731,8 +2747,8 @@ fn cfg_eval(p: &str) -> Option<bool> {
         }
     }
     match p.split_once('=') {
-        Some((k, v)) => door_cfg(k, Some(v.trim_matches('"'))),
-        None => door_cfg(&p, None),
+        Some((k, v)) => door_cfg(k, Some(v.trim_matches('"')), testing),
+        None => door_cfg(&p, None, testing),
     }
 }
 
@@ -3974,6 +3990,15 @@ fn a_cfg_predicate_is_read_as_the_doors_build_reads_it() {
         ("target_vendor = \"apple\"", Some(false)),
         ("panic = \"unwind\"", Some(true)),
         ("panic = \"abort\"", Some(false)),
+        // The tests' seams, compiled in one of the door's two builds either
+        // way, and in neither where a predicate asks for both.
+        ("feature = \"testing\"", Some(true)),
+        ("not(feature = \"testing\")", Some(true)),
+        (
+            "all(feature = \"testing\", not(feature = \"testing\"))",
+            Some(false),
+        ),
+        ("all(feature = \"testing\", windows)", Some(false)),
     ] {
         assert_eq!(cfg_eval(p), want, "{p}");
     }
@@ -9675,4 +9700,318 @@ mod tests {
         ],
         "{hits:?}"
     );
+}
+
+// ---- the hidden set ------------------------------------------------------
+//
+// What the library as it ships carries hidden from its docs, held by
+// `tests/data/hidden.txt`: an item marked `#[doc(hidden)]` that no
+// `cfg(feature = "testing")` takes out of a build without the tests' seams.
+// Every such item is a row, and every row such an item; a row's class says
+// why it stands, and an arm's row names the suite's arms that set it, each
+// of which the suite defines and the field each sets. Across a change,
+// `sh scripts/check.sh lists` holds the list to going down
+// (scripts/ratchet.py): a new hidden item is growth, declared or refused.
+
+/// The classes a row of `tests/data/hidden.txt` may give.
+const HIDDEN_CLASSES: [&str; 5] = ["arm", "statistic", "suite", "internal", "experiment"];
+
+/// The module path of a file under `src/` (`src/db/zfile.rs` is
+/// `db::zfile`, `src/lib.rs` the crate's root, `crate`).
+fn hidden_module(file: &str) -> String {
+    let p = file.trim_start_matches("src/").trim_end_matches(".rs");
+    match p {
+        "lib" => "crate".to_string(),
+        _ => p.replace('/', "::"),
+    }
+}
+
+/// The type an `impl`'s header names as its self type (`Blob` of
+/// `impl<B: Bytes> Blob<B> {`, `Db` of `impl Drop for Db {`).
+fn impl_self(header: &str) -> String {
+    let mut h = header
+        .trim()
+        .trim_start_matches("impl")
+        .trim_end_matches('{');
+    // The impl's own generics.
+    if h.starts_with('<') {
+        let mut depth = 0i32;
+        for (i, c) in h.char_indices() {
+            match c {
+                '<' => depth += 1,
+                '>' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        h = &h[i + 1..];
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    let h = h.split(" for ").last().unwrap_or(h).trim();
+    let name: String = h
+        .split(|c: char| c == '<' || c.is_whitespace())
+        .next()
+        .unwrap_or("")
+        .rsplit("::")
+        .next()
+        .unwrap_or("")
+        .to_string();
+    name
+}
+
+/// The hidden items of the library as it ships, by name (`Options::compact`,
+/// `Db::crash`, `db::ZStride`), each with where it stands.
+fn hidden_items(src: &BTreeMap<String, String>) -> BTreeMap<String, String> {
+    let mut out = BTreeMap::new();
+    for (file, text) in src {
+        if !file.ends_with(".rs") {
+            continue;
+        }
+        let lines: Vec<&str> = text.lines().collect();
+        for (i, l) in lines.iter().enumerate() {
+            if l.trim() != "#[doc(hidden)]" {
+                continue;
+            }
+            // The item's whole attribute block, above and below the mark.
+            let mut top = i;
+            while top > 0 {
+                let t = lines[top - 1].trim();
+                if t.starts_with("#[") || t.starts_with("///") {
+                    top -= 1;
+                } else {
+                    break;
+                }
+            }
+            let mut at = i + 1;
+            while at < lines.len() {
+                let t = lines[at].trim();
+                if t.starts_with("#[") || t.starts_with("//") {
+                    at += 1;
+                } else {
+                    break;
+                }
+            }
+            if lines[top..at]
+                .iter()
+                .any(|a| a.trim() == "#[cfg(feature = \"testing\")]")
+            {
+                continue;
+            }
+            let item = lines[at].trim();
+            let ind = lines[at].len() - lines[at].trim_start().len();
+            let rest = item
+                .trim_start_matches("pub(crate) ")
+                .trim_start_matches("pub ")
+                .trim_start_matches("unsafe ")
+                .trim_start_matches("const fn ");
+            let name = if let Some(r) = rest.strip_prefix("fn ") {
+                r.split(['(', '<']).next().unwrap_or("").to_string()
+            } else if let Some(r) = [
+                "struct ", "enum ", "type ", "const ", "static ", "mod ", "trait ",
+            ]
+            .iter()
+            .find_map(|k| rest.strip_prefix(k))
+            {
+                r.split(|c: char| !(c.is_alphanumeric() || c == '_'))
+                    .next()
+                    .unwrap_or("")
+                    .to_string()
+            } else if let Some(r) = rest.strip_prefix("use ") {
+                r.trim_end_matches(';').to_string()
+            } else {
+                rest.split(':').next().unwrap_or("").to_string()
+            };
+            // What the item is a member of: the nearest line above it, less
+            // indented, that opens an impl, a struct or an enum.
+            let mut owner = hidden_module(file);
+            if ind > 0 {
+                for j in (0..i).rev() {
+                    let t = lines[j];
+                    let tind = t.len() - t.trim_start().len();
+                    if t.trim().is_empty() || tind >= ind {
+                        continue;
+                    }
+                    let tt = t.trim().trim_start_matches("pub ");
+                    if tt.starts_with("impl") {
+                        owner = impl_self(tt);
+                    } else if let Some(r) = ["struct ", "enum ", "trait "]
+                        .iter()
+                        .find_map(|k| tt.strip_prefix(k))
+                    {
+                        owner = r
+                            .split(|c: char| !(c.is_alphanumeric() || c == '_'))
+                            .next()
+                            .unwrap_or("")
+                            .to_string();
+                    } else {
+                        continue;
+                    }
+                    break;
+                }
+            }
+            out.insert(format!("{owner}::{name}"), format!("{file}:{}", at + 1));
+        }
+    }
+    out
+}
+
+/// `tests/data/hidden.txt`'s rows: item, class, note.
+fn hidden_rows(listed: &str) -> Result<BTreeMap<String, (String, String)>, String> {
+    let mut out = BTreeMap::new();
+    for (n, l) in listed.lines().enumerate() {
+        if l.trim().is_empty() || l.starts_with('#') {
+            continue;
+        }
+        let c: Vec<&str> = l.split('\t').collect();
+        let bad = |why: &str| format!("tests/data/hidden.txt line {}: {why}: {l}", n + 1);
+        if c.len() != 3 || c[2].trim().is_empty() {
+            return Err(bad("not three columns, the third a note"));
+        }
+        if !HIDDEN_CLASSES.contains(&c[1]) {
+            return Err(bad("a class the list does not have"));
+        }
+        if out
+            .insert(c[0].to_string(), (c[1].to_string(), c[2].to_string()))
+            .is_some()
+        {
+            return Err(bad("an item listed twice"));
+        }
+    }
+    Ok(out)
+}
+
+/// The hidden set against the list, both ways, and every arm's row against
+/// the suite (`engines`, the text of `bench/src/engines.rs`): each arm it
+/// names defined there by its name, and the field set there.
+fn check_hidden(src: &BTreeMap<String, String>, listed: &str, engines: &str) -> Result<(), String> {
+    let rows = hidden_rows(listed)?;
+    let have = hidden_items(src);
+    let mut bad = Vec::new();
+    for (item, at) in &have {
+        if !rows.contains_key(item) {
+            bad.push(format!(
+                "{at}: {item} is hidden in the library as it ships and is on no row of \
+                 tests/data/hidden.txt: put it under `cfg(feature = \"testing\")`, or list it \
+                 with its class"
+            ));
+        }
+    }
+    for (item, (class, note)) in &rows {
+        if !have.contains_key(item) {
+            bad.push(format!(
+                "tests/data/hidden.txt: {item} is listed and no hidden item of the library as \
+                 it ships: take its row out"
+            ));
+            continue;
+        }
+        if class == "arm" {
+            let field = item.rsplit("::").next().unwrap_or("");
+            let set = [format!("{field}:"), format!(".{field} =")];
+            if !set.iter().any(|s| engines.contains(s.as_str())) {
+                bad.push(format!(
+                    "tests/data/hidden.txt: {item} is an arm's and the suite sets no `{field}`"
+                ));
+            }
+            for arm in note.split(',').map(str::trim) {
+                if !engines.contains(&format!("\"{arm}\"")) {
+                    bad.push(format!(
+                        "tests/data/hidden.txt: {item} names the arm `{arm}`, which the suite \
+                         does not define"
+                    ));
+                }
+            }
+        }
+    }
+    if bad.is_empty() {
+        Ok(())
+    } else {
+        Err(bad.join("\n"))
+    }
+}
+
+fn hidden_listed(root: &Path) -> String {
+    std::fs::read_to_string(root.join("tests/data/hidden.txt"))
+        .expect("tests/data/hidden.txt reads")
+}
+
+fn engines_text(root: &Path) -> String {
+    std::fs::read_to_string(root.join("bench/src/engines.rs")).expect("bench/src/engines.rs reads")
+}
+
+#[test]
+fn the_hidden_set_is_the_list() {
+    let root = root();
+    if std::env::var_os("SUPDB_HIDDEN_PRINT").is_some() {
+        for (item, at) in hidden_items(&sources(&root)) {
+            println!("{item}\t{at}");
+        }
+    }
+    if let Err(e) = check_hidden(&sources(&root), &hidden_listed(&root), &engines_text(&root)) {
+        panic!("the hidden set of the library as it ships:\n{e}");
+    }
+}
+
+#[test]
+fn a_hidden_item_the_list_does_not_name_fails_and_one_under_the_feature_does_not() {
+    let root = root();
+    let (listed, engines) = (hidden_listed(&root), engines_text(&root));
+    let planted = |cfg: &str| {
+        edited("src/db.rs", |t| {
+            t.replacen(
+                "impl Default for Options {",
+                &format!(
+                    "impl Options {{\n    {cfg}#[doc(hidden)]\n    pub fn planted_seam(&self) {{}}\n}}\n\nimpl Default for Options {{"
+                ),
+                1,
+            )
+        })
+    };
+    let e = check_hidden(&planted(""), &listed, &engines).expect_err("a new hidden item");
+    assert!(e.contains("Options::planted_seam is hidden"), "{e}");
+    check_hidden(
+        &planted("#[cfg(feature = \"testing\")]\n    "),
+        &listed,
+        &engines,
+    )
+    .expect("an item under the feature is not in the library as it ships");
+}
+
+#[test]
+fn a_row_with_no_item_fails_and_so_does_an_arm_the_suite_does_not_have() {
+    let root = root();
+    let (listed, engines) = (hidden_listed(&root), engines_text(&root));
+    let src = sources(&root);
+    let gone = format!("{listed}Options::planted_gone\tinternal\ta row of nothing\n");
+    let e = check_hidden(&src, &gone, &engines).expect_err("a row of nothing");
+    assert!(
+        e.contains("Options::planted_gone is listed and no hidden item"),
+        "{e}"
+    );
+    // An arm's row whose arm the suite does not define, and one whose field
+    // the suite does not set.
+    let (item, arms) = hidden_rows(&listed)
+        .unwrap()
+        .into_iter()
+        .find(|(_, (c, _))| c == "arm")
+        .map(|(i, (_, n))| (i, n))
+        .expect("the list has an arm's row");
+    let renamed = listed.replace(
+        &format!("{item}\tarm\t{arms}"),
+        &format!("{item}\tarm\tsupdb-planted"),
+    );
+    let e = check_hidden(&src, &renamed, &engines).expect_err("an arm the suite lacks");
+    assert!(e.contains("names the arm `supdb-planted`"), "{e}");
+    let field = item.rsplit("::").next().unwrap();
+    let unset = engines
+        .replace(&format!("{field}:"), "planted_field:")
+        .replace(&format!(".{field} ="), ".planted_field =");
+    let e = check_hidden(&src, &listed, &unset).expect_err("a field the suite never sets");
+    assert!(e.contains(&format!("the suite sets no `{field}`")), "{e}");
+    // And a row of a class the list does not have.
+    let classed = listed.replacen("\tinternal\t", "\tseam\t", 1);
+    let e = check_hidden(&src, &classed, &engines).expect_err("a class the list lacks");
+    assert!(e.contains("a class the list does not have"), "{e}");
 }

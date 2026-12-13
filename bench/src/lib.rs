@@ -13,6 +13,11 @@ compile_error!(
      build with --no-default-features --features enc"
 );
 
+// The tests reach the engine through its seams (`supdb`'s `testing`),
+// which a build of the suite takes only by asking (scripts/check.sh): a
+// test build without them is refused here rather than run short.
+#[cfg(all(test, not(feature = "testing")))]
+compile_error!("the suite's tests need the engine's seams: build them with `--features testing`");
 #[cfg(feature = "alloc-census")]
 pub mod alloc_census;
 pub mod bound;

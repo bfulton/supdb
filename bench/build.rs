@@ -54,6 +54,10 @@ fn main() {
     // suite runs on. The arm is behind `cfg(faster)`, set here, so a build
     // on macOS or ARM has every other arm and no feature to remember.
     println!("cargo:rustc-check-cfg=cfg(faster)");
+    // Set by scripts/cost.sh on the probes of a tree whose engine has the
+    // `testing` feature, the shape that takes the count's pins as options
+    // (`examples/land_probe.rs`); set by nothing else.
+    println!("cargo:rustc-check-cfg=cfg(supdb_testing)");
     let target = |v: &str| std::env::var(v).unwrap_or_default();
     if target("CARGO_CFG_TARGET_OS") == "linux" && target("CARGO_CFG_TARGET_ARCH") == "x86_64" {
         faster();

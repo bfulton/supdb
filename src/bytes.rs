@@ -771,7 +771,6 @@ impl MmapBytes {
     }
 
     /// A paged mapping: nothing of it is lent but through `pager`.
-    #[doc(hidden)]
     pub(crate) fn paged(pager: std::sync::Arc<dyn Paging>) -> MmapBytes {
         MmapBytes {
             ptr: pager.base_address(BaseAddressToken(())),

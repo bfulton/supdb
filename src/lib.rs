@@ -177,6 +177,27 @@
 //! }
 //! ```
 
+/// Whether the environment names `$name`, read once a site: the traces and
+/// diagnostics a person asks a test or a probe for (`SUPDB_ZPAGES_TRACE`,
+/// `SUPDB_MERGE_TRACE` and their kind). Under the `testing` feature alone;
+/// a build of the library as it ships reads no environment, and the switch
+/// is a constant `false` there, so a trace's branch compiles out.
+macro_rules! switch {
+    ($name:literal) => {{
+        #[cfg(feature = "testing")]
+        fn read() -> bool {
+            static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            *ON.get_or_init(|| std::env::var_os($name).is_some())
+        }
+        #[cfg(not(feature = "testing"))]
+        #[inline(always)]
+        fn read() -> bool {
+            false
+        }
+        read()
+    }};
+}
+
 // The format modules below came from the design artifact rather than being
 // written here; every one holds to -D warnings now, `block` and `flatindex`
 // with `dead_code` allowed on the wasm target alone, where their writer
@@ -262,8 +283,9 @@ pub use db::vault::{
 pub use db::OneCounts;
 #[cfg(not(target_family = "wasm"))]
 pub use db::{
-    BackgroundIo, CondWrite, CreateSeam, Db, Encryption, HelperFault, Isolation, KeyCheck, Options,
-    Page, ReadAdvice, Reader, SegmentOptions, SegmentWrite, SegmentWriter, SyncPolicy, Txn, Upkeep,
-    ZInject, ZPages, ZStride, MAX_KEY_LEN, MAX_VALUE_LEN, MERGE_AHEAD_WINDOW, STORE_FORMAT,
-    STORE_FORMAT_OLDEST,
+    BackgroundIo, CondWrite, Db, Encryption, Isolation, KeyCheck, Options, Page, ReadAdvice,
+    Reader, SegmentOptions, SegmentWrite, SegmentWriter, SyncPolicy, Txn, Upkeep, ZPages, ZStride,
+    MAX_KEY_LEN, MAX_VALUE_LEN, MERGE_AHEAD_WINDOW, STORE_FORMAT, STORE_FORMAT_OLDEST,
 };
+#[cfg(all(not(target_family = "wasm"), feature = "testing"))]
+pub use db::{CreateSeam, HelperFault, ZInject};

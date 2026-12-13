@@ -5037,6 +5037,11 @@ impl Supdb {
         // From here each field is set on its own, behind the flags that ask
         // for it.
         let mut opts = opts;
+        // The count's pins (scripts/cost.sh), from the environment it runs
+        // the probes under: every seed the store draws, and its threads kept
+        // from sleeping with no deadline.
+        opts.hash_seed = hash_seed_env();
+        opts.idle_sleep = idle_sleep_env();
         // The shapes a store under a cipher is priced against itself in:
         // an ordered load through the log with no run, the shape before,
         // and the compact form's controller on, the shape not shipped.
@@ -9673,6 +9678,22 @@ pub fn guarantee(arm: &str) -> Option<Guarantee> {
         | "faster" => Guarantee::Memory,
         _ => return None,
     })
+}
+
+/// The seed every store of the process is keyed by, pinned, from
+/// `SUPDB_HASH_SEED=A,B` (`Options::hash_seed`): for a count that must walk
+/// the same index in two builds (scripts/cost.sh). `None` where unset, and
+/// each store draws its own.
+pub fn hash_seed_env() -> Option<[u64; 2]> {
+    let v = std::env::var("SUPDB_HASH_SEED").ok()?;
+    let (a, b) = v.split_once(',')?;
+    Some([a.trim().parse().ok()?, b.trim().parse().ok()?])
+}
+
+/// Whether a store's threads may sleep with no deadline: not under
+/// `SUPDB_IDLE_SLEEP=off` (`Options::idle_sleep`, scripts/cost.sh).
+pub fn idle_sleep_env() -> bool {
+    std::env::var_os("SUPDB_IDLE_SLEEP").is_none_or(|v| v != "off")
 }
 
 /// The reads a light form takes before its conversion for

@@ -42,7 +42,7 @@ use crate::index::{Ext, Exts};
 /// its caller, the writer half this module compiles on every target: in
 /// `format` it was the one item there with no reader behind it.
 fn enc_phase(what: &str, t: std::time::Instant) {
-    if std::env::var_os("SUPDB_CKPT_PHASES").is_some() {
+    if switch!("SUPDB_CKPT_PHASES") {
         eprintln!("      enc:{what} {:.4}s", t.elapsed().as_secs_f64());
     }
 }
@@ -416,12 +416,24 @@ const SLACK_DEN: usize = 2;
 /// touches LMDB's descent pays, so the lever is fanout -- nodes searched
 /// within a cache line -- and not stride. Sweeping this again will find the
 /// same floor.
+///
+/// A test or a probe moves it by `SUPDB_FENCE_TARGET`, under the `testing`
+/// feature alone: it changes what a writer puts on disk, so the library as
+/// it ships reads no such thing.
+#[cfg(feature = "testing")]
 fn fence_target() -> usize {
     std::env::var("SUPDB_FENCE_TARGET")
         .ok()
         .and_then(|v| v.parse().ok())
-        .unwrap_or(16384)
+        .unwrap_or(FENCE_TARGET)
 }
+#[cfg(not(feature = "testing"))]
+#[inline(always)]
+fn fence_target() -> usize {
+    FENCE_TARGET
+}
+/// The keys a fence entry stands for, at most; see `fence_target`.
+const FENCE_TARGET: usize = 16384;
 const FENCE_MIN_STRIDE: usize = 16;
 
 /// Stride for `n` keys: enough entries to narrow the search hard, few enough
@@ -2573,21 +2585,10 @@ impl Seed {
     }
 
     /// A seed nobody can predict: two words of the standard library's
-    /// keyed hasher, whose keys it draws from the operating system. Under
-    /// `SUPDB_HASH_SEED=A,B`, read once, every draw of the process is the
-    /// seed of those two words instead: for a count that must walk the same
-    /// index in two builds (`scripts/cost.sh`), and for nothing a store
-    /// anyone can reach should run under.
+    /// keyed hasher, whose keys it draws from the operating system. A
+    /// store's seed is pinned by its options instead (`Options::hash_seed`,
+    /// `SegmentOptions::seed`).
     pub fn draw() -> Seed {
-        static PIN: std::sync::OnceLock<Option<[u64; 2]>> = std::sync::OnceLock::new();
-        let pin = PIN.get_or_init(|| {
-            let v = std::env::var("SUPDB_HASH_SEED").ok()?;
-            let (a, b) = v.split_once(',')?;
-            Some([a.trim().parse().ok()?, b.trim().parse().ok()?])
-        });
-        if let Some(w) = *pin {
-            return Seed::from_words(w);
-        }
         use std::hash::{BuildHasher, Hasher};
         let word = |i: u64| {
             let mut h = std::collections::hash_map::RandomState::new().build_hasher();

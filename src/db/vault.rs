@@ -424,6 +424,7 @@ impl StoreCipher {
     /// A room in the platform's place, for a test: what the store's
     /// plaintext may hold, given what it holds, asked as the platform is
     /// asked. Nothing where `cache_bytes` is set.
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn cache_room(
         mut self,
@@ -455,6 +456,7 @@ impl StoreCipher {
     /// wholly inside the range are given back at the evictor's next turn,
     /// whatever the budget, as a plain store's drop gives back its pages.
     /// On is a test's control (`tests/zpages.rs`).
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn drops_keep_plaintext(mut self, keep: bool) -> StoreCipher {
         self.drops_keep = keep;
@@ -1600,10 +1602,17 @@ impl PlatformRoom {
     }
 }
 
-/// Whether the room's readings are traced (`SUPDB_PAGER_TRACE`), read once.
+/// Whether the room's readings are traced (`SUPDB_PAGER_TRACE`), read
+/// once, under the tests' seams alone (`testing`).
+#[cfg(feature = "testing")]
 fn room_traced() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("SUPDB_PAGER_TRACE").is_some())
+}
+
+#[cfg(not(feature = "testing"))]
+const fn room_traced() -> bool {
+    false
 }
 
 /// `SUPDB_PAGER_TRACE=1`: what the plaintext a process holds under its
@@ -5211,6 +5220,7 @@ impl File {
     }
 
     /// The descriptor the file's calls are made through, its number.
+    #[cfg(feature = "testing")]
     #[inline]
     fn raw(&self) -> libc::c_int {
         use std::os::fd::AsRawFd;
@@ -5221,7 +5231,8 @@ impl File {
     }
 
     /// Whether this and `other` are one open file description (`kcmp`'s
-    /// `KCMP_FILE`).
+    /// `KCMP_FILE`): a test's writeback error (`HelperFault`).
+    #[cfg(feature = "testing")]
     pub(crate) fn same_description(&self, other: &File) -> bool {
         #[cfg(target_os = "linux")]
         {
@@ -5897,6 +5908,7 @@ pub(crate) fn forget_guards(dir: &Path) {
 }
 
 /// Whether `path` stands guarded, for a test.
+#[cfg(feature = "testing")]
 pub(crate) fn guarded(path: &Path) -> bool {
     let fitted = own(path);
     let path: &Path = &fitted;
@@ -6612,6 +6624,7 @@ pub(crate) fn note_file(what: &'static str, path: impl AsRef<Path>, f: &File) {
 /// A test's: what `note_file` recorded beside the trace for `dir`, in
 /// order: the call, the file's path in the filesystem, the descriptor's
 /// number and its offset.
+#[cfg(feature = "testing")]
 pub(crate) fn traced_descriptors(dir: &Path) -> Vec<(&'static str, PathBuf, i32, u64)> {
     IO_TRACE
         .lock()
@@ -6666,6 +6679,7 @@ fn io_trace(what: &'static str, path: &Path) {
 /// returned and dropped, and nothing more recorded for it; nothing is
 /// recorded once no directory is asked for. Each record holds the calls
 /// on one test's directory between that test's first ask and its last.
+#[cfg(feature = "testing")]
 pub(crate) fn trace_io(dir: &Path, on: bool) -> Vec<(&'static str, PathBuf)> {
     let mut all = IO_TRACE.lock().unwrap_or_else(|e| e.into_inner());
     let at = all.iter().position(|r| r.0 == dir);

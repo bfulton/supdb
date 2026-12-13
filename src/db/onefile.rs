@@ -539,6 +539,7 @@ const FAIL_TABLE: u8 = 2;
 
 /// `One::no_room`'s values: the data file grown by nothing, and no room
 /// given at all.
+#[cfg(feature = "testing")]
 const NO_GROWTH: u8 = 1;
 const NO_ROOM: u8 = 2;
 
@@ -915,6 +916,7 @@ impl One {
     /// The bytes of the file under `name`, read from the data file: a
     /// test's, which reads a store's files by their names (`Db::one_read`).
     /// Under the table's lock, so no move of the file is in flight.
+    #[cfg(feature = "testing")]
     pub(crate) fn bytes(&self, name: &str) -> Option<Vec<u8>> {
         let s = self.s();
         let e = s.names.get(name)?;
@@ -927,6 +929,7 @@ impl One {
 
     /// Where the file under `name` stands in the data file and how long
     /// it is: a test's, to cut or change its bytes as a crash would.
+    #[cfg(feature = "testing")]
     pub(crate) fn place(&self, name: &str) -> Option<(u64, u64)> {
         let s = self.s();
         let e = s.names.get(name)?;
@@ -1080,18 +1083,21 @@ impl One {
 
     /// A test's: the next sync of the data file through a file's own handle
     /// (`own`) or through the table's fails (`fail_sync`).
+    #[cfg(feature = "testing")]
     pub(crate) fn fail_next_sync(&self, own: bool) {
         let how = if own { FAIL_OWN } else { FAIL_TABLE };
         self.fail_sync.store(how, Ordering::Release);
     }
 
     /// A test's: whether the failed sync asked for is still to be taken.
+    #[cfg(feature = "testing")]
     pub(crate) fn sync_fault_pending(&self) -> bool {
         self.fail_sync.load(Ordering::Acquire) != 0
     }
 
     /// A test's: the data file is made longer by nothing while `on`
     /// (`no_room`), and with `all` no file is given room at all.
+    #[cfg(feature = "testing")]
     pub(crate) fn refuse_growth(&self, on: bool, all: bool) {
         let v = match (on, all) {
             (false, _) => 0,

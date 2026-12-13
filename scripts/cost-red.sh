@@ -51,7 +51,7 @@
 #   S. the job over a scratch copy of this tree as it stands, against HEAD:
 #      exit 0, `cost: green`, the two sides' probe binaries the same bytes,
 #      both sides' read probe counted under SUPDB_IDLE_SLEEP=off by the
-#      engine's line at its close (`supdb-idle off=1 sleeps=0`, and none run
+#      probe's line at its end (`supdb-idle off=1 sleeps=0`, and none run
 #      without it), and
 #      no hot function of the point read's toggle moved by one
 #      instruction -- the two sides are built at one path in one target, so
@@ -412,9 +412,9 @@ tail -1 "$R/S.log" | grep -qx 'cost: green' || fail "S: the verdict line is not 
     fail "S: the tree against itself built probe binaries that differ between the sides"
 grep -q '^== read (toggle)' "$R/S.log" && grep -q 'on no line), 0 of them moved, ' "$R/S.log" ||
     fail "S: the tree against itself moved a hot function under the toggle"
-# Counted under SUPDB_IDLE_SLEEP=off on both sides, by the engine's own
-# line at each close; and the line is the switch's: the probe run natively
-# without it prints none.
+# Counted under SUPDB_IDLE_SLEEP=off on both sides, by the probe's line at
+# its end; and the line is the switch's: the probe run natively without it
+# prints none.
 for side in base head; do
     grep -qx 'supdb-idle off=1 sleeps=0' "$R/w/out/$side.read.vg" ||
         fail "S: the $side read probe did not count with its store's threads kept awake"

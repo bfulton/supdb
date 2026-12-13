@@ -73,7 +73,9 @@
 #            own group for the stride group's reason: a switch only a
 #            hand ran holds nothing between two hand runs
 #   lint     clippy at -D warnings, for this host and for the macOS target
-#            (the library alone from a host that is not a Mac), the format
+#            (the library alone from a host that is not a Mac), and for the
+#            library as it ships, without the tests' seams and reading no
+#            environment (scripts/shipped/clippy.toml), the format
 #            gate, on Linux the door (scripts/door: the
 #            library's file, mapping and advice calls by symbol) with its
 #            red input, and the seal's red input (scripts/seal-red.sh: the
@@ -363,6 +365,12 @@ for g in $groups; do
     lint)
       say "lint"
       cargo clippy --release --all-targets -- -D warnings
+      # The library as it ships: no tests' seams (the `testing` feature,
+      # which every target above turns on through the crate's dev-dependency
+      # on itself), and no read of its environment, by clippy's disallowed
+      # methods under a configuration of its own (scripts/shipped).
+      say "lint: the library as it ships"
+      CLIPPY_CONF_DIR="$PWD/scripts/shipped" cargo clippy --release --lib -- -D warnings
       # The macOS side of the tree's cfg guards, type-checked: every target
       # -- the library, its binaries, its unit and integration tests, its
       # examples -- as the macOS leg of CI lints them, which no Linux lint

@@ -82,6 +82,7 @@ mod zfile;
 /// the seam, which cannot reach into this private module; made in `zfile`
 /// alone.
 pub(crate) use zfile::lend_seal::Token as StrideLendToken;
+#[cfg(feature = "testing")]
 pub use zfile::ZInject;
 // A store's directory encrypted by the kernel, under a key the caller gives
 // (`Encryption::Kernel`).
@@ -1528,6 +1529,7 @@ pub enum Encryption {
 }
 
 /// A test's hook into `Db::create` (`Options::create_seam`).
+#[cfg(feature = "testing")]
 #[doc(hidden)]
 #[derive(Clone)]
 pub struct CreateSeam(pub std::sync::Arc<dyn Fn() + Send + Sync>);
@@ -1663,11 +1665,31 @@ pub struct Options {
     /// (`Options::draw_seed`). For a count that must walk the same index in
     /// two builds (`scripts/cost.sh`) and a test that holds two stores to
     /// one byte, and for nothing a store anyone can reach should run under.
-    /// `SUPDB_HASH_SEED=A,B` pins every draw of the process where this is
-    /// not set (`flatindex::Seed::draw`): the count's probes are built from
-    /// one source against two trees, and the older one has no such option.
+    /// The suite sets it from `SUPDB_HASH_SEED=A,B` where that is set.
     #[doc(hidden)]
     pub hash_seed: Option<[u64; 2]>,
+    /// Whether the store's threads may fall asleep with no deadline when
+    /// nothing is asked of them (`Maint::fall_asleep`, the upkeep thread's
+    /// `LEND_ASLEEP`), on by default. Off, they poll at their floors as
+    /// they did before they slept: for the instruction count
+    /// (scripts/cost.sh), whose probes count one tree twice and hold it to
+    /// no move, where a sleep, and the read or commit that wakes it, land
+    /// inside a probe's toggle or outside it by the wall clock against
+    /// valgrind's. The suite sets it off from `SUPDB_IDLE_SLEEP=off`.
+    #[doc(hidden)]
+    pub idle_sleep: bool,
+    /// The memory the store may take, in bytes, stated by the caller in
+    /// place of the platform's reading. `None`, the default, reads the
+    /// platform: the limit of the control group the process runs in, or
+    /// the machine's memory where there is none, and the group's file
+    /// refaults where it counts them, at the open and again as the store
+    /// runs. Stated, the store reads none of it: every quantity it sizes by
+    /// the memory (the scan cache's share, the table pool, the frozen
+    /// tables' bound, the compact form's budget) is sized by this, with no
+    /// anonymous memory charged against it and no refaults counted. For a
+    /// caller that knows its memory better than the platform says, and for
+    /// a measurement that has to read the same in two runs.
+    pub memory_budget: Option<u64>,
     /// How many overlapping level-0 segments a range takes before a
     /// partitioning merge, 4 by default.
     pub l0_trigger: usize,
@@ -1838,45 +1860,54 @@ pub struct Options {
     /// A test's: the store opens with the builder's holds set
     /// (`Db::hold_zpage_build`, `Db::hold_zpage_rename`), so a build the
     /// open's landings start is held before a test can call them.
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub zpages_hold_build: bool,
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub zpages_hold_rename: bool,
     /// A test's: the open's fdatasync of the manifest slot it takes fails,
     /// as a device error would, before the open has changed anything; the
     /// error names the inode of the file the sync was for.
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fail_open_slot_sync: bool,
     /// A test's: the open's fdatasync of the manifest slot it does not
     /// take fails, as a device error would, before the open has changed
     /// anything; the error names the inode of the file the sync was for.
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fail_open_other_slot_sync: bool,
     /// A test's: the open's fsync of the directory after it made a
     /// missing slot file (`manifest_make_slots`) fails as a device error
     /// would, with that file made and the directory fsynced once before it.
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fail_open_dir_sync: bool,
     /// A test's: a merge cuts its outputs by its count of keys alone, as
     /// before the key section's limit was a cut of its own, so that the
     /// writer's refusal behind the cut is reached and its answer held
     /// (`SegmentOptions::max_recs`). Off but in a test.
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub merge_past_recs: bool,
     /// A test's: the first manifest slot the open writes is torn, the
     /// first half of its image written and the write failed, and the open
     /// answers that failure (`Db::tear_next_slot_write` is the segment
     /// work's).
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub tear_open_slot_write: bool,
     /// A test's: the open's fsync of the first pending segment it adopts
     /// fails, as a device error would, and the open answers that failure
     /// (`Options::manifest_pending`).
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fail_open_pending_sync: bool,
     /// A test's: called by `Db::create` between its first listing of the
     /// directory and the store's lock, where another process could finish
     /// a store in the directory. `None` but in a test.
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub create_seam: Option<CreateSeam>,
     /// Under `ZPages::Always`, a partition's form file is built as soon as
@@ -2434,6 +2465,7 @@ pub struct Options {
     /// A test's seam for what the controller reads from the platform
     /// (`zfile::ZInject`): the budget, the refault rate and the clock,
     /// per store.
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub zpages_inject: Option<std::sync::Arc<zfile::ZInject>>,
     /// EXPERIMENT: the store's segment work (`Maint`) -- a seal's
@@ -4839,14 +4871,13 @@ impl Options {
             kept.unread();
             usize::MAX
         };
-        let (limit, anon, kernel) = match self.zpages_inject.as_ref().and_then(|i| i.room()) {
+        let (limit, anon, kernel) = match self.inject().and_then(|i| i.room()) {
             // The seam reads as the platform does: the group's anonymous
             // bytes hold the tables' beside the other owners', and the
             // pieces standing where the seam feeds them back.
             Some(Some((limit, others, kernel))) => {
                 let fed = self
-                    .zpages_inject
-                    .as_ref()
+                    .inject()
                     .map_or(0, |i| i.room_piece())
                     .saturating_mul(pieces as u64);
                 (
@@ -4856,7 +4887,7 @@ impl Options {
                 )
             }
             Some(None) => return unread(),
-            None => match platform.room() {
+            None => match platform.room(self) {
                 Some(b) => (
                     b.limit,
                     b.anon.saturating_add(b.shmem.unwrap_or(0)),
@@ -4918,6 +4949,101 @@ impl Options {
         }
     }
 
+    /// The tests' seams the options carry (`testing`): each read through
+    /// its accessor, which is the field under the feature and nothing in a
+    /// build without it, where the option does not exist.
+    #[cfg(feature = "testing")]
+    fn zpages_hold_build(&self) -> bool {
+        self.zpages_hold_build
+    }
+    #[cfg(not(feature = "testing"))]
+    #[inline(always)]
+    fn zpages_hold_build(&self) -> bool {
+        false
+    }
+    #[cfg(feature = "testing")]
+    fn zpages_hold_rename(&self) -> bool {
+        self.zpages_hold_rename
+    }
+    #[cfg(not(feature = "testing"))]
+    #[inline(always)]
+    fn zpages_hold_rename(&self) -> bool {
+        false
+    }
+    #[cfg(feature = "testing")]
+    fn fail_open_slot_sync(&self) -> bool {
+        self.fail_open_slot_sync
+    }
+    #[cfg(not(feature = "testing"))]
+    #[inline(always)]
+    fn fail_open_slot_sync(&self) -> bool {
+        false
+    }
+    #[cfg(feature = "testing")]
+    fn fail_open_other_slot_sync(&self) -> bool {
+        self.fail_open_other_slot_sync
+    }
+    #[cfg(not(feature = "testing"))]
+    #[inline(always)]
+    fn fail_open_other_slot_sync(&self) -> bool {
+        false
+    }
+    #[cfg(feature = "testing")]
+    fn fail_open_dir_sync(&self) -> bool {
+        self.fail_open_dir_sync
+    }
+    #[cfg(not(feature = "testing"))]
+    #[inline(always)]
+    fn fail_open_dir_sync(&self) -> bool {
+        false
+    }
+    #[cfg(feature = "testing")]
+    fn merge_past_recs(&self) -> bool {
+        self.merge_past_recs
+    }
+    #[cfg(not(feature = "testing"))]
+    #[inline(always)]
+    fn merge_past_recs(&self) -> bool {
+        false
+    }
+    #[cfg(feature = "testing")]
+    fn tear_open_slot_write(&self) -> bool {
+        self.tear_open_slot_write
+    }
+    #[cfg(not(feature = "testing"))]
+    #[inline(always)]
+    fn tear_open_slot_write(&self) -> bool {
+        false
+    }
+    #[cfg(feature = "testing")]
+    fn fail_open_pending_sync(&self) -> bool {
+        self.fail_open_pending_sync
+    }
+    #[cfg(not(feature = "testing"))]
+    #[inline(always)]
+    fn fail_open_pending_sync(&self) -> bool {
+        false
+    }
+    #[cfg(feature = "testing")]
+    fn inject(&self) -> Option<&std::sync::Arc<zfile::ZInject>> {
+        self.zpages_inject.as_ref()
+    }
+    #[cfg(not(feature = "testing"))]
+    #[inline(always)]
+    fn inject(&self) -> Option<&std::sync::Arc<zfile::ZInject>> {
+        None
+    }
+
+    /// The platform's memory as the store reads it: the caller's statement
+    /// (`memory_budget`) where there is one, read from nothing, and the
+    /// platform's reading otherwise.
+    fn platform_budget(&self, usage: zfile::Usage) -> Option<zselect::Budget> {
+        match self.memory_budget {
+            Some(bytes) => Some(zselect::Budget::of(bytes, 0, None)),
+            None => zfile::read_budget(usage),
+        }
+    }
+
     /// A seed for a table, or for the segments a merge or a run writes:
     /// one nobody can predict, or the pinned one (`hash_seed`). Drawn where
     /// a table is made and where a writer's keys are about to be fixed,
@@ -4951,7 +5077,7 @@ impl Options {
     /// bound through the load, where the loads at ten million keys have
     /// been killed for less.
     fn block_pool(&self, platform: Platform<'_>) -> Option<std::sync::Arc<blocks::BlockPool>> {
-        let limit = platform.budget().map_or(u64::MAX, |b| b.limit);
+        let limit = platform.budget(self).map_or(u64::MAX, |b| b.limit);
         let cap = (BLOCK_POOL_BYTES as u64).min(limit / 64) as usize;
         Some(blocks::BlockPool::joined(
             cap,
@@ -4988,6 +5114,8 @@ impl Default for Options {
             direct_ingest: true,
             segment: SegmentOptions::default(),
             hash_seed: None,
+            idle_sleep: true,
+            memory_budget: None,
             l0_trigger: 4,
             key_check: KeyCheck::AtOpen,
             compact: true,
@@ -5008,14 +5136,23 @@ impl Default for Options {
             zpages_min_bytes: zfile::ZMIN_RECS,
             zpages_drop_behind: true,
             zpages_retry_ms: 60_000,
+            #[cfg(feature = "testing")]
             zpages_hold_build: false,
+            #[cfg(feature = "testing")]
             zpages_hold_rename: false,
+            #[cfg(feature = "testing")]
             fail_open_slot_sync: false,
+            #[cfg(feature = "testing")]
             fail_open_other_slot_sync: false,
+            #[cfg(feature = "testing")]
             fail_open_dir_sync: false,
+            #[cfg(feature = "testing")]
             merge_past_recs: false,
+            #[cfg(feature = "testing")]
             tear_open_slot_write: false,
+            #[cfg(feature = "testing")]
             fail_open_pending_sync: false,
+            #[cfg(feature = "testing")]
             create_seam: None,
             zpages_eager: true,
             zpages_warm: true,
@@ -5050,6 +5187,7 @@ impl Default for Options {
             zpages_drop_raw: true,
             zpages_drop_at_install: true,
             zpages_build_eager: false,
+            #[cfg(feature = "testing")]
             zpages_inject: None,
             publish_in_background: true,
             adaptive_shape: false,
@@ -8645,6 +8783,7 @@ struct LooseRun {
 }
 
 /// One partition as `Db::partition_ranges` gives it.
+#[cfg(feature = "testing")]
 #[doc(hidden)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PartitionRange {
@@ -9601,6 +9740,7 @@ struct KeySeq(u64);
 /// ordered index carrying none that checked out (`Seg::open_first_read`).
 struct SegLazy {
     keys: Option<std::sync::Arc<crate::flatindex::PieceChecks>>,
+    #[cfg(feature = "testing")]
     facts_walked: bool,
     /// Set where its return to the plain mapping failed: kept, never
     /// retried, the segment read through its checks for the open's life.
@@ -9623,6 +9763,7 @@ impl SegLazy {
     fn unverified() -> SegLazy {
         SegLazy {
             keys: None,
+            #[cfg(feature = "testing")]
             facts_walked: false,
             no_return: Default::default(),
             unverified: true,
@@ -9644,6 +9785,7 @@ struct Seg {
     keyseq: KeySeq,
     /// Touches of the raw form through `Seg::raw` while a form file is
     /// installed, under debug assertions; `Reader::raw_touches` sums it.
+    #[cfg(feature = "testing")]
     raw_touches: AtomicU64,
     name: String,
     /// PROTOTYPE: for a level-0 piece aligned to a partition, each of its
@@ -11483,7 +11625,7 @@ impl HelperSeams {
             c.fetch_add(1, AtomicOrdering::Release);
         }
         if let Some(f) = &self.fault {
-            f.failed.fetch_add(1, AtomicOrdering::Release);
+            f.count_failed();
         }
     }
 
@@ -11496,11 +11638,7 @@ impl HelperSeams {
     #[cold]
     #[inline(never)]
     fn start(&self, s: &HelperShared) {
-        if self
-            .fault
-            .as_ref()
-            .is_some_and(|f| f.after_stop.load(AtomicOrdering::Acquire))
-        {
+        if self.fault.as_ref().is_some_and(|f| f.starts_after_stop()) {
             while !s.stop.load(AtomicOrdering::Acquire) {
                 std::thread::park();
             }
@@ -12351,10 +12489,13 @@ impl SegmentWriter {
         // The writer hashes the section's pieces itself until the helper
         // runs, as their bytes are buffered and hot.
         out.own_on = true;
-        out.fail_helper = opts.fail_helper_syncs.clone();
-        if let Some(f) = &opts.helper_fault {
-            out.helper_fault = Some(f.clone());
-            out.fault |= RUN_FAULT_WB;
+        #[cfg(feature = "testing")]
+        {
+            out.fail_helper = opts.fail_helper_syncs.clone();
+            if let Some(f) = &opts.helper_fault {
+                out.helper_fault = Some(f.clone());
+                out.fault |= RUN_FAULT_WB;
+            }
         }
         // The header region stays zero until `finish`, so a segment that
         // was never finished is a file no reader accepts rather than a
@@ -12840,6 +12981,7 @@ impl SegmentWriter {
 
     /// A test's: the next write of the file fails having written nothing,
     /// as a device's EIO or ENOSPC would.
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn fail_next_write(&mut self) {
         self.out.fault = (self.out.fault & !RUN_FAULT_SEAM) | RUN_FAULT_WRITE;
@@ -12847,6 +12989,7 @@ impl SegmentWriter {
 
     /// A test's: the next fdatasync of the file fails, having synced
     /// nothing.
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn fail_next_sync(&mut self) {
         self.out.fault = (self.out.fault & !RUN_FAULT_SEAM) | RUN_FAULT_SYNC;
@@ -12855,6 +12998,7 @@ impl SegmentWriter {
     /// Whether the writer has anything a call with nothing new for the run
     /// may have to look at (`AlignedWriter::fault`): one byte, nonzero for
     /// a seam or a lost sync.
+    #[cfg(feature = "testing")]
     #[inline(always)]
     pub(crate) fn attends(&self) -> bool {
         self.out.fault != 0
@@ -13214,6 +13358,7 @@ impl SegmentWriter {
 
     /// The sequence the merge's output in `path` says it covers; none for a
     /// file that is no merge's output (`merge_note_end`).
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn merge_end_of(path: &Path) -> Result<Option<u64>> {
         Ok(merge_note_end(&SegmentWriter::head_of(path)?))
@@ -13246,6 +13391,7 @@ impl SegmentWriter {
     /// A test's: the most bytes one extent's run holds, `u32::MAX` but
     /// here, so that a test cuts a key's run into several extents with
     /// small values (`end_cut`).
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn set_max_extent(&mut self, bytes: usize) {
         self.max_extent = bytes.clamp(1, u32::MAX as usize);
@@ -14585,10 +14731,12 @@ pub struct SegmentOptions {
     /// these options would issue is skipped and reported as `EIO`, as a
     /// device error the helper's fdatasync met would be, and each is
     /// counted here once its error is stored. `None` but in a test.
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fail_helper_syncs: Option<std::sync::Arc<AtomicU64>>,
     /// A test's: a writeback error the helper thread's fdatasync meets,
     /// reported as Linux reports one (`HelperFault`). `None` but in a test.
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub helper_fault: Option<std::sync::Arc<HelperFault>>,
     /// EXPERIMENT: the writer's per-key arrays, the ordered index
@@ -14661,6 +14809,7 @@ impl SegmentOptions {
 /// keeps no record of whom it told. Held (`hold_store`), the helper waits
 /// between its fdatasync's return and the store of its error. Free when
 /// unset: a writer with none asks nothing of it.
+#[cfg(feature = "testing")]
 #[doc(hidden)]
 #[derive(Debug, Default)]
 pub struct HelperFault {
@@ -14676,6 +14825,35 @@ pub struct HelperFault {
     met: std::sync::Mutex<Option<vault::File>>,
 }
 
+/// No build but the tests' has the seam: the readers a writer asks of one,
+/// of a type nothing makes, so that each is a branch the compiler removes.
+#[cfg(not(feature = "testing"))]
+#[derive(Debug)]
+pub(crate) enum HelperFault {}
+
+#[cfg(not(feature = "testing"))]
+impl HelperFault {
+    fn armed(&self) -> bool {
+        match *self {}
+    }
+    fn refuses(&self) -> bool {
+        match *self {}
+    }
+    fn helper_sync(&self, _: &vault::File) -> std::io::Result<()> {
+        match *self {}
+    }
+    fn reaches(&self, _: &vault::File) -> bool {
+        match *self {}
+    }
+    fn count_failed(&self) {
+        match *self {}
+    }
+    fn starts_after_stop(&self) -> bool {
+        match *self {}
+    }
+}
+
+#[cfg(feature = "testing")]
 impl HelperFault {
     /// The helper's fdatasyncs fail while `on`; an armed helper also takes
     /// a sync that is due when the finish asks it to stop, so a test's
@@ -14711,6 +14889,17 @@ impl HelperFault {
     /// `/proc` mounted.
     pub fn refuse_reopen(&self, on: bool) {
         self.refuse.store(on, AtomicOrdering::Release);
+    }
+
+    /// One more failed sync of the helper's, counted once its error is
+    /// stored.
+    fn count_failed(&self) {
+        self.failed.fetch_add(1, AtomicOrdering::Release);
+    }
+
+    /// Whether the helper begins only once a stop is asked.
+    fn starts_after_stop(&self) -> bool {
+        self.after_stop.load(AtomicOrdering::Acquire)
     }
 
     fn armed(&self) -> bool {
@@ -14764,7 +14953,9 @@ impl Default for SegmentOptions {
             compact_records: crate::reserve::COMPACT_RECORDS,
             write_piece: 1 << 20,
             sync_ahead: 8 << 20,
+            #[cfg(feature = "testing")]
             fail_helper_syncs: None,
+            #[cfg(feature = "testing")]
             helper_fault: None,
             buffers_mapped: false,
             piece_mapped: false,
@@ -15465,7 +15656,7 @@ impl Seg {
     /// that a test can hold a covered partition's reads to the form file.
     #[inline]
     fn raw(&self) -> &Blob<MmapBytes> {
-        #[cfg(debug_assertions)]
+        #[cfg(all(debug_assertions, feature = "testing"))]
         if self.z.get().is_some() {
             self.raw_touches.fetch_add(1, AtomicOrdering::Relaxed);
         }
@@ -15693,6 +15884,7 @@ impl Seg {
             return Ok(Seg {
                 keyseq: KeySeq(blob.id()),
                 blob: SegBlob(blob),
+                #[cfg(feature = "testing")]
                 raw_touches: AtomicU64::new(0),
                 name: name.to_string(),
                 ranks: IdCache::default(),
@@ -15745,6 +15937,7 @@ impl Seg {
             return Ok(Seg {
                 keyseq: KeySeq(blob.id()),
                 blob: SegBlob(blob),
+                #[cfg(feature = "testing")]
                 raw_touches: AtomicU64::new(0),
                 name: name.to_string(),
                 ranks: IdCache::default(),
@@ -15790,6 +15983,7 @@ impl Seg {
         Ok(Seg {
             keyseq: KeySeq(blob.id()),
             blob: SegBlob(blob),
+            #[cfg(feature = "testing")]
             raw_touches: AtomicU64::new(0),
             name: name.to_string(),
             ranks: IdCache::default(),
@@ -15987,6 +16181,7 @@ impl Seg {
             }
             seg.lazy = Some(Box::new(SegLazy {
                 keys: None,
+                #[cfg(feature = "testing")]
                 facts_walked: walked,
                 no_return: Default::default(),
                 unverified: false,
@@ -16064,6 +16259,7 @@ impl Seg {
         }
         seg.lazy = Some(Box::new(SegLazy {
             keys: checks,
+            #[cfg(feature = "testing")]
             facts_walked: false,
             no_return: Default::default(),
             unverified: false,
@@ -16348,7 +16544,7 @@ impl Platform<'_> {
     /// `Platform::Read`: with the group's usage where the store keeps a
     /// room, whose top is the one asker of it.
     fn read(opts: &Options) -> Option<zselect::Budget> {
-        zfile::read_budget(if opts.seal_room {
+        opts.platform_budget(if opts.seal_room {
             zfile::Usage::Read
         } else {
             zfile::Usage::Left
@@ -16356,19 +16552,19 @@ impl Platform<'_> {
     }
 
     /// The budget: the reading in hand, or one read now.
-    fn budget(self) -> Option<zselect::Budget> {
+    fn budget(self, opts: &Options) -> Option<zselect::Budget> {
         match self {
             Platform::Read(b) => *b,
-            Platform::Unread => zfile::read_budget(zfile::Usage::Left),
+            Platform::Unread => opts.platform_budget(zfile::Usage::Left),
         }
     }
 
     /// The budget with the group's usage, as the room's top reads it:
     /// the reading in hand, or one read now.
-    fn room(self) -> Option<zselect::Budget> {
+    fn room(self, opts: &Options) -> Option<zselect::Budget> {
         match self {
             Platform::Read(b) => *b,
-            Platform::Unread => zfile::read_budget(zfile::Usage::Read),
+            Platform::Unread => opts.platform_budget(zfile::Usage::Read),
         }
     }
 }
@@ -17293,6 +17489,7 @@ const LEAN_COPY: usize = 256;
 /// ahead of its key compare (`MemTable::ask_record`).
 const LEAN_AHEAD: usize = 128;
 
+#[cfg(feature = "testing")]
 /// A test's: which of a store's blocks a refusal names
 /// (`Db::refuse_blocks`), as the kernel refuses a mapping with memory free.
 #[doc(hidden)]
@@ -17319,6 +17516,7 @@ pub enum BlockSite {
     Any,
 }
 
+#[cfg(feature = "testing")]
 impl BlockSite {
     /// The roles and the ways the site names (`blocks::Refusal::arm`).
     fn masks(self) -> (u8, u8) {
@@ -23739,6 +23937,7 @@ thread_local! {
 /// thread holds adds one to `count`, so that a test sees the read waiting
 /// rather than giving it a stretch of wall to come to the wait in; `None`
 /// stops the count. Asked only on the waiting path.
+#[cfg(feature = "testing")]
 #[doc(hidden)]
 pub fn count_stripe_waits(count: Option<std::sync::Arc<AtomicU64>>) {
     STRIPE_WAITS.with(|w| *w.borrow_mut() = count);
@@ -24610,6 +24809,7 @@ impl SlotChoice {
     }
 }
 
+#[cfg(feature = "testing")]
 /// A test's view of one manifest slot write the segment work is about to
 /// make (`Db::watch_slot_writes`).
 #[doc(hidden)]
@@ -24633,17 +24833,20 @@ pub struct SlotWrite {
 
 /// A test's: the segment work paused while this lives
 /// (`Db::pause_segment_work`); dropped, it goes on.
+#[cfg(feature = "testing")]
 #[doc(hidden)]
 pub struct SegmentWorkPaused {
     _until: std::sync::mpsc::Sender<()>,
 }
 
+#[cfg(feature = "testing")]
 /// A test's: run on the segment work's thread before each slot write.
 #[doc(hidden)]
 pub type SlotWatch = std::sync::Arc<dyn Fn(&SlotWrite) + Send + Sync>;
 
 /// A test's: run on the writer's thread before each fdatasync of the live
 /// log file a sync by policy makes (`Db::watch_log_sync`).
+#[cfg(feature = "testing")]
 #[doc(hidden)]
 pub type LogSyncWatch = std::sync::Arc<dyn Fn(&Db) + Send + Sync>;
 
@@ -28554,8 +28757,7 @@ struct MergeSteps {
 
 impl MergeSteps {
     fn new() -> MergeSteps {
-        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        let on = *ON.get_or_init(|| std::env::var_os("SUPDB_MERGE_TRACE").is_some());
+        let on = switch!("SUPDB_MERGE_TRACE");
         MergeSteps {
             on,
             t0: std::time::Instant::now(),
@@ -28593,37 +28795,23 @@ impl MergeSteps {
     }
 }
 
-/// `SUPDB_IDLE_SLEEP=off`, read once: a store's threads never sleep without
-/// a deadline (`Maint::fall_asleep`, the upkeep thread's `LEND_ASLEEP`) and
-/// poll at their floors as they did before they slept. For the instruction
-/// count (scripts/cost.sh), whose probes count one tree twice and hold it
-/// to no move: a sleep, and the read or commit that wakes it, land inside a
-/// probe's toggle or outside it by the wall clock against valgrind's.
-fn idle_sleep_off() -> bool {
-    static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *OFF.get_or_init(|| std::env::var_os("SUPDB_IDLE_SLEEP").is_some_and(|v| v == "off"))
-}
-
 /// The sleeps of every store's threads in this process, the segment work's
-/// and the upkeep thread's (`idle_process_counts`).
+/// and the upkeep thread's (`idle_process_sleeps`).
 static IDLE_PROCESS_SLEEPS: AtomicU64 = AtomicU64::new(0);
 
-/// A test's: whether this process reads `SUPDB_IDLE_SLEEP=off`, and how
-/// many times any store's threads fell asleep in it -- what a store's close
-/// prints under the switch (`supdb-idle`, read by scripts/cost.sh).
+/// How many times any store's threads fell asleep with no deadline in this
+/// process: zero over a run whose every store was opened with
+/// `Options::idle_sleep` off, which the instruction count holds its probes
+/// to (scripts/cost.sh).
 #[doc(hidden)]
-pub fn idle_process_counts() -> (bool, u64) {
-    (
-        idle_sleep_off(),
-        IDLE_PROCESS_SLEEPS.load(AtomicOrdering::Relaxed),
-    )
+pub fn idle_process_sleeps() -> u64 {
+    IDLE_PROCESS_SLEEPS.load(AtomicOrdering::Relaxed)
 }
 
 /// `SUPDB_DRAIN_STEPS`, read once: the segment writer's finish prints
 /// its own steps under it (`finishsteps`).
 fn finish_steps_on() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("SUPDB_DRAIN_STEPS").is_some())
+    switch!("SUPDB_DRAIN_STEPS")
 }
 
 struct DrainSteps {
@@ -28670,7 +28858,7 @@ const DRAIN_STEP_NAMES: [&str; 19] = [
 impl DrainSteps {
     fn new() -> DrainSteps {
         DrainSteps {
-            on: std::env::var_os("SUPDB_DRAIN_STEPS").is_some(),
+            on: switch!("SUPDB_DRAIN_STEPS"),
             epoch: std::time::Instant::now(),
             at: Default::default(),
         }
@@ -28960,6 +29148,7 @@ impl IdleCounts {
         a.fetch_add(1, AtomicOrdering::Relaxed);
     }
 
+    #[cfg(feature = "testing")]
     fn get(&self, lend: &Lend) -> IdleWakes {
         let g = |a: &AtomicU64| a.load(AtomicOrdering::Relaxed);
         IdleWakes {
@@ -28983,6 +29172,7 @@ impl Shared {
     /// The segment work's thread unparked, by a test's seam that leaves it
     /// a word its loop reads at its next turn: a thread asleep with no
     /// deadline (`Maint::fall_asleep`) would read it at no next turn.
+    #[cfg(feature = "testing")]
     fn wake_work(&self) {
         if let Some(t) = self.maint_thread.get() {
             t.unpark();
@@ -31252,10 +31442,12 @@ struct Shared {
     /// The partitions the open walked for a record with no value, the slot
     /// it took saying nothing of them (`MANIFEST_CLEAN`), and of those the
     /// ones that held one (`Seg::walk_bare`); see `Db::bare_walks`.
+    #[cfg(feature = "testing")]
     bare_walks: [AtomicU64; 2],
     /// The pending segments the open read back whole before it took their
     /// slot (`Db::pending_whole`), and of those the ones it opened under
     /// its own check after; see `Db::pending_checks`.
+    #[cfg(feature = "testing")]
     pending_checks: [u64; 2],
     /// A test's: the store writes as a release from before `Seg::bare`
     /// did (`Db::write_as_older_release`).
@@ -31704,12 +31896,14 @@ struct Shared {
     /// the fsyncs returned -- the slot that names pending segments durable
     /// among them, so its place says what was durable before it; none at
     /// `Db::create` (`Db::open_synced_files`).
+    #[cfg(feature = "testing")]
     open_synced: Vec<String>,
     /// A test's: the inode of the run's file and the bytes the file held
     /// when an injected presync failed (`Db::failed_presync_extent`).
     failed_presync: std::sync::Mutex<Option<(u64, u64)>>,
     /// A test's: told of every slot write the segment work makes, before
     /// it is made (`Db::watch_slot_writes`), while `slot_watching` is set.
+    #[cfg(feature = "testing")]
     slot_watch: std::sync::Mutex<Option<SlotWatch>>,
     slot_watching: std::sync::atomic::AtomicU8,
     /// A test's: the next slot write the segment work makes while a
@@ -32777,6 +32971,7 @@ impl Shared {
     }
 
     /// Every wait's floor (`Reader::set_wait_floor`).
+    #[cfg(feature = "testing")]
     fn set_wait_floor(&self, floor: std::time::Duration) {
         self.z_finish_wakers.set_floor(floor);
         self.seal_wakers.set_floor(floor);
@@ -33954,6 +34149,7 @@ pub struct Db {
     fail_log_sync: u8,
     /// A test's: called before the live log file's fdatasync while
     /// `WATCH_SYNC_LIVE` is set (`Db::watch_log_sync`).
+    #[cfg(feature = "testing")]
     log_sync_watch: Option<LogSyncWatch>,
     /// A test's: which step of the next guarding of the names a failed
     /// barrier was for fails (`GUARD_FAIL_LINK`, `GUARD_FAIL_SYNC`), which
@@ -33967,6 +34163,7 @@ pub struct Db {
     /// The fdatasync the open's cut of a torn tail made of the live log,
     /// with the length it covered, which a trace begins with
     /// (`Db::trace_wal_syncs`); `None` where the open cut nothing.
+    #[cfg(feature = "testing")]
     wal_opened: Vec<(PathBuf, u64)>,
     /// A test's failure (`RUN_FAULT_*`) for the next direct run to open,
     /// handed to its writer where it opens: `Db::fail_next_run_write`
@@ -34720,6 +34917,7 @@ impl Reader {
     /// insert, past its read below the table (`Reader::put_if`,
     /// `Reader::rmw`), so that another writer's write of the key can be
     /// made in between.
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn hold_cond_inserts(&self, on: bool) {
         Db::set_hold_bit(&self.shared.cond_hold, HOLD_COND_INSERT, on);
@@ -34729,6 +34927,7 @@ impl Reader {
     /// live table does not hold whole to finish its read waits between the
     /// read and the put on its condition (`Reader::rmw`), so that another
     /// writer's write of the key can be made in between.
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn hold_rmw_reads(&self, on: bool) {
         Db::set_hold_bit(&self.shared.cond_hold, HOLD_RMW_READ, on);
@@ -34736,6 +34935,7 @@ impl Reader {
 
     /// A test's: whether a conditional write waits in a hold of
     /// `Reader::hold_cond_inserts` or `Reader::hold_rmw_reads`.
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn cond_insert_held(&self) -> bool {
         self.shared.cond_hold.load(AtomicOrdering::Acquire) & COND_HELD != 0
@@ -34747,6 +34947,7 @@ impl Reader {
     /// room and before it asks the fresh table, until `release_own_seal`,
     /// so that the handles' writes can fill the fresh table first. Through
     /// a handle, since the writer is inside its write.
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn hold_own_seals(&self, on: bool) {
         Db::set_hold_bit(&self.shared.cond_hold, HOLD_OWN_SEAL, on);
@@ -34754,6 +34955,7 @@ impl Reader {
 
     /// A test's: whether the writer's own write waits in a hold of
     /// `hold_own_seals`.
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn own_seal_held(&self) -> bool {
         self.shared.cond_hold.load(AtomicOrdering::Acquire) & OWN_SEAL_HELD != 0
@@ -34761,6 +34963,7 @@ impl Reader {
 
     /// A test's: the writer's own write that waits in a hold of
     /// `hold_own_seals` let go, to ask the fresh table.
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn release_own_seal(&self) {
         self.shared
@@ -34780,6 +34983,7 @@ impl Reader {
 
     /// A test's: `Db::shared_writes_held`, through a handle, for a test
     /// whose writer is inside the commit the held write is to land in.
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn shared_writes_held(&self) -> u64 {
         self.shared.shared_writes_held.load(AtomicOrdering::Acquire)
@@ -34799,6 +35003,7 @@ impl Reader {
     /// A test's: whether the state this handle reads holds a shared table
     /// that may still be written (`State::sharing`), as `Db::sharing` says
     /// through the writer, for a test whose writer is inside an operation.
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn sharing_read(&self) -> bool {
         let _e = self.enter();
@@ -34806,12 +35011,14 @@ impl Reader {
     }
 
     /// A test's: whether the writer waits at `Db::hold_unshare`.
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn unshare_holding(&self) -> bool {
         self.shared.shared_grace_hold.load(AtomicOrdering::Acquire) & 32 != 0
     }
 
     /// A test's: lets a writer held at `Db::hold_unshare` go on.
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn release_unshare(&self) {
         self.shared
@@ -34820,12 +35027,14 @@ impl Reader {
     }
 
     /// A test's: whether a freeze waits at `Db::hold_shared_closed`.
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn shared_closed_holding(&self) -> bool {
         self.shared.shared_grace_hold.load(AtomicOrdering::Acquire) & 8 != 0
     }
 
     /// A test's: lets a freeze held at `Db::hold_shared_closed` go on.
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn release_shared_closed(&self) {
         self.shared
@@ -34835,6 +35044,7 @@ impl Reader {
 
     /// A test's: whether an overwrite waits at `Reader::hold_rewrites` in the
     /// live table this handle reads.
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn rewrite_holding(&self) -> bool {
         let _e = self.enter();
@@ -34845,6 +35055,7 @@ impl Reader {
     /// handle reads waits inside the record's lock
     /// (`MemTable::rewrite_in_place`); set through a handle, since the
     /// writer reads its state only inside its own operations.
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn hold_rewrites(&self, on: bool) {
         let _e = self.enter();
@@ -34853,6 +35064,7 @@ impl Reader {
 
     /// A test's: whether the live table this handle reads is settled, its
     /// overwrites in place stopped and waited out (`MemTable::settled`).
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn live_settled(&self) -> bool {
         let _e = self.enter();
@@ -34861,12 +35073,14 @@ impl Reader {
 
     /// A test's: the puts this handle has overwritten in place,
     /// over every table it has written.
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn rewrites_made(&self) -> u64 {
         self.shared_local.borrow().rewrites
     }
 
     /// A test's: whether a freeze's grace waits at `Db::hold_shared_grace`.
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn shared_grace_holding(&self) -> bool {
         self.shared.shared_grace_hold.load(AtomicOrdering::Acquire) & 2 != 0
@@ -34874,6 +35088,7 @@ impl Reader {
 
     /// A test's: lets a grace held at `Db::hold_shared_grace` go on, from
     /// the thread of a handle, since the freeze holds the writer.
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn release_shared_grace(&self) {
         self.shared
@@ -36652,6 +36867,7 @@ impl Reader {
     /// Whether this handle still ends its reads through the checks of the
     /// pieces its store's open left to its reads (`ATTN_LAZY`); false once
     /// it has read past their end (`Reader::lazy_end`).
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn reads_end_through_checks(&self) -> bool {
         self.attn.get() & ATTN_LAZY != 0
@@ -37151,7 +37367,7 @@ impl Reader {
     fn zcensus_end(&self) {
         let mut w = self.zwin.get();
         debug_assert!(w.counting);
-        let wall = match self.opts.zpages_inject.as_ref().and_then(|i| i.op_wall()) {
+        let wall = match self.opts.inject().and_then(|i| i.op_wall()) {
             Some(d) => d,
             None => w.t0.elapsed(),
         };
@@ -37176,7 +37392,7 @@ impl Reader {
     /// and from the platform otherwise; `None` where neither has them, and
     /// a window without a reading is dropped as moved.
     fn zcensus_faults(&self) -> Option<u64> {
-        if let Some(f) = self.opts.zpages_inject.as_ref().and_then(|i| i.faults()) {
+        if let Some(f) = self.opts.inject().and_then(|i| i.faults()) {
             return Some(f);
         }
         zfile::thread_major_faults()
@@ -37265,12 +37481,7 @@ impl Reader {
         let cpu = thread_cpu_ns().saturating_sub(w.cpu);
         // The busy wall, or, under the seam's price of a fault, what the
         // operations would have spent faulting at that price.
-        let busy = match self
-            .opts
-            .zpages_inject
-            .as_ref()
-            .and_then(|i| i.fault_cost())
-        {
+        let busy = match self.opts.inject().and_then(|i| i.fault_cost()) {
             Some(cost) => {
                 cpu.saturating_add(flt.saturating_mul(cost.as_nanos().min(u64::MAX as u128) as u64))
             }
@@ -38133,6 +38344,7 @@ impl Reader {
 
     /// The partitions' file bytes and their key and value bytes: the two
     /// sizes `seal_threshold` can take the store by.
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn sized_bytes(&self) -> (u64, u64) {
         let _e = self.enter();
@@ -38255,7 +38467,7 @@ impl Reader {
     fn z_refused(&self, why: &str) {
         // The flag the segment work reads at its start, read here per
         // refusal: a promotion is decided once a landing.
-        if std::env::var_os("SUPDB_ZPAGES_TRACE").is_some() {
+        if switch!("SUPDB_ZPAGES_TRACE") {
             eprintln!("zpromote refused: {why}");
         }
     }
@@ -38412,6 +38624,7 @@ impl Reader {
     /// The level-0 pieces standing that hold ranks or bounds against a
     /// partition, and the pieces standing.
     /// For a test.
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn pieces_ranked(&self) -> (usize, usize) {
         let _entered = self.enter();
@@ -38429,6 +38642,7 @@ impl Reader {
     /// The level-0 pieces standing that hold ranks against a partition,
     /// those that hold bounds against one, and the pieces standing.
     /// For a test.
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn pieces_with_ranks(&self) -> (usize, usize, usize) {
         let _entered = self.enter();
@@ -38475,6 +38689,7 @@ impl Reader {
     /// The outputs merges ended ahead of a key whose record could take
     /// them past the key section's limit, over the store's life
     /// (`Emitter::cut`).
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn merge_cap_cuts(&self) -> u64 {
         self.shared.merge_cap_cuts.load(AtomicOrdering::Relaxed)
@@ -38489,6 +38704,7 @@ impl Reader {
     /// An output's first key is always taken. `None` cuts at the limit
     /// alone. Held by the store's open life, not its options: an option
     /// grew every clone of them, which the land probe counts.
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn set_merge_cut_bytes(&self, at: Option<usize>) {
         self.shared
@@ -38498,6 +38714,7 @@ impl Reader {
 
     /// The merge outputs whose writers started a helper thread, the first
     /// time the output passed the stride (`SegmentOptions::sync_ahead`).
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn merge_helpers(&self) -> u64 {
         self.shared.merge_helpers.load(AtomicOrdering::Relaxed)
@@ -38531,6 +38748,7 @@ impl Reader {
     /// (`ReadAdvice::Normal`). A check needs to be able to ask, as
     /// `ords_advised` lets it ask of the companions, and the kernel's own
     /// answer is the mapping's `VmFlags`.
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn zpages_advised(&self) -> (usize, usize) {
         let _entered = self.enter();
@@ -38554,12 +38772,14 @@ impl Reader {
     /// alone: the reads' counts are on the slots' lines, which a handle's
     /// release leaves where they are, so a threaded pass's handles dropped
     /// before the counters are read are in the sum.
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     /// A test's: the raw form's touches through `Seg::raw` on segments with
     /// a form file installed, and the reads a cursor over a stride file
     /// made through the form file's door (`ZFile::raw_reads`), summed over
     /// the live segments and the files their cells hold; a build without
     /// debug assertions counts none (`SegBlob`).
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn raw_touches(&self) -> u64 {
         let _entered = self.enter();
@@ -38580,6 +38800,7 @@ impl Reader {
     /// The partitions the hot-raw policy holds raw, by lower fence, with
     /// the reads counted on them (`Seg::hot_read`, `Seg::hot_scan`), for a
     /// test.
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn zpage_raw_heat(&self) -> Vec<(Vec<u8>, u64)> {
         let _entered = self.enter();
@@ -38632,6 +38853,7 @@ impl Reader {
     /// A test's: the splice bounds of block `b` of the `part`th partition
     /// (`block_bounds`), the keys a builder's install bounds a block by;
     /// `None` past the partitions or the partition's blocks.
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn splice_bounds(&self, part: usize, b: usize) -> Option<BlockBounds> {
         let _entered = self.enter();
@@ -38643,6 +38865,7 @@ impl Reader {
     /// partition (`block_bounds_of`), as the partition's place among the
     /// partitions, the piece's among the pieces, and the bounds; nothing
     /// for a pair no walk has been made for.
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn piece_bounds(&self) -> Vec<(usize, usize, Vec<u32>)> {
         let _entered = self.enter();
@@ -38921,6 +39144,7 @@ impl Reader {
     /// handle's own count, as `ord_point_reads` is.
     /// A test's: the length of the live table this handle reads as it was
     /// last carried, not carried here.
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn shared_len_carried(&self) -> usize {
         let _e = self.enter();
@@ -38950,6 +39174,7 @@ impl Reader {
 
     /// A test's: the live table's probes this handle's placed reads made
     /// (`Reader::read_placed`).
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn placed_live_probes(&self) -> u64 {
         self.placed_live_probes.get()
@@ -38962,6 +39187,7 @@ impl Reader {
     /// A test's: the passes the store's upkeep thread has ended, read
     /// through a handle so that it can be read of a store the tests'
     /// crash has taken (`Db::crash`), whose `Db` is gone.
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn upkeep_passes_ended(&self) -> u64 {
         self.shared.upkeep.passes.load(AtomicOrdering::Relaxed)
@@ -38970,6 +39196,7 @@ impl Reader {
     /// A test's: the passes the store's upkeep thread has begun. Where it
     /// equals `upkeep_passes_ended`, read after it, no pass is in flight,
     /// so a count of the passes taken then is of every pass begun before.
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn upkeep_passes_begun(&self) -> u64 {
         self.shared.upkeep.begun.load(AtomicOrdering::Acquire)
@@ -41959,6 +42186,7 @@ impl Reader {
 
     /// The requests for a look the trim thread has taken up, a test's
     /// to wait on (`Db::hold_trim`).
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn forms_trims_begun(&self) -> u64 {
         self.shared.trim_begun.load(AtomicOrdering::Acquire)
@@ -42791,6 +43019,7 @@ impl Reader {
     /// The snapshots and the forms a publish replaced that wait for a
     /// reader to leave, for a test: read without entering, so that the
     /// read is not an operation whose end sweeps.
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn retired_waiting(&self) -> (usize, usize) {
         (
@@ -42974,7 +43203,7 @@ impl Reader {
     }
 
     fn forms_off_trace(&self, what: &str) {
-        if std::env::var_os("SUPDB_ZPAGES_TRACE").is_some() {
+        if switch!("SUPDB_ZPAGES_TRACE") {
             eprintln!(
                 "zformsoff {what} scans {} writes {}",
                 self.shared.scans_life.load(AtomicOrdering::Relaxed),
@@ -43312,6 +43541,7 @@ impl Reader {
     /// when a publish from the segment work copied the form into the state
     /// that replaces the one the drop's marker went to. Whether the table
     /// held a form for the block.
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn forget_form_unretracted(&self, key: &[u8]) -> bool {
         let _e = self.enter();
@@ -43340,6 +43570,7 @@ impl Reader {
     /// For a test: the kind of form published in the state for the block
     /// `key` falls in -- "clean", "sparse", "copy" or "wide", a marker
     /// being a wide form -- or `None` for none.
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn published_kind(&self, key: &[u8]) -> Option<&'static str> {
         let _e = self.enter();
@@ -43367,6 +43598,7 @@ impl Reader {
     /// Block walks that stopped at the last key of a window cut short of
     /// its sources, keys a delete left no value of among the window's, and
     /// resumed the scan above it (`Overlay::cut`).
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn window_resumes(&self) -> u64 {
         self.fs().window_resumes.get()[0]
@@ -43405,6 +43637,7 @@ impl Reader {
     /// counter `canonical_forms` reports, the sum of the bytes each
     /// published form carries, and the sums of the contents and of the
     /// buffers of the forms themselves, in that order.
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn published_form_bytes(&self) -> [usize; 4] {
         let _e = self.enter();
@@ -44217,7 +44450,7 @@ impl Reader {
         let now = std::time::Instant::now();
         let mut r = self.fs().settle_room.get();
         let was = r.room;
-        let inject = self.opts.zpages_inject.as_ref();
+        let inject = self.opts.inject();
         if let Some(rate) = inject.and_then(|i| i.refault_rate()) {
             r.room = rate <= zselect::PRESSURE_REFAULTS_PER_S
                 && inject
@@ -44227,7 +44460,7 @@ impl Reader {
             .checked
             .is_none_or(|t| now.duration_since(t) >= SETTLE_ROOM_PERIOD)
         {
-            let platform = zfile::read_budget(zfile::Usage::Left);
+            let platform = self.opts.platform_budget(zfile::Usage::Left);
             let refaults = platform.and_then(|b| b.refaults);
             if let (Some(n), Some(n0), Some(t0)) = (refaults, r.refaults, r.checked) {
                 let (grew, over) = (n.saturating_sub(n0), now.duration_since(t0));
@@ -44235,7 +44468,7 @@ impl Reader {
                 if moved {
                     r.faulted = Some(now);
                 }
-                if grew > 0 && std::env::var_os("SUPDB_ZPAGES_TRACE").is_some() {
+                if grew > 0 && switch!("SUPDB_ZPAGES_TRACE") {
                     eprintln!(
                         "zsettleroom refaults +{grew} over {:.0} ms moved {moved} room {}",
                         over.as_secs_f64() * 1e3,
@@ -44630,13 +44863,15 @@ impl Reader {
         {
             return false;
         }
-        let seam = self.opts.zpages_inject.as_ref().and_then(|i| i.budget());
+        let seam = self.opts.inject().and_then(|i| i.budget());
         if seam.is_none() && self.opts.scan_cache_auto_bytes > 0 {
             return false;
         }
-        let Some(page_cache) =
-            seam.or_else(|| zfile::read_budget(zfile::Usage::Left).map(|b| b.budget))
-        else {
+        let Some(page_cache) = seam.or_else(|| {
+            self.opts
+                .platform_budget(zfile::Usage::Left)
+                .map(|b| b.budget)
+        }) else {
             return false;
         };
         let room = self.settle_room_bytes(page_cache);
@@ -44729,10 +44964,12 @@ impl Reader {
                 .is_none_or(|t| now.duration_since(t) >= SETTLE_ROOM_PERIOD)
             {
                 fs.credit_looked.set(Some(now));
-                let seam = self.opts.zpages_inject.as_ref().and_then(|i| i.budget());
-                if let Some(b) =
-                    seam.or_else(|| zfile::read_budget(zfile::Usage::Left).map(|b| b.budget))
-                {
+                let seam = self.opts.inject().and_then(|i| i.budget());
+                if let Some(b) = seam.or_else(|| {
+                    self.opts
+                        .platform_budget(zfile::Usage::Left)
+                        .map(|b| b.budget)
+                }) {
                     self.hold_copies_place(b);
                 }
             }
@@ -46565,6 +46802,7 @@ impl Reader {
     /// at a resumed walk's take-back and is put back after it, as where the
     /// writer's settle reaches the handle's position between a walk and
     /// the walk made again (`Reader::uncount_scan`).
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn move_forms_at_resume(&self, on: bool) {
         self.shared.resume_forms.store(on, AtomicOrdering::Relaxed);
@@ -47145,10 +47383,12 @@ impl Reader {
 
     /// PROTOTYPE: the cache's blocks by kind, for a measurement: clean,
     /// sparse, copies, wide.
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     /// A test's: which sources hold a record of `key`, whatever its values,
     /// for this handle -- the live or a frozen table, a level-0 piece, a
     /// partition.
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn holders_of(&self, key: &[u8]) -> [bool; 3] {
         let _e = self.enter();
@@ -47171,6 +47411,7 @@ impl Reader {
     /// answering it wrongly: its slots in the memtables, the handle's
     /// snapshot and bounds over it, what its block's table has filed and
     /// holds, and what is published for the block.
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn debug_key(&self, key: &[u8]) -> String {
         use std::fmt::Write as _;
@@ -47348,6 +47589,7 @@ impl Reader {
     /// partition their table now stands over (`CachedBlock::identity_for`).
     /// A test's: the writer's copies held as one stream of fixed-size
     /// records, and its copies (`Options::copy_packed`).
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn block_cache_packed(&self) -> (usize, usize) {
         let _e = self.enter();
@@ -47363,6 +47605,7 @@ impl Reader {
         (packed, copies)
     }
 
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn block_cache_identity(&self) -> (usize, usize) {
         let _e = self.enter();
@@ -47384,6 +47627,7 @@ impl Reader {
     /// value arrays no entry points at, and entries whose run does not
     /// start where the entry before it ends -- runs a patch appended
     /// rather than laid in key order.
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn block_cache_layout(&self) -> (usize, usize, usize) {
         let _e = self.enter();
@@ -47414,6 +47658,7 @@ impl Reader {
     /// PROTOTYPE: the writer's tables dropped and made again from the
     /// store as it stands, for a measurement of a form's layout: the
     /// same content laid out by a build rather than by the patches.
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn refill_forms(&mut self) -> Result<()> {
         std::mem::forget(self.enter());
@@ -47427,6 +47672,7 @@ impl Reader {
 
     /// A test's: the writer's block forms dropped as a look whose rebase
     /// is refused drops them (`drop_blocks`), in an operation of its own.
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn drop_forms(&mut self) {
         std::mem::forget(self.enter());
@@ -47441,6 +47687,7 @@ impl Reader {
     /// were published into -- the upkeep thread's pass publishing into a
     /// landing's state the writer's operation had not reached -- and the
     /// cache still in use, as the commit's fill after it marks it.
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn forget_forms_unretracted(&mut self) {
         std::mem::forget(self.enter());
@@ -47539,6 +47786,7 @@ impl Reader {
     /// ordered indexes that a read reaches with no fault of the page
     /// tables' now, asked of each one's source (`Bytes::mapped_share`), by
     /// bytes; `None` where the kernel will not say.
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn raw_mapped_share(&self) -> Option<(f64, f64)> {
         let _e = self.enter();
@@ -47559,6 +47807,7 @@ impl Reader {
     }
 
     /// Whether the store reads as far from point reads (`Shared::points_far`).
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn points_far(&self) -> bool {
         self.shared.points_far.load(AtomicOrdering::Acquire)
@@ -47568,6 +47817,7 @@ impl Reader {
     /// records' place and what a copy of every unserved block comes to
     /// (`Reader::copies_place`), the room beside the raw form
     /// (`Reader::settle_room_bytes`), and the cache's budget as it stands.
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn cache_place(&self, page_cache: u64) -> (u64, u64, i64, usize) {
         let _e = self.enter();
@@ -47581,6 +47831,7 @@ impl Reader {
     }
 
     /// The store's own cache budget as resolved at open, zero for none.
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn auto_cache_bytes(&self) -> usize {
         self.shared.auto_cache_bytes
@@ -47589,6 +47840,7 @@ impl Reader {
     /// Whether the writer's block tables claim a form for every overlaid
     /// block, so that an empty slot is clean: for a test. Takes the upkeep
     /// home, as every read of the writer's tables does.
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn forms_tables_complete(&self) -> bool {
         let _e = self.enter();
@@ -47603,6 +47855,7 @@ impl Reader {
     /// Whether this handle's block cache is held to a budget: one given
     /// (`Options::scan_cache_bytes`), or the store's own once the cache
     /// has passed it (`bind_cache`).
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn block_cache_binds(&self) -> bool {
         let _e = self.enter();
@@ -48761,11 +49014,13 @@ impl Reader {
     /// Live segment count by level: (partitioned, L0). The compaction
     /// experiment reports both, because "how many segments does a read
     /// touch" is the whole question.
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn state_gen(&self) -> u64 {
         let _e = self.enter();
         self.state().gen
     }
+
     pub fn levels(&self) -> (usize, usize) {
         let _entered = self.enter();
         (self.segs().len() - self.l0_len(), self.l0_len())
@@ -48774,6 +49029,7 @@ impl Reader {
     /// A test's: `Db::hold_seal_durable` from a handle, so a thread other
     /// than the writer's can lift the hold while the writer waits in a
     /// flush for the seal it holds.
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn hold_seal_durable_from_handle(&self, on: bool) {
         if on {
@@ -48793,6 +49049,7 @@ impl Reader {
     /// sync first: the window in which a handle on the run's file opened
     /// at the note would hear nothing of that failure. Set and lifted from
     /// any handle.
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn hold_loose_note(&self, on: bool) {
         if on {
@@ -48808,6 +49065,7 @@ impl Reader {
 
     /// A test's: whether the seal queue has stopped (`Db::seals_wedged`),
     /// read from a handle.
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn seal_queue_stopped(&self) -> bool {
         self.shared.seal_wedged.load(AtomicOrdering::Acquire)
@@ -48816,6 +49074,7 @@ impl Reader {
     /// A test's: whether the presync's hold is armed (`hold_presync`),
     /// and whether the writer's presync is waiting at it now, so a test's
     /// thread knows the writer is held there and not merely late.
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn presync_hold_state(&self) -> (bool, bool) {
         let b = self.shared.presync_seam.load(AtomicOrdering::Acquire);
@@ -48827,6 +49086,7 @@ impl Reader {
     /// have lost, every page of it below that length not written again.
     /// A handle reads it as the store does, so a test's thread can look
     /// while the writer is held.
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn failed_presync_extent(&self) -> Option<(u64, u64)> {
         *self
@@ -48839,6 +49099,7 @@ impl Reader {
     /// A test's: the next flush's presync of a direct run's records
     /// fails, as a device error in the fdatasync would; armed while the
     /// writer's presync is held (`hold_presync`), it is the held presync's.
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn fail_next_presync(&self) {
         self.shared
@@ -48849,6 +49110,7 @@ impl Reader {
     /// A test's: while `on`, the writer's presync of a closing run's
     /// records waits before it syncs, so a handle on another thread can
     /// hold the writer's flush there while the seal thread finishes.
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn hold_presync(&self, on: bool) {
         if on {
@@ -48866,6 +49128,7 @@ impl Reader {
     /// `Db::hold_merge_landing` set, lifted from a handle, so a watchdog on
     /// another thread lets a test whose writer waits on a held seal or
     /// merge go on to its own failure instead of hanging.
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn lift_landing_holds_from_handle(&self) {
         self.shared
@@ -48878,12 +49141,14 @@ impl Reader {
     /// `seam`; the upkeep thread's is not held) waits between
     /// its sweep past the barrier and its look at the pins that hold what
     /// is left, while `on`.
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn hold_quiet_sweep(&self, on: bool) {
         Db::set_hold_bit(&self.shared.kept_hold, KEPT_HOLD_QUIET, on);
     }
 
     /// Whether a quiet sweep waits at `hold_quiet_sweep`: for a test.
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn quiet_sweep_holding(&self) -> bool {
         self.shared.kept_holding.load(AtomicOrdering::Acquire) & KEPT_HOLD_QUIET != 0
@@ -48891,6 +49156,7 @@ impl Reader {
 
     /// The store's threads at rest, counted, from any handle of the store
     /// and from the writer: see `IdleWakes`.
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn idle_counts(&self) -> IdleWakes {
         self.shared.idle.get(&self.shared.upkeep)
@@ -48899,6 +49165,7 @@ impl Reader {
     /// The waits that wakes end, counted, from any handle of the store
     /// and from the writer: see `WakeCounts`. A test's thread that holds a
     /// handle reads a wait's parks here to know the wait is parked.
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn wake_counts(&self) -> WakeCounts {
         let sh = &self.shared;
@@ -48918,6 +49185,7 @@ impl Reader {
     /// its rename instead, past its last look at its cancel flag. Set and
     /// lifted from any handle, so a test's thread can lift it while the
     /// writer waits in a settle.
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn hold_zpage_build(&self, on: bool) {
         Db::set_zhold(&self.shared.zbuild_hold, ZHOLD_START, on);
@@ -48927,6 +49195,7 @@ impl Reader {
     /// error, as a merge's or a plan's failure leaves it
     /// (`Shared::put_maint_err`), with the seal queue going on. From any
     /// handle, so a test's thread can post it while the writer waits.
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn put_segment_work_err(&self, why: &str) {
         self.shared.put_maint_err(err(why));
@@ -48936,6 +49205,7 @@ impl Reader {
     /// (`Options::zpages_warm`) waits before it reads anything, as
     /// `hold_zpage_build` holds a build; set and lifted from any handle,
     /// lifted before a settle of the form or the close, which wait for it.
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn hold_zpage_warm(&self, on: bool) {
         Db::set_zhold(&self.shared.zbuild_hold, ZHOLD_WARM, on);
@@ -48949,6 +49219,7 @@ impl Reader {
     /// stays `leave` longer before it ends, so that a test can read
     /// whether the crash waited for it (`Life`): nothing, for a test that
     /// asks no such thing.
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn hold_zpage_thread(&self, which: ZThread, on: bool, leave: std::time::Duration) {
         self.shared
@@ -48959,6 +49230,7 @@ impl Reader {
 
     /// Whether the thread named is parked at its hold with the hold still
     /// set, as `zpage_build_held` says of a build.
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn zpage_thread_held(&self, which: ZThread) -> bool {
         let h = self.shared.zthread_hold.load(AtomicOrdering::Acquire);
@@ -48971,6 +49243,7 @@ impl Reader {
     /// that the wait's one way out is its wake: at the default floor, a
     /// timeout that lands between the change and the wake's read of the
     /// slot ends the wait unwoken, as it may, and the test reads no wake.
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn set_wait_floor(&self, floor: std::time::Duration) {
         self.shared.set_wait_floor(floor);
@@ -48978,6 +49251,7 @@ impl Reader {
 
     /// A test's: `Db::hold_merge_landing` and `Db::hold_merge_plan` set
     /// together from a handle, for a test whose writer is parked.
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn hold_merges_from_handle(&self, landing: bool, plan: bool) {
         // What is set before what is let go, so that neither hold is
@@ -48994,6 +49268,7 @@ impl Reader {
     /// A test's: `Db::merge_plan_waits` and `Db::retired_states` from a
     /// handle, read without entering, so that the read is not an
     /// operation whose end sweeps.
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn plan_waits_and_retired_from_handle(&self) -> (bool, usize) {
         (
@@ -49002,6 +49277,7 @@ impl Reader {
         )
     }
     /// A test's: `Db::hold_readable_landing` from a handle.
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn hold_readable_landing_from_handle(&self, on: bool) {
         if on {
@@ -49036,6 +49312,7 @@ impl Db {
     /// which is that file's durability -- and otherwise the table's, which
     /// covers the files that ride (`vault::File::ride`). Nothing for a
     /// store of files.
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn fail_next_one_sync(&self, own: bool) {
         if let Some(o) = self.one_table() {
@@ -49045,6 +49322,7 @@ impl Db {
 
     /// A test's: whether the failed sync `fail_next_one_sync` asked for is
     /// still to be taken.
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn one_sync_fault_pending(&self) -> bool {
         self.one_table().is_some_and(|o| o.sync_fault_pending())
@@ -49052,6 +49330,7 @@ impl Db {
 
     /// A store in one file's table: the store's own, or under a cipher its
     /// vault's.
+    #[cfg(feature = "testing")]
     fn one_table(&self) -> Option<std::sync::Arc<onefile::One>> {
         match &self.one {
             Some(o) => Some(o.one().clone()),
@@ -49063,6 +49342,7 @@ impl Db {
     /// longer by nothing, as a device with no room refuses it: a file that
     /// outgrows its room, or a new one that finds none free, is refused.
     /// Nothing for a store of files.
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn refuse_one_growth(&self, on: bool) {
         if let Some(o) = self.one_table() {
@@ -49074,6 +49354,7 @@ impl Db {
     /// all, from what is free in its data file or by growing it, so the
     /// first of its writers to ask for room is refused, as on a full
     /// device. Nothing for a store of files.
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn refuse_one_room(&self, on: bool) {
         if let Some(o) = self.one_table() {
@@ -49084,6 +49365,7 @@ impl Db {
     /// Where the file the store open at `dir` keeps in its data file
     /// under `name` lies there, its offset and its length: a test's, which
     /// reads what the kernel holds of one file's pages or damages them.
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn one_place(dir: &Path, name: &str) -> Option<(u64, u64)> {
         vault::one_of(dir)?.place(name)
@@ -49093,6 +49375,7 @@ impl Db {
     /// file, as a listing of the directory would have them were it a
     /// store of files; nothing where no store in one file is open there.
     /// A test's, which finds a store's segments by their names.
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn one_names(dir: &Path) -> Vec<String> {
         vault::one_of(dir).map(|o| o.names()).unwrap_or_default()
@@ -49102,6 +49385,7 @@ impl Db {
     /// file under `name`, or nothing where no store in one file is open
     /// there or it keeps no such file. A test's, which reads a store's
     /// files by their names.
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn one_read(dir: &Path, name: &str) -> Option<Vec<u8>> {
         vault::one_of(dir)?.bytes(name)
@@ -49133,6 +49417,7 @@ impl Db {
     /// a caller's read waits only at the cache's second line, the store's
     /// own work at its first, so a test of the second kind of reader
     /// cannot read its peak over a life that had the first in it.
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn restart_cipher_peak(&self) {
         if let Some(h) = self.vault.as_ref() {
@@ -49154,6 +49439,7 @@ impl Db {
     /// dropped, and a test of the release failed with the engine right. A
     /// test waits here before each look, so the wait it moves its clock
     /// through is one the pages have already met.
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn zpage_hot_asks_in(&self) -> bool {
         let _entered = self.enter();
@@ -49180,6 +49466,7 @@ impl Db {
     /// reads the partitions again -- a flush's piece is bounded against
     /// their records -- so a test drops after the landing and before the
     /// commit that publishes the merge the flush scheduled.
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn drop_record_pages(&self) -> u64 {
         let _entered = self.enter();
@@ -49496,6 +49783,7 @@ impl Db {
     /// the header chained, the batches a log that holds its commits kept
     /// (`Wal::spill`) -- and the live file's fdatasync, with the store as
     /// the writer has it there.
+    #[cfg(feature = "testing")]
     #[cold]
     #[inline(never)]
     fn log_sync_watched(&self) {
@@ -49503,6 +49791,10 @@ impl Db {
             w(self);
         }
     }
+
+    #[cfg(not(feature = "testing"))]
+    #[inline(always)]
+    fn log_sync_watched(&self) {}
 
     /// Whether anything written before the run in progress is behind no
     /// sync: frames of the live log file, a name owed its barrier, a file
@@ -50084,6 +50376,7 @@ impl Db {
         if matches!(first, DirVerdict::Store | DirVerdict::Other) {
             return Err(create_refused(dir, &names, &first));
         }
+        #[cfg(feature = "testing")]
         if let Some(seam) = &opts.create_seam {
             (seam.0)();
         }
@@ -50345,7 +50638,9 @@ impl Db {
                 } else {
                     0
                 }),
+                #[cfg(feature = "testing")]
                 bare_walks: [AtomicU64::new(0), AtomicU64::new(0)],
+                #[cfg(feature = "testing")]
                 pending_checks: [0, 0],
                 as_older: std::sync::atomic::AtomicBool::new(false),
                 cond_hold: std::sync::atomic::AtomicU8::new(0),
@@ -50467,8 +50762,10 @@ impl Db {
                 wedge_cause: std::sync::Mutex::new(None),
                 fail_landing: std::sync::atomic::AtomicBool::new(false),
                 presync_seam: std::sync::atomic::AtomicU8::new(0),
+                #[cfg(feature = "testing")]
                 open_synced: Vec::new(),
                 failed_presync: std::sync::Mutex::new(None),
+                #[cfg(feature = "testing")]
                 slot_watch: std::sync::Mutex::new(None),
                 slot_watching: std::sync::atomic::AtomicU8::new(0),
                 tear_slot: std::sync::atomic::AtomicBool::new(false),
@@ -50663,9 +50960,11 @@ impl Db {
                 pending_refusal: false,
                 lost: None,
                 fail_log_sync: 0,
+                #[cfg(feature = "testing")]
                 log_sync_watch: None,
                 fail_guard: 0,
                 wal_trace: None,
+                #[cfg(feature = "testing")]
                 wal_opened: Vec::new(),
                 run_fault_open: 0,
                 wal_dir_unsynced: false,
@@ -50968,7 +51267,7 @@ impl Db {
         let mut open_synced: Vec<String> = Vec::new();
         // A test's: the first slot this open writes torn
         // (`Options::tear_open_slot_write`), whichever write is first.
-        let mut tear = opts.tear_open_slot_write;
+        let mut tear = opts.tear_open_slot_write();
         let take = std::mem::take::<bool>;
         if let Some(m) = &manifest {
             // The slot taken, and the other whatever it read as -- torn,
@@ -50979,10 +51278,10 @@ impl Db {
             // descriptor its read opened; a slot file that is not there is
             // not made.
             for (s, fail, what) in [
-                (m.slot, opts.fail_open_slot_sync, "its manifest slot"),
+                (m.slot, opts.fail_open_slot_sync(), "its manifest slot"),
                 (
                     1 - m.slot,
-                    opts.fail_open_other_slot_sync,
+                    opts.fail_open_other_slot_sync(),
                     "the manifest slot it did not take",
                 ),
             ] {
@@ -51261,7 +51560,7 @@ impl Db {
         // left one, the directory fsynced before it is made and after,
         // before anything is removed: the first fsync is what makes that
         // life's renames durable before the file is there to say they are.
-        manifest_make_slots(dir, opts.fail_open_dir_sync, true)?;
+        manifest_make_slots(dir, opts.fail_open_dir_sync(), true)?;
         // Under a cipher the segments the directory holds are known by the
         // slots that name them, and an envelope neither slot names is
         // nobody's and goes here, with a temp name of the marker's that a
@@ -51945,6 +52244,7 @@ impl Db {
         let store_checks = std::sync::Arc::new(crate::flatindex::StoreChecks::default());
         let mut segs = Vec::with_capacity(live.len());
         let (mut bare_walked, mut bare_found) = (0u64, 0u64);
+        #[cfg(feature = "testing")]
         let mut pending_again = 0u64;
         for name in &live {
             let advise_ord = opts.read_advice != ReadAdvice::Normal;
@@ -51976,7 +52276,10 @@ impl Db {
                     None,
                 )?,
                 None => {
-                    pending_again += u64::from(pending_read.contains(name));
+                    #[cfg(feature = "testing")]
+                    {
+                        pending_again += u64::from(pending_read.contains(name));
+                    }
                     Seg::open(
                         dir,
                         name,
@@ -52222,7 +52525,9 @@ impl Db {
             attn_bits: std::sync::atomic::AtomicU8::new(
                 if held.is_some() { ATTN_PAGED } else { 0 } | if lazy_keys { ATTN_LAZY } else { 0 },
             ),
+            #[cfg(feature = "testing")]
             bare_walks: [AtomicU64::new(bare_walked), AtomicU64::new(bare_found)],
+            #[cfg(feature = "testing")]
             pending_checks: [pending_read.len() as u64, pending_again],
             as_older: std::sync::atomic::AtomicBool::new(false),
             cond_hold: std::sync::atomic::AtomicU8::new(0),
@@ -52344,8 +52649,10 @@ impl Db {
             wedge_cause: std::sync::Mutex::new(None),
             fail_landing: std::sync::atomic::AtomicBool::new(false),
             presync_seam: std::sync::atomic::AtomicU8::new(0),
+            #[cfg(feature = "testing")]
             open_synced,
             failed_presync: std::sync::Mutex::new(None),
+            #[cfg(feature = "testing")]
             slot_watch: std::sync::Mutex::new(None),
             slot_watching: std::sync::atomic::AtomicU8::new(0),
             tear_slot: std::sync::atomic::AtomicBool::new(false),
@@ -52535,9 +52842,11 @@ impl Db {
             pending_refusal: false,
             lost: None,
             fail_log_sync: 0,
+            #[cfg(feature = "testing")]
             log_sync_watch: None,
             fail_guard: 0,
             wal_trace: None,
+            #[cfg(feature = "testing")]
             wal_opened: wal_opened
                 .into_iter()
                 .map(|(id, len)| (vault::real(Db::wal_path(dir, id)), len))
@@ -52813,7 +53122,7 @@ impl Db {
                 files.extend(Db::ord_name_for(name));
             }
             for f in files {
-                if opts.fail_open_pending_sync {
+                if opts.fail_open_pending_sync() {
                     return Err(err(&format!(
                         "a test failed the open's fsync of the pending {f}"
                     )));
@@ -57874,7 +58183,7 @@ impl Db {
         if opts.scan_cache_auto_bytes > 0 {
             return opts.scan_cache_auto_bytes;
         }
-        platform.budget().map_or(0, |b| (b.limit / 8) as usize)
+        platform.budget(opts).map_or(0, |b| (b.limit / 8) as usize)
     }
 
     /// `Options::upkeep_keep_bytes` resolved: as given, or an eighth of
@@ -57883,12 +58192,12 @@ impl Db {
         if opts.upkeep_keep_bytes > 0 {
             return opts.upkeep_keep_bytes as u64;
         }
-        platform.budget().map_or(u64::MAX, |b| b.limit / 8)
+        platform.budget(opts).map_or(u64::MAX, |b| b.limit / 8)
     }
 
     /// `Options::frozen_bytes` resolved against the memory available.
     fn resolve_frozen_bytes(opts: &Options, platform: Platform<'_>) -> u64 {
-        Db::frozen_bytes_of(opts.frozen_bytes, platform.budget().map(|b| b.limit))
+        Db::frozen_bytes_of(opts.frozen_bytes, platform.budget(opts).map(|b| b.limit))
     }
 
     /// `Shared::seal_div` for these options.
@@ -58125,6 +58434,7 @@ impl Db {
     /// A test's: every run this writer begins takes `seed` in place of
     /// one drawn (`draw_run_seed`), so two stores given the same writes
     /// write the same bytes.
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn fix_run_seed(&mut self, seed: u64) {
         self.run_seed = Some(seed);
@@ -58362,6 +58672,7 @@ impl Db {
 
     /// How many of those forms are listed for a shed
     /// (`Reader::prune_settle_built`), a test's.
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn settle_built_listed(&self) -> usize {
         self.take_back_upkeep();
@@ -58395,6 +58706,7 @@ impl Db {
     /// The writer's own settles' patches that took a key's run from its
     /// chain alone and that appended a key past a copy's last entry
     /// without a search.
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn settle_short(&self) -> [u64; 2] {
         self.take_back_upkeep();
@@ -58459,6 +58771,7 @@ impl Db {
     /// A test's: the slots the reader table has made, its first array's
     /// and its chunks', which grows only where a handle finds every slot
     /// taken (`Grown`).
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn reader_slots_made(&self) -> usize {
         self.shared.readers.slots.iter().count()
@@ -58473,6 +58786,7 @@ impl Db {
     /// A test's: the sweeps of the retired states' list that found it in
     /// another sweep's hands and left their part to that sweep
     /// (`RetireList::sweep`).
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn retired_found_taken(&self) -> u64 {
         self.shared
@@ -59578,6 +59892,7 @@ impl Db {
     /// Tables a `sync` handed to a seal without a freeze, replaced by the
     /// writer's next write and by the landing respectively; for a test
     /// that asserts which order it reached.
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn tail_swaps(&self) -> (u64, u64) {
         let c = &self.shared.seal_counts;
@@ -59589,6 +59904,7 @@ impl Db {
 
     /// A test's: whether the live table is one a `sync` handed to a seal
     /// without a freeze, not yet replaced (`Db::mem_handed`).
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn table_handed(&self) -> bool {
         self.mem_handed.is_some()
@@ -59596,6 +59912,7 @@ impl Db {
 
     /// The frozen tables the store holds, each a seal in flight; for a
     /// test that asserts how many the writer froze into room.
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn frozen_tables(&self) -> usize {
         let _op = self.op();
@@ -59604,6 +59921,7 @@ impl Db {
 
     /// The bytes every handle's block tables stand in now, and the
     /// caller's handles claimed with none (`Reader::tables_refused`).
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn tables_held(&self) -> (u64, u64) {
         (
@@ -59615,6 +59933,7 @@ impl Db {
     /// A test's: the bytes `Options::frozen_bytes` is held against as the
     /// store stands, the frozen tables' with the live table's, and the
     /// bound as the open resolved it.
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn frozen_bytes_held(&self) -> (u64, u64) {
         let _op = self.op();
@@ -59624,6 +59943,7 @@ impl Db {
     /// A test's: `hold_seal_landing(false)` after `after`, from a thread
     /// of its own, for a test whose thread is the writer waiting on the
     /// seals the hold keeps.
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn release_seal_landing_after(
         &self,
@@ -59647,6 +59967,7 @@ impl Db {
     /// `false`, since the writer it would release waits on those seals
     /// for as long as they are held, and a store that never takes the
     /// error parked the writer and the test for ever.
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn release_seal_landing_once_taken(&self) -> std::thread::JoinHandle<bool> {
         let shared = self.shared.clone();
@@ -59671,6 +59992,7 @@ impl Db {
     /// A test's: `hold_seal_durable(false)` after `after`, from a thread
     /// of its own, for a test whose thread is the writer waiting on the
     /// seal the hold keeps between its phases.
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn release_seal_durable_after(
         &self,
@@ -59702,6 +60024,7 @@ impl Db {
     /// of this process left on disk (`Shared::z_left_seals`) name a live
     /// partition's form file -- each such partition's until the attach that
     /// installs its file takes it, and none after.
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn zpage_left_seals(&self) -> usize {
         let names: std::collections::HashSet<String> = {
@@ -59724,6 +60047,7 @@ impl Db {
     /// A test's: the words kept for stride files a build of this process
     /// left on disk (`Shared::z_left_seals`), a live partition's or not --
     /// what the record holds, of which `zpage_left_seals` counts the live.
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn zpage_left_seals_held(&self) -> usize {
         self.shared
@@ -59737,6 +60061,7 @@ impl Db {
     /// them for the stride files it leaves on disk (`Shared::z_left_seals`):
     /// a name no live partition has stands for a file whose partition a
     /// merge retired before the attach that would have taken its word.
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn zpage_leave_seals(&self, names: &[String]) {
         let mut seals = self
@@ -59756,6 +60081,7 @@ impl Db {
     /// `ZCounts::stride_declines`. A build at a merge's output finish says
     /// so at the attach that installs its file, the output's segment not
     /// live while it built (`Maint::z_finish_stride`).
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn zpage_stride_nos(&self) -> Vec<u8> {
         let _op = self.op();
@@ -59769,6 +60095,7 @@ impl Db {
     /// A test's: the raw footprint of the live partitions a stride file
     /// serves, their hash and record regions summed (`Seg::foot`) -- what
     /// E2's footprint counts whole for them (`ZCounts::footprint_held`).
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn zpage_stride_foot(&self) -> u64 {
         let _op = self.op();
@@ -59785,6 +60112,7 @@ impl Db {
     /// The store's partitions in key order, each as its fences, its
     /// file's bytes and its keys: what a test holds the cuts to, wherever
     /// the store keeps its files and whatever the directory names them.
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn partition_ranges(&self) -> Vec<PartitionRange> {
         let _op = self.op();
@@ -59823,6 +60151,7 @@ impl Db {
     /// window and ask what lands in it. A `settle`, a `flush` or the next
     /// seal waits for the release, so the caller lifts it before any of
     /// those.
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn hold_seal_durable(&self, on: bool) {
         self.set_seal_hold(SEAL_HOLD_DURABLE, on);
@@ -59833,6 +60162,7 @@ impl Db {
     /// of those in flight and the turn's rest to come, so a test can call
     /// the store in that window. The failure is kept and posted for the
     /// writer's next commit before the wait.
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn hold_failed_seal_collect(&self, on: bool) {
         self.set_seal_hold(SEAL_HOLD_FAILED, on);
@@ -59890,6 +60220,7 @@ impl Db {
     /// and the `times` after them refused, as the kernel refuses a mapping
     /// with memory free (`blocks::Refusal`); nothing refused from then on.
     /// The store's own: no other store of the process meets it.
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn refuse_blocks(&self, site: BlockSite, after: u64, times: u64) {
         let (roles, ways) = site.masks();
@@ -59900,6 +60231,7 @@ impl Db {
 
     /// A test's: the makings of this store's blocks refused so far
     /// (`refuse_blocks`).
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn blocks_refused(&self) -> usize {
         self.shared
@@ -59913,6 +60245,7 @@ impl Db {
     /// their count (`CopyCharge`), that outlives the store: zero and zero
     /// once every table that held a copy is freed, the store's close
     /// included.
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn copies_watch(&self) -> Box<dyn Fn() -> (u64, u64) + Send> {
         let room = self.shared.table_pool.2.clone();
@@ -59928,6 +60261,7 @@ impl Db {
 
     /// A test's: the next seal's directory fsync at its readable landing
     /// fails, after its segments are published and its sequence counted.
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn fail_next_seal_dir_sync(&self) {
         self.shared
@@ -59937,6 +60271,7 @@ impl Db {
 
     /// A test's: a seal thread's next step that makes its segments durable
     /// fails -- after its readable landing, where the seal reached it.
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn fail_next_seal_sync(&self) {
         self.shared
@@ -59955,6 +60290,7 @@ impl Db {
     /// an open made durable before the slot it writes, read from the calls
     /// themselves and not from the open's word for them
     /// (`open_synced_files`).
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn trace_dir_io(dir: &Path, on: bool) -> Vec<(&'static str, PathBuf)> {
         vault::trace_io(dir, on)
@@ -59965,6 +60301,7 @@ impl Db {
     /// and the one each slot fdatasync was made through (`sync_slot`): the
     /// call, the file's path in the filesystem, the descriptor's number and
     /// its open file description's offset, in order.
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn trace_slot_descriptors(dir: &Path) -> Vec<(&'static str, PathBuf, i32, u64)> {
         vault::traced_descriptors(dir)
@@ -59975,6 +60312,7 @@ impl Db {
     /// one's -- that returned, recorded where it was issued, after the call
     /// and not from the engine's bookkeeping, with the bytes the file held
     /// as it was issued, in order.
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn traced_log_syncs(dir: &Path) -> Vec<(PathBuf, u64)> {
         // Beside the descriptors, under the call's own name, the length
@@ -59989,6 +60327,7 @@ impl Db {
     /// A test's: the files the open that made this store fsynced, the
     /// directory as `.`, in the order the fsyncs returned
     /// (`Shared::open_synced`).
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn open_synced_files(&self) -> Vec<String> {
         self.shared.open_synced.clone()
@@ -59996,6 +60335,7 @@ impl Db {
 
     /// A test's: whether a fault set by `fail_next_seal_sync` or
     /// `fail_next_seal_dir_sync` is still waiting for the sync it fails.
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn seal_sync_fault_pending(&self) -> bool {
         self.shared.fail_seal_sync.load(AtomicOrdering::Acquire)
@@ -60004,6 +60344,7 @@ impl Db {
 
     /// A test's: whether a merge's thread has written and dir-fsynced its
     /// outputs and waits at `hold_merge_landing`.
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn merge_waits_at_landing(&self) -> bool {
         self.shared.merge_hold.load(AtomicOrdering::Acquire) & MERGE_HOLD_WAITING != 0
@@ -60013,6 +60354,7 @@ impl Db {
     /// `after` bytes of what it writes and then fails, as a device error
     /// part way through the write would; at zero, a write that failed
     /// whole. The commit that makes the write answers the error.
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn fail_next_wal_write(&mut self, after: usize) {
         self.wal.fail_next = Some(after);
@@ -60023,6 +60365,7 @@ impl Db {
     /// ordered run's file, or stayed held. Whether it was still armed:
     /// false says a write took it, the commit's own or one made behind
     /// the commit.
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn fail_no_wal_write(&mut self) -> bool {
         self.wal.fail_next.take().is_some()
@@ -60031,6 +60374,7 @@ impl Db {
     /// A test's: under a cipher, the live log's next record fails to
     /// seal, as a commit too large for one record would, and nothing of
     /// it is written. The commit that makes the write answers the error.
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn fail_next_wal_seal(&mut self) {
         self.wal.fail_next = Some(SEAL_FAILS);
@@ -60038,6 +60382,7 @@ impl Db {
 
     /// A test's: the next cut of a failed write's bytes back off the live
     /// log fails, as an ftruncate the device refused would.
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn fail_next_wal_cut(&mut self) {
         self.wal.fail_cut = true;
@@ -60050,6 +60395,7 @@ impl Db {
     /// succeeded leaves. The error is of the kind a writeback that ran
     /// out of space reports (`ErrorKind::StorageFull`), so a test can see
     /// the kind carried to every answer after it.
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn fail_next_wal_sync(&mut self) {
         self.fail_log_sync |= FAIL_SYNC_LIVE;
@@ -60063,6 +60409,7 @@ impl Db {
     /// commit between its write of the log and its sync for as long as the
     /// call takes, and reads or lets go from inside it what it means to
     /// have happen there. `None` stops it.
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn watch_log_sync(&mut self, f: Option<LogSyncWatch>) {
         if f.is_some() {
@@ -60084,6 +60431,7 @@ impl Db {
     /// open made of the log: of each file it replayed, where the policy
     /// has it sync them or it took a run, and of the live file where it
     /// cut a torn tail off it.
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn trace_wal_syncs(&mut self, on: bool) {
         self.wal_trace = on.then(|| {
@@ -60097,6 +60445,7 @@ impl Db {
     /// A test's: what `trace_wal_syncs` recorded, each with the file's
     /// real path: `Some(len)` an fdatasync that covered `len` bytes,
     /// `None` the header's kind rewritten chained.
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn wal_syncs_traced(&self) -> Vec<(PathBuf, Option<u64>)> {
         self.wal_trace.clone().unwrap_or_default()
@@ -60107,6 +60456,7 @@ impl Db {
     /// fdatasync, so the instant after the drain's answer can be copied;
     /// and each slot left owed while it is on is counted until a synced
     /// publish supersedes it (`owed_slots_held`).
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn hold_owed_slot(&self, on: bool) {
         self.set_seal_hold(SEAL_HOLD_OWED_SLOT, on);
@@ -60116,6 +60466,7 @@ impl Db {
     /// `hold_owed_slot` was on that no synced publish has superseded
     /// since -- a merge the drain joins publishes one before the answer.
     /// The slots a power cut may still take.
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn owed_slots_held(&self) -> u64 {
         self.shared.owed_slots_held.load(AtomicOrdering::Acquire)
@@ -60124,6 +60475,7 @@ impl Db {
     /// A test's: the next manifest slot write the segment work makes while
     /// a drain's slot is still owed its fdatasync writes the first half of
     /// its image and fails, as a device out of space part way would.
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn tear_next_slot_write(&self) {
         self.shared.tear_slot.store(true, AtomicOrdering::Release);
@@ -60133,6 +60485,7 @@ impl Db {
     /// makes -- a publish's own, a drain's owed one, or the sync helper's
     /// of a pending slot (`Options::manifest_pending`) -- fails, as a
     /// device error would.
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn fail_next_slot_sync(&self) {
         self.shared
@@ -60144,6 +60497,7 @@ impl Db {
     /// work makes, with the slot it goes to and the sequences each slot
     /// file's last fdatasync covered, so a test can build what a power cut
     /// during the write leaves. `None` stops it.
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn watch_slot_writes(&self, f: Option<SlotWatch>) {
         let on = f.is_some();
@@ -60165,6 +60519,7 @@ impl Db {
 
     /// A test's: the next fdatasync of a log file a loose rotation closed
     /// (`Db::sync_wal`) fails.
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn fail_next_loose_wal_sync(&mut self) {
         self.fail_log_sync |= FAIL_SYNC_LOOSE;
@@ -60174,6 +60529,7 @@ impl Db {
     /// records of the live log's next sealed write fails to be written,
     /// those before it on the file, as a write refused part way through a
     /// commit sealed as several records would be (`log_records_at_most`).
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn fail_wal_record(&mut self, record: usize) {
         self.wal.fail_record = Some(record);
@@ -60182,6 +60538,7 @@ impl Db {
     /// A test's: the most plaintext a sealed log record of the live log
     /// file holds (`Wal::write_sealed`), so that a write past it is sealed
     /// as several records as one past 4 GiB is.
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn log_records_at_most(&mut self, bytes: usize) {
         self.wal.record_max = bytes.clamp(1, RECORD_MAX);
@@ -60189,6 +60546,7 @@ impl Db {
 
     /// A test's: the next fsync of the directory a rotation owes its new
     /// log file (`Db::wal_dir_barrier`) fails.
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn fail_next_wal_dir_sync(&mut self) {
         self.fail_log_sync |= FAIL_SYNC_DIR;
@@ -60198,6 +60556,7 @@ impl Db {
     /// was for fails at its first link (`link`) or at the directory's
     /// fsync after the links, and the store keeps the failure
     /// (`Db::guard_names`).
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn fail_next_dir_guard(&mut self, link: bool) {
         self.fail_guard = if link {
@@ -60209,12 +60568,14 @@ impl Db {
 
     /// A test's: the names given a guard after a failed directory barrier,
     /// over the store's life.
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn dir_guards(&self) -> u64 {
         self.shared.dir_guards.load(AtomicOrdering::Relaxed)
     }
 
     /// A test's: whether the file at `path` stands guarded.
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn is_guarded(path: &Path) -> bool {
         vault::guarded(path)
@@ -60226,6 +60587,7 @@ impl Db {
     /// A test's: the writer's next directory barrier fails, as a device
     /// error in the fsync would -- a rotation's for its new log file, or
     /// a run of ordered ingest's for its temp name.
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn fail_next_dir_barrier(&self) {
         self.shared
@@ -60233,6 +60595,7 @@ impl Db {
             .store(true, AtomicOrdering::Release);
     }
 
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn fail_next_landing(&self) {
         self.shared
@@ -60243,6 +60606,7 @@ impl Db {
     /// A test's: the next write of the direct run's file -- the open run's,
     /// or with none open the next run's -- fails having written nothing, as
     /// a device's EIO or ENOSPC would.
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn fail_next_run_write(&mut self) {
         self.run_fault(RUN_FAULT_WRITE);
@@ -60251,6 +60615,7 @@ impl Db {
     /// A test's: the next write of the direct run's file (as
     /// `fail_next_run_write` names it) writes half of its first part and
     /// then fails, as a short write and an error would.
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn fail_next_run_write_partial(&mut self) {
         self.run_fault(RUN_FAULT_PARTIAL);
@@ -60259,6 +60624,7 @@ impl Db {
     /// A test's: the next two writes of the direct run's file (as
     /// `fail_next_run_write` names it) fail having written nothing, as a
     /// device whose failure outlasts the first retry would.
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn fail_next_run_writes_twice(&mut self) {
         self.run_fault(RUN_FAULT_TWICE);
@@ -60268,6 +60634,7 @@ impl Db {
     /// `fail_next_run_write` names it) is short once -- its first
     /// `pwritev` writes half of its first part and answers that count --
     /// and is written whole by the loop after it, as a short write is.
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn short_next_run_write(&mut self) {
         self.run_fault(RUN_FAULT_SHORT);
@@ -60275,6 +60642,7 @@ impl Db {
 
     /// A test's: the next fdatasync of the direct run's file (as
     /// `fail_next_run_write` names it) fails, having synced nothing.
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn fail_next_run_sync(&mut self) {
         self.run_fault(RUN_FAULT_SYNC);
@@ -60282,6 +60650,7 @@ impl Db {
 
     /// A test's: the failure `fail_next_run_write` armed, disarmed where
     /// no write of a run's file has taken it. Whether it was still armed.
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn fail_no_run_write(&mut self) -> bool {
         let open = std::mem::take(&mut self.run_fault_open) != 0;
@@ -60295,6 +60664,7 @@ impl Db {
         }
     }
 
+    #[cfg(feature = "testing")]
     fn run_fault(&mut self, f: u8) {
         match self.direct.as_mut() {
             Some(d) => d.w.0.out.fault = (d.w.0.out.fault & !RUN_FAULT_SEAM) | f,
@@ -60305,6 +60675,7 @@ impl Db {
     /// A test's: the bytes of the open direct run's file that the writer's
     /// last successful fdatasync covered -- what a power cut leaves of it.
     /// `None` with no run open.
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn run_synced_bytes(&self) -> Option<u64> {
         self.direct.as_ref().map(|d| d.w.0.out.synced)
@@ -60315,6 +60686,7 @@ impl Db {
     /// thread's behind it (`SegmentOptions::sync_ahead`), which syncs
     /// under any policy -- and how many fdatasyncs the helper has made.
     /// `None` with no run open.
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn run_device_synced(&self) -> Option<(u64, u64)> {
         self.direct.as_ref().map(|d| {
@@ -60334,6 +60706,7 @@ impl Db {
     /// its writer holds for it -- records waiting for their marker, a
     /// buffer's bytes, a stream's tail short of a whole piece. `None` with
     /// no run open.
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn run_written_and_held(&self) -> Option<(u64, u64)> {
         self.direct.as_ref().map(|d| {
@@ -60347,6 +60720,7 @@ impl Db {
     /// nothing new for the run to look at it (`SegmentWriter::attends`):
     /// false once a sync has paid what a failed write owed. `None` with no
     /// run open.
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn run_attends(&self) -> Option<bool> {
         self.direct.as_ref().map(|d| d.w.0.attends())
@@ -60354,6 +60728,7 @@ impl Db {
 
     /// Whether the segment work's failure is kept and the seal queue
     /// stopped; see `Shared::seal_wedged`.
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn seals_wedged(&self) -> bool {
         self.shared.seal_wedged.load(AtomicOrdering::Acquire)
@@ -60364,6 +60739,7 @@ impl Db {
     /// promotion takes a piece that holds one, and a slot says nothing of
     /// the partitions it names (`MANIFEST_CLEAN`) -- so that a test can
     /// leave the store such a release left.
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn write_as_older_release(&self, on: bool) {
         self.shared.as_older.store(on, AtomicOrdering::Relaxed);
@@ -60376,6 +60752,7 @@ impl Db {
     /// handed, stays what reads see for as long as the test wants a seal
     /// in flight. Lifted before a `settle`, a `flush` or the next seal,
     /// as `hold_seal_durable` is.
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn hold_seal_landing(&self, on: bool) {
         self.set_seal_hold(SEAL_HOLD_LANDING, on);
@@ -60386,6 +60763,7 @@ impl Db {
     /// landing alike -- so a seal thread that has signalled its segments
     /// readable and then returned, and a merge that has finished beside
     /// it, are met by one poll. The writer's own joins are not held.
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn hold_readable_landing(&self, on: bool) {
         self.set_seal_hold(SEAL_HOLD_READABLE, on);
@@ -60396,6 +60774,7 @@ impl Db {
     /// what the turn was handed read and nothing of the look read: a seal
     /// handed while it waits is one the look, let go, runs ahead of. The
     /// close's own look is not held.
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn hold_one_look(&self, on: bool) {
         self.set_seal_hold(SEAL_HOLD_LOOK, on);
@@ -60406,6 +60785,7 @@ impl Db {
     /// before it looks, counted in `IdleWakes::held`. The wait parks, as a
     /// wait in the turn's own work does, and takes the unpark of a job
     /// handed while it stands.
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn hold_idle_sleep(&self, on: bool) {
         self.set_seal_hold(SEAL_HOLD_IDLE, on);
@@ -60415,6 +60795,7 @@ impl Db {
     /// slots and leaves the position they are current to and their
     /// completeness where they were, as a reader finds them between the
     /// publish's slots and its position.
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn hold_forms_position(&self, on: bool) {
         self.shared
@@ -60436,6 +60817,7 @@ impl Db {
     /// thread another of the test's holds keeps waiting
     /// (`hold_owed_slot`) is waited for, so a test pauses only where
     /// nothing it holds stops the thread.
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn pause_segment_work(&self) -> Option<SegmentWorkPaused> {
         let MaintHome::Away(a) = &self.maint else {
@@ -60456,6 +60838,7 @@ impl Db {
     /// greatest key where it is, as a writer from before deletes raised it
     /// did, so a run can open on a key a delete in the log names: the store
     /// such a writer left, for the open that repairs it.
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn emulate_unraised_deletes(&mut self, on: bool) {
         self.unraised_deletes = on;
@@ -60464,6 +60847,7 @@ impl Db {
     /// A test's: the segment work's thread panics at its next look at its
     /// jobs, as a bug on it would. False where the segment work runs
     /// inline, or its thread is gone already.
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn panic_segment_work(&self) -> bool {
         let MaintHome::Away(a) = &self.maint else {
@@ -60484,6 +60868,7 @@ impl Db {
     /// A test's: every handle's shared write waits `micros` between taking
     /// the state and writing the live table it holds
     /// (`Options::shared_writers`), so that a freeze lands inside the write.
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn hold_shared_writes(&self, micros: u64) {
         self.shared
@@ -60539,6 +60924,7 @@ impl Db {
 
     /// A test's: the shared writes that have entered the wait
     /// `hold_shared_writes` sets, each counted as it begins to wait.
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn shared_writes_held(&self) -> u64 {
         self.shared.shared_writes_held.load(AtomicOrdering::Acquire)
@@ -60549,6 +60935,7 @@ impl Db {
     /// slots, so a handle on the list can be dropped inside it. The freeze
     /// is the writer's, so the hold is let go through a handle
     /// (`Reader::release_shared_grace`).
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn hold_shared_grace(&self, on: bool) {
         Db::set_hold_bit(&self.shared.shared_grace_hold, 1, on);
@@ -60559,6 +60946,7 @@ impl Db {
     /// writes and before it closes the table, let go through a handle
     /// (`Reader::release_unshare`): for a handle's write that takes the
     /// table in between.
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn hold_unshare(&self, on: bool) {
         Db::set_hold_bit(&self.shared.shared_grace_hold, 16, on);
@@ -60568,6 +60956,7 @@ impl Db {
     /// waits once it has closed and settled the table and before it
     /// publishes it frozen (`Db::close_shared`), let go through a handle
     /// (`Reader::release_shared_closed`).
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn hold_shared_closed(&self, on: bool) {
         Db::set_hold_bit(&self.shared.shared_grace_hold, 4, on);
@@ -60575,6 +60964,7 @@ impl Db {
 
     /// A test's: while `on`, a merge's thread waits before it returns its
     /// outputs, so the merge is in flight for as long as the test says.
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn hold_merge_landing(&self, on: bool) {
         Db::set_hold(&self.shared.merge_hold, MERGE_HOLD_LANDING, on);
@@ -60585,6 +60975,7 @@ impl Db {
     /// the landing holds every merge that reaches it, the one a test means
     /// to let land included; this one holds a merge started after the test
     /// let that one go.
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn hold_merge_start(&self, on: bool) {
         Db::set_hold(&self.shared.merge_hold, MERGE_HOLD_START, on);
@@ -60593,6 +60984,7 @@ impl Db {
     /// A test's: while `on`, a merge's thread -- a partition merge's or a
     /// piece merge's -- waits once its outputs are written and named and
     /// before its fsync of the directory that makes the names durable.
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn hold_merge_sync(&self, on: bool) {
         Db::set_hold(&self.shared.merge_hold, MERGE_HOLD_SYNC, on);
@@ -60603,17 +60995,20 @@ impl Db {
     /// out and no merge the plan would start in flight: the window in
     /// which a writer that waits on the merges for the pieces reads the
     /// plan as owed (`Db::pieces_past`).
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn hold_merge_plan(&self, on: bool) {
         Db::set_hold(&self.shared.plan_hold, PLAN_HOLD, on);
     }
     /// A test's: whether the segment work waits at `hold_merge_plan`.
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn merge_plan_waits(&self) -> bool {
         self.shared.plan_hold.load(AtomicOrdering::Acquire) & PLAN_HOLD_WAITING != 0
     }
 
     /// A test's: whether a merge's thread waits at `hold_merge_sync`.
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn merge_waits_at_sync(&self) -> bool {
         self.shared.merge_hold.load(AtomicOrdering::Acquire) & MERGE_HOLD_AT_SYNC != 0
@@ -60624,6 +61019,7 @@ impl Db {
     /// for the next turn -- the window a landing falls in by chance between
     /// the planner's look at the partitions and the merge's start.
     /// `merge_plan_joining` says when the planner is in that wait.
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn plan_joins_merge(&self, on: bool) {
         Db::set_hold(&self.shared.merge_hold, MERGE_HOLD_JOINS, on);
@@ -60631,6 +61027,7 @@ impl Db {
 
     /// A test's: whether the planner is waiting to join a merge in flight
     /// under `plan_joins_merge`.
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn merge_plan_joining(&self) -> bool {
         self.shared.merge_hold.load(AtomicOrdering::Acquire) & MERGE_HOLD_JOINING != 0
@@ -60653,6 +61050,7 @@ impl Db {
 
     /// A test's: whether the segment work last found the store short of
     /// memory (`Options::forms_fit_when_short`).
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn forms_short(&self) -> bool {
         self.shared.forms_short.load(AtomicOrdering::Acquire)
@@ -60660,6 +61058,7 @@ impl Db {
 
     /// A test's: whether the store's trim thread has started
     /// (`Shared::trimmer`).
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn trimmer_started(&self) -> bool {
         self.shared
@@ -60670,6 +61069,7 @@ impl Db {
             .is_some()
     }
 
+    #[cfg(feature = "testing")]
     fn set_hold(hold: &std::sync::atomic::AtomicU8, bit: u8, on: bool) {
         if on {
             hold.fetch_or(bit, AtomicOrdering::AcqRel);
@@ -60678,6 +61078,7 @@ impl Db {
         }
     }
 
+    #[cfg(feature = "testing")]
     fn set_seal_hold(&self, bit: u8, on: bool) {
         if on {
             self.shared.seal_hold.fetch_or(bit, AtomicOrdering::AcqRel);
@@ -60712,6 +61113,7 @@ impl Db {
 
     /// The live table's bytes as the seal threshold counts them: what the
     /// next commit holds against `Reader::seal_threshold`.
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn live_table_bytes(&self) -> usize {
         self.mem_bytes
@@ -60720,6 +61122,7 @@ impl Db {
     /// A test's: whether anything of the log is unsynced -- frames of the
     /// live file, a file a rotation left loose, or the directory entry of
     /// a new one: what a sync by policy syncs.
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn wal_unsynced(&self) -> bool {
         self.wal.frames_unsynced() || !self.loose_wals.is_empty() || self.wal_dir_unsynced
@@ -60729,6 +61132,7 @@ impl Db {
     /// unsynced, the files rotations left loose, the directory entry a new
     /// file is owed -- and whether the live file holds nothing past its
     /// header, so that an entry owed alone owes no commit.
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn wal_owed(&self) -> (bool, usize, bool, bool) {
         (
@@ -60822,6 +61226,7 @@ impl Db {
     /// commits no sync has covered, none where no run is open; and the
     /// count of runs that closed so and that no sync by policy has
     /// reached since.
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn runs_unsynced(&self) -> (Option<bool>, usize) {
         (
@@ -60833,6 +61238,7 @@ impl Db {
     /// A test's: the segment work's next sync of the directory for a
     /// run's file made ahead fails, so that file is no spare
     /// (`Options::run_spare`).
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn fail_next_spare_sync(&self) {
         self.shared
@@ -60843,6 +61249,7 @@ impl Db {
     /// A test's: a landing that has made the next run's file and synced
     /// the directory waits before it calls the file ready, for as long as
     /// this is set (`Options::run_spare`).
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn hold_spare_named(&self, on: bool) {
         self.shared
@@ -60853,6 +61260,7 @@ impl Db {
     /// A test's: the segment work makes the next run's file at its next
     /// turn with a sync of the directory for it alone, as it does once
     /// for a store opened (`Maint::run_spare_look`).
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn run_spare_look_again(&self) {
         self.shared
@@ -60866,6 +61274,7 @@ impl Db {
     /// reserved and the file not made; 2 the file made ahead and its name
     /// synced; 3 the file tried and not made; 4 the file made and its
     /// name behind no sync yet.
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn run_spare_state(&self) -> u8 {
         match *self.shared.run_spare() {
@@ -60881,6 +61290,7 @@ impl Db {
     /// progress is behind no directory barrier yet, none where no run is
     /// open; and the count of runs that closed loose whose names are
     /// behind none.
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn run_names_unsynced(&self) -> (Option<bool>, usize) {
         (
@@ -61473,6 +61883,7 @@ impl Db {
     /// with no piece failed: a liar for the sites that read the damage
     /// apart from the pieces' checks, which a real failure reaches only
     /// with a piece that keeps its segment on its checks for life.
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn keep_damage(&self, why: &str) {
         self.shared.store_checks.keep(why.to_string());
@@ -61480,6 +61891,7 @@ impl Db {
 
     /// A test's: the next rank of the segments a return to the plain
     /// mapping publishes fails, as a key's read failing would.
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn fail_next_return_rank(&self) {
         self.shared
@@ -61488,6 +61900,7 @@ impl Db {
     }
 
     /// A test's: the next form file build fails as a write error would.
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn fail_next_zpage_build(&self) {
         self.shared.fail_zbuild.store(true, AtomicOrdering::Release);
@@ -61521,6 +61934,7 @@ impl Db {
     /// store's partitions between the forms by, under the forced form,
     /// where no policy would (`Options::zpages_stride_convert` is the
     /// controller's); a request not yet taken is replaced.
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn zpages_convert_ask(&self, nth: usize) {
         self.shared
@@ -61533,6 +61947,7 @@ impl Db {
     /// work's next look, as one whose raw pages were dropped then, so that
     /// its ordered index's second drop comes due on the controller's clock
     /// from a moment the test chose (`Options::zpages_drop_again`).
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn zpages_redrop_owe(&self) {
         self.shared
@@ -61544,6 +61959,7 @@ impl Db {
     /// A test's: the gate word set by hand, so a store under `Always` can be
     /// read with the gate at the raw form, as the controller's trial reads
     /// it, with its form files attached.
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn zgate_set(&self, gate: u8) {
         self.shared.zgate.store(gate);
@@ -61553,6 +61969,7 @@ impl Db {
         }
     }
 
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn hold_zpage_rename(&self, on: bool) {
         Db::set_zhold(&self.shared.zbuild_hold, ZHOLD_RENAME, on);
@@ -61563,6 +61980,7 @@ impl Db {
     /// that has started is in its pages until it reaches the rename, and a
     /// merge landed before then cancels it, which one run in twelve beside
     /// a build did.
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn zpage_build_waiting(&self) -> bool {
         let at = (ZHOLD_START | ZHOLD_RENAME) << ZHOLD_WAITING;
@@ -61574,12 +61992,14 @@ impl Db {
     /// thread wakes, which at the idle class can be a while: a test that
     /// reads such a build as held, and moves the injected clock under it as
     /// it may under a held one, moves it under a build about to run.
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn zpage_build_held(&self) -> bool {
         let h = self.shared.zbuild_hold.load(AtomicOrdering::Acquire);
         (h >> ZHOLD_WAITING) & h & (ZHOLD_START | ZHOLD_RENAME) != 0
     }
 
+    #[cfg(feature = "testing")]
     fn set_zhold(hold: &std::sync::atomic::AtomicU8, bit: u8, on: bool) {
         if on {
             hold.fetch_or(bit, AtomicOrdering::AcqRel);
@@ -61591,6 +62011,7 @@ impl Db {
     /// What the last refusal of a form file said, kind first, or empty: the
     /// counts say a file was refused and a test wants the check that
     /// refused it.
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn zpage_last_reject(&self) -> String {
         self.shared
@@ -61604,6 +62025,7 @@ impl Db {
     /// The live partitions that hold a form file: the segment's file name,
     /// the form file's attach number, its pages, and whether it is out of
     /// service.
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn zpage_form_files(&self) -> Vec<(String, u64, usize, bool)> {
         let _op = self.op();
@@ -62131,12 +62553,7 @@ impl Reader {
     /// (`ZInject::set_records_resident`).
     fn ahead_partition_resident(&self, seg: &Seg) -> bool {
         let pct = AHEAD_RESIDENT_PCT;
-        let share = match self
-            .opts
-            .zpages_inject
-            .as_ref()
-            .and_then(|i| i.records_resident())
-        {
+        let share = match self.opts.inject().and_then(|i| i.records_resident()) {
             Some(s) => s,
             None => match self.zc(seg) {
                 Some(z) => z.pages_resident(),
@@ -63508,7 +63925,7 @@ impl Reader {
                 if cap == UPKEEP_POLL_MAX
                     && idle == UPKEEP_POLL_MAX
                     && last_pass.elapsed() >= UPKEEP_IDLE_AFTER
-                    && !idle_sleep_off()
+                    && self.opts.idle_sleep
                 {
                     let s = lend.state.load(AtomicOrdering::Acquire);
                     asleep = s & (LEND_POSTED | LEND_BUSY | LEND_WANT | LEND_ASLEEP) == 0
@@ -64222,6 +64639,7 @@ impl Db {
     /// step, as a pass whose read of a segment failed would, and the
     /// writer's next commit takes its failure (`Upkeep::take_err`). False
     /// where no thread keeps the upkeep.
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn fail_next_upkeep_pass(&self) -> bool {
         match &self.upkeeper {
@@ -64317,6 +64735,7 @@ impl Db {
     /// level-0 pieces it holds: a piece a seal wrote carries its facts in
     /// its ordered index, and one a writer handed its facts to at its
     /// landing walked nothing either.
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn level0_facts_walked(&self) -> (u64, u64) {
         let _entered = self.enter();
@@ -64332,6 +64751,7 @@ impl Db {
 
     /// The segments of the state whose open left their key sections'
     /// checks to their reads (`KeyCheck::AtFirstRead`, `Seg::open_first_read`).
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn segments_checked_as_read(&self) -> u64 {
         let _entered = self.enter();
@@ -64345,6 +64765,7 @@ impl Db {
     /// mapping, the pieces the segment work verified ahead of the reads,
     /// the kernel asks it made for them, and the bytes they asked for
     /// (`Maint::key_check_step`).
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn key_check_counts(&self) -> [u64; 4] {
         let c = &self.shared.key_returns;
@@ -64356,6 +64777,7 @@ impl Db {
     /// touch, by the segment work's verify, by a form file's build -- and
     /// under whichever name its file stood (`flatindex::StoreChecks`): a
     /// piece checked once in the store's life is hashed once.
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn pieces_hashed(&self) -> u64 {
         self.shared.store_checks.hashed()
@@ -64364,6 +64786,7 @@ impl Db {
     /// Under `KeyCheck::AtFirstRead`: the kernel asks the reads made ahead
     /// of their first touch of pieces not yet verified, over the segments
     /// still on their checks (`flatindex::PieceChecks::asks`).
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn key_piece_asks(&self) -> u64 {
         let _entered = self.enter();
@@ -64376,6 +64799,7 @@ impl Db {
 
     /// Whether this store's handles still end their reads through the
     /// checks of pieces left to them (`ATTN_LAZY`).
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn key_checks_routed(&self) -> bool {
         self.shared.attn_bits.load(AtomicOrdering::Acquire) & ATTN_LAZY != 0
@@ -64388,6 +64812,7 @@ impl Db {
     /// walk of its inputs' keys), each with the ones made under random
     /// advice, which no walk makes, and which a build without debug
     /// assertions does not count. The process's, every store's in it.
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn in_order_walks() -> [[u64; 2]; 5] {
         std::array::from_fn(|i| {
@@ -64407,6 +64832,7 @@ impl Db {
     /// Ordered indexes this store rebuilt as it installed a segment it had
     /// just written: one its writer bound to another row than the segment's
     /// key section holds, which the install's open composes again.
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn ord_rebuilt_at_install(&self) -> u64 {
         self.shared
@@ -64418,6 +64844,7 @@ impl Db {
     /// it took saying nothing of them (`MANIFEST_CLEAN`), and of those the
     /// ones that held one, which the scans take the merge paths around
     /// until a merge rewrites them (`State::segs_bare`).
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn bare_walks(&self) -> (u64, u64) {
         let w = &self.shared.bare_walks;
@@ -64432,6 +64859,7 @@ impl Db {
     /// those the ones it opened under its own check (`Options::key_check`)
     /// after -- hashed again at the open, left to the reads, or left to a
     /// form file's build -- which verify again what the read back had.
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn pending_checks(&self) -> (u64, u64) {
         let [read, again] = self.shared.pending_checks;
@@ -64469,6 +64897,7 @@ impl Db {
     /// commit's hand-over (`upkeep_since_scan`) and by the pass
     /// (`Reader::settle_due`), each of which reads whether scans are
     /// around from its count. The upkeep taken home to read the pass's.
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn writes_since_scan(&mut self) -> (u64, u64) {
         self.take_back_upkeep();
@@ -64481,6 +64910,7 @@ impl Db {
 
     /// A test's: the heads' copies given back and not yet freed, each
     /// waiting for the readers pinned before its giving back.
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn heads_retired_waiting(&self) -> usize {
         self.shared.retired_heads.len()
@@ -64533,6 +64963,7 @@ impl Db {
     /// open read, plus one for every
     /// publish since. A landing in flight counts once it has published;
     /// `settle` first for the count of everything handed over.
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn manifest_seq(&self) -> u64 {
         self.shared.manifest_seq.load(AtomicOrdering::Acquire)
@@ -64541,6 +64972,7 @@ impl Db {
     /// A test's: the log sequence the next commit takes, which a manifest
     /// slot covers once its `covered` (`SlotWrite::covered`) is past every
     /// commit before it.
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn next_seq(&self) -> u64 {
         self.wal.seq
@@ -64562,6 +64994,7 @@ impl Db {
     /// into the log as well, and those commits: every run and every
     /// commit of one under a cipher (`Db::log_run`), and none of a plain
     /// store's, which counts nothing here.
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn direct_runs(&self) -> (u64, u64) {
         (
@@ -64589,6 +65022,7 @@ impl Db {
 
     /// Writes the settles have read from their batches' gathered records,
     /// over the store's life.
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn settle_gathered(&self) -> u64 {
         self.shared.settle_gathered.load(AtomicOrdering::Relaxed)
@@ -64599,6 +65033,7 @@ impl Db {
     /// the writer's writes and freezes go on past it. Nothing that takes
     /// the upkeep home -- a scan, a read of the forms' counters -- is made
     /// while it holds, since that waits for the pass in flight.
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn hold_upkeep_pass(&self, on: bool) {
         Db::set_hold_bit(&self.shared.upkeep_hold_at, 1, on);
@@ -64607,6 +65042,7 @@ impl Db {
     /// A test's: while `on`, the upkeep thread waits inside its pass, its
     /// state pinned, as a pass that faults on every key does; the writer's
     /// freezes and the seals' landings go on past it.
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn hold_upkeep_pinned(&self, on: bool) {
         Db::set_hold_bit(&self.shared.upkeep_hold_at, 2, on);
@@ -64615,6 +65051,7 @@ impl Db {
     /// A test's: while `on`, the upkeep thread waits inside a settle's
     /// apply, at its look between two writes (`Options::settle_apply_looks`),
     /// its state pinned, as an apply that faults on every write does.
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn hold_upkeep_applying(&self, on: bool) {
         Db::set_hold_bit(&self.shared.upkeep_hold_at, 4, on);
@@ -64628,6 +65065,7 @@ impl Db {
     }
 
     /// Whether the upkeep thread is waiting at a hold: for a test.
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn upkeep_holding(&self) -> bool {
         self.shared.upkeep_holding.load(AtomicOrdering::Acquire)
@@ -64636,12 +65074,14 @@ impl Db {
     /// A test's: while `on`, the publish that lands a seal's table waits
     /// between the state it has made, the kept tables copied into it, and
     /// its swap, so a look can be made to fall in that window.
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn hold_landing_swap(&self, on: bool) {
         Db::set_hold_bit(&self.shared.kept_hold, 1, on);
     }
 
     /// Whether a landing is waiting at `hold_landing_swap`: for a test.
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn landing_holding(&self) -> bool {
         self.shared.kept_holding.load(AtomicOrdering::Acquire) & 1 != 0
@@ -64654,6 +65094,7 @@ impl Db {
     /// the look then holds a state a landing has replaced since. The
     /// caller holds the seals' landing first (`hold_seal_landing`), and
     /// its thread is the one that looks.
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn look_after_a_landing(&self) -> std::thread::JoinHandle<bool> {
         Db::set_hold_bit(&self.shared.kept_hold, 2, true);
@@ -64689,6 +65130,7 @@ impl Db {
     /// `between_the_reads` holds the writer instead after the freeze's
     /// publish, between the two reads of its ask (`State::keeps_short`),
     /// so that the look stores and trims the published state there.
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn look_inside_a_freeze(&self, between_the_reads: bool) {
         self.shared
@@ -64708,6 +65150,7 @@ impl Db {
 
     /// Whether the freeze `look_inside_a_freeze` held published after the
     /// look stored its position and trimmed: for a test.
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn look_inside_a_freeze_held(&self) -> bool {
         self.shared.kept_holding.load(AtomicOrdering::Acquire) & KEPT_CHAINED != 0
@@ -64715,6 +65158,7 @@ impl Db {
 
     /// The upkeep thread's look held by `look_inside_a_freeze` let go,
     /// with every hold that call set.
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn let_the_look_go(&self) {
         Db::set_hold_bit(
@@ -64725,6 +65169,7 @@ impl Db {
     }
 
     /// Tables the seals' landings have retired: for a test.
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn tables_landed(&self) -> u64 {
         self.shared.tables_landed.load(AtomicOrdering::Acquire)
@@ -64776,6 +65221,7 @@ impl Db {
 
     /// Whether the writes have outrun the upkeep since the last scan:
     /// nothing is filed into forms until a scan comes.
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn upkeep_outran(&self) -> bool {
         self.shared.outran()
@@ -64862,6 +65308,7 @@ impl Db {
     /// the trim counts by (`Options::forms_trim_bytes`): not on a
     /// platform without glibc's, nor on a glibc older than 2.33. For a
     /// test that asks for a trim.
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn trim_supported() -> bool {
         heap::free_bytes().is_some()
@@ -64870,6 +65317,7 @@ impl Db {
     /// This process's anonymous bytes resident beyond the allocator's use,
     /// what a trim at the rewarm reports giving back
     /// (`Options::zpages_rewarm_trims`). For a test.
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn resident_beyond_use() -> Option<usize> {
         heap::resident_beyond_use()
@@ -64889,6 +65337,7 @@ impl Db {
     /// builder's keys, a merge's key list, a finish's trailer, each
     /// counted once as it passes `blocks::MAP_FROM` bytes, by which of
     /// those arrays it is (`blocks::Site`).
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn job_buffers_mapped() -> Vec<(&'static str, usize)> {
         blocks::big_maps()
@@ -64896,6 +65345,7 @@ impl Db {
 
     /// How many cells the handles' memos have taken of their slabs
     /// (`Options::zpages_memo_slab`), process-wide and ever.
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn memo_cells_taken() -> usize {
         blocks::slab_cells()
@@ -64932,6 +65382,7 @@ impl Db {
     }
     /// A trim of every arena now, on the calling thread. For a test of what
     /// the resident count reads before and after one.
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn trim_now() {
         heap::trim();
@@ -64941,6 +65392,7 @@ impl Db {
     /// begin, as one that took long would keep it, so a test can ask what
     /// the rest of the store does meanwhile; `forms_trims_begun` says it
     /// is there. Lifted at the close.
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn hold_trim(&self, on: bool) {
         self.shared.trim_hold.store(on, AtomicOrdering::Release);
@@ -64951,6 +65403,7 @@ impl Db {
     /// that the hold keeps. The thread ends as soon as the hold is lifted
     /// by another hand, so a test that lifts it is not made to wait out
     /// the time.
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn release_trim_after(&self, after: std::time::Duration) -> std::thread::JoinHandle<()> {
         let shared = self.shared.clone();
@@ -64974,6 +65427,7 @@ impl Db {
     /// Snapshots the seal thread published over the table it was writing
     /// over this store's life. For a test:
     /// a read during a seal that adopts one builds none of its own.
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn seal_snapshots(&self) -> u64 {
         self.shared.snap_sealed.load(AtomicOrdering::Relaxed)
@@ -67349,6 +67803,7 @@ const ZHOLD_WARM: u8 = 16;
 /// partition, the rewarm's before it trims or asks. Held on a word of
 /// their own (`Shared::zthread_hold`), each thread's bit and its waiting
 /// bit beside it as the builder's are.
+#[cfg(feature = "testing")]
 #[doc(hidden)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ZThread {
@@ -67356,11 +67811,17 @@ pub enum ZThread {
     Rewarm,
 }
 
+/// The sampler's bit on `Shared::zthread_hold` (`ZThread::Sample`).
+const ZTHREAD_SAMPLE: u8 = 1;
+/// The rewarm's bit there (`ZThread::Rewarm`).
+const ZTHREAD_REWARM: u8 = 2;
+
+#[cfg(feature = "testing")]
 impl ZThread {
     fn bit(self) -> u8 {
         match self {
-            ZThread::Sample => 1,
-            ZThread::Rewarm => 2,
+            ZThread::Sample => ZTHREAD_SAMPLE,
+            ZThread::Rewarm => ZTHREAD_REWARM,
         }
     }
 }
@@ -67368,11 +67829,11 @@ impl ZThread {
 /// The holds a store opens with (`Options::zpages_hold_build`,
 /// `Options::zpages_hold_rename`).
 fn zhold_of(opts: &Options) -> u8 {
-    (if opts.zpages_hold_build {
+    (if opts.zpages_hold_build() {
         ZHOLD_START
     } else {
         0
-    }) | (if opts.zpages_hold_rename {
+    }) | (if opts.zpages_hold_rename() {
         ZHOLD_RENAME
     } else {
         0
@@ -67574,10 +68035,35 @@ enum MaintJob {
     Ask(MaintAsk, std::sync::mpsc::Sender<Result<()>>),
     /// A test's (`Db::pause_segment_work`): the thread says it is here and
     /// waits, holding nothing, until the second channel's sender drops.
+    #[cfg(feature = "testing")]
     Pause(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>),
     /// A test's (`Db::panic_segment_work`): the thread panics where it
     /// takes the job, as a bug on it would.
+    #[cfg(feature = "testing")]
     Panic,
+}
+
+impl MaintJob {
+    /// The job, or nothing where it was a test's pause, which this answers
+    /// here: the thread says it is here and waits until the test lets it go.
+    #[cfg(feature = "testing")]
+    fn unless_paused(self) -> Option<MaintJob> {
+        match self {
+            MaintJob::Pause(here, until) => {
+                let _ = here.send(());
+                let _ = until.recv();
+                None
+            }
+            job => Some(job),
+        }
+    }
+
+    /// The job: no build but the tests' has a pause.
+    #[cfg(not(feature = "testing"))]
+    #[inline(always)]
+    fn unless_paused(self) -> Option<MaintJob> {
+        Some(self)
+    }
 }
 
 /// A seal in flight, as the segment work holds it: its thread; the names
@@ -67805,12 +68291,14 @@ impl<const N: usize> Wakers<N> {
         std::time::Duration::from_nanos(self.floor_ns.load(AtomicOrdering::Relaxed))
     }
 
+    #[cfg(feature = "testing")]
     fn set_floor(&self, floor: std::time::Duration) {
         self.floor_ns
             .store(floor.as_nanos() as u64, AtomicOrdering::Relaxed);
     }
 
     /// `(parks, woken)` so far.
+    #[cfg(feature = "testing")]
     fn counts(&self) -> (u64, u64) {
         (
             self.parks.load(AtomicOrdering::Relaxed),
@@ -67929,12 +68417,14 @@ const HOT_RAW_FILL: f64 = 0.75;
 /// mixes at ten million keys under 1.25 GiB -- so that the anonymous memory
 /// the mixes add finds room and not the limit, where every page the writer
 /// takes is a reclaim.
+#[cfg(feature = "testing")]
 #[doc(hidden)]
 pub const HOT_RAW_GROWTH: f64 = 0.10;
 /// The pages an attach of a form file of `n` pages checks at its attach,
 /// ascending (`zfile::sample_pages`, the one choice both bodies make): what
 /// a test that forges or flips a page outside the sample names, so that it
 /// restates no arithmetic of the engine's.
+#[cfg(feature = "testing")]
 #[doc(hidden)]
 pub fn zpage_samples(n: usize) -> Vec<usize> {
     zfile::sample_pages(n)
@@ -67952,15 +68442,21 @@ mod hot_growth_tests {
 }
 const HOT_RAW_TAU: std::time::Duration = std::time::Duration::from_secs(1);
 const HOT_RAW_SKEW: f64 = 1.5;
+#[cfg(feature = "testing")]
 #[doc(hidden)]
 pub const HOT_RAW_MIN_SAMPLES: u64 = 128;
+#[cfg(not(feature = "testing"))]
+const HOT_RAW_MIN_SAMPLES: u64 = 128;
 /// With `Options::zpages_hot_raw_slack`, the looks whose sampled events a
 /// partition's skew is read over: eight, about a second, the heat's own
 /// decay, so that a partition the point-read mixes read forty samples a
 /// look is rated on three hundred and the floor keeps its meaning against
 /// a thin look.
+#[cfg(feature = "testing")]
 #[doc(hidden)]
 pub const HOT_RAW_WINDOW: usize = 8;
+#[cfg(not(feature = "testing"))]
+const HOT_RAW_WINDOW: usize = 8;
 /// A release's two steps: the raw pages are asked of the kernel at one look
 /// and the form file taken out of its cell at a later one, once this share
 /// of the record region is resident, so the reads sent raw find their pages
@@ -68864,13 +69360,9 @@ impl Maint {
             if self.shared.maint_stop.load(AtomicOrdering::Acquire) {
                 break;
             }
-            match rx.try_recv() {
-                Ok(MaintJob::Pause(here, until)) => {
-                    let _ = here.send(());
-                    let _ = until.recv();
-                    continue;
-                }
-                Ok(job) => {
+            match rx.try_recv().map(MaintJob::unless_paused) {
+                Ok(None) => continue,
+                Ok(Some(job)) => {
                     self.handle(job);
                     // A merge the job joined is owed no plan by it.
                     self.plan_made();
@@ -68903,6 +69395,7 @@ impl Maint {
                 MaintJob::Ask(_, reply) => {
                     let _ = reply.send(Err(err("the store is closing")));
                 }
+                #[cfg(feature = "testing")]
                 MaintJob::Pause(..) | MaintJob::Panic => {}
             }
         }
@@ -68945,7 +69438,9 @@ impl Maint {
                     self.post(e);
                 }
             }
+            #[cfg(feature = "testing")]
             MaintJob::Pause(..) => unreachable!("taken by the loop, before a pin"),
+            #[cfg(feature = "testing")]
             MaintJob::Panic => {
                 panic!("a test's panic of the segment work (Db::panic_segment_work)")
             }
@@ -69211,7 +69706,7 @@ impl Maint {
             return;
         }
         self.quiet_looks += 1;
-        if self.quiet_looks < 2 || idle_sleep_off() {
+        if self.quiet_looks < 2 || !self.opts.idle_sleep {
             return;
         }
         let Some(d) = self.fall_asleep() else {
@@ -69235,12 +69730,8 @@ impl Maint {
             Ok(job) => {
                 self.awake(false);
                 IdleCounts::add(&self.shared.idle.late_jobs);
-                match job {
-                    MaintJob::Pause(here, until) => {
-                        let _ = here.send(());
-                        let _ = until.recv();
-                    }
-                    job => self.handle(job),
+                if let Some(job) = job.unless_paused() {
+                    self.handle(job);
                 }
                 return;
             }
@@ -69333,12 +69824,7 @@ impl Maint {
         // A test's clock (`ZInject`), which moves when the test moves it
         // and wakes nobody: the controller's steps are that clock's work,
         // so the loop polls for them as it always has.
-        if self
-            .opts
-            .zpages_inject
-            .as_ref()
-            .is_some_and(|i| i.clock().is_some())
-        {
+        if self.opts.inject().is_some_and(|i| i.clock().is_some()) {
             return false;
         }
         if self.z_auto {
@@ -69925,7 +70411,7 @@ impl Maint {
         let z_eager = r.opts.zpages_build_eager;
         let z_attach_eager = r.opts.zpages_attach_eager;
         let z_suspect_crossing = r.opts.zpages_suspect_at_crossing;
-        if std::env::var_os("SUPDB_ZPAGES_TRACE").is_some() {
+        if switch!("SUPDB_ZPAGES_TRACE") {
             // The epoch the trace's `t=` counts from, on the monotonic clock
             // the suite's lag marks print, so its events can be read against
             // the passes they ran beside.
@@ -69983,8 +70469,8 @@ impl Maint {
                 sel
             },
             z_auto,
-            z_trace: std::env::var_os("SUPDB_ZPAGES_TRACE").is_some(),
-            merge_trace: std::env::var_os("SUPDB_MERGE_TRACE").is_some(),
+            z_trace: switch!("SUPDB_ZPAGES_TRACE"),
+            merge_trace: switch!("SUPDB_MERGE_TRACE"),
             plan_marks: [0.0; 4],
             merge_why: (0, false),
             replan_owed: false,
@@ -72175,6 +72661,11 @@ impl Maint {
     }
 
     #[cold]
+    #[cfg(not(feature = "testing"))]
+    #[inline(always)]
+    fn slot_watch_told(&self, _: usize, _: u64, _: u64, _: bool) {}
+
+    #[cfg(feature = "testing")]
     #[inline(never)]
     fn slot_watch_told(&self, slot: usize, seq: u64, covered: u64, deferred: bool) {
         let w = self
@@ -72733,11 +73224,7 @@ impl Maint {
         }
         // By the wall, so not where a test moves the clock: its ticks come
         // when it moves it, and a look put off would wait for the next.
-        let injected = self
-            .opts
-            .zpages_inject
-            .as_ref()
-            .is_some_and(|i| i.clock().is_some());
+        let injected = self.opts.inject().is_some_and(|i| i.clock().is_some());
         if !injected
             && !waited
             && self
@@ -72794,7 +73281,7 @@ impl Maint {
         now: std::time::Duration,
         dt: Option<std::time::Duration>,
     ) -> Option<(std::sync::Arc<Seg>, bool)> {
-        let inject = self.opts.zpages_inject.clone();
+        let inject = self.opts.inject().cloned();
         let budget = self.z_budget_grown();
         // A served partition: its segment, its form file's identity and
         // body, the file's bytes, the partition's records', its values',
@@ -73388,13 +73875,15 @@ impl Maint {
     /// write mixes raise them whatever the form does. Nothing without a
     /// budget, and no partition a merge holds as an input or a build holds.
     fn z_hot_look(&mut self, now: std::time::Duration, dt: Option<std::time::Duration>) {
-        let inject = self.opts.zpages_inject.clone();
+        let inject = self.opts.inject().cloned();
         // The budget, and the group's unused memory less the margin
         // (`zselect::Budget::slack`): both from the seam where a test set
         // the budget, else from the platform.
         let (budget, slack) = match inject.as_ref().and_then(|i| i.budget()) {
             Some(b) => (Some(b), inject.as_ref().and_then(|i| i.slack())),
-            None => zfile::read_budget(zfile::Usage::Left)
+            None => self
+                .opts
+                .platform_budget(zfile::Usage::Left)
                 .map_or((None, None), |b| (Some(b.budget), b.slack())),
         };
         struct Part {
@@ -74081,7 +74570,10 @@ impl Maint {
                 .iter()
                 .map(|(_, r, b)| format!("{:.2}/{}", r, b >> 20))
                 .collect();
-            let slack = zfile::read_budget(zfile::Usage::Left).and_then(|b| b.slack());
+            let slack = self
+                .opts
+                .platform_budget(zfile::Usage::Left)
+                .and_then(|b| b.slack());
             eprintln!(
                 "zrewarm t={:.1} files {} line {line} of_all {:.3}/{} life {life} room_mb {} resident {}",
                 now.as_secs_f64(),
@@ -74116,11 +74608,7 @@ impl Maint {
                 // store that was crashed it ends there, nothing asked,
                 // and counted ended as one that asked is: the crash waits
                 // for it, and reads no rewarm still asking after.
-                if zbuild_hold_wait(
-                    &shared.zthread_hold,
-                    ZThread::Rewarm.bit(),
-                    Some(&shared.life),
-                ) {
+                if zbuild_hold_wait(&shared.zthread_hold, ZTHREAD_REWARM, Some(&shared.life)) {
                     zthread_leave(&shared);
                     zfile::ZEvents::add(&shared.z.rewarm_ends, 1);
                     return;
@@ -74189,10 +74677,13 @@ impl Maint {
     /// margin, the seam's where a test set the budget, else the platform's;
     /// `None` where neither says.
     fn raw_rewarm_room(&self) -> Option<u64> {
-        let inject = self.opts.zpages_inject.as_ref();
+        let inject = self.opts.inject();
         match inject.and_then(|i| i.budget()) {
             Some(_) => inject.and_then(|i| i.slack()),
-            None => zfile::read_budget(zfile::Usage::Left).and_then(|b| b.slack()),
+            None => self
+                .opts
+                .platform_budget(zfile::Usage::Left)
+                .and_then(|b| b.slack()),
         }
     }
 
@@ -74261,7 +74752,7 @@ impl Maint {
         if files.is_empty() {
             return;
         }
-        let late = self.opts.zpages_inject.as_ref().and_then(|i| i.late_ask());
+        let late = self.opts.inject().and_then(|i| i.late_ask());
         let maps = raw_rewarm_ask(&self.shared, files, room, self.z_trace, late);
         if maps.is_empty() {
             return;
@@ -74404,7 +74895,7 @@ impl Maint {
         if size == 0 {
             return;
         }
-        let inject = self.opts.zpages_inject.clone();
+        let inject = self.opts.inject().cloned();
         let resident = || -> u64 {
             if inject.as_ref().is_some_and(|i| i.take_asked_hold()) {
                 return 0;
@@ -74514,8 +75005,7 @@ impl Maint {
     /// else the monotonic clock since this segment work began.
     fn z_now(&self) -> std::time::Duration {
         self.opts
-            .zpages_inject
-            .as_ref()
+            .inject()
             .and_then(|i| i.clock())
             .unwrap_or_else(|| self.z_epoch.elapsed())
     }
@@ -74837,11 +75327,7 @@ impl Maint {
                 // store that was crashed the sample ends there, unmade,
                 // and its thread says so as one that ran does: a count of
                 // samples still running reads none in a dead store.
-                if zbuild_hold_wait(
-                    &shared.zthread_hold,
-                    ZThread::Sample.bit(),
-                    Some(&shared.life),
-                ) {
+                if zbuild_hold_wait(&shared.zthread_hold, ZTHREAD_SAMPLE, Some(&shared.life)) {
                     zthread_leave(&shared);
                     zfile::ZEvents::add(&shared.z.sample_ends, 1);
                     return Vec::new();
@@ -75086,8 +75572,7 @@ impl Maint {
         // timed decode is the build profile's.
         let injected = self
             .opts
-            .zpages_inject
-            .as_ref()
+            .inject()
             .and_then(|i| i.decode_cost())
             .map(|d| d.as_secs_f64());
         let decode_per_page = match injected {
@@ -75103,8 +75588,7 @@ impl Maint {
         // budget was bought on the prediction where it is to wait for reads.
         let seam_fault = self
             .opts
-            .zpages_inject
-            .as_ref()
+            .inject()
             .and_then(|i| i.fault_cost())
             .map(|d| d.as_secs_f64());
         let t_f = (faults > 0).then(|| seam_fault.unwrap_or(wait_ns as f64 * 1e-9 / faults as f64));
@@ -75774,8 +76258,7 @@ impl Maint {
         }
         let share = self
             .opts
-            .zpages_inject
-            .as_ref()
+            .inject()
             .and_then(|i| i.records_resident())
             .unwrap_or_else(|| seg.records_resident());
         share >= LAND_RESIDENT
@@ -75966,10 +76449,10 @@ impl Maint {
     /// and 150-190 through the mixes, and the stride files the load's
     /// builds had been given room for took 0.3 faults a scan after them.
     fn z_budget_grown(&self) -> Option<u64> {
-        if let Some(b) = self.opts.zpages_inject.as_ref().and_then(|i| i.budget()) {
+        if let Some(b) = self.opts.inject().and_then(|i| i.budget()) {
             return Some(b);
         }
-        let b = zfile::read_budget(zfile::Usage::Left)?;
+        let b = self.opts.platform_budget(zfile::Usage::Left)?;
         let peak = self.z_anon_note(b.anon);
         Some(if self.opts.zpages_stride_convert {
             b.held_at(peak)
@@ -76214,7 +76697,7 @@ impl Maint {
         (plan.stride, plan.stride_spans) = self.z_stride_ask_finish();
         plan.hold = Some(self.shared.zbuild_hold.clone());
         plan.life = Some(self.shared.life.clone());
-        plan.inject = self.opts.zpages_inject.clone();
+        plan.inject = self.opts.inject().cloned();
         Some(std::sync::Arc::new(ZFinish {
             dir: self.dir.clone(),
             plan,
@@ -76306,11 +76789,7 @@ impl Maint {
                 Db::name_id(&s.name).unwrap_or(0),
             )
         });
-        let inject = self
-            .opts
-            .zpages_inject
-            .as_ref()
-            .and_then(|i| i.records_resident());
+        let inject = self.opts.inject().and_then(|i| i.records_resident());
         for s in due {
             if cold_ok {
                 return Some(s.clone());
@@ -76445,7 +76924,7 @@ impl Maint {
                 },
             )
         };
-        let injected = self.opts.zpages_inject.as_ref().and_then(|i| i.budget());
+        let injected = self.opts.inject().and_then(|i| i.budget());
         if injected.is_none() {
             let moved = self.z_land_names != Some(names);
             let due = self
@@ -76458,9 +76937,11 @@ impl Maint {
             self.z_land_read = Some(now);
             zfile::ZEvents::add(&self.shared.z.land_budget_reads, 1);
         }
-        let Some(budget) =
-            injected.or_else(|| zfile::read_budget(zfile::Usage::Left).map(|b| b.budget))
-        else {
+        let Some(budget) = injected.or_else(|| {
+            self.opts
+                .platform_budget(zfile::Usage::Left)
+                .map(|b| b.budget)
+        }) else {
             self.z_land_due = false;
             return;
         };
@@ -76648,11 +77129,14 @@ impl Maint {
                 self.z_census_slots[i] = n;
             }
         }
-        let inject = self.opts.zpages_inject.clone();
+        let inject = self.opts.inject().cloned();
         let refaults = match inject.as_ref().and_then(|i| i.refault_rate()) {
             Some(rate) => Some((rate * zselect::CENSUS_INTERVAL.as_secs_f64()).round() as u64),
             None => {
-                let r = zfile::read_budget(zfile::Usage::Left).and_then(|b| b.refaults);
+                let r = self
+                    .opts
+                    .platform_budget(zfile::Usage::Left)
+                    .and_then(|b| b.refaults);
                 let delta = match (r, self.z_census_refaults) {
                     (Some(r), Some(r0)) => Some(r.saturating_sub(r0)),
                     (Some(_), None) => Some(0),
@@ -76738,11 +77222,11 @@ impl Maint {
     /// The budget the model prices against: the seam's where a test has set
     /// one, else the platform's (`zfile::read_budget`), else none.
     fn z_budget(&self) -> Option<u64> {
-        self.opts
-            .zpages_inject
-            .as_ref()
-            .and_then(|i| i.budget())
-            .or_else(|| zfile::read_budget(zfile::Usage::Left).map(|b| b.budget))
+        self.opts.inject().and_then(|i| i.budget()).or_else(|| {
+            self.opts
+                .platform_budget(zfile::Usage::Left)
+                .map(|b| b.budget)
+        })
     }
 
     /// The model's reading (S1): the cache budget from the injection or the
@@ -76750,8 +77234,8 @@ impl Maint {
     /// form's predicted faults a read over the partitions' footprint. None
     /// where the platform gives no budget.
     fn z_model(&mut self, now: std::time::Duration) -> Option<zselect::Model> {
-        let inject = self.opts.zpages_inject.clone();
-        let platform = zfile::read_budget(zfile::Usage::Left);
+        let inject = self.opts.inject().cloned();
+        let platform = self.opts.platform_budget(zfile::Usage::Left);
         if let Some(b) = &platform {
             self.z_anon_note(b.anon);
         }
@@ -77247,7 +77731,7 @@ impl Maint {
         plan.cancel = Some(cancel.clone());
         plan.hold = Some(shared.zbuild_hold.clone());
         plan.life = Some(shared.life.clone());
-        plan.inject = self.opts.zpages_inject.clone();
+        plan.inject = self.opts.inject().cloned();
         let fail = shared.fail_zbuild.swap(false, AtomicOrdering::AcqRel);
         let hold = shared.zbuild_hold.clone();
         let wake = self.wake.clone();
@@ -78065,7 +78549,7 @@ impl Maint {
         // sizes, for which the walk over the segments below was 758
         // instructions a landing's merge (`cost`, land).
         let recs_cut = self.opts.segment.max_recs / 4 * 3;
-        let recs_keys = if self.opts.merge_past_recs || bytes < recs_cut as u64 {
+        let recs_keys = if self.opts.merge_past_recs() || bytes < recs_cut as u64 {
             usize::MAX
         } else {
             let (most_keys, part_keys, recs_bytes) = self
@@ -78108,7 +78592,7 @@ impl Maint {
         // only where a merge can meet the writer's refusal: with the cut off
         // (`Options::merge_past_recs`); the open holds every record under
         // the limit, and the cut every output.
-        let cut_on = !self.opts.merge_past_recs;
+        let cut_on = !self.opts.merge_past_recs();
         let taken = (!cut_on).then(|| std::sync::Arc::new(std::sync::Mutex::new(Vec::new())));
         let job_taken = taken.clone();
         let cut_at = match self.shared.merge_cut_bytes.load(AtomicOrdering::Relaxed) {
@@ -78513,16 +78997,6 @@ impl Drop for Db {
         // The guards of this store's names are its files' now: the next
         // open finds them beside their files and keeps them again.
         vault::forget_guards(&self.dir);
-        // Under `SUPDB_IDLE_SLEEP=off`, the process's sleeps said at each
-        // close, so that a count taken under the switch says so by count
-        // (scripts/cost.sh); the probes are the base's and the head's
-        // alike, and only an engine that knows the switch prints this.
-        if idle_sleep_off() {
-            eprintln!(
-                "supdb-idle off=1 sleeps={}",
-                IDLE_PROCESS_SLEEPS.load(AtomicOrdering::Relaxed)
-            );
-        }
     }
 }
 
