@@ -27740,6 +27740,22 @@ fn a_release_inside_a_read_keeps_the_reads_state() {
     }
     db.commit().unwrap();
     db.flush().unwrap();
+    // The baseline read with no other pin standing: a state another pin
+    // holds -- the form builder's, under a forced form -- is counted
+    // retired until that pin lets go, and a sweep after it took the count
+    // below the snapshot's own (a stride run, once in a gate). Settled and
+    // waited for by the count, nothing retired stands before the snapshot.
+    db.settle().unwrap();
+    db.zpages_settle().unwrap();
+    let since = std::time::Instant::now();
+    while db.retired_states() != 0 {
+        assert!(
+            since.elapsed() < std::time::Duration::from_secs(60),
+            "the retired states before the snapshot were never freed: {}",
+            db.retired_states()
+        );
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
     let h = db.reader().unwrap();
     h.snapshot();
     let before = db.retired_states();
