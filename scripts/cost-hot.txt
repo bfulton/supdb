@@ -971,3 +971,22 @@ scan_at_probe::scans
 ~commit_durable,commit_buffered: supdb::db::blocks::alloc 0.0007
 ~shared_rmw_resized: supdb::db::ByteArena::install_shared 0.0057
 ~shared_rmw_appended: supdb::db::ByteArena::install_shared 0.0085
+# Two write paths at the sum of both sides, each named by instruction
+# (`--dump-instr=yes`, 54013813 against the branch). put_pinned (work):
+# 12.416 an op (+3,724,704), 54013813 +6.416 over 80ca119 and the branch
+# +6.000 (1,800,000) over 54013813: the branch's room made before the
+# log's append (`MemTable::room`), inlined into put_pinned -- the value
+# and key tails' tests (`ByteArena::fits`, +4.0) and the entry slab's and
+# write log's block tests (`Slab::room`, `Slab::begins_block`, +4.3) where
+# `Slab::push_then` (-6.0) left -- while the tails' tests left the callees
+# (`push_tomb_chunk` -6.3, `copy_key` -6.3): moved ahead of the append,
+# no new question. write_shared (shared_update_mixed): 25.357 an op
+# (+507,149), 54013813 +22.689 over 80ca119 and the branch +2.669 (53,376)
+# over 54013813: five spills and reloads a write on no source line,
+# around the inlined `MemTable::write_shared` whose answer became an
+# `io::Result` (a block refused answered as an error), less one in each
+# of `lean_find`, `lean_chain`, `lean_overwrite` and `Entered::drop`; its
+# refusals already out of line (`full_answer`, `shared_not_written`,
+# `rmw_handle_refusal`).
+~work: supdb::db::Db::put_pinned 12.416
+~shared_update_mixed: supdb::db::Reader::write_shared 25.358
