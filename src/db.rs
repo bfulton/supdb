@@ -86996,6 +86996,82 @@ mod race_held {
         );
     }
 
+    /// A shared read-modify-write of a key the table lacks is the spread
+    /// path's (the read takes sources past the live table), and one whose
+    /// new value finds no room in a full table is refused whole, the key's
+    /// old value standing. Both are decided by what the table holds, which
+    /// a whole run reached by whichever writes came first.
+    #[test]
+    fn a_shared_rmw_of_a_key_the_table_lacks_spreads_and_a_full_tables_refuses() {
+        let m = MemTable::new_shared(
+            BlockShape {
+                index_populated: false,
+                seed: crate::db::test_seed(),
+                pool: None,
+                tables: None,
+            },
+            1 << 20,
+            0,
+            true,
+            true,
+            false,
+            false,
+            false,
+            false,
+        )
+        .unwrap();
+        let st = m.shared.as_deref().unwrap();
+        assert!(
+            st.recycles && !m.rewrites,
+            "premise: the table this path is for"
+        );
+        let rd = Readers::new(false);
+        let mut l = TableLocal::default();
+        let absent = b"a key never written".to_vec();
+        let mut given = Vec::new();
+        let done = m.rmw_shared(
+            &mut l,
+            Some(&rd),
+            m.hash(&absent),
+            &absent,
+            b"v",
+            &mut |v| given.push(v.to_vec()),
+        );
+        assert!(matches!(done, SharedRmw::Spread), "the key the table lacks");
+        assert!(given.is_empty(), "nothing read for it");
+        // A key with a value, then the table filled until it refuses.
+        let k = b"the key".to_vec();
+        let h = m.hash(&k);
+        assert!(m
+            .write_shared(&mut l, Some(&rd), h, &k, SharedWrite::Put(b"old"))
+            .unwrap());
+        let big = vec![7u8; 64 << 10];
+        let mut filled = 0u32;
+        loop {
+            let f = format!("fill-{filled:06}").into_bytes();
+            if !m
+                .write_shared(&mut l, Some(&rd), m.hash(&f), &f, SharedWrite::Put(&big))
+                .unwrap()
+            {
+                break;
+            }
+            filled += 1;
+            assert!(filled < 1 << 12, "the table never filled");
+        }
+        assert!(
+            filled > 0,
+            "premise: the table took writes before it filled"
+        );
+        let mut given = Vec::new();
+        let done = m.rmw_shared(&mut l, Some(&rd), h, &k, &big, &mut |v| {
+            given.push(v.to_vec())
+        });
+        assert!(
+            matches!(done, SharedRmw::Whole(false)),
+            "a full table refuses the new value"
+        );
+    }
+
     /// The builder ahead's install at a scan that finds the builder ended
     /// and nobody having joined it: the channel drained to its end, the
     /// builder joined by the install, its keys since given up, and the
