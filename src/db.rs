@@ -1591,10 +1591,12 @@ pub enum KeyCheck {
     Never,
 }
 
-/// `Options::ahead_in_core_scans_div` as the library ships it: a test's setter is the field, under `testing`.
+/// `Options::ahead_in_core_scans_div` as the library ships it; a test sets
+/// the field, under `testing`.
 const AHEAD_IN_CORE_SCANS_DIV: u64 = 8;
 
-/// `Options::ahead_out_of_core_scans` as the library ships it: a test's setter is the field, under `testing`.
+/// `Options::ahead_out_of_core_scans` as the library ships it; a test sets
+/// the field, under `testing`.
 const AHEAD_OUT_OF_CORE_SCANS: u64 = 100_000;
 
 #[derive(Clone, Debug)]
