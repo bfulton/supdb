@@ -42,6 +42,7 @@ fn options(one_file: bool, seal_bytes: usize) -> Options {
         // A form file for every partition: the compact form, and the
         // stride form where a partition's keys and values allow it.
         zpages: ZPages::Always,
+        zpages_min_bytes: 0,
         ..Options::default()
     }
 }
