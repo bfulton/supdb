@@ -49,15 +49,20 @@ pub const WAIT: std::time::Duration = std::time::Duration::from_secs(60);
 /// is for the event's own mark: a count read only after the event stands
 /// where the event left it, and a wait past it never ends.
 pub fn wait_past(what: &str, base: u64, mut count: impl FnMut() -> u64) -> u64 {
-    let mut seen = base;
+    let seen = std::cell::Cell::new(base);
     wait_for_with(
         || {
-            seen = count();
-            seen > base
+            seen.set(count());
+            seen.get() > base
         },
-        || format!("{what}: the count stands at {seen}, not past {base}"),
+        || {
+            format!(
+                "{what}: the count stands at {}, not past {base}",
+                seen.get()
+            )
+        },
     );
-    seen
+    seen.get()
 }
 
 /// Waits until `done` holds, and fails the test with `what` if it does not

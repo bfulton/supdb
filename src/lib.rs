@@ -291,15 +291,20 @@ pub(crate) fn wait_for_with(mut done: impl FnMut() -> bool, what: impl FnOnce() 
 /// mark; one read after the event never moves.
 #[cfg(test)]
 pub(crate) fn wait_past(what: &str, base: u64, mut count: impl FnMut() -> u64) -> u64 {
-    let mut seen = base;
+    let seen = std::cell::Cell::new(base);
     wait_for_with(
         || {
-            seen = count();
-            seen > base
+            seen.set(count());
+            seen.get() > base
         },
-        || format!("{what}: the count stands at {seen}, not past {base}"),
+        || {
+            format!(
+                "{what}: the count stands at {}, not past {base}",
+                seen.get()
+            )
+        },
     );
-    seen
+    seen.get()
 }
 
 /// `wait_for_with`, its failure's words fixed: for a state a seam holds,
