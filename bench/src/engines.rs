@@ -4625,9 +4625,8 @@ impl Supdb {
             commit_forms: true,
             // The sorted unsealed keys published in the state and carried
             // forward, or each handle's own sorted from nothing: the
-            // engine's arm, priced here. `snapshot_adopt_behind` stays at
-            // the engine's default, since a run short of current is
-            // carried forward rather than taken as it stands.
+            // engine's arm, priced here. A run short of current is carried
+            // forward rather than taken as it stands.
             share_snapshot: snap,
             // Zero maintains the forms at every commit whoever is
             // reading; the engine's default waits for a caller's handle.

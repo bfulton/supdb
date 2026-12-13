@@ -2880,14 +2880,6 @@ pub struct Options {
     /// 1.212x and nothing else moved, so this is on.
     #[doc(hidden)]
     pub share_snapshot: bool,
-    /// EXPERIMENT: the most live keys a published snapshot may lack
-    /// before a handle sorts its own instead. A published snapshot stops
-    /// where the handle that built it stopped, and the slots past that
-    /// stay in the adopting handle's added list, where each is carried
-    /// into the block it overlays: adopting saves the sort and buys that
-    /// list. See the sweep in the pull request for where the two cross.
-    #[doc(hidden)]
-    pub snapshot_adopt_behind: usize,
     /// EXPERIMENT: unfiled writes, as a share of the partitions' keys,
     /// past which a commit settles into the forms whether or not a scan
     /// has preceded it; zero never does.
@@ -5418,7 +5410,6 @@ impl Default for Options {
             forms_from_reader_scans: 0,
             commit_forms_build: true,
             share_snapshot: true,
-            snapshot_adopt_behind: 0,
             #[cfg(feature = "testing")]
             forms_settle_backlog_pct: FORMS_SETTLE_BACKLOG_PCT,
             forms_settle_every: true,
@@ -44119,7 +44110,7 @@ impl Reader {
             // one for the same reason.
             let published = self.adopt_snapshot().filter(|s| s.live_len <= live_len);
             let snap = match published {
-                Some(s) if live_len - s.live_len <= self.opts.snapshot_adopt_behind => s,
+                Some(s) if s.live_len == live_len => s,
                 // Short of current: carry the longer of the two runs
                 // forward rather than sort everything again. Taking it
                 // as it stands would leave the keys past it in the added
@@ -44149,7 +44140,7 @@ impl Reader {
             // snapshot would list -- and a handle on its first scan, with
             // no snapshot yet, reads no log at all (`sync_log`), so the
             // list it trimmed here was empty, and a snapshot adopted short
-            // (`Options::snapshot_adopt_behind`) lost every key created
+            // lost every key created
             // past it: the newest keys, in one run of a hundred under
             // load, whenever the upkeep thread had made no pass to publish
             // a longer one.

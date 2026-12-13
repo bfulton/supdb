@@ -139,7 +139,6 @@ Options::shared_fall_always	arm	supdb-heldshared, supdb-heldsharedbig, supdb-hel
 Options::shared_index_slots	arm	supdb-heldshared, supdb-heldsharedbig, supdb-heldsharedbigasym
 Options::shared_table_bytes	arm	supdb-heldshared, supdb-heldsharedbig, supdb-heldsharedbigasym
 Options::shared_writers	arm	supdb-heldshared, supdb-heldsharedbig, supdb-heldsharedbigasym
-Options::snapshot_adopt_behind	experiment	set by no arm: to be sorted
 Options::snapshot_carry	arm	supdb-snapcarry
 Options::upkeep_alert	arm	supdb-heldinline, supdb-heldnoalert, supdb-ingestnoalert
 Options::upkeep_alert_poll_us	experiment	set by no arm: to be sorted
