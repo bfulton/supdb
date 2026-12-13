@@ -435,7 +435,10 @@ fn todays_seal_writes_the_checked_in_segment_byte_for_byte() {
     drop(db);
     std::fs::remove_dir_all(&d).unwrap();
     let ts = u64::from_le_bytes(got[16..24].try_into().unwrap());
-    assert!((from..=to).contains(&ts), "the clock: {ts} outside {from}..={to}");
+    assert!(
+        (from..=to).contains(&ts),
+        "the clock: {ts} outside {from}..={to}"
+    );
     let path = fixture_dir("seal.sup");
     if std::env::var_os("SUPDB_V4_SEAL_WRITE").is_some() {
         std::fs::write(&path, &got).unwrap();
