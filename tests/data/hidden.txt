@@ -75,7 +75,6 @@ Options::drain_answers_readable	arm	supdb-drainreadable, supdb-drainstrict
 Options::drain_names_partition	experiment	set by no arm: to be sorted
 Options::drain_syncs_beside	arm	supdb-ingestsyncbeside, supdb-syncbeside
 Options::flush_schedules	arm	supdb-ingestleave
-Options::forms_convert_at_walk	arm	supdb-densefrom, supdb-ingestdensefrom
 Options::forms_convert_from	arm	supdb-convert16, supdb-densefrom, supdb-ingestconvert16
 Options::forms_convert_reads	arm	supdb-densefrom, supdb-ingestdensefrom
 Options::forms_convert_yield	arm	supdb-ingestnoyield, supdb-noyield

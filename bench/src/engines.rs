@@ -4927,7 +4927,6 @@ impl Supdb {
                 supdb::Options::default().forms_convert_from
             },
             forms_convert_reads: if densefrom > 0 { conv_reads_env() } else { 0 },
-            forms_convert_at_walk: densefrom > 0 && std::env::var("CONVWALK").as_deref() == Ok("1"),
             forms_settle_builds_filed: settlebuildsfiled,
             // The stride form follows the engine, but for an arm that
             // forces the compact form, which prices a form by itself -- the

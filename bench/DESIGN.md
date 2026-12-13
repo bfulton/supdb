@@ -1714,9 +1714,8 @@ burst's batch filed in the commit building the forms its settle filed into
 copy only at the dense count, the shape before a light form of four deltas
 or more converted (`Options::forms_convert_from`), and
 `supdb-densefrom` and `supdb-ingestdensefrom` take the line from
-`DENSEFROM`, with the reads a form takes first from `CONVREADS` and the
-walk's crossing from `CONVWALK` (`Options::forms_convert_reads`,
-`forms_convert_at_walk`);
+`DENSEFROM`, with the reads a form takes first from `CONVREADS`
+(`Options::forms_convert_reads`);
 `supdb-zhotfillquiet` is `supdb` with
 the hot-raw fill's quiet looks taking the growth share into their room
 (`Options::zpages_hot_fill_quiet`);

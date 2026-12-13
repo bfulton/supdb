@@ -3827,8 +3827,8 @@ pub struct Options {
     /// 100000 --reps 20`). The conversions it makes run in the write mixes
     /// before the scrambled E, which itself fills nothing, its commits each
     /// filed inline after a scan; converted on the scan's own path at a
-    /// count of entries read (`forms_convert_at_walk`) the scrambled E read
-    /// 0.85x, as the promotion did. `supdb-convert16`
+    /// count of entries read (by the walk that took it across, an option
+    /// since gone) the scrambled E read 0.85x, as the promotion did. `supdb-convert16`
     /// and `supdb-ingestconvert16` keep the dense count.
     #[doc(hidden)]
     pub forms_convert_from: usize,
@@ -3844,17 +3844,6 @@ pub struct Options {
     /// converts by the deltas alone.
     #[doc(hidden)]
     pub forms_convert_reads: u32,
-    /// EXPERIMENT, refuted: the light form whose reads cross
-    /// `forms_convert_reads` converted by the walk that took them across,
-    /// on the reading thread, where the scans that ask for it leave a fill
-    /// no window. It converted -- 6,312 copies walked of 8,199 at thirty
-    /// thousand keys -- and the conversions on the scan's path cost more
-    /// than the walks they shortened: the scrambled E read 0.85x and E
-    /// 0.90x in twenty pairs at a hundred thousand keys, as the promotion
-    /// did. Off, the walk marks the tables for the next
-    /// fill.
-    #[doc(hidden)]
-    pub forms_convert_at_walk: bool,
     /// The block cache costs what its forms' buffers allocate, and its
     /// budget (`scan_cache_bytes`) bounds that. A form's bytes were
     /// counted by what its vectors held, and the vectors cost more: a
@@ -5206,7 +5195,6 @@ impl Default for Options {
             scan_cache_ahead: true,
             forms_convert_from: 4,
             forms_convert_reads: 0,
-            forms_convert_at_walk: false,
             forms_copy_hot_wide: true,
             scan_cache_ahead_min_blocks: 1024,
             ahead_out_of_core_scans: 100_000,
@@ -44736,50 +44724,6 @@ impl Reader {
         Ok(true)
     }
 
-    /// Block `b`'s light sparse form converted to a merged copy by the walk
-    /// that took its reads past `Options::forms_convert_reads`
-    /// (`Options::forms_convert_at_walk`): from the form itself, as the
-    /// fill's conversion makes it, and booked as the fill books it.
-    fn convert_walked(
-        &self,
-        ctx: &BuildCtx<'_>,
-        src: Sources,
-        table: &mut BlockTable,
-        pi: usize,
-        b: usize,
-        unsealed: Option<&Snapshot>,
-    ) -> Result<()> {
-        let Some(form) = table.slots[b].clone() else {
-            return Ok(());
-        };
-        let Cached::Sparse(sb) = &*form else {
-            return Ok(());
-        };
-        let lo = b * CACHE_BLOCK;
-        let hi = ((b + 1) * CACHE_BLOCK).min(src.seg.blob.keys());
-        self.unlist(pi, b, table);
-        let copied = ctx.copy_from_deltas(src, lo..hi, sb)?;
-        #[cfg(debug_assertions)]
-        if let Some(unsealed) = unsealed {
-            let again = ctx.copy_of_sources(src, table, b, unsealed)?;
-            debug_assert!(
-                copied.agrees(&again)
-                    || (self.opts.rebase_recuts_sparse && copied.emits_as(&again)),
-                "a walk's copy from the form disagrees with the build from the sources: block {b}, {}",
-                copied.disagreement(&again)
-            );
-        }
-        #[cfg(not(debug_assertions))]
-        let _ = unsealed;
-        self.shared.forms_events[12].fetch_add(1, AtomicOrdering::Relaxed);
-        let built = std::sync::Arc::new(Cached::Block(copied));
-        self.count_built_kind(&built);
-        let bytes = self.fbytes(&built);
-        table.slots[b] = Some(built);
-        self.list_built_bytes(pi, b, table, bytes);
-        Ok(())
-    }
-
     /// Whether this is the upkeep thread's pass over a burst's batch, as
     /// `settle_due` tells one from a mix's: a light conversion waits for a
     /// pass that is not, since the burst's pace holds the writer to the
@@ -47323,11 +47267,7 @@ impl Reader {
                             let now = had.saturating_add(took);
                             table.reads[b] = now;
                             if had < conv && now >= conv {
-                                if self.opts.forms_convert_at_walk {
-                                    self.convert_walked(&ctx, src, table, pi, b, Some(unsealed))?;
-                                } else {
-                                    self.fs().tables_complete.set(false);
-                                }
+                                self.fs().tables_complete.set(false);
                             }
                         }
                     }

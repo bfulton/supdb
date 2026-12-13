@@ -127,7 +127,6 @@ src/db.rs	impl Reader::fn forms_by_partition	36	untested
 src/db.rs	impl Maint::fn z_apply	34	untested
 src/db.rs	impl Reader::fn memory_census_with	32	untested
 src/db.rs	impl Snapshot::fn extend	30	untested
-src/db.rs	impl Reader::fn convert_walked	29	untested
 src/db.rs	impl CachedBlock::fn disagreement	27	untested
 src/db.rs	impl<R:MergeRest>Emitter<'_, R>::fn enter	26	untested
 src/db.rs	impl Maint::fn start_compact	24	untested
