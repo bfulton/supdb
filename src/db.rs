@@ -1619,6 +1619,10 @@ const MERGE_PARALLEL: usize = 2;
 /// the field, under `testing`.
 const SCAN_CACHE_AHEAD_MIN_BLOCKS: usize = 1024;
 
+/// `Options::scan_cache_auto_bytes` as the library ships it; a test sets
+/// the field, under `testing`.
+const SCAN_CACHE_AUTO_BYTES: usize = 0;
+
 #[derive(Clone, Debug)]
 pub struct Options {
     /// When a commit is made durable (`SyncPolicy`): `Always`, the default,
@@ -2646,6 +2650,7 @@ pub struct Options {
     /// The automatic budget (`scan_cache_auto`), or 0, the default, for an
     /// eighth of the memory available, and no budget where that cannot be
     /// read.
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub scan_cache_auto_bytes: usize,
     /// Where the cache passes the store's own budget, the budget grows into
@@ -4969,6 +4974,15 @@ impl Options {
     /// its accessor, which is the field under the feature and nothing in a
     /// build without it, where the option does not exist.
     #[cfg(feature = "testing")]
+    pub(crate) fn scan_cache_auto_bytes(&self) -> usize {
+        self.scan_cache_auto_bytes
+    }
+    #[cfg(not(feature = "testing"))]
+    #[inline(always)]
+    pub(crate) fn scan_cache_auto_bytes(&self) -> usize {
+        SCAN_CACHE_AUTO_BYTES
+    }
+    #[cfg(feature = "testing")]
     pub(crate) fn scan_cache_ahead_min_blocks(&self) -> usize {
         self.scan_cache_ahead_min_blocks
     }
@@ -5286,7 +5300,8 @@ impl Default for Options {
             scan_block_cache: true,
             scan_cache_bytes: 0,
             scan_cache_auto: true,
-            scan_cache_auto_bytes: 0,
+            #[cfg(feature = "testing")]
+            scan_cache_auto_bytes: SCAN_CACHE_AUTO_BYTES,
             scan_cache_auto_room: true,
             scan_cache_copies_fit: true,
             scan_cache_ahead: true,
@@ -44911,7 +44926,7 @@ impl Reader {
             return false;
         }
         let seam = self.opts.inject().and_then(|i| i.budget());
-        if seam.is_none() && self.opts.scan_cache_auto_bytes > 0 {
+        if seam.is_none() && self.opts.scan_cache_auto_bytes() > 0 {
             return false;
         }
         let Some(page_cache) = seam.or_else(|| {
@@ -58176,8 +58191,8 @@ impl Db {
         if !opts.scan_cache_auto || opts.scan_cache_bytes > 0 || !opts.scan_block_cache {
             return 0;
         }
-        if opts.scan_cache_auto_bytes > 0 {
-            return opts.scan_cache_auto_bytes;
+        if opts.scan_cache_auto_bytes() > 0 {
+            return opts.scan_cache_auto_bytes();
         }
         platform.budget(opts).map_or(0, |b| (b.limit / 8) as usize)
     }

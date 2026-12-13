@@ -113,7 +113,6 @@ Options::recycle_wal	experiment	set by no arm: to be sorted
 Options::run_spare	arm	supdb-ingestruncreate, supdb-runcreate
 Options::scan_cache_ahead	experiment	set by no arm: to be sorted
 Options::scan_cache_auto	experiment	set by no arm: to be sorted
-Options::scan_cache_auto_bytes	experiment	set by no arm: to be sorted
 Options::scan_cache_auto_room	experiment	set by no arm: to be sorted
 Options::scan_cache_copies_fit	experiment	set by no arm: to be sorted
 Options::scan_forms_off_counts_built	arm	supdb-formsoffbuilt
