@@ -12158,7 +12158,7 @@ mod tests {
     /// (`direct_ingest` off), `supdb-ciphernoauto` keeps the compact form's
     /// controller out (`zpages_under_cipher`). A store under a cipher keeps
     /// its plaintext in memory files, which Linux alone has.
-    #[cfg(target_os = "linux")]
+    #[cfg(all(target_os = "linux", feature = "cipher"))]
     #[test]
     fn the_cipher_arms_differ_from_supdb_cipher_in_their_one_option() {
         let root =
@@ -13427,7 +13427,7 @@ mod tests {
                 assert_eq!(z.name(), "supdb-ingestonefile");
                 assert!(z.db.as_ref().unwrap().options().one_file);
                 // And under a cipher, the envelopes in the data file.
-                #[cfg(target_os = "linux")]
+                #[cfg(all(target_os = "linux", feature = "cipher"))]
                 {
                     let z = Supdb::create_cipher_onefile(&dir("cipheronefile")).unwrap();
                     assert_eq!(z.name(), "supdb-cipheronefile");

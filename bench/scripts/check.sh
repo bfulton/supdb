@@ -55,10 +55,35 @@ for g in $groups; do
       # (`Db::hold_merge_start`), and the library refuses its tests without
       # the feature.
       cargo test --profile checked --features testing --lib --bins --tests
+      # And on the engine built with its cipher (`cipher`), the tests that
+      # open the suite's cipher arms, which the default build refuses by
+      # name: each asked for by name, since a test renamed is a test this
+      # group stopped running and a run of none is green. Linux alone makes
+      # a store under a cipher; elsewhere the build is compiled and none run.
+      out=$(cargo test --profile checked --features testing,cipher --lib -- --exact \
+        engines::tests::the_dirkey_arm_asks_the_kernel_and_the_cipher_arms_a_cipher \
+        engines::tests::the_cipher_arms_differ_from_supdb_cipher_in_their_one_option \
+        engines::tests::the_memory_arms_differ_from_supdb_in_their_option_alone 2>&1) || {
+        printf '%s\n' "$out"
+        exit 1
+      }
+      printf '%s\n' "$out"
+      if [ "$(uname -s)" = Linux ]; then
+        for t in \
+          the_dirkey_arm_asks_the_kernel_and_the_cipher_arms_a_cipher \
+          the_cipher_arms_differ_from_supdb_cipher_in_their_one_option \
+          the_memory_arms_differ_from_supdb_in_their_option_alone; do
+          printf '%s\n' "$out" | grep -q "^test engines::tests::$t \.\.\. ok" || {
+            echo "test: the cipher build's $t did not run" >&2
+            exit 1
+          }
+        done
+      fi
       ;;
     lint)
       say lint
       cargo clippy --release --features testing --all-targets -- -D warnings
+      cargo clippy --release --features testing,cipher --all-targets -- -D warnings
       # And the suite as it is timed: the library and the binary on the
       # engine as it ships, without its seams.
       cargo clippy --release --lib --bins -- -D warnings

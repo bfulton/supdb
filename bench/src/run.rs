@@ -9362,7 +9362,12 @@ mod tests {
             assert_eq!(row.keys, keys);
             assert_eq!(row.class().ends_with("/kids"), keys == KeyShape::Ids);
             // And of the binary's build, which `build.rs` stamps.
-            assert!(row.build.starts_with("rustflags:"), "{}", row.build);
+            assert!(
+                row.build
+                    .starts_with(&format!("supdb features: {}; rustflags:", features())),
+                "{}",
+                row.build
+            );
             assert_eq!(row.build, build());
         }
     }
