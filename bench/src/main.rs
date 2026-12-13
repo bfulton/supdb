@@ -371,6 +371,10 @@ const RAM_BACKED_LINE: &str =
     "a RAM-backed block device: the counts are the disk's own, the rates are not; quote none";
 
 fn cmd_ab(a: Args) -> i32 {
+    // The engine this binary links, its features first, at the head of
+    // every run: a row of the build with the cipher is no row of the
+    // build without it, and the row's `build` carries the same.
+    eprintln!("bench: supdb {} with features: {}", run::sha(), run::features());
     let arms: Vec<String> = a
         .get("--arms")
         .unwrap_or_default()
@@ -781,6 +785,10 @@ fn cmd_resume(dir: &Path, a: Args) -> i32 {
 }
 
 fn cmd_run(a: Args) -> i32 {
+    // The engine this binary links, its features first, at the head of
+    // every run: a row of the build with the cipher is no row of the
+    // build without it, and the row's `build` carries the same.
+    eprintln!("bench: supdb {} with features: {}", run::sha(), run::features());
     if let Some(dir) = a.get("--resume").map(PathBuf::from) {
         return cmd_resume(&dir, a);
     }

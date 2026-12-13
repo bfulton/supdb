@@ -1511,6 +1511,12 @@ pub fn sha() -> &'static str {
     option_env!("SUPDB_SHA").unwrap_or("unknown")
 }
 
+/// The engine's features this binary links (`build.rs`): `cipher`, or
+/// `none` for the library as it ships. The row's `build` begins with them.
+pub fn features() -> &'static str {
+    option_env!("SUPDB_FEATURES").unwrap_or("unknown")
+}
+
 /// The compiler that built this binary, the row's `rustc`.
 pub fn rustc() -> &'static str {
     option_env!("SUPDB_RUSTC").unwrap_or("unknown")

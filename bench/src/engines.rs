@@ -2149,15 +2149,18 @@ struct CipherShape {
 /// The encryption an arm's store is under: the kernel's key for the arm
 /// that asks for it, a cipher of the suite's for the cipher arms (with the
 /// cache the arm bounds it to), and none for the rest. One way or neither:
-/// the engine takes one choice, and no arm is under both.
+/// the engine takes one choice, and no arm is under both. A cipher arm in
+/// a suite built without its `cipher` feature, which links the engine as it
+/// ships, is refused by name (`CIPHER_REFUSED`), never run in the clear.
 fn encryption_of(
     dir_key: bool,
     cipher: bool,
     cipher_cache: u64,
     shape: CipherShape,
-) -> supdb::Encryption {
-    match (dir_key, cipher) {
+) -> Res<supdb::Encryption> {
+    Ok(match (dir_key, cipher) {
         (true, _) => supdb::Encryption::Kernel(supdb::DirKey::new([0x5a; 32])),
+        #[cfg(feature = "cipher")]
         (false, true) => {
             let c = supdb::StoreCipher::new(Gcm::new(), Gcm::of)
                 .merges_beside_cache(shape.merge_stream);
@@ -2166,9 +2169,20 @@ fn encryption_of(
                 bytes => c.cache_bytes(bytes),
             })
         }
+        #[cfg(not(feature = "cipher"))]
+        (false, true) => {
+            let _ = (cipher_cache, shape.merge_stream);
+            return Err(CIPHER_REFUSED.to_string());
+        }
         (false, false) => supdb::Encryption::None,
-    }
+    })
 }
+
+/// The refusal of a cipher arm by a suite built without its `cipher`
+/// feature: the engine it links has no cipher.
+pub const CIPHER_REFUSED: &str = "the arm keeps its store under a cipher, and this build of the \
+     suite links supdb without its `cipher` feature: build the suite with `--features cipher` to \
+     run it";
 
 impl Supdb {
     pub fn create(path: &Path) -> Res<Supdb> {
@@ -4930,7 +4944,7 @@ impl Supdb {
             CipherShape {
                 merge_stream: cipher_merge_stream,
             },
-        );
+        )?;
         // PROBE: `SUPDB_PROBE_FROZEN_BYTES` sets the frozen tables' bytes,
         // the frozen list's allowance, so a store in core takes the waits
         // a bound would give it at a larger rung; never set for a row.
@@ -12304,8 +12318,10 @@ mod tests {
     /// encrypts, so no test here opens it), the cipher arms' a cipher with
     /// their cache, and the rest nothing.
     #[test]
+    #[cfg(feature = "cipher")]
     fn the_dirkey_arm_asks_the_kernel_and_the_cipher_arms_a_cipher() {
         use supdb::Encryption;
+        let encryption_of = |k, c, b, s| encryption_of(k, c, b, s).expect("a build with the cipher");
         assert!(matches!(
             encryption_of(true, false, 0, CipherShape::default()),
             Encryption::Kernel(_)
@@ -12385,6 +12401,32 @@ mod tests {
             Some(64 << 20),
             "supdb-cipher64's is its policy's"
         );
+    }
+
+    /// A suite built without the `cipher` feature links the engine as it
+    /// ships, which has no cipher: a cipher arm is refused by name, and the
+    /// arms that are not under one open as they do in every build.
+    #[test]
+    #[cfg(not(feature = "cipher"))]
+    fn a_cipher_arm_is_refused_by_a_build_without_the_cipher() {
+        use supdb::Encryption;
+        let e = encryption_of(false, true, 0, CipherShape::default()).err();
+        assert_eq!(e.as_deref(), Some(CIPHER_REFUSED));
+        assert!(CIPHER_REFUSED.contains("`--features cipher`"));
+        assert!(matches!(
+            encryption_of(true, true, 0, CipherShape::default()),
+            Ok(Encryption::Kernel(_))
+        ));
+        assert!(matches!(
+            encryption_of(false, false, 0, CipherShape::default()),
+            Ok(Encryption::None)
+        ));
+        let root = std::env::temp_dir().join(format!("supdb-bench-refused-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let e = Supdb::create_cipher(&root).err().expect("refused");
+        assert!(e.contains(CIPHER_REFUSED), "{e}");
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// FASTER's arm takes the suite's record alone: a roster over the long

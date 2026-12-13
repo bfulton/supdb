@@ -109,6 +109,13 @@ default = ["lmdb"]
 # binary the suite times or a probe the count builds, which link the
 # library as it ships. Its tests refuse a build without it (`src/lib.rs`).
 testing = ["supdb/testing"]
+# The engine with its cipher (`supdb`'s `cipher`), off as the engine ships
+# it: the default binary times every clear row and comparator cell against
+# the library a user gets. The rosters and rows that hold cipher arms run on
+# a binary built with it, and one built without refuses such an arm by
+# name (`engines::CIPHER_REFUSED`). The binary's stamp says which it
+# linked (`build.rs`, `bench stamp`), and every row carries it.
+cipher = ["supdb/cipher"]
 # LMDB as released, through `heed`: the `lmdb` arms.
 lmdb = ["dep:heed"]
 # The encrypted comparators, in LMDB's place: `lmdb3` and `lmdb3-enc` (LMDB
@@ -145,6 +152,10 @@ codecs = ["lz4-c", "dep:zstd", "dep:snap"]
 # an arena left free and resident was (`src/alloc_census.rs`). A count on
 # every allocation of every arm, so off for everything the suite measures.
 alloc-census = []
+
+[[example]]
+name = "merge_cipher"
+required-features = ["cipher"]
 
 [[example]]
 name = "zdecode"

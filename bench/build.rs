@@ -37,6 +37,7 @@ fn main() {
     }
     println!("cargo:rustc-env=SUPDB_SHA={}", sha());
     println!("cargo:rustc-env=SUPDB_RUSTC={}", rustc());
+    println!("cargo:rustc-env=SUPDB_FEATURES={}", engine_features());
     match build_flags() {
         Ok(stamp) => println!("cargo:rustc-env=SUPDB_BUILD={stamp}"),
         Err(e) => {
@@ -127,6 +128,16 @@ const LEVELS: &[(&str, &[&str])] = &[
 /// build compiles the C and C++ comparators with `cc`'s frame pointers and the
 /// host compiler's protections, and RocksDB without the CRC instruction the
 /// engine uses, and its rows would be read as this suite's.
+/// The engine's features this binary links: `cipher`, or `none` for the
+/// library as it ships.
+fn engine_features() -> &'static str {
+    if std::env::var_os("CARGO_FEATURE_CIPHER").is_some() {
+        "cipher"
+    } else {
+        "none"
+    }
+}
+
 fn build_flags() -> Result<String, String> {
     let target = std::env::var("TARGET").unwrap_or_default();
     let under = target.replace('-', "_");
@@ -137,8 +148,11 @@ fn build_flags() -> Result<String, String> {
     println!("cargo:rerun-if-changed=.cargo/config.toml");
     let get = |v: &str| std::env::var(v).unwrap_or_default();
     let rustflags = get("CARGO_ENCODED_RUSTFLAGS").replace('\x1f', " ");
+    // The engine's features this binary links, first: a row of the build
+    // with the cipher is no row of the build without it.
+    let features = engine_features();
     let stamp = format!(
-        "rustflags: {rustflags}; {cflags}: {}; {cxxflags}: {}",
+        "supdb features: {features}; rustflags: {rustflags}; {cflags}: {}; {cxxflags}: {}",
         get(&cflags),
         get(&cxxflags)
     );
