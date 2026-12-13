@@ -3026,13 +3026,6 @@ pub struct Options {
     /// back-off as it was.
     #[doc(hidden)]
     pub upkeep_alert: bool,
-    /// The longest the alert thread parks for, in microseconds: how soon
-    /// after a lent batch it files and builds, against how often its
-    /// passes re-read the entries the writer is rewriting, each re-read
-    /// an ownership the writer's next update pays for. Priced in one
-    /// process over a sweep of lengths (`docs/engine.md`).
-    #[doc(hidden)]
-    pub upkeep_alert_poll_us: u32,
     /// With reads around, a commit that does not sync and whose batch is
     /// large enough to wake the upkeep thread for files the batch itself
     /// before it returns, whatever the settle bound says, and lends the
@@ -5417,7 +5410,6 @@ impl Default for Options {
             forms_settle_builds_filed: false,
             upkeep: Upkeep::default(),
             upkeep_alert: true,
-            upkeep_alert_poll_us: 200,
             upkeep_inline_bursts: true,
             held_bursts_lend: true,
             upkeep_pace_syncs_bp: 25,
@@ -59383,7 +59375,8 @@ impl Reader {
             // scans after it, so it waits for a state that is being scanned
             // (`Options::ahead_out_of_core_scans`); a pass of a few thousand
             // scans never starts one, and is left as it was.
-            if self.state().scans.load(AtomicOrdering::Relaxed) < self.opts.ahead_out_of_core_scans()
+            if self.state().scans.load(AtomicOrdering::Relaxed)
+                < self.opts.ahead_out_of_core_scans()
             {
                 return;
             }
@@ -61701,8 +61694,10 @@ impl Db {
             Err(err("the form file's build was made to fail"))
         } else {
             zfile::build(&self.dir.join(&seg.name), &out, id, end, &{
-                let mut plan =
-                    zfile::BuildPlan::new(self.opts.zpages_min_bytes(), self.opts.zpages_drop_behind);
+                let mut plan = zfile::BuildPlan::new(
+                    self.opts.zpages_min_bytes(),
+                    self.opts.zpages_drop_behind,
+                );
                 plan.rides = self.opts.one_file;
                 plan.sync = self.opts.z_build_syncs(plan.drop_output);
                 plan.ahead = ZBUILD_AHEAD;
@@ -63191,8 +63186,14 @@ const UPKEEP_POLL_MIN: std::time::Duration = std::time::Duration::from_micros(10
 const UPKEEP_POLL_MAX: std::time::Duration = std::time::Duration::from_millis(20);
 /// How long after its last pass or hand-over the upkeep thread stays alert
 /// (`Options::upkeep_alert`); the longest it parks for while it is, is
-/// `Options::upkeep_alert_poll_us`.
+/// `UPKEEP_ALERT_POLL_US`.
 const UPKEEP_ALERT: std::time::Duration = std::time::Duration::from_millis(100);
+/// The longest the alert thread parks for, in microseconds: how soon
+/// after a lent batch it files and builds, against how often its passes
+/// re-read the entries the writer is rewriting, each re-read an ownership
+/// the writer's next update pays for. Priced in one process over a sweep
+/// of lengths (`docs/engine.md`).
+const UPKEEP_ALERT_POLL_US: u32 = 200;
 const UPKEEP_WAKE_WRITES: usize = 256;
 /// How long the upkeep thread finds nothing lent to file before it sleeps
 /// until a lend or a post wakes it (`LEND_ASLEEP`).
@@ -64026,7 +64027,7 @@ impl Reader {
                     && lend.alert_hint.load(AtomicOrdering::Relaxed)
                     && std::time::Instant::now() < alert_until
                 {
-                    std::time::Duration::from_micros(u64::from(self.opts.upkeep_alert_poll_us))
+                    std::time::Duration::from_micros(u64::from(UPKEEP_ALERT_POLL_US))
                 } else {
                     UPKEEP_POLL_MAX
                 };
@@ -64444,8 +64445,7 @@ impl Db {
         let was_alert = lend.alert_hint.swap(reads_around, AtomicOrdering::Relaxed);
         if self.opts.upkeep_alert
             && reads_around
-            && (!was_alert
-                || lend.parked_us.load(AtomicOrdering::Acquire) > self.opts.upkeep_alert_poll_us)
+            && (!was_alert || lend.parked_us.load(AtomicOrdering::Acquire) > UPKEEP_ALERT_POLL_US)
         {
             lend.wake();
         }
