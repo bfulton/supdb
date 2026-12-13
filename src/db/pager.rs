@@ -4369,16 +4369,19 @@ mod tests {
             pager.era.load(Ordering::SeqCst),
             "the hold after its wait"
         );
-        let before = pager.counts().evicted_units;
-        let era = pager.era.load(Ordering::SeqCst);
+        // A give whose marks came before the hold stood again may still be
+        // freeing them (the wait above ends at the budget, inside such a
+        // give): what is held to nothing is a give after the hold's era,
+        // which the evictor's next mark makes once the read crowds it.
+        let era = h.at.load(Ordering::SeqCst);
         assert_eq!(read(&p, 0, bytes.len()).unwrap(), bytes);
         crate::bytes::wait_past("the evictor's mark past the hold", era, || {
             pager.era.load(Ordering::SeqCst)
         });
-        assert_eq!(
-            pager.counts().evicted_units,
-            before,
-            "a unit went while its reader held again"
+        assert!(
+            pager.freed_era.load(Ordering::SeqCst) <= era,
+            "a unit went while its reader held again: freed at era {}, the hold at {era}",
+            pager.freed_era.load(Ordering::SeqCst)
         );
         // SAFETY: lent above and held since.
         let lent = unsafe { std::slice::from_raw_parts(p.base, bytes.len()) };
