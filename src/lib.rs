@@ -202,6 +202,9 @@ pub mod index;
 // On wasm its writer half (`plan`, `encode`, the slack and fence arithmetic)
 // has no caller, because there is no writer there. Allowed on that target
 // only, so the native build keeps telling the truth about dead code.
+/// The library's error and the kinds a caller matches on.
+mod error;
+pub use error::{Error, ErrorKind, Result};
 /// The read path, over any `Bytes` source. Compiles on every target.
 pub mod blob;
 /// Where a reader's bytes come from. The seam the wasm build needed.

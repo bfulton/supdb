@@ -1691,11 +1691,14 @@ impl Paged {
     /// Chunk `c` decrypted into its place. The caller moved it to `BUSY`.
     fn fill(&self, c: usize) -> Result<()> {
         let back = self.back.get().ok_or_else(|| {
-            Error::new(
-                ErrorKind::NotFound,
-                format!(
-                    "{}: a chunk is gone and the file has no envelope",
-                    self.label
+            crate::error::marked(
+                crate::ErrorKind::Damaged,
+                Error::new(
+                    ErrorKind::NotFound,
+                    format!(
+                        "{}: a chunk is gone and the file has no envelope",
+                        self.label
+                    ),
                 ),
             )
         })?;

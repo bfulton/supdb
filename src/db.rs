@@ -6144,7 +6144,10 @@ const RECORD_MAX: usize = u32::MAX as usize;
 /// with it as the source, after words that say what the store does about
 /// it. Not itself marked a failed sync: it is the keeping's answer.
 fn kept_answer(what: &str, e: &std::io::Error) -> std::io::Error {
-    vault::unmarked(vault::reworded(e, format!("{KEPT_PREFIX}: {what}: {e}")))
+    crate::error::marked(
+        crate::ErrorKind::Kept,
+        vault::unmarked(vault::reworded(e, format!("{KEPT_PREFIX}: {what}: {e}"))),
+    )
 }
 
 /// The words every kept failure's answer begins with (`kept_answer`).
@@ -6165,7 +6168,7 @@ const KEPT_GONE: &str = "the store's segment work has stopped";
 /// A kept answer again, for the next call (`Db::lost`): `io::Error` is
 /// not `Clone`.
 fn kept_copy(e: &std::io::Error) -> std::io::Error {
-    vault::copied(e)
+    crate::error::marked(crate::ErrorKind::Kept, vault::copied(e))
 }
 
 const WAL_DEL: u8 = 1;
@@ -24522,11 +24525,14 @@ fn no_store(dir: &Path, names: &[String], verdict: &DirVerdict) -> std::io::Erro
         }
         _ => format!("files of another, {}", dir_found(names)),
     };
-    std::io::Error::new(
-        std::io::ErrorKind::NotFound,
-        format!(
-            "no store at {}: {found}; Db::create makes the store there",
-            dir.display()
+    crate::error::marked(
+        crate::ErrorKind::NoStore,
+        std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            format!(
+                "no store at {}: {found}; Db::create makes the store there",
+                dir.display()
+            ),
         ),
     )
 }
@@ -32847,7 +32853,10 @@ impl Shared {
         let cause = self.wedge_cause.lock().unwrap_or_else(|p| p.into_inner());
         match cause.as_ref() {
             Some((what, e)) => kept_answer(what, e),
-            None => std::io::Error::other(format!("{KEPT_PREFIX}: {KEPT_SEAL}")),
+            None => crate::error::marked(
+                crate::ErrorKind::Kept,
+                std::io::Error::other(format!("{KEPT_PREFIX}: {KEPT_SEAL}")),
+            ),
         }
     }
 

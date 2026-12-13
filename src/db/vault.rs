@@ -2411,9 +2411,12 @@ impl Vault {
     fn register(self) -> Result<Held> {
         let mut reg = door_lock(&REGISTRY, "the door's stores under a cipher");
         if reg.iter().any(|v| v.decoy == self.decoy) {
-            return Err(Error::new(
-                ErrorKind::AlreadyExists,
-                "the store under a cipher is open in this process already",
+            return Err(crate::error::marked(
+                crate::ErrorKind::Locked,
+                Error::new(
+                    ErrorKind::AlreadyExists,
+                    "the store under a cipher is open in this process already",
+                ),
             ));
         }
         let vault = Arc::new(self);
@@ -2473,12 +2476,15 @@ impl Vault {
                     .flatten()
                     .all(|e| e.file_name() == "LOCK");
                 if bare {
-                    return Err(Error::new(
-                        ErrorKind::NotFound,
-                        format!(
-                            "no store at {}: the directory holds nothing of one; a store is \
-                             made there by a creation",
-                            real.display()
+                    return Err(crate::error::marked(
+                        crate::ErrorKind::NoStore,
+                        Error::new(
+                            ErrorKind::NotFound,
+                            format!(
+                                "no store at {}: the directory holds nothing of one; a store is \
+                                 made there by a creation",
+                                real.display()
+                            ),
                         ),
                     ));
                 }
@@ -3201,11 +3207,16 @@ impl Vault {
         for (seg, ord) in pairs {
             let Some(entry) = self.files().get(seg).cloned() else {
                 if named {
-                    return Err(Error::new(
-                        ErrorKind::NotFound,
-                        format!(
-                            "a manifest names a file the store does not hold ({})",
-                            label(seg, None)
+                    // The store's own record names it: damage, whatever an
+                    // open that skips a missing file reads of its kind.
+                    return Err(crate::error::marked(
+                        crate::ErrorKind::Damaged,
+                        Error::new(
+                            ErrorKind::NotFound,
+                            format!(
+                                "a manifest names a file the store does not hold ({})",
+                                label(seg, None)
+                            ),
                         ),
                     ));
                 }
@@ -6481,17 +6492,6 @@ fn stepped(kind: ErrorKind, words: String, cause: Error, marked: bool) -> Error 
     }
 }
 
-/// The raw code the system answered with, on `e` or on any error under it.
-pub(crate) fn raw_code(e: &Error) -> Option<i32> {
-    let mut at: &(dyn std::error::Error + 'static) = e;
-    loop {
-        if let Some(c) = at.downcast_ref::<Error>().and_then(Error::raw_os_error) {
-            return Some(c);
-        }
-        at = at.source()?;
-    }
-}
-
 /// `e`, the failure of a sync or a barrier, marked as one (`SyncFailed`):
 /// of its kind, in its own words.
 #[cold]
@@ -6562,7 +6562,7 @@ pub(crate) fn reworded(e: &Error, words: String) -> Error {
 #[cold]
 #[inline(never)]
 pub(crate) fn copied(e: &Error) -> Error {
-    match raw_code(e) {
+    match crate::error::raw_code(e) {
         Some(c) => stepped(e.kind(), e.to_string(), Error::from_raw_os_error(c), false),
         None => Error::new(e.kind(), e.to_string()),
     }

@@ -57,6 +57,69 @@ const ENC: &[&str] = &[
 /// cipher-named predicate there is growth.
 const SEAM: &[&str] = &["src/bytes.rs", "src/db/onefile.rs"];
 
+/// The crate's error vocabulary, which both sides name as they name std's
+/// `io::Error`: the error every public function answers with, its kinds,
+/// its `Result`, and the module that holds them, whose constructors the
+/// encryption side calls to mark a kind (`error::marked`). A path to one of
+/// these items counts on neither side. A list of the items, not a pattern:
+/// any other path from either side is judged as it was.
+const NEUTRAL: &[&str] = &[
+    "crate::Error",
+    "crate::ErrorKind",
+    "crate::Result",
+    "crate::error",
+];
+
+/// The files of that vocabulary, held the other way: they name nothing of
+/// either side, so that neither reaches the other through them.
+const NEUTRAL_FILES: &[&str] = &["src/error.rs"];
+
+/// `NEUTRAL` as module paths, for the walk of a path (`paths_out`).
+fn neutral_paths() -> Vec<Vec<String>> {
+    NEUTRAL
+        .iter()
+        .map(|p| {
+            p.strip_prefix("crate::")
+                .expect("a crate path")
+                .split("::")
+                .map(String::from)
+                .collect()
+        })
+        .collect()
+}
+
+/// The paths out of a file of the error vocabulary: every path from
+/// `crate` or `super` that leaves it, each a hit at its first word.
+fn neutral_paths_out(file: &str, s: &[char]) -> Vec<usize> {
+    let mut hits = Vec::new();
+    let mut seen = BTreeSet::new();
+    let own = vec![module_of(file)];
+    for (at, w) in words(s) {
+        if w != "super" && w != "crate" || seen.contains(&at) {
+            continue;
+        }
+        let b = back_ws(s, at);
+        if b >= 2 && s[b - 1] == ':' && s[b - 2] == ':' {
+            continue;
+        }
+        let p = if w == "crate" {
+            Vec::new()
+        } else {
+            let m = module_of(file);
+            m[..m.len().saturating_sub(1)].to_vec()
+        };
+        let k = skip_ws(s, at + w.len());
+        if starts(s, k, "::") {
+            walk_path(s, k, p, at, &own, &mut hits, &mut seen);
+        } else if word_at(s, k).as_deref() == Some("as") {
+            hits.push(at);
+        }
+    }
+    hits.sort();
+    hits.dedup();
+    hits
+}
+
 /// The crate root: the modules and the re-exports of both sides. Counted
 /// against the cipher's tokens with every line staged `stays`, since a
 /// re-export is an alias: an encryption item re-exported under a neutral
@@ -413,7 +476,12 @@ fn inline_mods(s: &[char]) -> Vec<(usize, usize, String)> {
 /// -- a module, an item, a glob, an element of a group -- or ends above
 /// them; `use crate as x` and `extern crate`.
 fn paths_out(file: &str, s: &[char]) -> Vec<usize> {
-    let allowed: Vec<Vec<String>> = ENC.iter().chain(SEAM).map(|f| module_of(f)).collect();
+    let allowed: Vec<Vec<String>> = ENC
+        .iter()
+        .chain(SEAM)
+        .map(|f| module_of(f))
+        .chain(neutral_paths())
+        .collect();
     let mods = inline_mods(s);
     let here = |p: usize| {
         let mut m = module_of(file);
@@ -785,7 +853,20 @@ fn impls(s: &[char]) -> Vec<(usize, String, BTreeSet<String>)> {
             }
             e += 1;
         }
-        // The self type is the header's last path, after any `for`.
+        // The self type is the header's last path, after any `for`; one
+        // written from `std`, `core` or `alloc` is the standard library's,
+        // whatever its last word, which a type of the crate's may share
+        // (`impl From<ZError> for std::io::Error` beside `crate::Error`).
+        let self_path = match top.iter().rposition(|w| w == "for") {
+            Some(i) => &top[i + 1..],
+            None => &top[..],
+        };
+        if self_path
+            .first()
+            .is_some_and(|w| matches!(w.as_str(), "std" | "core" | "alloc"))
+        {
+            continue;
+        }
         let name = top
             .iter()
             .rev()
@@ -1283,16 +1364,32 @@ fn measure(src: &BTreeMap<String, String>) -> Result<(BTreeMap<Key, usize>, Vec<
         ));
     }
     for f in src.keys().filter(|f| f.ends_with(".rs")) {
-        let listed = [ENC, SEAM, ROOT, FORM]
+        let listed = [ENC, SEAM, ROOT, FORM, NEUTRAL_FILES]
             .iter()
             .any(|l| l.contains(&f.as_str()));
         if !listed {
             errs.push(format!(
-                "{f} is on neither side of the wall: name it in tests/source.rs (ENC, FORM, SEAM or ROOT)"
+                "{f} is on neither side of the wall: name it in tests/source.rs (ENC, FORM, SEAM, ROOT or NEUTRAL_FILES)"
             ));
         }
     }
-    for f in ENC.iter().chain(SEAM).chain(ROOT).chain(FORM) {
+    for f in NEUTRAL_FILES.iter().filter(|f| src.contains_key(**f)) {
+        let lines = regions(&src[*f]);
+        let (flat, line_flat) = joined(&lines, true);
+        for at in neutral_paths_out(f, &flat) {
+            errs.push(format!(
+                "{f}:{}: the error vocabulary names an item of the crate's outside it",
+                line_flat[at] + 1
+            ));
+        }
+    }
+    for f in ENC
+        .iter()
+        .chain(SEAM)
+        .chain(ROOT)
+        .chain(FORM)
+        .chain(NEUTRAL_FILES)
+    {
         if !src.contains_key(*f) {
             errs.push(format!(
                 "{f} is listed in tests/source.rs and is not in src/"
@@ -1311,6 +1408,7 @@ fn measure(src: &BTreeMap<String, String>) -> Result<(BTreeMap<Key, usize>, Vec<
     let enc_types: BTreeSet<String> = ENC
         .iter()
         .chain(SEAM)
+        .chain(NEUTRAL_FILES)
         .flat_map(|f| {
             let lines = regions(&src[*f]);
             types_defined(&joined(&lines, true).0)
@@ -7929,7 +8027,7 @@ fn a_seals_token_made_another_way_fails() {
         &edit(
             "src/db/zfile.rs",
             "use std::sync::Arc;\n",
-            "use std::sync::Arc;\n#[allow(dead_code)]\nstruct Fake;\nimpl crate::bytes::Bytes for Fake {\n    fn len(&self) -> u64 {\n        0\n    }\n    fn read_at(&self, _: u64, _: &mut [u8]) -> std::io::Result<()> {\n        Ok(())\n    }\n    fn lend_at(&self, _: u64, _: usize, t: T) -> Option<&[u8]> {\n        None\n    }\n}\n",
+            "use std::sync::Arc;\n#[allow(dead_code)]\nstruct Fake;\nimpl crate::bytes::Bytes for Fake {\n    fn len(&self) -> u64 {\n        0\n    }\n    fn read_at(&self, _: u64, _: &mut [u8]) -> supdb::Result<()> {\n        Ok(())\n    }\n    fn lend_at(&self, _: u64, _: usize, t: T) -> Option<&[u8]> {\n        None\n    }\n}\n",
         ),
         &["src/db/zfile.rs (Fake::lend_at): `fn lend_at(&self, _: u64, _: usize, t: T) -> Option<&[u8]> {` names `lend_at`"],
     );
@@ -9313,6 +9411,13 @@ const REWORDED_EXEMPT: &[(&str, &str, &str, usize, &str)] = &[
         "the placement of the caller's key in locked memory, kept as its words: no error to carry",
     ),
     (
+        "src/error.rs",
+        "marked",
+        "Marked(kind, e)",
+        1,
+        "the library's mark of a kind, which carries the caught error whole",
+    ),
+    (
         "src/db/vault.rs",
         "sync_failed",
         "SyncFailed(e)",
@@ -9452,53 +9557,53 @@ fn a_site_planted_beside_an_exempt_one_is_red() {
 #[test]
 fn a_planted_rewording_is_found() {
     let planted = r#"
-fn a(e: std::io::Error) -> std::io::Error {
+fn a(e: std::io::Error) -> supdb::Error {
     err(&format!("segment read: {e}"))
 }
-fn b(r: std::io::Result<()>) -> std::io::Result<()> {
+fn b(r: supdb::Result<()>) -> supdb::Result<()> {
     r.map_err(|e| {
         std::io::Error::other(format!(
             "seal finish: {e:?}"
         ))
     })
 }
-fn c(e: std::io::Error) -> std::io::Error {
+fn c(e: std::io::Error) -> supdb::Error {
     std::io::Error::new(std::io::ErrorKind::InvalidData, format!("x: {e}"))
 }
-fn d(e: std::io::Error) -> std::io::Error {
+fn d(e: std::io::Error) -> supdb::Error {
     vault::context(e, "segment read")
 }
-fn h(e: std::io::Error) -> std::io::Error {
+fn h(e: std::io::Error) -> supdb::Error {
     std::io::Error::new(e.kind(), format!("of its kind: {e}"))
 }
-fn i(r: std::io::Result<()>) -> std::io::Result<()> {
+fn i(r: supdb::Result<()>) -> supdb::Result<()> {
     r.map_err(|failed| err(&format!("another name: {failed}")))
 }
-fn j(e: std::io::Error) -> std::io::Error {
+fn j(e: std::io::Error) -> supdb::Error {
     std::io::Error::other(format!("by position: {}", e))
 }
-fn k(e: &std::io::Error) -> std::io::Error {
+fn k(e: &std::io::Error) -> supdb::Error {
     err(&format!("its words: {}", e.to_string()))
 }
-fn l(held: &Option<std::io::Error>) -> std::io::Error {
+fn l(held: &Option<std::io::Error>) -> supdb::Error {
     let kept = held.as_ref().expect("one");
     std::io::Error::new(kept.kind(), kept.to_string())
 }
-fn m(e: std::io::Error) -> std::io::Error {
+fn m(e: std::io::Error) -> supdb::Error {
     vault::reworded(&e, format!("of its kind: {e}"))
 }
-fn n(count: u64) -> std::io::Error {
+fn n(count: u64) -> supdb::Error {
     std::io::Error::new(std::io::ErrorKind::Other, format!("{} keys", count))
 }
-fn f(n: u64) -> std::io::Error {
+fn f(n: u64) -> supdb::Error {
     err(&format!("{n} keys: {e_count}"))
 }
-fn m(e: std::io::Error) -> std::io::Error {
+fn m(e: std::io::Error) -> supdb::Error {
     std::io::Error::new(e.kind(), "of its kind, in words of its own")
 }
 #[cfg(test)]
 mod tests {
-    fn g(e: std::io::Error) -> std::io::Error {
+    fn g(e: std::io::Error) -> supdb::Error {
         err(&format!("in a test: {e}"))
     }
 }
@@ -9522,4 +9627,146 @@ mod tests {
         ],
         "{hits:?}"
     );
+}
+
+/// The `io::ErrorKind`s the library names outside its tests, each with the
+/// line it is named on, and the kinds `error.rs`'s map (`kind_of`) gives an
+/// arm of their own.
+fn io_kinds_named(
+    src: &BTreeMap<String, String>,
+) -> (Vec<(String, usize, String)>, BTreeSet<String>) {
+    const OURS: &[&str] = &[
+        "Io", "Damaged", "Exists", "NoStore", "Locked", "Refused", "WrongKey", "Kept", "Internal",
+    ];
+    let mut named = Vec::new();
+    for (file, text) in src
+        .iter()
+        .filter(|(f, _)| f.ends_with(".rs") && *f != "src/error.rs")
+    {
+        for (ln, l) in regions(text).iter().enumerate() {
+            if l.test {
+                continue;
+            }
+            let code = l.code.as_str();
+            let mut at = 0;
+            while let Some(i) = code[at..].find("ErrorKind::") {
+                let start = at + i;
+                let name: String = code[start + "ErrorKind::".len()..]
+                    .chars()
+                    .take_while(|c| c.is_alphanumeric() || *c == '_')
+                    .collect();
+                // The library's own kind, named as `crate::ErrorKind` or
+                // `supdb::ErrorKind`, is not one of the system's.
+                let ours = code[..start].ends_with("crate::") || code[..start].ends_with("supdb::");
+                if !(ours || name.is_empty() || OURS.contains(&name.as_str())) {
+                    named.push((file.clone(), ln + 1, name));
+                }
+                at = start + "ErrorKind::".len();
+            }
+        }
+    }
+    let map = &src["src/error.rs"];
+    let body = &map[map.find("fn kind_of").expect("the map")..];
+    let body = &body[..body.find("\n}\n").expect("the map's end")];
+    let mut arms = BTreeSet::new();
+    let mut at = 0;
+    while let Some(i) = body[at..].find("K::") {
+        let s = at + i + 3;
+        let name: String = body[s..]
+            .chars()
+            .take_while(|c| c.is_alphanumeric() || *c == '_')
+            .collect();
+        arms.insert(name);
+        at = s;
+    }
+    (named, arms)
+}
+
+/// No error becomes the system's (`ErrorKind::Io`) by falling through the
+/// map: every `io::ErrorKind` the library makes an error of, or matches
+/// one by, has an arm of its own in `kind_of`, which reads the library's
+/// kind from it.
+#[test]
+fn every_io_kind_the_library_names_has_its_arm_in_the_map() {
+    let (named, arms) = io_kinds_named(&sources(&root()));
+    assert!(
+        named.len() > 50,
+        "premise: the library's kinds found: {}",
+        named.len()
+    );
+    let missing: Vec<String> = named
+        .iter()
+        .filter(|(_, _, k)| !arms.contains(k))
+        .map(|(f, ln, k)| format!("{f}:{ln}: ErrorKind::{k}"))
+        .collect();
+    assert!(
+        missing.is_empty(),
+        "kinds the library names with no arm of their own in error.rs's map:\n  {}",
+        missing.join("\n  ")
+    );
+}
+
+/// A kind named in the library and taken out of the map is found.
+#[test]
+fn a_kind_the_map_has_no_arm_for_is_found() {
+    let mut src = sources(&root());
+    let map = src["src/error.rs"].replace("K::Deadlock", "K::Other");
+    src.insert("src/error.rs".to_string(), map);
+    let (named, arms) = io_kinds_named(&src);
+    assert!(
+        named.iter().any(|(_, _, k)| k == "Deadlock") && !arms.contains("Deadlock"),
+        "the planted gap is found"
+    );
+}
+
+/// The error vocabulary names nothing of either side: a path to the
+/// cipher's module planted in `error.rs` is refused.
+#[test]
+fn the_error_vocabulary_naming_a_side_fails() {
+    let listed = couplings(&root());
+    let src = edited("src/error.rs", |t| {
+        format!("{t}\npub(crate) fn probe() -> usize {{ crate::crypt::NONCE }}\n")
+    });
+    let e = check(&src, &listed).expect_err("a path to the cipher from the error module");
+    assert!(
+        e.contains("src/error.rs:") && e.contains("names an item of the crate's outside it"),
+        "{e}"
+    );
+}
+
+/// The error vocabulary is named by the encryption side as std's is, and
+/// nothing else of the crate is: a path from the cipher's module to the
+/// segment reader stays a path out, beside every `crate::Result` there.
+#[test]
+fn the_encryption_side_naming_the_crate_beyond_its_error_fails() {
+    let listed = couplings(&root());
+    let src = edited("src/crypt.rs", |t| {
+        format!("{t}\npub fn probe() -> crate::Result<usize> {{ Ok(crate::blob::Blob::<crate::bytes::VecBytes>::probe_len()) }}\n")
+    });
+    let e = check(&src, &listed).expect_err("a path to the reader from the cipher");
+    assert!(
+        e.contains("src/crypt.rs path out of the encryption modules code: 1 > 0"),
+        "{e}"
+    );
+}
+
+/// A form's method given to the crate's `Error`, named bare, is counted
+/// as a method of a type both sides name; one given to std's `io::Error`,
+/// written from `std`, is std's and not counted, though its last word is
+/// the same.
+#[test]
+fn a_forms_impl_of_the_crates_error_is_counted_and_of_stds_is_not() {
+    let listed = couplings(&root());
+    let src = edited("src/db/zpages.rs", |t| {
+        format!("{t}\nuse crate::Error;\ntrait WallProbe {{}}\nimpl WallProbe for Error {{}}\n")
+    });
+    let e = check(&src, &listed).expect_err("a form's impl of the crate's error");
+    assert!(
+        e.contains("src/db/zpages.rs impl of a seam or encryption type code: 1 > 0"),
+        "{e}"
+    );
+    let src = edited("src/db/zpages.rs", |t| {
+        format!("{t}\ntrait WallProbe {{}}\nimpl WallProbe for std::io::Error {{}}\n")
+    });
+    check(&src, &listed).expect("an impl of std's io::Error is std's");
 }
