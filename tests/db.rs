@@ -308,6 +308,93 @@ fn a_transaction_is_all_or_nothing_and_sees_its_own_writes() {
     assert!(read_vec(&db, b"y").is_empty());
 }
 
+/// A transaction's reads of its own writes against a model, with reads
+/// drawn among the stagings: the first read indexes what is staged and
+/// every staging after it keeps the index, so a read before any staging,
+/// one after many, and stagings after reads all meet the model. Keys are
+/// drawn from a small pool that holds the empty key and a key of `0xff`
+/// bytes, over a store that holds values for some of them.
+#[test]
+fn a_transaction_reads_its_writes_by_key_wherever_its_first_read_falls() {
+    let d = dir("txnindex");
+    let mut db = Db::create(&d, common::options()).unwrap();
+    let pool: [&[u8]; 6] = [b"", b"a", b"ab", b"b", &[0xff; 3], b"zz"];
+    let mut store: HashMap<Vec<u8>, Vec<Vec<u8>>> = HashMap::new();
+    for (i, k) in pool.iter().enumerate().filter(|(i, _)| i % 2 == 0) {
+        for j in 0..=i {
+            let v = format!("store-{i}-{j}").into_bytes();
+            db.append(k, &v);
+            store.entry(k.to_vec()).or_default().push(v);
+        }
+    }
+    db.commit().unwrap();
+    let mut rng = 0x9E37_79B9_7F4A_7C15u64;
+    let mut next = |n: u64| {
+        rng ^= rng << 13;
+        rng ^= rng >> 7;
+        rng ^= rng << 17;
+        rng % n
+    };
+    // How many stagings came before each transaction's first read, so the
+    // premise -- first reads both before any staging and after many -- is
+    // asserted, not assumed.
+    let mut firsts = Vec::new();
+    for round in 0..200 {
+        let mut model = store.clone();
+        let mut tx = db.begin();
+        let (mut staged, mut first) = (0usize, None);
+        let reads_from = if round % 4 == 0 { 0 } else { next(40) as usize };
+        for step in 0..60usize {
+            let k = pool[next(pool.len() as u64) as usize];
+            match next(6) {
+                0..=2 => {
+                    let v = format!("tx-{round}-{step}").into_bytes();
+                    tx.append(k, &v);
+                    model.entry(k.to_vec()).or_default().push(v);
+                    staged += 1;
+                }
+                3 => {
+                    tx.delete(k);
+                    model.remove(k);
+                    staged += 1;
+                }
+                _ if step >= reads_from => {
+                    first.get_or_insert(staged);
+                    let want = model.get(k).cloned().unwrap_or_default();
+                    let mut got = Vec::new();
+                    let n = tx.read_all(k, vf(&mut |v| got.push(v.to_vec()))).unwrap();
+                    assert_eq!(got, want, "round {round} step {step}: {k:?}'s values");
+                    assert_eq!(
+                        n,
+                        want.len() as u64,
+                        "round {round} step {step}: the read's count"
+                    );
+                    assert_eq!(
+                        tx.count(k).unwrap(),
+                        want.len() as u64,
+                        "round {round}: count"
+                    );
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(tx.len(), staged);
+        firsts.extend(first);
+        if round % 3 == 0 {
+            tx.commit().unwrap();
+            store = model;
+        }
+    }
+    assert!(firsts.contains(&0), "a first read before any staging");
+    assert!(
+        firsts.iter().any(|&f| f >= 20),
+        "a first read after many stagings: {firsts:?}"
+    );
+    for k in pool {
+        assert_eq!(read_vec(&db, k), store.get(k).cloned().unwrap_or_default());
+    }
+}
+
 #[test]
 fn crash_between_rename_and_wal_reset_does_not_duplicate() {
     // The window the segment file name exists for: the seal's segment is

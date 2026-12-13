@@ -54198,6 +54198,7 @@ impl Db {
         Txn {
             db: self,
             ops: Vec::new(),
+            staged: std::cell::OnceCell::new(),
         }
     }
 
@@ -61633,14 +61634,127 @@ impl Db {
 pub struct Txn<'a> {
     db: &'a mut Db,
     ops: Vec<(Vec<u8>, Option<Vec<u8>>)>,
+    /// Where each key's staged operations are, built at the first read
+    /// and kept by every staging after it: a transaction that never reads
+    /// pays nothing for it, and one that reads searches its writes by key
+    /// rather than in order.
+    staged: std::cell::OnceCell<Staged>,
+}
+
+/// A transaction's staged operations by key: for each key, the puts it
+/// stages since its last staged delete, as a chain through `next` over
+/// positions in `Txn::ops`, and whether a delete is staged at all.
+struct Staged {
+    keys: std::collections::HashMap<Box<[u8]>, StagedKey, StagedHash>,
+    /// For each position in `ops`, the position of the key's next staged
+    /// put, or `STAGED_END`.
+    next: Vec<u32>,
+}
+
+/// One key's chain in `Staged`: its first and last staged put since its
+/// last staged delete (`STAGED_END` for none), how many, and whether a
+/// delete is staged, so the store's values are not read.
+struct StagedKey {
+    first: u32,
+    last: u32,
+    puts: u64,
+    deleted: bool,
+}
+
+const STAGED_END: u32 = u32::MAX;
+
+/// The staged index's hash: the tables' keyed hash (`Seed::table_hash`)
+/// under one seed a process draws at its first transaction's first read,
+/// where the standard map's would draw keys and run SipHash at every read,
+/// a few hundred instructions against a read of a batch of one.
+#[derive(Clone, Copy)]
+struct StagedHash(flatindex::Seed);
+
+impl StagedHash {
+    fn new() -> StagedHash {
+        static SEED: std::sync::OnceLock<flatindex::Seed> = std::sync::OnceLock::new();
+        StagedHash(*SEED.get_or_init(flatindex::Seed::draw))
+    }
+}
+
+impl std::hash::BuildHasher for StagedHash {
+    type Hasher = StagedHasher;
+    fn build_hasher(&self) -> StagedHasher {
+        StagedHasher(self.0, 0)
+    }
+}
+
+/// A hash of one key: a slice's hash writes its length and then its
+/// bytes, and the keyed hash takes the length in with the bytes.
+struct StagedHasher(flatindex::Seed, u64);
+
+impl std::hash::Hasher for StagedHasher {
+    fn write(&mut self, bytes: &[u8]) {
+        self.1 = self.0.table_hash(bytes);
+    }
+    fn write_usize(&mut self, _len: usize) {}
+    fn finish(&self) -> u64 {
+        self.1
+    }
+}
+
+impl Staged {
+    fn build(ops: &[(Vec<u8>, Option<Vec<u8>>)]) -> Staged {
+        let mut s = Staged {
+            keys: std::collections::HashMap::with_capacity_and_hasher(ops.len(), StagedHash::new()),
+            next: Vec::with_capacity(ops.len()),
+        };
+        for (i, (k, v)) in ops.iter().enumerate() {
+            s.stage(i, k, v.is_some());
+        }
+        s
+    }
+
+    /// Stage the operation at position `i` of `ops`: a put of `key` where
+    /// `put`, else a delete.
+    fn stage(&mut self, i: usize, key: &[u8], put: bool) {
+        let i = u32::try_from(i).expect("a transaction stages fewer than 2^32 operations");
+        debug_assert_eq!(self.next.len(), i as usize, "staged in the order of `ops`");
+        self.next.push(STAGED_END);
+        let e = match self.keys.get_mut(key) {
+            Some(e) => e,
+            None => self.keys.entry(key.into()).or_insert(StagedKey {
+                first: STAGED_END,
+                last: STAGED_END,
+                puts: 0,
+                deleted: false,
+            }),
+        };
+        if !put {
+            *e = StagedKey {
+                first: STAGED_END,
+                last: STAGED_END,
+                puts: 0,
+                deleted: true,
+            };
+            return;
+        }
+        match e.last {
+            STAGED_END => e.first = i,
+            last => self.next[last as usize] = i,
+        }
+        e.last = i;
+        e.puts += 1;
+    }
 }
 
 impl Txn<'_> {
     pub fn append(&mut self, key: &[u8], value: &[u8]) {
+        if let Some(s) = self.staged.get_mut() {
+            s.stage(self.ops.len(), key, true);
+        }
         self.ops.push((key.to_vec(), Some(value.to_vec())));
     }
 
     pub fn delete(&mut self, key: &[u8]) {
+        if let Some(s) = self.staged.get_mut() {
+            s.stage(self.ops.len(), key, false);
+        }
         self.ops.push((key.to_vec(), None));
     }
 
@@ -61694,39 +61808,39 @@ impl Txn<'_> {
     }
 
     /// The key's values as this transaction sees them: the store's, then its
-    /// own staged operations applied in order. A key the transaction has not
-    /// touched reads straight through.
+    /// own staged operations applied in order, so a staged delete drops
+    /// the store's values and the puts staged before it. A key the
+    /// transaction has not touched reads straight through. The first read
+    /// indexes the staged operations by key, and the staging after it keeps
+    /// the index, so a read finds its key's operations without passing the
+    /// others.
     pub fn read_all<F: FnMut(&[u8])>(&self, key: &[u8], mut f: F) -> Result<u64> {
-        if !self.ops.iter().any(|(k, _)| k.as_slice() == key) {
+        let staged = self.staged.get_or_init(|| Staged::build(&self.ops));
+        let Some(e) = staged.keys.get(key) else {
             return self.db.read_all(key, f);
+        };
+        let mut n = 0;
+        if !e.deleted {
+            n = self.db.read_all(key, &mut f)?;
         }
-        let mut vals: Vec<Vec<u8>> = Vec::new();
-        self.db.read_all(key, |v| vals.push(v.to_vec()))?;
-        for (k, v) in &self.ops {
-            if k.as_slice() == key {
-                match v {
-                    Some(v) => vals.push(v.clone()),
-                    None => vals.clear(),
-                }
-            }
+        let mut i = e.first;
+        while i != STAGED_END {
+            let v = self.ops[i as usize].1.as_deref();
+            f(v.expect("a key's chain holds its puts"));
+            i = staged.next[i as usize];
         }
-        for v in &vals {
-            f(v);
-        }
-        Ok(vals.len() as u64)
+        Ok(n + e.puts)
     }
 
+    /// The key's values as this transaction sees them, counted as
+    /// `read_all` reads them.
     pub fn count(&self, key: &[u8]) -> Result<u64> {
-        let mut n = self.db.count(key)?;
-        for (k, v) in &self.ops {
-            if k.as_slice() == key {
-                match v {
-                    Some(_) => n += 1,
-                    None => n = 0,
-                }
-            }
+        let staged = self.staged.get_or_init(|| Staged::build(&self.ops));
+        match staged.keys.get(key) {
+            None => self.db.count(key),
+            Some(e) if e.deleted => Ok(e.puts),
+            Some(e) => Ok(self.db.count(key)? + e.puts),
         }
-        Ok(n)
     }
 
     /// Apply every staged operation and commit them as one batch. A
@@ -61734,7 +61848,7 @@ impl Txn<'_> {
     /// than [`MAX_VALUE_LEN`] is refused whole with `InvalidInput`, before
     /// any of it is applied.
     pub fn commit(self) -> Result<()> {
-        let Txn { db, ops } = self;
+        let Txn { db, ops, .. } = self;
         ops.iter()
             .try_for_each(|(k, v)| write_fits(k, v.as_deref().unwrap_or(&[])))?;
         for (k, v) in ops {
