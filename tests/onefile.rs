@@ -611,21 +611,30 @@ fn a_data_file_beside_no_slot_is_refused_and_a_creations_alone_is_swept_in(
         "{e}"
     );
     assert_eq!(listing(&d), before);
-    // A store whose creation wrote its data file and no manifest held
-    // nothing: it opens as a store of files, and the data file goes.
+    // A store whose creation wrote its data file and whose slots are
+    // emptied since -- a creation writes its first slot before it returns,
+    // so no crash leaves this -- has no slot to read, and nothing beside it
+    // that only a slot names: refused as a store from before manifests,
+    // format version 1, which this release does not read, and left as
+    // found.
     let d = tdir(tag, "no-slot-new");
     let d = kill(Db::create(&d, small(true)).unwrap(), &d);
     for s in ["manifest", "manifest.alt"] {
         std::fs::write(d.join(s), b"").unwrap();
     }
-    let mut db = Db::open(&d, small(true)).unwrap();
-    assert!(db.one_counts().is_none());
-    assert!(!d.join("store.one").exists());
-    let mut model = BTreeMap::new();
-    load(&mut db, &mut model, 500, "a");
-    db.flush().unwrap();
-    assert_eq!(dump(&db), model);
-    assert!(!own_files(&d).is_empty());
+    let before = listing(&d);
+    let e = Db::open(&d, small(true))
+        .err()
+        .expect("no slot beside an empty data file");
+    assert_eq!(e.kind(), std::io::ErrorKind::Unsupported, "{e}");
+    assert!(
+        e.to_string().starts_with(&format!(
+            "the store at {} is format version 1, an older release's",
+            d.display()
+        )),
+        "{e}"
+    );
+    assert_eq!(listing(&d), before);
 }
 
 #[test]

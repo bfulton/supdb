@@ -50922,6 +50922,8 @@ impl Db {
             None => StoreLock::take(dir)?,
         };
         let decoy = held.as_ref().map(vault::Held::dir);
+        // The directory the caller named, which a refusal names.
+        let named = dir;
         let dir = decoy.as_deref().unwrap_or(dir);
         // Under a cipher nothing of a segment is decrypted by an open but
         // what the open reads -- a header, a key or two, a level-0 piece's
@@ -50975,7 +50977,7 @@ impl Db {
         // which has one from birth: refused before anything is synced,
         // removed or written (`Db::no_slot_refusal`).
         if slots.is_empty() {
-            return Err(Db::no_slot_refusal(dir, held.is_some())?);
+            return Err(Db::no_slot_refusal(dir, named, held.is_some())?);
         }
         let manifest: Manifest = slots.remove(0);
         // Both slots made durable as the page cache holds them before
@@ -52835,8 +52837,9 @@ impl Db {
     /// that holds segments, or under a cipher a segment's envelope, which
     /// only a slot names, is a store whose manifest is gone; anything else
     /// is a store from before manifests, of format version 1, which this
-    /// release does not read (`STORE_FORMAT_OLDEST`).
-    fn no_slot_refusal(dir: &Path, cipher: bool) -> Result<std::io::Error> {
+    /// release does not read (`STORE_FORMAT_OLDEST`), refused by `named`,
+    /// the directory the caller named.
+    fn no_slot_refusal(dir: &Path, named: &Path, cipher: bool) -> Result<std::io::Error> {
         let on_disk = vault::names(dir)?;
         let listed = {
             let mut l = on_disk.clone();
@@ -52874,7 +52877,7 @@ impl Db {
                      segments only a slot names; nothing was removed",
             ));
         }
-        Ok(check_store_format(dir, 1).expect_err("version 1 is refused"))
+        Ok(check_store_format(named, 1).expect_err("version 1 is refused"))
     }
 
     fn open_refusals(
