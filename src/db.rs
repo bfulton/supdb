@@ -1603,6 +1603,10 @@ const AHEAD_OUT_OF_CORE_SCANS: u64 = 100_000;
 /// the field, under `testing`.
 const DIRECT_MAP_BYTES: usize = 0;
 
+/// `Options::forms_settle_backlog_pct` as the library ships it; a test sets
+/// the field, under `testing`.
+const FORMS_SETTLE_BACKLOG_PCT: usize = 2;
+
 #[derive(Clone, Debug)]
 pub struct Options {
     /// When a commit is made durable (`SyncPolicy`): `Always`, the default,
@@ -2874,6 +2878,7 @@ pub struct Options {
     /// crosses or the first read after it, and the point that reads
     /// after a tenth of the store rewritten was at half of LMDB either
     /// way this engine charged it to the reads.
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub forms_settle_backlog_pct: usize,
     /// A commit near reads (`reads_around`: a scan in the
@@ -4949,6 +4954,15 @@ impl Options {
     /// its accessor, which is the field under the feature and nothing in a
     /// build without it, where the option does not exist.
     #[cfg(feature = "testing")]
+    pub(crate) fn forms_settle_backlog_pct(&self) -> usize {
+        self.forms_settle_backlog_pct
+    }
+    #[cfg(not(feature = "testing"))]
+    #[inline(always)]
+    pub(crate) fn forms_settle_backlog_pct(&self) -> usize {
+        FORMS_SETTLE_BACKLOG_PCT
+    }
+    #[cfg(feature = "testing")]
     pub(crate) fn direct_map_bytes(&self) -> usize {
         self.direct_map_bytes
     }
@@ -5247,7 +5261,8 @@ impl Default for Options {
             commit_forms_build: true,
             share_snapshot: true,
             snapshot_adopt_behind: 0,
-            forms_settle_backlog_pct: 2,
+            #[cfg(feature = "testing")]
+            forms_settle_backlog_pct: FORMS_SETTLE_BACKLOG_PCT,
             forms_settle_every: true,
             forms_settle_builds: true,
             forms_settle_builds_filed: false,
@@ -44096,10 +44111,10 @@ impl Reader {
             self.opts.forms_settle_every && (!self.opts.forms_settle_builds || self.settle_room());
         let bound = if every {
             1
-        } else if self.opts.forms_settle_backlog_pct == 0 {
+        } else if self.opts.forms_settle_backlog_pct() == 0 {
             usize::MAX
         } else {
-            (keys / 100 * self.opts.forms_settle_backlog_pct).max(1)
+            (keys / 100 * self.opts.forms_settle_backlog_pct()).max(1)
         };
         // The writes since the last scan over the store, through whichever
         // handle: the log's growth since this handle last counted it, the

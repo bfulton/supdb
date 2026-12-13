@@ -78,7 +78,6 @@ Options::forms_fit_shed	arm	supdb-cache256tofitnoshed
 Options::forms_fit_sweep	arm	supdb-cache256tofitnosweep
 Options::forms_fit_when_short	arm	supdb-nofitshort, supdb-nozpagesnofitshort
 Options::forms_from_reader_scans	arm	supdb-lazyforms, supdb-settle
-Options::forms_settle_backlog_pct	experiment	set by no arm: to be sorted
 Options::forms_settle_builds	arm	supdb-cache64tofitautozpages
 Options::forms_settle_builds_filed	arm	supdb-ingestsettlebuildsfiled, supdb-settlebuildsfiled
 Options::forms_settle_every	arm	supdb-cache64tofitautozpages
