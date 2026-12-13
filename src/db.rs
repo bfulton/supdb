@@ -59651,17 +59651,14 @@ impl Db {
     pub fn release_seal_landing_once_taken(&self) -> std::thread::JoinHandle<bool> {
         let shared = self.shared.clone();
         std::thread::spawn(move || {
-            let t = std::time::Instant::now();
-            // A poll that sleeps before it looks: every step of it is taken
-            // whether the writer took the error before the first look or
+            // Polled every millisecond, half a minute's polls at most, each
+            // sleeping before it looks: every line of the poll is taken at
+            // its first look, whether the writer took the error before it or
             // after, so no line of the seam is a schedule's (`cover`).
-            let taken = loop {
+            let taken = (0..30_000).any(|_| {
                 std::thread::sleep(std::time::Duration::from_millis(1));
-                let taken = shared.maint_err.load(AtomicOrdering::Acquire).is_null();
-                if taken || t.elapsed() > std::time::Duration::from_secs(30) {
-                    break taken;
-                }
-            };
+                shared.maint_err.load(AtomicOrdering::Acquire).is_null()
+            });
             std::thread::sleep(std::time::Duration::from_millis(200));
             shared
                 .seal_hold
@@ -64676,13 +64673,13 @@ impl Db {
             let t = std::time::Instant::now();
             let waited = |t: &std::time::Instant| t.elapsed() < std::time::Duration::from_secs(60);
             // Each poll sleeps before it looks, so that every line of it is
-            // taken whether its condition held at the first look or not
-            // (`cover`).
-            let poll = |until: &dyn Fn() -> bool| loop {
-                std::thread::sleep(std::time::Duration::from_micros(200));
-                if until() || !waited(&t) {
-                    break;
-                }
+            // taken at its first look whether its condition held there or
+            // not (`cover`).
+            let poll = |until: &dyn Fn() -> bool| {
+                std::iter::repeat(()).any(|()| {
+                    std::thread::sleep(std::time::Duration::from_micros(200));
+                    until() || !waited(&t)
+                })
             };
             poll(&|| shared.kept_holding.load(AtomicOrdering::Acquire) & 2 != 0);
             let landed = shared.tables_landed.load(AtomicOrdering::Acquire);
@@ -79611,7 +79608,7 @@ mod cipher_looks {
                 db.commit().unwrap();
                 db.seal().unwrap();
             }
-            crate::wait_for_with(
+            crate::bytes::wait_for_with(
                 || {
                     if db.merges_in_flight() > 0 {
                         return true;
@@ -79625,7 +79622,7 @@ mod cipher_looks {
             let pager = db.shared.pager.clone().expect("a store under a cipher");
             // The cache back under its budget with nothing reading, and
             // its peak started again there: what follows is the drop's.
-            crate::wait_for_with(
+            crate::bytes::wait_for_with(
                 || pager.held() <= pager.budget(),
                 || {
                     format!(
@@ -79709,7 +79706,7 @@ mod cipher_looks {
                 let decoy = decoy.clone();
                 std::thread::spawn(move || {
                     let t = std::time::Instant::now();
-                    crate::wait_for("a form owed to the held envelope, or the bound", || {
+                    crate::bytes::wait_for("a form owed to what the gate holds, or the bound", || {
                         owed(&decoy) > 0 || t.elapsed() >= std::time::Duration::from_secs(20)
                     });
                     drop(gate);
@@ -79851,12 +79848,12 @@ mod cipher_looks {
         }
         // A merge held before it reads, and no seal left to write an
         // envelope of its own.
-        crate::wait_for("a merge over the pieces and the seals' landings", || {
+        crate::bytes::wait_for("a merge over the pieces and the seals' landings", || {
             db.in_flight() == (false, true)
         });
         let gate = vault::tests::gate_persists(&dir);
         db.hold_merge_start(false);
-        crate::wait_for("the merge's first output at its envelope", || {
+        crate::bytes::wait_for("the merge's first output at its envelope", || {
             vault::tests::persist_gate_reached(&dir)
         });
         let pager = db.shared.pager.clone().expect("a store under a cipher");
@@ -79886,7 +79883,7 @@ mod cipher_looks {
         // The merge still stands at its gate, and the cache has given back
         // what the handle read past the budget, or does so now.
         let gave = || pager.counts().evicted_bytes - before.evicted_bytes;
-        crate::wait_for_with(
+        crate::bytes::wait_for_with(
             || gave() >= read - 2 * cache,
             || {
                 format!(
@@ -79992,12 +79989,12 @@ mod cipher_looks {
             db.commit().unwrap();
             db.seal().unwrap();
         }
-        crate::wait_for("a merge held before it reads, every seal landed", || {
+        crate::bytes::wait_for("a merge held before it reads, every seal landed", || {
             db.in_flight() == (false, true)
         });
         let gate = vault::tests::gate_persists(&dir);
         db.hold_merge_start(false);
-        crate::wait_for("the merge's first output at its envelope", || {
+        crate::bytes::wait_for("the merge's first output at its envelope", || {
             vault::tests::persist_gate_reached(&dir)
         });
         vault::mark_failed_dir(&dir);
@@ -80021,13 +80018,13 @@ mod cipher_looks {
         db.commit().unwrap();
         let gate = vault::tests::gate_persists(&dir);
         db.seal().unwrap();
-        crate::wait_for(
+        crate::bytes::wait_for(
             "the seal's readable landing and its envelope at the gate",
             || db.levels() != (0, 0) && vault::tests::persist_gate_reached(&dir),
         );
         vault::mark_failed_dir(&dir);
         drop(gate);
-        crate::wait_for("the seal's end", || !db.in_flight().0);
+        crate::bytes::wait_for("the seal's end", || !db.in_flight().0);
         assert!(
             db.seals_wedged(),
             "the seal named its envelope over a failed fsync it never heard of"
@@ -80134,7 +80131,7 @@ mod cipher_looks {
                 );
             }
             let pager = db.shared.pager.clone().expect("a store under a cipher");
-            crate::wait_for_with(
+            crate::bytes::wait_for_with(
                 || pager.held() <= pager.budget(),
                 || {
                     format!(
@@ -84212,7 +84209,7 @@ mod finish_coding {
             epoch: std::time::Instant::now(),
         };
         finish.build(&name);
-        crate::wait_for("the finish build ends", || {
+        crate::bytes::wait_for("the finish build ends", || {
             db.shared.z_finish_live.load(AtomicOrdering::Acquire) == 0
         });
         let coded = db
@@ -84244,7 +84241,7 @@ mod finish_coding {
             ..finish
         };
         finish.build(&name);
-        crate::wait_for("the finish build ends", || {
+        crate::bytes::wait_for("the finish build ends", || {
             db.shared.z_finish_live.load(AtomicOrdering::Acquire) == 0
         });
         let bytes = std::fs::read(segs.join(zfile::zpg_name(id, end))).unwrap();
@@ -84315,7 +84312,7 @@ mod finish_coding {
         let shared = db.shared.clone();
         let lift = std::thread::spawn(move || {
             let t = std::time::Instant::now();
-            crate::wait_for("the wait's park, or the deadline", || {
+            crate::bytes::wait_for("the wait's park, or the deadline", || {
                 shared.z_finish_wakers.counts().0 > before.0 || t.elapsed() >= WAKE_TEST_DEADLINE
             });
             shared
@@ -84385,7 +84382,7 @@ mod finish_coding {
             .finish_end_pause
             .store(true, AtomicOrdering::Release);
         finish.build(&name);
-        crate::wait_for("the finish build says it has ended", || {
+        crate::bytes::wait_for("the finish build says it has ended", || {
             db.shared.z_finish_live.load(AtomicOrdering::Acquire) == 0
         });
         // The premise: the build ran, and its thread stands at its word.
@@ -84407,7 +84404,7 @@ mod finish_coding {
             (1, 1),
             "the holds of the store's shared state a builder keeps past its word, and its count"
         );
-        crate::wait_for("the builder's thread ends", || {
+        crate::bytes::wait_for("the builder's thread ends", || {
             holds() == held && jobs() == counted
         });
         db.close().unwrap();
@@ -84486,7 +84483,7 @@ mod finish_coding {
             .store(true, AtomicOrdering::Release);
         finish.build(&Db::seg_name(7, 7));
         drop(finish);
-        crate::wait_for("the build's end", || {
+        crate::bytes::wait_for("the build's end", || {
             db.shared.z_finish_live.load(AtomicOrdering::Acquire) == 0
         });
         let shared = db.shared.clone();
@@ -84497,7 +84494,7 @@ mod finish_coding {
         });
         // The close at its join of the build's thread, which lingers: a
         // close that only waited for the count never comes to it.
-        crate::wait_for("the close's join of the build's thread", || {
+        crate::bytes::wait_for("the close's join of the build's thread", || {
             shared.finish_joining.load(AtomicOrdering::Acquire)
         });
         assert!(
@@ -84672,9 +84669,9 @@ mod finish_coding {
             }
             db.commit().unwrap();
             db.seal().unwrap();
-            crate::wait_for("the seal's landing", || !db.in_flight().0);
+            crate::bytes::wait_for("the seal's landing", || !db.in_flight().0);
         }
-        crate::wait_for("the merge at its directory's sync", || {
+        crate::bytes::wait_for("the merge at its directory's sync", || {
             db.merge_waits_at_sync()
         });
         assert_eq!(
@@ -85780,9 +85777,9 @@ mod one_file_marks {
             }
             db.commit().unwrap();
             db.seal().unwrap();
-            crate::wait_for("the seal's landing", || !db.in_flight().0);
+            crate::bytes::wait_for("the seal's landing", || !db.in_flight().0);
         }
-        crate::wait_for("the merge's start", || db.in_flight().1);
+        crate::bytes::wait_for("the merge's start", || db.in_flight().1);
         before(&mut db);
         let one = vault::one_under(&d).expect("the store's table");
         let armed = Arc::new(AtomicBool::new(true));
@@ -85801,7 +85798,7 @@ mod one_file_marks {
         }
         let p = Parked { go, one };
         db.hold_merge_start(false);
-        crate::wait_for("the merge's output at its sync", || {
+        crate::bytes::wait_for("the merge's output at its sync", || {
             parked.load(AtomicOrdering::Acquire)
         });
         (db, d, opts, p, model)
@@ -85871,7 +85868,7 @@ mod one_file_marks {
             }
             db.commit().unwrap();
             db.seal().unwrap();
-            crate::wait_past("the third seal's freeze", segs as u64, || {
+            crate::bytes::wait_past("the third seal's freeze", segs as u64, || {
                 db.segments() as u64
             });
         });
@@ -85879,7 +85876,7 @@ mod one_file_marks {
         let heard = p.one.heard();
         db.fail_next_one_sync(true);
         db.hold_seal_durable(false);
-        crate::wait_for("the queue's stop", || db.seals_wedged());
+        crate::bytes::wait_for("the queue's stop", || db.seals_wedged());
         assert!(
             !db.one_sync_fault_pending(),
             "premise: the seal's sync took the failure, the merge parked in its own"
@@ -85890,7 +85887,7 @@ mod one_file_marks {
             "premise: nothing heard before the merge's sync goes on"
         );
         p.release();
-        crate::wait_past(
+        crate::bytes::wait_past(
             "the merge's sync hearing of the seal's failure",
             heard,
             || p.one.heard(),
@@ -85948,13 +85945,13 @@ mod one_file_marks {
             "premise: nothing heard before the merge's sync goes on"
         );
         p.release();
-        crate::wait_for("the merge's end", || !db.in_flight().1);
+        crate::bytes::wait_for("the merge's end", || !db.in_flight().1);
         // The count falls where the segment work takes the merge up, before
         // it has the thread's answer (`Maint::join_merge`): a commit between
         // the two answered `Ok`, once in a gate, and every run with that
         // join held there. What the commit below reads is the answer left
         // for the writer.
-        crate::wait_for("the merge's failure left for the writer", || {
+        crate::bytes::wait_for("the merge's failure left for the writer", || {
             !db.shared.maint_err.load(AtomicOrdering::Acquire).is_null()
         });
         assert!(
@@ -86222,7 +86219,7 @@ mod wakes {
         let _ = db.hand_seal(
             move |_| {
                 let t = std::time::Instant::now();
-                crate::wait_for("the join's park, or the deadline", || {
+                crate::bytes::wait_for("the join's park, or the deadline", || {
                     shared.seal_wakers.counts().0 > before.0 || t.elapsed() >= WAKE_TEST_DEADLINE
                 });
                 Err(err("a seal that fails before it names anything"))
@@ -86665,6 +86662,21 @@ mod race_held {
         r
     }
 
+    /// `f` on a thread of its own, its answer or its panic, and a panic of
+    /// the test's own where it has not ended in a minute: a swap or a take
+    /// back that loops for good is a failure with an end.
+    fn ends<T: Send + 'static>(what: &str, f: impl FnOnce() -> T + Send + 'static) -> T {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)));
+        });
+        match rx.recv_timeout(std::time::Duration::from_secs(60)) {
+            Ok(Ok(v)) => v,
+            Ok(Err(p)) => std::panic::resume_unwind(p),
+            Err(_) => panic!("{what}: still waiting a minute on"),
+        }
+    }
+
     fn to() -> UpkeepTo {
         UpkeepTo {
             gen: 1,
@@ -86686,6 +86698,10 @@ mod race_held {
     /// is lost, which the read of it here says.
     #[test]
     fn a_put_whose_swap_another_put_beat_puts_over_the_head_that_stands() {
+        ends("the put another put beat", put_beaten);
+    }
+
+    fn put_beaten() {
         let cache: &'static IdCache<u32> = Box::leak(Box::default());
         cache.put(1, std::sync::Arc::new(10));
         let beaten = std::rc::Rc::new(Cell::new(false));
@@ -86727,6 +86743,10 @@ mod race_held {
     /// where the writer met a pass.
     #[test]
     fn a_take_back_holds_each_move_the_thread_makes_under_it() {
+        ends("the take backs", take_backs);
+    }
+
+    fn take_backs() {
         // The sleep between the read and the swap.
         let lend = Lend::default();
         lend.lend(FormsState::new(), to());
@@ -86777,7 +86797,11 @@ mod race_held {
             "the ask found the pass over and took the upkeep without a park"
         );
         assert_eq!(lend.state.load(AtomicOrdering::Acquire), 0);
-        assert_eq!(lend.waits.load(AtomicOrdering::Relaxed), 1, "a wait counted");
+        assert_eq!(
+            lend.waits.load(AtomicOrdering::Relaxed),
+            1,
+            "a wait counted"
+        );
 
         // The pass still in flight at the ask: put back from another
         // thread once the ask is made, which the ask itself found busy, so
@@ -86797,7 +86821,7 @@ mod race_held {
             || {
                 let h = std::thread::spawn(move || {
                     let out = out;
-                    crate::wait_for("the writer waits on the pass", || {
+                    crate::bytes::wait_for("the writer waits on the pass", || {
                         lend.state.load(AtomicOrdering::Acquire) & LEND_WANT != 0
                     });
                     lend.put_back(Some(out.0), None, None);
@@ -86845,11 +86869,18 @@ mod race_held {
         let e2 = file(&mut since, b"e");
         since.settle();
         let keys: Vec<&[u8]> = since.sorted.iter().map(|&x| since.key(x)).collect();
-        assert_eq!(keys, vec![&b"a"[..], b"b", b"c", b"d", b"e"], "each key once, in order");
+        assert_eq!(
+            keys,
+            vec![&b"a"[..], b"b", b"c", b"d", b"e"],
+            "each key once, in order"
+        );
         assert_eq!(since.sorted[0], a);
         assert_eq!(since.sorted[1], b, "a key not filed again keeps its place");
         assert_eq!(since.sorted[2], c);
-        assert_eq!(since.sorted[3], d2, "the key filed again is its newest filing");
+        assert_eq!(
+            since.sorted[3], d2,
+            "the key filed again is its newest filing"
+        );
         assert!(
             since.sorted[4] == e || since.sorted[4] == e2,
             "a key filed twice since is one"
@@ -86860,4 +86891,141 @@ mod race_held {
         assert_eq!(since.sorted, before);
     }
 
+    /// The layered read-modify-write of a table that recycles what a put
+    /// replaces, through a handle's readers as `Reader::rmw` calls it: the
+    /// chain the put replaced, one put over its tombstone, is retired for
+    /// reuse by the writer that replaced it. In a whole run only a
+    /// handle's rmw the lean path declined came here, which a schedule
+    /// decided; here the table that does not rewrite in place is called
+    /// directly. With the retire taken out, nothing is kept, which the
+    /// count of retired ranges says.
+    #[test]
+    fn a_layered_rmw_over_a_recycling_table_retires_the_chain_it_replaced() {
+        let m = MemTable::new_shared(
+            BlockShape {
+                index_populated: false,
+                seed: crate::db::test_seed(),
+                pool: None,
+                tables: None,
+            },
+            1 << 20,
+            0,
+            true,
+            true,
+            false,
+            false,
+            false,
+            false,
+        )
+        .unwrap();
+        let st = m.shared.as_deref().unwrap();
+        assert!(
+            st.recycles && !m.rewrites,
+            "premise: the table this path is for"
+        );
+        let rd = Readers::new(false);
+        let mut l = TableLocal::default();
+        let k = b"the key".to_vec();
+        let h = m.hash(&k);
+        assert!(m
+            .write_shared(&mut l, Some(&rd), h, &k, SharedWrite::Put(b"first"))
+            .unwrap());
+        assert!(
+            l.retired.is_empty(),
+            "premise: the first put replaced nothing"
+        );
+        let mut given = Vec::new();
+        let done = m.rmw_shared(&mut l, Some(&rd), h, &k, b"second, longer", &mut |v| {
+            given.push(v.to_vec())
+        });
+        assert!(matches!(done, SharedRmw::Whole(true)));
+        assert_eq!(given, vec![b"first".to_vec()]);
+        assert_eq!(
+            l.retired.len(),
+            1,
+            "the replaced chain retired by the writer that replaced it"
+        );
+    }
+
+    /// The builder ahead's install at a scan that finds the builder ended
+    /// and nobody having joined it: the channel drained to its end, the
+    /// builder joined by the install, its keys since given up, and the
+    /// builder marked done. In a whole run the install met the ended
+    /// builder unjoined only where its thread had ended before the scan
+    /// and no settle came between; here the scan waits for the thread's
+    /// end. Its forms are installed with the keys written since spliced in,
+    /// which the reads after say.
+    #[test]
+    fn an_install_that_finds_the_builder_ended_joins_it() {
+        let d =
+            std::env::temp_dir().join(format!("supdb-next-race-held-ahead-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let opts = Options {
+            seal_bytes: 1 << 20,
+            partition_bytes: Some(2 << 10),
+            l0_trigger: 64,
+            scan_block_cache: true,
+            scan_cache_ahead: true,
+            scan_cache_ahead_min_blocks: 0,
+            ahead_in_core_scans_div: 0,
+            zpages: ZPages::Auto,
+            ..Options::default()
+        };
+        let mut db = Db::create(&d, opts).unwrap();
+        let key = |k: u32| format!("key-{k:05}").into_bytes();
+        for k in (0..1200).step_by(3) {
+            db.append(&key(k), b"p");
+        }
+        db.commit().unwrap();
+        db.flush().unwrap();
+        for k in (0..1200).step_by(3) {
+            db.append(&key(k), b"r1");
+        }
+        db.commit().unwrap();
+        db.seal().unwrap();
+        db.settle().unwrap();
+        let installed0 = db.forms_events()[4];
+        let started0 = db.forms_events()[2];
+        db.scan(&key(0), 3, |_, _| ()).unwrap();
+        assert_eq!(
+            db.forms_events()[2],
+            started0 + 1,
+            "premise: the scan started a builder"
+        );
+        let ended = || {
+            db.take_back_upkeep();
+            db.r.fs().ahead.borrow().as_ref().is_some_and(|a| {
+                !a.done.get() && a.handle.as_ref().is_some_and(|h| h.is_finished())
+            })
+        };
+        crate::bytes::wait_for("the builder's thread ended, unjoined", ended);
+        for k in (1..1200).step_by(50) {
+            db.append(&key(k), b"since");
+        }
+        db.commit().unwrap();
+        db.scan(&key(0), 3, |_, _| ()).unwrap();
+        {
+            db.take_back_upkeep();
+            let ahead = db.r.fs().ahead.borrow();
+            let a = ahead.as_ref().expect("the builder stays, as the mark");
+            assert!(a.done.get(), "the install met the channel's end");
+            assert!(a.handle.is_none(), "and joined the builder");
+            assert!(a.since.borrow().is_empty(), "the keys since given up");
+        }
+        assert!(
+            db.forms_events()[4] > installed0,
+            "forms installed from the builder"
+        );
+        for k in (1..1200).step_by(50) {
+            let mut got = Vec::new();
+            db.read_all(&key(k), |v| got.push(v.to_vec())).unwrap();
+            assert_eq!(
+                got.last().map(|v| v.as_slice()),
+                Some(&b"since"[..]),
+                "key {k}"
+            );
+        }
+        drop(db);
+        let _ = std::fs::remove_dir_all(&d);
+    }
 }

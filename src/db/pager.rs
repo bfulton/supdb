@@ -3867,7 +3867,7 @@ mod tests {
         // A part dropped leaves the rest.
         let asked = p.willneed(0, len);
         assert!(asked >= len, "the whole file asked for: {asked}");
-        crate::wait_for("the file back in the kernel's cache", || {
+        crate::bytes::wait_for("the file back in the kernel's cache", || {
             p.resident(0, len) >= 0.99
         });
         p.forget(2_000_000, 1_000_000);
@@ -3887,7 +3887,7 @@ mod tests {
         // in the middle of what was asked is back before the last of it, so
         // the whole file's share is waited for as that page is. Read once
         // behind the page alone, the share was short in one run of six.
-        crate::wait_for("the range back in the kernel's cache", || {
+        crate::bytes::wait_for("the range back in the kernel's cache", || {
             m.resident_at(2_500_000) == Some(true)
                 && m.resident_share(0, len).map(|s| s > 0.99) == Some(true)
         });
@@ -3993,7 +3993,7 @@ mod tests {
         let p = sparse(&pager, &sealed, 9);
         let len = bytes.len();
         let _ = p.willneed(0, len);
-        crate::wait_for("the envelope in the kernel's cache", || {
+        crate::bytes::wait_for("the envelope in the kernel's cache", || {
             p.resident(0, len) >= 1.0
         });
         use crate::bytes::Bytes;
@@ -4036,7 +4036,7 @@ mod tests {
         assert_eq!(mapped.resident_share(0, len), Some(0.0), "mapped: out");
         let _ = p.willneed(0, len / 4);
         mapped.advise_willneed(0, len / 4);
-        crate::wait_for("the quarter in the kernel's cache", || {
+        crate::bytes::wait_for("the quarter in the kernel's cache", || {
             paged.resident_share(0, len / 4) >= Some(1.0)
                 && mapped.resident_share(0, len / 4) >= Some(1.0)
         });
@@ -4085,7 +4085,7 @@ mod tests {
         // Out of the tables and the cache, then back into the cache alone.
         p.forget(0, len);
         let _ = p.willneed(0, len);
-        crate::wait_for("the envelope in the kernel's cache", || {
+        crate::bytes::wait_for("the envelope in the kernel's cache", || {
             p.resident(0, len) >= 0.99
         });
         assert_eq!(p.mapped(0, len), Some(0.0), "resident and not mapped");
@@ -4114,7 +4114,7 @@ mod tests {
         use crate::bytes::Bytes;
         let m = crate::bytes::MmapBytes::paged(p.clone());
         let _ = m.advise_willneed(0, len);
-        crate::wait_for("the envelope back in the kernel's cache", || {
+        crate::bytes::wait_for("the envelope back in the kernel's cache", || {
             m.resident_share(0, len).map(|s| s > 0.99) == Some(true)
         });
         assert_eq!(m.mapped_share(3_000_000, 1_000_000), Some(0.0));
@@ -4193,7 +4193,7 @@ mod tests {
         let c = pager.counts();
         assert!(c.evicted_units > 0, "nothing was given back: {c:?}");
         // Settled: nobody holds, and the evictor has had its turn.
-        crate::wait_for_with(
+        crate::bytes::wait_for_with(
             || pager.held() <= pager.budget(),
             || format!("the cache under its budget: {:?}", pager.counts()),
         );
@@ -4304,7 +4304,7 @@ mod tests {
         // from there waits for the hold (`Pager::give`).
         let got = read(&p, 0, bytes.len()).unwrap();
         assert_eq!(got, bytes);
-        crate::wait_past("the evictor's mark past the hold", era, || {
+        crate::bytes::wait_past("the evictor's mark past the hold", era, || {
             pager.era.load(Ordering::SeqCst)
         });
         assert_eq!(
@@ -4316,7 +4316,7 @@ mod tests {
         let lent = unsafe { std::slice::from_raw_parts(p.base, bytes.len()) };
         assert_eq!(lent, &bytes[..], "the bytes lent are still the bytes");
         drop(h);
-        crate::wait_for_with(
+        crate::bytes::wait_for_with(
             || pager.held() <= pager.budget(),
             || format!("the cache under its budget: {:?}", pager.counts()),
         );
@@ -4345,7 +4345,7 @@ mod tests {
         // Far past the budget, under the hold: nothing goes, the evictor's
         // mark past the hold's era once made.
         assert_eq!(read(&p, 0, bytes.len()).unwrap(), bytes);
-        crate::wait_past("the evictor's mark past the hold", era, || {
+        crate::bytes::wait_past("the evictor's mark past the hold", era, || {
             pager.era.load(Ordering::SeqCst)
         });
         assert_eq!(pager.counts().evicted_units, 0);
@@ -4353,7 +4353,7 @@ mod tests {
         // Through the wait the hold stands for nothing, and the cache
         // comes back to its budget.
         let at = h.idle(|| {
-            crate::wait_for_with(
+            crate::bytes::wait_for_with(
                 || pager.held() <= pager.budget(),
                 || format!("the cache under its budget: {:?}", pager.counts()),
             );
@@ -4372,7 +4372,7 @@ mod tests {
         let before = pager.counts().evicted_units;
         let era = pager.era.load(Ordering::SeqCst);
         assert_eq!(read(&p, 0, bytes.len()).unwrap(), bytes);
-        crate::wait_past("the evictor's mark past the hold", era, || {
+        crate::bytes::wait_past("the evictor's mark past the hold", era, || {
             pager.era.load(Ordering::SeqCst)
         });
         assert_eq!(
@@ -4412,7 +4412,7 @@ mod tests {
             off += len;
             h.rest();
         }
-        crate::wait_past("a unit given back past the rests", evicted, || {
+        crate::bytes::wait_past("a unit given back past the rests", evicted, || {
             h.rest();
             pager.counts().evicted_units
         });
@@ -4499,12 +4499,12 @@ mod tests {
         // between: asked for its budget first, a cache the evictor had not
         // looked at yet read as settled, its overshoot still to come off.
         let settled = |at: u64| {
-            crate::wait_for("the cache under its room", || pager.held() <= at);
+            crate::bytes::wait_for("the cache under its room", || pager.held() <= at);
             let read = pager.counts().rooms;
-            crate::wait_past("a reading of the room after it", read, || {
+            crate::bytes::wait_past("a reading of the room after it", read, || {
                 pager.counts().rooms
             });
-            crate::wait_for("the budget at its room", || pager.budget() == at);
+            crate::bytes::wait_for("the budget at its room", || pager.budget() == at);
         };
         read_through();
         settled(18 * unit);
@@ -4526,10 +4526,10 @@ mod tests {
         quiet.store(true, Ordering::SeqCst);
         std::thread::sleep(2 * ROOM_SELDOM);
         claimed.fetch_add(3 * unit, Ordering::SeqCst);
-        crate::wait_for("the budget less what was claimed", || {
+        crate::bytes::wait_for("the budget less what was claimed", || {
             pager.budget() == 5 * unit
         });
-        crate::wait_for("the cache under it", || pager.held() <= 5 * unit);
+        crate::bytes::wait_for("the cache under it", || pager.held() <= 5 * unit);
         assert!(pager.counts().gave_way >= 1, "{:?}", pager.counts());
         std::thread::sleep(2 * ROOM_SELDOM);
         assert_eq!(
@@ -4545,7 +4545,7 @@ mod tests {
         // The room rises and the platform says so: the cache holds more.
         room.store(20 * unit, Ordering::SeqCst);
         quiet.store(false, Ordering::SeqCst);
-        crate::wait_for("the budget up with the room", || pager.budget() > 12 * unit);
+        crate::bytes::wait_for("the budget up with the room", || pager.budget() > 12 * unit);
         read_through();
         settled(20 * unit);
         assert!(pager.held() > 12 * unit, "held {}", pager.held());
@@ -4553,7 +4553,7 @@ mod tests {
         // The lines: inside the margin for a cache whose budget is the
         // room, shares of the budget for one whose budget is fixed.
         room.store(1 << 34, Ordering::SeqCst);
-        crate::wait_for("the lines of a room of sixteen gibibytes", || {
+        crate::bytes::wait_for("the lines of a room of sixteen gibibytes", || {
             let b = pager.budget();
             b == 1 << 34
                 && pager.hard.load(Ordering::Relaxed) == b + ROOM_HARD.max(4 * unit)
@@ -4661,7 +4661,7 @@ mod tests {
         assert_eq!(pager.held(), 12 * unit);
         pager.release_looks();
         // Four units past the room, none of it the cache's to give back.
-        crate::wait_for("the overshoot kept back", || pager.budget() == 4 * unit);
+        crate::bytes::wait_for("the overshoot kept back", || pager.budget() == 4 * unit);
         for _ in 0..10 {
             std::thread::sleep(ROOM_SELDOM / 2);
             assert_eq!(
@@ -4678,10 +4678,10 @@ mod tests {
         envelope(&dir.join("e"), &bytes, 23);
         p.back(Back::open(&dir.join("e"), secret_aead(|| Toy(23)).unwrap(), &[]).unwrap())
             .unwrap();
-        crate::wait_for("the cache under its budget", || {
+        crate::bytes::wait_for("the cache under its budget", || {
             pager.held() <= pager.budget()
         });
-        crate::wait_for("the budget at its room", || pager.budget() == 8 * unit);
+        crate::bytes::wait_for("the budget at its room", || pager.budget() == 8 * unit);
         assert_eq!(pager.counts().spared, 0);
         drop(p);
         pager.stop();
@@ -4918,7 +4918,7 @@ mod tests {
         drop(mem);
         assert_eq!(pager.held(), bytes.len() as u64);
         // A pass over the budget that found nothing it may give back.
-        crate::wait_for_with(
+        crate::bytes::wait_for_with(
             || {
                 let c = pager.counts();
                 c.stalls > stalls || c.evicted_units > 0
@@ -4937,7 +4937,7 @@ mod tests {
         envelope(&dir.join("e"), &bytes, 23);
         p.back(Back::open(&dir.join("e"), secret_aead(|| Toy(23)).unwrap(), &[]).unwrap())
             .unwrap();
-        crate::wait_for_with(
+        crate::bytes::wait_for_with(
             || pager.held() <= pager.budget(),
             || format!("the cache under its budget: {:?}", pager.counts()),
         );

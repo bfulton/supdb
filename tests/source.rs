@@ -9980,7 +9980,7 @@ fn an_unlisted_sleep_fails_and_a_listed_one_passes() {
     let t = src["src/db/zselect.rs"].clone();
     src.insert(
         "src/db/zselect.rs".into(),
-        format!("{t}\nfn engine_pause() {{ std::thread::sleep(D); }}\n#[cfg(test)]\nmod planted_sleeps {{\n    fn {probe}() {{ std::thread::sleep(D); }}\n}}\n"),
+        format!("{t}\nfn engine_pause() {{ std::thread::sleep(D); }}\n#[cfg(test)]\nmod planted_sleeps {{\n    fn {probe}() {{\n        std::thread::sleep(D);\n    }}\n}}\n"),
     );
     let e = sleeps_check(&src, &listed).expect_err("a unit test's sleep");
     assert!(

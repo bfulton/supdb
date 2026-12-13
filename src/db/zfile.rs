@@ -14669,7 +14669,7 @@ mod tests {
         let (asked, all) = cold("seg-asked");
         ask_ahead(&asked, 0, asked.len() as usize);
         let (left, _) = cold("seg-left");
-        crate::wait_for_with(
+        crate::bytes::wait_for_with(
             || pages(&asked).0 * 4 >= all * 3,
             || format!("{} of {all} pages resident after the ask", pages(&asked).0),
         );
@@ -15541,7 +15541,7 @@ mod tests {
         let z = on.scan_at(&fx.memo, &fx.blob, 0, want, &mut sink).unwrap();
         assert_eq!((z.seen, z.prefetches), (want, 1), "{z:?}");
         let k = (want - first).div_ceil(mean).min(ZPREFETCH_PAGES);
-        crate::wait_for_with(
+        crate::bytes::wait_for_with(
             || {
                 let (res, all) = resident(1, k);
                 res == all

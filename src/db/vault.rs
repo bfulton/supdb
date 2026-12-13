@@ -7551,7 +7551,7 @@ pub(crate) mod tests {
         let held = Vault::create(&real, &cipher(3).cache_room(move |_| Some(room))).unwrap();
         let (v, d) = (held.vault().clone(), held.dir());
         let budget = |want: u64, what: &str| {
-            crate::wait_for_with(
+            crate::bytes::wait_for_with(
                 || v.pager().budget() == want,
                 || {
                     format!(

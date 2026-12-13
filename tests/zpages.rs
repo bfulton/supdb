@@ -21877,8 +21877,12 @@ fn a_scan_through_a_form_file_that_leaves_service_is_walked_raw_from_where_it_st
         .collect();
     let scan_all = |db: &Db, what: &str| {
         let mut got = Vec::new();
-        db.scan(b"", keys.len() + 1, kv(&mut |k, v| got.push((k.to_vec(), v.to_vec()))))
-            .unwrap();
+        db.scan(
+            b"",
+            keys.len() + 1,
+            kv(&mut |k, v| got.push((k.to_vec(), v.to_vec()))),
+        )
+        .unwrap();
         assert!(got == want, "{what}: the scan answers as the model does");
     };
     for cache in [true, false] {
@@ -21887,7 +21891,10 @@ fn a_scan_through_a_form_file_that_leaves_service_is_walked_raw_from_where_it_st
         let target = form_files(&work).remove(0);
         {
             use std::os::unix::fs::FileExt;
-            let f = std::fs::OpenOptions::new().write(true).open(&target).unwrap();
+            let f = std::fs::OpenOptions::new()
+                .write(true)
+                .open(&target)
+                .unwrap();
             let at = p * ZPAGE + 100;
             f.write_at(&[good[at] ^ 0x40], at as u64).unwrap();
         }
@@ -21946,5 +21953,68 @@ fn a_scan_through_a_form_file_that_leaves_service_is_walked_raw_from_where_it_st
         db.close().unwrap();
         let _ = std::fs::remove_dir_all(&work);
     }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A key in the range of a fence entry no page holds that is not the
+/// entry's record is absent, answered from the fence (`ZFile::locate`):
+/// held here with the point filter off, where with it on the filter
+/// answers such a key first and the fence is asked only on the filter's
+/// false positive, which the keys and the filter's hash decide. With the
+/// fence's answer taken out, the read goes to the raw form, which the
+/// count of reads served raw for their entry says.
+#[test]
+fn a_key_beside_a_record_no_page_holds_is_absent_by_the_fence() {
+    let dir = scratch("nopage-fence");
+    let mut db = Db::create(
+        &dir,
+        forced(|o| {
+            o.inline_bytes = 1 << 17;
+            o.zpages_point_filter = false;
+            o.zpages_stride = supdb::ZStride::Off;
+        }),
+    )
+    .unwrap();
+    let mut model = Model::new();
+    let mut rng = Rng(0x0A9F);
+    for i in 0..3000 {
+        let (k, v) = (spaced_key(i), suite_value(&mut rng));
+        db.append(&k, &v);
+        model.entry(k).or_default().push(v);
+    }
+    let big = b"o-seventy-thousand".to_vec();
+    db.append(&big, &vec![b'o'; 70_000]);
+    model
+        .entry(big.clone())
+        .or_default()
+        .push(vec![b'o'; 70_000]);
+    db.commit().unwrap();
+    db.flush().unwrap();
+    db.zpages_settle().unwrap();
+    let c = db.zpage_counts();
+    assert_eq!(
+        (c.partitions, c.form_files, c.build_nopage),
+        (1, 1, 1),
+        "premise: one record no page holds: {c:?}"
+    );
+    let probes = vec![[&big[..], &[0u8]].concat(), [&big[..], &[0xffu8]].concat()];
+    let before = db.zpage_counts();
+    check(&db, &model, &probes, "keys beside the record no page holds");
+    let c = db.zpage_counts();
+    assert_eq!(
+        (c.nopage_reads, c.decodes, c.rawserves, c.fallbacks),
+        (
+            before.nopage_reads,
+            before.decodes,
+            before.rawserves,
+            before.fallbacks
+        ),
+        "answered from the fence, nothing decoded and nothing read raw: {c:?}"
+    );
+    assert!(
+        c.reads + c.counts >= before.reads + before.counts + 4,
+        "each read and count served: {c:?}"
+    );
+    db.close().unwrap();
     let _ = std::fs::remove_dir_all(&dir);
 }
