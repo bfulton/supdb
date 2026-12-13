@@ -2494,10 +2494,6 @@ pub struct FlatIndex {
     /// How the section's keys hash: by its version, and under its seed.
     key_hash: KeyHash,
     dir: (usize, usize),
-    /// Entries reserved per directory buffer, and where the pair starts.
-    /// Zero `dir_cap` means one buffer and no room to insert.
-    dir_cap: usize,
-    dir_base: usize,
     recs: (usize, usize),
     hash_cap: usize,
     mask: usize,
@@ -2959,8 +2955,6 @@ impl FlatIndex {
             hash: (hash_off, hash_end),
             key_hash: key_hash_of(sec)?,
             dir: (dir_off, dir_end),
-            dir_cap,
-            dir_base: rd_usize(sec, 80)?,
             recs: (recs_off, recs_end),
             hash_cap,
             mask: hash_cap - 1,
