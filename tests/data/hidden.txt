@@ -198,14 +198,13 @@ Options::zpages_retry_ms	experiment	set by no arm: to be sorted
 Options::zpages_rewarm_every_turn	arm	supdb-zrewarmturn
 Options::zpages_rewarm_trims	arm	supdb-rewarmtrim
 Options::zpages_scan_cursor	experiment	set by no arm: to be sorted
-Options::zpages_scan_prefetch	experiment	set by no arm: to be sorted
+Options::zpages_scan_prefetch	arm	supdb-cache64tofitzstrideprefetch, supdb-nocachezpagesprefetch, supdb-nocachezstrideprefetch
 Options::zpages_stride	arm	supdb-cipherzpages, supdb-cipherzstride, supdb-nocachezpagesnodrop
 Options::zpages_stride_convert	arm	supdb-zstrideall, supdb-zstrideallcdrop, supdb-zstridealldropagain
 Options::zpages_stride_room	arm	supdb-cipherzpages, supdb-cipherzstride, supdb-nocachezpagesnodrop
 Options::zpages_stride_sparse	arm	supdb-zsparse, supdb-zsparsebuild, supdb-zsparsebuildstep
 Options::zpages_stride_sparse_waits	arm	supdb-zsparsebuild, supdb-zsparsebuildstep
 Options::zpages_stride_step_direct	arm	supdb-zsparsebuildstep
-Options::zpages_stride_trust_built	experiment	set by no arm: to be sorted
 Options::zpages_suspect_at_crossing	experiment	set by no arm: to be sorted
 Options::zpages_under_cipher	arm	supdb-cipherautoaheadflat, supdb-cipherautolandmodel, supdb-ciphernoauto
 Options::zpages_warm	arm	supdb-nocachezpagesnowarm

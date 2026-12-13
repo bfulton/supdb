@@ -4407,6 +4407,7 @@ pub struct Options {
     /// the device's copy of a page first touched after the cache gave the
     /// page up, and the cache's of one first touched before. Off, the file a
     /// build made is checked so too. On.
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub zpages_stride_trust_built: bool,
     /// Under the controller, with `zpages_stride` not `Off`, a
@@ -4619,7 +4620,7 @@ impl Options {
     /// under the name. No word, the file found on disk.
     fn z_stride_attach_sealed(&self, seal: Option<u32>) -> zfile::StrideAttach {
         match (self.z_stride_attach(), seal) {
-            (zfile::StrideAttach::Check, Some(seal)) if self.zpages_stride_trust_built => {
+            (zfile::StrideAttach::Check, Some(seal)) if self.zpages_stride_trust_built() => {
                 zfile::StrideAttach::Trust(seal)
             }
             (a, _) => a,
@@ -4932,6 +4933,15 @@ impl Options {
     /// The tests' seams the options carry (`testing`): each read through
     /// its accessor, which is the field under the feature and nothing in a
     /// build without it, where the option does not exist.
+    #[cfg(feature = "testing")]
+    pub(crate) fn zpages_stride_trust_built(&self) -> bool {
+        self.zpages_stride_trust_built
+    }
+    #[cfg(not(feature = "testing"))]
+    #[inline(always)]
+    pub(crate) fn zpages_stride_trust_built(&self) -> bool {
+        true
+    }
     #[cfg(feature = "testing")]
     fn zpages_hold_build(&self) -> bool {
         self.zpages_hold_build
@@ -5274,6 +5284,7 @@ impl Default for Options {
             zpages_rewarm_every_turn: false,
             zpages_stride: ZStride::Forced,
             zpages_stride_room: true,
+            #[cfg(feature = "testing")]
             zpages_stride_trust_built: true,
             zpages_stride_convert: true,
             zpages_convert_drops_output: true,
