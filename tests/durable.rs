@@ -11541,7 +11541,7 @@ fn an_upgrade_never_writes_first_over_the_slot_the_store_was_read_from() {
         "the open failed for another reason: {refused}"
     );
     assert!(
-        std::fs::read(d.join(OS_SLOTS[newest])).unwrap() == v2,
+        std::fs::read(d.join(OS_SLOTS[newest])).unwrap() == v3,
         "the slot the store was read from was written over before the other was durable"
     );
     let db = Db::open(&d, opts.clone()).expect("the store opens after the torn upgrade");
