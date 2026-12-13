@@ -505,7 +505,7 @@ The extension is 20 `u64` words, then a 192-byte copy of the key-section header,
 | 1184 | | header copy | Byte copy of the key section's 192-byte header |
 | 1376 | | checksum | Superblock FNV of page bytes 1024..1376 |
 
-The "next region" for word 3 is the nearest of `hash_off`, `dir_off`, `recs_off`, `crc_off` and the section's length that lies past `fence_offs_off`. A wrong magic, a different generation or a failed checksum means "no extension". That is not an error, because every word is also derivable from the key section.
+The "next region" for word 3 is the nearest of `hash_off`, `dir_off`, `recs_off`, `crc_off` and the section's length that lies past `fence_offs_off`. A wrong magic, a different generation or a failed checksum means "no extension". That is not an error, because every word is also derivable from the segment itself.
 
 Words 10 to 17 are 0 in every segment a store writes. Section 6.13 gives the head reserve they describe. A reader takes each copy as absent when its word 11, 13, 15 or 16 is 0. A reader uses the fence's copy only when its length equals word 3.
 
@@ -567,6 +567,8 @@ The key section starts at `key_off`. Offsets in this section are from the sectio
 | 168 | 8 | u64 | `piece_shift` | 14 | Must be in 10..=24. |
 | 176 | 8 | u64 | `seed_w0` | Seed word 0 | Used by the seeded hash. |
 | 184 | 8 | u64 | `seed_w1` | Seed word 1 | Used by the seeded hash. |
+
+The hash table, the directory (`[dir_off, dir_off + 4·nkeys)`) and the record region must each lie in `[192, len]`, and no two of them may overlap. Otherwise the section is refused.
 
 ### 6.5 Key section: region order
 
@@ -752,7 +754,7 @@ A reader that addresses every region by its offset also reads these shapes. A st
 | Shape | Layout |
 |---|---|
 | Blocks first | Superblock page, blocks, zero pad to 8, block table, zero pad to 8, key section. The key section is then header, hash table, directory, fence, records, row. |
-| Head reserve | Bytes `[4096, key_off)` hold copies: the block table at 4096 (then `blk_off` is 4096), then, each at the next multiple of 8, the checksum row (extension word 15), the fence span (words 12-14, with the fence's CRC-32C in word 14's low half) and the directory (words 16-17, with its CRC-32C in word 17's low half). Word 11 is the table copy's length. A copy that does not fit is left out. |
+| Head reserve | Bytes `[4096, key_off)` hold the block table at 4096 (then `blk_off` is 4096; extension words 10 and 11), then, each at the next multiple of 8, copies of the checksum row (word 15), the fence span (words 12 to 14) and the directory (words 16 and 17). Section 6.2 gives each word. A copy that does not fit is left out, and its words are 0. |
 | Double directory | `dir_cap` ≠ 0: two directories of `dir_cap` words at `dir_off` and `dir_off + 4·dir_cap`. `dir_state`'s high 32 bits name the live one's offset, and its low 32 bits the live key count. |
 
 ### 6.14 Worked example
@@ -763,7 +765,7 @@ A reader that addresses every region by its offset also reads these shapes. A st
 |---|---|
 | 0..144 | Slot A: generation 1, `history_from` 1, timestamp `0x6B1EF6D5`, `key_off` 4096, `key_stored` 444 (twice), `blk_off` 4544, `blk_stored` 16 (twice), flags 0, `high_water` 4560, `index_gen` 1, magic, checksum `fe 20 ac b0 3e 14 a4 30`. |
 | 512..656 | The same bytes as 0..144. |
-| 1024..1184 | Extension: fence `0x10FC` + 52, dir `0x1130` + 4, hash `0x1138` + 128, row `0x11B8` + 4, payload 108. |
+| 1024..1384 | Extension: fence `0x10FC` + 52, dir `0x1130` + 4, hash `0x1138` + 128, row `0x11B8` + 4, words 10 to 17 zero, payload 108 (43·1 + 6, plus 43 + 16 for the tombstone), then the header copy (1184..1376) and its FNV (1376..1384). |
 | 4096..4288 | Header: `nkeys` 1, `hash_cap` 16, `hash_off` 312, `dir_off` 304, `recs_off` 192, `recs_len` 60, `fence_offs_off` 252, `fence_n` 1, stride 16, `crc_off` 440, shift 14, seed words. |
 | 4288..4348 | The record: `klen` 43, `n` `0x8000`, the key `a-shared-prefix-longer-than-any-fence/00119`, 1 pad byte, `L` 6, `c` `0xC001`, `P00119`, 2 pad bytes. |
 | 4348..4400 | Fence: offsets `0, 43`, then the 43-byte key, then 1 zero byte. |
@@ -818,8 +820,10 @@ Example record, key `k1`, value `v`: `02 00 00 80 6b 31 00 00 01 00 01 40 76 00 
 | 4 | 4 | bytes | tag | `"SUPE"` (`DIRECT_MARK_NAMED`) |
 | 8 | 4 | u32 | `crc` | `crc32c(batch ‖ marker[12..24]) ^ crc32c(seed as u64 LE)` |
 | 12 | 4 | u32 | `len` | Bytes from the previous marker's end (or 4288) to this marker |
-| 16 | 4 | u32 | `count` | Records in the file before this marker, counted from the start |
-| 20 | 4 | u32 | `named` | Offset from 4288 of the end of the newest marker a returned sync had covered; 0 before any |
+| 16 | 4 | u32 | `count` | Records from 4288 to this marker: every batch's, not this batch's alone |
+| 20 | 4 | u32 | `named` | Offset from 4288 of the end of the newest marker that a returned sync had covered when this marker was written; 0 before any |
+
+A writer sets `named` to the previous marker's end when a sync that returned had covered every byte up to that end. Otherwise it repeats the previous marker's `named`. A run synced at every commit therefore has, in each marker, the previous marker's end (0 in the first).
 
 `batch` is the bytes `[previous marker's end, this marker's start)`. `seed` is the note's seed. A record never starts with `klen` 0 and `n` 0, so those four bytes identify a marker.
 
@@ -839,7 +843,7 @@ If the walk stopped before the file's end, the open searches each byte offset `q
 
 ### 7.5 Sequence numbers
 
-A run's records take sequence numbers one each, from the note's `start`, in file order. A marker takes none. `start` is the log's next sequence when the run began, so a run's records follow the log's frames before it.
+A run's records take sequence numbers one each, from the note's `start`, in file order. A marker takes none. `start` is the log's next sequence when the run began, so a run's records follow the log's frames before it. A run whose `start` is below `covered`, or inside a `cov-` range, is already in the named segments (section 3.6).
 
 ### 7.6 The run once it joins
 
@@ -968,7 +972,7 @@ Block-form trailer:
 | 24 | 8 | u64 | `n_entries` | E |
 | 32 | 8 | u64 | `nkeys` | |
 | 40 | 8 | u64 | `res_off` | `4096·P` |
-| 48 | 8 | u64 | `res_len` | Resident length before padding |
+| 48 | 8 | u64 | `res_len` | Resident length before padding: `filter_off + 64·filter_blocks`. The reader requires that equality. |
 | 56 | 8 | u64 | `keys_len` | |
 | 64 | 8 | u64 | `filter_off` | `align8(12E + 4 + keys_len)` |
 | 72 | 8 | u64 | `filter_blocks` | `max(1, ⌈10·nkeys / 512⌉)` |
@@ -1006,7 +1010,7 @@ Block-form trailer:
 | 12 | 2 | u16 | `count` | Records in the page, 1..256 |
 | 14 | 2 | u16 | `stored` | Bit `j`: group `j`'s payload is stored verbatim. Bits ≥ `groups` are 0. |
 | 16 | 4 | u32 | `ulen` | Sum of the groups' decoded bytes; non-zero, a multiple of 4 |
-| 20 | 2 | u16 | `used` | The last payload ends at `24 + used`; `used ≤ 4072` |
+| 20 | 2 | u16 | `used` | Bytes the page uses past its 24-byte header: the last payload ends at page offset `24 + used`. `used ≤ 4072`. |
 | 22 | 1 | u8 | `groups` | 1..16 |
 | 23 | 1 | u8 | | Zero |
 | 24 | 8·`groups` | | group directory | Per group: `first u16` (index in the page of its first record; group 0's is 0), `coff u16` (payload offset from the page's start), `clen u16` (payload bytes, > 0), `ulen4 u16` (bit 15 `D_CODED`: record coding; bits 0-14: decoded bytes / 4) |
@@ -1070,76 +1074,80 @@ Example from `tests/data/v4/files-crashed/store/zpg-00000010-…`: codec 1, D 3,
 
 ## 10. Spare fields
 
-"Ignored" means no reader of this release checks the field.
-
-| File | Field | Writer writes | Reader |
+| File | Field | Writer writes | Rule |
 |---|---|---|---|
-| manifest | Body bytes past `checks`, inside `body_len` | Nothing | ignored |
-| manifest | `checks` bits 1-31 | 0 | ignored |
-| manifest | Name kind values 3..0x7F | Never | refused |
-| manifest | `hi` tag values 2..255 | Never | refused |
-| manifest | Bytes past the image (or past the table) | A stale tail | ignored |
-| manifest | Table `end` | The data file's length | ignored |
-| manifest | Table bytes past the last row, inside `tbody_len` | Nothing | ignored |
-| manifest | `head_crc` of an `ord-` or `zpg-` row | CRC of the first page | ignored |
-| `store.one` | `version` (offset 8) | 1 | ignored (CRC only) |
-| `store.one` | Bytes 16..1 MiB | 0 | ignored |
-| `store.one` | Room past an extent's `len`; free space | Stale bytes | ignored |
-| `LOCK` | Whole file | Empty | ignored |
-| log | Byte 7 bits other than the kind and `0x10` | 0 | refused |
-| log | Record frame `crc` | 0 | Checked zero: inside a batch that verifies, non-zero refuses the open |
-| log | Page header, whole | Written | Not read by the frame walk; checked only for its `durable` |
-| log | Zeros past the end | 0 | Read as `len` 0: the walk stops |
-| log | uvarint `klen` minimal form | Minimal | ignored |
-| segment | Superblock field 1 `history_from` | = generation | ignored |
-| segment | Superblock fields 10, 11 | 0 | ignored |
-| segment | Superblock fields 13, 14 | 0 | If field 14 ≥ 4, 4 bytes at field 13 must be zero |
-| segment | Superblock field 15 `index_gen` | = generation | ignored |
-| segment | Superblock field 9 bits 1-63 | 0 | refused |
-| segment | Superblock fields 5, 8 | = fields 4, 7 | refused if different |
-| segment | Slot B | Copy of slot A | Used only when slot A is invalid |
-| segment | Page bytes 144..512, 656..1024, 1384..2048, 2080..3072, 3104..4096 | 0 | ignored |
-| segment | Extension words 6, 7 (`hash`) | Written | ignored |
-| segment | Extension words 10-17 | 0 | Used only when non-zero (section 6.13) |
-| segment | Extension word 19 | 0 | ignored |
-| segment | Note at 3072 when the note at 2048 is a merge note | 0 | ignored |
-| segment | Merge note bytes 24..32 | 0 | ignored |
-| segment | Run note `crc` bytes 28..32 | 0 | Checked zero (compared as a `u64`) |
-| segment | Header `prev_*` (16..56) | 0 | ignored |
-| segment | Header `bump` (112) | = `recs_len` | ignored |
-| segment | Header `recs_cap` (104) | = `recs_len` | A larger value is accepted and widens the record region |
-| segment | Header `dir_cap`, `dir_state` (144, 152) | 0 | Used only when `dir_cap` is non-zero |
-| segment | Hash slot bits 32-55 | 0 | Read as part of the offset |
-| segment | Key pad, tail pad, run pad in records | 0 | ignored (CRC-covered) |
-| segment | Gaps between key-section regions | 0 | ignored (CRC-covered) |
-| segment | Fence pad up to the next region | 0 | ignored (CRC-covered) |
-| segment | `Ext.last` | Set | Used only to read the last value; not checked against the run |
-| segment | Zero pad before the block table | 0 | ignored |
-| segment | Block entry `cap` | = `stored` | ignored |
-| segment | Block entry flags bit 0 | 0 | ignored |
-| segment | Block entry flags bits 3-7 | 0 | ignored |
-| segment | Block entry pad (25..32) | 0 | ignored |
-| segment | Chunk row words past the block's chunks; whole row when flag bit 2 is clear | 0 | ignored |
-| segment | Block entry `crc` of a chunked block | CRC of the stored bytes | ignored |
-| run | Marker bytes 0..4 | 0 | Checked zero (identify the marker) |
-| run | Marker `named` | Set | Used only by the search past the end |
-| ordered index | `source` bits 33-63 | 0 | Checked as part of the whole word |
-| ordered index | `uniform`, `facts_at`, `facts_len` when unused | 0 | 0 means absent |
-| ordered index | Facts `flags` bits 2-63 | 0 | refused |
-| ordered index | Facts `row` bits 32-63 | 0 | Compared as a whole word |
-| form file | Page byte 23 | 0 | refused |
-| form file | Page `stored` bits ≥ `groups` | 0 | refused |
-| form file | Page gaps and bytes past `24 + used` | 0 | refused |
-| form file | Resident pad before the filter | 0 | refused |
-| form file | Resident pad past `res_len` (block form) | 0 | ignored |
-| form file | Block trailer 212..4092 | 0 | refused |
-| form file | Block trailer `flags` bits 1-31 | 0 | refused |
-| form file | Block trailer `total_ulen` | Sum of the groups | ignored |
-| form file | Stride prefix room past `P` | 0 | refused |
-| form file | Stride trailer 224..4092 (v1) or 248..4092 (v2) | 0 | refused |
-| form file | Stride value pad past `n·W` | 0 | ignored (page-CRC-covered) |
-| form file | Stride resident pad to the page | 0 | refused |
-| form file | Stride `eps` | A hint | Bounded, not trusted |
+| manifest | Body bytes past `checks`, inside `body_len` | Nothing | ignored, under a checksum |
+| manifest | `checks` bits 1-31 | 0 | ignored, under a checksum |
+| manifest | Name kind values 3..0x7F | Never | checked: kinds 0 to 2 only; any other tears the slot |
+| manifest | `hi` tag values 2..255 | Never | checked: 0 or 1 only; any other tears the slot |
+| manifest | Bytes past the image (or past the table) | A stale tail | ignored, under the rule below |
+| manifest | Table `end` | The data file's length | ignored, under a checksum |
+| manifest | Table bytes past the last row, inside `tbody_len` | Nothing | ignored, under a checksum |
+| manifest | `head_crc` of an `ord-` or `zpg-` row | CRC-32C of the file's first page | ignored, under a checksum |
+| `store.one` | `version` (offset 8) | 1 | ignored, under a checksum |
+| `store.one` | Bytes 16..1 MiB | 0 | ignored, under the rule below |
+| `store.one` | Room past an extent's `len`; free space | Stale bytes | ignored, under the rule below |
+| `LOCK` | Whole file | Empty | ignored, under the rule below |
+| log | Byte 7 bits other than the kind and `0x10` | 0 | refused if set |
+| log | Record frame `crc` | 0 | checked zero, inside a batch that verifies: non-zero refuses the open |
+| log | Page header, whole | Written | used: a header that verifies has its `durable` held to the walk's end (section 5.6) |
+| log | Zeros past the end | 0 | used: read as `len` 0, which stops the walk |
+| log | uvarint `klen` minimal form | Minimal | ignored, under a checksum |
+| segment | Superblock field 1 `history_from` | = generation | ignored, under a checksum |
+| segment | Superblock fields 10, 11 | 0 | ignored, under a checksum |
+| segment | Superblock fields 13, 14 | 0 | checked zero: when field 14 ≥ 4, the 4 bytes at field 13's offset |
+| segment | Superblock field 15 `index_gen` | = generation | ignored, under a checksum |
+| segment | Superblock field 9 bits 1-63 | 0 | refused if set |
+| segment | Superblock fields 5, 8 | = fields 4, 7 | checked equal to fields 4 and 7 |
+| segment | Slot B | Copy of slot A | used only when slot A is invalid; a damaged slot A is therefore silent damage |
+| segment | Page bytes 144..512, 656..1024, 1384..2048, 2080..3072, 3104..4096 | 0 | ignored, under the rule below |
+| segment | Extension words 6, 7 (`hash`) | Written | ignored, under a checksum |
+| segment | Extension words 10-17 | 0 | used: a zero length or offset means no copy (section 6.2) |
+| segment | Extension words 14, 17, high 32 bits | 0 | ignored, under a checksum |
+| segment | Extension word 18 `payload` | The records' byte count (section 6.2) | used as the segment's data size; not checked against the records |
+| segment | Extension word 19 | 0 | ignored, under a checksum |
+| segment | Note at 3072 when the note at 2048 is a merge note | 0 | ignored, under the rule below |
+| segment | Merge note bytes 24..32 | 0 | ignored, under the rule below |
+| segment | Run note `crc` bytes 28..32 | 0 | checked zero, as part of the `u64` compare |
+| segment | Header `prev_*` (16..56) | 0 | ignored, under a checksum |
+| segment | Header `bump` (112) | = `recs_len` | ignored, under a checksum |
+| segment | Header `recs_cap` (104) | = `recs_len` | used: a larger value widens the record region |
+| segment | Header `dir_cap`, `dir_state` (144, 152) | 0 | used: a non-zero `dir_cap` selects the double directory (section 6.13) |
+| segment | Hash slot bits 32-55 | 0 | used: read as part of the offset |
+| segment | Key pad, tail pad, run pad in records | 0 | ignored, under a checksum |
+| segment | Gaps between key-section regions | 0 | ignored, under a checksum |
+| segment | Fence pad up to the next region | 0 | ignored, under a checksum |
+| segment | `Ext.last` | Set | used only to read the last value; not checked against the run |
+| segment | Zero pad before the block table | 0 | ignored, under the rule below |
+| segment | Block entry `cap` | = `stored` | ignored, under the rule below |
+| segment | Block entry flags bit 0 | 0 | ignored, under the rule below |
+| segment | Block entry flags bits 3-7 | 0 | ignored, under the rule below |
+| segment | Block entry pad (25..32) | 0 | ignored, under the rule below |
+| segment | Chunk row words past the block's chunks; whole row when flag bit 2 is clear | 0 | ignored, under the rule below |
+| segment | Block entry `crc` of a chunked block | CRC of the stored bytes | ignored, under the rule below |
+| run | Marker bytes 0..4 | 0 | checked zero: they identify the marker |
+| run | Marker `named` | Set | used only by the search past the end (section 7.4) |
+| ordered index | `source` bits 33-63 | 0 | checked zero, as part of the whole word |
+| ordered index | `uniform`, `facts_at`, `facts_len` when unused | 0 | used: 0 means absent |
+| ordered index | Facts `flags` bits 2-63 | 0 | refused if set |
+| ordered index | Facts `row` bits 32-63 | 0 | checked zero, as part of the whole word |
+| form file | Page byte 23 | 0 | checked zero |
+| form file | Page `stored` bits ≥ `groups` | 0 | checked zero |
+| form file | Page gaps and bytes past `24 + used` | 0 | checked zero |
+| form file | Resident pad before the filter | 0 | checked zero |
+| form file | Resident pad past `res_len` (block form) | 0 | ignored, under the rule below |
+| form file | Block trailer 212..4092 | 0 | checked zero |
+| form file | Block trailer `flags` bits 1-31 | 0 | refused if set |
+| form file | Block trailer `total_ulen` | Sum of the groups | ignored, under a checksum |
+| form file | Stride prefix room past `P` | 0 | checked zero |
+| form file | Stride trailer 224..4092 (v1) or 248..4092 (v2) | 0 | checked zero |
+| form file | Stride value pad past `n·W` | 0 | ignored, under a checksum |
+| form file | Stride resident pad to the page | 0 | checked zero |
+| form file | Stride `eps` | A hint | used as a search hint: bounded, not trusted |
+
+"Ignored, under a checksum" marks a field a CRC or hash covers, so damage to it is caught by that check. A refusal of an ordered index or a form file is not a refusal of the store: section 3.5 says what the open does instead.
+
+**The rule for an ignored field.** Every writer of this release writes it as the table says. No reader of this release reads it. A later release may give it a meaning without moving the file's magic only where a reader of this release, ignoring the field, still reads the file correctly. Otherwise the magic moves, and the store's version with it. A field marked "refused if set" may be given a meaning by a later release without moving the magic, since this release refuses such a file at open.
 
 ## 11. What this release reads of older formats
 
@@ -1147,7 +1155,7 @@ Example from `tests/data/v4/files-crashed/store/zpg-00000010-…`: codec 1, D 3,
 - Format 3's table: magic `SUPDBEXT`, with each row's name under a `u16` length.
 - Store format 1, and slot magics `\x01` and `\x02`: refused.
 - Segment superblock magic `0x5355504442000007` with section version 3: the same layout, but keys hash by the superblock FNV of section 1.1 and the seed words are ignored.
-- A segment with no extension, or with words 15-18 zero: read.
+- A segment with no extension, or one whose extension words 10 to 18 are zero: read. A zero in words 10 to 18 reads as absent (section 6.2).
 - A run with an unseeded note: kinds `0x5355504452554E31` and `…4E32`, 24 bytes at 2048 only (`kind ‖ start ‖ crc32c(bytes 0..16)` as `u64`), and no copy at 3072.
 - A run with `SUPD` markers: `0 u32 ‖ "SUPD" ‖ crc32c(batch) u32 ‖ len u32 ‖ count u64`, with no seed.
 - An unpaged log (byte 7 `0x04`-`0x06`): frames from byte 8, with no page headers.
