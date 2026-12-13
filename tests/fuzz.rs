@@ -1442,7 +1442,11 @@ fn power_mark(model: &Model) {
 /// A commit both stores made by the plain path, which the policy counts
 /// alike in each (`Power::every`): as `power_mark`, and under `EveryN(n)`
 /// the floor moved to the commit n - 1 before it, once n stand in a run.
-fn power_commit(model: &Model) {
+/// A commit of an empty batch is in no run: the policy counts batches, and
+/// a store whose ordered run is live commits nothing for an empty one,
+/// where a count of it promised a commit one batch before its store's
+/// sync (seed 1236 under a cipher).
+fn power_commit(model: &Model, empty: bool) {
     #[cfg(target_os = "linux")]
     POWER.with_borrow_mut(|x| {
         if let Some(p) = x.as_mut() {
@@ -1452,7 +1456,7 @@ fn power_commit(model: &Model) {
             if p.always && !p.s.taken() {
                 p.floor = p.hist.len() - 1;
             }
-            if p.every > 0 && !p.s.taken() {
+            if p.every > 0 && !empty && !p.s.taken() {
                 p.recent.push(p.hist.len() - 1);
                 if p.recent.len() > p.every {
                     p.recent.remove(0);
@@ -1464,7 +1468,7 @@ fn power_commit(model: &Model) {
         }
     });
     #[cfg(not(target_os = "linux"))]
-    let _ = model;
+    let _ = (model, empty);
 }
 
 /// A `sync`, a `flush` or a close that both stores answered: everything
@@ -2465,10 +2469,11 @@ fn commit_both(
 ) -> Result<(), String> {
     z.commit().map_err(|e| format!("commit z: {e}"))?;
     r.commit().map_err(|e| format!("commit r: {e}"))?;
+    let empty = staged.is_empty();
     for op in staged.drain(..) {
         apply(model, &op);
     }
-    power_commit(model);
+    power_commit(model, empty);
     note_commit("commit", z, r);
     Ok(())
 }
