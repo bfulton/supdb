@@ -1594,6 +1594,9 @@ pub enum KeyCheck {
 /// `Options::ahead_in_core_scans_div` as the library ships it: a test's setter is the field, under `testing`.
 const AHEAD_IN_CORE_SCANS_DIV: u64 = 8;
 
+/// `Options::ahead_out_of_core_scans` as the library ships it: a test's setter is the field, under `testing`.
+const AHEAD_OUT_OF_CORE_SCANS: u64 = 100_000;
+
 #[derive(Clone, Debug)]
 pub struct Options {
     /// When a commit is made durable (`SyncPolicy`): `Always`, the default,
@@ -2720,6 +2723,7 @@ pub struct Options {
     /// scanned a hundred thousand times is one being scanned, and the
     /// builder's bet is placed where the scans that pay it are
     /// (`docs/engine.md`). A test sets zero to start it at the first scan.
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub ahead_out_of_core_scans: u64,
     /// In core the builder ahead starts at a scan once the scans over the
@@ -4938,6 +4942,15 @@ impl Options {
     /// its accessor, which is the field under the feature and nothing in a
     /// build without it, where the option does not exist.
     #[cfg(feature = "testing")]
+    pub(crate) fn ahead_out_of_core_scans(&self) -> u64 {
+        self.ahead_out_of_core_scans
+    }
+    #[cfg(not(feature = "testing"))]
+    #[inline(always)]
+    pub(crate) fn ahead_out_of_core_scans(&self) -> u64 {
+        AHEAD_OUT_OF_CORE_SCANS
+    }
+    #[cfg(feature = "testing")]
     pub(crate) fn ahead_in_core_scans_div(&self) -> u64 {
         self.ahead_in_core_scans_div
     }
@@ -5209,7 +5222,8 @@ impl Default for Options {
             forms_convert_reads: 0,
             forms_copy_hot_wide: true,
             scan_cache_ahead_min_blocks: 1024,
-            ahead_out_of_core_scans: 100_000,
+            #[cfg(feature = "testing")]
+            ahead_out_of_core_scans: AHEAD_OUT_OF_CORE_SCANS,
             #[cfg(feature = "testing")]
             ahead_in_core_scans_div: AHEAD_IN_CORE_SCANS_DIV,
             commit_forms: true,
@@ -59167,7 +59181,7 @@ impl Reader {
             // scans after it, so it waits for a state that is being scanned
             // (`Options::ahead_out_of_core_scans`); a pass of a few thousand
             // scans never starts one, and is left as it was.
-            if self.state().scans.load(AtomicOrdering::Relaxed) < self.opts.ahead_out_of_core_scans
+            if self.state().scans.load(AtomicOrdering::Relaxed) < self.opts.ahead_out_of_core_scans()
             {
                 return;
             }

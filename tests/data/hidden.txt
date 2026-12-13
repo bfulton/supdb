@@ -57,7 +57,6 @@ Db::upkeep_behind_writes	statistic	read by the suite's counters
 Db::zpages_settle	suite	the suite settles the compact form before an arm's timed reads with it
 Db::zpages_settle_with	internal	called across the crate's modules and by the tests
 Options::adaptive_shape	arm	supdb-ingestshape, supdb-shapeidle
-Options::ahead_out_of_core_scans	experiment	set by no arm: to be sorted
 Options::asym_pins	arm	supdb-asympin, supdb-heldshared, supdb-heldsharedbig
 Options::bounds_by_heads	arm	supdb-boundsbyrecord, supdb-boundsold
 Options::close_readable_inline	experiment	set by no arm: to be sorted
