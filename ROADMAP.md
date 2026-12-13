@@ -1591,6 +1591,13 @@ such citation to its commit.
   compiled out of a store in the clear by a type or a feature, so that the
   property is the build's, and the count is of a whole operation, held to
   a hundredth.
+- [ ] **A failed barrier the rules call kept.** `CLAUDE.md`'s invariant "A
+  failure is kept, never retried" names a failed barrier among what is
+  kept. The source answers a failed directory barrier for a new log or run
+  name with a `.guard` link to each name and the directory synced again,
+  and keeps the failure only where that fails too (`Db::guard_names`);
+  `docs/engine.md` and `docs/design.md` say so. Done when the owner's rule
+  and the source say the same.
 - [ ] **A design a newcomer can read.** `docs/engine.md` is the record of
   the measurements each decision cites, and the words the code, the tests
   and the errors share (form, stride, landing, settle, look, door) are

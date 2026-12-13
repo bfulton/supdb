@@ -80,7 +80,10 @@ checkpoint.
 - **A failure the store keeps** = a failed sync or barrier of any of the
   store's files -- the log's, a run's, a seal's data or directory fsync, a
   manifest slot's, a merge's -- a seal that fails at any step, and a
-  write that cannot be put back. Linux reports a writeback error once and
+  write that cannot be put back. A failed directory barrier for a new log
+  or run name is first answered by a `.guard` link to each name it was
+  for and the directory synced again (`Db::guard_names`); it is kept only
+  where that fails too. Linux reports a writeback error once and
   marks the pages clean, so nothing is tried again: the seal queue stops,
   no manifest is written, and from then on every commit, `sync`, `flush`
   and `settle` answers the first such failure, of its kind and in its own
