@@ -1125,4 +1125,4 @@ Example from `tests/data/v4/files-crashed/store/zpg-00000010-…`: codec 1, D 3,
 
 ## 12. What a later release reads
 
-<!-- WORDING PENDING: brought to the coordinator before commit -->
+A later release opens a store of format 4 or 5 and reads it as this document gives it, or refuses it at open with an error that names its version, before anything in its directory is changed. It never reads one of these files as anything else: a change an older reader would misread moves the file's magic and the store's version.
