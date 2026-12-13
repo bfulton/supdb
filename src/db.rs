@@ -1615,6 +1615,10 @@ const MERGE_BYTES_CAP: u64 = 64 << 20;
 /// the field, under `testing`.
 const MERGE_PARALLEL: usize = 2;
 
+/// `Options::scan_cache_ahead_min_blocks` as the library ships it; a test sets
+/// the field, under `testing`.
+const SCAN_CACHE_AHEAD_MIN_BLOCKS: usize = 1024;
+
 #[derive(Clone, Debug)]
 pub struct Options {
     /// When a commit is made durable (`SyncPolicy`): `Always`, the default,
@@ -2726,6 +2730,7 @@ pub struct Options {
     /// 598k-699k ops/s; at thirty thousand, 470 blocks, 588k-635k against
     /// 529k-772k; at a hundred thousand, 1,560 blocks, 702k-773k against
     /// 682k-758k. A test that wants the builder on a small store sets 0.
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub scan_cache_ahead_min_blocks: usize,
     /// Out of core the builder ahead starts only once this many scans have
@@ -4964,6 +4969,15 @@ impl Options {
     /// its accessor, which is the field under the feature and nothing in a
     /// build without it, where the option does not exist.
     #[cfg(feature = "testing")]
+    pub(crate) fn scan_cache_ahead_min_blocks(&self) -> usize {
+        self.scan_cache_ahead_min_blocks
+    }
+    #[cfg(not(feature = "testing"))]
+    #[inline(always)]
+    pub(crate) fn scan_cache_ahead_min_blocks(&self) -> usize {
+        SCAN_CACHE_AHEAD_MIN_BLOCKS
+    }
+    #[cfg(feature = "testing")]
     pub(crate) fn merge_parallel(&self) -> usize {
         self.merge_parallel
     }
@@ -5279,7 +5293,8 @@ impl Default for Options {
             forms_convert_from: 4,
             forms_convert_reads: 0,
             forms_copy_hot_wide: true,
-            scan_cache_ahead_min_blocks: 1024,
+            #[cfg(feature = "testing")]
+            scan_cache_ahead_min_blocks: SCAN_CACHE_AHEAD_MIN_BLOCKS,
             #[cfg(feature = "testing")]
             ahead_out_of_core_scans: AHEAD_OUT_OF_CORE_SCANS,
             #[cfg(feature = "testing")]
@@ -59257,7 +59272,7 @@ impl Reader {
             .take_while(|s| s.level > 0)
             .map(|s| s.blocks())
             .sum();
-        if blocks < self.opts.scan_cache_ahead_min_blocks {
+        if blocks < self.opts.scan_cache_ahead_min_blocks() {
             return;
         }
         let gen = self.state().gen;

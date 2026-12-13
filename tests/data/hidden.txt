@@ -112,7 +112,6 @@ Options::rebase_recuts_sparse	experiment	set by no arm: to be sorted
 Options::recycle_wal	experiment	set by no arm: to be sorted
 Options::run_spare	arm	supdb-ingestruncreate, supdb-runcreate
 Options::scan_cache_ahead	experiment	set by no arm: to be sorted
-Options::scan_cache_ahead_min_blocks	experiment	set by no arm: to be sorted
 Options::scan_cache_auto	experiment	set by no arm: to be sorted
 Options::scan_cache_auto_bytes	experiment	set by no arm: to be sorted
 Options::scan_cache_auto_room	experiment	set by no arm: to be sorted
