@@ -3110,7 +3110,9 @@ impl<B: Bytes> Blob<B> {
     ) -> crate::Result<usize> {
         let rank = self.seek(from);
         if B::ASK_PIECES && self.src.piecewise() {
-            return (self.scan_pieces::<true, F>(rank, limit, f)).map_err(crate::Error::from);
+            return self
+                .scan_pieces::<true, F>(rank, limit, f)
+                .map_err(crate::Error::from);
         }
         (self.scan_at_in::<true, F>(self.walk_regions(), rank, limit, f))
             .map_err(crate::Error::from)
@@ -3231,7 +3233,9 @@ impl<B: Bytes> Blob<B> {
         f: F,
     ) -> crate::Result<usize> {
         if B::ASK_PIECES && self.src.piecewise() {
-            return (self.scan_pieces::<false, F>(rank, limit, f)).map_err(crate::Error::from);
+            return self
+                .scan_pieces::<false, F>(rank, limit, f)
+                .map_err(crate::Error::from);
         }
         self.scan_whole(rank, limit, f).map_err(crate::Error::from)
     }

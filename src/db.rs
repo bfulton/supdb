@@ -40210,7 +40210,8 @@ impl Reader {
     /// holds none, absent or deleted.
     pub fn read_all<F: FnMut(&[u8])>(&self, key: &[u8], f: F) -> crate::Result<u64> {
         let _entered = self.enter();
-        (self.read_all_in::<F, false>(key, f)).map_err(crate::Error::from)
+        self.read_all_in::<F, false>(key, f)
+            .map_err(crate::Error::from)
     }
 
     /// A read's answer where a piece of a key section of the store has
