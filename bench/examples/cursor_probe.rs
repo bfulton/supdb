@@ -43,6 +43,9 @@ fn cursor(r: &Reader, starts: &[[u8; 16]], len: usize) -> (usize, u64) {
     (seen, std::hint::black_box(sum))
 }
 
+/// One way of making the scans: `callback` or `cursor`.
+type Way = fn(&Reader, &[[u8; 16]], usize) -> (usize, u64);
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let n: u64 = args.get(1).and_then(|s| s.parse().ok()).unwrap_or(100_000);
@@ -77,7 +80,7 @@ fn main() {
         .collect();
     let (mut t_cb, mut t_cur) = (Vec::new(), Vec::new());
     for round in 0..rounds {
-        let once = |f: fn(&Reader, &[[u8; 16]], usize) -> (usize, u64)| {
+        let once = |f: Way| {
             let t = std::time::Instant::now();
             let got = f(&r, &starts, len);
             (got, t.elapsed().as_nanos() as f64 / count as f64)
