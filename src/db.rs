@@ -1627,6 +1627,10 @@ const SCAN_CACHE_AUTO_BYTES: usize = 0;
 /// the field, under `testing`.
 const SCAN_FORMS_OFF_GHOST_BITS: u32 = 10;
 
+/// `Options::scan_forms_off_stale_writes` as the library ships it; a test sets
+/// the field, under `testing`.
+const SCAN_FORMS_OFF_STALE_WRITES: u32 = 512;
+
 #[derive(Clone, Debug)]
 pub struct Options {
     /// When a commit is made durable (`SyncPolicy`): `Always`, the default,
@@ -3171,6 +3175,7 @@ pub struct Options {
     /// than the line and leave the reading standing: filing a burst is the
     /// writer's cost, where a mix's commits are filed by the upkeep thread
     /// beside its reads. Zero keeps the reading until a scan.
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub scan_forms_off_stale_writes: u32,
     /// The scans a window of `scan_forms_off_unreused`'s share is taken
@@ -4979,6 +4984,15 @@ impl Options {
     /// its accessor, which is the field under the feature and nothing in a
     /// build without it, where the option does not exist.
     #[cfg(feature = "testing")]
+    pub(crate) fn scan_forms_off_stale_writes(&self) -> u32 {
+        self.scan_forms_off_stale_writes
+    }
+    #[cfg(not(feature = "testing"))]
+    #[inline(always)]
+    pub(crate) fn scan_forms_off_stale_writes(&self) -> u32 {
+        SCAN_FORMS_OFF_STALE_WRITES
+    }
+    #[cfg(feature = "testing")]
     pub(crate) fn scan_forms_off_ghost_bits(&self) -> u32 {
         self.scan_forms_off_ghost_bits
     }
@@ -5349,7 +5363,8 @@ impl Default for Options {
             snapshot_carry: false,
             scan_forms_off_unreused: true,
             scan_forms_off_counts_built: false,
-            scan_forms_off_stale_writes: 512,
+            #[cfg(feature = "testing")]
+            scan_forms_off_stale_writes: SCAN_FORMS_OFF_STALE_WRITES,
             scan_forms_off_window: 512,
             #[cfg(feature = "testing")]
             scan_forms_off_ghost_bits: SCAN_FORMS_OFF_GHOST_BITS,
@@ -64250,7 +64265,7 @@ impl Db {
         if !self.forms_off_now.get() {
             return;
         }
-        let stale = self.opts.scan_forms_off_stale_writes as u64;
+        let stale = self.opts.scan_forms_off_stale_writes() as u64;
         if stale == 0 {
             return;
         }
