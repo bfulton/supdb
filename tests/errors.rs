@@ -9,7 +9,7 @@
 
 use std::error::Error as _;
 use std::path::PathBuf;
-use supdb::{Db, Options};
+use supdb::{Db, ErrorKind, Options};
 
 mod common;
 use common::{kv, vf};
@@ -194,4 +194,128 @@ fn an_open_refusing_a_segment_carries_the_refusal() {
         "the refusal under the words: {words} / {under:?}"
     );
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Each kind a caller matches on, answered where its failure is made: an
+/// open where there is no store, a creation over one, a second open of
+/// one, a write the store cannot hold. (`Damaged`, `Io` and `Kept` are the
+/// tests above and `tests/nofile.rs`; the cipher's kinds the test below.)
+#[test]
+fn each_kind_is_answered_where_its_failure_is_made() {
+    let dir = scratch("kinds");
+    let _ = std::fs::remove_dir_all(&dir);
+    let e = Db::open(&dir, plain()).err().expect("no directory");
+    assert_eq!(e.kind(), ErrorKind::NoStore, "{e}");
+    assert!(
+        e.to_string()
+            .starts_with(&format!("no store at {}", dir.display())),
+        "{e}"
+    );
+    assert_eq!(
+        e.raw_os_error(),
+        Some(libc::ENOENT),
+        "the missing directory under it: {e}"
+    );
+    std::fs::create_dir_all(&dir).unwrap();
+    let e = Db::open(&dir, plain()).err().expect("an empty directory");
+    assert_eq!(e.kind(), ErrorKind::NoStore, "{e}");
+    assert!(
+        e.to_string()
+            .starts_with(&format!("no store at {}", dir.display())),
+        "{e}"
+    );
+    assert!(dir_is_empty(&dir), "nothing made");
+
+    let mut db = Db::create(&dir, plain()).unwrap();
+    let e = Db::open(&dir, plain()).err().expect("a second open");
+    assert_eq!(
+        e.kind(),
+        ErrorKind::Locked,
+        "the LOCK held under flock: {e}"
+    );
+    assert!(e.to_string().contains("LOCK"), "{e}");
+    let mut tx = db.begin();
+    tx.append(&vec![7u8; supdb::MAX_KEY_LEN + 1], b"v");
+    let e = tx.commit().expect_err("a key past the longest");
+    assert_eq!(e.kind(), ErrorKind::Refused, "{e}");
+    db.append(b"k", b"v");
+    db.commit().unwrap();
+    drop(db);
+    let e = Db::create(&dir, plain())
+        .err()
+        .expect("a creation over a store");
+    assert_eq!(e.kind(), ErrorKind::Exists, "{e}");
+    assert!(e.to_string().contains("holds a store"), "{e}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn dir_is_empty(dir: &std::path::Path) -> bool {
+    std::fs::read_dir(dir).unwrap().next().is_none()
+}
+
+/// A store under a cipher opened with another answers `WrongKey`, a
+/// checkpoint of it, which would write it out in the clear, `Unsupported`,
+/// and a second open of it in this process `Locked`.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_ciphers_kinds_are_answered_where_their_failures_are_made() {
+    use supdb::{Encryption, StoreCipher};
+    let under = |n: u8| Options {
+        encryption: Encryption::Cipher(
+            StoreCipher::new(common::Gcm::new(&[n; 32]), common::Gcm::new).key_id(u64::from(n)),
+        ),
+        ..plain()
+    };
+    let dir = scratch("cipherkinds");
+    let mut db = Db::create(&dir, under(1)).unwrap();
+    db.append(b"k", b"v");
+    db.commit().unwrap();
+    let dest = scratch("cipherkinds-dest");
+    let _ = std::fs::remove_dir_all(&dest);
+    let e = db
+        .checkpoint(&dest)
+        .expect_err("a checkpoint under a cipher");
+    assert_eq!(e.kind(), ErrorKind::Unsupported, "{e}");
+    // Open in this process already: told by the process's own registry,
+    // before the open reaches the lock that a store in the clear is told by
+    // (`each_kind_is_answered_where_its_failure_is_made`).
+    let e = Db::open(&dir, under(1))
+        .err()
+        .expect("a second open in this process");
+    assert_eq!(e.kind(), ErrorKind::Locked, "{e}");
+    assert!(
+        e.to_string().contains("open in this process already"),
+        "{e}"
+    );
+    drop(db);
+    let e = Db::open(&dir, under(2)).err().expect("another cipher");
+    assert_eq!(e.kind(), ErrorKind::WrongKey, "{e}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The error is `io::Error`'s size and converts to it and back by a move:
+/// a caller on `io::Result` takes it with `?` and keeps its words, its
+/// source and, converted back, its kind.
+#[test]
+fn the_error_is_an_io_error_both_ways() {
+    assert_eq!(
+        std::mem::size_of::<supdb::Error>(),
+        std::mem::size_of::<std::io::Error>()
+    );
+    let dir = scratch("convert");
+    let _ = std::fs::remove_dir_all(&dir);
+    fn on_io(dir: &std::path::Path) -> std::io::Result<Db> {
+        Ok(Db::open(dir, plain())?)
+    }
+    let io = on_io(&dir).err().expect("no directory");
+    let words = io.to_string();
+    assert!(words.starts_with("no store at "), "{words}");
+    assert!(
+        std::error::Error::source(&io).is_some(),
+        "the source kept: {words}"
+    );
+    let back = supdb::Error::from(io);
+    assert_eq!(back.kind(), ErrorKind::NoStore, "the kind kept: {back}");
+    assert_eq!(back.to_string(), words);
+    assert_eq!(back.raw_os_error(), Some(libc::ENOENT));
 }

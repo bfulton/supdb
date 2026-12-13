@@ -1544,7 +1544,7 @@ pub struct CreateSeam(pub std::sync::Arc<dyn Fn() + Send + Sync>);
 /// whatever this says: damage a read passed over is refused where a merge
 /// next takes the segment, that merge is not made, and nothing unverified
 /// is written again under a new checksum. A `flush` whose merge is so
-/// refused answers the refusal (`ErrorKind::InvalidData`, the input named),
+/// refused answers the refusal (`ErrorKind::Damaged`, the input named),
 /// and the refusal is kept, the store's damage: every flush after it that
 /// asks for a merge of the input answers it without reading the input
 /// again, and so does every `Db::settle`, until the store is opened again.
@@ -35198,7 +35198,7 @@ impl Reader {
     /// `f` makes of the store is served, the key's own included, which
     /// reads the values `f` is given; a write `f` makes of a key under the
     /// hold -- the key, or in a table that does not rewrite another key on
-    /// its stripe -- is refused with `ErrorKind::Deadlock`, through any
+    /// its stripe -- is refused with `ErrorKind::Refused`, through any
     /// handle, and the writer's own is answered by its next commit; and any
     /// write through this handle is refused the same way while `f` runs.
     /// Another thread's read or write of the key waits for the hold.
@@ -50317,7 +50317,7 @@ impl Db {
     /// Creates a store in `dir`, which is absent, empty, or holds a
     /// creation a crash ended before it finished. Any other directory -- a
     /// store, whole or damaged, or files of another -- is refused with
-    /// `ErrorKind::AlreadyExists` and left as found.
+    /// `ErrorKind::Exists` and left as found.
     ///
     /// Never inlined: once a store, and inlined into a caller that also
     /// runs a loop an operation, the store's making -- the door, the lock,
@@ -51042,8 +51042,9 @@ impl Db {
     }
 
     /// Opens the store in `dir`, and never makes one: a directory that
-    /// holds no store is answered with `ErrorKind::NotFound`, and nothing is
-    /// written into it (`Db::create` makes a store).
+    /// holds no store, and a directory that is not there, are answered with
+    /// `ErrorKind::NoStore`, and nothing is written (`Db::create` makes a
+    /// store).
     ///
     /// Open from the directory alone. A segment the manifest names is
     /// complete: the manifest is written after the segment's fsync, and a
@@ -51104,6 +51105,19 @@ impl Db {
     /// before the open removes anything.
     pub fn open(dir: &Path, mut opts: Options) -> crate::Result<Db> {
         check_options(&opts)?;
+        // No directory: no store, said as an open says it of an empty one,
+        // the system's answer under it, before anything asks the directory
+        // anything else.
+        if let Err(e) = vault::dir_exists(dir) {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                let what = format!("no store at {}: there is no directory there", dir.display());
+                return Err(crate::error::marked(
+                    crate::ErrorKind::NoStore,
+                    vault::context(e, &what),
+                )
+                .into());
+            }
+        }
         hold_seal_under_recs(&mut opts);
         // An open opens a store and never makes one: a directory with no
         // store in it -- empty, holding only files of another, or what a
@@ -79332,6 +79346,10 @@ mod seg_missing {
             .err()
             .expect("no file to map");
         assert_eq!(e.kind(), std::io::ErrorKind::InvalidData, "{e}");
+        assert_eq!(crate::Error::from(e).kind(), crate::ErrorKind::Damaged);
+        let e = Seg::open_full(&dir, name, false, false, true, true, None)
+            .err()
+            .expect("no file to map");
         let words = e.to_string();
         assert!(
             words.starts_with(&format!(

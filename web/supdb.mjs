@@ -61,6 +61,25 @@ class Module {
     return this.dec.decode(this.mem.subarray(ptr, ptr + len));
   }
 
+  // The last failure's kind as the library names it (supdb::ErrorKind):
+  // "Damaged", "Refused", ... -- the name the module hands over, so this
+  // side keeps no list of the kinds.
+  lastErrorKind() {
+    const e = this.instance.exports;
+    const len = e.supdb_error_kind_len() >>> 0;
+    if (len === 0) return "Internal";
+    const ptr = e.supdb_error_kind_ptr() >>> 0;
+    return this.dec.decode(this.mem.subarray(ptr, ptr + len));
+  }
+
+  // The last failure as an Error to throw: its words, with `why` after
+  // them, and its kind as `kind`.
+  failure(why = "") {
+    const err = new Error(this.lastError() + why);
+    err.kind = this.lastErrorKind();
+    return err;
+  }
+
   // Copy a key into wasm memory. Keys are short and there are a handful per
   // query, so a scratch allocation per call is not what this costs.
   withKey(key, f) {
@@ -111,7 +130,7 @@ export class SupdbReader {
   // rather than answering `[]`.
   check(v, sentinel) {
     const u = typeof v === "bigint" ? BigInt.asUintN(64, v) : v >>> 0;
-    if (u === sentinel) throw new Error(this.mod.lastError());
+    if (u === sentinel) throw this.mod.failure();
     return u;
   }
 
@@ -381,7 +400,7 @@ export async function openMemory(wasm, bytes) {
   // -1. This exact comparison was dead for as long as it compared raw, and a
   // reader over an object that failed to open answered [] for every key.
   const h = instance.exports.supdb_open_mem(ptr, u8.length) >>> 0;
-  if (h === 0xffffffff) throw new Error(mod.lastError());
+  if (h === 0xffffffff) throw mod.failure();
   return new SupdbReader(mod, h);
 }
 
@@ -407,7 +426,7 @@ export async function openSyncHandle(wasm, handle) {
   mem = instance.exports.memory;
   const mod = new Module(instance, "opfs");
   const h = instance.exports.supdb_open_host() >>> 0;
-  if (h === 0xffffffff) throw new Error(mod.lastError());
+  if (h === 0xffffffff) throw mod.failure();
   return new SupdbReader(mod, h);
 }
 
@@ -447,13 +466,13 @@ export async function openCached(wasm, cache) {
   const head = new Uint8Array(Math.min(probe, cache.length));
   cache.readInto(0, head);
   const framed = mod.withKey(head, (p, l) => e.supdb_open_plan(p, l, cache.length)) >>> 0;
-  if (framed === 0xffffffff) throw new Error(mod.lastError());
+  if (framed === 0xffffffff) throw mod.failure();
   await cache.ensure(mod.ranges());
 
   const h = e.supdb_open_host() >>> 0;
   if (h === 0xffffffff) {
     const why = cache.lastReadError ? ` (${cache.lastReadError})` : "";
-    throw new Error(mod.lastError() + why);
+    throw mod.failure(why);
   }
   const reader = new SupdbReader(mod, h);
   reader.cache = cache;
@@ -502,7 +521,7 @@ export class SparseReader {
 
   check(v, sentinel) {
     const u = typeof v === "bigint" ? v : v >>> 0;
-    if (u === sentinel) throw new Error(this.mod.lastError());
+    if (u === sentinel) throw this.mod.failure();
     return u;
   }
 
@@ -642,7 +661,7 @@ export async function openSparse(wasm, cache, opts = {}) {
     const framed = e.supdb_open_sparse_plan_opts(phase, flags) >>> 0;
     if (framed === 0xffffffff) {
       const why = cache.lastReadError ? ` (${cache.lastReadError})` : "";
-      throw new Error(mod.lastError() + why);
+      throw mod.failure(why);
     }
     // An empty plan costs no round trip; the cache skips it.
     const ranges = mod.ranges();
@@ -651,7 +670,7 @@ export async function openSparse(wasm, cache, opts = {}) {
   const h = e.supdb_open_host_sparse_opts(flags) >>> 0;
   if (h === 0xffffffff) {
     const why = cache.lastReadError ? ` (${cache.lastReadError})` : "";
-    throw new Error(mod.lastError() + why);
+    throw mod.failure(why);
   }
   return new SparseReader(mod, h, cache);
 }
