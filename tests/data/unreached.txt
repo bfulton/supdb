@@ -1,0 +1,900 @@
+# The engine's lines no test reaches, a row a function (scripts/check.sh
+# cover measures them; scripts/ratchet.py holds every count to going down).
+# Columns, tab-separated:
+#   file  function  count  kind  reason
+# function: the modules, impls and functions the lines lie in, as the source
+#           names them (scripts/cover.py).
+# count:    the function's lines the test group's run counts zero. The cover
+#           group fails where a run counts more, or counts any in a function
+#           with no row, and says which rows a run counts fewer for.
+# kind:     untested    no test yet; the one kind that needs no reason
+#           failure     a failure's path no test's seam or input reaches
+#           defect      a check against a state the code cannot produce
+#           platform    another platform's, or a group's outside the test
+#                       group, named
+#           switch      reached under a switch's group alone, named
+#           arm         an option's arm, or a count only the suite reads
+#           diagnostic  a trace or a dump a person asks for
+#           compiler    run by the compiler, not by the program
+#           race        a branch only some schedules reach, at the largest
+#                       count a run has read, its reason naming the runs.
+#                       A line reached by luck is an untested state: each
+#                       such row is owed a test that holds the state
+#                       through a seam, and loses the kind with it. A
+#                       function a run newly moves is a race row added
+#                       with its raise declared (scripts/raises.txt),
+#                       naming the two runs.
+# The group runs by hand (.github/workflows/cover.yml) while a race row
+# stands. It goes back to every change once three whole runs in a row on an
+# unchanged tree agree on every row.
+src/blob.rs	impl<B:Bytes>Blob<B>::fn prefetch_scan	16	untested
+src/blob.rs	impl<B:Bytes>Blob<B>::fn intersect_fixed	15	untested
+src/blob.rs	impl<B:Bytes>Blob<B>::fn prefetch_ranks	10	untested
+src/blob.rs	impl<B:Bytes>SparseBlob<B>::fn open_with	10	untested
+src/blob.rs	fn sparse_fence_ranges_via_opts	9	untested
+src/blob.rs	impl<B:Bytes>Blob<B>::fn run_slice	9	untested
+src/blob.rs	fn pick_super	7	untested
+src/blob.rs	impl<B:Bytes>Blob<B>::fn open_with	7	untested
+src/blob.rs	impl<B:Bytes>Blob<B>::fn scan_pieces	6	untested
+src/blob.rs	impl<B:Bytes>Blob<B>::fn block_extents	5	untested
+src/blob.rs	fn ask_window	4	untested
+src/blob.rs	fn open_head	4	untested
+src/blob.rs	impl<B:Bytes>Blob<B>::fn prefetch_slot	4	untested
+src/blob.rs	impl<B:Bytes>Blob<B>::fn verify	4	untested
+src/blob.rs	impl<B:Bytes>Blob<B>::fn read_block_run	3	untested
+src/blob.rs	fn open_sparse_fence_ranges_opts	2	untested
+src/blob.rs	fn open_sparse_ranges_opts	2	untested
+src/blob.rs	fn sparse_fence_ranges_via	2	untested
+src/blob.rs	fn sparse_open_ranges_via	2	untested
+src/blob.rs	fn varint_len	2	untested
+src/blob.rs	impl Sec::fn read	2	untested
+src/blob.rs	impl<B:Bytes>Blob<B>::fn block_table_bytes	2	untested
+src/blob.rs	impl<B:Bytes>Blob<B>::fn fixed_runs	2	untested
+src/blob.rs	impl<B:Bytes>Blob<B>::fn read_exts_inline	2	untested
+src/blob.rs	impl<B:Bytes>SparseBlob<B>::fn index_bytes	2	untested
+src/blob.rs	impl<B:Bytes>SparseBlob<B>::fn record_span	2	untested
+src/blob.rs	fn decode_super_ext	1	untested
+src/blob.rs	fn fixed_count	1	untested
+src/blob.rs	fn round_to_pieces	1	untested
+src/blob.rs	fn row_len	1	untested
+src/blob.rs	impl Sec::fn len	1	untested
+src/blob.rs	impl Super::fn decode	1	untested
+src/blob.rs	impl<B:Bytes>Blob<B>::fn count_fixed	1	untested
+src/blob.rs	impl<B:Bytes>Blob<B>::fn flat	1	untested
+src/blob.rs	impl<B:Bytes>Blob<B>::fn flat_lent	1	untested
+src/blob.rs	impl<B:Bytes>Blob<B>::fn hash_region_bytes	1	untested
+src/blob.rs	impl<B:Bytes>Blob<B>::fn index_bytes	1	untested
+src/blob.rs	impl<B:Bytes>Blob<B>::fn index_checksummed	1	untested
+src/blob.rs	impl<B:Bytes>Blob<B>::fn index_offset	1	untested
+src/blob.rs	impl<B:Bytes>Blob<B>::fn pieces	1	untested
+src/blob.rs	impl<B:Bytes>Blob<B>::fn prefetch_dir	1	untested
+src/blob.rs	impl<B:Bytes>Blob<B>::fn prefetch_ranks_est	1	untested
+src/blob.rs	impl<B:Bytes>Blob<B>::fn raw_read_span	1	untested
+src/blob.rs	impl<B:Bytes>Blob<B>::fn record_dir_place	1	untested
+src/blob.rs	impl<B:Bytes>Blob<B>::fn record_region_bytes	1	untested
+src/blob.rs	impl<B:Bytes>Blob<B>::fn record_region_place	1	untested
+src/blob.rs	impl<B:Bytes>Blob<B>::fn scan_at_in	1	untested
+src/blob.rs	impl<B:Bytes>Blob<B>::fn scan_counts_fixed	1	untested
+src/blob.rs	impl<B:Bytes>Blob<B>::fn scan_refused	1	untested
+src/blob.rs	impl<B:Bytes>Blob<B>::fn values_at_pieces	1	untested
+src/blob.rs	impl<B:Bytes>Blob<B>::fn willneed_dir_by_piece	1	untested
+src/blob.rs	impl<B:Bytes>Blob<B>::fn willneed_dir_in	1	untested
+src/blob.rs	impl<B:Bytes>Blob<B>::fn willneed_ranks_by_piece	1	untested
+src/blob.rs	impl<B:Bytes>Blob<B>::fn willneed_ranks_in	1	untested
+src/blob.rs	impl<B:Bytes>Blob<B>::fn willneed_span	1	untested
+src/blob.rs	impl<B:Bytes>Blob<B>::fn with_extent	1	untested
+src/blob.rs	impl<B:Bytes>Blob<B>::fn with_run	1	untested
+src/blob.rs	impl<B:Bytes>Blob<B>::fn z_facts_in	1	untested
+src/blob.rs	impl<B:Bytes>SparseBlob<B>::fn dictionary_walk	1	untested
+src/blob.rs	impl<B:Bytes>SparseBlob<B>::fn sp	1	untested
+src/blob.rs	impl<B:Bytes>SparseBlob<B>::fn verify_span	1	untested
+src/block.rs	fn build_crc_tables	22	untested
+src/block.rs	fn crc32_from	2	untested
+src/block.rs	fn crc32_x4	2	untested
+src/block.rs	fn decompress_into	2	untested
+src/block.rs	fn read_chunked_range	2	untested
+src/bytes.rs	impl Bytes for MmapBytes::fn advise_dontneed_range	3	untested
+src/bytes.rs	impl Bytes for MmapBytes::fn advise_willneed	3	untested
+src/bytes.rs	impl Bytes for MmapBytes::fn piece_at	2	untested
+src/bytes.rs	trait Bytes::fn advise_willneed	2	untested
+src/bytes.rs	trait Bytes::fn is_empty	2	untested
+src/bytes.rs	trait Bytes::fn mapped_share	2	untested
+src/bytes.rs	trait Bytes::fn piece_end	2	untested
+src/bytes.rs	trait Bytes::fn populate_read	2	untested
+src/bytes.rs	trait Bytes::fn resident_at	2	untested
+src/bytes.rs	trait Bytes::fn resident_share	2	untested
+src/bytes.rs	impl Bytes for MmapBytes::fn piece_end	1	untested
+src/bytes.rs	impl Bytes for MmapBytes::fn populate_read	1	untested
+src/bytes.rs	impl Bytes for MmapBytes::fn resident_at	1	untested
+src/bytes.rs	impl Bytes for VecBytes::fn slice_at	1	untested
+src/bytes.rs	impl MmapBytes::fn mapped_resident	1	untested
+src/bytes.rs	trait Bytes::fn advise_default	1	untested
+src/bytes.rs	trait Bytes::fn advise_dontneed	1	untested
+src/bytes.rs	trait Bytes::fn advise_dontneed_range	1	untested
+src/bytes.rs	trait Bytes::fn advise_normal	1	untested
+src/bytes.rs	trait Bytes::fn advise_random	1	untested
+src/crypt.rs	fn random	4	untested
+src/crypt.rs	impl<A:Aead + ?Sized>Aead for&A::fn decrypt	2	untested
+src/crypt.rs	impl<A:Aead + ?Sized>Aead for&A::fn encrypt	2	untested
+src/crypt.rs	impl<B:Bytes, A:Aead>Bytes for Encrypted<B, A>::fn advise_dontneed	2	untested
+src/crypt.rs	impl<B:Bytes, A:Aead>Bytes for Encrypted<B, A>::fn advise_normal	2	untested
+src/crypt.rs	impl<B:Bytes, A:Aead>Bytes for Encrypted<B, A>::fn advise_random	2	untested
+src/crypt.rs	impl Header::fn read	1	untested
+src/crypt.rs	impl Kept::fn note	1	untested
+src/crypt.rs	impl<B:Bytes, A:Aead>Encrypted<B, A>::fn keep_with	1	untested
+src/db.rs	impl Reader::fn debug_key	111	untested
+src/db.rs	impl Maint::fn z_hot_look	77	untested
+src/db.rs	impl Maint::fn z_collect	48	untested
+src/db.rs	impl Maint::fn z_convert_look	45	untested
+src/db.rs	impl SegmentWriter::fn put_encoded	40	untested
+src/db.rs	impl Reader::fn forms_by_partition	36	untested
+src/db.rs	impl Maint::fn z_apply	34	untested
+src/db.rs	impl Reader::fn memory_census_with	32	untested
+src/db.rs	impl Snapshot::fn extend	30	untested
+src/db.rs	impl Reader::fn convert_walked	29	untested
+src/db.rs	impl CachedBlock::fn disagreement	27	untested
+src/db.rs	impl<R:MergeRest>Emitter<'_, R>::fn enter	26	untested
+src/db.rs	impl Maint::fn start_compact	24	untested
+src/db.rs	impl SegmentWriter::fn finish_unsynced_with	23	untested
+src/db.rs	impl Maint::fn z_cross	22	untested
+src/db.rs	impl SnapArena::fn copy_run	21	untested
+src/db.rs	impl Db::fn z_give	20	untested
+src/db.rs	impl Maint::fn z_rewarm_look	19	untested
+src/db.rs	impl Maint::fn z_start	19	untested
+src/db.rs	impl Db::fn close_run	18	untested
+src/db.rs	impl Reader::fn carry_snapshot	18	untested
+src/db.rs	impl Reader::fn scan_blocks	18	untested
+src/db.rs	impl Reader::fn block_cache_layout	17	untested
+src/db.rs	impl AlignedWriter::fn read_section	16	untested
+src/db.rs	impl Db::fn zpages_settle_with	16	untested
+src/db.rs	impl MemTable::fn stream_rec_off_of	16	untested
+src/db.rs	impl Maint::fn z_prebuild_next	15	untested
+src/db.rs	impl Reader::fn rebase_tables	15	untested
+src/db.rs	impl SegmentWriter::fn end_cut	15	untested
+src/db.rs	impl AlignedWriter::fn write_buf_with	14	untested
+src/db.rs	impl Reader::fn promotion_chain	14	untested
+src/db.rs	impl Maint::fn z_convert_tick	13	untested
+src/db.rs	impl Reader::fn keep_upkeep	13	untested
+src/db.rs	impl SegmentWriter::fn put_encoded_run	13	untested
+src/db.rs	impl ZFinish::fn build	13	untested
+src/db.rs	impl SegmentWriter::fn put_one	12	untested
+src/db.rs	fn compact_run	11	untested
+src/db.rs	impl Db::fn freeze_carry	11	untested
+src/db.rs	impl Db::fn open	11	untested
+src/db.rs	impl Maint::fn join_merge	11	untested
+src/db.rs	impl MemTable::fn stream_eq_contig	11	untested
+src/db.rs	impl Reader::fn complete_forms	11	untested
+src/db.rs	impl Reader::fn settle_pending_more	11	untested
+src/db.rs	impl Db::fn unwrite_run_batch	10	untested
+src/db.rs	impl PieceWriter::fn put_encoded	10	untested
+src/db.rs	impl Reader::fn settle_each	10	untested
+src/db.rs	impl MemTable::fn stream_read_contig	9	untested
+src/db.rs	impl Reader::fn part_cut_z	9	untested
+src/db.rs	impl Reader::fn part_scan_rest	9	race	its count differs between whole runs of the group on one engine: 9, 1 and 9 lines in three runs (8095aeb, 2b2ed14, 508c266); a branch a schedule reaches, held at the largest until a seam holds it or the reason is accepted
+src/db.rs	impl Reader::fn part_seek_z	9	untested
+src/db.rs	impl SegmentWriter::fn end_with	9	untested
+src/db.rs	impl Wal::fn write_sealed	9	untested
+src/db.rs	fn pwritev_slices	8	untested
+src/db.rs	impl Db::fn drop_staged_run	8	untested
+src/db.rs	impl DrainSteps::fn report	8	untested
+src/db.rs	impl Maint::fn z_join_asks	8	untested
+src/db.rs	impl Maint::fn z_sample_refresh	8	untested
+src/db.rs	impl MergeSteps::fn print	8	untested
+src/db.rs	impl Reader::fn part_values_z	8	untested
+src/db.rs	impl Reader::fn refill_forms	8	untested
+src/db.rs	fn thread_majflt	7	untested
+src/db.rs	fn thread_minflt	7	untested
+src/db.rs	impl Db::fn log_named_past_runs	7	race	its count differs between whole runs of the group on one engine: 7, 7 and 6 lines in three runs (8095aeb, 2b2ed14, 508c266); a branch a schedule reaches, held at the largest until a seam holds it or the reason is accepted
+src/db.rs	impl Maint::fn z_stride_fits	7	untested
+src/db.rs	impl MemTable::fn stream_prefetch	7	untested
+src/db.rs	impl Snapshot::fn push_folded	7	untested
+src/db.rs	fn checkpoint_tmp	6	untested
+src/db.rs	fn mono_secs	6	untested
+src/db.rs	impl Db::fn create	6	untested
+src/db.rs	impl Lend::fn put_back	6	untested
+src/db.rs	impl Maint::fn retire_seg	6	untested
+src/db.rs	impl Maint::fn z_redrop_look	6	untested
+src/db.rs	impl Maint::fn z_repick	6	untested
+src/db.rs	impl MergeSteps::fn step	6	untested
+src/db.rs	impl Reader::fn fill_forms	6	untested
+src/db.rs	impl Reader::fn part_scan_z	6	race	its count differs between whole runs of the group on one engine: 6, 3 and 6 lines in three runs (8095aeb, 2b2ed14, 508c266); a branch a schedule reaches, held at the largest until a seam holds it or the reason is accepted
+src/db.rs	impl Reader::fn settle_room	6	untested
+src/db.rs	impl<'a>PartReader<'a>::fn cursor_at	6	untested
+src/db.rs	fn raw_rewarm_ask	5	untested
+src/db.rs	fn thread_runq	5	untested
+src/db.rs	impl Db::fn share_look_failed	5	untested
+src/db.rs	impl Db::fn wal_owed	5	untested
+src/db.rs	impl Maint::fn publish_segs_with	5	untested
+src/db.rs	impl Maint::fn z_drive	5	untested
+src/db.rs	impl Maint::fn z_raw_settle	5	untested
+src/db.rs	impl Reader::fn install_ahead	5	race	its count differs between whole runs of the group on one engine: 4, 5 and 4 lines in three runs (8095aeb, 2b2ed14, 508c266); a branch a schedule reaches, held at the largest until a seam holds it or the reason is accepted
+src/db.rs	impl Reader::fn start_ahead	5	untested
+src/db.rs	impl Readers::fn oldest_walk	5	untested
+src/db.rs	impl Readers::fn pin	5	untested
+src/db.rs	fn ask_bounds_heads	4	untested
+src/db.rs	fn manifest_parse	4	untested
+src/db.rs	impl ByteArena::fn block_at	4	untested
+src/db.rs	impl Db::fn commit_run_batch	4	untested
+src/db.rs	impl Db::fn next_wal_file	4	untested
+src/db.rs	impl Db::fn release_seal_landing_once_taken	4	race	its count differs between whole runs of the group on one engine: 4, 4 and 2 lines in three runs (8095aeb, 2b2ed14, 508c266); a branch a schedule reaches, held at the largest until a seam holds it or the reason is accepted
+src/db.rs	impl Db::fn seal_table	4	untested
+src/db.rs	impl KeyList::fn push_last_again	4	untested
+src/db.rs	impl Maint::fn drain	4	untested
+src/db.rs	impl Maint::fn write_slot	4	untested
+src/db.rs	impl Maint::fn z_reading	4	untested
+src/db.rs	impl Maint::fn z_reading_from_files	4	untested
+src/db.rs	impl Reader::fn build_ahead_job	4	untested
+src/db.rs	impl Reader::fn forget_form_unretracted	4	untested
+src/db.rs	impl Reader::fn forms_off_trace	4	untested
+src/db.rs	impl Reader::fn splice_bounds	4	untested
+src/db.rs	impl SegmentWriter::fn mark	4	untested
+src/db.rs	impl SegmentWriter::fn mark_stream	4	untested
+src/db.rs	impl SlotSet::fn contains	4	untested
+src/db.rs	impl SnapBounds::fn cuts_of	4	untested
+src/db.rs	impl Wal::fn put_out	4	untested
+src/db.rs	impl Wal::fn replay_view	4	untested
+src/db.rs	impl<'a>PartReader<'a>::fn cut	4	untested
+src/db.rs	impl<'a>PartReader<'a>::fn scan	4	untested
+src/db.rs	fn check_options	3	untested
+src/db.rs	fn checkpoint_file	3	untested
+src/db.rs	fn resolve_fences	3	untested
+src/db.rs	fn run_write_fault	3	untested
+src/db.rs	fn wal_whole_end	3	untested
+src/db.rs	impl AlignedWriter::fn start_section	3	untested
+src/db.rs	impl Db::fn commit	3	untested
+src/db.rs	impl Db::fn convert_us	3	untested
+src/db.rs	impl Db::fn fail_no_run_write	3	untested
+src/db.rs	impl Db::fn forms_walks	3	untested
+src/db.rs	impl Db::fn go_away	3	untested
+src/db.rs	impl Db::fn guard_names	3	untested
+src/db.rs	impl Db::fn hand_over_upkeep	3	untested
+src/db.rs	impl Db::fn hand_tail	3	untested
+src/db.rs	impl Db::fn panic_segment_work	3	untested
+src/db.rs	impl Db::fn same_blocks	3	untested
+src/db.rs	impl Db::fn take_fresh_mem	3	untested
+src/db.rs	impl Db::fn wal_ahead_counts	3	untested
+src/db.rs	impl Db::fn write_shared_own	3	untested
+src/db.rs	impl DrainSteps::fn stamp	3	untested
+src/db.rs	impl Lend::fn take_back	3	race	its count differs between whole runs of the group on one engine: 2, 2 and 3 lines in three runs (8095aeb, 2b2ed14, 508c266); a branch a schedule reaches, held at the largest until a seam holds it or the reason is accepted
+src/db.rs	impl Maint::fn answer	3	untested
+src/db.rs	impl Maint::fn partitions_tile	3	untested
+src/db.rs	impl Maint::fn promote_ranges	3	untested
+src/db.rs	impl Maint::fn run_spare_make	3	untested
+src/db.rs	impl Maint::fn shape_if_read	3	untested
+src/db.rs	impl Maint::fn z_sample_start	3	untested
+src/db.rs	impl Maint::fn z_warm	3	untested
+src/db.rs	impl MemTable::fn rmw_shared	3	race	its count differs between whole runs of the group on one engine: 3, 3 and 0 lines in three runs (8095aeb, 2b2ed14, 508c266); a branch a schedule reaches, held at the largest until a seam holds it or the reason is accepted
+src/db.rs	impl Reader::fn block_state	3	untested
+src/db.rs	impl Reader::fn cache_key_at	3	untested
+src/db.rs	impl Reader::fn emit_unsealed	3	untested
+src/db.rs	impl Reader::fn grow_auto_budget	3	untested
+src/db.rs	impl Reader::fn hold_readable_landing_from_handle	3	untested
+src/db.rs	impl Reader::fn leave_idle	3	untested
+src/db.rs	impl Reader::fn scan_tick	3	untested
+src/db.rs	impl Reader::fn shed	3	untested
+src/db.rs	impl Reader::fn snapshot_stands	3	untested
+src/db.rs	impl Reader::fn state_gen	3	untested
+src/db.rs	impl Reader::fn uncount_scan	3	untested
+src/db.rs	impl Reader::fn zwindow_close	3	untested
+src/db.rs	impl Seg::fn open_ord	3	untested
+src/db.rs	impl SegmentWriter::fn compose_from	3	untested
+src/db.rs	impl Since::fn settle	3	race	its count differs between whole runs of the group on one engine: 3, 3 and 0 lines in three runs (8095aeb, 2b2ed14, 508c266); a branch a schedule reaches, held at the largest until a seam holds it or the reason is accepted
+src/db.rs	impl Wal::fn replay_frames	3	untested
+src/db.rs	impl<'s>BuildCtx<'s>::fn overlay_runs	3	untested
+src/db.rs	mod heap::fn set_mmap_threshold	3	untested
+src/db.rs	fn block_bounds_of	2	untested
+src/db.rs	fn cut_by_bounds	2	untested
+src/db.rs	fn join_builder	2	untested
+src/db.rs	fn membarrier_all_threads	2	untested
+src/db.rs	fn pwritev_loop	2	untested
+src/db.rs	fn register_membarrier	2	untested
+src/db.rs	fn wal_batch_first	2	untested
+src/db.rs	impl AlignedWriter::fn patch_head	2	untested
+src/db.rs	impl Db::fn checkpoint	2	untested
+src/db.rs	impl Db::fn delete	2	untested
+src/db.rs	impl Db::fn drop_record_pages	2	untested
+src/db.rs	impl Db::fn fail_next_run_writes_twice	2	untested
+src/db.rs	impl Db::fn fill_runs	2	untested
+src/db.rs	impl Db::fn finish_run	2	untested
+src/db.rs	impl Db::fn forms_by_partition	2	untested
+src/db.rs	impl Db::fn forms_cloned	2	untested
+src/db.rs	impl Db::fn freeze_prepare	2	untested
+src/db.rs	impl Db::fn freeze_swap	2	untested
+src/db.rs	impl Db::fn freeze_table	2	untested
+src/db.rs	impl Db::fn maint_cpu_us	2	untested
+src/db.rs	impl Db::fn mapped_by_length	2	untested
+src/db.rs	impl Db::fn name_takes	2	untested
+src/db.rs	impl Db::fn one_read	2	untested
+src/db.rs	impl Db::fn put_batch	2	untested
+src/db.rs	impl Db::fn put_pinned	2	untested
+src/db.rs	impl Db::fn scan_phases	2	untested
+src/db.rs	impl Db::fn seal_lay_runs	2	untested
+src/db.rs	impl Db::fn snapshot_refreshes	2	untested
+src/db.rs	impl Db::fn snapshot_switches	2	untested
+src/db.rs	impl Db::fn write_if	2	untested
+src/db.rs	impl Db::fn z_retire	2	untested
+src/db.rs	impl Maint::fn checkpoint_into	2	untested
+src/db.rs	impl Maint::fn land_front	2	untested
+src/db.rs	impl Maint::fn promote_unpartitioned	2	untested
+src/db.rs	impl Maint::fn promotion_names	2	untested
+src/db.rs	impl Maint::fn run	2	untested
+src/db.rs	impl Maint::fn stop	2	untested
+src/db.rs	impl Maint::fn z_attach_on_disk	2	untested
+src/db.rs	impl Maint::fn z_land_look	2	untested
+src/db.rs	impl Maint::fn z_sample_collect	2	untested
+src/db.rs	impl Maint::fn z_take_finish_codings	2	untested
+src/db.rs	impl MemTable::fn lean_read	2	untested
+src/db.rs	impl MemTable::fn lone_write	2	untested
+src/db.rs	impl MemTable::fn prefetch_key	2	untested
+src/db.rs	impl MergeAhead::fn new	2	untested
+src/db.rs	impl PieceWriter::fn put_encoded_run	2	untested
+src/db.rs	impl PieceWriter::fn put_laid_run	2	untested
+src/db.rs	impl Reader::fn auto_cache_bytes	2	untested
+src/db.rs	impl Reader::fn build_rest_unless	2	untested
+src/db.rs	impl Reader::fn build_settled	2	untested
+src/db.rs	impl Reader::fn cache_seek_exact	2	untested
+src/db.rs	impl Reader::fn convert_settled	2	untested
+src/db.rs	impl Reader::fn form_choices	2	untested
+src/db.rs	impl Reader::fn forms_trim_looks	2	untested
+src/db.rs	impl Reader::fn forms_trim_us	2	untested
+src/db.rs	impl Reader::fn may_write_shared	2	untested
+src/db.rs	impl Reader::fn memory_census	2	untested
+src/db.rs	impl Reader::fn merge_helpers	2	untested
+src/db.rs	impl Reader::fn merge_syncs	2	untested
+src/db.rs	impl Reader::fn part_count_z	2	untested
+src/db.rs	impl Reader::fn part_read_z	2	untested
+src/db.rs	impl Reader::fn patch_block	2	untested
+src/db.rs	impl Reader::fn point_live_ended_reads	2	untested
+src/db.rs	impl Reader::fn publish_snapshot	2	untested
+src/db.rs	impl Reader::fn published_kind	2	untested
+src/db.rs	impl Reader::fn pwalk_close	2	untested
+src/db.rs	impl Reader::fn pwalk_seek	2	untested
+src/db.rs	impl Reader::fn raw_scan	2	untested
+src/db.rs	impl Reader::fn recut_sparse	2	untested
+src/db.rs	impl Reader::fn scan_body	2	untested
+src/db.rs	impl Reader::fn scan_partitions	2	untested
+src/db.rs	impl Reader::fn set_isolation	2	untested
+src/db.rs	impl Reader::fn settle_density	2	untested
+src/db.rs	impl Reader::fn signal_scan	2	untested
+src/db.rs	impl Reader::fn upkeep_passes_begun	2	untested
+src/db.rs	impl Readers::fn sync_pins	2	untested
+src/db.rs	impl Seg::fn open_full	2	untested
+src/db.rs	impl Seg::fn own_heads	2	untested
+src/db.rs	impl SegmentWriter::fn begin	2	untested
+src/db.rs	impl SegmentWriter::fn cut_run	2	untested
+src/db.rs	impl SegmentWriter::fn put_laid_run	2	untested
+src/db.rs	impl SegmentWriter::fn set_run_start	2	untested
+src/db.rs	impl Shared::fn offer_spare	2	untested
+src/db.rs	impl Snapshot::fn census	2	untested
+src/db.rs	impl State::fn carry_published	2	untested
+src/db.rs	impl Txn<'_>::fn is_empty	2	untested
+src/db.rs	impl Wal::fn durable_named	2	untested
+src/db.rs	impl Wal::fn open_append	2	untested
+src/db.rs	impl Wal::fn replay	2	untested
+src/db.rs	impl WalBudget::fn spend	2	untested
+src/db.rs	impl WalBudget::fn spent	2	untested
+src/db.rs	impl<'a>PartReader<'a>::fn scan_until	2	untested
+src/db.rs	impl<'a>Slicer<'a>::fn hold_long	2	untested
+src/db.rs	impl<'s>BuildCtx<'s>::fn emit_over	2	untested
+src/db.rs	impl<R:MergeRest>Emitter<'_, R>::fn leave_piece	2	untested
+src/db.rs	fn bound_pieces_of	1	untested
+src/db.rs	fn check_store_format	1	untested
+src/db.rs	fn io_priority_class	1	untested
+src/db.rs	fn llc_bytes	1	untested
+src/db.rs	fn manifest_names_v4_parse	1	untested
+src/db.rs	fn manifest_read_all	1	untested
+src/db.rs	fn manifest_write_slot	1	untested
+src/db.rs	fn merge_keys	1	untested
+src/db.rs	fn merge_open_inputs	1	untested
+src/db.rs	fn merge_ranks	1	untested
+src/db.rs	fn merge_sync_hold	1	untested
+src/db.rs	fn out_of_core	1	untested
+src/db.rs	fn raw_key_into	1	untested
+src/db.rs	fn sort_segs	1	untested
+src/db.rs	fn thread_cpu_ns	1	untested
+src/db.rs	fn trim_free_memory	1	untested
+src/db.rs	fn unhex	1	untested
+src/db.rs	fn wal_keep_tail	1	untested
+src/db.rs	fn wal_set_aside	1	untested
+src/db.rs	fn z_finish_release	1	untested
+src/db.rs	fn z_leave_seal	1	untested
+src/db.rs	fn z_retire_cell	1	untested
+src/db.rs	fn z_take_cell	1	untested
+src/db.rs	impl AlignedWriter::fn landed	1	untested
+src/db.rs	impl BlockTable::fn fsnap_at	1	untested
+src/db.rs	impl BlockedBloom::fn from_words	1	untested
+src/db.rs	impl ByteArena::fn reserve_contig_tail	1	untested
+src/db.rs	impl ByteArena::fn reserve_shared_large	1	untested
+src/db.rs	impl ByteArena::fn rewind_tail	1	untested
+src/db.rs	impl CachedBlock::fn prefetch_from	1	untested
+src/db.rs	impl Db::fn ask_held	1	untested
+src/db.rs	impl Db::fn drop_staged	1	untested
+src/db.rs	impl Db::fn fail_next_upkeep_pass	1	untested
+src/db.rs	impl Db::fn freeze_chain_wait	1	untested
+src/db.rs	impl Db::fn freeze_held	1	untested
+src/db.rs	impl Db::fn hold_for_upkeep	1	untested
+src/db.rs	impl Db::fn hold_within	1	untested
+src/db.rs	impl Db::fn join_upkeep	1	untested
+src/db.rs	impl Db::fn leave_direct	1	untested
+src/db.rs	impl Db::fn log_run	1	untested
+src/db.rs	impl Db::fn look_after_a_landing	1	race	its count differs between whole runs of the group on one engine: 0, 1 and 0 lines in three runs (8095aeb, 2b2ed14, 508c266); a branch a schedule reaches, held at the largest until a seam holds it or the reason is accepted
+src/db.rs	impl Db::fn maint_request	1	untested
+src/db.rs	impl Db::fn note_loose_run	1	untested
+src/db.rs	impl Db::fn run_commit_failed	1	untested
+src/db.rs	impl Db::fn run_walked	1	untested
+src/db.rs	impl Db::fn seal_live	1	untested
+src/db.rs	impl Db::fn stop_trimmer	1	untested
+src/db.rs	impl Db::fn sync_run	1	untested
+src/db.rs	impl Db::fn trimmer_started	1	untested
+src/db.rs	impl Db::fn unnamed_refusals	1	untested
+src/db.rs	impl Db::fn wait_shared_writers_out	1	untested
+src/db.rs	impl Db::fn watch_log_sync	1	untested
+src/db.rs	impl Db::fn with_maint	1	untested
+src/db.rs	impl Db::fn writes_go	1	untested
+src/db.rs	impl Db::fn z_attach	1	untested
+src/db.rs	impl Db::fn z_on_disk	1	untested
+src/db.rs	impl Db::fn zpage_hot_asks_in	1	untested
+src/db.rs	impl Db::fn zpage_leave_seals	1	untested
+src/db.rs	impl Db::fn zpage_left_seals	1	untested
+src/db.rs	impl Db::fn zpage_left_seals_held	1	untested
+src/db.rs	impl Drop for Reader::fn drop	1	untested
+src/db.rs	impl Drop for State::fn drop	1	untested
+src/db.rs	impl HelperSeams::fn sync	1	untested
+src/db.rs	impl Maint::fn handle	1	untested
+src/db.rs	impl Maint::fn idle_plan	1	untested
+src/db.rs	impl Maint::fn land_front_readable_as	1	untested
+src/db.rs	impl Maint::fn new	1	untested
+src/db.rs	impl Maint::fn one_look	1	untested
+src/db.rs	impl Maint::fn raw_map	1	untested
+src/db.rs	impl Maint::fn watch_slot	1	untested
+src/db.rs	impl Maint::fn z_budget_grown	1	untested
+src/db.rs	impl Maint::fn z_census	1	untested
+src/db.rs	impl Maint::fn z_finishing	1	untested
+src/db.rs	impl Maint::fn z_hot_back	1	untested
+src/db.rs	impl Maint::fn z_hot_back_or_ask	1	untested
+src/db.rs	impl Maint::fn z_hot_raw_tick	1	untested
+src/db.rs	impl MemEntry::fn chain_head	1	untested
+src/db.rs	impl MemTable::fn ask_record	1	untested
+src/db.rs	impl MemTable::fn chain_shared_if	1	untested
+src/db.rs	impl MemTable::fn chain_write_locked	1	untested
+src/db.rs	impl MemTable::fn copy_chain	1	untested
+src/db.rs	impl MemTable::fn lean_chain	1	untested
+src/db.rs	impl MemTable::fn lean_find	1	untested
+src/db.rs	impl MemTable::fn lean_overwrite	1	untested
+src/db.rs	impl MemTable::fn overwrite	1	untested
+src/db.rs	impl MemTable::fn populate_shared	1	untested
+src/db.rs	impl MemTable::fn prefetch_chunk	1	untested
+src/db.rs	impl MemTable::fn put_value_off	1	untested
+src/db.rs	impl MemTable::fn rec_entry	1	untested
+src/db.rs	impl MemTable::fn truncate_entries	1	untested
+src/db.rs	impl PWalk<'_>::fn values	1	untested
+src/db.rs	impl PieceWriter::fn finish_unsynced_from	1	untested
+src/db.rs	impl Reader::fn abandon_by_pin	1	untested
+src/db.rs	impl Reader::fn abandon_slow	1	untested
+src/db.rs	impl Reader::fn ahead_partition_resident	1	untested
+src/db.rs	impl Reader::fn bind_cache	1	untested
+src/db.rs	impl Reader::fn block_built	1	untested
+src/db.rs	impl Reader::fn block_cache_kinds	1	untested
+src/db.rs	impl Reader::fn block_cache_size	1	untested
+src/db.rs	impl Reader::fn build_slot	1	untested
+src/db.rs	impl Reader::fn cache_cut	1	untested
+src/db.rs	impl Reader::fn cache_values	1	untested
+src/db.rs	impl Reader::fn copies_place	1	untested
+src/db.rs	impl Reader::fn count_in	1	untested
+src/db.rs	impl Reader::fn count_takes	1	untested
+src/db.rs	impl Reader::fn failed_presync_extent	1	untested
+src/db.rs	impl Reader::fn forms_off_scan_writer	1	untested
+src/db.rs	impl Reader::fn frozen_snapshot	1	untested
+src/db.rs	impl Reader::fn grant_copies	1	untested
+src/db.rs	impl Reader::fn hold_copies_place	1	untested
+src/db.rs	impl Reader::fn layout_of_seg	1	untested
+src/db.rs	impl Reader::fn maint_reader	1	untested
+src/db.rs	impl Reader::fn note_cut	1	untested
+src/db.rs	impl Reader::fn paged_begin	1	untested
+src/db.rs	impl Reader::fn part_via_ord	1	untested
+src/db.rs	impl Reader::fn patch_in_place	1	untested
+src/db.rs	impl Reader::fn pin_at	1	untested
+src/db.rs	impl Reader::fn publish_for_handle	1	untested
+src/db.rs	impl Reader::fn publish_form	1	untested
+src/db.rs	impl Reader::fn publish_marker	1	untested
+src/db.rs	impl Reader::fn read_layers	1	untested
+src/db.rs	impl Reader::fn read_placed	1	untested
+src/db.rs	impl Reader::fn read_sources	1	untested
+src/db.rs	impl Reader::fn release	1	untested
+src/db.rs	impl Reader::fn rest	1	untested
+src/db.rs	impl Reader::fn scan_blocks_resumed	1	untested
+src/db.rs	impl Reader::fn scan_merged	1	untested
+src/db.rs	impl Reader::fn seal_snapshot_ahead	1	untested
+src/db.rs	impl Reader::fn settle_idle	1	untested
+src/db.rs	impl Reader::fn shed_settle_built	1	untested
+src/db.rs	impl Reader::fn snapshot	1	untested
+src/db.rs	impl Reader::fn splice_run	1	untested
+src/db.rs	impl Reader::fn state	1	untested
+src/db.rs	impl Reader::fn stop_ahead	1	untested
+src/db.rs	impl Reader::fn z_refused	1	untested
+src/db.rs	impl RunWalk::fn parse	1	untested
+src/db.rs	impl Seg::fn bloom_and_tombs	1	untested
+src/db.rs	impl Seg::fn for_each_key	1	untested
+src/db.rs	impl Seg::fn heads_bytes	1	untested
+src/db.rs	impl Seg::fn prefetch_probe	1	untested
+src/db.rs	impl Seg::fn walk_bare	1	untested
+src/db.rs	impl Seg::fn z_retry_due	1	untested
+src/db.rs	impl SegmentWriter::fn finished_len_bound	1	untested
+src/db.rs	impl SegmentWriter::fn resume_run	1	untested
+src/db.rs	impl SegmentWriter::fn set_deferred_keys	1	untested
+src/db.rs	impl SegmentWriter::fn set_merge_output	1	untested
+src/db.rs	impl SegmentWriter::fn walk_run	1	untested
+src/db.rs	impl SegmentWriter::fn write_out_with	1	untested
+src/db.rs	impl SegmentWriter::fn write_sorted	1	untested
+src/db.rs	impl SeqTo::fn load	1	untested
+src/db.rs	impl Shared::fn put_maint_err	1	untested
+src/db.rs	impl Shared::fn wedged_err	1	untested
+src/db.rs	impl Since::fn file	1	untested
+src/db.rs	impl Since::fn meets	1	untested
+src/db.rs	impl Slab<MemEntry>::fn peek_shared_head	1	untested
+src/db.rs	impl SnapArena::fn block	1	untested
+src/db.rs	impl Snapshot::fn advance	1	untested
+src/db.rs	impl Snapshot::fn from_frozen	1	untested
+src/db.rs	impl Snapshot::fn run_visible	1	untested
+src/db.rs	impl StoreLock::fn take	1	untested
+src/db.rs	impl SyncHelper::fn start	1	untested
+src/db.rs	impl SyncHelper::fn wait	1	untested
+src/db.rs	impl TableLocal::fn retire	1	untested
+src/db.rs	impl Wal::fn fail_injected	1	untested
+src/db.rs	impl Wal::fn recycle	1	untested
+src/db.rs	impl Wal::fn sealed	1	untested
+src/db.rs	impl WriterHelper::fn run	1	untested
+src/db.rs	impl<'a>PartReader<'a>::fn values_at	1	untested
+src/db.rs	impl<'a>Slicer<'a>::fn finish	1	untested
+src/db.rs	impl<'s>BuildCtx<'s>::fn copy_block	1	untested
+src/db.rs	impl<'s>BuildCtx<'s>::fn copy_from_deltas	1	race	its count differs between whole runs of the group on one engine: 1, 0 and 1 lines in three runs (8095aeb, 2b2ed14, 508c266); a branch a schedule reaches, held at the largest until a seam holds it or the reason is accepted
+src/db.rs	impl<'s>BuildCtx<'s>::fn deltas_for	1	untested
+src/db.rs	impl<'s>BuildCtx<'s>::fn materialize	1	untested
+src/db.rs	impl<'s>BuildCtx<'s>::fn materialize_with	1	untested
+src/db.rs	impl<'s>BuildCtx<'s>::fn oldest_live	1	untested
+src/db.rs	impl<'s>BuildCtx<'s>::fn overlay_all	1	untested
+src/db.rs	impl<'s>BuildCtx<'s>::fn overlay_capped	1	untested
+src/db.rs	impl<'s>BuildCtx<'s>::fn overlay_mem	1	untested
+src/db.rs	impl<'s>BuildCtx<'s>::fn overlay_mem_capped	1	untested
+src/db.rs	impl<'s>BuildCtx<'s>::fn overlay_window	1	untested
+src/db.rs	impl<'s>BuildCtx<'s>::fn snap_bounds	1	untested
+src/db.rs	impl<'s>BuildCtx<'s>::fn table_bounds	1	untested
+src/db.rs	impl<R:MergeRest>Emitter<'_, R>::fn finish	1	untested
+src/db.rs	impl<T>IdCache<T>::fn put	1	race	its count differs between whole runs of the group on one engine: 0, 0 and 1 lines in three runs (8095aeb, 2b2ed14, 508c266); a branch a schedule reaches, held at the largest until a seam holds it or the reason is accepted
+src/db/blocks.rs	fn populate_write	4	untested
+src/db/blocks.rs	fn map_huge	1	untested
+src/db/dirkey.rs	mod sys::fn filesystem_root	13	untested
+src/db/dirkey.rs	mod sys::fn held	10	untested
+src/db/dirkey.rs	mod sys::fn ours	9	untested
+src/db/dirkey.rs	mod sys::fn remove	9	untested
+src/db/dirkey.rs	mod sys::fn unlock	8	untested
+src/db/dirkey.rs	mod sys::fn protect	7	untested
+src/db/dirkey.rs	fn refuse_locked	4	untested
+src/db/dirkey.rs	mod sys::fn lock	4	untested
+src/db/dirkey.rs	mod sys::fn state	3	untested
+src/db/dirkey.rs	mod sys::fn why	3	untested
+src/db/dirkey.rs	fn lock	2	untested
+src/db/dirkey.rs	impl std::fmt::Debug for DirKey::fn fmt	2	untested
+src/db/dirkey.rs	mod sys::fn ioc	2	untested
+src/db/dirkey.rs	mod sys::fn policy	2	untested
+src/db/dirkey.rs	mod sys::fn ask	1	untested
+src/db/onefile.rs	impl One::fn reserve	7	untested
+src/db/onefile.rs	impl One::fn bytes	6	untested
+src/db/onefile.rs	impl ExtFile::fn pwritev	4	untested
+src/db/onefile.rs	impl One::fn adopt	4	untested
+src/db/onefile.rs	fn set_errno	3	untested
+src/db/onefile.rs	impl ExtFile::fn mark_failed	3	untested
+src/db/onefile.rs	impl ExtFile::fn data_metadata	2	untested
+src/db/onefile.rs	impl ExtFile::fn id	2	untested
+src/db/onefile.rs	impl ExtFile::fn seek	2	untested
+src/db/onefile.rs	impl One::fn on_device	2	untested
+src/db/onefile.rs	impl One::fn parse	2	untested
+src/db/onefile.rs	impl Ext::fn head_wrote	1	untested
+src/db/onefile.rs	impl ExtFile::fn grow	1	untested
+src/db/onefile.rs	impl One::fn make	1	untested
+src/db/onefile.rs	impl One::fn open	1	untested
+src/db/onefile.rs	impl One::fn owed	1	untested
+src/db/onefile.rs	impl One::fn rename	1	untested
+src/db/onefile.rs	impl One::fn room	1	untested
+src/db/onefile.rs	impl One::fn section_len	1	untested
+src/db/pager.rs	impl Paged::fn fill	19	untested
+src/db/pager.rs	fn trace_back	9	untested
+src/db/pager.rs	impl Paging for Stream::fn forget	7	untested
+src/db/pager.rs	impl Pager::fn give	4	untested
+src/db/pager.rs	impl Paging for Stream::fn advise	4	untested
+src/db/pager.rs	impl Back::fn over	3	untested
+src/db/pager.rs	impl Back::fn stored	3	untested
+src/db/pager.rs	impl Ring::fn restart	3	untested
+src/db/pager.rs	impl Stream::fn new	3	untested
+src/db/pager.rs	impl Paged::fn ask_together	2	untested
+src/db/pager.rs	impl Paged::fn free	2	untested
+src/db/pager.rs	impl Paged::fn make	2	untested
+src/db/pager.rs	impl Paged::fn unmark	2	untested
+src/db/pager.rs	impl Pager::fn unbacked	2	untested
+src/db/pager.rs	impl Paging for Paged::fn ensure	2	untested
+src/db/pager.rs	impl Paging for Paged::fn piece_from	2	untested
+src/db/pager.rs	impl Paging for Stream::fn ensure	2	untested
+src/db/pager.rs	impl Paging for Stream::fn mapped	2	untested
+src/db/pager.rs	impl Paging for Stream::fn piece_from	2	untested
+src/db/pager.rs	impl Paging for Stream::fn populate	2	untested
+src/db/pager.rs	impl Paging for Stream::fn resident	2	untested
+src/db/pager.rs	fn map_shared	1	untested
+src/db/pager.rs	fn memfile	1	untested
+src/db/pager.rs	impl Paged::fn slow	1	untested
+src/db/pager.rs	impl Paged::fn stored_pages	1	untested
+src/db/pager.rs	impl Pager::fn breathe_unless	1	untested
+src/db/pager.rs	impl Pager::fn mark	1	untested
+src/db/pager.rs	impl Pager::fn run	1	untested
+src/db/pager.rs	impl Paging for Paged::fn mapped	1	untested
+src/db/pager.rs	impl Paging for Paged::fn populate	1	untested
+src/db/pager.rs	impl Paging for Paged::fn resident	1	untested
+src/db/pager.rs	impl Paging for Stream::fn place	1	untested
+src/db/pager.rs	impl Paging for Stream::fn place_piece	1	untested
+src/db/pager.rs	impl Paging for Stream::fn willneed	1	untested
+src/db/pager.rs	impl Stream::fn stored_span	1	untested
+src/db/vault.rs	fn trace_room	80	untested
+src/db/vault.rs	fn rename	10	untested
+src/db/vault.rs	impl Read for&File::fn read_to_string	9	untested
+src/db/vault.rs	fn ext_to_end	8	untested
+src/db/vault.rs	impl Read for File::fn read_exact	8	untested
+src/db/vault.rs	impl Vault::fn persist_form	8	untested
+src/db/vault.rs	fn hard_link	7	untested
+src/db/vault.rs	impl Vault::fn map_written	7	untested
+src/db/vault.rs	impl Vault::fn write_envelope_at	7	untested
+src/db/vault.rs	fn copy	6	untested
+src/db/vault.rs	impl Read for&File::fn read_vectored	6	untested
+src/db/vault.rs	impl Write for&File::fn write_vectored	6	untested
+src/db/vault.rs	fn map_clear	5	untested
+src/db/vault.rs	fn open_append	5	untested
+src/db/vault.rs	fn open_slot	5	untested
+src/db/vault.rs	impl Vault::fn env_open	4	untested
+src/db/vault.rs	impl std::fmt::Debug for File::fn fmt	4	untested
+src/db/vault.rs	fn dir_exists	3	untested
+src/db/vault.rs	fn on_device	3	untested
+src/db/vault.rs	fn open_mapped	3	untested
+src/db/vault.rs	fn unguard	3	untested
+src/db/vault.rs	impl File::fn cached_pages	3	untested
+src/db/vault.rs	impl Nonces::fn take	3	untested
+src/db/vault.rs	impl Vault::fn page_of	3	untested
+src/db/vault.rs	impl Vault::fn stream_of	3	untested
+src/db/vault.rs	fn forked	2	untested
+src/db/vault.rs	fn forks	2	untested
+src/db/vault.rs	fn note_file	2	untested
+src/db/vault.rs	fn open_rw	2	untested
+src/db/vault.rs	fn open_write	2	untested
+src/db/vault.rs	fn reopen	2	untested
+src/db/vault.rs	impl File::fn advise	2	untested
+src/db/vault.rs	impl File::fn as_os	2	untested
+src/db/vault.rs	impl File::fn try_lock	2	untested
+src/db/vault.rs	impl Read for File::fn read_to_string	2	untested
+src/db/vault.rs	impl Read for File::fn read_vectored	2	untested
+src/db/vault.rs	impl StoreCipher::fn cache_bytes_set	2	untested
+src/db/vault.rs	impl StoreCipher::fn merges_beside_cache_set	2	untested
+src/db/vault.rs	impl Vault::fn companion	2	untested
+src/db/vault.rs	impl Vault::fn len	2	untested
+src/db/vault.rs	impl Vault::fn persist_with	2	untested
+src/db/vault.rs	impl Vault::fn rewrite	2	untested
+src/db/vault.rs	impl Write for Ahead::fn flush	2	untested
+src/db/vault.rs	impl Write for File::fn write	2	untested
+src/db/vault.rs	impl Write for File::fn write_vectored	2	untested
+src/db/vault.rs	impl std::fmt::Debug for StoreCipher::fn fmt	2	untested
+src/db/vault.rs	fn behind_slow	1	untested
+src/db/vault.rs	fn clear_file	1	untested
+src/db/vault.rs	fn create	1	untested
+src/db/vault.rs	fn create_rw	1	untested
+src/db/vault.rs	fn disk_parse	1	untested
+src/db/vault.rs	fn exists	1	untested
+src/db/vault.rs	fn expect	1	untested
+src/db/vault.rs	fn file_key	1	untested
+src/db/vault.rs	fn fitted_by	1	untested
+src/db/vault.rs	fn guarded	1	untested
+src/db/vault.rs	fn holds_envelopes	1	untested
+src/db/vault.rs	fn io_trace	1	untested
+src/db/vault.rs	fn is_file	1	untested
+src/db/vault.rs	fn key_id	1	untested
+src/db/vault.rs	fn mark_failed	1	untested
+src/db/vault.rs	fn note_synced	1	untested
+src/db/vault.rs	fn open	1	untested
+src/db/vault.rs	fn own	1	untested
+src/db/vault.rs	fn real	1	untested
+src/db/vault.rs	fn stream	1	untested
+src/db/vault.rs	fn trace_io	1	untested
+src/db/vault.rs	fn traced_descriptors	1	untested
+src/db/vault.rs	fn unseal_key	1	untested
+src/db/vault.rs	impl File::fn ino	1	untested
+src/db/vault.rs	impl File::fn raw	1	untested
+src/db/vault.rs	impl File::fn reopen	1	untested
+src/db/vault.rs	impl File::fn set_len	1	untested
+src/db/vault.rs	impl File::fn sync_range	1	untested
+src/db/vault.rs	impl File::fn try_clone	1	untested
+src/db/vault.rs	impl File::fn unlock	1	untested
+src/db/vault.rs	impl File::fn written_back	1	untested
+src/db/vault.rs	impl LogCipher::fn seal_into	1	untested
+src/db/vault.rs	impl PlatformRoom::fn platform	1	untested
+src/db/vault.rs	impl Read for&File::fn read	1	untested
+src/db/vault.rs	impl Read for&File::fn read_to_end	1	untested
+src/db/vault.rs	impl Vault::fn adopt_ords	1	untested
+src/db/vault.rs	impl Vault::fn env_back	1	untested
+src/db/vault.rs	impl Vault::fn env_rename	1	untested
+src/db/vault.rs	impl Vault::fn link	1	untested
+src/db/vault.rs	impl Vault::fn open	1	untested
+src/db/vault.rs	impl Vault::fn ord_envelope	1	untested
+src/db/vault.rs	impl Vault::fn reopen_written	1	untested
+src/db/vault.rs	impl Vault::fn unmapped	1	untested
+src/db/vault.rs	impl std::io::Seek for&File::fn seek	1	untested
+src/db/zfile.rs	impl ZFile::fn scan_in	23	untested
+src/db/zfile.rs	impl<'a>ZCursor<'a>::fn advance_until	22	untested
+src/db/zfile.rs	impl ZFile::fn locate	19	race	its count differs between whole runs of the group on one engine: 19, 18 and 19 lines in three runs (8095aeb, 2b2ed14, 508c266); a branch a schedule reaches, held at the largest until a seam holds it or the reason is accepted
+src/db/zfile.rs	fn sample_of	18	untested
+src/db/zfile.rs	impl ZFile::fn open_group_with	13	untested
+src/db/zfile.rs	fn build_file_seen	11	race	its count differs between whole runs of the group on one engine: 10, 11 and 10 lines in three runs (8095aeb, 2b2ed14, 508c266); a branch a schedule reaches, held at the largest until a seam holds it or the reason is accepted
+src/db/zfile.rs	impl ZFile::fn seek	11	untested
+src/db/zfile.rs	impl<'a>ZCursor<'a>::fn seek	10	untested
+src/db/zfile.rs	impl<'a>ZCursor<'a>::fn walk_inner	9	untested
+src/db/zfile.rs	fn write_pages	8	untested
+src/db/zfile.rs	impl<'a>ZCursor<'a>::fn place	8	untested
+src/db/zfile.rs	impl ZFile::fn key_at_into	6	untested
+src/db/zfile.rs	impl ZFile::fn locate_rank	6	untested
+src/db/zfile.rs	impl<'a>ZCursor<'a>::fn ask_group_ahead	6	untested
+src/db/zfile.rs	impl<'a>ZCursor<'a>::fn load_in	6	untested
+src/db/zfile.rs	impl<'a>ZCursor<'a>::fn open_at	6	untested
+src/db/zfile.rs	impl<'a>ZCursor<'a>::fn skip_to	6	untested
+src/db/zfile.rs	impl<'a>ZCursor<'a>::fn values	6	untested
+src/db/zfile.rs	fn coded_record_to	5	untested
+src/db/zfile.rs	impl ZFile::fn attach	5	untested
+src/db/zfile.rs	impl ZFile::fn stride_scan	5	untested
+src/db/zfile.rs	impl ZFile::fn values_at	5	untested
+src/db/zfile.rs	impl<'a>ZCursor<'a>::fn open_part	5	untested
+src/db/zfile.rs	fn check_stride	4	untested
+src/db/zfile.rs	fn name_built	4	untested
+src/db/zfile.rs	fn sample	4	untested
+src/db/zfile.rs	impl ZFile::fn touch_group	4	untested
+src/db/zfile.rs	impl<'a>ZCursor<'a>::fn stride_walk	4	untested
+src/db/zfile.rs	fn engine_filter	3	untested
+src/db/zfile.rs	impl Decline::fn code	3	untested
+src/db/zfile.rs	impl ZEvents::fn declined	3	untested
+src/db/zfile.rs	impl ZFile::fn attach_stride	3	untested
+src/db/zfile.rs	impl ZFile::fn scan_at	3	untested
+src/db/zfile.rs	impl<'a>ZCursor<'a>::fn more	3	untested
+src/db/zfile.rs	fn file_facts	2	untested
+src/db/zfile.rs	fn stride_precheck	2	untested
+src/db/zfile.rs	fn time_file_decodes	2	untested
+src/db/zfile.rs	impl Memo::fn touch	2	untested
+src/db/zfile.rs	impl StrideBody::fn read_all	2	untested
+src/db/zfile.rs	impl StrideBody::fn search	2	untested
+src/db/zfile.rs	impl ZFile::fn count_block	2	untested
+src/db/zfile.rs	impl ZFile::fn owner_span_from	2	untested
+src/db/zfile.rs	impl<'a>ZCursor<'a>::fn group_index	2	untested
+src/db/zfile.rs	impl<'a>ZCursor<'a>::fn load	2	untested
+src/db/zfile.rs	impl<'a>ZCursor<'a>::fn stride_load	2	untested
+src/db/zfile.rs	impl<'a>ZCursor<'a>::fn stride_seek	2	untested
+src/db/zfile.rs	impl<'a>ZCursor<'a>::fn stride_skip_to	2	untested
+src/db/zfile.rs	fn budget_from	1	untested
+src/db/zfile.rs	fn reads_device	1	untested
+src/db/zfile.rs	fn stride_record	1	untested
+src/db/zfile.rs	fn take_one	1	untested
+src/db/zfile.rs	fn thread_major_faults	1	untested
+src/db/zfile.rs	fn write_stride	1	untested
+src/db/zfile.rs	impl Images for PieceImages<'_>::fn image	1	untested
+src/db/zfile.rs	impl Memo::fn key_put	1	untested
+src/db/zfile.rs	impl StrideWalked for PlacedWalk<'_>::fn rec_at	1	untested
+src/db/zfile.rs	impl ZFile::fn group_of_index	1	untested
+src/db/zfile.rs	impl ZFile::fn group_of_key	1	untested
+src/db/zfile.rs	impl ZFile::fn stride_count	1	untested
+src/db/zfile.rs	impl ZFile::fn stride_key_at_into	1	untested
+src/db/zfile.rs	impl ZFile::fn stride_owner_span	1	untested
+src/db/zfile.rs	impl ZFile::fn stride_page_uncounted	1	untested
+src/db/zfile.rs	impl ZFile::fn stride_seek	1	untested
+src/db/zfile.rs	impl ZInject::fn convert_price	1	untested
+src/db/zfile.rs	impl ZMemo::fn peek	1	untested
+src/db/zfile.rs	impl<'a>ZCursor<'a>::fn group	1	untested
+src/db/zfile.rs	impl<'a>ZCursor<'a>::fn next_group	1	untested
+src/db/zfile.rs	impl<'a>ZCursor<'a>::fn stride_step	1	untested
+src/db/zfile.rs	impl<'a>ZCursor<'a>::fn walk_off_block	1	untested
+src/db/zlz4.rs	fn flat_isa	3	untested
+src/db/zlz4.rs	impl Encoder::fn search	3	untested
+src/db/zlz4.rs	impl Default for Encoder::fn default	2	untested
+src/db/zlz4.rs	impl Encoder::fn greedy	2	untested
+src/db/zlz4.rs	impl Effort::fn of_chains	1	untested
+src/db/zpages.rs	fn fit_cut_group	11	untested
+src/db/zpages.rs	fn fallback	8	untested
+src/db/zpages.rs	impl fmt::Display for ZError::fn fmt	6	untested
+src/db/zpages.rs	fn coded_rec	3	untested
+src/db/zpages.rs	fn decode_record_into	3	untested
+src/db/zpages.rs	fn check_coded_group	2	untested
+src/db/zpages.rs	fn decode_group_with	2	untested
+src/db/zpages.rs	fn encode_record_group	2	untested
+src/db/zpages.rs	fn fit_one_group	2	untested
+src/db/zpages.rs	fn lz4_decoder	2	untested
+src/db/zpages.rs	fn open_group_partly_with	2	untested
+src/db/zpages.rs	fn seek_group_partly_with	2	untested
+src/db/zpages.rs	fn view_with	2	untested
+src/db/zpages.rs	impl Default for FillScratch::fn default	2	untested
+src/db/zpages.rs	impl Default for ZFence::fn default	2	untested
+src/db/zpages.rs	impl From<ZError>for std::io::Error::fn from	2	untested
+src/db/zpages.rs	impl Images for SegImages<'_>::fn image	2	untested
+src/db/zpages.rs	fn check_entry	1	untested
+src/db/zpages.rs	fn cmp_coded_key	1	untested
+src/db/zpages.rs	fn coded_header	1	untested
+src/db/zpages.rs	fn coded_key_into	1	untested
+src/db/zpages.rs	fn decode_record_group	1	untested
+src/db/zpages.rs	fn encode_page	1	untested
+src/db/zpages.rs	fn fill_with_turns	1	untested
+src/db/zpages.rs	fn get_var	1	untested
+src/db/zpages.rs	fn page_layout	1	untested
+src/db/zpages.rs	fn trailer_magic	1	untested
+src/db/zpages.rs	impl FillScratch::fn compress	1	untested
+src/db/zpages.rs	impl KeyCodec::fn render_field	1	untested
+src/db/zselect.rs	impl ZSelect::fn buy_state	7	untested
+src/db/zselect.rs	impl ZSelect::fn e2_state	5	untested
+src/db/zselect.rs	impl ZSelect::fn evidence_state	5	untested
+src/db/zselect.rs	fn parse_stat_v2	2	untested
+src/db/zselect.rs	impl ZSelect::fn trial_step	2	untested
+src/db/zselect.rs	fn conversions_priced	1	untested
+src/db/zselect.rs	fn parse_cgroup_v1_path	1	untested
+src/db/zselect.rs	fn parse_cgroup_v2_path	1	untested
+src/db/zselect.rs	fn parse_stat_v1	1	untested
+src/db/zselect.rs	fn secs	1	untested
+src/db/zselect.rs	impl FormPart::fn density	1	untested
+src/flatindex.rs	fn encode_inline	55	untested
+src/flatindex.rs	impl FlatIndex::fn slot_for_insert	18	untested
+src/flatindex.rs	impl FlatIndex::fn slot_of	18	untested
+src/flatindex.rs	impl FlatIndex::fn dir_slot_of	8	untested
+src/flatindex.rs	impl FlatIndex::fn reserve	8	untested
+src/flatindex.rs	impl FlatIndex::fn spare_dir	8	untested
+src/flatindex.rs	fn decode_blocks	6	untested
+src/flatindex.rs	impl FlatIndex::fn slot_value	4	untested
+src/flatindex.rs	impl KeyHash::fn seed	4	untested
+src/flatindex.rs	fn plan_inline	3	untested
+src/flatindex.rs	fn section_layout	3	untested
+src/flatindex.rs	impl FlatIndex::fn parse_head	3	untested
+src/flatindex.rs	impl Seed::fn draw	3	untested
+src/flatindex.rs	impl<'a, B:crate::bytes::Bytes + ?Sized>Pieces<'a, B>::fn window	3	untested
+src/flatindex.rs	fn is_block_section	2	untested
+src/flatindex.rs	fn plan	2	untested
+src/flatindex.rs	impl FlatIndex::fn bump	2	untested
+src/flatindex.rs	impl FlatIndex::fn dir_entries	2	untested
+src/flatindex.rs	impl FlatIndex::fn dir_state	2	untested
+src/flatindex.rs	impl FlatIndex::fn rank_for	2	untested
+src/flatindex.rs	impl FlatIndex::fn record	2	untested
+src/flatindex.rs	impl FlatIndex::fn search	2	untested
+src/flatindex.rs	impl FlatIndex::fn set_bump	2	untested
+src/flatindex.rs	impl<'a>FenceView<'a>::fn region_len	2	untested
+src/flatindex.rs	impl<B:?Sized>Clone for Pieces<'_, B>::fn clone	2	untested
+src/flatindex.rs	fn compact_fixed_tomb_at	1	untested
+src/flatindex.rs	fn enc_phase	1	untested
+src/flatindex.rs	fn fence_span	1	untested
+src/flatindex.rs	fn fence_target	1	untested
+src/flatindex.rs	fn record_len_for	1	untested
+src/flatindex.rs	fn stream_section_len	1	untested
+src/flatindex.rs	fn stream_trailer_in	1	untested
+src/flatindex.rs	impl FlatIndex::fn brackets	1	untested
+src/flatindex.rs	impl FlatIndex::fn encode_record	1	untested
+src/flatindex.rs	impl FlatIndex::fn fence_key	1	untested
+src/flatindex.rs	impl FlatIndex::fn fence_window	1	untested
+src/flatindex.rs	impl FlatIndex::fn find_fixed_hashed	1	untested
+src/flatindex.rs	impl FlatIndex::fn lookup_full_hashed	1	untested
+src/flatindex.rs	impl FlatIndex::fn with_lookup_hashed	1	untested
+src/flatindex.rs	impl Header::fn parse	1	untested
+src/flatindex.rs	impl MappedBlocks::fn chunk_crc	1	untested
+src/flatindex.rs	impl MappedBlocks::fn get	1	untested
+src/flatindex.rs	impl MappedBlocks::fn parse	1	untested
+src/flatindex.rs	impl MappedBlocks::fn parse_in	1	untested
+src/flatindex.rs	impl<'a, B:crate::bytes::Bytes + ?Sized>Sect<'a>for Pieces<'a, B>::fn range	1	untested
+src/flatindex.rs	impl<'a>FenceView<'a>::fn key	1	untested
+src/index.rs	fn get_uvarint	2	untested
+src/index.rs	impl PartialEq<[Ext]>for Exts<'_>::fn eq	2	untested
+src/index.rs	fn each_value	1	untested
+src/index.rs	impl Extents::fn as_slice	1	untested
+src/ordindex.rs	impl OrdIndex::fn over	5	untested
+src/ordindex.rs	impl Builder::fn is_empty	2	untested
+src/ordindex.rs	impl Builder::fn len	2	untested
+src/ordindex.rs	impl Default for Builder::fn default	2	untested
+src/ordindex.rs	impl OrdIndex::fn floor_stride	1	untested
+src/ordindex.rs	impl OrdIndex::fn outside_prefix	1	untested
+src/ordindex.rs	impl OrdIndex::fn seek_in_exact	1	untested
+src/ordindex.rs	impl OrdIndex::fn stride_window	1	untested
+src/ordindex.rs	impl OrdIndex::fn top_late	1	untested
+src/ordindex.rs	impl OrdIndex::fn willneed_heads_all	1	untested
+src/reserve.rs	fn from_totals	3	untested
+src/reserve.rs	impl Planner::fn push	2	untested

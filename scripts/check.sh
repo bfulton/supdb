@@ -11,8 +11,9 @@
 # its other steps install or prepare, and tests/source.rs holds each such
 # workflow to that and all of them to running every group below or saying
 # why not; every other workflow under .github/workflows is one it lists as
-# checking no change, held to triggers that are no change's, and a file it
-# does not list is red. It reads every key of such a workflow by the whole
+# checking no change, held to triggers that are no change's (and one that
+# deletes, prune.yml, held line for line besides to the text the test
+# keeps), and a file it does not list is red. It reads every key of such a workflow by the whole
 # path to it, not the commands alone (a job named
 # `inputs` is a job): the triggers are the ones it lists, by value, so no
 # change goes unchecked for want of an event; an environment entry is one it
@@ -35,9 +36,13 @@
 #            range of the differential fuzz with handles that write
 #            (ZFUZZ_SHARE), failing a range whose stores never went to the
 #            shared table and back, and one with batches dropped by a
-#            rollback, a failed commit and a refused write
-#            (ZFUZZ_ROLLBACK), failing a range that dropped none out of a
-#            table
+#            rollback, a failed commit and a refused write, and steps of
+#            the segment work failed and answered (ZFUZZ_ROLLBACK), in the
+#            clear and under a cipher, failing a range that dropped none
+#            out of a table or failed no step of a kind, and one with the
+#            `z` store's key sections checked as they are read
+#            (ZFUZZ_KEYCHECK), failing a range whose reopens left no
+#            segment on its checks or returned none to the plain mapping
 #   stride   the tests again with the stride form forced (an EXPERIMENT,
 #            `Options::zpages_stride`): every test that forces the compact
 #            form or names no form, under SUPDB_TEST_STRIDE (tests/common),
@@ -60,9 +65,11 @@
 #            which say so (`common::files`); and bounded seed ranges of
 #            the differential fuzz and of its readers on threads with the
 #            `z` store in one file beside `r` in files (ZFUZZ_ONEFILE),
-#            in the clear, with the block cache's paths, and with the
-#            compact form forced, each failing a range in which no store
-#            kept a file in its data file. The test group's binaries. Its
+#            in the clear, with the block cache's paths, with the compact
+#            form forced, and with the key sections checked as they are
+#            read (ZFUZZ_KEYCHECK), each failing a range in which no store
+#            kept a file in its data file, the last also one that left no
+#            segment on its checks. The test group's binaries. Its
 #            own group for the stride group's reason: a switch only a
 #            hand ran holds nothing between two hand runs
 #   lint     clippy at -D warnings, for this host and for the macOS target
@@ -78,15 +85,26 @@
 #   bench    the benchmark suite in bench/: its build, tests and lint, through
 #            its own scripts/check.sh. Builds the comparators, which is a
 #            ten-minute C++ build the first time and cached after
-#   quick    one quick-scale measurement of every arm, the gate against
-#            bench/runs/, and the figures. Not in the default set: it is a
-#            timing run and needs the machine to itself
+#   quick    the suite at HEAD against the suite at the base scripts/base.sh
+#            decides, QUICK_BASE the explicit override: every arm of the
+#            quick row, a row of one rep from each build a round, alternated
+#            a process at a time in two sittings with the order flipped, the
+#            row split into slices that CI runs on runners of their own and
+#            reads as one family (bench/scripts/quick-gate.sh); then the
+#            head's rounds as one row against bench/runs/, a report of
+#            drift, and the figures from it. Not in the default set: it is
+#            a timing run and needs the machine to itself
 #   lists    the lists that only go down (tests/data's, registered in
 #            scripts/ratchet.py) held against the commit the change is made
 #            on: scripts/ratchet-red.sh (the check shown red and green on
 #            scratch repositories), then scripts/ratchet.sh, which fails a
-#            list grown past what scripts/raises.txt declares. Needs the
-#            history back to the base (no shallow clone) and python3
+#            list grown past what scripts/raises.txt declares; then
+#            scripts/signed.sh, its red input first (every commit after the
+#            base carries a signature), and the red input of scripts/prune.sh,
+#            which the prune workflow runs by hand: on a remote made for it,
+#            a branch for each of its rules and refusals, and exactly the
+#            branches its rules name deleted. Needs the history back to the
+#            base (no shallow clone) and python3
 #   cost     what a store in the clear pays an operation, by function:
 #            scripts/cost-red.sh (the count shown red on a known-red input,
 #            green on the tree against itself and on a probe-only change),
@@ -104,6 +122,21 @@
 #            (scripts/cost-diff.py). Not in the
 #            default set: it builds the suite's probes twice more and runs
 #            them under callgrind, most of an hour, and needs valgrind
+#   pair     the suite at HEAD against the suite at the base scripts/base.sh
+#            decides, PAIR_BASE the explicit override: two builds of the
+#            bench alternated a process at a time, two sittings with the
+#            order flipped, PAIR_ROUNDS rounds a sitting read once, the
+#            engine arms' cells one family (bench/scripts/pair-gate.sh,
+#            bench/scripts/alternate.py): exit 1 for a cell whose interval
+#            lies wholly on the worse side, every cell printed with its
+#            interval, its rounds and its half-width, and 2 for a sitting
+#            that did not run. Its red input first: a build that reports its engine
+#            arms a tenth slower (feature `liar`) fails, and the head
+#            against itself passes. What it pairs is PAIR_AB (`bench ab`'s
+#            options: arms, passes, --bound), PAIR_SIZES and PAIR_SETS
+#            (variables given to both builds). Not in the default set: it is
+#            a timing run and needs the machine to itself, and the series'
+#            own gate (`bench gate`) catches drift
 #   fscrypt  a store under a key, on a filesystem that can encrypt: the
 #            ignored half of tests/dirkey.rs, each test named and required
 #            to have run. Not in the default set: it needs that filesystem,
@@ -148,6 +181,17 @@
 #            toolchain with rust-src, where alone the sanitizer is, and
 #            builds the standard library twice over (5 min 38 s from cold
 #            on the four-core host that first ran it)
+#   loom     the lock-free protocols under the model checker
+#            (scripts/loom.sh): the lib built with `--cfg loom`, under which
+#            the atomics of the reader table's pins, the retire lists, the
+#            state pointer's publish and a shared table's stripes are
+#            loom's (src/sync.rs), and the models of src/db/loom_models.rs
+#            -- the pin, the publish, a stripe's hold -- each required by
+#            name to pass; then each model's red input, a copy of the tree
+#            with the mutant that breaks what it holds, in which the model
+#            has to fail with its words. Not in the default set: it builds
+#            the lib five times over, once for the tree and once for each
+#            red input
 #   machine  the suite's machine capture on an Apple Silicon host: `bench
 #            machine` read its line size and read 128. Not in the default
 #            set: it is that host's alone, and refuses any other.
@@ -166,6 +210,34 @@
 #            builds into target directories of its own. Not in the default
 #            set: it is a second toolchain and a second build of the
 #            comparators, ten minutes of C++ the first time
+#   cover    the engine's lines no test reaches (scripts/cover.sh): the test
+#            group's cargo lines, but tests/source.rs, built with rustc's
+#            coverage instrumentation in a target directory of its own, the
+#            counts every process left merged and read against every test
+#            binary, and the lines counted zero written by file and function
+#            to target/cover/unreached.txt and held to
+#            tests/data/unreached.txt: a function with more lines unreached
+#            than its row, or with some and no row, fails. Its verdict tells
+#            a run that did not run (a failed test, a binary cargo did not
+#            start) and counts it could not read (none left, one that does
+#            not merge, a binary's missing, counts of another build) from
+#            lines unreached, and each fails by its own words. Not in the
+#            default set: it is the test group again, built a second time
+#            and run at the instrumentation's price, and needs the
+#            toolchain's llvm-tools (`sh scripts/deps.sh cover`).
+#            .github/workflows/cover.yml runs it by hand, and no change's
+#            job does: its rows of kind `race` are branches only some
+#            schedules reach, and a run that meets a new one is red on a
+#            tree nothing changed (the list's head says what brings it back)
+#   fuzz     the differential fuzz past the gate's seeds (scripts/fuzz.sh):
+#            range after range of one set of the fuzz's switches (FUZZ_SET,
+#            or every set in turn) from the seed FUZZ_FROM names for
+#            FUZZ_MINUTES, each range a process in a TMPDIR of its own under
+#            a timeout, held by the fuzz's own counts that the switch's
+#            mechanism fired; a failing range's seeds, switches, commit, log
+#            and stores are kept under target/fuzz and the group is red. Not
+#            in the default set: it runs for as long as it is given.
+#            .github/workflows/fuzz.yml runs it on a schedule, a job a set
 #
 # A check that compares the tree with the commit the change is made on (the
 # lists, the cost) takes that commit from scripts/base.sh alone, which
@@ -209,11 +281,29 @@ for g in $groups; do
       # The differential fuzz with batches dropped: by a rollback, by a
       # commit whose log write fails, and by a commit of a batch with a
       # write refused for its size, under every sync policy, with the
-      # block cache on and the log held in the seeds that hold it. A
-      # range that dropped no batch out of a table, or never came one of
-      # the three ways, fails.
+      # block cache on and the log held in the seeds that hold it; and
+      # with a step of the segment work failed, answered and the stores
+      # reopened. A range that dropped no batch out of a table, never came
+      # one of the three ways, or failed no step of a kind, fails.
       ZFUZZ_ROLLBACK=1 ZFUZZ_CACHE=all ZFUZZ_OPTVARY=1 ZFUZZ_SYNCVARY=1 \
         ZFUZZ_FROM=0 ZFUZZ_TO=24 \
+        cargo test --profile checked --test fuzz fuzz_range -- --exact
+      # The same, the store under a cipher: its sealed log and runs fail
+      # and put back as a store in the clear does, each way counted. On
+      # Linux, the one platform a store under a cipher is made on (its
+      # plaintext is in memory files), as the fuzz's own ranges under a
+      # cipher are.
+      if [ "$(uname -s)" = Linux ]; then
+        ZFUZZ_CIPHER=1 ZFUZZ_ROLLBACK=1 ZFUZZ_CACHE=all ZFUZZ_OPTVARY=1 \
+          ZFUZZ_SYNCVARY=1 ZFUZZ_FROM=0 ZFUZZ_TO=24 \
+          cargo test --profile checked --test fuzz fuzz_range -- --exact
+      fi
+      # The differential fuzz with the `z` store's key sections checked as
+      # they are read (`KeyCheck::AtFirstRead`) against `r` checking them
+      # at its open, with the block cache on and the options varied. A
+      # range whose reopens left no segment on its checks, or returned
+      # none to the plain mapping, fails.
+      ZFUZZ_KEYCHECK=1 ZFUZZ_CACHE=all ZFUZZ_OPTVARY=1 ZFUZZ_FROM=0 ZFUZZ_TO=24 \
         cargo test --profile checked --test fuzz fuzz_range -- --exact
       ;;
     stride)
@@ -265,6 +355,8 @@ for g in $groups; do
         ZFUZZ_FROM=0 ZFUZZ_TO=24 \
         cargo test --profile checked --test fuzz fuzz_range -- --exact
       TMPDIR="$one_tmp" ZFUZZ_ONEFILE=1 ZFUZZ_ZPAGES=1 ZFUZZ_FROM=0 ZFUZZ_TO=24 \
+        cargo test --profile checked --test fuzz fuzz_range -- --exact
+      TMPDIR="$one_tmp" ZFUZZ_ONEFILE=1 ZFUZZ_KEYCHECK=1 ZFUZZ_FROM=0 ZFUZZ_TO=24 \
         cargo test --profile checked --test fuzz fuzz_range -- --exact
       rm -rf "$one_tmp"
       ;;
@@ -354,7 +446,16 @@ for g in $groups; do
       ;;
     quick)
       say "quick"
-      sh bench/scripts/check.sh quick
+      # The base the head is paired against, decided here as the cost and
+      # pair groups' is; only the phases that build need it.
+      case "${QUICK_PHASE:-all}" in
+        all | build)
+          QUICK_BASE=$(SUPDB_BASE="${QUICK_BASE:-${SUPDB_BASE:-}}" sh scripts/base.sh) || exit 1
+          echo "quick: the base is $QUICK_BASE"
+          export QUICK_BASE
+          ;;
+      esac
+      sh bench/scripts/check.sh quick || exit $?
       ;;
     enc)
       say "enc"
@@ -370,6 +471,17 @@ for g in $groups; do
       # shellcheck disable=SC2086
       sh scripts/cost.sh "$base" ${COST_PROBES:-} || exit 1
       ;;
+    pair)
+      say "pair"
+      # The red input first, as the cost group's: a gate that has not
+      # failed a tenth made by hand has earned no verdict on the head.
+      # Worse (1) and did-not-run (2) are told apart here too.
+      sh bench/scripts/pair-gate.sh --red || exit $?
+      base=$(SUPDB_BASE="${PAIR_BASE:-${SUPDB_BASE:-}}" sh scripts/base.sh) || exit 1
+      echo "pair: the base is $base"
+      # Worse (1) and did-not-run (2) are told apart.
+      sh bench/scripts/pair-gate.sh "$base" || exit $?
+      ;;
     lists)
       say "lists"
       # The red input first, as the cost group's: a check that has not
@@ -380,6 +492,19 @@ for g in $groups; do
       # (scripts/signed.sh), its red input first.
       sh scripts/signed.sh --red || exit 1
       sh scripts/signed.sh || exit 1
+      # The script the prune workflow runs (.github/workflows/prune.yml)
+      # deletes branches, and no change's check runs it: its red input, a
+      # remote with a branch for each rule and each refusal, is its only
+      # run before a person's.
+      sh scripts/prune.sh --red || exit 1
+      ;;
+    cover)
+      say "cover"
+      sh scripts/cover.sh || exit 1
+      ;;
+    fuzz)
+      say "fuzz"
+      sh scripts/fuzz.sh || exit 1
       ;;
     msrv)
       say "msrv"
@@ -410,6 +535,10 @@ for g in $groups; do
     tsan)
       say "tsan"
       sh scripts/tsan.sh || exit 1
+      ;;
+    loom)
+      say "loom"
+      sh scripts/loom.sh || exit 1
       ;;
     cross-arm)
       say "cross-arm"
@@ -448,7 +577,8 @@ for g in $groups; do
         exit 2
       }
       (cd bench && cargo build --release --bin bench) || exit 1
-      m=$(./bench/target/release/bench machine) || {
+      t=$(sh bench/scripts/target.sh bench) || exit 2
+      m=$("$t/release/bench" machine) || {
         printf '%s\n' "$m"
         exit 1
       }
@@ -480,7 +610,8 @@ for g in $groups; do
         a_locked_store_is_refused_by_name_and_opens_under_its_key \
         a_directory_under_one_key_refuses_a_store_under_another \
         a_store_kept_one_way_is_refused_the_other \
-        a_store_under_a_key_left_by_a_crash_reopens_with_every_acknowledged_commit; do
+        a_store_under_a_key_left_by_a_crash_reopens_with_every_acknowledged_commit \
+        a_creation_over_a_store_under_a_key_is_refused_and_changes_nothing; do
         printf '%s\n' "$out" | grep -q "^test $t \.\.\. ok" || {
           echo "fscrypt: $t did not run" >&2
           exit 1
@@ -489,7 +620,7 @@ for g in $groups; do
       ;;
     *)
       echo "unknown group: $g" >&2
-      echo "groups: $ALL (the default), quick cost fscrypt cross-arm tsan machine enc msrv" >&2
+      echo "groups: $ALL (the default), quick cost fscrypt cross-arm tsan loom machine enc cover fuzz msrv" >&2
       exit 2
       ;;
   esac

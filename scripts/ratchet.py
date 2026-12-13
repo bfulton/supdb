@@ -138,6 +138,38 @@ def cost_entries(text, path):
     return out
 
 
+UNREACHED_KINDS = (
+    "untested",
+    "failure",
+    "defect",
+    "platform",
+    "switch",
+    "arm",
+    "diagnostic",
+    "compiler",
+    "race",
+)
+
+
+def unreached(text, path):
+    # file function count kind reason: a function's lines the test group's
+    # run reaches none of. A key is (file, function), so lines moved to
+    # another function are lines unreached where there were none; a kind is
+    # one the list's head names, and every kind but "untested" gives its
+    # reason.
+    out = {}
+    for n, c in rows(text, path, 4):
+        k = f"{c[0]} {c[1]}"
+        if k in out:
+            raise ValueError(f"{path} line {n}: a function listed twice: {k}")
+        if c[3] not in UNREACHED_KINDS:
+            raise ValueError(f"{path} line {n}: a kind the list does not have: {c[3]}")
+        if c[3] != "untested" and (len(c) < 5 or not c[4].strip()):
+            raise ValueError(f"{path} line {n}: {k} is {c[3]} and gives no reason")
+        out[k] = number(path, n, c[2])
+    return out
+
+
 # Every list that only goes down: its path, how a line's key and number are
 # read, and why it is held.
 REGISTRY = {
@@ -156,6 +188,10 @@ REGISTRY = {
     "tests/data/cost-entries.txt": (
         cost_entries,
         "the cost job (tests/source.rs, scripts/cost.sh): each entry point with a reason in place of a probe is uncounted",
+    ),
+    "tests/data/unreached.txt": (
+        unreached,
+        "the cover group (scripts/cover.sh): each line of the engine's no test reaches is one a test is owed",
     ),
 }
 

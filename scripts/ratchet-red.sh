@@ -151,7 +151,7 @@ L=$R/l
 mkdir -p "$L/tests/data" "$L/scripts"
 git init -q "$L"
 cp "$ROOT"/tests/data/couplings.txt "$ROOT"/tests/data/door.txt "$ROOT"/tests/data/cost-entries.txt \
-  "$ROOT"/tests/data/crypt-v2.bin "$L/tests/data/"
+  "$ROOT"/tests/data/unreached.txt "$ROOT"/tests/data/crypt-v2.bin "$L/tests/data/"
 # A file of each path the tree's NOT_HELD names, since the fixture runs the
 # tree's registry and a path it names that is not there is red.
 python3 -B -c 'import sys; sys.path.insert(0, sys.argv[1]); import ratchet; print("\n".join(ratchet.NOT_HELD))' \
@@ -275,6 +275,18 @@ held_every l_door_every_file tests/data/door.txt
 at "$c1"; printf 'fopen\tsays it touches no file\n' >>"$L/tests/data/door-libc.txt"
 expect l_libc_new 1 check "$c1"
 has l_libc_new "tests/data/door-libc.txt: fopen: 0 -> 1"
+# unreached: a function with lines no test reaches and no row before is
+# red, a row raised is red, a kind the list does not have and a kind with
+# no reason do not parse.
+at "$c1"; printf 'src/x.rs\tfn new_here\t3\tuntested\n' >>"$L/tests/data/unreached.txt"
+expect l_unreached_new 1 check "$c1"
+has l_unreached_new "tests/data/unreached.txt: src/x.rs fn new_here: 0 -> 3"
+at "$c1"; printf 'src/x.rs\tfn new_here\t3\tunlucky\n' >>"$L/tests/data/unreached.txt"
+expect l_unreached_kind 2 check "$c1"
+has l_unreached_kind "a kind the list does not have: unlucky"
+at "$c1"; printf 'src/x.rs\tfn new_here\t3\trace\n' >>"$L/tests/data/unreached.txt"
+expect l_unreached_reason 2 check "$c1"
+has l_unreached_reason "src/x.rs fn new_here is race and gives no reason"
 # cost-entries: a probe given up for a reason is red; a new entry with a probe is not.
 at "$c1"; awk -F'\t' -v OFS='\t' '!/^#/ && NF==2 && !done {$2="-"; $3="a reason now"; done=1} {print}' "$L/tests/data/cost-entries.txt" >"$L/t" && mv "$L/t" "$L/tests/data/cost-entries.txt"
 expect l_entry_reason 1 check "$c1"

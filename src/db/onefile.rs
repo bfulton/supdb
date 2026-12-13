@@ -111,6 +111,45 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Under debug assertions, that the calling thread, about to take `what`,
+/// is not in the idle scheduling class (`SCHED_IDLE`), nor in the idle
+/// I/O class, whose requests a block layer serves behind everyone else's,
+/// under BFQ with no bound: a lock a thread of
+/// the normal class waits on, held by a thread the kernel runs only when
+/// nothing else wants its core, is a wait as long as the busiest core's
+/// work, and a thread cannot leave the class again without a privilege the
+/// store does not ask for. The cache's hold (`pager::idle_class_holds_nothing`),
+/// a store's table of files in one data file (`One::s`), the door's
+/// registries and a vault's table of files (`vault`) each ask at their
+/// taking: here, in a module of the door that the forms' side and the
+/// cipher's side may both name.
+#[inline]
+pub(crate) fn idle_class_refused(what: &str) {
+    #[cfg(all(debug_assertions, target_os = "linux"))]
+    {
+        // SAFETY: a call that takes no pointer and reads the calling
+        // thread's policy.
+        let policy = unsafe { libc::sched_getscheduler(0) };
+        assert_ne!(
+            policy,
+            libc::SCHED_IDLE,
+            "a thread of the idle scheduling class holds {what}"
+        );
+        // SAFETY: as above, a read of the calling thread's own I/O
+        // priority (IOPRIO_WHO_PROCESS = 1, who = 0 is this thread): the
+        // class in bits 13 and up, 3 the idle one.
+        let io = unsafe { libc::syscall(libc::SYS_ioprio_get, 1 as libc::c_int, 0 as libc::c_int) };
+        assert_ne!(
+            io >> 13,
+            3,
+            "a thread of the idle I/O class holds {what}: the block layer serves its requests \
+             behind everything else, and whoever waits on the lock waits for them too"
+        );
+    }
+    #[cfg(not(all(debug_assertions, target_os = "linux")))]
+    let _ = what;
+}
+
 fn bad(msg: impl Into<String>) -> Error {
     Error::new(ErrorKind::InvalidData, msg.into())
 }
@@ -393,14 +432,50 @@ struct Inner {
     dropping: Vec<(u64, u64, u64)>,
 }
 
+/// A descriptor a store owns and a crash closes: the data file of a
+/// store kept in one file (`One`), or a file every party holding it holds
+/// as this one description. A crash (`One::kill`) takes the descriptor
+/// out, as a dead process's is closed, and anything asked of the file
+/// after answers an error. A mapping made of it before reads on: a mapping
+/// keeps its file, not the descriptor it was made through.
+pub(crate) struct Descriptor(std::sync::RwLock<Option<OsFile>>);
+
+impl Descriptor {
+    pub(crate) fn new(f: OsFile) -> Descriptor {
+        Descriptor(std::sync::RwLock::new(Some(f)))
+    }
+
+    /// `f` over the descriptor, which stands while it runs; an error where
+    /// a crash has closed it. Not called within itself: a close waiting
+    /// between the two would hold the inner one.
+    pub(crate) fn with<T>(&self, f: impl FnOnce(&OsFile) -> Result<T>) -> Result<T> {
+        match &*self.0.read().unwrap_or_else(|e| e.into_inner()) {
+            Some(file) => f(file),
+            None => Err(Error::other(
+                "a file of a store that was crashed: its descriptor is closed",
+            )),
+        }
+    }
+
+    pub(crate) fn metadata(&self) -> Result<std::fs::Metadata> {
+        self.with(|f| f.metadata())
+    }
+
+    /// The descriptor closed, once whatever reads through it has done.
+    pub(crate) fn close(&self) {
+        drop(self.0.write().unwrap_or_else(|e| e.into_inner()).take());
+    }
+}
+
 /// A store's data file and the table of the files in it.
 pub(crate) struct One {
     /// The store's directory, as its engine names it.
     pub(crate) dir: PathBuf,
     path: PathBuf,
     /// A description of the data file of the table's own: its growth and
-    /// the copies of a file moved.
-    file: OsFile,
+    /// the copies of a file moved. Closed by a kill (`kill`), after which
+    /// each of those answers an error.
+    file: Descriptor,
     s: Mutex<Inner>,
     /// The data file's syncs begun, and the newest of them that has
     /// returned, by the count it began at.
@@ -479,6 +554,15 @@ pub(crate) fn takes(name: &str) -> bool {
 }
 
 impl One {
+    /// The table, taken by a thread of the normal scheduling class
+    /// (`idle_class_refused`): the writer, the segment work and every
+    /// file operation of the store wait on it, and a growth holds it across
+    /// an `fallocate` and a copy of the data file (`ExtFile::grow`).
+    fn s(&self) -> MutexGuard<'_, Inner> {
+        idle_class_refused("a store's table of files in one data file");
+        lock(&self.s)
+    }
+
     /// The head page of a data file.
     fn head_page() -> Vec<u8> {
         let mut h = vec![0u8; GRAIN as usize];
@@ -528,7 +612,7 @@ impl One {
         Arc::new(One {
             dir: dir.to_path_buf(),
             path,
-            file,
+            file: Descriptor::new(file),
             s: Mutex::new(Inner {
                 names: HashMap::new(),
                 space,
@@ -562,7 +646,7 @@ impl One {
     }
 
     pub(crate) fn counts(&self) -> OneCounts {
-        let s = lock(&self.s);
+        let s = self.s();
         let mut seen: Vec<*const Ext> = Vec::new();
         let (mut held, mut listed) = (0, 0);
         for e in s.names.values() {
@@ -656,16 +740,18 @@ impl One {
         #[cfg(target_os = "linux")]
         {
             use std::os::fd::AsRawFd;
-            // SAFETY: a reservation over a descriptor this owns; no memory
-            // of ours is read or written.
-            let rc = unsafe {
-                libc::fallocate(
-                    self.file.as_raw_fd(),
-                    0,
-                    from as libc::off_t,
-                    (to - from) as libc::off_t,
-                )
-            };
+            // SAFETY: a reservation over a descriptor this owns, which
+            // stands while it runs; no memory of ours is read or written.
+            let rc = self.file.with(|f| {
+                Ok(unsafe {
+                    libc::fallocate(
+                        f.as_raw_fd(),
+                        0,
+                        from as libc::off_t,
+                        (to - from) as libc::off_t,
+                    )
+                })
+            })?;
             if rc == 0 {
                 return Ok(());
             }
@@ -678,7 +764,7 @@ impl One {
             }
         }
         let _ = from;
-        self.file.set_len(to)
+        self.file.with(|f| f.set_len(to))
     }
 
     /// A range a file held given back. Free at once where no manifest
@@ -720,7 +806,7 @@ impl One {
         for &(_, at, len) in &gone {
             self.forget(at, len);
         }
-        let mut s = lock(&self.s);
+        let mut s = self.s();
         for (named, at, len) in gone {
             if named != 0 && named >= s.durable {
                 s.waiting.push((named, at, len));
@@ -736,16 +822,20 @@ impl One {
         #[cfg(target_os = "linux")]
         {
             use std::os::fd::AsRawFd;
-            // SAFETY: an advice over a descriptor this owns; no memory of
-            // ours is read or written.
-            unsafe {
-                libc::posix_fadvise(
-                    self.file.as_raw_fd(),
-                    at as libc::off_t,
-                    len as libc::off_t,
-                    libc::POSIX_FADV_DONTNEED,
-                );
-            }
+            // An advice over a descriptor this owns, which stands while it
+            // runs, and none where a kill has closed it.
+            let _ = self.file.with(|f| {
+                // SAFETY: no memory of ours is read or written.
+                unsafe {
+                    libc::posix_fadvise(
+                        f.as_raw_fd(),
+                        at as libc::off_t,
+                        len as libc::off_t,
+                        libc::POSIX_FADV_DONTNEED,
+                    );
+                }
+                Ok(())
+            });
         }
         let _ = at;
         self.forgotten.fetch_add(len, Ordering::Relaxed);
@@ -755,7 +845,7 @@ impl One {
     /// one before it is replaced: the ranges that only those listed are
     /// free.
     pub(crate) fn durable(&self, seq: u64) {
-        let mut s = lock(&self.s);
+        let mut s = self.s();
         if seq <= s.durable {
             return;
         }
@@ -781,12 +871,16 @@ impl One {
     /// given to something else.
     pub(crate) fn kill(&self) {
         self.dead.store(true, Ordering::Release);
-        let files: Vec<Arc<Ext>> = lock(&self.s).names.values().cloned().collect();
+        let files: Vec<Arc<Ext>> = self.s().names.values().cloned().collect();
         for e in files {
             // A write holds its file's lock for reading across the call:
             // taken for writing, none is in flight.
             drop(e.loc.write().unwrap_or_else(|e| e.into_inner()));
         }
+        // And the table's own description of the data file closed, as a
+        // dead process's is: the crash returns only once nothing of its
+        // store runs, and nothing reads through a killed table after it.
+        self.file.close();
     }
 
     // ------------------------------------------------------ the names --
@@ -794,7 +888,7 @@ impl One {
     /// The file under `name`, counted as in use before the table's lock is
     /// let go: its room cannot be given back between the look and the use.
     fn using(self: &Arc<One>, name: &str) -> Option<Using> {
-        let s = lock(&self.s);
+        let s = self.s();
         let e = s.names.get(name)?.clone();
         e.users.fetch_add(1, Ordering::AcqRel);
         Some(Using {
@@ -805,34 +899,36 @@ impl One {
 
     /// Whether `name` is a file of the table.
     pub(crate) fn holds(&self, name: &str) -> bool {
-        lock(&self.s).names.contains_key(name)
+        self.s().names.contains_key(name)
     }
 
     /// The table's names.
     pub(crate) fn names(&self) -> Vec<String> {
-        lock(&self.s).names.keys().cloned().collect()
+        self.s().names.keys().cloned().collect()
     }
 
     /// A file's length, where the table has it.
     pub(crate) fn len(&self, name: &str) -> Option<u64> {
-        lock(&self.s).names.get(name).map(|e| e.len())
+        self.s().names.get(name).map(|e| e.len())
     }
 
     /// The bytes of the file under `name`, read from the data file: a
     /// test's, which reads a store's files by their names (`Db::one_read`).
     /// Under the table's lock, so no move of the file is in flight.
     pub(crate) fn bytes(&self, name: &str) -> Option<Vec<u8>> {
-        let s = lock(&self.s);
+        let s = self.s();
         let e = s.names.get(name)?;
         let mut out = vec![0u8; e.len() as usize];
-        self.file.read_exact_at(&mut out, e.loc().base).ok()?;
+        self.file
+            .with(|f| f.read_exact_at(&mut out, e.loc().base))
+            .ok()?;
         Some(out)
     }
 
     /// Where the file under `name` stands in the data file and how long
     /// it is: a test's, to cut or change its bytes as a crash would.
     pub(crate) fn place(&self, name: &str) -> Option<(u64, u64)> {
-        let s = lock(&self.s);
+        let s = self.s();
         let e = s.names.get(name)?;
         Some((e.loc().base, e.len()))
     }
@@ -868,7 +964,7 @@ impl One {
             ext: e.clone(),
         };
         let gone = {
-            let mut s = lock(&self.s);
+            let mut s = self.s();
             if let Some(old) = s.names.insert(name.to_string(), e) {
                 self.unname(&mut s, &old);
             }
@@ -888,7 +984,7 @@ impl One {
     /// The bytes the file under `name` is to hold, said before its first
     /// write, for its room (`vault::expect`).
     pub(crate) fn expect(&self, name: &str, bytes: u64) {
-        if let Some(e) = lock(&self.s).names.get(name) {
+        if let Some(e) = self.s().names.get(name) {
             e.expect.store(bytes, Ordering::Release);
         }
     }
@@ -917,7 +1013,7 @@ impl One {
     /// has listed: whether any is covered by a sync, which the next
     /// manifest lists, and whether any rode and waits for one.
     pub(crate) fn owed(&self, with: &[String]) -> (bool, bool) {
-        let s = lock(&self.s);
+        let s = self.s();
         let (mut list, mut sync) = (false, false);
         for name in with {
             let Some(e) = s.names.get(name) else {
@@ -944,7 +1040,7 @@ impl One {
     pub(crate) fn sync(&self) -> Result<()> {
         let b = self.sync_begun.fetch_add(1, Ordering::AcqRel) + 1;
         self.failed_sync(FAIL_TABLE)?;
-        self.file.sync_data()?;
+        self.file.with(|f| f.sync_data())?;
         self.sync_done.fetch_max(b, Ordering::AcqRel);
         self.news.fetch_add(1, Ordering::AcqRel);
         Ok(())
@@ -1017,7 +1113,7 @@ impl One {
     /// `ExtFile::ride` for the file under `name`, by a caller that has
     /// closed it.
     pub(crate) fn ride(&self, name: &str) {
-        if let Some(e) = lock(&self.s).names.get(name) {
+        if let Some(e) = self.s().names.get(name) {
             self.rides(e);
         }
     }
@@ -1027,7 +1123,7 @@ impl One {
     /// of the table.
     pub(crate) fn rename(&self, a: &str, b: &str) -> Option<()> {
         let gone = {
-            let mut s = lock(&self.s);
+            let mut s = self.s();
             let e = s.names.remove(a)?;
             if let Some(old) = s.names.insert(b.to_string(), e) {
                 self.unname(&mut s, &old);
@@ -1043,7 +1139,7 @@ impl One {
     /// as one is where `b` is a name already. `None` where `a` is no file
     /// of the table.
     pub(crate) fn link(&self, a: &str, b: &str) -> Option<Result<()>> {
-        let mut s = lock(&self.s);
+        let mut s = self.s();
         let e = s.names.get(a)?.clone();
         if s.names.contains_key(b) {
             return Some(Err(Error::new(
@@ -1061,7 +1157,7 @@ impl One {
     /// nothing else holds it. `None` where it is no file of the table.
     pub(crate) fn remove(&self, name: &str) -> Option<()> {
         let gone = {
-            let mut s = lock(&self.s);
+            let mut s = self.s();
             let e = s.names.remove(name)?;
             self.unname(&mut s, &e);
             std::mem::take(&mut s.dropping)
@@ -1107,7 +1203,7 @@ impl One {
     /// page under the checksum the manifest carried. `None` where it is no
     /// file of the table.
     pub(crate) fn on_device(&self, name: &str) -> Option<bool> {
-        let e = lock(&self.s).names.get(name)?.clone();
+        let e = self.s().names.get(name)?.clone();
         let want = match *lock(&e.head) {
             Head::Sum(want) => Some(want),
             Head::Page(_) | Head::Unread => None,
@@ -1128,7 +1224,7 @@ impl One {
         let loc = e.loc();
         let n = e.len().min(GRAIN) as usize;
         let mut page = vec![0u8; n];
-        self.file.read_exact_at(&mut page, loc.base)?;
+        self.file.with(|f| f.read_exact_at(&mut page, loc.base))?;
         Ok(One::head_sum(&page))
     }
 
@@ -1151,7 +1247,7 @@ impl One {
     /// has covered. A segment the table holds and no sync has covered is
     /// refused: a manifest names only what the device holds.
     pub(crate) fn image(&self, seq: u64, segs: &[String], with: &[String]) -> Result<Vec<u8>> {
-        let s = lock(&self.s);
+        let s = self.s();
         let mut rows: Vec<(&str, Arc<Ext>)> = Vec::new();
         for name in segs {
             if let Some(e) = s.names.get(name) {
@@ -1304,7 +1400,7 @@ impl One {
     /// row holds free. Refused where two rows overlap or one lies outside
     /// the data file, which is a manifest that is not this file's.
     pub(crate) fn adopt(&self, seq: u64, rows: &[Row]) -> Result<()> {
-        let mut s = lock(&self.s);
+        let mut s = self.s();
         if s.names
             .values()
             .any(|e| e.users.load(Ordering::Acquire) != 0)
@@ -1440,7 +1536,7 @@ impl Using {
 impl Drop for Using {
     fn drop(&mut self) {
         let gone = {
-            let mut s = lock(&self.one.s);
+            let mut s = self.one.s();
             self.ext.users.fetch_sub(1, Ordering::AcqRel);
             self.one.let_go(&mut s, &self.ext);
             std::mem::take(&mut s.dropping)
@@ -1479,7 +1575,7 @@ impl Drop for ExtFile {
             return;
         }
         let (one, e) = (&self.u.one, &self.u.ext);
-        let mut s = lock(&one.s);
+        let mut s = one.s();
         if e.writers.fetch_sub(1, Ordering::AcqRel) == 1 {
             // The last writer: what it did not use goes back.
             let mut loc = e.loc.write().unwrap_or_else(|e| e.into_inner());
@@ -1644,7 +1740,7 @@ impl ExtFile {
     #[cold]
     fn grow(&self, end: u64) -> Result<()> {
         let (one, e) = (&self.u.one, &self.u.ext);
-        let mut s = lock(&one.s);
+        let mut s = one.s();
         // Under the table's lock, which a kill takes: a dead store is
         // given no room and moves nothing.
         if one.dead.load(Ordering::Acquire) {
@@ -1719,8 +1815,10 @@ impl ExtFile {
         let mut done = 0u64;
         while done < len {
             let n = ((len - done) as usize).min(buf.len());
-            one.file.read_exact_at(&mut buf[..n], loc.base + done)?;
-            one.file.write_all_at(&buf[..n], at + done)?;
+            one.file.with(|f| {
+                f.read_exact_at(&mut buf[..n], loc.base + done)?;
+                f.write_all_at(&buf[..n], at + done)
+            })?;
             done += n as u64;
         }
         // The old room goes back as any file's does: free at once for a
@@ -2106,10 +2204,14 @@ mod tests {
         // SAFETY: a read-only mapping nothing is read through, and a
         // vector with a byte for every page of the range asked of.
         unsafe {
-            let m = memmap2::MmapOptions::new()
-                .offset(at)
-                .len(len as usize)
-                .map(&one.file)
+            let m = one
+                .file
+                .with(|f| {
+                    memmap2::MmapOptions::new()
+                        .offset(at)
+                        .len(len as usize)
+                        .map(f)
+                })
                 .unwrap();
             let mut v = vec![0u8; (len as usize).div_ceil(4096)];
             let rc = libc::mincore(
@@ -2596,8 +2698,9 @@ mod tests {
         assert_eq!(read(&one, "par-2.sup"), a);
         // The file written over, as the room's next file would write it:
         // the manifest's checksum of its first page says it is not there.
+        let at = one.place("par-2.sup").unwrap().0;
         one.file
-            .write_all_at(&[0x55u8; 64], one.place("par-2.sup").unwrap().0)
+            .with(|f| f.write_all_at(&[0x55u8; 64], at))
             .unwrap();
         assert_eq!(one.on_device("par-2.sup"), Some(false));
         // Rows that overlap, or lie outside the file, are another file's.

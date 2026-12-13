@@ -1,0 +1,41 @@
+name: prune
+
+# The remote's stale branches, deleted by hand. A cloud session's git cannot
+# delete a branch, its own included, so the branches sessions leave stand on
+# the remote until this removes them with the repository's own token
+# (scripts/prune.sh, which says the rules: a branch in main by ancestry, one
+# whose merge into main changes nothing, or a closed pull request's head at
+# its head sha; never main, nor an open request's head or base).
+#
+# With `delete` false, the default, it only prints each branch it would
+# delete and the rule that names it. With true it deletes them, each delete
+# leased on the tip it read.
+#
+# It deletes, and no change's check runs it, so tests/source.rs holds this
+# file whole (CI_HELD): its trigger, its token and its steps are the text
+# there, line for line.
+
+on:
+  workflow_dispatch:
+    inputs:
+      delete:
+        description: Delete the branches (false only lists them)
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+  pull-requests: read
+
+jobs:
+  prune:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - run: sh scripts/prune.sh origin "$GITHUB_REPOSITORY" "$PRUNE_DELETE"
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PRUNE_DELETE: ${{ inputs.delete }}

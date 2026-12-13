@@ -1,0 +1,529 @@
+//! The pins, the publish and a stripe's hold under the model checker: the
+//! engine's own `Readers`, `RetireList`, `publish_over`, `retire_in`,
+//! `shared_lock`, `seq_begin`, `seq_kept` and the stripe's releases, over `loom`'s
+//! atomics (`crate::sync`), explored by `loom` across every interleaving
+//! its bounds admit. Built only with `--cfg loom` (`sh scripts/check.sh
+//! loom`), where nothing else of the engine runs.
+//!
+//! What each model takes from its caller -- the reader's operation, the
+//! publishers' loop, a writer's store between its hold's two halves -- is
+//! the few lines the engine's callers make around these, and what a model
+//! asserts is the protocol's promise, not the code's shape:
+//! - a reader pinned before a publish never reads what the publish
+//!   retires after it is freed, and everything retired is freed once the
+//!   last pin that held it has left (`a_pin_holds_*`, `two_publishers_*`);
+//! - a stripe's holds exclude each other, and a reader never keeps a copy
+//!   a hold overlapped (`a_stripe_*`).
+//!
+//! A state a model frees is not given back to the allocator until the
+//! model's run ends, so that a protocol the model breaks is reported by
+//! loom's check of the payload's cell -- a read beside a free, ordered by
+//! nothing -- or by the read's own assertion, and never by a read of freed
+//! memory.
+
+use super::{
+    asleep_seen, publish_over, raise_asleep, release_and_sweep, retire_bumped, retire_in,
+    seq_begin, seq_kept, seq_write_begin, shared_lock, shared_release, sweep_quiet_lists, QuietEnd,
+    QuietList, Readers, RetireList,
+};
+use crate::sync::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64};
+use loom::cell::UnsafeCell;
+use loom::sync::Arc;
+use std::sync::atomic::Ordering::{Acquire, Relaxed, SeqCst};
+
+/// What readers follow: a payload whose cell is 1 while it stands and 0
+/// once a sweep has freed it.
+struct Payload {
+    cell: UnsafeCell<u32>,
+}
+
+fn payload() -> *mut Payload {
+    Box::into_raw(Box::new(Payload {
+        cell: UnsafeCell::new(1),
+    }))
+}
+
+/// A replaced payload in a retire list: dropping it, which a sweep does
+/// past every pin, is the free, a write of the cell.
+struct Gone(*mut Payload);
+
+// SAFETY: a pointer handed from the publisher to whichever thread sweeps.
+unsafe impl Send for Gone {}
+
+impl Drop for Gone {
+    fn drop(&mut self) {
+        // SAFETY: the model keeps every payload until its run ends.
+        unsafe { &*self.0 }.cell.with_mut(|v| unsafe {
+            assert_eq!(*v, 1, "a state freed twice");
+            *v = 0
+        });
+    }
+}
+
+/// A reader's read of a payload it reached through the pointer.
+fn read(p: *mut Payload) {
+    // SAFETY: the model keeps every payload until its run ends.
+    unsafe { &*p }
+        .cell
+        .with(|v| assert_eq!(unsafe { *v }, 1, "a pinned reader read a freed state"));
+}
+
+fn dead(p: *mut Payload) -> bool {
+    // SAFETY: the model keeps every payload until its run ends.
+    unsafe { &*p }.cell.with(|v| unsafe { *v == 0 })
+}
+
+/// A store as the models make it: the reader table with a slot for each of
+/// the model's threads, the state pointer and its retire list, and every
+/// payload made, given back when the run ends.
+struct World {
+    readers: Readers,
+    state: AtomicPtr<Payload>,
+    /// Dropped before the payloads its items free (`World`'s drop).
+    retired: std::mem::ManuallyDrop<RetireList<Gone>>,
+    /// A list no operation's leave sweeps, as the forms' and the
+    /// snapshots' are not: its keeper's sweep or the quiet sweep frees
+    /// what it holds (`retire_bumped`).
+    forms: std::mem::ManuallyDrop<RetireList<Gone>>,
+    made: std::sync::Mutex<Vec<usize>>,
+    /// Each slot's snapshot flag (`WriteCount`'s), for the quiet sweep's
+    /// look at the pins.
+    snapshots: Vec<AtomicBool>,
+    log: std::sync::Mutex<Vec<String>>,
+}
+
+impl World {
+    fn new(slots: usize) -> Arc<World> {
+        let first = payload();
+        Arc::new(World {
+            readers: Readers::with_slots(false, slots),
+            state: AtomicPtr::new(first),
+            retired: std::mem::ManuallyDrop::new(RetireList::new()),
+            forms: std::mem::ManuallyDrop::new(RetireList::new()),
+            made: std::sync::Mutex::new(vec![first as usize]),
+            snapshots: (0..slots).map(|_| AtomicBool::new(false)).collect(),
+            log: std::sync::Mutex::new(Vec::new()),
+        })
+    }
+
+    fn make(&self) -> *mut Payload {
+        let p = payload();
+        self.made.lock().unwrap().push(p as usize);
+        p
+    }
+
+    fn claim(&self) -> usize {
+        self.readers
+            .claim_in(0..self.readers.slots.first().len())
+            .expect("a slot for each of the model's threads")
+    }
+
+    /// A reader's operation, as `Reader::enter` and `leave` make it: pin,
+    /// take the state once, read it, unpin, and sweep where something is
+    /// retired.
+    fn read_once(&self, slot: usize) {
+        self.readers.pin(slot);
+        self.log.lock().unwrap().push(format!("slot {slot} pinned"));
+        read(self.state.load(Acquire));
+        self.leave(slot);
+    }
+
+    /// An engine thread's operation's end (`Reader::leave_by`): the
+    /// unpin, and the gate with its sweep.
+    fn leave(&self, slot: usize) {
+        self.readers.unpin(slot);
+        if self.retired.len() > 0 {
+            self.retired.sweep(|low| {
+                let pre = self.readers.block_slot.load(Relaxed);
+                let o = self.readers.oldest_for(low);
+                let post = self.readers.block_slot.load(Relaxed);
+                self.log.lock().unwrap().push(format!(
+                    "slot {slot} sweep low {low} oldest {o} block {pre}->{post}"
+                ));
+                o
+            });
+            let len = self.retired.len();
+            self.log
+                .lock()
+                .unwrap()
+                .push(format!("slot {slot} swept, len {len}"));
+        }
+    }
+
+    /// A publisher's operation, as the writer's (`try_publish_writer_away`)
+    /// and the segment work's (`publish_segs_with`) make it: pinned, a new
+    /// state made over the current one and published over it, made again
+    /// over a state another publisher put there first, and the replaced
+    /// one retired (`Db::published`); then the operation's end.
+    fn publish(&self, slot: usize) {
+        self.readers.pin(slot);
+        let next = self.make();
+        loop {
+            let cur = self.state.load(Acquire);
+            read(cur);
+            if publish_over(&self.state, cur, next) {
+                self.log
+                    .lock()
+                    .unwrap()
+                    .push(format!("slot {slot} published"));
+                retire_in(&self.readers, &self.retired, Gone(cur));
+                let len = self.retired.len();
+                self.log
+                    .lock()
+                    .unwrap()
+                    .push(format!("slot {slot} retired, len {len}"));
+                break;
+            }
+        }
+        self.leave(slot);
+    }
+
+    /// A form's publish (`Reader::publish_form`): pinned, the state
+    /// replaced and retired to the list no leave sweeps (`retire_bumped`),
+    /// then the operation's end, whose sweep is of the other list.
+    fn publish_form(&self, slot: usize) {
+        self.readers.pin(slot);
+        let next = self.make();
+        let cur = self.state.load(Acquire);
+        read(cur);
+        assert!(publish_over(&self.state, cur, next), "the one publisher");
+        retire_bumped(&self.readers, &self.forms, Gone(cur));
+        self.leave(slot);
+    }
+
+    /// The thread that retires going quiet (`Shared::sweep_quiet`, as the
+    /// segment work's sleep calls it).
+    /// A quiet sweep that finds a read in flight holding what is left
+    /// looks again (`Maint::fall_asleep`'s look at the floor) until it can
+    /// sleep. No pin of the models is a snapshot's.
+    fn quiet(&self) {
+        loop {
+            let lists: [&dyn QuietList; 2] = [&*self.retired, &*self.forms];
+            // A slot past the model's flags, in a chunk the table made, is
+            // no snapshot's.
+            let snapshot = |i: usize| self.snapshots.get(i).is_some_and(|f| f.load(SeqCst));
+            match sweep_quiet_lists(&self.readers, &lists, snapshot, || {}) {
+                QuietEnd::Nothing | QuietEnd::Sleep => return,
+                QuietEnd::Floor => crate::sync::spin_loop(),
+            }
+        }
+    }
+
+    /// A handle's snapshot and its release (`Reader::snapshot`,
+    /// `Reader::release`): pinned and flagged, the state read; then the
+    /// flag down, and the release's unpin and sweep (`release_and_sweep`).
+    fn snapshot_read(&self, slot: usize) {
+        self.readers.pin(slot);
+        self.snapshots[slot].store(true, SeqCst);
+        read(self.state.load(Acquire));
+        self.snapshots[slot].store(false, SeqCst);
+        let lists: [&dyn QuietList; 2] = [&*self.retired, &*self.forms];
+        release_and_sweep(&self.readers, &self.readers.slots[slot], &lists);
+    }
+
+    /// A handle's read (`Reader::leave_by`'s second branch): pinned, the
+    /// state read, unpinned, and no sweep, a handle's leave sweeping
+    /// nothing.
+    fn handle_read(&self, slot: usize) {
+        self.readers.pin(slot);
+        read(self.state.load(Acquire));
+        self.readers.unpin(slot);
+    }
+
+    /// After every thread has ended: what is retired has all been freed,
+    /// the current state stands, and the replaced ones are freed.
+    fn settled(&self, replaced: usize) {
+        assert_eq!(
+            self.retired.len() + self.forms.len(),
+            0,
+            "a retired state left behind past every pin: {:#?}",
+            self.log.lock().unwrap()
+        );
+        let cur = self.state.load(Acquire);
+        assert!(!dead(cur), "the current state was freed");
+        let made = self.made.lock().unwrap();
+        let gone = made.iter().filter(|&&p| dead(p as *mut Payload)).count();
+        assert_eq!(gone, replaced, "states freed");
+    }
+}
+
+impl Drop for World {
+    fn drop(&mut self) {
+        // SAFETY: dropped once, here, and not used after.
+        unsafe { std::mem::ManuallyDrop::drop(&mut self.retired) };
+        // SAFETY: as `retired`.
+        unsafe { std::mem::ManuallyDrop::drop(&mut self.forms) };
+        for &p in self.made.get_mut().unwrap().iter() {
+            // SAFETY: made by `payload`, and every thread of the run ended.
+            drop(unsafe { Box::from_raw(p as *mut Payload) });
+        }
+    }
+}
+
+fn model(threads_preempted: usize, f: impl Fn() + Sync + Send + 'static) {
+    let mut b = loom::model::Builder::new();
+    b.preemption_bound = Some(threads_preempted);
+    b.max_branches = 100_000;
+    b.check(f);
+}
+
+/// The pin against a publish: a reader that takes the state while a
+/// publisher replaces and retires it reads what it took until it leaves;
+/// and the state is freed, by the reader's leave or, where the reader's
+/// leave read the list empty past its unpin while the publisher's sweep
+/// read its pin, by the publisher going quiet (`sweep_quiet_lists`), which
+/// looks again while the pin stands.
+#[test]
+fn a_pin_holds_what_it_read_past_a_publish() {
+    model(3, || {
+        let w = World::new(2);
+        let (rs, ws) = (w.claim(), w.claim());
+        let r = w.clone();
+        let reader = loom::thread::spawn(move || r.read_once(rs));
+        w.publish(ws);
+        w.quiet();
+        reader.join().unwrap();
+        w.settled(1);
+    });
+}
+
+/// A retirement beside the thread going quiet: the segment work raises
+/// its flag and sweeps (`raise_asleep`, `sweep_quiet_lists`, as
+/// `Maint::fall_asleep` calls them), while a publish retires a state a
+/// reader's pin holds and reads the flag after its push (`asleep_seen`, as
+/// `Shared::owe` reads it), waking the quiet thread to go quiet again where
+/// it is up. Whichever way the two cross -- the flag seen by the
+/// retirement, or the push by the quiet sweep's read of the list -- nothing
+/// is left once every thread has ended.
+#[test]
+fn a_retirement_beside_a_thread_going_quiet_leaves_nothing_behind() {
+    model(2, || {
+        let w = World::new(3);
+        let (rs, ws) = (w.claim(), w.claim());
+        let asleep = Arc::new(AtomicBool::new(false));
+        let r = w.clone();
+        let reader = loom::thread::spawn(move || r.read_once(rs));
+        let (p, a) = (w.clone(), asleep.clone());
+        let publisher = loom::thread::spawn(move || {
+            p.publish(ws);
+            asleep_seen(&a)
+        });
+        raise_asleep(&asleep);
+        w.quiet();
+        reader.join().unwrap();
+        if publisher.join().unwrap() {
+            // Woken: the thread turns, and goes quiet again.
+            w.quiet();
+        }
+        w.settled(1);
+    });
+}
+
+/// A handle's read against the thread going quiet: the read's pin holds
+/// what a publish retired, the quiet sweep keeps it and
+/// looks at the pins, and the read's unpin, which sweeps nothing, comes
+/// before that look, after it, or between the look and the sleep. The
+/// thread looks again while the read stands (`QuietEnd::Floor`) and, once
+/// it does not, sweeps again before it sleeps: nothing is left once both
+/// have ended, though no sweep follows the read's.
+#[test]
+fn a_handles_read_ending_beside_a_quiet_sweep_leaves_nothing_behind() {
+    model(3, || {
+        let w = World::new(2);
+        let (rs, ws) = (w.claim(), w.claim());
+        let r = w.clone();
+        let reader = loom::thread::spawn(move || r.handle_read(rs));
+        w.publish(ws);
+        w.quiet();
+        reader.join().unwrap();
+        w.settled(1);
+    });
+}
+
+/// A snapshot's release beside the thread going quiet: the quiet sweep
+/// finds the snapshot's pin holding what a publish retired, and sleeps, its
+/// release being the holder's own sweep. The release's unpin then its read
+/// of the list, against the publish's push then the quiet sweep's read of
+/// the pins, are a store-buffering pair, each side sequentially consistent
+/// (`Readers::unpin_snapshot`, `Readers::read_in_flight`): either the
+/// release sees what waits and frees it, or the look sees the pin gone and
+/// sweeps again. Nothing is left once both have ended.
+#[test]
+fn a_snapshots_release_beside_a_quiet_sweep_leaves_nothing_behind() {
+    model(3, || {
+        let w = World::new(2);
+        let (rs, ws) = (w.claim(), w.claim());
+        let r = w.clone();
+        let reader = loom::thread::spawn(move || r.snapshot_read(rs));
+        w.publish(ws);
+        w.quiet();
+        reader.join().unwrap();
+        w.settled(1);
+    });
+}
+
+/// A handle's read against a retirement to a list no leave sweeps, pushed
+/// at the epoch its bump makes (`retire_bumped`): the quiet sweep counts
+/// the read's pin, below the epoch the sweep began at, as holding what
+/// waits and looks again until the read ends (`QuietEnd::Floor`), though
+/// neither the read's leave nor the publisher's sweeps that list. Pushed
+/// at the epoch past the current one before any bump, the pin is at the
+/// sweep's epoch, uncounted, and the thread sleeps on what it holds.
+#[test]
+fn a_retirement_no_leave_sweeps_beside_a_quiet_sweep_leaves_nothing_behind() {
+    model(3, || {
+        let w = World::new(2);
+        let (rs, ws) = (w.claim(), w.claim());
+        let r = w.clone();
+        let reader = loom::thread::spawn(move || r.handle_read(rs));
+        w.publish_form(ws);
+        w.quiet();
+        reader.join().unwrap();
+        w.settled(1);
+    });
+}
+
+/// A reader table grown past its first array: a reader claims a slot in
+/// a chunk the table makes for it (`Readers::claim_past`), the chunk
+/// published before the slot is claimed (`Grown::chunk_made`), and pins
+/// and reads, while a publisher retires the state and sweeps, its walk
+/// asking whether the table grew (`Grown::grew`) and walking the chunk
+/// where it did. The reader's pin holds the state whichever way the two
+/// cross. A model's first array of one slot, which the publisher takes.
+#[test]
+fn a_pin_in_a_chunk_made_beside_a_sweep_holds_what_it_read() {
+    model(2, || {
+        let w = World::new(1);
+        let ws = w.claim();
+        let r = w.clone();
+        let reader = loom::thread::spawn(move || {
+            let slot = r.readers.claim_past().expect("a slot of the first chunk");
+            r.read_once(slot);
+        });
+        w.publish(ws);
+        w.quiet();
+        reader.join().unwrap();
+        w.settled(1);
+    });
+}
+
+/// Two readers' pins against one publish: the oldest pin holds the state
+/// whichever reader the sweep finds first (`Readers::oldest_for`'s
+/// remembered pin).
+#[test]
+fn a_pin_holds_what_it_read_beside_another_reader() {
+    model(2, || {
+        let w = World::new(3);
+        let (r1, r2, ws) = (w.claim(), w.claim(), w.claim());
+        let a = w.clone();
+        let ra = loom::thread::spawn(move || a.read_once(r1));
+        let b = w.clone();
+        let rb = loom::thread::spawn(move || b.read_once(r2));
+        w.publish(ws);
+        w.quiet();
+        ra.join().unwrap();
+        rb.join().unwrap();
+        w.settled(1);
+    });
+}
+
+/// The two publishers, one pointer: the writer and the segment work each
+/// publish over whatever the other left, the loser made again over the
+/// winner's, each reading the state it publishes over under its own pin;
+/// each replaced state is retired once and freed once, and the one that
+/// stands is never freed.
+#[test]
+fn two_publishers_retire_each_replaced_state_once() {
+    model(3, || {
+        let w = World::new(2);
+        let (a, b) = (w.claim(), w.claim());
+        let m = w.clone();
+        let maint = loom::thread::spawn(move || m.publish(b));
+        w.publish(a);
+        maint.join().unwrap();
+        w.quiet();
+        w.settled(2);
+    });
+}
+
+/// A stripe as a shared table keeps it: its lock word, two words of a
+/// value a hold rewrites in place, and a count only a hold may touch.
+struct Stripe {
+    lock: AtomicU32,
+    lo: AtomicU64,
+    hi: AtomicU64,
+    held: UnsafeCell<u32>,
+}
+
+impl Stripe {
+    /// A writer's in-place rewrite (`MemTable::lean_overwrite`): the hold,
+    /// the fence before the first store over what readers copy, the value
+    /// in two relaxed stores (`racy_copy_in`'s), the release past the
+    /// change.
+    fn rewrite(&self, to: u64) {
+        let v = shared_lock(&self.lock).expect("a hold no closure of this thread holds");
+        self.held.with_mut(|n| unsafe { *n += 1 });
+        seq_write_begin();
+        self.lo.store(to, Relaxed);
+        self.hi.store(to, Relaxed);
+        shared_release(&self.lock, v);
+    }
+
+    /// A reader's copy (`MemTable::lean_read`): the two words by relaxed
+    /// loads (`racy_copy_out`'s) inside the sequence lock's read.
+    fn copy(&self) -> (u64, u64) {
+        loop {
+            let v = seq_begin(&self.lock);
+            let pair = (self.lo.load(Relaxed), self.hi.load(Relaxed));
+            if seq_kept(&self.lock, v) {
+                return pair;
+            }
+        }
+    }
+}
+
+fn stripe() -> Arc<Stripe> {
+    Arc::new(Stripe {
+        lock: AtomicU32::new(0),
+        lo: AtomicU64::new(0),
+        hi: AtomicU64::new(0),
+        held: UnsafeCell::new(0),
+    })
+}
+
+/// A stripe's hold against a reader: a reader beside a writer rewriting
+/// the value in place keeps only a copy no hold overlapped, the value
+/// before the write or after it, whole.
+#[test]
+fn a_stripe_reader_never_keeps_a_torn_copy() {
+    model(3, || {
+        let s = stripe();
+        let r = s.clone();
+        let reader = loom::thread::spawn(move || r.copy());
+        s.rewrite(1);
+        let (lo, hi) = reader.join().unwrap();
+        assert_eq!(lo, hi, "a kept copy that a hold overlapped");
+        assert_eq!(s.lock.load(Acquire), 2, "a hold released past its change");
+    });
+}
+
+/// A stripe's hold against another: two writers rewriting one value in
+/// place exclude each other, and each hold is released past its change.
+#[test]
+fn a_stripe_hold_excludes_another() {
+    model(3, || {
+        let s = stripe();
+        let a = s.clone();
+        let wa = loom::thread::spawn(move || a.rewrite(1));
+        s.rewrite(2);
+        wa.join().unwrap();
+        assert_eq!(s.held.with(|n| unsafe { *n }), 2);
+        assert_eq!(
+            s.lock.load(Acquire),
+            4,
+            "two holds, each released past a change"
+        );
+        let (lo, hi) = (s.lo.load(Acquire), s.hi.load(Acquire));
+        assert_eq!(lo, hi, "the value as one hold left it");
+    });
+}

@@ -103,7 +103,7 @@ fn a_store_written_without_checksums_reads_back_under_any_setting() {
     assert!(!segs.is_empty(), "the store sealed nothing");
     let mut in_blocks = 0;
     for s in &segs {
-        let b = Blob::open(MmapBytes::open(s).unwrap()).unwrap();
+        let b = Blob::open(unsafe { MmapBytes::open(s) }.unwrap()).unwrap();
         assert!(
             !b.block_checksums(),
             "{} says it carries checksums",
@@ -179,7 +179,7 @@ fn a_writer_without_checksums_leaves_another_writers_blocks_checksummed() {
         .expect_err("a flipped byte in a checksummed block must fail the read");
     assert!(e.to_string().contains("checksum"), "unhelpful error: {e}");
 
-    let b = Blob::open(MmapBytes::open(&off_path).unwrap()).unwrap();
+    let b = Blob::open(unsafe { MmapBytes::open(&off_path) }.unwrap()).unwrap();
     assert!(
         !b.block_checksums(),
         "the unchecked writer's file says it has checksums"
@@ -341,7 +341,7 @@ fn two_stores_one_without_checksums_seal_and_merge_side_by_side() {
         }
     }
     for s in segments(&quiet) {
-        let b = Blob::open(MmapBytes::open(&s).unwrap()).unwrap();
+        let b = Blob::open(unsafe { MmapBytes::open(&s) }.unwrap()).unwrap();
         assert!(
             !b.block_checksums(),
             "{} says it has checksums",

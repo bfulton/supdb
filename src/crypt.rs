@@ -162,6 +162,13 @@ fn refused(msg: &str) -> Error {
 ///
 /// One instance is one key. Both calls work in place, and the tag travels
 /// beside the buffer rather than inside it.
+///
+/// A cipher holds its key, and its key schedule, in its own value, and a
+/// cipher that holds either anywhere else -- behind a pointer of its own,
+/// in a buffer it allocated -- wipes it there where it is dropped. A store
+/// under a cipher (`StoreCipher`) places each cipher it is given or makes
+/// in memory left out of core files and swap, and zeroes that memory where
+/// the cipher is dropped: that reaches the value and nothing it points to.
 pub trait Aead {
     /// Encrypt `buf` in place under `nonce`, bind `aad` to it, and return
     /// the tag over both.
@@ -180,6 +187,60 @@ impl<A: Aead + ?Sized> Aead for &A {
     }
     fn decrypt(&self, nonce: &[u8; NONCE], aad: &[u8], buf: &mut [u8], tag: &[u8; TAG]) -> bool {
         (**self).decrypt(nonce, aad, buf, tag)
+    }
+}
+
+/// What wraps a store's key under the caller's: a key service, or a cipher
+/// under the caller's own key.
+///
+/// A store under a cipher (`StoreCipher`) hands this its key, thirty-two
+/// bytes, to wrap where the store is made and where its marker is written
+/// again, and the wrap back to unwrap where the store is opened: a few
+/// calls in the store's life, so a service can be slow or elsewhere. Both
+/// bind `context`, the marker's head (the store's id, the caller's name for
+/// the key), and the wrap is whatever the service gives, of up to four
+/// kilobytes, kept in the marker as given.
+///
+/// A service that cannot answer -- unreachable, refusing, out of quota --
+/// says so with an error, and the store's `create`, `open` or rewrap
+/// answers it, in words that name the step, with the directory as it was.
+/// A wrap that does not open under this key, or was changed, is
+/// `Ok(false)`, which the store answers as a key that is wrong.
+///
+/// Every `Aead` is one: it wraps by sealing the key under a nonce drawn
+/// from the operating system, `nonce | ciphertext | tag`, with `context`
+/// as the associated data.
+pub trait KeyWrap {
+    /// `key` wrapped, bound to `context`.
+    fn wrap(&self, key: &[u8], context: &[u8]) -> std::io::Result<Vec<u8>>;
+
+    /// `wrapped` opened into `out`, which is the key's length, where it is
+    /// a wrap this key made bound to `context`: `Ok(false)` where it is
+    /// not, with `out` in any state, which the store zeroes.
+    fn unwrap(&self, wrapped: &[u8], context: &[u8], out: &mut [u8]) -> std::io::Result<bool>;
+}
+
+#[cfg(unix)]
+impl<A: Aead + ?Sized> KeyWrap for A {
+    fn wrap(&self, key: &[u8], context: &[u8]) -> std::io::Result<Vec<u8>> {
+        let mut nonce = [0u8; NONCE];
+        random(&mut nonce)?;
+        let mut out = Vec::with_capacity(NONCE + key.len() + TAG);
+        out.extend_from_slice(&nonce);
+        out.extend_from_slice(key);
+        let tag = self.encrypt(&nonce, context, &mut out[NONCE..]);
+        out.extend_from_slice(&tag);
+        Ok(out)
+    }
+
+    fn unwrap(&self, wrapped: &[u8], context: &[u8], out: &mut [u8]) -> std::io::Result<bool> {
+        if wrapped.len() != NONCE + out.len() + TAG {
+            return Ok(false);
+        }
+        let nonce: [u8; NONCE] = wrapped[..NONCE].try_into().unwrap();
+        let tag: [u8; TAG] = wrapped[NONCE + out.len()..].try_into().unwrap();
+        out.copy_from_slice(&wrapped[NONCE..NONCE + out.len()]);
+        Ok(self.decrypt(&nonce, context, out, &tag))
     }
 }
 
@@ -400,6 +461,25 @@ impl Header {
 /// vectors (the tests) and to WebCrypto's digest (`web/crypt.mjs`, through
 /// `tests/data/crypt-v2.bin`).
 fn sha256(data: &[u8]) -> [u8; 32] {
+    let mut s = Sha256::new();
+    s.update(data);
+    s.finish()
+}
+
+/// SHA-256 taken a piece at a time, on the stack and nowhere else: what
+/// HMAC is built on (`hmac_sha256`), whose state holds bytes derived from a
+/// key, so nothing of it is copied to the heap, and it is zeroed where it
+/// is finished.
+pub(crate) struct Sha256 {
+    h: [u32; 8],
+    block: [u8; 64],
+    /// Bytes in `block`.
+    n: usize,
+    /// Bytes taken.
+    len: u64,
+}
+
+impl Sha256 {
     const K: [u32; 64] = [
         0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
         0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
@@ -412,21 +492,68 @@ fn sha256(data: &[u8]) -> [u8; 32] {
         0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
         0xc67178f2,
     ];
-    let mut h: [u32; 8] = [
-        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
-        0x5be0cd19,
-    ];
-    // The message, a one bit, zeroes to 56 bytes past a block's start, and
-    // the message's length in bits.
-    let mut m = data.to_vec();
-    m.push(0x80);
-    while m.len() % 64 != 56 {
-        m.push(0);
+
+    pub(crate) fn new() -> Sha256 {
+        Sha256 {
+            h: [
+                0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+                0x5be0cd19,
+            ],
+            block: [0; 64],
+            n: 0,
+            len: 0,
+        }
     }
-    m.extend_from_slice(&((data.len() as u64).wrapping_mul(8)).to_be_bytes());
-    for block in m.as_chunks::<64>().0 {
+
+    pub(crate) fn update(&mut self, mut data: &[u8]) {
+        self.len = self.len.wrapping_add(data.len() as u64);
+        while !data.is_empty() {
+            let take = (64 - self.n).min(data.len());
+            self.block[self.n..self.n + take].copy_from_slice(&data[..take]);
+            self.n += take;
+            data = &data[take..];
+            if self.n == 64 {
+                self.compress();
+                self.n = 0;
+            }
+        }
+    }
+
+    /// The digest, and the state zeroed.
+    pub(crate) fn finish(mut self) -> [u8; 32] {
+        // A one bit, zeroes to 56 bytes past a block's start, and the
+        // message's length in bits.
+        let bits = self.len.wrapping_mul(8);
+        self.block[self.n] = 0x80;
+        self.n += 1;
+        if self.n > 56 {
+            self.block[self.n..].fill(0);
+            self.compress();
+            self.n = 0;
+        }
+        self.block[self.n..56].fill(0);
+        self.block[56..].copy_from_slice(&bits.to_be_bytes());
+        self.compress();
+        let mut out = [0u8; 32];
+        for (o, x) in out.as_chunks_mut::<4>().0.iter_mut().zip(self.h) {
+            o.copy_from_slice(&x.to_be_bytes());
+        }
+        self.wipe();
+        out
+    }
+
+    fn wipe(&mut self) {
+        // SAFETY: writes to this value's own fields; volatile so that they
+        // are not taken for dead stores of a value about to go.
+        unsafe {
+            std::ptr::write_volatile(&mut self.h, [0; 8]);
+            std::ptr::write_volatile(&mut self.block, [0; 64]);
+        }
+    }
+
+    fn compress(&mut self) {
         let mut w = [0u32; 64];
-        for (i, word) in block.as_chunks::<4>().0.iter().enumerate() {
+        for (i, word) in self.block.as_chunks::<4>().0.iter().enumerate() {
             w[i] = u32::from_be_bytes(*word);
         }
         for i in 16..64 {
@@ -437,15 +564,15 @@ fn sha256(data: &[u8]) -> [u8; 32] {
                 .wrapping_add(w[i - 7])
                 .wrapping_add(s1);
         }
-        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
-        for i in 0..64 {
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = self.h;
+        for (k, w) in Self::K.iter().zip(w) {
             let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
             let ch = (e & f) ^ (!e & g);
             let t1 = hh
                 .wrapping_add(s1)
                 .wrapping_add(ch)
-                .wrapping_add(K[i])
-                .wrapping_add(w[i]);
+                .wrapping_add(*k)
+                .wrapping_add(w);
             let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
             let maj = (a & b) ^ (a & c) ^ (b & c);
             let t2 = s0.wrapping_add(maj);
@@ -458,15 +585,70 @@ fn sha256(data: &[u8]) -> [u8; 32] {
             b = a;
             a = t1.wrapping_add(t2);
         }
-        for (x, y) in h.iter_mut().zip([a, b, c, d, e, f, g, hh]) {
+        for (x, y) in self.h.iter_mut().zip([a, b, c, d, e, f, g, hh]) {
             *x = x.wrapping_add(y);
         }
     }
-    let mut out = [0u8; 32];
-    for (o, x) in out.as_chunks_mut::<4>().0.iter_mut().zip(h) {
-        o.copy_from_slice(&x.to_be_bytes());
+}
+
+/// HMAC-SHA-256 (RFC 2104) of the concatenation of `parts` under `key`,
+/// held to RFC 4231's vectors. Its state is on the stack, zeroed as it is
+/// finished: a caller that keys it with a secret scrubs the stack after
+/// (`pager::secret::scrub_stack`).
+#[cfg_attr(target_family = "wasm", allow(dead_code))]
+pub(crate) fn hmac_sha256(key: &[u8], parts: &[&[u8]]) -> [u8; 32] {
+    let mut k = [0u8; 64];
+    if key.len() > 64 {
+        k[..32].copy_from_slice(&sha256(key));
+    } else {
+        k[..key.len()].copy_from_slice(key);
     }
-    out
+    let mut pad = [0u8; 64];
+    for (p, b) in pad.iter_mut().zip(k) {
+        *p = b ^ 0x36;
+    }
+    let mut inner = Sha256::new();
+    inner.update(&pad);
+    for part in parts {
+        inner.update(part);
+    }
+    let mut inner = inner.finish();
+    for (p, b) in pad.iter_mut().zip(k) {
+        *p = b ^ 0x5c;
+    }
+    let mut outer = Sha256::new();
+    outer.update(&pad);
+    outer.update(&inner);
+    // SAFETY: writes to locals; volatile so that they are not taken for
+    // dead stores.
+    unsafe {
+        std::ptr::write_volatile(&mut k, [0; 64]);
+        std::ptr::write_volatile(&mut pad, [0; 64]);
+        std::ptr::write_volatile(&mut inner, [0; 32]);
+    }
+    outer.finish()
+}
+
+/// HKDF-SHA-256 (RFC 5869): `out` filled with the key `ikm` gives under
+/// `salt` for `info`, held to RFC 5869's vectors. At most 255 blocks of
+/// output, as the RFC allows.
+#[cfg_attr(target_family = "wasm", allow(dead_code))]
+pub(crate) fn hkdf_sha256(salt: &[u8], ikm: &[u8], info: &[u8], out: &mut [u8]) {
+    assert!(out.len() <= 255 * 32, "HKDF gives at most 255 blocks");
+    let mut prk = hmac_sha256(salt, &[ikm]);
+    let mut t = [0u8; 32];
+    let mut have = 0usize;
+    for (i, chunk) in out.chunks_mut(32).enumerate() {
+        let n = [i as u8 + 1];
+        t = hmac_sha256(&prk, &[&t[..have], info, &n]);
+        have = 32;
+        chunk.copy_from_slice(&t[..chunk.len()]);
+    }
+    // SAFETY: writes to locals, as above.
+    unsafe {
+        std::ptr::write_volatile(&mut prk, [0; 32]);
+        std::ptr::write_volatile(&mut t, [0; 32]);
+    }
 }
 
 /// How `encrypt` lays an envelope out.
@@ -527,6 +709,179 @@ where
     let mut id = [0u8; 16];
     random(&mut id)?;
     encrypt_with_id(src, out, aead, opts, id, context)
+}
+
+/// Random bytes from the kernel's generator without a system call: the
+/// vDSO's `getrandom` (Linux 6.11 on), which generates in user space from a
+/// state the kernel throws away whenever its generator moves on -- at a
+/// fork, and where a virtual machine is copied (vmgenid) -- so that two
+/// copies of a process draw apart. For what draws at a rate a system call
+/// would show in: a log record's nonce under a cipher (`db::vault`).
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+pub(crate) mod vdso {
+    use std::sync::OnceLock;
+
+    type Vgetrandom = unsafe extern "C" fn(*mut u8, usize, u32, *mut u8, usize) -> isize;
+
+    /// `struct vgetrandom_opaque_params` (include/uapi/linux/random.h).
+    #[repr(C)]
+    #[derive(Default)]
+    struct Params {
+        size_of_opaque_state: u32,
+        mmap_prot: u32,
+        mmap_flags: u32,
+        reserved: [u32; 13],
+    }
+
+    struct Found {
+        f: Vgetrandom,
+        size: usize,
+        prot: i32,
+        flags: i32,
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    const NAME: &[u8] = b"__vdso_getrandom";
+    #[cfg(target_arch = "aarch64")]
+    const NAME: &[u8] = b"__kernel_getrandom";
+
+    fn found() -> Option<&'static Found> {
+        static F: OnceLock<Option<Found>> = OnceLock::new();
+        F.get_or_init(find).as_ref()
+    }
+
+    /// Whether the vDSO gives `getrandom` here: a test's premise.
+    #[cfg(test)]
+    pub(crate) fn present() -> bool {
+        found().is_some()
+    }
+
+    fn find() -> Option<Found> {
+        // SAFETY: a read of the process's auxiliary vector.
+        let base = unsafe { libc::getauxval(libc::AT_SYSINFO_EHDR) } as usize;
+        if base == 0 {
+            return None;
+        }
+        let at = lookup(base, NAME)?;
+        // SAFETY: the vDSO's `getrandom`, found by its name in the image the
+        // kernel mapped, and called as the kernel documents it.
+        let f: Vgetrandom = unsafe { std::mem::transmute::<usize, Vgetrandom>(at) };
+        let mut p = Params::default();
+        // SAFETY: the call that answers the state's parameters: no buffer,
+        // and a length of all ones with the parameters' place.
+        let r = unsafe {
+            f(
+                std::ptr::null_mut(),
+                0,
+                0,
+                (&mut p as *mut Params).cast(),
+                usize::MAX,
+            )
+        };
+        if r != 0 || p.size_of_opaque_state == 0 {
+            return None;
+        }
+        Some(Found {
+            f,
+            size: p.size_of_opaque_state as usize,
+            prot: p.mmap_prot as i32,
+            flags: p.mmap_flags as i32,
+        })
+    }
+
+    /// The address of the vDSO's dynamic symbol `name`, by the image's
+    /// section headers, which the kernel maps with it.
+    fn lookup(base: usize, name: &[u8]) -> Option<usize> {
+        // SAFETY: reads within the vDSO's image, whose header says where
+        // its tables are; every offset below is the image's own.
+        unsafe {
+            let at = |off: usize| base + off;
+            let u16_at = |off: usize| std::ptr::read_unaligned(at(off) as *const u16);
+            let u32_at = |off: usize| std::ptr::read_unaligned(at(off) as *const u32);
+            let u64_at = |off: usize| std::ptr::read_unaligned(at(off) as *const u64) as usize;
+            if std::slice::from_raw_parts(base as *const u8, 5) != b"\x7fELF\x02" {
+                return None;
+            }
+            let (phoff, shoff) = (u64_at(0x20), u64_at(0x28));
+            let (phentsize, phnum) = (u16_at(0x36) as usize, u16_at(0x38) as usize);
+            let (shentsize, shnum) = (u16_at(0x3a) as usize, u16_at(0x3c) as usize);
+            // The image's first loaded segment says where its addresses
+            // begin.
+            let bias = (0..phnum)
+                .map(|i| phoff + i * phentsize)
+                .find(|&ph| u32_at(ph) == 1)
+                .map(|ph| base + u64_at(ph + 8) - u64_at(ph + 0x10))?;
+            let sh = |i: usize| shoff + i * shentsize;
+            let dynsym = (0..shnum).find(|&i| u32_at(sh(i) + 4) == 11)?;
+            let (symoff, symsize, entsize) = (
+                u64_at(sh(dynsym) + 0x18),
+                u64_at(sh(dynsym) + 0x20),
+                u64_at(sh(dynsym) + 0x38),
+            );
+            let strtab = u32_at(sh(dynsym) + 0x28) as usize;
+            if entsize == 0 || strtab >= shnum {
+                return None;
+            }
+            let stroff = u64_at(sh(strtab) + 0x18);
+            for s in (0..symsize / entsize).map(|i| symoff + i * entsize) {
+                let value = u64_at(s + 8);
+                if value == 0 {
+                    continue;
+                }
+                let n = std::ffi::CStr::from_ptr(
+                    at(stroff + u32_at(s) as usize) as *const libc::c_char
+                );
+                if n.to_bytes() == name {
+                    return Some(bias + value);
+                }
+            }
+            None
+        }
+    }
+
+    /// A state of the vDSO's generator, one thread's at a time.
+    pub(crate) struct State {
+        at: *mut u8,
+        len: usize,
+    }
+
+    // SAFETY: the state is a mapping this owns, used through `&mut`.
+    unsafe impl Send for State {}
+
+    impl State {
+        /// A state of the generator's, where the vDSO has one.
+        pub(crate) fn new() -> Option<State> {
+            let f = found()?;
+            let page = crate::bytes::os_page_size().max(4096);
+            let len = f.size.div_ceil(page) * page;
+            // SAFETY: a new anonymous mapping as the vDSO asks for its
+            // state, at an address the kernel chooses.
+            let p = unsafe { libc::mmap(std::ptr::null_mut(), len, f.prot, f.flags, -1, 0) };
+            if p == libc::MAP_FAILED {
+                return None;
+            }
+            Some(State { at: p.cast(), len })
+        }
+
+        /// `buf` filled; false where the generator would not.
+        pub(crate) fn fill(&mut self, buf: &mut [u8]) -> bool {
+            let Some(f) = found() else { return false };
+            // SAFETY: the vDSO's call over a buffer this borrows and the
+            // state this owns, of the size the vDSO asked for.
+            let r = unsafe { (f.f)(buf.as_mut_ptr(), buf.len(), 0, self.at, f.size) };
+            r == buf.len() as isize
+        }
+    }
+
+    impl Drop for State {
+        fn drop(&mut self) {
+            // SAFETY: the mapping `new` made, used by nothing after.
+            unsafe { libc::munmap(self.at.cast(), self.len) };
+        }
+    }
 }
 
 /// Bytes from the operating system's generator: `getrandom` on Linux, which
@@ -2459,6 +2814,121 @@ mod tests {
             hex(sha256(&a)),
             "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0"
         );
+    }
+
+    /// SHA-256 taken in pieces is SHA-256 taken whole, for pieces that end
+    /// on each side of a block's end and of the padding's.
+    #[test]
+    fn sha256_in_pieces_is_sha256_whole() {
+        let data: Vec<u8> = (0..300u32).map(|i| (i * 7 + 3) as u8).collect();
+        for len in [0, 1, 55, 56, 63, 64, 65, 119, 120, 128, 300] {
+            let whole = sha256(&data[..len]);
+            for cut in [0, 1, 31, 55, 56, 63, 64, 65] {
+                let cut = cut.min(len);
+                let mut s = Sha256::new();
+                s.update(&data[..cut]);
+                s.update(&data[cut..len]);
+                assert_eq!(s.finish(), whole, "{len} bytes cut at {cut}");
+            }
+        }
+    }
+
+    fn unhex(s: &str) -> Vec<u8> {
+        (0..s.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
+            .collect()
+    }
+
+    /// HMAC-SHA-256 is RFC 4231's: its test cases 1 to 4, 6 and 7 (5 is of
+    /// a tag cut short, which nothing here makes), a key past a block's
+    /// length among them, and the message given in parts.
+    #[test]
+    fn hmac_sha256_is_rfc_4231s() {
+        let long_key = [0xaau8; 131];
+        let cases: [(&[u8], &[u8], &str); 6] = [
+            (
+                &[0x0b; 20],
+                b"Hi There",
+                "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7",
+            ),
+            (
+                b"Jefe",
+                b"what do ya want for nothing?",
+                "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843",
+            ),
+            (
+                &[0xaa; 20],
+                &[0xdd; 50],
+                "773ea91e36800e46854db8ebd09181a72959098b3ef8c122d9635514ced565fe",
+            ),
+            (
+                &[
+                    1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22,
+                    23, 24, 25,
+                ],
+                &[0xcd; 50],
+                "82558a389a443c0ea4cc819899f2083a85f0faa3e578f8077a2e3ff46729665b",
+            ),
+            (
+                &long_key,
+                b"Test Using Larger Than Block-Size Key - Hash Key First",
+                "60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54",
+            ),
+            (
+                &long_key,
+                b"This is a test using a larger than block-size key and a larger than \
+                  block-size data. The key needs to be hashed before being used by the HMAC \
+                  algorithm.",
+                "9b09ffa71b942fcb27635fbcd5b0e944bfdc63644f0713938a7f51535c3a35e2",
+            ),
+        ];
+        for (i, (key, msg, want)) in cases.iter().enumerate() {
+            let want = unhex(want);
+            assert_eq!(hmac_sha256(key, &[msg]).to_vec(), want, "case {i}");
+            let cut = msg.len() / 3;
+            assert_eq!(
+                hmac_sha256(key, &[&msg[..cut], &[], &msg[cut..]]).to_vec(),
+                want,
+                "case {i} in parts"
+            );
+        }
+    }
+
+    /// HKDF-SHA-256 is RFC 5869's: its test cases 1 to 3, an output of
+    /// several blocks and an empty salt and information among them.
+    #[test]
+    fn hkdf_sha256_is_rfc_5869s() {
+        let span = |a: u8, b: u8| (a..=b).collect::<Vec<u8>>();
+        let cases = [
+            (
+                vec![0x0b; 22],
+                span(0x00, 0x0c),
+                span(0xf0, 0xf9),
+                "3cb25f25faacd57a90434f64d0362f2a2d2d0a90cf1a5a4c5db02d56ecc4c5bf34007208d5b887185865",
+            ),
+            (
+                span(0x00, 0x4f),
+                span(0x60, 0xaf),
+                span(0xb0, 0xff),
+                "b11e398dc80327a1c8e7f78c596a49344f012eda2d4efad8a050cc4c19afa97c\
+                 59045a99cac7827271cb41c65e590e09da3275600c2f09b8367793a9aca3db71\
+                 cc30c58179ec3e87c14c01d5c1f3434f1d87",
+            ),
+            (
+                vec![0x0b; 22],
+                Vec::new(),
+                Vec::new(),
+                "8da4e775a563c18f715f802a063c5a31b8a11f5c5ee1879ec3454e5f3c738d2d9d201395faa4b61a96c8",
+            ),
+        ];
+        for (i, (ikm, salt, info, want)) in cases.iter().enumerate() {
+            let want: String = want.split_whitespace().collect();
+            let want = unhex(&want);
+            let mut out = vec![0u8; want.len()];
+            hkdf_sha256(salt, ikm, info, &mut out);
+            assert_eq!(out, want, "case {}", i + 1);
+        }
     }
 
     /// A nonce is drawn from the whole id and a tag covers the header and

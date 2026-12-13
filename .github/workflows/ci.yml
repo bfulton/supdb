@@ -3,9 +3,12 @@ name: ci
 # Two questions are answered here. The engine's jobs -- build, test, lint,
 # the wasm module, the ARM cross-build -- say whether the code is sound. The
 # `bench` group in the same matrix says whether the suite in bench/ still
-# builds and passes its own tests against this engine, and the `quick` job
-# measures: one quick-scale run of every arm, gated against the committed
-# series in bench/runs/, with the figures drawn from the row it wrote.
+# builds and passes its own tests against this engine, and the `quick` jobs
+# measure: the suite at the run's head against the suite at its base, every
+# arm of a quick row alternated a process at a time on runners a sitting
+# of a slice of the row each, read as one family (bench/scripts/quick-gate.sh); the head's
+# rounds then read against the committed series in bench/runs/ as a report
+# of drift, with the figures drawn from them.
 
 on:
   push:
@@ -25,6 +28,15 @@ on:
 
 permissions:
   contents: read
+
+# A pull request's run is superseded by the next push's, and its jobs are
+# cancelled: the quick gate's slices are hours of runners a run. Every
+# other run, a push to main, a tag and a dispatch, is a group of its own by
+# its own id and runs whole: a group by the commit would put a tag on
+# main's head and a dispatch on it in the push's group.
+concurrency:
+  group: ci-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   CARGO_TERM_COLOR: always
@@ -61,11 +73,16 @@ jobs:
     runs-on: ${{ matrix.runner }}
     # Every job here has a limit, since one without runs to GitHub's six
     # hours: `cross-arm` sat that long in its `apt-get` once, and the run
-    # stayed open until the limit cancelled it. Each is a few times its
-    # job's longest run on a hosted runner: this one takes twenty-five to
-    # thirty-five minutes, and fifty-five on a macOS runner three times
-    # slower than usual at RocksDB's build.
-    timeout-minutes: 120
+    # stayed open until the limit cancelled it. Each is drawn from its
+    # job's longest run on a hosted runner. This one is the Linux leg's: it
+    # passed in 61 to 109 minutes on ubuntu-24.04 (runs 48961136427 and
+    # 48835100437), and twice ran out at 120, once at 01d893a0 (run
+    # 48933121749) and once at 7e233541 (run 48991082521), whose groups ran
+    # 1.0 to 1.8 times their passing run's, binary by binary, the
+    # fsync-heavy ones the most, and the same binaries timed alike at both
+    # commits on one machine; that run would have ended near 145 minutes,
+    # and the limit holds it with a fifth to spare.
+    timeout-minutes: 180
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -105,19 +122,19 @@ jobs:
       - name: The machine, as a row records it
         run: ./bench/target/release/bench machine | tee -a "$GITHUB_STEP_SUMMARY"
 
-  quick:
-    # One quick-scale measurement on a hosted runner. It gates the pull
-    # request on the gate's terms -- worse than every one of the last ten
-    # rows of this runner's class in bench/runs/ -- and until that class has
-    # three rows it can only prove the runner, the gate and the renderer
-    # work end to end. The row and the figures are published as artifacts;
-    # committing a row is a person's decision.
+  quick-build:
+    # The quick gate's two builds (bench/scripts/quick-gate.sh): the suite
+    # at the run's head and at its base, built once here and handed to the
+    # slices, which pair them on runners of their own; the base is the one
+    # scripts/base.sh decides from the event, as the lists' and the cost
+    # job's is.
     runs-on: ubuntu-24.04
-    timeout-minutes: 90
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          fetch-depth: 0
       # The toolchain rust-toolchain.toml names, the one the local gate runs
       # under; no workflow names a version or a channel of its own.
       - name: The pinned toolchain
@@ -146,8 +163,101 @@ jobs:
         with:
           workspaces: bench -> target
           shared-key: bench
-      - name: One quick-scale run of every arm
+      - name: The head's and the base's binaries
         env:
+          QUICK_PHASE: build
+          SUPDB_PR_BASE: ${{ github.event.pull_request.base.sha }}
+          SUPDB_PUSH_BEFORE: ${{ github.event.before }}
+        run: sh scripts/check.sh quick
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: quick-bin
+          path: bench/quick-gate/bin/
+
+  quick-slice:
+    # One sitting of one slice of the quick row, the two builds alternated
+    # a process at a time on this runner; the slice's other sitting, the
+    # order flipped, on a runner of its own, so that a sitting fits a job.
+    # Within a sitting both builds run on one host, so the host's speed is
+    # common to both sides of every round's ratio, and the read holds the
+    # two sittings to lean the same way.
+    needs: quick-build
+    runs-on: ubuntu-24.04
+    # Measured on run 48835100437, both builds running the threaded
+    # passes: a round took 1.8 minutes (low-buffered) to 8.3 (top-lmdb), and
+    # a sitting is about 21 rounds. The durable LMDB arm at 300,000 keys is
+    # about 200 s a process there, inferred as the slice's time less its
+    # supdb arms', not timed alone; its forty rounds would not fit one job.
+    # Expected minutes a job: top-lmdb (supdb-forms moved out) 165,
+    # top-rocksdb 140, top-buffered 122, low-rocksdb 64, low-lmdb 42,
+    # low-buffered 38. A job past four fifths of the limit is a finding
+    # before it is a timeout.
+    timeout-minutes: 250
+    strategy:
+      fail-fast: false
+      matrix:
+        # bench/scripts/quick-slices.txt's names: a name it lacks is refused
+        # by the slice, and a slice or a sitting of it missing here is a
+        # read refused for want of its sittings.
+        slice: [low-lmdb, low-rocksdb, low-buffered, top-lmdb, top-rocksdb, top-buffered]
+        sitting: [base, head]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # The libraries FASTER's arm links, which the binaries need here.
+      - name: FASTER, for the `faster` arm
+        run: sh bench/scripts/faster.sh
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: quick-bin
+          path: bench/quick-gate/bin
+      - name: The slice's sitting
+        env:
+          QUICK_PHASE: slice
+          QUICK_SLICE: ${{ matrix.slice }}
+          QUICK_SITTING: ${{ matrix.sitting }}
+          ARMS: ${{ inputs.arms }}
+          KEYS: ${{ inputs.keys }}
+        run: sh scripts/check.sh quick
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: quick-slice-${{ matrix.slice }}-${{ matrix.sitting }}
+          if-no-files-found: ignore
+          path: bench/quick-gate/slices/
+
+  quick:
+    # The quick gate's verdict: every slice's sittings read as one family
+    # (bench/scripts/quick-gate.sh), the slices first held to being the
+    # whole row; then the head's rounds as one row against the banked rows,
+    # a report of drift, and the figures drawn from it, published as
+    # artifacts. Committing a row is a person's decision. It runs where the
+    # build or a slice did not pass, and refuses there for want of their
+    # binaries or sittings: skipped, the verdict would be none and read as
+    # no failure.
+    needs: [quick-build, quick-slice]
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: FASTER, for the `faster` arm
+        run: sh bench/scripts/faster.sh
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: quick-bin
+          path: bench/quick-gate/bin
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: quick-slice-*
+          merge-multiple: true
+          path: bench/quick-gate/slices
+      - name: The verdict, the drift and the figures
+        env:
+          QUICK_PHASE: read
           ARMS: ${{ inputs.arms }}
           KEYS: ${{ inputs.keys }}
         run: sh scripts/check.sh quick
@@ -156,7 +266,9 @@ jobs:
         with:
           name: quick-row
           if-no-files-found: ignore
-          path: bench/runs-ci/
+          path: |
+            bench/quick-gate/drift/
+            bench/quick-gate/figures/
 
   lists:
     # The lists that only go down (tests/data's, registered in
@@ -224,6 +336,24 @@ jobs:
         run: sh scripts/tsan.sh --install
       - name: The concurrency tests under the sanitizer
         run: sh scripts/check.sh tsan
+
+  loom:
+    # The reader table's pins, the state pointer's publish and a shared
+    # table's stripes under the model checker, over the engine's own code
+    # (src/sync.rs), each model's red input -- the mutant that breaks what
+    # it holds -- required to fail first.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # The toolchain rust-toolchain.toml names, the one the local gate runs
+      # under; no workflow names a version or a channel of its own.
+      - name: The pinned toolchain
+        run: sh scripts/toolchain.sh
+      - name: The lock-free protocols under the model checker
+        run: sh scripts/check.sh loom
 
   enc:
     # The encrypted comparators: LMDB's 1.0 line behind its page hook and

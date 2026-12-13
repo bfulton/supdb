@@ -65,52 +65,65 @@ impl Samples {
         }
     }
 
-    /// A percentile bootstrap CI for the median, deterministic.
-    ///
-    /// The RNG is seeded from the sample values, so reading the same row
-    /// twice gives the same interval -- a confidence interval that moves when
-    /// you recompute it is not evidence. With five to seven samples the
-    /// interval is essentially the sample range: coarse, true, and
-    /// conservative in the direction a gate on a noisy machine should be.
-    pub fn median_ci(&self, conf: f64, resamples: usize) -> (f64, f64) {
-        let n = self.values.len();
+    /// The order statistics' interval of the median: the k-th smallest
+    /// and the k-th largest sample, k the largest whose coverage,
+    /// `1 - 2 P(Bin(n, 1/2) < k)`, is at least `conf` (`order_k`). Where
+    /// no k reaches it, under six samples at 95%, it is the range, k one,
+    /// whose coverage is less and which `coverage` says: three quarters at
+    /// three samples, fifteen sixteenths at five. Exact for any
+    /// distribution, and a function of the samples alone, so a row read
+    /// twice gives the same interval. It was a bootstrap of the median,
+    /// which over three to seven samples is the range by another name.
+    pub fn median_ci(&self, conf: f64) -> (f64, f64) {
+        let v = self.sorted();
+        let n = v.len();
         if n < 2 {
             let m = self.median();
             return (m, m);
         }
-        let mut seed = 0x9E37_79B9_7F4A_7C15u64;
-        for v in &self.values {
-            seed ^= v.to_bits();
-            seed = seed.wrapping_mul(0x1000_0000_01b3).rotate_left(27);
-        }
-        let mut next = move || {
-            seed ^= seed << 13;
-            seed ^= seed >> 7;
-            seed ^= seed << 17;
-            seed
-        };
-        let mut meds = Vec::with_capacity(resamples);
-        let mut buf = vec![0.0f64; n];
-        for _ in 0..resamples {
-            for slot in buf.iter_mut() {
-                *slot = self.values[(next() % n as u64) as usize];
-            }
-            buf.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-            meds.push(if n % 2 == 1 {
-                buf[n / 2]
-            } else {
-                (buf[n / 2 - 1] + buf[n / 2]) / 2.0
-            });
-        }
-        let meds = Samples::new(meds);
-        let tail = (1.0 - conf) / 2.0;
-        (meds.quantile(tail), meds.quantile(1.0 - tail))
+        let k = order_k(n, conf).unwrap_or(1);
+        (v[k - 1], v[n - k])
     }
 }
 
-/// The confidence and resample count every reader uses. One place.
+/// The largest k whose order statistics (k, n+1-k) cover the median of n
+/// samples with probability at least `conf`, or none where even the range
+/// does not.
+pub fn order_k(n: usize, conf: f64) -> Option<usize> {
+    let tail = (1.0 - conf) / 2.0;
+    let (mut k, mut cdf) = (0usize, 0.0f64);
+    for j in 0..=n {
+        let p = binomial_half(n, j);
+        if cdf + p > tail + 1e-12 {
+            break;
+        }
+        cdf += p;
+        k = j + 1;
+    }
+    (k >= 1 && k <= n.div_ceil(2)).then_some(k)
+}
+
+/// The coverage of the interval `median_ci` gives over n samples:
+/// `1 - 2 P(Bin(n, 1/2) < k)`.
+pub fn coverage(n: usize, conf: f64) -> f64 {
+    if n < 2 {
+        return 0.0;
+    }
+    let k = order_k(n, conf).unwrap_or(1);
+    1.0 - 2.0 * (0..k).map(|j| binomial_half(n, j)).sum::<f64>()
+}
+
+/// P(Bin(n, 1/2) = j).
+fn binomial_half(n: usize, j: usize) -> f64 {
+    let mut c = 1.0f64;
+    for i in 0..j {
+        c = c * (n - i) as f64 / (i + 1) as f64;
+    }
+    c / 2f64.powi(n as i32)
+}
+
+/// The confidence every reader asks of an interval. One place.
 pub const CI_CONF: f64 = 0.95;
-pub const CI_RESAMPLES: usize = 2000;
 
 #[cfg(test)]
 mod tests {
@@ -122,12 +135,24 @@ mod tests {
         assert_eq!(Samples::new(vec![4.0, 1.0, 3.0, 2.0]).median(), 2.5);
     }
 
+    /// The interval is the order statistics': the range, and less than
+    /// the asked coverage, under six samples; the range at six to eight
+    /// with at least it; one sample in from each end at nine; and at
+    /// twenty the sixth from each end. The coverage is the binomial's.
     #[test]
-    fn ci_is_deterministic_and_inside_the_range() {
+    fn the_interval_is_the_order_statistics_and_says_its_coverage() {
         let s = Samples::new(vec![10.0, 12.0, 11.0, 13.0, 9.0]);
-        let a = s.median_ci(CI_CONF, CI_RESAMPLES);
-        let b = s.median_ci(CI_CONF, CI_RESAMPLES);
-        assert_eq!(a, b);
-        assert!(a.0 >= 9.0 && a.1 <= 13.0 && a.0 <= a.1);
+        assert_eq!(s.median_ci(CI_CONF), (9.0, 13.0));
+        assert!((coverage(5, CI_CONF) - 15.0 / 16.0).abs() < 1e-12);
+        assert!((coverage(3, CI_CONF) - 0.75).abs() < 1e-12);
+        assert_eq!(order_k(5, CI_CONF), None);
+        assert_eq!(order_k(6, CI_CONF), Some(1));
+        assert!(coverage(6, CI_CONF) >= CI_CONF);
+        let nine = Samples::new((1..=9).map(f64::from).collect());
+        assert_eq!(nine.median_ci(CI_CONF), (2.0, 8.0));
+        let twenty = Samples::new((1..=20).rev().map(f64::from).collect());
+        assert_eq!(twenty.median_ci(CI_CONF), (6.0, 15.0));
+        assert!(coverage(20, CI_CONF) >= CI_CONF && coverage(20, CI_CONF) < 0.99);
+        assert_eq!(Samples::new(vec![4.0]).median_ci(CI_CONF), (4.0, 4.0));
     }
 }

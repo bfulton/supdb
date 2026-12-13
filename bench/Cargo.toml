@@ -116,6 +116,12 @@ lmdb = ["dep:heed"]
 # Every other arm is in that binary as it is in the default one, so a
 # pairing against `supdb-cipher`, or against the plain arms, is one process.
 enc = ["dep:lmdb-master3-sys", "dep:librocksdb-sys"]
+# The pairing gate's red input: a build whose `ab` reports every engine
+# arm's rates a tenth slower and its latencies a tenth longer, the
+# comparators' as measured (`run::LIAR_SCALE`). Built by
+# `scripts/pair-gate.sh --red` into a target of its own, and by nothing
+# else.
+liar = []
 # `zsize` built with the crate's safe encoder and decoder, to be run beside
 # the build without it: the pages come out byte for byte the same, and the
 # decode is what moves. Off for everything the suite measures.

@@ -42,14 +42,21 @@ fn main() {
     );
     let payload = Payload::new(100, 0.5, 0xE1);
     let root = std::env::temp_dir().join(format!("supdb-coldcurve-{}", std::process::id()));
-    engines::set_store_keys(size);
-    engines::set_store_bound(None);
+    let sizing = engines::Sizing {
+        map_gb: 1,
+        keys: size,
+        bound: None,
+        value: payload.value_size() as u64,
+        batch: 1000,
+        key: 16,
+        prefix: 0,
+    };
     let mut es: Vec<Box<dyn Engine>> = Vec::new();
     for (i, arm) in arms.iter().enumerate() {
         let dir = root.join(format!("a{i}"));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let mut e = engines::open(arm, &dir, 1).unwrap();
+        let mut e = engines::open_sized(arm, &dir, &sizing).unwrap();
         let mut vrng = Rng::new(0xE1);
         let mut kb = [0u8; 16];
         let mut buf = engines::Batch::with_capacity(1000, payload.value_size());

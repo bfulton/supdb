@@ -1679,23 +1679,22 @@ fn a_claim_to_write_is_refused_where_no_handle_may_write() {
     assert!(!db.shares());
     db.put(b"k", b"v");
     assert!(db.writer().is_err(), "a claim to write a logged store");
-    // A refused claim's handle goes back: after more refusals than the
-    // reader table has slots, as many handles are to be had as before.
-    let room = |db: &Db| {
-        std::iter::from_fn(|| db.reader().ok())
-            .take(1 << 16)
-            .collect::<Vec<_>>()
-            .len()
-    };
-    let before = room(&db);
+    // A refused claim's handle goes back: after twice as many refusals as
+    // the reader table's first array has slots, the table has made no
+    // slot past it, which it makes only where every slot is taken.
+    let before = db.reader_slots_made();
     assert!(
-        before > 0 && before < 1 << 16,
-        "the table's slots: {before}"
+        (256..512).contains(&before),
+        "premise: the first array alone, {before}"
     );
     for _ in 0..2 * before {
         assert!(db.writer().is_err());
     }
-    assert_eq!(room(&db), before, "a refused claim kept its slot");
+    assert_eq!(
+        db.reader_slots_made(),
+        before,
+        "a refused claim kept its slot"
+    );
     drop(db);
     let _ = std::fs::remove_dir_all(&d);
 }
