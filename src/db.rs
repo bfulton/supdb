@@ -34357,12 +34357,14 @@ enum Hand {
 /// copies, and says so to a store under a cipher (`Slot::page`), so a
 /// cursor left standing keeps its state but none of the cache.
 pub struct Cursor<'a> {
+    /// The rest between two pages (`Reader::unlend`): the handle's slot
+    /// says it holds nothing of a file until the next page, since the
+    /// cursor holds only its copies. First, so that a drop ends it before
+    /// the read.
+    rest: Option<Unlent>,
     r: &'a Reader,
     /// The read the cursor is, ended at its last page or its drop.
     entered: Option<Entered<'a>>,
-    /// Whether the handle's slot says it holds nothing of a file, between
-    /// two pages.
-    idle: bool,
     /// Where the next page starts, `None` once the walk has ended.
     next: Option<Vec<u8>>,
     /// The keys the cursor may still hand over.
@@ -34468,10 +34470,7 @@ impl Cursor<'_> {
             return self.end(Ok(()));
         };
         let r = self.r;
-        if self.idle {
-            r.shared.readers.page_back_at(r.own());
-            self.idle = false;
-        }
+        self.rest = None;
         let want = self.left.min(SCAN_REST);
         let CursorBufs { buf, items } = &mut self.bufs;
         // A key's length is a 16-bit word (`MAX_KEY_LEN`) and a value's a
@@ -34517,10 +34516,7 @@ impl Cursor<'_> {
         let mut next = self.bufs.buf[last.at..last.at + last.key as usize].to_vec();
         next.push(0);
         self.next = Some(next);
-        if r.shared.pager.is_some() && (r.slot.is_some() || r.pin_slot.is_some()) {
-            r.shared.readers.page_idle_at(r.own());
-            self.idle = true;
-        }
+        self.rest = Some(r.unlend());
         Ok(())
     }
 
@@ -34537,9 +34533,6 @@ impl Cursor<'_> {
 
 impl Drop for Cursor<'_> {
     fn drop(&mut self) {
-        if self.idle {
-            self.r.shared.readers.page_back_at(self.r.own());
-        }
         CursorBufs::give(std::mem::take(&mut self.bufs));
     }
 }
@@ -41162,8 +41155,8 @@ impl Reader {
         self.zcensus_begin(true);
         Cursor {
             r: self,
+            rest: None,
             entered: Some(entered),
-            idle: false,
             next: (limit > 0).then(|| from.to_vec()),
             left: limit,
             span: limit,
