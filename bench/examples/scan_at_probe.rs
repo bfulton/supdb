@@ -60,7 +60,8 @@ fn main() {
         w.end().expect("the record ends");
     }
     w.finish(1).expect("the segment finishes");
-    let blob = Blob::open(MmapBytes::open(&path).expect("the segment maps")).expect("it opens");
+    let blob =
+        Blob::open(unsafe { MmapBytes::open(&path) }.expect("the segment maps")).expect("it opens");
     let mut g = KeyGen::new(KeyDist::Uniform, n, 0x1A7);
     let starts: Vec<[u8; 16]> = (0..count)
         .map(|_| {

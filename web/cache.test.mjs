@@ -8,6 +8,11 @@
 // the rule held at every such state is the cache's whole contract: a read
 // answers with the object's bytes or throws, and after `ensure` it answers.
 //
+// The machine can fail too: each file keeps what its last `flush` covered
+// beside what stands, and a session after a power cut finds each file as
+// flushed, with none of the changes since (dropped) or some of them, in
+// order, each whole or a part (torn), by a seed.
+//
 //   node web/cache.test.mjs
 
 import assert from "node:assert/strict";
@@ -37,7 +42,9 @@ class Storage {
     return cuts;
   }
   file(name) {
-    if (!this.files.has(name)) this.files.set(name, { now: new Uint8Array(0) });
+    if (!this.files.has(name)) {
+      this.files.set(name, { now: new Uint8Array(0), flushed: new Uint8Array(0), since: [] });
+    }
     return this.files.get(name);
   }
   // One storage call that changes a file: the bytes of `n` it may make.
@@ -61,7 +68,41 @@ class Storage {
   // What the next session finds: every file as the dead worker left it.
   after() {
     const s = new Storage();
-    for (const [name, f] of this.files) s.files.set(name, { now: f.now.slice() });
+    for (const [name, f] of this.files) {
+      s.files.set(name, { now: f.now.slice(), flushed: f.flushed.slice(), since: f.since.slice() });
+    }
+    return s;
+  }
+  // What the next session finds after the machine failed: every file as
+  // its last flush left it, and under a seed some of the changes since, in
+  // their order, each whole or cut at a quarter. Seed 0 keeps none of them.
+  afterPower(seed) {
+    let x = seed;
+    const draw = (n) => {
+      x = (Math.imul(x ^ (x >>> 15), 0x2c1b3c6d) + 0x297a2d39) >>> 0;
+      return x % n;
+    };
+    const s = new Storage();
+    for (const [name, f] of this.files) {
+      let b = f.flushed.slice();
+      for (const op of f.since) {
+        if (seed === 0 || draw(2) === 0) continue;
+        if (op.truncate !== undefined) {
+          const t = new Uint8Array(op.truncate);
+          t.set(b.subarray(0, Math.min(op.truncate, b.length)));
+          b = t;
+          continue;
+        }
+        const keep = draw(3) === 0 ? ((op.bytes.length * (1 + draw(3))) >>> 2) & ~3 : op.bytes.length;
+        if (op.at + keep > b.length) {
+          const t = new Uint8Array(op.at + keep);
+          t.set(b);
+          b = t;
+        }
+        b.set(op.bytes.subarray(0, keep), op.at);
+      }
+      s.files.set(name, { now: b, flushed: b.slice(), since: [] });
+    }
     return s;
   }
 }
@@ -86,6 +127,7 @@ class Handle {
     const b = new Uint8Array(n);
     b.set(this.f.now.subarray(0, Math.min(n, this.f.now.length)));
     this.f.now = b;
+    this.f.since.push({ truncate: n });
   }
   write(buf, { at }) {
     const n = this.st.step(buf.length);
@@ -95,11 +137,14 @@ class Handle {
       this.f.now = b;
     }
     this.f.now.set(buf.subarray(0, n), at);
+    this.f.since.push({ at, bytes: buf.slice(0, n) });
     if (n !== buf.length) throw new Killed("killed in a write");
     return n;
   }
   flush() {
     this.st.step();
+    this.f.flushed = this.f.now.slice();
+    this.f.since = [];
   }
   close() {}
 }
@@ -202,9 +247,9 @@ function unasked(c, o, what) {
 // run of two pages, the tail page, pages fetched again after eviction.
 const SCRIPT = [[[1, 1]], [[3, 1], [5, 1]], [[6, 2]], [[8, 1]], [[9, 1]], [[1, 1], [3, 1]], [[6, 1]], [[0, 1]]];
 
-async function session(st, o, log, slots = 3) {
+async function session(st, o, log, slots = 3, script = SCRIPT) {
   const c = await o.open(st, log, slots);
-  for (const plan of SCRIPT) {
+  for (const plan of script) {
     await c.ensure(plan.map(([p, n]) => [p * o.ps, Math.min(n * o.ps, o.len - p * o.ps)]));
   }
   return c;
@@ -304,6 +349,212 @@ const sweeps = [];
 sweeps.push(await killedAnywhere(4096, 9 * 4096 + 1234));
 // A page size no word divides, and a tail of one byte.
 sweeps.push(await killedAnywhere(1001, 9 * 1001 + 1));
+
+// ---- the machine failed anywhere ---------------------------------------
+
+// The session killed at each of its calls, or not at all, and the machine
+// failing then: the next session over what the flushes covered, with none
+// of the rest and with some of it under several seeds.
+async function poweredAnywhere(ps, len, seeds, slots = 3, script = SCRIPT) {
+  const o = new Obj(0, len, ps);
+  const whole = new Storage();
+  (await session(whole, o, [], slots, script)).close();
+  const calls = whole.calls;
+  let states = 0;
+  let resumed = 0;
+  let served = 0;
+  for (let k = 1; k <= calls + 1; k++) {
+    const st = new Storage();
+    st.killAt = k;
+    try {
+      (await session(st, o, [], slots, script)).close();
+    } catch (e) {
+      assert.ok(e instanceof Killed, `kill ${k}: ${e.stack}`);
+    }
+    for (let seed = 0; seed < seeds; seed++) {
+      const r = await reread(
+        st.afterPower(seed * 7919 + k),
+        o,
+        `ps ${ps}, ${slots} slots, the machine failed at call ${k}, seed ${seed}`,
+        slots,
+      );
+      states += 1;
+      if (r.resumed) {
+        resumed += 1;
+        served += r.served;
+      }
+    }
+  }
+  // The premise: sessions after the failure resumed and served pages, so
+  // that a map naming a slot its page never reached had a read to fail.
+  assert.ok(resumed * 2 > states && served > resumed, `${served} pages served by ${resumed} resumed sessions of ${states}`);
+
+  // A session under another geometry over the whole cache, killed at each
+  // call and the machine failing then: the first geometry's map, which
+  // the second empties, must not come back beside the second's pages.
+  let crossed = 0;
+  for (const [o2, slots2] of [[new Obj(0, len, ps >>> 1), 3], [o, 4]]) {
+    const dry = whole.after();
+    (await session(dry, o2, [], slots2)).close();
+    for (let k = 1; k <= dry.calls + 1; k++) {
+      const st = whole.after();
+      st.killAt = k;
+      try {
+        (await session(st, o2, [], slots2)).close();
+      } catch (e) {
+        assert.ok(e instanceof Killed, `kill ${k}: ${e.stack}`);
+      }
+      for (let seed = 0; seed < seeds; seed++) {
+        const what = `ps ${ps}, then ${slots2} slots of ${o2.ps}, the machine failed at call ${k}, seed ${seed}`;
+        await reread(st.afterPower(seed * 7919 + k), o, `${what}, then the first geometry`);
+        await reread(st.afterPower(seed * 7919 + k), o2, `${what}, then the second again`, slots2);
+        crossed += 1;
+      }
+    }
+  }
+  return { ps, calls, states, resumed, served, crossed };
+}
+
+const powered = [];
+powered.push(await poweredAnywhere(4096, 9 * 4096 + 1234, 16));
+powered.push(await poweredAnywhere(1001, 9 * 1001 + 1, 16));
+// Sixteen slots over forty pages: an eviction frees two beyond what its
+// plan needs (`take`), so later plans fill slots no flush of the map
+// freed for them, and a map on the device must still name none of them.
+{
+  const script = [];
+  for (let i = 0; i < 24; i++) {
+    script.push([[(i * 7) % 40, 1 + (i % 3)], [(i * 11 + 3) % 40, 1]]);
+  }
+  const big = new Storage();
+  const o = new Obj(0, 40 * 1001 + 5, 1001);
+  const c = await session(big, o, [], 16, script);
+  // The premise: evictions freed slots ahead of the plans that took them.
+  assert.ok(c.stats.evicted > 16 && c.free.length > 0, `evicted ${c.stats.evicted}, ${c.free.length} free`);
+  c.close();
+  powered.push(await poweredAnywhere(1001, 40 * 1001 + 5, 4, 16, script));
+}
+
+// ---- a session that ended with no close -----------------------------------
+
+// A reload, a killed tab or worker: no close runs. Thirty-three one-page
+// plans under a budget of the whole object, the session left open, and the
+// next one resumes every page and asks the server nothing for them.
+{
+  const ps = 4096;
+  const n = 33;
+  const o = new Obj(0, n * ps, ps);
+  const st = new Storage();
+  const c = await o.open(st, [], n);
+  for (let p = 0; p < n; p++) await c.ensure([[p * ps, ps]]);
+  const log = [];
+  const c2 = await o.open(st.after(), log, n);
+  assert.equal(unasked(c2, o, "no close"), n, "every page resumed with no close");
+  for (let p = 0; p < n; p++) await c2.ensure([[p * ps, ps]]);
+  assert.equal(c2.stats.fetchCalls, 0, "the session after no close fetched");
+  assert.equal(log.length, 0);
+  c2.close();
+}
+
+// And killed just after each plan's end: the next session resumes exactly
+// the pages that plan left resident, the map its end wrote.
+{
+  const ps = 1024;
+  const o = new Obj(0, 9 * ps + 77, ps);
+  const whole = new Storage();
+  const ends = [];
+  const c = await o.open(whole, [], 3);
+  for (const plan of SCRIPT) {
+    await c.ensure(plan.map(([p, n]) => [p * o.ps, Math.min(n * o.ps, o.len - p * o.ps)]));
+    ends.push({ calls: whole.calls, resident: [...c.slotOf.keys()].sort((a, b) => a - b) });
+  }
+  c.close();
+  for (const [j, end] of ends.entries()) {
+    const st = new Storage();
+    st.killAt = end.calls + 1;
+    try {
+      (await session(st, o, [])).close();
+    } catch (e) {
+      assert.ok(e instanceof Killed, `plan ${j}: ${e.stack}`);
+    }
+    assert.ok(st.dead, `plan ${j}: the kill never came`);
+    const c2 = await o.open(st.after(), [], 3);
+    const served = [];
+    for (let p = 0; p * o.ps < o.len; p++) {
+      const want = o.page(p);
+      const out = new Uint8Array(want.length);
+      try {
+        c2.readInto(p * o.ps, out);
+      } catch (e) {
+        assert.equal(e.name, "SupdbCacheMiss", `plan ${j}: page ${p}: ${e}`);
+        continue;
+      }
+      same(out, want, `plan ${j}: page ${p}`);
+      served.push(p);
+    }
+    assert.deepEqual(served, end.resident, `killed after plan ${j}: resumed what its end named`);
+    c2.close();
+  }
+}
+
+// ---- a plan that failed part way ------------------------------------------
+
+// Every slot full, then a plan of two runs whose second fetch fails after
+// the first filled its slot: the page is written and not flushed, the
+// plan's end did not come. The next plan evicts, and the map that forgets
+// the evicted page names that one, so it is written behind the data's
+// flush; the machine failing at every call after, under seeds, leaves no
+// map that names a slot its page never reached.
+{
+  const ps = 1024;
+  const o = new Obj(0, 9 * ps, ps);
+  const run = async (st) => {
+    mount(st);
+    let fail = false;
+    const c = await CachedBytes.open({
+      name: "obj",
+      fetcher: async (off, n) => {
+        if (st.dead) throw new Killed("dead");
+        if (fail && off === 5 * ps) {
+          fail = false;
+          throw new Error("the server failed");
+        }
+        return { bytes: o.bytes(off, n), total: o.len };
+      },
+      budgetBytes: 3 * ps,
+      pageSize: ps,
+    });
+    for (const p of [0, 1, 2]) await c.ensure([[p * ps, ps]]);
+    fail = true;
+    try {
+      await c.ensure([[3 * ps, ps], [5 * ps, ps]]);
+      assert.fail("the plan's second fetch did not fail");
+    } catch (e) {
+      if (e instanceof Killed) throw e;
+      assert.match(String(e), /the server failed/);
+    }
+    // Two slots wanted, one free: an eviction, whose map names page 3.
+    await c.ensure([[6 * ps, ps], [7 * ps, ps]]);
+    return c;
+  };
+  const whole = new Storage();
+  (await run(whole)).close();
+  let states = 0;
+  for (let k = 1; k <= whole.calls + 1; k++) {
+    const st = new Storage();
+    st.killAt = k;
+    try {
+      (await run(st)).close();
+    } catch (e) {
+      assert.ok(e instanceof Killed, `kill ${k}: ${e.stack}`);
+    }
+    for (let seed = 0; seed < 8; seed++) {
+      await reread(st.afterPower(seed * 7919 + k), o, `a failed plan, the machine failed at call ${k}, seed ${seed}`);
+      states += 1;
+    }
+  }
+  assert.ok(states > 8, `${states} states`);
+}
 
 // ---- a session that ended whole -------------------------------------------
 
@@ -439,6 +690,12 @@ for (const s of sweeps) {
   console.log(
     `cache: page ${s.ps}: ${s.calls} storage calls, ${s.states} kills, ${s.resumed} resumed: ` +
       `${s.served} pages served from the session before; ${s.crossed} kills under another geometry`,
+  );
+}
+for (const s of powered) {
+  console.log(
+    `cache: page ${s.ps}: ${s.calls} storage calls, ${s.states} machine failures, ${s.resumed} resumed: ` +
+      `${s.served} pages served from the session before; ${s.crossed} failures under another geometry`,
   );
 }
 console.log("cache: ok");

@@ -159,6 +159,87 @@ const REC_ALIGN: usize = 4;
 /// Bytes per extent record: five little-endian u32s, `Ext`'s layout.
 const EXT_BYTES: usize = std::mem::size_of::<Ext>();
 
+/// The alignment a section's bytes are read at in place: the block table's
+/// entries (`BlockRec`) and a record's extents (`Ext`) are viewed where they
+/// lie, and a view of bytes not aligned for them is refused
+/// (`MappedBlocks::parse`, `parse_record_tail`). The writer places every
+/// section at a multiple of it in the file, so a mapping lends them
+/// aligned; a reader holds a section it copies, or one lent at another
+/// address, in [`Aligned`].
+pub(crate) const SECTION_ALIGN: usize = {
+    let (b, e) = (
+        std::mem::align_of::<BlockRec>(),
+        std::mem::align_of::<Ext>(),
+    );
+    if b > e {
+        b
+    } else {
+        e
+    }
+};
+
+/// Whether `bytes`, the file's from offset `off`, lie in memory as the file
+/// lays them out to [`SECTION_ALIGN`]: where they do, every entry and extent
+/// the writer aligned in the file is aligned where it is read.
+#[inline]
+pub(crate) fn placed_as_in_file(bytes: &[u8], off: u64) -> bool {
+    (bytes.as_ptr() as usize)
+        .wrapping_sub(off as usize)
+        .is_multiple_of(SECTION_ALIGN)
+}
+
+/// Bytes at [`SECTION_ALIGN`] by their type: words, read as bytes. A
+/// `Vec<u8>` is aligned as its allocator chooses, which is sixteen under a
+/// native `malloc` and one under Miri, and a section read from one would
+/// have its block table refused and its extents read as no record.
+#[derive(Clone)]
+pub(crate) struct Aligned {
+    words: Vec<u64>,
+    len: usize,
+}
+
+const _: () = assert!(std::mem::align_of::<u64>() >= SECTION_ALIGN);
+
+/// A test's section, laid in memory as a file lays it out: the fixture's
+/// premise, which a `Vec<u8>` holds only by its allocator's choice, held by
+/// type and asserted here.
+#[cfg(test)]
+pub(crate) fn as_in_file(bytes: &[u8]) -> Aligned {
+    let mut a = Aligned::zeroed(bytes.len());
+    a.copy_from_slice(bytes);
+    assert!(
+        placed_as_in_file(&a, 0),
+        "a fixture's section lies in memory as in the file"
+    );
+    a
+}
+
+impl Aligned {
+    /// `len` zeroed bytes.
+    pub(crate) fn zeroed(len: usize) -> Aligned {
+        Aligned {
+            words: vec![0u64; len.div_ceil(8)],
+            len,
+        }
+    }
+}
+
+impl std::ops::Deref for Aligned {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        // SAFETY: `words` holds at least `len` initialised bytes, any bit
+        // pattern is a byte, and the borrow is `self`'s.
+        unsafe { std::slice::from_raw_parts(self.words.as_ptr().cast::<u8>(), self.len) }
+    }
+}
+
+impl std::ops::DerefMut for Aligned {
+    fn deref_mut(&mut self) -> &mut [u8] {
+        // SAFETY: as `deref`, borrowed uniquely through `&mut self`.
+        unsafe { std::slice::from_raw_parts_mut(self.words.as_mut_ptr().cast::<u8>(), self.len) }
+    }
+}
+
 /// Hash slots for `keys`: the smallest power of two that keeps the table at
 /// or under `HASH_MAX_LOAD`.
 ///
@@ -430,7 +511,7 @@ pub fn with_checksums(mut sec: Vec<u8>, base: u64) -> Vec<u8> {
 /// named with a piece shift no writer produces -- a damaged word, which
 /// must refuse the section rather than read it unverified (a flip of that
 /// one byte was the first thing the reproducer found).
-fn checksum_words(sec: &[u8]) -> std::result::Result<Option<(usize, u32)>, ()> {
+pub(crate) fn checksum_words(sec: &[u8]) -> std::result::Result<Option<(usize, u32)>, ()> {
     let crc_off = rd_usize(sec, W_CRC_OFF).ok_or(())?;
     if crc_off == 0 {
         return Ok(None);
@@ -900,6 +981,276 @@ impl<'a> Sect<'a> for &'a [u8] {
     #[inline(always)]
     fn start_in(self, outer: Self) -> usize {
         self.as_ptr() as usize - outer.as_ptr() as usize
+    }
+}
+
+/// What a store keeps of its segments' piece checks (`PieceChecks`) for
+/// itself, every check of the store carrying it from its open
+/// (`PieceChecks::keep_for`): the first piece of a key section that failed
+/// its word, kept by whoever met it and read at a read's end by one load
+/// (`StoreChecks::damage`), so that the failure stands for the store
+/// whatever becomes of the segment's reader -- a promotion that opens the
+/// file again, a merge that drops it -- until the store is opened again;
+/// and the pieces hashed, which a piece checked once in a store's life is
+/// hashed once (`StoreChecks::hashed`).
+#[derive(Default)]
+pub struct StoreChecks {
+    first: std::sync::OnceLock<String>,
+    hashed: std::sync::atomic::AtomicU64,
+}
+
+impl StoreChecks {
+    /// The first failure: the segment's name and the piece's number in the
+    /// checksum's words.
+    #[inline(always)]
+    pub fn damage(&self) -> Option<&str> {
+        self.first.get().map(String::as_str)
+    }
+
+    /// The pieces hashed through the store's checks, whether they held
+    /// their word or failed it: a piece that failed is refused at every
+    /// touch after by a bit and not hashed again.
+    pub fn hashed(&self) -> u64 {
+        self.hashed.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// A failure of a key section met outside the pieces' checks, in its
+    /// finder's words: a merge's verify of an input the store's open left
+    /// unchecked. Kept as a piece's failure is, the first one standing.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn keep(&self, why: String) {
+        let _ = self.first.set(why);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn record(&self, seg: &str, piece: usize) {
+        let _ = self.first.set(format!(
+            "segment {seg}: key index checksum mismatch in piece {piece}"
+        ));
+    }
+}
+
+/// The pieces of a section that its source verifies as a read first
+/// touches them, where the open verified none
+/// (`blob::Blob::open_checked_as_read`): the row's place and the
+/// pieces' arithmetic, a bit a piece already verified through this reader,
+/// and the first piece that failed. Atomic words, since a reader is shared
+/// between threads; a piece verified twice by two of them is a race nobody
+/// loses, and a piece that failed stays failed: its bit is never set, and
+/// every touch of it fails again.
+pub struct PieceChecks {
+    /// Where the row begins in the section: the bytes the pieces cover.
+    crc_off: usize,
+    shift: u32,
+    /// The section's offset into its first object page (`base % piece`):
+    /// piece `p` covers the section's bytes from `(p << shift) - lead`.
+    lead: usize,
+    bits: Box<[std::sync::atomic::AtomicU64]>,
+    /// The first piece that failed, plus one; zero while none has.
+    failed: std::sync::atomic::AtomicU64,
+    /// A bit a piece that failed, so that a touch of it after is refused
+    /// by a load and not hashed again.
+    bad: Box<[std::sync::atomic::AtomicU64]>,
+    /// Where a failure is kept for the store, with the segment's name
+    /// (`StoreChecks`), set by the store as it opens the segment.
+    damage: std::sync::OnceLock<(std::sync::Arc<StoreChecks>, String)>,
+    /// Whether every piece is verified: set by whoever verified the last
+    /// one: nothing of the section is left to a read's first touch.
+    all: std::sync::atomic::AtomicBool,
+    /// Pieces verified through this reader, for the counts a test and a
+    /// row read (`PieceChecks::verified`).
+    done: std::sync::atomic::AtomicU64,
+    /// The kernel asks made ahead of a read's first touch of its pieces
+    /// (`ensure`'s `ask`), for the count a test reads (`PieceChecks::asks`).
+    asks: std::sync::atomic::AtomicU64,
+}
+
+impl PieceChecks {
+    /// The checks of a section of `crc_off` covered bytes, pieces of
+    /// `1 << shift`, at object offset `base`. None verified yet.
+    pub fn new(crc_off: usize, shift: u32, base: u64) -> PieceChecks {
+        let n = piece_count(crc_off, shift, base);
+        PieceChecks {
+            crc_off,
+            shift,
+            lead: (base % (1u64 << shift)) as usize,
+            bits: (0..n.div_ceil(64))
+                .map(|_| std::sync::atomic::AtomicU64::new(0))
+                .collect(),
+            failed: std::sync::atomic::AtomicU64::new(0),
+            bad: (0..n.div_ceil(64))
+                .map(|_| std::sync::atomic::AtomicU64::new(0))
+                .collect(),
+            damage: std::sync::OnceLock::new(),
+            all: std::sync::atomic::AtomicBool::new(n == 0),
+            done: std::sync::atomic::AtomicU64::new(0),
+            asks: std::sync::atomic::AtomicU64::new(0),
+        }
+    }
+
+    /// Where a failure of a piece of these checks is kept for the store,
+    /// under the segment's name (`StoreChecks`): set once, as the store opens
+    /// the segment, before any read can touch a piece.
+    pub fn keep_for(&self, damage: std::sync::Arc<StoreChecks>, seg: &str) {
+        let _ = self.damage.set((damage, seg.to_string()));
+    }
+
+    /// The store's damage, where a piece of these checks failed: what
+    /// every read of the store answers after it (`StoreChecks::damage`).
+    pub fn failed_damage(&self) -> Option<&str> {
+        self.failed()?;
+        self.damage.get()?.0.damage()
+    }
+
+    /// Whether these checks are of a section of the shape given
+    /// (`PieceChecks::new`): a reader of the same file under another name,
+    /// a promotion's, takes the checks its old name's reader made.
+    pub fn is_of(&self, crc_off: usize, shift: u32, base: u64) -> bool {
+        self.crc_off == crc_off
+            && self.shift == shift
+            && self.lead == (base % (1u64 << shift)) as usize
+    }
+
+    /// The kernel asks made ahead of a read's first touch of pieces not yet
+    /// verified (`ensure`).
+    pub fn asks(&self) -> u64 {
+        self.asks.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// How many pieces the section has.
+    pub fn pieces(&self) -> usize {
+        piece_count(self.crc_off, self.shift, self.lead as u64)
+    }
+
+    /// Whether every piece has been verified.
+    #[inline(always)]
+    pub fn all(&self) -> bool {
+        self.all.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// The first piece that failed its word, if one has.
+    pub fn failed(&self) -> Option<usize> {
+        match self.failed.load(std::sync::atomic::Ordering::Acquire) {
+            0 => None,
+            p => Some(p as usize - 1),
+        }
+    }
+
+    /// Whether piece `p` has been verified.
+    pub fn is_verified(&self, p: usize) -> bool {
+        self.bits
+            .get(p / 64)
+            .is_some_and(|w| w.load(std::sync::atomic::Ordering::Acquire) & (1u64 << (p % 64)) != 0)
+    }
+
+    /// Pieces verified so far.
+    pub fn verified(&self) -> u64 {
+        self.done.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Whether the section's bytes `a..b` lie in pieces that hold their
+    /// words, verifying each piece not yet verified against the row in
+    /// `whole`, the section as it lies. Bytes at or past the row's start
+    /// are no piece's and are passed: the row is read only here. Before
+    /// the first piece it verifies, `ask` is told the section's bytes from
+    /// that piece to the last one the range touches, which the verify will
+    /// read in order, and answers whether it asked the kernel for them; a
+    /// mapping advised for reads far apart reads a piece of four pages in
+    /// four faults one after another unless they are asked for together.
+    #[inline(always)]
+    pub fn ensure(
+        &self,
+        whole: &[u8],
+        a: usize,
+        b: usize,
+        mut ask: impl FnMut(usize, usize) -> bool,
+    ) -> bool {
+        let b = b.min(self.crc_off);
+        if a >= b {
+            return true;
+        }
+        let p0 = (self.lead + a) >> self.shift;
+        let p1 = (self.lead + b - 1) >> self.shift;
+        let mut p = p0;
+        let mut asked = false;
+        loop {
+            let w = self.bits[p / 64].load(std::sync::atomic::Ordering::Acquire);
+            if w & (1u64 << (p % 64)) == 0 {
+                if !asked {
+                    asked = true;
+                    self.ask_ahead(p, p1, &mut ask);
+                }
+                if !self.verify(whole, p) {
+                    return false;
+                }
+            }
+            if p == p1 {
+                return true;
+            }
+            p += 1;
+        }
+    }
+
+    /// The section's bytes of pieces `p..=p1`: the first piece cut at the
+    /// section's start, the last at the checksummed content's end. The one
+    /// place a piece's number is turned into bytes; `ensure` turns bytes
+    /// into numbers.
+    fn span(&self, p: usize, p1: usize) -> (usize, usize) {
+        let piece = 1usize << self.shift;
+        (
+            (p * piece).saturating_sub(self.lead),
+            ((p1 + 1) * piece - self.lead).min(self.crc_off),
+        )
+    }
+
+    /// `ask` told the section's bytes of pieces `p..=p1` (`ensure`), and
+    /// counted where it asked.
+    #[cold]
+    #[inline(never)]
+    fn ask_ahead(&self, p: usize, p1: usize, ask: &mut impl FnMut(usize, usize) -> bool) {
+        let (start, end) = self.span(p, p1);
+        if start < end && ask(start, end) {
+            self.asks.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    /// Piece `p` held to its word in the row; its bit set where it holds,
+    /// and the first failure kept where it does not.
+    #[cold]
+    #[inline(never)]
+    fn verify(&self, whole: &[u8], p: usize) -> bool {
+        use std::sync::atomic::Ordering;
+        if self.bad[p / 64].load(Ordering::Acquire) & (1u64 << (p % 64)) != 0 {
+            return false;
+        }
+        let (start, end) = self.span(p, p);
+        if let Some((store, _)) = self.damage.get() {
+            store.hashed.fetch_add(1, Ordering::Relaxed);
+        }
+        let ok = start < end
+            && whole
+                .get(start..end)
+                .zip(whole.get(self.crc_off..))
+                .is_some_and(|(bytes, row)| piece_crc(row, p) == Some(crate::block::crc32(bytes)));
+        if !ok {
+            self.bad[p / 64].fetch_or(1u64 << (p % 64), Ordering::AcqRel);
+            let _ =
+                self.failed
+                    .compare_exchange(0, p as u64 + 1, Ordering::AcqRel, Ordering::Acquire);
+            if let Some((damage, seg)) = self.damage.get() {
+                damage.record(seg, p);
+            }
+            return false;
+        }
+        let prev = self.bits[p / 64].fetch_or(1u64 << (p % 64), Ordering::AcqRel);
+        if prev & (1u64 << (p % 64)) == 0
+            && self.done.fetch_add(1, Ordering::AcqRel) + 1 == self.pieces() as u64
+        {
+            self.all.store(true, Ordering::Release);
+        }
+        true
     }
 }
 
@@ -2444,6 +2795,19 @@ impl FlatIndex {
         FlatIndex::parse_in(sec)
     }
 
+    /// The bytes of the section `parse` read: the header, and the fence's
+    /// last offset word where the section has a fence (an empty range
+    /// where it has none). What a reader that verifies its pieces as they
+    /// are read verifies at its open (`blob::Blob::open_checked_as_read`).
+    pub(crate) fn parsed_ranges(&self, len: usize) -> [(usize, usize); 2] {
+        let fence = if self.fence_n > 0 {
+            (self.fence_offs.1 - 4, self.fence_offs.1)
+        } else {
+            (0, 0)
+        };
+        [(0, HEADER.min(len)), fence]
+    }
+
     /// `parse` over a section however its reader holds it: the header's
     /// words, the section's length, and the one word of the fence's
     /// offsets that says how long its keys are.
@@ -3332,7 +3696,7 @@ impl FlatIndex {
         true
     }
 
-    fn search<'a, S: Sect<'a>>(&self, sec: S, key: &[u8], mut lo: usize, mut hi: usize) -> usize {
+    fn search<'a, S: Sect<'a>>(&self, sec: S, key: &[u8], lo: usize, hi: usize) -> usize {
         // The two regions once, before the loop, and `key_at`'s body over
         // them in it: resolved at every probe, the section's base was one
         // more value the loop kept across each compare's call. A region
@@ -3346,21 +3710,32 @@ impl FlatIndex {
         ) else {
             return lo;
         };
-        while lo < hi {
-            let mid = lo + (hi - lo) / 2;
-            let at = if mid < self.nkeys {
-                dir.u32_at(mid * 4).and_then(|off| recs.key(off as usize))
+        // Every caller's window ends at or before the last key (`seek_with`,
+        // `fence_window`), so a probe never asks past it; `u32_at` and `key`
+        // bound each probe to the section all the same.
+        debug_assert!(lo <= hi && hi <= self.nkeys, "a search past the keys");
+        // The window as where it starts and how many keys it holds: the
+        // fewer values the loop keeps across each compare's call, the fewer
+        // it reloads after it.
+        let mut base = lo;
+        let mut len = hi - lo;
+        while len > 0 {
+            let half = len / 2;
+            let mid = base + half;
+            // A record that will not decode sorts as "not less", which
+            // keeps the search terminating on damaged input.
+            let less = dir
+                .u32_at(mid * 4)
+                .and_then(|off| recs.key(off as usize))
+                .is_some_and(|k| k < key);
+            if less {
+                base = mid + 1;
+                len -= half + 1;
             } else {
-                None
-            };
-            match at.map(|k| k.cmp(key)) {
-                Some(std::cmp::Ordering::Less) => lo = mid + 1,
-                // A record that will not decode sorts as "not less", which
-                // keeps the search terminating on damaged input.
-                _ => hi = mid,
+                len = half;
             }
         }
-        lo
+        base
     }
 }
 
@@ -3466,9 +3841,12 @@ mod fill_tests {
     /// alignment.
     #[test]
     fn the_sections_length_is_the_composers() {
-        for n in [
-            0usize, 1, 2, 3, 15, 16, 17, 47, 48, 49, 255, 256, 257, 4097, 20_000,
-        ] {
+        // Miri stops short of the two largest, which it would take more
+        // than half an hour to compose.
+        let sizes: &[usize] = &[
+            0, 1, 2, 3, 15, 16, 17, 47, 48, 49, 255, 256, 257, 4097, 20_000,
+        ];
+        for &n in &sizes[..sizes.len() - if cfg!(miri) { 2 } else { 0 }] {
             for (spread, recs_pad) in [(1usize, 0usize), (41, 1), (13, 3), (7, 6)] {
                 let keys: Vec<Vec<u8>> = (0..n)
                     .map(|i| (0..(i * 7 + n) % spread).map(|b| b as u8).collect())
@@ -3648,6 +4026,7 @@ mod compact_tests {
                 let mut out = Vec::new();
                 let wrote = stream_record(&mut out, key, &[e], &run).expect("a record");
                 assert_eq!(wrote, out.len());
+                let out = as_in_file(&out);
                 assert_eq!(
                     wrote,
                     segment_record_len(key.len(), run.len(), true, true),
@@ -3735,10 +4114,10 @@ mod tests {
         all.iter().map(|(k, e)| (k.as_slice(), e)).collect()
     }
 
-    fn padded(x: (Vec<u8>, usize)) -> Vec<u8> {
+    fn padded(x: (Vec<u8>, usize)) -> Aligned {
         let (mut v, reserve) = x;
         v.resize(reserve, 0);
-        v
+        as_in_file(&v)
     }
 
     /// The seed the tests' sections are keyed by.
@@ -3939,17 +4318,65 @@ mod tests {
         assert_eq!(ix.seek_with(&sec[..], b"\xff", true), all.len());
     }
 
+    /// The search's window ends at or before the last key for every index
+    /// the parse takes (its fence count is the keys over the stride, so the
+    /// last window starts inside them and `fence_window` clamps its end):
+    /// a seek of every key, and of keys between and past them, over key
+    /// counts that are and are not a multiple of the stride, each in the
+    /// checked profile, where a window past the keys is refused.
+    #[test]
+    fn every_seek_searches_inside_the_keys() {
+        for n in [
+            1usize, 2, 3, 15, 16, 17, 63, 64, 65, 255, 257, 500, 999, 1025,
+        ] {
+            let all = corpus(n);
+            let sec = padded(encode(&refs(&all), 1, None, H, 0, false).unwrap());
+            let ix = FlatIndex::parse(&sec).unwrap();
+            for (i, (k, _)) in all.iter().enumerate() {
+                assert_eq!(ix.seek_with(&sec[..], k, true), i, "{n} keys, key {i}");
+                let mut past = k.clone();
+                past.push(0);
+                assert_eq!(
+                    ix.seek_with(&sec[..], &past, true),
+                    i + 1,
+                    "{n} keys, past key {i}"
+                );
+            }
+            assert_eq!(
+                ix.seek_with(&sec[..], b"\xff", true),
+                n,
+                "{n} keys, past the last"
+            );
+        }
+    }
+
+    /// A window past the keys is a caller's mistake the checked profile
+    /// refuses, never a read past the directory's keys.
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "a search past the keys")]
+    fn a_search_past_the_keys_is_refused() {
+        let all = corpus(100);
+        let sec = padded(encode(&refs(&all), 1, None, H, 0, false).unwrap());
+        let ix = FlatIndex::parse(&sec).unwrap();
+        let _ = ix.search(&sec[..], b"\xff", 0, ix.len() + 1);
+    }
+
     /// The reason this module exists rather than a struct with a `decode`:
     /// a damaged section must cost the caller an answer, never the process.
     #[test]
     fn damage_never_panics() {
-        let all = corpus(300);
+        // Under Miri a section of twenty keys: every byte of its header,
+        // records, hash, directory and fence is still damaged in turn.
+        let all = corpus(if cfg!(miri) { 20 } else { 300 });
         let sec = padded(encode(&refs(&all), 1, None, H, 0, false).unwrap());
+        let mut d = sec.clone();
         for i in 0..sec.len() {
             for bit in [0x01u8, 0x80] {
-                let mut d = sec.clone();
                 d[i] ^= bit;
-                if let Some(ix) = FlatIndex::parse(&d) {
+                let parsed = FlatIndex::parse(&d);
+                d[i] ^= bit;
+                if let Some(ix) = parsed {
                     for (k, _) in all.iter().take(40) {
                         let _ = ix.lookup(&sec[..], k);
                     }
@@ -4244,7 +4671,7 @@ mod block_tests {
             })
             .collect();
         let rows = crc_rows(blocks.len());
-        let sec = encode_blocks(&blocks, &rows);
+        let sec = as_in_file(&encode_blocks(&blocks, &rows));
         let meta = MappedBlocks::parse(&sec).expect("parse");
         assert_eq!(meta.len(), blocks.len());
         for (i, row) in rows.iter().enumerate() {
@@ -4295,7 +4722,7 @@ mod block_tests {
     #[test]
     fn every_block_round_trips() {
         let blocks = corpus(5000);
-        let sec = encode_blocks(&blocks, &crc_rows(blocks.len()));
+        let sec = as_in_file(&encode_blocks(&blocks, &crc_rows(blocks.len())));
         let m = MappedBlocks::parse(&sec).expect("parse");
         assert_eq!(m.len(), blocks.len());
         for (i, b) in blocks.iter().enumerate() {
@@ -4330,10 +4757,12 @@ mod block_tests {
     /// the compiler is entitled to assume impossible.
     #[test]
     fn damage_never_produces_an_invalid_bool() {
-        let blocks = corpus(200);
-        let sec = encode_blocks(&blocks, &crc_rows(blocks.len()));
-        for i in 0..sec.len() {
-            let mut d = sec.clone();
+        // Under Miri, which interprets every byte compare, a table of six
+        // blocks: every byte of the header, of an entry and of a row is
+        // still damaged in turn.
+        let blocks = corpus(if cfg!(miri) { 6 } else { 200 });
+        let mut d = as_in_file(&encode_blocks(&blocks, &crc_rows(blocks.len())));
+        for i in 0..d.len() {
             d[i] ^= 0xff;
             if let Some(m) = MappedBlocks::parse(&d) {
                 for j in 0..m.len().min(200) {
@@ -4342,13 +4771,15 @@ mod block_tests {
                     }
                 }
             }
+            d[i] ^= 0xff;
         }
     }
 
     #[test]
     fn truncation_is_rejected_not_misread() {
-        let blocks = corpus(100);
-        let sec = encode_blocks(&blocks, &crc_rows(blocks.len()));
+        // Every cut of a smaller table under Miri, as above.
+        let blocks = corpus(if cfg!(miri) { 6 } else { 100 });
+        let sec = as_in_file(&encode_blocks(&blocks, &crc_rows(blocks.len())));
         for cut in 0..sec.len() {
             if let Some(m) = MappedBlocks::parse(&sec[..cut]) {
                 for j in 0..m.len() {

@@ -120,6 +120,29 @@ pub fn without_the_clock(bytes: &[u8]) -> Vec<u8> {
     out
 }
 
+/// `without_the_clock`, and what a run's writer draws as well: the seed
+/// its note carries (both copies, at 2048 and 3072, and their CRCs) and
+/// the CRC each of its markers takes from it. Two runs of the same writes
+/// in two lives are the same bytes but those.
+pub fn without_the_draws(bytes: &[u8]) -> Vec<u8> {
+    let mut out = without_the_clock(bytes);
+    for at in [2048usize, 3072] {
+        if out.len() >= at + 32 {
+            out[at + 16..at + 32].fill(0);
+        }
+    }
+    let mut q = 4096;
+    while q + 24 <= out.len() {
+        if out[q..q + 4] == [0, 0, 0, 0] && &out[q + 4..q + 8] == b"SUPE" {
+            out[q + 8..q + 12].fill(0);
+            q += 24;
+        } else {
+            q += 1;
+        }
+    }
+    out
+}
+
 /// The names of a store's files, wherever it keeps them: the directory's
 /// own, and for a store in one file that is open there the names its
 /// data file holds (`Db::one_names`). A store in one file that is closed
@@ -713,7 +736,15 @@ pub fn log_stream(file: &[u8]) -> (Vec<u8>, Vec<usize>) {
     if !paged {
         return (file.to_vec(), (0..file.len()).collect());
     }
-    let head = if file.starts_with(b"SUPDBWE") { 76 } else { 8 };
+    // A sealed header of this layout, with its link, of v0.1.0's, or a
+    // plain one.
+    let head = if file.starts_with(b"SUPDBWF") {
+        108
+    } else if file.starts_with(b"SUPDBWE") {
+        76
+    } else {
+        8
+    };
     let mut out = file[..head.min(file.len())].to_vec();
     let mut at: Vec<usize> = (0..out.len()).collect();
     let mut f = head + PAGE_HEAD;
@@ -913,4 +944,52 @@ pub fn witness_here(name: &str) {
 #[cfg(target_os = "linux")]
 pub fn with_witness_here<R>(f: impl FnOnce(&Witness) -> R) -> R {
     TEST_WITNESS.with(|w| f(w.borrow().as_ref().expect("a witness made on this thread")))
+}
+
+/// The store's key out of a marker of this layout, unwrapped by the
+/// cipher `master` was made with: what a test writes a marker of v0.1.0's
+/// form around.
+#[allow(dead_code)]
+pub fn store_key_of(dir: &std::path::Path, master: &Gcm) -> [u8; 32] {
+    let m = std::fs::read(dir.join("supdb.cipher")).unwrap();
+    assert_eq!(u32::from_le_bytes(m[8..12].try_into().unwrap()), 3);
+    let len = u32::from_le_bytes(m[48..52].try_into().unwrap()) as usize;
+    let mut key = [0u8; 32];
+    assert!(supdb::crypt::KeyWrap::unwrap(master, &m[52..52 + len], &m[..48], &mut key).unwrap());
+    key
+}
+
+/// The store's marker written as v0.1.0 wrote one, version 2, its key
+/// wrapped under `master` with the first forty bytes as the context.
+#[allow(dead_code)]
+pub fn marker_as_v2(dir: &std::path::Path, master: &Gcm) {
+    let key = store_key_of(dir, master);
+    let m = std::fs::read(dir.join("supdb.cipher")).unwrap();
+    let mut head = m[..40].to_vec();
+    head[8..12].copy_from_slice(&2u32.to_le_bytes());
+    let wrap = supdb::crypt::KeyWrap::wrap(master, &key, &head).unwrap();
+    assert_eq!(wrap.len(), 60, "v0.1.0's wrap");
+    std::fs::write(dir.join("supdb.cipher"), [head, wrap].concat()).unwrap();
+}
+
+/// A source that cannot lend (`supdb::Bytes::read_at` alone): the
+/// browser's shape, the second of the three readers a test holds against
+/// one another (`Blob` mapped, `Blob` over this, `SparseBlob`).
+pub struct Copying(pub Vec<u8>);
+
+impl supdb::Bytes for Copying {
+    fn len(&self) -> u64 {
+        self.0.len() as u64
+    }
+    fn read_at(&self, off: u64, dst: &mut [u8]) -> std::io::Result<()> {
+        let end = off as usize + dst.len();
+        if end > self.0.len() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "short",
+            ));
+        }
+        dst.copy_from_slice(&self.0[off as usize..end]);
+        Ok(())
+    }
 }

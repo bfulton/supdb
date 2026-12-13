@@ -52,17 +52,20 @@
 //!
 //! ```compile_fail
 //! fn whole(p: &std::path::Path) -> std::io::Result<usize> {
-//!     Ok(supdb::MmapBytes::open(p)?.as_slice().len())
+//!     // SAFETY: nothing changes the file while it is mapped.
+//!     Ok(unsafe { supdb::MmapBytes::open(p) }?.as_slice().len())
 //! }
 //! ```
 //! ```compile_fail
 //! fn whole(p: &std::path::Path) -> std::io::Result<usize> {
-//!     Ok(supdb::MmapBytes::open(p)?.lend_whole_map().len())
+//!     // SAFETY: nothing changes the file while it is mapped.
+//!     Ok(unsafe { supdb::MmapBytes::open(p) }?.lend_whole_map().len())
 //! }
 //! ```
 //! ```no_run
 //! fn whole(p: &std::path::Path) -> std::io::Result<usize> {
-//!     Ok(supdb::Bytes::len(&supdb::MmapBytes::open(p)?) as usize)
+//!     // SAFETY: nothing changes the file while it is mapped.
+//!     Ok(supdb::Bytes::len(&unsafe { supdb::MmapBytes::open(p) }?) as usize)
 //! }
 //! ```
 //!
@@ -182,6 +185,10 @@
 /// Not owned by any writer -- two of them exist and three readers parse what
 /// either produced.
 mod format;
+// The atomics of the lock-free protocols: std's, or loom's under `cfg(loom)`.
+// The engine's alone, which wasm does not compile.
+#[cfg(not(target_family = "wasm"))]
+mod sync;
 
 /// Blocks: the unit a segment's values are packed and checksummed in. On
 /// wasm its writer half (`BlockBuilder`, `compress`, the chunk writer and
@@ -241,11 +248,13 @@ pub use bytes::{Bytes, SliceBytes, VecBytes};
 pub use db::dirkey::{self, DirKey, DirState};
 /// A live store under a cipher the caller supplies (`Encryption::Cipher`): the
 /// cipher as the store takes it, what it counts, the name a store's marker
-/// gives its key, and the store handed from one of the caller's keys to
-/// another.
+/// gives its key and the store's id, the store handed from one of the
+/// caller's keys to another, and the mark a caller holds of a store outside
+/// it.
 #[cfg(not(target_family = "wasm"))]
 pub use db::vault::{
-    key_id as cipher_key_id, rewrap as cipher_rewrap, CipherCounts, PagerCounts, StoreCipher,
+    key_id as cipher_key_id, rewrap as cipher_rewrap, store_id as cipher_store_id, CipherCounts,
+    CipherMark, PagerCounts, StoreCipher,
 };
 /// A test's counts of a store kept in one file (`Options::one_file`).
 #[cfg(not(target_family = "wasm"))]
@@ -253,7 +262,8 @@ pub use db::vault::{
 pub use db::OneCounts;
 #[cfg(not(target_family = "wasm"))]
 pub use db::{
-    BackgroundIo, CondWrite, Db, Encryption, HelperFault, Isolation, Options, Page, ReadAdvice,
-    Reader, SegmentOptions, SegmentWrite, SegmentWriter, SyncPolicy, Txn, Upkeep, ZInject, ZPages,
-    ZStride, MAX_KEY_LEN, MAX_VALUE_LEN, MERGE_AHEAD_WINDOW, STORE_FORMAT, STORE_FORMAT_OLDEST,
+    BackgroundIo, CondWrite, CreateSeam, Db, Encryption, HelperFault, Isolation, KeyCheck, Options,
+    Page, ReadAdvice, Reader, SegmentOptions, SegmentWrite, SegmentWriter, SyncPolicy, Txn, Upkeep,
+    ZInject, ZPages, ZStride, MAX_KEY_LEN, MAX_VALUE_LEN, MERGE_AHEAD_WINDOW, STORE_FORMAT,
+    STORE_FORMAT_OLDEST,
 };

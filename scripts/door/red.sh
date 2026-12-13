@@ -9,8 +9,8 @@
 # alias, a method on a value, memmap2, libc through an alias, one inside a
 # closure, a libc call by path, one compiled only under
 # `debug_assertions`, libc's remove (the stdio half of the path calls), a
-# program run, and libc's utime (a member of the libc class the source test
-# holds) -- and runs the door's own command (scripts/door/lint.sh) over the
+# program run, libc's utime (a member of the libc class the source test
+# holds), and std's copy between two handles -- and runs the door's own command (scripts/door/lint.sh) over the
 # copy twice, under the config the run hands it (CONFDIR, its clippy.toml).
 #
 # First under that config with one entry that names nothing: the run has to
@@ -62,6 +62,7 @@ std::fs::metadata	    #[cfg(debug_assertions)] let _ = std::fs::metadata("/");
 libc::remove	    unsafe { libc::remove(c"/".as_ptr()) };
 std::process::Command::new std::process::Command	    let _ = std::process::Command::new("true");
 libc::utime	    unsafe { libc::utime(c"/".as_ptr(), std::ptr::null()) };
+std::io::copy	    { let (mut a, mut b) = (std::io::empty(), std::io::sink()); let _ = std::io::copy(&mut a, &mut b); }
 EOF
 
 # The anchor: a function compiled on every target.

@@ -298,8 +298,8 @@ fn analyze(segs: &[PathBuf], want: usize, shape: Shape, comp: f64, sweep: bool) 
     parse_into(&mut scratch);
     let mut vbuf = GroupBuf::new();
     for (pi, path) in segs.iter().enumerate() {
-        let src = MmapBytes::open(path).expect("map");
-        let blob = Blob::open(MmapBytes::open(path).expect("map")).expect("open");
+        let src = unsafe { MmapBytes::open(path) }.expect("map");
+        let blob = Blob::open(unsafe { MmapBytes::open(path) }.expect("map")).expect("open");
         let off = blob.index_offset();
         let sec = src
             .slice_at(off, (src.len() - off) as usize)

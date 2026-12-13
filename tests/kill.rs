@@ -2,8 +2,9 @@
 //! acknowledged is in the store it left, the one batch it may have been
 //! inside is whole or absent, and nothing beyond it exists. This is what
 //! "durable" is held to -- process death, with the device's word taken for
-//! what it synced; power loss, where a device may lie about its sync, needs
-//! a rig that pulls the plug and is out of scope here (`docs/engine.md`).
+//! what it synced. Power loss, where what no sync covered is lost or torn,
+//! is held by `tests/power.rs` through the tests' file layer
+//! (`tests/cutfs`, `docs/engine.md`, "Crash injection").
 //!
 //! The test runs itself as the child: the test binary, told through the
 //! environment where the store is, opens it durable (`SyncPolicy::Always`,

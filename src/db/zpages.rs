@@ -6128,7 +6128,7 @@ mod tests {
     /// its slab.
     #[test]
     fn a_group_buffer_in_a_cell_leaves_it_for_a_group_that_does_not_fit() {
-        let slab = super::super::blocks::Slab::new(2240, 2);
+        let slab = super::super::blocks::Slab::new(2240, 2).unwrap();
         let mut buf = GroupBuf::in_cell(slab.take().unwrap());
         assert!(buf.is_cell() && buf.capacity_bytes() == 2240);
         let at = buf.bytes_for(2048).as_ptr() as usize;
@@ -9927,8 +9927,8 @@ mod tests {
     /// and how many bytes of the record region lie between records.
     fn check_segment_images(path: &std::path::Path, compact: bool) -> (usize, usize, usize) {
         use crate::bytes::Bytes;
-        let src = crate::MmapBytes::open(path).unwrap();
-        let blob = crate::Blob::open(crate::MmapBytes::open(path).unwrap()).unwrap();
+        let src = crate::MmapBytes::open_store(path).unwrap();
+        let blob = crate::Blob::open(crate::MmapBytes::open_store(path).unwrap()).unwrap();
         let off = blob.index_offset();
         let sec = src.slice_at(off, (src.len() - off) as usize).unwrap();
         let idx = crate::flatindex::FlatIndex::parse(sec).expect("a flat index");
@@ -9960,8 +9960,8 @@ mod tests {
     }
 
     fn fill_segment(path: &std::path::Path) -> (usize, usize) {
-        let src = crate::MmapBytes::open(path).unwrap();
-        let blob = crate::Blob::open(crate::MmapBytes::open(path).unwrap()).unwrap();
+        let src = crate::MmapBytes::open_store(path).unwrap();
+        let blob = crate::Blob::open(crate::MmapBytes::open_store(path).unwrap()).unwrap();
         use crate::bytes::Bytes;
         let off = blob.index_offset();
         let sec = src.slice_at(off, (src.len() - off) as usize).unwrap();

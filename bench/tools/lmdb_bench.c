@@ -6,8 +6,9 @@
  *   lmdb_bench DIR N MAP_GB [BATCH] [SCAN]
  *
  * N keys of sixteen decimal digits (`db_key_into`'s shape) with values of
- * a hundred bytes, loaded in order in write transactions of BATCH keys
- * (1000, the suite's batch), each committed with LMDB's default sync; then
+ * a hundred bytes, loaded in order with `MDB_APPEND`, as the suite's LMDB
+ * arms load in order, in write transactions of BATCH keys (1000, the
+ * suite's batch), each committed with LMDB's default sync; then
  * N point reads of keys drawn uniformly over the loaded set, on one thread,
  * through one read transaction held across them as the suite's arm holds
  * its own; then N/SCAN ordered scans of SCAN entries (100, the suite's
@@ -109,7 +110,7 @@ int main(int argc, char **argv) {
         for (; i < end; i++) {
             key_into(i, kb);
             for (int j = 0; j < 100; j++) vb[j] = (unsigned char)(i * 31 + j);
-            if ((rc = mdb_put(txn, dbi, &k, &v, 0))) return fail("put", rc);
+            if ((rc = mdb_put(txn, dbi, &k, &v, MDB_APPEND))) return fail("put", rc);
         }
         if ((rc = mdb_txn_commit(txn))) return fail("load commit", rc);
     }

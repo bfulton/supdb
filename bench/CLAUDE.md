@@ -40,8 +40,11 @@ class.
 **Never run two timing benchmarks at once.** Four cores measuring each
 other is not a measurement. This includes your own agents.
 
-**Two rows is not a band.** The gate says "no band yet" below
-three prior rows rather than pretending.
+**Nine rows is not a band.** The gate says "not judged" below a whole
+window of ten prior rows rather than pretending, and exits with a code of
+its own, since a row held to nothing has not passed: against three rows a
+third of the banked rows had an engine cell worse than every one, the
+engine as it was.
 
 **An A/B of two engine revisions is two runs, however you interleave
 them.** There is no arm for "the other revision", so the only honest shape
@@ -907,7 +910,7 @@ index and in-memory log for the store alone, a log of at least 1 GiB, so
 no bound the bounded rows use could hold it. FASTER allocates both at open,
 reads its log's files with `O_DIRECT` and reads nothing of the group it
 runs in, so the pass tells it the bound beside the key count
-(`engines::set_store_bound`) and it divides the bound
+(`engines::Sizing`) and it divides the bound
 (`engines::faster_sizes`). The first division left an eighth of the bound
 for the process and was killed seven seconds into the load at ten million
 keys under 1 GiB; the process's mappings mid-load, read beside FASTER's
@@ -1246,6 +1249,48 @@ read across a window the work has been made to fill and nothing else to
 enter; and the process's count is still printed beside the device's
 (`SUPDB_LOAD_PHASES`), since where they part says which pages were
 written twice.
+
+**A comparator the change redefined is no control, and the arm after it
+pays.** This request's own quick gate went red on one engine cell,
+`supdb-settle`'s ordered load at three hundred thousand keys at 0.62x over
+forty rounds, with the arm and its clock unchanged and the four other
+arms on the same load path in the slice at 0.98-1.00x. The request had
+redefined RocksDB's arm, so its cells differed between the builds, 232 of
+them worse and each printed as a control; and a round is one rep, whose
+order is the plan's, so in every round of both builds that load ran
+straight after `rocksdb-tuned`'s pass, the old arm's in one build and the
+new one's in the other. Alone the cell read 1.02x. The read now says a
+moved comparator is no control and withholds the ordered load of the arm
+after it (`DESIGN.md`, the pairing gate); the order by round is open
+(`ROADMAP.md`). The rules: a control is one code in both arms or it is a
+second thing under test, and a table that prints it as a control has to
+have checked; and "a predecessor every rep" holds of a pairing's rounds as
+of a row's reps.
+
+**A pass one build alone runs stands before the phases both run.** The
+same request added the `multi` pass, a store of its own loaded, dropped
+and removed, and placed it before `recover`. Its cells were printed as
+new and judged by nothing, which was right, and the ordered recovery's
+cold opens straight after it were judged against a base that came to
+them from the threaded mixes: four red cells in one hosted run and one
+in the run before, no cell twice, with `recover-shuffled`, the same code
+one phase on, level in all 316 of its cells both times. The head's rounds
+run its row less the passes its base does not name now (`quick-gate.sh`,
+`left_out`; `bench run --without`) and the read says which. The first fix
+handed both builds the list of names they shared, and a list of names is
+not the row: `--passes` turns on what it names, `mixes-threaded` for every
+arm among them, and cannot name the row's own threaded mixes at all, so
+every arm of every round ran a pass the row gives two arms, the slices ran
+twice as long and four of six were cut by their limit, on a head whose
+change was meant to make the two builds' rounds alike. Its self-test had
+stand-ins whose passes were two names and no default, so nothing in it
+could differ from a row. The rules: what a pairing runs is what both sides
+can run, since a phase only one side has is a difference before every
+phase after it; a red family is read against the same code one phase
+later before it is read as the engine's; a default is changed by saying
+what is taken from it, never by restating it; and a change to what a run
+does is held to the run's own plan printed both ways, on the real binary,
+before it is pushed.
 
 ## One repository
 

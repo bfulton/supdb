@@ -37,6 +37,10 @@
 # file meanwhile). Code the run's build compiles out is held by text
 # against these same entries (tests/source.rs, `cfgout`).
 disallowed-methods = [
+  # std::io::copy between two files is the kernel's copy_file_range, then
+  # sendfile: bytes written into a file, through the door alone
+  # (vault::copy_synced), where the tests' file layer sees them.
+  { path = "std::io::copy", reason = "copy into a file through crate::db::vault" },
   # std::fs by path
   { path = "std::fs::File::open", reason = "open through crate::db::vault" },
   { path = "std::fs::File::create", reason = "create through crate::db::vault" },

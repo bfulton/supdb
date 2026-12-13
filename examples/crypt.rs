@@ -75,7 +75,9 @@ fn main() -> Result<()> {
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     match args[..] {
         ["encrypt", keyfile, input, output] => {
-            let (aead, src) = (key(Path::new(keyfile))?, MmapBytes::open(Path::new(input))?);
+            let (aead, src) = (key(Path::new(keyfile))?, unsafe {
+                MmapBytes::open(Path::new(input))
+            }?);
             publish(Path::new(output), |f| {
                 let h = crypt::encrypt(&src, f, &aead, &EncryptOptions::default())?;
                 println!("{} bytes in {} chunks", h.stored_len(), h.chunks());
@@ -83,8 +85,10 @@ fn main() -> Result<()> {
             })
         }
         ["decrypt", keyfile, input, output] => {
-            let src =
-                Encrypted::open(MmapBytes::open(Path::new(input))?, key(Path::new(keyfile))?)?;
+            let src = Encrypted::open(
+                unsafe { MmapBytes::open(Path::new(input)) }?,
+                key(Path::new(keyfile))?,
+            )?;
             publish(Path::new(output), |f| {
                 let mut buf = vec![0u8; 1 << 20];
                 let mut at = 0;
@@ -99,7 +103,7 @@ fn main() -> Result<()> {
             })
         }
         ["header", input] => {
-            let h = Header::read(&MmapBytes::open(Path::new(input))?)?;
+            let h = Header::read(&unsafe { MmapBytes::open(Path::new(input)) }?)?;
             println!(
                 "plaintext {} bytes, chunks of {}, key id {:#x}, id {}",
                 h.plain_len(),
