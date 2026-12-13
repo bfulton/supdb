@@ -267,3 +267,26 @@ pub use db::{
     ZInject, ZPages, ZStride, MAX_KEY_LEN, MAX_VALUE_LEN, MERGE_AHEAD_WINDOW, STORE_FORMAT,
     STORE_FORMAT_OLDEST,
 };
+
+/// Waits until `done` holds, and fails the test with what `what` says if it
+/// does not within a minute: the unit tests' wait for the count an event
+/// leaves, as `tests/common`'s `wait_for` is the integration tests'. Its
+/// baseline is read by the caller before the event is caused.
+#[cfg(test)]
+pub(crate) fn wait_for_with(mut done: impl FnMut() -> bool, what: impl FnOnce() -> String) {
+    let t = std::time::Instant::now();
+    while !done() {
+        if t.elapsed() > std::time::Duration::from_secs(60) {
+            panic!("waited a minute for: {}", what());
+        }
+        // The one sleep of a wait (tests/data/sleeps.txt): it paces the
+        // reads of the count, and decides nothing.
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+}
+
+/// `wait_for_with`, its failure's words fixed.
+#[cfg(test)]
+pub(crate) fn wait_for(what: &str, done: impl FnMut() -> bool) {
+    wait_for_with(done, || what.to_string());
+}

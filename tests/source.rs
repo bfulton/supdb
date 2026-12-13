@@ -9676,3 +9676,194 @@ mod tests {
         "{hits:?}"
     );
 }
+
+// ---------------------------------------------------------------------------
+// The sleeps: a sleep in a test is an item with its reason.
+//
+// Every `sleep` in `tests/` and in the library's test code (`cfg(test)`)
+// is counted by (file, scope) and held exactly to `tests/data/sleeps.txt`,
+// where each kept one says why no count can stand in for it; across a
+// change, `sh scripts/check.sh lists` holds the file to going down
+// (scripts/ratchet.py). A test waits for the count an event leaves
+// (`tests/common`'s `wait_for`), never for time to pass. The count reads
+// the code: a call (`thread::sleep(..)`, `sleep(..)`), and the function
+// handed over as a value (`.unlent(thread::sleep)`), but not a method of
+// that name (`.sleep()`) or its definition (`fn sleep`). A `use` that
+// brings a sleep in is refused, since a call through a rename holds no
+// `sleep` the count sees. `SUPDB_SLEEPS_PRINT=1` prints the measured table
+// in the file's format.
+// ---------------------------------------------------------------------------
+
+type SleepKey = (String, String);
+
+/// Every `.rs` file under `tests/`, by path from the root.
+fn test_sources(root: &Path) -> BTreeMap<String, String> {
+    fn walk(dir: &Path, root: &Path, out: &mut BTreeMap<String, String>) {
+        let mut entries: Vec<PathBuf> = std::fs::read_dir(dir)
+            .expect("tests/ lists")
+            .map(|e| e.expect("an entry").path())
+            .collect();
+        entries.sort();
+        for p in entries {
+            if p.is_dir() {
+                walk(&p, root, out);
+            } else if p.extension().is_some_and(|e| e == "rs") {
+                let rel = p
+                    .strip_prefix(root)
+                    .unwrap()
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                let bytes = std::fs::read(&p).expect("a file under tests/ reads");
+                out.insert(rel, String::from_utf8_lossy(&bytes).into_owned());
+            }
+        }
+    }
+    let mut out = BTreeMap::new();
+    walk(&root.join("tests"), root, &mut out);
+    out
+}
+
+/// The library's sources and the tests', together.
+fn all_sources(root: &Path) -> BTreeMap<String, String> {
+    let mut out = sources(root);
+    out.extend(test_sources(root));
+    out
+}
+
+/// The sleeps of `src`, by (file, scope), with the lines of each; or the
+/// lines that bring a sleep in by a `use`.
+#[allow(clippy::type_complexity)]
+fn sleeps_measure(
+    src: &BTreeMap<String, String>,
+) -> Result<(BTreeMap<SleepKey, usize>, BTreeMap<SleepKey, Vec<usize>>), String> {
+    let mut counts: BTreeMap<SleepKey, usize> = BTreeMap::new();
+    let mut at: BTreeMap<SleepKey, Vec<usize>> = BTreeMap::new();
+    let mut errs = Vec::new();
+    for (f, text) in src.iter().filter(|(f, _)| f.ends_with(".rs")) {
+        let all = f.starts_with("tests/");
+        let lines = regions(text);
+        let (s, line_of) = joined(&lines, true);
+        let ws = words(&s);
+        for (k, (i, w)) in ws.iter().enumerate() {
+            if w != "sleep" {
+                continue;
+            }
+            let l = &lines[line_of[*i]];
+            if !all && !l.test {
+                continue;
+            }
+            if k > 0 && ws[k - 1].1 == "fn" {
+                continue;
+            }
+            let before = back_ws(&s, *i);
+            if before > 0 && s[before - 1] == '.' {
+                continue;
+            }
+            // Inside a `use`: the last `use` before it with no `;` between.
+            let in_use = ws[..k]
+                .iter()
+                .rev()
+                .find(|(_, w)| w == "use")
+                .is_some_and(|(u, _)| !s[*u..*i].contains(&';'));
+            let ln = line_of[*i] + 1;
+            if in_use {
+                errs.push(format!(
+                    "{f}:{ln}: a use that brings a sleep in, which the sleep count cannot follow through a rename: call it as thread::sleep"
+                ));
+                continue;
+            }
+            let key = (f.clone(), l.scope.clone());
+            *counts.entry(key.clone()).or_insert(0) += 1;
+            at.entry(key).or_default().push(ln);
+        }
+    }
+    if errs.is_empty() {
+        Ok((counts, at))
+    } else {
+        Err(errs.join("\n"))
+    }
+}
+
+/// `tests/data/sleeps.txt`: file, scope, count, reason.
+fn sleeps_parse(text: &str) -> Result<BTreeMap<SleepKey, usize>, String> {
+    let mut out = BTreeMap::new();
+    for (i, l) in text.lines().enumerate() {
+        if l.starts_with('#') || l.trim().is_empty() {
+            continue;
+        }
+        let c: Vec<&str> = l.split('\t').collect();
+        let bad = |why: &str| format!("tests/data/sleeps.txt line {}: {why}: {l}", i + 1);
+        if c.len() < 4 || c[3].trim().is_empty() {
+            return Err(bad("four columns, the last a reason"));
+        }
+        let n: usize = c[2]
+            .parse()
+            .map_err(|_| bad("a count that is not a number"))?;
+        if n == 0 {
+            return Err(bad("a count of zero"));
+        }
+        if out.insert((c[0].into(), c[1].into()), n).is_some() {
+            return Err(bad("a key listed twice"));
+        }
+    }
+    Ok(out)
+}
+
+/// The sleeps' verdict over `src` against the listed table.
+fn sleeps_check(src: &BTreeMap<String, String>, listed: &str) -> Result<(), String> {
+    let want = sleeps_parse(listed)?;
+    let (have, at) = sleeps_measure(src)?;
+    if std::env::var_os("SUPDB_SLEEPS_PRINT").is_some() {
+        for ((file, scope), n) in &have {
+            let lines: Vec<String> = at[&(file.clone(), scope.clone())]
+                .iter()
+                .map(|l| l.to_string())
+                .collect();
+            println!("{file}\t{scope}\t{n}\t? {}", lines.join(","));
+        }
+    }
+    let keys: BTreeSet<&SleepKey> = have.keys().chain(want.keys()).collect();
+    let mut errs = Vec::new();
+    for k in keys {
+        let (h, w) = (
+            have.get(k).copied().unwrap_or(0),
+            want.get(k).copied().unwrap_or(0),
+        );
+        if h == w {
+            continue;
+        }
+        let (file, scope) = k;
+        let lines = at
+            .get(k)
+            .map(|v| {
+                v.iter()
+                    .map(|l| l.to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            })
+            .unwrap_or_default();
+        errs.push(if h > w {
+            format!("{file} {scope}: {h} > {w} listed: a sleep with no reason (lines {lines}); wait for the count the event leaves, or list it with why none can")
+        } else {
+            format!("{file} {scope}: {h} < {w} listed: lower tests/data/sleeps.txt")
+        });
+    }
+    if errs.is_empty() {
+        Ok(())
+    } else {
+        Err(errs.join("\n"))
+    }
+}
+
+fn sleeps_listed(root: &Path) -> String {
+    std::fs::read_to_string(root.join("tests/data/sleeps.txt"))
+        .expect("tests/data/sleeps.txt reads")
+}
+
+#[test]
+fn every_sleep_in_a_test_is_listed_with_its_reason() {
+    let root = root();
+    if let Err(e) = sleeps_check(&all_sources(&root), &sleeps_listed(&root)) {
+        panic!("the sleeps:\n{e}");
+    }
+}
