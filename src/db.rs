@@ -12829,7 +12829,7 @@ impl SegmentWriter {
             tail_spans: Vec::new(),
             mode: None,
             recs_len: 0,
-            recs_cap: opts.max_recs.min(flatindex::MAX_RECS),
+            recs_cap: opts.max_recs().min(flatindex::MAX_RECS),
             recs_cut: usize::MAX,
             rec_offs: blocks::BigVec::new(blocks::Site::WriterOffs, opts.maps()),
             hashes: blocks::BigVec::new(blocks::Site::WriterHashes, opts.maps()),
@@ -15043,6 +15043,7 @@ pub struct SegmentOptions {
     /// open refuses a limit its largest record passes (`check_options`).
     /// To put a merge's cut ahead of a key under a test without a limit
     /// this low, `Db::set_merge_cut_bytes` moves the cut alone.
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub max_recs: usize,
     /// The seed the segment's key index is keyed by (`flatindex::Seed`),
@@ -15050,6 +15051,18 @@ pub struct SegmentOptions {
     /// A store hands its seals and merges the one its open drew, so a read
     /// over its pieces hashes a key once.
     pub seed: Option<flatindex::Seed>,
+}
+
+impl SegmentOptions {
+    #[cfg(feature = "testing")]
+    pub(crate) fn max_recs(&self) -> usize {
+        self.max_recs
+    }
+    #[cfg(not(feature = "testing"))]
+    #[inline(always)]
+    pub(crate) fn max_recs(&self) -> usize {
+        flatindex::MAX_RECS
+    }
 }
 
 impl SegmentOptions {
@@ -15234,6 +15247,7 @@ impl Default for SegmentOptions {
             buffers_mapped: false,
             piece_mapped: false,
             piece_kept: PieceKept::default(),
+            #[cfg(feature = "testing")]
             max_recs: flatindex::MAX_RECS,
             seed: None,
         }
@@ -24495,7 +24509,7 @@ const RECORD_OVERHEAD: usize = 32;
 /// batch larger than the limit in one commit is one table, and the
 /// refusal stands behind it.
 fn hold_seal_under_recs(opts: &mut Options) {
-    opts.seal_bytes = opts.seal_bytes.min(opts.segment.max_recs / 4);
+    opts.seal_bytes = opts.seal_bytes.min(opts.segment.max_recs() / 4);
 }
 
 /// Where a writer's key section is full ahead of a key (`SegmentWriter::
@@ -24524,7 +24538,7 @@ fn record_most(inline_bytes: usize) -> Option<usize> {
 
 /// The records a table may hold before it is full (`MemTable::recs_bound`).
 fn recs_bound(opts: &Options) -> usize {
-    opts.segment.max_recs / 4
+    opts.segment.max_recs() / 4
 }
 
 /// The bytes of a merge's input files together, each read by `len`
@@ -24572,7 +24586,7 @@ fn check_options(opts: &Options) -> Result<()> {
     // A record no output can hold alone, its key the longest and its run
     // inline, which no cut ahead of a key can help (`Emitter::cut`): the
     // limit is the flat index's, or one a test lowered.
-    let cap = opts.segment.max_recs.min(flatindex::MAX_RECS);
+    let cap = opts.segment.max_recs().min(flatindex::MAX_RECS);
     match record_most(opts.inline_bytes) {
         Some(most) if most <= cap => {}
         most => {
@@ -78644,7 +78658,7 @@ impl Maint {
         // their records, are under the cut: every merge at the suite's
         // sizes, for which the walk over the segments below was 758
         // instructions a landing's merge (`cost`, land).
-        let recs_cut = self.opts.segment.max_recs / 4 * 3;
+        let recs_cut = self.opts.segment.max_recs() / 4 * 3;
         let recs_keys = if self.opts.merge_past_recs() || bytes < recs_cut as u64 {
             usize::MAX
         } else {

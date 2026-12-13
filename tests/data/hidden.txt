@@ -212,7 +212,6 @@ Reader::shared_lean_ops	statistic	read by the suite's counters
 Reader::shared_rmw_below	statistic	read by the suite's counters
 Reader::zpage_heat	statistic	read by the suite's counters
 SegmentOptions::buffers_mapped	experiment	set by no arm: to be sorted
-SegmentOptions::max_recs	experiment	set by no arm: to be sorted
 SegmentOptions::piece_kept	internal	the store's kept mappings handed to its writers; set by the store, never by a caller
 SegmentOptions::piece_mapped	experiment	set by no arm: to be sorted
 StoreCipher::cache_bytes_set	statistic	read by the suite's counters
