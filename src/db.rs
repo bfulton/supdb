@@ -1639,6 +1639,10 @@ const SCAN_FORMS_OFF_WINDOW: u32 = 512;
 /// the field, under `testing`.
 const UPKEEP_KEEP_BYTES: usize = 0;
 
+/// `Options::zpages_ahead_builders` as the library ships it; a test sets
+/// the field, under `testing`.
+const ZPAGES_AHEAD_BUILDERS: usize = 2;
+
 #[derive(Clone, Debug)]
 pub struct Options {
     /// When a commit is made durable (`SyncPolicy`): `Always`, the default,
@@ -4023,6 +4027,7 @@ pub struct Options {
     /// the install came a second into C where it had come three to four,
     /// and C read 1.46x and 1.39x in two sittings (`docs/engine.md`). 1 is
     /// the one builder.
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub zpages_ahead_builders: usize,
     /// A partition with no form file attached whose raw records
@@ -4994,6 +4999,15 @@ impl Options {
     /// its accessor, which is the field under the feature and nothing in a
     /// build without it, where the option does not exist.
     #[cfg(feature = "testing")]
+    pub(crate) fn zpages_ahead_builders(&self) -> usize {
+        self.zpages_ahead_builders
+    }
+    #[cfg(not(feature = "testing"))]
+    #[inline(always)]
+    pub(crate) fn zpages_ahead_builders(&self) -> usize {
+        ZPAGES_AHEAD_BUILDERS
+    }
+    #[cfg(feature = "testing")]
     pub(crate) fn upkeep_keep_bytes(&self) -> usize {
         self.upkeep_keep_bytes
     }
@@ -5444,7 +5458,8 @@ impl Default for Options {
             forms_fit_when_short: true,
             wal_hold_bytes: 64 << 20,
             held_frames: true,
-            zpages_ahead_builders: 2,
+            #[cfg(feature = "testing")]
+            zpages_ahead_builders: ZPAGES_AHEAD_BUILDERS,
             zpages_cover_resident: true,
             zpages_under_cipher: true,
             zpages_suspect_at_crossing: true,
@@ -76758,7 +76773,7 @@ impl Maint {
             dir: self.dir.clone(),
             plan,
             shared: self.shared.clone(),
-            slots: self.opts.zpages_ahead_builders.max(1),
+            slots: self.opts.zpages_ahead_builders().max(1),
             trace: self.z_trace,
             epoch: self.z_epoch,
         }))
@@ -76902,7 +76917,7 @@ impl Maint {
         // The second build ahead, beside a build ahead in the builder's
         // slot and never beside the controller's own job: started into the
         // builder's slot, which `z_start` fills, and moved to its own.
-        if self.opts.zpages_ahead_builders >= 2
+        if self.opts.zpages_ahead_builders() >= 2
             && self.zahead.is_none()
             && self.zbuild.as_ref().is_some_and(|b| b.dormant)
         {

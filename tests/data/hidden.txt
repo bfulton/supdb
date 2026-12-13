@@ -147,7 +147,6 @@ Options::upkeep_inline_bursts	experiment	set by no arm: to be sorted
 Options::upkeep_pace_syncs_bp	arm	supdb-nopacesyncs, supdb-pacesyncs5
 Options::upkeep_yields	arm	supdb-passyield
 Options::wal_ahead_bytes	arm	supdb-walprefill
-Options::zpages_ahead_builders	experiment	set by no arm: to be sorted
 Options::zpages_ask_dropped	arm	supdb-zaskdropped, supdb-zloadend, supdb-znoaskdropped
 Options::zpages_attach_eager	experiment	set by no arm: to be sorted
 Options::zpages_build_at_finish	experiment	set by no arm: to be sorted
