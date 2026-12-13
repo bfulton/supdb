@@ -52839,7 +52839,7 @@ impl Db {
     /// is a store from before manifests, of format version 1, which this
     /// release does not read (`STORE_FORMAT_OLDEST`), refused by `named`,
     /// the directory the caller named.
-    fn no_slot_refusal(dir: &Path, named: &Path, cipher: bool) -> Result<std::io::Error> {
+    fn no_slot_refusal(dir: &Path, named: &Path, sealed: bool) -> Result<std::io::Error> {
         let on_disk = vault::names(dir)?;
         let listed = {
             let mut l = on_disk.clone();
@@ -52871,7 +52871,7 @@ impl Db {
                 onefile::NAME
             )));
         }
-        if cipher && vault::holds_envelopes(dir)? {
+        if sealed && vault::holds_envelopes(dir)? {
             return Ok(err(
                 "refused: no manifest slot can be read, beside the envelopes of \
                      segments only a slot names; nothing was removed",

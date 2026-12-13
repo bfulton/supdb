@@ -100,7 +100,7 @@ src/db.rs	Db::open	vault::fitted	code	1	stays	the open gives its listing the slo
 src/db.rs	Db::open	vault::Vault	code	1	stays	the open names the mode; S5 takes one cipher token (cipher_controller call)
 src/db.rs	Db::open	vault::real	code	1	S6	the log's pass-by-name surfaced in the engine (check 2.3)
 src/db.rs	Db::open	vault::refuse_marked	code	2	stays	the open names the mode; S5 takes one cipher token (cipher_controller call)
-src/db.rs	Db::open_refusals	cipher	code	3	stays	the open names the mode; split out of Db::open since 3b36b029
+src/db.rs	Db::open_refusals	cipher	code	2	stays	the open names the mode; split out of Db::open since 3b36b029
 src/db.rs	Db::open_refusals	envelope	code	2	stays	the open names the mode; split out of Db::open since 3b36b029
 src/db.rs	Db::open_refusals	vault::holds_envelopes	code	1	stays	the open names the mode; split out of Db::open since 3b36b029
 src/db.rs	Db::open_refusals	vault::on_device	code	1	stays	the open names the mode; split out of Db::open since 3b36b029
