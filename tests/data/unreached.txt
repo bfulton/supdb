@@ -543,7 +543,6 @@ src/db.rs	impl WriterHelper::fn run	1	untested
 src/db.rs	impl<'a>PartReader<'a>::fn values_at	1	untested
 src/db.rs	impl<'a>Slicer<'a>::fn finish	1	untested
 src/db.rs	impl<'s>BuildCtx<'s>::fn copy_block	1	untested
-src/db.rs	impl<'s>BuildCtx<'s>::fn copy_from_deltas	1	race	the copy fitted (blk.fit) only where the forms fit, which a store's bound or shortage of memory decides by schedule: counted 1 in two whole runs on one tree (24bb2129, 879532a6); held by a test once a copy's fitting can be read (a seam that says a converted copy holds no slack)
 src/db.rs	impl<'s>BuildCtx<'s>::fn deltas_for	1	untested
 src/db.rs	impl<'s>BuildCtx<'s>::fn materialize	1	untested
 src/db.rs	impl<'s>BuildCtx<'s>::fn materialize_with	1	untested

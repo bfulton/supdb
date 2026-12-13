@@ -66855,6 +66855,9 @@ impl<'s> BuildCtx<'s> {
         if self.fit {
             blk.fit();
         }
+        // A test's: what the copy holds and has room for (`race_held`).
+        #[cfg(test)]
+        race_held::copied_from_deltas(self.fit, &blk);
         Ok(blk)
     }
     /// The first rank in `rank..end` whose key is not below `uk`, or `end`,
@@ -86677,9 +86680,77 @@ mod race_held {
 
     thread_local! {
         static ID_CACHE_SWAP: Cell<Option<Box<dyn FnOnce()>>> = const { Cell::new(None) };
+        /// Each copy `BuildCtx::copy_from_deltas` made on this thread:
+        /// whether it was asked to fit, and the room its buffers hold past
+        /// what they hold.
+        static DELTA_COPIES: RefCell<Vec<(bool, usize)>> = const { RefCell::new(Vec::new()) };
         #[allow(clippy::type_complexity)]
         static LEND_SEAM: RefCell<Option<Box<dyn FnMut(&Lend, TakeAt)>>> =
             const { RefCell::new(None) };
+    }
+
+    /// `BuildCtx::copy_from_deltas`'s: the copy it is about to return.
+    pub(super) fn copied_from_deltas(fit: bool, blk: &CachedBlock) {
+        let slack = (blk.keys.capacity() - blk.keys.len())
+            + (blk.vals.capacity() - blk.vals.len())
+            + (blk.ents.capacity() - blk.ents.len()) * std::mem::size_of::<[u32; 4]>();
+        DELTA_COPIES.with(|c| c.borrow_mut().push((fit, slack)));
+    }
+
+    /// A copy made from a sparse form's deltas, where the forms are kept to
+    /// fit (`Options::forms_to_fit`), is fitted: its buffers hold no room
+    /// past what they hold. In a whole run a copy was asked to fit only
+    /// where the store's bound or a shortage of memory made the forms fit.
+    #[test]
+    fn a_copy_from_deltas_where_forms_fit_holds_no_room() {
+        let d =
+            std::env::temp_dir().join(format!("supdb-next-race-held-fit-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let opts = Options {
+            seal_bytes: 1 << 20,
+            partition_bytes: Some(64 << 10),
+            scan_block_cache: true,
+            upkeep: Upkeep::Inline,
+            forms_to_fit: true,
+            ..Options::default()
+        };
+        let mut db = Db::create(&d, opts).unwrap();
+        let key = |k: u32| format!("key-{k:05}").into_bytes();
+        for k in (0..1200).step_by(3) {
+            db.append(&key(k), format!("p{k}").as_bytes());
+        }
+        db.commit().unwrap();
+        db.flush().unwrap();
+        DELTA_COPIES.with(|c| c.borrow_mut().clear());
+        let before = db.forms_events()[13];
+        for off in [0u32, 3, 6, 9, 12] {
+            for k in (off..1200).step_by(15) {
+                db.append(&key(k), format!("u{k}").as_bytes());
+                if k % 45 == off {
+                    db.append(&key(k), format!("v{k}").as_bytes());
+                }
+                if k % 75 == off {
+                    db.append(&key(k + 1), b"new");
+                }
+            }
+            db.commit().unwrap();
+            db.scan(&key(0), usize::MAX, |_, _| ()).unwrap();
+        }
+        assert!(
+            db.forms_events()[13] > before,
+            "premise: dense forms were converted from their own deltas"
+        );
+        let copies = DELTA_COPIES.with(|c| c.borrow().clone());
+        assert!(
+            !copies.is_empty() && copies.iter().all(|&(fit, _)| fit),
+            "premise: the copies made here, each asked to fit: {copies:?}"
+        );
+        assert!(
+            copies.iter().all(|&(_, slack)| slack == 0),
+            "a copy kept to fit holds room past what it holds: {copies:?}"
+        );
+        drop(db);
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     /// `IdCache::put`'s: the hook set on this thread, once, between the
