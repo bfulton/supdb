@@ -1625,11 +1625,3 @@ a tenth behind its comparator or behind a shape the engine already reaches.
   Done when errors are a type whose kinds a caller matches, a `Txn` reads
   its writes by key, a scan can be held as an iterator with the callback's
   rate unmoved, and a job builds at `rust-version`.
-- [ ] **Tests that wait for a count, and runs nobody starts.** Tests sleep
-  where a count would say the event happened, the test files each carry a
-  copy of the scratch-directory helper, nothing measures which lines the
-  tests reach, and the fuzz runs for as long as a gate lets it. Done when a
-  sleep in a test is an item with its reason, as an allowance is,
-  `tests/common` has the one helper, a coverage run names the engine's
-  lines no test reaches, and a scheduled job runs the fuzz for hours under
-  each switch and banks what it finds.
