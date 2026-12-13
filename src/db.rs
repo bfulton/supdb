@@ -1611,6 +1611,10 @@ const FORMS_SETTLE_BACKLOG_PCT: usize = 2;
 /// the field, under `testing`.
 const MERGE_BYTES_CAP: u64 = 64 << 20;
 
+/// `Options::merge_parallel` as the library ships it; a test sets
+/// the field, under `testing`.
+const MERGE_PARALLEL: usize = 2;
+
 #[derive(Clone, Debug)]
 pub struct Options {
     /// When a commit is made durable (`SyncPolicy`): `Always`, the default,
@@ -3650,6 +3654,7 @@ pub struct Options {
     /// 1.14x and 1.53x, and in core at three million keys every lag pass
     /// 1.13-1.80x and its bursts 1.05-1.11x (`docs/engine.md`). One, a
     /// test's, is the shape before.
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub merge_parallel: usize,
     /// The most partition merges in flight while the writer's commits see
@@ -4959,6 +4964,15 @@ impl Options {
     /// its accessor, which is the field under the feature and nothing in a
     /// build without it, where the option does not exist.
     #[cfg(feature = "testing")]
+    pub(crate) fn merge_parallel(&self) -> usize {
+        self.merge_parallel
+    }
+    #[cfg(not(feature = "testing"))]
+    #[inline(always)]
+    pub(crate) fn merge_parallel(&self) -> usize {
+        MERGE_PARALLEL
+    }
+    #[cfg(feature = "testing")]
     pub(crate) fn merge_bytes_cap(&self) -> u64 {
         self.merge_bytes_cap
     }
@@ -5322,7 +5336,8 @@ impl Default for Options {
             merge_plan_idle: true,
             #[cfg(feature = "testing")]
             merge_bytes_cap: MERGE_BYTES_CAP,
-            merge_parallel: 2,
+            #[cfg(feature = "testing")]
+            merge_parallel: MERGE_PARALLEL,
             merge_parallel_quiet: 3,
             bounds_by_heads: true,
             land_bounds_read: true,
@@ -71937,7 +71952,7 @@ impl Maint {
     /// read having come since (`Shared::write_quiet`), and the compact form
     /// is installed.
     fn merges_room(&self) -> usize {
-        let base = self.opts.merge_parallel.max(1);
+        let base = self.opts.merge_parallel().max(1);
         if self.opts.merge_parallel_quiet > base
             && self.shared.write_quiet.load(AtomicOrdering::Acquire)
             && self.shared.zgate.is_z()
@@ -78629,7 +78644,7 @@ impl Maint {
         if !self.compacting.is_empty() {
             SealCounts::add(&self.shared.seal_counts.merges_beside, 1);
         }
-        if self.compacting.len() >= self.opts.merge_parallel.max(1) {
+        if self.compacting.len() >= self.opts.merge_parallel().max(1) {
             SealCounts::add(&self.shared.seal_counts.merges_quiet, 1);
         }
         self.compacting.push(Merging {
