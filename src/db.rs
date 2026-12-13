@@ -1635,6 +1635,10 @@ const SCAN_FORMS_OFF_STALE_WRITES: u32 = 512;
 /// the field, under `testing`.
 const SCAN_FORMS_OFF_WINDOW: u32 = 512;
 
+/// `Options::upkeep_keep_bytes` as the library ships it; a test sets
+/// the field, under `testing`.
+const UPKEEP_KEEP_BYTES: usize = 0;
+
 #[derive(Clone, Debug)]
 pub struct Options {
     /// When a commit is made durable (`SyncPolicy`): `Always`, the default,
@@ -3224,6 +3228,7 @@ pub struct Options {
     /// machine's memory), and where that cannot be read the count alone
     /// bounds them. A look further behind than the tables kept drops the
     /// writer's tables, as it does past the count.
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub upkeep_keep_bytes: usize,
     /// The bytes the frozen tables may take, each counted as
@@ -4989,6 +4994,15 @@ impl Options {
     /// its accessor, which is the field under the feature and nothing in a
     /// build without it, where the option does not exist.
     #[cfg(feature = "testing")]
+    pub(crate) fn upkeep_keep_bytes(&self) -> usize {
+        self.upkeep_keep_bytes
+    }
+    #[cfg(not(feature = "testing"))]
+    #[inline(always)]
+    pub(crate) fn upkeep_keep_bytes(&self) -> usize {
+        UPKEEP_KEEP_BYTES
+    }
+    #[cfg(feature = "testing")]
     pub(crate) fn scan_forms_off_window(&self) -> u32 {
         self.scan_forms_off_window
     }
@@ -5384,7 +5398,8 @@ impl Default for Options {
             #[cfg(feature = "testing")]
             scan_forms_off_ghost_bits: SCAN_FORMS_OFF_GHOST_BITS,
             scan_forms_off_flip: false,
-            upkeep_keep_bytes: 0,
+            #[cfg(feature = "testing")]
+            upkeep_keep_bytes: UPKEEP_KEEP_BYTES,
             frozen_bytes: 0,
             settle_apply_looks: true,
             upkeep_yields: false,
@@ -58245,8 +58260,8 @@ impl Db {
     /// `Options::upkeep_keep_bytes` resolved: as given, or an eighth of
     /// the memory available, or no bound where that cannot be read.
     fn resolve_keep_bytes(opts: &Options, platform: Platform<'_>) -> u64 {
-        if opts.upkeep_keep_bytes > 0 {
-            return opts.upkeep_keep_bytes as u64;
+        if opts.upkeep_keep_bytes() > 0 {
+            return opts.upkeep_keep_bytes() as u64;
         }
         platform.budget(opts).map_or(u64::MAX, |b| b.limit / 8)
     }

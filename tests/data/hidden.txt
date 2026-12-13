@@ -144,7 +144,6 @@ Options::snapshot_carry	arm	supdb-snapcarry
 Options::upkeep_alert	arm	supdb-heldinline, supdb-heldnoalert, supdb-ingestnoalert
 Options::upkeep_alert_poll_us	experiment	set by no arm: to be sorted
 Options::upkeep_inline_bursts	experiment	set by no arm: to be sorted
-Options::upkeep_keep_bytes	experiment	set by no arm: to be sorted
 Options::upkeep_pace_syncs_bp	arm	supdb-nopacesyncs, supdb-pacesyncs5
 Options::upkeep_yields	arm	supdb-passyield
 Options::wal_ahead_bytes	arm	supdb-walprefill
