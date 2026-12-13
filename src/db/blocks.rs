@@ -60,11 +60,15 @@ pub(crate) enum Site {
     WriterSpans,
     WriterOffs,
     WriterHashes,
+    /// A segment writer's buffer of the piece it writes next.
+    WriterBuf,
     /// The trailer a finish composes: the directory and the hash slots.
     Trailer,
     /// An ordered index builder's copy of the keys and where each starts.
     IndexKeys,
     IndexStarts,
+    /// An ordered index as it is composed: a head a key.
+    IndexHeads,
     /// A merge's key list: the keys cut short and where each starts.
     ListKeys,
     ListOffs,
@@ -75,7 +79,7 @@ pub(crate) enum Site {
 
 impl Site {
     /// The sites a store's jobs have, in the order `big_maps` answers.
-    pub(crate) const ALL: [(Site, &'static str); 12] = [
+    pub(crate) const ALL: [(Site, &'static str); 14] = [
         (Site::SortRecs, "sort records"),
         (Site::SortScratch, "sort scratch"),
         (Site::SortOrder, "sort order"),
@@ -83,9 +87,11 @@ impl Site {
         (Site::WriterSpans, "writer spans"),
         (Site::WriterOffs, "writer offsets"),
         (Site::WriterHashes, "writer hashes"),
+        (Site::WriterBuf, "writer buffer"),
         (Site::Trailer, "trailer"),
         (Site::IndexKeys, "index keys"),
         (Site::IndexStarts, "index starts"),
+        (Site::IndexHeads, "index heads"),
         (Site::ListKeys, "list keys"),
         (Site::ListOffs, "list offsets"),
     ];
@@ -127,7 +133,20 @@ pub(crate) fn job_fallbacks() -> usize {
 
 /// The `BigVec` buffers that became mappings, by site, process-wide,
 /// ever: what a test holds a store's jobs to having done.
-static BIG_MAPS: [AtomicUsize; 13] = [const { AtomicUsize::new(0) }; 13];
+static BIG_MAPS: [AtomicUsize; 15] = [const { AtomicUsize::new(0) }; 15];
+
+/// The bytes of the `BigVec` mappings standing now, by site, process-wide:
+/// whose a large mapping is, read beside the blocks by length.
+static BIG_LIVE: [AtomicUsize; 15] = [const { AtomicUsize::new(0) }; 15];
+
+/// The bytes the jobs' mappings hold standing now, by site, as `Site::ALL`
+/// names them.
+pub(crate) fn big_live() -> Vec<(&'static str, usize)> {
+    Site::ALL
+        .iter()
+        .map(|&(s, name)| (name, BIG_LIVE[s as usize].load(Ordering::Relaxed)))
+        .collect()
+}
 
 /// The count of `BigVec` buffers that have become mappings, by site, as
 /// `Site::ALL` names them.
@@ -443,6 +462,101 @@ pub(crate) unsafe fn free(p: *mut u8, len: usize, mapped: bool) {
     unsafe { std::alloc::dealloc(p, layout) };
 }
 
+/// What a table's blocks cost while they are out, in the allocator's bytes:
+/// the table's own count, the store's count over every table it has made
+/// and not yet freed, and the table's top, which a block that takes the
+/// table's count to it or past marks the table `full`
+/// (`Reader::room_top`). The top is set once, as the table is made, and
+/// is no bound on what a block may take: the table is sealed at the next
+/// commit, never refused a block.
+#[derive(Debug)]
+pub(crate) struct Charge {
+    bytes: AtomicUsize,
+    top: AtomicUsize,
+    /// What the room the top was read from left out for a merge's cuts
+    /// (`merge_reserve`), for the census.
+    reserve: std::sync::atomic::AtomicU64,
+    full: std::sync::atomic::AtomicBool,
+    store: std::sync::Arc<AtomicUsize>,
+}
+
+impl Charge {
+    /// A table's charge, its top none, counted into `store` beside it.
+    pub(crate) fn new(store: &std::sync::Arc<AtomicUsize>) -> Charge {
+        Charge {
+            bytes: AtomicUsize::new(0),
+            top: AtomicUsize::new(usize::MAX),
+            reserve: std::sync::atomic::AtomicU64::new(0),
+            full: std::sync::atomic::AtomicBool::new(false),
+            store: store.clone(),
+        }
+    }
+
+    /// `len` bytes taken to the table: a block handed out, or the seal's
+    /// copy of the table as it is made (`SnapArena::charged`).
+    ///
+    /// The count is written and then the top read, and `set_top` writes the
+    /// top and then reads the count, from another thread -- a landing's, or
+    /// the seal's that made a copy: the store-buffering shape, and with
+    /// each side's read free to pass its own write a block could take the
+    /// table past a top set beside it with neither marking it full, until
+    /// its next block, megabytes on. Both sides' writes and reads are
+    /// sequentially consistent, so one of the two reads the other's write
+    /// (`a_block_past_a_top_set_beside_it_marks_the_table_full`).
+    pub(crate) fn add(&self, len: usize) {
+        self.store.fetch_add(len, Ordering::Relaxed);
+        let now = self.bytes.fetch_add(len, Ordering::SeqCst) + len;
+        if now >= self.top.load(Ordering::SeqCst) {
+            self.full.store(true, Ordering::Relaxed);
+        }
+    }
+
+    /// `len` bytes given back.
+    pub(crate) fn sub(&self, len: usize) {
+        self.store.fetch_sub(len, Ordering::Relaxed);
+        self.bytes.fetch_sub(len, Ordering::Relaxed);
+    }
+
+    /// The table's blocks' bytes out now.
+    #[cfg(test)]
+    pub(crate) fn bytes(&self) -> usize {
+        self.bytes.load(Ordering::Relaxed)
+    }
+
+    /// The top set, `usize::MAX` for none.
+    pub(crate) fn top(&self) -> usize {
+        self.top.load(Ordering::Relaxed)
+    }
+
+    /// The table's top set to `top`, read from a room that left `reserve`
+    /// out for a merge's cuts.
+    pub(crate) fn set_room(&self, top: usize, reserve: u64) {
+        self.reserve.store(reserve, Ordering::Relaxed);
+        self.set_top(top);
+    }
+
+    /// What the room the top was read from left out for a merge's cuts.
+    pub(crate) fn reserve(&self) -> u64 {
+        self.reserve.load(Ordering::Relaxed)
+    }
+
+    /// The table's top set to `top`: full at once where its blocks are
+    /// there already.
+    pub(crate) fn set_top(&self, top: usize) {
+        // The fence of `add`'s: the top written, then the count read.
+        self.top.store(top, Ordering::SeqCst);
+        if self.bytes.load(Ordering::SeqCst) >= top {
+            self.full.store(true, Ordering::Relaxed);
+        }
+    }
+
+    /// Whether a block took the table to its top.
+    #[inline]
+    pub(crate) fn full(&self) -> bool {
+        self.full.load(Ordering::Relaxed)
+    }
+}
+
 /// Where a structure's blocks come from and go back to: mapped from the
 /// kernel or not, and for a mapped block the
 /// store's pool first, where it has one. A
@@ -452,6 +566,9 @@ pub(crate) unsafe fn free(p: *mut u8, len: usize, mapped: bool) {
 pub(crate) struct Source {
     pub(crate) mapped: bool,
     pool: Option<std::sync::Arc<BlockPool>>,
+    /// The table whose blocks these are, charged each block's bytes while
+    /// it is out (`Charge`); none for a structure nobody counts.
+    charge: Option<std::sync::Arc<Charge>>,
     /// A zeroed block mapped fresh is populated for writing before it is
     /// handed out (`Options::index_populated`, `populate_write`).
     populate: bool,
@@ -469,6 +586,7 @@ impl Source {
         Source {
             mapped,
             pool,
+            charge: None,
             populate: false,
             huge: false,
             role: 0,
@@ -495,6 +613,13 @@ impl Source {
             Some(pool) => pool.refusal.ask(self.role, way),
             None => Ok(()),
         }
+    }
+
+    /// This source with every block it hands out charged to `charge` until
+    /// it is given back.
+    pub(crate) fn charged(mut self, charge: &std::sync::Arc<Charge>) -> Source {
+        self.charge = Some(charge.clone());
+        self
     }
 
     /// This source with its mapped blocks of `HUGE` bytes or more mapped on
@@ -528,8 +653,16 @@ impl Source {
     /// its pages touched already, and zeroed here where asked, since a
     /// pooled block holds what its last table wrote. A block the kernel or
     /// the allocator will not give is `alloc`'s error, and nothing is
-    /// taken.
+    /// taken or charged.
     pub(crate) fn alloc(&self, len: usize, zeroed: bool) -> std::io::Result<*mut u8> {
+        let p = self.alloc_uncharged(len, zeroed)?;
+        if let Some(c) = &self.charge {
+            c.add(len);
+        }
+        Ok(p)
+    }
+
+    fn alloc_uncharged(&self, len: usize, zeroed: bool) -> std::io::Result<*mut u8> {
         if self.maps_huge(len) {
             self.ask(BY_HUGE)?;
             let p = alloc_huge(len)?;
@@ -571,6 +704,9 @@ impl Source {
     /// As `free`: `p` came from this source's `alloc` with this `len`, and
     /// nothing reads it after.
     pub(crate) unsafe fn free(&self, p: *mut u8, len: usize) {
+        if let Some(c) = &self.charge {
+            c.sub(len);
+        }
         if maps(len, self.mapped) && !self.maps_huge(len) {
             if let Some(pool) = &self.pool {
                 if pool.give(p, len) {
@@ -672,6 +808,30 @@ impl BlockPool {
         Some(p as *mut u8)
     }
 
+    /// A held block for a buffer of `len` bytes whose length need not be
+    /// the block's (`PieceBuf`): the smallest held that is `len` or more,
+    /// or where none is the largest held, which its taker grows; with the
+    /// block's own length.
+    fn take_least(&self, len: usize) -> Option<(*mut u8, usize)> {
+        let mut held = self.held();
+        let fits = held
+            .iter()
+            .enumerate()
+            .filter(|&(_, &(_, n))| n >= len)
+            .min_by_key(|&(_, &(_, n))| n)
+            .map(|(i, _)| i);
+        let i = fits.or_else(|| {
+            held.iter()
+                .enumerate()
+                .max_by_key(|&(_, &(_, n))| n)
+                .map(|(i, _)| i)
+        })?;
+        let (p, n) = held.remove(i);
+        self.bytes.fetch_sub(n, Ordering::Relaxed);
+        self.takes.fetch_add(1, Ordering::Relaxed);
+        Some((p as *mut u8, n))
+    }
+
     /// `p`, a mapped block of `len` bytes, kept where the pool is on and
     /// has room for it; false, and nothing kept, otherwise.
     fn give(&self, p: *mut u8, len: usize) -> bool {
@@ -695,6 +855,11 @@ impl BlockPool {
         if !on {
             self.release();
         }
+    }
+
+    /// The most bytes the pool keeps.
+    pub(crate) fn cap(&self) -> usize {
+        self.cap
     }
 
     /// Whether the pool keeps blocks now.
@@ -791,6 +956,27 @@ pub(crate) unsafe fn regrow(
 pub(crate) enum Maps {
     Heap,
     Fresh,
+}
+
+/// Where a piece's own buffer gets its block (`PieceBuf`): as `Maps` has
+/// it, or a mapping taken from the store's kept ones and given back to
+/// them at the drop (`Kept`), its pages touched already, as the
+/// allocator's would be, and the store's to give back to the kernel, as
+/// the allocator's are not.
+#[derive(Clone)]
+pub(crate) enum PieceMaps {
+    Heap,
+    Fresh,
+    Kept(std::sync::Arc<BlockPool>),
+}
+
+impl From<Maps> for PieceMaps {
+    fn from(maps: Maps) -> PieceMaps {
+        match maps {
+            Maps::Heap => PieceMaps::Heap,
+            Maps::Fresh => PieceMaps::Fresh,
+        }
+    }
 }
 
 impl From<bool> for Maps {
@@ -929,6 +1115,7 @@ impl<T: Copy> BigVec<T> {
         self.map = p;
         self.heap = Vec::new();
         BIG_MAPS[self.site as usize].fetch_add(1, Ordering::Relaxed);
+        BIG_LIVE[self.site as usize].fetch_add(bytes, Ordering::Relaxed);
         true
     }
 
@@ -986,6 +1173,7 @@ impl<T: Copy> BigVec<T> {
             Ok(p) => {
                 self.map = p as *mut T;
                 self.cap = cap;
+                BIG_LIVE[self.site as usize].fetch_add(bytes - self.bytes, Ordering::Relaxed);
                 self.bytes = bytes;
             }
             Err(_) => self.leave_for_heap(cap),
@@ -1000,6 +1188,7 @@ impl<T: Copy> BigVec<T> {
     fn leave_for_heap(&mut self, cap: usize) {
         let mut heap: Vec<T> = Vec::with_capacity(cap);
         heap.extend_from_slice(&self[..]);
+        BIG_LIVE[self.site as usize].fetch_sub(self.bytes, Ordering::Relaxed);
         // SAFETY: the mapping is `self.bytes` bytes from `alloc` or
         // `regrow`, mapped, and its values are copied out above.
         unsafe { free(self.map as *mut u8, self.bytes, true) };
@@ -1145,10 +1334,243 @@ impl<T: Copy> Drop for BigVec<T> {
                 drop(unsafe { Vec::from_raw_parts(self.map, self.len, self.cap) });
                 return;
             }
+            BIG_LIVE[self.site as usize].fetch_sub(self.bytes, Ordering::Relaxed);
             // SAFETY: the mapping is `self.bytes` bytes from `alloc` or
             // `regrow`, mapped, and nothing reads it after.
             unsafe { free(self.map as *mut u8, self.bytes, true) }
         }
+    }
+}
+
+/// A job's buffer of bytes whose size is known as it is made -- a segment
+/// writer's of the piece it writes next, an ordered index's as it is
+/// composed: one block, a
+/// mapping of its own where the store maps its jobs' arrays and that many
+/// bytes are a mapping's, and the allocator's otherwise. A `BigVec` asks at
+/// every append and every read which of its two forms it is in, twelve
+/// instructions a record of a seal's (`cost`, `seal`); this is a pointer, a
+/// length and a capacity as a `Vec` is, in one form from its making.
+pub(crate) struct PieceBuf {
+    p: *mut u8,
+    len: usize,
+    cap: usize,
+    mapped: bool,
+    /// The store's kept mappings this buffer's block came from and goes
+    /// back to (`PieceMaps::Kept`); none for a block of its own.
+    kept: Option<std::sync::Arc<BlockPool>>,
+    site: Site,
+}
+
+// SAFETY: a `PieceBuf` owns its block of bytes, as a `Vec<u8>` does.
+unsafe impl Send for PieceBuf {}
+// SAFETY: as above; a shared borrow reads only.
+unsafe impl Sync for PieceBuf {}
+
+impl PieceBuf {
+    /// Room for `cap` bytes, none of it touched, counted at `site` where
+    /// it is a mapping.
+    pub(crate) fn with_capacity(cap: usize, site: Site, maps: impl Into<PieceMaps>) -> PieceBuf {
+        let cap = cap.max(ALIGN);
+        let (mapped, kept) = match maps.into() {
+            PieceMaps::Heap => (false, None),
+            PieceMaps::Fresh => (true, None),
+            // A block too small to be a mapping is the allocator's, as a
+            // fresh one of its length is.
+            PieceMaps::Kept(pool) => (true, self::maps(cap, true).then_some(pool)),
+        };
+        let made = match &kept {
+            Some(pool) => PieceBuf::kept_block(pool, cap),
+            None => alloc(cap, false, mapped).map(|p| (p, cap)),
+        };
+        // A mapping refused: the allocator's block in its place, as a
+        // `BigVec` goes on (`BigVec::fell_back`).
+        let (p, cap, mapped, kept) = match made {
+            Ok((p, cap)) => (p, cap, mapped, kept),
+            Err(_) => (PieceBuf::heap_block(cap), cap, false, None),
+        };
+        PieceBuf::count(site, 0, cap, mapped);
+        PieceBuf {
+            p,
+            len: 0,
+            cap,
+            mapped,
+            kept,
+            site,
+        }
+    }
+
+    /// A mapping of `cap` bytes or more out of `pool`, with its length: a
+    /// held block that long, or the largest held grown to it, its pages
+    /// kept, or where the pool holds none a fresh one.
+    #[cold]
+    #[inline(never)]
+    fn kept_block(pool: &BlockPool, cap: usize) -> std::io::Result<(*mut u8, usize)> {
+        match pool.take_least(cap) {
+            Some((p, have)) if have >= cap => Ok((p, have)),
+            // SAFETY: a mapped block of `have` bytes the pool held, no
+            // reader's since it was given back, and none of it kept.
+            Some((p, have)) => match unsafe { regrow(p, have, cap, 0, true) } {
+                Ok(p) => Ok((p, cap)),
+                Err(e) => {
+                    // Refused, the held block is left as it was: back to
+                    // the pool, or given back to the kernel.
+                    if !pool.give(p, have) {
+                        // SAFETY: a mapped block of `have` bytes, no one's.
+                        unsafe { free(p, have, true) };
+                    }
+                    Err(e)
+                }
+            },
+            None => {
+                pool.missed(cap);
+                alloc(cap, false, true).map(|p| (p, cap))
+            }
+        }
+    }
+
+    /// The allocator's block of `cap` bytes in place of a mapping refused,
+    /// the refusal counted (`job_fallbacks`); the allocator's own refusal
+    /// is a `Vec`'s.
+    #[cold]
+    #[inline(never)]
+    fn heap_block(cap: usize) -> *mut u8 {
+        FALLBACKS.fetch_add(1, Ordering::Relaxed);
+        alloc(cap, false, false).unwrap_or_else(|_| {
+            std::alloc::handle_alloc_error(
+                std::alloc::Layout::from_size_align(cap, ALIGN).expect("block layout"),
+            )
+        })
+    }
+
+    /// The census's count of the site's buffers that are mappings, moved
+    /// from `old` bytes to `new`.
+    fn count(site: Site, old: usize, new: usize, mapped: bool) {
+        let site = site as usize;
+        if maps(old, mapped) {
+            BIG_LIVE[site].fetch_sub(old, Ordering::Relaxed);
+        }
+        if maps(new, mapped) {
+            if old == 0 {
+                BIG_MAPS[site].fetch_add(1, Ordering::Relaxed);
+            }
+            BIG_LIVE[site].fetch_add(new, Ordering::Relaxed);
+        }
+    }
+
+    #[inline]
+    pub(crate) fn extend_from_slice(&mut self, s: &[u8]) {
+        if self.cap - self.len < s.len() {
+            self.grow(s.len());
+        }
+        // SAFETY: room for `s.len()` bytes past the length, and `s` borrows
+        // nothing of this buffer mutably.
+        unsafe { std::ptr::copy_nonoverlapping(s.as_ptr(), self.p.add(self.len), s.len()) };
+        self.len += s.len();
+    }
+
+    /// Room for `more` bytes past the length, and at least twice what the
+    /// buffer held.
+    #[cold]
+    #[inline(never)]
+    fn grow(&mut self, more: usize) {
+        let want = self
+            .len
+            .checked_add(more)
+            .expect("PieceBuf: capacity overflow");
+        let cap = want.max(self.cap.saturating_mul(2));
+        // SAFETY: the block is `self.cap` bytes from `alloc` or `regrow`
+        // with this `mapped`, its first `self.len` written, and `self.p`
+        // is replaced below.
+        match unsafe { regrow(self.p, self.cap, cap, self.len, self.mapped) } {
+            Ok(p) => {
+                self.p = p;
+                PieceBuf::count(self.site, self.cap, cap, self.mapped);
+                self.cap = cap;
+            }
+            Err(_) => self.leave_for_heap(cap),
+        }
+    }
+
+    /// A growth refused: the bytes moved into the allocator's block of
+    /// `cap` bytes, the block left given back as a drop gives it, and the
+    /// buffer the allocator's from here.
+    #[cold]
+    #[inline(never)]
+    fn leave_for_heap(&mut self, cap: usize) {
+        let p = PieceBuf::heap_block(cap);
+        // SAFETY: `p` is `cap` bytes, at least the length, apart from the
+        // block whose first `self.len` bytes are written.
+        unsafe { std::ptr::copy_nonoverlapping(self.p, p, self.len) };
+        PieceBuf::count(self.site, self.cap, 0, self.mapped);
+        let given = self
+            .kept
+            .take()
+            .is_some_and(|pool| pool.give(self.p, self.cap));
+        if !given {
+            // SAFETY: the block is `self.cap` bytes from `alloc` or
+            // `regrow` with this `mapped`, and nothing reads it after.
+            unsafe { free(self.p, self.cap, self.mapped) };
+        }
+        self.p = p;
+        self.cap = cap;
+        self.mapped = false;
+    }
+
+    /// `n` bytes long, the bytes past the length zero: a buffer laid out
+    /// whole before its bytes are stored into it.
+    pub(crate) fn resize_zeroed(&mut self, n: usize) {
+        if n > self.len {
+            if n > self.cap {
+                self.grow(n - self.len);
+            }
+            // SAFETY: `n` is within the capacity, and the bytes from the
+            // length to `n` are this buffer's alone.
+            unsafe { std::ptr::write_bytes(self.p.add(self.len), 0, n - self.len) };
+        }
+        self.len = n;
+    }
+
+    /// Cut to `n` bytes where it holds more.
+    pub(crate) fn truncate(&mut self, n: usize) {
+        self.len = self.len.min(n);
+    }
+
+    #[inline]
+    pub(crate) fn clear(&mut self) {
+        self.len = 0;
+    }
+}
+
+impl std::ops::Deref for PieceBuf {
+    type Target = [u8];
+    #[inline]
+    fn deref(&self) -> &[u8] {
+        // SAFETY: the block's first `self.len` bytes are written.
+        unsafe { std::slice::from_raw_parts(self.p, self.len) }
+    }
+}
+
+impl std::ops::DerefMut for PieceBuf {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut [u8] {
+        // SAFETY: as `deref`, and the borrow is exclusive.
+        unsafe { std::slice::from_raw_parts_mut(self.p, self.len) }
+    }
+}
+
+impl Drop for PieceBuf {
+    fn drop(&mut self) {
+        if maps(self.cap, self.mapped) {
+            BIG_LIVE[self.site as usize].fetch_sub(self.cap, Ordering::Relaxed);
+        }
+        if let Some(pool) = &self.kept {
+            if pool.give(self.p, self.cap) {
+                return;
+            }
+        }
+        // SAFETY: the block is `self.cap` bytes from `alloc` or `regrow`
+        // with this `mapped`, and nothing reads it after.
+        unsafe { free(self.p, self.cap, self.mapped) }
     }
 }
 
@@ -1456,6 +1878,94 @@ pub(crate) fn vm_flags(p: *const u8) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The store-buffering litmus of `Charge`: a block's bytes are added
+    /// and the top read (`Charge::add`) while a landing sets the top and
+    /// reads the bytes (`Charge::set_top`), the two started together round
+    /// after round, the block taking the table from under the new top to
+    /// past it. The outcome the fence forbids is a table past its top that
+    /// neither marked full. Run a million rounds, or three seconds where
+    /// the box is slow.
+    #[test]
+    fn a_block_past_a_top_set_beside_it_marks_the_table_full() {
+        let _alone = crate::db::spin_alone();
+        use std::sync::atomic::AtomicPtr;
+        use std::sync::Arc;
+        const ROUNDS: usize = 1_000_000;
+        const STOP: usize = usize::MAX;
+        let store = Arc::new(AtomicUsize::new(0));
+        // A round's charge, made fresh by the round and read by both sides
+        // once the round is named.
+        let cur: Arc<AtomicPtr<Charge>> = Arc::new(AtomicPtr::new(std::ptr::null_mut()));
+        let go = Arc::new(AtomicUsize::new(0));
+        let done = Arc::new(AtomicUsize::new(0));
+        let spin_to = |go: &AtomicUsize, r: usize| loop {
+            let g = go.load(Ordering::Acquire);
+            if g == r || g == STOP {
+                return g;
+            }
+            std::hint::spin_loop();
+        };
+        let side = |adds: bool| {
+            let (cur, go, done) = (cur.clone(), go.clone(), done.clone());
+            std::thread::spawn(move || {
+                for r in 1.. {
+                    if spin_to(&go, r) == STOP {
+                        break;
+                    }
+                    // SAFETY: the round's charge, freed only once both
+                    // sides have said they are done with it.
+                    let c = unsafe { &*cur.load(Ordering::Acquire) };
+                    if adds {
+                        c.add(8);
+                    } else {
+                        c.set_top(8);
+                    }
+                    done.fetch_add(1, Ordering::AcqRel);
+                }
+            })
+        };
+        let (adder, setter) = (side(true), side(false));
+        let (mut missed, mut rounds) = (0usize, 0usize);
+        let began = std::time::Instant::now();
+        for r in 1..=ROUNDS {
+            if began.elapsed() > std::time::Duration::from_secs(3) {
+                break;
+            }
+            rounds = r;
+            let c = Box::into_raw(Box::new(Charge::new(&store)));
+            cur.store(c, Ordering::Release);
+            done.store(0, Ordering::Relaxed);
+            go.store(r, Ordering::Release);
+            while done.load(Ordering::Acquire) < 2 {
+                std::hint::spin_loop();
+            }
+            // SAFETY: made above, and both sides are done with it.
+            let c = unsafe { Box::from_raw(c) };
+            assert_eq!((c.bytes(), c.top()), (8, 8), "the round's premise");
+            missed += usize::from(!c.full());
+            c.sub(8);
+        }
+        go.store(STOP, Ordering::Release);
+        adder.join().unwrap();
+        setter.join().unwrap();
+        eprintln!("charge litmus: {rounds} rounds, {missed} missed");
+        assert!(rounds > 1000, "the litmus ran {rounds} rounds");
+        // Not under qemu-user (`supdb_emulated`): it runs a guest's
+        // sequentially consistent store as the host's plain one, with no
+        // barrier before the load that follows, so on an x86 host the
+        // top's setter reads past its own store: 125 to 391,958 rounds
+        // missed in a million with the test alone under qemu-user 8.2,
+        // and none on arm64 itself, where the store and the load are
+        // ordered by the machine.
+        if cfg!(supdb_emulated) {
+            return;
+        }
+        assert_eq!(
+            missed, 0,
+            "a table past its top that neither its block nor the top's setter marked full"
+        );
+    }
 
     /// A source that populates hands out a zeroed block it maps with every
     /// page resident and zero, the pages made by writes before anything

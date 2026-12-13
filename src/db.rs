@@ -955,6 +955,8 @@ pub struct ZCounts {
     /// no table stood to read them (`Options::land_bounds_read`).
     pub land_bound_walks: u64,
     pub land_bounds_left: u64,
+    /// Bounds walks of every kind, a landing's and a reader's own.
+    pub bounds_walks: u64,
     /// Point reads and counts of a partition answered from its form file.
     pub reads: u64,
     pub counts: u64,
@@ -1594,7 +1596,11 @@ pub struct Options {
     /// Memtable bytes that seal it at the next commit, 32 MiB by default.
     /// It is the floor: the seal grows with the store, to the store's size over
     /// `4 * l0_trigger`, so a merge takes in at least a quarter of what it
-    /// rewrites and level 0 stays a few pieces a range.
+    /// rewrites and level 0 stays a few pieces a range. Under a bound the
+    /// seal, this floor among it, yields to the bound: a table is sealed
+    /// once its blocks reach the top its room gives it
+    /// (`Options::room_top`), with `SEAL_CAP_FLOOR` of records in it or
+    /// more.
     pub seal_bytes: usize,
     /// EXPERIMENT: the share of the store's bytes the memtable may reach
     /// before a commit seals, as a cap on `seal_threshold` rather than a
@@ -3162,7 +3168,10 @@ pub struct Options {
     /// copies beside them, 620 MB of mapped blocks two seconds into a
     /// full rewrite, and the group killed the process in one sweep of
     /// four. `supdb-frozencount` and `supdb-heldpartfrozencount` are the
-    /// arms bounded by the count alone.
+    /// arms bounded by the count alone. Beside a room in reach the
+    /// allowance is the live table's top where that is less
+    /// (`Db::frozen_room`); the seal itself is held by the room and not by
+    /// these bytes (`Options::room_top`).
     #[doc(hidden)]
     pub frozen_bytes: usize,
     /// The upkeep thread's settle hears the ask to give its forms up
@@ -3541,6 +3550,16 @@ pub struct Options {
     /// seal's copy.
     #[doc(hidden)]
     pub seal_snapshot_far: bool,
+    /// Whether the store keeps a room for its tables: a table's top read
+    /// from the platform's limit over the tables that may stand
+    /// (`Options::room_top`), read again at a freeze and a landing where
+    /// the tables stand in reach of it, less what a merge's cuts will hold
+    /// and the seals' copies standing, and a trim asked where a reading
+    /// lowered it. Off, a table has no top, nothing reads the limit for
+    /// one, and a seal is the threshold's alone: the arm the suite prices
+    /// the room against.
+    #[doc(hidden)]
+    pub seal_room: bool,
     /// A merge's landing plans the next merge while reads are around -- a
     /// scan since the last landing -- as a seal's durable landing plans
     /// one (`Maint::collect`): the planner ran at a seal's landing alone,
@@ -3675,10 +3694,12 @@ pub struct Options {
     pub bounds_by_heads: bool,
     /// A landing takes its pieces' bounds before its publish
     /// (`Maint::rank_before_publish`) only where a table stands to read
-    /// them: not while the writer has given its block forms up
-    /// (`scan_forms_off_unreused`) and no handle is live, when nothing
-    /// makes a table and the walks are the landing thread's time and, out
-    /// of core, its faults, for nobody. A handle claimed later, or the
+    /// them: not while no handle is live and either the writer has given
+    /// its block forms up (`scan_forms_off_unreused`) or no block table
+    /// stands at all (`Shared::tables_bytes`), when nothing makes a table
+    /// and the walks are the landing thread's time and, out of core, its
+    /// faults, for nobody -- and their vectors held by pieces until the
+    /// merges that retire them. A handle claimed later, or the
     /// writer taking its forms back, walks the bounds its tables need as
     /// a reader far from the landing always has (`BuildCtx::table_bounds`).
     /// On; off, every landing near reads walks them:
@@ -4640,23 +4661,34 @@ impl Options {
     /// seal's threshold when it is made, and the one writer's otherwise.
     fn live_table(
         &self,
-        pool: &Option<std::sync::Arc<blocks::BlockPool>>,
+        pool: &TablePool,
         cap: usize,
+        segs: &[std::sync::Arc<Seg>],
+        landings: &AtomicU64,
+        platform: Platform<'_>,
     ) -> std::io::Result<MemTable> {
-        self.table_of(self.shared_writers, pool, cap)
+        self.table_of(self.shared_writers, pool, cap, segs, landings, platform)
     }
 
     /// A fresh live table of the kind asked for: `shared`, the handles'
     /// (`SharedTable`), or the one writer's. `live_table` asks for what
     /// `shared_writers` says, and a store that shares on demand
     /// (`share_on_write`) for what its writer last chose (`Db::fresh_table`).
+    ///
+    /// Its top is the room's, read here where the tables that stand are in
+    /// reach of the top last read (`room_near`) over `segs`, the set a merge
+    /// would walk (`merge_reserve`); out of reach it is the top last read.
+    /// An open hands down the one reading it took (`Platform`).
     fn table_of(
         &self,
         shared: bool,
-        pool: &Option<std::sync::Arc<blocks::BlockPool>>,
+        pool: &TablePool,
         cap: usize,
+        segs: &[std::sync::Arc<Seg>],
+        landings: &AtomicU64,
+        platform: Platform<'_>,
     ) -> std::io::Result<MemTable> {
-        if shared {
+        let t = if shared {
             MemTable::new_shared(
                 self.block_shape(pool),
                 cap.max(4 * SHARED_STRIDE),
@@ -4667,10 +4699,194 @@ impl Options {
                 true,
                 true,
                 true,
-            )
+            )?
         } else {
-            MemTable::new(self.block_shape(pool))
+            MemTable::new(self.block_shape(pool))?
+        };
+        if Options::room_near(pool) {
+            self.room_for(pool, &t, segs, landings, platform);
+        } else if let Some(room) = &pool.2 {
+            t.charge.set_room(
+                room.top.load(AtomicOrdering::Relaxed),
+                room.reserve.load(AtomicOrdering::Relaxed),
+            );
         }
+        Ok(t)
+    }
+
+    /// Whether the store's tables, as it counts their bytes, stand within
+    /// reach of the top its room last gave one (`Room`): asked at a freeze,
+    /// a landing and a seal's hand-off before any reading. A store with no
+    /// room is never near one.
+    #[inline]
+    fn room_near(pool: &TablePool) -> bool {
+        match (&pool.1, &pool.2) {
+            (Some(tables), Some(room)) => {
+                tables.load(AtomicOrdering::Relaxed) >= room.reach.load(AtomicOrdering::Relaxed)
+            }
+            _ => false,
+        }
+    }
+
+    /// A fresh table's top read from the room, in the room's order; where
+    /// another thread is reading, the top last read, as out of reach: the
+    /// reading in flight, and the one it makes for this ask, set the top of
+    /// the table that is live then, and this one is read for again where
+    /// its seal is handed off or the next landing finds it.
+    #[cold]
+    #[inline(never)]
+    fn room_for(
+        &self,
+        pool: &TablePool,
+        t: &MemTable,
+        segs: &[std::sync::Arc<Seg>],
+        landings: &AtomicU64,
+        platform: Platform<'_>,
+    ) {
+        let Some(room) = pool.2.as_ref() else {
+            return;
+        };
+        let reserve = merge_reserve(segs);
+        let read = room.ordered(&mut || {
+            let top = self.room_top(
+                pool,
+                reserve,
+                landings.load(AtomicOrdering::Relaxed),
+                pieces_standing(segs),
+                platform,
+            );
+            t.charge.set_room(top, reserve);
+        });
+        if !read {
+            t.charge.set_room(
+                room.top.load(AtomicOrdering::Relaxed),
+                room.reserve.load(AtomicOrdering::Relaxed),
+            );
+        }
+    }
+
+    /// The store's room, where it keeps one (`Options::seal_room`).
+    fn room(&self, piece_bytes: u64) -> Option<std::sync::Arc<Room>> {
+        self.seal_room.then(|| {
+            std::sync::Arc::new(Room {
+                piece_bytes,
+                ..Room::default()
+            })
+        })
+    }
+
+    /// The top of a fresh table's blocks, in the allocator's bytes: the
+    /// room the platform reads over the tables that may stand, read once
+    /// as the table is made and never at a commit. The room is the group's
+    /// limit less what the process's other owners hold that the kernel
+    /// cannot take back -- its anonymous bytes that are not the store's
+    /// tables' own blocks, its shared memory -- and less what the kernel
+    /// holds charged, and less what the next merge's cuts will hold of the
+    /// keys it walks, `reserve` (`merge_reserve`), which grows after the
+    /// reading where the tables would have taken it; the live table, the
+    /// one frozen and the one kept for the upkeep's look share what is
+    /// left (`TABLES_AT_THE_FLOORS`). The tables are
+    /// what this moves, so their own bytes are taken out of what it reads:
+    /// left in, a table's blocks would shrink the next table's top, and the
+    /// tops would walk down to the floor. What is taken out is the blocks'
+    /// mapped lengths, where the platform's reading is of resident bytes: a
+    /// block not yet written to its end is taken out whole, so the others
+    /// read smaller by its untouched part and the top larger by a third of
+    /// it -- 6 to 27 MB of the tables' blocks mapped and not resident at
+    /// thirty million keys under 332 MiB (`SUPDB_BLOCKS_WATCH`, mapped
+    /// against resident), inside what the step holds back. The page cache
+    /// is the kernel's to take back and is not subtracted. No limit read, no top; and a
+    /// table of ordered ingest, which is its run's file and no block of
+    /// the store's, takes none either.
+    ///
+    /// Two things more are left out. The seals' copies of frozen tables
+    /// standing (`CopyCharge`), which are the tables' bytes by their charge
+    /// and none of the three, with the next seal's ahead of it. And, in the reserve's place where it is the
+    /// larger, the step: the most the others and the kernel have grown
+    /// between two readings of this store (`Room`).
+    #[cold]
+    #[inline(never)]
+    fn room_top(
+        &self,
+        pool: &TablePool,
+        reserve: u64,
+        landings: u64,
+        pieces: usize,
+        platform: Platform<'_>,
+    ) -> usize {
+        let Some(kept) = pool.2.as_ref() else {
+            return usize::MAX;
+        };
+        let tables = pool
+            .1
+            .as_ref()
+            .map_or(0, |t| t.load(AtomicOrdering::Relaxed)) as u64;
+        // The seals' copies standing: charged to their tables, so in the
+        // tables' bytes and out of the others', and taken out of the room
+        // here, since a copy stands beside the three tables and is none of
+        // them.
+        let mut copies = kept.copies.load(AtomicOrdering::Relaxed) as u64;
+        // And the copy the next seal will make, taken as the largest one
+        // made so far, while fewer than two stand: the kept table's and
+        // the frozen one's are the most that do, one frozen table standing
+        // at a time in reach (`Db::frozen_room`). A top given with one
+        // copy standing was given the room the next took half a second
+        // later, in the full rewrite of thirty million keys under 332 MiB.
+        if kept.copies_n.load(AtomicOrdering::Relaxed) < 2 {
+            copies = copies.saturating_add(kept.copy_most.load(AtomicOrdering::Relaxed) as u64);
+        }
+        let unread = || {
+            kept.unread();
+            usize::MAX
+        };
+        let (limit, anon, kernel) = match self.zpages_inject.as_ref().and_then(|i| i.room()) {
+            // The seam reads as the platform does: the group's anonymous
+            // bytes hold the tables' beside the other owners', and the
+            // pieces standing where the seam feeds them back.
+            Some(Some((limit, others, kernel))) => {
+                let fed = self
+                    .zpages_inject
+                    .as_ref()
+                    .map_or(0, |i| i.room_piece())
+                    .saturating_mul(pieces as u64);
+                (
+                    limit,
+                    others.saturating_add(tables).saturating_add(fed),
+                    kernel,
+                )
+            }
+            Some(None) => return unread(),
+            None => match platform.room() {
+                Some(b) => (
+                    b.limit,
+                    b.anon.saturating_add(b.shmem.unwrap_or(0)),
+                    b.kernel.unwrap_or(0),
+                ),
+                None => return unread(),
+            },
+        };
+        let others = anon.saturating_sub(tables);
+        let held = others.saturating_add(kernel);
+        // What the others may take before the next reading: the most they
+        // have between two so far, or the merge's cuts where a store with
+        // no such history yet would hold more.
+        let step = kept.stepped(held, landings);
+        // No step measured yet: the others are supposed able to grow by
+        // what they hold, so a store whose tables are a small part of its
+        // room asks nothing until they are not.
+        let back = if step == 0 {
+            reserve.max(held)
+        } else {
+            reserve.max(step)
+        };
+        let room = limit
+            .saturating_sub(held)
+            .saturating_sub(back)
+            .saturating_sub(copies);
+        let top = usize::try_from(room / TABLES_AT_THE_FLOORS).unwrap_or(usize::MAX - 1);
+        kept.read(top, reserve, back);
+        kept.pieces(pieces, held, top);
+        top
     }
 
     /// Whether the store shares its live table on demand
@@ -4713,11 +4929,12 @@ impl Options {
         }
     }
 
-    fn block_shape(&self, pool: &Option<std::sync::Arc<blocks::BlockPool>>) -> BlockShape {
+    fn block_shape(&self, pool: &TablePool) -> BlockShape {
         BlockShape {
             index_populated: self.index_populated,
             seed: self.draw_seed(),
-            pool: pool.clone(),
+            pool: pool.0.clone(),
+            tables: pool.1.clone(),
         }
     }
 
@@ -4733,13 +4950,27 @@ impl Options {
     /// each, so a pool at its whole cap would hold a sixteenth of the
     /// bound through the load, where the loads at ten million keys have
     /// been killed for less.
-    fn block_pool(&self) -> Option<std::sync::Arc<blocks::BlockPool>> {
-        let limit = zfile::read_budget().map_or(u64::MAX, |b| b.limit);
+    fn block_pool(&self, platform: Platform<'_>) -> Option<std::sync::Arc<blocks::BlockPool>> {
+        let limit = platform.budget().map_or(u64::MAX, |b| b.limit);
         let cap = (BLOCK_POOL_BYTES as u64).min(limit / 64) as usize;
         Some(blocks::BlockPool::joined(
             cap,
             self.zpages != ZPages::Always,
         ))
+    }
+}
+
+impl Options {
+    /// The store's kept mappings for its pieces' own buffers, where it
+    /// keeps a room (`Shared::job_buffers`): at the tables' pool's cap
+    /// (`Options::block_pool`), a sixty-fourth of the limit the store
+    /// opens under and `BLOCK_POOL_BYTES` at most, which the tables' pool
+    /// has read; and on from the start, a store being out of reach of its
+    /// room until a reading says so.
+    fn piece_pool(&self, tables: &TablePool) -> Option<std::sync::Arc<blocks::BlockPool>> {
+        tables.2.as_ref()?;
+        let cap = tables.0.as_ref()?.cap();
+        Some(blocks::BlockPool::joined(cap, true))
     }
 }
 
@@ -4887,6 +5118,7 @@ impl Default for Options {
             close_readable_inline: true,
             run_spare: true,
             seal_snapshot_far: false,
+            seal_room: true,
             merge_chains: true,
             merge_chains_writes: true,
             merge_plan_idle: true,
@@ -10240,7 +10472,13 @@ fn refused(e: std::io::Error) -> std::io::Error {
 /// after it (`CLAUDE.md`).
 struct AlignedWriter {
     file: vault::File,
-    buf: Vec<u8>,
+    /// A piece of the file's bytes, a mapping of its own where the store
+    /// maps its jobs' arrays (`blocks::PieceBuf`): a megabyte a writer, which
+    /// a seal's threads took from their arenas a piece writer at a time and
+    /// left there free and resident -- at thirty million keys under
+    /// 332 MiB, 560 of them freed between the shuffled load's end and the
+    /// kill, the most of the 77 MB the allocator held free at it.
+    buf: blocks::PieceBuf,
     /// Bytes on the file so far: where the buffer's contents land.
     written: u64,
     /// The record stream a table keeps as the file's record section
@@ -10334,7 +10572,7 @@ struct HelperRow {
 }
 
 impl AlignedWriter {
-    fn new(file: vault::File, piece: usize, ahead: u64) -> AlignedWriter {
+    fn new(file: vault::File, piece: usize, ahead: u64, maps: blocks::PieceMaps) -> AlignedWriter {
         let piece = piece.max(4096);
         // A file of a store's data file says so in the byte every write
         // and sync of the writer asks (`RUN_FILE_PLACED`), and hands its
@@ -10346,7 +10584,7 @@ impl AlignedWriter {
         }
         AlignedWriter {
             file,
-            buf: Vec::with_capacity(piece),
+            buf: blocks::PieceBuf::with_capacity(piece, blocks::Site::WriterBuf, maps),
             written: 0,
             stream_src: None,
             held_from: 0,
@@ -11531,7 +11769,11 @@ type ComposeFn<'a> = dyn FnMut(&SegmentWriter) -> Result<Composed> + 'a;
 /// What a piece writer's finish from a key source hands back: the
 /// segment's file, the ordered index's bytes and the landing's facts where
 /// they were composed (`PieceWriter::finish_unsynced_from`).
-type PieceFinished = (vault::File, Vec<u8>, Option<(BlockedBloom, Tombs)>);
+type PieceFinished = (
+    vault::File,
+    crate::ordindex::IndexBytes,
+    Option<(BlockedBloom, Tombs)>,
+);
 
 /// What the file of a run of ordered ingest holds up to its last good
 /// commit marker (`SegmentWriter::walk_run`): where each committed record
@@ -12104,7 +12346,8 @@ impl SegmentWriter {
         // Read as well as write: `finish` reads the streamed records back to
         // compute the key section's checksum row.
         let file = vault::create_rw(path)?;
-        let mut out = AlignedWriter::new(file, opts.write_piece, opts.sync_ahead);
+        let mut out =
+            AlignedWriter::new(file, opts.write_piece, opts.sync_ahead, opts.piece_maps());
         // The writer hashes the section's pieces itself until the helper
         // runs, as their bytes are buffered and hot.
         out.own_on = true;
@@ -12885,7 +13128,7 @@ impl SegmentWriter {
         // No helper thread and no row kept as the bytes land: the records
         // were written by another process, so the finish reads the
         // section back for its checksum row (`row_for`).
-        let mut out = AlignedWriter::new(file, opts.write_piece, 0);
+        let mut out = AlignedWriter::new(file, opts.write_piece, 0, opts.piece_maps());
         out.written = run.end;
         let mut w = SegmentWriter::over(out, opts);
         w.pos = run.end;
@@ -14237,6 +14480,22 @@ pub struct SegmentWrite {
     pub sync_every: usize,
 }
 
+/// A store's kept mappings for its pieces' own buffers
+/// (`SegmentOptions::piece_kept`), or none.
+#[doc(hidden)]
+#[derive(Clone, Default)]
+pub struct PieceKept(Option<std::sync::Arc<blocks::BlockPool>>);
+
+impl std::fmt::Debug for PieceKept {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(if self.0.is_some() {
+            "PieceKept(kept)"
+        } else {
+            "PieceKept(none)"
+        })
+    }
+}
+
 /// How a segment file is written.
 ///
 /// Three settings, which is what is left of a struct that once carried
@@ -14338,6 +14597,19 @@ pub struct SegmentOptions {
     /// Off.
     #[doc(hidden)]
     pub buffers_mapped: bool,
+    /// The piece's own buffers, the block it is written through and its
+    /// ordered index composed, are mappings as the large arrays are
+    /// under `buffers_mapped`, and read alone where a writer is made,
+    /// as a `Db` sets it for a job that starts with its tables in reach of
+    /// their room (`Shared::job_buffers`). Off.
+    #[doc(hidden)]
+    pub piece_mapped: bool,
+    /// The store's kept mappings, which a piece's own buffers are taken
+    /// from and given back to where `piece_mapped` is off, as a `Db` sets
+    /// it for a job that starts out of reach of its room
+    /// (`Shared::job_buffers`). None, which is the allocator's.
+    #[doc(hidden)]
+    pub piece_kept: PieceKept,
     /// A test's: the most bytes a key section's records may take, past
     /// which the writer refuses the file as it refuses one past the flat
     /// index's limit (`flatindex::MAX_RECS`, the default, and the most
@@ -14363,6 +14635,16 @@ impl SegmentOptions {
     /// (`buffers_mapped`).
     fn maps(&self) -> blocks::Maps {
         self.buffers_mapped.into()
+    }
+
+    /// Where this writer's piece gets the buffer it is written through
+    /// and the one its ordered index is composed in (`piece_mapped`).
+    fn piece_maps(&self) -> blocks::PieceMaps {
+        match &self.piece_kept.0 {
+            _ if self.piece_mapped => blocks::PieceMaps::Fresh,
+            Some(kept) => blocks::PieceMaps::Kept(kept.clone()),
+            None => blocks::PieceMaps::Heap,
+        }
     }
 }
 
@@ -14485,6 +14767,8 @@ impl Default for SegmentOptions {
             fail_helper_syncs: None,
             helper_fault: None,
             buffers_mapped: false,
+            piece_mapped: false,
+            piece_kept: PieceKept::default(),
             max_recs: flatindex::MAX_RECS,
             seed: None,
         }
@@ -14564,10 +14848,10 @@ impl Walk {
 #[cold]
 #[inline(never)]
 fn ord_with_facts(
-    ord: Vec<u8>,
+    ord: crate::ordindex::IndexBytes,
     facts: Option<&(BlockedBloom, Tombs)>,
     seg: &vault::File,
-) -> Result<Vec<u8>> {
+) -> Result<crate::ordindex::IndexBytes> {
     Ok(match facts {
         Some((b, t)) => crate::ordindex::with_facts(ord, &piece_facts(b, *t, row_crc_of(seg)?)),
         None => ord,
@@ -14680,7 +14964,7 @@ impl PieceWriter {
         w.set_inline_max(inline_max);
         Ok(PieceWriter(
             Box::new(w),
-            crate::ordindex::Builder::new_in(opts.maps()),
+            crate::ordindex::Builder::new_in(opts.maps()).composed_in(opts.piece_maps()),
             Tombs::default(),
             false,
         ))
@@ -14902,7 +15186,7 @@ impl PieceWriter {
     /// The segment, then its ordered index's bytes for the caller to write
     /// beside it. Returning them rather than writing them keeps the naming
     /// with the two callers that know the segment's final name.
-    fn finish(self) -> Result<Vec<u8>> {
+    fn finish(self) -> Result<crate::ordindex::IndexBytes> {
         let (file, ord) = self.finish_unsynced()?;
         file.sync_all()?;
         Ok(ord)
@@ -14911,9 +15195,9 @@ impl PieceWriter {
     /// `finish` with the segment's fsync left to the caller: the segment's
     /// file, complete and unsynced, and the ordered index's bytes, bound to
     /// the segment's key section (`ordindex::SOURCE_AT`).
-    fn finish_unsynced(self) -> Result<(vault::File, Vec<u8>)> {
+    fn finish_unsynced(self) -> Result<(vault::File, crate::ordindex::IndexBytes)> {
         let (file, row) = (*self.0).finish_unsynced_row(1)?;
-        Ok((file, self.1.finish_bound(row)))
+        Ok((file, self.1.finish_bound_in(row)))
     }
 
     /// `finish_unsynced` for deferred keys (`set_deferred_keys`): the
@@ -14931,14 +15215,17 @@ impl PieceWriter {
         let n = src.len();
         // The ordered index composed in the finish's own pass over the
         // keys, told each as the trailer takes it.
+        // In a mapping of its own where the writer's builder would
+        // compose its own in one.
+        let maps = self.1.composes_in();
         let mut ord = if n == 0 {
-            crate::ordindex::Composer::new(0, &[], &[])
+            crate::ordindex::Composer::new_in(0, &[], &[], maps)
         } else {
-            crate::ordindex::Composer::new(n, src.key_at(0), src.key_at(n - 1))
+            crate::ordindex::Composer::new_in(n, src.key_at(0), src.key_at(n - 1), maps)
         };
         let (file, made, row) =
             (*self.0).finish_unsynced_from(1, src, &mut |k| ord.push(k), bloom)?;
-        Ok((file, ord.finish_bound(row), made.map(|b| (b, tombs))))
+        Ok((file, ord.finish_bound_in(row), made.map(|b| (b, tombs))))
     }
 
     /// `SegmentWriter::finished_len_bound`, the fence's keys from `src`
@@ -15587,7 +15874,7 @@ impl Seg {
         Seg::read_around(blob, random, || {
             Seg::for_each_key(blob, Walk::OrdRebuild, |k| b.push(k))
         })?;
-        write_ord(dir, name, &b.finish_bound(row), true)?;
+        write_ord(dir, name, &b.finish_bound_in(row), true)?;
         let ord = crate::ordindex::OrdIndex::open_bound(&path, blob.keys(), row).map_err(|e| {
             vault::context(
                 e,
@@ -15623,7 +15910,8 @@ impl Seg {
         let row = row_crc_in(blob);
         // Bound to the row as every index the store writes is
         // (`ordindex::SOURCE_AT`), or the open after refuses it.
-        let ord = crate::ordindex::with_facts(b.finish_bound(row), &piece_facts(bloom, tombs, row));
+        let ord =
+            crate::ordindex::with_facts(b.finish_bound_in(row), &piece_facts(bloom, tombs, row));
         write_ord(dir, name, &ord, true)
     }
 
@@ -16030,6 +16318,438 @@ struct CommitMark {
 /// The writer is the store, made single by `&mut Db`; the writer-only
 /// fields are cells it alone touches, and that is the whole of what the
 /// `Sync` below asserts.
+/// The store's pool of given-back blocks, its count of its tables'
+/// bytes, as a table is made from them (`Options::block_shape`), and its
+/// room (`Room`), none where the store keeps none (`Options::seal_room`).
+type TablePool = (
+    Option<std::sync::Arc<blocks::BlockPool>>,
+    Option<std::sync::Arc<AtomicUsize>>,
+    Option<std::sync::Arc<Room>>,
+);
+
+/// The platform's budget as a caller hands it down: the one reading an
+/// open or a create takes and gives every part of itself that asks
+/// (`Platform::read`), or none, where the asker reads its own. The reading
+/// is the files under `/proc` and the group's, parsed, a tenth of an
+/// empty store's open when it was taken once for each part; nothing of it
+/// outlives the open that took it. Handed down by reference, so that it
+/// is a word: a freeze's and a landing's table, which pass `Unread`, pay
+/// no copy of a reading they do not hold (`Db::fresh_table`).
+#[derive(Clone, Copy)]
+enum Platform<'a> {
+    /// A reading taken by the caller, `None` where the platform gave none.
+    Read(&'a Option<zselect::Budget>),
+    /// No reading in hand: whoever asks reads.
+    Unread,
+}
+
+impl Platform<'_> {
+    /// The one reading for an open of `opts`, handed down as
+    /// `Platform::Read`: with the group's usage where the store keeps a
+    /// room, whose top is the one asker of it.
+    fn read(opts: &Options) -> Option<zselect::Budget> {
+        zfile::read_budget(if opts.seal_room {
+            zfile::Usage::Read
+        } else {
+            zfile::Usage::Left
+        })
+    }
+
+    /// The budget: the reading in hand, or one read now.
+    fn budget(self) -> Option<zselect::Budget> {
+        match self {
+            Platform::Read(b) => *b,
+            Platform::Unread => zfile::read_budget(zfile::Usage::Left),
+        }
+    }
+
+    /// The budget with the group's usage, as the room's top reads it:
+    /// the reading in hand, or one read now.
+    fn room(self) -> Option<zselect::Budget> {
+        match self {
+            Platform::Read(b) => *b,
+            Platform::Unread => zfile::read_budget(zfile::Usage::Read),
+        }
+    }
+}
+
+/// What a store keeps of the room its tables were last given
+/// (`Options::room_top`): the top that reading left a table, the reserve it
+/// left out, and the reach, the tables' bytes at which a freeze or a
+/// landing reads the room again; and the seals' copies of frozen tables
+/// standing (`CopyCharge`), which a reading takes out of the room.
+///
+/// A reading is the platform's files read and parsed, and a store far from
+/// its limit would read them at every seal for a top no table of it comes
+/// near. So a freeze and a landing ask first whether the tables that
+/// stand, as charged, have come within reach of the top last read
+/// (`Options::room_near`: a load of each and a compare), and read only
+/// then. A table made out of reach takes the top last read.
+///
+/// What no reading sees is what the other owners take after it: the jobs'
+/// arrays a merge maps, the allocator's arenas, the kernel's charge. So
+/// the store keeps the most they have grown between two of its readings,
+/// the step, and a reading leaves that much out of the room, or the
+/// reserve where that is more; and the reach is the top less the step's
+/// third, the others' share of three tables' room. At thirty million keys
+/// under 332 MiB the step read 36 MB by the shuffled load's end and 59 to
+/// 65 at the first burst, and a room that held nothing back for it gave
+/// the tables what a merge's writer arrays and the kernel then took.
+struct Room {
+    /// The tables' bytes, as the store counts them, at or past which the
+    /// room is read again; nothing read yet reads at once.
+    reach: AtomicUsize,
+    /// The top the last reading left a table, `usize::MAX` for none.
+    top: AtomicUsize,
+    /// The reserve the last reading left out (`merge_reserve`).
+    reserve: AtomicU64,
+    /// The seals' copies standing, in bytes and by count, and the most of
+    /// each that stood at once.
+    copies: AtomicUsize,
+    copies_n: AtomicUsize,
+    copies_peak: AtomicUsize,
+    copies_n_peak: AtomicUsize,
+    /// The largest copy a seal has made: what the next seal's is taken to
+    /// be, and left out of the room ahead of it (`Options::room_top`).
+    copy_most: AtomicUsize,
+    /// The readings made; what the other owners and the kernel held at
+    /// the last; and the step, the most that grew from one reading to the
+    /// next.
+    reads: AtomicU64,
+    held: AtomicU64,
+    step: AtomicU64,
+    /// The store's landings at the last reading (`Room::stepped`).
+    landings: AtomicU64,
+    /// A reading found the top lower than the one before it, and no trim
+    /// has been asked for it yet (`room_reread`).
+    fell: std::sync::atomic::AtomicBool,
+    /// The level-0 pieces that may stand unmerged before the writer waits
+    /// on the merges (`Db::pieces_over`): one table's share of the room,
+    /// the top last read at `vault::PIECE_STANDING_BYTES` a piece, `usize::MAX`
+    /// with no top.
+    piece_allow: AtomicUsize,
+    /// The readings with the fewest pieces standing and the most, each
+    /// with what the others and the kernel held at it: the store's own
+    /// estimate of a piece's standing cost, for the census, beside the
+    /// constant the allowance uses.
+    lo_pieces: AtomicUsize,
+    lo_held: AtomicU64,
+    hi_pieces: AtomicUsize,
+    hi_held: AtomicU64,
+    /// A seal has landed and the segment work has not yet made the plan
+    /// that follows it (`Maint::landed_decisions`): a merge the landing
+    /// made due is about to be started, or found not to be
+    /// (`Db::pieces_past`).
+    plan_owed: std::sync::atomic::AtomicBool,
+    /// The readings that left a top under `SEAL_CAP_FLOOR`: a bound that
+    /// does not fit a table beside the store's standing owners, which is
+    /// counted and not squeezed for; a table is sealed no smaller than the
+    /// floor, and the writer's waits are the pieces' (`Db::pieces_over`).
+    under_floor: AtomicU64,
+    /// The writer's waits on the merges for the pieces, their time in all
+    /// and the longest.
+    piece_waits: AtomicU64,
+    piece_wait_ns: AtomicU64,
+    piece_wait_ns_max: AtomicU64,
+    /// The readings' time, in all and the longest, for the census.
+    read_ns: AtomicU64,
+    read_ns_max: AtomicU64,
+    /// Held across a reading and the top it sets, and never waited for
+    /// (`Room::ordered`): the writer and the segment work's thread both
+    /// read, and the later reading is the later top.
+    order: std::sync::Mutex<()>,
+    /// What a piece standing costs in this store's mode
+    /// (`vault::piece_standing_bytes`).
+    piece_bytes: u64,
+    /// A reading asked for since the holder of `order` last began one.
+    asked: std::sync::atomic::AtomicBool,
+    /// A test's: the readings `ordered` has run.
+    #[cfg(test)]
+    ordered_reads: AtomicUsize,
+}
+
+/// The level-0 pieces among `segs`, the partitions first.
+fn pieces_standing(segs: &[std::sync::Arc<Seg>]) -> usize {
+    segs.len() - segs.partition_point(|s| s.level > 0)
+}
+
+impl Default for Room {
+    /// Nothing read: no top, and the first table made reads.
+    fn default() -> Room {
+        Room {
+            reach: AtomicUsize::new(0),
+            top: AtomicUsize::new(usize::MAX),
+            reserve: AtomicU64::new(0),
+            copies: AtomicUsize::new(0),
+            copies_n: AtomicUsize::new(0),
+            copies_peak: AtomicUsize::new(0),
+            copies_n_peak: AtomicUsize::new(0),
+            copy_most: AtomicUsize::new(0),
+            reads: AtomicU64::new(0),
+            held: AtomicU64::new(0),
+            step: AtomicU64::new(0),
+            landings: AtomicU64::new(0),
+            fell: std::sync::atomic::AtomicBool::new(false),
+            piece_allow: AtomicUsize::new(usize::MAX),
+            lo_pieces: AtomicUsize::new(usize::MAX),
+            lo_held: AtomicU64::new(0),
+            hi_pieces: AtomicUsize::new(0),
+            hi_held: AtomicU64::new(0),
+            plan_owed: std::sync::atomic::AtomicBool::new(false),
+            // Set where the store is made, which knows its mode
+            // (`Options::room`).
+            piece_bytes: 0,
+            under_floor: AtomicU64::new(0),
+            piece_waits: AtomicU64::new(0),
+            piece_wait_ns: AtomicU64::new(0),
+            piece_wait_ns_max: AtomicU64::new(0),
+            read_ns: AtomicU64::new(0),
+            read_ns_max: AtomicU64::new(0),
+            order: std::sync::Mutex::new(()),
+            asked: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(test)]
+            ordered_reads: AtomicUsize::new(0),
+        }
+    }
+}
+
+impl Room {
+    /// A reading's `held`, what the other owners and the kernel hold,
+    /// taken into the step: the most it has grown since the reading
+    /// before, over every pair of readings with at most one landing
+    /// between them. `landings`: the store's landings so far. Readings in
+    /// reach come at every landing, so two with more landings between
+    /// them were apart for a stretch out of reach, and what grew over that
+    /// stretch is no measure of what grows between two readings.
+    fn stepped(&self, held: u64, landings: u64) -> u64 {
+        let was_at = self.landings.swap(landings, AtomicOrdering::Relaxed);
+        if self.reads.fetch_add(1, AtomicOrdering::Relaxed) > 0 && landings <= was_at + 1 {
+            let was = self.held.load(AtomicOrdering::Relaxed);
+            self.step
+                .fetch_max(held.saturating_sub(was), AtomicOrdering::Relaxed);
+        }
+        self.held.store(held, AtomicOrdering::Relaxed);
+        self.step.load(AtomicOrdering::Relaxed)
+    }
+
+    /// A reading's pieces: the allowance its top gives them, the two
+    /// readings the store's own estimate of a piece is taken between, and
+    /// the count of a top under the floor.
+    ///
+    /// The pieces standing may cost what one table may hold: a share of
+    /// the room beside the three tables'. Their real cost is in the
+    /// reading already, among what the others and the kernel hold, so
+    /// nothing is taken out twice and the constant enters the writer's
+    /// wait alone; and the loop closes the right way: pieces standing
+    /// raise the others, the top falls, the allowance falls, and the
+    /// writer waits sooner.
+    fn pieces(&self, pieces: usize, held: u64, top: usize) {
+        let allow = usize::try_from(top as u64 / self.piece_bytes.max(1)).unwrap_or(usize::MAX);
+        self.piece_allow.store(allow, AtomicOrdering::Relaxed);
+        if pieces < self.lo_pieces.load(AtomicOrdering::Relaxed) {
+            self.lo_pieces.store(pieces, AtomicOrdering::Relaxed);
+            self.lo_held.store(held, AtomicOrdering::Relaxed);
+        }
+        if pieces >= self.hi_pieces.load(AtomicOrdering::Relaxed) {
+            self.hi_pieces.store(pieces, AtomicOrdering::Relaxed);
+            self.hi_held.store(held, AtomicOrdering::Relaxed);
+        }
+        if top < SEAL_CAP_FLOOR {
+            self.under_floor.fetch_add(1, AtomicOrdering::Relaxed);
+        }
+    }
+
+    /// The store's own estimate of a piece's standing cost: what the
+    /// others and the kernel held more at the reading with the most pieces
+    /// than at the one with the fewest, a piece. Zero with no two such
+    /// readings.
+    fn piece_estimate(&self) -> u64 {
+        let (lo, hi) = (
+            self.lo_pieces.load(AtomicOrdering::Relaxed),
+            self.hi_pieces.load(AtomicOrdering::Relaxed),
+        );
+        if lo >= hi {
+            return 0;
+        }
+        self.hi_held
+            .load(AtomicOrdering::Relaxed)
+            .saturating_sub(self.lo_held.load(AtomicOrdering::Relaxed))
+            / (hi - lo) as u64
+    }
+
+    /// A reading's result kept: its top, its reserve, and the reach they
+    /// give under what the reading held back.
+    fn read(&self, top: usize, reserve: u64, back: u64) {
+        let was = self.top.swap(top, AtomicOrdering::Relaxed);
+        if top < was && was != usize::MAX {
+            self.fell.store(true, AtomicOrdering::Relaxed);
+        }
+        self.reserve.store(reserve, AtomicOrdering::Relaxed);
+        let third = usize::try_from(back / TABLES_AT_THE_FLOORS).unwrap_or(usize::MAX);
+        self.reach
+            .store(top.saturating_sub(third), AtomicOrdering::Relaxed);
+    }
+
+    /// `read`, a reading of the room and the top it sets, made in the
+    /// room's order and waited for by nobody: where another thread holds
+    /// the order this one leaves its ask and goes on, and the holder reads
+    /// again before it lets go, so a reading begins after every ask.
+    /// Whether this thread read.
+    ///
+    /// Two threads read, the writer where it makes a table or hands off a
+    /// seal that copies one, and the segment work's at a landing; a
+    /// reading is the platform's files read, and the writer waiting out
+    /// the landing's would be a commit waiting on the segment work. The
+    /// ask is written before the order is tried and read after it is let
+    /// go, both sequentially consistent: the store-buffering shape, in
+    /// which an asker that found the order held and a holder that found no
+    /// ask as it let go would leave the ask unread
+    /// (`a_reading_begins_after_every_ask`).
+    ///
+    /// The order is a lock, and a lock's own words are no fence of that
+    /// kind: its release is a store that a load after it may pass. On x86
+    /// every lock operation is a full barrier and the shape held by
+    /// accident; on arm64 the holder's load of the ask passed its release
+    /// of the order, 2 rounds in 2,797 of the litmus on Apple's. So each
+    /// side fences between its store and its load itself: the asker after
+    /// its ask and before it tries the order, the holder after it lets the
+    /// order go and before it looks for an ask.
+    fn ordered(&self, read: &mut dyn FnMut()) -> bool {
+        self.asked.store(true, AtomicOrdering::SeqCst);
+        std::sync::atomic::fence(AtomicOrdering::SeqCst);
+        let mut mine = false;
+        loop {
+            let held = match self.order.try_lock() {
+                Ok(held) => held,
+                Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+                Err(std::sync::TryLockError::WouldBlock) => return mine,
+            };
+            while self.asked.swap(false, AtomicOrdering::SeqCst) {
+                let t = std::time::Instant::now();
+                read();
+                let ns = t.elapsed().as_nanos() as u64;
+                self.read_ns.fetch_add(ns, AtomicOrdering::Relaxed);
+                self.read_ns_max.fetch_max(ns, AtomicOrdering::Relaxed);
+                #[cfg(test)]
+                self.ordered_reads.fetch_add(1, AtomicOrdering::Relaxed);
+                mine = true;
+            }
+            drop(held);
+            std::sync::atomic::fence(AtomicOrdering::SeqCst);
+            if !self.asked.load(AtomicOrdering::SeqCst) {
+                return mine;
+            }
+        }
+    }
+
+    /// A test's: the readings `ordered` has run.
+    #[cfg(test)]
+    fn reads_made(&self) -> usize {
+        self.ordered_reads.load(AtomicOrdering::Relaxed)
+    }
+
+    /// No limit read: no top, and no reading asked for again.
+    fn unread(&self) {
+        self.top.store(usize::MAX, AtomicOrdering::Relaxed);
+        self.reach.store(usize::MAX, AtomicOrdering::Relaxed);
+        self.piece_allow.store(usize::MAX, AtomicOrdering::Relaxed);
+    }
+}
+
+/// The seal's copy of a frozen table (`Snapshot::from_frozen`), charged to
+/// the table's `Charge` and to the store's count of copies standing from
+/// the writer's hand-off of the seal until the copy is freed with the
+/// table, or until the seal ends where it made none.
+struct CopyCharge {
+    table: std::sync::Arc<blocks::Charge>,
+    room: std::sync::Arc<Room>,
+    bytes: usize,
+}
+
+impl CopyCharge {
+    fn new(
+        table: &std::sync::Arc<blocks::Charge>,
+        room: &std::sync::Arc<Room>,
+        bytes: usize,
+    ) -> CopyCharge {
+        table.add(bytes);
+        let now = room.copies.fetch_add(bytes, AtomicOrdering::Relaxed) + bytes;
+        room.copies_peak.fetch_max(now, AtomicOrdering::Relaxed);
+        let n = room.copies_n.fetch_add(1, AtomicOrdering::Relaxed) + 1;
+        room.copies_n_peak.fetch_max(n, AtomicOrdering::Relaxed);
+        room.copy_most.fetch_max(bytes, AtomicOrdering::Relaxed);
+        CopyCharge {
+            table: table.clone(),
+            room: room.clone(),
+            bytes,
+        }
+    }
+}
+
+impl Drop for CopyCharge {
+    fn drop(&mut self) {
+        self.table.sub(self.bytes);
+        self.room
+            .copies
+            .fetch_sub(self.bytes, AtomicOrdering::Relaxed);
+        self.room.copies_n.fetch_sub(1, AtomicOrdering::Relaxed);
+    }
+}
+
+/// The room read again and `live`'s top set to it, in the room's order
+/// (`Room::ordered`: where another thread is reading, that thread reads
+/// again for this ask and sets the top of the live table it holds, which
+/// is this one, a landing leaving the live table where it was unless it
+/// swapped it):
+/// at a landing that finds the tables in reach, and where the writer hands
+/// off a seal that will copy its table. What the process's other owners
+/// hold grows after a table is made -- the jobs' threads leave their
+/// arenas' high water free and resident -- and a top read once gave the
+/// tables the room those bytes then took. Where the top fell, what of the
+/// others' growth is the allocator's free pages is the library's to give
+/// back before the tables are squeezed for it: the trim thread is asked,
+/// once a reading, to trim whatever the allocator holds free, past the
+/// stride a handle's ask waits for (`Options::forms_trim_bytes`). No limit
+/// read, no top and no ask.
+#[cold]
+#[inline(never)]
+fn room_reread(
+    opts: &Options,
+    shared: &std::sync::Arc<Shared>,
+    live: &MemTable,
+    segs: &[std::sync::Arc<Seg>],
+) {
+    let Some(room) = shared.table_pool.2.as_ref() else {
+        return;
+    };
+    let reserve = merge_reserve(segs);
+    room.ordered(&mut || {
+        let top = opts.room_top(
+            &shared.table_pool,
+            reserve,
+            shared.seal_counts.publishes.load(AtomicOrdering::Relaxed),
+            pieces_standing(segs),
+            // A freeze's or a landing's reading is its own, taken now.
+            Platform::Unread,
+        );
+        if top == usize::MAX {
+            return;
+        }
+        live.charge.set_room(top, reserve);
+    });
+    // A reading since the last ask found the top lower, this one or the
+    // one a fresh table made: one ask for it.
+    if room.fell.swap(false, AtomicOrdering::Relaxed) && opts.forms_trim_bytes > 0 {
+        start_trimmer(shared, opts);
+        shared.room_trim_asks.fetch_add(1, AtomicOrdering::Relaxed);
+        shared.trim_for_room.store(true, AtomicOrdering::Release);
+        shared.trim_wanted.store(true, AtomicOrdering::Release);
+        if let Some(t) = shared.trim_thread.get() {
+            t.unpark();
+        }
+    }
+}
+
 /// How a table's blocks are made, mapped from the kernel and unmapped at
 /// their drop (`blocks::Source`).
 #[derive(Clone)]
@@ -16043,6 +16763,9 @@ struct BlockShape {
     /// The store's pool of blocks its tables gave back (`BLOCK_POOL_BYTES`);
     /// none where it keeps none.
     pool: Option<std::sync::Arc<blocks::BlockPool>>,
+    /// The store's count of the bytes its tables' blocks hold
+    /// (`Shared::table_bytes`); none for a table no store counts.
+    tables: Option<std::sync::Arc<AtomicUsize>>,
 }
 
 /// The bytes the overwrites of the batch being staged wrote over, under
@@ -16105,6 +16828,10 @@ struct MemTable {
     /// The seed and the index, at the table's start, where a read takes
     /// them first.
     head: TableHead,
+    /// What the table's blocks hold while they are out, and the top a seal
+    /// of it is due at (`Options::room_top`). Beside the head, on the
+    /// table's first line with it: a commit asks its flag.
+    charge: std::sync::Arc<blocks::Charge>,
     /// Every entry in the order it was made -- key order, when
     /// `ordered`, since ordered ingest pushes each key above the last and
     /// a lookup there is a binary search, never a probe.
@@ -17168,29 +17895,36 @@ const ARENA_BLOCKS: usize = 1 << 12;
 /// gives back what it holds as the gate leaves the raw form.
 const BLOCK_POOL_BYTES: usize = 64 << 20;
 
+/// The fields' order is fixed: the block pointers sixteen bytes in, where
+/// the compiler laid them before the source carried a table's charge. Left
+/// to it, the larger source moved the pointers to the arena's first word,
+/// and every hot path that reserves and then writes (`push_record`,
+/// `copy_key`, `push_tomb_chunk`) kept the arena's address in a register
+/// of its own across the reservation, one to five instructions a record.
+#[repr(C)]
 struct ByteArena {
-    blocks: Box<[AtomicPtr<u8>]>,
-    caps: Box<[AtomicUsize]>,
-    /// Writer-only: the tail, and the blocks recycled (`ArenaTail`).
-    tail: WriterOnly<ArenaTail>,
     used: AtomicUsize,
-    /// The block's size, as a shift: `ARENA_SHIFT` for a table's arenas,
-    /// `STREAM_SHIFT` for a record stream whose blocks are recycled once
-    /// the file holds them (`recycle_below`), where a smaller block is a
-    /// smaller ring. Every offset finds its block by it.
-    shift: u32,
-    /// Where the blocks come from: mapped from the kernel, and the store's
-    /// pool (`BLOCK_POOL_BYTES`).
-    src: blocks::Source,
     /// A shared table's (`Options::shared_writers`): the arena's end, which
     /// every writer claims its strides from (`reserve_shared`), where a
     /// single writer's tail is `tail`.
     shared_tail: AtomicUsize,
+    blocks: Box<[AtomicPtr<u8>]>,
+    caps: Box<[AtomicUsize]>,
+    /// Writer-only: the tail, and the blocks recycled (`ArenaTail`).
+    tail: WriterOnly<ArenaTail>,
     /// Shared: the leading blocks made before any writer reserved
     /// (`MemTable::populate_shared`), each a block's bytes. A range of
     /// over half a block starts past them: it takes one allocation over
     /// block-aligned blocks of its own, which a block made ahead is not.
     made_ahead: AtomicUsize,
+    /// Where the blocks come from: mapped from the kernel, and the store's
+    /// pool (`BLOCK_POOL_BYTES`).
+    src: blocks::Source,
+    /// The block's size, as a shift: `ARENA_SHIFT` for a table's arenas,
+    /// `STREAM_SHIFT` for a record stream whose blocks are recycled once
+    /// the file holds them (`recycle_below`), where a smaller block is a
+    /// smaller ring. Every offset finds its block by it.
+    shift: u32,
 }
 
 #[derive(Default)]
@@ -19565,6 +20299,12 @@ impl MemTable {
         MemTable::new_with(shape, None)
     }
 
+    /// A table's charge, counted into the store's count where it has one.
+    fn charge_of(tables: Option<std::sync::Arc<AtomicUsize>>) -> std::sync::Arc<blocks::Charge> {
+        let store = tables.unwrap_or_default();
+        std::sync::Arc::new(blocks::Charge::new(&store))
+    }
+
     /// A hashed table, shared by several writers where `shared` gives the
     /// cap of its value arena (`MemTable::new_shared`).
     /// `shared`: the cap of a shared table's values and the slots its
@@ -19580,8 +20320,14 @@ impl MemTable {
             index_populated,
             seed,
             pool,
+            tables,
         } = shape;
-        let src = |role| blocks::Source::new(true, pool.clone()).role(role);
+        let charge = MemTable::charge_of(tables);
+        let src = |role| {
+            blocks::Source::new(true, pool.clone())
+                .role(role)
+                .charged(&charge)
+        };
         // A shared table's value arena and index on huge pages, where it
         // asks: the two a probe loads from.
         let huge = shared.is_some_and(|(_, _, h)| h);
@@ -19602,6 +20348,7 @@ impl MemTable {
                 index: AtomicPtr::new(Box::into_raw(Box::new(index))),
                 seed,
             },
+            charge: charge.clone(),
             entries: if shared.is_some() {
                 Slab::new_shared(src(blocks::FOR_SLAB))
             } else {
@@ -19835,6 +20582,10 @@ impl MemTable {
         self
     }
 
+    // Out of line: made once a run, and inline in the append that opens
+    // the run (`Db::append_pinned`) its frame was every append's, which
+    // spilled a register a record once the table took a charge.
+    #[inline(never)]
     fn new_ordered(shape: BlockShape, compact: bool) -> MemTable {
         // An ordered table keeps no hash index, the one block a shape's
         // population and its hash are for.
@@ -19842,13 +20593,20 @@ impl MemTable {
             index_populated: _,
             seed,
             pool,
+            tables,
         } = shape;
-        let src = |role| blocks::Source::new(true, pool.clone()).role(role);
+        let charge = MemTable::charge_of(tables);
+        let src = |role| {
+            blocks::Source::new(true, pool.clone())
+                .role(role)
+                .charged(&charge)
+        };
         MemTable {
             head: TableHead {
                 index: AtomicPtr::new(std::ptr::null_mut()),
                 seed,
             },
+            charge: charge.clone(),
             entries: Slab::new(src(blocks::FOR_SLAB)),
             ordered: true,
             after: 0,
@@ -23859,6 +24617,9 @@ impl SlotChoice {
 pub struct SlotWrite {
     /// The publish sequence being written.
     pub seq: u64,
+    /// The log sequence the slot says its segments cover: every commit
+    /// below it is in a segment it names.
+    pub covered: u64,
     /// The slot file it goes to: an index into `["manifest", "manifest.alt"]`.
     pub slot: usize,
     /// Written without its fdatasync, the sync owed: a drain's
@@ -25947,6 +26708,15 @@ struct MergeAhead {
     dirs: Vec<AheadRegion>,
     /// Each input's ranks, for the place in its directory a rank stands at.
     ranks: Vec<u64>,
+    /// The window split by shares (`Options::merge_ahead_shares`): the
+    /// whole window, each input's record bytes, whether the walk is in it
+    /// (0 not yet, 1 in, 2 past), and the record bytes of the inputs it is
+    /// in, which the shares are taken of.
+    window: u64,
+    shares: bool,
+    lens: Vec<u64>,
+    live: Vec<u8>,
+    live_total: u64,
     asks: u64,
     bytes: u64,
     counts: Option<std::sync::Arc<Shared>>,
@@ -26014,6 +26784,11 @@ impl MergeAhead {
             recs: recs.iter().copied().map(region).collect(),
             dirs: dirs.iter().copied().map(region).collect(),
             ranks: blobs.iter().map(|b| b.keys() as u64).collect(),
+            window: window as u64,
+            shares,
+            lens: recs.iter().map(|r| r.1).collect(),
+            live: vec![0; blobs.len()],
+            live_total: 0,
             asks: 0,
             bytes: 0,
             counts,
@@ -26032,6 +26807,9 @@ impl MergeAhead {
         if !rank.is_multiple_of(AHEAD_EVERY) {
             return;
         }
+        if self.shares {
+            self.share(i, rank);
+        }
         let d = self.dirs[i];
         if d.end > d.at {
             let n = self.ranks[i].max(1);
@@ -26040,6 +26818,34 @@ impl MergeAhead {
         }
         if let Some(off) = blobs[i].record_offset(rank) {
             self.ask(blobs, i, true, off);
+        }
+    }
+
+    /// Input `i`'s windows as its share of the inputs the walk is in, at
+    /// its look at `rank`: an input joins the share at its first look and
+    /// leaves it at its last, so the window is split among the inputs
+    /// whose keys the walk is reading and not every input of the merge.
+    /// The walk takes its inputs a range at a time (`MergeJoins`): split
+    /// over the 1,543 inputs of a flush's compaction over 23 ranges, each
+    /// input's share was a 1,500th of the window, which the floor then
+    /// made a piece each, and the pieces of every range at once.
+    fn share(&mut self, i: usize, rank: usize) {
+        if self.live[i] == 0 {
+            self.live[i] = 1;
+            self.live_total += self.lens[i];
+        }
+        let floor = crate::bytes::WILLNEED_PIECE as u64;
+        let total = self.live_total.max(1);
+        let of = |len: u64| ((self.window as u128 * len as u128 / total as u128) as u64).max(floor);
+        let (rw, dw) = (
+            of(self.recs[i].end - self.recs[i].at),
+            of(self.dirs[i].end - self.dirs[i].at),
+        );
+        self.recs[i].window = rw;
+        self.dirs[i].window = dw;
+        if self.live[i] == 1 && (rank + AHEAD_EVERY) as u64 >= self.ranks[i] {
+            self.live[i] = 2;
+            self.live_total -= self.lens[i];
         }
     }
 
@@ -26572,19 +27378,28 @@ fn merge_ranks<R: MergeRest>(
     for i in 0..blobs.len() {
         cur.push(key(i, 0)?);
     }
+    let mut joins = MergeJoins::new(cur.len(), |a, b| cur[a].cmp(&cur[b]), |i| cur[i].is_some());
+    // The first keys of the inputs waiting to join, held as the walk's
+    // own: what a rest lets the cache give back is the joined inputs'
+    // keys, asked for again below, and a waiting input's key is read from
+    // its input again when it joins.
+    let first: Vec<Vec<u8>> = cur
+        .iter()
+        .map(|k| k.map_or(Vec::new(), <[u8]>::to_vec))
+        .collect();
     let mut tied: Vec<(usize, usize)> = Vec::with_capacity(blobs.len());
     let mut steps = 0usize;
     loop {
         steps += 1;
         if rest.step(steps) {
-            for (i, c) in cur.iter_mut().enumerate() {
-                *c = key(i, rank[i])?;
+            for &i in &joins.live {
+                cur[i] = key(i, rank[i])?;
             }
         }
         let mut min: Option<&[u8]> = None;
         tied.clear();
-        for (i, c) in cur.iter().enumerate() {
-            let Some(k) = *c else {
+        for &i in &joins.live {
+            let Some(k) = cur[i] else {
                 continue;
             };
             match min {
@@ -26603,6 +27418,26 @@ fn merge_ranks<R: MergeRest>(
                 },
             }
         }
+        // The inputs whose first key the walk has reached join it.
+        while let Some(w) = joins.next() {
+            let ord = min.map_or(std::cmp::Ordering::Less, |m| first[w].as_slice().cmp(m));
+            if ord == std::cmp::Ordering::Greater {
+                break;
+            }
+            joins.join(w);
+            cur[w] = key(w, 0)?;
+            let k = cur[w].ok_or_else(|| err("segment key walk: a waiting input with no key"))?;
+            if ord == std::cmp::Ordering::Less {
+                min = Some(k);
+                tied.clear();
+            }
+            // `w` has just joined, so no entry is its: the search finds
+            // where it goes.
+            let at = tied
+                .binary_search_by_key(&w, |&(j, _)| j)
+                .unwrap_or_else(|at| at);
+            tied.insert(at, (w, 0));
+        }
         let Some(k) = min else {
             return Ok(());
         };
@@ -26610,6 +27445,65 @@ fn merge_ranks<R: MergeRest>(
         for &(i, _) in &tied {
             rank[i] += 1;
             cur[i] = key(i, rank[i])?;
+            if cur[i].is_none() {
+                joins.leave(i);
+            }
+        }
+    }
+}
+
+/// The inputs a merge's walk compares at a step (`merge_ranks`,
+/// `merge_keys`): those whose first key the walk has reached and that are
+/// not spent, in input order, so a key's inputs are found oldest first as
+/// a walk over every input finds them. An input waits until the walk
+/// reaches its first key and leaves at its last, so a merge of many
+/// ranges compares at each key the inputs that overlap it and not every
+/// input of every range: a flush's compaction over 64 seals cut by 23
+/// ranges read each key against 1,543 inputs at thirty million keys, and
+/// under a bound each of those inputs' current pages was a read from the
+/// device at every key -- 1.2 TB in twenty-five minutes with nothing
+/// written.
+struct MergeJoins {
+    /// The inputs that have not joined, the greatest first key last
+    /// taken, ties by input order, so the next to join is at the end.
+    waiting: Vec<usize>,
+    /// The inputs joined and not spent, in input order.
+    live: Vec<usize>,
+}
+
+impl MergeJoins {
+    /// Every input that has a key, ordered by `first` (their first keys'
+    /// order); an input without one is spent before it starts.
+    fn new(
+        len: usize,
+        first: impl Fn(usize, usize) -> std::cmp::Ordering,
+        has: impl Fn(usize) -> bool,
+    ) -> MergeJoins {
+        let mut waiting: Vec<usize> = (0..len).filter(|&i| has(i)).collect();
+        waiting.sort_by(|&a, &b| first(b, a).then(b.cmp(&a)));
+        MergeJoins {
+            waiting,
+            live: Vec::with_capacity(len.min(64)),
+        }
+    }
+
+    /// The input to join next, if any waits.
+    fn next(&self) -> Option<usize> {
+        self.waiting.last().copied()
+    }
+
+    /// `next` joins.
+    fn join(&mut self, i: usize) {
+        debug_assert_eq!(self.waiting.last(), Some(&i));
+        self.waiting.pop();
+        let at = self.live.binary_search(&i).unwrap_or_else(|at| at);
+        self.live.insert(at, i);
+    }
+
+    /// Input `i` is spent.
+    fn leave(&mut self, i: usize) {
+        if let Ok(at) = self.live.binary_search(&i) {
+            self.live.remove(at);
         }
     }
 }
@@ -26654,6 +27548,11 @@ fn merge_keys<R: MergeRest>(
     for i in 0..blobs.len() {
         have[i] = fill(i, 0, &mut bufs[i])?;
     }
+    let mut joins = MergeJoins::new(
+        blobs.len(),
+        |a, b| bufs[a].as_slice().cmp(bufs[b].as_slice()),
+        |i| have[i],
+    );
     let mut tied: Vec<(usize, usize)> = Vec::with_capacity(blobs.len());
     let mut steps = 0usize;
     loop {
@@ -26661,10 +27560,7 @@ fn merge_keys<R: MergeRest>(
         let _ = rest.step(steps);
         let mut min: Option<usize> = None;
         tied.clear();
-        for i in 0..blobs.len() {
-            if !have[i] {
-                continue;
-            }
+        for &i in &joins.live {
             match min {
                 None => {
                     min = Some(i);
@@ -26681,6 +27577,28 @@ fn merge_keys<R: MergeRest>(
                 },
             }
         }
+        // The inputs whose first key the walk has reached join it.
+        while let Some(w) = joins.next() {
+            let ord = min.map_or(std::cmp::Ordering::Less, |m| {
+                bufs[w].as_slice().cmp(bufs[m].as_slice())
+            });
+            if ord == std::cmp::Ordering::Greater {
+                break;
+            }
+            joins.join(w);
+            // An input tied with the minimum holds the same key, so the
+            // minimum's input stays the one its key is read from.
+            if ord == std::cmp::Ordering::Less {
+                min = Some(w);
+                tied.clear();
+            }
+            // `w` has just joined, so no entry is its: the search finds
+            // where it goes.
+            let at = tied
+                .binary_search_by_key(&w, |&(j, _)| j)
+                .unwrap_or_else(|at| at);
+            tied.insert(at, (w, 0));
+        }
         let Some(m) = min else {
             return Ok(());
         };
@@ -26688,6 +27606,9 @@ fn merge_keys<R: MergeRest>(
         for &(i, _) in &tied {
             rank[i] += 1;
             have[i] = fill(i, rank[i], &mut bufs[i])?;
+            if !have[i] {
+                joins.leave(i);
+            }
         }
     }
 }
@@ -27720,7 +28641,7 @@ type DirectFinished = (
     bool,
     bool,
     vault::File,
-    Vec<u8>,
+    crate::ordindex::IndexBytes,
     Option<(BlockedBloom, Tombs)>,
 );
 
@@ -27830,6 +28751,9 @@ struct SealCounts {
     /// Seals a commit under the threshold started because no seal was
     /// writing (`Options::seal_idle`).
     idle_seals: AtomicU64,
+    /// Seals a commit under the threshold started because the live
+    /// table's blocks reached the room's top (`Db::room_floor`).
+    room_seals: AtomicU64,
     /// Batches dropped out of the live table: a failed commit's and a
     /// rollback's (`Db::drop_staged`).
     batches_dropped: AtomicU64,
@@ -27916,6 +28840,7 @@ impl SealCounts {
             seal_sorts: get(&self.seal_sorts),
             seal_laid: get(&self.seal_laid),
             idle_seals: get(&self.idle_seals),
+            room_seals: get(&self.room_seals),
             batches_dropped: get(&self.batches_dropped),
             drains_early: get(&self.drains_early),
             drains_beside: get(&self.drains_beside),
@@ -28118,6 +29043,9 @@ pub struct SealWaits {
     /// Seals started by a commit under the threshold because no seal was
     /// writing (`Options::seal_idle`).
     pub idle_seals: u64,
+    /// Seals started by a commit under the threshold because the live
+    /// table's blocks reached the room's top (`Options::room_top`).
+    pub room_seals: u64,
     /// Batches dropped out of the live table, by a commit that failed
     /// and by `Db::rollback`.
     pub batches_dropped: u64,
@@ -29432,6 +30360,42 @@ struct BlockTable {
     /// to (`CachedBlock::identity_for`). The blob's own id unless a merge
     /// rewrote the partition over its keys (`Options::identity_by_keys`).
     keyseq: KeySeq,
+    /// The table's per-block vectors, counted with every handle's
+    /// (`Shared::tables_bytes`) while it stands.
+    _charge: TableCharge,
+}
+
+/// The bytes a block table spends a block in the vectors that stand
+/// beside every block (`BlockTable`): its form, its merged copy, its
+/// reads, its scan mark, its place in the built list, its dirty flag and
+/// the list of keys filed into it -- what the census's `tab_aux` counts.
+const TABLE_BYTES_A_BLOCK: u64 = (2 * std::mem::size_of::<Option<std::sync::Arc<Cached>>>()
+    + 3 * std::mem::size_of::<u32>()
+    + std::mem::size_of::<bool>()
+    + std::mem::size_of::<Vec<(u32, u32)>>()) as u64;
+
+/// A block table's bytes counted in `Shared::tables_bytes` from its making
+/// to its drop.
+struct TableCharge {
+    to: std::sync::Arc<AtomicU64>,
+    bytes: u64,
+}
+
+impl TableCharge {
+    fn new(to: &std::sync::Arc<AtomicU64>, nblocks: usize) -> TableCharge {
+        let bytes = nblocks as u64 * TABLE_BYTES_A_BLOCK;
+        to.fetch_add(bytes, AtomicOrdering::Relaxed);
+        TableCharge {
+            to: to.clone(),
+            bytes,
+        }
+    }
+}
+
+impl Drop for TableCharge {
+    fn drop(&mut self) {
+        self.to.fetch_sub(self.bytes, AtomicOrdering::Relaxed);
+    }
 }
 
 impl BlockTable {
@@ -29543,6 +30507,7 @@ fn block_bounds_of(
     advance: impl Fn(usize, &[u8]) -> usize,
     key_at: impl Fn(usize, &mut Vec<u8>) -> bool,
 ) -> Result<Vec<u32>> {
+    counts.bounds_walks.fetch_add(1, AtomicOrdering::Relaxed);
     let mut at = Vec::with_capacity(nblocks + 1);
     let mut i = if seg.lo.is_empty() { 0 } else { seek(&seg.lo) };
     at.push(i as u32);
@@ -30176,6 +31141,14 @@ struct Shared {
     /// The store's pool of blocks its tables gave back,
     /// turned off with the gate.
     block_pool: Option<std::sync::Arc<blocks::BlockPool>>,
+    /// The store's kept mappings for its pieces' own buffers, on while
+    /// its tables are out of reach of their room and emptied where a job
+    /// starts with them in reach (`Shared::job_buffers`); none where the
+    /// store keeps no room.
+    piece_pool: Option<std::sync::Arc<blocks::BlockPool>>,
+    /// The pool beside the store's count of its tables' blocks' bytes,
+    /// which every table the store makes is charged to (`blocks::Charge`).
+    table_pool: TablePool,
     /// Whether a raw walk asks for its records ahead of it
     /// (`raw_ahead_on`): the partitions' key and value bytes past the
     /// last-level cache. Set at the open and at
@@ -30535,6 +31508,12 @@ struct Shared {
     /// Handles the caller made and still holds: who the forms are
     /// published for.
     live_handles: AtomicUsize,
+    /// The caller's handles that keep block tables: the live ones less
+    /// those claimed past the cache's budget (`Reader::tables_refused`),
+    /// which make none for their lives. What is kept or made for the
+    /// handles' tables -- a landing's bounds, the writer's forms -- is
+    /// kept or made for these.
+    table_handles: AtomicUsize,
     /// The cap a fresh shared live table's values take
     /// (`Options::shared_writers`): the seal's threshold at the writer's last
     /// commit, which the segment work's landings make tables at too.
@@ -30679,6 +31658,9 @@ struct Shared {
     /// merge in flight before it plans (`Db::plan_joins_merge`), which is
     /// the window a landing otherwise falls in by chance.
     merge_hold: std::sync::atomic::AtomicU8,
+    /// A test's hold on the segment work before a plan of the merges
+    /// (`PLAN_HOLD`), and the bit it sets while it waits there.
+    plan_hold: std::sync::atomic::AtomicU8,
     /// A test's hold on the forms' position (`Db::hold_forms_position`):
     /// while set, a publish swaps the forms into their slots and leaves
     /// `forms_at` and `forms_complete` as they were, which is the state a
@@ -30814,9 +31796,20 @@ struct Shared {
     /// tables may take before a freeze waits for a landing, more than any
     /// tables hold where nothing bounds them but the count.
     frozen_bytes: u64,
+    /// The seal's divisor as the open made it (`Reader::seal_threshold`):
+    /// `DATA_PER_FILE.0` times `4 * l0_trigger`, which the data's bytes
+    /// times `DATA_PER_FILE.1` is divided by for the growth. Made once, so
+    /// a commit's threshold divides once.
+    seal_div: u64,
     /// The block cache's automatic budget as resolved at open
     /// (`Options::scan_cache_auto`), zero for none.
     auto_cache_bytes: usize,
+    /// The bytes of every handle's block tables' per-block vectors
+    /// (`TableCharge`), which a caller's handle claimed past the cache's
+    /// budget does not add to (`Reader::tables_refused`).
+    tables_bytes: std::sync::Arc<AtomicU64>,
+    /// Caller's handles claimed with no block tables (`tables_refused`).
+    tables_refusals: AtomicU64,
     /// The times a handle's automatic budget bound.
     cache_bindings: AtomicU64,
     /// The times a handle's automatic budget grew into the room the
@@ -30909,6 +31902,15 @@ struct Shared {
     trimmer: std::sync::Mutex<TrimSlot>,
     trim_floor: AtomicUsize,
     trims: AtomicU64,
+    /// The looks a landing asked of the trim thread because the room no
+    /// longer held the live table (`Maint::publish_segs_with`), and what
+    /// the trims took off the process's resident bytes beyond the
+    /// allocator's use (`heap::resident_beyond_use`), before less after.
+    room_trim_asks: AtomicU64,
+    trim_returned: AtomicU64,
+    /// The next look is a landing's, for the room: it trims whatever the
+    /// allocator holds free, with no stride to wait for.
+    trim_for_room: std::sync::atomic::AtomicBool,
     /// The looks the thread made at the allocator, those that trimmed and
     /// those that found too little free to, and the time they took
     /// altogether, in nanoseconds.
@@ -31143,7 +32145,13 @@ fn trim_free_memory(shared: &Shared, stride: usize) {
     );
     shared.trim_floor.store(floor, AtomicOrdering::Relaxed);
     if due {
+        let before = heap::resident_beyond_use();
         heap::trim();
+        if let (Some(b), Some(a)) = (before, heap::resident_beyond_use()) {
+            shared
+                .trim_returned
+                .fetch_add(b.saturating_sub(a) as u64, AtomicOrdering::Relaxed);
+        }
         let left = heap::free_bytes().unwrap_or(held);
         shared.trim_floor.store(left, AtomicOrdering::Relaxed);
         shared.trims.fetch_add(1, AtomicOrdering::Relaxed);
@@ -31182,7 +32190,9 @@ fn trim_loop(shared: &Shared, stop: &std::sync::atomic::AtomicBool, stride: usiz
             {
                 std::thread::sleep(std::time::Duration::from_millis(1));
             }
-            trim_free_memory(shared, stride);
+            // A landing's ask for the room trims whatever is free.
+            let room = shared.trim_for_room.swap(false, AtomicOrdering::AcqRel);
+            trim_free_memory(shared, if room { 0 } else { stride });
             continue;
         }
         std::thread::park();
@@ -31702,8 +32712,32 @@ impl Shared {
     /// A job's writer told where its large arrays get their buffers, as
     /// the job starts: mappings of the engine's own once they are large,
     /// unmapped at the job's end.
+    ///
+    /// A piece's own buffers -- the block it is written through and its
+    /// ordered index composed -- are mappings of their own only where the
+    /// tables stand within the room's reach as the job starts
+    /// (`Options::room_near`, the reading the room already holds): there a
+    /// buffer given back to the kernel whole at the piece's end is room.
+    /// Out of reach each piece's first write of a fresh mapping touched
+    /// fresh pages, 0.006 to 0.009 a key of a load in core, so there they
+    /// are the store's kept mappings (`Shared::piece_pool`), taken touched
+    /// and given back at the piece's end. Not the allocator's: freed
+    /// there they stand in the job's thread's arena, whose top no trim
+    /// returns, and a load that began out of reach under 332 MiB carried
+    /// thirty-four megabytes of them into reach, where the group killed
+    /// it. What the store keeps it gives back itself: the first job that
+    /// starts in reach turns the keeping off, which unmaps what is held,
+    /// and a block still out with a job is unmapped at its drop.
     fn job_buffers(&self, s: &mut SegmentOptions) {
         s.buffers_mapped = true;
+        let near = Options::room_near(&self.table_pool);
+        s.piece_mapped = near;
+        if let Some(kept) = &self.piece_pool {
+            if kept.is_on() == near {
+                kept.set_on(!near);
+            }
+            s.piece_kept = PieceKept(Some(kept.clone()));
+        }
     }
 
     /// Every scan over the store, the block path's and the merge path's:
@@ -33415,6 +34449,13 @@ impl Drop for Reader {
                 self.shared
                     .live_handles
                     .fetch_sub(1, AtomicOrdering::Release);
+                // And one that kept tables: a handle's word for its forms
+                // is its claim's for its life (`forms_off_scan`).
+                if !self.forms_off_now.get() {
+                    self.shared
+                        .table_handles
+                        .fetch_sub(1, AtomicOrdering::Release);
+                }
             }
             // The slot's next handle holds no snapshot (`release` above
             // cleared it where one was held).
@@ -34356,6 +35397,9 @@ struct SnapArena {
     heaped: AtomicU32,
     /// The store's pool, for a test's refusal (`blocks::Refusal`).
     pool: Option<std::sync::Arc<blocks::BlockPool>>,
+    /// A seal's copy of a frozen table: what the store charged for it
+    /// (`CopyCharge`), given back when the arena is freed.
+    charge: Option<CopyCharge>,
 }
 
 const SNAP_BLOCKS: usize = 32;
@@ -34387,6 +35431,7 @@ impl SnapArena {
             mapped,
             heaped: AtomicU32::new(0),
             pool,
+            charge: None,
         }
     }
 
@@ -34873,19 +35918,21 @@ impl Snapshot {
     /// None for a table the arena cannot address: it addresses `u32`, and
     /// a table past that seals from its chains as before, a cost and not
     /// a fault.
-    fn from_frozen(mem: &MemTable, order: &[u32]) -> Option<Snapshot> {
+    ///
+    /// `charge`: what the store charged for the copy as the seal was handed
+    /// off (`Db::charge_copy`), kept by the arena and given back with it.
+    fn from_frozen(mem: &MemTable, order: &[u32], charge: Option<CopyCharge>) -> Option<Snapshot> {
         let n = order.len();
         // The keys, the values with their chunk headers, and a run
         // header a key: exactly what the copy writes, since every chunk
         // in the table is in one chain -- or more, where a chunk was
         // reserved and never linked -- so the arena is reserved once and
         // written through, and its first block holds it all.
-        let bytes = mem.key_bytes() + mem.value_bytes() + 8 * n;
-        if bytes > u32::MAX as usize {
-            return None;
-        }
-        let arena = SnapArena::with_capacity(bytes, true, mem.block_pool());
-        // A block refused: no copy, and the seal writes from the chains.
+        let bytes = Snapshot::copy_bytes(mem, n)?;
+        let mut arena = SnapArena::with_capacity(bytes, true, mem.block_pool());
+        arena.charge = charge;
+        // A block refused: no copy, and the seal writes from the chains;
+        // the arena's drop gives the copy's charge back.
         let (base, buf) = arena.reserve_bytes(bytes).ok()?;
         let mut p = 0usize;
         let mut ents: Vec<SnapKey> = Vec::with_capacity(n);
@@ -34931,6 +35978,17 @@ impl Snapshot {
             bounds: Default::default(),
         })
     }
+    /// The bytes `from_frozen` writes for a table of `n` keys: the keys,
+    /// the values with their chunk headers, and a run header a key --
+    /// exactly what the copy writes, since every chunk in the table is in
+    /// one chain, or more, where a chunk was reserved and never linked --
+    /// so the arena is reserved once and written through, and its first
+    /// block holds it all. None past what the arena addresses.
+    fn copy_bytes(mem: &MemTable, n: usize) -> Option<usize> {
+        let bytes = mem.key_bytes() + mem.value_bytes() + 8 * n;
+        (bytes <= u32::MAX as usize).then_some(bytes)
+    }
+
     fn seek_in(&self, run: &[SnapKey], from: &[u8]) -> usize {
         run.partition_point(|e| self.key_of(e) < from)
     }
@@ -36964,6 +38022,51 @@ impl State {
 /// cap a no-op on a store too small to have a lag problem.
 const SEAL_CAP_FLOOR: usize = 1 << 20;
 
+/// The most a merge's cuts would hold of the keys it walks over `segs`
+/// (`Slicer`): under given fences the keys of the fence it walks, at most
+/// a partition's keys with those of every piece that meets it, and with
+/// none every key; each at most `FENCE_MAX` bytes beside its offset. A
+/// piece that meets two partitions is counted in each, and keys two
+/// inputs share are counted twice: the most, never less. Read with the
+/// room, once a table (`Options::room_top`).
+#[cold]
+#[inline(never)]
+fn merge_reserve(segs: &[std::sync::Arc<Seg>]) -> u64 {
+    let np = segs.partition_point(|s| s.level > 0);
+    let (parts, pieces) = segs.split_at(np);
+    let keys = if parts.is_empty() {
+        pieces.iter().map(|q| q.blob.keys() as u64).sum()
+    } else {
+        parts
+            .iter()
+            .map(|p| {
+                let met: u64 = pieces
+                    .iter()
+                    .filter(|q| {
+                        !(!p.lo.is_empty()
+                            && q.hi
+                                .as_ref()
+                                .is_some_and(|h| h.as_slice() <= p.lo.as_slice()))
+                            && !p.hi.as_ref().is_some_and(|h| {
+                                !q.lo.is_empty() && q.lo.as_slice() >= h.as_slice()
+                            })
+                    })
+                    .map(|q| q.blob.keys() as u64)
+                    .sum();
+                p.blob.keys() as u64 + met
+            })
+            .max()
+            .unwrap_or(0)
+    };
+    keys.saturating_mul((FENCE_MAX + std::mem::size_of::<usize>()) as u64)
+}
+
+/// The writer's tables that stand whatever the bounds on them
+/// (`Options::room_top`): the live table, the one frozen table a freeze
+/// lets through whatever it holds (`Options::frozen_bytes`), and the one
+/// kept for the upkeep's look (`Options::upkeep_keep_bytes`).
+const TABLES_AT_THE_FLOORS: u64 = 3;
+
 /// Data bytes per file byte, as a fraction, at the shape the seal rules
 /// were tuned in: the store's size in their terms is its key and value
 /// bytes scaled by the inverse, so the cadence stays where the tuning left
@@ -37001,12 +38104,16 @@ impl Reader {
     fn threshold_for(&self, idle: bool) -> usize {
         let _e = self.enter();
         let st = self.state();
-        let sized = st.data_bytes.saturating_mul(DATA_PER_FILE.1) / DATA_PER_FILE.0;
-        let grown = sized / self.opts.l0_trigger.max(1).saturating_mul(4) as u64;
+        // The store's size over `4 * l0_trigger`, through the divisor the
+        // open made of the two (`Shared::seal_div`).
+        let grown = st.data_bytes.saturating_mul(DATA_PER_FILE.1) / self.shared.seal_div;
         let base = self
             .opts
             .seal_bytes
             .max(usize::try_from(grown).unwrap_or(usize::MAX));
+        // What a bound gives the tables is not a threshold of this: a
+        // table is sealed once its blocks reach the room the platform read
+        // as it was made (`Options::room_top`, `Db::room_floor`).
         if idle {
             return base;
         }
@@ -37014,6 +38121,7 @@ impl Reader {
         if pct == 0 {
             return base;
         }
+        let sized = st.data_bytes.saturating_mul(DATA_PER_FILE.1) / DATA_PER_FILE.0;
         let store = usize::try_from(sized).unwrap_or(usize::MAX);
         // Nothing sealed yet is nothing to take a share of, and the floor
         // keeps a store of a few kilobytes off a seal a commit.
@@ -37582,6 +38690,7 @@ impl Reader {
             bounds_records: get(&self.shared.asks.bounds_records),
             land_bound_walks: get(&self.shared.asks.land_bounds),
             land_bounds_left: get(&self.shared.asks.land_bounds_left),
+            bounds_walks: get(&self.shared.asks.bounds_walks),
             nopage_reads: rd.stat(|s| &s.znopage),
             scans: rd.stat(|s| &s.zscanz),
             scan_groups: rd.stat(|s| &s.zscangroups),
@@ -39862,6 +40971,39 @@ impl Reader {
         }
     }
 
+    /// The writer's wait for the segment work inside an operation
+    /// (`Db::land_seal`), made holding no state: its pin given up before
+    /// `wait` and taken again after it, with the state it reads from then
+    /// on the one current then, and under a cipher nothing lent held
+    /// across it (`unlent`). A writer parked on its pin kept every state
+    /// the landings retired meanwhile, and the segments only those states
+    /// held, for as long as it waited for those same landings: under
+    /// 332 MiB at thirty million keys, 35 states and 1,504 merged pieces
+    /// in 25 s, 137 MB of the allocator's bytes, and the bound's kill.
+    /// The caller holds nothing of the state across it but what it keeps
+    /// alive itself, and reads the state again after.
+    fn unpinned<R>(&self, wait: impl FnOnce() -> R) -> R {
+        // The engine's own slot, inside an operation: what is given up.
+        let slot = self.pin_slot.filter(|_| self.depth.get() > 0);
+        self.unlent(|| {
+            let Some(slot) = slot else {
+                return wait();
+            };
+            let slot = &self.shared.readers.slots[slot];
+            self.shared.readers.unpin_at(slot);
+            // What waited for this pin alone, freed now: nothing sweeps
+            // for a writer that is parked.
+            if self.shared.retired.len() > 0 {
+                self.sweep_retired_states();
+            }
+            let r = wait();
+            self.shared.readers.pin_at(slot);
+            let p = self.shared.state.load(AtomicOrdering::Acquire);
+            self.held.store(p, AtomicOrdering::Relaxed);
+            r
+        })
+    }
+
     /// A point inside an operation of this handle where it holds nothing
     /// it was lent of the store's files, as `Slot::page` is to say it,
     /// and whether the store's cache is well past its budget
@@ -41716,7 +42858,13 @@ impl Reader {
         // own starts show (the threaded scans beside the mixes read 0.85x
         // with every handle keeping none). The test is in the scan and
         // the rest out of line: called whole, the scan paid the call.
-        if !self.opts.scan_forms_off_unreused || self.slot.is_some() {
+        // A caller's handle claimed past the block cache's budget keeps
+        // none for its life (`Reader::tables_refused`), and no handle
+        // goes off by the reuse below.
+        if self.slot.is_some() {
+            return self.forms_off_now.get();
+        }
+        if !self.opts.scan_forms_off_unreused {
             return false;
         }
         // Out of the compact form's gate with the forms kept, the answer is
@@ -41733,7 +42881,7 @@ impl Reader {
         // The flip a test asks for reaches the writer off beside a live
         // handle too, which a claim makes until the writer's next commit.
         if !self.shared.zgate.is_z()
-            || (self.shared.live_handles.load(AtomicOrdering::Relaxed) > 0
+            || (self.shared.table_handles.load(AtomicOrdering::Relaxed) > 0
                 && !self.opts.scan_forms_off_flip)
         {
             if off {
@@ -43079,7 +44227,7 @@ impl Reader {
             .checked
             .is_none_or(|t| now.duration_since(t) >= SETTLE_ROOM_PERIOD)
         {
-            let platform = zfile::read_budget();
+            let platform = zfile::read_budget(zfile::Usage::Left);
             let refaults = platform.and_then(|b| b.refaults);
             if let (Some(n), Some(n0), Some(t0)) = (refaults, r.refaults, r.checked) {
                 let (grew, over) = (n.saturating_sub(n0), now.duration_since(t0));
@@ -43486,7 +44634,9 @@ impl Reader {
         if seam.is_none() && self.opts.scan_cache_auto_bytes > 0 {
             return false;
         }
-        let Some(page_cache) = seam.or_else(|| zfile::read_budget().map(|b| b.budget)) else {
+        let Some(page_cache) =
+            seam.or_else(|| zfile::read_budget(zfile::Usage::Left).map(|b| b.budget))
+        else {
             return false;
         };
         let room = self.settle_room_bytes(page_cache);
@@ -43580,7 +44730,9 @@ impl Reader {
             {
                 fs.credit_looked.set(Some(now));
                 let seam = self.opts.zpages_inject.as_ref().and_then(|i| i.budget());
-                if let Some(b) = seam.or_else(|| zfile::read_budget().map(|b| b.budget)) {
+                if let Some(b) =
+                    seam.or_else(|| zfile::read_budget(zfile::Usage::Left).map(|b| b.budget))
+                {
                     self.hold_copies_place(b);
                 }
             }
@@ -45256,6 +46408,7 @@ impl Reader {
             layout: self.layout_of_seg(seg),
             blob: seg.blob.id(),
             keyseq: seg.keyseq,
+            _charge: TableCharge::new(&self.shared.tables_bytes, nblocks),
         })
     }
 
@@ -46624,6 +47777,135 @@ impl Reader {
                 }
             }
         }
+        // Every handle's tables, this one's among them: the threads' are
+        // in no handle's census but their own.
+        put(
+            &mut out,
+            "tab_all",
+            self.shared.tables_bytes.load(AtomicOrdering::Relaxed),
+        );
+        // The tables' blocks, every table the store has made and not yet
+        // freed, and the top the live table was made with
+        // (`Options::room_top`), absent where it has none.
+        put(
+            &mut out,
+            "mem_charged",
+            self.shared
+                .table_pool
+                .1
+                .as_ref()
+                .map_or(0, |t| t.load(AtomicOrdering::Relaxed)) as u64,
+        );
+        let top = st.mem.charge.top();
+        if top != usize::MAX {
+            put(&mut out, "room_top", top as u64);
+            put(&mut out, "room_reserve", st.mem.charge.reserve());
+        }
+        // The trims the room's landings asked for, and what every trim
+        // gave back of the resident bytes beyond the allocator's use.
+        put(
+            &mut out,
+            "room_trim_asks_n",
+            self.shared.room_trim_asks.load(AtomicOrdering::Relaxed),
+        );
+        put(
+            &mut out,
+            "trims_n",
+            self.shared.trims.load(AtomicOrdering::Relaxed),
+        );
+        // The jobs' large mappings standing now, by site, process-wide.
+        for (site, bytes) in blocks::big_live() {
+            put(
+                &mut out,
+                &format!("big_{}", site.replace(' ', "_")),
+                bytes as u64,
+            );
+        }
+        put(
+            &mut out,
+            "trim_returned",
+            self.shared.trim_returned.load(AtomicOrdering::Relaxed),
+        );
+        // The room as the store keeps it: its readings, the reach the last
+        // left, what the other owners and the kernel held at it and the
+        // most that grew between two; and the seals' copies standing and
+        // at their most.
+        if let Some(room) = self.shared.table_pool.2.as_ref() {
+            let reads = room.reads.load(AtomicOrdering::Relaxed);
+            put(&mut out, "room_reads_n", reads);
+            if reads > 0 && room.top.load(AtomicOrdering::Relaxed) != usize::MAX {
+                put(
+                    &mut out,
+                    "room_reach",
+                    room.reach.load(AtomicOrdering::Relaxed) as u64,
+                );
+                put(
+                    &mut out,
+                    "room_held",
+                    room.held.load(AtomicOrdering::Relaxed),
+                );
+                put(
+                    &mut out,
+                    "room_step",
+                    room.step.load(AtomicOrdering::Relaxed),
+                );
+            }
+            put(
+                &mut out,
+                "room_read_us_n",
+                room.read_ns.load(AtomicOrdering::Relaxed) / 1000,
+            );
+            put(
+                &mut out,
+                "room_read_us_max_n",
+                room.read_ns_max.load(AtomicOrdering::Relaxed) / 1000,
+            );
+            // The pieces: the allowance, the store's own estimate of a
+            // piece beside the constant the allowance uses, the readings
+            // under the floor, and the writer's waits on the merges.
+            let allow = room.piece_allow.load(AtomicOrdering::Relaxed);
+            if allow != usize::MAX {
+                put(&mut out, "room_piece_allow_n", allow as u64);
+            }
+            put(&mut out, "room_piece_bytes_n", room.piece_estimate());
+            put(&mut out, "room_piece_const_n", room.piece_bytes);
+            put(&mut out, "room_pieces_n", pieces_standing(&st.segs) as u64);
+            put(
+                &mut out,
+                "room_under_floor_n",
+                room.under_floor.load(AtomicOrdering::Relaxed),
+            );
+            put(
+                &mut out,
+                "room_piece_waits_n",
+                room.piece_waits.load(AtomicOrdering::Relaxed),
+            );
+            put(
+                &mut out,
+                "room_piece_wait_ms_n",
+                room.piece_wait_ns.load(AtomicOrdering::Relaxed) / 1_000_000,
+            );
+            put(
+                &mut out,
+                "room_piece_wait_max_ms_n",
+                room.piece_wait_ns_max.load(AtomicOrdering::Relaxed) / 1_000_000,
+            );
+            for (name, v) in [
+                ("room_copies", &room.copies),
+                ("room_copies_n", &room.copies_n),
+                ("room_copies_peak", &room.copies_peak),
+                ("room_copies_peak_n", &room.copies_n_peak),
+            ] {
+                put(&mut out, name, v.load(AtomicOrdering::Relaxed) as u64);
+            }
+        }
+        // The slots a state keeps for its partitions' forms, a word a
+        // block.
+        put(
+            &mut out,
+            "form_slots",
+            (st.forms.iter().map(|f| f.len()).sum::<usize>() * std::mem::size_of::<usize>()) as u64,
+        );
         let misc = (fs.pending.borrow().capacity() * 16
             + fs.snap_added.borrow().capacity() * 4
             + fs.snap_stale.borrow().bits.capacity() * 8
@@ -46758,6 +48040,7 @@ impl Reader {
         // What the segments derive and keep in memory.
         let (mut seg_ranks, mut seg_bounds, mut seg_bloom) = (0u64, 0u64, 0u64);
         let mut seg_heads = 0u64;
+        let mut z_resident = 0u64;
         for s in &st.segs {
             s.ranks
                 .each(|v: &Vec<u32>| seg_ranks += v.capacity() as u64 * 4);
@@ -46767,6 +48050,10 @@ impl Reader {
                 seg_bloom += b.blocks.capacity() as u64 * 64;
             }
             seg_heads += s.heads_bytes() as u64;
+            // The form file's resident part, its fence and its filter.
+            if let Some(z) = s.z.get() {
+                z_resident += z.resident_bytes() as u64;
+            }
         }
         // The allocations the forms are behind: an `Arc` a distinct form,
         // a box a published one.
@@ -46817,6 +48104,7 @@ impl Reader {
         put(&mut out, "seg_bounds", seg_bounds);
         put(&mut out, "seg_bloom", seg_bloom);
         put(&mut out, "seg_heads", seg_heads);
+        put(&mut out, "z_resident", z_resident);
         put(&mut out, "census_cap", cap_total);
         out
     }
@@ -47688,6 +48976,31 @@ impl Reader {
         self.shared.set_wait_floor(floor);
     }
 
+    /// A test's: `Db::hold_merge_landing` and `Db::hold_merge_plan` set
+    /// together from a handle, for a test whose writer is parked.
+    #[doc(hidden)]
+    pub fn hold_merges_from_handle(&self, landing: bool, plan: bool) {
+        // What is set before what is let go, so that neither hold is
+        // passed between the two.
+        if plan {
+            Db::set_hold(&self.shared.plan_hold, PLAN_HOLD, true);
+        }
+        Db::set_hold(&self.shared.merge_hold, MERGE_HOLD_LANDING, landing);
+        if !plan {
+            Db::set_hold(&self.shared.plan_hold, PLAN_HOLD, false);
+        }
+    }
+
+    /// A test's: `Db::merge_plan_waits` and `Db::retired_states` from a
+    /// handle, read without entering, so that the read is not an
+    /// operation whose end sweeps.
+    #[doc(hidden)]
+    pub fn plan_waits_and_retired_from_handle(&self) -> (bool, usize) {
+        (
+            self.shared.plan_hold.load(AtomicOrdering::Acquire) & PLAN_HOLD_WAITING != 0,
+            self.shared.retired.len(),
+        )
+    }
     /// A test's: `Db::hold_readable_landing` from a handle.
     #[doc(hidden)]
     pub fn hold_readable_landing_from_handle(&self, on: bool) {
@@ -48422,6 +49735,30 @@ impl Db {
     /// to drop its batch or, of batches the log held, for the next write
     /// to make again; unless its bytes could not be cut back off the file,
     /// which is kept (`Db::lost`).
+    /// Whether the live table's blocks reached the top the room gave it as
+    /// it was made (`Options::room_top`), with `SEAL_CAP_FLOOR` or more of
+    /// records in it: a table's first blocks take more than a small room's
+    /// top before a record is in them, and a seal a commit over a table
+    /// that holds nothing is a pile of pieces nothing gains by.
+    ///
+    /// A shared table counts nothing toward the writer's bytes
+    /// (`write_shared_own`): its floor is read off what its writers have
+    /// claimed of its values, asked only of a table at its top.
+    ///
+    /// A commit's part is the load and the test of the one word a block
+    /// or a reading sets (`blocks::Charge::full`), read of the table whose
+    /// own flag it has just read; this is the rest, asked out of line of a
+    /// table at its top.
+    #[cold]
+    #[inline(never)]
+    fn room_floor(&self) -> bool {
+        if self.mem_bytes >= SEAL_CAP_FLOOR {
+            return true;
+        }
+        let mem = self.mem();
+        mem.shared.is_some() && mem.value_bytes() >= SEAL_CAP_FLOOR
+    }
+
     #[cold]
     #[inline(never)]
     fn wal_write_failed(&mut self, e: std::io::Error) -> std::io::Error {
@@ -48908,7 +50245,14 @@ impl Db {
             }
             manifest_make_slots(dir, false, false)?;
             let segs: Vec<std::sync::Arc<Seg>> = Vec::new();
-            let block_pool = opts.block_pool();
+            // The platform's one reading for the whole create (`Platform`).
+            let reading = Platform::read(&opts);
+            let platform = Platform::Read(&reading);
+            let block_pool: TablePool = (
+                opts.block_pool(platform),
+                Some(Default::default()),
+                opts.room(vault::piece_standing_bytes(held.as_ref(), opts.one_file)),
+            );
             let mean_key_bytes = 0;
             let store_bytes = 0;
             let data_bytes = 0;
@@ -48936,7 +50280,14 @@ impl Db {
                     // Bound by its records as every later table is
                     // (`MemTable::recs_bound`): the first table of a store is
                     // no exception to the key section's limit.
-                    let mem = opts.live_table(&block_pool, opts.seal_bytes)?;
+                    // A store made empty: no merge has keys to hold.
+                    let mem = opts.live_table(
+                        &block_pool,
+                        opts.seal_bytes,
+                        &[],
+                        &AtomicU64::new(0),
+                        platform,
+                    )?;
                     mem.recs_bound
                         .store(recs_bound(&opts), AtomicOrdering::Relaxed);
                     std::sync::Arc::new(mem)
@@ -48957,6 +50308,7 @@ impl Db {
                 parts_scan,
                 layout,
             };
+            let frozen_bytes = Db::resolve_frozen_bytes(&opts, platform);
             let shared = std::sync::Arc::new(Shared {
                 state: crate::sync::AtomicPtr::new(Box::into_raw(Box::new(state))),
                 pager: held.as_ref().map(|h| h.vault().pager().clone()),
@@ -49034,7 +50386,9 @@ impl Db {
                 z_convert_ask: AtomicU64::new(0),
                 z_redrop_owe: std::sync::atomic::AtomicBool::new(false),
                 zgate: ZGate::new(opts.zpages),
-                block_pool: block_pool.clone(),
+                block_pool: block_pool.0.clone(),
+                piece_pool: opts.piece_pool(&block_pool),
+                table_pool: block_pool.clone(),
                 asks: AskCounts::default(),
                 run_remaps: AtomicU64::new(0),
                 stream_recycled: AtomicU64::new(0),
@@ -49073,6 +50427,7 @@ impl Db {
                 mode_scans: AtomicU64::new(0),
                 mode_points: AtomicU64::new(0),
                 live_handles: AtomicUsize::new(0),
+                table_handles: AtomicUsize::new(0),
                 shared_cap: AtomicUsize::new(opts.shared_cap(opts.seal_bytes)),
                 writer_slots: std::sync::Mutex::new(Vec::new()),
                 write_counts: Grown::new(WriteCount::new),
@@ -49106,6 +50461,7 @@ impl Db {
                 seal_hold: std::sync::atomic::AtomicU8::new(0),
                 owed_slots_held: AtomicU64::new(0),
                 merge_hold: std::sync::atomic::AtomicU8::new(0),
+                plan_hold: std::sync::atomic::AtomicU8::new(0),
                 forms_position_hold: std::sync::atomic::AtomicBool::new(false),
                 seal_wedged: std::sync::atomic::AtomicBool::new(false),
                 wedge_cause: std::sync::Mutex::new(None),
@@ -49137,9 +50493,12 @@ impl Db {
                 resume_forms: std::sync::atomic::AtomicBool::new(false),
                 upkeep: Lend::default(),
                 upkeep_lives: AtomicU64::new(u64::MAX),
-                keep_bytes: Db::resolve_keep_bytes(&opts),
-                frozen_bytes: Db::resolve_frozen_bytes(&opts),
-                auto_cache_bytes: Db::resolve_auto_cache(&opts),
+                keep_bytes: Db::resolve_keep_bytes(&opts, platform),
+                frozen_bytes,
+                seal_div: Db::seal_div_of(&opts),
+                auto_cache_bytes: Db::resolve_auto_cache(&opts, platform),
+                tables_bytes: Default::default(),
+                tables_refusals: AtomicU64::new(0),
                 cache_bindings: AtomicU64::new(0),
                 cache_growths: AtomicU64::new(0),
                 cache_copies_grants: AtomicU64::new(0),
@@ -49166,6 +50525,9 @@ impl Db {
                 trim_wanted: std::sync::atomic::AtomicBool::new(false),
                 trim_floor: AtomicUsize::new(0),
                 trims: AtomicU64::new(0),
+                room_trim_asks: AtomicU64::new(0),
+                trim_returned: AtomicU64::new(0),
+                trim_for_room: std::sync::atomic::AtomicBool::new(false),
                 trim_looks: AtomicU64::new(0),
                 trim_ns: AtomicU64::new(0),
                 fit_swept: AtomicUsize::new(0),
@@ -50300,14 +51662,30 @@ impl Db {
             }
         }
         wal_ids.sort_unstable();
-        let block_pool = opts.block_pool();
+        // The platform's one reading for the whole open (`Platform`).
+        let reading = Platform::read(&opts);
+        let platform = Platform::Read(&reading);
+        let block_pool: TablePool = (
+            opts.block_pool(platform),
+            Some(Default::default()),
+            opts.room(vault::piece_standing_bytes(held.as_ref(), opts.one_file)),
+        );
         // The one writer's table whatever the store shares: the replay
         // writes through the one writer's path (`MemTable::write`), which a
         // shared table's records do not hold. A store opened with every
         // table shared (`Options::shared_writers`) has it sealed once the
         // store is made, before any handle can write, and an empty one is
         // the shared table from the start (below).
-        let mem = opts.table_of(false, &block_pool, opts.seal_bytes)?;
+        // Before the segments are opened: the open's first table reads no
+        // merge's keys, and the tables after it read them.
+        let mem = opts.table_of(
+            false,
+            &block_pool,
+            opts.seal_bytes,
+            &[],
+            &AtomicU64::new(0),
+            platform,
+        )?;
         mem.from.store(sealed, AtomicOrdering::Relaxed);
         mem.recs_bound
             .store(recs_bound(&opts), AtomicOrdering::Relaxed);
@@ -50502,7 +51880,13 @@ impl Db {
         mem.commit(wkey.writing());
         let seal_replayed = opts.shared_writers && !mem.is_empty();
         let mem = if opts.shared_writers && mem.is_empty() {
-            opts.live_table(&block_pool, opts.seal_bytes)?
+            opts.live_table(
+                &block_pool,
+                opts.seal_bytes,
+                &[],
+                &AtomicU64::new(0),
+                platform,
+            )?
         } else {
             mem
         };
@@ -50797,6 +52181,7 @@ impl Db {
             parts_scan,
             layout,
         };
+        let frozen_bytes = Db::resolve_frozen_bytes(&opts, platform);
         let shared = std::sync::Arc::new(Shared {
             state: crate::sync::AtomicPtr::new(Box::into_raw(Box::new(state))),
             pager: held.as_ref().map(|h| h.vault().pager().clone()),
@@ -50872,7 +52257,9 @@ impl Db {
             z_convert_ask: AtomicU64::new(0),
             z_redrop_owe: std::sync::atomic::AtomicBool::new(false),
             zgate: ZGate::new(opts.zpages),
-            block_pool: block_pool.clone(),
+            block_pool: block_pool.0.clone(),
+            piece_pool: opts.piece_pool(&block_pool),
+            table_pool: block_pool.clone(),
             asks: AskCounts::default(),
             run_remaps: AtomicU64::new(0),
             stream_recycled: AtomicU64::new(0),
@@ -50911,6 +52298,7 @@ impl Db {
             mode_scans: AtomicU64::new(0),
             mode_points: AtomicU64::new(0),
             live_handles: AtomicUsize::new(0),
+            table_handles: AtomicUsize::new(0),
             shared_cap: AtomicUsize::new(opts.shared_cap(opts.seal_bytes)),
             writer_slots: std::sync::Mutex::new(Vec::new()),
             write_counts: Grown::new(WriteCount::new),
@@ -50944,6 +52332,7 @@ impl Db {
             seal_hold: std::sync::atomic::AtomicU8::new(0),
             owed_slots_held: AtomicU64::new(0),
             merge_hold: std::sync::atomic::AtomicU8::new(0),
+            plan_hold: std::sync::atomic::AtomicU8::new(0),
             forms_position_hold: std::sync::atomic::AtomicBool::new(false),
             seal_wedged: std::sync::atomic::AtomicBool::new(false),
             wedge_cause: std::sync::Mutex::new(None),
@@ -50975,9 +52364,12 @@ impl Db {
             resume_forms: std::sync::atomic::AtomicBool::new(false),
             upkeep: Lend::default(),
             upkeep_lives: AtomicU64::new(u64::MAX),
-            keep_bytes: Db::resolve_keep_bytes(&opts),
-            frozen_bytes: Db::resolve_frozen_bytes(&opts),
-            auto_cache_bytes: Db::resolve_auto_cache(&opts),
+            keep_bytes: Db::resolve_keep_bytes(&opts, platform),
+            frozen_bytes,
+            seal_div: Db::seal_div_of(&opts),
+            auto_cache_bytes: Db::resolve_auto_cache(&opts, platform),
+            tables_bytes: Default::default(),
+            tables_refusals: AtomicU64::new(0),
             cache_bindings: AtomicU64::new(0),
             cache_growths: AtomicU64::new(0),
             cache_copies_grants: AtomicU64::new(0),
@@ -51004,6 +52396,9 @@ impl Db {
             trim_wanted: std::sync::atomic::AtomicBool::new(false),
             trim_floor: AtomicUsize::new(0),
             trims: AtomicU64::new(0),
+            room_trim_asks: AtomicU64::new(0),
+            trim_returned: AtomicU64::new(0),
+            trim_for_room: std::sync::atomic::AtomicBool::new(false),
             trim_looks: AtomicU64::new(0),
             trim_ns: AtomicU64::new(0),
             fit_swept: AtomicUsize::new(0),
@@ -51267,7 +52662,7 @@ impl Db {
     fn open_direct_table(&mut self) {
         let old = self.mem().clone();
         let table = MemTable::new_ordered(
-            self.opts.block_shape(&self.shared.block_pool),
+            self.opts.block_shape(&self.shared.table_pool),
             self.opts.segment.compact_records,
         );
         table
@@ -52975,8 +54370,14 @@ impl Db {
             // cap: it seals where a write found it full.
             //
             // And a table full by its records (`MemTable::note_records`),
-            // which the smallest outrun its count of bytes by.
-            let due = self.mem_bytes >= threshold || self.mem().full();
+            // which the smallest outrun its count of bytes by, or by the
+            // room's top (`Db::room_floor`).
+            // The room's question of the table the flag was just read
+            // from: its charge's flag, one load on.
+            let due = self.mem_bytes >= threshold || {
+                let mem = self.mem();
+                mem.full() || (mem.charge.full() && self.room_floor())
+            };
             // For a store that shares on demand as for one that always does:
             // a shared table made after this commit takes the threshold this
             // commit found. No test tells the two apart where the threshold is
@@ -52989,6 +54390,8 @@ impl Db {
             if due || self.seal_while_idle() {
                 if !due {
                     SealCounts::add(&self.shared.seal_counts.idle_seals, 1);
+                } else if self.mem_bytes < threshold && !self.mem().full() {
+                    SealCounts::add(&self.shared.seal_counts.room_seals, 1);
                 }
                 let ts = std::time::Instant::now();
                 tail!(self.seal());
@@ -53365,10 +54768,15 @@ impl Db {
         // The fresh table and its copy need blocks: one the kernel or the
         // allocator will not give leaves the batch where it is, and is
         // kept as any batch that cannot be dropped is (`rollback`).
-        let fresh = match MemTable::new(self.opts.block_shape(&self.shared.block_pool)) {
+        let fresh = match MemTable::new(self.opts.block_shape(&self.shared.table_pool)) {
             Ok(f) => f,
             Err(e) => return Err(self.keep_lost(e)),
         };
+        // The batch's table holds what the old one held: the top it was
+        // made with stands.
+        fresh
+            .charge
+            .set_room(mem.charge.top(), mem.charge.reserve());
         fresh.from.store(
             mem.from.load(AtomicOrdering::Relaxed),
             AtomicOrdering::Relaxed,
@@ -54847,8 +56255,11 @@ impl Db {
         let shared = self.opts.shared_writers || self.share_next;
         let t = self.opts.table_of(
             shared,
-            &self.shared.block_pool,
+            &self.shared.table_pool,
             self.shared.shared_cap.load(AtomicOrdering::Relaxed),
+            &self.state().segs,
+            &self.shared.seal_counts.publishes,
+            Platform::Unread,
         )?;
         // Where it begins in the log: nothing is staged when a table is
         // made, so every record past this number is the new table's.
@@ -55060,6 +56471,30 @@ impl Db {
         Ok(true)
     }
 
+    /// The copy the seal of `table` will make (`Snapshot::from_frozen`),
+    /// charged to the table and to the store's copies standing, and the
+    /// room read again with it out, the live table's top set to the
+    /// reading (`room_reread`): the writer's thread reads here as it does
+    /// where it makes a table, so the tops are written by the writer and by
+    /// a landing as before, in the room's order. None where the seal makes
+    /// no copy: the table has one already, or holds more than a copy
+    /// addresses.
+    #[cold]
+    #[inline(never)]
+    fn charge_copy(&self, table: &std::sync::Arc<MemTable>) -> Option<CopyCharge> {
+        let room = self.shared.table_pool.2.as_ref()?;
+        if table.snaps.copied.get().is_some() {
+            return None;
+        }
+        // The copy's bytes and its entries, one a key, which the seal's
+        // thread takes from the allocator beside them.
+        let n = table.len();
+        let bytes = Snapshot::copy_bytes(table, n)? + n * std::mem::size_of::<SnapKey>();
+        let charge = CopyCharge::new(&table.charge, room, bytes);
+        room_reread(&self.opts, &self.shared, self.mem(), &self.state().segs);
+        Some(charge)
+    }
+
     #[inline(never)]
     fn seal_table(&mut self, table: std::sync::Arc<MemTable>) -> Result<()> {
         // The file this seal retires, when it rotates one; otherwise the
@@ -55148,6 +56583,17 @@ impl Db {
             .reads_near
             .store(near || self.draining, AtomicOrdering::Release);
         let build_copy = self.draining || near || self.opts.seal_snapshot_far;
+        // The copy charged here, on the writer's thread, before the seal's
+        // thread makes it, and the live table's top read again with it out
+        // of the room: asked only where the tables stand in reach of the
+        // top last read, so a store far from its limit charges nothing.
+        let copy_charge = std::sync::Mutex::new(
+            if build_copy && snap_reader.is_some() && Options::room_near(&self.shared.table_pool) {
+                self.charge_copy(&table)
+            } else {
+                None
+            },
+        );
         let lays_runs = self.opts.seal_lays_runs;
         // As the seal's writer has them (`Shared::job_buffers`, above).
         let jobs_mapped = opts.maps();
@@ -55233,7 +56679,8 @@ impl Db {
                     // (`Options::seal_snapshot_far`).
                     None if !build_copy => return None,
                     None => {
-                        let mut built = Snapshot::from_frozen(&mem, &order)?;
+                        let charge = copy_charge.lock().unwrap_or_else(|e| e.into_inner()).take();
+                        let mut built = Snapshot::from_frozen(&mem, &order, charge)?;
                         if let Some(h) = &have {
                             built.bounds = h.bounds.clone();
                         }
@@ -55759,6 +57206,11 @@ impl Db {
             waited = true;
             waiting.count_park();
             let floor = waiting.floor();
+            // Pinned through the park, where `land_seal` gives its pin up
+            // (`Reader::unpinned`): this wait ends at the landing of one
+            // seal, the handed table's, which replaces the table whatever
+            // the pieces stand at, so what it keeps is the states retired
+            // while that one seal is written.
             self.r.unlent(|| std::thread::park_timeout(floor));
         }
         drop(waiting);
@@ -56404,28 +57856,33 @@ impl Db {
     /// `Options::scan_cache_auto` resolved: zero where the store has a
     /// budget of its own or none at all, else as given or an eighth of the
     /// memory available, and zero where that cannot be read.
-    fn resolve_auto_cache(opts: &Options) -> usize {
+    fn resolve_auto_cache(opts: &Options, platform: Platform<'_>) -> usize {
         if !opts.scan_cache_auto || opts.scan_cache_bytes > 0 || !opts.scan_block_cache {
             return 0;
         }
         if opts.scan_cache_auto_bytes > 0 {
             return opts.scan_cache_auto_bytes;
         }
-        zfile::read_budget().map_or(0, |b| (b.limit / 8) as usize)
+        platform.budget().map_or(0, |b| (b.limit / 8) as usize)
     }
 
     /// `Options::upkeep_keep_bytes` resolved: as given, or an eighth of
     /// the memory available, or no bound where that cannot be read.
-    fn resolve_keep_bytes(opts: &Options) -> u64 {
+    fn resolve_keep_bytes(opts: &Options, platform: Platform<'_>) -> u64 {
         if opts.upkeep_keep_bytes > 0 {
             return opts.upkeep_keep_bytes as u64;
         }
-        zfile::read_budget().map_or(u64::MAX, |b| b.limit / 8)
+        platform.budget().map_or(u64::MAX, |b| b.limit / 8)
     }
 
     /// `Options::frozen_bytes` resolved against the memory available.
-    fn resolve_frozen_bytes(opts: &Options) -> u64 {
-        Db::frozen_bytes_of(opts.frozen_bytes, zfile::read_budget().map(|b| b.limit))
+    fn resolve_frozen_bytes(opts: &Options, platform: Platform<'_>) -> u64 {
+        Db::frozen_bytes_of(opts.frozen_bytes, platform.budget().map(|b| b.limit))
+    }
+
+    /// `Shared::seal_div` for these options.
+    fn seal_div_of(opts: &Options) -> u64 {
+        (opts.l0_trigger.max(1).saturating_mul(4) as u64).saturating_mul(DATA_PER_FILE.0)
     }
 
     /// `Options::frozen_bytes` as `given`, with `limit` the memory
@@ -57161,6 +58618,42 @@ impl Reader {
         )
     }
 
+    /// Whether a caller's handle claimed now keeps no block tables, and
+    /// so no forms, for its life, its scans taking the merge path
+    /// (`forms_off_scan`): where the tables it would make over the
+    /// partitions, beside every table standing (`Shared::tables_bytes`),
+    /// pass the block cache's budget. Each handle makes its own, a
+    /// partition at a time as its scans reach it, and their vectors stand
+    /// beside every block whatever the forms hold: at thirty million keys
+    /// under 332 MiB they were 24 MB a handle, 74 MB across the threaded
+    /// scans beside the writes, outside every budget, and the cache those
+    /// tables hang forms on is a cache far below the store's working set.
+    /// Under no budget nothing is refused.
+    #[inline(never)]
+    fn tables_refused(&self) -> bool {
+        if !self.cache_on() {
+            return false;
+        }
+        let budget = if self.opts.scan_cache_bytes > 0 {
+            self.opts.scan_cache_bytes as u64
+        } else {
+            self.shared.auto_cache_bytes as u64
+        };
+        if budget == 0 {
+            return false;
+        }
+        let np = self.segs().partition_point(|s| s.level > 0);
+        let blocks: u64 = self.segs()[..np].iter().map(|s| s.blocks() as u64).sum();
+        let standing = self.shared.tables_bytes.load(AtomicOrdering::Relaxed);
+        let refused = standing.saturating_add(blocks * TABLE_BYTES_A_BLOCK) > budget;
+        if refused {
+            self.shared
+                .tables_refusals
+                .fetch_add(1, AtomicOrdering::Relaxed);
+        }
+        refused
+    }
+
     /// A handle for the engine's own use -- the builder ahead's -- which
     /// claims a slot like any other but is not one of the caller's, so it
     /// cannot be what turns the maintenance regime on for itself.
@@ -57193,6 +58686,12 @@ impl Reader {
         // a half instructions a key of the writer's round, in a function
         // no line of it runs (the same count's `work` at `e002b04`).
         let rests = self.shared.pager.is_some();
+        let tables_off = counted && self.tables_refused();
+        if counted && !tables_off {
+            self.shared
+                .table_handles
+                .fetch_add(1, AtomicOrdering::Relaxed);
+        }
         let r = Reader {
             shared: self.shared.clone(),
             counted,
@@ -57204,7 +58703,7 @@ impl Reader {
                 LOOKS_NONE
             },
             scan_ns: std::cell::Cell::new([0; 6]),
-            forms_off_now: std::cell::Cell::new(false),
+            forms_off_now: std::cell::Cell::new(tables_off),
             ord_served: std::cell::Cell::new(0),
             lone_reads: std::cell::Cell::new(0),
             lean_ops: std::cell::Cell::new(0),
@@ -57727,6 +59226,7 @@ impl Db {
         let t = std::time::Instant::now();
         let mut waited = false;
         let mut by_bytes = false;
+        let mut by_pieces = false;
         // Woken at each publish of the segment work's and at a stop of
         // its queue (`Shared::room_wakers`). Entered before the first
         // look and not after it, as the other waits are: the look at the
@@ -57735,6 +59235,9 @@ impl Db {
         // once armed was a third of the merge probe's waits.
         let shared = self.shared.clone();
         let waiting = shared.room_wakers.enter();
+        // The live table, kept across the parks below whatever a landing
+        // retires of the state that named it.
+        let live = self.r.mem().clone();
         loop {
             waiting.arm();
             // A frozen table is a seal in flight, whose landing retires it,
@@ -57747,6 +59250,7 @@ impl Db {
                 SealCounts::add(&self.shared.seal_counts.frozen_ahead[ahead], 1);
                 break;
             }
+            by_pieces |= self.pieces_over(self.state());
             by_bytes |= ahead < FROZEN_CAP;
             if let Some(e) = self.shared.take_maint_err() {
                 return Err(self.heard(e));
@@ -57757,9 +59261,13 @@ impl Db {
             waited = true;
             waiting.count_park();
             let floor = waiting.floor();
-            self.r.unlent(|| std::thread::park_timeout(floor));
+            // Parked holding no state (`Reader::unpinned`): the landings
+            // waited for retire states, and a pin held here kept each.
+            // The live table is kept by `live`, the writer's own.
+            self.r.unpinned(|| std::thread::park_timeout(floor));
         }
         drop(waiting);
+        drop(live);
         if let Some(e) = self.shared.take_maint_err() {
             return Err(self.heard(e));
         }
@@ -57776,6 +59284,12 @@ impl Db {
                 SealCounts::add(&c.frozen_byte_waits, 1);
                 SealCounts::add(&c.frozen_byte_wait_ns, ns);
             }
+            if let (true, Some(room)) = (by_pieces, &self.shared.table_pool.2) {
+                room.piece_waits.fetch_add(1, AtomicOrdering::Relaxed);
+                room.piece_wait_ns.fetch_add(ns, AtomicOrdering::Relaxed);
+                room.piece_wait_ns_max
+                    .fetch_max(ns, AtomicOrdering::Relaxed);
+            }
         }
         self.rehold();
         Ok(())
@@ -57784,20 +59298,85 @@ impl Db {
     /// The tables frozen in the state the writer holds, and whether the
     /// list has room for the live one: fewer than `FROZEN_CAP` frozen,
     /// and either none, or their bytes with the live table's within
-    /// `Options::frozen_bytes`, each table at what keeping it costs
+    /// `Options::frozen_bytes` and within the live table's top
+    /// (`Options::room_top`), each table at what keeping it costs
     /// (`MemTable::kept_bytes`). The one definition of room for the
     /// writer's waits and its deferral; the publish that freezes holds
     /// the count alone, since the list only shrinks between this and it.
     fn frozen_room(&self) -> (usize, bool) {
         let st = self.state();
         let ahead = st.frozen.len();
-        if ahead >= FROZEN_CAP {
+        if ahead >= FROZEN_CAP || self.pieces_over(st) {
             return (ahead, false);
         }
         if ahead == 0 {
             return (ahead, true);
         }
-        (ahead, Db::frozen_held(st) <= self.shared.frozen_bytes)
+        // The open's figure, or the live table's top where the room gave
+        // it one and that is less: the figure was taken when the others
+        // were small, and beside a room in reach a second frozen table,
+        // with its copy, is a fourth the room never counted. The writer
+        // then waits for the front's landing, as it does by the bytes
+        // (`land_seal`), and a landing that fails wakes it as any does
+        // (`Shared::room_wakers`).
+        let allowed = self.shared.frozen_bytes.min(st.mem.charge.top() as u64);
+        (ahead, Db::frozen_held(st) <= allowed)
+    }
+
+    /// Whether the level-0 pieces standing unmerged are more than the room
+    /// allows them (`Room::pieces`) while a merge is in flight: the second
+    /// condition of the writer's wait for room, in reach only. A seal
+    /// adds a piece to every partition and a merge retires one
+    /// partition's, and a piece standing is a file the kernel holds and a
+    /// segment the heap holds, which no top makes room for: a writer that
+    /// outran its merges twenty to one took the room's whole step in
+    /// pieces and the tops to the floor. So past the allowance the writer
+    /// waits for a merge's landing before it hands another seal, and goes
+    /// at the merges' pace. Not where no merge is in flight or about to
+    /// be (`pieces_past`): pieces under every partition's trigger are
+    /// retired by nobody, and the writer goes on. One load and a compare where the
+    /// store's segments, pieces and partitions together, are within the
+    /// allowance, which is every store out of reach of its room.
+    #[inline]
+    fn pieces_over(&self, st: &State) -> bool {
+        match &self.shared.table_pool.2 {
+            Some(room) => {
+                let allow = room.piece_allow.load(AtomicOrdering::Relaxed);
+                st.segs.len() > allow && self.pieces_past(st, allow)
+            }
+            None => false,
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn pieces_past(&self, st: &State, allow: usize) -> bool {
+        let pieces = pieces_standing(&st.segs);
+        if pieces <= allow {
+            return false;
+        }
+        if self.shared.in_merge.load(AtomicOrdering::Acquire) > 0 {
+            return true;
+        }
+        // No merge in flight, and one is due: more pieces than every
+        // partition can hold under the trigger, so some partition is at
+        // it, which the segment work answers in the plan it makes once it
+        // has landed the seals it holds. Waited for while it holds one or
+        // owes that plan: the plan walks the pieces, seconds of it with
+        // thousands standing, and a writer that took the landing for its
+        // answer handed a seal into every such gap. With no seal in its
+        // hands and the plan made, a merge that is due and not started is
+        // one it has refused or cannot make, and the writer goes on.
+        let parts = (st.segs.len() - pieces).max(1);
+        let due = pieces > self.opts.l0_trigger.saturating_sub(1).saturating_mul(parts);
+        due && self.opts.compact
+            && (self.shared.in_seal.load(AtomicOrdering::Acquire) > 0
+                || self
+                    .shared
+                    .table_pool
+                    .2
+                    .as_ref()
+                    .is_some_and(|room| room.plan_owed.load(AtomicOrdering::Acquire)))
     }
 
     /// What `Options::frozen_bytes` is held against: the frozen tables'
@@ -58010,6 +59589,16 @@ impl Db {
     pub fn frozen_tables(&self) -> usize {
         let _op = self.op();
         self.state().frozen.len()
+    }
+
+    /// The bytes every handle's block tables stand in now, and the
+    /// caller's handles claimed with none (`Reader::tables_refused`).
+    #[doc(hidden)]
+    pub fn tables_held(&self) -> (u64, u64) {
+        (
+            self.shared.tables_bytes.load(AtomicOrdering::Relaxed),
+            self.shared.tables_refusals.load(AtomicOrdering::Relaxed),
+        )
     }
 
     /// A test's: the bytes `Options::frozen_bytes` is held against as the
@@ -58293,7 +59882,7 @@ impl Db {
     #[doc(hidden)]
     pub fn refuse_blocks(&self, site: BlockSite, after: u64, times: u64) {
         let (roles, ways) = site.masks();
-        if let Some(pool) = &self.shared.block_pool {
+        if let Some(pool) = &self.shared.table_pool.0 {
             pool.refusal.arm(roles, ways, after, times);
         }
     }
@@ -58303,9 +59892,27 @@ impl Db {
     #[doc(hidden)]
     pub fn blocks_refused(&self) -> usize {
         self.shared
-            .block_pool
+            .table_pool
+            .0
             .as_ref()
             .map_or(0, |p| p.refusal.refused())
+    }
+
+    /// A test's: a reading of the seals' copies standing, their bytes and
+    /// their count (`CopyCharge`), that outlives the store: zero and zero
+    /// once every table that held a copy is freed, the store's close
+    /// included.
+    #[doc(hidden)]
+    pub fn copies_watch(&self) -> Box<dyn Fn() -> (u64, u64) + Send> {
+        let room = self.shared.table_pool.2.clone();
+        Box::new(move || {
+            room.as_ref().map_or((0, 0), |r| {
+                (
+                    r.copies.load(AtomicOrdering::Relaxed) as u64,
+                    r.copies_n.load(AtomicOrdering::Relaxed) as u64,
+                )
+            })
+        })
     }
 
     /// A test's: the next seal's directory fsync at its readable landing
@@ -58961,7 +60568,6 @@ impl Db {
     pub fn hold_merge_landing(&self, on: bool) {
         Db::set_hold(&self.shared.merge_hold, MERGE_HOLD_LANDING, on);
     }
-
     /// A test's: while `on`, a merge's thread waits before it reads any of
     /// its inputs, which its plan has named already, so the merge stays in
     /// flight and unlanded for as long as the test says. The hold before
@@ -58979,6 +60585,21 @@ impl Db {
     #[doc(hidden)]
     pub fn hold_merge_sync(&self, on: bool) {
         Db::set_hold(&self.shared.merge_hold, MERGE_HOLD_SYNC, on);
+    }
+
+    /// A test's: while `on`, the segment work waits before it plans the
+    /// merges, with whatever landed before the plan published and counted
+    /// out and no merge the plan would start in flight: the window in
+    /// which a writer that waits on the merges for the pieces reads the
+    /// plan as owed (`Db::pieces_past`).
+    #[doc(hidden)]
+    pub fn hold_merge_plan(&self, on: bool) {
+        Db::set_hold(&self.shared.plan_hold, PLAN_HOLD, on);
+    }
+    /// A test's: whether the segment work waits at `hold_merge_plan`.
+    #[doc(hidden)]
+    pub fn merge_plan_waits(&self) -> bool {
+        self.shared.plan_hold.load(AtomicOrdering::Acquire) & PLAN_HOLD_WAITING != 0
     }
 
     /// A test's: whether a merge's thread waits at `hold_merge_sync`.
@@ -59145,6 +60766,17 @@ impl Db {
     pub fn block_pool_counts(&self) -> (usize, usize, usize) {
         self.shared
             .block_pool
+            .as_ref()
+            .map_or((0, 0, 0), |p| p.counts())
+    }
+
+    /// The store's kept mappings for its pieces' own buffers: the bytes
+    /// held now, and the blocks taken from them and given to them over the
+    /// store's life. Zeros where it keeps none.
+    #[doc(hidden)]
+    pub fn piece_pool_counts(&self) -> (usize, usize, usize) {
+        self.shared
+            .piece_pool
             .as_ref()
             .map_or((0, 0, 0), |p| p.counts())
     }
@@ -60564,6 +62196,7 @@ impl Reader {
                 layout: 0,
                 blob: seg.blob.id(),
                 keyseq: seg.keyseq,
+                _charge: TableCharge::new(&self.shared.tables_bytes, nblocks),
             };
             if table.clean_throughout() {
                 continue;
@@ -61095,6 +62728,222 @@ impl PaceRuns {
     fn hold_pays(&self) -> bool {
         let (ended, reached) = self.ends_here();
         PACE_READ_WEIGHT * ended > reached
+    }
+}
+
+#[cfg(test)]
+mod merge_join_tests {
+    use super::{merge_keys, merge_ranks, MergeRest, NoRest, Result};
+    use crate::blob::Blob;
+    use crate::bytes::MmapBytes;
+    use std::path::Path;
+
+    /// A rest every `self.0` steps, so the walk asks again for the keys it
+    /// holds as a store under a cipher's does.
+    #[derive(Clone, Copy)]
+    struct Every(usize);
+
+    impl MergeRest for Every {
+        fn step(self, steps: usize) -> bool {
+            steps.is_multiple_of(self.0)
+        }
+        fn unheld<T>(self, wait: impl FnOnce() -> T) -> T {
+            wait()
+        }
+        fn open_input(self, _path: &Path) -> Result<MmapBytes> {
+            unreachable!("the walk opens nothing")
+        }
+    }
+
+    /// A merge's window ahead is split among the inputs the walk is in
+    /// (`MergeAhead::share`): two ranges of two inputs each, the second
+    /// range's inputs not yet reached while the first's are read, so each
+    /// of the first two asks half the window and not a quarter; the
+    /// second range's asks half again once the first's have left.
+    #[test]
+    fn a_merges_window_is_split_among_the_inputs_the_walk_is_in() {
+        let len = 64u64 << 20;
+        let window = 4u64 << 20;
+        let region = |i: u64| super::AheadRegion {
+            at: i * len,
+            asked_to: i * len,
+            end: (i + 1) * len,
+            window: 0,
+        };
+        let mut a = super::MergeAhead {
+            recs: (0..4).map(region).collect(),
+            dirs: (0..4).map(region).collect(),
+            ranks: vec![1024; 4],
+            window,
+            shares: true,
+            lens: vec![len; 4],
+            live: vec![0; 4],
+            live_total: 0,
+            asks: 0,
+            bytes: 0,
+            counts: None,
+        };
+        a.share(0, 0);
+        a.share(1, 0);
+        assert_eq!((a.recs[0].window, a.recs[1].window), (window, window / 2));
+        a.share(0, 64);
+        assert_eq!(
+            a.recs[0].window,
+            window / 2,
+            "half, beside the other one in"
+        );
+        assert_eq!(a.live_total, 2 * len, "both in, past their first look");
+        a.share(0, 1024 - 64);
+        assert_eq!(a.live_total, len, "the first left at its last look");
+        a.share(1, 1024 - 64);
+        assert_eq!(a.live_total, 0, "both left at their last look");
+        a.share(2, 0);
+        a.share(3, 0);
+        assert_eq!(a.recs[3].window, window / 2, "the second range's half");
+        assert_eq!(a.dirs[3].window, window / 2);
+    }
+
+    type Walk = Vec<(Vec<u8>, Vec<(usize, usize)>)>;
+
+    /// The walk as it was before inputs joined at their first key: every
+    /// input's key compared at every step, the minimum's inputs in input
+    /// order.
+    fn linear(inputs: &[Vec<Vec<u8>>]) -> Walk {
+        let mut rank = vec![0usize; inputs.len()];
+        let mut out = Vec::new();
+        loop {
+            let mut min: Option<&[u8]> = None;
+            let mut tied: Vec<(usize, usize)> = Vec::new();
+            for (i, keys) in inputs.iter().enumerate() {
+                let Some(k) = keys.get(rank[i]).map(Vec::as_slice) else {
+                    continue;
+                };
+                match min.map(|m| k.cmp(m)) {
+                    None | Some(std::cmp::Ordering::Less) => {
+                        min = Some(k);
+                        tied.clear();
+                        tied.push((i, rank[i]));
+                    }
+                    Some(std::cmp::Ordering::Equal) => tied.push((i, rank[i])),
+                    Some(std::cmp::Ordering::Greater) => {}
+                }
+            }
+            let Some(k) = min else {
+                return out;
+            };
+            out.push((k.to_vec(), tied.clone()));
+            for &(i, _) in &tied {
+                rank[i] += 1;
+            }
+        }
+    }
+
+    fn rng(state: &mut u64) -> u64 {
+        *state ^= *state << 13;
+        *state ^= *state >> 7;
+        *state ^= *state << 17;
+        *state
+    }
+
+    /// Inputs of one of four shapes: disjoint ranges in a shuffled input
+    /// order, the shape a flush's compaction over many ranges has; random
+    /// keys overlapping everywhere; ranges that overlap their neighbours;
+    /// and runs of one key many inputs hold. Keys from the whole of the
+    /// type: the empty key and keys of 0xff among them.
+    fn inputs(seed: u64) -> Vec<Vec<Vec<u8>>> {
+        let mut st = seed | 1;
+        let n = (rng(&mut st) % 24) as usize + 1;
+        let shape = rng(&mut st) % 4;
+        let mut ins: Vec<std::collections::BTreeSet<Vec<u8>>> = vec![Default::default(); n];
+        let span = 40u64;
+        for (i, set) in ins.iter_mut().enumerate() {
+            let count = rng(&mut st) % 30;
+            for _ in 0..count {
+                let x = match shape {
+                    0 => (i as u64 * 7 % n as u64) * span + rng(&mut st) % span,
+                    1 => rng(&mut st) % (span * 4),
+                    2 => i as u64 * span / 2 + rng(&mut st) % span,
+                    _ => rng(&mut st) % 3,
+                };
+                let k = match x % 11 {
+                    0 if x < span => Vec::new(),
+                    1 => vec![0xff; 1 + (x % 5) as usize],
+                    _ => format!("k{x:06}").into_bytes(),
+                };
+                set.insert(k);
+            }
+        }
+        ins.into_iter().map(|s| s.into_iter().collect()).collect()
+    }
+
+    fn walk_both(dir: &Path, ins: &[Vec<Vec<u8>>], rest: Option<usize>) -> (Walk, Walk) {
+        let mut maps = Vec::new();
+        for (i, keys) in ins.iter().enumerate() {
+            let path = dir.join(format!("in-{i}.sup"));
+            let mut w = crate::db::SegmentWriter::create(&path, &Default::default()).unwrap();
+            for k in keys {
+                w.begin(k).unwrap();
+                w.value(b"v");
+                w.end().unwrap();
+            }
+            w.finish(1).unwrap();
+            // SAFETY: the test's own file, written whole above and left
+            // as it is while the walks read it.
+            maps.push(Blob::open(unsafe { MmapBytes::open(&path) }.unwrap()).unwrap());
+        }
+        let blobs: Vec<&Blob<MmapBytes>> = maps.iter().collect();
+        let ords = vec![None; blobs.len()];
+        let mut by_ranks = Walk::new();
+        let mut by_keys = Walk::new();
+        let mut ranks = |k: &[u8], t: &[(usize, usize)]| {
+            by_ranks.push((k.to_vec(), t.to_vec()));
+            Ok(())
+        };
+        let mut keys = |k: &[u8], t: &[(usize, usize)]| {
+            by_keys.push((k.to_vec(), t.to_vec()));
+            Ok(())
+        };
+        match rest {
+            None => {
+                merge_ranks(&blobs, NoRest, &mut ranks).unwrap();
+                merge_keys(&blobs, &ords, NoRest, &mut keys).unwrap();
+            }
+            Some(every) => {
+                merge_ranks(&blobs, Every(every), &mut ranks).unwrap();
+                merge_keys(&blobs, &ords, Every(every), &mut keys).unwrap();
+            }
+        }
+        (by_ranks, by_keys)
+    }
+
+    /// The walks that join inputs at their first key give every key, with
+    /// the same inputs at the same ranks in the same order, as the walk
+    /// that compared every input at every key, over inputs of every shape,
+    /// with and without rests.
+    #[test]
+    fn a_walk_that_joins_inputs_at_their_first_key_is_the_walk_over_every_input() {
+        let dir =
+            std::env::temp_dir().join(format!("supdb-next-merge-joins-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut shapes = [0usize; 4];
+        for seed in 1..=400u64 {
+            let ins = inputs(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15));
+            let want = linear(&ins);
+            for rest in [None, Some(1), Some(3)] {
+                let (ranks, keys) = walk_both(&dir, &ins, rest);
+                assert_eq!(ranks, want, "seed {seed}, rest {rest:?}: merge_ranks");
+                assert_eq!(keys, want, "seed {seed}, rest {rest:?}: merge_keys");
+            }
+            let mut st = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+            rng(&mut st);
+            shapes[(rng(&mut st) % 4) as usize] += 1;
+        }
+        assert!(
+            shapes.iter().all(|&c| c > 0),
+            "every shape drawn: {shapes:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 
@@ -61990,7 +63839,7 @@ impl Db {
         // commit, as it would at its next scan, since it may make none
         // while the handles read (`Options::scan_forms_off_unreused`).
         if self.forms_off_now.get()
-            && self.shared.live_handles.load(AtomicOrdering::Relaxed) > 0
+            && self.shared.table_handles.load(AtomicOrdering::Relaxed) > 0
             && !self.opts.scan_forms_off_flip
         {
             self.forms_off_leave();
@@ -62656,6 +64505,10 @@ impl Db {
         c.push(("block_pool_gives_n".to_string(), gives as u64));
         c.push(("block_pool_misses_n".to_string(), misses as u64));
         c.push(("block_pool_missed_kib_n".to_string(), (missed >> 10) as u64));
+        let (held, takes, gives) = self.piece_pool_counts();
+        c.push(("piece_pool".to_string(), held as u64));
+        c.push(("piece_pool_takes_n".to_string(), takes as u64));
+        c.push(("piece_pool_gives_n".to_string(), gives as u64));
         c
     }
 
@@ -62672,6 +64525,14 @@ impl Db {
     #[doc(hidden)]
     pub fn manifest_seq(&self) -> u64 {
         self.shared.manifest_seq.load(AtomicOrdering::Acquire)
+    }
+
+    /// A test's: the log sequence the next commit takes, which a manifest
+    /// slot covers once its `covered` (`SlotWrite::covered`) is past every
+    /// commit before it.
+    #[doc(hidden)]
+    pub fn next_seq(&self) -> u64 {
+        self.wal.seq
     }
 
     /// Direct runs whose segment mapping the writer grew past the file's
@@ -63051,6 +64912,13 @@ impl Db {
     pub fn mapped_by_length() -> Vec<(usize, usize, usize, usize)> {
         blocks::by_length()
     }
+    /// The jobs' large mappings standing now, by site and in bytes,
+    /// process-wide (`blocks::big_live`): what of `mapped_by_length` is a
+    /// job's array and not a table's block. For the suite.
+    #[doc(hidden)]
+    pub fn mapped_by_site() -> Vec<(&'static str, usize)> {
+        blocks::big_live()
+    }
     /// A trim of every arena now, on the calling thread. For a test of what
     /// the resident count reads before and after one.
     #[doc(hidden)]
@@ -63153,6 +65021,9 @@ struct AskCounts {
     /// stood to read them (`Options::land_bounds_read`).
     land_bounds: AtomicU64,
     land_bounds_left: AtomicU64,
+    /// Bounds walks of every kind, a landing's and a reader's own
+    /// (`block_bounds_of`): a reader's are these less the landing's.
+    bounds_walks: AtomicU64,
 }
 
 /// The most heads a bounds walk asks for at once
@@ -65405,6 +67276,31 @@ const MERGE_HOLD_START: u8 = 16;
 const MERGE_HOLD_SYNC: u8 = 32;
 const MERGE_HOLD_AT_SYNC: u8 = 64;
 
+/// A test's hold on the segment work before it plans the merges
+/// (`Shared::plan_hold`, `Db::hold_merge_plan`): whatever landed before
+/// the plan is published and counted out, and nothing the plan starts is
+/// started. Beside it the bit the segment work sets while it waits there.
+const PLAN_HOLD: u8 = 1;
+const PLAN_HOLD_WAITING: u8 = 2;
+
+/// The wait at `PLAN_HOLD`. One load where no test holds it.
+#[inline]
+fn plan_hold_wait(sh: &Shared) {
+    if sh.plan_hold.load(AtomicOrdering::Relaxed) & PLAN_HOLD != 0 {
+        plan_hold_held(sh);
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn plan_hold_held(sh: &Shared) {
+    sh.plan_hold
+        .fetch_or(PLAN_HOLD_WAITING, AtomicOrdering::AcqRel);
+    cond_hold_wait(&sh.plan_hold, PLAN_HOLD);
+    sh.plan_hold
+        .fetch_and(!PLAN_HOLD_WAITING, AtomicOrdering::AcqRel);
+}
+
 /// A test's hold on a merge's thread before its fsync of the directory
 /// (`Db::hold_merge_sync`): the outputs written and named, the fsync that
 /// makes their names durable not made. One load where no test holds it.
@@ -66416,10 +68312,19 @@ struct Maint {
     /// which merges a pass ran beside, who planned them and what they
     /// rewrote.
     merge_trace: bool,
+    /// The trace's marks of a plan in the making (`plan_mark`): its start,
+    /// the due list made, the promotion look done, the capped run taken.
+    plan_marks: [f64; 4],
     /// The planner a merge starts from, for `merge_trace`: the trigger it
     /// was due at and whether a landing's chain asked; each merge in flight
     /// keeps its own (`Merging::why`).
     merge_why: (usize, bool),
+    /// A plan that gave up owes another (`Maint::start_compact`): it read
+    /// its due ranges before a landing it then collected, so what it would
+    /// have started was planned against a store that landing rewrote. Paid
+    /// where it was left, by `maybe_compact_at`, with a plan of the
+    /// landed store.
+    replan_owed: bool,
     /// When the store's shortness of memory was last looked at
     /// (`Maint::short_look`).
     short_last: Option<std::time::Instant>,
@@ -66956,6 +68861,8 @@ impl Maint {
                 }
                 Ok(job) => {
                     self.handle(job);
+                    // A merge the job joined is owed no plan by it.
+                    self.plan_made();
                     continue;
                 }
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => break,
@@ -67202,8 +69109,13 @@ impl Maint {
                 done = self.plan_merges(base);
                 self.merge_why.1 = false;
                 SealCounts::add(&self.shared.seal_counts.plans, 1);
+                self.plan_made();
             }
         }
+        // A merge landed with no plan after it, or one that failed: the
+        // plan it was owed is not coming from this turn, and the writer
+        // reads so.
+        self.plan_made();
         self.collecting = false;
         let posted = std::mem::take(&mut self.stop_posted);
         if let Err(e) = done {
@@ -68062,7 +69974,9 @@ impl Maint {
             z_auto,
             z_trace: std::env::var_os("SUPDB_ZPAGES_TRACE").is_some(),
             merge_trace: std::env::var_os("SUPDB_MERGE_TRACE").is_some(),
+            plan_marks: [0.0; 4],
             merge_why: (0, false),
+            replan_owed: false,
             short_last: None,
             quiet_looks: 0,
             floor_look: false,
@@ -68438,6 +70352,13 @@ impl Maint {
             self.shared.in_seal.fetch_sub(1, AtomicOrdering::AcqRel);
             return Err(e);
         }
+        // The plan this landing is owed, marked before the seal is counted
+        // out, as a merge's is before the merge is (`join_merge`): a
+        // writer that waits on the merges for the pieces and finds neither
+        // in flight reads the mark (`Db::pieces_past`).
+        if let Some(room) = &self.shared.table_pool.2 {
+            room.plan_owed.store(true, AtomicOrdering::Release);
+        }
         self.shared.in_seal.fetch_sub(1, AtomicOrdering::AcqRel);
         self.landed_decisions()
     }
@@ -68485,7 +70406,7 @@ impl Maint {
                 c.max(Db::name_end_seq(n).unwrap_or(0))
             });
             let to = self.slot.next();
-            self.watch_slot(to, self.manifest_seq, true);
+            self.watch_slot_covering(to, self.manifest_seq, covered, true);
             // No slot is owed its fdatasync here: under this shape a drain
             // leaves one owed only where its landing found no pending name
             // (`land_durable`), and a seal that lands a segment makes one,
@@ -68554,8 +70475,14 @@ impl Maint {
             // (`Db::fresh_table`): made unbound, it took writes past the key
             // section's limit and its seal was refused.
             let t = self.opts.live_table(
-                &self.shared.block_pool,
+                &self.shared.table_pool,
                 self.shared.shared_cap.load(AtomicOrdering::Relaxed),
+                // What a merge over the set this publishes would hold for
+                // its cuts, which the room a fresh table is given leaves
+                // out.
+                &segs,
+                &self.shared.seal_counts.publishes,
+                Platform::Unread,
             )?;
             t.recs_bound
                 .store(recs_bound(&self.opts), AtomicOrdering::Relaxed);
@@ -68699,9 +70626,16 @@ impl Maint {
             // Only where a table stands to read them
             // (`Options::land_bounds_read`): the writer with its forms
             // given up makes none, and a handle that comes walks its own.
+            // Nor where no table stands at all and no handle is live to
+            // make one: a load no scan has run beside builds no table, and
+            // its landings' bounds were held by pieces nobody read before
+            // the merges that retired them -- at thirty million keys under
+            // 332 MiB, 1,400 pieces held 117 MB of them in the sync the
+            // shuffled load ends in.
             if self.opts.land_bounds_read
-                && self.shared.writer_forms_off.load(AtomicOrdering::Acquire)
-                && self.shared.live_handles.load(AtomicOrdering::Relaxed) == 0
+                && (self.shared.writer_forms_off.load(AtomicOrdering::Acquire)
+                    || self.shared.tables_bytes.load(AtomicOrdering::Relaxed) == 0)
+                && self.shared.table_handles.load(AtomicOrdering::Relaxed) == 0
             {
                 self.shared
                     .asks
@@ -68844,8 +70778,30 @@ impl Maint {
         }
         self.chain_life = self.scan_life();
         SealCounts::add(&self.shared.seal_counts.plans, 1);
+        self.plan_made();
         self.shape_if_read(true);
         Ok(())
+    }
+
+    /// A plan made: the one a landed seal was owed, where one was, and the
+    /// writer that waits on the merges for the pieces woken to read what
+    /// the plan started (`Db::pieces_past`).
+    #[inline]
+    fn plan_made(&self) {
+        if let Some(room) = &self.shared.table_pool.2 {
+            if room.plan_owed.load(AtomicOrdering::Relaxed) {
+                self.plan_answered(room);
+            }
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn plan_answered(&self, room: &Room) {
+        room.plan_owed.store(false, AtomicOrdering::Release);
+        if self.wake.is_some() {
+            self.shared.room_wakers.wake();
+        }
     }
 
     /// The store's scan life: the scans the block path served and those it
@@ -68879,6 +70835,7 @@ impl Maint {
         let base = self.opts.l0_trigger.max(1);
         let done = self.plan_merges(base);
         SealCounts::add(&self.shared.seal_counts.plans, 1);
+        self.plan_made();
         if let Err(e) = done {
             self.post(e);
         }
@@ -69232,7 +71189,16 @@ impl Maint {
                     .tables_landed
                     .fetch_add(1, AtomicOrdering::Release);
             }
-            if retired_table && self.wake.is_some() {
+            // And a landing that retired no table where the writer may be
+            // waiting on the merges for the pieces (`Db::pieces_over`): a
+            // merge's, which retired some.
+            let for_pieces =
+                || {
+                    self.shared.table_pool.2.as_ref().is_some_and(|room| {
+                        segs.len() > room.piece_allow.load(AtomicOrdering::Relaxed)
+                    })
+                };
+            if self.wake.is_some() && (retired_table || for_pieces()) {
                 // Room in the frozen list, or the handed table replaced
                 // (a live table swapped is one retired): the writer's
                 // waits for either (`Shared::room_wakers`), which only a
@@ -69248,6 +71214,15 @@ impl Maint {
             // This operation reads what it published from here on.
             if !self.r.held.load(AtomicOrdering::Relaxed).is_null() {
                 self.r.held.store(p, AtomicOrdering::Relaxed);
+            }
+            // The room read again at a landing, a seal's, a merge's or a
+            // promotion's, that finds the tables in reach of the top last
+            // read, and the live table's top set to it (`room_reread`). A
+            // store far from its limit pays the question alone.
+            if Options::room_near(&self.shared.table_pool) {
+                // SAFETY: just published, and this operation is pinned.
+                let live = &unsafe { &*p }.mem;
+                room_reread(&self.opts, &self.shared, live, &segs);
             }
             retire_state(&self.shared, cur_p);
             break;
@@ -69349,6 +71324,30 @@ impl Maint {
     /// `maybe_compact` with the trigger given: a range is due at `trigger`
     /// pieces.
     fn maybe_compact_at(&mut self, trigger: usize) -> Result<()> {
+        self.plan_once(trigger)?;
+        if self.replan_owed {
+            return self.replan(trigger);
+        }
+        Ok(())
+    }
+
+    /// A plan that collected a landing before it could act gave up and
+    /// owes another (`replan_owed`): made at once, against the store as
+    /// that landing left it, through the hold as every plan is. A landing
+    /// is collected at most once, so the merges in flight bound how deep
+    /// this goes. Out of line, so that a plan that owes nothing pays one
+    /// test for it.
+    #[cold]
+    #[inline(never)]
+    fn replan(&mut self, trigger: usize) -> Result<()> {
+        self.replan_owed = false;
+        self.maybe_compact_at(trigger)
+    }
+
+    /// One plan of the merges `maybe_compact_at` makes: its body, inlined
+    /// there, its one caller, as it was before the plan could be owed.
+    #[inline(always)]
+    fn plan_once(&mut self, trigger: usize) -> Result<()> {
         self.merge_why.0 = trigger;
         // Collect a finished merge BEFORE deciding. Its outputs are the
         // partitions the decision depends on, and deciding first meant
@@ -69356,6 +71355,7 @@ impl Maint {
         // merge then took the full re-partitioning path and the
         // incremental one never ran once in a whole load.
         self.join_finished()?;
+        plan_hold_wait(&self.shared);
         // Level 0 is newer than the level below it, every piece of it, so
         // a partition merge may take only a prefix of a range's pieces by
         // age: the pieces present when it starts.
@@ -69363,7 +71363,16 @@ impl Maint {
         // range is due when it holds `l0_trigger` pieces, a piece not
         // aligned to the live ranges selects every range it overlaps, and
         // before the first partitioning the trigger counts every piece.
-        match self.merge_due(trigger, false) {
+        // The trace's marks are taken out of line: a plan that is not
+        // traced pays a test at each and nothing else.
+        if self.merge_trace {
+            self.plan_mark(0);
+        }
+        let due_all = self.merge_due(trigger, false);
+        if self.merge_trace {
+            self.plan_mark(1);
+        }
+        match due_all {
             None => {
                 if self.l0_len() >= trigger {
                     if self.opts.promote && self.promote_unpartitioned()? {
@@ -69395,8 +71404,19 @@ impl Maint {
                     due
                 };
                 if due.is_empty() {
+                    if self.merge_trace {
+                        eprintln!(
+                            "plantrace t={:.6} trigger {} chain {} due_ms {:.1} held-all inflight {}",
+                            mono_secs(),
+                            trigger,
+                            self.merge_why.1,
+                            (self.plan_marks[1] - self.plan_marks[0]) * 1e3,
+                            self.compacting.len()
+                        );
+                    }
                     return Ok(());
                 }
+                let due_free_n = due.len();
                 let due = if self.opts.promote {
                     self.promote_ranges(due)?
                 } else {
@@ -69405,7 +71425,58 @@ impl Maint {
                 if due.is_empty() {
                     return Ok(());
                 }
+                let rest_n = due.len();
+                if self.merge_trace {
+                    self.plan_mark(2);
+                }
                 let due = self.cap_due(due);
+                if self.merge_trace {
+                    self.plan_mark(3);
+                    let m = self.plan_marks;
+                    // The plan's trace (`SUPDB_MERGE_TRACE`): what each
+                    // step of it took, the ranges in key order with the
+                    // pieces each holds, and which the capped run took.
+                    let mut parts: Vec<Fence> = self
+                        .segs()
+                        .iter()
+                        .filter(|s| s.level > 0)
+                        .map(|s| (s.lo.clone(), s.hi.clone()))
+                        .collect();
+                    parts.sort();
+                    parts.dedup();
+                    let mut by = vec![0usize; parts.len()];
+                    let mut wide = 0usize;
+                    for s in self.segs().iter().filter(|s| s.level == 0) {
+                        match parts.binary_search(&(s.lo.clone(), s.hi.clone())) {
+                            Ok(i) => by[i] += 1,
+                            Err(_) => wide += 1,
+                        }
+                    }
+                    let took: Vec<String> = due
+                        .iter()
+                        .map(|f| match parts.binary_search(f) {
+                            Ok(i) => format!("{i}:{}", by[i]),
+                            Err(_) => "?".to_string(),
+                        })
+                        .collect();
+                    eprintln!(
+                        "plantrace t={:.6} trigger {} chain {} due_ms {:.1} promote_ms {:.1} cap_ms {:.1} ranges {} due_free {} after_promote {} inflight {} room {} wide {} took [{}] by [{}]",
+                        mono_secs(),
+                        trigger,
+                        self.merge_why.1,
+                        (m[1] - m[0]) * 1e3,
+                        (m[2] - m[1]) * 1e3,
+                        (m[3] - m[2]) * 1e3,
+                        parts.len(),
+                        due_free_n,
+                        rest_n,
+                        self.compacting.len(),
+                        self.merges_room(),
+                        wide,
+                        took.join(" "),
+                        by.iter().map(|n| n.to_string()).collect::<Vec<_>>().join(" ")
+                    );
+                }
                 self.start_compact(Some(due))
             }
             Some(_) => Ok(()),
@@ -69429,6 +71500,13 @@ impl Maint {
         }
     }
 
+    /// A mark of the plan's trace, on the clock its lines print.
+    #[cold]
+    #[inline(never)]
+    fn plan_mark(&mut self, i: usize) {
+        self.plan_marks[i] = mono_secs();
+    }
+
     /// The landing's chain and the idle plan: merges planned at `trigger`
     /// until as many run as may (`Options::merge_parallel`) or a plan
     /// starts none.
@@ -69445,20 +71523,32 @@ impl Maint {
     }
 
     /// The due ranges one merge takes under the landing's plan
-    /// (`Options::merge_bytes_cap`, with `merge_chains`): in key order, the
-    /// partitions' bytes summed up to the cap and at least one range, the
-    /// rest left due for the plan the landing makes. A merge over every due
-    /// range landed all of them at once at its end, and under a bound a
-    /// full rewrite's pass read beside it the whole way. A wide piece's
-    /// ranges stay one merge whatever the cap (`cover_inputs`).
+    /// (`Options::merge_bytes_cap`, with `merge_chains`): from the range
+    /// that holds the most pieces, the lowest of several that hold as
+    /// many, in key order, the partitions' bytes summed up to the cap and
+    /// at least one range, the rest left due for the plan the landing
+    /// makes. A merge over every due range landed all of them at once at
+    /// its end, and under a bound a full rewrite's pass read beside it the
+    /// whole way. A wide piece's ranges stay one merge whatever the cap
+    /// (`cover_inputs`).
+    ///
+    /// Taken from the lowest key whatever each held, the run starved the
+    /// ranges behind it where the writer outran the merges: every range
+    /// due at once, the first few merged again each time they reached the
+    /// trigger, four pieces a merge, and the rest never reached -- under
+    /// 332 MiB at thirty million keys the first four of 92 ranges were
+    /// merged eleven times each while the others stood at 40 and 58
+    /// pieces. A store that keeps up merges in the order it did: its due
+    /// ranges hold the trigger's count, and the tie is the lowest key's.
     fn cap_due(&self, due: Vec<Fence>) -> Vec<Fence> {
         let cap = self.opts.merge_bytes_cap;
         if cap == 0 || !self.opts.merge_chains || due.len() <= 1 {
             return due;
         }
+        let from = self.most_pieces(&due);
         let mut taken: Vec<Fence> = Vec::new();
         let mut bytes = 0u64;
-        for f in due {
+        for f in due.into_iter().skip(from) {
             let size: u64 = self
                 .segs()
                 .iter()
@@ -69472,6 +71562,25 @@ impl Maint {
             taken.push(f);
         }
         taken
+    }
+
+    /// Which of `due`, the due ranges in key order, holds the most pieces
+    /// cut at its fences: the first of those that hold as many. One walk
+    /// of the pieces, each found among the ranges by its lower fence.
+    fn most_pieces(&self, due: &[Fence]) -> usize {
+        // The search below is by the lower fence, and the tie is the
+        // lowest key's: both rest on the ranges' order.
+        debug_assert!(due.windows(2).all(|w| w[0].0 < w[1].0));
+        let mut held = vec![0usize; due.len()];
+        for s in self.segs().iter().filter(|s| s.level == 0) {
+            if let Ok(i) = due.binary_search_by(|f| f.0.as_slice().cmp(s.lo.as_slice())) {
+                if due[i].1 == s.hi {
+                    held[i] += 1;
+                }
+            }
+        }
+        let most = held.iter().copied().max().unwrap_or(0);
+        held.iter().position(|&n| n == most).unwrap_or(0)
     }
 
     /// Try to promote the aligned pieces of each of `due`'s ranges instead
@@ -70035,11 +72144,28 @@ impl Maint {
         f.plain().sync_data().map_err(|e| self.slot_failed(e))
     }
 
-    /// A test's: the slot watch told of the write of `seq` into `slot`.
+    /// A test's: the slot watch told of the write of `seq` into `slot`,
+    /// covering what the manifests cover (`covered_seq`). Read past the
+    /// look at the watch, so a publish nobody watches loads nothing for it.
     fn watch_slot(&self, slot: usize, seq: u64, deferred: bool) {
         if self.shared.slot_watching.load(AtomicOrdering::Relaxed) & SLOT_TOLD_TEST == 0 {
             return;
         }
+        self.slot_watch_told(slot, seq, self.covered_seq, deferred);
+    }
+
+    /// `watch_slot` for a slot covering `covered`, not yet `covered_seq`:
+    /// the pending slot a seal's readable landing writes.
+    fn watch_slot_covering(&self, slot: usize, seq: u64, covered: u64, deferred: bool) {
+        if self.shared.slot_watching.load(AtomicOrdering::Relaxed) & SLOT_TOLD_TEST == 0 {
+            return;
+        }
+        self.slot_watch_told(slot, seq, covered, deferred);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn slot_watch_told(&self, slot: usize, seq: u64, covered: u64, deferred: bool) {
         let w = self
             .shared
             .slot_watch
@@ -70050,6 +72176,7 @@ impl Maint {
             let synced = [0, 1].map(|i| self.shared.slot_synced[i].load(AtomicOrdering::Acquire));
             w(&SlotWrite {
                 seq,
+                covered,
                 slot,
                 deferred,
                 synced,
@@ -71256,7 +73383,8 @@ impl Maint {
         // the budget, else from the platform.
         let (budget, slack) = match inject.as_ref().and_then(|i| i.budget()) {
             Some(b) => (Some(b), inject.as_ref().and_then(|i| i.slack())),
-            None => zfile::read_budget().map_or((None, None), |b| (Some(b.budget), b.slack())),
+            None => zfile::read_budget(zfile::Usage::Left)
+                .map_or((None, None), |b| (Some(b.budget), b.slack())),
         };
         struct Part {
             seg: std::sync::Arc<Seg>,
@@ -71942,7 +74070,7 @@ impl Maint {
                 .iter()
                 .map(|(_, r, b)| format!("{:.2}/{}", r, b >> 20))
                 .collect();
-            let slack = zfile::read_budget().and_then(|b| b.slack());
+            let slack = zfile::read_budget(zfile::Usage::Left).and_then(|b| b.slack());
             eprintln!(
                 "zrewarm t={:.1} files {} line {line} of_all {:.3}/{} life {life} room_mb {} resident {}",
                 now.as_secs_f64(),
@@ -72053,7 +74181,7 @@ impl Maint {
         let inject = self.opts.zpages_inject.as_ref();
         match inject.and_then(|i| i.budget()) {
             Some(_) => inject.and_then(|i| i.slack()),
-            None => zfile::read_budget().and_then(|b| b.slack()),
+            None => zfile::read_budget(zfile::Usage::Left).and_then(|b| b.slack()),
         }
     }
 
@@ -73830,7 +75958,7 @@ impl Maint {
         if let Some(b) = self.opts.zpages_inject.as_ref().and_then(|i| i.budget()) {
             return Some(b);
         }
-        let b = zfile::read_budget()?;
+        let b = zfile::read_budget(zfile::Usage::Left)?;
         let peak = self.z_anon_note(b.anon);
         Some(if self.opts.zpages_stride_convert {
             b.held_at(peak)
@@ -74319,7 +76447,9 @@ impl Maint {
             self.z_land_read = Some(now);
             zfile::ZEvents::add(&self.shared.z.land_budget_reads, 1);
         }
-        let Some(budget) = injected.or_else(|| zfile::read_budget().map(|b| b.budget)) else {
+        let Some(budget) =
+            injected.or_else(|| zfile::read_budget(zfile::Usage::Left).map(|b| b.budget))
+        else {
             self.z_land_due = false;
             return;
         };
@@ -74511,7 +76641,7 @@ impl Maint {
         let refaults = match inject.as_ref().and_then(|i| i.refault_rate()) {
             Some(rate) => Some((rate * zselect::CENSUS_INTERVAL.as_secs_f64()).round() as u64),
             None => {
-                let r = zfile::read_budget().and_then(|b| b.refaults);
+                let r = zfile::read_budget(zfile::Usage::Left).and_then(|b| b.refaults);
                 let delta = match (r, self.z_census_refaults) {
                     (Some(r), Some(r0)) => Some(r.saturating_sub(r0)),
                     (Some(_), None) => Some(0),
@@ -74601,7 +76731,7 @@ impl Maint {
             .zpages_inject
             .as_ref()
             .and_then(|i| i.budget())
-            .or_else(|| zfile::read_budget().map(|b| b.budget))
+            .or_else(|| zfile::read_budget(zfile::Usage::Left).map(|b| b.budget))
     }
 
     /// The model's reading (S1): the cache budget from the injection or the
@@ -74610,7 +76740,7 @@ impl Maint {
     /// where the platform gives no budget.
     fn z_model(&mut self, now: std::time::Duration) -> Option<zselect::Model> {
         let inject = self.opts.zpages_inject.clone();
-        let platform = zfile::read_budget();
+        let platform = zfile::read_budget(zfile::Usage::Left);
         if let Some(b) = &platform {
             self.z_anon_note(b.anon);
         }
@@ -75776,7 +77906,17 @@ impl Maint {
                     .fetch_and(!MERGE_HOLD_JOINING, AtomicOrdering::AcqRel);
                 joined?;
             } else {
+                // A landing collected here came after the plan that called
+                // read its due ranges: they may name a range it just
+                // rewrote, and would merge it again ahead of the ranges
+                // still waiting. That plan is given up and owed again
+                // (`replan_owed`), not acted on.
+                let flying = self.compacting.len();
                 self.join_finished()?;
+                if self.compacting.len() < flying {
+                    self.replan_owed = true;
+                    return Ok(());
+                }
             }
             // Merges still running, as many as may run, or one at all for
             // the first partitioning. Deferring rather than blocking keeps
@@ -76163,6 +78303,15 @@ impl Maint {
             ..
         } = self.compacting.remove(i);
         self.z_cancel_inputs(&inputs);
+        // The plan this landing is owed, marked before the merge is
+        // counted out: a writer that waits on the merges for the pieces
+        // and finds none in flight reads the mark (`Db::pieces_past`), as
+        // it does after a seal's landing (`publish_segs_with`). Answered
+        // by the plan, or where the turn that landed it ends with none
+        // made (`collect`, the loop's jobs).
+        if let (true, Some(room)) = (self.wake.is_some(), &self.shared.table_pool.2) {
+            room.plan_owed.store(true, AtomicOrdering::Release);
+        }
         self.publish_in_merge();
         if self.compacting.is_empty() {
             self.flush_merge = false;
@@ -76683,6 +78832,7 @@ mod streaming_writes {
                     index_populated: true,
                     seed: crate::db::test_seed(),
                     pool: None,
+                    tables: None,
                 },
                 compact,
             );
@@ -78304,6 +80454,7 @@ mod threading {
             index_populated: true,
             seed: crate::db::test_seed(),
             pool: None,
+            tables: None,
         })
         .unwrap();
         fill(
@@ -78317,6 +80468,7 @@ mod threading {
             index_populated: true,
             seed: crate::db::test_seed(),
             pool: None,
+            tables: None,
         })
         .unwrap();
         let stop = AtomicBool::new(false);
@@ -78494,6 +80646,7 @@ mod shared_table {
                 index_populated: false,
                 seed: crate::db::test_seed(),
                 pool: None,
+                tables: None,
             },
             cap,
             0,
@@ -78515,6 +80668,7 @@ mod shared_table {
                 index_populated: false,
                 seed: crate::db::test_seed(),
                 pool: None,
+                tables: None,
             },
             cap,
             0,
@@ -78969,6 +81123,7 @@ mod shared_table {
                 index_populated: false,
                 seed: crate::db::test_seed(),
                 pool: Some(pool.clone()),
+                tables: None,
             },
             1 << 24,
             0,
@@ -79165,6 +81320,7 @@ mod shared_table {
             index_populated: false,
             seed: crate::db::test_seed(),
             pool: None,
+            tables: None,
         };
         let asked = MemTable::new_shared(
             shape(),
@@ -79689,6 +81845,7 @@ mod shared_table {
                 index_populated: false,
                 seed: crate::db::test_seed(),
                 pool: None,
+                tables: None,
             },
             cap,
             0,
@@ -79942,6 +82099,7 @@ mod shared_table {
                 index_populated: false,
                 seed: crate::db::test_seed(),
                 pool: None,
+                tables: None,
             },
             1 << 20,
             0,
@@ -80294,6 +82452,7 @@ mod shared_table {
                 index_populated: true,
                 seed: crate::db::test_seed(),
                 pool: None,
+                tables: None,
             },
             cap,
             0,
@@ -80489,6 +82648,7 @@ mod shared_table {
                     index_populated: false,
                     seed: crate::db::test_seed(),
                     pool: None,
+                    tables: None,
                 },
                 64 << 20,
                 1 << 20,
@@ -80550,6 +82710,7 @@ mod put_index {
             index_populated: true,
             seed: crate::db::test_seed(),
             pool: None,
+            tables: None,
         })
         .unwrap()
     }
@@ -80568,7 +82729,7 @@ mod put_index {
                 index_populated: on,
                 ..Options::default()
             };
-            let shape = opts.block_shape(&None);
+            let shape = opts.block_shape(&(None, None, None));
             assert_eq!(shape.index_populated, on);
             let m = MemTable::new(shape).unwrap();
             assert_eq!(
@@ -80932,6 +83093,7 @@ mod put_index {
             index_populated: true,
             seed: crate::db::test_seed(),
             pool: None,
+            tables: None,
         })
         .unwrap();
         let keys: Vec<Vec<u8>> = (0..3_000u64)
@@ -80994,6 +83156,7 @@ mod put_index {
                 index_populated: true,
                 seed: crate::db::test_seed(),
                 pool: None,
+                tables: None,
             })
             .unwrap();
             let k = b"overwritten-key".to_vec();
@@ -81328,6 +83491,17 @@ mod put_index {
 /// together, for many rounds. The outcome the pair allows -- the leave
 /// reads the list empty and the retirement reads the pin still there --
 /// is counted, and has to show.
+/// The lib's spinning litmus tests, one at a time: each starts threads
+/// that spin on each other's stores round after round, and two at once
+/// on a box of four cores leave a round's threads descheduled a quantum at
+/// a time (`room_order`'s litmus ran 752 rounds in its three seconds beside
+/// `quiet_litmus`'s, a million alone).
+#[cfg(test)]
+pub(crate) fn spin_alone() -> std::sync::MutexGuard<'static, ()> {
+    static ALONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    ALONE.lock().unwrap_or_else(|p| p.into_inner())
+}
+
 #[cfg(test)]
 mod quiet_litmus {
     use super::{Readers, RetireList};
@@ -81505,6 +83679,7 @@ mod quiet_litmus {
     /// outcome is not asked for (`supdb_emulated`).
     #[test]
     fn a_handles_leave_and_a_retirement_can_miss_each_other() {
+        let _alone = crate::db::spin_alone();
         let (mut ran, mut missed) = (0, 0);
         while missed == 0 && ran < 20_000_000 {
             missed += rounds(1_000_000, Pair::Leave);
@@ -81530,6 +83705,7 @@ mod quiet_litmus {
     /// is no pair to test.
     #[test]
     fn a_fenced_reads_pin_and_the_quiet_sweeps_look_never_miss_each_other() {
+        let _alone = crate::db::spin_alone();
         if !super::register_membarrier() {
             println!("no membarrier on this kernel: the pins fence themselves");
             return;
@@ -81555,6 +83731,7 @@ mod quiet_litmus {
     /// it, never on aarch64's choice of instructions for the pin.
     #[test]
     fn a_fenced_reads_pin_and_a_look_without_its_barrier_can_miss_each_other() {
+        let _alone = crate::db::spin_alone();
         if !super::register_membarrier() {
             println!("no membarrier on this kernel: the pins fence themselves");
             return;
@@ -81586,6 +83763,7 @@ mod quiet_litmus {
 
     #[test]
     fn a_snapshots_release_and_the_quiet_sweeps_look_never_miss_each_other() {
+        let _alone = crate::db::spin_alone();
         let missed = rounds(2_000_000, Pair::Release);
         println!("rounds whose release and look missed each other: {missed} of 2000000");
         assert_eq!(missed, 0, "a release and a look that missed each other");
@@ -83850,6 +86028,84 @@ const WAKE_TEST_DEADLINE: std::time::Duration = std::time::Duration::from_secs(2
 const WAKE_TEST_FLOOR: std::time::Duration = std::time::Duration::from_secs(30);
 
 #[cfg(test)]
+mod room_order {
+    use super::*;
+    use std::sync::Arc;
+
+    /// The store-buffering litmus of `Room::ordered`: two threads each
+    /// change what a reading reads and ask for one, started together round
+    /// after round; a thread that finds the order held leaves its ask to
+    /// the holder. The outcome the fences forbid is a round whose last
+    /// reading read before both changes: an asker found the order held and
+    /// the holder found no ask as it let go. A million rounds, or three
+    /// seconds where the box is slow.
+    #[test]
+    fn a_reading_begins_after_every_ask() {
+        let _alone = crate::db::spin_alone();
+        const ROUNDS: usize = 1_000_000;
+        const STOP: usize = usize::MAX;
+        let room = Arc::new(Room::default());
+        let input = Arc::new(AtomicUsize::new(0));
+        let seen = Arc::new(AtomicUsize::new(0));
+        let go = Arc::new(AtomicUsize::new(0));
+        let done = Arc::new(AtomicUsize::new(0));
+        let side = || {
+            let (room, input, seen, go, done) = (
+                room.clone(),
+                input.clone(),
+                seen.clone(),
+                go.clone(),
+                done.clone(),
+            );
+            std::thread::spawn(move || {
+                for r in 1.. {
+                    loop {
+                        let g = go.load(AtomicOrdering::Acquire);
+                        if g == STOP {
+                            return;
+                        }
+                        if g == r {
+                            break;
+                        }
+                        std::hint::spin_loop();
+                    }
+                    input.fetch_add(1, AtomicOrdering::SeqCst);
+                    room.ordered(&mut || {
+                        seen.store(input.load(AtomicOrdering::SeqCst), AtomicOrdering::SeqCst)
+                    });
+                    done.fetch_add(1, AtomicOrdering::AcqRel);
+                }
+            })
+        };
+        let (a, b) = (side(), side());
+        let (mut missed, mut left, mut rounds, mut before) = (0usize, 0usize, 0usize, 0usize);
+        let began = std::time::Instant::now();
+        for r in 1..=ROUNDS {
+            if began.elapsed() > std::time::Duration::from_secs(3) {
+                break;
+            }
+            rounds = r;
+            done.store(0, AtomicOrdering::Relaxed);
+            go.store(r, AtomicOrdering::Release);
+            while done.load(AtomicOrdering::Acquire) < 2 {
+                std::hint::spin_loop();
+            }
+            missed += usize::from(seen.load(AtomicOrdering::SeqCst) != 2 * r);
+            // A round in which one side read for both: the two raced.
+            let made = room.reads_made();
+            left += usize::from(made - before < 2);
+            before = made;
+        }
+        go.store(STOP, AtomicOrdering::Release);
+        a.join().unwrap();
+        b.join().unwrap();
+        eprintln!("room order litmus: {rounds} rounds, {left} with an ask left to the holder, {missed} missed");
+        assert!(rounds > 1000, "the litmus ran {rounds} rounds");
+        assert_eq!(missed, 0, "a round's last reading began before an ask");
+    }
+}
+
+#[cfg(test)]
 mod wakes {
     use super::*;
     use std::sync::atomic::{AtomicBool, AtomicUsize};
@@ -83866,6 +86122,7 @@ mod wakes {
     /// runs a million, or three seconds where the box is slow.
     #[test]
     fn a_wake_reaches_a_waiter_whose_condition_it_changed() {
+        let _alone = crate::db::spin_alone();
         const ROUNDS: usize = 1_000_000;
         const STOP: usize = usize::MAX;
         let wakers = Arc::new(Wakers::<1>::new());
@@ -84339,5 +86596,50 @@ mod merges_refused {
         assert!(left.is_empty(), "a set of retired inputs kept: {left:?}");
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod platform_reading {
+    use super::*;
+
+    fn fresh(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("supdb-next-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// The platform's readings an open takes on its own thread.
+    fn reads_of(f: impl FnOnce() -> Db) -> (Db, usize) {
+        let before = zfile::BUDGET_READS.with(|n| n.get());
+        let db = f();
+        (db, zfile::BUDGET_READS.with(|n| n.get()) - before)
+    }
+
+    /// An open reads the platform's budget once and hands that reading to
+    /// every part of itself that asks -- the block pool, the frozen tables'
+    /// and the upkeep's bytes, the scan cache, the first table's room --
+    /// where it read it once for each; a create the same; with a room and
+    /// without one. A read once a part was the open's largest cost on a
+    /// store with nothing to replay (the held log's crash, `recover`).
+    #[test]
+    fn an_open_reads_the_platform_once() {
+        for room in [true, false] {
+            let d = fresh(&format!("platform-once-{room}"));
+            let opts = Options {
+                seal_room: room,
+                ..Options::default()
+            };
+            let (mut db, created) = reads_of(|| Db::create(&d, opts.clone()).unwrap());
+            assert_eq!(created, 1, "a create, room {room}");
+            db.put(b"k", b"v");
+            db.sync().unwrap();
+            drop(db);
+            let (db, opened) = reads_of(|| Db::open(&d, opts.clone()).unwrap());
+            assert_eq!(opened, 1, "an open, room {room}");
+            drop(db);
+            let _ = std::fs::remove_dir_all(&d);
+        }
     }
 }
