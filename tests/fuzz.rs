@@ -113,7 +113,9 @@
 //!   slot's fdatasync -- and is answered as its kind is, the stores synced
 //!   and reopened, and read against the model (`seal_step`), where the
 //!   held log builds no frames the model taken back to the flush ahead of
-//!   the failure. A range of the gate's length in
+//!   the failure -- for a slot's, in a store whose slot that failed was
+//!   another publish's than the batch's seal, which is then committed
+//!   again on that store alone. A range of the gate's length in
 //!   which a kind never failed and was answered fails.
 //! - `ZFUZZ_SHAPES`: the key shapes a seed may draw from, as indexes from 0
 //!   to 9 separated by commas.
@@ -255,6 +257,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use supdb::db::SlotWrite;
 use supdb::{Db, Options, Reader, SyncPolicy, Upkeep};
 
 mod common;
@@ -2234,6 +2237,21 @@ const SEAL_STEPS: [StepAnswers; 4] = [
     },
 ];
 
+/// What a failed step of the segment work left (`seal_step`).
+struct SealStep {
+    /// The kind failed, an index into `SEAL_STEPS`.
+    kind: usize,
+    /// Which of `z` and `r` came to the step.
+    reached: [bool; 2],
+    /// Which of `z` and `r` its reopen is to find at the flush ahead of
+    /// the step's batch (`back`), the model being the batch's whole.
+    back: [bool; 2],
+    /// The model at the flush ahead.
+    durable: Model,
+    /// The step's batch: a put alone.
+    put: Op,
+}
+
 /// One step of the segment work failed on `z` and on `r`, of a kind drawn,
 /// over a batch of its own committed after a flush, and answered as
 /// `SEAL_STEPS` says that kind is. Then a sync, so that what a policy left
@@ -2241,9 +2259,17 @@ const SEAL_STEPS: [StepAnswers; 4] = [
 /// builds no frames (`frames` false) a sync is a flush and a drop keeps
 /// what a drain covered alone: a store whose seal's step failed holds what
 /// the flush ahead of the batch covered, and nothing after it is owed, so
-/// the model is taken back there. Which of the two stores came to the
-/// step: one that never did is reopened with the failure armed, which the
-/// reopen drops. Nothing is staged when it returns.
+/// the model is taken back there. A store whose manifest slot's fdatasync
+/// failed holds what that slot names, which its reopen reads back, and no
+/// slot after it: the batch where the slot covers it -- the flush's seal of
+/// it -- and otherwise the flush's point, where the slot was another
+/// publish's (a merge's, a promotion's), since with no frames a drain
+/// leaves no slot owed its fdatasync.
+/// Which slot took the failure is the store's last slot write, the failure
+/// being kept, and is told per store (`SealStep::back`). Which of the two
+/// stores came to the step: one that never did is reopened with the
+/// failure armed, which the reopen drops. Nothing is staged when it
+/// returns.
 fn seal_step(
     rng: &mut Rng,
     (z, r): (&mut Db, &mut Db),
@@ -2251,7 +2277,7 @@ fn seal_step(
     staged: &mut Vec<Op>,
     pool: &[Vec<u8>],
     frames: bool,
-) -> Result<(usize, [bool; 2]), String> {
+) -> Result<SealStep, String> {
     let kind = rng.below(SEAL_STEPS.len());
     let row = &SEAL_STEPS[kind];
     let words = format!("a test failed this {}", row.step);
@@ -2263,15 +2289,23 @@ fn seal_step(
     r.flush()
         .map_err(|e| format!("flush r ahead of a seal step: {e}"))?;
     let durable = model.clone();
+    // Each store's last manifest slot write from here, of which the one a
+    // slot's failed fdatasync is for is the last: none follows a failure
+    // kept, and one written before the watch covers no commit after it.
+    let last: [std::sync::Arc<std::sync::Mutex<Option<SlotWrite>>>; 2] = Default::default();
+    for (d, last) in [&*z, &*r].into_iter().zip(&last) {
+        let last = last.clone();
+        d.watch_slot_writes(Some(std::sync::Arc::new(move |w: &SlotWrite| {
+            *last.lock().unwrap_or_else(|e| e.into_inner()) = Some(*w);
+        })));
+    }
+    let before = [z.next_seq(), r.next_seq()];
     // A put, which a seal takes from the table and no run holds.
     let k = pool[rng.below(pool.len())].clone();
-    write(
-        Op::Put(k, format!("seal step {}", STEP.get()).into_bytes()),
-        staged,
-        z,
-        r,
-    );
+    let put = Op::Put(k, format!("seal step {}", STEP.get()).into_bytes());
+    write(put.clone(), staged, z, r);
     commit_both(z, r, model, staged)?;
+    let after = [z.next_seq(), r.next_seq()];
     let mut reached = [false; 2];
     for (i, d) in [&mut *z, &mut *r].into_iter().enumerate() {
         let name = ["z", "r"][i];
@@ -2377,6 +2411,7 @@ fn seal_step(
                 row.step
             ));
         }
+        d.watch_slot_writes(None);
     }
     // With no frames, a store whose seal's step failed holds the flush's
     // point after its reopen; both stores came to the step, or neither.
@@ -2387,9 +2422,40 @@ fn seal_step(
                 row.step
             ));
         }
-        *model = durable;
+        *model = durable.clone();
     }
-    Ok((kind, reached))
+    // With no frames, a store whose slot's fdatasync failed holds the
+    // batch only where the slot that failed covers it.
+    let mut back = [false; 2];
+    if !frames && !row.by_seal {
+        for i in 0..2 {
+            if !reached[i] {
+                continue;
+            }
+            let w = *last[i].lock().unwrap_or_else(|e| e.into_inner());
+            back[i] = match w {
+                Some(w) if w.covered >= after[i] => false,
+                Some(w) if w.covered <= before[i] => true,
+                None => true,
+                Some(w) => {
+                    return Err(format!(
+                        "{}: the slot whose fdatasync failed covers {} of the batch's {}..{}",
+                        ["z", "r"][i],
+                        w.covered,
+                        before[i],
+                        after[i]
+                    ))
+                }
+            };
+        }
+    }
+    Ok(SealStep {
+        kind,
+        reached,
+        back,
+        durable,
+        put,
+    })
 }
 
 fn commit_both(
@@ -3251,6 +3317,10 @@ struct Stats {
     /// Of those, a seal's step failed on both stores of a seed whose held
     /// log builds no frames, and the model taken back to the flush ahead.
     seal_steps_frameless: u64,
+    /// Of those, a manifest slot's fdatasync failed in a seed whose held
+    /// log builds no frames, by how many of the two stores the slot that
+    /// failed was not the step's batch's (`SealStep::back`).
+    seal_slots_back: [u64; 3],
     /// With power cuts (`power_on`): the cuts, the ones laid torn, the
     /// ones whose stores reopened short of the last commit made, and the
     /// reopens that dropped the stores with no cut and compared them whole,
@@ -3623,6 +3693,7 @@ fn run_seed_inner(seed: u64, want_cache: bool, verbose: bool) -> Result<Stats, S
         seal_steps: [0; 4],
         seal_steps_unreached: [0; 4],
         seal_steps_frameless: 0,
+        seal_slots_back: [0; 3],
         power: [0; 5],
     };
     let mut fails: Vec<String> = Vec::new();
@@ -3852,7 +3923,13 @@ fn run_seed_inner(seed: u64, want_cache: bool, verbose: bool) -> Result<Stats, S
         // its kind is (`seal_step`), and the stores reopened: every
         // commit the model holds is there, a power cut aside.
         if rolling && seal_rng.below(1000) < 2 {
-            let (kind, reached) = seal_step(
+            let SealStep {
+                kind,
+                reached,
+                back,
+                durable,
+                put,
+            } = seal_step(
                 &mut seal_rng,
                 (&mut z, &mut r),
                 &mut model,
@@ -3880,8 +3957,43 @@ fn run_seed_inner(seed: u64, want_cache: bool, verbose: bool) -> Result<Stats, S
             st.reopens += 1;
             note_event(format!("reopen after {what}"), &z, &r);
             let probe = all_probe(&pool, &absent);
-            check_keys(&format!("z, after {what}"), &z, &model, &probe, &mut fails);
-            check_keys(&format!("r, after {what}"), &r, &model, &probe, &mut fails);
+            let held = |b: bool| if b { &durable } else { &model };
+            check_keys(
+                &format!("z, after {what}"),
+                &z,
+                held(back[0]),
+                &probe,
+                &mut fails,
+            );
+            check_keys(
+                &format!("r, after {what}"),
+                &r,
+                held(back[1]),
+                &probe,
+                &mut fails,
+            );
+            if !cfg.held_frames && !SEAL_STEPS[kind].by_seal && reached.contains(&true) {
+                st.seal_slots_back[usize::from(back[0]) + usize::from(back[1])] += 1;
+            }
+            // Both stores at one state again: at the flush's point where
+            // both are, and otherwise the one there given the batch again,
+            // to the point every store holds.
+            if back == [true, true] {
+                model = durable;
+            } else {
+                for (b, d, name) in [(back[0], &mut z, "z"), (back[1], &mut r, "r")] {
+                    if b {
+                        match &put {
+                            Op::Put(k, v) => d.put(k, v),
+                            _ => unreachable!("a seal step's batch is a put"),
+                        }
+                        d.commit()
+                            .map_err(|e| format!("{name}: the batch again after {what}: {e}"))?;
+                        d.flush()
+                            .map_err(|e| format!("{name}: a flush after the batch again: {e}"))?;
+                    }
+                }
+            }
         }
         // The writer's own reads see the staged batch.
         if rng.chance(3) {
@@ -4512,6 +4624,7 @@ fn run_range() {
     let mut paged = [0u64; 4];
     let mut rolled = [0u64; 5];
     let (mut seal_steps, mut seal_unreached, mut frameless_steps) = ([0u64; 4], [0u64; 4], 0u64);
+    let mut slots_back = [0u64; 3];
     let mut power = [0u64; 5];
     let ran = seeds.len();
     let (mut evicted, mut fills, mut zreads) = (0u64, 0u64, 0u64);
@@ -4583,6 +4696,9 @@ fn run_range() {
                     *a += b;
                 }
                 frameless_steps += s.seal_steps_frameless;
+                for (a, b) in slots_back.iter_mut().zip(s.seal_slots_back) {
+                    *a += b;
+                }
                 for (a, b) in power.iter_mut().zip(s.power) {
                     *a += b;
                 }
@@ -4677,7 +4793,7 @@ fn run_range() {
             .map(|(k, (n, u))| format!("{} {n} (unreached {u})", k.step))
             .collect();
         eprintln!(
-            "seeds {from}..{to}: steps of the segment work failed and answered: {}; a seal's in a seed with no frames, taken back to the flush ahead: {frameless_steps}",
+            "seeds {from}..{to}: steps of the segment work failed and answered: {}; a seal's in a seed with no frames, taken back to the flush ahead: {frameless_steps}; a slot's in a seed with no frames, of another publish than the batch's seal in neither store, one, both: {slots_back:?}",
             steps.join(", ")
         );
         // Each kind failed and answered, in a range of the gate's length.
