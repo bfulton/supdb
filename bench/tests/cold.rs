@@ -228,7 +228,13 @@ impl engines::Engine for Stalling {
 /// unchurned mean rises past the cold one, 10 ms over the control's
 /// 8,192 gets, while every other pair stands as it stood, so the cell is
 /// read and stands on its pairs; a test that asked the means for more
-/// than the cell holds failed on it.
+/// than the cell holds failed on it. The stall is in every attempt, so the
+/// attempt the cell reads holds it whichever that is: the machine may
+/// disturb a first attempt past its premise as well, which the cell takes
+/// again as it is built to, and a retake is let stand only where that
+/// attempt's control shows the machine, its wall past its own CPU by more
+/// than the stall (2 of 5 runs beside four threads walking 64 MiB each
+/// read their first attempt so, before the stall was every attempt's).
 #[test]
 fn a_stalled_control_round_leaves_the_cell_standing_on_its_pairs() {
     let _alone = alone();
@@ -261,27 +267,59 @@ fn a_stalled_control_round_leaves_the_cell_standing_on_its_pairs() {
     }
     batch.flush(&mut e).unwrap();
     engines::Engine::sync(&mut e).unwrap();
-    // The fourth control round of the first attempt, and nothing else.
-    let mut controls = 0;
+    // The fourth control round of each attempt, and nothing else.
+    let mut controls = [0usize; 2];
     let mut before = |step: ColdStep| {
-        if step == ColdStep::Control(0) {
-            controls += 1;
-            if controls == 4 {
+        if let ColdStep::Control(attempt) = step {
+            let n = &mut controls[usize::from(attempt)];
+            *n += 1;
+            if *n == 4 {
                 armed.store(true, std::sync::atomic::Ordering::Relaxed);
             }
         }
         churn_before_cold(step);
     };
-    let got = read(cold_reads(
-        &mut e,
-        "lmdb-nosync",
-        size,
-        &km,
-        &plan,
-        &mut before,
-    ))
-    .unwrap_or_else(|err| panic!("a cell with one stalled control round: {err}"));
-    assert!(got.first.is_none(), "taken at its first attempt: {got:?}");
+    // The machine past the stall: a control whose thread was taken off its
+    // core with work left (the stall's sleep is its own, never a
+    // preemption), or whose wall stands past its own CPU by a stall's 10 ms
+    // more than the stall's own sleep. An idle machine's control with the
+    // stall stands about 11 ms past its CPU, preempted none (15.1 ms of
+    // wall, 4.4 of CPU); one whose thread the four walkers held off its
+    // vCPU, 40 ms past, preempted two and three times (49.8 against 9.2).
+    let disturbed = |r: &ColdReads| {
+        let w = &r.unchurned_window;
+        w.preempted > 0 || w.wall_us > w.own_cpu_us + 2 * 10_000
+    };
+    let cell = cold_reads(&mut e, "lmdb-nosync", size, &km, &plan, &mut before)
+        .unwrap_or_else(|err| panic!("a cell with one stalled control round: {err}"));
+    let got = match cell {
+        ColdCell::Read(got) => got,
+        ColdCell::Refused(r) => {
+            // The test's premise is a machine that disturbs one attempt at
+            // most: where it disturbed both, the refusal is the cell's
+            // right answer and no verdict on it.
+            let first = r
+                .last
+                .first
+                .as_deref()
+                .expect("a refusal holds its first attempt");
+            assert!(
+                !(disturbed(first) && disturbed(&r.last)),
+                "the machine disturbed both attempts past the stall: no verdict on the cell \
+                 (first attempt's control: {}; second's: {})",
+                first.unchurned_window,
+                r.last.unchurned_window
+            );
+            panic!("a cell with one stalled control round: {}", r.words);
+        }
+    };
+    // A first attempt taken again is the machine's, never the stall's.
+    if let Some(f) = &got.first {
+        assert!(
+            disturbed(f),
+            "taken again with no disturbance past the stall's: {got:?}"
+        );
+    }
     assert!(cold_premise_holds(got.slower), "{got:?}");
     // The stall is the control's: its mean is past the cold one's.
     assert!(got.unchurned_ns > got.cold_ns, "{got:?}");
