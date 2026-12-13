@@ -1,17 +1,3 @@
-<!--
-DRAFT, to be removed before the pull request. Written from the base
-(076aa7e4) and the wave-1 branches' own documentation changes; it describes
-the tree as it stands once they are merged. Waiting on:
-- kept seal failures (claude/review-kept-1cc5a1a4): "Writing" and "Crashes";
-- the crash file layer (#88): "Crashes";
-- the cipher's changes (#85): "Under a key";
-- storage forms (#92): "Forms";
-- threads and waits: "Threads and publishing";
-- the benchmark claims (#89): "What the store is", "How it is held";
-- the formats settled (stage B): "A store on disk", "Formats and versions",
-  and the link to the layout document.
--->
-
 # The design
 
 What supdb is and why it is shaped as it is, at a length to be read in one
@@ -40,13 +26,13 @@ Three decisions carry most of the rest:
 
 - **The index is read where it lies.** A segment's key index is a hash
   table over records in the file, laid out so that a lookup is arithmetic
-  on mapped bytes. Nothing is decoded at open and nothing is rebuilt in
-  memory, so an open builds no structure of its own and readers in
-  different processes share one copy.
-- **Only the log and the manifest are written in place.** Every file the
-  manifest names is immutable, written once under a temporary name and
-  renamed. A commit is an append to the log and one sync; making the data
-  readable in its final shape happens off the commit path.
+  on mapped bytes. Nothing of a partition is decoded at open or rebuilt in
+  memory, so readers in different processes share one copy.
+- **A named file never changes.** Every file the manifest names is
+  written once under a temporary name and renamed; the log and the
+  manifest's two slots are the files written in place. A commit is an
+  append to the log and one sync; making the data readable in its final
+  shape happens off the commit path.
 - **Routing is done by compaction.** A read should probe one segment.
   Compaction partitions segments by key range, so a search of the
   partitions' fences picks the one a key can be in, and only the few
@@ -66,9 +52,10 @@ where the key's newest value is the one named.
 
 A commit that returns `Err` has committed none of its batch and left none
 of it staged. The exception is a failed sync, after which it is not known
-whether the device holds the batch: the failure is kept, and the store
-refuses every later commit, `sync`, `flush` and `settle` in the failure's
-own words until it is reopened. Reads go on.
+whether the device holds the batch: the failure is kept, as any failed
+sync, barrier or seal step of the store's is, and the store refuses every
+later commit, `sync`, `flush` and `settle` in the failure's own words
+until it is reopened. Reads go on.
 
 `read_all` hands a key's values to a callback in the order they were
 written; `count` says how many there are without reading them; `scan`
@@ -93,9 +80,9 @@ written once and published.
 
 A store is a manifest and a log. Every other file is a segment the
 manifest names, or is made from one and can be made again. That keeps
-what an open must decide to two small files and the log's tail, and it
-means no file but the log and the manifest's two slots is written in
-place.
+what an open must decide to two small files and the log's tail.
+[`docs/layout.md`](layout.md) gives every file of both formats to the
+byte; its section 2 names every file a directory can hold.
 
 A store in the clear is a directory:
 
@@ -103,28 +90,36 @@ A store in the clear is a directory:
 |---|---|
 | `LOCK` | held under `flock` while the store is open |
 | `manifest`, `manifest.alt` | the two slots the manifest is written to in turn |
-| `wal-<n>` | the log's files |
-| `pcs-*.sup`, `seg-*.sup` | level-0 pieces: segments a seal wrote |
+| `wal-<id>` | the log's files; `spare-<id>`, a retired one kept for reuse |
+| `seg-*.sup`, `pcs-*.sup` | level-0 pieces: segments a seal wrote, a `pcs-` one cut on the partitions' fences |
 | `par-*.sup` | partitions: segments a merge wrote, their fences in the name |
 | `ord-*.oidx` | a segment's ordered index |
-| `zpg-*.zpg` | a partition's form file |
-| `*.tmp` | a file being written, or a run of ordered ingest not yet named |
+| `zpg-*.zpg` | a segment's form file |
+| `direct-<id>.tmp` | a run of ordered ingest, not yet named |
+| `*.tmp` | any other file before its rename |
 
 The manifest names the live segments and the log sequence they cover; the
-log holds every commit past that sequence. A segment the manifest does not name is left over from an
-interrupted seal or merge, and the open removes it. An ordered index and a
-form file are each a function of their segment: no manifest names them,
-each is checked against its segment where it is opened, and each is made
-again where it is missing or fails its check.
+log holds every commit past that sequence. A segment the manifest does
+not name is left over from an interrupted seal or merge, and the open
+removes it. An ordered index and a form file are each a function of their
+segment: no manifest names them, each is checked against its segment
+where it is opened, and each is made again or set aside where it is
+missing or fails its check.
 
 A file the store has named never changes. New bytes go to a new file. That
 is what lets a checkpoint share the store's segments by hard link, and what
 lets a reader map a segment with no lock.
 
 A store may instead keep its segments, ordered indexes and form files as
-extents of one data file, `store.one`, with the manifest saying where each
-lies (`Options::one_file`). The engine names its files as before, and a
-rename or a removal is a change to a table in memory.
+extents of one data file, `store.one`, with each manifest slot listing
+where each lies (`Options::one_file`). The log, the slots and the runs
+stay files of the directory. The engine names its files as before, a
+rename or a removal is a change to a table in memory, and the room a merge
+retires is where a later file is written.
+
+The store's format version says which of the two a store is: 4 for a
+store of files and 5 for one kept in one file. See
+[Formats and versions](#formats-and-versions).
 
 ## The segment
 
@@ -134,19 +129,22 @@ memory, an index that processes share through the page cache, and one
 format for a server and a browser. It spends bytes: the
 index is not compressed, and by default neither are the values.
 
-A segment has four parts:
+A segment a store writes has its regions in one order, records first:
 
-- the **superblock**, the first 4,096 bytes: a header, and an extension
-  that says where every other region lies;
+- the **superblock** page, the first 4,096 bytes: a header written twice,
+  and an extension that says where every other region lies;
+- the **key section**, which is the index: a header, one record a key, in
+  key order, holding the key and its extents; a fence of every n-th key; a
+  directory of the records' offsets; a hash table from a key's hash to its
+  record; and a checksum row over the whole section;
 - the **blocks**, which hold values. A block packs the runs of many keys,
   so that a compressor, where one is set, has more than one key's bytes to
   work on. Each chunk of a block is checksummed;
-- the **key section**, which is the index: one record a key, in key order,
-  holding the key and its extents; a directory of the records' offsets; a
-  fence of every n-th key; a hash table from a key's hash to its record;
-  and a checksum row over the whole section;
-- optionally a **head reserve** after the superblock, holding copies of the
-  small regions a reader needs first.
+- the **block table**, last, which says where each block lies.
+
+A segment written for publishing may also carry a **head reserve** after
+the superblock, holding copies of the small regions a reader needs first
+(`SegmentWriter::set_head_reserve`); a store's own segments carry none.
 
 A point read hashes the key, probes the table, compares the key in the
 record it lands on, and follows the record's extents to the values. A run
@@ -160,15 +158,16 @@ because a reader addresses it in the mapping with no decode step. The
 price is file size, and that the format is little-endian only, which the
 open checks.
 
-The key section's checksums are verified once, at open; a block's are
-verified by the read that reaches it. Damage fails the open or the read. It
-never answers as an absent key.
+The key section's checksums are verified once, at open by default, or
+piece by piece at the first read that touches each (`Options::key_check`);
+a block's are verified by the read that reaches it. Damage fails the open
+or the read. It never answers as an absent key.
 
 One reader reads this format over any byte source (`Bytes`). Over a
 mapping it borrows every byte and copies nothing. Over a source that can
 only copy, it reads whole sections once. A third reader, `SparseBlob`,
 fetches only the ranges a read plans, for a segment behind a network: the
-superblock's extension and the head reserve let it open in one round trip.
+superblock's extension and a head reserve let it open in one round trip.
 The three are tested against each other.
 
 *Measurements:* `docs/engine.md`, [What is inherited unchanged](engine.md#what-is-inherited-unchanged)
@@ -199,15 +198,18 @@ When the live table reaches the seal threshold, the commit freezes it,
 starts a new one, and hands the frozen table to a seal thread, which
 writes it out as a segment. The log is not touched by a seal: it rotates
 by size, and a log file is retired once a durable manifest covers every
-record in it. Commits continue while seals run; a bounded number of frozen
+record in it, and kept to be taken again as a later log file
+(`Options::recycle_wal`). Commits continue while seals run; a bounded number of frozen
 tables may be in flight, and the writer waits only when that bound is
 reached.
 
 Keys that arrive above the store's greatest key take a shorter path, a run
 of ordered ingest. They are already in their final order above every
-partition, so each commit appends them to a segment open for append and
-syncs that file; the log is not written. When the run closes, its file
-joins as a piece. The store detects such a run itself, since it knows its
+partition, so each commit appends them to a segment open for append, ends
+them with a commit marker and, where the policy syncs, syncs that file;
+the log is not written, and the run's records take their sequence numbers
+in the store's one history. When the run closes, its file joins as a
+piece. The store detects such a run itself, since it knows its
 greatest key.
 
 Under `SyncPolicy::Explicit` a commit's frames are held in the process
@@ -231,8 +233,8 @@ written once by its seal and again by each merge that moves it.
 
 A seal's segment is a level-0 piece. Pieces may overlap each other in key
 range, so a read must consider each one over its key, newest first; each
-carries a Bloom filter so that a piece without the key costs one cache
-line.
+has a Bloom filter in memory, handed over by its writer at its landing or
+made at open, so that a piece without the key costs one cache line.
 
 A merge rewrites pieces, and the partitions under them, into new
 partitions cut by key range to a target size (`Options::partition_bytes`).
@@ -249,7 +251,8 @@ information the reader already holds.
 
 Where pieces lie wholly above their partition's last key, as an ordered
 load's do, they become partitions by rename and nothing is rewritten. This
-is promotion.
+is promotion. A piece holding a delete with no value after it is not
+promoted.
 
 A delete is a tombstone. A read starts at the newest source that holds a
 tombstone for its key. Every merge writes the bottom level, so a tombstone
@@ -360,17 +363,26 @@ that holds a pin holds memory, nothing else. The one place something waits
 for readers is under a cipher, where the cache must not free plaintext a
 reader was lent.
 
+The pin and the publisher's sweep are each a store and then a load of the
+other side's word, the store-buffering shape, ordered by sequentially
+consistent accesses. The engine's own code for the pins, the publish and
+a shared table's stripes is written against `src/sync.rs`, which under
+`cfg(loom)` is the model checker's atomics, and the models in
+`src/db/loom_models.rs` explore every interleaving their bounds admit
+(`sh scripts/check.sh loom`).
+
 The threads of a store:
 
 - the **writer**, the caller's own thread, which holds the `Db`;
 - **seal threads**, one a seal in flight;
 - the **segment work**, which lands seals in the order they were handed,
-  runs merges, and writes manifests;
+  starts merges, each on a thread of its own, and writes manifests;
 - the **upkeep thread**, which keeps the block cache current. The upkeep
   is the writer's, lent: one atomic word says who holds it, every
   hand-over is one operation on that word, and the writer never takes a
   lock the upkeep thread holds;
-- builders of form files;
+- builders of form files, and the threads that warm, sample and trim
+  forms;
 - under a cipher, the cache's evictor.
 
 `Db::settle` waits for the seals and merges in flight, joining the upkeep
@@ -389,8 +401,9 @@ Crash safety is an order of steps, chosen so that a crash between any two
 leaves a state the open understands. No step repairs another: a segment
 is synced before a manifest names it, and the manifest is written last.
 
-- **A commit** is a log append and one sync. The batch is durable whole,
-  or its frames fail their check and replay stops before it.
+- **A commit** is a log append and one sync, or under a run of ordered
+  ingest an append and a sync of the run's file. The batch is durable
+  whole, or its frames fail their check and replay stops before it.
 - **A seal** writes its segment under a temporary name, renames it,
   publishes it to readers, syncs it, and only then is a manifest written
   that names it. A reader waits for no sync. A crash before the manifest
@@ -407,24 +420,56 @@ An open takes the lock, reads both slots, takes the newest valid one, and
 checks the store's format version before anything else. It syncs both
 slots as it found them and holds the slot it takes to the directory before
 it removes or writes anything; where the slot cannot be the store, it
-refuses and leaves every file as found. Then it removes what the manifest
-does not name and replays the log past the manifest's sequence. What it
-replayed is readable at once and is made durable by the next `sync`.
+refuses and leaves every file as found. A log file whose first sector is
+zero is an empty log. Then it removes what the manifest does not name and
+replays the log, and the runs of ordered ingest, as one history past the
+manifest's sequence. What it replayed is readable at once; under
+`SyncPolicy::Always` the open makes it durable before it returns, and
+under another policy the next `sync` does.
 
-A failed sync is not retried. Linux reports a writeback error once and
+A retired log file is taken again as a later one, and where every commit
+syncs it is written ahead of the commits, so that a commit's sync writes
+over blocks already allocated and commits no growth of the file. The
+file's last life stays behind its new header. Every frame's check is
+seeded by the file's id, so the old frames fail under the new one and the
+walk ends at them; a crash that leaves the name on the last life's header
+leaves a log with nothing in it.
+
+A failure is kept, never retried. Linux reports a writeback error once and
 marks the pages clean, so a second sync would answer `Ok` over bytes the
-device never took. The failure is kept and answered until the store is
-reopened, and the reopen reads what the device holds.
+device never took. A failed sync or barrier of any of the store's files, a
+seal that fails at any step, and a write that cannot be put back are kept
+(`Db::lost`): the seal queue stops, no manifest is written, and every
+commit, `sync`, `flush` and `settle` after it answers the first failure in
+its own words until the store is reopened. Reads go on. The reopen reads
+what the device holds, and a commit is promised only by a call that
+answered `Ok` over it.
 
-<!-- STUB: what the store is held to and what the design prices, written
-when wave 1 is merged: the power-cut layer and the log's recycling (#88),
-and the kept failure. Stated by the rule for a loss: a price paid for
-something, in bench/DESIGN.md, never a standing limitation. -->
+The store is held to that by cutting its history. The tests' file layer
+(`tests/cutfs`) sits under the whole test binary, keeps of each file and
+directory only what a sync of it covered, and at a cut drops or tears the
+rest by 512-byte sector, each directory at one of the states its changes
+passed through; it fails a sync as Linux does, losing the pages dirty at
+it. `tests/power.rs` cuts a store at every step from its creation's
+first, under each sync policy, in the clear, under a cipher and in one
+file, and holds each reopen to a prefix of what was committed that holds
+every promised commit; with the log's sync or the directory's taken out,
+the same histories fail. The fuzz's crash is such a cut.
+
+What the design pays for this is stated in `bench/DESIGN.md` as acceptable
+losses, each with what it buys: the commits of the last sync before a
+crash, in the log or in a run, are named by nothing durable yet, so damage
+among them reads as a torn tail, which spares a second barrier a sync; the
+log's page headers, paid at every commit, which make damage to any earlier
+synced commit a refusal; and a durable open's two syncs of what it
+replayed.
 
 *Measurements:* `docs/engine.md`, [Crash injection](engine.md#crash-injection),
 [The manifest in two slots](engine.md#the-manifest-in-two-slots), and
 "P-E, crash semantics" under
-[The promises](engine.md#the-promises-and-what-the-build-measured).
+[The promises](engine.md#the-promises-and-what-the-build-measured);
+`bench/DESIGN.md`, [Workloads](../bench/DESIGN.md#workloads), for the
+losses.
 
 ## Memory
 
@@ -468,14 +513,17 @@ its files.
   changes. It protects the device and does not authenticate.
 - **A live store, by the store** (`Encryption::Cipher`). Every file the
   store writes is an envelope under a key drawn for that file, and the
-  caller's cipher wraps the one key that protects those. The cipher is in
+  caller's key wraps the one key that protects those (`crypt::KeyWrap`).
+  The file names are sealed too. The cipher is in
   the process, so the kernel cannot hold the plaintext: the store keeps a
   cache of its own, decrypts a chunk where it is first read, and gives
   memory back past a budget. A file being written is in memory until it is
-  finished and has its envelope.
+  finished and has its envelope. A caller that keeps the store's mark
+  (`CipherMark`) and hands it back to the open has a store taken back to
+  an earlier copy, or another store under the same key, refused.
 
 Two rules keep the third from costing the others anything. The **door**:
-every file, mapping, advice and sync in the library goes through seven
+every file, mapping, advice, sync and `/proc` read in the library goes through seven
 modules, so there is one place where a store's files are plain files or
 envelopes, and a lint holds it. The **wall**: no module of the forms names
 the encryption, and none of the encryption names a form. And a store in the
@@ -501,16 +549,26 @@ checked-in file holds both to.
 
 ## Formats and versions
 
-Each kind of file carries a magic with its version, and a store's manifest
-records one format version for the store as a whole (`STORE_FORMAT`). A
-release opens a store of any version from `STORE_FORMAT_OLDEST` to its own
-and refuses any other at open, naming both, before it removes, replays or
-writes anything.
+Each kind of file carries a magic with its version, and every manifest
+slot records one format version for the store as a whole: 4 for a store of
+files (`STORE_FORMAT`) and 5 for one kept in one file
+(`STORE_FORMAT_ONE`). [`docs/layout.md`](layout.md) gives both to the
+byte, and says what this release reads of older files and what a later
+release reads of these.
+
+An open reads a store of format 2, or 3, the same store kept in one file,
+and rewrites both of its slots at the current format as it opens it, so a
+release from before then refuses the store. It refuses any other version,
+older or newer, a store with no readable slot among them, with an error
+that names the store's version and the versions it reads, before anything
+in the directory is synced, removed, replayed or written
+(`STORE_FORMAT_OLDEST`).
 
 The rule for moving a magic is that it moves when an older reader would
 misread the file, and does not when the older reader would refuse it
 anyway or would skip what is new. A field added behind what an older
-reader reads, which that reader never reaches, moves nothing.
+reader reads, which that reader never reaches, moves nothing. A magic that
+moves moves the store's version with it.
 
 ## How it is held
 
@@ -519,8 +577,11 @@ Three mechanisms keep the design's claims true as the code changes.
 - **The gate**, `sh scripts/check.sh`, is the one definition of the checks,
   and CI calls it by the same group names. Beside building and testing, it
   runs every test again with a form file serving the store and again with
-  the store in one file, holds the door by lint, and holds a set of lists
-  that may only shrink.
+  the store in one file, holds the door by lint, holds a set of lists that
+  may only shrink, and reads the checked-in stores of every format with a
+  second reader written from `docs/layout.md` alone. Outside the default
+  set it runs the lock-free protocols under the model checker, the
+  instruction counts by function, and the fuzz past the gate's seeds.
 - **The suite**, under `bench/`, measures the engine against LMDB, RocksDB
   and FASTER, each comparison matched in what it guarantees. A run writes
   one row of raw samples, the figures are drawn from the committed rows,
@@ -544,6 +605,7 @@ The browser reader is under `web/` and the suite under `bench/`.
 | file | what it holds |
 |---|---|
 | `src/lib.rs` | the crate's root: what is public, and on which target |
+| `src/sync.rs` | the atomics the lock-free protocols are written against: the standard library's, or the model checker's under `cfg(loom)` |
 | `src/format.rs` | the superblock's fixed quantities |
 | `src/bytes.rs` | the byte source a reader reads through |
 | `src/blob.rs` | the reader of a segment, over any byte source |
@@ -564,3 +626,4 @@ The browser reader is under `web/` and the suite under `bench/`.
 | `src/db/dirkey.rs` | a store's directory under the kernel's key |
 | `src/db/onefile.rs` | a store's segments in one file |
 | `src/db/blocks.rs` | where the engine's large memory blocks come from |
+| `src/db/loom_models.rs` | the pins, the publish and a stripe's hold under the model checker |
