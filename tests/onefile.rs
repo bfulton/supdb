@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 use supdb::{Db, Options};
 
 mod common;
-use common::{kv, scratch, vf, wait_for, wait_for_with};
+use common::{kv, scratch, vf, wait_for, wait_for_with, wait_past};
 
 /// A store in one file that seals and merges at a few tens of kilobytes,
 /// the segment work on a thread of its own or inline.
@@ -470,7 +470,9 @@ fn a_seal_cut_between_its_landing_and_its_sync_leaves_room_nobody_names_in(
     db.hold_seal_durable(true);
     let segs = db.segments();
     load(&mut db, &mut model, 2000, "b");
-    wait_for("the seal's readable landing", || db.segments() > segs);
+    wait_past("the seal's readable landing", segs as u64, || {
+        db.segments() as u64
+    });
     assert_eq!(dump(&db), model);
     let paused = db.pause_segment_work();
     copy_files(&d, &whole);
@@ -1229,7 +1231,7 @@ fn a_seal_whose_data_file_sync_fails_is_named_by_no_manifest_in(
     // The seal's table frozen and its segment on its way: in the data file
     // and published in the clear, a memory file until its envelope is
     // written at its durable step under a cipher.
-    wait_for("the seal's freeze", || db.segments() > segs);
+    wait_past("the seal's freeze", segs as u64, || db.segments() as u64);
     db.fail_next_one_sync(true);
     db.hold_seal_durable(false);
     // The seals queued behind the failed one never land, so the seal
@@ -1323,8 +1325,8 @@ fn a_look_ahead_of_a_seal_is_made_again_once_the_seal_has_landed() {
     let mut db = Db::create(&d, opts()).unwrap();
     let held = db.seal_waits().looks_held;
     db.hold_one_look(true);
-    wait_for("the segment work's turn at its look", || {
-        db.seal_waits().looks_held > held
+    wait_past("the segment work's turn at its look", held, || {
+        db.seal_waits().looks_held
     });
     let mut model = BTreeMap::new();
     for i in 0..1000u32 {

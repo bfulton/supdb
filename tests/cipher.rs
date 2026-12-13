@@ -833,8 +833,8 @@ fn a_writer_parked_for_the_merges_holds_none_of_the_cache() {
         // lift the merges' hold, so that the writer it would park has an
         // end: the premise is asserted after the join.
         let parked_at = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            common::wait_for("the writer parked for room", || {
-                h.wake_counts().room.0 > parks
+            common::wait_past("the writer parked for room", parks, || {
+                h.wake_counts().room.0
             })
         }))
         .is_ok();

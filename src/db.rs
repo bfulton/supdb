@@ -85864,7 +85864,9 @@ mod one_file_marks {
             }
             db.commit().unwrap();
             db.seal().unwrap();
-            crate::wait_for("the third seal's freeze", || db.segments() > segs);
+            crate::wait_past("the third seal's freeze", segs as u64, || {
+                db.segments() as u64
+            });
         });
         model.extend(third);
         let heard = p.one.heard();
@@ -85881,9 +85883,11 @@ mod one_file_marks {
             "premise: nothing heard before the merge's sync goes on"
         );
         p.release();
-        crate::wait_for("the merge's sync hearing of the seal's failure", || {
-            p.one.heard() > heard
-        });
+        crate::wait_past(
+            "the merge's sync hearing of the seal's failure",
+            heard,
+            || p.one.heard(),
+        );
         assert_eq!(
             db.levels(),
             (1, 3),
@@ -86600,4 +86604,253 @@ mod platform_reading {
             let _ = std::fs::remove_dir_all(&d);
         }
     }
+}
+
+/// Branches of the lock-free hand-overs and of the builder ahead's keys
+/// that only some schedules reach in a whole run, each held here through a
+/// seam of this module's, `cfg(test)` alone: the thread-local hooks the
+/// functions call at the point a concurrent thread would move.
+#[cfg(test)]
+mod race_held {
+    use super::*;
+    use std::cell::{Cell, RefCell};
+
+    thread_local! {
+        static ID_CACHE_SWAP: Cell<Option<Box<dyn FnOnce()>>> = const { Cell::new(None) };
+        #[allow(clippy::type_complexity)]
+        static LEND_SEAM: RefCell<Option<Box<dyn FnMut(&Lend, TakeAt)>>> =
+            const { RefCell::new(None) };
+    }
+
+    /// `IdCache::put`'s: the hook set on this thread, once, between the
+    /// read of the head and the swap.
+    pub(super) fn id_cache_before_swap() {
+        if let Some(f) = ID_CACHE_SWAP.with(|c| c.take()) {
+            f();
+        }
+    }
+
+    /// Where `Lend::take_back` stands when it calls the hook.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(super) enum TakeAt {
+        /// The word read, before the swap that takes the upkeep.
+        Read,
+        /// A pass in flight, before the ask that the thread stop.
+        Ask,
+        /// The ask found the pass still in flight: before the park.
+        Park,
+    }
+
+    /// `Lend::take_back`'s: the hook set on this thread, taken out while
+    /// it runs so that nothing it calls reaches it again.
+    pub(super) fn lend_seam(lend: &Lend, at: TakeAt) {
+        let Some(mut f) = LEND_SEAM.with(|c| c.borrow_mut().take()) else {
+            return;
+        };
+        f(lend, at);
+        LEND_SEAM.with(|c| *c.borrow_mut() = Some(f));
+    }
+
+    fn with_lend_seam<R>(f: impl FnMut(&Lend, TakeAt) + 'static, body: impl FnOnce() -> R) -> R {
+        LEND_SEAM.with(|c| *c.borrow_mut() = Some(Box::new(f)));
+        let r = body();
+        LEND_SEAM.with(|c| *c.borrow_mut() = None);
+        r
+    }
+
+    fn to() -> UpkeepTo {
+        UpkeepTo {
+            gen: 1,
+            log: 0,
+            len: 0,
+            wm: 0,
+            force: false,
+            lent: 0,
+            big: 0,
+            lives: 0,
+        }
+    }
+
+    /// Two puts of one cache that read the same head: the second lands
+    /// between the first's read and its swap, the first's swap fails and
+    /// is made again over the head that stands, and both entries are
+    /// found. With the failed swap's head not taken again (`Err(now)`
+    /// dropped), the first's node points past the second's and the second
+    /// is lost, which the read of it here says.
+    #[test]
+    fn a_put_whose_swap_another_put_beat_puts_over_the_head_that_stands() {
+        let cache: &'static IdCache<u32> = Box::leak(Box::default());
+        cache.put(1, std::sync::Arc::new(10));
+        let beaten = std::rc::Rc::new(Cell::new(false));
+        let b = beaten.clone();
+        ID_CACHE_SWAP.with(|c| {
+            c.set(Some(Box::new(move || {
+                cache.put(2, std::sync::Arc::new(20));
+                b.set(true);
+            })))
+        });
+        cache.put(3, std::sync::Arc::new(30));
+        assert!(beaten.get(), "premise: the second put came between");
+        let mut ids = Vec::new();
+        let mut p = cache.head.load(AtomicOrdering::Acquire);
+        while !p.is_null() {
+            // SAFETY: the cache's, published whole.
+            let n = unsafe { &*p };
+            ids.push(n.id);
+            p = n.next;
+        }
+        assert_eq!(ids, vec![3, 2, 1], "every put stands, the last first");
+        for (id, v) in [(1, 10), (2, 20), (3, 30)] {
+            assert_eq!(cache.get(id).map(|a| *a), Some(v), "id {id}");
+        }
+    }
+
+    /// The writer's take back of a lent upkeep, at each place the thread
+    /// can move under it, the thread's moves made by the seam:
+    ///
+    /// - the thread goes to sleep between the writer's read of the word and
+    ///   its swap: the swap fails, is made again over the word that stands,
+    ///   and keeps the sleep for the lend after;
+    /// - the thread's pass ends between the writer's read and its ask: the
+    ///   ask finds no pass and the writer takes the upkeep without a park;
+    /// - the pass is still in flight at the ask: the writer parks until the
+    ///   pass puts the upkeep back and wakes it.
+    ///
+    /// The places reached are the hook's account, and a wait is counted
+    /// where the writer met a pass.
+    #[test]
+    fn a_take_back_holds_each_move_the_thread_makes_under_it() {
+        // The sleep between the read and the swap.
+        let lend = Lend::default();
+        lend.lend(FormsState::new(), to());
+        let seen = std::rc::Rc::new(RefCell::new(Vec::new()));
+        let s = seen.clone();
+        let fs = with_lend_seam(
+            move |l, at| {
+                s.borrow_mut().push(at);
+                if s.borrow().len() == 1 {
+                    l.state.fetch_or(LEND_ASLEEP, AtomicOrdering::AcqRel);
+                }
+            },
+            || lend.take_back(),
+        );
+        drop(fs);
+        assert_eq!(
+            *seen.borrow(),
+            vec![TakeAt::Read, TakeAt::Read],
+            "the swap failed once and was made again"
+        );
+        assert_eq!(
+            lend.state.load(AtomicOrdering::Acquire),
+            LEND_ASLEEP,
+            "the word clear but for the sleep, kept for the lend after"
+        );
+        assert_eq!(lend.waits.load(AtomicOrdering::Relaxed), 0);
+
+        // The pass ends between the read and the ask.
+        let lend = std::rc::Rc::new(Lend::default());
+        lend.lend(FormsState::new(), to());
+        let (out, _) = lend.take_out().expect("premise: the thread takes it out");
+        let out = Cell::new(Some(out));
+        let seen = std::rc::Rc::new(RefCell::new(Vec::new()));
+        let s = seen.clone();
+        let fs = with_lend_seam(
+            move |l, at| {
+                s.borrow_mut().push(at);
+                if at == TakeAt::Ask {
+                    l.put_back(out.take(), None, None);
+                }
+            },
+            || lend.take_back(),
+        );
+        drop(fs);
+        assert_eq!(
+            *seen.borrow(),
+            vec![TakeAt::Read, TakeAt::Ask, TakeAt::Read],
+            "the ask found the pass over and took the upkeep without a park"
+        );
+        assert_eq!(lend.state.load(AtomicOrdering::Acquire), 0);
+        assert_eq!(lend.waits.load(AtomicOrdering::Relaxed), 1, "a wait counted");
+
+        // The pass still in flight at the ask: put back from another
+        // thread once the ask is made, which the ask itself found busy, so
+        // the writer parks whenever the put back comes.
+        let lend: &'static Lend = Box::leak(Box::default());
+        lend.lend(FormsState::new(), to());
+        let (out, _) = lend.take_out().expect("premise: the thread takes it out");
+        struct SendFs(FormsState);
+        // SAFETY: the upkeep crosses to the thread that puts it back, as
+        // the store's own hand-over makes it cross (`Lend`).
+        unsafe impl Send for SendFs {}
+        let out = SendFs(out);
+        let seen = std::rc::Rc::new(RefCell::new(Vec::new()));
+        let s = seen.clone();
+        let fs = with_lend_seam(
+            move |_, at| s.borrow_mut().push(at),
+            || {
+                let h = std::thread::spawn(move || {
+                    let out = out;
+                    crate::wait_for("the writer waits on the pass", || {
+                        lend.state.load(AtomicOrdering::Acquire) & LEND_WANT != 0
+                    });
+                    lend.put_back(Some(out.0), None, None);
+                });
+                let fs = lend.take_back();
+                h.join().unwrap();
+                fs
+            },
+        );
+        drop(fs);
+        assert_eq!(
+            seen.borrow()[..3],
+            [TakeAt::Read, TakeAt::Ask, TakeAt::Park],
+            "the ask met the pass and the writer parked"
+        );
+        assert_eq!(lend.state.load(AtomicOrdering::Acquire), 0);
+        assert_eq!(lend.waits.load(AtomicOrdering::Relaxed), 1);
+    }
+
+    /// The builder ahead's keys settled in each order a key filed since the
+    /// last settle can stand against the run settled before: below every
+    /// key there, between two, equal to one -- a key written again after an
+    /// install, filed at its new place, which the settle keeps over the old
+    /// -- and past every one; a key filed twice since folded to one. Held
+    /// here on the keys themselves, where a whole run's builder reached the
+    /// one key written again only where a commit fell after its install.
+    #[test]
+    fn a_settle_keeps_each_key_once_at_its_newest_filing() {
+        let mut since = Since::default();
+        let mut file = |since: &mut Since, k: &[u8]| {
+            let at = since.keys.len() as u32;
+            since.keys.extend_from_slice(k);
+            since.fresh.push((at, k.len() as u32));
+            (at, k.len() as u32)
+        };
+        let b = file(&mut since, b"b");
+        let d = file(&mut since, b"d");
+        since.settle();
+        assert_eq!(since.sorted, vec![b, d], "premise: a settled run");
+        assert!(since.fresh.is_empty());
+        let a = file(&mut since, b"a");
+        let d2 = file(&mut since, b"d");
+        let c = file(&mut since, b"c");
+        let e = file(&mut since, b"e");
+        let e2 = file(&mut since, b"e");
+        since.settle();
+        let keys: Vec<&[u8]> = since.sorted.iter().map(|&x| since.key(x)).collect();
+        assert_eq!(keys, vec![&b"a"[..], b"b", b"c", b"d", b"e"], "each key once, in order");
+        assert_eq!(since.sorted[0], a);
+        assert_eq!(since.sorted[1], b, "a key not filed again keeps its place");
+        assert_eq!(since.sorted[2], c);
+        assert_eq!(since.sorted[3], d2, "the key filed again is its newest filing");
+        assert!(
+            since.sorted[4] == e || since.sorted[4] == e2,
+            "a key filed twice since is one"
+        );
+        // Settled again with nothing filed, the run stands.
+        let before = since.sorted.clone();
+        since.settle();
+        assert_eq!(since.sorted, before);
+    }
+
 }

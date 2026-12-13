@@ -88,7 +88,10 @@ fn a_merge_planned_with_fences_a_landing_old_takes_the_partitions_standing_after
     // join's second look, which then never parked. The parks are counted
     // from before the seal whose landing plans the join.
     let from = joins_from.expect("the third seal's baseline");
-    wait_for("the planner never waited to join the merge in flight", || db.merge_plan_joining() && db.wake_counts().merge.0 > from.0);
+    wait_for(
+        "the planner never waited to join the merge in flight",
+        || db.merge_plan_joining() && db.wake_counts().merge.0 > from.0,
+    );
     db.hold_merge_landing(false);
     db.settle().unwrap();
     // The join waited for the held merge's end, and the end woke it, as
@@ -379,7 +382,10 @@ fn a_merge_writes_an_empty_partition_for_a_fence_no_input_key_lies_in() {
     db.seal().unwrap();
     // The three seals' files, written off the writer's thread; no
     // partition among them, since none can land under the hold.
-    wait_for_with(|| seg_names(&dir).len() >= 3, || format!("the seals' files: {:?}", seg_names(&dir)));
+    wait_for_with(
+        || seg_names(&dir).len() >= 3,
+        || format!("the seals' files: {:?}", seg_names(&dir)),
+    );
     let before: Vec<String> = seg_names(&dir);
     assert!(
         before.iter().all(|n| n.starts_with("seg-")),
@@ -605,10 +611,14 @@ fn a_store_read_with_no_merge_in_flight_plans_one_in_its_loop() {
             db.commit().unwrap();
             db.seal().unwrap();
         }
-        wait_for("the seals' landings never planned", || db.seal_waits().plans >= plans0 + rounds.len() as u64);
+        wait_for("the seals' landings never planned", || {
+            db.seal_waits().plans >= plans0 + rounds.len() as u64
+        });
         // Released with no scan: the held merge lands and plans nothing.
         db.hold_merge_landing(false);
-        wait_past("the held merge's landing", merges0, || db.seal_waits().merges);
+        wait_past("the held merge's landing", merges0, || {
+            db.seal_waits().merges
+        });
         std::thread::sleep(std::time::Duration::from_millis(50));
         assert_eq!(
             db.seal_waits().merges,
@@ -619,7 +629,15 @@ fn a_store_read_with_no_merge_in_flight_plans_one_in_its_loop() {
         db.scan(b"", 5, kv(&mut |_, _| seen += 1)).unwrap();
         assert_eq!(seen, 5);
         let want = if idle { 2 } else { 1 };
-        wait_for_with(|| db.seal_waits().merges >= merges0 + want, || format!("idle {idle}: {} merges landed, {want} expected", db.seal_waits().merges - merges0));
+        wait_for_with(
+            || db.seal_waits().merges >= merges0 + want,
+            || {
+                format!(
+                    "idle {idle}: {} merges landed, {want} expected",
+                    db.seal_waits().merges - merges0
+                )
+            },
+        );
         std::thread::sleep(std::time::Duration::from_millis(50));
         let pieces = seg_names(&d)
             .iter()
@@ -743,7 +761,9 @@ fn a_merges_landing_plans_the_next_and_a_cap_lands_a_range_at_a_time() {
         }
         // Every seal landed durable and made its plan: the planner's count,
         // never the clock.
-        wait_for("the seals' landings never planned", || db.seal_waits().plans >= plans0 + rounds.len() as u64);
+        wait_for("the seals' landings never planned", || {
+            db.seal_waits().plans >= plans0 + rounds.len() as u64
+        });
         assert_eq!(db.seal_waits().merges, merges0, "nothing landed while held");
         // Reads around: a landing plans the next merge only where the
         // store's scan life moved since the last landing.
@@ -756,7 +776,12 @@ fn a_merges_landing_plans_the_next_and_a_cap_lands_a_range_at_a_time() {
         // The segment work's own loop lands the merge and, with the chain,
         // plans and lands the next; a settle would join the merge itself and
         // plan nothing, so the loop is waited for by the merges it lands.
-        wait_for_with(|| db.seal_waits().merges >= merges0 + merges, || format!("chain {chain} cap {cap} at once {at_once} scan {scan} writes {writes} gate {gate}: {} merges landed, {merges} expected", db.seal_waits().merges - merges0));
+        wait_for_with(
+            || db.seal_waits().merges >= merges0 + merges,
+            || {
+                format!("chain {chain} cap {cap} at once {at_once} scan {scan} writes {writes} gate {gate}: {} merges landed, {merges} expected", db.seal_waits().merges - merges0)
+            },
+        );
         db.settle().unwrap();
         let pieces = seg_names(&d)
             .iter()
@@ -1094,7 +1119,9 @@ fn a_burst_the_writers_forms_cover_is_not_chained_through() {
             }
             db.seal().unwrap();
         }
-        wait_for("the seals' landings never planned", || db.seal_waits().plans >= plans0 + rounds.len() as u64);
+        wait_for("the seals' landings never planned", || {
+            db.seal_waits().plans >= plans0 + rounds.len() as u64
+        });
         assert_eq!(db.seal_waits().merges, merges0, "nothing landed while held");
         // The premise of the cases a state of the cache makes.
         match store {
@@ -1115,7 +1142,15 @@ fn a_burst_the_writers_forms_cover_is_not_chained_through() {
             _ => {}
         }
         db.hold_merge_landing(false);
-        wait_for_with(|| db.seal_waits().merges >= merges0 + merges, || format!("{store:?}: {} merges landed, {merges} expected", db.seal_waits().merges - merges0));
+        wait_for_with(
+            || db.seal_waits().merges >= merges0 + merges,
+            || {
+                format!(
+                    "{store:?}: {} merges landed, {merges} expected",
+                    db.seal_waits().merges - merges0
+                )
+            },
+        );
         db.settle().unwrap();
         let pieces = seg_names(&d)
             .iter()
@@ -1237,7 +1272,10 @@ fn a_third_merge_runs_only_in_a_stretch_of_writes_nobody_reads() {
             }
             db.seal().unwrap();
         }
-        wait_for_with(|| db.seal_waits().plans >= plans0 + rounds.len() as u64, || format!("{case:?}: the seals' landings never planned"));
+        wait_for_with(
+            || db.seal_waits().plans >= plans0 + rounds.len() as u64,
+            || format!("{case:?}: the seals' landings never planned"),
+        );
         let want = if case == Reads::None { 3 } else { 2 };
         assert_eq!(
             db.merges_in_flight(),
@@ -1339,7 +1377,10 @@ fn a_second_merge_runs_beside_the_first_over_ranges_it_does_not_hold() {
             db.commit().unwrap();
             db.seal().unwrap();
         }
-        wait_for_with(|| db.seal_waits().plans >= plans0 + rounds.len() as u64, || format!("par {par}: the seals' landings never planned"));
+        wait_for_with(
+            || db.seal_waits().plans >= plans0 + rounds.len() as u64,
+            || format!("par {par}: the seals' landings never planned"),
+        );
         let want = par.min(2);
         assert_eq!(
             db.merges_in_flight(),
@@ -1486,11 +1527,11 @@ fn a_piece_cut_at_fences_a_re_cut_replaced_reads_older_than_the_pieces_after_it(
     }
     db.commit().unwrap();
     db.seal().unwrap();
-    wait_for("the old piece's landing", || db.seal_waits().plans > plans);
+    wait_past("the old piece's landing", plans, || db.seal_waits().plans);
     // Counted once the landing has published and retired its inputs.
     let merges = db.seal_waits().merges;
     db.hold_merge_start(false);
-    wait_for("the re-cut's landing", || db.seal_waits().merges > merges);
+    wait_past("the re-cut's landing", merges, || db.seal_waits().merges);
     let new = partition_fences(&d);
     let straddled: Vec<&Vec<u8>> = probes
         .iter()
@@ -1509,7 +1550,7 @@ fn a_piece_cut_at_fences_a_re_cut_replaced_reads_older_than_the_pieces_after_it(
     }
     db.commit().unwrap();
     db.seal().unwrap();
-    wait_for("the new piece's landing", || db.seal_waits().plans > plans);
+    wait_past("the new piece's landing", plans, || db.seal_waits().plans);
     let want = vec![val("new")];
     let read_back = |db: &Db, when: &str| {
         let h = db.reader().unwrap();

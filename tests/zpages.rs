@@ -1445,9 +1445,11 @@ fn a_build_in_flight_at_a_crash_is_through_or_held_when_the_crash_returns() {
         // the open makes a piece: no partition and no form file, one run in
         // twenty here and every run with the seal held short of durable.
         // This test is of a build over a partition the manifest names.
-        common::wait_for(&format!("{name}: the drain's manifest published"), || {
-            db.manifest_seq() != published
-        });
+        common::wait_past(
+            &format!("{name}: the drain's manifest published"),
+            published,
+            || db.manifest_seq(),
+        );
         if !held {
             db.hold_zpage_build(false);
         }
@@ -5647,8 +5649,8 @@ fn the_second_forms_settle_is_woken_by_a_warms_end() {
         // The hold is lifted whatever the wait finds, so that the settle
         // parked on it has an end; a wait that ran out fails at the join.
         let parked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            common::wait_for("the settle parked on the held warm", || {
-                h.wake_counts().z_job.0 > before.0
+            common::wait_past("the settle parked on the held warm", before.0, || {
+                h.wake_counts().z_job.0
             })
         }));
         h.hold_zpage_warm(false);
@@ -5693,8 +5695,8 @@ fn settle_woken(dir: &Path, mut db: Db, model: &Model) {
         // The hold is lifted whatever the wait finds, so that the settle
         // parked on it has an end; a wait that ran out fails at the join.
         let parked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            common::wait_for("the settle parked on the held build", || {
-                h.wake_counts().z_job.0 > before.0
+            common::wait_past("the settle parked on the held build", before.0, || {
+                h.wake_counts().z_job.0
             })
         }));
         h.hold_zpage_build(false);
@@ -7583,7 +7585,7 @@ fn the_model_moves_the_rung_between_fits_and_suspect_on_the_injected_budget() {
             // The count read before the clock moves (`advance_tick`).
             let was = db.zpage_counts().sel_s1;
             inject.advance(std::time::Duration::from_secs(1));
-            common::wait_for("the tick read the model", || db.zpage_counts().sel_s1 > was);
+            common::wait_past("the tick read the model", was, || db.zpage_counts().sel_s1);
         }
     };
     tick(&db, 2);
@@ -7811,13 +7813,25 @@ fn advance_tick(db: &Db, d: std::time::Duration) {
     wait_tick_past(db, was);
 }
 
+/// The builds taken in (`ZCounts::build_collected`), read for a wait past
+/// `base`, and a census tick of the injected clock where the count is not
+/// past it yet: only a turn takes a returned build in.
+#[cfg(target_os = "linux")]
+fn collected_or_step(db: &Db, base: u64) -> u64 {
+    let n = db.zpage_counts().build_collected;
+    if n <= base {
+        wait_steps(db, 1);
+    }
+    n
+}
+
 /// A tick of the controller ended past the count of them `was`.
 #[cfg(target_os = "linux")]
 fn wait_tick_past(db: &Db, was: u64) {
     // The wait's minute (`common::wait_for`): the tick is the segment
     // work's turn, ten milliseconds apart, and under the gate's stress of
     // twelve processes a turn came more than twenty seconds late once.
-    common::wait_for("the tick ended", || db.zpage_counts().tick_ends > was);
+    common::wait_past("the tick ended", was, || db.zpage_counts().tick_ends);
 }
 
 /// Whether a job of the controller's is pending by the counts and not
@@ -12912,8 +12926,8 @@ fn hot_look(db: &Db, by: std::time::Duration) {
     jobs_ended(db);
     let was = db.zpage_counts().hot_looks;
     inject.advance(by);
-    common::wait_for("the hot-raw policy looked", || {
-        db.zpage_counts().hot_looks > was
+    common::wait_past("the hot-raw policy looked", was, || {
+        db.zpage_counts().hot_looks
     });
 }
 
@@ -13967,8 +13981,8 @@ fn a_rewarm_is_asked_for_at_the_turn_after_the_scan_and_not_the_step() {
         // The scan that ends the stretch, and the clock left where it is.
         db.scan(b"", 1, kv(&mut |_, _| one += 1)).unwrap();
         if every {
-            common::wait_for(&format!("{what}: the rewarm at a turn"), || {
-                db.zpage_counts().rewarms > r0
+            common::wait_past(&format!("{what}: the rewarm at a turn"), r0, || {
+                db.zpage_counts().rewarms
             });
         } else {
             // Thirty turns and more of the loop, and no step among them.
@@ -18298,20 +18312,15 @@ fn convert_look(db: &Db, by: std::time::Duration) {
     let was = db.zpage_counts().stride_convert_looks;
     inject.advance(by);
     let mut nudged = std::time::Instant::now();
-    common::wait_for_with(
-        || {
-            if db.zpage_counts().stride_convert_looks > was {
-                return true;
-            }
-            if nudged.elapsed().as_millis() >= 200 {
-                jobs_ended(db);
-                inject.advance(std::time::Duration::from_millis(100));
-                nudged = std::time::Instant::now();
-            }
-            false
-        },
-        || format!("the conversion looked: {:?}", db.zpage_counts()),
-    );
+    common::wait_past("the conversion looked", was, || {
+        let looks = db.zpage_counts().stride_convert_looks;
+        if looks <= was && nudged.elapsed().as_millis() >= 200 {
+            jobs_ended(db);
+            inject.advance(std::time::Duration::from_millis(100));
+            nudged = std::time::Instant::now();
+        }
+        looks
+    });
 }
 
 /// `heat_up` over keys that may hold more than one value: `n` reads of
@@ -19312,12 +19321,11 @@ fn the_conversion_looks_beside_a_build_and_starts_the_move_that_is_due_when_it_e
     // at a time, each well under the period.
     convert_look(&db, sec);
     db.hold_zpage_build(false);
-    common::wait_for(&format!("{what}: the held build taken in"), || {
-        db.zpage_counts().build_collected > held.build_collected || {
-            wait_steps(&db, 1);
-            false
-        }
-    });
+    common::wait_past(
+        &format!("{what}: the held build taken in"),
+        held.build_collected,
+        || collected_or_step(&db, held.build_collected),
+    );
     // One tick more, still inside the period: the turn that took the
     // build in is through, where the count of the collect is read from
     // inside it.
@@ -19415,12 +19423,11 @@ fn a_partitions_own_build_comes_before_a_conversion_that_is_due() {
     db.hold_zpage_build(true);
     db.hold_zpage_rename(false);
     // The first build to be taken in, and the turn that took it through.
-    common::wait_for(&format!("{what}: the first build taken in"), || {
-        db.zpage_counts().build_collected > c1.build_collected || {
-            wait_steps(&db, 1);
-            false
-        }
-    });
+    common::wait_past(
+        &format!("{what}: the first build taken in"),
+        c1.build_collected,
+        || collected_or_step(&db, c1.build_collected),
+    );
     wait_steps(&db, 1);
     let c = db.zpage_counts();
     assert_eq!(
@@ -19553,12 +19560,11 @@ fn a_conversions_file_is_dropped_as_it_is_written_and_asked_back() {
         // Taken in alone: the job behind it is held at its start.
         db.hold_zpage_build(true);
         db.hold_zpage_rename(false);
-        common::wait_for(&format!("{what}: the held conversion taken in"), || {
-            db.zpage_counts().build_collected > held.build_collected || {
-                wait_steps(&db, 1);
-                false
-            }
-        });
+        common::wait_past(
+            &format!("{what}: the held conversion taken in"),
+            held.build_collected,
+            || collected_or_step(&db, held.build_collected),
+        );
         wait_steps(&db, 1);
         let c = db.zpage_counts();
         assert_eq!(
@@ -19914,8 +19920,8 @@ fn a_settle_waiting_for_a_conversions_build_holds_nothing_of_the_cache() {
                 }
             }
             let lift = Lift(&r);
-            common::wait_for("the conversion's build started", || {
-                lift.0.zpage_counts().build_starts > c0.build_starts
+            common::wait_past("the conversion's build started", c0.build_starts, || {
+                lift.0.zpage_counts().build_starts
             });
             let mut read = 0u64;
             for k in &keys {

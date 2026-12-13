@@ -274,7 +274,9 @@ fn seal_held(db: &mut Db, held: SealHeld) {
     let before = db.levels().1;
     db.seal().unwrap();
     if let SealHeld::BetweenPhases = held {
-        wait_for("the seal's readable landing", || db.levels().1 > before);
+        common::wait_past("the seal's readable landing", before as u64, || {
+            db.levels().1 as u64
+        });
     }
     assert!(db.in_flight().0, "the seal is in flight, held");
 }
@@ -7577,7 +7579,9 @@ fn ss_failed_presync(tag: &str, both: bool, pending: bool) {
     }
     let dd = d.clone();
     let lifter = std::thread::spawn(move || {
-        wait_for("the run's segment published", || both || h.levels() != (0, 0));
+        wait_for("the run's segment published", || {
+            both || h.levels() != (0, 0)
+        });
         if both {
             // The seal thread's readable signal, its fsyncs and its
             // return given their time with the poll held, then the poll
@@ -9593,17 +9597,19 @@ fn a_merge_finished_beside_a_failing_seal_is_held_in_the_same_look() {
     ss_third(&mut db, &mut model);
     let polls = db.seal_waits().readable_held;
     db.seal().unwrap();
-    wait_for("the third piece renamed into place", || {
-        seg_names(&d).len() > pieces_before.len()
-    });
+    common::wait_past(
+        "the third piece renamed into place",
+        pieces_before.len() as u64,
+        || seg_names(&d).len() as u64,
+    );
     let third = ss_new_piece(&d, &pieces_before);
     // The merge let go only once a poll has met the seal's readable phase
     // under the hold: the rename comes before the seal thread says its
     // segments are readable, and a merge let go between the two landed,
     // manifest and all, in a poll that held nothing, ahead of the failure
     // -- once in a run of the binary four at a time.
-    wait_for("the seal's readable phase held", || {
-        db.seal_waits().readable_held > polls
+    common::wait_past("the seal's readable phase held", polls, || {
+        db.seal_waits().readable_held
     });
     db.hold_merge_landing(false);
     wait_for("the merge past its hold", || !db.merge_waits_at_landing());
@@ -10333,7 +10339,10 @@ fn os_pages_track_the_device() -> bool {
         // In a scratch directory of its own, on the filesystem the
         // stores are made in: the temp directory, its parent.
         let at = scratch("os-probe");
-        let root = at.parent().expect("a scratch directory's parent").to_path_buf();
+        let root = at
+            .parent()
+            .expect("a scratch directory's parent")
+            .to_path_buf();
         let p = at.join("page");
         let mut f = std::fs::File::create(&p).unwrap();
         f.write_all(&[0x5a; 4096]).unwrap();
@@ -10369,7 +10378,10 @@ fn the_page_probe_reads_a_device_where_the_filesystem_has_one() {
     // The filesystem the probe reads: the temp directory, a scratch
     // directory's parent.
     let at = scratch("os-statfs");
-    let root = at.parent().expect("a scratch directory's parent").to_path_buf();
+    let root = at
+        .parent()
+        .expect("a scratch directory's parent")
+        .to_path_buf();
     let _ = std::fs::remove_dir_all(&at);
     let d = std::ffi::CString::new(root.as_os_str().as_bytes()).unwrap();
     let mut st: libc::statfs = unsafe { std::mem::zeroed() };
@@ -10671,7 +10683,11 @@ fn a_torn_write_over_an_owed_slot(tag: &str, base: Options) {
     let mut torn = false;
     let mut answers = Vec::new();
     // Every slot write seen, unarmed: which write the seam tore.
-    let seen = OsTracker::new(&d, &scratch(&format!("os-tear-{tag}-seen")), Default::default());
+    let seen = OsTracker::new(
+        &d,
+        &scratch(&format!("os-tear-{tag}-seen")),
+        Default::default(),
+    );
     db.watch_slot_writes(Some(os_watcher(seen.clone())));
     let words = "a test tore this manifest slot write";
     for r in 1..=6u32 {
@@ -11294,8 +11310,8 @@ fn a_torn_second_seal_slot(tag: &str, base: Options) {
     db.hold_readable_landing(true);
     db.seal().unwrap();
     assert!(db.in_flight().0, "{tag}: the seal held is in flight");
-    wait_for("the first seal's readable phase held", || {
-        db.seal_waits().readable_held > polls
+    common::wait_past("the first seal's readable phase held", polls, || {
+        db.seal_waits().readable_held
     });
     os_round(&mut db, &mut model, "b", n + OS_KEYS / 2 + 100, 100);
     db.tear_next_slot_write();
@@ -12630,7 +12646,7 @@ fn an_open_under_a_cipher_adopts_a_pending_segment_and_opens_again() {
     let at = seq(&d);
     db.hold_seal_durable(true);
     db.seal().unwrap();
-    wait_for("the seal's pending slot", || seq(&d) > at);
+    common::wait_past("the seal's pending slot", at, || seq(&d));
     copy_live(&db, &d, &c);
     db.hold_seal_durable(false);
     drop(db);
@@ -21050,8 +21066,8 @@ fn a_table_a_landing_installs_is_bound_by_its_records() {
     db.commit().unwrap();
     let before = db.seal_waits().landing_tables;
     db.sync().unwrap();
-    wait_for("the handed table's landing", || {
-        db.seal_waits().landing_tables != before
+    common::wait_past("the handed table's landing", before, || {
+        db.seal_waits().landing_tables
     });
     assert_eq!(
         db.seal_waits().landing_tables - before,
@@ -21183,8 +21199,8 @@ fn a_kept_slot_failure_with_no_frames(merge: bool) {
         // The merge's slot written before the flush is asked, so the
         // flush's drain, which the segment work takes after the landing it
         // is in, writes none: whichever came first took the failure.
-        wait_for("the merge's landing wrote its slot", || {
-            writes.lock().unwrap().len() > seen
+        common::wait_past("the merge's landing wrote its slot", seen as u64, || {
+            writes.lock().unwrap().len() as u64
         });
     }
     let words = "a test failed this manifest slot's fdatasync";

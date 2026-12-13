@@ -1736,7 +1736,9 @@ fn a_failed_sync_loses_nothing_a_sync_that_answered_had_read_before_its_record()
     let second = open();
     second.write_all_at(&[3u8; PAGE], PAGE as u64).unwrap();
     let answered = std::thread::spawn(move || second.sync_data());
-    wait_for("the second sync at the seam", || held.load(Ordering::SeqCst));
+    wait_for("the second sync at the seam", || {
+        held.load(Ordering::SeqCst)
+    });
     // The third's fdatasync fails.
     let third = open();
     third.write_all_at(&[4u8; PAGE], 2 * PAGE as u64).unwrap();

@@ -4304,10 +4304,9 @@ mod tests {
         // from there waits for the hold (`Pager::give`).
         let got = read(&p, 0, bytes.len()).unwrap();
         assert_eq!(got, bytes);
-        crate::wait_for_with(
-            || pager.era.load(Ordering::SeqCst) > era,
-            || format!("the evictor's mark past the hold: {:?}", pager.counts()),
-        );
+        crate::wait_past("the evictor's mark past the hold", era, || {
+            pager.era.load(Ordering::SeqCst)
+        });
         assert_eq!(
             pager.counts().evicted_units,
             0,
@@ -4346,10 +4345,9 @@ mod tests {
         // Far past the budget, under the hold: nothing goes, the evictor's
         // mark past the hold's era once made.
         assert_eq!(read(&p, 0, bytes.len()).unwrap(), bytes);
-        crate::wait_for_with(
-            || pager.era.load(Ordering::SeqCst) > era,
-            || format!("the evictor's mark past the hold: {:?}", pager.counts()),
-        );
+        crate::wait_past("the evictor's mark past the hold", era, || {
+            pager.era.load(Ordering::SeqCst)
+        });
         assert_eq!(pager.counts().evicted_units, 0);
         assert!(!h.took_idle(), "a hold that has not idled");
         // Through the wait the hold stands for nothing, and the cache
@@ -4374,10 +4372,9 @@ mod tests {
         let before = pager.counts().evicted_units;
         let era = pager.era.load(Ordering::SeqCst);
         assert_eq!(read(&p, 0, bytes.len()).unwrap(), bytes);
-        crate::wait_for_with(
-            || pager.era.load(Ordering::SeqCst) > era,
-            || format!("the evictor's mark past the hold: {:?}", pager.counts()),
-        );
+        crate::wait_past("the evictor's mark past the hold", era, || {
+            pager.era.load(Ordering::SeqCst)
+        });
         assert_eq!(
             pager.counts().evicted_units,
             before,
@@ -4401,6 +4398,7 @@ mod tests {
         envelope(&dir.join("e"), &bytes, 13);
         let unit = (unit_chunks() * CHUNK) as u64;
         let pager = Pager::new(2 * unit);
+        let evicted = pager.counts().evicted_units;
         let p = sparse(&pager, &dir.join("e"), 13);
         let h = pager.hold();
         assert!(p.ensure(0, 100));
@@ -4414,13 +4412,10 @@ mod tests {
             off += len;
             h.rest();
         }
-        crate::wait_for_with(
-            || {
-                h.rest();
-                pager.counts().evicted_units > 0
-            },
-            || format!("a unit given back past the rests: {:?}", pager.counts()),
-        );
+        crate::wait_past("a unit given back past the rests", evicted, || {
+            h.rest();
+            pager.counts().evicted_units
+        });
         h.rest();
         assert!(p.ensure(0, 100));
         assert_eq!(
@@ -4506,8 +4501,8 @@ mod tests {
         let settled = |at: u64| {
             crate::wait_for("the cache under its room", || pager.held() <= at);
             let read = pager.counts().rooms;
-            crate::wait_for("a reading of the room after it", || {
-                pager.counts().rooms > read
+            crate::wait_past("a reading of the room after it", read, || {
+                pager.counts().rooms
             });
             crate::wait_for("the budget at its room", || pager.budget() == at);
         };

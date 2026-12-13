@@ -13,7 +13,8 @@ mod common;
 #[cfg(target_os = "linux")]
 use common::cached_pages;
 use common::{
-    kv, manifest_v2_of, scratch, vf, wait_for, wait_for_with, without_the_clock, Watchdog,
+    kv, manifest_v2_of, scratch, vf, wait_for, wait_for_with, wait_past, without_the_clock,
+    Watchdog,
 };
 
 /// The first byte at which two files a store left differ, `None` when they
@@ -601,9 +602,8 @@ fn a_look_drops_the_tables_it_passed_before_any_publish() {
     // inside the loop: the count of landings moved for the load's table in
     // every run of this test and for the frozen one in none, until the
     // frozen one landed under the look it was written to precede.
-    wait_for("the frozen table landed", || {
-        db.frozen_tables() == 0 && db.tables_landed() != landed0
-    });
+    wait_past("the frozen table's landing", landed0, || db.tables_landed());
+    wait_for("no table frozen", || db.frozen_tables() == 0);
     let (_, kept, lives, look) = db.upkeep_abandon_state();
     assert!(
         kept >= 1 && look < lives,
@@ -703,7 +703,7 @@ fn a_landing_that_swaps_after_a_look_keeps_none_of_the_tables_the_look_passed() 
         "the look dropped the tables it passed"
     );
     db.hold_landing_swap(false);
-    wait_for("the held landing swapped", || db.tables_landed() != landed0);
+    wait_past("the held landing's swap", landed0, || db.tables_landed());
     let (_, kept, lives_now, look) = db.upkeep_abandon_state();
     assert_eq!(
         (kept, look, lives_now),
@@ -809,8 +809,8 @@ fn an_upkeep_thread_the_writes_outran_gives_its_forms_up_until_a_scan() {
     assert_eq!(kept, 1, "one table kept for the look");
     let abandons0 = db.upkeep_abandons();
     db.hold_upkeep_pass(false);
-    wait_for("the thread gave its forms up", || {
-        db.upkeep_abandons() > abandons0
+    wait_past("the thread giving its forms up", abandons0, || {
+        db.upkeep_abandons()
     });
     assert!(db.upkeep_outran(), "outrun until a scan");
     let mut scanned: BTreeMap<Vec<u8>, Vec<Vec<u8>>> = BTreeMap::new();
@@ -896,15 +896,18 @@ fn an_upkeep_pass_that_pins_a_landed_table_gives_its_forms_up() {
         }
         db.commit().unwrap();
     }
-    wait_for("the frozen table landed", || db.tables_landed() != landed0);
+    wait_past("the frozen table's landing", landed0, || db.tables_landed());
     let (asked, kept, lives, look) = db.upkeep_abandon_state();
     assert!(
         !asked,
         "the writer asks nothing: kept {kept}, lives {lives}, look {look}"
     );
-    assert_eq!(db.upkeep_abandons(), 0);
+    let abandons0 = db.upkeep_abandons();
+    assert_eq!(abandons0, 0);
     db.hold_upkeep_pinned(false);
-    wait_for("the pass gave its forms up", || db.upkeep_abandons() > 0);
+    wait_past("the pass giving its forms up", abandons0, || {
+        db.upkeep_abandons()
+    });
     assert_eq!(db.upkeep_abandons_pinned(), 1, "the pin's own ask");
     assert!(db.upkeep_outran());
     let mut scanned = Model::new();
@@ -1025,18 +1028,18 @@ fn a_settle_hears_the_ask_between_the_writes_it_applies() {
             }
             db.commit().unwrap();
         }
-        wait_for_with(
-            || db.tables_landed() != landed0,
-            || format!("looks {looks}: the frozen table landed"),
+        wait_past(
+            &format!("looks {looks}: the frozen table's landing"),
+            landed0,
+            || db.tables_landed(),
         );
-        assert_eq!(
-            db.upkeep_abandons(),
-            0,
-            "looks {looks}: held, nothing heard yet"
-        );
+        let abandons0 = db.upkeep_abandons();
+        assert_eq!(abandons0, 0, "looks {looks}: held, nothing heard yet");
         db.hold_upkeep_applying(false);
         if looks {
-            wait_for("the pass gave its forms up", || db.upkeep_abandons() > 0);
+            wait_past("the pass giving its forms up", abandons0, || {
+                db.upkeep_abandons()
+            });
             assert_eq!(db.settle_apply_abandons(), 1, "heard inside the apply");
             assert!(db.upkeep_outran());
         }
@@ -8927,11 +8930,11 @@ fn a_cache_kept_to_fit_gives_the_allocator_back_the_pages_its_sheds_freed() {
     let run = |fit: bool, stride: usize, asks: bool| -> (u64, u64) {
         let name = format!("trim-{fit}-{stride}");
         let (db, m) = burst_into_forms_with(&name, 8 << 10, fit, |o| o.forms_trim_bytes = stride);
-        // Asked at a shed, made at the thread's next turn.
+        // Asked at a shed, made at the thread's next turn: past none, the
+        // count a store starts at, since the burst that asks is the
+        // fixture's.
         if asks {
-            wait_for("the frees asked for a trim and it was made", || {
-                db.forms_trims() > 0
-            });
+            wait_past("the trim the frees asked for", 0, || db.forms_trims());
         } else {
             // An absence: the ask a shed makes is a flag the thread
             // clears, and no count of the asks made stands beside it, so
@@ -8982,11 +8985,13 @@ fn the_segment_work_goes_on_while_a_trim_is_in_progress() {
         |db| db.hold_trim(true),
     );
     // The burst's first shed asked for a trim, and the thread is at the
-    // hold with it.
-    wait_for("a request reached the trim thread", || {
-        db.forms_trims_begun() > 0
+    // hold with it: past none, the count a store starts at, since the
+    // burst that asks is the fixture's.
+    wait_past("a request reaching the trim thread", 0, || {
+        db.forms_trims_begun()
     });
-    assert_eq!(db.forms_trims(), 0, "held where the trim would begin");
+    let trims0 = db.forms_trims();
+    assert_eq!(trims0, 0, "held where the trim would begin");
     let release = db.release_trim_after(std::time::Duration::from_secs(20));
     let t = std::time::Instant::now();
     m.append(&mut db, "key-99999", "v9-after-the-hold");
@@ -9007,8 +9012,8 @@ fn the_segment_work_goes_on_while_a_trim_is_in_progress() {
     m.check(&db, "after a flush beside a trim in progress");
     // Let go, the thread makes the trim it holds.
     db.hold_trim(false);
-    wait_for("the trim made once the hold was lifted", || {
-        db.forms_trims() > 0
+    wait_past("the trim made once the hold was lifted", trims0, || {
+        db.forms_trims()
     });
     release.join().unwrap();
 }
@@ -13078,10 +13083,10 @@ fn overlapping_pieces_are_merged_once_the_store_is_read() {
     )
     .unwrap();
     // The open's turns of the segment work behind it: its loop asleep,
-    // having found nothing due.
-    wait_for("the segment work asleep after the open", || {
+    // having found nothing due. Past none, the count the open starts at.
+    wait_past("the segment work asleep after the open", 0, || {
         let c = db.idle_counts();
-        c.sleeps + c.clock_sleeps > 0
+        c.sleeps + c.clock_sleeps
     });
     assert_eq!(
         db.levels(),
@@ -13555,14 +13560,19 @@ fn inline_a_drain_owed_to_a_seals_merge_is_paid_at_the_commits_after() {
         1,
         "the drain found the seals' merge"
     );
+    let paid0 = db.seal_waits().flush_owed_paid;
     db.hold_merge_landing(false);
-    wait_for("the commits after the drain paid what was owed", || {
-        if db.seal_waits().flush_owed_paid > 0 {
-            return true;
-        }
-        db.commit().unwrap();
-        false
-    });
+    wait_past(
+        "the commits after the drain paying what was owed",
+        paid0,
+        || {
+            let paid = db.seal_waits().flush_owed_paid;
+            if paid == paid0 {
+                db.commit().unwrap();
+            }
+            paid
+        },
+    );
     assert_eq!(
         db.seal_waits().flush_owed_paid,
         1,
@@ -14130,9 +14140,10 @@ fn reader_threads_over_blocks_tuned(
             db.commit().unwrap();
         }
         if held {
-            wait_for(
-                "the thread made a pass over the batch lent with no scan before it",
-                || db.upkeep_counts()[0] != passes,
+            wait_past(
+                "the thread's pass over the batch lent with no scan before it",
+                passes,
+                || db.upkeep_counts()[0],
             );
             no_scans.store(false, std::sync::atomic::Ordering::SeqCst);
         }
@@ -16556,10 +16567,9 @@ fn a_look_withdraws_the_forms_of_a_partition_it_holds_no_table_for() {
     let landed = db.tables_landed();
     db.forget_forms_unretracted();
     db.hold_seal_landing(false);
-    wait_for_with(
-        || db.tables_landed() != landed,
-        || format!("{name}: the landing"),
-    );
+    wait_past(&format!("{name}: the landing"), landed, || {
+        db.tables_landed()
+    });
     for k in (2..1500u32).step_by(100) {
         m.append(&mut db, &format!("key-{k:05}"), "after");
     }
@@ -18064,9 +18074,7 @@ fn seal_snapshot_store_with(name: &str, base: Options) -> (Db, ScanModel) {
 /// `before`, the count read before the seal was made; the seal itself
 /// stays in flight until the settle.
 fn await_seal_snapshot(db: &Db, before: u64) {
-    wait_for("the seal published its snapshot", || {
-        db.seal_snapshots() > before
-    });
+    wait_past("the seal's snapshot", before, || db.seal_snapshots());
     assert!(db.in_flight().0, "the seal is still in flight");
 }
 
@@ -18157,8 +18165,8 @@ fn a_seal_far_from_reads_builds_no_copy() {
         db.commit().unwrap();
         db.hold_seal_landing(true);
         db.seal().unwrap();
-        wait_for("a seal after a scan published a copy", || {
-            db.seal_snapshots() != before
+        wait_past("a seal after a scan publishing a copy", before, || {
+            db.seal_snapshots()
         });
         db.hold_seal_landing(false);
         db.settle().unwrap();
@@ -20208,7 +20216,7 @@ fn a_state_retired_while_the_writer_is_parked_is_freed_while_it_is_parked() {
     let returned = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let back = returned.clone();
     let beside = std::thread::spawn(move || {
-        wait_for("the writer's park", || h.wake_counts().room.0 > parks);
+        wait_past("the writer's park", parks, || h.wake_counts().room.0);
         // A scan, so the merge's landing plans the next (`merge_chains`).
         let mut n = 0;
         h.scan(b"", 10, kv(&mut |_, _| n += 1)).unwrap();
@@ -20222,8 +20230,10 @@ fn a_state_retired_while_the_writer_is_parked_is_freed_while_it_is_parked() {
         // The plan let go with the merge it starts held: the writer waits
         // on, and the segment work leaves the turn that retired the state.
         h.hold_merges_from_handle(true, false);
-        wait_then_go_on("the retired state freed with the writer parked", || {
-            h.plan_waits_and_retired_from_handle().1 <= before
+        wait_then_go_on(|| {
+            wait_for("the retired state freed with the writer parked", || {
+                h.plan_waits_and_retired_from_handle().1 <= before
+            })
         });
         let after = h.plan_waits_and_retired_from_handle().1;
         let parked = !back.load(std::sync::atomic::Ordering::SeqCst);
@@ -20278,8 +20288,10 @@ fn a_writers_wait_on_the_merges_is_answered_by_the_segment_works_error() {
     let before = db.wake_counts().room;
     let h = db.reader().unwrap();
     let post = std::thread::spawn(move || {
-        wait_then_go_on("the writer's park on the merge", || {
-            h.wake_counts().room.0 > before.0
+        wait_then_go_on(|| {
+            wait_past("the writer's park on the merge", before.0, || {
+                h.wake_counts().room.0
+            });
         });
         h.put_segment_work_err("a merge failed (posted by the test)");
         h
@@ -22367,8 +22379,10 @@ fn a_flush_publishes_its_seal_before_the_seal_is_durable() {
         let watcher = {
             let lifted = lifted.clone();
             std::thread::spawn(move || {
-                let seen = wait_then_go_on("the segment published under the hold", || {
-                    handle.unsealed_keys() == 0
+                let seen = wait_then_go_on(|| {
+                    wait_for("the segment published under the hold", || {
+                        handle.unsealed_keys() == 0
+                    })
                 });
                 lifted.store(true, std::sync::atomic::Ordering::Release);
                 handle.hold_seal_durable_from_handle(false);
@@ -26592,18 +26606,20 @@ fn lift_once_parked(
     parks: fn(&supdb::db::WakeCounts) -> u64,
 ) -> std::thread::JoinHandle<()> {
     std::thread::spawn(move || {
-        wait_then_go_on("the wait's park", || parks(&h.wake_counts()) > from);
+        wait_then_go_on(|| {
+            wait_past("the wait's park", from, || parks(&h.wake_counts()));
+        });
         h.lift_landing_holds_from_handle();
     })
 }
 
-/// `wait_for` in a thread that must act whether or not its state comes --
-/// lift a hold, post an error, end a pause -- so that a test that misses
-/// the state fails on its own count rather than hanging on what the thread
-/// holds: the wait's failure is printed, and the thread goes on. Whether
-/// the state came.
-fn wait_then_go_on(what: &str, done: impl FnMut() -> bool) -> bool {
-    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| wait_for(what, done))).is_ok()
+/// A wait (`wait_for`, `wait_past`) in a thread that must act whether or
+/// not its state comes -- lift a hold, post an error, end a pause -- so
+/// that a test that misses the state fails on its own count rather than
+/// hanging on what the thread holds: the wait's failure is printed, and
+/// the thread goes on. Whether the state came.
+fn wait_then_go_on(wait: impl FnOnce()) -> bool {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(wait)).is_ok()
 }
 
 /// A wait on another thread's work is woken by the change it waits for,
@@ -26754,8 +26770,10 @@ fn a_writers_wait_for_room_is_woken_by_the_segment_works_error() {
     let before = db.wake_counts().room;
     let h = db.reader().unwrap();
     let post = std::thread::spawn(move || {
-        wait_then_go_on("the writer's park for room", || {
-            h.wake_counts().room.0 > before.0
+        wait_then_go_on(|| {
+            wait_past("the writer's park for room", before.0, || {
+                h.wake_counts().room.0
+            });
         });
         h.put_segment_work_err("a merge failed (posted by the test)");
         h
@@ -26814,8 +26832,10 @@ fn a_writers_wait_for_room_is_woken_by_a_stop_alone() {
     let before = db.wake_counts().room;
     let h = db.reader().unwrap();
     let go = std::thread::spawn(move || {
-        wait_then_go_on("the writer's park for room", || {
-            h.wake_counts().room.0 > before.0
+        wait_then_go_on(|| {
+            wait_past("the writer's park for room", before.0, || {
+                h.wake_counts().room.0
+            });
         });
         drop(paused);
         h

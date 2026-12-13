@@ -13,7 +13,6 @@ use supdb::{Db, Options, Upkeep};
 mod common;
 use common::{kv, partition_fences, scratch, vf, wait_for, wait_for_with, wait_past};
 
-
 /// A scan through the writer, as the model it answers.
 fn scan_model(db: &Db) -> std::collections::BTreeMap<Vec<u8>, Vec<Vec<u8>>> {
     let mut m = std::collections::BTreeMap::new();
@@ -350,7 +349,9 @@ fn a_copys_identity_is_its_partitions_and_not_the_one_a_rewrite_left() {
         db.seal().unwrap();
     }
     db.hold_seal_durable(false);
-    wait_past("the merge to land", merges_before, || db.seal_waits().merges);
+    wait_past("the merge to land", merges_before, || {
+        db.seal_waits().merges
+    });
     db.hold_upkeep_pass(false);
     db.settle().unwrap();
     db.settle().unwrap();
@@ -3659,9 +3660,11 @@ fn a_patch_in_place_writes_the_value_its_commit_holds() {
         db.put(&keys[i], &[b'S'; 100]);
     }
     db.hold_upkeep_pass(false);
-    wait_past("the upkeep thread to file the batch in place", placed, || {
-        db.settle_lean().0
-    });
+    wait_past(
+        "the upkeep thread to file the batch in place",
+        placed,
+        || db.settle_lean().0,
+    );
     wait_for("the pass to report", || db.upkeep_behind_writes() == 0);
     let (placed_now, converted_now) = db.settle_lean();
     assert!(
