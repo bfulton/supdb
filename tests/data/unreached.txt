@@ -300,7 +300,6 @@ src/db.rs	impl Db::fn put_pinned	2	untested
 src/db.rs	impl Db::fn scan_phases	2	untested
 src/db.rs	impl Db::fn seal_lay_runs	2	untested
 src/db.rs	impl Db::fn snapshot_refreshes	2	untested
-src/db.rs	impl Db::fn snapshot_switches	2	untested
 src/db.rs	impl Db::fn write_if	2	untested
 src/db.rs	impl Db::fn z_retire	2	untested
 src/db.rs	impl Maint::fn checkpoint_into	2	untested

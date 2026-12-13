@@ -31948,9 +31948,6 @@ struct Shared {
     /// drop removes the one that waits, behind the segment work's join
     /// (`Db::close_inner`).
     spare_run_off: std::sync::atomic::AtomicBool,
-    /// PROTOTYPE: handles that took the published snapshot over their
-    /// own under the keeper's rule; for a test.
-    snap_switched: AtomicU64,
     /// Snapshots the seal thread published over the frozen table it was
     /// writing; for a test.
     snap_sealed: AtomicU64,
@@ -50638,7 +50635,6 @@ impl Db {
                 spare_run_first: std::sync::atomic::AtomicBool::new(spare_run_first),
                 spare_named_hold: std::sync::atomic::AtomicBool::new(false),
                 spare_run_off: std::sync::atomic::AtomicBool::new(false),
-                snap_switched: AtomicU64::new(0),
                 snap_sealed: AtomicU64::new(0),
                 snap_on_table: AtomicU64::new(0),
                 apply_abandons: AtomicU64::new(0),
@@ -52525,7 +52521,6 @@ impl Db {
             spare_run_first: std::sync::atomic::AtomicBool::new(spare_run_first),
             spare_named_hold: std::sync::atomic::AtomicBool::new(false),
             spare_run_off: std::sync::atomic::AtomicBool::new(false),
-            snap_switched: AtomicU64::new(0),
             snap_sealed: AtomicU64::new(0),
             snap_on_table: AtomicU64::new(0),
             apply_abandons: AtomicU64::new(0),
@@ -65260,14 +65255,6 @@ impl Db {
             }
             shared.trim_hold.store(false, AtomicOrdering::Release);
         })
-    }
-
-    /// PROTOTYPE: what the keeper has published over this store's life:
-    /// versions extended or built, and versions carried across a
-    /// publish. For a test.
-    #[doc(hidden)]
-    pub fn snapshot_switches(&self) -> u64 {
-        self.shared.snap_switched.load(AtomicOrdering::Relaxed)
     }
 
     /// Snapshots the seal thread published over the table it was writing

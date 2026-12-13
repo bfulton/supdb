@@ -6679,7 +6679,6 @@ impl Engine for Supdb {
             ("cache_copies_grants", db.cache_copies_grants().0 as f64),
             ("cache_copies_revokes", db.cache_copies_grants().1 as f64),
             ("merge_syncs", db.merge_syncs() as f64),
-            ("snap_switches", db.snapshot_switches() as f64),
             // The store's shape as it stands: what a read has to consult.
             ("segments", db.segments() as f64),
             ("partitions", db.levels().0 as f64),

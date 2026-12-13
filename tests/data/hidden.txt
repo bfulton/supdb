@@ -50,7 +50,6 @@ Db::seal_table_snapshots	statistic	read by the suite's counters
 Db::settle_apply_abandons	statistic	read by the suite's counters
 Db::settle_lean	statistic	read by the suite's counters
 Db::settle_sheds_declined	statistic	read by the suite's counters
-Db::snapshot_switches	statistic	read by the suite's counters
 Db::upkeep_abandon_state	statistic	read by the suite's counters
 Db::upkeep_abandons	statistic	read by the suite's counters
 Db::upkeep_abandons_pinned	statistic	read by the suite's counters
