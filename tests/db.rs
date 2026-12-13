@@ -395,6 +395,179 @@ fn a_transaction_reads_its_writes_by_key_wherever_its_first_read_falls() {
     }
 }
 
+/// Every value a cursor hands over, with its key, to its end.
+fn cursor_all(r: &Reader, from: &[u8], limit: usize) -> Vec<(Vec<u8>, Vec<u8>)> {
+    let mut c = r.cursor(from, limit);
+    let mut out = Vec::new();
+    while let Some((k, v)) = c.next_value().unwrap() {
+        out.push((k.to_vec(), v.to_vec()));
+    }
+    assert!(
+        c.next_value().unwrap().is_none(),
+        "a cursor at its end stays there"
+    );
+    out
+}
+
+/// Every value a scan hands its callback, with its key.
+fn scan_all(r: &Reader, from: &[u8], limit: usize) -> Vec<(Vec<u8>, Vec<u8>)> {
+    let mut out = Vec::new();
+    r.scan(
+        from,
+        limit,
+        kv(&mut |k, v| out.push((k.to_vec(), v.to_vec()))),
+    )
+    .unwrap();
+    out
+}
+
+fn ckey(i: u32) -> Vec<u8> {
+    format!("c{i:06}").into_bytes()
+}
+
+/// A cursor hands over what the scan hands its callback, value for value,
+/// in every shape a store is read in -- the live table alone, segments with
+/// the table over them, several values a key, deletes, the empty key and a
+/// key of `0xff` bytes -- at limits either side of a page's end and with
+/// no limit, from the start, from inside and from past the end.
+#[test]
+fn a_cursor_hands_over_what_the_scan_does() {
+    let d = dir("cursorscan");
+    let mut db = Db::create(&d, common::options()).unwrap();
+    let check = |db: &Reader, at: &str| {
+        let mut pages = 0;
+        for from in [&b""[..], b"c000500", b"c001023x", b"c002999", b"zz"] {
+            for limit in [0, 1, 2, 1023, 1024, 1025, 2048, 2500, usize::MAX] {
+                let want = scan_all(db, from, limit);
+                let got = cursor_all(db, from, limit);
+                assert_eq!(got.len(), want.len(), "{at}: from {from:?}, limit {limit}");
+                assert!(got == want, "{at}: from {from:?}, limit {limit}");
+                let keys = want.windows(2).filter(|w| w[0].0 != w[1].0).count() + 1;
+                pages = pages.max(keys);
+            }
+        }
+        // The premise: some cursor walked more than two pages.
+        assert!(pages > 2048, "{at}: the longest cursor's keys {pages}");
+    };
+    for i in 0..3000 {
+        db.append(&ckey(i), format!("a{i}").as_bytes());
+        if i % 7 == 0 {
+            db.append(&ckey(i), format!("b{i}").as_bytes());
+        }
+    }
+    db.append(b"", b"empty");
+    db.append(&[0xff; 4], b"ff");
+    db.commit().unwrap();
+    check(&db, "the live table");
+    db.seal().unwrap();
+    db.settle().unwrap();
+    for i in (0..3000).step_by(5) {
+        db.delete(&ckey(i));
+        if i % 2 == 0 {
+            db.append(&ckey(i), format!("c{i}").as_bytes());
+        }
+    }
+    for i in (1..3000).step_by(11) {
+        db.append(&ckey(i), format!("d{i}").as_bytes());
+    }
+    db.commit().unwrap();
+    check(&db, "segments under the table");
+    db.flush().unwrap();
+    db.settle().unwrap();
+    check(&db, "flushed");
+    let r = db.reader().unwrap();
+    check(&r, "a reader handle");
+}
+
+/// A cursor hands over its one state from its making to its end: what the
+/// writer commits, seals and settles between two of its values, inside a
+/// page and between pages, it does not see, and the keys the writer
+/// deleted it still does. A read on the cursor's handle while the cursor
+/// stands reads that state too. The state is kept for the cursor while it
+/// stands and given up at its drop.
+#[test]
+fn a_cursor_holds_one_state_until_it_is_dropped() {
+    let d = dir("cursorstate");
+    let mut db = Db::create(&d, common::options()).unwrap();
+    for i in 0..3000 {
+        db.append(&ckey(i), b"old");
+    }
+    db.commit().unwrap();
+    db.seal().unwrap();
+    db.settle().unwrap();
+    let h = db.reader().unwrap();
+    let want = scan_all(&h, b"", usize::MAX);
+    let mut c = h.cursor(b"", usize::MAX);
+    let mut got = Vec::new();
+    let mut moved = 0;
+    while let Some((k, v)) = c.next_value().unwrap() {
+        got.push((k.to_vec(), v.to_vec()));
+        let i = got.len();
+        if i % 700 == 1 {
+            for j in 0..3000 {
+                db.delete(&ckey(j));
+            }
+            db.append(&ckey(i as u32 * 10_000), b"new");
+            db.commit().unwrap();
+            db.seal().unwrap();
+            db.settle().unwrap();
+            moved += 1;
+            let seen = read_vec(&h, &ckey(5));
+            assert!(
+                seen == vec![b"old".to_vec()],
+                "a read on the cursor's handle reads its state: {seen:?} at value {i}"
+            );
+            assert!(db.retired_states() > 0, "the cursor's state is kept for it");
+        }
+    }
+    assert!(
+        moved >= 4,
+        "premise: the writer moved the store between pages and inside one"
+    );
+    assert!(
+        got == want,
+        "the cursor handed over the state it was made in"
+    );
+    drop(c);
+    assert!(
+        read_vec(&h, &ckey(5)).is_empty(),
+        "a read after the cursor's drop reads the latest state"
+    );
+    // Another publish, and the states the cursor held are freed: waited for
+    // by the count, as a snapshot's release is.
+    let publish = |db: &mut Db, k: &[u8]| {
+        db.append(k, b"x");
+        db.commit().unwrap();
+        db.seal().unwrap();
+        db.settle().unwrap();
+    };
+    let freed = |db: &Db, how: &str| {
+        let since = std::time::Instant::now();
+        while db.retired_states() != 0 {
+            assert!(
+                since.elapsed() < std::time::Duration::from_secs(60),
+                "{how}: no cursor pins the retired states: {} left",
+                db.retired_states()
+            );
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    };
+    publish(&mut db, b"after");
+    freed(&db, "ended");
+    // A cursor dropped in the middle of its walk gives its state up at
+    // the drop.
+    let mut c = h.cursor(b"", usize::MAX);
+    assert!(c.next_value().unwrap().is_some());
+    publish(&mut db, b"after2");
+    assert!(
+        db.retired_states() > 0,
+        "the standing cursor's state is kept"
+    );
+    drop(c);
+    publish(&mut db, b"after3");
+    freed(&db, "dropped");
+}
+
 #[test]
 fn crash_between_rename_and_wal_reset_does_not_duplicate() {
     // The window the segment file name exists for: the seal's segment is

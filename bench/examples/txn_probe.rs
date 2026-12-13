@@ -28,10 +28,11 @@ fn stage(tx: &mut Txn<'_>, keys: &[[u8; 16]], val: &[u8]) {
 fn reads(tx: &Txn<'_>, keys: &[[u8; 16]]) -> u64 {
     let mut seen = 0u64;
     for k in keys {
-        seen += tx.read_all(k, |v| {
-            std::hint::black_box(v);
-        })
-        .expect("the transaction reads");
+        seen += tx
+            .read_all(k, |v| {
+                std::hint::black_box(v);
+            })
+            .expect("the transaction reads");
     }
     seen
 }

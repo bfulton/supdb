@@ -689,6 +689,86 @@ fn stored_bytes(dir: &Path) -> u64 {
         .sum()
 }
 
+/// A cursor left standing between two of its pages holds its state and
+/// none of the cache: what it hands over are its own copies, so it says at
+/// each page's end that it holds nothing of a file (`Slot::page`), and the
+/// writer's scan of a store several times the cache turns the cache over
+/// within its budget meanwhile. Its values, to its end, are the state it
+/// was made in, whatever the writer committed and published between them.
+#[test]
+fn a_cursor_under_a_cipher_holds_its_state_and_none_of_the_cache() {
+    let _quiet = one_at_a_time();
+    let n = 100_000;
+    let cache: u64 = 2 << 20;
+    let slack: u64 = 8 << 20;
+    let dir = scratch("cursor-cache");
+    let mut db = Db::create(
+        &dir,
+        Options {
+            encryption: Encryption::Cipher(cipher(12).cache_bytes(cache)),
+            ..small()
+        },
+    )
+    .unwrap();
+    fill(&mut db, n);
+    let size = stored_bytes(&dir);
+    assert!(
+        size > 4 * cache,
+        "the store is {size} bytes, not several times its cache of {cache}"
+    );
+    let h = db.reader().unwrap();
+    let mut want = Vec::new();
+    h.scan(
+        b"",
+        3000,
+        kv(&mut |k, v| want.push((k.to_vec(), v.to_vec()))),
+    )
+    .unwrap();
+    let mut c = h.cursor(b"", 3000);
+    let mut got = Vec::new();
+    let (k0, v0) = c.next_value().unwrap().expect("a first value");
+    got.push((k0.to_vec(), v0.to_vec()));
+    // The cursor stands between its first page and its second while the
+    // writer rewrites the keys it has yet to hand over and reads the store.
+    for i in 0..3000 {
+        db.put(&k(i), b"rewritten");
+    }
+    db.commit().unwrap();
+    db.flush().unwrap();
+    db.settle().unwrap();
+    let before = db.cipher_counts().unwrap().cache.evicted_units;
+    let mut seen = 0u32;
+    db.scan(b"", usize::MAX, kv(&mut |_k, _v| seen += 1))
+        .unwrap();
+    assert_eq!(seen, n);
+    let t = std::time::Instant::now();
+    let c2 = loop {
+        let c2 = db.cipher_counts().unwrap().cache;
+        if c2.held <= c2.budget {
+            break c2;
+        }
+        assert!(
+            t.elapsed() < std::time::Duration::from_secs(20),
+            "the cache stayed over its budget beside a standing cursor: {c2:?}"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    };
+    assert!(c2.evicted_units > before, "nothing was given back: {c2:?}");
+    assert!(
+        c2.peak < cache + slack,
+        "the cache held {} bytes of a budget of {cache}: {c2:?}",
+        c2.peak
+    );
+    while let Some((k, v)) = c.next_value().unwrap() {
+        got.push((k.to_vec(), v.to_vec()));
+    }
+    assert!(got.len() > 2048, "premise: the cursor walked several pages");
+    assert!(
+        got == want,
+        "the cursor handed over the state it was made in"
+    );
+}
+
 /// A snapshot taken inside a read of its handle's, in the read's callback,
 /// says at the read's end what a snapshot taken outside one says at once:
 /// that it holds nothing of the cache until its next read. Until then its

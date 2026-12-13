@@ -34343,6 +34343,181 @@ enum Hand {
     Pace(u64),
 }
 
+/// A scan held as a cursor (`Reader::cursor`): it holds the handle's pin
+/// and the one state it took at its making until it is dropped or has
+/// answered that it has nothing left, and walks that state a page of keys
+/// at a time, each page by the scan's own walk, copied into the cursor.
+///
+/// It is not an `Iterator`, since an item borrows the cursor: the key and
+/// value `next_value` hands over are the cursor's copies, valid until the next
+/// call of `next_value` or the cursor's drop, whichever comes first. A caller
+/// who keeps one copies it.
+///
+/// Between pages the cursor holds nothing of the store's files, only its
+/// copies, and says so to a store under a cipher (`Slot::page`), so a
+/// cursor left standing keeps its state but none of the cache.
+pub struct Cursor<'a> {
+    r: &'a Reader,
+    /// The read the cursor is, ended at its last page or its drop.
+    entered: Option<Entered<'a>>,
+    /// Whether the handle's slot says it holds nothing of a file, between
+    /// two pages.
+    idle: bool,
+    /// Where the next page starts, `None` once the walk has ended.
+    next: Option<Vec<u8>>,
+    /// The keys the cursor may still hand over.
+    left: usize,
+    /// The whole scan's length, by which each page's walk is advised.
+    span: usize,
+    /// The page's copies.
+    bufs: CursorBufs,
+    /// The next item `next_value` hands over.
+    at: usize,
+}
+
+/// A cursor's page: each value with its key, copied into `buf` one after
+/// the other, and where each lies there. Handed from one cursor to the
+/// next on a thread (`CURSOR_BUFS`), so a scan of a few keys grows no
+/// buffer of its own.
+#[derive(Default)]
+struct CursorBufs {
+    buf: Vec<u8>,
+    items: Vec<CursorItem>,
+}
+
+/// The last pages a cursor on this thread gave back, if they are not too
+/// large to keep: a cursor is the thread's that made it.
+const CURSOR_BUFS_KEPT: usize = 1 << 20;
+
+std::thread_local! {
+    static CURSOR_BUFS: std::cell::Cell<Option<CursorBufs>> =
+        const { std::cell::Cell::new(None) };
+}
+
+impl CursorBufs {
+    fn take() -> CursorBufs {
+        CURSOR_BUFS
+            .try_with(std::cell::Cell::take)
+            .ok()
+            .flatten()
+            .unwrap_or_default()
+    }
+
+    fn give(mut b: CursorBufs) {
+        if b.buf.capacity() > CURSOR_BUFS_KEPT
+            || b.items.capacity() * std::mem::size_of::<CursorItem>() > CURSOR_BUFS_KEPT
+        {
+            return;
+        }
+        b.buf.clear();
+        b.items.clear();
+        let _ = CURSOR_BUFS.try_with(|c| c.set(Some(b)));
+    }
+}
+
+/// One value of a cursor's page: where its key's bytes begin in
+/// `CursorBufs::buf`, the key's length, and the value's, whose bytes follow
+/// the key's.
+#[derive(Clone, Copy)]
+struct CursorItem {
+    at: usize,
+    key: u32,
+    value: u32,
+}
+
+impl Cursor<'_> {
+    /// The next value of the scan with its key, `None` once the scan has
+    /// handed over all it will: see the type for how long they are lent.
+    /// The call that answers `None` the first time ends the cursor's read,
+    /// with the answer a scan's end gives (a failure a store under a cipher
+    /// met while it was read). An error ends the cursor: every call after
+    /// it answers `None`.
+    pub fn next_value(&mut self) -> Result<Option<(&[u8], &[u8])>> {
+        if self.at == self.bufs.items.len() {
+            self.fill()?;
+            if self.at == self.bufs.items.len() {
+                return Ok(None);
+            }
+        }
+        let it = self.bufs.items[self.at];
+        self.at += 1;
+        let (k, v) = self.bufs.buf[it.at..].split_at(it.key as usize);
+        Ok(Some((k, &v[..it.value as usize])))
+    }
+
+    /// The next page, walked in the cursor's state: at most `SCAN_REST`
+    /// keys, as a long scan under a cipher walks between its rests. The
+    /// read ends at the call after the page that reached the scan's end or
+    /// its limit, which finds nothing left, and at an error.
+    fn fill(&mut self) -> Result<()> {
+        self.bufs.buf.clear();
+        self.bufs.items.clear();
+        self.at = 0;
+        let Some(from) = self.next.take() else {
+            return self.end(Ok(()));
+        };
+        let r = self.r;
+        if self.idle {
+            r.shared.readers.page_back_at(r.own());
+            self.idle = false;
+        }
+        let want = self.left.min(SCAN_REST);
+        let CursorBufs { buf, items } = &mut self.bufs;
+        // A key's length is a 16-bit word (`MAX_KEY_LEN`) and a value's a
+        // 32-bit one (`MAX_VALUE_LEN`).
+        let walked = r.scan_body(&from, want, self.span, |k, v| {
+            items.push(CursorItem {
+                at: buf.len(),
+                key: k.len() as u32,
+                value: v.len() as u32,
+            });
+            buf.reserve(k.len() + v.len());
+            buf.extend_from_slice(k);
+            buf.extend_from_slice(v);
+        });
+        let n = match walked {
+            Ok(n) => n,
+            Err(e) => {
+                self.bufs.items.clear();
+                return self.end(Err(e));
+            }
+        };
+        self.left -= n;
+        if n < want || self.left == 0 {
+            return Ok(());
+        }
+        // The least key above the last: the last with a zero after it.
+        let last = self.bufs.items.last().expect("a page of keys");
+        let mut next = self.bufs.buf[last.at..last.at + last.key as usize].to_vec();
+        next.push(0);
+        self.next = Some(next);
+        if r.shared.pager.is_some() && (r.slot.is_some() || r.pin_slot.is_some()) {
+            r.shared.readers.page_idle_at(r.own());
+            self.idle = true;
+        }
+        Ok(())
+    }
+
+    /// The cursor's read ended with `r`, the walk's answer: the state and
+    /// the pin given up, and the answer what a scan's end makes of it.
+    fn end(&mut self, r: Result<()>) -> Result<()> {
+        self.next = None;
+        match self.entered.take() {
+            Some(e) => e.finish(r).inspect_err(|_| self.bufs.items.clear()),
+            None => r,
+        }
+    }
+}
+
+impl Drop for Cursor<'_> {
+    fn drop(&mut self) {
+        if self.idle {
+            self.r.shared.readers.page_back_at(self.r.own());
+        }
+        CursorBufs::give(std::mem::take(&mut self.bufs));
+    }
+}
+
 /// A read in progress on a handle; dropping it ends the read.
 struct Entered<'a> {
     r: &'a Reader,
@@ -40942,6 +41117,31 @@ impl Reader {
             last
         });
         Ok(Page { keys, next })
+    }
+
+    /// `scan` as a cursor: the keys from `from` on, in key order, at most
+    /// `limit` of them, each key's values in append order, one value at a
+    /// time (`Cursor::next_value`). The cursor takes the store's state once, here,
+    /// and holds it and the handle's pin until it is dropped or has answered
+    /// that it has nothing left, so every value it hands over is of that one
+    /// state, whatever is written or published meanwhile, in a store in
+    /// the clear and under a cipher alike; a read made through this handle
+    /// while the cursor stands reads that state too, as a read inside a
+    /// scan's callback does.
+    pub fn cursor(&self, from: &[u8], limit: usize) -> Cursor<'_> {
+        let entered = self.enter();
+        self.note_read(true);
+        self.zcensus_begin(true);
+        Cursor {
+            r: self,
+            entered: Some(entered),
+            idle: false,
+            next: (limit > 0).then(|| from.to_vec()),
+            left: limit,
+            span: limit,
+            bufs: CursorBufs::take(),
+            at: 0,
+        }
     }
 
     /// `wait` run with nothing of the store's files lent to this handle's
