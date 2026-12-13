@@ -1625,6 +1625,24 @@ a tenth behind its comparator or behind a shape the engine already reaches.
   Done when errors are a type whose kinds a caller matches, a `Txn` reads
   its writes by key, a scan can be held as an iterator with the callback's
   rate unmoved, and a job builds at `rust-version`.
+- [ ] **A cursor that lends in place from the mapped walk.** A scan held as
+  a cursor (`Reader::cursor`) copies each value it hands over, where the
+  callback is lent each value in place, and on the ordered load's store it
+  reads behind LMDB in cells the callback wins in both sittings: the scan
+  on one thread 0.90x in one sitting, the scan on two threads 0.98x and
+  the mixed scan on two threads 0.92x in the other, where the callback
+  reads 1.27-1.96x
+  (`sh bench/scripts/pair.sh supdb-cursor lmdb 300000 --passes load,scan,scan-threaded,mixes,scan-mixed,lag --reps 4`
+  beside the same for `supdb lmdb`, at `9ba8e0d8`). On the shuffled
+  load's store the cursor reads 1.7-1.95x of LMDB at every point. A value
+  is lent only for its callback's length, so the cursor walks a page at
+  a time and copies it; lending in place needs each source's walk to stop
+  and resume between two values in the state the cursor holds --
+  `Blob::scan_at_in`, the block path (`Reader::scan_blocks`) and the
+  merges over pieces and the live table -- with what they lend kept
+  standing until the next value is asked for. `supdb-cursor` is the arm
+  that measures it. Done when the cursor reads at or above LMDB in every
+  scan cell of both loads, in both sittings.
 - [ ] **Tests that wait for a count, and runs nobody starts.** Tests sleep
   where a count would say the event happened, the test files each carry a
   copy of the scratch-directory helper, nothing measures which lines the
