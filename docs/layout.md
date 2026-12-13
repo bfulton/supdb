@@ -140,8 +140,8 @@ A name longer than 200 bytes is too long for the directory. The directory then h
 
 ```
 fitted = head + "-=" + hex16(name_fnv(name)) + ext
-head   = the first three '-'-separated fields, joined by '-', if they fit in 64 bytes;
-         else the first 64 bytes of the name
+head   = the first three '-'-separated fields, joined by '-', if that is at most 64 bytes;
+         else the first 64 bytes of the name, cut back to a UTF-8 character boundary
 ext    = the last ".xxx" of the name, if it is at most 8 bytes and holds no '-'; else ""
 ```
 
@@ -178,7 +178,7 @@ The store has two slots, `manifest` (slot 0) and `manifest.alt` (slot 1). Each i
 | 25 + `body_len` | | | table | Format 5 only: section 3.4. |
 | after | | | stale bytes | Ignored. |
 
-A slot is torn when it is shorter than 25 bytes, its magic is wrong, its body runs past the file, or its CRC fails. A slot whose first 8 bytes are `SUPDBMAN` and whose 9th byte is above 4 is a newer release's, and the open refuses the store.
+A slot is torn when it is shorter than 25 bytes, its magic is wrong, its body runs past the file, or its CRC fails. A slot whose CRC holds is torn too when its body or table does not parse as sections 3.2 to 3.4 give them. A slot whose first 8 bytes are `SUPDBMAN` and whose 9th byte is above 4 is a newer release's, and the open refuses the store.
 
 ### 3.2 Body
 
@@ -189,8 +189,8 @@ A slot is torn when it is shorter than 25 bytes, its magic is wrong, its body ru
 | 12 | | | names | `n` entries (section 3.3). |
 | p | 4 | u32 | `format` | 4 for a store of files, 5 for a store in one file (`STORE_FORMAT`, `STORE_FORMAT_ONE`). |
 | p+4 | 8 | u64 | `needs_log` | The id of the oldest `wal-` file this slot needs; 0 means none is known. |
-| p+12 | 4 | u32 | `checks` | Bit 0 (`MANIFEST_CLEAN`): no named partition holds a record with no value. Other bits are 0. |
-| p+16 | | | end | The body ends here. |
+| p+12 | 4 | u32 | `checks` | Bit 0 (`MANIFEST_CLEAN`): no named `par-` segment holds a record with no value (a delete with nothing written after it). It says nothing of `seg-` and `pcs-` segments. Other bits are 0. |
+| p+16 | | | end | A writer ends the body here. A reader ignores bytes past this point inside `body_len` (section 10). |
 
 ### 3.3 Names
 
@@ -215,7 +215,7 @@ Any other kind is damage. Kinds 1 and 2 are laid out as:
 | 1 | u8 | `hi` tag: 0 = no upper bound, 1 = a fence follows. Any other value is damage. |
 | 2 + 4 + r | | `hi`, as `lo`, only when the tag is 1 |
 
-Fences are front-coded. The reader keeps `prev`, the last fence decoded, starting empty and carried across names. A fence is `prev[0:shared] + rest`, and then `prev` becomes that fence. A `shared` larger than `prev` is damage. The name is rebuilt as `{par|pcs}-{id:08}-{end:016}-{hex lo}-{hex hi or ""}.sup`.
+Fences are front-coded. The reader keeps `prev`, the last fence decoded. It starts empty and carries from one name to the next. A fence is `prev[0:shared] + rest`, and then `prev` becomes that fence. Both fences set it: `lo` is decoded against the previous name's last fence, and `hi` against this name's `lo`. A whole name (kind 0) leaves `prev` unchanged. A `shared` larger than `prev` is damage. The name is rebuilt as `{par|pcs}-{id:08}-{end:016}-{hex lo}-{hex hi or ""}.sup`.
 
 A worked example with `seq` 7, `covered` 9, `needs_log` 3 and the clean bit set holds four names: `par-00000001-0000000000000005--6b6d.sup`, `par-00000002-0000000000000005-6b6d-.sup`, `pcs-00000004-0000000000000009-6b6d-.sup` (pending) and `seg-00000003-0000000000000009.sup`. Its 171 bytes are:
 
