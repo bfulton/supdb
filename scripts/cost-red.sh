@@ -4,7 +4,7 @@
 #
 #   sh scripts/cost-red.sh
 #
-# Eleven steps, each a fact about the job and not about the engine:
+# Twelve steps, each a fact about the job and not about the engine:
 #   A. the comparator (scripts/cost-diff.py) over made-up counts: a hot
 #      function that gains while the total stands still is red; a total that
 #      gains in no hot function is green; a side whose toggle collected
@@ -67,6 +67,10 @@
 #      reaches the head's build only through the sync of the head's tree
 #      over the base's build, so B holds that the sync builds what it
 #      changes, and U and K hold it for a function out of line.
+#   W. the job over a scratch copy whose point read loops sixty-four times
+#      first in the build with the cipher alone, against HEAD: exit 1,
+#      `cost: RED`, the whole read reported red, and no hot function by
+#      the count by function, which reads base against head, both without.
 #   U. the job's scan probe over a scratch copy whose
 #      `Reader::install_ahead` -- out of line, run once a scan, and on no
 #      line of the hot list -- begins with the load and the branch of B,
@@ -449,6 +453,30 @@ echo "cost-red: B ok"
 rm -rf "$R/h"
 }
 
+step_W() {
+same_as_head W
+# W. A clear read that pays work in the build with the cipher alone.
+copy "$R/h"
+edit "$R/h/src/db.rs" \
+    '        let _entered = self.enter();
+        self.read_all_in::<F, false>(key, f)' \
+    '        #[cfg(feature = "cipher")]
+        for i in 0..64u32 {
+            std::hint::black_box(i);
+        }
+        let _entered = self.enter();
+        self.read_all_in::<F, false>(key, f)'
+st=$(job "$R/h" W)
+if anchored; then echo "cost-red: W's edits apply"; rm -rf "$R/h"; return 0; fi
+shown W
+[ "$st" = 1 ] || fail "W: the job exited $st over a clear read that pays work in the build with the cipher"
+tail -1 "$R/W.log" | grep -qx 'cost: RED' || fail "W: the verdict line is not cost: RED"
+grep -q '^== whole read: .*CIPHER GAINED, RED' "$R/W.log" || fail "W: the whole read was not reported red"
+grep -q 'HOT GAINED: ' "$R/W.log" && fail "W: the count by function read the base against a head it does not differ from"
+echo "cost-red: W ok"
+rm -rf "$R/h"
+}
+
 step_T() {
 same_as_head T
 # T. A cost in the load the point-read probe makes before its toggle.
@@ -735,10 +763,10 @@ rm -rf "$r"
 }
 
 # The steps with no edit of the tree have nothing to anchor.
-anchored && default="V B U K T C Q" || default="A G R V S B U K T C Q"
+anchored && default="V B W U K T C Q" || default="A G R V S B W U K T C Q"
 for step in ${COST_RED_STEPS:-$default}; do
     case $step in
-    A | G | R | V | S | B | U | K | T | C | Q) "step_$step" ;;
+    A | G | R | V | S | B | W | U | K | T | C | Q) "step_$step" ;;
     *) fail "no step $step" ;;
     esac
 done

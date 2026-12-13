@@ -61,7 +61,16 @@
 #   sh scripts/cost.sh BASE [probe ...]
 #   sh scripts/cost.sh --probe-link   (the flag the probes are linked with)
 #
-# Exits 1 where a hot function gains past its slack on any probe, or where
+# A head whose library has the `cipher` feature is counted a third time,
+# its probes built with it (side `cipher`): a store in the clear pays
+# nothing for a cipher it is built with, so each probe's whole operation --
+# every instruction its toggle collected, or the program's where it has
+# none -- is held to the head built without it, red past a hundredth of
+# the operation (`== whole` lines).
+#
+# Exits 1 where a hot function gains past its slack on any probe, where the
+# head built with the cipher costs a probe's whole operation more than a
+# hundredth over the head built without it, or where
 # a probe's toggle collected nothing, or valgrind read no symbols of a
 # probe's binary (said so by name: it can name none of the binary's
 # functions, so a toggle collects nothing and no hot line matches); 2 where
@@ -407,29 +416,31 @@ for f in (p for p in tracked.split("\0") if p):
 print(f"the head's {len(files)} files: {written} written, {removed} of BASE's removed")
 PY
 }
-build() { # side: the build directory built into the one target, its probes copied out
+build() { # side [cargo option ...]: the build directory built into the one target, its probes copied out
     # One probe at a time, its link given the probes' flag: arguments after
     # `--` reach the probe's own compile alone, so every crate under it is
     # built as `cargo build` builds it, and a RUSTFLAGS would replace the
     # suite's own flags, which its build refuses (bench/build.rs).
-    : >"$W/out/build-$1.log"
+    side=$1
+    shift
+    : >"$W/out/build-$side.log"
     shape=""
     if marked "$SRC"; then shape="--cfg supdb_testing"; fi
-    echo "cost: the $1 side's probes built with: ${shape:-no cfg}"
+    echo "cost: the $side side's probes built with: ${shape:-no cfg}${*:+, $*}"
     for e in $EX; do
         # shellcheck disable=SC2086
-        if ! (cd "$SRC/bench" && CARGO_TARGET_DIR="$T" cargo rustc --release --example "$e" -- -C "link-arg=$PROBE_LINK" $shape) \
-            >>"$W/out/build-$1.log" 2>&1; then
-            echo "cost: the $1 build failed; see $W/out/build-$1.log"
+        if ! (cd "$SRC/bench" && CARGO_TARGET_DIR="$T" cargo rustc --release --example "$e" "$@" -- -C "link-arg=$PROBE_LINK" $shape) \
+            >>"$W/out/build-$side.log" 2>&1; then
+            echo "cost: the $side build failed; see $W/out/build-$side.log"
             exit 2
         fi
     done
-    mkdir -p "$BIN/$1"
+    mkdir -p "$BIN/$side"
     for e in $EX; do
-        cp "$T/release/examples/$e" "$BIN/$1/$e" ||
-            { echo "cost: the $1 build's $e could not be copied out of $T"; exit 2; }
+        cp "$T/release/examples/$e" "$BIN/$side/$e" ||
+            { echo "cost: the $side build's $e could not be copied out of $T"; exit 2; }
     done
-    (cd "$BIN/$1" && sha256sum $EX) >"$W/out/bin-$1.sha256"
+    (cd "$BIN/$side" && sha256sum $EX) >"$W/out/bin-$side.sha256"
 }
 run() { # side name
     side=$1 name=$2
@@ -475,7 +486,7 @@ run() { # side name
     # The seal and scan_at probes open no store, only a segment's writer
     # and its reader, so no thread of a store's runs in them to sleep.
     case $name in seal | scan_at) idle=none ;; esac
-    if [ "$side" = head ] && [ -z "$idle" ]; then
+    if [ "$side" != base ] && [ -z "$idle" ]; then
         echo "cost: head $name printed no supdb-idle line, so nothing says its store's threads were kept awake"
         exit 2
     fi
@@ -493,9 +504,9 @@ run() { # side name
     (cd "$SRC" && callgrind_annotate --auto=no --inclusive=no --threshold=100 "$W/out/$side.$name.out") \
         >"$W/out/$side.$name.self"
 }
-side() { # side: build the build directory, then count every probe on its copies
+side() { # side [cargo option ...]: build the build directory, then count every probe on its copies
     faster_for "$SRC"
-    build "$1"
+    build "$@"
     for p in $PROBES; do
         run "$1" "$p"
     done
@@ -510,6 +521,15 @@ fi
 side base
 sync_head "$HEAD_TREE" "$SRC"
 side head
+# The head again, its library built with the cipher (`cipher`, the suite's
+# feature of that name): the store in the clear in a build that carries
+# the cipher, counted against the build that does not. Only a head whose
+# library has the feature is counted so.
+CIPHER=""
+if grep -q '^cipher = \[\]' "$HEAD_TREE/Cargo.toml"; then
+    CIPHER=1
+    side cipher --features cipher
+fi
 status=0
 : >"$W/out/seen"
 for p in $PROBES; do
@@ -528,6 +548,35 @@ for p in $PROBES; do
         status=1
     fi
 done
+# A store in the clear pays nothing for a cipher it is built with: each
+# probe's whole operation -- every instruction the toggle collected, or the
+# whole program's where it has none -- in the head built with the cipher
+# against the head built without it, red past a hundredth of the
+# operation. Beside the count by function, which reads the base against
+# the head, both without the cipher.
+if [ -n "$CIPHER" ]; then
+    for p in $PROBES; do
+        ops=$(probe "$p" | cut -d'|' -f1)
+        python3 - "$W/out/head.$p.out" "$W/out/cipher.$p.out" "$ops" "$p" <<'PY' || status=1
+import sys
+def total(path):
+    for line in open(path):
+        if line.startswith(("totals:", "summary:")):
+            return int(line.split()[1])
+    sys.exit(f"cost: {path} holds no total")
+plain, cipher = total(sys.argv[1]), total(sys.argv[2])
+ops, name = int(sys.argv[3]), sys.argv[4]
+p, c = plain / ops, cipher / ops
+if plain == 0 or cipher == 0:
+    print(f"== whole {name}: a side collected nothing (without {plain}, with the cipher {cipher}): RED")
+    sys.exit(1)
+red = c > p * 1.01
+print(f"== whole {name}: {p:.2f} an operation without the cipher, {c:.2f} with it, "
+      f"{(c - p) / p * 100:+.3f}%{': CIPHER GAINED, RED' if red else ''}")
+sys.exit(1 if red else 0)
+PY
+    done
+fi
 # The hot lines no probe of a whole run reached: inlined into their callers
 # on both sides today, or gone. Named, not failed: a probe that matched no
 # line at all has failed above. A run of named probes reaches what those
