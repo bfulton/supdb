@@ -1625,3 +1625,10 @@ a tenth behind its comparator or behind a shape the engine already reaches.
   Done when errors are a type whose kinds a caller matches, a `Txn` reads
   its writes by key, a scan can be held as an iterator with the callback's
   rate unmoved, and a job builds at `rust-version`.
+- [ ] **Wave 1's lines no test reaches.** The code and tests merged after
+  `tests/data/unreached.txt` was measured left 163 functions with lines no
+  test reaches beyond their rows (a whole cover run of ddf5f02d), listed as
+  measured, most of kind `untested`: `Maint::plan_once`, `Db::create` and
+  `Db::open`'s refusals, `Blob::check_as_read`'s lazy key checks among
+  them. Done when each is reached by a test or given the kind its lines
+  are, with its reason, and the list stands at what the tests reach.
