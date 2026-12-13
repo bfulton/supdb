@@ -72,7 +72,7 @@ Linux x86-64 alone, and the script does nothing anywhere else.
 `DESIGN.md` has every workload and quantity, and the bounded scale's
 floors.
 
-Arms: `supdb`, `supdb-forms`, `supdb-settle`, `supdb-nosnap`,
+Arms: `supdb`, `supdb-settle`, `supdb-nosnap`,
 `supdb-noadvice`, `supdb-nocache`, `supdb-cache256`, `lmdb`, `rocksdb-tuned`
 (durable per batch); `supdb-ingest`, `lmdb-nosync`, `rocksdb-tuned-nosync`
 (buffered); `supdb-heldnoframes`, `faster` (in memory until a checkpoint; both

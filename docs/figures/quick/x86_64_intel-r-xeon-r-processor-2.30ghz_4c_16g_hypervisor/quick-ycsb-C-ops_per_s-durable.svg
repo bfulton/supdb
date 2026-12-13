@@ -21,6 +21,7 @@
 <line x1="67" y1="88.0" x2="72" y2="88.0" stroke="#c8c8c8" stroke-width="1"/>
 <text x="63" y="92.0" font-size="11" text-anchor="end" fill="#6b6b6b">15M</text>
 <text x="10" y="80" font-size="11" text-anchor="start" fill="#6b6b6b">ops/s</text>
+<path d="M98.3,132.0 L255.1,173.4 L426.9,171.3 L583.7,235.7 L583.7,268.6 L426.9,259.9 L255.1,273.6 L98.3,225.1 Z" fill="#2b6cb0" fill-opacity="0.10"/>
 <path d="M98.3,317.2 L255.1,324.5 L426.9,329.0 L583.7,333.4 L583.7,350.3 L426.9,348.1 L255.1,327.6 L98.3,327.5 Z" fill="#8c8c8c" fill-opacity="0.10"/>
 <path d="M98.3,280.1 L255.1,288.1 L426.9,299.5 L583.7,302.2 L583.7,318.1 L426.9,308.3 L255.1,318.1 L98.3,292.9 Z" fill="#8c8c8c" fill-opacity="0.10"/>
 <path d="M98.3,148.7 L255.1,191.2 L426.9,179.5 L583.7,188.5 L583.7,272.8 L426.9,224.6 L255.1,232.2 L98.3,199.8 Z" fill="#2b6cb0" fill-opacity="0.10"/>
@@ -28,9 +29,9 @@
 <path d="M98.3,150.1 L255.1,144.3 L426.9,167.8 L583.7,180.4 L583.7,241.3 L426.9,258.9 L255.1,226.7 L98.3,228.7 Z" fill="#2b6cb0" fill-opacity="0.10"/>
 <path d="M98.3,155.0 L255.1,173.2 L426.9,183.8 L583.7,186.7 L583.7,233.6 L426.9,259.6 L255.1,238.0 L98.3,213.6 Z" fill="#2b6cb0" fill-opacity="0.10"/>
 <path d="M98.3,146.2 L255.1,157.5 L426.9,196.1 L583.7,237.7 L583.7,261.8 L426.9,240.3 L255.1,269.2 L98.3,223.9 Z" fill="#2b6cb0" fill-opacity="0.10"/>
-<path d="M98.3,132.0 L255.1,173.4 L426.9,171.3 L583.7,235.7 L583.7,268.6 L426.9,259.9 L255.1,273.6 L98.3,225.1 Z" fill="#2b6cb0" fill-opacity="0.10"/>
 <path d="M98.3,136.9 L255.1,150.4 L426.9,187.4 L583.7,185.5 L583.7,234.9 L426.9,231.6 L255.1,225.1 L98.3,209.1 Z" fill="#8c8c8c" fill-opacity="0.10"/>
 <path d="M98.3,148.8 L255.1,175.0 L426.9,163.5 L583.7,191.5 L583.7,244.4 L426.9,229.6 L255.1,232.2 L98.3,228.1 Z" fill="#1b1b1b" fill-opacity="0.10"/>
+<path d="M98.3,179.8 L255.1,213.3 L426.9,226.6 L583.7,243.4 " fill="none" stroke="#2b6cb0" stroke-width="2" stroke-linejoin="round" stroke-linecap="round" stroke-dasharray="4,2"/>
 <path d="M98.3,321.4 L255.1,326.9 L426.9,335.9 L583.7,343.2 " fill="none" stroke="#8c8c8c" stroke-width="1.6" stroke-linejoin="round" stroke-linecap="round" stroke-dasharray="7,4"/>
 <path d="M98.3,284.8 L255.1,296.5 L426.9,306.7 L583.7,309.9 " fill="none" stroke="#8c8c8c" stroke-width="1.6" stroke-linejoin="round" stroke-linecap="round"/>
 <path d="M98.3,156.3 L255.1,215.0 L426.9,214.0 L583.7,234.3 " fill="none" stroke="#2b6cb0" stroke-width="2" stroke-linejoin="round" stroke-linecap="round" stroke-dasharray="2,3"/>
@@ -38,7 +39,6 @@
 <path d="M98.3,167.2 L255.1,182.9 L426.9,222.7 L583.7,194.0 " fill="none" stroke="#2b6cb0" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/>
 <path d="M98.3,204.4 L255.1,218.6 L426.9,224.0 L583.7,195.4 " fill="none" stroke="#2b6cb0" stroke-width="2" stroke-linejoin="round" stroke-linecap="round" stroke-dasharray="6,2"/>
 <path d="M98.3,216.1 L255.1,220.8 L426.9,207.9 L583.7,245.3 " fill="none" stroke="#2b6cb0" stroke-width="2" stroke-linejoin="round" stroke-linecap="round" stroke-dasharray="8,2"/>
-<path d="M98.3,179.8 L255.1,213.3 L426.9,226.6 L583.7,243.4 " fill="none" stroke="#2b6cb0" stroke-width="2" stroke-linejoin="round" stroke-linecap="round" stroke-dasharray="4,2"/>
 <path d="M98.3,142.6 L255.1,213.2 L426.9,223.8 L583.7,212.6 " fill="none" stroke="#8c8c8c" stroke-width="2" stroke-linejoin="round" stroke-linecap="round" stroke-dasharray="2,3"/>
 <path d="M98.3,158.4 L255.1,228.8 L426.9,202.9 L583.7,237.0 " fill="none" stroke="#1b1b1b" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/>
 <text x="618.0" y="198.0" font-size="11" fill="#2b6cb0">supdb (no advice)</text>

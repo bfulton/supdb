@@ -1534,6 +1534,13 @@ pub enum Encryption {
 #[derive(Clone)]
 pub struct CreateSeam(pub std::sync::Arc<dyn Fn() + Send + Sync>);
 
+#[cfg(feature = "testing")]
+impl std::fmt::Debug for CreateSeam {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("CreateSeam")
+    }
+}
+
 /// When a segment's key section is held to its checksum row
 /// (`Options::key_check`): the CRC-32C of every 16 KiB piece of the
 /// section, four pieces hashed at a time (`block::crc32_x4`).
@@ -1583,7 +1590,7 @@ pub enum KeyCheck {
     Never,
 }
 
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct Options {
     /// When a commit is made durable (`SyncPolicy`): `Always`, the default,
     /// syncs the log at every commit; `EveryN` every `n` commits; and
@@ -3392,7 +3399,7 @@ pub struct Options {
     /// and its form file's, each an extent under the name it had in the
     /// directory, and the manifest that lists their places is sealed as a
     /// slot is (`vault::Vault::one`); `supdb-cipheronefile` and
-    /// `supdb-cipherautoonefile` are those arms. Refused beside the manifest's shape that
+    /// `supdb-ingestcipherautoonefile` are those arms. Refused beside the manifest's shape that
     /// names a segment before its sync (`manifest_pending`), which the
     /// room's reuse rests on. Off; `supdb-onefile` is the arm.
     #[doc(hidden)]
@@ -4315,8 +4322,8 @@ pub struct Options {
     /// in both orders where the three-rep sittings had read them level or
     /// ahead, and the row's whole order (`--reps 2`, both bounds) read
     /// every cell by the arms' position and the hot-raw policy's coin.
-    /// Unresolved, so off: `supdb-zrewarmturn` looks at every turn, and
-    /// `supdb-zrewarmtick` at the step alone.
+    /// Unresolved, so off, which looks at the step alone:
+    /// `supdb-zrewarmturn` looks at every turn.
     #[doc(hidden)]
     pub zpages_rewarm_every_turn: bool,
     /// Whether a partition's form file may be the stride form (`ZStride`).

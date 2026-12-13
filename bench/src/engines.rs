@@ -864,9 +864,6 @@ pub struct Supdb {
     /// supdb arm took the engine's durable default for as long as none set
     /// it, `supdb-ingest` included, which sat in the buffered row.
     durable: bool,
-    /// Whether the writer keeps the range-read structure current at each
-    /// commit; `supdb-forms`.
-    forms: bool,
     /// Whether the sorted unsealed keys are the state's, built once and
     /// carried forward, or each handle's own sorted afresh; `supdb-snap`.
     snap: bool,
@@ -1006,19 +1003,19 @@ pub struct Supdb {
     rewarmtrim: bool,
     /// The rewarm's look at every turn of the segment work's loop
     /// (`Options::zpages_rewarm_every_turn`), `None` for the engine's
-    /// default: `supdb-zrewarmturn` looks at every turn, `supdb-zrewarmtick`
-    /// at the controller's step alone.
+    /// default, which looks at the controller's step alone:
+    /// `supdb-zrewarmturn` looks at every turn.
     zrewarmturn: Option<bool>,
     /// A flush whose writes were all durable before it answered once its
     /// seal is readable, the seal's fsync and its manifest left to the
     /// segment work's loop (`Options::drain_answers_readable`), `None` for
-    /// the engine's default: `supdb-drainreadable` answers so and
-    /// `supdb-drainstrict` waits for the seal's fsync.
+    /// the engine's default, which answers so: `supdb-drainstrict` waits
+    /// for the seal's fsync.
     drainreadable: Option<bool>,
     /// A flush over writes no sync has covered pays the sync it owes
     /// beside its seal and is answered at the seal's readable landing
     /// (`Options::drain_syncs_beside`), `None` for the engine's default:
-    /// `supdb-ingestsyncbeside` and `supdb-syncbeside` pin it on.
+    /// `supdb-ingestsyncbeside` pins it on.
     syncbeside: Option<bool>,
     /// A run of ordered ingest begun in a file made ahead of it
     /// (`Options::run_spare`), `None` for the engine's default:
@@ -1130,7 +1127,8 @@ pub struct Supdb {
     /// EXPERIMENT: the deltas from which the upkeep thread converts a sparse
     /// form the walks have read `CONVREADS` entries of to a copy
     /// (`Options::forms_convert_from`, `forms_convert_reads`), from
-    /// `DENSEFROM`: `supdb-densefrom` and `supdb-ingestdensefrom`.
+    /// `DENSEFROM` and `CONVREADS` (128 where unset):
+    /// `supdb-densefrom` and `supdb-ingestdensefrom`.
     densefrom: usize,
     /// A burst's batch filed in the commit building the forms its settle
     /// filed into (`Options::forms_settle_builds_filed` on):
@@ -1172,12 +1170,9 @@ pub struct Supdb {
     /// first taken with.
     zpages_settle: bool,
     /// The second form the controller's to choose (`Options::zpages` at
-    /// `ZPages::Auto`), named explicitly: `supdb-autozpages` beside
-    /// `supdb`, and `supdb-nocacheautozpages` beside `supdb-nocache`. The
-    /// controller is the engine's default, so each is its base's shape
-    /// under the name the rows and the pairings before the default moved
-    /// carry; the pair that prices the controller is the base against the
-    /// arm below.
+    /// `ZPages::Auto`), named explicitly where an arm moves something of
+    /// the controller's beside it. The controller is the engine's default,
+    /// so the pair that prices it is `supdb` against the arm below.
     zpages_auto: bool,
     /// The second form off (`Options::zpages` at `ZPages::Off`): the raw
     /// form alone, the shape the engine shipped before the controller was
@@ -1188,8 +1183,8 @@ pub struct Supdb {
     zpages_off: bool,
     /// The controller's bounded arm that buys its first form at SUSPECT on
     /// the model's prediction (`Options::zpages_build_eager`):
-    /// `supdb-nocacheautozpageseager`, the pair against
-    /// `supdb-nocacheautozpages` under a bound.
+    /// `supdb-nocacheautozpageseager`, the pair against `supdb-nocache`
+    /// under a bound.
     zpages_buildeager: bool,
     /// The record coding with every tail stored raw (`Options::zpages_raw_tails`
     /// and the record coding it implies): `supdb-nocachezpagesrecordraw`, and
@@ -1262,8 +1257,8 @@ pub struct Supdb {
     /// `supdb-zstridealldropagain`; the engine's where `None`.
     zdropagain: Option<bool>,
     /// A conversion's file dropped as it is built and asked back
-    /// (`Options::zpages_convert_drops_output`): `supdb-zstrideallcdrop`,
-    /// `supdb-zstridealldropagaincdrop`; the engine's where `None`.
+    /// (`Options::zpages_convert_drops_output`): `supdb-zstrideallcdrop`;
+    /// the engine's where `None`.
     zconvdrop: Option<bool>,
     /// The stride form takes keys that are numbers with gaps between them
     /// (`Options::zpages_stride_sparse`): `supdb-zsparse`; the engine's
@@ -1426,9 +1421,7 @@ struct Policy {
     cipher_log: bool,
     /// The compact form's controller under a cipher
     /// (`Options::zpages_under_cipher`), where an arm pins it, and the
-    /// engine's otherwise: on in `supdb-cipherauto` and
-    /// `supdb-ingestcipherauto`, the arms that priced it before it was
-    /// shipped on, and off in `supdb-ciphernoauto` and
+    /// engine's otherwise, which is on: off in `supdb-ciphernoauto` and
     /// `supdb-ingestciphernoauto`, the shape before, a store under a
     /// cipher left in the raw form.
     cipher_auto: Option<bool>,
@@ -1436,19 +1429,19 @@ struct Policy {
     /// ahead at landing started by the controller's budget alone
     /// (`Options::zpages_land_cache_pct` at zero), where the engine starts
     /// them past a share of the store's own cache as well:
-    /// `supdb-cipherautolandmodel`, beside `supdb-cipherauto`, the shape
+    /// `supdb-cipherautolandmodel`, beside `supdb-cipher`, the shape
     /// before.
     cipher_land_model: bool,
     /// The store under a cipher with the controller on and its merges
     /// asking nothing ahead of their walks of their inputs
     /// (`Options::merge_read_ahead_cipher` at zero), where the engine asks
     /// a window ahead, a window whole: `supdb-cipherautomergeapart`, beside
-    /// `supdb-cipherauto`, the shape before.
+    /// `supdb-cipher`, the shape before.
     cipher_merge_apart: bool,
     /// The store under a cipher with the controller on and its merges
     /// reading their inputs beside the store's cache
     /// (`StoreCipher::merges_beside_cache`): `supdb-cipherautomergestream`,
-    /// beside `supdb-cipherauto`, which reads them through it.
+    /// beside `supdb-cipher`, which reads them through it.
     cipher_merge_stream: bool,
     partition: bool,
     drain: bool,
@@ -1596,19 +1589,19 @@ struct Policy {
     rewarmtrim: bool,
     /// The rewarm's look at every turn of the segment work's loop
     /// (`Options::zpages_rewarm_every_turn`), `None` for the engine's
-    /// default: `supdb-zrewarmturn` looks at every turn, `supdb-zrewarmtick`
-    /// at the controller's step alone.
+    /// default, which looks at the controller's step alone:
+    /// `supdb-zrewarmturn` looks at every turn.
     zrewarmturn: Option<bool>,
     /// A flush whose writes were all durable before it answered once its
     /// seal is readable, the seal's fsync and its manifest left to the
     /// segment work's loop (`Options::drain_answers_readable`), `None` for
-    /// the engine's default: `supdb-drainreadable` answers so and
-    /// `supdb-drainstrict` waits for the seal's fsync.
+    /// the engine's default, which answers so: `supdb-drainstrict` waits
+    /// for the seal's fsync.
     drainreadable: Option<bool>,
     /// A flush over writes no sync has covered pays the sync it owes
     /// beside its seal and is answered at the seal's readable landing
     /// (`Options::drain_syncs_beside`), `None` for the engine's default:
-    /// `supdb-ingestsyncbeside` and `supdb-syncbeside` pin it on.
+    /// `supdb-ingestsyncbeside` pins it on.
     syncbeside: Option<bool>,
     /// A run of ordered ingest begun in a file made ahead of it
     /// (`Options::run_spare`), `None` for the engine's default:
@@ -1728,7 +1721,7 @@ struct Policy {
     /// `supdb-nocachezpagessettle`.
     zpages_settle: bool,
     /// The form the controller's (`Options::zpages` at `ZPages::Auto`):
-    /// `supdb-autozpages`, `supdb-nocacheautozpages`.
+    /// the arms that move something of the controller's beside it.
     zpages_auto: bool,
     /// The controller's bounded arm with the eager entry
     /// (`Options::zpages_build_eager`): `supdb-nocacheautozpageseager`.
@@ -1806,8 +1799,8 @@ struct Policy {
     /// A conversion's file written back and dropped as it is built and
     /// asked back where it is taken in, so that its pages carry no buffer
     /// heads (`Options::zpages_convert_drops_output`):
-    /// `supdb-zstrideallcdrop` beside `supdb-zstrideall`, and
-    /// `supdb-zstridealldropagaincdrop` beside `supdb-zstridealldropagain`.
+    /// `supdb-zstrideallcdrop` beside `supdb-zstrideall`, and `supdb`
+    /// beside `supdb-zstridealldropagain`.
     zconvdrop: Option<bool>,
     /// The stride form's sparse variant, for partitions whose keys are
     /// numbers with gaps between them -- random ids, a sequence with holes
@@ -2048,9 +2041,8 @@ impl Policy {
     /// controller's step and the crossing asks for no raw pages. The engine
     /// before any of the nine, which it ships every one of now:
     /// `supdb-zloadend` is this policy with the three about the load's end,
-    /// the engine before the stride form, and
-    /// `supdb-zstridealldropagaincdrop` is it with all nine, which is
-    /// `supdb`. The arms priced over that engine are this policy with the
+    /// the engine before the stride form, and `supdb` is it with all
+    /// nine. The arms priced over that engine are this policy with the
     /// options they name, so each stays the shape it was priced in.
     fn zblock() -> Policy {
         Policy {
@@ -2308,21 +2300,7 @@ impl Supdb {
         )
     }
 
-    /// `supdb-cipher` and `supdb-ingestcipher` with the compact form's
-    /// controller pinned on (`Policy::cipher_auto`), the arms that priced
-    /// it before it shipped on.
-    pub fn create_cipherauto(path: &Path) -> Res<Supdb> {
-        Supdb::with_policy(
-            path,
-            Policy {
-                cipher: true,
-                cipher_auto: Some(true),
-                ..Policy::default()
-            },
-        )
-    }
-
-    /// `supdb-cipherauto` with its builds ahead at landing started by the
+    /// `supdb-cipher` with the controller pinned on and its builds ahead at landing started by the
     /// controller's budget alone (`Policy::cipher_land_model`):
     /// `supdb-cipherautolandmodel`.
     pub fn create_cipherauto_landmodel(path: &Path) -> Res<Supdb> {
@@ -2337,7 +2315,7 @@ impl Supdb {
         )
     }
 
-    /// `supdb-cipherauto` with its merges reading their inputs beside the
+    /// `supdb-cipher` with the controller pinned on and its merges reading their inputs beside the
     /// store's cache (`Policy::cipher_merge_stream`):
     /// `supdb-cipherautomergestream`.
     pub fn create_cipherauto_mergestream(path: &Path) -> Res<Supdb> {
@@ -2352,7 +2330,7 @@ impl Supdb {
         )
     }
 
-    /// `supdb-cipherauto` with its merges asking ahead in one window for
+    /// `supdb-cipher` with the controller pinned on and its merges asking ahead in one window for
     /// every input and over their records alone (`Policy::aheadflat`,
     /// `Options::merge_ahead_shares` off): `supdb-cipherautoaheadflat`.
     pub fn create_cipherauto_aheadflat(path: &Path) -> Res<Supdb> {
@@ -2367,7 +2345,7 @@ impl Supdb {
         )
     }
 
-    /// `supdb-cipherauto` with its merges asking nothing ahead of their
+    /// `supdb-cipher` with the controller pinned on and its merges asking nothing ahead of their
     /// walks (`Policy::cipher_merge_apart`): `supdb-cipherautomergeapart`.
     pub fn create_cipherauto_mergeapart(path: &Path) -> Res<Supdb> {
         Supdb::with_policy(
@@ -2385,7 +2363,7 @@ impl Supdb {
     /// (`ZPages::Always`, the stride form off): `supdb-cipherzpages`, every
     /// partition's form file built at its landing and every read of a
     /// covered partition through it, which is the form priced by itself
-    /// under a cipher where `supdb-cipherauto` prices the controller's
+    /// under a cipher where `supdb-cipher` prices the controller's
     /// choice of it.
     pub fn create_cipher_zpages(path: &Path) -> Res<Supdb> {
         Supdb::with_policy(
@@ -2412,19 +2390,6 @@ impl Supdb {
                 cipher: true,
                 zpages: true,
                 zstride: Some(supdb::ZStride::Forced),
-                ..Policy::default()
-            },
-        )
-    }
-
-    pub fn create_ingest_cipherauto(path: &Path) -> Res<Supdb> {
-        Supdb::with_policy(
-            path,
-            Policy {
-                cipher: true,
-                cipher_auto: Some(true),
-                partition: false,
-                durable: false,
                 ..Policy::default()
             },
         )
@@ -2781,20 +2746,7 @@ impl Supdb {
         )
     }
 
-    /// `supdb-cipherauto` kept in one file: `supdb-cipherautoonefile`.
-    pub fn create_cipherauto_onefile(path: &Path) -> Res<Supdb> {
-        Supdb::with_policy(
-            path,
-            Policy {
-                cipher: true,
-                cipher_auto: Some(true),
-                onefile: true,
-                ..Policy::default()
-            },
-        )
-    }
-
-    /// `supdb-ingestcipherauto` kept in one file:
+    /// `supdb-ingestcipher` kept in one file, the controller pinned on:
     /// `supdb-ingestcipherautoonefile`.
     pub fn create_ingest_cipherauto_onefile(path: &Path) -> Res<Supdb> {
         Supdb::with_policy(
@@ -2977,26 +2929,6 @@ impl Supdb {
                 zhotbeside: Some(true),
                 zdriveend: Some(true),
                 zcrossraw: Some(true),
-                zconvdrop: Some(true),
-                ..Policy::zblock()
-            },
-        )
-    }
-
-    /// `supdb-zstridealldropagain` with the same:
-    /// `supdb-zstridealldropagaincdrop`.
-    pub fn create_zstride_all_dropagain_cdrop(path: &Path) -> Res<Supdb> {
-        Supdb::with_policy(
-            path,
-            Policy {
-                zstride: Some(supdb::ZStride::Forced),
-                zstride_room: Some(true),
-                zstride_convert: Some(true),
-                zaskdropped: Some(true),
-                zhotbeside: Some(true),
-                zdriveend: Some(true),
-                zcrossraw: Some(true),
-                zdropagain: Some(true),
                 zconvdrop: Some(true),
                 ..Policy::zblock()
             },
@@ -3271,30 +3203,14 @@ impl Supdb {
         )
     }
 
-    /// `supdb` with the range-read structure maintained at every commit
-    /// whether or not anyone holds a handle to read it, which is the
-    /// shape before the regime was asked of the store: it prices the
-    /// gate, since `supdb` maintains only once a caller's handle is live.
-    /// The pair differs by one option and needs no matching.
-    pub fn create_forms(path: &Path) -> Res<Supdb> {
-        Supdb::with_policy(
-            path,
-            Policy {
-                forms: true,
-                ..Policy::default()
-            },
-        )
-    }
-
     /// `supdb` in every respect but where the sorted unsealed keys live:
     /// each handle's own, sorted from nothing whenever it goes stale,
     /// which is the shape before they were published in the state. The
     /// pair differs by one option and needs no matching.
-    /// `supdb` maintaining at every commit as `supdb-forms` does, but
-    /// settling only: no form built for an overlaid block and nothing
-    /// published. Between the two it says whether that arm's gain on the
-    /// threaded scan mix is the settling or the forms, which the counts
-    /// say cannot be adoption.
+    /// `supdb` maintaining at every commit, but settling only: no form
+    /// built for an overlaid block and nothing published. Beside `supdb`
+    /// it says whether a gain on the threaded scan mix is the settling or
+    /// the forms, which the counts say cannot be adoption.
     pub fn create_settle(path: &Path) -> Res<Supdb> {
         Supdb::with_policy(
             path,
@@ -3611,7 +3527,7 @@ impl Supdb {
     /// `supdb-cache64tofit` with the second form the controller's to
     /// choose: the block cache's merged forms over the hot blocks, kept to
     /// fit 64 MB, beside the compact form for the rest of the store. The
-    /// pair against `supdb-nocacheautozpages` prices the cache under a
+    /// pair against `supdb-nocache` prices the cache under a
     /// bound: what E, A, B and F gain from the merged forms of the Zipfian
     /// head against what the point reads lose to the page cache the cache
     /// displaces; against `supdb-cache64tofit`, what the compact form adds
@@ -3817,42 +3733,12 @@ impl Supdb {
         )
     }
 
-    /// `supdb` answering a flush whose writes were all durable before it
-    /// once its seal's segments are published, the option pinned on
-    /// (`Options::drain_answers_readable`, the engine's default): the
-    /// directory's fsync, the seal's fsyncs and its manifest slot follow in
-    /// the segment work's loop. `supdb-drainreadable`, the arm it was
-    /// priced as.
-    pub fn create_drainreadable(path: &Path) -> Res<Supdb> {
-        Supdb::with_policy(
-            path,
-            Policy {
-                drainreadable: Some(true),
-                ..Policy::default()
-            },
-        )
-    }
-
-    /// `supdb` whose flush pays the sync it owes beside its seal and is
-    /// answered at the seal's readable landing, the option pinned on
-    /// (`Options::drain_syncs_beside`, the engine's default): a durable
-    /// store owes nothing, so it prices the option's cost where it does
-    /// nothing. `supdb-syncbeside`.
-    pub fn create_syncbeside(path: &Path) -> Res<Supdb> {
-        Supdb::with_policy(
-            path,
-            Policy {
-                syncbeside: Some(true),
-                ..Policy::default()
-            },
-        )
-    }
-
-    /// `supdb-ingest` as `supdb-syncbeside`: the buffered drain, whose
-    /// writes no sync has covered, pays its log's sync beside its seal
-    /// and is answered at the readable landing, where it waited for its
-    /// slot's fdatasync. `supdb-ingestsyncbeside`, the arm it was priced
-    /// as.
+    /// `supdb-ingest` with the drain's sync beside its seal pinned on
+    /// (`Options::drain_syncs_beside`, the engine's default): the buffered
+    /// drain, whose writes no sync has covered, pays its log's sync beside
+    /// its seal and is answered at the readable landing, where it waited
+    /// for its slot's fdatasync. `supdb-ingestsyncbeside`, the arm it was
+    /// priced as; no arm turns the option off.
     pub fn create_ingest_syncbeside(path: &Path) -> Res<Supdb> {
         Supdb::with_policy(
             path,
@@ -3915,18 +3801,6 @@ impl Supdb {
             path,
             Policy {
                 zrewarmturn: Some(true),
-                ..Policy::default()
-            },
-        )
-    }
-
-    /// `supdb` with the rewarm's look at the controller's step alone, once
-    /// a census interval (`Options::zpages_rewarm_every_turn` off).
-    pub fn create_zrewarmtick(path: &Path) -> Res<Supdb> {
-        Supdb::with_policy(
-            path,
-            Policy {
-                zrewarmturn: Some(false),
                 ..Policy::default()
             },
         )
@@ -4323,7 +4197,7 @@ impl Supdb {
         )
     }
 
-    /// `supdb-cache64tofitautozpagesdropland50` with the residency bar kept
+    /// `supdb-cache64tofit` with the residency bar kept
     /// past the selector's line (`Options::zpages_land_cold_past` off),
     /// `supdb-cache64tofitautozpagesdropland50coldskip`: a partition found
     /// cold left to the controller's build whatever the store's state.
@@ -4488,23 +4362,6 @@ impl Supdb {
         )
     }
 
-    /// `supdb` with the second form the controller's to choose
-    /// (`Options::zpages` at `ZPages::Auto`), and nothing else moved:
-    /// `supdb-autozpages`. The pair against `supdb` prices the controller
-    /// in memory, where it must build nothing and the pair must read
-    /// level, and out of core, where it must reach the form and the cells
-    /// after the entry read against the forced arm's. Chosen by hand, as
-    /// `ab --arms supdb,supdb-autozpages`.
-    pub fn create_auto_zpages(path: &Path) -> Res<Supdb> {
-        Supdb::with_policy(
-            path,
-            Policy {
-                zpages_auto: true,
-                ..Policy::default()
-            },
-        )
-    }
-
     /// `supdb` with the second form off (`Options::zpages` at
     /// `ZPages::Off`), and nothing else moved: `supdb-nozpages`, the raw
     /// form alone, the shape the engine shipped before the controller was
@@ -4521,28 +4378,14 @@ impl Supdb {
         )
     }
 
-    /// `supdb-nocache` with the second form the controller's to choose:
-    /// `supdb-nocacheautozpages`, the pair against `supdb-nocache` and
-    /// against `supdb-nocachezpages`, which forces what this arm decides.
-    pub fn create_nocache_auto_zpages(path: &Path) -> Res<Supdb> {
-        Supdb::with_policy(
-            path,
-            Policy {
-                block_cache: false,
-                zpages_auto: true,
-                ..Policy::default()
-            },
-        )
-    }
-
-    /// `supdb-nocacheautozpages` with the eager entry
+    /// `supdb-nocache` with the eager entry
     /// (`Options::zpages_build_eager`): the controller buys the form at
     /// SUSPECT on the model's prediction once the sampler has priced it
     /// and the partitions have stood for the settle, instead of after the
-    /// rent. The pair against `supdb-nocacheautozpages` differs by that one
+    /// rent. The pair against `supdb-nocache` differs by that one
     /// option and prices, under a bound, the read passes the rent's wait
     /// leaves raw against what an eager build costs the load. Chosen by
-    /// hand, as `ab --arms supdb-nocacheautozpages,supdb-nocacheautozpageseager
+    /// hand, as `ab --arms supdb-nocache,supdb-nocacheautozpageseager
     /// --bound ...`.
     pub fn create_nocache_auto_zpages_eager(path: &Path) -> Res<Supdb> {
         Supdb::with_policy(
@@ -4570,6 +4413,13 @@ impl Supdb {
     }
 
     fn with_policy(path: &Path, policy: Policy) -> Res<Supdb> {
+        // A dry open (`shape_of`): the arm's shape taken below, and
+        // nothing made. The tests' alone: a binary the suite times has
+        // none of it.
+        #[cfg(test)]
+        let dry = DRY.with(|d| d.get());
+        #[cfg(not(test))]
+        let dry = false;
         let Policy {
             dir_key,
             cipher,
@@ -4711,7 +4561,9 @@ impl Supdb {
         // What the engine ships, so an arm that pins nothing inherits it
         // rather than restating it and drifting from it.
         let base_seal_max_pct = supdb::Options::default().seal_max_pct;
-        std::fs::create_dir_all(path).map_err(|e| e.to_string())?;
+        if !dry {
+            std::fs::create_dir_all(path).map_err(|e| e.to_string())?;
+        }
         // Checksums off in the segments, because LMDB has none and the axis
         // is equalizable -- the same call `supdb-durable` makes, and the
         // fairness gate refused to rank this arm until it was made here too.
@@ -5058,6 +4910,19 @@ impl Supdb {
                 opts.direct_ingest = false;
             }
         }
+        // The arm's shape, for a dry open: the engine's options as the arm
+        // opens the store, and what the suite does beside them by the arm's
+        // policy, the encryption's included.
+        #[cfg(test)]
+        if dry {
+            let beside = format!(
+                "dir_key {dir_key} cipher {cipher} cache {cipher_cache} stream {cipher_merge_stream} \
+                 drain {drain} durable {durable} ordread {ordread} zpages {zpages} \
+                 zpages_settle {zpages_settle} shared {shared} ownhandle {ownhandle}"
+            );
+            DRY_SHAPE.with(|p| *p.borrow_mut() = Some(format!("{opts:?} | {beside}")));
+            return Err(DRY_OPEN.to_string());
+        }
         opts.encryption = encryption_of(
             dir_key,
             cipher,
@@ -5101,7 +4966,6 @@ impl Supdb {
             block_cache,
             durable,
             budget,
-            forms,
             snap,
             settle,
             sealcap,
@@ -5781,7 +5645,6 @@ impl Engine for Supdb {
         if self.cipher {
             let zstride = self.zstride == Some(supdb::ZStride::Forced);
             return match self.durable {
-                true if self.onefile && self.cipher_auto == Some(true) => "supdb-cipherautoonefile",
                 false if self.onefile && self.cipher_auto == Some(true) => {
                     "supdb-ingestcipherautoonefile"
                 }
@@ -5802,8 +5665,6 @@ impl Engine for Supdb {
                 true if self.cipher_auto == Some(true) && self.aheadflat => {
                     "supdb-cipherautoaheadflat"
                 }
-                true if self.cipher_auto == Some(true) => "supdb-cipherauto",
-                false if self.cipher_auto == Some(true) => "supdb-ingestcipherauto",
                 true if self.cipher_auto == Some(false) => "supdb-ciphernoauto",
                 false if self.cipher_auto == Some(false) => "supdb-ingestciphernoauto",
                 true if self.cipher_cache != 0 => "supdb-cipher64",
@@ -5898,7 +5759,6 @@ impl Engine for Supdb {
             } else if zdropraw && zlandpct > 0 {
                 match zlandpct {
                     25 => "supdb-cache64tofitautozpagesdropland25",
-                    50 => "supdb-cache64tofitautozpagesdropland50",
                     75 => "supdb-cache64tofitautozpagesdropland75",
                     100 => "supdb-cache64tofitautozpagesdropland100",
                     _ => "supdb-cache64tofitautozpagesdropland",
@@ -6006,11 +5866,7 @@ impl Engine for Supdb {
             };
         }
         if self.zconvdrop == Some(true) {
-            return if self.zdropagain == Some(true) {
-                "supdb-zstridealldropagaincdrop"
-            } else {
-                "supdb-zstrideallcdrop"
-            };
+            return "supdb-zstrideallcdrop";
         }
         if self.zmemoslab {
             return if self.zstride == Some(supdb::ZStride::Forced) {
@@ -6299,21 +6155,11 @@ impl Engine for Supdb {
         if self.zrewarmturn == Some(true) {
             return "supdb-zrewarmturn";
         }
-        if self.zrewarmturn == Some(false) {
-            return "supdb-zrewarmtick";
-        }
-        if self.drainreadable == Some(true) {
-            return "supdb-drainreadable";
-        }
         if self.drainreadable == Some(false) {
             return "supdb-drainstrict";
         }
         if self.syncbeside == Some(true) {
-            return if self.partition {
-                "supdb-syncbeside"
-            } else {
-                "supdb-ingestsyncbeside"
-            };
+            return "supdb-ingestsyncbeside";
         }
         if self.runspare == Some(false) {
             return if self.partition {
@@ -6363,9 +6209,6 @@ impl Engine for Supdb {
         if self.sealcap.is_some() {
             return "supdb-noseal";
         }
-        if self.forms {
-            return "supdb-forms";
-        }
         if !self.snap {
             return "supdb-nosnap";
         }
@@ -6380,14 +6223,8 @@ impl Engine for Supdb {
         if self.zpages_off {
             return "supdb-nozpages";
         }
-        if self.zpages_auto {
-            return if self.block_cache {
-                "supdb-autozpages"
-            } else if self.zpages_buildeager {
-                "supdb-nocacheautozpageseager"
-            } else {
-                "supdb-nocacheautozpages"
-            };
+        if self.zpages_auto && self.zpages_buildeager {
+            return "supdb-nocacheautozpageseager";
         }
         if self.zpages && zstride {
             return if self.zpages_prefetch {
@@ -9304,7 +9141,6 @@ macro_rules! roster {
         [
             "supdb",
             "supdb-nozpages",
-            "supdb-forms",
             "supdb-settle",
             "supdb-nosnap",
             "supdb-noadvice",
@@ -9320,13 +9156,13 @@ macro_rules! roster {
     };
 }
 #[cfg(faster)]
-pub const ARMS: [&str; 15] = ARMS_EVERYWHERE;
+pub const ARMS: [&str; 14] = ARMS_EVERYWHERE;
 #[cfg(not(faster))]
-pub const ARMS: [&str; 13] = roster!();
+pub const ARMS: [&str; 12] = roster!();
 /// `ARMS` as a host that builds FASTER has it, named on every host: the
 /// order the figures draw a row's curves in (`drawn_order`), since a row is
 /// drawn wherever it is read and not only where it was measured.
-pub const ARMS_EVERYWHERE: [&str; 15] = roster!("supdb-heldnoframes", "faster");
+pub const ARMS_EVERYWHERE: [&str; 14] = roster!("supdb-heldnoframes", "faster");
 
 /// The arms a bounded run (`Scale::Ooc`) measures by default: the default
 /// and the three shipping options whose difference is what a read past
@@ -9431,7 +9267,6 @@ pub fn write_once(arm: &str) -> bool {
 pub fn guarantee(arm: &str) -> Option<Guarantee> {
     Some(match arm {
         "supdb"
-        | "supdb-forms"
         | "supdb-settle"
         | "supdb-noseal"
         | "supdb-lazyforms"
@@ -9448,10 +9283,8 @@ pub fn guarantee(arm: &str) -> Option<Guarantee> {
         | "supdb-cipher"
         | "supdb-cipher64"
         | "supdb-cipherlog"
-        | "supdb-cipherauto"
         | "supdb-ciphernoauto"
         | "supdb-cipheronefile"
-        | "supdb-cipherautoonefile"
         | "supdb-cipherautolandmodel"
         | "supdb-cipherautomergeapart"
         | "supdb-cipherautomergestream"
@@ -9480,16 +9313,13 @@ pub fn guarantee(arm: &str) -> Option<Guarantee> {
         | "supdb-zfilterahead"
         | "supdb-nocachezpagesfilterahead"
         | "supdb-nocachezpagessettle"
-        | "supdb-autozpages"
         | "supdb-nozpages"
-        | "supdb-nocacheautozpages"
         | "supdb-cache64tofit"
         | "supdb-cache64tofitautozpages"
         | "supdb-cache128tofitautozpages"
         | "supdb-cache256tofitautozpages"
         | "supdb-cache64tofitautozpagesdrop"
         | "supdb-cache64tofitautozpagesdropland25"
-        | "supdb-cache64tofitautozpagesdropland50"
         | "supdb-cache64tofitautozpagesdropland75"
         | "supdb-cache64tofitautozpagesdropland100"
         | "supdb-cache64tofitautozpagesdropland50coldskip"
@@ -9530,7 +9360,6 @@ pub fn guarantee(arm: &str) -> Option<Guarantee> {
         | "supdb-settlelazyraw"
         | "supdb-rewarmtrim"
         | "supdb-zrewarmturn"
-        | "supdb-zrewarmtick"
         | "supdb-formsoffbuilt"
         | "supdb-formson"
         | "supdb-nopacesyncs"
@@ -9573,7 +9402,6 @@ pub fn guarantee(arm: &str) -> Option<Guarantee> {
         | "supdb-zdropagain"
         | "supdb-zstridealldropagain"
         | "supdb-zstrideallcdrop"
-        | "supdb-zstridealldropagaincdrop"
         | "supdb-zsparse"
         | "supdb-zsparsebuild"
         | "supdb-zsparsebuildstep"
@@ -9586,9 +9414,7 @@ pub fn guarantee(arm: &str) -> Option<Guarantee> {
         | "supdb-zstrideallslab"
         | "supdb-onefile"
         | "supdb-ingestonefile"
-        | "supdb-drainreadable"
         | "supdb-drainstrict"
-        | "supdb-syncbeside"
         | "supdb-runcreate"
         | "supdb-zdriveend"
         | "supdb-zcrossraw"
@@ -9637,7 +9463,6 @@ pub fn guarantee(arm: &str) -> Option<Guarantee> {
         | "supdb-ingestdirkey"
         | "supdb-ingestcipher"
         | "supdb-ingestcipherlog"
-        | "supdb-ingestcipherauto"
         | "supdb-ingestciphernoauto"
         | "supdb-ingestcipherautoonefile"
         // A write-once segment makes nothing durable before its one sync.
@@ -9695,12 +9520,14 @@ pub fn idle_sleep_env() -> bool {
 }
 
 /// The reads a light form takes before its conversion for
-/// `supdb-densefrom`, from `CONVREADS` (none where unset).
+/// `supdb-densefrom`, from `CONVREADS`: 128 where unset, the value the
+/// experiment measured (`Options::forms_convert_reads`), so that unset
+/// the pair is a shape of its own and not the engine's default.
 fn conv_reads_env() -> u32 {
     std::env::var("CONVREADS")
         .ok()
         .and_then(|v| v.parse().ok())
-        .unwrap_or(0)
+        .unwrap_or(128)
 }
 
 /// The writer's copy line for `supdb-densefrom`, from `DENSEFROM` (four
@@ -9731,6 +9558,32 @@ thread_local! {
     /// Set by `reopen_with` beside `REOPEN`: the open's check of the key
     /// sections, where the reopen names one.
     static REOPEN_VERIFY: std::cell::Cell<Option<supdb::KeyCheck>> = const { std::cell::Cell::new(None) };
+    /// Set by `shape_of`: the supdb arms' one constructor records the
+    /// arm's shape in `DRY_SHAPE` and makes nothing.
+    #[cfg(test)]
+    static DRY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    #[cfg(test)]
+    static DRY_SHAPE: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
+
+/// The error a dry open answers (`shape_of`).
+#[cfg(test)]
+const DRY_OPEN: &str = "a dry open: the arm's policy taken, nothing made";
+
+/// What a supdb arm is opened with, read without opening it: the engine's
+/// options, written out, and the policy the suite acts on beside them.
+/// `None` for an arm that is no supdb arm, or whose constructor does not end
+/// in `Supdb::with_policy`.
+#[cfg(test)]
+fn shape_of(arm: &str) -> Option<String> {
+    DRY.with(|d| d.set(true));
+    DRY_SHAPE.with(|p| *p.borrow_mut() = None);
+    let r = open(arm, Path::new("/nonexistent/supdb-dry-open"), 1);
+    DRY.with(|d| d.set(false));
+    match r {
+        Err(e) if e == DRY_OPEN => DRY_SHAPE.with(|p| p.borrow_mut().take()),
+        _ => None,
+    }
 }
 
 /// Open the store an arm left at `dir`, under the arm's own options: what
@@ -9819,7 +9672,6 @@ pub fn open_sized(arm: &str, dir: &Path, sizing: &Sizing) -> Res<Box<dyn Engine>
 fn open_arm(arm: &str, dir: &Path, map_gb: usize) -> Res<Box<dyn Engine>> {
     Ok(match arm {
         "supdb" => supdb_arm(Supdb::create, dir)?,
-        "supdb-forms" => supdb_arm(Supdb::create_forms, dir)?,
         "supdb-settle" => supdb_arm(Supdb::create_settle, dir)?,
         "supdb-snapcarry" => supdb_arm(Supdb::create_snapcarry, dir)?,
         "supdb-fullrec" => supdb_arm(Supdb::create_fullrec, dir)?,
@@ -9838,10 +9690,8 @@ fn open_arm(arm: &str, dir: &Path, map_gb: usize) -> Res<Box<dyn Engine>> {
         "supdb-cipher64" => supdb_arm(Supdb::create_cipher64, dir)?,
         "supdb-cipherlog" => supdb_arm(Supdb::create_cipherlog, dir)?,
         "supdb-ingestcipherlog" => supdb_arm(Supdb::create_ingest_cipherlog, dir)?,
-        "supdb-cipherauto" => supdb_arm(Supdb::create_cipherauto, dir)?,
         "supdb-ciphernoauto" => supdb_arm(Supdb::create_ciphernoauto, dir)?,
         "supdb-cipheronefile" => supdb_arm(Supdb::create_cipher_onefile, dir)?,
-        "supdb-cipherautoonefile" => supdb_arm(Supdb::create_cipherauto_onefile, dir)?,
         "supdb-ingestcipherautoonefile" => supdb_arm(Supdb::create_ingest_cipherauto_onefile, dir)?,
         "supdb-cipherautolandmodel" => supdb_arm(Supdb::create_cipherauto_landmodel, dir)?,
         "supdb-cipherautomergeapart" => supdb_arm(Supdb::create_cipherauto_mergeapart, dir)?,
@@ -9850,7 +9700,6 @@ fn open_arm(arm: &str, dir: &Path, map_gb: usize) -> Res<Box<dyn Engine>> {
         "supdb-cipherzpages" => supdb_arm(Supdb::create_cipher_zpages, dir)?,
         "supdb-cipherzstride" => supdb_arm(Supdb::create_cipher_zstride, dir)?,
         "supdb-ingestcipher" => supdb_arm(Supdb::create_ingest_cipher, dir)?,
-        "supdb-ingestcipherauto" => supdb_arm(Supdb::create_ingest_cipherauto, dir)?,
         "supdb-ingestciphernoauto" => supdb_arm(Supdb::create_ingest_ciphernoauto, dir)?,
         "supdb-nocacheordread" => supdb_arm(Supdb::create_nocache_ordread, dir)?,
         "supdb-nocachezpages" => supdb_arm(Supdb::create_nocache_zpages, dir)?,
@@ -9886,7 +9735,6 @@ fn open_arm(arm: &str, dir: &Path, map_gb: usize) -> Res<Box<dyn Engine>> {
             supdb_arm(Supdb::create_nocache_zpages_filterahead, dir)?
         }
         "supdb-nocachezpagessettle" => supdb_arm(Supdb::create_nocache_zpages_settle, dir)?,
-        "supdb-autozpages" => supdb_arm(Supdb::create_auto_zpages, dir)?,
         "supdb-nozpages" => supdb_arm(Supdb::create_nozpages, dir)?,
         "supdb-cache64tofit" => supdb_arm(Supdb::create_cache64_tofit, dir)?,
         "supdb-cache64tofitautozpages" => supdb_arm(Supdb::create_cache64_tofit_auto_zpages, dir)?,
@@ -9906,10 +9754,6 @@ fn open_arm(arm: &str, dir: &Path, map_gb: usize) -> Res<Box<dyn Engine>> {
             |d| Supdb::create_cache64_tofit_auto_zpages_drop_land(d, 25),
             dir,
         )?,
-        "supdb-cache64tofitautozpagesdropland50" => supdb_arm(
-            |d| Supdb::create_cache64_tofit_auto_zpages_drop_land(d, 50),
-            dir,
-        )?,
         "supdb-cache64tofitautozpagesdropland75" => supdb_arm(
             |d| Supdb::create_cache64_tofit_auto_zpages_drop_land(d, 75),
             dir,
@@ -9926,7 +9770,6 @@ fn open_arm(arm: &str, dir: &Path, map_gb: usize) -> Res<Box<dyn Engine>> {
             Supdb::create_cache64_tofit_auto_zpages_drop_no_writer_census,
             dir,
         )?,
-        "supdb-nocacheautozpages" => supdb_arm(Supdb::create_nocache_auto_zpages, dir)?,
         "supdb-nocacheautozpageseager" => supdb_arm(Supdb::create_nocache_auto_zpages_eager, dir)?,
         "supdb-cache256" => supdb_arm(Supdb::create_cache256, dir)?,
         "supdb-ingest" => supdb_arm(Supdb::create_ingest, dir)?,
@@ -10447,16 +10290,11 @@ fn open_arm(arm: &str, dir: &Path, map_gb: usize) -> Res<Box<dyn Engine>> {
         "supdb-boundsold" => supdb_arm(Supdb::create_bounds_old, dir)?,
         "supdb-quiet0" => supdb_arm(Supdb::create_quiet0, dir)?,
         "supdb-zstrideallcdrop" => supdb_arm(Supdb::create_zstride_all_cdrop, dir)?,
-        "supdb-zstridealldropagaincdrop" => {
-            supdb_arm(Supdb::create_zstride_all_dropagain_cdrop, dir)?
-        }
         "supdb-zmemoslab" => supdb_arm(Supdb::create_zmemoslab, dir)?,
         "supdb-zstrideallslab" => supdb_arm(Supdb::create_zstride_all_slab, dir)?,
         "supdb-onefile" => supdb_arm(Supdb::create_onefile, dir)?,
         "supdb-ingestonefile" => supdb_arm(Supdb::create_ingest_onefile, dir)?,
-        "supdb-drainreadable" => supdb_arm(Supdb::create_drainreadable, dir)?,
         "supdb-drainstrict" => supdb_arm(Supdb::create_drainstrict, dir)?,
-        "supdb-syncbeside" => supdb_arm(Supdb::create_syncbeside, dir)?,
         "supdb-ingestsyncbeside" => supdb_arm(Supdb::create_ingest_syncbeside, dir)?,
         "supdb-runcreate" => supdb_arm(Supdb::create_runcreate, dir)?,
         "supdb-ingestruncreate" => supdb_arm(Supdb::create_ingest_runcreate, dir)?,
@@ -10749,7 +10587,6 @@ fn open_arm(arm: &str, dir: &Path, map_gb: usize) -> Res<Box<dyn Engine>> {
         "supdb-settlelazyraw" => supdb_arm(Supdb::create_settlelazyraw, dir)?,
         "supdb-rewarmtrim" => supdb_arm(Supdb::create_rewarmtrim, dir)?,
         "supdb-zrewarmturn" => supdb_arm(Supdb::create_zrewarmturn, dir)?,
-        "supdb-zrewarmtick" => supdb_arm(Supdb::create_zrewarmtick, dir)?,
         "supdb-formsoffbuilt" => supdb_arm(Supdb::create_formsoffbuilt, dir)?,
         "supdb-formson" => supdb_arm(Supdb::create_formson, dir)?,
         "supdb-nopacesyncs" => supdb_arm(Supdb::create_nopacesyncs, dir)?,
@@ -10928,6 +10765,98 @@ pub fn drawn_order() -> Vec<&'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The supdb arms `open` names, read off this file: every name a match
+    /// arm of `open_arm` gives.
+    fn supdb_arm_names() -> Vec<String> {
+        let src = include_str!("engines.rs");
+        let start = src.find("\nfn open_arm(").expect("open_arm is here");
+        let end = start + src[start..].find("\n}\n").expect("open_arm ends");
+        let mut out = Vec::new();
+        for line in src[start..end].lines() {
+            let t = line.trim();
+            if !t.starts_with("\"supdb") {
+                continue;
+            }
+            let names = t.split("=>").next().unwrap_or("");
+            for n in names.split('|') {
+                let n = n.trim().trim_matches('"');
+                if n.starts_with("supdb") && !out.iter().any(|o| o == n) {
+                    out.push(n.to_string());
+                }
+            }
+        }
+        out
+    }
+
+    /// The arms that open the store as another arm does and stay, each
+    /// with why: a pin of the default no other arm prices, or a sweep
+    /// whose point is the default where its variable is unset.
+    const SAME_SHAPE_KEPT: [(&str, &str); 2] = [
+        (
+            "supdb-l0",
+            "a sweep of L0TRIG: unset it is the engine's trigger by design, set it is the sweep's point",
+        ),
+        (
+            "supdb-ingestsyncbeside",
+            "no arm turns Options::drain_syncs_beside off; the pin names the option the buffered drain pays",
+        ),
+    ];
+
+    /// No two arms are one shape: an arm the suite prices is a policy no
+    /// other arm has, so that a pairing of two arms is a pairing of two
+    /// shapes and never of one with itself. Every supdb arm `open` names
+    /// is read dry (`shape_of`), and every pair compared.
+    #[test]
+    fn no_two_arms_are_the_same() {
+        for (arm, _) in SAME_SHAPE_KEPT {
+            assert!(
+                supdb_arm_names().iter().any(|n| n == arm),
+                "{arm}: an exemption names an arm that is not there"
+            );
+        }
+        let names = supdb_arm_names();
+        assert!(names.len() > 100, "the arms read off open_sized: {names:?}");
+        let mut seen: Vec<(String, String)> = Vec::new();
+        let mut bad = Vec::new();
+        for n in &names {
+            if n.starts_with("supdb-segment") {
+                continue;
+            }
+            if let Some((_, why)) = SAME_SHAPE_KEPT.iter().find(|(a, _)| a == n) {
+                assert!(!why.is_empty(), "{n}: an exemption says why");
+                continue;
+            }
+            let Some(p) = shape_of(n) else {
+                bad.push(format!(
+                    "{n}: no shape read dry (its constructor does not end in Supdb::with_policy)"
+                ));
+                continue;
+            };
+            if let Some((other, _)) = seen.iter().find(|(_, q)| *q == p) {
+                bad.push(format!("{n} is {other}: one shape"));
+            }
+            seen.push((n.clone(), p));
+        }
+        assert!(
+            bad.is_empty(),
+            "arms that are no shape of their own:\n{}",
+            bad.join("\n")
+        );
+    }
+
+    /// The check fails where two arms are one: `supdb` read twice.
+    #[test]
+    fn two_arms_of_one_policy_are_found() {
+        let a = shape_of("supdb").expect("supdb's shape");
+        let b = shape_of("supdb").expect("supdb's shape again");
+        assert_eq!(a, b, "one arm read twice is one shape");
+        assert_ne!(
+            a,
+            shape_of("supdb-ingest").expect("supdb-ingest's shape"),
+            "two arms of two shapes"
+        );
+    }
 
     /// A consumed value is in the thread's buffer afterwards, every byte of
     /// it, at the suite's length, at the lengths either side of it and of
@@ -12212,8 +12141,8 @@ mod tests {
     /// The cipher arms are `supdb` under a cipher, and each of the two
     /// shapes they are priced against differs from `supdb-cipher` in its
     /// one option: `supdb-cipherlog` loads an ordered run through the log
-    /// (`direct_ingest` off), `supdb-cipherauto` lets the compact form's
-    /// controller in (`zpages_under_cipher`). A store under a cipher keeps
+    /// (`direct_ingest` off), `supdb-ciphernoauto` keeps the compact form's
+    /// controller out (`zpages_under_cipher`). A store under a cipher keeps
     /// its plaintext in memory files, which Linux alone has.
     #[cfg(target_os = "linux")]
     #[test]
@@ -12231,12 +12160,12 @@ mod tests {
         let plain = arm("supdb", Supdb::create);
         let cipher = arm("supdb-cipher", Supdb::create_cipher);
         let log = arm("supdb-cipherlog", Supdb::create_cipherlog);
-        let auto = arm("supdb-cipherauto", Supdb::create_cipherauto);
         let noauto = arm("supdb-ciphernoauto", Supdb::create_ciphernoauto);
         let zblock = arm("supdb-cipherzpages", Supdb::create_cipher_zpages);
         let zstride = arm("supdb-cipherzstride", Supdb::create_cipher_zstride);
         let o = |a: &Supdb| a.db.as_ref().unwrap().options().clone();
-        let (p, c, l, z) = (o(&plain), o(&cipher), o(&log), o(&auto));
+        let (p, c, l) = (o(&plain), o(&cipher), o(&log));
+        let z = &c;
         assert!(
             !o(&noauto).zpages_under_cipher,
             "supdb-ciphernoauto leaves the controller out"
@@ -12249,7 +12178,6 @@ mod tests {
         for (name, a) in [
             ("supdb-cipher", &cipher),
             ("supdb-cipherlog", &log),
-            ("supdb-cipherauto", &auto),
             ("supdb-cipherzpages", &zblock),
             ("supdb-cipherzstride", &zstride),
         ] {
@@ -12289,11 +12217,6 @@ mod tests {
             l.zpages_under_cipher, c.zpages_under_cipher,
             "supdb-cipherlog"
         );
-        assert!(
-            z.zpages_under_cipher,
-            "supdb-cipherauto lets the controller in"
-        );
-        assert_eq!(z.direct_ingest, c.direct_ingest, "supdb-cipherauto");
         // The controller's arm with its builds ahead's line as it was:
         // its sibling but for the one option.
         let landmodel = arm(
@@ -12347,7 +12270,7 @@ mod tests {
         // store: the arm's policy, held to the cipher it makes below
         // (`the_dirkey_arm_asks_the_kernel_and_the_cipher_arms_a_cipher`).
         assert!(
-            !auto.cipher_merge_stream && stream.cipher_merge_stream,
+            !cipher.cipher_merge_stream && stream.cipher_merge_stream,
             "supdb-cipherautomergestream reads its merges' inputs beside the cache"
         );
         assert_eq!(m.merge_read_ahead_cipher, z.merge_read_ahead_cipher);
@@ -12372,7 +12295,7 @@ mod tests {
             guarantee("supdb-cipher")
         );
         drop(flat);
-        drop((plain, cipher, log, auto, zblock, zstride));
+        drop((plain, cipher, log, zblock, zstride));
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -12540,7 +12463,7 @@ mod tests {
         assert_eq!(arm.budget, base.budget);
         assert_eq!(arm.advice, base.advice);
         assert_eq!(arm.features(), base.features());
-        assert!(!arm.forms && !arm.lazyforms);
+        assert!(!arm.lazyforms);
         let (a, b) = (
             arm.db.as_ref().unwrap().options(),
             base.db.as_ref().unwrap().options(),
@@ -12671,7 +12594,7 @@ mod tests {
         assert_eq!(arm.budget, base.budget);
         assert_eq!(arm.advice, base.advice);
         assert_eq!(arm.features(), base.features());
-        assert!(!arm.ordread && !arm.forms && !arm.lazyforms);
+        assert!(!arm.ordread && !arm.lazyforms);
         let (a, b) = (
             arm.db.as_ref().unwrap().options(),
             base.db.as_ref().unwrap().options(),
@@ -12885,11 +12808,10 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    /// `supdb-autozpages` is `supdb` with the controller and nothing else,
-    /// and `supdb-nocacheautozpages` is `supdb-nocache` the same way:
-    /// named, durable like their bases, opened under their names by the
-    /// dispatch, the form the controller's by the engine's own options and
-    /// neither forced nor off, and every other option the base's.
+    /// `supdb-nocacheautozpageseager` is `supdb-nocache` with the eager
+    /// entry and nothing else: named, durable like its base, the form the
+    /// controller's by the engine's own options, and every other option
+    /// the base's.
     #[test]
     fn the_controller_arms_differ_from_the_controllers_in_their_option_alone() {
         let root = std::env::temp_dir().join(format!("supdb-bench-zarms-{}", std::process::id()));
@@ -12899,9 +12821,8 @@ mod tests {
             std::fs::create_dir_all(&d).unwrap();
             make(&d).unwrap()
         };
-        let base = new("base", Supdb::create_nocache_auto_zpages);
-        assert_eq!(base.name(), "supdb-nocacheautozpages");
-        assert!(base.zpages_auto, "the controller's");
+        let base = new("base", Supdb::create_nocache);
+        assert_eq!(base.name(), "supdb-nocache");
         let b = base.db.as_ref().unwrap().options();
         // And the eager arm: the same base, its one option the entry.
         assert!(!supdb::Options::default().zpages_build_eager);
@@ -12941,26 +12862,13 @@ mod tests {
             std::fs::create_dir_all(&d).unwrap();
             make(&d).unwrap()
         };
-        for (name, make, base_name, base_make) in [
-            (
-                "supdb-autozpages",
-                Supdb::create_auto_zpages as fn(&Path) -> Res<Supdb>,
-                "supdb",
-                Supdb::create as fn(&Path) -> Res<Supdb>,
-            ),
-            (
-                "supdb-nocacheautozpages",
-                Supdb::create_nocache_auto_zpages,
-                "supdb-nocache",
-                Supdb::create_nocache,
-            ),
-            (
+        {
+            let (name, make, base_name, base_make) = (
                 "supdb-cache64tofitautozpages",
-                Supdb::create_cache64_tofit_auto_zpages,
+                Supdb::create_cache64_tofit_auto_zpages as fn(&Path) -> Res<Supdb>,
                 "supdb-cache64tofit",
-                Supdb::create_cache64_tofit,
-            ),
-        ] {
+                Supdb::create_cache64_tofit as fn(&Path) -> Res<Supdb>,
+            );
             let arm = new(name, make);
             let base = new(base_name, base_make);
             assert_eq!(arm.name(), name);
@@ -12997,10 +12905,6 @@ mod tests {
         assert_eq!(base.name(), "supdb");
         assert_eq!(guarantee("supdb-nozpages"), Some(Guarantee::Durable));
         assert!(ARMS.contains(&"supdb-nozpages") && OOC_ARMS.contains(&"supdb-nozpages"));
-        assert!(
-            !OOC_ARMS.contains(&"supdb-autozpages") && !ARMS.contains(&"supdb-autozpages"),
-            "the controller arm is the default's shape and sits in no roster"
-        );
         let (a, b) = (
             raw.db.as_ref().unwrap().options(),
             base.db.as_ref().unwrap().options(),
@@ -13078,8 +12982,8 @@ mod tests {
     /// percent, the writer's reads out of the census, the residency bar
     /// kept past the line -- differ from their bases in their own option alone, and
     /// open under their names. The arms name their percent, none by default,
-    /// as they name the raw drop; `...dropland50` is the shape the engine
-    /// ships under `Auto`.
+    /// as they name the raw drop; the land at 50 is the shape the engine
+    /// ships under `Auto`, `supdb-cache64tofit`'s.
     #[test]
     fn the_auto_shift_arms_differ_from_their_bases_in_their_option_alone() {
         let root = std::env::temp_dir().join(format!("supdb-bench-zshift-{}", std::process::id()));
@@ -13105,7 +13009,7 @@ mod tests {
             )
         };
         let base_drop = Supdb::create_cache64_tofit_auto_zpages_drop as fn(&Path) -> Res<Supdb>;
-        let base_land50 = |p: &Path| Supdb::create_cache64_tofit_auto_zpages_drop_land(p, 50);
+        let base_land50 = Supdb::create_cache64_tofit as fn(&Path) -> Res<Supdb>;
         type Make = Box<dyn Fn(&Path) -> Res<Supdb>>;
         let mut cases: Vec<(&str, Make, &str, Shape)> = vec![
             (
@@ -13117,11 +13021,11 @@ mod tests {
             (
                 "supdb-cache64tofitautozpagesdropland50coldskip",
                 Box::new(Supdb::create_cache64_tofit_auto_zpages_drop_land50_cold_skip),
-                "supdb-cache64tofitautozpagesdropland50",
+                "supdb-cache64tofit",
                 (50, true, true, false),
             ),
         ];
-        for pct in [25u32, 50, 75, 100] {
+        for pct in [25u32, 75, 100] {
             let name: &'static str =
                 Box::leak(format!("supdb-cache64tofitautozpagesdropland{pct}").into_boxed_str());
             cases.push((
@@ -13487,39 +13391,20 @@ mod tests {
                     let o = z.db.as_ref().unwrap().options();
                     assert!(o.one_file && o.zpages_under_cipher);
                     assert!(z.db.as_ref().unwrap().one_counts().is_some());
-                    let z = Supdb::create_cipherauto_onefile(&dir("cipherautoonefile")).unwrap();
-                    assert_eq!(z.name(), "supdb-cipherautoonefile");
-                    let o = z.db.as_ref().unwrap().options();
-                    assert!(o.one_file && o.zpages_under_cipher);
                     let z =
                         Supdb::create_ingest_cipherauto_onefile(&dir("ingestcipherautoonefile"))
                             .unwrap();
                     assert_eq!(z.name(), "supdb-ingestcipherautoonefile");
                     assert!(z.db.as_ref().unwrap().options().one_file);
                 }
-                // A flush answered at its seal's readable landing, and the
-                // strict one, each differing from the default by that alone.
-                for (z, on) in [
-                    (
-                        Supdb::create_drainreadable(&dir("drainreadable")).unwrap(),
-                        true,
-                    ),
-                    (
-                        Supdb::create_drainstrict(&dir("drainstrict")).unwrap(),
-                        false,
-                    ),
-                ] {
-                    assert_eq!(
-                        z.name(),
-                        if on {
-                            "supdb-drainreadable"
-                        } else {
-                            "supdb-drainstrict"
-                        }
-                    );
+                // The strict flush, differing from the default, which is
+                // answered at its seal's readable landing, by that alone.
+                {
+                    let z = Supdb::create_drainstrict(&dir("drainstrict")).unwrap();
+                    assert_eq!(z.name(), "supdb-drainstrict");
                     assert_eq!(z.features(), base.features());
                     let o = z.db.as_ref().unwrap().options();
-                    assert_eq!(o.drain_answers_readable, on);
+                    assert!(!o.drain_answers_readable && b.drain_answers_readable);
                     let drain = |o: &supdb::Options| o.drain_names_partition;
                     assert_eq!(drain(o), drain(b));
                     let arm = z.name();
@@ -13529,24 +13414,16 @@ mod tests {
                     );
                     assert_eq!(guarantee(arm), guarantee("supdb"), "{arm}");
                 }
-                // A drain that pays the sync it owes beside its seal, pinned
-                // on, durable and buffered, each differing from its sibling
-                // by that alone.
+                // A buffered drain that pays the sync it owes beside its
+                // seal, pinned on, differing from its sibling by that alone.
                 let sib = Supdb::create_ingest(&dir("ingestsib")).unwrap();
-                for (z, s, arm, on) in [
-                    (
-                        Supdb::create_syncbeside(&dir("syncbeside")).unwrap(),
-                        &base,
-                        "supdb-syncbeside",
-                        true,
-                    ),
-                    (
+                {
+                    let (z, s, arm, on) = (
                         Supdb::create_ingest_syncbeside(&dir("ingestsyncbeside")).unwrap(),
                         &sib,
                         "supdb-ingestsyncbeside",
                         true,
-                    ),
-                ] {
+                    );
                     assert_eq!(z.name(), arm);
                     assert_eq!(z.features(), s.features(), "{arm}");
                     let o = z.db.as_ref().unwrap().options();
@@ -13801,22 +13678,17 @@ mod tests {
                 assert_eq!(seven(o), (Forced, true, true, true, true, true, true));
                 assert!(!o.zpages_convert_drops_output);
                 // A conversion's file dropped as it is written and asked
-                // back, on the stride form's arm with and without the
-                // second drop.
+                // back, on the stride form's arm without the second drop,
+                // and with it, which is the engine's own.
                 let z = Supdb::create_zstride_all_cdrop(&dir("zstrideallcdrop")).unwrap();
                 assert_eq!(z.name(), "supdb-zstrideallcdrop");
                 assert_eq!(z.features(), base.features());
                 let o = z.db.as_ref().unwrap().options();
                 assert!(o.zpages_convert_drops_output && !o.zpages_drop_again);
                 assert_eq!(seven(o), (Forced, true, true, true, true, true, true));
-                let z = Supdb::create_zstride_all_dropagain_cdrop(&dir("zstridealldropagaincdrop"))
-                    .unwrap();
-                assert_eq!(z.name(), "supdb-zstridealldropagaincdrop");
-                assert_eq!(z.features(), base.features());
-                let o = z.db.as_ref().unwrap().options();
-                assert!(o.zpages_convert_drops_output && o.zpages_drop_again);
-                assert_eq!(seven(o), (Forced, true, true, true, true, true, true));
-                assert!(!o.zpages_stride_sparse && !b.zpages_stride_sparse);
+                assert!(b.zpages_convert_drops_output && b.zpages_drop_again);
+                assert_eq!(seven(b), (Forced, true, true, true, true, true, true));
+                assert!(!b.zpages_stride_sparse);
                 // The sparse form on the engine's arm: the one option, and
                 // every other the engine's.
                 let z = Supdb::create_zsparse(&dir("zsparse")).unwrap();

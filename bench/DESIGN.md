@@ -899,7 +899,7 @@ pick.
 
 | guarantee | supdb | comparators |
 |---|---|---|
-| durable per batch | `supdb` (default), `supdb-forms`, `supdb-settle`, `supdb-nosnap`, `supdb-noadvice`, `supdb-nocache`, `supdb-cache256` | `lmdb`, `rocksdb-tuned`, and in the bounded roster `rocksdb-tuned-lz4` |
+| durable per batch | `supdb` (default), `supdb-settle`, `supdb-nosnap`, `supdb-noadvice`, `supdb-nocache`, `supdb-cache256` | `lmdb`, `rocksdb-tuned`, and in the bounded roster `rocksdb-tuned-lz4` |
 | buffered | `supdb-ingest` | `lmdb-nosync`, `rocksdb-tuned-nosync` |
 | in memory until a checkpoint | `supdb-heldnoframes`, and in the bounded roster `supdb-heldpart`, where `faster` is built | `faster`, where it is built |
 
@@ -1269,12 +1269,13 @@ decrypt and `rocksdb-tuned-enc` authenticates none, so a cell of
 is not, and is read so.
 
 Every shipping option is an arm because a user can choose it and deserves the
-number. `supdb-forms` is where the range-read structure is kept at every
-commit: the writer holds every overlaid block's form current whether or not
-a handle is there to read it, so a reader walks one structure, against the
-default, which keeps the forms only once a caller's handle is live and
-otherwise leaves each read to merge the partition with the unsealed keys for
-itself. `supdb-settle` files the writes at the commit with no forms, and
+number. The default keeps the range-read structure current at every commit
+once a caller's handle is live, so a reader walks one structure.
+`supdb-forms`, which kept it whether or not a handle was there, left the
+roster once the default reached its shape: it opened the store as `supdb`
+does, option for option (`engines::tests::no_two_arms_are_the_same`). Its
+banked rows stand, and the first row after it is a definition step for the
+roster, banked on its controls. `supdb-settle` files the writes at the commit with no forms, and
 `supdb-nosnap` gives each handle a scan snapshot of its own instead of the
 one the state publishes (`Options::share_snapshot` off). The pair prices the trade directly --
 what the writer pays at its commits against what a scan past unsealed
@@ -1320,13 +1321,12 @@ ordered load through the log with no run, which is the shape before the
 run was kept there; `supdb-ciphernoauto` and `supdb-ingestciphernoauto`,
 the compact form's controller left out under a cipher
 (`Options::zpages_under_cipher` off), the shape before it shipped on;
-and `supdb-cipherauto` and `supdb-ingestcipherauto`, the controller
-pinned on, the arms it was priced by before, with
-`supdb-cipherautolandmodel` the
-first of those with its builds ahead at landing started by the
+and `supdb-cipherautolandmodel`, the controller pinned on with its
+builds ahead at landing started by the
 controller's budget alone (`Options::zpages_land_cache_pct` at zero),
 where the engine starts them past a share of the store's own cache as
-well. `supdb-cipherautomergeapart` is `supdb-cipherauto` with
+well. `supdb-cipherautomergeapart` is `supdb-cipher` with the controller
+pinned on and
 its merges asking nothing ahead of their walks of their inputs
 (`Options::merge_read_ahead_cipher` at zero), the shape before, and
 `supdb-cipherautomergestream` the same with its merges reading their
@@ -1337,8 +1337,8 @@ window for every input and over their records alone
 in one file (`Options::one_file` beside the cipher), the store's
 envelopes extents of its data file where the arms above keep each a
 file of the directory: `supdb-cipheronefile` beside `supdb-cipher`,
-`supdb-cipherautoonefile` beside `supdb-cipherauto`, and
-`supdb-ingestcipherautoonefile` beside `supdb-ingestcipherauto`; the
+and `supdb-ingestcipherautoonefile` beside `supdb-ingestcipher`, the
+controller pinned on; the
 plain store kept so is `supdb-onefile` beside `supdb`, and
 `supdb-ingestonefile` buffered. And
 two that force the compact form
@@ -1613,10 +1613,8 @@ from the cache; the floors and every pass run inside it.
 Further arms exist for a bounded pairing and are in no roster, because
 each prices one engine option against the arm it differs from in one
 process (`bench ab --arms <base>,<arm>`) and is chosen by hand:
-`supdb-nocacheautozpages` is `supdb-nocache` with the compact form the
-controller's to choose, as `supdb-autozpages` is `supdb` -- the
-controller is the engine's default, so each is its base's shape under
-the name the rows and the pairings before the default moved carry (a
+`supdb-nocache` is the default with no block cache, the compact form
+the controller's to choose (a
 pass asks nothing of the form under the controller: what it builds and
 reads through is its decision, carried by the `zpage_*` rows, and only a
 form file out of service refuses the pass),
@@ -1632,7 +1630,7 @@ records off, the warm of a form file after its attach off, every
 build left to the settle of the form rather than started as its
 partition lands, the memo of decoded groups off, and a scan's prefetch
 of the pages it will cross on; and
-`supdb-nocacheautozpageseager` is `supdb-nocacheautozpages` with the
+`supdb-nocacheautozpageseager` is `supdb-nocache` with the
 controller buying the form at
 SUSPECT on the model's prediction, once the sampler has priced it and the
 partitions have stood for the settle, instead of after the ski rental's
@@ -1640,7 +1638,7 @@ wait; `supdb-cache64tofit` is `supdb-cache256tofit` with its bound at
 64 MB, and `supdb-cache64tofitautozpages` is that arm with the compact
 form the controller's to choose, the block cache's merged forms over the
 hot blocks kept to fit beside the compact form for the rest of the
-store, so that the pair against `supdb-nocacheautozpages` prices the
+store, so that the pair against `supdb-nocache` prices the
 cache under a bound: what the short scans of the Zipfian head gain from
 the merged forms against what the point reads lose to the page cache the
 cache displaces (a cache of 256 MB beside the form did not fit a 640 MiB
@@ -1715,7 +1713,8 @@ copy only at the dense count, the shape before a light form of four deltas
 or more converted (`Options::forms_convert_from`), and
 `supdb-densefrom` and `supdb-ingestdensefrom` take the line from
 `DENSEFROM`, with the reads a form takes first from `CONVREADS`
-(`Options::forms_convert_reads`);
+(`Options::forms_convert_reads`), 128 where it is unset, the value the
+experiment measured, so that unset each is a shape of its own;
 `supdb-zhotfillquiet` is `supdb` with
 the hot-raw fill's quiet looks taking the growth share into their room
 (`Options::zpages_hot_fill_quiet`);

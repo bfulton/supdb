@@ -452,7 +452,7 @@ pub const MIN_BOUND_BYTES: u64 = 256 << 20;
 /// The default divisor of a bounded run's read operations
 /// (`Plan::ops_div`). Thirty for a while: at ten million keys that made a
 /// read pass of some two seconds, and an engine that reads its own faults
-/// to choose a form (`supdb-autozpages`), with a census that ticks once a
+/// to choose a form (`supdb`, the controller its default), with a census that ticks once a
 /// second and an entry that needs a sample, reached SUSPECT as the pass
 /// ended and acted in none of them -- a pass shorter than the engine's
 /// own adaptation measures the engine before it has adapted. Ten keeps a

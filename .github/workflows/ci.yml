@@ -188,9 +188,11 @@ jobs:
     # a sitting is about 21 rounds. The durable LMDB arm at 300,000 keys is
     # about 200 s a process there, inferred as the slice's time less its
     # supdb arms', not timed alone; its forty rounds would not fit one job.
-    # Expected minutes a job: top-lmdb (supdb-forms moved out) 165,
-    # top-rocksdb 140, top-buffered 122, low-rocksdb 64, low-lmdb 42,
-    # low-buffered 38. A job past four fifths of the limit is a finding
+    # Expected minutes a job: top-lmdb 165, top-rocksdb 140, top-buffered
+    # 122, low-rocksdb 64, low-lmdb 42, low-buffered 38, as measured with
+    # supdb-forms in top-rocksdb and low-lmdb; with it out of the roster,
+    # top-rocksdb is inferred at about 128 (a supdb arm's 14-20 s a process,
+    # two processes a round, 21 rounds) and low-lmdb at under 42, not timed. A job past four fifths of the limit is a finding
     # before it is a timeout.
     timeout-minutes: 250
     strategy:

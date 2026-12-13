@@ -8,9 +8,9 @@
 # passes: a sitting is about 21 rounds, and the durable LMDB arm at
 # 300,000 keys about 200 s a process there, inferred as its slice's time
 # less the supdb arms' 14-20 s each, not timed alone.
-low-lmdb        10000   100000  lmdb,supdb,supdb-nozpages,supdb-forms
+low-lmdb        10000   100000  lmdb,supdb,supdb-nozpages
 low-rocksdb     10000   100000  rocksdb-tuned,supdb-settle,supdb-nosnap,supdb-noadvice,supdb-nocache,supdb-cache256
 low-buffered    10000   100000  rocksdb-tuned-nosync,supdb-ingest,lmdb-nosync,supdb-heldnoframes,faster
 top-lmdb        300000  300000  lmdb,supdb,supdb-nozpages
-top-rocksdb     300000  300000  rocksdb-tuned,supdb-settle,supdb-nosnap,supdb-noadvice,supdb-nocache,supdb-cache256,supdb-forms
+top-rocksdb     300000  300000  rocksdb-tuned,supdb-settle,supdb-nosnap,supdb-noadvice,supdb-nocache,supdb-cache256
 top-buffered    300000  300000  rocksdb-tuned-nosync,supdb-ingest,lmdb-nosync,supdb-heldnoframes,faster

@@ -25,6 +25,7 @@
 <text x="10" y="80" font-size="11" text-anchor="start" fill="#6b6b6b">entries/s</text>
 <line x1="72" y1="132.3" x2="610" y2="132.3" stroke="#6b6b6b" stroke-width="1" stroke-dasharray="2,3"/>
 <text x="610" y="128.3" font-size="11" text-anchor="end" fill="#6b6b6b">mmap floor</text>
+<path d="M98.3,228.0 L255.1,223.9 L426.9,256.7 L583.7,271.2 L583.7,280.6 L426.9,266.0 L255.1,233.3 L98.3,234.2 Z" fill="#2b6cb0" fill-opacity="0.10"/>
 <path d="M98.3,355.7 L255.1,356.1 L426.9,356.7 L583.7,357.9 L583.7,358.4 L426.9,357.4 L255.1,356.3 L98.3,356.1 Z" fill="#8c8c8c" fill-opacity="0.10"/>
 <path d="M98.3,276.2 L255.1,280.6 L426.9,299.7 L583.7,308.9 L583.7,316.2 L426.9,301.3 L255.1,286.2 L98.3,280.1 Z" fill="#8c8c8c" fill-opacity="0.10"/>
 <path d="M98.3,225.1 L255.1,222.3 L426.9,256.1 L583.7,272.0 L583.7,281.1 L426.9,262.7 L255.1,238.8 L98.3,230.5 Z" fill="#2b6cb0" fill-opacity="0.10"/>
@@ -32,9 +33,9 @@
 <path d="M98.3,226.9 L255.1,228.5 L426.9,257.2 L583.7,273.4 L583.7,281.4 L426.9,269.7 L255.1,244.2 L98.3,244.1 Z" fill="#2b6cb0" fill-opacity="0.10"/>
 <path d="M98.3,229.1 L255.1,224.7 L426.9,257.8 L583.7,269.7 L583.7,280.3 L426.9,265.1 L255.1,254.2 L98.3,249.2 Z" fill="#2b6cb0" fill-opacity="0.10"/>
 <path d="M98.3,223.2 L255.1,223.0 L426.9,257.7 L583.7,267.3 L583.7,280.1 L426.9,267.6 L255.1,237.6 L98.3,235.8 Z" fill="#2b6cb0" fill-opacity="0.10"/>
-<path d="M98.3,228.0 L255.1,223.9 L426.9,256.7 L583.7,271.2 L583.7,280.6 L426.9,266.0 L255.1,233.3 L98.3,234.2 Z" fill="#2b6cb0" fill-opacity="0.10"/>
 <path d="M98.3,223.1 L255.1,222.2 L426.9,257.8 L583.7,271.8 L583.7,280.1 L426.9,265.1 L255.1,238.7 L98.3,251.7 Z" fill="#8c8c8c" fill-opacity="0.10"/>
 <path d="M98.3,225.3 L255.1,223.1 L426.9,257.6 L583.7,266.5 L583.7,277.8 L426.9,268.4 L255.1,243.2 L98.3,259.6 Z" fill="#1b1b1b" fill-opacity="0.10"/>
+<path d="M98.3,229.8 L255.1,224.7 L426.9,259.0 L583.7,274.2 " fill="none" stroke="#2b6cb0" stroke-width="2" stroke-linejoin="round" stroke-linecap="round" stroke-dasharray="4,2"/>
 <path d="M98.3,355.9 L255.1,356.2 L426.9,357.2 L583.7,358.0 " fill="none" stroke="#8c8c8c" stroke-width="1.6" stroke-linejoin="round" stroke-linecap="round" stroke-dasharray="7,4"/>
 <path d="M98.3,278.5 L255.1,284.6 L426.9,300.0 L583.7,311.8 " fill="none" stroke="#8c8c8c" stroke-width="1.6" stroke-linejoin="round" stroke-linecap="round"/>
 <path d="M98.3,225.9 L255.1,230.6 L426.9,260.6 L583.7,276.7 " fill="none" stroke="#2b6cb0" stroke-width="2" stroke-linejoin="round" stroke-linecap="round" stroke-dasharray="2,3"/>
@@ -42,7 +43,6 @@
 <path d="M98.3,229.1 L255.1,232.2 L426.9,261.0 L583.7,275.4 " fill="none" stroke="#2b6cb0" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/>
 <path d="M98.3,229.5 L255.1,234.0 L426.9,259.3 L583.7,277.1 " fill="none" stroke="#2b6cb0" stroke-width="2" stroke-linejoin="round" stroke-linecap="round" stroke-dasharray="6,2"/>
 <path d="M98.3,228.9 L255.1,226.9 L426.9,263.3 L583.7,274.5 " fill="none" stroke="#2b6cb0" stroke-width="2" stroke-linejoin="round" stroke-linecap="round" stroke-dasharray="8,2"/>
-<path d="M98.3,229.8 L255.1,224.7 L426.9,259.0 L583.7,274.2 " fill="none" stroke="#2b6cb0" stroke-width="2" stroke-linejoin="round" stroke-linecap="round" stroke-dasharray="4,2"/>
 <path d="M98.3,231.3 L255.1,228.9 L426.9,263.4 L583.7,274.9 " fill="none" stroke="#8c8c8c" stroke-width="2" stroke-linejoin="round" stroke-linecap="round" stroke-dasharray="2,3"/>
 <path d="M98.3,228.8 L255.1,239.1 L426.9,260.5 L583.7,273.6 " fill="none" stroke="#1b1b1b" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/>
 <line x1="612.0" y1="273.6" x2="616.0" y2="253.0" stroke="#1b1b1b" stroke-width="0.75"/>

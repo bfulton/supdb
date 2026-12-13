@@ -49,6 +49,7 @@ fn style(arm: &str) -> (&'static str, &'static str) {
         }
         "supdb-noadvice" => (ACCENT, ""),
         "supdb-nocache" => (ACCENT, "7,4"),
+        // Out of the rosters; its banked rows still draw.
         "supdb-forms" => (ACCENT, "4,2"),
         "supdb-nosnap" => (ACCENT, "6,2"),
         "supdb-settle" => (ACCENT, "8,2"),
