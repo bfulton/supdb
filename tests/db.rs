@@ -22375,15 +22375,27 @@ fn a_flush_publishes_its_seal_before_the_seal_is_durable() {
         // The seal's fsyncs held until a handle has seen the segment
         // published, and let go then from the handle's thread: published
         // under the hold, or never, which ends the wait at its own bound.
+        // Where the flush answers early, the hold stands until it has: let
+        // go first, the seal could land durable before the flush's ask was
+        // taken, which then finds no seal in flight to answer early for.
         let lifted = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let answered = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let watcher = {
             let lifted = lifted.clone();
+            let answered = answered.clone();
             std::thread::spawn(move || {
                 let seen = wait_then_go_on(|| {
                     wait_for("the segment published under the hold", || {
                         handle.unsealed_keys() == 0
                     })
                 });
+                if background && early {
+                    wait_then_go_on(|| {
+                        wait_for("the flush answered under the hold", || {
+                            answered.load(std::sync::atomic::Ordering::Acquire)
+                        })
+                    });
+                }
                 lifted.store(true, std::sync::atomic::Ordering::Release);
                 handle.hold_seal_durable_from_handle(false);
                 seen
@@ -22391,6 +22403,7 @@ fn a_flush_publishes_its_seal_before_the_seal_is_durable() {
         };
         db.flush().unwrap();
         let answered_after_lift = lifted.load(std::sync::atomic::Ordering::Acquire);
+        answered.store(true, std::sync::atomic::Ordering::Release);
         let seen = watcher.join().unwrap();
         assert!(
             seen,
@@ -22399,8 +22412,11 @@ fn a_flush_publishes_its_seal_before_the_seal_is_durable() {
         );
         if background && early {
             // Answered at the seal's readable landing with its fsyncs held,
-            // which a handle's thread lets go once it has seen the segment:
-            // before the answer or after it.
+            // which a handle's thread lets go once the answer has come.
+            assert!(
+                !answered_after_lift,
+                "the early flush waited for the held fsyncs"
+            );
             assert_eq!(db.seal_waits().drains_early, 1);
         } else {
             assert!(

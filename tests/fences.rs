@@ -619,6 +619,9 @@ fn a_store_read_with_no_merge_in_flight_plans_one_in_its_loop() {
         wait_past("the held merge's landing", merges0, || {
             db.seal_waits().merges
         });
+        // Kept (tests/data/sleeps.txt): an absence over a window: no further
+        // merge before a scan; the loop's only mark of a look that planned
+        // nothing is its once-a-second quiet look.
         std::thread::sleep(std::time::Duration::from_millis(50));
         assert_eq!(
             db.seal_waits().merges,
@@ -638,6 +641,9 @@ fn a_store_read_with_no_merge_in_flight_plans_one_in_its_loop() {
                 )
             },
         );
+        // Kept (tests/data/sleeps.txt): an absence over a window: no merge past
+        // the ones counted; the loop's only mark of a look that planned nothing
+        // is its once-a-second quiet look.
         std::thread::sleep(std::time::Duration::from_millis(50));
         let pieces = seg_names(&d)
             .iter()

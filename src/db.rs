@@ -59652,14 +59652,16 @@ impl Db {
         let shared = self.shared.clone();
         std::thread::spawn(move || {
             let t = std::time::Instant::now();
-            let mut taken = true;
-            while !shared.maint_err.load(AtomicOrdering::Acquire).is_null() {
-                if t.elapsed() > std::time::Duration::from_secs(30) {
-                    taken = false;
-                    break;
-                }
+            // A poll that sleeps before it looks: every step of it is taken
+            // whether the writer took the error before the first look or
+            // after, so no line of the seam is a schedule's (`cover`).
+            let taken = loop {
                 std::thread::sleep(std::time::Duration::from_millis(1));
-            }
+                let taken = shared.maint_err.load(AtomicOrdering::Acquire).is_null();
+                if taken || t.elapsed() > std::time::Duration::from_secs(30) {
+                    break taken;
+                }
+            };
             std::thread::sleep(std::time::Duration::from_millis(200));
             shared
                 .seal_hold
@@ -64673,16 +64675,21 @@ impl Db {
         std::thread::spawn(move || {
             let t = std::time::Instant::now();
             let waited = |t: &std::time::Instant| t.elapsed() < std::time::Duration::from_secs(60);
-            while shared.kept_holding.load(AtomicOrdering::Acquire) & 2 == 0 && waited(&t) {
+            // Each poll sleeps before it looks, so that every line of it is
+            // taken whether its condition held at the first look or not
+            // (`cover`).
+            let poll = |until: &dyn Fn() -> bool| loop {
                 std::thread::sleep(std::time::Duration::from_micros(200));
-            }
+                if until() || !waited(&t) {
+                    break;
+                }
+            };
+            poll(&|| shared.kept_holding.load(AtomicOrdering::Acquire) & 2 != 0);
             let landed = shared.tables_landed.load(AtomicOrdering::Acquire);
             shared
                 .seal_hold
                 .fetch_and(!SEAL_HOLD_LANDING, AtomicOrdering::AcqRel);
-            while shared.tables_landed.load(AtomicOrdering::Acquire) == landed && waited(&t) {
-                std::thread::sleep(std::time::Duration::from_micros(200));
-            }
+            poll(&|| shared.tables_landed.load(AtomicOrdering::Acquire) != landed);
             let ok = waited(&t);
             shared.kept_hold.fetch_and(!2, AtomicOrdering::AcqRel);
             ok
@@ -86820,7 +86827,7 @@ mod race_held {
     #[test]
     fn a_settle_keeps_each_key_once_at_its_newest_filing() {
         let mut since = Since::default();
-        let mut file = |since: &mut Since, k: &[u8]| {
+        let file = |since: &mut Since, k: &[u8]| {
             let at = since.keys.len() as u32;
             since.keys.extend_from_slice(k);
             since.fresh.push((at, k.len() as u32));

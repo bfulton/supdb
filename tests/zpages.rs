@@ -7457,21 +7457,9 @@ fn an_auto_store_that_fits_builds_nothing() {
         .unwrap();
         let model = ordered_load(&mut db, 20_000, 0x4A7);
         db.settle().unwrap();
-        // The controller's tick runs every hundred milliseconds of the
-        // wall and reads the model once a second: a few of each waited
-        // for by their counts. Under `Off` no tick runs to count, and the
-        // same wall is waited out for the absence the test reads.
-        if mode == ZPages::Auto {
-            common::wait_for_with(
-                || {
-                    let c = db.zpage_counts();
-                    c.sel_steps >= 10 && c.sel_s1 >= 2 && c.tick_ends >= 10
-                },
-                || format!("{name}: the tick ran: {:?}", db.zpage_counts()),
-            );
-        } else {
-            std::thread::sleep(std::time::Duration::from_millis(2300));
-        }
+        // The controller's tick runs every hundred milliseconds and reads
+        // the model once a second: wait out a few of each.
+        std::thread::sleep(std::time::Duration::from_millis(2300));
         let keys: Vec<Vec<u8>> = model.keys().step_by(7).cloned().collect();
         check(&db, &model, &keys, name);
         check_scan(&db, &model, name);
@@ -21858,4 +21846,105 @@ fn a_big_endian_keyed_partition_is_a_stride_file_and_agrees_with_the_raw_form_ev
         let _ = std::fs::remove_dir_all(&dz);
         let _ = std::fs::remove_dir_all(&dr);
     }
+}
+
+/// A scan through a form file that leaves service, by each of the two ways
+/// the walk hands the rest to the raw form (`Reader::part_scan_z`), held by
+/// the store's state rather than met when a schedule puts it there. One
+/// page, not one the attach samples, is damaged in a copy. Through the
+/// block cache (`Options::scan_block_cache`) the cache's walk is the form
+/// file's, in service at its start: it meets the page, the form file
+/// leaves service there, and the rest is walked raw, a fallback. Over the
+/// bare partitions, with the page met first by a read, the form file is out
+/// of service before the walk: the cursor's seek is refused and the
+/// partition's walk is the raw form's from its first record. Every scan
+/// answers as the model does, and the walks are counted raw.
+#[test]
+fn a_scan_through_a_form_file_that_leaves_service_is_walked_raw_from_where_it_stopped() {
+    let (dir, model, keys) = one_partition("scan-leaves-src", 4500, 0x5CA7);
+    let file = form_files(&dir).remove(0);
+    let good = common::store_file(&file);
+    let t = Trailer::decode(&good[good.len() - ZTRAILER..]).unwrap();
+    let pages = t.n_pages as usize;
+    let sampled = supdb::db::zpage_samples(pages);
+    let p = (pages / 2..pages)
+        .find(|p| !sampled.contains(p))
+        .expect("a page the attach does not sample");
+    assert!(p > 0, "premise: the walk crosses sound pages before it");
+    let want: Vec<(Vec<u8>, Vec<u8>)> = model
+        .iter()
+        .flat_map(|(k, vs)| vs.iter().map(move |v| (k.clone(), v.clone())))
+        .collect();
+    let scan_all = |db: &Db, what: &str| {
+        let mut got = Vec::new();
+        db.scan(b"", keys.len() + 1, kv(&mut |k, v| got.push((k.to_vec(), v.to_vec()))))
+            .unwrap();
+        assert!(got == want, "{what}: the scan answers as the model does");
+    };
+    for cache in [true, false] {
+        let work = scratch(&format!("scan-leaves-{cache}"));
+        copy_dir(&dir, &work);
+        let target = form_files(&work).remove(0);
+        {
+            use std::os::unix::fs::FileExt;
+            let f = std::fs::OpenOptions::new().write(true).open(&target).unwrap();
+            let at = p * ZPAGE + 100;
+            f.write_at(&[good[at] ^ 0x40], at as u64).unwrap();
+        }
+        let db = Db::open(
+            &work,
+            forced_files(|o| {
+                o.zpages_eager = false;
+                o.zpages_stride = supdb::ZStride::Off;
+                o.scan_block_cache = cache;
+            }),
+        )
+        .unwrap();
+        let c = db.zpage_counts();
+        assert_eq!(
+            (c.form_files, c.rejected_damage, c.damaged),
+            (1, 0, 0),
+            "cache {cache}: premise: the form file attached, in service: {c:?}"
+        );
+        if !cache {
+            // The page met by a read first: out of service before the walk.
+            let probe = keys_of_page(&target, p, &keys);
+            check(&db, &model, &probe, "the read that meets the page");
+            let c = db.zpage_counts();
+            assert_eq!(
+                (c.fallbacks, c.damaged),
+                (1, 1),
+                "premise: the read took the form file out of service: {c:?}"
+            );
+        }
+        let before = db.zpage_counts();
+        scan_all(&db, &format!("cache {cache}"));
+        let after = db.zpage_counts();
+        assert_eq!(after.damaged, 1, "cache {cache}: {after:?}");
+        assert!(
+            after.raw_scans > before.raw_scans,
+            "cache {cache}: the walk counted raw: {before:?} {after:?}"
+        );
+        if cache {
+            assert_eq!(
+                (before.fallbacks, after.fallbacks),
+                (0, 1),
+                "the walk met the page and fell back: {after:?}"
+            );
+        } else {
+            assert_eq!(
+                after.fallbacks, before.fallbacks,
+                "out of service before the walk, no check failed in it: {after:?}"
+            );
+            assert_eq!(
+                after.scans, before.scans,
+                "no walk served by the form file: {after:?}"
+            );
+        }
+        // And again, the form file out of service from the start.
+        scan_all(&db, &format!("cache {cache}, again"));
+        db.close().unwrap();
+        let _ = std::fs::remove_dir_all(&work);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
 }

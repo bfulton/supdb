@@ -7,7 +7,6 @@
 //! scan through the block cache answers without, while the point read
 //! beside it, through the memtable, is right.
 
-use std::path::PathBuf;
 use supdb::{Db, Options, Upkeep};
 
 mod common;

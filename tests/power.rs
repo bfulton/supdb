@@ -1170,13 +1170,22 @@ fn a_form_file_is_named_only_after_its_bytes_are_synced() {
     db.settle().unwrap();
     // The builds run on a thread of their own: waited for by their count,
     // under a bound.
-    wait_for_with(
-        || {
-            db.settle().unwrap();
-            db.zpage_counts().builds > 0
-        },
-        || format!("premise: a form file built: {:?}", db.zpage_counts()),
-    );
+    {
+        // The settles and the failure's words both read the store.
+        let db = std::cell::RefCell::new(&mut db);
+        wait_for_with(
+            || {
+                db.borrow_mut().settle().unwrap();
+                db.borrow().zpage_counts().builds > 0
+            },
+            || {
+                format!(
+                    "premise: a form file built: {:?}",
+                    db.borrow().zpage_counts()
+                )
+            },
+        );
+    }
     s.cut_now();
     drop(db);
     let trail = s.trail();

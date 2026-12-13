@@ -1,1 +1,49 @@
-# placeholder
+# The sleeps a test keeps (tests/source.rs,
+# every_sleep_in_a_test_is_listed_with_its_reason). Columns, tab-separated:
+#   file  scope  count  reason
+# file:   under tests/, or under src/ where the sleep is in test code
+#         (cfg(test)); the engine's own are not counted here.
+# scope:  the function the sleeps lie in, as tests/lex names it.
+# count:  the sleeps of the scope, exactly: one that grows, moves or falls
+#         fails until this file says so.
+# reason: why no count can stand in: a test waits for the count an event
+#         leaves (tests/common's wait_past and wait_for; src/lib.rs's for
+#         the unit tests), never for time to pass. What stays is a clock
+#         the mechanism reads, an absence held over the time a mechanism
+#         would take to act, a load paced against another thread in real
+#         time, or a seam's window held open on purpose.
+# sh scripts/check.sh lists holds the file to going down (scripts/ratchet.py).
+#
+# The waits' own pace: each reads its count once a millisecond.
+src/lib.rs	wait_for_with	1	the unit tests' wait: it paces the reads of the count the test waits for, and decides nothing
+tests/common/mod.rs	wait_for_with	1	the tests' wait: it paces the reads of the count the test waits for, and decides nothing
+tests/db.rs	a_scanned_stores_cache_takes_the_raw_records_place	1	the cache reads its budget at most once a SETTLE_ROOM_PERIOD of wall clock; no count of those reads is exposed
+tests/db.rs	a_cache_kept_to_fit_gives_the_allocator_back_the_pages_its_sheds_freed	1	an absence (the arms that must not trim): a shed's ask is a flag (trim_wanted) the thread clears and no count of asks made is exposed, so the time a request would take to be taken up is waited out; the trimming arm waits on forms_trims
+tests/db.rs	the_store_is_short_of_memory_while_its_raw_form_exceeds_the_budget	2	absences over the segment work's short_look, made once a second of the clock (SHORT_LOOK_PERIOD) and counted nowhere
+tests/db.rs	a_flush_that_does_not_partition_merges_the_rest_in_the_background	1	an absence in the option-off arm: no merge was started (counted), and a second of commits is given for one to start anyway; no count stands for a merge that never begins
+tests/db.rs	reader_handles_across_seals_see_every_value_once_and_in_order	1	holds the published-not-durable window open for the reader threads in real time; their reads are counted only at the join
+tests/db.rs	an_ordered_tail_handed_at_sync_is_promoted_beside_the_partition	1	the reader threads read over the landed state for real time; their reads are counted only at the join
+tests/db.rs	a_write_after_a_handed_seal_takes_a_fresh_table_from_whichever_side_swapped	1	the reader threads read over the landed state for real time; their reads are counted only at the join
+tests/db.rs	merge_holds_off_after	1	a timed release on purpose: callers measure how long the writer waited (room_piece_wait_max_ms_n, waited >= hold*3/4), which no count can stand for
+tests/db.rs	stands_still	1	an absence after a crash: a thread that outlived the crash would write with no count of the crashed store left to read
+tests/db.rs	an_upkeep_pass_in_flight_at_a_crash_is_through_before_the_crash_returns	1	an absence after a crash: nothing of the crashed store runs to count a turn that made no pass
+tests/db.rs	a_durable_flush_is_answered_at_its_seals_readable_landing	1	an absence: the seal stays in flight under the durable hold, and no count says the seal waits at that hold
+tests/db.rs	an_idle_store_sleeps_until_woken	1	a stretch of wall clock with nothing done is the quantity tested
+tests/db.rs	a_store_with_pieces_keeps_the_idle_plans_clock	1	an absence over more than the plan's period of the clock: a sleep with no deadline is one no count ends
+tests/db.rs	a_seal_handed_on_the_way_to_a_sleep_is_landed	1	widens the window inside the hold_idle_sleep seam so the hand's unpark is taken in the hold's park; that park leaves no count
+tests/zpages.rs	a_build_in_flight_at_a_crash_is_through_or_held_when_the_crash_returns	1	reads that nothing writes the directory after the crash returns: an absence over time, which no count marks
+tests/zpages.rs	a_raw_partitions_heads_are_held_in_memory_out_of_core	3	nothing copied (out of core with no scan, in core, and with the option off): an absence over the segment work's heads looks, which are not counted (heads_events counts copies made or given)
+tests/zpages.rs	a_partitions_heads_are_given_back_where_a_form_file_serves_it	2	no copy under the form files, and copies given back still waiting on the pinned handle: absences over heads looks, which are not counted
+tests/zpages.rs	under_the_forms_gate_a_declined_partitions_heads_are_copied_and_a_waiting_ones_are_not	1	a partition waiting for its file is not copied: an absence over heads looks, which are not counted
+tests/zpages.rs	an_auto_store_that_fits_builds_nothing	1	the controller's ticks are wall-driven and stop once the store is at rest, and under Off the test reads that no tick comes: no count marks every tick a store at rest will make
+tests/zpages.rs	auto_degrades_where_it_cannot_run	1	the inline store's controller is inert: reads that no tick happens in the wall a controller would tick in; an absence
+tests/zpages.rs	the_controller_leaves_a_store_under_a_cipher_raw_where_it_is_told_to	1	paces clock advances against the wall so that a controller that ran would step; reads that none did under the cipher; an absence
+tests/zpages.rs	the_crossing_asks_for_the_raw_pages_of_a_cold_partition_with_no_form_file	1	with no ask made, the records stay out of the kernel's cache: an absence of pages arriving, which no count marks
+tests/zpages.rs	the_builders_turn_comes_at_a_jobs_end_and_not_only_at_a_step	1	without the option no second build starts before a step: an absence; job_ends counts the job's end, but nothing counts the segment work's turn after it
+tests/zpages.rs	the_writers_reads_are_counted_by_the_census_and_only_its_reads	1	wall time between the writer's reads is the quantity tested: the census prices a fault at the reads' wait and not at the pauses
+tests/zpages.rs	the_price_of_a_fault_is_the_operations_wall_and_not_the_handles_idle	1	the handle's idle wall between calls is the quantity tested: the fault price must not include it
+tests/zpages.rs	the_controller_serves_the_hottest_partition_raw_within_the_budget	1	a thread brings the pages back late on purpose, a kernel slower than the looks; the delay is the premise that the looks wait for the kernel's count
+tests/zpages.rs	a_rewarm_is_asked_for_at_the_turn_after_the_scan_and_not_the_step	1	no look between steps over thirty turns of the loop: an absence; the loop's turns are not counted
+tests/zpages.rs	a_build_in_flight_at_the_crossing_has_the_file_it_dropped_asked_back	1	without the option nothing asks for the dropped file's pages: an absence of pages arriving in the kernel's cache
+tests/zpages.rs	a_finish_in_flight_at_a_crash_is_through_or_held_when_the_crash_returns	1	reads that no form file or temp name moves after the crash returns: an absence over time
+tests/zpages.rs	readers_read_through_a_partitions_conversions_both_ways	1	paces the injected clock's looks against reader threads running in real time, so each period of the clock has reads in it (the heat the conversions price)

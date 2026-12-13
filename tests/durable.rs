@@ -4478,6 +4478,9 @@ fn a_drain_answered_before_its_slots_sync_keeps_the_log_file_the_slot_covers() {
             d.join(&closed).exists(),
             "the closed log file {closed} retired before the slot that covers it was synced"
         );
+        // Kept (tests/data/sleeps.txt): an absence over a window: a hold that
+        // held nothing would retire the file in it, and no seam counts the
+        // segment work parked at the owed slot's hold.
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
     // The segment work is parked at the owed slot's hold, before its
@@ -7589,6 +7592,9 @@ fn ss_failed_presync(tag: &str, both: bool, pending: bool) {
             // that meets both phases due lands the readable one, and a
             // landing that took the job whole there writes a slot that
             // ends the second wait early.
+            // Kept (tests/data/sleeps.txt): widens the window in which a
+            // landing that took the job whole would write its slot; that wrong
+            // slot is the only mark, and its absence leaves none.
             std::thread::sleep(std::time::Duration::from_millis(500));
             h.hold_readable_landing_from_handle(false);
             wait_for("the run's segment published", || h.levels() != (0, 0));
@@ -7596,6 +7602,9 @@ fn ss_failed_presync(tag: &str, both: bool, pending: bool) {
             while t.elapsed() < std::time::Duration::from_secs(2)
                 && ss_newest(&dd).is_none_or(|(_, _, n)| n.is_empty())
             {
+                // Kept (tests/data/sleeps.txt): a bounded window for a wrong
+                // slot to appear, ended early if one does; the correct path
+                // leaves no count to wait for.
                 std::thread::sleep(std::time::Duration::from_millis(1));
             }
             h.hold_presync(false);
@@ -7607,6 +7616,9 @@ fn ss_failed_presync(tag: &str, both: bool, pending: bool) {
             while t.elapsed() < std::time::Duration::from_secs(2)
                 && ss_newest(&dd).is_none_or(|(_, _, n)| n.is_empty())
             {
+                // Kept (tests/data/sleeps.txt): a bounded window for a wrong
+                // slot to appear, ended early if one does; the correct path
+                // leaves no count to wait for.
                 std::thread::sleep(std::time::Duration::from_millis(1));
             }
             h.hold_presync(false);
@@ -9082,6 +9094,9 @@ impl SsWatchdog {
                     h.lift_landing_holds_from_handle();
                     return;
                 }
+                // Kept (tests/data/sleeps.txt): a watchdog: wall time past its
+                // bound is its quantity, lifting the holds so a stuck writer
+                // returns to fail at its own assertion.
                 std::thread::sleep(std::time::Duration::from_millis(10));
             }
         });
@@ -9261,6 +9276,9 @@ fn a_presync_that_fails_before_its_seals_publish_stops_every_manifest_inline() {
     wait_for("the merge past its landing hold", || {
         !db.merge_waits_at_landing()
     });
+    // Kept (tests/data/sleeps.txt): the merge thread's return past its hold has
+    // no seam (`merge_waits_at_landing` reads the hold's end, not the return
+    // the next look collects).
     std::thread::sleep(std::time::Duration::from_millis(500));
     ss_put(&mut db, &mut model.clone(), &ss_key(9), "after");
     ss_wedged(db.commit(), cause, "a commit under the threshold");
@@ -9614,6 +9632,9 @@ fn a_merge_finished_beside_a_failing_seal_is_held_in_the_same_look() {
     db.hold_merge_landing(false);
     wait_for("the merge past its hold", || !db.merge_waits_at_landing());
     // The merge thread returns its outputs once let go; given its moment.
+    // Kept (tests/data/sleeps.txt): the merge thread's return past its hold has
+    // no seam (`merge_waits_at_landing` reads the hold's end, not the return
+    // the next look collects).
     std::thread::sleep(std::time::Duration::from_millis(300));
     let held = db.seal_waits().held_landings;
     db.hold_readable_landing(false);
@@ -16066,6 +16087,9 @@ fn ps_watchdog(
                 if t.elapsed() > std::time::Duration::from_secs(limit) {
                     return false;
                 }
+                // Kept (tests/data/sleeps.txt): a watchdog: wall time past its
+                // bound is its quantity, lifting the hold so a flush that never
+                // answers fails at its own assertion.
                 std::thread::sleep(std::time::Duration::from_millis(5));
             }
             true
@@ -16116,6 +16140,9 @@ fn the_presync_seams_hold_and_fail_apart() {
         // meanwhile, and the flush still not answered a while after: the
         // hold holds it there until it is lifted.
         ps_wait_held(&h);
+        // Kept (tests/data/sleeps.txt): an absence over a window: the flush has
+        // not answered a while after the writer is held, and no count marks an
+        // answer that did not come.
         std::thread::sleep(std::time::Duration::from_millis(100));
         let waited = !done.load(std::sync::atomic::Ordering::Acquire);
         seen.store(waited, std::sync::atomic::Ordering::Release);
@@ -16179,6 +16206,9 @@ fn a_held_presync_takes_the_failure_armed_before_the_hold_after_its_lift() {
     let done = flushed.clone();
     let lifter = std::thread::spawn(move || {
         ps_wait_held(&h);
+        // Kept (tests/data/sleeps.txt): an absence over a window: the flush has
+        // not answered a while after the writer is held, and no count marks an
+        // answer that did not come.
         std::thread::sleep(std::time::Duration::from_millis(100));
         let answered = done.load(std::sync::atomic::Ordering::Acquire);
         let injected = h.failed_presync_extent();
@@ -16286,6 +16316,9 @@ fn a_failure_armed_under_a_held_presync_is_taken_at_its_lift() {
     let done = flushed.clone();
     let lifter = std::thread::spawn(move || {
         ps_wait_held(&h);
+        // Kept (tests/data/sleeps.txt): an absence over a window: the flush has
+        // not answered a while after the writer is held, and no count marks an
+        // answer that did not come.
         std::thread::sleep(std::time::Duration::from_millis(100));
         let answered = done.load(std::sync::atomic::Ordering::Acquire);
         h.fail_next_presync();
@@ -17106,6 +17139,9 @@ fn a_paused_segment_work_lands_nothing_until_it_goes_on() {
     while t.elapsed() < std::time::Duration::from_millis(300) {
         assert!(db.in_flight().1, "the merge landed under the pause");
         assert!(slots() == before, "a slot was written under the pause");
+        // Kept (tests/data/sleeps.txt): an absence over a window: a landing
+        // under the pause would show in it, and no count marks a landing that
+        // did not happen.
         std::thread::sleep(std::time::Duration::from_millis(1));
     }
     // By the store's names, a store in one file's among them.
@@ -17182,6 +17218,9 @@ fn a_pause_asked_inside_a_landing_returns_after_it() {
             inside.store(true, Ordering::Release);
             let t = std::time::Instant::now();
             while !go.load(Ordering::Acquire) && t.elapsed() < std::time::Duration::from_secs(60) {
+                // Kept (tests/data/sleeps.txt): a bounded hold on the segment
+                // work's own thread, silent at its bound so a failed test
+                // leaves no thread parked for good.
                 std::thread::sleep(std::time::Duration::from_millis(1));
             }
         })
@@ -17194,6 +17233,9 @@ fn a_pause_asked_inside_a_landing_returns_after_it() {
     let lifter = {
         let go = go.clone();
         std::thread::spawn(move || {
+            // Kept (tests/data/sleeps.txt): orders the lift after the pause is
+            // asked: the pause blocks inside its call and no seam counts it
+            // asked.
             std::thread::sleep(std::time::Duration::from_millis(200));
             go.store(true, Ordering::Release);
         })
@@ -17929,6 +17971,9 @@ impl Park {
                     }
                     return;
                 }
+                // Kept (tests/data/sleeps.txt): a watchdog: wall time past its
+                // bound is its quantity, lifting what the test parked so a call
+                // waiting on it returns.
                 std::thread::sleep(std::time::Duration::from_millis(10));
             }
         });

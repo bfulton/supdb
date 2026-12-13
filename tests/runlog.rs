@@ -1014,6 +1014,9 @@ fn a_run_begun_in_a_file_made_ahead_asks_for_no_barrier() {
     let d = scratch("spare-next");
     let mut db = Db::create(&d, always()).unwrap();
     ordered_batch(&mut db, 1);
+    // Kept (tests/data/sleeps.txt): an absence over a window: the segment work
+    // makes no file beside the run's commits; no count marks a turn that made
+    // nothing.
     std::thread::sleep(std::time::Duration::from_millis(50));
     assert_eq!(
         db.run_spare_state(),
@@ -1158,6 +1161,8 @@ fn a_run_begun_in_a_file_made_ahead_asks_for_no_barrier() {
     db.hold_seal_landing(true);
     ordered_batch(&mut db, 0);
     // Several turns of the segment work, which makes nothing.
+    // Kept (tests/data/sleeps.txt): an absence over a window: the segment work
+    // makes no file; no count marks a turn that made nothing.
     std::thread::sleep(std::time::Duration::from_millis(50));
     assert_eq!(run_files(&d), vec!["direct-00000000.tmp".to_string()]);
     assert_eq!(db.run_spare_state(), SPARE_OFF);
