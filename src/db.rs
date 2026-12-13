@@ -1599,6 +1599,10 @@ const AHEAD_IN_CORE_SCANS_DIV: u64 = 8;
 /// the field, under `testing`.
 const AHEAD_OUT_OF_CORE_SCANS: u64 = 100_000;
 
+/// `Options::direct_map_bytes` as the library ships it; a test sets
+/// the field, under `testing`.
+const DIRECT_MAP_BYTES: usize = 0;
+
 #[derive(Clone, Debug)]
 pub struct Options {
     /// When a commit is made durable (`SyncPolicy`): `Always`, the default,
@@ -3770,6 +3774,7 @@ pub struct Options {
     /// Bytes the mapping of a direct run's segment starts with; zero, the
     /// default, twice `seal_bytes`. The mapping grows when the run's file
     /// outgrows it. For a test of the growth.
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub direct_map_bytes: usize,
     /// Whether the freeze carries the forms itself, as the carry first
@@ -4944,6 +4949,15 @@ impl Options {
     /// its accessor, which is the field under the feature and nothing in a
     /// build without it, where the option does not exist.
     #[cfg(feature = "testing")]
+    pub(crate) fn direct_map_bytes(&self) -> usize {
+        self.direct_map_bytes
+    }
+    #[cfg(not(feature = "testing"))]
+    #[inline(always)]
+    pub(crate) fn direct_map_bytes(&self) -> usize {
+        DIRECT_MAP_BYTES
+    }
+    #[cfg(feature = "testing")]
     pub(crate) fn ahead_out_of_core_scans(&self) -> u64 {
         self.ahead_out_of_core_scans
     }
@@ -5284,7 +5298,8 @@ impl Default for Options {
             land_bounds_read: true,
             seal_lays_runs: true,
             ord_durable: false,
-            direct_map_bytes: 0,
+            #[cfg(feature = "testing")]
+            direct_map_bytes: DIRECT_MAP_BYTES,
             freeze_settles: false,
             copy_prefetch_span: false,
             forms_to_fit: false,
@@ -55447,7 +55462,7 @@ impl Db {
         // both for its length, and a clone of each was two locked
         // increments and two decrements a commit for the borrow checker.
         let mem: &MemTable = self.r.mem();
-        let map_bytes = match self.opts.direct_map_bytes {
+        let map_bytes = match self.opts.direct_map_bytes() {
             0 => (self.opts.seal_bytes * 2).max(1 << 20),
             n => n,
         };
