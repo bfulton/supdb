@@ -211,12 +211,16 @@ fn premise(dir: &Path, one_file: bool, crashed: bool) {
     }
 }
 
+/// A segment as `segments.txt` lists it: its file, its count of keys and
+/// the pairs a scan hands over.
+type Listed = (String, usize, Vec<(Vec<u8>, Vec<u8>)>);
+
 /// Each segment file of a store of files read whole by the engine's
 /// reader, against what `segments.txt` says it held when it was written:
 /// its count of keys and every pair a scan hands over.
 fn segments_read_as_written(fixture: &str) {
     let text = std::fs::read_to_string(fixture_dir(fixture).join("segments.txt")).unwrap();
-    let mut want: Vec<(String, usize, Vec<(Vec<u8>, Vec<u8>)>)> = Vec::new();
+    let mut want: Vec<Listed> = Vec::new();
     for line in text.lines().filter(|l| !l.starts_with('#')) {
         let w: Vec<&str> = line.split(' ').collect();
         match w[0] {
