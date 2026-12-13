@@ -4576,7 +4576,7 @@ fn fuzz_range() {
 /// directory is sealed, read against the model and against a plain store
 /// over the same writes, with each crash a store whose memory is gone.
 #[test]
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", feature = "cipher"))]
 fn fuzz_range_under_a_cipher() {
     CIPHER.set(true);
     run_range();
@@ -4588,7 +4588,7 @@ fn fuzz_range_under_a_cipher() {
 /// behind the read, against the model and a plain store. What holds a
 /// store larger than its memory to the answers of one that fits.
 #[test]
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", feature = "cipher"))]
 fn fuzz_range_under_a_cipher_that_does_not_fit_its_cache() {
     CIPHER.set(true);
     CIPHER_CACHE.set(16 << 10);
@@ -4601,7 +4601,7 @@ fn fuzz_range_under_a_cipher_that_does_not_fit_its_cache() {
 /// its segment, and read and scanned through, against the model and a
 /// plain store in the raw form over the same writes.
 #[test]
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", feature = "cipher"))]
 fn fuzz_range_under_a_cipher_with_the_compact_form() {
     CIPHER.set(true);
     CIPHER_CACHE.set(16 << 10);

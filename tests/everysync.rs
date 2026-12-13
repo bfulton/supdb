@@ -1201,21 +1201,28 @@ fn the_layer_binds_every_call_of_the_binary_that_changes_a_file() {
             "the layer binds `{n}`, a call on no file"
         );
     }
-    unbound(&imported, &door, CHANGES_NOTHING).unwrap_or_else(|e| panic!("{e}"));
+    // `memfd_create` is the cipher's alone: a build without the feature
+    // makes no memory file, and its excuse would name no call.
+    let excused: Vec<(&str, &str)> = CHANGES_NOTHING
+        .iter()
+        .copied()
+        .filter(|(n, _)| cfg!(feature = "cipher") || *n != "memfd_create")
+        .collect();
+    unbound(&imported, &door, &excused).unwrap_or_else(|e| panic!("{e}"));
     // The check, held to firing: a call the layer binds left to libc, an
     // excuse taken away, an excuse of nothing.
     let mut loose = imported.clone();
     loose.insert("fdatasync".into());
-    let e = unbound(&loose, &door, CHANGES_NOTHING).expect_err("fdatasync left to libc");
+    let e = unbound(&loose, &door, &excused).expect_err("fdatasync left to libc");
     assert!(e.contains("libc's own `fdatasync`"), "{e}");
-    let less: Vec<_> = CHANGES_NOTHING
+    let less: Vec<_> = excused
         .iter()
         .filter(|(n, _)| *n != "mmap")
         .copied()
         .collect();
     let e = unbound(&imported, &door, &less).expect_err("mmap unexcused");
     assert!(e.contains("libc's own `mmap`"), "{e}");
-    let mut more = CHANGES_NOTHING.to_vec();
+    let mut more = excused.clone();
     more.push(("no_such_call", "r"));
     more.push(("malloc", "r"));
     let e = unbound(&imported, &door, &more).expect_err("excuses of nothing");

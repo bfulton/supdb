@@ -151,7 +151,7 @@ L=$R/l
 mkdir -p "$L/tests/data" "$L/scripts"
 git init -q "$L"
 cp "$ROOT"/tests/data/couplings.txt "$ROOT"/tests/data/door.txt "$ROOT"/tests/data/cost-entries.txt \
-  "$ROOT"/tests/data/unreached.txt "$ROOT"/tests/data/crypt-v2.bin "$L/tests/data/"
+  "$ROOT"/tests/data/unreached.txt "$ROOT"/tests/data/hidden.txt "$ROOT"/tests/data/crypt-v2.bin "$L/tests/data/"
 # A file of each path the tree's NOT_HELD names, since the fixture runs the
 # tree's registry and a path it names that is not there is red.
 python3 -B -c 'import sys; sys.path.insert(0, sys.argv[1]); import ratchet; print("\n".join(ratchet.NOT_HELD))' \
@@ -294,6 +294,10 @@ at "$c1"; printf 'Reader::red_new\tread\n' >>"$L/tests/data/cost-entries.txt"
 expect l_entry_probe 0 check "$c1"
 at "$c1"; printf 'Reader::red_new2\t-\tno probe\n' >>"$L/tests/data/cost-entries.txt"
 expect l_entry_new_reason 1 check "$c1"
+# hidden: an item the library as it ships carries hidden, new since the base, is red.
+at "$c1"; printf 'Db::red_new\tinternal\ta fixture item\n' >>"$L/tests/data/hidden.txt"
+expect l_hidden_new 1 check "$c1"
+has l_hidden_new "tests/data/hidden.txt: Db::red_new: 0 -> 1"
 # A list new since the base, and one neither side has.
 at "$c1"
 expect l_new_list 0 check "$c0"
