@@ -905,3 +905,69 @@ scan_at_probe::scans
 # (callgrind_annotate at 59ed842e): no line of the insert path runs -- every
 # update a lean overwrite in place, `l.rewrites += 1` 20,000.
 ~shared_update_mixed: supdb::db::Reader::write_shared 0.449
+# The last merge of the base (e242edd1), each function counted by
+# `sh scripts/cost.sh 80ca119 load_durable load_buffered commit_durable
+# commit_buffered work merge land shared_update_mixed shared_rmw_resized
+# shared_rmw_appended` at five trees: 80ca119, the merge base 54013813,
+# the base e242edd1, the branch 650b854a and the merged b74efb47. A
+# function both sides moved is held at their sum: one line at the merged
+# tree's count, its shares over the run named as (base, branch, the
+# merge's own), each against 54013813.
+#
+# The base's work moved out of Slab::grow's line, which priced the block's
+# allocation and the hook on the push's line: log_block 0 -> 192 over
+# land's run, on the branch since its take of 95fe792a and the same merged.
+~land: supdb::db::MemTable::log_block 0.002
+# Red on the branch alone before this merge (650b854a against 80ca119),
+# at the branch's counts, which the merged tree reads to the instruction;
+# the base's share since 54013813 is none in each. append_pinned (work):
+# the line 7.201 was counted before 54013813, whose own +0.133 (40,000
+# over the run) it leaves out. rebuild_index: the branch's
+# doubling ahead of the append, 3,935,057 (merge) and 3,903,534 (land),
+# and the merge's own +72 and +120. seal_live: the branch +72 (the
+# fresh table's refusal answered). patch_block: 54013813's +0.1247
+# (12,468, the base's line 0.1247) and the branch's +0.1246 (12,456, its
+# line 0.126), the sum.
+~work: supdb::db::Db::append_pinned 7.334
+~merge: supdb::db::MemTable::rebuild_index 19.677
+~land: supdb::db::MemTable::rebuild_index 39.038
+~land: supdb::db::Db::seal_live 0.0021
+~land: supdb::db::Reader::patch_block 0.2493
+# The base's keyed hash (8c6c64b, e0cd9bb), inlined into paths whose lines
+# were counted at 12534b2 before the branch took it. put_pinned (land):
+# 35.455 an op, +3.465 over its line 31.990, 54013813 +15.452 over 80ca119
+# and the branch +20.003 (2,000,258) over 54013813. replay_frames (merge):
+# 9.092 an op, +4.032 over its line 5.060; 54013813 -0.061, the branch
+# +9.154 (1,830,710).
+~land: supdb::db::Db::put_pinned 35.455
+~merge: supdb::db::Wal::replay_frames 9.093
+# The merge's own sums, at most 0.021 an op, each a table's or an open's
+# and none an operation's: the base's room, which makes and charges each
+# table (`table_of`, `fresh_table`, `MemTable::new_with`,
+# `blocks::Source::alloc`, `Db::create`, `Db::open`'s reading of the
+# platform), beside the branch's fallible tables, each block's role asked
+# of the store's refusal. Over the run, (base, branch, the merge's own):
+# load Db::create::{closure#3} (+83, +75, +2); merge Db::open (+194, +164,
+# +2); land table_of (+256, +24, +88), fresh_table (+80, +104, 0),
+# new_with (+304, +80, -48), Source::alloc (+1,018, +658, +390),
+# maybe_compact_at (+138, +32, -16), publish_segs_with (+324, +234, -224),
+# and Index::with_slots 0 -> 1,440, out of line on the merged tree alone
+# where both sides inlined it into the table's making (the merge's -48 in
+# new_with and +88 in table_of beside it). commit: kept_block (+59, 0, +7)
+# and alloc (+60, +7, +1), the merge's fallible kept_block (a refused
+# mapping on the allocator's block, a refused regrow's held block given
+# back). install_shared (+67, +18, +28 resized; +96, +24, +48 appended):
+# the base's charge and the branch's role on the shared install's block.
+~load_durable,load_buffered: supdb::db::Db::create 0.0150
+~merge: supdb::db::Db::open 0.0114
+~land: supdb::db::Options::table_of 0.0040
+~land: supdb::db::Db::fresh_table 0.0022
+~land: supdb::db::MemTable::new_with 0.0039
+~land: supdb::db::blocks::Source::alloc 0.0207
+~land: supdb::db::Maint::maybe_compact_at 0.0017
+~land: supdb::db::Maint::publish_segs_with 0.0032
+~land: supdb::db::Index::with_slots 0.0145
+~commit_durable,commit_buffered: supdb::db::blocks::PieceBuf::kept_block 0.0007
+~commit_durable,commit_buffered: supdb::db::blocks::alloc 0.0007
+~shared_rmw_resized: supdb::db::ByteArena::install_shared 0.0057
+~shared_rmw_appended: supdb::db::ByteArena::install_shared 0.0085
