@@ -4620,9 +4620,6 @@ impl Supdb {
             // option's own and a row's figure describes what a user gets.
             scan_block_cache: block_cache,
             scan_cache_bytes: budget,
-            // Always on now; what varies is when the writer acts on it,
-            // which `forms_from_readers` below says.
-            commit_forms: true,
             // The sorted unsealed keys published in the state and carried
             // forward, or each handle's own sorted from nothing: the
             // engine's arm, priced here. A run short of current is carried

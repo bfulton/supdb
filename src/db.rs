@@ -1763,6 +1763,7 @@ pub struct Options {
     pub l0_trigger: usize,
     /// The measurement instrument: false keeps every segment in the
     /// unrouted L0 fan, which is milestone 3's behaviour exactly.
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub compact: bool,
     /// Whether `flush` partitions what it sealed before it returns, on by
@@ -1844,6 +1845,7 @@ pub struct Options {
     /// mutually disjoint, become partitions by rename, and the partition's
     /// fence closes below them. Nothing is rewritten. Ordered ingest -- a
     /// log -- is all promotion; uniform keys never qualify.
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub promote: bool,
     /// Whether a flush that does not partition (`partition_on_flush`
@@ -2091,6 +2093,7 @@ pub struct Options {
     /// may have been read again -- and a store larger than its caches
     /// reads most of its groups once. A test's seam off: the whole decode
     /// into the memo at every miss, the shape before.
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub zpages_point_part: bool,
     /// EXPERIMENT: a handle keeps where the keys it read through the memo
@@ -2184,6 +2187,7 @@ pub struct Options {
     /// spans 2.7 -- the decode of the groups opened twice was a tenth of
     /// its thread. On; off is a test's seam, for counting a scan's
     /// dispatches a block (`tests/zpages.rs`).
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub zpages_scan_cursor: bool,
     /// EXPERIMENT: a scan of a covered partition that wants more keys than
@@ -2231,6 +2235,7 @@ pub struct Options {
     /// buys two seconds after it; paired at five million keys under 640 MiB
     /// the entry read the read pass 1.8x the rent's in both orders. On as
     /// shipped; off, the rent alone, is a seam the tests set.
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub zpages_attach_eager: bool,
     /// Under `ZPages::Auto`, the builds ahead start once
@@ -2285,6 +2290,7 @@ pub struct Options {
     /// level or ahead, and the mixes, half a second each at that rung,
     /// either way by sitting. Off, the builds ahead take no account of the
     /// scans, a seam the tests set.
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub zpages_land_scans_far: bool,
     /// A merge's output partition is given its form file as it
@@ -2305,6 +2311,7 @@ pub struct Options {
     /// the raw form, and the full rewrite's pass read the merges' outputs
     /// back for their builds, a third of the 3.7 GB it read at the device
     /// (`docs/engine.md`). On; off is a seam the tests set.
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub zpages_build_at_finish: bool,
     /// Whether a build ahead past the selector's line to enter takes a partition whatever share of its
@@ -2566,6 +2573,7 @@ pub struct Options {
     /// at one where it was not. A closed file retires at the landing of
     /// the next seal, which covers every record in it. A seam for the
     /// tests that build a retired log file.
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub seal_rotates_wal: bool,
     /// EXPERIMENT: a commit under the seal threshold seals anyway when no
@@ -2622,6 +2630,7 @@ pub struct Options {
     /// was first priced and read a tie (`docs/engine.md`, the open items).
     /// Off is the log grown by its appends and a retired file removed: a
     /// seam for the tests that build a log that is not recycled.
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub recycle_wal: bool,
     /// Under `recycle_wal`, where every commit syncs
@@ -2675,6 +2684,7 @@ pub struct Options {
     /// waits; unbounded, the default's cache after the sweep's tenth
     /// rewrite at ten million keys was the store's own size and the group
     /// of 1.5 GiB killed the process for it. Off, a test's: no budget.
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub scan_cache_auto: bool,
     /// The automatic budget (`scan_cache_auto`), or 0, the default, for an
@@ -2700,6 +2710,7 @@ pub struct Options {
     /// 36-38 (`docs/engine.md`). A budget given (`scan_cache_auto_bytes`) is
     /// held as given unless the test's seam gives the page cache's budget
     /// (`zpages_inject`). Off, a test's: the eighth as it was.
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub scan_cache_auto_room: bool,
     /// Where the store's own budget would bind for want of room
@@ -2723,6 +2734,7 @@ pub struct Options {
     /// writes since the last) and is taken back at the first that comes,
     /// the budget returning to what it was before the grant. Off, a
     /// test's: the budget binds beside the raw form.
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub scan_cache_copies_fit: bool,
     /// PROTOTYPE: with the block cache, build ahead of the reader on a
@@ -2738,6 +2750,7 @@ pub struct Options {
     /// stops at the budget, and a store whose partitions hold fewer than
     /// `scan_cache_ahead_min_blocks` gets none. `false` is the arm
     /// without the thread.
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub scan_cache_ahead: bool,
     /// A block wide by its count of keys above the partition -- the last
@@ -2757,6 +2770,7 @@ pub struct Options {
     /// summing the copy's every run (`CachedBlock::dead`) and a walk
     /// stopped asking for the whole of it ahead. Off walks the block wide
     /// for as long as it is.
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub forms_copy_hot_wide: bool,
     /// PROTOTYPE: the partitions' blocks below which no builder starts.
@@ -2810,6 +2824,7 @@ pub struct Options {
     /// ones, and a reader at the last commit walks them as one structure
     /// and builds nothing; see `CanonicalForm`. `false` is the arm where
     /// every handle builds and settles its own.
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub commit_forms: bool,
     /// Scans over a state, through handles the caller made, before the
@@ -3046,6 +3061,7 @@ pub struct Options {
     /// commit keeps because its thread works through the fsync. Off,
     /// every commit lends, a seam the tests hold that shape with
     /// (`docs/engine.md`).
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub upkeep_inline_bursts: bool,
     /// Under the held log (`SyncPolicy::Explicit`), a burst's batches --
@@ -3200,6 +3216,7 @@ pub struct Options {
     pub scan_forms_off_ghost_bits: u32,
     /// A test's: `scan_forms_off_unreused` flips at the end of every
     /// window whatever the share, so that every switch is reached.
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub scan_forms_off_flip: bool,
     /// EXPERIMENT: the writer's scan snapshot carried across a publish
@@ -3472,6 +3489,7 @@ pub struct Options {
     /// form with the runs it holds, which are the keys' whole runs and
     /// newer than anything the merge folded in. Off, the drop: a test's
     /// seam, for a store whose rewrites drop their sparse forms.
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub rebase_recuts_sparse: bool,
     /// Whether a drain that does not partition on flush names its first
@@ -3484,6 +3502,7 @@ pub struct Options {
     /// seals leave pieces so that its reads take the piece path, and whose
     /// drain then promoted the one piece the load left. Off, the two
     /// publishes: a seam for the tests that hold a drain's piece.
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub drain_names_partition: bool,
     /// EXPERIMENT, priced and kept as an arm: a seal's manifest riding its
@@ -3580,6 +3599,7 @@ pub struct Options {
     /// 0.12 ms sooner at ten thousand keys, and the ordered load reads
     /// 1.03-1.05x of the seal thread's in both orders. On; off, the seal
     /// thread's: a seam for the tests that fail a presync.
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub close_readable_inline: bool,
     /// A run of ordered ingest begins in a file made ahead of it: an empty
@@ -3627,6 +3647,7 @@ pub struct Options {
     /// builds its copy, far from reads or not: one table's copy at a drain
     /// is not what the bound killed. A seam for the tests that hold a
     /// seal's copy.
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub seal_snapshot_far: bool,
     /// Whether the store keeps a room for its tables: a table's top read
@@ -3654,6 +3675,7 @@ pub struct Options {
     /// rewrote partitions to fold a piece or two each while the
     /// ten-percent pass read, a quarter slower for it. Off, a test's: a
     /// landing plans nothing.
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub merge_chains: bool,
     /// The most bytes of partitions one merge rewrites, under
@@ -3735,6 +3757,7 @@ pub struct Options {
     /// near, since a writer that holds a form for every block a piece
     /// overlays walks no piece at all. Off, a test's: the chain only while
     /// reads are around.
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub merge_chains_writes: bool,
     /// Under `merge_chains`, the segment work's own loop plans a merge
@@ -3837,6 +3860,7 @@ pub struct Options {
     /// flight was the one place the writer still waited on work done for
     /// the reads. On, a test's seam: the settling freeze stands a scan over
     /// carried forms with no snapshot of its state.
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub freeze_settles: bool,
     /// EXPERIMENT: a copy's prefetch asks for the lines its walk reads and
@@ -4041,6 +4065,7 @@ pub struct Options {
     /// the raw form's faults, half of C's time at ten million keys under
     /// 1.25 GiB. On as shipped, with `zpages_suspect_at_crossing`; off counts
     /// attached partitions alone.
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub zpages_cover_resident: bool,
     /// Whether the controller chooses the compact form for a store under
@@ -4083,6 +4108,7 @@ pub struct Options {
     /// where it waited for the partitions to stand two seconds after the
     /// drain. On as shipped, with `zpages_cover_resident`; off waits for the
     /// ticks.
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub zpages_suspect_at_crossing: bool,
     /// Under the controller (`ZPages::Auto`), once the form is installed,
@@ -4114,6 +4140,7 @@ pub struct Options {
     /// (`zpages_stride`), whose files count no decode or open: rated at no
     /// heat, each was a partition of the median a block file's skew is read
     /// against at nothing, until the heat and the median are counted by form.
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub zpages_hot_raw: bool,
     /// EXPERIMENT: with the hot-raw policy, a release's room is the group's
@@ -4298,6 +4325,7 @@ pub struct Options {
     /// partition or two, B 1.17x and the rest level; no cell behind in both
     /// orders by more than the loads, which it cannot reach, leaned. On;
     /// off, the shape before it, is a test's seam.
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub zpages_hot_fill: bool,
     /// EXPERIMENT: under the fill (`zpages_hot_fill`), a quiet look --
@@ -4545,6 +4573,7 @@ pub struct Options {
     /// false keeps both in the store's I/O class. The class and level the
     /// kernel reports are counted (`ZCounts::build_io_class`,
     /// `ZCounts::build_io_level`).
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub zpages_build_low_io: bool,
     /// The stride form takes a partition whose keys are numbers with gaps
@@ -4609,7 +4638,7 @@ impl Options {
     /// raw-tailed group's opens (`zfile::ZFile::time_decodes`): the heat the
     /// hot-raw policy and the conversion read.
     pub(crate) fn z_times_decodes(&self) -> bool {
-        self.zpages_hot_raw || self.zpages_stride_convert
+        self.zpages_hot_raw() || self.zpages_stride_convert
     }
 
     /// The form file's group coding the options ask for: the record coding
@@ -4694,7 +4723,7 @@ impl Options {
     /// (`scan_cache_auto`). A function of the options alone, so that every
     /// count of one store is made the same way from its open.
     fn counts_capacity(&self) -> bool {
-        self.forms_to_fit || (self.scan_cache_auto && self.scan_cache_bytes == 0)
+        self.forms_to_fit || (self.scan_cache_auto() && self.scan_cache_bytes == 0)
     }
 }
 
@@ -4716,7 +4745,7 @@ impl Options {
     fn handle_memo(&self) -> zfile::ZMemo {
         zfile::ZMemo::sized(zfile::ZMEMO_BYTES)
             .slab(self.memo_cell())
-            .point(self.zpages_point_part, self.zpages_point_keys)
+            .point(self.zpages_point_part(), self.zpages_point_keys)
             .point_filter(self.zpages_point_filter)
             .filter_ahead(self.zpages_filter_ahead)
             .scans(true, true)
@@ -4993,6 +5022,267 @@ impl Options {
     /// The tests' seams the options carry (`testing`): each read through
     /// its accessor, which is the field under the feature and nothing in a
     /// build without it, where the option does not exist.
+    #[cfg(feature = "testing")]
+    pub(crate) fn seal_rotates_wal(&self) -> bool {
+        self.seal_rotates_wal
+    }
+    #[cfg(not(feature = "testing"))]
+    #[inline(always)]
+    pub(crate) fn seal_rotates_wal(&self) -> bool {
+        false
+    }
+    #[cfg(feature = "testing")]
+    pub(crate) fn freeze_settles(&self) -> bool {
+        self.freeze_settles
+    }
+    #[cfg(not(feature = "testing"))]
+    #[inline(always)]
+    pub(crate) fn freeze_settles(&self) -> bool {
+        false
+    }
+    #[cfg(feature = "testing")]
+    pub(crate) fn scan_forms_off_flip(&self) -> bool {
+        self.scan_forms_off_flip
+    }
+    #[cfg(not(feature = "testing"))]
+    #[inline(always)]
+    pub(crate) fn scan_forms_off_flip(&self) -> bool {
+        false
+    }
+    #[cfg(feature = "testing")]
+    pub(crate) fn zpages_suspect_at_crossing(&self) -> bool {
+        self.zpages_suspect_at_crossing
+    }
+    #[cfg(not(feature = "testing"))]
+    #[inline(always)]
+    pub(crate) fn zpages_suspect_at_crossing(&self) -> bool {
+        true
+    }
+    #[cfg(feature = "testing")]
+    pub(crate) fn zpages_cover_resident(&self) -> bool {
+        self.zpages_cover_resident
+    }
+    #[cfg(not(feature = "testing"))]
+    #[inline(always)]
+    pub(crate) fn zpages_cover_resident(&self) -> bool {
+        true
+    }
+    #[cfg(feature = "testing")]
+    pub(crate) fn scan_cache_copies_fit(&self) -> bool {
+        self.scan_cache_copies_fit
+    }
+    #[cfg(not(feature = "testing"))]
+    #[inline(always)]
+    pub(crate) fn scan_cache_copies_fit(&self) -> bool {
+        true
+    }
+    #[cfg(feature = "testing")]
+    pub(crate) fn scan_cache_auto_room(&self) -> bool {
+        self.scan_cache_auto_room
+    }
+    #[cfg(not(feature = "testing"))]
+    #[inline(always)]
+    pub(crate) fn scan_cache_auto_room(&self) -> bool {
+        true
+    }
+    #[cfg(feature = "testing")]
+    pub(crate) fn forms_copy_hot_wide(&self) -> bool {
+        self.forms_copy_hot_wide
+    }
+    #[cfg(not(feature = "testing"))]
+    #[inline(always)]
+    pub(crate) fn forms_copy_hot_wide(&self) -> bool {
+        true
+    }
+    #[cfg(feature = "testing")]
+    pub(crate) fn zpages_hot_raw(&self) -> bool {
+        self.zpages_hot_raw
+    }
+    #[cfg(not(feature = "testing"))]
+    #[inline(always)]
+    pub(crate) fn zpages_hot_raw(&self) -> bool {
+        true
+    }
+    #[cfg(feature = "testing")]
+    pub(crate) fn scan_cache_ahead(&self) -> bool {
+        self.scan_cache_ahead
+    }
+    #[cfg(not(feature = "testing"))]
+    #[inline(always)]
+    pub(crate) fn scan_cache_ahead(&self) -> bool {
+        true
+    }
+    #[cfg(feature = "testing")]
+    pub(crate) fn commit_forms(&self) -> bool {
+        self.commit_forms
+    }
+    #[cfg(not(feature = "testing"))]
+    #[inline(always)]
+    pub(crate) fn commit_forms(&self) -> bool {
+        true
+    }
+    #[cfg(feature = "testing")]
+    pub(crate) fn scan_cache_auto(&self) -> bool {
+        self.scan_cache_auto
+    }
+    #[cfg(not(feature = "testing"))]
+    #[inline(always)]
+    pub(crate) fn scan_cache_auto(&self) -> bool {
+        true
+    }
+    #[cfg(feature = "testing")]
+    pub(crate) fn drain_names_partition(&self) -> bool {
+        self.drain_names_partition
+    }
+    #[cfg(not(feature = "testing"))]
+    #[inline(always)]
+    pub(crate) fn drain_names_partition(&self) -> bool {
+        true
+    }
+    #[cfg(feature = "testing")]
+    pub(crate) fn seal_snapshot_far(&self) -> bool {
+        self.seal_snapshot_far
+    }
+    #[cfg(not(feature = "testing"))]
+    #[inline(always)]
+    pub(crate) fn seal_snapshot_far(&self) -> bool {
+        false
+    }
+    #[cfg(feature = "testing")]
+    pub(crate) fn zpages_hot_fill(&self) -> bool {
+        self.zpages_hot_fill
+    }
+    #[cfg(not(feature = "testing"))]
+    #[inline(always)]
+    pub(crate) fn zpages_hot_fill(&self) -> bool {
+        true
+    }
+    #[cfg(feature = "testing")]
+    pub(crate) fn zpages_point_part(&self) -> bool {
+        self.zpages_point_part
+    }
+    #[cfg(not(feature = "testing"))]
+    #[inline(always)]
+    pub(crate) fn zpages_point_part(&self) -> bool {
+        true
+    }
+    #[cfg(feature = "testing")]
+    pub(crate) fn zpages_scan_cursor(&self) -> bool {
+        self.zpages_scan_cursor
+    }
+    #[cfg(not(feature = "testing"))]
+    #[inline(always)]
+    pub(crate) fn zpages_scan_cursor(&self) -> bool {
+        true
+    }
+    #[cfg(feature = "testing")]
+    pub(crate) fn zpages_land_scans_far(&self) -> bool {
+        self.zpages_land_scans_far
+    }
+    #[cfg(not(feature = "testing"))]
+    #[inline(always)]
+    pub(crate) fn zpages_land_scans_far(&self) -> bool {
+        true
+    }
+    #[cfg(feature = "testing")]
+    pub(crate) fn zpages_build_low_io(&self) -> bool {
+        self.zpages_build_low_io
+    }
+    #[cfg(not(feature = "testing"))]
+    #[inline(always)]
+    pub(crate) fn zpages_build_low_io(&self) -> bool {
+        true
+    }
+    #[cfg(feature = "testing")]
+    pub(crate) fn rebase_recuts_sparse(&self) -> bool {
+        self.rebase_recuts_sparse
+    }
+    #[cfg(not(feature = "testing"))]
+    #[inline(always)]
+    pub(crate) fn rebase_recuts_sparse(&self) -> bool {
+        true
+    }
+    #[cfg(feature = "testing")]
+    pub(crate) fn merge_chains_writes(&self) -> bool {
+        self.merge_chains_writes
+    }
+    #[cfg(not(feature = "testing"))]
+    #[inline(always)]
+    pub(crate) fn merge_chains_writes(&self) -> bool {
+        true
+    }
+    #[cfg(feature = "testing")]
+    pub(crate) fn merge_chains(&self) -> bool {
+        self.merge_chains
+    }
+    #[cfg(not(feature = "testing"))]
+    #[inline(always)]
+    pub(crate) fn merge_chains(&self) -> bool {
+        true
+    }
+    #[cfg(feature = "testing")]
+    pub(crate) fn zpages_attach_eager(&self) -> bool {
+        self.zpages_attach_eager
+    }
+    #[cfg(not(feature = "testing"))]
+    #[inline(always)]
+    pub(crate) fn zpages_attach_eager(&self) -> bool {
+        true
+    }
+    #[cfg(feature = "testing")]
+    pub(crate) fn close_readable_inline(&self) -> bool {
+        self.close_readable_inline
+    }
+    #[cfg(not(feature = "testing"))]
+    #[inline(always)]
+    pub(crate) fn close_readable_inline(&self) -> bool {
+        true
+    }
+    #[cfg(feature = "testing")]
+    pub(crate) fn upkeep_inline_bursts(&self) -> bool {
+        self.upkeep_inline_bursts
+    }
+    #[cfg(not(feature = "testing"))]
+    #[inline(always)]
+    pub(crate) fn upkeep_inline_bursts(&self) -> bool {
+        true
+    }
+    #[cfg(feature = "testing")]
+    pub(crate) fn zpages_build_at_finish(&self) -> bool {
+        self.zpages_build_at_finish
+    }
+    #[cfg(not(feature = "testing"))]
+    #[inline(always)]
+    pub(crate) fn zpages_build_at_finish(&self) -> bool {
+        true
+    }
+    #[cfg(feature = "testing")]
+    pub(crate) fn recycle_wal(&self) -> bool {
+        self.recycle_wal
+    }
+    #[cfg(not(feature = "testing"))]
+    #[inline(always)]
+    pub(crate) fn recycle_wal(&self) -> bool {
+        true
+    }
+    #[cfg(feature = "testing")]
+    pub(crate) fn promote(&self) -> bool {
+        self.promote
+    }
+    #[cfg(not(feature = "testing"))]
+    #[inline(always)]
+    pub(crate) fn promote(&self) -> bool {
+        true
+    }
+    #[cfg(feature = "testing")]
+    pub(crate) fn compact(&self) -> bool {
+        self.compact
+    }
+    #[cfg(not(feature = "testing"))]
+    #[inline(always)]
+    pub(crate) fn compact(&self) -> bool {
+        true
+    }
     #[cfg(feature = "testing")]
     pub(crate) fn zpages_min_bytes(&self) -> usize {
         self.zpages_min_bytes
@@ -5303,6 +5593,7 @@ impl Default for Options {
             memory_budget: None,
             l0_trigger: 4,
             key_check: KeyCheck::AtOpen,
+            #[cfg(feature = "testing")]
             compact: true,
             partition_on_flush: true,
             malloc_mmap_threshold: 0,
@@ -5312,6 +5603,7 @@ impl Default for Options {
             seal_sync_every: 0,
             inline_bytes: 256,
             partition_bytes: Some(64 << 20),
+            #[cfg(feature = "testing")]
             promote: true,
             flush_schedules: true,
             asym_pins: false,
@@ -5347,6 +5639,7 @@ impl Default for Options {
             identity_by_keys: true,
             copy_packed: true,
             zpages_memo_slab: false,
+            #[cfg(feature = "testing")]
             zpages_point_part: true,
             zpages_point_keys: true,
             zpages_point_filter: true,
@@ -5355,11 +5648,14 @@ impl Default for Options {
             zpages_bulk_ahead_within: false,
             zpages_cursor_steps: false,
             zpages_stride_step_direct: false,
+            #[cfg(feature = "testing")]
             zpages_scan_cursor: true,
             zpages_scan_prefetch: false,
             zpages_writer_census: true,
+            #[cfg(feature = "testing")]
             zpages_attach_eager: true,
             zpages_land_pct: 50,
+            #[cfg(feature = "testing")]
             zpages_land_scans_far: true,
             zpages_land_cold_past: true,
             zpages_land_cache_pct: 25,
@@ -5368,6 +5664,7 @@ impl Default for Options {
             zpages_drive_at_job_end: true,
             zpages_cross_asks_raw: true,
             zpages_drop_again: true,
+            #[cfg(feature = "testing")]
             zpages_build_at_finish: true,
             zpages_raw_tails: false,
             zpages_drop_raw: true,
@@ -5376,22 +5673,29 @@ impl Default for Options {
             zpages_inject: None,
             publish_in_background: true,
             adaptive_shape: false,
+            #[cfg(feature = "testing")]
             seal_rotates_wal: false,
             seal_idle: false,
+            #[cfg(feature = "testing")]
             recycle_wal: true,
             wal_ahead_bytes: 1 << 20,
             read_advice: ReadAdvice::default(),
             scan_readahead_bytes: 256 << 10,
             scan_block_cache: true,
             scan_cache_bytes: 0,
+            #[cfg(feature = "testing")]
             scan_cache_auto: true,
             #[cfg(feature = "testing")]
             scan_cache_auto_bytes: SCAN_CACHE_AUTO_BYTES,
+            #[cfg(feature = "testing")]
             scan_cache_auto_room: true,
+            #[cfg(feature = "testing")]
             scan_cache_copies_fit: true,
+            #[cfg(feature = "testing")]
             scan_cache_ahead: true,
             forms_convert_from: 4,
             forms_convert_reads: 0,
+            #[cfg(feature = "testing")]
             forms_copy_hot_wide: true,
             #[cfg(feature = "testing")]
             scan_cache_ahead_min_blocks: SCAN_CACHE_AHEAD_MIN_BLOCKS,
@@ -5399,6 +5703,7 @@ impl Default for Options {
             ahead_out_of_core_scans: AHEAD_OUT_OF_CORE_SCANS,
             #[cfg(feature = "testing")]
             ahead_in_core_scans_div: AHEAD_IN_CORE_SCANS_DIV,
+            #[cfg(feature = "testing")]
             commit_forms: true,
             forms_from_reader_scans: 0,
             commit_forms_build: true,
@@ -5410,6 +5715,7 @@ impl Default for Options {
             forms_settle_builds_filed: false,
             upkeep: Upkeep::default(),
             upkeep_alert: true,
+            #[cfg(feature = "testing")]
             upkeep_inline_bursts: true,
             held_bursts_lend: true,
             upkeep_pace_syncs_bp: 25,
@@ -5424,6 +5730,7 @@ impl Default for Options {
             scan_forms_off_window: SCAN_FORMS_OFF_WINDOW,
             #[cfg(feature = "testing")]
             scan_forms_off_ghost_bits: SCAN_FORMS_OFF_GHOST_BITS,
+            #[cfg(feature = "testing")]
             scan_forms_off_flip: false,
             #[cfg(feature = "testing")]
             upkeep_keep_bytes: UPKEEP_KEEP_BYTES,
@@ -5439,16 +5746,22 @@ impl Default for Options {
             share_on_write: true,
             one_file: false,
             forms_convert_yield: true,
+            #[cfg(feature = "testing")]
             rebase_recuts_sparse: true,
+            #[cfg(feature = "testing")]
             drain_names_partition: true,
             manifest_pending: false,
             drain_answers_readable: true,
             drain_syncs_beside: true,
+            #[cfg(feature = "testing")]
             close_readable_inline: true,
             run_spare: true,
+            #[cfg(feature = "testing")]
             seal_snapshot_far: false,
             seal_room: true,
+            #[cfg(feature = "testing")]
             merge_chains: true,
+            #[cfg(feature = "testing")]
             merge_chains_writes: true,
             merge_plan_idle: true,
             #[cfg(feature = "testing")]
@@ -5462,6 +5775,7 @@ impl Default for Options {
             ord_durable: false,
             #[cfg(feature = "testing")]
             direct_map_bytes: DIRECT_MAP_BYTES,
+            #[cfg(feature = "testing")]
             freeze_settles: false,
             copy_prefetch_span: false,
             forms_to_fit: false,
@@ -5473,9 +5787,12 @@ impl Default for Options {
             held_frames: true,
             #[cfg(feature = "testing")]
             zpages_ahead_builders: ZPAGES_AHEAD_BUILDERS,
+            #[cfg(feature = "testing")]
             zpages_cover_resident: true,
             zpages_under_cipher: true,
+            #[cfg(feature = "testing")]
             zpages_suspect_at_crossing: true,
+            #[cfg(feature = "testing")]
             zpages_hot_raw: true,
             zpages_hot_raw_slack: true,
             zpages_hot_growth_pct: 10,
@@ -5487,6 +5804,7 @@ impl Default for Options {
             settle_table_ahead: 12,
             settle_convert_fills: true,
             heads_owned: true,
+            #[cfg(feature = "testing")]
             zpages_hot_fill: true,
             zpages_rewarm_trims: false,
             zpages_rewarm_every_turn: false,
@@ -5496,6 +5814,7 @@ impl Default for Options {
             zpages_stride_trust_built: true,
             zpages_stride_convert: true,
             zpages_convert_drops_output: true,
+            #[cfg(feature = "testing")]
             zpages_build_low_io: true,
             zpages_stride_sparse: false,
             zpages_stride_sparse_waits: true,
@@ -5871,7 +6190,8 @@ struct Wal {
 /// stop is a pre-write's reach past the rotation's size, since the commit
 /// that crosses it writes its batch before the log rotates.
 fn wal_ahead(opts: &Options) -> Option<(u64, u64)> {
-    if !opts.recycle_wal || opts.wal_ahead_bytes == 0 || !matches!(opts.sync, SyncPolicy::Always) {
+    if !opts.recycle_wal() || opts.wal_ahead_bytes == 0 || !matches!(opts.sync, SyncPolicy::Always)
+    {
         return None;
     }
     // No further than the rotation's own size: a store that rotates at a
@@ -41991,7 +42311,7 @@ impl Reader {
     #[inline(never)]
     fn rebase_tables(&self, st: &State) -> bool {
         if self.slot.is_some()
-            || !(self.opts.commit_forms && self.opts.scan_block_cache)
+            || !(self.opts.commit_forms() && self.opts.scan_block_cache)
             || !self.fs().cache_used.get()
         {
             return self.refuse_rebase(1);
@@ -42017,7 +42337,7 @@ impl Reader {
                 return self.refuse_rebase(4);
             }
             Vec::new()
-        } else if self.opts.freeze_settles {
+        } else if self.opts.freeze_settles() {
             return self.refuse_rebase(5);
         } else {
             let replaced = st.replaced();
@@ -42204,7 +42524,7 @@ impl Reader {
                 // (`Options::rebase_recuts_sparse`).
                 if rebased
                     && sparse
-                    && self.opts.rebase_recuts_sparse
+                    && self.opts.rebase_recuts_sparse()
                     && self.recut_sparse(seg, b, t.slots[b].as_mut().expect("a sparse form"))
                 {
                     sparse = false;
@@ -42732,7 +43052,7 @@ impl Reader {
         // the drop -- the look whose rebase is refused drops here, and a
         // handle's scan read a key's value from before its last write
         // while the point read beside it, through the memtable, was right.
-        if self.slot.is_none() && self.opts.commit_forms {
+        if self.slot.is_none() && self.opts.commit_forms() {
             self.retract_published();
         }
         self.fs().dirty_any.set(false);
@@ -43327,14 +43647,14 @@ impl Reader {
         // handle too, which a claim makes until the writer's next commit.
         if !self.shared.zgate.is_z()
             || (self.shared.table_handles.load(AtomicOrdering::Relaxed) > 0
-                && !self.opts.scan_forms_off_flip)
+                && !self.opts.scan_forms_off_flip())
         {
             if off {
                 self.forms_off_leave();
             }
             return false;
         }
-        if self.opts.scan_forms_off_flip {
+        if self.opts.scan_forms_off_flip() {
             let off = self.fs().forms_off.get();
             let (n, _) = self.fs().reuse.get();
             if n + 1 < self.opts.scan_forms_off_window().max(1) {
@@ -43481,7 +43801,7 @@ impl Reader {
     /// says it (`scan_blocks`): once a commit for a handle, at every scan
     /// for the writer.
     fn signal_scan(&self) {
-        if !self.opts.commit_forms {
+        if !self.opts.commit_forms() {
             return;
         }
         let st = self.state();
@@ -43624,7 +43944,7 @@ impl Reader {
         let st = self.state();
         let mem = self.mem();
         if mem.log_len() != mem.committed_log() {
-            if self.opts.commit_forms && self.fs().dirty_any.get() {
+            if self.opts.commit_forms() && self.fs().dirty_any.get() {
                 self.fs().publish_due.set(true);
             }
             return;
@@ -43642,7 +43962,7 @@ impl Reader {
         if self.segs().first().is_some_and(|s| s.level > 0) {
             self.refresh_snapshot_to(st.gen, true, moved, true);
         }
-        if !self.opts.commit_forms
+        if !self.opts.commit_forms()
             || !self.fs().dirty_any.get()
             || self.fs().log_gen.get() != st.gen
         {
@@ -44213,7 +44533,7 @@ impl Reader {
     /// the maintenance that acts on it does: the upkeep's hand-over asks
     /// the same question without acting.
     fn settle_due(&self, consume: bool) -> Option<bool> {
-        if !(self.opts.commit_forms && self.cache_on()) {
+        if !(self.opts.commit_forms() && self.cache_on()) {
             return None;
         }
         // No forms kept while this handle's scans take the merge path
@@ -44356,7 +44676,7 @@ impl Reader {
         // writes to settle: the look's to make, near a scan, as a burst's
         // backlog is.
         let froze =
-            !self.opts.freeze_settles
+            !self.opts.freeze_settles()
                 && self.fs().cache_used.get()
                 && self.fs().over.borrow().as_ref().is_some_and(|o| {
                     !std::ptr::eq(o.mem.as_ptr(), std::sync::Arc::as_ptr(&st.mem))
@@ -44512,7 +44832,7 @@ impl Reader {
             && !self.fs().log_short.get()
             && (self.opts.forms_settle_builds_filed || !self.filing.get())
         {
-            if self.opts.scan_cache_ahead && self.fs().ahead.borrow().is_none() {
+            if self.opts.scan_cache_ahead() && self.fs().ahead.borrow().is_none() {
                 self.start_ahead();
             }
             let filling = self
@@ -44932,7 +45252,7 @@ impl Reader {
                             let again = ctx.copy_of_sources(src, table, b, unsealed)?;
                             debug_assert!(
                                 copied.agrees(&again)
-                                    || (self.opts.rebase_recuts_sparse && copied.emits_as(&again)),
+                                    || (self.opts.rebase_recuts_sparse() && copied.emits_as(&again)),
                                 "a copy from the form disagrees with the build from the sources: block {b}, {}",
                                 copied.disagreement(&again)
                             );
@@ -45020,7 +45340,7 @@ impl Reader {
     /// it already allows, the budget binds as it did, since a smaller step
     /// would read the group's files at every few builds.
     fn grow_auto_budget(&self) -> bool {
-        if !self.opts.scan_cache_auto_room
+        if !self.opts.scan_cache_auto_room()
             || self.opts.scan_cache_bytes > 0
             || self.shared.auto_cache_bytes == 0
             || self.cache_binds()
@@ -45071,7 +45391,8 @@ impl Reader {
     /// not hold no page for their records. `now` is the budget crossed,
     /// which a grant taken back returns to.
     fn grant_copies(&self, page_cache: u64, now: usize) -> bool {
-        if !self.opts.scan_cache_copies_fit || !self.shared.points_far.load(AtomicOrdering::Acquire)
+        if !self.opts.scan_cache_copies_fit()
+            || !self.shared.points_far.load(AtomicOrdering::Acquire)
         {
             return false;
         }
@@ -45253,7 +45574,7 @@ impl Reader {
 
     /// `list_built` for a form whose size is known already.
     fn list_built_bytes(&self, p: usize, b: usize, table: &mut BlockTable, bytes: usize) {
-        if self.opts.commit_forms && self.slot.is_none() {
+        if self.opts.commit_forms() && self.slot.is_none() {
             table.dirty[b] = true;
             self.fs().dirty_any.set(true);
         }
@@ -45283,7 +45604,7 @@ impl Reader {
         };
         // Whatever was published for the block is not this handle's to
         // keep current any more: a reader builds it for itself.
-        if retract && self.opts.commit_forms && self.slot.is_none() {
+        if retract && self.opts.commit_forms() && self.slot.is_none() {
             self.publish_marker(p, b);
         }
         let bytes = self.fbytes(&c);
@@ -45385,7 +45706,7 @@ impl Reader {
                 // form for has none published. This branch once took the
                 // slot and the bytes and nothing else, so a budget alone
                 // left the form standing.
-                if self.opts.commit_forms && self.slot.is_none() {
+                if self.opts.commit_forms() && self.slot.is_none() {
                     self.publish_marker(p, b);
                 }
                 let bytes = self.fbytes(&c);
@@ -45989,7 +46310,7 @@ impl Reader {
                 // in, which over a uniform update mix is the whole
                 // store, where a skewed scan reads a fraction of it: E
                 // read 0.73x-0.75x of the arm without forms.
-                if table.slots[b].is_none() && self.opts.commit_forms && self.slot.is_none() {
+                if table.slots[b].is_none() && self.opts.commit_forms() && self.slot.is_none() {
                     debug_assert!(
                         self.canonical(at, b)
                             .is_none_or(|f| matches!(f, Cached::Wide(_))),
@@ -46023,7 +46344,7 @@ impl Reader {
                     // converted here no longer does: the fill meets the
                     // light forms on it (`Options::settle_convert_fills`).
                     if self.opts.settle_convert_fills
-                        && self.opts.commit_forms
+                        && self.opts.commit_forms()
                         && self.slot.is_none()
                     {
                         self.fs().tables_complete.set(false);
@@ -46153,7 +46474,7 @@ impl Reader {
             let o = i * (kl + vl) as usize + kl as usize;
             blk.vals[o..o + v.len()].copy_from_slice(v);
             debug_assert!(
-                !(self.opts.commit_forms && self.slot.is_none())
+                !(self.opts.commit_forms() && self.slot.is_none())
                     || (table.dirty[b] && self.fs().dirty_any.get()),
                 "a form the writer alone holds, patched in place, was not marked for the next publish"
             );
@@ -46186,7 +46507,7 @@ impl Reader {
         // reader shared, or from the look that found the state publishing
         // another (`rebase_tables`) -- and the flag over the tables with it.
         debug_assert!(
-            !(self.opts.commit_forms && self.slot.is_none())
+            !(self.opts.commit_forms() && self.slot.is_none())
                 || (table.dirty[b] && self.fs().dirty_any.get()),
             "a form the writer alone holds, patched in place, was not marked for the next publish"
         );
@@ -46266,7 +46587,7 @@ impl Reader {
         if matches!(table.slots[b].as_deref(), None | Some(Cached::Wide(_))) {
             return Ok(());
         }
-        if self.opts.commit_forms && self.slot.is_none() {
+        if self.opts.commit_forms() && self.slot.is_none() {
             table.dirty[b] = true;
             self.fs().dirty_any.set(true);
         }
@@ -46722,7 +47043,7 @@ impl Reader {
                 "a run written in place moved its form's bytes"
             );
         }
-        if dense && self.opts.commit_forms && self.slot.is_none() {
+        if dense && self.opts.commit_forms() && self.slot.is_none() {
             self.fs().tables_complete.set(false);
         }
         if bloated {
@@ -46939,7 +47260,7 @@ impl Reader {
     fn uncount_scan(&self, hit: bool) {
         let fs = self.fs();
         fs.scan_tick.set(fs.scan_tick.get().wrapping_sub(1));
-        if !self.opts.commit_forms {
+        if !self.opts.commit_forms() {
             return;
         }
         let st = self.state();
@@ -47004,7 +47325,7 @@ impl Reader {
         // or a freeze that leaves the upkeep away -- would otherwise keep
         // this state's one run from ever starting.
         let gen = self.state().gen;
-        if self.opts.scan_cache_ahead
+        if self.opts.scan_cache_ahead()
             && self
                 .fs()
                 .ahead
@@ -47033,7 +47354,7 @@ impl Reader {
         // handle says so once per commit -- the count is compared, not
         // read -- so four handles scanning do not bump one line a
         // thousand times a millisecond.
-        if self.opts.commit_forms {
+        if self.opts.commit_forms() {
             let now = (st.gen, self.mem().committed_log());
             let signal = self.slot.is_none() || self.signalled.replace(now) != now;
             if signal {
@@ -47044,11 +47365,11 @@ impl Reader {
                 }
             }
         }
-        let canonical = self.opts.commit_forms
+        let canonical = self.opts.commit_forms()
             && self
                 .forms_bound()
                 .is_some_and(|n| st.forms_at.load(AtomicOrdering::Acquire) == n);
-        if self.opts.commit_forms && self.forms_bound().is_some() {
+        if self.opts.commit_forms() && self.forms_bound().is_some() {
             match self.slot {
                 Some(_) => {
                     let s = self.own();
@@ -47155,7 +47476,7 @@ impl Reader {
             while seen < limit && b < nblocks {
                 let lo = b * CACHE_BLOCK;
                 let hi = ((b + 1) * CACHE_BLOCK).min(keys);
-                let mut own = (!self.opts.zpages_scan_cursor).then(|| PartReader::new(self, seg));
+                let mut own = (!self.opts.zpages_scan_cursor()).then(|| PartReader::new(self, seg));
                 let pr: &mut PartReader<'_> = match own.as_mut() {
                     Some(p) => p,
                     None => &mut shared,
@@ -47195,7 +47516,7 @@ impl Reader {
                 let mut recopy = false;
                 let mut wide_copy = false;
                 let mut wide_rent: Option<u64> = None;
-                let hot_wide = self.opts.forms_copy_hot_wide
+                let hot_wide = self.opts.forms_copy_hot_wide()
                     && matches!(table.slots[b].as_deref(), Some(Cached::Wide(w)) if !w.covered);
                 // The copy's merge: every source's run over the block and
                 // the block's records.
@@ -47420,7 +47741,7 @@ impl Reader {
                             // The run through the scan's cursor, which
                             // stands where the last run ended; the
                             // dispatch afresh under the seam's off.
-                            seen += if self.opts.zpages_scan_cursor {
+                            seen += if self.opts.zpages_scan_cursor() {
                                 pr.scan(start, want, &mut *f)?
                             } else {
                                 self.cache_scan(seg, start, want, &mut *f)?
@@ -47478,7 +47799,7 @@ impl Reader {
                     Cached::Wide(w) => {
                         // A hot wide block's walk pays the keys it merged
                         // toward the copy (`Reader::wide_copy_pays`).
-                        let priced = self.opts.forms_copy_hot_wide && !w.covered;
+                        let priced = self.opts.forms_copy_hot_wide() && !w.covered;
                         let window = (from_key, limit - seen);
                         let ov = ctx.overlay_window(src, table, b, unsealed, w, window)?;
                         let merged = ov.over.len() as u64;
@@ -49654,7 +49975,7 @@ impl Db {
     /// error here is the next call's.
     #[inline(never)]
     fn rotate_wal_by_size(&mut self) {
-        if self.opts.seal_rotates_wal || self.wal.written < self.opts.seal_bytes as u64 {
+        if self.opts.seal_rotates_wal() || self.wal.written < self.opts.seal_bytes as u64 {
             return;
         }
         if let Err(e) = self.rotate_wal() {
@@ -50265,7 +50586,7 @@ impl Db {
         if path == self.wal.path {
             return Err(err("a rotation named the live WAL"));
         }
-        if self.opts.recycle_wal {
+        if self.opts.recycle_wal() {
             let ahead = wal_ahead(&self.opts);
             if let Some(spare) = self.shared.take_spare() {
                 let mut wal = Wal::recycle(
@@ -50348,8 +50669,10 @@ impl Db {
         // (`Options::drain_names_partition`).
         let drain_promotes = self.draining
             && (self.opts.partition_on_flush
-                || (self.opts.drain_names_partition && self.opts.flush_schedules));
-        if !((drain_promotes || self.opts.adaptive_shape) && self.opts.compact && self.opts.promote)
+                || (self.opts.drain_names_partition() && self.opts.flush_schedules));
+        if !((drain_promotes || self.opts.adaptive_shape)
+            && self.opts.compact()
+            && self.opts.promote())
         {
             return false;
         }
@@ -50615,7 +50938,7 @@ impl Db {
                 // Pre-written as the commits reach it, and no spare until a
                 // retired file is one.
                 wal.set_ahead(ahead, cap);
-            } else if opts.recycle_wal && opts.wal_ahead_bytes == 0 {
+            } else if opts.recycle_wal() && opts.wal_ahead_bytes == 0 {
                 // The live file and one spare, both written through, so the
                 // first rotation recycles too and no rotation ever pays the
                 // pre-write on the commit path.
@@ -53179,7 +53502,7 @@ impl Db {
     /// scans after the piece landed a build of every block.
     fn carry_switch(&self, old: &std::sync::Arc<MemTable>) {
         debug_assert!(old.is_empty(), "a direct run opens over an empty table");
-        if !(self.opts.commit_forms && self.opts.scan_block_cache) {
+        if !(self.opts.commit_forms() && self.opts.scan_block_cache) {
             return;
         }
         let st = self.state();
@@ -56056,7 +56379,7 @@ impl Db {
         let dir = self.dir.clone();
         let tmp = d.tmp;
         let w = d.w;
-        let inline_readable = self.draining && self.opts.close_readable_inline && synced && w.3;
+        let inline_readable = self.draining && self.opts.close_readable_inline() && synced && w.3;
         // The records' sync a drain makes on this thread (below), through
         // the run's own open of its file, taken at the file's making
         // (`Db::run_watch`): the run's watch, or where the run is owed a
@@ -56412,7 +56735,7 @@ impl Db {
         // What is staged commits as a commit commits it: a failure drops
         // the batch and marks nothing, and the mark follows the sync
         // (`commit`).
-        if self.opts.seal_rotates_wal {
+        if self.opts.seal_rotates_wal() {
             if let Err(e) = self.log_commit() {
                 return Err(self.fail_staged(e));
             }
@@ -56940,7 +57263,7 @@ impl Db {
         // failed one kept for every commit after to answer, as a size
         // rotation's is (`rotate_wal`); the seal itself goes on, since it
         // needs nothing of the new file.
-        if self.opts.seal_rotates_wal {
+        if self.opts.seal_rotates_wal() {
             if let Err(e) = self.rotate_wal() {
                 self.pending_err.get_or_insert(e);
             }
@@ -57015,7 +57338,7 @@ impl Db {
         self.shared
             .reads_near
             .store(near || self.draining, AtomicOrdering::Release);
-        let build_copy = self.draining || near || self.opts.seal_snapshot_far;
+        let build_copy = self.draining || near || self.opts.seal_snapshot_far();
         // The copy charged here, on the writer's thread, before the seal's
         // thread makes it, and the live table's top read again with it out
         // of the room: asked only where the tables stand in reach of the
@@ -58004,7 +58327,7 @@ impl Db {
             table.len(),
             table.committed_at().1
         );
-        if !self.opts.freeze_settles {
+        if !self.opts.freeze_settles() {
             return self.freeze_swap(table, fresh);
         }
         let settled = self.freeze_prepare();
@@ -58237,7 +58560,7 @@ impl Db {
     /// (`Reader::cache_on`) and a list kept for a look that is not coming
     /// held every table frozen meanwhile.
     fn replaced_from_in(opts: &Options, shared: &Shared, sharing: bool) -> Option<Keep> {
-        (!sharing && opts.commit_forms && opts.scan_block_cache && !opts.freeze_settles).then(
+        (!sharing && opts.commit_forms() && opts.scan_block_cache && !opts.freeze_settles()).then(
             || Keep {
                 from: shared.upkeep_lives.load(AtomicOrdering::SeqCst),
                 bytes: shared.keep_bytes,
@@ -58290,7 +58613,7 @@ impl Db {
     /// budget of its own or none at all, else as given or an eighth of the
     /// memory available, and zero where that cannot be read.
     fn resolve_auto_cache(opts: &Options, platform: Platform<'_>) -> usize {
-        if !opts.scan_cache_auto || opts.scan_cache_bytes > 0 || !opts.scan_block_cache {
+        if !opts.scan_cache_auto() || opts.scan_cache_bytes > 0 || !opts.scan_block_cache {
             return 0;
         }
         if opts.scan_cache_auto_bytes() > 0 {
@@ -58348,7 +58671,7 @@ impl Db {
     /// tables to the state it holds, then the backlog settled and every
     /// dirty form published into it.
     fn freeze_prepare(&self) -> bool {
-        if !(self.opts.commit_forms && self.opts.scan_block_cache) {
+        if !(self.opts.commit_forms() && self.opts.scan_block_cache) {
             return false;
         }
         let cur = self.state();
@@ -59808,7 +60131,7 @@ impl Db {
         // one it has refused or cannot make, and the writer goes on.
         let parts = (st.segs.len() - pieces).max(1);
         let due = pieces > self.opts.l0_trigger.saturating_sub(1).saturating_mul(parts);
-        due && self.opts.compact
+        due && self.opts.compact()
             && (self.shared.in_seal.load(AtomicOrdering::Acquire) > 0
                 || self
                     .shared
@@ -64384,7 +64707,7 @@ impl Db {
         // while the handles read (`Options::scan_forms_off_unreused`).
         if self.forms_off_now.get()
             && self.shared.table_handles.load(AtomicOrdering::Relaxed) > 0
-            && !self.opts.scan_forms_off_flip
+            && !self.opts.scan_forms_off_flip()
         {
             self.forms_off_leave();
         }
@@ -64464,7 +64787,7 @@ impl Db {
             && matches!(self.opts.sync, SyncPolicy::Explicit)
             && batch >= UPKEEP_WAKE_WRITES;
         if level == 1
-            && self.opts.upkeep_inline_bursts
+            && self.opts.upkeep_inline_bursts()
             && !burst_lent
             && !syncs
             && reads_around
@@ -64501,7 +64824,7 @@ impl Db {
         // walk them. `since_scan` is zero only where the scan count moved
         // since the last commit.
         if level == 1
-            && self.opts.upkeep_inline_bursts
+            && self.opts.upkeep_inline_bursts()
             && !burst_lent
             && !syncs
             && reads_around
@@ -69712,10 +70035,10 @@ impl Maint {
             // Out of core a write-only stretch chains as well under
             // `Options::merge_chains_writes`, so a burst's merge debt is paid
             // beside its writes rather than beside the scans after it.
-            let writes = self.opts.merge_chains_writes
+            let writes = self.opts.merge_chains_writes()
                 && !self.shared.zgate.is_raw()
                 && self.forms_uncovered();
-            if (reads || writes) && self.opts.merge_chains && self.opts.compact {
+            if (reads || writes) && self.opts.merge_chains() && self.opts.compact() {
                 let base = self.opts.l0_trigger.max(1);
                 self.merge_why.1 = true;
                 done = self.plan_merges(base);
@@ -69909,8 +70232,8 @@ impl Maint {
         }
         // A scan the idle plan has not looked at.
         if self.opts.merge_plan_idle
-            && self.opts.merge_chains
-            && self.opts.compact
+            && self.opts.merge_chains()
+            && self.opts.compact()
             && self.scan_life() != self.idle_life
         {
             return false;
@@ -69969,8 +70292,8 @@ impl Maint {
     /// loop takes at its next turn.
     fn fall_asleep(&mut self) -> Option<std::time::Duration> {
         if self.opts.merge_plan_idle
-            && self.opts.merge_chains
-            && self.opts.compact
+            && self.opts.merge_chains()
+            && self.opts.compact()
             && self.scan_life() != self.idle_life
         {
             return None;
@@ -70049,9 +70372,11 @@ impl Maint {
                 segs.iter().any(|s| s.level == 0) || self.bare_due(),
             )
         };
-        let plan =
-            (self.opts.merge_plan_idle && self.opts.merge_chains && self.opts.compact && plannable)
-                .then_some(SHORT_LOOK_PERIOD);
+        let plan = (self.opts.merge_plan_idle
+            && self.opts.merge_chains()
+            && self.opts.compact()
+            && plannable)
+            .then_some(SHORT_LOOK_PERIOD);
         let short = (!self.z_auto && self.opts.forms_fit_when_short && parts)
             .then(|| {
                 self.short_last
@@ -70263,7 +70588,7 @@ impl Maint {
     fn shape_if_read(&mut self, look: bool) {
         // A promotion writes the manifest, so not between a seal's phases
         // either; the seal's durable landing looks again.
-        if !(self.opts.adaptive_shape && self.opts.compact)
+        if !(self.opts.adaptive_shape && self.opts.compact())
             || !self.compacting.is_empty()
             || self.seal_between_phases()
         {
@@ -70296,7 +70621,7 @@ impl Maint {
             // Before this the piece stayed a piece: `maybe_compact` waits
             // for the trigger and this returned, so every read consulted
             // it and every scan took the merge path for the store's life.
-            if look && self.opts.promote {
+            if look && self.opts.promote() {
                 let done = match self.merge_due(1, false) {
                     Some(due) if !due.is_empty() => self.promote_ranges(due).map(|_| ()),
                     _ => Ok(()),
@@ -70515,8 +70840,8 @@ impl Maint {
             .store(manifest_seq, AtomicOrdering::Release);
         let z_auto = r.opts.zpages == ZPages::Auto && !z_auto_inert(&r.opts);
         let z_eager = r.opts.zpages_build_eager;
-        let z_attach_eager = r.opts.zpages_attach_eager;
-        let z_suspect_crossing = r.opts.zpages_suspect_at_crossing;
+        let z_attach_eager = r.opts.zpages_attach_eager();
+        let z_suspect_crossing = r.opts.zpages_suspect_at_crossing();
         if switch!("SUPDB_ZPAGES_TRACE") {
             // The epoch the trace's `t=` counts from, on the monotonic clock
             // the suite's lag marks print, so its events can be read against
@@ -71347,7 +71672,7 @@ impl Maint {
             // before the next rotation; a table handed beside a seal in
             // flight retires two WALs at one landing, and the second is
             // removed rather than kept.
-            if self.opts.recycle_wal
+            if self.opts.recycle_wal()
                 && self
                     .shared
                     .spare_wal
@@ -71376,7 +71701,7 @@ impl Maint {
     /// The decisions a landing makes once its seal is durable and counted
     /// out: the merges the new segment set makes due, and the shaping.
     fn landed_decisions(&mut self) -> Result<()> {
-        if self.opts.compact {
+        if self.opts.compact() {
             self.maybe_compact()?;
         }
         self.chain_life = self.scan_life();
@@ -71419,7 +71744,7 @@ impl Maint {
     /// read after a burst drains its pieces whether or not a merge was
     /// in flight when the writes stopped.
     fn idle_plan(&mut self) {
-        if !(self.opts.merge_plan_idle && self.opts.merge_chains && self.opts.compact) {
+        if !(self.opts.merge_plan_idle && self.opts.merge_chains() && self.opts.compact()) {
             return;
         }
         // As the landing's chain: no plan while a merge runs, and none while a seal is between its phases, since a
@@ -71460,7 +71785,7 @@ impl Maint {
     /// way the second term is reached.
     fn forms_uncovered(&self) -> bool {
         !self.cache_on()
-            || !self.opts.commit_forms
+            || !self.opts.commit_forms()
             || self.opts.scan_cache_bytes > 0
             || self.shared.cache_bound_any.load(AtomicOrdering::Acquire)
             || self.shared.writer_forms_off.load(AtomicOrdering::Acquire)
@@ -71484,7 +71809,7 @@ impl Maint {
     /// collected, then the store left partitioned, or the partitioning
     /// scheduled where the flush does not partition; see `Db::flush`.
     fn drain(&mut self) -> Result<()> {
-        if !(self.opts.compact && self.opts.partition_on_flush) {
+        if !(self.opts.compact() && self.opts.partition_on_flush) {
             // A flush that does not partition promises its seal's landing,
             // which the ask joined before this, and leaves the merges to
             // the background: one in flight is not the flush's to wait
@@ -71527,7 +71852,7 @@ impl Maint {
     fn drain_round(&mut self) -> Result<()> {
         match self.merge_due(1, true) {
             Some(fences) if !fences.is_empty() => {
-                let fences = if self.opts.promote {
+                let fences = if self.opts.promote() {
                     self.promote_ranges(fences)?
                 } else {
                     fences
@@ -71538,7 +71863,7 @@ impl Maint {
             }
             Some(_) => {}
             None => {
-                if !(self.opts.promote && self.promote_unpartitioned()?) {
+                if !(self.opts.promote() && self.promote_unpartitioned()?) {
                     self.start_compact(None)?;
                 }
             }
@@ -71606,8 +71931,8 @@ impl Maint {
     /// promotion alone makes partitions is done now, for the price of a
     /// link, and a merge is started for the rest.
     fn flush_schedule(&mut self) -> Result<()> {
-        if self.opts.compact && self.opts.flush_schedules {
-            if self.opts.promote && self.segs().iter().all(|s| s.level == 0) {
+        if self.opts.compact() && self.opts.flush_schedules {
+            if self.opts.promote() && self.segs().iter().all(|s| s.level == 0) {
                 self.promote_unpartitioned()?;
             }
             // And where no piece is left but a partition is due by
@@ -71616,7 +71941,7 @@ impl Maint {
                 match self.merge_due(1, false) {
                     None => self.start_compact(None)?,
                     Some(due) if !due.is_empty() => {
-                        let due = if self.opts.promote {
+                        let due = if self.opts.promote() {
                             self.promote_ranges(due)?
                         } else {
                             due
@@ -71978,7 +72303,7 @@ impl Maint {
         match due_all {
             None => {
                 if self.l0_len() >= trigger {
-                    if self.opts.promote && self.promote_unpartitioned()? {
+                    if self.opts.promote() && self.promote_unpartitioned()? {
                         return Ok(());
                     }
                     return self.start_compact(None);
@@ -72020,7 +72345,7 @@ impl Maint {
                     return Ok(());
                 }
                 let due_free_n = due.len();
-                let due = if self.opts.promote {
+                let due = if self.opts.promote() {
                     self.promote_ranges(due)?
                 } else {
                     due
@@ -72145,7 +72470,7 @@ impl Maint {
     /// ranges hold the trigger's count, and the tie is the lowest key's.
     fn cap_due(&self, due: Vec<Fence>) -> Vec<Fence> {
         let cap = self.opts.merge_bytes_cap();
-        if cap == 0 || !self.opts.merge_chains || due.len() <= 1 {
+        if cap == 0 || !self.opts.merge_chains() || due.len() <= 1 {
             return due;
         }
         let from = self.most_pieces(&due);
@@ -74275,7 +74600,7 @@ impl Maint {
         // The fill (`Options::zpages_hot_fill`): the room filled with raw
         // partitions hottest first, asked for together and released as
         // their pages come in, and given back where the room goes.
-        if let (true, Some(room)) = (self.opts.zpages_hot_fill, room) {
+        if let (true, Some(room)) = (self.opts.zpages_hot_fill(), room) {
             // Whether the store is quiet: nothing committed since the last
             // look, and no merge in flight. A stretch of writes grows the
             // process and a merge rewrites partitions, so the room a fill
@@ -75102,7 +75427,7 @@ impl Maint {
     /// and standing down, but under `Options::zpages_hot_raw_beside_stride`,
     /// beside the stride form (`Options::zpages_hot_raw`).
     fn z_hot_runs(&self) -> bool {
-        self.opts.zpages_hot_raw
+        self.opts.zpages_hot_raw()
             && self.opts.zpages == ZPages::Auto
             && (self.opts.zpages_stride == ZStride::Off || self.opts.zpages_hot_raw_beside_stride)
     }
@@ -75369,7 +75694,7 @@ impl Maint {
             coverable = coverable.saturating_add(bytes);
             if s.z.get().is_some() {
                 attached = attached.saturating_add(bytes);
-            } else if self.opts.zpages_cover_resident
+            } else if self.opts.zpages_cover_resident()
                 && (self.z_building_ahead(&s.name) || self.z_covers_resident(s))
             {
                 stand_in = stand_in.saturating_add(bytes);
@@ -75560,7 +75885,7 @@ impl Maint {
             if !on {
                 missing_keys = missing_keys.saturating_add(seg.blob.keys() as u64);
                 let in_flight = self.z_finishing(&seg.name)
-                    || (self.opts.zpages_cover_resident && self.z_building_ahead(&seg.name));
+                    || (self.opts.zpages_cover_resident() && self.z_building_ahead(&seg.name));
                 if !in_flight && !self.z_covers_resident(&seg) {
                     uncovered_keys = uncovered_keys.saturating_add(seg.blob.keys() as u64);
                 }
@@ -76012,7 +76337,7 @@ impl Maint {
             } else {
                 c.missing_keys = c.missing_keys.saturating_add(keys);
                 let in_flight = self.z_finishing(&seg.name)
-                    || (self.opts.zpages_cover_resident && self.z_building_ahead(&seg.name));
+                    || (self.opts.zpages_cover_resident() && self.z_building_ahead(&seg.name));
                 if !in_flight && !self.z_covers_resident(seg) {
                     c.uncovered_keys = c.uncovered_keys.saturating_add(keys);
                 }
@@ -76044,7 +76369,7 @@ impl Maint {
     /// build at nothing and refused the attach, stood at the generation, and
     /// kept every sample away for the store's life.
     fn z_sample_refresh(&mut self, generation: u64) {
-        if !self.opts.zpages_build_at_finish {
+        if !self.opts.zpages_build_at_finish() {
             return;
         }
         let Some(last) = self.z_sample_last else {
@@ -76172,7 +76497,8 @@ impl Maint {
             // at ten million keys under 1.25 GiB, the drain's last two builds
             // ahead in both slots. A file that does not check out is left for
             // the turn that builds, once the slot is free.
-            if self.opts.zpages_cover_resident && self.zbuild.as_ref().is_some_and(|b| b.dormant) {
+            if self.opts.zpages_cover_resident() && self.zbuild.as_ref().is_some_and(|b| b.dormant)
+            {
                 for seg in self.z_unattached_on_disk() {
                     let (Some(id), Some(end)) =
                         (Db::name_id(&seg.name), Db::name_end_seq(&seg.name))
@@ -76252,7 +76578,7 @@ impl Maint {
     /// so that the attach can follow files that landed under one generation,
     /// which nothing else would ask for.
     fn z_prebuilt_landed(&mut self) {
-        if self.opts.zpages_build_at_finish && self.zsel.sampler_attach() == Some(false) {
+        if self.opts.zpages_build_at_finish() && self.zsel.sampler_attach() == Some(false) {
             self.z_refresh_due = true;
         }
     }
@@ -76314,10 +76640,10 @@ impl Maint {
     /// the drain's sample picked the block coding, and the three files
     /// built ahead between them were built again.
     fn z_sample_held(&self) -> bool {
-        if self.opts.zpages_suspect_at_crossing && !self.sealing.is_empty() {
+        if self.opts.zpages_suspect_at_crossing() && !self.sealing.is_empty() {
             return true;
         }
-        self.z_prebuild_pending() && !self.opts.zpages_cover_resident
+        self.z_prebuild_pending() && !self.opts.zpages_cover_resident()
     }
 
     /// Whether a build ahead is in flight for `name`'s form file, in either
@@ -76359,7 +76685,7 @@ impl Maint {
     /// file (`Options::zpages_cover_resident`): resident by the test's seam
     /// where it is set, else by `mincore`.
     fn z_covers_resident(&self, seg: &Seg) -> bool {
-        if !self.opts.zpages_cover_resident {
+        if !self.opts.zpages_cover_resident() {
             return false;
         }
         let share = self
@@ -76769,7 +77095,7 @@ impl Maint {
     /// build's are and its file kept; under it the file's pages go and the
     /// records stay.
     fn z_finish_plan(&mut self) -> Option<std::sync::Arc<ZFinish>> {
-        if !self.opts.zpages_build_at_finish || !self.z_auto || self.opts.zpages_land_pct == 0 {
+        if !self.opts.zpages_build_at_finish() || !self.z_auto || self.opts.zpages_land_pct == 0 {
             return None;
         }
         let installed = self.zsel.counts().installs > 0;
@@ -76842,7 +77168,7 @@ impl Maint {
             3
         } else if !self.compacting.is_empty() {
             4
-        } else if self.opts.zpages_land_scans_far && self.scans_near() {
+        } else if self.opts.zpages_land_scans_far() && self.scans_near() {
             5
         } else {
             0
@@ -77068,7 +77394,7 @@ impl Maint {
         // selector suspects on that one reading
         // (`Options::zpages_suspect_at_crossing`).
         let sus = phi_raw >= self.zsel.theta_sus(zselect::Class::Read);
-        if sus && !self.z_land_sus && self.opts.zpages_suspect_at_crossing {
+        if sus && !self.z_land_sus && self.opts.zpages_suspect_at_crossing() {
             self.z_last_s1 = None;
         }
         self.z_land_sus = sus;
@@ -77559,7 +77885,7 @@ impl Maint {
     /// waited for their builds, into the next mix at ten million keys under
     /// 1.25 GiB. Read under the caller's pin.
     fn z_next(&self) -> Option<(std::sync::Arc<Seg>, ZKind)> {
-        if self.opts.zpages_cover_resident {
+        if self.opts.zpages_cover_resident() {
             if let Some(next) = self.z_next_where(|k| k != ZKind::Warm) {
                 return Some(next);
             }
@@ -77842,7 +78168,7 @@ impl Maint {
         // temp name as a build nobody had started.
         zfile::ZEvents::add(&ev.build_starts, 1);
         let io_ev = shared.clone();
-        let low_io = self.opts.zpages_build_low_io;
+        let low_io = self.opts.zpages_build_low_io();
         let live = shared.life.job();
         let spawned = std::thread::Builder::new()
             .name("supdb-zbuild".into())
@@ -78266,7 +78592,7 @@ impl Maint {
         let shared = self.shared.clone();
         let hold = self.shared.zbuild_hold.clone();
         let live = self.shared.life.job();
-        let low_io = self.opts.zpages_build_low_io;
+        let low_io = self.opts.zpages_build_low_io();
         let spawned = std::thread::Builder::new()
             .name("supdb-zwarm".into())
             .spawn(move || {

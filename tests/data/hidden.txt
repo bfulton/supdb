@@ -59,21 +59,16 @@ Db::zpages_settle_with	internal	called across the crate's modules and by the tes
 Options::adaptive_shape	arm	supdb-ingestshape, supdb-shapeidle
 Options::asym_pins	arm	supdb-asympin, supdb-heldshared, supdb-heldsharedbig
 Options::bounds_by_heads	arm	supdb-boundsbyrecord, supdb-boundsold
-Options::close_readable_inline	experiment	set by no arm: to be sorted
-Options::commit_forms	experiment	set by no arm: to be sorted
 Options::commit_forms_build	arm	supdb-settle
-Options::compact	experiment	set by no arm: to be sorted
 Options::copy_packed	arm	supdb-copythree, supdb-ingestcopythree
 Options::copy_prefetch_span	arm	supdb-copyspan, supdb-ingestcopyspan
 Options::direct_ingest	arm	supdb-advicerandom, supdb-cipher, supdb-cipher64
 Options::drain_answers_readable	arm	supdb-drainstrict
-Options::drain_names_partition	experiment	set by no arm: to be sorted
 Options::drain_syncs_beside	arm	supdb-ingestsyncbeside
 Options::flush_schedules	arm	supdb-ingestleave
 Options::forms_convert_from	arm	supdb-convert16, supdb-densefrom, supdb-ingestconvert16
 Options::forms_convert_reads	arm	supdb-densefrom, supdb-ingestdensefrom
 Options::forms_convert_yield	arm	supdb-ingestnoyield, supdb-noyield
-Options::forms_copy_hot_wide	experiment	set by no arm: to be sorted
 Options::forms_fit_shed	arm	supdb-cache256tofitnoshed
 Options::forms_fit_sweep	arm	supdb-cache256tofitnosweep
 Options::forms_fit_when_short	arm	supdb-nofitshort, supdb-nozpagesnofitshort
@@ -83,7 +78,6 @@ Options::forms_settle_builds_filed	arm	supdb-ingestsettlebuildsfiled, supdb-sett
 Options::forms_settle_every	arm	supdb-cache64tofitautozpages
 Options::forms_to_fit	arm	supdb-cache256tofit, supdb-cache256tofitnoshed, supdb-cache256tofitnosweep
 Options::forms_trim_bytes	arm	supdb-cache256tofitnotrim, supdb-notrim
-Options::freeze_settles	experiment	set by no arm: to be sorted
 Options::frozen_bytes	arm	supdb-frozencount, supdb-heldpartfrozencount
 Options::hash_seed	suite	set by the suite from SUPDB_HASH_SEED: the count's pin of every seed (scripts/cost.sh)
 Options::heads_owned	arm	supdb-headsmapped
@@ -96,8 +90,6 @@ Options::land_bounds_read	arm	supdb-boundsold, supdb-landboundsalways
 Options::malloc_mmap_threshold	arm	supdb-ingestmmapthr, supdb-mmapthr
 Options::manifest_pending	arm	supdb-ingestmanifestpending, supdb-manifestpending
 Options::merge_ahead_shares	arm	supdb-cipherautoaheadflat
-Options::merge_chains	experiment	set by no arm: to be sorted
-Options::merge_chains_writes	experiment	set by no arm: to be sorted
 Options::merge_parallel_quiet	arm	supdb-quiet0
 Options::merge_plan_idle	arm	supdb-ingestnoidleplan, supdb-noidleplan
 Options::merge_read_ahead_cipher	arm	supdb-cipherautomergeapart
@@ -105,26 +97,16 @@ Options::one_file	arm	supdb-cipheronefile, supdb-ingestcipherautoonefile
 Options::ord_durable	arm	supdb-ingestoidxsync, supdb-oidxsync
 Options::out_of_core_installed	arm	supdb-oocz
 Options::point_via_ord	arm	supdb-nocacheordread
-Options::promote	experiment	set by no arm: to be sorted
 Options::publish_in_background	arm	supdb-ingestinline, supdb-inlinemaint
 Options::put_in_place	arm	supdb-heldinplace
-Options::rebase_recuts_sparse	experiment	set by no arm: to be sorted
-Options::recycle_wal	experiment	set by no arm: to be sorted
 Options::run_spare	arm	supdb-ingestruncreate, supdb-runcreate
-Options::scan_cache_ahead	experiment	set by no arm: to be sorted
-Options::scan_cache_auto	experiment	set by no arm: to be sorted
-Options::scan_cache_auto_room	experiment	set by no arm: to be sorted
-Options::scan_cache_copies_fit	experiment	set by no arm: to be sorted
 Options::scan_forms_off_counts_built	arm	supdb-formsoffbuilt
-Options::scan_forms_off_flip	experiment	set by no arm: to be sorted
 Options::scan_forms_off_unreused	arm	supdb-formson
 Options::scan_timers	arm	supdb-ingesttimers, supdb-timers
 Options::seal_idle	arm	supdb-idle, supdb-shapeidle
 Options::seal_lays_runs	arm	supdb-ingestsealputone, supdb-sealputone
 Options::seal_max_pct	arm	supdb-ingestnoseal, supdb-noseal
 Options::seal_room	arm	supdb-noroom
-Options::seal_rotates_wal	experiment	set by no arm: to be sorted
-Options::seal_snapshot_far	experiment	set by no arm: to be sorted
 Options::settle_apply_looks	arm	supdb-applydeaf, supdb-heldpartapplydeaf
 Options::settle_convert_fills	arm	supdb-heldnfsettleconvertquiet, supdb-heldpartsettleconvertquiet, supdb-ingestsettleconvertquiet
 Options::settle_form_ahead	arm	supdb-settleformnear, supdb-settlenoahead
@@ -141,19 +123,14 @@ Options::shared_table_bytes	arm	supdb-heldshared, supdb-heldsharedbig, supdb-hel
 Options::shared_writers	arm	supdb-heldshared, supdb-heldsharedbig, supdb-heldsharedbigasym
 Options::snapshot_carry	arm	supdb-snapcarry
 Options::upkeep_alert	arm	supdb-heldinline, supdb-heldnoalert, supdb-ingestnoalert
-Options::upkeep_inline_bursts	experiment	set by no arm: to be sorted
 Options::upkeep_pace_syncs_bp	arm	supdb-nopacesyncs, supdb-pacesyncs5
 Options::upkeep_yields	arm	supdb-passyield
 Options::wal_ahead_bytes	arm	supdb-walprefill
 Options::zpages_ask_dropped	arm	supdb-zaskdropped, supdb-zloadend, supdb-znoaskdropped
-Options::zpages_attach_eager	experiment	set by no arm: to be sorted
-Options::zpages_build_at_finish	experiment	set by no arm: to be sorted
 Options::zpages_build_eager	arm	supdb-nocacheautozpageseager
-Options::zpages_build_low_io	experiment	set by no arm: to be sorted
 Options::zpages_bulk_ahead	arm	supdb-zbulknoahead
 Options::zpages_bulk_ahead_within	arm	supdb-zbulkaheadwithin
 Options::zpages_convert_drops_output	arm	supdb-zstrideallcdrop
-Options::zpages_cover_resident	experiment	set by no arm: to be sorted
 Options::zpages_cross_asks_raw	arm	supdb-zcrossraw, supdb-zloadend, supdb-znoaskdropped
 Options::zpages_cursor_steps	arm	supdb-zcursorsteps
 Options::zpages_drive_at_job_end	arm	supdb-zdriveend, supdb-zloadend, supdb-znoaskdropped
@@ -162,25 +139,20 @@ Options::zpages_drop_behind	arm	supdb-nocachezpagesnodrop
 Options::zpages_drop_raw	arm	supdb-cache256tofitnotrim, supdb-cache64tofitautozpages, supdb-cache64tofitautozpagesdropland100
 Options::zpages_eager	arm	supdb-nocachezpagessettle
 Options::zpages_filter_ahead	arm	supdb-zfilterahead
-Options::zpages_hot_fill	experiment	set by no arm: to be sorted
 Options::zpages_hot_fill_quiet	arm	supdb-zhotfillquiet
 Options::zpages_hot_growth_pct	arm	supdb-zhotgrowth5
-Options::zpages_hot_raw	experiment	set by no arm: to be sorted
 Options::zpages_hot_raw_beside_stride	arm	supdb-zstrideall, supdb-zstrideallcdrop, supdb-zstridealldropagain
 Options::zpages_hot_raw_slack	arm	supdb-zhotline
 Options::zpages_land_cache_pct	arm	supdb-cipherautolandmodel
 Options::zpages_land_cold_past	arm	supdb-cache64tofitautozpagesdropland50coldskip
 Options::zpages_land_pct	arm	supdb-cache256tofitnotrim, supdb-cache64tofitautozpages, supdb-cache64tofitautozpagesdropland100
-Options::zpages_land_scans_far	experiment	set by no arm: to be sorted
 Options::zpages_memo	arm	supdb-nocachezpagesnomemo
 Options::zpages_memo_slab	arm	supdb-zmemoslab, supdb-zstrideallslab
 Options::zpages_point_filter	arm	supdb-nocachezpagesnofilter, supdb-znofilter
 Options::zpages_point_keys	arm	supdb-znopointkeys
-Options::zpages_point_part	experiment	set by no arm: to be sorted
 Options::zpages_raw_tails	arm	supdb-nocachezpagesrecordraw
 Options::zpages_rewarm_every_turn	arm	supdb-zrewarmturn
 Options::zpages_rewarm_trims	arm	supdb-rewarmtrim
-Options::zpages_scan_cursor	experiment	set by no arm: to be sorted
 Options::zpages_scan_prefetch	arm	supdb-cache64tofitzstrideprefetch, supdb-nocachezpagesprefetch, supdb-nocachezstrideprefetch
 Options::zpages_stride	arm	supdb-cipherzpages, supdb-cipherzstride, supdb-nocachezpagesnodrop
 Options::zpages_stride_convert	arm	supdb-zstrideall, supdb-zstrideallcdrop, supdb-zstridealldropagain
@@ -188,7 +160,6 @@ Options::zpages_stride_room	arm	supdb-cipherzpages, supdb-cipherzstride, supdb-n
 Options::zpages_stride_sparse	arm	supdb-zsparse, supdb-zsparsebuild, supdb-zsparsebuildstep
 Options::zpages_stride_sparse_waits	arm	supdb-zsparsebuild, supdb-zsparsebuildstep
 Options::zpages_stride_step_direct	arm	supdb-zsparsebuildstep
-Options::zpages_suspect_at_crossing	experiment	set by no arm: to be sorted
 Options::zpages_under_cipher	arm	supdb-cipherautoaheadflat, supdb-cipherautolandmodel, supdb-ciphernoauto
 Options::zpages_warm	arm	supdb-nocachezpagesnowarm
 Options::zpages_writer_census	arm	supdb-cache64tofitautozpagesdropnowritercensus
