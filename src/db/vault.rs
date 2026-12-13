@@ -1047,7 +1047,7 @@ fn marker_unwrap(m: &Marker, under: &DynWrap) -> Result<Key> {
 
 /// The caller's cipher's failure at `step`, kept in its kind.
 fn step_failed(step: &str, e: Error) -> Error {
-    Error::new(e.kind(), format!("the caller's cipher {step}: {e}"))
+    context(e, &format!("the caller's cipher {step}"))
 }
 
 /// The marker of this release's layout for a store of `store_id` whose key
@@ -6442,7 +6442,55 @@ impl std::fmt::Display for SyncFailed {
     }
 }
 
-impl std::error::Error for SyncFailed {}
+impl std::error::Error for SyncFailed {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.0)
+    }
+}
+
+/// A step's failure as the library words it (`context`, `damaged`,
+/// `reworded`, `copied`): the step's words, and the error the step met as the source,
+/// so a caller reaches the error the device answered -- its kind and its
+/// raw code -- through `source()`, as the words show it.
+#[derive(Debug)]
+struct Step {
+    words: String,
+    cause: Error,
+}
+
+impl std::fmt::Display for Step {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.words)
+    }
+}
+
+impl std::error::Error for Step {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.cause)
+    }
+}
+
+/// `words` over `cause`, of `kind`, and marked a failed sync where
+/// `marked` (`SyncFailed`): the one shape every rewording makes.
+fn stepped(kind: ErrorKind, words: String, cause: Error, marked: bool) -> Error {
+    let e = Error::new(kind, Step { words, cause });
+    if marked {
+        Error::new(kind, SyncFailed(e))
+    } else {
+        e
+    }
+}
+
+/// The raw code the system answered with, on `e` or on any error under it.
+pub(crate) fn raw_code(e: &Error) -> Option<i32> {
+    let mut at: &(dyn std::error::Error + 'static) = e;
+    loop {
+        if let Some(c) = at.downcast_ref::<Error>().and_then(Error::raw_os_error) {
+            return Some(c);
+        }
+        at = at.source()?;
+    }
+}
 
 /// `e`, the failure of a sync or a barrier, marked as one (`SyncFailed`):
 /// of its kind, in its own words.
@@ -6477,31 +6525,46 @@ pub(crate) fn unmarked(e: Error) -> Error {
     }
 }
 
-/// `e` reworded as `what: e`, of `e`'s kind where it is a failed sync,
-/// and marked so still (`SyncFailed`); any other error as the plain error
-/// every caller made of it with the crate's `err` before
-/// (`ErrorKind::InvalidData`). With `reworded`, the ways the library words
-/// an error from a caught one (`tests/source.rs`).
+/// `e` reworded as `what: e`: of `e`'s kind, `e` its source, and marked
+/// a failed sync where `e` is (`SyncFailed`). With `damaged`, `reworded`
+/// and `copied`, the ways the library words an error from a caught one
+/// (`tests/source.rs`), each through `stepped`.
 #[cold]
 #[inline(never)]
 pub(crate) fn context(e: Error, what: &str) -> Error {
-    if is_sync_failure(&e) {
-        Error::new(e.kind(), SyncFailed(Error::other(format!("{what}: {e}"))))
-    } else {
-        Error::new(std::io::ErrorKind::InvalidData, format!("{what}: {e}"))
-    }
+    let (kind, marked) = (e.kind(), is_sync_failure(&e));
+    stepped(kind, format!("{what}: {e}"), e, marked)
+}
+
+/// `e` reworded as `what: e` and read as damage of the store
+/// (`ErrorKind::InvalidData`), `e` its source and marked a failed sync
+/// where `e` is: a file the store's own record names and the directory
+/// does not hold.
+#[cold]
+#[inline(never)]
+pub(crate) fn damaged(e: Error, what: &str) -> Error {
+    let marked = is_sync_failure(&e);
+    stepped(ErrorKind::InvalidData, format!("{what}: {e}"), e, marked)
 }
 
 /// `e` in `words`, which show it otherwise than `context` does: of `e`'s
-/// kind, and marked a failed sync where `e` is (`SyncFailed`). With `e`'s
-/// own words, a copy of it, which `io::Error` does not make.
+/// kind, a copy of `e` its source (`copied`), and marked a failed sync where
+/// `e` is (`SyncFailed`).
 #[cold]
 #[inline(never)]
 pub(crate) fn reworded(e: &Error, words: String) -> Error {
-    if is_sync_failure(e) {
-        Error::new(e.kind(), SyncFailed(Error::other(words)))
-    } else {
-        Error::new(e.kind(), words)
+    stepped(e.kind(), words, copied(e), is_sync_failure(e))
+}
+
+/// A copy of `e`, which `io::Error` does not make: its kind and its words,
+/// and the raw code under it as its source where it has one, unmarked --
+/// a kept answer given again (`Db::lost`) or the cause of a rewording.
+#[cold]
+#[inline(never)]
+pub(crate) fn copied(e: &Error) -> Error {
+    match raw_code(e) {
+        Some(c) => stepped(e.kind(), e.to_string(), Error::from_raw_os_error(c), false),
+        None => Error::new(e.kind(), e.to_string()),
     }
 }
 

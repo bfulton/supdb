@@ -97,7 +97,8 @@ const FORM: &[&str] = &[
 /// (`one_of`), whose callers do with it what they do for a plain store --
 /// and the I/O trace the tests read, and the mark a failed sync or
 /// barrier answers with (`SyncFailed`: `sync_failed`, `is_sync_failure`,
-/// `context` and `reworded`, which keep it, and `unmarked`, which takes it
+/// `context`, `damaged`, `reworded` and `copied`, which keep it or the
+/// raw code under it, and `unmarked`, which takes it
 /// off a failure of files the store does not keep), which says of a sync's answer what a
 /// party that hears it keeps. Any other
 /// `vault::name` a form writes is counted under its own name. `vault::real`
@@ -157,7 +158,9 @@ const DOOR: &[&str] = &[
     "sync_failed",
     "is_sync_failure",
     "context",
+    "damaged",
     "reworded",
+    "copied",
     "unmarked",
 ];
 
@@ -9171,8 +9174,10 @@ fn call_args(s: &[char], open: usize) -> (Vec<(usize, usize)>, usize) {
 /// (`error_bindings`). The words are the `format!`'s literal, or the
 /// message as written. Such a site drops the mark a failed sync carries
 /// (`vault::SyncFailed`), and with it the store's keeping of the failure:
-/// every one goes through `vault::context` or `vault::reworded`, which
-/// keep the mark, or is named in `REWORDED_EXEMPT` with its reason.
+/// every one goes through `vault::context`, `vault::damaged` or
+/// `vault::reworded`, which keep the mark, the caught error's kind (but
+/// for `damaged`'s) and the caught error as the source, or is named in
+/// `REWORDED_EXEMPT` with its reason.
 fn rewordings(src: &BTreeMap<String, String>) -> Vec<(String, usize, String, String)> {
     let mut out = Vec::new();
     for (file, text) in src.iter().filter(|(f, _)| f.ends_with(".rs")) {
@@ -9220,6 +9225,10 @@ fn rewordings(src: &BTreeMap<String, String>) -> Vec<(String, usize, String, Str
                 from = skip_ws(&s, from + 1);
             }
             let mut caught = error_bindings(&s[fn_at..i]);
+            // An error of a caught one's kind, whatever its words: a new
+            // error in the caught one's place, which leaves the caught one
+            // and the payload it carried behind.
+            let mut kinded = false;
             if ctor == "Error::new(" {
                 let kind: String = s[args[0].0..args[0].1]
                     .iter()
@@ -9227,6 +9236,7 @@ fn rewordings(src: &BTreeMap<String, String>) -> Vec<(String, usize, String, Str
                     .collect();
                 if let Some(name) = kind.strip_suffix(".kind()") {
                     caught.insert(name.to_string());
+                    kinded = true;
                 }
             }
             let words_of = |from: usize, to: usize| {
@@ -9272,15 +9282,16 @@ fn rewordings(src: &BTreeMap<String, String>) -> Vec<(String, usize, String, Str
                 for &(a, b) in &fargs[1..] {
                     shown.extend(words_of(a, b));
                 }
-                if shown.iter().any(|w| caught.contains(w)) {
+                if kinded || shown.iter().any(|w| caught.contains(w)) {
                     out.push((file.clone(), line_of[i] + 1, literal, fn_name.clone()));
                 }
             } else {
                 let msg: String = s[from..back_ws(&s, to)].iter().collect();
-                if let Some(name) = msg.strip_suffix(".to_string()") {
-                    if caught.contains(name) {
-                        out.push((file.clone(), line_of[i] + 1, msg, fn_name.clone()));
-                    }
+                let named = msg
+                    .strip_suffix(".to_string()")
+                    .is_some_and(|name| caught.contains(name));
+                if kinded || named {
+                    out.push((file.clone(), line_of[i] + 1, msg, fn_name.clone()));
                 }
             }
         }
@@ -9293,54 +9304,27 @@ fn rewordings(src: &BTreeMap<String, String>) -> Vec<(String, usize, String, Str
 /// sites of the function carry those words and the reason. A site is
 /// exempt by its name and its count: a second site under a name is red
 /// until it is counted here with the first.
-///
-/// The reads are here because they are counted: a `map_err` through
-/// `vault::context` on a read's path moved the code around the call, a
-/// few instructions a key on every read and scan of a store where nothing
-/// has failed (`scripts/cost.sh` against the base: `Reader::scan_blocks`
-/// +18.79 a scan, `compact_run` +16 an op), for a mark no read can carry.
 const REWORDED_EXEMPT: &[(&str, &str, &str, usize, &str)] = &[
-    (
-        "src/db.rs",
-        "kept_copy",
-        "e.to_string()",
-        1,
-        "a copy of the kept answer, which `kept_answer` words and never marks",
-    ),
-    (
-        "src/db.rs",
-        "merge_refusal_named",
-        "{e} (a merge {shape}, over {inputs} inputs)",
-        1,
-        "a writer's refusal of a key section past its limit alone (`is_recs_refusal`), never a sync's",
-    ),
-    (
-        "src/db.rs",
-        "pending_whole",
-        "refused: the newest manifest slot names {name} pending, a segment",
-        1,
-        "an open's refusal of a segment a newer release wrote (`ErrorKind::Unsupported`), never a sync's",
-    ),
     (
         "src/db/vault.rs",
         "master",
         "the caller's cipher could not be placed in memory kept out of a core file: {e}",
         1,
-        "the placement of the caller's key in locked memory, never a sync's",
+        "the placement of the caller's key in locked memory, kept as its words: no error to carry",
     ),
     (
         "src/db/vault.rs",
-        "step_failed",
-        "the caller's cipher {step}: {e}",
+        "sync_failed",
+        "SyncFailed(e)",
         1,
-        "the caller's cipher's own failure to seal or open, never a sync's",
+        "the mark itself, which carries the caught error whole",
     ),
     (
         "src/db/vault.rs",
-        "context",
-        "{what}: {e}",
-        2,
-        "`context` itself, which marks what it words where the caught error was marked",
+        "copied",
+        "e.to_string()",
+        1,
+        "`copied` itself, a copy of an error with no raw code under it: its kind and its words, the mark left to whoever rewords it",
     ),
     (
         "src/db/zfile.rs",
@@ -9376,148 +9360,7 @@ const REWORDED_EXEMPT: &[(&str, &str, &str, usize, &str)] = &[
         "z sample: a group fails its own walk: {e}",
         1,
         "a group's walk: a ZError, never a sync's",
-    ),
-    (
-        "src/db.rs",
-        "compact_run",
-        "compact read: {e}",
-        2,
-        "a merge's read of an input's values, on whose path no sync is issued: never a sync's",
-    ),
-    (
-        "src/db.rs",
-        "part_via_ord",
-        "segment read: {e}",
-        1,
-        "a read of a segment's bytes, on whose path no sync is issued: never a sync's",
-    ),
-    (
-        "src/db.rs",
-        "part_read_z",
-        "segment read: {e}",
-        1,
-        "a read of a segment's bytes, on whose path no sync is issued: never a sync's",
-    ),
-    (
-        "src/db.rs",
-        "part_count_z",
-        "segment count: {e}",
-        1,
-        "a read of a segment's bytes, on whose path no sync is issued: never a sync's",
-    ),
-    (
-        "src/db.rs",
-        "part_scan_z",
-        "segment scan: {e}",
-        1,
-        "a read of a segment's bytes, on whose path no sync is issued: never a sync's",
-    ),
-    (
-        "src/db.rs",
-        "part_scan_rest",
-        "segment scan: {e}",
-        1,
-        "a read of a segment's bytes, on whose path no sync is issued: never a sync's",
-    ),
-    (
-        "src/db.rs",
-        "part_values_z",
-        "segment scan read: {e}",
-        2,
-        "a read of a segment's bytes, on whose path no sync is issued: never a sync's",
-    ),
-    (
-        "src/db.rs",
-        "raw_scan",
-        "segment scan: {e}",
-        1,
-        "a read of a segment's bytes, on whose path no sync is issued: never a sync's",
-    ),
-    (
-        "src/db.rs",
-        "cache_values",
-        "block cache read: {e}",
-        1,
-        "a read of a segment's bytes, on whose path no sync is issued: never a sync's",
-    ),
-    (
-        "src/db.rs",
-        "read_placed",
-        "segment read: {e}",
-        1,
-        "a read of a segment's bytes, on whose path no sync is issued: never a sync's",
-    ),
-    (
-        "src/db.rs",
-        "read_layers",
-        "segment read: {e}",
-        1,
-        "a read of a segment's bytes, on whose path no sync is issued: never a sync's",
-    ),
-    (
-        "src/db.rs",
-        "read_lone",
-        "segment read: {e}",
-        1,
-        "a read of a segment's bytes, on whose path no sync is issued: never a sync's",
-    ),
-    (
-        "src/db.rs",
-        "read_sources",
-        "segment read: {e}",
-        1,
-        "a read of a segment's bytes, on whose path no sync is issued: never a sync's",
-    ),
-    (
-        "src/db.rs",
-        "scan_merged",
-        "segment scan read: {e}",
-        1,
-        "a read of a segment's bytes, on whose path no sync is issued: never a sync's",
-    ),
-    (
-        "src/db.rs",
-        "count_in",
-        "segment count: {e}",
-        1,
-        "a read of a segment's bytes, on whose path no sync is issued: never a sync's",
-    ),
-    (
-        "src/db.rs",
-        "emit_over",
-        "block cache read: {e}",
-        1,
-        "a read of a segment's bytes, on whose path no sync is issued: never a sync's",
-    ),
-    (
-        "src/db.rs",
-        "scan",
-        "segment scan: {e}",
-        1,
-        "a read of a segment's bytes, on whose path no sync is issued: never a sync's",
-    ),
-    (
-        "src/db.rs",
-        "scan_until",
-        "segment scan: {e}",
-        1,
-        "a read of a segment's bytes, on whose path no sync is issued: never a sync's",
-    ),
-    (
-        "src/db.rs",
-        "values_at",
-        "block cache read: {e}",
-        1,
-        "a read of a segment's bytes, on whose path no sync is issued: never a sync's",
-    ),
-    (
-        "src/db.rs",
-        "values",
-        "segment scan read: {e}",
-        1,
-        "a read of a segment's bytes, on whose path no sync is issued: never a sync's",
-    ),
-];
+    ),];
 
 /// What is wrong with `hits` against `REWORDED_EXEMPT`: each site under no
 /// exemption, and each exemption that does not name as many sites as it
@@ -9532,7 +9375,7 @@ fn rewording_faults(hits: &[(String, usize, String, String)]) -> Vec<String> {
         .iter()
         .filter(|(f, _, lit, func)| under(f, func, lit).is_none())
         .map(|(f, ln, lit, func)| {
-            format!("{f}:{ln}: {func}: \"{lit}\": outside vault::context and vault::reworded")
+            format!("{f}:{ln}: {func}: \"{lit}\": outside vault's rewordings")
         })
         .collect();
     for (i, (ef, efn, el, n, why)) in REWORDED_EXEMPT.iter().enumerate() {
@@ -9577,14 +9420,14 @@ fn a_site_planted_beside_an_exempt_one_is_red() {
         "premise: the tree is green"
     );
     hits.push((
-        "src/db.rs".to_string(),
+        "src/db/zfile.rs".to_string(),
         1,
-        "segment scan: {e}".to_string(),
-        "raw_scan".to_string(),
+        "z build: the stride trailer: {e}".to_string(),
+        "write_stride".to_string(),
     ));
     let faults = rewording_faults(&hits);
     assert!(
-        faults.len() == 1 && faults[0].contains("raw_scan") && faults[0].contains("names 2"),
+        faults.len() == 1 && faults[0].contains("write_stride") && faults[0].contains("names 2"),
         "a second site under an exempt name: {faults:?}"
     );
     hits.pop();
@@ -9604,7 +9447,7 @@ fn a_site_planted_beside_an_exempt_one_is_red() {
 /// The check finds a site planted in each of the shapes it reads, on one
 /// line and across lines -- the caught error shown inline, under another
 /// name, by position and through `to_string`, under a kind that is the
-/// caught error's own, and the caught error's words alone -- and none in a
+/// caught error's own, the caught error's words alone, and an error of its kind in words of its own -- and none in a
 /// test module, through `context` or `reworded`, or that shows no error.
 #[test]
 fn a_planted_rewording_is_found() {
@@ -9650,6 +9493,9 @@ fn n(count: u64) -> std::io::Error {
 fn f(n: u64) -> std::io::Error {
     err(&format!("{n} keys: {e_count}"))
 }
+fn m(e: std::io::Error) -> std::io::Error {
+    std::io::Error::new(e.kind(), "of its kind, in words of its own")
+}
 #[cfg(test)]
 mod tests {
     fn g(e: std::io::Error) -> std::io::Error {
@@ -9671,7 +9517,8 @@ mod tests {
             "another name: {failed}",
             "by position: {}",
             "its words: {}",
-            "kept.to_string()"
+            "kept.to_string()",
+            "\"of its kind, in words of its own\""
         ],
         "{hits:?}"
     );

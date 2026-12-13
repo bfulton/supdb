@@ -6140,10 +6140,11 @@ const WATCH_SYNC_LIVE: u8 = 8;
 const RECORD_MAX: usize = u32::MAX as usize;
 
 /// What the store answers once it has kept a failure it cannot take back
-/// (`Db::lost`): `words`, what failed and why, of the failure's `kind`,
-/// after words that say what the store does about it.
-fn kept_answer(kind: std::io::ErrorKind, words: &str) -> std::io::Error {
-    std::io::Error::new(kind, format!("{KEPT_PREFIX}: {words}"))
+/// (`Db::lost`): what failed, `what`, and the failure `e`, of its kind and
+/// with it as the source, after words that say what the store does about
+/// it. Not itself marked a failed sync: it is the keeping's answer.
+fn kept_answer(what: &str, e: &std::io::Error) -> std::io::Error {
+    vault::unmarked(vault::reworded(e, format!("{KEPT_PREFIX}: {what}: {e}")))
 }
 
 /// The words every kept failure's answer begins with (`kept_answer`).
@@ -6164,7 +6165,7 @@ const KEPT_GONE: &str = "the store's segment work has stopped";
 /// A kept answer again, for the next call (`Db::lost`): `io::Error` is
 /// not `Clone`.
 fn kept_copy(e: &std::io::Error) -> std::io::Error {
-    std::io::Error::new(e.kind(), e.to_string())
+    vault::copied(e)
 }
 
 const WAL_DEL: u8 = 1;
@@ -15603,14 +15604,17 @@ impl Seg {
         let src = vault::map(dir.join(name)).map_err(|e| {
             // A manifest naming a segment that is not on disk is a damaged
             // store, not a missing file, and saying so is the difference
-            // between a diagnosis and an ENOENT.
-            vault::context(
-                e,
-                &format!(
-                    "the manifest names segment {}, which is not in the store",
-                    vault::shown(dir, name)
-                ),
-            )
+            // between a diagnosis and an ENOENT. Any other failure to map
+            // it is the failure's own, of its kind.
+            let shown = vault::shown(dir, name);
+            if e.kind() == std::io::ErrorKind::NotFound {
+                vault::damaged(
+                    e,
+                    &format!("the manifest names segment {shown}, which is not in the store"),
+                )
+            } else {
+                vault::context(e, &format!("segment {shown}"))
+            }
         })?;
         let file_len = crate::bytes::Bytes::len(&src);
         let blob = Blob::open_with(
@@ -26597,10 +26601,7 @@ fn merge_refusal_named(
         None => "from every key, with no fences".to_string(),
         Some(n) => format!("of {n} fences"),
     };
-    std::io::Error::new(
-        e.kind(),
-        format!("{e} (a merge {shape}, over {inputs} inputs)"),
-    )
+    vault::reworded(&e, format!("{e} (a merge {shape}, over {inputs} inputs)"))
 }
 
 /// Whether `e` is a writer's refusal of a key section past its limit.
@@ -28318,7 +28319,7 @@ fn compact_run<R: MergeRest>(plan: MergePlan, rest: R) -> Result<MergeOut> {
                 for &(i, rank) in &tied[start..] {
                     blobs[i]
                         .values_at(rank, |v| w.value(v))
-                        .map_err(|e| err(&format!("compact read: {e}")))?;
+                        .map_err(|e| vault::context(e, "compact read"))?;
                 }
                 Ok(())
             })
@@ -28353,7 +28354,7 @@ fn compact_run<R: MergeRest>(plan: MergePlan, rest: R) -> Result<MergeOut> {
                 for &(i, exts, tail) in &found[start..] {
                     blobs[i]
                         .read_exts(&exts, tail, |v| w.value(v))
-                        .map_err(|e| err(&format!("compact read: {e}")))?;
+                        .map_err(|e| vault::context(e, "compact read"))?;
                 }
                 Ok(())
             })?;
@@ -31690,7 +31691,7 @@ struct Shared {
     /// Why the queue stopped: the first failure's kind, and what failed and
     /// why in its own words, which the store's answer carries
     /// (`Shared::kept_err`).
-    wedge_cause: std::sync::Mutex<Option<(std::io::ErrorKind, String)>>,
+    wedge_cause: std::sync::Mutex<Option<(&'static str, std::io::Error)>>,
     /// A test's: the next readable landing fails as a `Seg::open` would.
     fail_landing: std::sync::atomic::AtomicBool,
     /// A test's: the seams of a closing run's presync, one byte the
@@ -32810,12 +32811,12 @@ impl Shared {
     /// instruction, so no test on this host tells the two apart.
     #[cold]
     #[inline(never)]
-    fn wedge(&self, what: &str, e: &std::io::Error) {
+    fn wedge(&self, what: &'static str, e: &std::io::Error) {
         // The flag set under the cause's lock, so a reader that sees it
         // and asks for the cause (`kept_err`) waits for the cause.
         let mut cause = self.wedge_cause.lock().unwrap_or_else(|p| p.into_inner());
         if cause.is_none() {
-            *cause = Some((e.kind(), format!("{what}: {e}")));
+            *cause = Some((what, vault::copied(e)));
         }
         self.seal_wedged.store(true, AtomicOrdering::Release);
         drop(cause);
@@ -32843,14 +32844,11 @@ impl Shared {
     #[cold]
     #[inline(never)]
     fn kept_err(&self) -> std::io::Error {
-        let cause = self
-            .wedge_cause
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .clone();
-        let (kind, why) =
-            cause.unwrap_or_else(|| (std::io::ErrorKind::Other, KEPT_SEAL.to_string()));
-        kept_answer(kind, &why)
+        let cause = self.wedge_cause.lock().unwrap_or_else(|p| p.into_inner());
+        match cause.as_ref() {
+            Some((what, e)) => kept_answer(what, e),
+            None => std::io::Error::other(format!("{KEPT_PREFIX}: {KEPT_SEAL}")),
+        }
     }
 
     /// `e` kept for the writer's next commit, unless an error is waiting.
@@ -39222,7 +39220,7 @@ impl Reader {
             Some(true) if seg.raw().key_at(rank) == Some(key) => Some(
                 seg.raw()
                     .values_at(rank, &mut *f)
-                    .map_err(|e| err(&format!("segment read: {e}")))?,
+                    .map_err(|e| vault::context(e, "segment read"))?,
             ),
             _ => None,
         };
@@ -39402,7 +39400,7 @@ impl Reader {
         };
         let served = z
             .read_all(&self.zmemo, seg.blob.for_zfile(), key, f)
-            .map_err(|e| err(&format!("segment read: {e}")))?;
+            .map_err(|e| vault::context(e, "segment read"))?;
         self.zmemo_take();
         match served {
             zfile::ZRead::Served { n, decoded } => {
@@ -39433,7 +39431,7 @@ impl Reader {
         let raw = || {
             seg.raw()
                 .count(key)
-                .map_err(|e| err(&format!("segment count: {e}")))
+                .map_err(|e| vault::context(e, "segment count"))
         };
         if !self.z_on() {
             return raw();
@@ -39504,7 +39502,7 @@ impl Reader {
         };
         let r = z
             .scan_at(&self.zmemo, seg.blob.for_zfile(), rank, n, f)
-            .map_err(|e| err(&format!("segment scan: {e}")))?;
+            .map_err(|e| vault::context(e, "segment scan"))?;
         self.zmemo_take();
         self.zbump_by(|s| &s.zscangroups, r.decoded);
         self.zbump_by(|s| &s.zinplace, r.inplace);
@@ -39546,7 +39544,7 @@ impl Reader {
     ) -> Result<usize> {
         seg.raw()
             .scan_either(rank, n, f)
-            .map_err(|e| err(&format!("segment scan: {e}")))
+            .map_err(|e| vault::context(e, "segment scan"))
     }
 
     /// A scan's seek of a partition: the rank of the first key at or after
@@ -39615,7 +39613,7 @@ impl Reader {
         let raw = |f: &mut F| {
             seg.raw()
                 .values_at(rank, &mut *f)
-                .map_err(|e| err(&format!("segment scan read: {e}")))
+                .map_err(|e| vault::context(e, "segment scan read"))
         };
         if !self.z_on() {
             return raw(f);
@@ -39625,7 +39623,7 @@ impl Reader {
         };
         let served = z
             .values_at(&self.zmemo, seg.blob.for_zfile(), rank, f)
-            .map_err(|e| err(&format!("segment scan read: {e}")))?;
+            .map_err(|e| vault::context(e, "segment scan read"))?;
         self.zmemo_take();
         match served {
             zfile::ZRead::Served { n, decoded } => {
@@ -39712,7 +39710,7 @@ impl Reader {
         } else {
             blob.scan_either(rank, n, &mut *f)
         };
-        r.map_err(|e| err(&format!("segment scan: {e}")))
+        r.map_err(|e| vault::context(e, "segment scan"))
     }
 
     /// `Blob::values_at` for the block cache: the values of the record at
@@ -39724,7 +39722,7 @@ impl Reader {
         } else {
             seg.raw()
                 .values_at(rank, &mut *f)
-                .map_err(|e| err(&format!("block cache read: {e}")))
+                .map_err(|e| vault::context(e, "block cache read"))
         }
     }
 
@@ -40522,7 +40520,7 @@ impl Reader {
                     .read_all_fixed_hashed(key, self.placed_word(seg, key), f)
                 {
                     Ok(k) => n += k,
-                    Err(e) => return Some(Err(err(&format!("segment read: {e}")))),
+                    Err(e) => return Some(Err(vault::context(e, "segment read"))),
                 }
             }
         }
@@ -40645,7 +40643,7 @@ impl Reader {
                     .read_all_fixed_hashed(key, self.placed_word(seg, key), f)
                 {
                     Ok(k) => n += k,
-                    Err(e) => return Some(Err(err(&format!("segment read: {e}")))),
+                    Err(e) => return Some(Err(vault::context(e, "segment read"))),
                 }
             }
         }
@@ -40735,7 +40733,7 @@ impl Reader {
                     .read_all_fixed_hashed(key, self.placed_word(seg, key), f)
                 {
                     Ok(k) => below = k,
-                    Err(e) => return Some(Err(err(&format!("segment read: {e}")))),
+                    Err(e) => return Some(Err(vault::context(e, "segment read"))),
                 }
             }
         }
@@ -40858,7 +40856,7 @@ impl Reader {
         let seg_read = |seg: &Seg, f: &mut F| {
             seg.raw()
                 .read_all_fixed_hashed(key, seg.word(key), f)
-                .map_err(|e| err(&format!("segment read: {e}")))
+                .map_err(|e| vault::context(e, "segment read"))
         };
         if start == 0 {
             if let Some(seg) = part {
@@ -48840,7 +48838,7 @@ impl Reader {
                         c.seg
                             .raw()
                             .values_at(c.rank, &mut emit)
-                            .map_err(|e| err(&format!("segment scan read: {e}")))?;
+                            .map_err(|e| vault::context(e, "segment scan read"))?;
                     }
                     c.rank += 1;
                     c.key = c.seg.raw().key_at(c.rank);
@@ -48905,7 +48903,7 @@ impl Reader {
         let raw_count = |s: &Seg| {
             s.raw()
                 .count_hashed(key, s.word(key))
-                .map_err(|e| err(&format!("segment count: {e}")))
+                .map_err(|e| vault::context(e, "segment count"))
         };
         let part = segs[..np].get(at).filter(|s| holds(s));
         let l0 = st.pieces_over(np, at);
@@ -49886,7 +49884,7 @@ impl Db {
     #[cold]
     #[inline(never)]
     fn keep_lost(&mut self, e: std::io::Error) -> std::io::Error {
-        self.keep(kept_answer(e.kind(), &format!("{KEPT_LOG}: {e}")))
+        self.keep(kept_answer(KEPT_LOG, &e))
     }
 
     /// The segment work's kept failure (`Shared::wedge`) kept as the
@@ -53349,8 +53347,8 @@ impl Db {
                 // not know: not a torn seal, and not this release's to
                 // sweep. The store is refused before anything is removed.
                 Err(e) if e.kind() == std::io::ErrorKind::Unsupported => {
-                    return Err(std::io::Error::new(
-                        e.kind(),
+                    return Err(vault::reworded(
+                        &e,
                         format!(
                             "refused: the newest manifest slot names {name} pending, a segment \
                              a newer release wrote: {e}; nothing was removed"
@@ -55901,9 +55899,9 @@ impl Db {
             let job = {
                 let shared = shared.clone();
                 move |_: &SealReadable| -> Result<Vec<String>> {
-                    let (seg, ordf, names) = rx
-                        .recv()
-                        .map_err(|_| err("the writer's close of the run went away"))??;
+                    let (seg, ordf, names) = rx.recv().map_err(|_| {
+                        std::io::Error::other("the writer's close of the run went away")
+                    })??;
                     seal_hold_wait(&shared, SEAL_HOLD_DURABLE);
                     if shared.fail_seal_sync.load(AtomicOrdering::Relaxed)
                         && shared.fail_seal_sync.swap(false, AtomicOrdering::AcqRel)
@@ -66467,7 +66465,7 @@ impl<'s> BuildCtx<'s> {
         let held = &ov.held[o.pieces.start as usize..o.pieces.end as usize];
         let nc = src.l0.len();
         let key = o.key;
-        let read = |e: std::io::Error| err(&format!("block cache read: {e}"));
+        let read = |e: std::io::Error| vault::context(e, "block cache read");
         // A key no partition record of its own and one source holds emits
         // that source whatever the search finds: the search names the
         // oldest source to emit, and a lone source is at or past it. The
@@ -67304,7 +67302,7 @@ impl<'a> PartReader<'a> {
         };
         let (got, _) = c
             .walk_run_ahead(None, n, want - n, f)
-            .map_err(|e| err(&format!("segment scan: {e}")))?;
+            .map_err(|e| vault::context(e, "segment scan"))?;
         self.at = rank + got;
         self.took(got);
         if got < n {
@@ -67340,7 +67338,7 @@ impl<'a> PartReader<'a> {
         };
         let (got, at) = c
             .walk_run_ahead(Some(key), end - rank, want - (end - rank), f)
-            .map_err(|e| err(&format!("segment scan: {e}")))?;
+            .map_err(|e| vault::context(e, "segment scan"))?;
         self.at = rank + got;
         self.took(got);
         Ok(if got >= end - rank {
@@ -67409,7 +67407,7 @@ impl<'a> PartReader<'a> {
                 c.resume();
                 return c
                     .values(f)
-                    .map_err(|e| err(&format!("block cache read: {e}")));
+                    .map_err(|e| vault::context(e, "block cache read"));
             }
         }
         self.rd.cache_values(self.seg, rank, f)
@@ -67471,7 +67469,7 @@ impl PWalk<'_> {
             PWalk::Raw { seg, rank, .. } => seg.raw().values_at(*rank, &mut *f),
             PWalk::Z(c) => c.values(f),
         }
-        .map_err(|e| err(&format!("segment scan read: {e}")))
+        .map_err(|e| vault::context(e, "segment scan read"))
     }
 
     /// One key on.
@@ -69941,7 +69939,7 @@ impl Maint {
     /// turn's end has to post: it posts nothing more (`stop_posted`).
     #[cold]
     #[inline(never)]
-    fn stop_seals_as(&mut self, what: &str, e: &std::io::Error) {
+    fn stop_seals_as(&mut self, what: &'static str, e: &std::io::Error) {
         self.seals_stopped = true;
         if self.collecting {
             self.stop_posted = true;
@@ -70107,7 +70105,7 @@ impl Maint {
             let joined = job
                 .handle
                 .join()
-                .map_err(|_| err("seal thread panicked"))
+                .map_err(|_| std::io::Error::other("seal thread panicked"))
                 .and_then(|r| r);
             if let Err(e) = joined {
                 self.stop_seals(&e);
@@ -70629,7 +70627,7 @@ impl Maint {
         let joined = self
             .r
             .unlent(|| handle.join())
-            .map_err(|_| err("seal thread panicked"));
+            .map_err(|_| std::io::Error::other("seal thread panicked"));
         self.shared.drain_steps.stamp(10);
         let waited = t.elapsed().as_nanos() as u64;
         let counts = &self.shared.seal_counts;
@@ -78666,7 +78664,7 @@ impl Maint {
         let joined = self
             .r
             .unlent(|| handle.join())
-            .map_err(|_| err("compaction thread panicked"))?;
+            .map_err(|_| std::io::Error::other("compaction thread panicked"))?;
         let MergeOut {
             names: outputs,
             kept_keys,
