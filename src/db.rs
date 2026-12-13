@@ -83734,7 +83734,10 @@ mod quiet_litmus {
     /// read its pin. Rounds of a million until one shows it, twenty at
     /// most. Under qemu-user, which runs the guest's threads on the host's
     /// with a translation that orders their accesses its own way, the
-    /// outcome is not asked for (`supdb_emulated`).
+    /// outcome is not asked for (`supdb_emulated`); nor under the cover
+    /// group's instrumentation (`supdb_cover`), whose counter updates
+    /// between the pair's store and load keep the processors from showing
+    /// it. Both still run every round.
     #[test]
     fn a_handles_leave_and_a_retirement_can_miss_each_other() {
         let _alone = crate::db::spin_alone();
@@ -83744,7 +83747,8 @@ mod quiet_litmus {
             ran += 1_000_000;
         }
         println!("rounds whose leave and retirement missed each other: {missed} of {ran}");
-        #[cfg(not(supdb_emulated))]
+        assert!(missed > 0 || ran == 20_000_000, "the rounds ran: {ran}");
+        #[cfg(not(any(supdb_emulated, supdb_cover)))]
         assert!(missed > 0, "the processors never showed the pair's outcome");
     }
 
@@ -83776,9 +83780,11 @@ mod quiet_litmus {
     /// The same pair without the look's barrier: where a load after the
     /// pin's store can pass it, the processors show the outcome the barrier
     /// is for. Rounds of a million until one shows it, twenty at most, as
-    /// the leave's test runs; under qemu-user the outcome is not asked for
-    /// (`supdb_emulated`). A load can pass the pin on x86-64, where the pin
-    /// and the reads after it are plain moves, and on aarch64 with RCpc,
+    /// the leave's test runs; under qemu-user and the cover group's
+    /// instrumentation the outcome is not asked for (`supdb_emulated`,
+    /// `supdb_cover`), and the rounds still run. A load can pass the pin
+    /// on x86-64, where the pin and the reads after it are plain moves,
+    /// and on aarch64 with RCpc,
     /// where an acquiring load is `ldapr`. On aarch64 without it the pin's
     /// release store (`stlr`) is followed by its recheck's acquiring load
     /// (`ldar`), which ARMv8 orders after it: the read's pin is seen before
@@ -83800,8 +83806,9 @@ mod quiet_litmus {
             ran += 1_000_000;
         }
         println!("rounds whose fenced pin and bare look missed each other: {missed} of {ran}");
+        assert!(missed > 0 || ran == 20_000_000, "the rounds ran: {ran}");
         #[cfg(all(
-            not(supdb_emulated),
+            not(any(supdb_emulated, supdb_cover)),
             any(
                 target_arch = "x86_64",
                 all(target_arch = "aarch64", target_feature = "rcpc")
@@ -83809,7 +83816,7 @@ mod quiet_litmus {
         ))]
         assert!(missed > 0, "the processors never showed the pair's outcome");
         #[cfg(all(
-            not(supdb_emulated),
+            not(any(supdb_emulated, supdb_cover)),
             target_arch = "aarch64",
             not(target_feature = "rcpc")
         ))]

@@ -1095,6 +1095,38 @@ const CHANGES_NOTHING: &[(&str, &str)] = &[
     ),
 ];
 
+/// The calls the profiler runtime of the cover group's build makes through
+/// libc (`supdb_cover`, scripts/cover.sh): its own writes of the profile it
+/// leaves at the process's exit, which no file of the store is.
+const PROFILE_RUNTIME: &[(&str, &str)] = &[
+    (
+        "fopen",
+        "the profiler runtime's own write of its profile (supdb_cover)",
+    ),
+    (
+        "fdopen",
+        "the profiler runtime's own write of its profile (supdb_cover)",
+    ),
+    (
+        "fprintf",
+        "the profiler runtime's own write of its profile (supdb_cover)",
+    ),
+    (
+        "ftruncate",
+        "the profiler runtime's own write of its profile (supdb_cover)",
+    ),
+];
+
+/// The excuses of this build: `CHANGES_NOTHING`, and the profiler
+/// runtime's calls under the cover group's.
+fn excused() -> Vec<(&'static str, &'static str)> {
+    let mut out = CHANGES_NOTHING.to_vec();
+    if cfg!(supdb_cover) {
+        out.extend_from_slice(PROFILE_RUNTIME);
+    }
+    out
+}
+
 /// What of `imported` the layer leaves to libc and nothing excuses, and
 /// what of the excuses names no such call.
 fn unbound(
@@ -1191,21 +1223,29 @@ fn the_layer_binds_every_call_of_the_binary_that_changes_a_file() {
             "the layer binds `{n}`, a call on no file"
         );
     }
-    unbound(&imported, &door, CHANGES_NOTHING).unwrap_or_else(|e| panic!("{e}"));
+    unbound(&imported, &door, &excused()).unwrap_or_else(|e| panic!("{e}"));
+    // The profiler runtime's calls are excused under the cover group's
+    // build alone: the same names, made by a binary without the cfg, fail.
+    let mut runtime = imported.clone();
+    runtime.extend(PROFILE_RUNTIME.iter().map(|(n, _)| n.to_string()));
+    let e = unbound(&runtime, &door, CHANGES_NOTHING).expect_err("the runtime's calls");
+    for (n, _) in PROFILE_RUNTIME {
+        assert!(e.contains(&format!("libc's own `{n}`")), "{n}: {e}");
+    }
     // The check, held to firing: a call the layer binds left to libc, an
     // excuse taken away, an excuse of nothing.
     let mut loose = imported.clone();
     loose.insert("fdatasync".into());
-    let e = unbound(&loose, &door, CHANGES_NOTHING).expect_err("fdatasync left to libc");
+    let e = unbound(&loose, &door, &excused()).expect_err("fdatasync left to libc");
     assert!(e.contains("libc's own `fdatasync`"), "{e}");
-    let less: Vec<_> = CHANGES_NOTHING
+    let less: Vec<_> = excused()
         .iter()
         .filter(|(n, _)| *n != "mmap")
         .copied()
         .collect();
     let e = unbound(&imported, &door, &less).expect_err("mmap unexcused");
     assert!(e.contains("libc's own `mmap`"), "{e}");
-    let mut more = CHANGES_NOTHING.to_vec();
+    let mut more = excused();
     more.push(("no_such_call", "r"));
     more.push(("malloc", "r"));
     let e = unbound(&imported, &door, &more).expect_err("excuses of nothing");

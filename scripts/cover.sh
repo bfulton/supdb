@@ -176,8 +176,10 @@ esac
 
 export CARGO_TARGET_DIR="$target"
 # The flags the tree's own configuration gives a build, kept: RUSTFLAGS in
-# the environment replaces them.
-export RUSTFLAGS="${RUSTFLAGS:-} -C instrument-coverage"
+# the environment replaces them. `supdb_cover` tells the tests the build is
+# this one (Cargo.toml): the profiler runtime's own writes of its profile,
+# and the litmus outcomes its counters hide.
+export RUSTFLAGS="${RUSTFLAGS:-} -C instrument-coverage --cfg supdb_cover"
 # A file a process (%p) of a binary (%m): the tests that start a process
 # of their own leave its counts beside theirs.
 profile="$target/raw/%m-%p.profraw"
