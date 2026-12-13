@@ -10,7 +10,6 @@ use std::time::Instant;
 use supdb_bench::engines::{self, Batch};
 use supdb_bench::workload::{db_key_into, Payload, Permutation, Rng};
 
-
 /// The process's sleeps said at its end, where the engine takes the count's
 /// pins as options (`cfg(supdb_testing)`, which scripts/cost.sh sets on a
 /// tree whose library has the `testing` feature): its stores' threads kept
@@ -20,7 +19,10 @@ use supdb_bench::workload::{db_key_into, Payload, Permutation, Rng};
 #[cfg(supdb_testing)]
 fn idle_said() {
     if !supdb_bench::engines::idle_sleep_env() {
-        eprintln!("supdb-idle off=1 sleeps={}", supdb::db::idle_process_sleeps());
+        eprintln!(
+            "supdb-idle off=1 sleeps={}",
+            supdb::db::idle_process_sleeps()
+        );
     }
 }
 #[cfg(not(supdb_testing))]

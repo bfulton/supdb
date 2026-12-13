@@ -31,7 +31,6 @@ fn scans(blob: &Blob<MmapBytes>, starts: &[[u8; 16]], len: usize) -> (usize, u64
     (seen, std::hint::black_box(sum))
 }
 
-
 /// The segment's seed pinned for the count (scripts/cost.sh) where the
 /// engine takes it as an option (`cfg(supdb_testing)`), from
 /// `SUPDB_HASH_SEED`; a tree before it reads that in the library.
@@ -66,8 +65,8 @@ fn main() {
         inline_max: Options::default().inline_bytes,
         ..SegmentWrite::default()
     };
-    let mut w = SegmentWriter::create_with(&path, &seg_opts(), &write, 0)
-        .expect("the writer opens");
+    let mut w =
+        SegmentWriter::create_with(&path, &seg_opts(), &write, 0).expect("the writer opens");
     let mut kb = [0u8; 16];
     for i in 0..n {
         db_key_into(i, &mut kb);

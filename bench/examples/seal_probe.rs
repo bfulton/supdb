@@ -29,7 +29,6 @@ fn seal(path: &Path, keys: &[[u8; 16]], vals: &[Vec<u8>], write: &SegmentWrite) 
     keys.len() as u64
 }
 
-
 /// The segment's seed pinned for the count (scripts/cost.sh) where the
 /// engine takes it as an option (`cfg(supdb_testing)`), from
 /// `SUPDB_HASH_SEED`; a tree before it reads that in the library.

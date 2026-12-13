@@ -112,7 +112,6 @@ fn fmt_usage(u: &[u64; 6]) -> String {
     )
 }
 
-
 /// The process's sleeps said at its end, where the engine takes the count's
 /// pins as options (`cfg(supdb_testing)`, which scripts/cost.sh sets on a
 /// tree whose library has the `testing` feature): its stores' threads kept
@@ -122,7 +121,10 @@ fn fmt_usage(u: &[u64; 6]) -> String {
 #[cfg(supdb_testing)]
 fn idle_said() {
     if !supdb_bench::engines::idle_sleep_env() {
-        eprintln!("supdb-idle off=1 sleeps={}", supdb::db::idle_process_sleeps());
+        eprintln!(
+            "supdb-idle off=1 sleeps={}",
+            supdb::db::idle_process_sleeps()
+        );
     }
 }
 #[cfg(not(supdb_testing))]
