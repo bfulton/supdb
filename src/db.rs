@@ -34441,8 +34441,19 @@ impl Cursor<'_> {
         }
         let it = self.bufs.items[self.at];
         self.at += 1;
-        let (k, v) = self.bufs.buf[it.at..].split_at(it.key as usize);
-        Ok(Some((k, &v[..it.value as usize])))
+        let (k, n) = (it.key as usize, it.value as usize);
+        debug_assert!(
+            it.at + k + n <= self.bufs.buf.len(),
+            "an item inside its page"
+        );
+        // SAFETY: `fill` pushed the item after copying its key and value
+        // into `buf` at `at`, and `buf` is cleared only with the items.
+        Ok(Some(unsafe {
+            (
+                self.bufs.buf.get_unchecked(it.at..it.at + k),
+                self.bufs.buf.get_unchecked(it.at + k..it.at + k + n),
+            )
+        }))
     }
 
     /// The next page, walked in the cursor's state: at most `SCAN_REST`
@@ -34465,15 +34476,30 @@ impl Cursor<'_> {
         let CursorBufs { buf, items } = &mut self.bufs;
         // A key's length is a 16-bit word (`MAX_KEY_LEN`) and a value's a
         // 32-bit one (`MAX_VALUE_LEN`).
+        // A page holds at least a value a key: its items are made room for
+        // once, and its bytes grow only past what the thread's last page
+        // left (`CursorBufs`), so a value is one look at the room and its
+        // two copies.
+        items.reserve(want);
         let walked = r.scan_body(&from, want, self.span, |k, v| {
+            let (at, n) = (buf.len(), k.len() + v.len());
+            if buf.capacity() - at < n {
+                buf.reserve(n);
+            }
+            // SAFETY: `n` bytes of room past `at`, made just above, which
+            // the two copies fill whole before the length takes them in;
+            // `k` and `v` are the walk's and never `buf`'s.
+            unsafe {
+                let p = buf.as_mut_ptr().add(at);
+                std::ptr::copy_nonoverlapping(k.as_ptr(), p, k.len());
+                std::ptr::copy_nonoverlapping(v.as_ptr(), p.add(k.len()), v.len());
+                buf.set_len(at + n);
+            }
             items.push(CursorItem {
-                at: buf.len(),
+                at,
                 key: k.len() as u32,
                 value: v.len() as u32,
             });
-            buf.reserve(k.len() + v.len());
-            buf.extend_from_slice(k);
-            buf.extend_from_slice(v);
         });
         let n = match walked {
             Ok(n) => n,
@@ -41127,7 +41153,9 @@ impl Reader {
     /// state, whatever is written or published meanwhile, in a store in
     /// the clear and under a cipher alike; a read made through this handle
     /// while the cursor stands reads that state too, as a read inside a
-    /// scan's callback does.
+    /// scan's callback does. The cursor copies each value it hands over,
+    /// where `scan` lends its callback each value in place: a caller who
+    /// can take a scan's values in a callback takes them with no copy.
     pub fn cursor(&self, from: &[u8], limit: usize) -> Cursor<'_> {
         let entered = self.enter();
         self.note_read(true);
