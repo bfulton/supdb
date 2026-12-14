@@ -2037,6 +2037,9 @@ fn the_build_drops_the_raw_records_it_passed_when_asked_to_and_not_otherwise() {
             forced(|o| {
                 o.zpages_drop_behind = drop_behind;
                 o.zpages_drop_raw = false;
+                // Held until the premise is read: a build the flush handed
+                // on walks the records, and drops them, beside the read.
+                o.zpages_hold_build = true;
             }),
         )
         .unwrap();
@@ -2053,6 +2056,7 @@ fn the_build_drops_the_raw_records_it_passed_when_asked_to_and_not_otherwise() {
             "the records are not in the cache to begin with ({loaded} of {pages} pages): \
              the probe cannot tell"
         );
+        db.hold_zpage_build(false);
         db.zpages_settle().unwrap();
         assert_eq!(db.zpage_counts().form_files, 1);
         let kept = cached_pages(&seg, r.rec.0, r.rec.1);
