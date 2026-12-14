@@ -2572,7 +2572,13 @@ pub struct Options {
     /// the file before was synced when the next began, and ends the log
     /// at one where it was not. A closed file retires at the landing of
     /// the next seal, which covers every record in it. A seam for the
-    /// tests that build a retired log file.
+    /// tests that build a retired log file. Its own code, the seal's sync
+    /// of the log whatever the policy (`Db::seal_log_synced`) and its
+    /// rotation at the seal (in `seal_table`), is compiled only under
+    /// `testing`; what it shares with the default is the size rotation's
+    /// (`rotate_wal`: the next file, its directory barrier and its
+    /// header), the retirement of closed files at a landing
+    /// (`closed_wals`), and the replay of a log of several files.
     #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub seal_rotates_wal: bool,
@@ -56758,15 +56764,17 @@ impl Db {
         // What is staged commits as a commit commits it: a failure drops
         // the batch and marks nothing, and the mark follows the sync
         // (`commit`).
-        if self.opts.seal_rotates_wal() {
-            if let Err(e) = self.log_commit() {
-                return Err(self.fail_staged(e));
-            }
-            if let Err(e) = self.sync_wal() {
-                return Err(self.sync_failed(e));
-            }
-            self.r.mem().commit(self.wkey.writing());
-        } else {
+        // A seal that rotates the file (`Options::seal_rotates_wal`, a
+        // test's seam) syncs it first, whatever the policy
+        // (`seal_log_synced`).
+        #[cfg(feature = "testing")]
+        let synced = self.opts.seal_rotates_wal() && {
+            self.seal_log_synced()?;
+            true
+        };
+        #[cfg(not(feature = "testing"))]
+        let synced = false;
+        if !synced {
             // Synced when the policy is due and not otherwise: the seal no
             // longer rotates the file, so nothing about the seal needs the
             // log synced.
@@ -57274,6 +57282,22 @@ impl Db {
         Some(charge)
     }
 
+    /// A seal's commit of what is staged where the seal rotates the log
+    /// (`Options::seal_rotates_wal`, a test's seam): logged and synced
+    /// whatever the policy, as a commit is, a failure dropping the batch.
+    /// In the tests' build alone.
+    #[cfg(feature = "testing")]
+    fn seal_log_synced(&mut self) -> Result<()> {
+        if let Err(e) = self.log_commit() {
+            return Err(self.fail_staged(e));
+        }
+        if let Err(e) = self.sync_wal() {
+            return Err(self.sync_failed(e));
+        }
+        self.r.mem().commit(self.wkey.writing());
+        Ok(())
+    }
+
     #[inline(never)]
     fn seal_table(&mut self, table: std::sync::Arc<MemTable>) -> Result<()> {
         // The file this seal retires, when it rotates one; otherwise the
@@ -57286,6 +57310,7 @@ impl Db {
         // failed one kept for every commit after to answer, as a size
         // rotation's is (`rotate_wal`); the seal itself goes on, since it
         // needs nothing of the new file.
+        #[cfg(feature = "testing")]
         if self.opts.seal_rotates_wal() {
             if let Err(e) = self.rotate_wal() {
                 self.pending_err.get_or_insert(e);
