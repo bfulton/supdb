@@ -13,7 +13,6 @@
 #                    and the suite sets the field or calls the method
 #        suite       what the suite calls or sets from its environment
 #        internal    named across the crate's modules or by a public item
-#        experiment  an option no arm sets, to be sorted: gone, or an arm's
 Blob::advised_random	internal	called across the crate's modules and by the tests
 Blob::check_as_read	internal	called across the crate's modules and by the tests
 Blob::hash_region_bytes	internal	called across the crate's modules and by the tests

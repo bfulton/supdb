@@ -2216,7 +2216,7 @@ pub struct Options {
     /// `supdb-zmemoslab` turns it on.
     #[doc(hidden)]
     pub zpages_memo_slab: bool,
-    /// EXPERIMENT: a point read's first touch of a block-coded group of a
+    /// A point read's first touch of a block-coded group of a
     /// verified page decodes the group into the read's own buffer only as
     /// far as the walk for its key reads (`zpages::seek_group_partly`,
     /// `zlz4::decompress_more`), and the handle's memo takes a group at
@@ -2225,8 +2225,8 @@ pub struct Options {
     /// of the memo decoded its group whole, into a buffer of the memo's
     /// last written thousands of decodes ago, and displaced a group that
     /// may have been read again -- and a store larger than its caches
-    /// reads most of its groups once. A test's seam off: the whole decode
-    /// into the memo at every miss, the shape before.
+    /// reads most of its groups once. On; off, a test's seam, is the whole
+    /// decode into the memo at every miss, the shape before.
     #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub zpages_point_part: bool,
@@ -2302,7 +2302,7 @@ pub struct Options {
     /// key, a load of sixteen bytes from sixteen stores of one that nothing
     /// forwards -- a quarter of the threaded scan pass in the render and a
     /// ninth in that copy, in a profile at ten million random ids under
-    /// 1.5 GiB. Off; `supdb-zsparsestep` is the arm.
+    /// 1.5 GiB. Off; `supdb-zsparsebuildstep` is the arm.
     #[doc(hidden)]
     pub zpages_stride_step_direct: bool,
     /// A scan's blocks over a covered partition read through one cursor
@@ -2689,8 +2689,7 @@ pub struct Options {
     /// work's, and inline the writer would be doing it itself.
     #[doc(hidden)]
     pub adaptive_shape: bool,
-    /// Whether a seal rotates the WAL, the shape before seals kept it,
-    /// kept as the comparison arm (`supdb-rotate`, `supdb-shaperotate`).
+    /// Whether a seal rotates the WAL, the shape before seals kept it.
     /// Rotating, the seal syncs the log, starts the next file and syncs
     /// the directory on the writer's thread -- 2.8 ms of a 5-6 ms freeze
     /// commit at a hundred thousand keys, the fdatasync on a buffered
@@ -2877,7 +2876,7 @@ pub struct Options {
     #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub scan_cache_copies_fit: bool,
-    /// PROTOTYPE: with the block cache, build ahead of the reader on a
+    /// With the block cache, build ahead of the reader on a
     /// thread of its own. At the writer's first scan over a published
     /// state, a reader handle pins the store as of the last commit and
     /// builds every block a piece or an unsealed key overlays, sending
@@ -2888,8 +2887,8 @@ pub struct Options {
     /// built. Once per state: an installed form is kept current by the
     /// settle of every write after. Under `scan_cache_bytes` the builder
     /// stops at the budget, and a store whose partitions hold fewer than
-    /// `scan_cache_ahead_min_blocks` gets none. `false` is the arm
-    /// without the thread.
+    /// `scan_cache_ahead_min_blocks` gets none. On; off, no thread, is a
+    /// test's seam.
     #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub scan_cache_ahead: bool,
@@ -2906,14 +2905,14 @@ pub struct Options {
     /// fell from 385 to 17 at a hundred thousand keys and from 2,250 to 62
     /// at three hundred thousand, and it read 1.07-1.08x and 1.07-1.13x in
     /// both orders (`sh bench/scripts/pair.sh supdb-ingest
-    /// supdb-ingestwidewalks 300000 --reps 12`), once a patch stopped
+    /// supdb-ingestwidewalks 300000 --reps 12` at `b3a043dc`), once a patch stopped
     /// summing the copy's every run (`CachedBlock::dead`) and a walk
     /// stopped asking for the whole of it ahead. Off walks the block wide
     /// for as long as it is.
     #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub forms_copy_hot_wide: bool,
-    /// PROTOTYPE: the partitions' blocks below which no builder starts.
+    /// The partitions' blocks below which no builder starts.
     /// Measured on the probe's E, six rounds interleaved, the builder
     /// against none: at ten thousand keys, 160 blocks, 310k-351k against
     /// 598k-699k ops/s; at thirty thousand, 470 blocks, 588k-635k against
@@ -2958,12 +2957,12 @@ pub struct Options {
     #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub ahead_in_core_scans_div: u64,
-    /// EXPERIMENT: the range-read structure written at ingest. The writer
+    /// The range-read structure written at ingest. The writer
     /// keeps a canonical form of every block an unsealed key overlays
     /// current at each commit, the builder ahead having made the first
     /// ones, and a reader at the last commit walks them as one structure
-    /// and builds nothing; see `CanonicalForm`. `false` is the arm where
-    /// every handle builds and settles its own.
+    /// and builds nothing; see `CanonicalForm`. On; off, every handle
+    /// builds and settles its own, is a test's seam.
     #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub commit_forms: bool,
@@ -3035,7 +3034,7 @@ pub struct Options {
     /// 1.212x and nothing else moved, so this is on.
     #[doc(hidden)]
     pub share_snapshot: bool,
-    /// EXPERIMENT: unfiled writes, as a share of the partitions' keys,
+    /// Unfiled writes, as a share of the partitions' keys,
     /// past which a commit settles into the forms whether or not a scan
     /// has preceded it; zero never does.
     ///
@@ -4618,7 +4617,7 @@ pub struct Options {
     /// every build.
     #[doc(hidden)]
     pub zpages_stride_room: bool,
-    /// EXPERIMENT: under `zpages_stride` `Forced`, a stride file whose build
+    /// Under `zpages_stride` `Forced`, a stride file whose build
     /// in this process read every rank back through the reader's body before
     /// its name (`zfile::check_stride`), and read it from the device -- none
     /// of the file's pages in the page cache as the read-back began

@@ -9730,7 +9730,7 @@ mod tests {
 /// The classes a row of `tests/data/hidden.txt` may give.
 /// A count the suite reads has none: it is a field of `Stats` or
 /// `ReaderStats`, documented, or a test's under the feature.
-const HIDDEN_CLASSES: [&str; 4] = ["arm", "suite", "internal", "experiment"];
+const HIDDEN_CLASSES: [&str; 3] = ["arm", "suite", "internal"];
 
 /// The module path of a file under `src/` (`src/db/zfile.rs` is
 /// `db::zfile`, `src/lib.rs` the crate's root, `crate`).
@@ -10047,8 +10047,9 @@ fn a_row_with_no_item_fails_and_so_does_an_arm_the_suite_does_not_have() {
     let e = check_hidden(&src, &listed, &uncalled).expect_err("a method the suite never calls");
     assert!(e.contains("the suite sets no `merges_beside_cache`"), "{e}");
     // And a row of a class the list does not have, a statistic's among
-    // them: a count the suite reads is a field of the stats.
-    for class in ["seam", "statistic"] {
+    // them -- a count the suite reads is a field of the stats -- and an
+    // experiment's, every one of which is gone or an arm.
+    for class in ["seam", "statistic", "experiment"] {
         let classed = listed.replacen("\tinternal\t", &format!("\t{class}\t"), 1);
         let e = check_hidden(&src, &classed, &engines).expect_err("a class the list lacks");
         assert!(e.contains("a class the list does not have"), "{e}");
