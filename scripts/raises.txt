@@ -330,3 +330,5 @@ tests/data/couplings.txt	src/db.rs vault::piece_standing_bytes code	0	2	the room
 tests/data/couplings.txt	src/db/vault.rs log record code	25	27	the build without the cipher (feature cipher): a log's cipher is a type nothing makes there, declared beside the real one with the methods the clear log calls, each a match on nothing, so every branch on one folds away
 tests/data/cost-entries.txt	Reader::stats	0	1	the one reader of the counts the suite reads, the hidden counters it replaces gone with their lines
 tests/data/cost-entries.txt	Db::stats	0	1	the writer's handle on the same counts and the store's own, replacing the hidden counters of Db
+tests/data/cost-entries.txt	Reader::hold_sweep_taken	0	1	a test seam (testing) that holds the upkeep thread's sweep of the retired states with the list taken, past its read of the pins, at no key, entry, block or step of an operation
+tests/data/cost-entries.txt	Reader::sweep_taken_holding	0	1	a test seam (testing) that says whether that sweep waits, at no key, entry, block or step of an operation

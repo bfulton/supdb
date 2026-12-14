@@ -33380,6 +33380,25 @@ struct RetireList<T> {
     /// wrote, the store-buffering shape, so this word and the head's swap
     /// and splice are sequentially consistent.
     asks: crate::sync::AtomicU64,
+    /// A test's hold (`Reader::hold_sweep_taken`): a sweep on the upkeep
+    /// thread waits with the list taken, past its read of the pins and
+    /// before it frees or puts anything back, while `TAKEN_HOLD` is set;
+    /// `TAKEN_HOLDING` says one waits.
+    #[cfg(feature = "testing")]
+    taken_hold: std::sync::atomic::AtomicU8,
+}
+
+/// `RetireList::taken_hold`'s bits.
+#[cfg(feature = "testing")]
+const TAKEN_HOLD: u8 = 1;
+#[cfg(feature = "testing")]
+const TAKEN_HOLDING: u8 = 2;
+
+#[cfg(feature = "testing")]
+thread_local! {
+    /// Whether this thread is a store's upkeep thread, the one whose
+    /// sweeps `RetireList::taken_hold` holds.
+    static ON_UPKEEP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 struct RetireNode<T> {
@@ -33396,7 +33415,26 @@ impl<T> RetireList<T> {
             found_taken: crate::sync::AtomicU64::new(0),
             len: crate::sync::AtomicUsize::new(0),
             asks: crate::sync::AtomicU64::new(0),
+            #[cfg(feature = "testing")]
+            taken_hold: std::sync::atomic::AtomicU8::new(0),
         }
+    }
+
+    /// The test's hold of a sweep with the list taken
+    /// (`Reader::hold_sweep_taken`): on the upkeep thread, while set.
+    #[cfg(feature = "testing")]
+    fn taken_held(&self) {
+        let h = &self.taken_hold;
+        if h.load(AtomicOrdering::Acquire) & TAKEN_HOLD == 0 || !ON_UPKEEP.with(|t| t.get()) {
+            return;
+        }
+        h.fetch_or(TAKEN_HOLDING, AtomicOrdering::AcqRel);
+        // A spin: a test holds it across a few of its own steps, and lifts
+        // it on every way out (`tests/db.rs`, `LiftHolds`).
+        while h.load(AtomicOrdering::Acquire) & TAKEN_HOLD != 0 {
+            std::hint::spin_loop();
+        }
+        h.fetch_and(!TAKEN_HOLDING, AtomicOrdering::AcqRel);
     }
 
     fn len(&self) -> usize {
@@ -33519,6 +33557,8 @@ impl<T> RetireList<T> {
                 }
             }
             let oldest = oldest(lowest);
+            #[cfg(feature = "testing")]
+            self.taken_held();
             let (mut first, mut last) = (std::ptr::null_mut(), std::ptr::null_mut());
             let mut freed = 0;
             while !p.is_null() {
@@ -49702,6 +49742,30 @@ impl Reader {
         Db::set_hold(&self.shared.merge_hold, MERGE_HOLD_LANDING, false);
     }
 
+    /// A test's hold of a sweep with the list taken: a sweep of the retired
+    /// states on the upkeep thread -- its quiet sweep, or the sweep at an
+    /// operation's end -- waits past its read of the pins, before it frees
+    /// anything or puts back what it keeps, while `on`. A sweep of the list
+    /// meanwhile finds it taken and leaves its part to this one
+    /// (`Db::retired_found_taken`).
+    #[cfg(feature = "testing")]
+    #[doc(hidden)]
+    pub fn hold_sweep_taken(&self, on: bool) {
+        let h = &self.shared.retired.taken_hold;
+        if on {
+            h.fetch_or(TAKEN_HOLD, AtomicOrdering::AcqRel);
+        } else {
+            h.fetch_and(!TAKEN_HOLD, AtomicOrdering::AcqRel);
+        }
+    }
+
+    /// Whether a sweep waits at `hold_sweep_taken` with the list taken.
+    #[cfg(feature = "testing")]
+    #[doc(hidden)]
+    pub fn sweep_taken_holding(&self) -> bool {
+        self.shared.retired.taken_hold.load(AtomicOrdering::Acquire) & TAKEN_HOLDING != 0
+    }
+
     /// A test's hold: the segment work's quiet sweep (`Shared::sweep_quiet`,
     /// `seam`; the upkeep thread's is not held) waits between
     /// its sweep past the barrier and its look at the pins that hold what
@@ -64703,6 +64767,8 @@ impl Db {
             .name("supdb-upkeep".into())
             .spawn(move || {
                 let _live = live.on_thread();
+                #[cfg(feature = "testing")]
+                ON_UPKEEP.with(|t| t.set(true));
                 r.keep_upkeep(&flag);
                 // Ended by the tests' crash: nothing of the understudy's
                 // freed, as nothing of the store's is.

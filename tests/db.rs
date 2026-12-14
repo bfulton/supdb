@@ -27287,6 +27287,10 @@ fn a_release_inside_a_read_keeps_the_reads_state() {
         db.retired_states() > before,
         "premise: the snapshot holds a state the publish retired"
     );
+    // Lifted on every way out, a failed assert's included: a store's close
+    // joins the upkeep thread, which a hold left standing never ends.
+    let lift = LiftHolds(&h);
+    h.hold_sweep_taken(true);
     let mut called = 0;
     let mut held_in_read = None;
     h.read_all(
@@ -27301,6 +27305,12 @@ fn a_release_inside_a_read_keeps_the_reads_state() {
             db.put(&10u32.to_be_bytes(), b"later");
             db.commit().unwrap();
             held_in_read = Some(db.retired_states());
+            // The upkeep thread, going quiet past the commit, takes the
+            // list while this read stands, keeps what it holds, and is
+            // held with the list taken across the read's end.
+            wait_for("the upkeep thread's sweep held with the list taken", || {
+                h.sweep_taken_holding()
+            });
         }),
     )
     .unwrap();
@@ -27310,17 +27320,26 @@ fn a_release_inside_a_read_keeps_the_reads_state() {
         "the snapshot's state was freed under the read walking it"
     );
     assert_eq!(h.isolation(), Isolation::Latest);
-    // The read's end unpinned: a sweep after it, the settle's included,
-    // frees what the read held.
+    // The read's end unpinned, and the writer's next operation sweeps past
+    // it: what the read held is freed by whichever sweep takes the list,
+    // and the writer's finds it in the upkeep thread's hands and leaves its
+    // part there, so a count read now counts the states that sweep holds
+    // (three in two thousand runs, eight at once, before the hold).
+    let taken = db.retired_found_taken();
     db.put(&11u32.to_be_bytes(), b"later");
     db.commit().unwrap();
-    // What the read held is freed by whichever sweep takes the list: the
-    // upkeep thread's pass sweeps at its own leave, and the writer's sweep
-    // that finds the list in its hands leaves its part to it, so a count
-    // read while that sweep walks counts the states it is about to free
-    // (three in two thousand runs, eight at once). Settled and waited for
-    // by the count; the read's pin, gone at its end, holds nothing this
-    // waits on, and a pin the read left standing fails the wait.
+    assert!(
+        db.retired_found_taken() > taken && db.retired_states() > 0,
+        "premise: the writer's sweep found the list in the holder's hands: {taken} then {}, {} states",
+        db.retired_found_taken(),
+        db.retired_states()
+    );
+    // Let go, the holder puts back what it kept, reads that a sweep came
+    // after it (`RetireList::asks`) and sweeps again past the read's end.
+    // Settled and waited for by the count; the read's pin, gone at its
+    // end, holds nothing this waits on, and a pin the read left standing
+    // fails the wait.
+    drop(lift);
     db.settle().unwrap();
     db.zpages_settle().unwrap();
     let since = std::time::Instant::now();
@@ -27484,7 +27503,80 @@ fn a_read_ending_between_the_quiet_sweep_and_its_look_is_freed_before_the_sleep(
         let c = idle(&h);
         c.sleeps + c.clock_sleeps > a.sleeps + a.clock_sleeps
     });
-    assert_eq!(db.retired_states(), 0, "the sweep after the look freed it");
+    // Freed by the sweep after the look, or, where another sweep held the
+    // list taken then, by that sweep's look again past the read's end
+    // (`a_sweep_holding_the_list_across_a_quiet_look_frees_what_it_kept`):
+    // the count counts the states in its hands until it does.
+    wait_for("the state freed past the look", || db.retired_states() == 0);
+    drop(h);
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// A test's holds of the store's sweeps (`Reader::hold_quiet_sweep`,
+/// `Reader::hold_sweep_taken`) lifted when it is dropped.
+struct LiftHolds<'a>(&'a Reader);
+
+impl Drop for LiftHolds<'_> {
+    fn drop(&mut self) {
+        self.0.hold_sweep_taken(false);
+        self.0.hold_quiet_sweep(false);
+    }
+}
+
+/// The same race with the list in another sweep's hands at the look: the
+/// upkeep thread's sweep took the list while the read stood and kept what
+/// the read held, and waits with it taken (`Reader::hold_sweep_taken`).
+/// The read ends, the quiet sweep looks, finds no read in flight, frees
+/// what of the list it takes and leaves the holder's part to it, and the
+/// loop sleeps with no deadline while those states stand, counted in the
+/// holder's hands -- the count `retired_states` reads, which read at the
+/// sleep is not zero. Let go, the holder frees them itself: its own look
+/// again past the read's end, or, putting back what it kept, its read
+/// that a sweep came after it (`RetireList::asks`). Nothing is left for
+/// an event the sleeping loop would wait on.
+#[test]
+fn a_sweep_holding_the_list_across_a_quiet_look_frees_what_it_kept() {
+    let (d, mut db, h) = store_at_rest("idle-taken", common::options());
+    let read = open_read(&db);
+    // Lifted on every way out, a failed assert's included: a store's close
+    // joins the upkeep thread, which a hold left standing never ends.
+    let lift = LiftHolds(&h);
+    h.hold_quiet_sweep(true);
+    h.hold_sweep_taken(true);
+    db.put(&7u32.to_be_bytes(), b"later");
+    db.commit().unwrap();
+    db.flush().unwrap();
+    assert!(db.retired_states() > 0, "premise: a state the read holds");
+    wait_for("the quiet sweep held at its look", || {
+        h.quiet_sweep_holding()
+    });
+    wait_for("the upkeep thread's sweep held with the list taken", || {
+        h.sweep_taken_holding()
+    });
+    let held = db.retired_states();
+    assert!(held > 0, "premise: the sweeps kept the state");
+    read.end();
+    let a = idle(&h);
+    h.hold_quiet_sweep(false);
+    wait_for("a sleep after the look", || {
+        let c = idle(&h);
+        c.sleeps + c.clock_sleeps > a.sleeps + a.clock_sleeps
+    });
+    // The two sweeps split the list between them (`RetireList`): the
+    // look's sweep frees what it took past the read's end, and what stands
+    // at the sleep is the holder's, which nothing the loop sleeps on wakes
+    // for.
+    assert!(
+        h.sweep_taken_holding() && db.retired_states() > 0,
+        "premise: the loop asleep with states in the holder's hands: {} of {held}",
+        db.retired_states()
+    );
+    h.hold_sweep_taken(false);
+    wait_for("the holder's look again freed what it kept", || {
+        db.retired_states() == 0
+    });
+    drop(lift);
     drop(h);
     drop(db);
     let _ = std::fs::remove_dir_all(&d);

@@ -1591,15 +1591,6 @@ such citation to its commit.
   and keeps the failure only where that fails too (`Db::guard_names`);
   `docs/engine.md` and `docs/design.md` say so. Done when the owner's rule
   and the source say the same.
-- [ ] **A sweep held with the list taken.** `tests/db.rs`'s
-  `a_release_inside_a_read_keeps_the_reads_state` reads its last count,
-  `Db::retired_states`, which counts the states in a sweep's hands, while
-  the upkeep thread's closing sweep may be freeing them; the test settles
-  and waits for the count, since no seam holds a sweep with the list
-  taken and the race cannot be made red by its own phase
-  (`hold_upkeep_pinned` widens a pin, another holder). Done when a seam
-  holds a sweep with the list taken and the test's last count is held to
-  the race made red by it.
 - [ ] **A design a newcomer can read.** `docs/engine.md` is the record of
   the measurements each decision cites, and the words the code, the tests
   and the errors share (form, stride, landing, settle, look, door) are
