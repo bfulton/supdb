@@ -37002,6 +37002,9 @@ impl Reader {
 
     /// `leave` for a read that has made the end's look itself, inline,
     /// since the look may change what the read answers (`Entered::finish`).
+    /// Inlined as `finish` is: with a third reader of it (`Cursor`) the
+    /// compiler made it a call of its own on every scan.
+    #[inline(always)]
     fn leave_looked(&self) {
         self.leave_by(1, false);
     }
