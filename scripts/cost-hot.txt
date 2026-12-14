@@ -1006,36 +1006,92 @@ scan_at_probe::scans
 # follows the pool's held list").
 ~merge: supdb::db::blocks::Source::alloc 0.0132
 # The library as it ships, without the `cipher` and `testing` features
-# (this branch): what each move is, read against 597331d8, the base it
-# was merged onto, by function and, where named, by instruction
-# (`--dump-instr=yes` on cost.sh's land probe, both binaries built as
-# cost.sh builds them). Every probe's total is under 80ca119's.
-# The probes' shape: the head's probes give the store its seed and the
-# platform's memory as options (`Options::hash_seed`,
-# `Options::memory_budget`), where the base's read the seed from the
-# environment in the library and inject the budget, with no refaults,
-# through the tests' seam (`ZInject`), which the library as it ships no
-# longer has. `draw_seed` makes the pinned seed itself (72 a draw, the
-# words' mixing `Seed::draw` did under its own name, 75 a draw); its
-# caller `table_of` and the seal's job build the shape with the seed in
-# hand (`BlockShape`, +56 over the land run's 16 tables; `s.seed =
-# Some(..)`, +40 over its eight seals); the land probe's settle times its
-# room by the clock (`settle_room`, `sub_timespec`, 8 looks) where the
-# injected rate answered it without one; and a blob's open moves the
-# pinned seed's key hash into its index (`Index::Flat`, +110, ten opens).
+# (this branch). Read by instruction (`--dump-instr=yes`, the probes
+# built as cost.sh builds them) against 80ca119 and against the bases this
+# branch was merged onto, 597331d8 and c92220ab. The two bases read alike
+# in each engine function below, so each move is this branch's. Every
+# probe's total is under 80ca119's.
+# The probes' shape: under `cfg(supdb_testing)` the head's probes give the
+# store its seed and the platform's memory as options (`pinned`,
+# `budget_stated`: `Options::hash_seed` from the suite's
+# `hash_seed_env`, `Options::memory_budget` of sixteen gibibytes), where
+# the bases' read the seed from the environment in the library and inject
+# the budget and a refault rate of none through the tests' seam
+# (`ZInject`), which the library as it ships no longer has.
+# `Options::draw_seed` (commit 2 draws, land 18): 72 a draw, 144 and
+# 1,296 over the runs. Its body is one test of the option
+# (`cmpl $1,0x68(%rsi)`), the two words loaded, the four splitmix64 spreads
+# of `Seed::from_words` in two vector lanes twice (`vpaddq`, `vpsrlq`,
+# `vpmuludq` by the two constants, 23 a pair) and the seed stored. At
+# 597331d8 and c92220ab `Seed::draw` ran the same spreads behind its
+# `OnceLock` of `SUPDB_HASH_SEED` (a load of the lock's state, a test of
+# the pin, then the same instructions): 75 a draw, 150 and 1,350, under
+# `Seed::draw`, which the head no longer runs on either probe. 80ca119
+# draws no seed: its index hashes unkeyed (keyed hashes, 076aa7e4).
 ~commit_durable,commit_buffered: supdb::db::Options::draw_seed 0.0015
 ~land: supdb::db::Options::draw_seed 0.013
+# `table_of` (land, 8 tables): 672 against 552 at c92220ab, 15 a table.
+# The table's shape is built in it with the seed in hand (`block_shape`
+# inlined: the pool's two `Arc`s cloned, a `lock incq` each, and the seed's
+# 32 bytes copied by `vmovups`). c92220ab called `block_shape`, which
+# drew there (88 a call). With what each calls, that is 1,248 against
+# 1,432.
+# `Db::seal_table` (land, 8 seals): 5,308 against 5,078, +230.
+# `segment_opts` is inlined with the seed set in it (`s.seed =
+# Some(..)`: three `movzbl` and three byte stores of its flags, the
+# seed's 16 bytes by `vmovdqu`/`vmovdqa`, a `test`/`je`). c92220ab called it
+# (141 a call), and `Options::clone` takes 102 a call where 181. With
+# its callees, 6,700 against 7,654.
+# `Blob::open_with` (land, 10 opens): 3,478 against 3,238, 24 an open.
+# The index it builds is moved by eight inline 32-byte `vmovups` pairs,
+# where c92220ab called `memcpy` through a pointer for 0x108 bytes. Its
+# `memcpy` calls go from 105 to 63, so with them it is 8,886 against
+# 9,732.
 ~land: supdb::db::Options::table_of 0.0052
 ~land: supdb::db::Db::seal_table 0.0015
+~land: supdb::blob::Blob::open_with 0.0028
+# `Reader::settle_room` (land, 9 looks): 1,039 against 855 at 80ca119,
+# 597331d8 and c92220ab alike. The bases' looks take the injected rate's
+# branch (`inject.refault_rate()` Some: the rate compared, the injected
+# budget handed to `settle_room_bytes`). The head's library has no seam,
+# so its looks take the platform's branch the bases' source has too: from
+# the second look on, `r.checked` is set and the look calls
+# `Instant::duration_since` against `SETTLE_ROOM_PERIOD` (`call
+# sub_timespec`, then `cmpl $0x5f5e100`, the period's hundred
+# milliseconds in nanoseconds, two `set`s and two branches: 8 looks), then
+# `platform_budget` inlined, which answers the stated budget without a read
+# (`cmpl $1,0xa0(%rax)`, the budget less the larger of a twentieth and 64
+# MiB by `mulx` by 0xcccc..cd, `shr $4`, `cmovae`, `sub`, `cmovb`), and the
+# room set from it. Nothing is new on a path the bases ran: the branch is
+# the shipped library's under a stated budget. `sub_timespec` reads
+# 2,844: 597331d8's 2,556 and those 8 calls of 36. At 80ca119 and
+# c92220ab it reads 2,592, one call of 36 more by its other callers.
 ~land: supdb::db::Reader::settle_room 0.0019
 ~land: std::sys::pal::unix::time::Timespec::sub_timespec 0.0029
-~land: supdb::blob::Blob::open_with 0.0028
+# `Maint::land_readable` (land, 8 landings): 2,400 against 2,280 at
+# 597331d8 and c92220ab, +15 a landing, and 2,192 at 80ca119, whose
+# landing had 11 fewer (its `Arc<Seg>` came from `malloc`; since, from
+# `posix_memalign`). Against the bases the calls are the same 13 in the
+# same order and the branches the same. The fifteen are register pressure
+# around the loop that opens each segment and moves it into its `Arc`
+# (`memcpy` of 0x430 bytes where 0x448: `Seg` is 24 bytes smaller in the
+# library as it ships). That is 14 more `mov` to and from the frame
+# (1,080 against 968 over the run) and one more `movzbl` of a flag
+# reloaded (80 against 72). Two compares now test a register where they
+# compared memory (`test` +16, `cmpb` and `cmpq` -8 each), and two
+# counters are added in a register where in memory (`add` +16, `addq`
+# -16).
 ~land: supdb::db::Maint::land_readable 0.0021
-# One function, two names: `RawVec::grow_one` folded into one body for
-# its monomorphs, the body named in the plain build by one over the
-# engine's types, so the count by key splits it: 264 and 288 where the
-# base reads 552 and none in commit_durable, 127,272 and 64,752 where it
-# reads 127,656 and 64,368 in land, each pair summing to the base's.
+# `RawVec::grow_one`: one 24-instruction body (`push`, the doubled
+# capacity floored at four by `cmp $5`, `cmovae`, the element's size and
+# alignment in `r8`/`r9`, `call finish_grow`, the result stored), one
+# copy for every monomorph whose element is eight bytes, named for one of
+# them. In 80ca119, 597331d8 and c92220ab that is
+# `RawVec<Arc<Atomic<u64>>>`. In the head it is `RawVec<Arc<Seg>>`, whose
+# argument names the engine, so the count by key moves it under `(over the
+# engine)`. The 12 calls (288) and the other monomorphs read the same,
+# instruction for instruction: commit 552 in both builds and land 192,024
+# against 192,274 at 80ca119 (its `RawVec<u8>`, 250, no longer called).
 ~commit_durable,commit_buffered,land: alloc::raw_vec::RawVec::grow_one (over the engine) 0.0039
 # The scan's walk out of line where the base inlined it (`scan_seek`,
 # `BlockTable::resnap`, `BuildCtx::overlay_window`: the scan probe's
@@ -1052,11 +1108,23 @@ scan_at_probe::scans
 # slot at a time) takes three where five: `scan_cache_auto` a constant
 # in the library as it ships, the loop laid out again around it.
 ~land: supdb::db::Reader::rebase_tables 0.109
-# `flatindex::fence_blob_len` (merge, seal): the fence's target a
-# constant in the library as it ships (`FENCE_TARGET`, read from the
-# environment under `testing` alone), so `fence_stride` is inlined into
-# it (528 under its own name in seal, none now) and the trailer's own
-# pass reads 100,024 fewer (`stream_trailer_in`), the environment's
-# reads 13,831 fewer.
+# `flatindex::fence_blob_len` (merge, seal): one instruction a fence. In
+# the bases `fence_stride` is a call that reads `SUPDB_FENCE_TARGET` from
+# the environment at each of its calls (`getenv` under it, 19,560 in
+# seal and 47,936 in merge at 80ca119), and the loop over the fences
+# walks a pointer by the stride (`cmp`, `jae`, `add (%rdx),%rax`, `add
+# %rcx,%rdi`, `add %r9,%rdx`, `dec`, `jne`: 7). In the library as it
+# ships the target is the constant `FENCE_TARGET` (the environment read
+# under `testing` alone), `fence_stride` is inlined, and LLVM knows the
+# stride a power of two: the loop forms each fence's place from its index
+# (`shlx`, `cmp`, `jae`, `inc`, `shl $4`, `add 0x8(%r8,%rdi,1),%rax`,
+# `cmp`, `jne`: 8).
+# Over seal's 6,252 fences that is 50,144 against 43,912, and over
+# merge's 18,754, 150,218 against 131,488. Seal's is under the 50,608
+# that the bases' loop and its `fence_stride` calls took together; merge's
+# is 8,416 over their 141,802. Each probe's whole reads fewer, since the
+# trailer's own pass (`stream_trailer_in`), which called `fence_stride`
+# too, reads 100,024 fewer in seal against 597331d8 and 344,986 fewer in
+# merge against 80ca119.
 ~merge: supdb::flatindex::fence_blob_len 0.094
 ~seal: supdb::flatindex::fence_blob_len 0.063
