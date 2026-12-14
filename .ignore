@@ -1,0 +1,4 @@
+# Generated rows and figures (see .gitattributes): ripgrep, fd and ag pass
+# over them. Name the directory, or pass `--no-ignore-dot`, to search them.
+/bench/runs/
+/docs/figures/

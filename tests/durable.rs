@@ -11509,8 +11509,8 @@ fn a_pending_slot_whose_fdatasync_failed_stops_the_slots_until_a_reopen_under_a_
     a_failed_pending_slot_sync("cipher", under_cipher());
 }
 
-/// A store from before the pending flags opens with both slots rewritten
-/// in this version, the newest first, so the slot the store was read from
+/// A store of format 2 (v0.1.0's) opens with both slots rewritten in this
+/// version, the newest first, so the slot the store was read from
 /// stands until the other is durable and a write the device tears leaves
 /// it for the next open. Built with the other slot torn already -- a
 /// publish of the older writer a power cut cut short -- so the slot read
@@ -11530,8 +11530,8 @@ fn an_upgrade_never_writes_first_over_the_slot_the_store_was_read_from() {
     let bytes: [Vec<u8>; 2] = [0, 1].map(|j| std::fs::read(d.join(OS_SLOTS[j])).unwrap());
     let seqs = [0, 1].map(|j| os_seq_of(&bytes[j]).unwrap_or(0));
     let newest = if seqs[0] > seqs[1] { 0 } else { 1 };
-    let v2 = common::manifest_v2_of(&bytes[newest], seqs[newest] + 1);
-    std::fs::write(d.join(OS_SLOTS[newest]), &v2).unwrap();
+    let v3 = common::manifest_v3_of(&bytes[newest], seqs[newest] + 1);
+    std::fs::write(d.join(OS_SLOTS[newest]), &v3).unwrap();
     std::fs::write(
         d.join(OS_SLOTS[1 - newest]),
         os_torn(&bytes[1 - newest], seqs[newest] + 2),
@@ -11552,7 +11552,7 @@ fn an_upgrade_never_writes_first_over_the_slot_the_store_was_read_from() {
         "the open failed for another reason: {refused}"
     );
     assert!(
-        std::fs::read(d.join(OS_SLOTS[newest])).unwrap() == v2,
+        std::fs::read(d.join(OS_SLOTS[newest])).unwrap() == v3,
         "the slot the store was read from was written over before the other was durable"
     );
     let db = Db::open(&d, opts.clone()).expect("the store opens after the torn upgrade");
@@ -11650,30 +11650,6 @@ fn the_first_publish_after_create_keeps_off_the_slot_create_wrote() {
 #[test]
 fn the_first_publish_after_create_keeps_off_the_slot_create_wrote_under_a_cipher() {
     the_first_publish_after_create("cipher", under_cipher());
-}
-
-/// A store with no manifest -- one from before manifests -- gets one from
-/// its open, and the open's slot is the one the store's first publishes
-/// keep off. Plain only: a store under a cipher has had a manifest from
-/// its birth.
-#[test]
-fn a_store_opened_without_a_manifest_keeps_the_slot_its_open_wrote() {
-    let opts = os_opts(&base());
-    let d = dir("os-nomanifest");
-    drop(Db::create(&d, opts.clone()).unwrap());
-    for s in OS_SLOTS {
-        std::fs::remove_file(d.join(s)).unwrap();
-    }
-    let db = Db::open(&d, opts.clone()).expect("the store without a manifest opens");
-    os_after_open(
-        "no-manifest",
-        db,
-        &d,
-        [Vec::new(), Vec::new()],
-        BTreeMap::new(),
-        &opts,
-    );
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 /// A process killed with an ordered run open leaves the run's temp file,
@@ -12996,9 +12972,8 @@ fn oo_populated(d: &Path, opts: &Options, n: u32) -> BTreeMap<Vec<u8>, Vec<Vec<u
 
 /// Both slots emptied, or removed, in a store whose data is in `par-` and
 /// `pcs-` files -- damage from outside the engine, which never empties a
-/// slot: an open reads no manifest, and the scan kept for stores from
-/// before manifests would take `seg-` files alone as live and remove every
-/// partition and piece. Refused, every file left; the store whose slots
+/// slot: an open reads no manifest, and refuses the store as one whose
+/// manifest is gone, not as one from before manifests. Every file left; the store whose slots
 /// are put back opens whole. And the same with the partitions gone too,
 /// so a piece alone beside the empty slots is what the refusal sees.
 #[test]

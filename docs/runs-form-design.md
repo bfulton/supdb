@@ -2,8 +2,9 @@
 
 > A design registered before anything of it was built, and not built: kept
 > for its reasoning, its predictions and its staged plan. The stride form it
-> starts from is in the tree behind `Options::zpages_stride`, off as
-> shipped, and what the pairings of that form read is in `docs/engine.md`
+> starts from is in the tree behind `Options::zpages_stride`, which a
+> build asks for by default (`ZStride::Forced`), and what the pairings of
+> that form read is in `docs/engine.md`
 > ("Out of core: the second form", its last paragraph). They bear on this
 > design in one place. The stride form's bytes are the payload's, so it
 > fits a narrow band of budgets and loses where it does not fit; the value
