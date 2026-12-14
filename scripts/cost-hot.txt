@@ -1005,3 +1005,40 @@ scan_at_probe::scans
 # line at the widest gain, 2,626 over the run (ROADMAP, "A cost count that
 # follows the pool's held list").
 ~merge: supdb::db::blocks::Source::alloc 0.0132
+# The error type (`supdb::Error`, the API's kinds), read to the
+# instruction against 80ca119, every probe's total below the base's
+# (`COST_BASE=80ca119 sh scripts/check.sh cost`; ruled with the owner's
+# coordinator, 2026-12-13). Each line is codegen of the error type with
+# no mechanism of its own -- no inline lost, nothing new on the hot
+# path; the lost inlines and the spills the change made were taken away
+# (`Reader::leave_looked`, `PartReader::values_at`'s two reads).
+# `raw_scan`: its one wrap (`vault::context`, the step's words over the
+# failure's own kind, where `err` made every failure `InvalidData`) puts
+# its arm on the return block both walks share, and the walk's answer is
+# moved to r8 after the call and back before the return: two `mov`s a
+# call, 1,000 calls in a scan probe, 12,731 in land (+25,462). Every
+# form of the arm that keeps the kind reads the same; the old arm reads
+# the base's.
+~scan,scan_long: supdb::db::Reader::raw_scan 2.07
+~land: supdb::db::Reader::raw_scan 0.26
+# `walk_off_block` (scan_s): the stride walk's fifth argument kept in r13
+# across the function and given back at the call (`mov %r8,%r13`,
+# `mov %r13,%r8`), the arms beside it now converting the blob's
+# `supdb::Error` to `io::Error`, an identity: two a scan.
+~scan_s,scan_long_s: supdb::db::zfile::ZCursor::walk_off_block 2.07
+# `scan_blocks` in land: +279 over the run, in a loop of some 600 turns
+# whose registers moved -- a bound compared against its stack slot where
+# the base held it in a register, an add and a sub swapped for each other
+# -- with the 67 calls and their counts the base's.
+~land: supdb::db::Reader::scan_blocks 0.004
+# The scan's register allocation behind the error type (69f814ac): with
+# every public call answering supdb::Result, Reader::scan on the compact
+# and stride scans moves a few values through the stack, three spills a
+# scan against c92220ab (414,979 -> 422,979 over lag0_probe
+# supdb-nocachezpages 100000 1), +1.001 an op against 80ca119. Forms of
+# the read's end tried and counted the same (422,979): the cursor's end
+# split from scan's and count's (eb36ca7c), a const leave choice in one
+# finish, scan answering io::Result with no conversion. leave_looked
+# inline always removed it here (411,979) and cost work_probe's scan
+# +329 a scan (work: Reader::scan +2.743 at 338519a1 against 80ca119).
+~scan_z,scan_long_z,scan_s,scan_long_s: supdb::db::Reader::scan 1.07
