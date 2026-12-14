@@ -1911,23 +1911,19 @@ pub struct Options {
     /// the flush promotes what it can by link and leaves the rest to the
     /// background merges, which start once a range holds `l0_trigger` pieces.
     pub partition_on_flush: bool,
-    /// REFUTED: the store's open fixes glibc's mmap threshold for the
-    /// process at this many bytes (`mallopt(M_MMAP_THRESHOLD)`), where
-    /// zero leaves the process's policy alone. The threshold starts at
-    /// 128 KB and rises to the size of the largest chunk the process has
-    /// mapped and freed, so after the first large free every buffer under
-    /// it comes from an arena's heap; at ten million keys under 1.25 GiB
-    /// the lag sweep's ten-percent burst asked 272 MB in allocations of
-    /// 128 KB or more -- the seal's writer and sort, the upkeep thread's
-    /// settle, the scan snapshot's extension -- held 7 MB of it at the
-    /// burst's end, and the arenas held 392 MB free and resident there,
-    /// page cache the scans after it did not have. Fixed at 128 KB, and
-    /// paired arm against arm (each bounded arm's rep a process of its
-    /// own), the arenas held the same 290 MB free at the ten-percent
-    /// point: the free bytes are small chunks and not those buffers. The
-    /// pass ran 18.7 s in both rounds against 14.3 and 15.5, with more
-    /// faults, the burst a third faster, the sweep's weighted sum 1.045x
-    /// worse. Zero; the arm is `supdb-mmapthr`.
+    /// The store's open fixes glibc's mmap threshold for the process at
+    /// this many bytes (`mallopt(M_MMAP_THRESHOLD)`), where zero leaves the
+    /// process's policy alone. The threshold starts at 128 KB and rises to
+    /// the size of the largest chunk the process has mapped and freed, so
+    /// after the first large free every buffer under it comes from an
+    /// arena's heap and stays resident once freed. Fixed at 128 KB, every
+    /// allocation that large is mapped and given back at its free. A
+    /// ceiling: it prices what the freed, resident bytes cost the cells
+    /// out of core (`bench/scripts/pair.sh supdb-mmapthr supdb 10000000
+    /// --bound 1073741824` with the row's passes, `--keys ids --reps 2
+    /// --ops-div 10` at `b1ffdf6`, both orders; `docs/engine.md`), and is
+    /// no default, since an allocator's threshold is the process's to set
+    /// and not a store's. Zero; the arm is `supdb-mmapthr`.
     #[doc(hidden)]
     pub malloc_mmap_threshold: usize,
     /// A merge under a cipher asks the kernel for each input's key section
