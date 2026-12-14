@@ -3221,7 +3221,12 @@ pub struct Options {
     #[doc(hidden)]
     pub scan_forms_off_ghost_bits: u32,
     /// A test's: `scan_forms_off_unreused` flips at the end of every
-    /// window whatever the share, so that every switch is reached.
+    /// window whatever the share, so that every switch is reached, and a
+    /// live handle leaves the writer's regime as it is. Its own code, the
+    /// flip (`Db::forms_off_flipped`), is compiled only under `testing`;
+    /// what it shares with the default is the regime's entry and exit
+    /// (`forms_off_enter`, `forms_off_leave`) and the window's count
+    /// (`reuse`, `scan_forms_off_window`).
     #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub scan_forms_off_flip: bool,
@@ -43669,6 +43674,27 @@ impl Reader {
         self.forms_off_scan_writer(from)
     }
 
+    /// The regime flipped at the end of every window whatever the share
+    /// (`Options::scan_forms_off_flip`, a test's seam), so that a test
+    /// reaches every switch: whether this scan goes forms-off. In the
+    /// tests' build alone.
+    #[cfg(feature = "testing")]
+    fn forms_off_flipped(&self) -> bool {
+        let off = self.fs().forms_off.get();
+        let (n, _) = self.fs().reuse.get();
+        if n + 1 < self.opts.scan_forms_off_window().max(1) {
+            self.fs().reuse.set((n + 1, 0));
+        } else {
+            self.fs().reuse.set((0, 0));
+            if off {
+                self.forms_off_leave();
+            } else {
+                self.forms_off_enter();
+            }
+        }
+        self.fs().forms_off.get()
+    }
+
     #[inline(never)]
     fn forms_off_scan_writer(&self, from: &[u8]) -> bool {
         let off = self.forms_off_now.get();
@@ -43683,20 +43709,9 @@ impl Reader {
             }
             return false;
         }
+        #[cfg(feature = "testing")]
         if self.opts.scan_forms_off_flip() {
-            let off = self.fs().forms_off.get();
-            let (n, _) = self.fs().reuse.get();
-            if n + 1 < self.opts.scan_forms_off_window().max(1) {
-                self.fs().reuse.set((n + 1, 0));
-            } else {
-                self.fs().reuse.set((0, 0));
-                if off {
-                    self.forms_off_leave();
-                } else {
-                    self.forms_off_enter();
-                }
-            }
-            return self.fs().forms_off.get();
+            return self.forms_off_flipped();
         }
         let np = self.segs().partition_point(|s| s.level > 0);
         let pi = self.first_reaching(np, from).min(np - 1);
