@@ -31276,7 +31276,8 @@ impl BlockTable {
 
     /// The bounds dropped for a snapshot that replaced the one they
     /// were walked over: the spans taken again, the bounds at the next
-    /// build.
+    /// build. Out of line (`BuildCtx::overlay_window` says why).
+    #[inline(never)]
     fn resnap(&mut self, seg: &Seg, unsealed: &Snapshot, gen: u64) {
         self.snap_at = std::cell::OnceCell::new();
         self.snap_span = BuildCtx::snap_span(seg, unsealed);
@@ -40423,8 +40424,9 @@ impl Reader {
     /// the record hint had to read, the first record -- and the window is
     /// known before a head is read, so the directory's fill rides the
     /// heads' and the chain is two. Out of line: a build without the
-    /// `cipher` feature inlined it into `scan_blocks`, and the scan took
-    /// eleven instructions more for it (`cost`, the `scan` probe).
+    /// `cipher` feature inlined it into `scan_blocks`, and the count by
+    /// function holds the scan to the shape it was counted in (`cost`, the
+    /// `scan` probe).
     #[inline(never)]
     fn scan_seek(&self, seg: &Seg, cursor: &[u8]) -> (usize, bool) {
         if self.zc(seg).is_some() {
@@ -66765,7 +66767,12 @@ impl<'s> BuildCtx<'s> {
     /// on, at most `limit` from each source: each source seeked to the
     /// cursor inside the block's run of it, and the runs merged as a
     /// build merges whole ones. What a scan of a wide block walks, and
-    /// all it ever assembles of the block.
+    /// all it ever assembles of the block. Out of line, as `resnap` is: a
+    /// build without the `cipher` feature inlined both into
+    /// `scan_blocks`, whose loop over the partitions then loaded and
+    /// spilled their snapshot's fields ahead of every scan, used on paths
+    /// the scan did not take (`cost`, the `scan` probe).
+    #[inline(never)]
     fn overlay_window<'a>(
         &'a self,
         src: Sources<'a>,
