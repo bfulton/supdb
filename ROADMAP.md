@@ -1632,3 +1632,17 @@ a tenth behind its comparator or behind a shape the engine already reaches.
   `Db::open`'s refusals, `Blob::check_as_read`'s lazy key checks among
   them. Done when each is reached by a test or given the kind its lines
   are, with its reason, and the list stands at what the tests reach.
+- [ ] **A cover job every change runs.** The cover group runs by hand
+  (`.github/workflows/cover.yml`), since three whole runs of it on one
+  tree do not agree: eighteen functions differ between them within their
+  rows -- `Reader::abandon_by_writer`, `ZFile::seek`,
+  `ZCursor::walk_inner`, `Reader::part_seek_z`,
+  `Reader::memory_census_with`, `Maint::idle_now`, `Maint::fall_asleep`,
+  `Reader::cache_seek_exact`, `Reader::cache_cut`,
+  `Reader::publish_snapshot`, `Seg::may_reach`, `SeqTo::load`,
+  `SnapArena::reserve`, `OrdIndex::top_late`, `Encrypted::keep_with` and
+  the race rows `Db::seal_live`, `Maint::second_look_due` and
+  `Reader::settle_each` -- and `Snapshot::peek`'s row stands for an
+  inlining the instrumented build decides. Done when three whole runs on
+  an unchanged tree agree on every row and the group is back in
+  `ci.yml`.
