@@ -8871,7 +8871,8 @@ fn a_writers_key_made_elsewhere_fails() {
 //   names a read's end, or is on `READS_THROUGH` with the read it reads
 //   through;
 // - the ends are what they are taken for: `Reader::end_slow` asks the
-//   cache's check, and `Entered::finish` goes to it.
+//   cache's check, and `Entered::finish` goes to it through the end's
+//   look (`Entered::look`), as the cursor's `Entered::finish_apart` does.
 //
 // What it cannot see: a read written with none of the listed functions,
 // one that walks the segments itself and hands nothing to a callback, and
@@ -9064,8 +9065,15 @@ fn read_ends_check(db_rs: &str) -> Result<(), String> {
     if !has("Reader::end_slow", ".check()") {
         bad.push("Reader::end_slow does not ask the cache's check".to_string());
     }
-    if !has("Entered::finish", ".end_slow(") {
-        bad.push("Entered::finish does not go to Reader::end_slow".to_string());
+    // `Entered::finish` and the cursor's `Entered::finish_apart` share
+    // the end's look (`Entered::look`), which goes to it.
+    if !has("Entered::look", ".end_slow(") {
+        bad.push("Entered::look does not go to Reader::end_slow".to_string());
+    }
+    for end in ["Entered::finish", "Entered::finish_apart"] {
+        if !has(end, ".look(") {
+            bad.push(format!("{end} does not go to Reader::end_slow"));
+        }
     }
     if bad.is_empty() {
         Ok(())
