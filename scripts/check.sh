@@ -91,6 +91,19 @@
 #   wasm     the browser reader and its floor, built for wasm32-unknown-unknown
 #            by web/build.sh, and the browser's decrypter held under Node to
 #            the envelope the Rust tests hold the writer to
+#   ships    what ships is tested: ships/, a crate of its own that links the
+#            library as a dependant does -- its default features, none of
+#            the tests' seams, which the engine's own targets all link
+#            through its self dev-dependency -- held to that by the feature
+#            graph (`cargo tree`, red on the graph with `testing` asked
+#            for), and a workload through the public API alone, batches
+#            committed and rolled back, read through the writer, a handle
+#            and a snapshot, flushed, checkpointed, closed and opened,
+#            against a model, over a fixed range of seeds, failing a range
+#            that never partitioned or left a piece at level 0; on Linux
+#            again with the library's cipher, the store under a cipher of
+#            the workload's own. Its red input first: a model that loses an
+#            append in fifty fails the run
 #   bench    the benchmark suite in bench/: its build, tests and lint, through
 #            its own scripts/check.sh. Builds the comparators, which is a
 #            ten-minute C++ build the first time and cached after
@@ -264,7 +277,7 @@
 set -eu
 cd "$(dirname "$0")/.."
 
-ALL="build test stride onefile lint wasm bench lists"
+ALL="build test stride onefile lint wasm ships bench lists"
 # Lowercase because `GROUPS` is a built-in bash variable holding the current
 # user's group ids. Assigning to it does not take, so on any host where
 # /bin/sh is bash -- macOS ships bash 3.2 as /bin/sh -- this loop would have
@@ -423,6 +436,11 @@ for g in $groups; do
       say "lint: the library as it ships"
       CLIPPY_CONF_DIR="$PWD/scripts/shipped" cargo clippy --release --lib -- -D warnings
       CLIPPY_CONF_DIR="$PWD/scripts/shipped" cargo clippy --release --lib --features cipher -- -D warnings
+      # The workload that links it so (ships/, the ships group), both ways.
+      say "lint: ships/"
+      cargo clippy --release --manifest-path ships/Cargo.toml --target-dir target/ships -- -D warnings
+      cargo clippy --release --manifest-path ships/Cargo.toml --target-dir target/ships-cipher \
+        --features cipher -- -D warnings
       # The macOS side of the tree's cfg guards, type-checked: every target
       # -- the library, its binaries, its unit and integration tests, its
       # examples -- as the macOS leg of CI lints them, which no Linux lint
@@ -503,6 +521,55 @@ for g in $groups; do
       }
       node web/hostile.test.mjs web/supdb.wasm "$hd" || exit 1
       rm -rf "$hd"
+      ;;
+    ships)
+      say "ships"
+      # The library's builds in target directories of their own, one for
+      # each set of its features: the red model's build changes the
+      # workload's crate alone, and shares the plain build's.
+      ships() { # target-dir [cargo option...]
+        d=$1
+        shift
+        cargo build --release --manifest-path ships/Cargo.toml --target-dir "target/$d" "$@" ||
+          exit 1
+      }
+      # The library as ships/ links it has no `testing`: the feature graph,
+      # its red input (the graph with `testing` asked for) first.
+      seams() { # cargo option...: whether the graph turns `testing` on
+        cargo tree --manifest-path ships/Cargo.toml -e features -i supdb "$@" |
+          grep -q 'supdb feature "testing"'
+      }
+      seams --features red-testing || {
+        echo "ships: the feature graph's check did not see \`testing\` asked for" >&2
+        exit 1
+      }
+      for f in "" "--features cipher"; do
+        # shellcheck disable=SC2086
+        if seams $f; then
+          echo "ships: the library ships/ links has its tests' seams ($f)" >&2
+          exit 1
+        fi
+      done
+      st=$(mkdir -p target/ships-tmp && cd target/ships-tmp && pwd -P)
+      # The red input: a model that loses an append in fifty, which the
+      # run answers with the read that disagreed.
+      ships ships --features red-model
+      if TMPDIR=$st target/ships/release/supdb-ships 0 4 600 2>"$st/red.err"; then
+        echo "ships: a model that loses appends was not refused" >&2
+        exit 1
+      fi
+      grep -q '^ships: seed ' "$st/red.err" || {
+        cat "$st/red.err" >&2
+        echo "ships: the red run failed without naming a seed" >&2
+        exit 1
+      }
+      ships ships
+      TMPDIR=$st target/ships/release/supdb-ships 0 16 600 || exit 1
+      if [ "$(uname -s)" = Linux ]; then
+        ships ships-cipher --features cipher
+        TMPDIR=$st target/ships-cipher/release/supdb-ships 0 16 600 || exit 1
+      fi
+      rm -rf "$st"
       ;;
     bench)
       say "bench"

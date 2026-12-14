@@ -5,7 +5,7 @@
     git clone https://github.com/bfulton/supdb
     cd supdb
     sh scripts/deps.sh             # what the checks need, installed where missing
-    sh scripts/check.sh            # build, test, lint, wasm, bench -- what CI runs
+    sh scripts/check.sh            # build, test, stride, onefile, lint, wasm, ships, bench, lists -- what CI runs
     sh scripts/check.sh lint       # or one group; the script's header lists them
 
 Rust stable with `rustfmt` and `clippy`; the browser reader also wants the

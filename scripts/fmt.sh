@@ -15,7 +15,11 @@ set -eu
 cd "$(dirname "$0")/.."
 
 if [ "${1:-}" = "--check" ]; then
-  out=$(cargo fmt --all -- --check 2>&1) && exit 0 || status=$?
+  # The engine's package and ships/, a package of its own (the ships
+  # group); the suite's is its own check's (bench/scripts/check.sh).
+  status=0
+  out=$(cargo fmt --all -- --check 2>&1 &&
+    cargo fmt --all --manifest-path ships/Cargo.toml -- --check 2>&1) && exit 0 || status=$?
   printf '%s\n' "$out"
   echo
   if printf '%s\n' "$out" | grep -q "^Diff in "; then
@@ -27,3 +31,4 @@ if [ "${1:-}" = "--check" ]; then
 fi
 
 cargo fmt --all
+cargo fmt --all --manifest-path ships/Cargo.toml

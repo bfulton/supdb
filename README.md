@@ -536,7 +536,7 @@ opened the other.
 sh scripts/deps.sh             # the pinned toolchain and what else the checks need, where missing
 cargo build --release
 cargo test --profile checked  # the release profile with overflow checks and debug assertions on
-sh scripts/check.sh            # build, test, stride, lint, wasm, bench, lists -- the default set
+sh scripts/check.sh            # build, test, stride, onefile, lint, wasm, ships, bench, lists -- the default set
 sh scripts/check.sh quick      # the change paired against its base over the quick row, on an otherwise idle machine
 sh scripts/check.sh fscrypt    # a store under a key, on a filesystem scripts/fscrypt.sh makes
 sh scripts/check.sh cost       # what a store in the clear pays an operation, against the base
