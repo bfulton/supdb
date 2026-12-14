@@ -67488,7 +67488,10 @@ impl<'a> PartReader<'a> {
     }
 
     /// `Reader::cache_values` of the record at `rank`: from the cursor where
-    /// it stands on the record, its group open already.
+    /// it stands on the record, its group open already. Never inlined: its
+    /// error arms, inlined into `Reader::scan_blocks`, which only builds a
+    /// `PartReader`, cost the scan probes of `cost` spills there.
+    #[inline(never)]
     fn values_at<F: FnMut(&[u8])>(&mut self, rank: usize, f: &mut F) -> Result<u64> {
         if self.on && self.at == rank {
             if let Some(c) = self.cur.as_mut().filter(|c| !c.fell_back()) {
