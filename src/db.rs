@@ -8941,7 +8941,13 @@ impl Wal {
     /// fresh page's fault for every page of it: 10,100 faults and 23 to 27
     /// ms of an open that replays 40 MB, a third of what that open took
     /// before the pages.
+    ///
+    /// Out of line: in a build without the `cipher` feature its one other
+    /// caller, the sealed log's walk, is gone, and the walk was inlined
+    /// into `replay`, where the count by function holds it apart (`cost`,
+    /// the `merge` probe).
     #[allow(clippy::too_many_arguments)]
+    #[inline(never)]
     fn replay_frames(
         buf: &[u8],
         paged: bool,
@@ -26183,7 +26189,11 @@ thread_local! {
 }
 
 /// One manifest file parsed, either version. A file that fails its CRC is
-/// a torn write and is refused.
+/// a torn write and is refused. Out of line: in a build without the
+/// `cipher` feature its sealed caller is gone, and the parse was inlined
+/// into `Db::open`, where the count by function holds it apart (`cost`, the
+/// `merge` probe).
+#[inline(never)]
 fn manifest_parse(buf: &[u8]) -> Result<Manifest> {
     let (version, seq, at) = if buf.len() >= 25 && &buf[..9] == MANIFEST_MAGIC {
         (
@@ -58551,7 +58561,12 @@ impl Db {
     }
 
     /// The state `cur` makes with its live table frozen, at the frozen
-    /// list's back, under `fresh`; no form carried.
+    /// list's back, under `fresh`; no form carried. Out of line: with the
+    /// settling freeze behind the `testing` feature its one other caller
+    /// is gone from the library as it ships, and the state's making was
+    /// inlined into `freeze_table_under`, where the count by function
+    /// holds it apart (`cost`, the `land` and `merge` probes).
+    #[inline(never)]
     fn frozen_over(cur: &State, fresh: &std::sync::Arc<MemTable>, from: Option<Keep>) -> State {
         State {
             forms: Reader::forms_for(&cur.segs),
