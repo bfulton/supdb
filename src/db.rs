@@ -24158,21 +24158,15 @@ fn check_options(opts: &Options) -> Result<()> {
 /// durable, the last whose fdatasync returned (`SlotChoice`); an open takes
 /// the newest valid slot and fdatasyncs both slots before it removes a file
 /// or writes over either, so a reopen sees exactly one of the two sets and
-/// a publish torn by a crash is the slot it ignores. The shape before it
-/// wrote a temp name, renamed it over the old manifest and fsynced the
-/// directory, and left one slot file, `manifest`; an open of a store it
-/// left makes the other (`manifest_make_slots`). Segment files not named
-/// by the manifest are orphans from an interrupted job and are deleted at
-/// open.
+/// a publish torn by a crash is the slot it ignores. Segment files not
+/// named by the manifest are orphans from an interrupted job and are
+/// deleted at open. The slot's layouts 1 and 2, of a store of format
+/// version 1, are refused (`MANIFEST_VERSIONS_OF_1`); `docs/layout.md`
+/// gives the layouts this release writes.
 ///
-/// `SUPDBMAN\x02 | u64 publish_seq | u32 body_len | u32 crc | body`, body
+/// `SUPDBMAN\x03 | u64 publish_seq | u32 body_len | u32 crc | body`, body
 /// being the covered WAL sequence and then each live segment's name, and
-/// the CRC over the sequence and the body. Version 1, `SUPDBMAN\x01 | u32
-/// body_len | u32 crc | body`, had no sequence and one file; it is read as
-/// a sequence of zero, and a store that has one gets its second slot at
-/// the open.
-///
-/// A version-3 body ends in the store's format version
+/// the CRC over the sequence and the body. A version-3 body ends in the store's format version
 /// (`STORE_FORMAT`), the four bytes behind the names: a reader from before
 /// it stops at the names and never reads the word, and a body without it
 /// was written before versions were recorded, which is version 1. Behind
@@ -24227,10 +24221,8 @@ const MANIFEST_CLEAN: u32 = 1;
 /// begin on a boundary a run left unsynced (`SUPDBWL\x06`,
 /// `WAL_LOOSE_RUN`). A release from before it replays a version-2 log as
 /// one with records missing wherever a run stood, and refuses the new
-/// kind as no WAL at all, so the version says it first. A version-1
-/// store reads as it did -- its runs name no start and are taken wherever
-/// they stand -- and is a version-2 store from the open on, both slots
-/// rewritten before anything of the new kind is.
+/// kind as no WAL at all, so the version says it first. This release
+/// does not read version 1 (`STORE_FORMAT_OLDEST`).
 ///
 /// Version 4 has a run's commit markers name what a returned sync had
 /// covered of the run's file (`DIRECT_MARK_NAMED`), each under a CRC
@@ -24244,7 +24236,7 @@ const MANIFEST_CLEAN: u32 = 1;
 /// has a segment's key index hash its keys under a seed its header carries
 /// (`format::MAGIC`, version 0008; `flatindex::Seed`). A release of version
 /// 2 refuses the slot's magic as a newer release's, and such a segment at
-/// its magic. A store of version 2, or 1, reads as it did -- its segments
+/// its magic. A store of version 2 reads as it did -- its segments
 /// of 0007 by FNV-1a until a merge writes them again, and a run it left,
 /// its note and markers of the kinds before, walked unseeded to its last
 /// good marker with nothing named -- and is a version-4 store from the
@@ -24253,9 +24245,9 @@ const MANIFEST_CLEAN: u32 = 1;
 /// What a release promises: it opens a store of any version from
 /// `STORE_FORMAT_OLDEST` to its own, and refuses any other with an error
 /// that names the store's version and the ones it reads, so it never opens
-/// a store it would misread. A store whose manifests record no version was
-/// written before versions were, and is version 1; its files' magics hold
-/// it to that as they did before.
+/// a store it would misread. A store whose manifests record no version,
+/// or that has no manifest, was written before versions were, and is
+/// version 1.
 pub const STORE_FORMAT: u32 = 4;
 
 /// The format version of a store kept in one file (`Options::one_file`):
@@ -24278,8 +24270,9 @@ fn store_format_in_one(format: u32) -> bool {
     matches!(format, STORE_FORMAT_ONE | STORE_FORMAT_ONE_BEFORE)
 }
 
-/// The oldest store format version this release opens.
-pub const STORE_FORMAT_OLDEST: u32 = 1;
+/// The oldest store format version this release opens: 2, the version
+/// the release v0.1.0 wrote (`tests/data/v0.1.0`).
+pub const STORE_FORMAT_OLDEST: u32 = 2;
 const _: () = assert!(STORE_FORMAT_OLDEST <= STORE_FORMAT);
 
 /// The refusal for a store of format `format` where this release reads
@@ -24307,8 +24300,23 @@ fn check_store_format(dir: &Path, format: u32) -> Result<()> {
         ),
     ))
 }
-const MANIFEST_MAGIC_V2: &[u8; 9] = b"SUPDBMAN\x02";
-const MANIFEST_MAGIC_V1: &[u8; 9] = b"SUPDBMAN\x01";
+/// The slot layouts of a store of format version 1 alone, before the
+/// store's format was recorded: their magics' version bytes. Such a slot
+/// is refused by the store's version (`manifest_of_version_1`).
+const MANIFEST_VERSIONS_OF_1: [u8; 2] = [1, 2];
+
+/// A slot of a layout only a store of format version 1 wrote
+/// (`MANIFEST_VERSIONS_OF_1`), refused as that store's version is, with
+/// the words of `check_store_format`: this release does not read it.
+fn manifest_of_version_1(dir: &Path, buf: &[u8]) -> Result<()> {
+    if buf.len() > MANIFEST_HEAD.len()
+        && &buf[..MANIFEST_HEAD.len()] == MANIFEST_HEAD
+        && MANIFEST_VERSIONS_OF_1.contains(&buf[MANIFEST_HEAD.len()])
+    {
+        return check_store_format(dir, 1);
+    }
+    Ok(())
+}
 /// The flag byte behind each name in a version-3 body: the segment is
 /// named at its seal's readable landing and may not be durable yet
 /// (`Options::manifest_pending`).
@@ -25049,9 +25057,11 @@ fn manifest_image(
 /// then known to the store by the envelopes the slot lists for them.
 fn manifest_open(dir: &Path, buf: &[u8]) -> Result<Manifest> {
     let Some(v) = vault::under(dir) else {
+        manifest_of_version_1(dir, buf)?;
         return manifest_parse(buf);
     };
     let (plain, files, log_link) = v.open_manifest(buf)?;
+    manifest_of_version_1(dir, &plain)?;
     let mut m = manifest_parse(&plain)?;
     v.adopt_all(&Db::with_ords(&m.names), files)?;
     m.log_link = log_link;
@@ -25164,7 +25174,9 @@ struct Manifest {
     /// link to the history before it, where the slot says
     /// (`vault::Vault::seal_manifest`): what the open holds the file to.
     log_link: Option<(u64, vault::Link)>,
-    /// The format the slot was read in: 1, 2 or 3.
+    /// The layout the slot was read in, its magic's version byte: 3 or 4.
+    /// A test's: the open asks the store's format, not the slot's layout.
+    #[cfg(test)]
     version: u8,
     /// The slot file it was read from, an index into `MANIFEST_SLOTS`.
     slot: usize,
@@ -25217,29 +25229,13 @@ thread_local! {
     static NAMES_SIZED: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
 
-/// One manifest file parsed, either version. A file that fails its CRC is
-/// a torn write and is refused.
+/// One manifest file parsed, of version 4 or 3. A file that fails its CRC
+/// is a torn write and is refused.
 fn manifest_parse(buf: &[u8]) -> Result<Manifest> {
-    let (version, seq, at) = if buf.len() >= 25 && &buf[..9] == MANIFEST_MAGIC {
-        (
-            4u8,
-            u64::from_le_bytes(buf[9..17].try_into().unwrap()),
-            17usize,
-        )
+    let version = if buf.len() >= 25 && &buf[..9] == MANIFEST_MAGIC {
+        4u8
     } else if buf.len() >= 25 && &buf[..9] == MANIFEST_MAGIC_V3 {
-        (
-            3u8,
-            u64::from_le_bytes(buf[9..17].try_into().unwrap()),
-            17usize,
-        )
-    } else if buf.len() >= 25 && &buf[..9] == MANIFEST_MAGIC_V2 {
-        (
-            2u8,
-            u64::from_le_bytes(buf[9..17].try_into().unwrap()),
-            17usize,
-        )
-    } else if buf.len() >= 17 && &buf[..9] == MANIFEST_MAGIC_V1 {
-        (1u8, 0u64, 9usize)
+        3u8
     } else if buf.len() >= 9 && &buf[..8] == MANIFEST_HEAD && buf[8] > MANIFEST_MAGIC[8] {
         return Err(std::io::Error::new(
             std::io::ErrorKind::Unsupported,
@@ -25251,16 +25247,14 @@ fn manifest_parse(buf: &[u8]) -> Result<Manifest> {
     } else {
         return Err(err("manifest magic is wrong"));
     };
+    let seq = u64::from_le_bytes(buf[9..17].try_into().unwrap());
+    let at = 17usize;
     let len = u32::from_le_bytes(buf[at..at + 4].try_into().unwrap()) as usize;
     let crc = u32::from_le_bytes(buf[at + 4..at + 8].try_into().unwrap());
     let body = buf
         .get(at + 8..at + 8 + len)
         .ok_or_else(|| err("manifest is truncated"))?;
-    let want = if at == 17 {
-        block::crc32_resume(crc32(&seq.to_le_bytes()), body)
-    } else {
-        crc32(body)
-    };
+    let want = block::crc32_resume(crc32(&seq.to_le_bytes()), body);
     if want != crc {
         return Err(err("manifest failed its checksum"));
     }
@@ -25287,25 +25281,23 @@ fn manifest_parse(buf: &[u8]) -> Result<Manifest> {
             .ok_or_else(|| err("manifest is truncated"))?;
         let name = String::from_utf8(raw.to_vec()).map_err(|_| err("manifest name is not utf8"))?;
         p += l;
-        if version >= 3 {
-            let flags = *body.get(p).ok_or_else(|| err("manifest is truncated"))?;
-            p += 1;
-            if flags & MANIFEST_PENDING != 0 {
-                pending.push(name.clone());
-            }
+        let flags = *body.get(p).ok_or_else(|| err("manifest is truncated"))?;
+        p += 1;
+        if flags & MANIFEST_PENDING != 0 {
+            pending.push(name.clone());
         }
         names.push(name);
     }
     let format = match body.get(p..p + 4) {
-        Some(w) if version >= 3 => u32::from_le_bytes(w.try_into().unwrap()),
+        Some(w) => u32::from_le_bytes(w.try_into().unwrap()),
         _ => 1,
     };
     let needs_log = match body.get(p + 4..p + 12) {
-        Some(w) if version >= 3 => u64::from_le_bytes(w.try_into().unwrap()),
+        Some(w) => u64::from_le_bytes(w.try_into().unwrap()),
         _ => 0,
     };
     let checks = match body.get(p + 12..p + 16) {
-        Some(w) if version >= 3 => u32::from_le_bytes(w.try_into().unwrap()),
+        Some(w) => u32::from_le_bytes(w.try_into().unwrap()),
         _ => 0,
     };
     // A store kept in one file: the table of its files' places, behind the
@@ -25321,6 +25313,7 @@ fn manifest_parse(buf: &[u8]) -> Result<Manifest> {
     };
     Ok(Manifest {
         log_link: None,
+        #[cfg(test)]
         version,
         slot: 0,
         seq,
@@ -25566,55 +25559,6 @@ mod store_format {
     /// sequence of `m`'s parity, the other for the next.
     fn slot_after(m: &Manifest, seq: u64) -> &'static str {
         MANIFEST_SLOTS[(m.slot + (seq.wrapping_sub(m.seq) % 2) as usize) % 2]
-    }
-
-    /// A run with no note in a store from before runs took numbers
-    /// (version 1, whose slots carry no version) is taken as it stands, as
-    /// that release took it; in a store of any later version the same file
-    /// holds nothing a sync promised (`tests/runlog.rs`,
-    /// `a_run_with_no_note_holds_nothing_a_sync_promised`).
-    #[test]
-    fn a_run_with_no_note_in_a_version_one_store_is_taken_as_it_stands() {
-        let d = fresh("format-noteless-v1");
-        let opts = Options {
-            sync: SyncPolicy::EveryN(u32::MAX),
-            seal_bytes: 1 << 20,
-            zpages: ZPages::Off,
-            ..Options::default()
-        };
-        let mut db = Db::create(&d, opts.clone()).unwrap();
-        db.hold_seal_landing(true);
-        for i in 0..300u64 {
-            db.append(format!("{i:016}").as_bytes(), b"v");
-            if i % 100 == 99 {
-                db.commit().unwrap();
-            }
-        }
-        db.crash();
-        let run = d.join("direct-00000000.tmp");
-        // The run as that version wrote it -- its markers and note of the
-        // kinds before, no seed and no copy -- and its note lost.
-        assert!(markers_as_before(&run) > 0, "premise: markers");
-        {
-            use std::os::unix::fs::FileExt;
-            let f = std::fs::OpenOptions::new().write(true).open(&run).unwrap();
-            f.write_all_at(&[0u8; RUN_NOTE_BYTES], RUN_NOTE_OFF as u64)
-                .unwrap();
-        }
-        // The newest slot again with no version: a version-1 store.
-        let m = manifest_read_all(&d).unwrap().0.remove(0);
-        let old = manifest_encode_as(m.seq + 1, m.covered, &m.names, &[], None);
-        std::fs::write(d.join(slot_after(&m, m.seq + 1)), old).unwrap();
-        assert_eq!(manifest_read_all(&d).unwrap().0[0].format, 1);
-        let db = Db::open(&d, opts).unwrap();
-        for i in [0u64, 150, 299] {
-            let mut got = 0;
-            db.read_all(format!("{i:016}").as_bytes(), |_| got += 1)
-                .unwrap();
-            assert_eq!(got, 1, "key {i} of the run");
-        }
-        drop(db);
-        let _ = std::fs::remove_dir_all(&d);
     }
 
     /// In a store whose runs take numbers -- version 2, the first, its runs
@@ -26280,7 +26224,7 @@ mod store_format {
             newer.to_string(),
             format!(
                 "the store at /store is format version {}, a newer release's; \
-                 this release reads versions 1 to 4, and 3 and 5, stores kept in one file",
+                 this release reads versions 2 to 4, and 3 and 5, stores kept in one file",
                 STORE_FORMAT_ONE + 1
             )
         );
@@ -26318,9 +26262,189 @@ mod store_format {
         let _ = std::fs::remove_dir_all(&d);
     }
 
+    /// A store killed in its first seal's window -- the seal's segment
+    /// renamed into place and published, its fsync and the slot that
+    /// names it not yet written -- holds the slot its creation wrote,
+    /// which names nothing, or under `Options::manifest_pending` that slot
+    /// beside a pending one: the open takes a slot either way, sweeps the
+    /// segment and replays the log to every acknowledged commit. No store
+    /// a creation made stands with segments and no slot.
+    #[test]
+    fn a_store_killed_in_its_first_seals_window_opens_by_a_slot() {
+        for pending in [false, true] {
+            let d = fresh(&format!("first-seal-{pending}"));
+            let c = fresh(&format!("first-seal-{pending}-kill"));
+            let opts = Options {
+                manifest_pending: pending,
+                direct_ingest: false,
+                ..Options::default()
+            };
+            let mut db = Db::create(&d, opts.clone()).unwrap();
+            for i in 0..1000u32 {
+                db.append(format!("k{i:05}").as_bytes(), b"v");
+            }
+            db.commit().unwrap();
+            db.hold_seal_durable(true);
+            db.seal().unwrap();
+            // The seal's segment renamed into place: the count the window
+            // leaves, read until it is there.
+            let renamed = |d: &Path| {
+                std::fs::read_dir(d)
+                    .unwrap()
+                    .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                    .any(|n| n.ends_with(".sup"))
+            };
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+            while !renamed(&d) {
+                assert!(std::time::Instant::now() < deadline, "the seal's rename");
+                std::thread::yield_now();
+            }
+            // Under `manifest_pending`, the slot that names it pending too.
+            while pending
+                && !manifest_read_all(&d)
+                    .is_ok_and(|(s, _)| s.first().is_some_and(|m| !m.pending.is_empty()))
+            {
+                assert!(std::time::Instant::now() < deadline, "the pending slot");
+                std::thread::yield_now();
+            }
+            for e in std::fs::read_dir(&d).unwrap() {
+                let e = e.unwrap();
+                std::fs::copy(e.path(), c.join(e.file_name())).unwrap();
+            }
+            db.hold_seal_durable(false);
+            drop(db);
+            let slots = manifest_read_all(&c).unwrap().0;
+            let creation = slots.iter().find(|m| m.seq == 0);
+            assert!(
+                creation.is_some_and(|m| m.names.is_empty()),
+                "premise: the creation's slot, naming nothing, beside the segment"
+            );
+            assert!(renamed(&c), "premise: the segment renamed into place");
+            if pending {
+                assert!(
+                    slots[0].seq > 0 && !slots[0].pending.is_empty(),
+                    "premise: a pending slot naming the segment"
+                );
+            } else {
+                assert_eq!(slots.len(), 1, "premise: no slot names the segment");
+            }
+            let db = Db::open(&c, opts).expect("the killed store opens");
+            for i in 0..1000u32 {
+                assert_eq!(
+                    db.count(format!("k{i:05}").as_bytes()).unwrap(),
+                    1,
+                    "k{i:05}"
+                );
+            }
+            drop(db);
+            let _ = std::fs::remove_dir_all(&d);
+            let _ = std::fs::remove_dir_all(&c);
+        }
+    }
+
+    /// A slot body of the layouts before the format was recorded: the
+    /// covered sequence, the count of names and each under a two-byte
+    /// length, with no word behind them.
+    fn body_of_version_1(covered: u64, names: &[String]) -> Vec<u8> {
+        let mut body = covered.to_le_bytes().to_vec();
+        body.extend_from_slice(&(names.len() as u32).to_le_bytes());
+        for n in names {
+            body.extend_from_slice(&(n.len() as u16).to_le_bytes());
+            body.extend_from_slice(n.as_bytes());
+        }
+        body
+    }
+
+    /// The words a store of format version 1 is refused in, whatever
+    /// shows its version: the store's version and the ones this release
+    /// reads.
+    fn refused_as_version_1(d: &Path, e: &std::io::Error) {
+        assert_eq!(e.kind(), std::io::ErrorKind::Unsupported, "{e}");
+        assert_eq!(
+            e.to_string(),
+            format!(
+                "the store at {} is format version 1, an older release's; this release \
+                 reads versions 2 to 4, and 3 and 5, stores kept in one file",
+                d.display()
+            )
+        );
+    }
+
+    /// A store of format version 1, by each thing that shows the version --
+    /// a slot of the manifest's first layout or its second, a slot of the
+    /// third with no format word behind its names, and no slot at all
+    /// beside a `seg-` segment and a log -- is refused at open in the
+    /// version's words, and every file of the directory is left as found:
+    /// this release does not read version 1 (`STORE_FORMAT_OLDEST`).
+    #[test]
+    fn a_store_of_version_1_is_refused_by_its_version_and_left_as_found() {
+        assert_eq!(STORE_FORMAT_OLDEST, 2);
+        let (d, m) = a_store("format-v1");
+        let seg = d.join("seg-0000000000000001.sup");
+        std::fs::copy(d.join(&m.names[0]), &seg).unwrap();
+        let names = vec!["seg-0000000000000001.sup".to_string()];
+        let body = body_of_version_1(m.covered, &names);
+        let mut v1 = MANIFEST_HEAD.to_vec();
+        v1.push(1);
+        v1.extend_from_slice(&(body.len() as u32).to_le_bytes());
+        v1.extend_from_slice(&crc32(&body).to_le_bytes());
+        v1.extend_from_slice(&body);
+        let seq = m.seq + 1;
+        let mut v2 = MANIFEST_HEAD.to_vec();
+        v2.push(2);
+        v2.extend_from_slice(&seq.to_le_bytes());
+        v2.extend_from_slice(&(body.len() as u32).to_le_bytes());
+        let crc = block::crc32_resume(crc32(&seq.to_le_bytes()), &body);
+        v2.extend_from_slice(&crc.to_le_bytes());
+        v2.extend_from_slice(&body);
+        let unversioned = manifest_encode_as(seq, m.covered, &names, &[], None);
+        assert_eq!(
+            &unversioned[..9],
+            MANIFEST_MAGIC_V3,
+            "premise: a third layout"
+        );
+        let kept: std::collections::BTreeMap<String, Vec<u8>> = MANIFEST_SLOTS
+            .iter()
+            .map(|s| (s.to_string(), std::fs::read(d.join(s)).unwrap()))
+            .collect();
+        for (what, slot) in [
+            ("the first layout", Some(v1)),
+            ("the second layout", Some(v2)),
+            ("no format word", Some(unversioned)),
+            ("no slot", None),
+        ] {
+            for s in MANIFEST_SLOTS {
+                let _ = std::fs::remove_file(d.join(s));
+            }
+            if let Some(b) = &slot {
+                // The slot the store's other is: both of the version.
+                for s in MANIFEST_SLOTS {
+                    std::fs::write(d.join(s), b).unwrap();
+                }
+            }
+            // No `par-` or `pcs-` file beside no slot: those are a store
+            // with a manifest's, and refused as one whose slot is gone.
+            if slot.is_none() {
+                for n in &m.names {
+                    let _ = std::fs::remove_file(d.join(n));
+                }
+            }
+            let before = the_directory(&d);
+            let e = Db::open(&d, Options::default())
+                .err()
+                .unwrap_or_else(|| panic!("{what}: a store of version 1 opened"));
+            refused_as_version_1(&d, &e);
+            assert_eq!(the_directory(&d), before, "{what}: the directory changed");
+        }
+        for (s, b) in kept {
+            std::fs::write(d.join(s), b).unwrap();
+        }
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
     /// The older slot counts as much as the newest: a store a newer
-    /// release published into, then a release from before versions
-    /// published over without the word, is the newer release's store.
+    /// release published into, then a release of version 2 published
+    /// over, is the newer release's store.
     #[test]
     fn a_newer_format_in_the_older_slot_is_refused() {
         let (d, m) = a_store("format-older-slot");
@@ -26332,10 +26456,10 @@ mod store_format {
             Some(STORE_FORMAT_ONE + 1),
         );
         std::fs::write(d.join(slot_after(&m, m.seq + 1)), newer).unwrap();
-        let unversioned = manifest_encode_as(m.seq + 2, m.covered, &m.names, &[], None);
-        std::fs::write(d.join(slot_after(&m, m.seq + 2)), unversioned).unwrap();
+        let older = manifest_encode_as(m.seq + 2, m.covered, &m.names, &[], Some(2));
+        std::fs::write(d.join(slot_after(&m, m.seq + 2)), older).unwrap();
         let slots = manifest_read_all(&d).unwrap().0;
-        assert_eq!((slots[0].seq, slots[0].format), (m.seq + 2, 1));
+        assert_eq!((slots[0].seq, slots[0].format), (m.seq + 2, 2));
         let e = Db::open(&d, Options::default()).err().expect("refused");
         assert!(e.to_string().contains("a newer release's"), "{e}");
         let _ = std::fs::remove_dir_all(&d);
@@ -26437,31 +26561,17 @@ mod store_format {
         );
     }
 
-    /// A store written before versions were recorded -- every slot without
-    /// the word -- is version 1: it opens, reads, and records the version
-    /// at its next publish; and the word behind the names leaves what a
-    /// reader from before it parses as it was.
+    /// A slot written before versions were recorded -- a body without the
+    /// word -- reads as version 1, which the open refuses
+    /// (`a_store_of_version_1_is_refused_by_its_version_and_left_as_found`);
+    /// and the word behind the names leaves what a reader from before it
+    /// parses as it was.
     #[test]
-    fn a_store_from_before_versions_is_version_one() {
+    fn a_slot_from_before_versions_reads_as_version_one() {
         let (d, m) = a_store("format-before");
-        for seq in [m.seq, m.seq + 1] {
-            let old = manifest_encode_as(seq, m.covered, &m.names, &[], None);
-            std::fs::write(d.join(slot_after(&m, seq)), old).unwrap();
-        }
-        assert!(manifest_read_all(&d)
-            .unwrap()
-            .0
-            .iter()
-            .all(|s| s.format == 1));
-        let mut db = Db::open(&d, Options::default()).unwrap();
-        assert_eq!(db.count(b"k00500").unwrap(), 1);
-        db.append(b"k99999", b"v");
-        db.commit().unwrap();
-        db.flush().unwrap();
-        db.close().unwrap();
-        let newest = manifest_read_all(&d).unwrap().0.remove(0);
-        assert!(newest.seq > m.seq + 1);
-        assert_eq!(newest.format, STORE_FORMAT);
+        let old =
+            manifest_parse(&manifest_encode_as(m.seq, m.covered, &m.names, &[], None)).unwrap();
+        assert_eq!((old.format, &old.names), (1, &m.names));
         // The log file a slot needs, behind the format word, written and
         // read back.
         let needs = manifest_parse(&manifest_encode_with(
@@ -50149,7 +50259,7 @@ impl Db {
             // before it was renamed into place; a seal renames first now and
             // syncs after (`Db::seal`), so a crash between leaves a `seg-`
             // file that may be torn, and the manifest is what says it is not
-            // the store's. The scan stays for stores written before manifests.
+            // the store's. An open refuses a store with no slot.
             //
             // Written under the creation's temp name, synced, and renamed into
             // place, so that the store exists only once its first slot is
@@ -50812,6 +50922,8 @@ impl Db {
             None => StoreLock::take(dir)?,
         };
         let decoy = held.as_ref().map(vault::Held::dir);
+        // The directory the caller named, which a refusal names.
+        let named = dir;
         let dir = decoy.as_deref().unwrap_or(dir);
         // Under a cipher nothing of a segment is decrypted by an open but
         // what the open reads -- a header, a key or two, a level-0 piece's
@@ -50819,12 +50931,9 @@ impl Db {
         // reader table until the store exists, holds the store's cache
         // for those reads (`pager::Hold`).
         let opening = held.as_ref().map(|h| h.vault().pager().hold());
-        // The manifest is the truth when it exists, and every store made
-        // by `create` has one from birth. Without one the directory is
-        // scanned, which is how a store written before manifests still
-        // opens; a store from after them never takes this path, and must
-        // not, since a `seg-` file the manifest does not name may be one
-        // a seal renamed into place and never synced.
+        // The manifest is the truth, and every store made by `create` has
+        // one from birth; a store without one is refused
+        // (`Db::no_slot_refusal`).
         // The newest valid slot whose pending segments -- named at their
         // seal's readable landing, before their fsync returned
         // (`Options::manifest_pending`) -- read back whole; a slot whose do
@@ -50847,7 +50956,7 @@ impl Db {
         // log it would take for a damaged one.
         let upgrade = slots
             .iter()
-            .any(|m| m.version < 3 || !matches!(m.format, STORE_FORMAT | STORE_FORMAT_ONE));
+            .any(|m| !matches!(m.format, STORE_FORMAT | STORE_FORMAT_ONE));
         // Only the newest slot's pending names are in doubt: the slot
         // before it was written by a publish that waited for that seal's
         // durable landing.
@@ -50864,12 +50973,13 @@ impl Db {
         if skipped {
             slots.remove(0);
         }
-        let manifest: Option<Manifest> = if slots.is_empty() {
-            None
-        } else {
-            Some(slots.remove(0))
-        };
-        let had_manifest = manifest.is_some();
+        // A store with no slot to read is no store a creation made, each of
+        // which has one from birth: refused before anything is synced,
+        // removed or written (`Db::no_slot_refusal`).
+        if slots.is_empty() {
+            return Err(Db::no_slot_refusal(dir, named, held.is_some())?);
+        }
+        let manifest: Manifest = slots.remove(0);
         // Both slots made durable as the page cache holds them before
         // anything below unlinks a file the slot read does not name or
         // writes over the other slot: a process kill leaves the page cache
@@ -50891,7 +51001,8 @@ impl Db {
         // (`Options::tear_open_slot_write`), whichever write is first.
         let mut tear = opts.tear_open_slot_write;
         let take = std::mem::take::<bool>;
-        if let Some(m) = &manifest {
+        {
+            let m = &manifest;
             // The slot taken, and the other whatever it read as -- torn,
             // older, or newer and passed over for pending segments that did
             // not read whole -- since a power cut would otherwise hand the
@@ -50936,7 +51047,7 @@ impl Db {
         // Nothing is written by it: the room no row holds is free in
         // memory alone until the open has taken the store.
         let one = match &manifest {
-            Some(m) if store_format_in_one(m.format) => {
+            m if store_format_in_one(m.format) => {
                 let refused = |what: String| {
                     err(&format!(
                         "refused: the manifest slot {} is of a store kept in one file, {what}; \
@@ -51018,7 +51129,8 @@ impl Db {
         // names the store goes by. One the slot does not name keeps the
         // directory's, which says its kind, id and sequence, and is swept
         // or refused by those as any unnamed segment is.
-        if let Some(m) = &manifest {
+        {
+            let m = &manifest;
             let mut renamed = false;
             for n in &m.names {
                 if let std::borrow::Cow::Owned(short) = vault::fitted(n) {
@@ -51043,40 +51155,24 @@ impl Db {
         // A slot to write below: pending names verified whole, or a slot
         // skipped, whose file would otherwise read as the newest at the
         // next open and be verified again against segments swept here.
-        let had_pending = skipped || manifest.as_ref().is_some_and(|m| !m.pending.is_empty());
+        let had_pending = skipped || !manifest.pending.is_empty();
         // The publish sequence the store is at, moved by every manifest
         // written here and handed to the segment work.
-        let mut mseq = manifest.as_ref().map_or(0, |m| m.seq);
+        let mut mseq = manifest.seq;
         // The pending names the slot taken carries, made durable below
         // before a slot names them so (`Options::manifest_pending`).
-        let pending: Vec<String> = manifest.as_ref().map_or(Vec::new(), |m| m.pending.clone());
-        let taken = manifest.as_ref().map(|m| MANIFEST_SLOTS[m.slot]);
+        let pending: Vec<String> = manifest.pending.clone();
+        let taken = MANIFEST_SLOTS[manifest.slot];
         // Under a cipher, the log file the slot taken hands on to and that
         // file's link, which the walk holds it to.
-        let slot_link = manifest.as_ref().and_then(|m| m.log_link);
-        let needs_log = manifest.as_ref().map_or(0, |m| m.needs_log);
+        let slot_link = manifest.log_link;
+        let needs_log = manifest.needs_log;
         // Whether the slot taken says no partition it names holds a record
         // with no value (`MANIFEST_CLEAN`): every slot this open writes
         // says what that one did, since it names those partitions before
-        // they are walked below; a store with no slot has no partition.
-        let clean = manifest.as_ref().is_none_or(|m| m.clean);
-        // Whether the store's runs take numbers (`RUN_NOTE_OFF`): every
-        // version from 2 on; a store with no slot is from before slots,
-        // and before them.
-        let numbered = manifest.as_ref().is_some_and(|m| m.format >= 2);
-        let (sealed, mut live) = match manifest {
-            Some(m) => (m.covered, m.names),
-            None => {
-                let mut names: Vec<String> = on_disk
-                    .iter()
-                    .filter(|n| n.starts_with("seg-"))
-                    .cloned()
-                    .collect();
-                names.sort_unstable();
-                let covered = names.last().and_then(|n| Db::name_end_seq(n)).unwrap_or(0);
-                (covered, names)
-            }
-        };
+        // they are walked below.
+        let clean = manifest.clean;
+        let (sealed, mut live) = (manifest.covered, manifest.names);
         // What the slot taken names held to the directory before anything
         // is removed or written: an open that refuses leaves every file as
         // it found it, for the store to be put right.
@@ -51084,7 +51180,6 @@ impl Db {
             dir,
             taken,
             &live,
-            &on_disk,
             &listed,
             held.is_some(),
             one.as_ref().map(|o| &**o.one()),
@@ -51098,7 +51193,7 @@ impl Db {
         // And every run of ordered ingest the open will take, walked here
         // once for all that follows: one whose markers name a commit the
         // walk does not reach is refused with the others.
-        let mut run_walks = Db::run_refusals(dir, &listed, sealed, &live, numbered)?;
+        let mut run_walks = Db::run_refusals(dir, &listed, sealed, &live)?;
         // What the replay below would refuse, decided here, before the
         // open removes or writes anything: the log walked dry wherever
         // something stands to go or to be written before the replay --
@@ -51106,8 +51201,7 @@ impl Db {
         // write -- so a refusal leaves the directory as found. Nothing in
         // the walk reads what the sweeps take: the log's files, the runs'
         // and the ranges' are none of theirs.
-        let acts = !had_manifest
-            || had_pending
+        let acts = had_pending
             || upgrade
             || MANIFEST_SLOTS
                 .iter()
@@ -51219,23 +51313,7 @@ impl Db {
         {
             let _ = vault::remove_file(dir.join(onefile::NAME));
         }
-        // A store from before manifests gets one here, naming what the
-        // scan found: its next seal renames a segment into place before
-        // the fsync, and a crash between would otherwise leave a `seg-`
-        // file the scan above trusts, skipping the WAL that holds the
-        // same writes.
-        if !had_manifest {
-            mseq += 1;
-            let to = slot.write_shape(
-                dir,
-                mseq,
-                sealed,
-                (needs_log, clean),
-                &live,
-                take(&mut tear),
-            )?;
-            synced[to] = mseq;
-        } else if had_pending || upgrade {
+        if had_pending || upgrade {
             // Every name durable now, in a slot of this version; and the
             // other slot too where it was of a version before, so neither
             // reads as the store to a reader of that version -- written
@@ -51369,15 +51447,14 @@ impl Db {
             }
             replay_log_bytes += tmp_len.unwrap_or(0);
             let named = live.iter().any(|n| Db::name_id(n) == Some(id));
-            // A run whose note does not read, in a store whose runs take
-            // numbers, is placed by the piece name its close linked to it
+            // A run whose note does not read is placed by the piece name its close linked to it
             // where one stands -- the close rewrites the note's page -- and
             // otherwise held nothing a returned sync covered
             // (`run_refusals`): it stands past where the history ends, and
             // goes with the runs that stand past it, once every run is
             // asked.
             let mut note = SegmentWriter::run_start_of(&tmp)?;
-            if note.is_none() && numbered && !named {
+            if note.is_none() && !named {
                 note = Db::run_start_by_name(&listed, id, run_walks.get(&id)).map(|s| (s, false));
                 if note.is_none() {
                     noteless.push(tmp);
@@ -51386,31 +51463,10 @@ impl Db {
             }
             match note {
                 // A temp file whose id the manifest names is a close that
-                // published and never unlinked it.
-                None if named => {
-                    let _ = vault::remove_file(&tmp);
-                }
-                // A run from before runs took numbers: taken as those
-                // were, wherever it stands.
+                // published and never unlinked it: a run with no note to
+                // read and no name is taken by its piece's name above, or
+                // passed over.
                 None => {
-                    if !named {
-                        let run = Db::run_walked(&mut run_walks, id, &tmp)?;
-                        if !run.is_empty() {
-                            Db::finish_run(
-                                dir,
-                                &opts,
-                                id,
-                                &tmp,
-                                &run,
-                                None,
-                                sealed,
-                                &mut live,
-                                &mut mseq,
-                                &mut run_facts,
-                                &mut slots,
-                            )?;
-                        }
-                    }
                     let _ = vault::remove_file(&tmp);
                 }
                 // Below what the manifest covers, or inside a range a
@@ -52748,14 +52804,9 @@ impl Db {
 
     /// The open's refusals of the slot it takes, made before it removes
     /// or writes anything, so that a store it cannot read as the slot says
-    /// is left as it was found. With no slot read, a `par-` or `pcs-` file
-    /// -- names only a store with a manifest writes -- or under a cipher
-    /// any segment's envelope, which only a slot names, is a store whose
-    /// manifest is gone and not one from before manifests: the scan kept
-    /// for those takes `seg-` files alone and would remove the rest. With a
-    /// slot, every segment it names is in the directory, since a slot names
-    /// only what is durable and a landing removes nothing until the slot
-    /// that stops naming it is: in the clear by the open's listing
+    /// is left as it was found. Every segment the slot names is in the
+    /// directory, since a slot names only what is durable and a landing
+    /// removes nothing until the slot that stops naming it is: in the clear by the open's listing
     /// (`listed`, sorted), under a cipher by each envelope looked for,
     /// since the listing there is of the names a slot gave the store.
     /// The slot taken held to the log file it needs (`Manifest::needs_log`):
@@ -52763,10 +52814,7 @@ impl Db {
     /// and that slot needs a later one, so where the file is gone a newer
     /// slot retired it and the open is falling back past that slot's
     /// writes, which no log holds now. Refused with every file as found.
-    fn log_refusal(dir: &Path, taken: Option<&str>, needs_log: u64) -> Result<()> {
-        let Some(slot) = taken else {
-            return Ok(());
-        };
+    fn log_refusal(dir: &Path, slot: &str, needs_log: u64) -> Result<()> {
         if needs_log == 0 {
             return Ok(());
         }
@@ -52781,49 +52829,65 @@ impl Db {
         )))
     }
 
+    /// The refusal of a store with no slot to read, made before anything
+    /// is synced, removed or written. Every store a creation made has a
+    /// slot from its birth, since a creation writes one before it returns
+    /// and before any segment is renamed into place: a `par-` or `pcs-`
+    /// file -- names only a store with a manifest writes -- a data file
+    /// that holds segments, or under a cipher a segment's envelope, which
+    /// only a slot names, is a store whose manifest is gone; anything else
+    /// is a store from before manifests, of format version 1, which this
+    /// release does not read (`STORE_FORMAT_OLDEST`), refused by `named`,
+    /// the directory the caller named.
+    fn no_slot_refusal(dir: &Path, named: &Path, sealed: bool) -> Result<std::io::Error> {
+        let on_disk = vault::names(dir)?;
+        let listed = {
+            let mut l = on_disk.clone();
+            l.sort_unstable();
+            l
+        };
+        if let Some(n) = on_disk
+            .iter()
+            .find(|n| n.starts_with("par-") || n.starts_with("pcs-"))
+        {
+            return Ok(err(&format!(
+                "refused: no manifest slot can be read, beside {}, which only a \
+                     store with a manifest writes; nothing was removed",
+                vault::shown(dir, n)
+            )));
+        }
+        // A data file with anything in it is a store's whose manifest
+        // listed where; one of its head alone is a creation's that
+        // never wrote a manifest. Asked only where the listing has one.
+        if listed
+            .binary_search_by(|n| n.as_str().cmp(onefile::NAME))
+            .is_ok()
+            && vault::len(dir.join(onefile::NAME)).is_ok_and(|n| n > onefile::HEAD)
+        {
+            return Ok(err(&format!(
+                "refused: no manifest slot can be read, beside {}, a data file that \
+                     holds a store's segments where only a slot lists them; nothing was \
+                     removed",
+                onefile::NAME
+            )));
+        }
+        if sealed && vault::holds_envelopes(dir)? {
+            return Ok(err(
+                "refused: no manifest slot can be read, beside the envelopes of \
+                     segments only a slot names; nothing was removed",
+            ));
+        }
+        Ok(check_store_format(named, 1).expect_err("version 1 is refused"))
+    }
+
     fn open_refusals(
         dir: &Path,
-        taken: Option<&str>,
+        slot: &str,
         live: &[String],
-        on_disk: &[String],
         listed: &[String],
         cipher: bool,
         one: Option<&onefile::One>,
     ) -> Result<()> {
-        let Some(slot) = taken else {
-            if let Some(n) = on_disk
-                .iter()
-                .find(|n| n.starts_with("par-") || n.starts_with("pcs-"))
-            {
-                return Err(err(&format!(
-                    "refused: no manifest slot can be read, beside {}, which only a \
-                     store with a manifest writes; nothing was removed",
-                    vault::shown(dir, n)
-                )));
-            }
-            // A data file with anything in it is a store's whose manifest
-            // listed where; one of its head alone is a creation's that
-            // never wrote a manifest. Asked only where the listing has one.
-            if listed
-                .binary_search_by(|n| n.as_str().cmp(onefile::NAME))
-                .is_ok()
-                && vault::len(dir.join(onefile::NAME)).is_ok_and(|n| n > onefile::HEAD)
-            {
-                return Err(err(&format!(
-                    "refused: no manifest slot can be read, beside {}, a data file that \
-                     holds a store's segments where only a slot lists them; nothing was \
-                     removed",
-                    onefile::NAME
-                )));
-            }
-            if cipher && vault::holds_envelopes(dir)? {
-                return Err(err(
-                    "refused: no manifest slot can be read, beside the envelopes of \
-                     segments only a slot names; nothing was removed",
-                ));
-            }
-            return Ok(());
-        };
         // In the clear the open's listing says which names the directory
         // holds. Under a cipher the listing is of the store's own names,
         // the ones a slot read gave it, and each envelope is looked for.
@@ -52886,15 +52950,12 @@ impl Db {
     /// has its key in no slot that can be read.
     fn unnamed_refusals(
         dir: &Path,
-        taken: Option<&str>,
+        slot: &str,
         sealed: u64,
         live: &[String],
         on_disk: &[String],
         listed: &[String],
     ) -> Result<()> {
-        let Some(slot) = taken else {
-            return Ok(());
-        };
         let unnamed: Vec<&String> = on_disk.iter().filter(|n| !live.contains(n)).collect();
         if unnamed.is_empty() {
             return Ok(());
@@ -53213,7 +53274,6 @@ impl Db {
         listed: &[String],
         sealed: u64,
         live: &[String],
-        numbered: bool,
     ) -> Result<RunWalks> {
         let mut walks = RunWalks::new();
         // Each numbered run's start and its records, and the damaged runs
@@ -53264,8 +53324,7 @@ impl Db {
             // first bytes, and any sync of the file that returned covered
             // it. One whose markers name a sync had its note on the
             // device, and has lost it since.
-            if numbered
-                && SegmentWriter::run_start_of(&tmp)?.is_none()
+            if SegmentWriter::run_start_of(&tmp)?.is_none()
                 && Db::run_start_by_name(listed, id, Some(&run)).is_none()
                 && run.names_a_sync()
             {

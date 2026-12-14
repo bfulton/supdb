@@ -12,7 +12,7 @@ use supdb::{Db, Isolation, Options, ReadAdvice, Reader};
 mod common;
 #[cfg(target_os = "linux")]
 use common::cached_pages;
-use common::{kv, manifest_v2_of, vf, without_the_clock, Watchdog};
+use common::{kv, manifest_v3_of, vf, without_the_clock, Watchdog};
 
 fn dir(name: &str) -> PathBuf {
     let d = std::env::temp_dir().join(format!("supdb-next-{name}-{}", std::process::id()));
@@ -93,13 +93,6 @@ fn restore_manifest(d: &std::path::Path, bytes: &[u8]) {
     let alt = d.join(MANIFEST_SLOTS[1]);
     if alt.exists() {
         std::fs::write(&alt, b"").unwrap();
-    }
-}
-
-/// Every manifest slot removed: a store from before manifests.
-fn remove_manifests(d: &std::path::Path) {
-    for slot in MANIFEST_SLOTS {
-        let _ = std::fs::remove_file(d.join(slot));
     }
 }
 
@@ -10766,77 +10759,6 @@ fn a_manifest_publish_spares_the_newest_durable_slot_and_the_open_takes_the_newe
     assert_eq!(db.manifest_seq(), seq_b, "the open takes the newest");
     assert_eq!(read_vec(&db, key(7).as_bytes()), vec![b"v1".to_vec()]);
     drop(db);
-    // A store from before the slots: one manifest, version 1, no sequence.
-    // Its one write goes through the WAL -- a key above the store's
-    // greatest opens a direct run otherwise, whose temp file the open
-    // recovers and publishes, a sequence of its own.
-    let d2 = dir("manifest-slots-v1");
-    let opts = Options {
-        direct_ingest: false,
-        ..opts
-    };
-    let mut db = Db::create(&d2, opts.clone()).unwrap();
-    db.append(b"only", b"walled");
-    db.commit().unwrap();
-    drop(db);
-    let body: Vec<u8> = [0u64.to_le_bytes().as_slice(), 0u32.to_le_bytes().as_slice()].concat();
-    let mut v1 = b"SUPDBMAN\x01".to_vec();
-    v1.extend_from_slice(&(body.len() as u32).to_le_bytes());
-    v1.extend_from_slice(&crc32c(&body).to_le_bytes());
-    v1.extend_from_slice(&body);
-    std::fs::write(d2.join("manifest"), &v1).unwrap();
-    std::fs::remove_file(d2.join("manifest.alt")).unwrap();
-    let mut db = Db::open(&d2, opts).unwrap();
-    // A version-1 manifest is sequence zero, and a store from before the
-    // pending flags has both slots rewritten in this version at the open,
-    // the newer sequence first: one publish past the zero it read.
-    assert_eq!(
-        db.manifest_seq(),
-        1,
-        "a version-1 manifest is sequence zero, rewritten one on"
-    );
-    assert_eq!(
-        read_vec(&db, b"only"),
-        vec![b"walled".to_vec()],
-        "the WAL replayed"
-    );
-    assert!(
-        d2.join("manifest.alt").is_file(),
-        "the open made the second slot"
-    );
-    for slot in MANIFEST_SLOTS {
-        assert_eq!(
-            std::fs::read(d2.join(slot)).unwrap()[8],
-            4,
-            "{slot} rewritten in this version at the open"
-        );
-    }
-    for k in 0..2000u32 {
-        db.append(key(k).as_bytes(), b"v0");
-    }
-    db.commit().unwrap();
-    db.flush().unwrap();
-    db.settle().unwrap();
-    assert!(db.manifest_seq() >= 1);
-    assert!(!d2.join("manifest.tmp").exists());
-    let (_, newest) = newest_manifest(&d2);
-    assert_eq!(manifest_seq_of(&newest), Some(db.manifest_seq()));
-}
-
-/// CRC-32C over `data`, bitwise, for a test to make a manifest by hand.
-fn crc32c(data: &[u8]) -> u32 {
-    let mut crc = !0u32;
-    for &b in data {
-        crc ^= u32::from(b);
-        for _ in 0..8 {
-            crc = if crc & 1 == 1 {
-                (crc >> 1) ^ 0x82F6_3B78
-            } else {
-                crc >> 1
-            };
-        }
-    }
-    !crc
 }
 
 #[test]
@@ -17622,62 +17544,6 @@ fn a_failed_landing_stops_the_seals_behind_it_and_a_reopen_replays_them() {
     }
 }
 
-/// A store written before manifests has none, and its `seg-` files are
-/// what it has: open takes them as live and the replay bound from their
-/// names, as it always did. The path is kept for those stores and taken by
-/// no store `create` made, which has a manifest from birth.
-#[test]
-fn a_store_from_before_manifests_opens_from_its_segment_names() {
-    let d = dir("premanifest");
-    let mut db = Db::create(&d, common::files(wal_arm())).unwrap();
-    let mut model: BTreeMap<Vec<u8>, Vec<Vec<u8>>> = BTreeMap::new();
-    for round in 0u32..2 {
-        for k in 0u32..200 {
-            let key = format!("k{k:04}").into_bytes();
-            let val = format!("v{round}-{k}").into_bytes();
-            db.append(&key, &val);
-            model.entry(key).or_default().push(val);
-        }
-        db.commit().unwrap();
-    }
-    db.seal().unwrap();
-    db.settle().unwrap();
-    assert_eq!(db.levels(), (0, 1));
-    // A batch after the seal, in the WAL the segment does not cover.
-    db.append(b"after", b"walled");
-    db.commit().unwrap();
-    model.insert(b"after".to_vec(), vec![b"walled".to_vec()]);
-    drop(db);
-    remove_manifests(&d);
-    let segs: Vec<String> = segment_files(&d)
-        .into_iter()
-        .filter(|n| n.ends_with(".sup"))
-        .collect();
-    assert!(
-        !segs.is_empty() && segs.iter().all(|n| n.starts_with("seg-")),
-        "the fallback reads seg- names: {segs:?}"
-    );
-
-    let db = Db::open(&d, common::files(wal_arm())).unwrap();
-    assert_eq!(db.segments(), 1, "the segment taken as live from its name");
-    for (key, want) in &model {
-        assert_eq!(
-            &read_vec(&db, key),
-            want,
-            "key {}",
-            String::from_utf8_lossy(key)
-        );
-    }
-}
-
-/// A seal's segments are published to readers before their fsyncs, and no
-/// manifest may be written until those are paid: a merge that finishes in
-/// that window waits for it. Here the window is held open
-/// (`hold_seal_durable`) with a merge of the partition running beside the
-/// seal, so the merge finishes inside it every time; the segment work must
-/// leave the merge unlanded and the manifest untouched until the seal is
-/// durable, and land both after. Under the checked profile `publish`
-/// asserts the same rule.
 #[test]
 fn a_merge_that_finishes_while_a_seal_is_between_its_phases_lands_after_it() {
     let d = dir("held-landing");
@@ -22999,13 +22865,12 @@ fn a_clean_close_leaves_no_pending_name() {
     assert!(names.iter().all(|(_, p)| !p), "none pending: {names:?}");
 }
 
-/// A store with a manifest from before the pending flags: a reader of
-/// that version skips a slot it cannot parse for one it can, so a store
-/// with one slot in each version would read to it as the older state and
-/// lose the newer; the open rewrites both slots in this version, the
-/// newer sequence first, so such a reader parses neither.
+/// A store of format 2, the format v0.1.0 wrote: the open rewrites both
+/// slots in this version, the newer sequence first, so a release of
+/// format 2 refuses the store at either slot and never reads it as the
+/// state its older slot holds.
 #[test]
-fn a_store_from_before_the_pending_flags_opens_with_both_slots_rewritten() {
+fn a_store_of_format_2_opens_with_both_slots_rewritten() {
     let d = dir("manifest-upgrade");
     let opts = Options {
         seal_bytes: 1 << 20,
@@ -23020,12 +22885,9 @@ fn a_store_from_before_the_pending_flags_opens_with_both_slots_rewritten() {
     db.flush().unwrap();
     db.settle().unwrap();
     db.close().unwrap();
-    // The newest slot's content as a version-2 manifest one sequence on,
-    // in the slot of that sequence's parity, which is where a writer of
-    // that version put it: it chose a slot by the parity of the publish's
-    // sequence, before slots were chosen by which one holds the newest
-    // manifest known durable. The store as such a writer would have left
-    // it after one more publish.
+    // The newest slot's content as a slot of format 2 one sequence on, in
+    // the slot of that sequence's parity: the store as a writer of that
+    // format would have left it after one more publish.
     let (_, bytes) = newest_manifest(&d);
     let seq = manifest_seq_of(&bytes).unwrap();
     let names: Vec<String> = manifest_names_v4(&bytes)
@@ -23033,8 +22895,8 @@ fn a_store_from_before_the_pending_flags_opens_with_both_slots_rewritten() {
         .map(|(n, _)| n)
         .collect();
     let seq2 = seq + 1;
-    let v2 = manifest_v2_of(&bytes, seq2);
-    std::fs::write(d.join(MANIFEST_SLOTS[(seq2 % 2) as usize]), &v2).unwrap();
+    let v3 = manifest_v3_of(&bytes, seq2);
+    std::fs::write(d.join(MANIFEST_SLOTS[(seq2 % 2) as usize]), &v3).unwrap();
     let db = Db::open(&d, opts).unwrap();
     for k in (0..2000u32).step_by(97) {
         assert_eq!(
@@ -27480,6 +27342,22 @@ fn a_release_inside_a_read_keeps_the_reads_state() {
     }
     db.commit().unwrap();
     db.flush().unwrap();
+    // The baseline read with no other pin standing: a state another pin
+    // holds -- the form builder's, under a forced form -- is counted
+    // retired until that pin lets go, and a sweep after it took the count
+    // below the snapshot's own (a stride run, once in a gate). Settled and
+    // waited for by the count, nothing retired stands before the snapshot.
+    db.settle().unwrap();
+    db.zpages_settle().unwrap();
+    let since = std::time::Instant::now();
+    while db.retired_states() != 0 {
+        assert!(
+            since.elapsed() < std::time::Duration::from_secs(60),
+            "the retired states before the snapshot were never freed: {}",
+            db.retired_states()
+        );
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
     let h = db.reader().unwrap();
     h.snapshot();
     let before = db.retired_states();
@@ -27513,9 +27391,28 @@ fn a_release_inside_a_read_keeps_the_reads_state() {
         "the snapshot's state was freed under the read walking it"
     );
     assert_eq!(h.isolation(), Isolation::Latest);
-    // The read's end unpinned: the writer's next operation sweeps it.
+    // The read's end unpinned: a sweep after it, the settle's included,
+    // frees what the read held.
     db.put(&11u32.to_be_bytes(), b"later");
     db.commit().unwrap();
+    // What the read held is freed by whichever sweep takes the list: the
+    // upkeep thread's pass sweeps at its own leave, and the writer's sweep
+    // that finds the list in its hands leaves its part to it, so a count
+    // read while that sweep walks counts the states it is about to free
+    // (three in two thousand runs, eight at once). Settled and waited for
+    // by the count; the read's pin, gone at its end, holds nothing this
+    // waits on, and a pin the read left standing fails the wait.
+    db.settle().unwrap();
+    db.zpages_settle().unwrap();
+    let since = std::time::Instant::now();
+    while db.retired_states() != 0 {
+        assert!(
+            since.elapsed() < std::time::Duration::from_secs(60),
+            "the read's end let the state go: {} still retired",
+            db.retired_states()
+        );
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
     assert_eq!(db.retired_states(), 0, "the read's end let the state go");
     drop(h);
     drop(db);

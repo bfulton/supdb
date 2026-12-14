@@ -2,8 +2,8 @@
 #
 # Files, mappings, advice, syncs and process reads go through the door's
 # modules: crate::db::vault, crate::bytes, crate::db::pager, crate::crypt,
-# crate::db::dirkey and crate::db::blocks, each of which carries the lint's
-# allow at its top. An allow anywhere else names its reason and is counted
+# crate::db::dirkey, crate::db::blocks and crate::db::onefile, each of which
+# carries the lint's allow at its top. An allow anywhere else names its reason and is counted
 # by tests/data/door.txt (tests/source.rs, the_door_holds_what_clippy_cannot).
 #
 # The libc entries are a class, held to the source: every libc function

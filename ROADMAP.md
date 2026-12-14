@@ -6,6 +6,12 @@ is a wrong answer, an API or format that is harder to change later, a
 number not yet fair to publish, an arm the bound kills, or a cell more than
 a tenth behind its comparator or behind a shape the engine already reaches.
 
+A note cited under `release/findings/` or `scratch/` at a commit is in that
+commit's tree and in no tree of `main`: the commit is in its pull request's
+history, which `git fetch origin '+refs/pull/*/head:refs/remotes/pull/*'`
+brings to a clone. `scripts/cited.py`, in the `lists` group, holds every
+such citation to its commit.
+
 ## High priority
 
 - [ ] **The full rewrite of a store ten times its bound at the writer's
@@ -245,22 +251,6 @@ a tenth behind its comparator or behind a shape the engine already reaches.
   segment published on its own is called. Done when the default is set where
   the suite reads it better and the gate passes, or the layout is refuted.
   Design: `scratch/onefile/design.md` at `5b81772`.
-- [ ] **A settled layout on record.** `README.md` says the layout is not
-  settled, and nothing yet holds a later release to this one's stores.
-  `tests/data` has no store: the upgrade path is tested on files this tree
-  writes with a marker rewritten, and a layout changed with no magic moved
-  passes every test. Spare fields are not checked on read, so none can be
-  given a meaning without a magic moved. An open upgrades an older store in
-  place, for good, and says nothing. `STORE_FORMAT_OLDEST` is 1, a promise of
-  versions no release wrote and no fixture holds. The one-file layout's
-  version, 3, is on the line a plain store's next version would take, and
-  its head's version word is read by no open
-  (`release/findings/format.md` at `07dec03b`: F2, F4, F8, F11, F12). Done,
-  with the store in one file, when a clean store and a crashed one of the
-  settled version are checked in and read by a test and by `web/`; today's
-  writer is held to a checked-in segment byte for byte; each spare field is
-  checked zero or has a written rule; the oldest version promised is one a
-  fixture holds; and `README.md` says what an open does to an older store.
 - [ ] **`flatindex`'s in-place variants out of the public API.** `plan`,
   `plan_inline`, `encode` and `encode_inline` are public and take
   `insert_slack` and `record_slack`, the knobs of a store updated in place,
@@ -1614,23 +1604,28 @@ a tenth behind its comparator or behind a shape the engine already reaches.
   compiled out of a store in the clear by a type or a feature, so that the
   property is the build's, and the count is of a whole operation, held to
   a hundredth.
-- [ ] **The layout written down.** With "A settled layout on record",
-  above: nothing describes a store's files outside the code. Done when a
-  document gives each file's layout to the byte and a second reader written
-  from it alone reads the checked-in store.
+- [ ] **A failed barrier the rules call kept.** `CLAUDE.md`'s invariant "A
+  failure is kept, never retried" names a failed barrier among what is
+  kept. The source answers a failed directory barrier for a new log or run
+  name with a `.guard` link to each name and the directory synced again,
+  and keeps the failure only where that fails too (`Db::guard_names`);
+  `docs/engine.md` and `docs/design.md` say so. Done when the owner's rule
+  and the source say the same.
+- [ ] **A sweep held with the list taken.** `tests/db.rs`'s
+  `a_release_inside_a_read_keeps_the_reads_state` reads its last count,
+  `Db::retired_states`, which counts the states in a sweep's hands, while
+  the upkeep thread's closing sweep may be freeing them; the test settles
+  and waits for the count, since no seam holds a sweep with the list
+  taken and the race cannot be made red by its own phase
+  (`hold_upkeep_pinned` widens a pin, another holder). Done when a seam
+  holds a sweep with the list taken and the test's last count is held to
+  the race made red by it.
 - [ ] **A design a newcomer can read.** `docs/engine.md` is the record of
   the measurements each decision cites, and the words the code, the tests
   and the errors share (form, stride, landing, settle, look, door) are
-  defined nowhere. This file cites notes under `release/findings/` and
-  `scratch/` that no tree of `main` holds. Done when a glossary defines
-  each word once, a design of a length to be read in a sitting says what
-  the store is and why, the measurements kept beside it, and every note
-  this file cites is at a path and a commit a clone of `main` reaches.
-- [ ] **Generated files beside the source.** The figures and the rows are
-  most of the tracked files, so a clone, a diff and a search are mostly of
-  them. Done when they live where `bench figures`, the checks and the
-  README's links still find them and a clone of the source does not carry
-  them; the place is the owner's to choose.
+  defined nowhere. Done when a glossary defines each word once and a
+  design of a length to be read in a sitting says what the store is and
+  why, the measurements kept beside it.
 - [ ] **An API a caller can program against.** An error is an `io::Error`
   with words, which the tests match on; a `Txn`'s read of its own writes
   searches them in order; a scan is given to a callback and there is no
