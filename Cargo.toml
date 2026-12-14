@@ -60,14 +60,14 @@ testing = []
 # naming this feature.
 cipher = []
 
-# The model checker the `loom` group of scripts/check.sh runs the lock-free
-# protocols under (`src/sync.rs`, `db::loom_models`): a dependency only of a
-# build with `--cfg loom`, which nothing else makes.
 # The examples of a store under a cipher, built where the library has one.
 [[example]]
 name = "cipher_store"
 required-features = ["cipher"]
 
+# The model checker the `loom` group of scripts/check.sh runs the lock-free
+# protocols under (`src/sync.rs`, `db::loom_models`): a dependency only of a
+# build with `--cfg loom`, which nothing else makes.
 [target.'cfg(loom)'.dev-dependencies]
 loom = "0.7.3"
 

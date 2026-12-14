@@ -1631,8 +1631,6 @@ fn trace_back(label: &str, back: &Back) {
     }
 }
 
-/// A memory file: anonymous, the process's, gone with its last handle and
-/// its last mapping.
 /// The page cache's clean pages of `len` bytes of the file at `path` from
 /// `from` dropped (`POSIX_FADV_DONTNEED`): Linux's advice, and nothing
 /// elsewhere, where no store under a cipher is made (`memfile`).
@@ -1654,6 +1652,7 @@ fn drop_cached(path: &std::path::Path, from: usize, len: usize) {
     }
 }
 
+#[cfg(feature = "cipher")]
 #[cfg(not(target_os = "linux"))]
 fn drop_cached(_path: &std::path::Path, _from: usize, _len: usize) {}
 
@@ -1673,11 +1672,14 @@ unsafe fn populate_read(p: *const u8, len: usize) -> bool {
 
 /// # Safety
 /// As the Linux one's.
+#[cfg(feature = "cipher")]
 #[cfg(not(target_os = "linux"))]
 unsafe fn populate_read(_p: *const u8, _len: usize) -> bool {
     false
 }
 
+/// A memory file: anonymous, the process's, gone with its last handle and
+/// its last mapping.
 #[cfg(feature = "cipher")]
 #[cfg(target_os = "linux")]
 pub(crate) fn memfile() -> Result<File> {
@@ -1692,6 +1694,7 @@ pub(crate) fn memfile() -> Result<File> {
     Ok(unsafe { File::from_raw_fd(fd) })
 }
 
+#[cfg(feature = "cipher")]
 #[cfg(not(target_os = "linux"))]
 pub(crate) fn memfile() -> Result<File> {
     Err(Error::new(

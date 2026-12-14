@@ -45,6 +45,9 @@ trap 'rm -rf "$copy"' EXIT
 trap 'exit 130' INT TERM
 cp "$root/Cargo.toml" "$root/Cargo.lock" "$copy/" || fail "copy"
 cp -R "$root/src" "$copy/src" || fail "copy"
+# The manifest names its examples (`cipher_store`), which cargo reads
+# whatever it builds.
+cp -R "$root/examples" "$copy/examples" || fail "copy"
 mkdir "$copy/conf" "$copy/less" || fail "config"
 cp "$conf/clippy.toml" "$copy/conf/door.toml" || fail "no clippy.toml in $conf"
 
