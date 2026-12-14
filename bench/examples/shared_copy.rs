@@ -275,6 +275,19 @@ fn idle_said() {
 #[cfg(not(supdb_testing))]
 fn idle_said() {}
 
+/// The read-modify-writes the table overwrote where the value lay, read
+/// through the store's one reader of its counts where the engine has it
+/// (`cfg(supdb_testing)`, the shape `Reader::stats` came with), and through
+/// the counter's own method on a tree before it.
+#[cfg(supdb_testing)]
+fn lean_ops(r: &supdb::Reader) -> u64 {
+    r.stats().shared_lean_ops
+}
+#[cfg(not(supdb_testing))]
+fn lean_ops(r: &supdb::Reader) -> u64 {
+    r.shared_lean_ops()
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let size: u64 = args.get(1).and_then(|s| s.parse().ok()).unwrap_or(100_000);
@@ -346,13 +359,9 @@ fn main() {
         assert_eq!(n, ops as u64, "every read found its key");
         // Each phase of read-modify-writes is held to the path it is for
         // by the count of those the table overwrote where the value lay.
-        let lean = r.stats().shared_lean_ops;
+        let lean = lean_ops(&r);
         timed("rmw", &mut |at| rmws(&r, &keys, &vals, &mut sink, at));
-        assert_eq!(
-            r.stats().shared_lean_ops - lean,
-            ops as u64,
-            "each in place"
-        );
+        assert_eq!(lean_ops(&r) - lean, ops as u64, "each in place");
         // The operations again with each value of another length than its
         // key holds when its turn comes: a key's lengths alternate over
         // its turns, the first of them off the length every phase so far
@@ -368,11 +377,11 @@ fn main() {
                 vec![(n % 251) as u8 + 1; if *o { other_len(len) } else { len }]
             })
             .collect();
-        let lean = r.stats().shared_lean_ops;
+        let lean = lean_ops(&r);
         timed("rmw-resized", &mut |at| {
             rmws_resized(&r, &keys, &resized, &mut sink, at)
         });
-        assert_eq!(r.stats().shared_lean_ops - lean, 0, "none in place");
+        assert_eq!(lean_ops(&r) - lean, 0, "none in place");
         // And again over keys each appended to once, outside the phase:
         // a value put back at the key's own length, then one behind it.
         for (i, o) in off.iter().enumerate() {
@@ -382,7 +391,7 @@ fn main() {
             }
             assert!(r.append(&k, &fill[..8]).unwrap(), "an append refused");
         }
-        let lean = r.stats().shared_lean_ops;
+        let lean = lean_ops(&r);
         timed("rmw-appended", &mut |at| {
             rmws_appended(&r, &keys, &vals, &mut sink, at)
         });
@@ -393,7 +402,7 @@ fn main() {
             p.len()
         };
         assert_eq!(
-            r.stats().shared_lean_ops - lean,
+            lean_ops(&r) - lean,
             (ops - firsts) as u64,
             "in place but a key's first, which read two values"
         );
