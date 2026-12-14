@@ -10,44 +10,46 @@ use supdb::{Db, ErrorKind, Options, Upkeep};
 
 mod common;
 
-/// The process's descriptors spent up to its limit, and the limit as it
-/// was, for `lift`.
-fn spend_descriptors() -> (libc::rlimit, Vec<std::fs::File>) {
-    let most = std::fs::read_dir("/proc/self/fd")
+/// The process kept from every descriptor past the three standard ones,
+/// and the limit as it was, for `lift`. The limit is put under every
+/// descriptor the store holds, not at the count held: a seal closes the
+/// ordered run's file on the writer's side while the store's work opens
+/// the segment's, and a limit at the count would leave the work the
+/// numbers that close freed.
+fn spend_descriptors() -> libc::rlimit {
+    let low: Vec<u64> = std::fs::read_dir("/proc/self/fd")
         .unwrap()
         .flatten()
         .filter_map(|e| e.file_name().to_str()?.parse::<u64>().ok())
-        .max()
-        .unwrap();
+        .filter(|&n| n < 3)
+        .collect();
+    assert_eq!(
+        low.len(),
+        3,
+        "premise: the three standard descriptors are open"
+    );
     let mut was = libc::rlimit {
         rlim_cur: 0,
         rlim_max: 0,
     };
     // SAFETY: a limit read into a value of its type.
     assert_eq!(unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut was) }, 0);
-    let low = libc::rlimit {
-        rlim_cur: most + 1,
+    let three = libc::rlimit {
+        rlim_cur: 3,
         rlim_max: was.rlim_max,
     };
     // SAFETY: as above.
-    assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &low) }, 0);
-    let mut held = Vec::new();
-    let spent = loop {
-        match std::fs::File::open("/dev/null") {
-            Ok(h) => held.push(h),
-            Err(e) => break e,
-        }
-    };
+    assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &three) }, 0);
+    let spent = std::fs::File::open("/dev/null").expect_err("premise: no descriptor is left");
     assert_eq!(
         spent.raw_os_error(),
         Some(libc::EMFILE),
         "premise: an open answers too many open files"
     );
-    (was, held)
+    was
 }
 
-fn lift((was, held): (libc::rlimit, Vec<std::fs::File>)) {
-    drop(held);
+fn lift(was: libc::rlimit) {
     // SAFETY: a limit of its type, as it was.
     assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &was) }, 0);
 }
