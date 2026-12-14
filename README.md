@@ -551,26 +551,26 @@ sh web/build.sh                # the browser module
 | where | what |
 |---|---|
 | `bench/DESIGN.md` | the benchmark suite: workloads, arms, the ladder, the gate, the figures, and the quantities the design is willing to lose |
-| `docs/engine.md` | the engine's design and the measurements each decision cites |
+| `docs/design.md` | what the store is and why it is shaped as it is, at a sitting's length |
+| `docs/glossary.md` | the words the code, the tests and the errors share, each defined once |
+| `docs/engine.md` | the measurements each decision of the design cites, in the order they were taken |
 | `docs/index-theory.md` | the index layout, and what theory predicts that measurement does not show |
 | `web/README.md` | the browser reader |
 | `ROADMAP.md` | what the engine and the suite still need |
 
 ## Status
 
-A prototype. A store records its format version in its manifest
-(`supdb::STORE_FORMAT`). A release opens a store of any version
-from `supdb::STORE_FORMAT_OLDEST` to its own, and refuses any other at
-open, naming both versions, before it sweeps, replays or rewrites
-anything; it never opens a store it would misread. Each file also carries
-a magic that moves whenever an older reader would misread it, so a reader
-refuses the file rather than serving wrong bytes.
-
-The layout on disk is not settled. A store is a directory of files today,
-and a later release may keep it another way and refuse this one's stores
-by their version, as a release already may a store under a cipher.
-`ROADMAP.md` has the store kept in one file, and the export and import
-that carry a store across such a release.
+A prototype. A store records its format version in its manifest: 4 for a
+store of files and 5 for a store kept in one file (`supdb::STORE_FORMAT`).
+[`docs/layout.md`](docs/layout.md) gives every file of both to the byte.
+This release also opens a store of version 2, which v0.1.0 wrote, or 3, a
+v0.1.0 store kept in one file, and rewrites both of its manifest slots in
+this release's version at open, so a release before this one then refuses
+the store. A store of any other version, older or newer, is refused at
+open with an error that names its version and the versions this release
+reads, before anything in its directory is swept, replayed or written.
+Each file also carries a magic that moves whenever an older reader would
+misread it, so a reader refuses the file rather than serving wrong bytes.
 
 A store is open in one place at a time. A second open, from another process
 or from the same one, fails at once while the first holds the store's

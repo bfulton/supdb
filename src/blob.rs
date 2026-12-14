@@ -123,8 +123,8 @@ const SB_FIELDS: usize = 16;
 /// them in a head reserve, the fence copy's CRC, the row copy's offset,
 /// the directory copy's offset and CRC, the segment's payload, and one
 /// spare -- then a copy of the key section's 192-byte header, then the FNV
-/// of all of it. A store writes none of this; the page is zero there and
-/// the magic says so.
+/// of all of it. Every segment a store writes carries it; a file without
+/// it has the page zero there, and the magic says so.
 const SX_OFF: usize = 1024;
 const SX_MAGIC: u64 = 0x5355_5044_4253_5831;
 const SX_WORDS: usize = 20;

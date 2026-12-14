@@ -4811,6 +4811,17 @@ const CI_SETUP: &[(&str, &str)] = &[
         "makes the filesystem the fscrypt group runs on, and names it in the job's environment",
     ),
     (
+        "git for-each-ref --format='%(refname)' refs/remotes/pull/ | xargs -r -n1 git update-ref -d",
+        "removes the refs a pull request's checkout left under refs/remotes/pull/, on which the \
+         fetch of the pull requests' refs below fails; checks nothing and writes nothing to the \
+         job's environment",
+    ),
+    (
+        "git fetch --no-tags origin '+refs/pull/*/head:refs/remotes/pull/*'",
+        "fetches the pull requests' refs, by which the lists group reads the commits notes are \
+         cited at (scripts/cited.py); checks nothing and writes nothing to the job's environment",
+    ),
+    (
         "./bench/target/release/bench machine | tee -a \"$GITHUB_STEP_SUMMARY\"",
         "prints the runner as a row records it, after the checks: it decides nothing",
     ),

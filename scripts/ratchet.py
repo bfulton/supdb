@@ -223,6 +223,19 @@ NOT_HELD = {
     "tests/data/v0.1.0/onefile-cipher/store/LOCK": "a store v0.1.0 wrote, read by tests/v010.rs; no list",
     "tests/data/v0.1.0/onefile-clear/expected.txt": "what a store v0.1.0 wrote holds, read by tests/v010.rs; no list",
     "tests/data/v0.1.0/onefile-clear/store/LOCK": "a store v0.1.0 wrote, read by tests/v010.rs; no list",
+    "tests/data/v4/COMMIT": "the commit whose engine wrote the format-4 and 5 stores (tests/v4.rs); no list",
+    "tests/data/v4/files-clean/expected.txt": "what a store of format 4 or 5 holds, read by tests/v4.rs and scripts/layout.py; no list",
+    "tests/data/v4/files-clean/segments.txt": "what each segment of a store of format 4 holds, read by tests/v4.rs, web/fixture.test.mjs and scripts/layout.py; no list",
+    "tests/data/v4/files-clean/store/LOCK": "a store of format 4 or 5, read by tests/v4.rs; no list",
+    "tests/data/v4/files-crashed/expected.txt": "what a store of format 4 or 5 holds, read by tests/v4.rs and scripts/layout.py; no list",
+    "tests/data/v4/files-crashed/segments.txt": "what each segment of a store of format 4 holds, read by tests/v4.rs, web/fixture.test.mjs and scripts/layout.py; no list",
+    "tests/data/v4/files-crashed/store/LOCK": "a store of format 4 or 5, read by tests/v4.rs; no list",
+    "tests/data/v4/gen.rs": "the program that writes the format-4 and 5 stores (tests/v4.rs); no list",
+    "tests/data/v4/make.sh": "the script that rebuilds the format-4 and 5 stores (tests/v4.rs); no list",
+    "tests/data/v4/onefile-clean/expected.txt": "what a store of format 4 or 5 holds, read by tests/v4.rs and scripts/layout.py; no list",
+    "tests/data/v4/onefile-clean/store/LOCK": "a store of format 4 or 5, read by tests/v4.rs; no list",
+    "tests/data/v4/onefile-crashed/expected.txt": "what a store of format 4 or 5 holds, read by tests/v4.rs and scripts/layout.py; no list",
+    "tests/data/v4/onefile-crashed/store/LOCK": "a store of format 4 or 5, read by tests/v4.rs; no list",
 }
 
 

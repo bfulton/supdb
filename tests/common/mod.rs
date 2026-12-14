@@ -640,29 +640,30 @@ pub fn plain_slot_bytes(slot: &PlainSlot) -> Vec<u8> {
     out
 }
 
-/// A plain manifest's covered sequence and names as the version-2
-/// manifest of `seq` a writer before the pending flags would have written:
-/// the 25-byte header (magic, sequence, body length, CRC over the sequence
-/// and the body), then the covered sequence, a count, and per name a u16
-/// length and the bytes.
-pub fn manifest_v2_of(slot: &[u8], seq: u64) -> Vec<u8> {
+/// A plain manifest's covered sequence and names as the slot of `seq` a
+/// writer of store format 2 (v0.1.0) would have written: the layout-3
+/// header (magic `SUPDBMAN\x03`, sequence, body length, CRC over the
+/// sequence and the body), then the covered sequence, a count, per name a
+/// u16 length, the bytes and a flags byte, and the format word, 2.
+pub fn manifest_v3_of(slot: &[u8], seq: u64) -> Vec<u8> {
     let read = plain_slot(slot).expect("a plain manifest");
     let mut body = Vec::new();
     body.extend_from_slice(&read.covered.to_le_bytes());
     body.extend_from_slice(&(read.names.len() as u32).to_le_bytes());
-    // The pending flag has no version-2 place.
-    for (name, _) in &read.names {
+    for (name, pending) in &read.names {
         body.extend_from_slice(&(name.len() as u16).to_le_bytes());
         body.extend_from_slice(name.as_bytes());
+        body.push(u8::from(*pending));
     }
+    body.extend_from_slice(&2u32.to_le_bytes());
     let crc = crc32c_from(crc32c_from(0, &seq.to_le_bytes()), &body);
-    let mut v2 = Vec::new();
-    v2.extend_from_slice(b"SUPDBMAN\x02");
-    v2.extend_from_slice(&seq.to_le_bytes());
-    v2.extend_from_slice(&(body.len() as u32).to_le_bytes());
-    v2.extend_from_slice(&crc.to_le_bytes());
-    v2.extend_from_slice(&body);
-    v2
+    let mut v3 = Vec::new();
+    v3.extend_from_slice(b"SUPDBMAN\x03");
+    v3.extend_from_slice(&seq.to_le_bytes());
+    v3.extend_from_slice(&(body.len() as u32).to_le_bytes());
+    v3.extend_from_slice(&crc.to_le_bytes());
+    v3.extend_from_slice(&body);
+    v3
 }
 
 /// Whether `name` in `d` is a run's temp file: `direct-*.tmp` with
