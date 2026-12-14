@@ -752,6 +752,7 @@ pub(crate) mod vdso {
     #[cfg(feature = "cipher")]
     #[cfg(target_arch = "x86_64")]
     const NAME: &[u8] = b"__vdso_getrandom";
+    #[cfg(feature = "cipher")]
     #[cfg(target_arch = "aarch64")]
     const NAME: &[u8] = b"__kernel_getrandom";
 
