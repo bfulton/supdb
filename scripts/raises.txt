@@ -394,7 +394,6 @@ tests/data/unreached.txt	src/db.rs impl Maint::fn plan_mark	0	2	wave 1's, measur
 tests/data/unreached.txt	src/db.rs impl Maint::fn plan_once	0	44	wave 1's, measured by a whole cover run of the base ddf5f02d on its own (scripts/check.sh cover, a worktree of the base, Dec 13), this change absent
 tests/data/unreached.txt	src/db.rs impl Maint::fn refused_answer	0	1	wave 1's, measured by a whole cover run of the base ddf5f02d on its own (scripts/check.sh cover, a worktree of the base, Dec 13), this change absent
 tests/data/unreached.txt	src/db.rs impl Maint::fn seal_dir_sync	0	1	wave 1's, measured by a whole cover run of the base ddf5f02d on its own (scripts/check.sh cover, a worktree of the base, Dec 13), this change absent
-tests/data/unreached.txt	src/db.rs impl Maint::fn second_look_due	0	4	wave 1's, measured by a whole cover run of the base ddf5f02d on its own (scripts/check.sh cover, a worktree of the base, Dec 13), this change absent
 tests/data/unreached.txt	src/db.rs impl Maint::fn slot_watch_told	0	1	wave 1's, measured by a whole cover run of the base ddf5f02d on its own (scripts/check.sh cover, a worktree of the base, Dec 13), this change absent
 tests/data/unreached.txt	src/db.rs impl Maint::fn stop	2	4	wave 1's, measured by a whole cover run of the base ddf5f02d on its own (scripts/check.sh cover, a worktree of the base, Dec 13), this change absent
 tests/data/unreached.txt	src/db.rs impl MemTable::fn append_ordered	0	4	wave 1's, measured by a whole cover run of the base ddf5f02d on its own (scripts/check.sh cover, a worktree of the base, Dec 13), this change absent
@@ -493,3 +492,7 @@ tests/data/unreached.txt	src/ordindex.rs impl Builder::fn finish_from	0	2	wave 1
 tests/data/unreached.txt	src/ordindex.rs impl Composer::fn finish	0	2	wave 1's, measured by a whole cover run of the base ddf5f02d on its own (scripts/check.sh cover, a worktree of the base, Dec 13), this change absent
 tests/data/unreached.txt	src/ordindex.rs impl Composer::fn finish_bound	0	2	wave 1's, measured by a whole cover run of the base ddf5f02d on its own (scripts/check.sh cover, a worktree of the base, Dec 13), this change absent
 tests/data/unreached.txt	src/ordindex.rs impl Composer::fn new	0	2	wave 1's, measured by a whole cover run of the base ddf5f02d on its own (scripts/check.sh cover, a worktree of the base, Dec 13), this change absent
+tests/data/unreached.txt	src/db.rs impl Db::fn seal_live	1	3	a race row: a branch only some schedules reach, at the largest count read in the whole runs of 24bb2129, 879532a6 and c4b51377 (three)
+tests/data/unreached.txt	src/db.rs impl Maint::fn second_look_due	0	6	a race row: a branch only some schedules reach, at the largest count read in the whole runs of 24bb2129, 879532a6 and c4b51377 (three)
+tests/data/unreached.txt	src/db.rs impl Reader::fn settle_each	10	11	a race row: a branch only some schedules reach, at the largest count read in the whole runs of 24bb2129, 879532a6 and c4b51377 (three)
+tests/data/unreached.txt	src/db.rs impl Snapshot::fn peek	0	3	a race row: a branch only some schedules reach, at the largest count read in the whole runs of 24bb2129, 879532a6 and c4b51377 (three)

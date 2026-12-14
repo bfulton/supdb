@@ -184,7 +184,7 @@ src/db.rs	impl MemTable::fn stream_eq_contig	11	untested
 src/db.rs	impl Reader::fn settle_pending_more	11	untested
 src/db.rs	impl Db::fn unwrite_run_batch	10	untested
 src/db.rs	impl PieceWriter::fn put_encoded	10	untested
-src/db.rs	impl Reader::fn settle_each	10	untested
+src/db.rs	impl Reader::fn settle_each	11	race	a settle's batch given up at an abandon ask between keys (n % 64 == 63): 10 on the base and before, 11, 11, 10 in the three runs of c4b51377; a branch a schedule reaches, held at the largest until a seam holds it
 src/db.rs	impl Db::fn drop_staged_run	9	untested
 src/db.rs	impl MemTable::fn stream_read_contig	9	untested
 src/db.rs	impl Reader::fn part_cut_z	9	untested
@@ -243,7 +243,7 @@ src/db.rs	impl Db::fn write_shared_own	4	untested
 src/db.rs	impl KeyList::fn push_last_again	4	untested
 src/db.rs	impl Maint::fn drain	4	untested
 src/db.rs	impl Maint::fn key_check_return	4	untested
-src/db.rs	impl Maint::fn second_look_due	4	untested
+src/db.rs	impl Maint::fn second_look_due	6	race	the segment work's second look, its due-ness by the clock and the turns between: 6, 4, 2 lines in the three runs of c4b51377 (4 and 2 before); a branch a schedule reaches, held at the largest until a seam holds it
 src/db.rs	impl Maint::fn stop	4	untested
 src/db.rs	impl Maint::fn write_slot	4	untested
 src/db.rs	impl Maint::fn z_reading	4	untested
@@ -479,7 +479,7 @@ src/db.rs	impl Db::fn note_loose_run	1	untested
 src/db.rs	impl Db::fn run_commit_failed	1	untested
 src/db.rs	impl Db::fn run_refusals	1	untested
 src/db.rs	impl Db::fn run_walked	1	untested
-src/db.rs	impl Db::fn seal_live	1	untested
+src/db.rs	impl Db::fn seal_live	3	race	a seal that meets the segment work's stop takes its error or its flag by which the stop posted first, and a seal's WAL sync failure under seal_rotates_wal: 1, 1, 3 lines in three whole runs of the group on c4b51377 and two on 24bb2129 and 879532a6 (3 in 879532a6 and the third of c4b51377's); a branch a schedule reaches, held at the largest until a seam holds it
 src/db.rs	impl Db::fn stop_trimmer	1	untested
 src/db.rs	impl Db::fn sync_run	1	untested
 src/db.rs	impl Db::fn sync_wal	1	untested
@@ -650,6 +650,7 @@ src/db.rs	impl<'s>BuildCtx<'s>::fn table_bounds	1	untested
 src/db.rs	impl<R:MergeRest>Emitter<'_, R>::fn cut	1	untested
 src/db.rs	impl<T>Grown<T>::fn chunk_made	1	untested
 src/db.rs	impl<T>Grown<T>::fn get_past	1	untested
+src/db.rs	impl Snapshot::fn peek	3	race	#[inline(always)]: its own lines counted only where a caller's copy was not inlined, 3 in 879532a6's run and 0 in every other; held at the largest until the instrumented build's inlining is pinned
 src/db/blocks.rs	impl PieceBuf::fn leave_for_heap	13	untested
 src/db/blocks.rs	impl<T:Copy>BigVec<T>::fn grow_heap	6	untested
 src/db/blocks.rs	impl PieceBuf::fn heap_block	5	untested
