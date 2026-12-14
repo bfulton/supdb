@@ -655,7 +655,7 @@ pub(crate) struct Pager {
     /// The evictor's wait: true while a wake is owed.
     wake: Mutex<bool>,
     /// Whether the evictor has been told since it last looked (`nudge`).
-    told: AtomicBool,
+    told: Flag,
     woken: Condvar,
     stop: AtomicBool,
     thread: Mutex<Option<std::thread::JoinHandle<()>>>,
@@ -720,7 +720,7 @@ impl Pager {
             hard: AtomicU64::new(0),
             swamp: AtomicU64::new(0),
             follow,
-            told: AtomicBool::new(false),
+            told: Flag(AtomicBool::new(false)),
             limit: AtomicU64::new(limit),
             held: AtomicU64::new(0),
             unbacked: AtomicU64::new(0),
@@ -1080,7 +1080,7 @@ impl Pager {
     /// -- a scan, a merge, a builder -- slept on that lock a few thousand
     /// times a pass of ten thousand scans.
     fn nudge(&self) {
-        if self.told.swap(true, Ordering::AcqRel) {
+        if !tell::<true, _>(&self.told) {
             return;
         }
         let mut owed = lock(&self.wake);
@@ -1199,7 +1199,7 @@ impl Pager {
             }
             // Cleared before the look: a fill counted before this is in
             // what the look reads, and one after it tells again (`nudge`).
-            p.told.store(false, Ordering::Release);
+            clear_told::<true, _>(&p.told);
             p.follow_room();
             let idle = !p.pass();
             if idle {
@@ -1564,7 +1564,7 @@ pub(crate) struct Paged {
     /// comes where it has not: an envelope opens advised for reads far
     /// apart (`Back::open`), and a segment a seal lands readable is a
     /// memory file when its open advises it (`db::Seg::open_full`).
-    around: AtomicBool,
+    around: Flag,
     /// What the file is called, for an error.
     label: String,
     /// A file the store can make again, a form file (`zpg-<..>.zpg`, kept as
@@ -1742,7 +1742,7 @@ impl Paged {
                 .map(|_| AtomicBool::new(false))
                 .collect(),
             back: OnceLock::new(),
-            around: AtomicBool::new(false),
+            around: Flag(AtomicBool::new(false)),
             label: label.to_string(),
             regenerable: label.ends_with(".zpg") || label.ends_with(".z"),
             present: AtomicUsize::new(if first == EMPTY { 0 } else { chunks }),
@@ -1843,13 +1843,15 @@ impl Paged {
             ));
         }
         trace_back(&self.label, &back);
-        if self.back.set(back).is_ok() {
+        // The advice the view was given before it had an envelope, read
+        // after the set (`back_then_around`), as `advise` writes the word
+        // before it reads the envelope: one of the two applies it.
+        let (set, around) =
+            back_then_around::<true, _>(|| self.back.set(back).is_ok(), &self.around);
+        if set {
             self.pager.unbacked.fetch_sub(self.len, Ordering::Relaxed);
         }
-        // The advice the view was given before it had an envelope. Read
-        // after the set, as `advise` writes the word before it reads the
-        // envelope, so one of the two applies it.
-        if self.around.load(Ordering::SeqCst) {
+        if around {
             self.advise_back(false);
         }
         self.pager.nudge();
@@ -1865,12 +1867,16 @@ impl Paged {
     /// next chunks' ciphertext in beside the one asked for.
     fn advise_back(&self, random: bool) {
         if let Some(b) = self.back.get() {
-            let _ = b.map.advise(if random {
-                memmap2::Advice::Random
-            } else {
-                memmap2::Advice::Normal
-            });
+            Paged::advise_this(b, random);
         }
+    }
+
+    fn advise_this(b: &Back, random: bool) {
+        let _ = b.map.advise(if random {
+            memmap2::Advice::Random
+        } else {
+            memmap2::Advice::Normal
+        });
     }
 
     fn chunk_len(&self, c: usize) -> usize {
@@ -2430,8 +2436,9 @@ impl Paging for Paged {
     /// that is not present comes from (`Paged::advise_back`), and the
     /// advice kept for an envelope the file has not yet.
     fn advise(&self, random: bool) {
-        self.around.store(!random, Ordering::SeqCst);
-        self.advise_back(random);
+        if let Some(b) = around_then_back::<true, _, _>(&self.around, !random, || self.back.get()) {
+            Paged::advise_this(b, random);
+        }
     }
 
     /// The chunks of the range a read would not wait on the device for:
@@ -3719,6 +3726,207 @@ pub(crate) fn secret_aead<A: Aead + Send + Sync + 'static>(
     make: impl FnOnce() -> A,
 ) -> Result<SecretAead> {
     Ok(secret::Secret::place(make)?.map_ptr(|p| p as *mut DynAead))
+}
+
+/// Two store-buffering pairs (`CLAUDE.md`, "Concurrency") meet in the
+/// cache. Each side publishes and then reads what the other side
+/// publishes, with a sequentially consistent fence between the two, so
+/// that of the two sides one reads the other's publish:
+/// - a fill's count (`held` in `add`, `unbacked` in `back`) and then its
+///   telling (`tell`), against the evictor's clear of the flag and then its
+///   look at the counts (`clear_told`, `run`). Missed both ways, the fill
+///   reads the flag still set and tells nobody, while the evictor's look
+///   reads the count without the fill: the cache stays over its budget
+///   until the evictor's idle wait ends;
+/// - an envelope set and then the advice word read (`back_then_around`),
+///   against the advice word written and then the envelope read
+///   (`around_then_back`). Missed both ways, the envelope keeps the advice
+///   it was made with.
+///
+/// `FENCED` false is a pair without its fence, which the litmus tests run
+/// to show what the fence is for. The cache's own code passes true.
+#[cfg(feature = "cipher")]
+#[inline(always)]
+fn pair_fence<const FENCED: bool, W: PairWord>() {
+    if FENCED {
+        W::fence(Ordering::SeqCst);
+    }
+}
+
+/// A word of the two pairs, as their functions take it: the cache's flag
+/// (`Flag`), and under `cfg(loom)` the model checker's (`LoomFlag`,
+/// `loom_models`), whose fence is its own.
+#[cfg(feature = "cipher")]
+trait PairWord {
+    fn load(&self, order: Ordering) -> bool;
+    fn store(&self, v: bool, order: Ordering);
+    fn swap(&self, v: bool, order: Ordering) -> bool;
+    fn fence(order: Ordering);
+}
+
+/// A flag one of the two pairs is about: the evictor's `told`, a file's
+/// `around`.
+#[cfg(feature = "cipher")]
+struct Flag(AtomicBool);
+
+#[cfg(feature = "cipher")]
+impl PairWord for Flag {
+    #[inline(always)]
+    fn load(&self, order: Ordering) -> bool {
+        self.0.load(order)
+    }
+    #[inline(always)]
+    fn store(&self, v: bool, order: Ordering) {
+        self.0.store(v, order)
+    }
+    #[inline(always)]
+    fn swap(&self, v: bool, order: Ordering) -> bool {
+        self.0.swap(v, order)
+    }
+    #[inline(always)]
+    fn fence(order: Ordering) {
+        std::sync::atomic::fence(order)
+    }
+}
+
+/// A flag under the model checker.
+#[cfg(all(loom, feature = "cipher"))]
+struct LoomFlag(loom::sync::atomic::AtomicBool);
+
+#[cfg(all(loom, feature = "cipher"))]
+impl PairWord for LoomFlag {
+    fn load(&self, order: Ordering) -> bool {
+        self.0.load(order)
+    }
+    fn store(&self, v: bool, order: Ordering) {
+        self.0.store(v, order)
+    }
+    fn swap(&self, v: bool, order: Ordering) -> bool {
+        self.0.swap(v, order)
+    }
+    fn fence(order: Ordering) {
+        loom::sync::atomic::fence(order)
+    }
+}
+
+/// A fill's telling, after its count: true where the flag was clear, and
+/// the caller wakes the evictor.
+#[cfg(feature = "cipher")]
+#[inline(always)]
+fn tell<const FENCED: bool, W: PairWord>(told: &W) -> bool {
+    pair_fence::<FENCED, W>();
+    !told.swap(true, Ordering::AcqRel)
+}
+
+/// The evictor's clear of the flag, before its look at the counts.
+#[cfg(feature = "cipher")]
+#[inline(always)]
+fn clear_told<const FENCED: bool, W: PairWord>(told: &W) {
+    told.store(false, Ordering::Release);
+    pair_fence::<FENCED, W>();
+}
+
+/// An envelope set (`set`, true where this call set it), then the advice
+/// word read: whether this call set it, and whether the word asks for
+/// reading around.
+#[cfg(feature = "cipher")]
+#[inline(always)]
+fn back_then_around<const FENCED: bool, W: PairWord>(
+    set: impl FnOnce() -> bool,
+    around: &W,
+) -> (bool, bool) {
+    let set = set();
+    pair_fence::<FENCED, W>();
+    (set, around.load(Ordering::SeqCst))
+}
+
+/// The advice word written, then the envelope read (`get`): the envelope
+/// to advise now, where the file has one.
+#[cfg(feature = "cipher")]
+#[inline(always)]
+fn around_then_back<const FENCED: bool, W: PairWord, R>(
+    around: &W,
+    to: bool,
+    get: impl FnOnce() -> R,
+) -> R {
+    around.store(to, Ordering::SeqCst);
+    pair_fence::<FENCED, W>();
+    get()
+}
+
+/// The cache's two store-buffering pairs (`pair_fence`) under the model
+/// checker (`sh scripts/check.sh loom`): each side the cache's own function
+/// over `loom`'s atomics (`PairWord`), explored across every
+/// interleaving the bounds admit. Built only with `--cfg loom` and the cipher. Kept here
+/// rather than in `db::loom_models`, which the wall keeps from naming the
+/// cache (`tests/data/couplings.txt`).
+#[cfg(all(test, loom, feature = "cipher"))]
+mod loom_models {
+    use std::sync::atomic::Ordering::{Acquire, Relaxed, Release};
+
+    fn model(f: impl Fn() + Sync + Send + 'static) {
+        let mut b = loom::model::Builder::new();
+        b.preemption_bound = Some(2);
+        b.max_branches = 100_000;
+        b.check(f);
+    }
+
+    /// The telling (`tell`, `clear_told`): a fill counts and then tells,
+    /// while the evictor clears the flag and then looks at the count. With
+    /// a fence between each side's two, one of the two reads the other's
+    /// word: the fill tells the evictor, or the evictor's look counts the
+    /// fill.
+    #[test]
+    fn a_fills_telling_or_the_evictors_look_reads_the_other() {
+        model(|| {
+            let w = loom::sync::Arc::new((
+                super::LoomFlag(loom::sync::atomic::AtomicBool::new(true)),
+                loom::sync::atomic::AtomicU64::new(0),
+            ));
+            let f = w.clone();
+            let filler = loom::thread::spawn(move || {
+                f.1.fetch_add(1, Relaxed);
+                super::tell::<true, _>(&f.0)
+            });
+            super::clear_told::<true, _>(&w.0);
+            let counted = w.1.load(Relaxed) == 1;
+            let told = filler.join().unwrap();
+            assert!(
+                told || counted,
+                "the telling and the look missed each other"
+            );
+        });
+    }
+
+    /// An envelope set against an advice given (`back_then_around`,
+    /// `around_then_back`): the set reads the advice word after it, the
+    /// advice reads the envelope after its word, and one of the two
+    /// applies the advice. The envelope's cell stands in for `OnceLock`'s,
+    /// which completes a set with a release and reads with an acquire.
+    #[test]
+    fn an_envelopes_set_or_an_advice_reads_the_other() {
+        model(|| {
+            let w = loom::sync::Arc::new((
+                loom::sync::atomic::AtomicU64::new(0),
+                super::LoomFlag(loom::sync::atomic::AtomicBool::new(false)),
+            ));
+            let s = w.clone();
+            let setter = loom::thread::spawn(move || {
+                super::back_then_around::<true, _>(
+                    || {
+                        s.0.store(1, Release);
+                        true
+                    },
+                    &s.1,
+                )
+                .1
+            });
+            let backed =
+                super::around_then_back::<true, _, _>(&w.1, true, || w.0.load(Acquire) == 1);
+            let around = setter.join().unwrap();
+            assert!(backed || around, "the set and the advice missed each other");
+        });
+    }
 }
 
 #[cfg(all(test, target_os = "linux", feature = "cipher"))]
@@ -5365,5 +5573,215 @@ mod tests {
         assert!(flags_at(m as usize).iter().any(|f| f == "dd"));
         // SAFETY: the mapping just made, read by nobody.
         unsafe { plain_unmap(m, STREAM_BUF) };
+    }
+
+    /// The cache's two store-buffering pairs (`pair_fence`), each side run
+    /// by the cache's own function at its own orderings, round after
+    /// round with the two sides' starts moved against each other. A round
+    /// is missed where each side read the other's word as it stood before
+    /// the round: the outcome the fence is for.
+    mod pairs {
+        use super::super::{around_then_back, back_then_around, clear_told, tell, Flag};
+        use std::sync::atomic::{
+            AtomicBool, AtomicU64,
+            Ordering::{Acquire, Relaxed, Release},
+        };
+        use std::sync::{Arc, OnceLock};
+
+        /// `at` waited for until it reads `v`: spun, then yielded.
+        fn wait(at: &AtomicU64, v: u64) {
+            let mut spins = 0u32;
+            while at.load(Acquire) != v {
+                if spins < 256 {
+                    spins += 1;
+                    std::hint::spin_loop();
+                } else {
+                    std::thread::yield_now();
+                }
+            }
+        }
+
+        fn delay(n: u64) {
+            for k in 0..n {
+                std::hint::black_box(k);
+            }
+        }
+
+        /// These tests' spinning one at a time, as the engine's litmus
+        /// tests are (`db::spin_alone`, which the wall keeps this module
+        /// from naming): two at once on a box of four cores leave a round's
+        /// threads descheduled a quantum at a time.
+        fn spin_alone() -> std::sync::MutexGuard<'static, ()> {
+            static ALONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+            ALONE.lock().unwrap_or_else(|p| p.into_inner())
+        }
+
+        /// A round's delay for a side: 0 to 15 turns, from the round and
+        /// the side by a multiplicative hash.
+        fn jitter(i: u64, side: u64) -> u64 {
+            (i.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ side.wrapping_mul(0xc2b2_ae3d_27d4_eb4f)) >> 60
+        }
+
+        struct Telling {
+            told: Flag,
+            held: AtomicU64,
+            go: AtomicU64,
+            filled: AtomicU64,
+            looked: AtomicU64,
+            woke: AtomicBool,
+        }
+
+        /// The rounds of `n` whose fill read the flag still set, so told
+        /// nobody, while the evictor's look read the count without the
+        /// fill: a fill's count and `tell`, against `clear_told` and the
+        /// look at the count, at `add`'s and `held`'s orderings.
+        fn telling<const FENCED: bool>(n: u64) -> u64 {
+            let w = Arc::new(Telling {
+                told: Flag(AtomicBool::new(true)),
+                held: AtomicU64::new(0),
+                go: AtomicU64::new(0),
+                filled: AtomicU64::new(0),
+                looked: AtomicU64::new(0),
+                woke: AtomicBool::new(false),
+            });
+            let f = w.clone();
+            let filler = std::thread::spawn(move || {
+                for i in 1..=n {
+                    wait(&f.go, i);
+                    delay(jitter(i, 1));
+                    f.held.fetch_add(1, Relaxed);
+                    let woke = tell::<FENCED, _>(&f.told);
+                    f.woke.store(woke, Relaxed);
+                    f.filled.store(i, Release);
+                }
+            });
+            let e = w.clone();
+            let evictor = std::thread::spawn(move || {
+                let mut missed = 0;
+                for i in 1..=n {
+                    wait(&e.go, i);
+                    delay(jitter(i, 2));
+                    clear_told::<FENCED, _>(&e.told);
+                    let saw = e.held.load(Relaxed);
+                    wait(&e.filled, i);
+                    if !e.woke.load(Relaxed) && saw < i {
+                        missed += 1;
+                    }
+                    e.looked.store(i, Release);
+                }
+                missed
+            });
+            for i in 1..=n {
+                // The flag set, as a telling before the round left it.
+                w.told.0.store(true, Relaxed);
+                w.go.store(i, Release);
+                wait(&w.looked, i);
+            }
+            filler.join().unwrap();
+            evictor.join().unwrap()
+        }
+
+        /// The rounds of `n` whose envelope's set read the advice word
+        /// unwritten while the advice read no envelope: `back_then_around`
+        /// against `around_then_back`, each round over a cell and a word of
+        /// its own.
+        fn advice<const FENCED: bool>(n: u64) -> u64 {
+            struct Advice {
+                cells: Vec<OnceLock<u64>>,
+                around: Vec<Flag>,
+                go: AtomicU64,
+                set: AtomicU64,
+                advised: AtomicU64,
+                saw_around: AtomicBool,
+            }
+            let w = Arc::new(Advice {
+                cells: (0..=n).map(|_| OnceLock::new()).collect(),
+                around: (0..=n).map(|_| Flag(AtomicBool::new(false))).collect(),
+                go: AtomicU64::new(0),
+                set: AtomicU64::new(0),
+                advised: AtomicU64::new(0),
+                saw_around: AtomicBool::new(false),
+            });
+            let s = w.clone();
+            let setter = std::thread::spawn(move || {
+                for i in 1..=n {
+                    let k = i as usize;
+                    wait(&s.go, i);
+                    delay(jitter(i, 1));
+                    let (set, around) =
+                        back_then_around::<FENCED, _>(|| s.cells[k].set(i).is_ok(), &s.around[k]);
+                    assert!(set, "premise: the round's envelope set once");
+                    s.saw_around.store(around, Relaxed);
+                    s.set.store(i, Release);
+                }
+            });
+            let a = w.clone();
+            let adviser = std::thread::spawn(move || {
+                let mut missed = 0;
+                for i in 1..=n {
+                    let k = i as usize;
+                    wait(&a.go, i);
+                    delay(jitter(i, 2));
+                    let seen =
+                        around_then_back::<FENCED, _, _>(&a.around[k], true, || a.cells[k].get());
+                    let seen = seen.is_some();
+                    wait(&a.set, i);
+                    if !seen && !a.saw_around.load(Relaxed) {
+                        missed += 1;
+                    }
+                    a.advised.store(i, Release);
+                }
+                missed
+            });
+            for i in 1..=n {
+                w.go.store(i, Release);
+                wait(&w.advised, i);
+            }
+            setter.join().unwrap();
+            adviser.join().unwrap()
+        }
+
+        #[test]
+        fn a_fills_telling_and_the_evictors_look_never_miss_each_other() {
+            let _alone = spin_alone();
+            let missed = telling::<true>(2_000_000);
+            println!("rounds whose telling and look missed each other: {missed} of 2000000");
+            assert_eq!(missed, 0, "a telling and a look that missed each other");
+        }
+
+        /// Without the fence the processors show the pair's outcome: the
+        /// evictor's clear is a release store and its look a relaxed load,
+        /// which x86-64 and aarch64 both let pass the store. Rounds of a
+        /// million until one shows it, twenty at most. Under qemu-user,
+        /// which orders the guest's accesses its own way, the outcome is
+        /// not asked for (`supdb_emulated`).
+        #[test]
+        fn a_fills_telling_and_a_look_without_the_fence_can_miss_each_other() {
+            let _alone = spin_alone();
+            let (mut ran, mut missed) = (0, 0);
+            while missed == 0 && ran < 20_000_000 {
+                missed += telling::<false>(1_000_000);
+                ran += 1_000_000;
+            }
+            println!("rounds whose bare telling and look missed each other: {missed} of {ran}");
+            #[cfg(not(supdb_emulated))]
+            assert!(missed > 0, "the processors never showed the pair's outcome");
+        }
+
+        /// Without the fence the processors here do not show this pair's
+        /// outcome: `OnceLock` completes a set with a swap, and the advice
+        /// word is written `SeqCst`, each a full barrier on x86-64 (`xchg`)
+        /// and, on aarch64 without RCpc, a release that the next acquiring
+        /// load (`ldar`) is ordered after. The memory model does not give
+        /// that order, and the model checker shows the pair missing with
+        /// the set's fence gone (`loom_models::an_envelopes_set_or_an_
+        /// advice_reads_the_other`, `scripts/loom.sh`'s red input `set`).
+        #[test]
+        fn an_envelopes_set_and_an_advice_never_miss_each_other() {
+            let _alone = spin_alone();
+            let missed = advice::<true>(1_000_000);
+            println!("rounds whose set and advice missed each other: {missed} of 1000000");
+            assert_eq!(missed, 0, "a set and an advice that missed each other");
+        }
     }
 }

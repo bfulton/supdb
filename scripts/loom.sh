@@ -3,7 +3,8 @@
 # of scripts/check.sh: the lib built with `--cfg loom`, under which the
 # atomics of the pins, the retire lists, the state pointer's publish and a
 # shared table's stripes are loom's (src/sync.rs), and the models of
-# src/db/loom_models.rs explored, each required by name to pass.
+# src/db/loom_models.rs and the cache's of src/db/pager.rs explored, each
+# required by name to pass.
 #
 #   sh scripts/loom.sh           # prints `loom: ok (...)`
 #
@@ -31,6 +32,15 @@
 #                     (`seq_kept`), and the writer's test for a hold taken
 #                     gone (`shared_lock`): a torn copy kept, two holds at
 #                     once.
+#   the telling       the fence before a fill's telling gone
+#                     (`pager::tell`): the fill reads the flag still set
+#                     while the evictor's look reads the count without it;
+#   the set           the fence after an envelope's set gone
+#                     (`pager::back_then_around`): the set reads the advice
+#                     word unwritten while the advice reads no envelope.
+#                     The advice's side keeps its own fence: the pair
+#                     fenced on one side only, which the memory model does
+#                     not order.
 # Two mutants of the wake's pair survive and are not red inputs: the
 # push's count weakened to relaxed (`RetireList::push`) and the
 # retirement's read of the flag weakened (`asleep_seen`). The sweep that
@@ -94,19 +104,22 @@ db::loom_models::a_handles_read_ending_beside_a_quiet_sweep_leaves_nothing_behin
 db::loom_models::a_snapshots_release_beside_a_quiet_sweep_leaves_nothing_behind
 db::loom_models::a_retirement_no_leave_sweeps_beside_a_quiet_sweep_leaves_nothing_behind
 db::loom_models::a_pin_in_a_chunk_made_beside_a_sweep_holds_what_it_read
+db::pager::loom_models::a_fills_telling_or_the_evictors_look_reads_the_other
+db::pager::loom_models::an_envelopes_set_or_an_advice_reads_the_other
 "
 
 # run DIR TARGET LOG [FILTER...]: the models of DIR, the log to LOG; the
-# exit of the test run.
+# exit of the test run. Built with the cipher, which the cache's models are
+# compiled under.
 run() {
   d=$1; t=$2; log=$3; shift 3
-  (cd "$d" && CARGO_TARGET_DIR="$t" cargo test --profile checked --lib "$@" \
+  (cd "$d" && CARGO_TARGET_DIR="$t" cargo test --profile checked --lib --features cipher "$@" \
     -- --test-threads=1 > "$log" 2>&1)
 }
 
 # 1. The tree: every model, by name.
 log="$work/tree.log"
-run "$root" "$root/target/loom" "$log" db::loom_models::
+run "$root" "$root/target/loom" "$log" loom_models::
 tree=$?
 for m in $MODELS; do
   grep -q "^test $m \.\.\. ok$" "$log" || {
@@ -116,7 +129,7 @@ for m in $MODELS; do
 done
 [ "$tree" = 0 ] || fail "the models' run failed ($log)"
 n=$(printf '%s\n' $MODELS | grep -c .)
-ran=$(grep -c '^test db::loom_models::.* \.\.\. ok$' "$log")
+ran=$(grep -c '^test db::\(pager::\)\{0,1\}loom_models::.* \.\.\. ok$' "$log")
 [ "$ran" = "$n" ] || fail "$ran models passed and the list names $n: a model not listed here ($log)"
 
 # 2. The red inputs: NAME FILE MODEL WORDS, then the text and its mutant on
@@ -277,6 +290,22 @@ red resweep src/db.rs db::loom_models::a_handles_read_ending_beside_a_quiet_swee
         return QuietEnd::Floor;
     }
     QuietEnd::Sleep
+EOF
+
+red tell src/db/pager.rs db::pager::loom_models::a_fills_telling_or_the_evictors_look_reads_the_other \
+  "the telling and the look missed each other" <<'EOF'
+fn tell<const FENCED: bool, W: PairWord>(told: &W) -> bool {
+    pair_fence::<FENCED, W>();
+=>
+fn tell<const FENCED: bool, W: PairWord>(told: &W) -> bool {
+EOF
+
+red set src/db/pager.rs db::pager::loom_models::an_envelopes_set_or_an_advice_reads_the_other \
+  "the set and the advice missed each other" <<'EOF'
+    let set = set();
+    pair_fence::<FENCED, W>();
+=>
+    let set = set();
 EOF
 
 echo "loom: ok ($n models)"
