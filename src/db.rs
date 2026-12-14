@@ -81148,20 +81148,28 @@ mod shared_table {
         const WRITERS: u64 = 4;
         let m = table(256 << 20);
         let stop = std::sync::atomic::AtomicBool::new(false);
+        // The readers that have counted a read of a written key: the run
+        // ends only once every one has, whenever the scheduler first ran
+        // it, so a reader paused past the writers' last round still reads.
+        let have_read = std::sync::atomic::AtomicUsize::new(0);
         let go = std::sync::Barrier::new(WRITERS as usize);
         let uniform = |v: &[u8]| v.iter().all(|&b| b == v[0]);
         std::thread::scope(|s| {
             let readers: Vec<_> = (0..2)
                 .map(|_| {
-                    let (m, stop) = (&m, &stop);
+                    let (m, stop, have_read) = (&m, &stop, &have_read);
                     s.spawn(move || {
                         let mut seen = 0u64;
                         while !stop.load(Relaxed) {
+                            let before = seen;
                             for i in 0..KEYS {
                                 if let Some(Some(v)) = head_value(m, &key(i)) {
                                     assert!(uniform(&v), "a value torn between two writes");
                                     seen += 1;
                                 }
+                            }
+                            if before == 0 && seen > 0 {
+                                have_read.fetch_add(1, Relaxed);
                             }
                         }
                         seen
@@ -81171,10 +81179,11 @@ mod shared_table {
                     // A walk of the entries by number, as a snapshot's sort
                     // and a seal take them: every entry under the length is
                     // written whole.
-                    let (m, stop) = (&m, &stop);
+                    let (m, stop, have_read) = (&m, &stop, &have_read);
                     s.spawn(move || {
                         let mut seen = 0u64;
                         while !stop.load(Relaxed) {
+                            let before = seen;
                             for id in 0..m.len() {
                                 let e = m.entry(id);
                                 let head = MemTable::head(e);
@@ -81187,6 +81196,9 @@ mod shared_table {
                                     assert!(uniform(v) && v.len() == 100, "entry {id}'s head");
                                 }
                                 seen += 1;
+                            }
+                            if before == 0 && seen > 0 {
+                                have_read.fetch_add(1, Relaxed);
                             }
                         }
                         seen
@@ -81226,6 +81238,13 @@ mod shared_table {
                 })
                 .collect();
             let done: Vec<_> = writers.into_iter().map(|h| h.join()).collect();
+            // Every reader's read of a written key waited for, then the
+            // stop: bounded, and the stop stored whatever the wait found,
+            // so a reader that never reads fails the test and parks none.
+            let all_read = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                crate::bytes::wait_for("a reader read nothing", || have_read.load(Relaxed) == 3)
+            }))
+            .is_ok();
             stop.store(true, Relaxed);
             let reads: Vec<_> = readers.into_iter().map(|h| h.join()).collect();
             for d in done {
@@ -81239,6 +81258,7 @@ mod shared_table {
                     Err(p) => std::panic::resume_unwind(p),
                 }
             }
+            assert!(all_read, "a reader read nothing");
         });
         let st = m.shared.as_deref().unwrap();
         assert_eq!(st.claimed.load(Acquire), KEYS as usize, "one entry a key");
