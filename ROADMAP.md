@@ -1651,6 +1651,18 @@ such citation to its commit.
   standing until the next value is asked for. `supdb-cursor` is the arm
   that measures it. Done when the cursor reads at or above LMDB in every
   scan cell of both loads, in both sittings.
+- [ ] **A scan with the registers it had before the error type.** With
+  every public call answering `supdb::Result` (`69f814ac`),
+  `Reader::scan` on the compact and stride scans moves three values through
+  the stack that it kept in registers: 422,979 instructions of its own
+  over `lag0_probe supdb-nocachezpages 100000 1` toggled on
+  `supdb_bench::engines::supdb_range`, where `c92220ab` reads 414,979, and
+  `Reader::scan` +1.001 an op in `sh scripts/cost.sh 80ca119 scan_z` at
+  `eb36ca7c`, held by a bound in `scripts/cost-hot.txt`. The scan's own
+  conversion of its answer is not it: `scan` answering `io::Result` reads
+  the same. The spill is in a function the change reaches that is inlined
+  into `scan`. Done when that function is named, the spill is taken out,
+  `lag0_probe`'s `scan` reads 414,979 or less, and the bound is gone.
 - [ ] **Tests that wait for a count, and runs nobody starts.** Tests sleep
   where a count would say the event happened, the test files each carry a
   copy of the scratch-directory helper, nothing measures which lines the
