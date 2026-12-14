@@ -626,18 +626,6 @@ a tenth behind its comparator or behind a shape the engine already reaches.
   arm's, the comparators' included; no banked row has them yet. Done when
   a full row at the final tree carries them, drawn as figures with the
   comparators' beside them.
-- [ ] **The tests' seams behind a feature.** `Options` and `Db` carry the
-  tests' seams as public items hidden from the docs: failures to inject
-  (`fail_open_slot_sync`, `tear_open_slot_write`, `zpages_inject`, the
-  `fail_next_*` methods), holds, and counters; and the library reads its
-  environment, `SUPDB_FENCE_TARGET` changing what a writer puts on disk.
-  There is no cargo feature, so every build ships them and an option's
-  name is a promise. Done when the seams and the environment's switches
-  compile only under a `testing` feature the tests and the suite turn on,
-  a build without it has none of them and `cost` reads it no dearer, and
-  the options a finished or a refuted experiment left are gone or are the
-  suite's own.
-
 - [ ] **A handle's scan behind a run's batch a kept failure cut.** A commit
   on an open ordered run that answers a kept failure cuts its batch out of
   the run's table and leaves the table live (`Db::cut_run_at_mark`,
@@ -1593,14 +1581,6 @@ a tenth behind its comparator or behind a shape the engine already reaches.
   bar met, and the branch is merged onto the base with the whole gate;
   if the bins miss, the owner decides between the global allocator with
   the trim and this heap with the counts of each.
-- [ ] **The clear store's price held by its types.** "A store in the clear
-  pays nothing for encryption" is held by counting instructions by function
-  (`cost`), a group outside the default set whose verdict moves with
-  inlining ("The count's verdict by function", above), and the read path
-  carries shapes made for the count. Done when the cipher's paths are
-  compiled out of a store in the clear by a type or a feature, so that the
-  property is the build's, and the count is of a whole operation, held to
-  a hundredth.
 - [ ] **The layout written down.** With "A settled layout on record",
   above: nothing describes a store's files outside the code. Done when a
   document gives each file's layout to the byte and a second reader written
