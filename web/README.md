@@ -16,6 +16,7 @@ web/build.sh           # build the module and the floor, print their sizes
 | `crypt.mjs` | reads an encrypted object: a fetcher that decrypts, over any fetcher |
 | `crypt.test.mjs` | holds `crypt.mjs` to the envelope the Rust writer is held to; runs under Node |
 | `cache.test.mjs` | holds `cache.mjs` to its contract over a worker killed at every storage call, and a machine that fails there losing what no flush covered; runs under Node |
+| `fixture.test.mjs` | holds the reader to the segments of the stores checked in under `tests/data/v4`, as the engine's reader lists them; runs under Node |
 | `cache.time.mjs` | times a plan's fill and a reloaded session's first reads, and counts their flushes, for the module it is given; runs under Node |
 | `worker.mjs` | the Web Worker the reader runs in, and why it has to |
 | `build.sh` | builds the module and the floor, and prints their sizes |

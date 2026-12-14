@@ -1,0 +1,5 @@
+# The rows the suite banks and the figures drawn from them are generated:
+# `bench figures` writes them and the checks hold them. GitHub folds their
+# diffs and leaves them out of the language count.
+bench/runs/** linguist-generated
+docs/figures/** linguist-generated

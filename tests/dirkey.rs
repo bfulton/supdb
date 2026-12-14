@@ -333,7 +333,35 @@ fn a_locked_store_is_refused_by_name_and_opens_under_its_key() {
     assert_eq!(names(&dir), locked, "a refused open changed the directory");
 
     let mut db = Db::open(&dir, under(&key)).expect("open under its key");
-    assert_eq!(names(&dir), unlocked);
+    // The next run's file (`Options::run_spare`) is the segment work's to
+    // make at its first turn, which no step of the open waits for: waited
+    // for by its state, past 1 (its id reserved, its file not made), and
+    // set aside -- one empty `direct-` file at most -- before the names
+    // are held to the ones the store had in the clear.
+    let t = std::time::Instant::now();
+    while db.run_spare_state() == 1 {
+        assert!(
+            t.elapsed().as_secs() < 60,
+            "the next run's file never settled"
+        );
+        std::thread::yield_now();
+    }
+    let opened = names(&dir);
+    let spares: Vec<&String> = opened
+        .iter()
+        .filter(|n| {
+            n.starts_with("direct-")
+                && n.ends_with(".tmp")
+                && std::fs::metadata(dir.join(n)).unwrap().len() == 0
+        })
+        .collect();
+    assert!(spares.len() <= 1, "{opened:?}");
+    let opened: Vec<String> = opened
+        .iter()
+        .filter(|n| !spares.contains(n))
+        .cloned()
+        .collect();
+    assert_eq!(opened, unlocked);
     holds(&db, n);
     // And it goes on as a store: more writes, another seal, another open.
     for i in n..n + 2_000 {

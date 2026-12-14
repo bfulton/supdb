@@ -4242,7 +4242,7 @@ fn a_creation_decides_under_the_lock() {
 
 /// An open opens a store and never makes one: an empty directory and one
 /// of another's files are no store, answered by their words with nothing
-/// made; a store from before manifests, its segments alone, still opens.
+/// made.
 #[test]
 fn an_open_makes_no_store() {
     for (name, opts) in [

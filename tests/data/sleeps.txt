@@ -74,3 +74,4 @@ tests/everysync.rs	a_failed_sync_loses_nothing_a_returned_sync_had_read_whatever
 tests/everysync.rs	a_failed_sync_loses_nothing_a_sync_that_answered_had_read_before_its_record	1	a hold inside the file layer's extern "C" call, where a panic aborts the binary: bounded and silent
 tests/idle_switch.rs	with_the_switch_set_a_store_at_rest_never_sleeps	1	the quantity is an absence over wall time (no sleeps of the store across several seconds); the mechanism it tests is timed by a one-second look clock
 tests/data/v0.1.0/gen.rs	child	1	paces the old release's child, which the parent kills after real time; built against v0.1.0's crate, which tests/common cannot serve
+tests/data/v4/gen.rs	child	1	paces the release's fixture child, which the parent kills after real time; built against the release it records, which tests/common cannot serve

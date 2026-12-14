@@ -80,8 +80,9 @@
 #            whole borrows of the read path refused by the compiler outside
 #            their readers)
 #   wasm     the browser reader and its floor, built for wasm32-unknown-unknown
-#            by web/build.sh, and the browser's decrypter held under Node to
-#            the envelope the Rust tests hold the writer to
+#            by web/build.sh, the browser's decrypter held under Node to
+#            the envelope the Rust tests hold the writer to, and the browser
+#            reader held to the segments of tests/data/v4
 #   bench    the benchmark suite in bench/: its build, tests and lint, through
 #            its own scripts/check.sh. Builds the comparators, which is a
 #            ten-minute C++ build the first time and cached after
@@ -103,8 +104,17 @@
 #            base carries a signature), and the red input of scripts/prune.sh,
 #            which the prune workflow runs by hand: on a remote made for it,
 #            a branch for each of its rules and refusals, and exactly the
-#            branches its rules name deleted. Needs the history back to the
-#            base (no shallow clone) and python3
+#            branches its rules name deleted; every note cited under
+#            release/findings/ or scratch/ in the tree of the commit it is
+#            cited at (scripts/cited.py); every link in the tracked Markdown
+#            resolving to a file of the tree, and to a heading where it
+#            names one (scripts/links.py); and the glossary's and the
+#            design's names held to the source (scripts/named.py); and the
+#            stores of tests/data/v4 read by a second reader written from
+#            docs/layout.md alone (scripts/layout.py). Needs the
+#            history back to the base (no shallow clone), the pull
+#            requests' refs (git fetch origin
+#            '+refs/pull/*/head:refs/remotes/pull/*') and python3
 #   cost     what a store in the clear pays an operation, by function:
 #            scripts/cost-red.sh (the count shown red on a known-red input,
 #            green on the tree against itself and on a probe-only change),
@@ -426,6 +436,10 @@ for g in $groups; do
       }
       node web/hostile.test.mjs web/supdb.wasm "$hd" || exit 1
       rm -rf "$hd"
+      # The browser reader held to the stores of this release's formats
+      # checked in under tests/data/v4: every segment of a store of files
+      # read against the list the engine's reader made of it.
+      node web/fixture.test.mjs web/supdb.wasm || exit 1
       ;;
     bench)
       say "bench"
@@ -479,6 +493,27 @@ for g in $groups; do
       # (scripts/signed.sh), its red input first.
       sh scripts/signed.sh --red || exit 1
       sh scripts/signed.sh || exit 1
+      # Every note cited under release/findings/ or scratch/ is in the
+      # tree of the commit it is cited at (scripts/cited.py), its red
+      # inputs first. Needs the pull requests' refs, and exits 2 without.
+      python3 scripts/cited.py --red || exit $?
+      python3 scripts/cited.py || exit $?
+      # Every link in the tracked Markdown names a file of the tree, and
+      # a heading of it where it names one (scripts/links.py).
+      python3 scripts/links.py --red || exit 1
+      python3 scripts/links.py || exit 1
+      # The glossary and the design name what the source holds, by path
+      # and by item, and the design keeps its length and its table of the
+      # source (scripts/named.py).
+      python3 scripts/named.py --red || exit 1
+      python3 scripts/named.py || exit 1
+      # The second reader, written from docs/layout.md alone, reads every
+      # store of tests/data/v4 to what its expected.txt says, its red input
+      # (a byte of a key section flipped) first (scripts/layout.py).
+      for f in files-clean files-crashed onefile-clean onefile-crashed; do
+        python3 scripts/layout.py --red "tests/data/v4/$f" || exit 1
+        python3 scripts/layout.py "tests/data/v4/$f" || exit 1
+      done
       # The script the prune workflow runs (.github/workflows/prune.yml)
       # deletes branches, and no change's check runs it: its red input, a
       # remote with a branch for each rule and each refusal, is its only
