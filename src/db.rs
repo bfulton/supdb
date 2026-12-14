@@ -39758,6 +39758,9 @@ impl Reader {
     /// `Blob::values_at` for the block cache: the values of the record at
     /// `rank`, through the form file where `zc` says so (`part_values_z`)
     /// and through the door otherwise.
+    /// Never inlined, as `cursor_values` beside it is
+    /// (`PartReader::values_at`).
+    #[inline(never)]
     fn cache_values<F: FnMut(&[u8])>(&self, seg: &Seg, rank: usize, f: &mut F) -> Result<u64> {
         if self.zc(seg).is_some() {
             self.part_values_z(seg, rank, f)
@@ -67491,19 +67494,15 @@ impl<'a> PartReader<'a> {
     }
 
     /// `Reader::cache_values` of the record at `rank`: from the cursor where
-    /// it stands on the record, its group open already. Never inlined: its
-    /// error arms, inlined into `Reader::scan_blocks`, which only builds a
-    /// `PartReader`, cost the scan probes of `cost` spills there.
-    #[inline(never)]
+    /// it stands on the record, its group open already. A test and two
+    /// calls: its two reads, each with an error arm, inlined here put
+    /// spills in `Reader::scan_blocks`, which only builds a `PartReader`,
+    /// and the whole of it out of line put one in `BuildCtx::copy_block`,
+    /// which calls it a key (the scan and land probes of `cost`).
     fn values_at<F: FnMut(&[u8])>(&mut self, rank: usize, f: &mut F) -> Result<u64> {
         if self.on && self.at == rank {
             if let Some(c) = self.cur.as_mut().filter(|c| !c.fell_back()) {
-                // A run that ended at a group's last record left the next
-                // group to the next read; a record read there is its first.
-                c.resume();
-                return c
-                    .values(f)
-                    .map_err(|e| vault::context(e, "block cache read"));
+                return cursor_values(c, f);
             }
         }
         self.rd.cache_values(self.seg, rank, f)
@@ -67517,6 +67516,17 @@ impl<'a> PartReader<'a> {
         }
         self.at = usize::MAX;
     }
+}
+
+/// `PartReader::values_at` from its cursor, standing on the record: out of
+/// the line of every walk that holds a `PartReader`, with its error arm.
+#[inline(never)]
+fn cursor_values<F: FnMut(&[u8])>(c: &mut zfile::ZCursor<'_>, f: &mut F) -> Result<u64> {
+    // A run that ended at a group's last record left the next group to the
+    // next read; a record read there is its first.
+    c.resume();
+    c.values(f)
+        .map_err(|e| vault::context(e, "block cache read"))
 }
 
 impl Drop for PartReader<'_> {
