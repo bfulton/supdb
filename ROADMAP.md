@@ -1351,6 +1351,19 @@ a tenth behind its comparator or behind a shape the engine already reaches.
   (`release/findings/unsafe/miri.sh` and `release/findings/unsafe.md` at
   `07dec03b`). Done when a group of `scripts/check.sh` outside the default set
   runs the lib's tests under Miri and is green.
+- [ ] **Formal checks beyond the loom models.** The loom group models the
+  pin and epoch rule for freeing a replaced state, the writer and the
+  segment work publishing one `State` by compare-and-swap, the retire
+  lists' sweeps and a stripe's hold, each with a red input that breaks it
+  (`scripts/loom.sh`). The upkeep word's hand-over has no model yet: it
+  would get one, with a red input that removes the ordering it rests on.
+  The readers' decoders and the checks behind each checksum could get Kani
+  harnesses. They would prove, for every input up to a bound, that a decode
+  never panics or reads out of range, and that a flipped byte is an error,
+  never an answer. The order that commit, seal and manifest take could get a
+  small model of the files and the kernel's crash states. Checked
+  exhaustively, it would show that no open takes as durable anything a sync
+  did not cover. The order of these items is the order of their cost.
 - [ ] **`crypt::encrypt` on every platform.** It is compiled under
   `cfg(unix)` alone; elsewhere `encrypt_with_id` is the one writer of an
   envelope. Done when `encrypt` compiles and is tested off Unix.
