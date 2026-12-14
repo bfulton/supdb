@@ -87164,6 +87164,10 @@ mod race_held {
             scan_cache_ahead: true,
             scan_cache_ahead_min_blocks: 0,
             ahead_in_core_scans_div: 0,
+            // No upkeep thread: a pass of its in the window between the
+            // builder's end and the look stopped or installed the builder
+            // first, and the window is the test's alone.
+            upkeep: Upkeep::Inline,
             zpages: ZPages::Auto,
             ..Options::default()
         };
@@ -87194,7 +87198,25 @@ mod race_held {
                 !a.done.get() && a.handle.as_ref().is_some_and(|h| h.is_finished())
             })
         };
-        crate::bytes::wait_for("the builder's thread ended, unjoined", ended);
+        crate::bytes::wait_for_with(ended, || {
+            db.take_back_upkeep();
+            let ahead = db.r.fs().ahead.borrow();
+            format!(
+                "the builder's thread ended, unjoined: {}",
+                match ahead.as_ref() {
+                    None => "no builder ahead".to_string(),
+                    Some(a) => format!(
+                        "done {}, handle {}",
+                        a.done.get(),
+                        match &a.handle {
+                            None => "joined",
+                            Some(h) if h.is_finished() => "finished",
+                            Some(_) => "running",
+                        }
+                    ),
+                }
+            )
+        });
         for k in (1..1200).step_by(50) {
             db.append(&key(k), b"since");
         }
