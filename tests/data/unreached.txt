@@ -160,7 +160,7 @@ src/db.rs	impl Maint::fn z_start	19	untested
 src/db.rs	impl Reader::fn carry_snapshot	18	untested
 src/db.rs	impl Reader::fn scan_blocks	18	untested
 src/db.rs	impl Db::fn create	17	untested
-src/db.rs	impl Db::fn open	17	untested
+src/db.rs	impl Db::fn open	18	untested
 src/db.rs	impl Reader::fn block_cache_layout	17	untested
 src/db.rs	impl AlignedWriter::fn read_section	16	untested
 src/db.rs	impl Db::fn zpages_settle_with	16	untested
