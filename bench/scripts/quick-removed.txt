@@ -6,3 +6,4 @@
 # check that did not run unless it is declared here; a line the head still
 # measures or names fails the read, as a declaration with no reason does.
 # A change that removes nothing leaves this empty.
+arm supdb-forms  # opened the store as supdb does: the suite holds no two arms to one shape (bench/src/engines.rs, the dry read of every supdb arm)
