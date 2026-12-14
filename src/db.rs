@@ -26386,8 +26386,9 @@ mod store_format {
     /// The words a store of format version 1 is refused in, whatever
     /// shows its version: the store's version and the ones this release
     /// reads.
-    fn refused_as_version_1(d: &Path, e: &std::io::Error) {
-        assert_eq!(e.kind(), std::io::ErrorKind::Unsupported, "{e}");
+    fn refused_as_version_1(d: &Path, e: &crate::Error) {
+        assert_eq!(e.kind(), crate::ErrorKind::Unsupported, "{e}");
+        assert_eq!(e.as_io().kind(), std::io::ErrorKind::Unsupported, "{e}");
         assert_eq!(
             e.to_string(),
             format!(
@@ -51267,7 +51268,7 @@ impl Db {
         // which has one from birth: refused before anything is synced,
         // removed or written (`Db::no_slot_refusal`).
         if slots.is_empty() {
-            return Err(Db::no_slot_refusal(dir, named, held.is_some())?);
+            return Err(Db::no_slot_refusal(dir, named, held.is_some())?.into());
         }
         let manifest: Manifest = slots.remove(0);
         // Both slots made durable as the page cache holds them before

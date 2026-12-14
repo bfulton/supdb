@@ -626,7 +626,7 @@ fn a_data_file_beside_no_slot_is_refused_and_a_creations_alone_is_swept_in(
     let e = Db::open(&d, small(true))
         .err()
         .expect("no slot beside an empty data file");
-    assert_eq!(e.kind(), std::io::ErrorKind::Unsupported, "{e}");
+    assert_eq!(e.kind(), supdb::ErrorKind::Unsupported, "{e}");
     assert!(
         e.to_string().starts_with(&format!(
             "the store at {} is format version 1, an older release's",
