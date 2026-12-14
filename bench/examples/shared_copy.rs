@@ -276,16 +276,27 @@ fn idle_said() {
 fn idle_said() {}
 
 /// The read-modify-writes the table overwrote where the value lay, read
-/// through the store's one reader of its counts where the engine has it
-/// (`cfg(supdb_testing)`, the shape `Reader::stats` came with), and through
-/// the counter's own method on a tree before it.
+/// through the store's one reader of its counts (`Reader::stats`), on a tree
+/// with the tests' seams behind a feature (`cfg(supdb_testing)`, which
+/// scripts/cost.sh sets on such a tree). A tree before it, counted as the
+/// base, is not asked: its reader's own counter is gone from this one,
+/// which the suite builds without the cfg, and the head's run holds the
+/// probe to its path.
 #[cfg(supdb_testing)]
-fn lean_ops(r: &supdb::Reader) -> u64 {
-    r.stats().shared_lean_ops
+fn lean_ops(r: &supdb::Reader) -> Option<u64> {
+    Some(r.stats().shared_lean_ops)
 }
 #[cfg(not(supdb_testing))]
-fn lean_ops(r: &supdb::Reader) -> u64 {
-    r.shared_lean_ops()
+fn lean_ops(_: &supdb::Reader) -> Option<u64> {
+    None
+}
+
+/// Holds a phase to its path: `want` overwrites in place since `before`,
+/// where the count is read.
+fn held(r: &supdb::Reader, before: Option<u64>, want: u64, what: &str) {
+    if let (Some(a), Some(b)) = (before, lean_ops(r)) {
+        assert_eq!(b - a, want, "{what}");
+    }
 }
 
 fn main() {
@@ -361,7 +372,7 @@ fn main() {
         // by the count of those the table overwrote where the value lay.
         let lean = lean_ops(&r);
         timed("rmw", &mut |at| rmws(&r, &keys, &vals, &mut sink, at));
-        assert_eq!(lean_ops(&r) - lean, ops as u64, "each in place");
+        held(&r, lean, ops as u64, "each in place");
         // The operations again with each value of another length than its
         // key holds when its turn comes: a key's lengths alternate over
         // its turns, the first of them off the length every phase so far
@@ -381,7 +392,7 @@ fn main() {
         timed("rmw-resized", &mut |at| {
             rmws_resized(&r, &keys, &resized, &mut sink, at)
         });
-        assert_eq!(lean_ops(&r) - lean, 0, "none in place");
+        held(&r, lean, 0, "none in place");
         // And again over keys each appended to once, outside the phase:
         // a value put back at the key's own length, then one behind it.
         for (i, o) in off.iter().enumerate() {
@@ -401,10 +412,11 @@ fn main() {
             p.dedup();
             p.len()
         };
-        assert_eq!(
-            lean_ops(&r) - lean,
+        held(
+            &r,
+            lean,
             (ops - firsts) as u64,
-            "in place but a key's first, which read two values"
+            "in place but a key's first, which read two values",
         );
         std::hint::black_box(sink.sum);
         drop(r);
