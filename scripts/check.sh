@@ -711,8 +711,10 @@ for g in $groups; do
         --target-dir target/msrv
       RUSTUP_AUTO_INSTALL=0 cargo +"$old" build --locked --lib \
         --target wasm32-unknown-unknown --target-dir target/msrv
+      # The suite's tests need the engine's seams (`testing`), as its own
+      # check builds them.
       (cd bench && RUSTUP_AUTO_INSTALL=0 cargo +"$old" build --locked \
-        --all-targets --target-dir target/msrv)
+        --features testing --all-targets --target-dir target/msrv)
       ;;
     tsan)
       say "tsan"
@@ -780,7 +782,8 @@ for g in $groups; do
         echo "and export the two lines it prints." >&2
         exit 2
       fi
-      out=$(cargo test --profile checked --test dirkey -- --ignored 2>&1) || {
+      # The build with the cipher: one of the tests is of a store under it.
+      out=$(cargo test --profile checked --features cipher --test dirkey -- --ignored 2>&1) || {
         printf '%s\n' "$out"
         exit 1
       }
