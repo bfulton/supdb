@@ -67,11 +67,8 @@ required-features = ["cipher"]
 
 # The model checker the `loom` group of scripts/check.sh runs the lock-free
 # protocols under (`src/sync.rs`, `db::loom_models`): a dependency only of a
-# build with `--cfg loom`, which nothing else makes. A dependency of the
-# library and not a dev-dependency: the tests link the library through its
-# self dev-dependency, a build of the library of its own, which under the
-# cfg names the checker too.
-[target.'cfg(loom)'.dependencies]
+# build with `--cfg loom`, which nothing else makes.
+[target.'cfg(loom)'.dev-dependencies]
 loom = "0.7.3"
 
 # `supdb_emulated` is set by the CI job that runs the unit tests under

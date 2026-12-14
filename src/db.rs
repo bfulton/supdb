@@ -20512,7 +20512,7 @@ impl Slot {
 // size is pinned so that a counter added moves it here and not in a
 // threaded cell.
 // Under `cfg(loom)` the pin's words are the model's, of another size.
-#[cfg(not(loom))]
+#[cfg(not(all(loom, test)))]
 const _: () = assert!(std::mem::align_of::<Slot>() >= 128 && std::mem::size_of::<Slot>() == 512);
 
 const READER_SLOTS: usize = 256;

@@ -5,7 +5,10 @@
 //! are the standard library's types, re-exported, and nothing changes in
 //! what is compiled. Under `cfg(loom)` they are `loom`'s, so that the
 //! models in `db::loom_models` run the protocols' own code under the model
-//! checker (`sh scripts/check.sh loom`).
+//! checker (`sh scripts/check.sh loom`). Only the test build takes them:
+//! the tests link the library through its self dev-dependency, a build of
+//! its own under the same cfg, which has no `loom` and runs no model, and
+//! the checker stays a dev-dependency a dependant's lock never names.
 //!
 //! loom models an access made `SeqCst` as an acquire or a release, and
 //! gives a fence alone sequentially consistent meaning (its documented
@@ -21,17 +24,15 @@
 //! this mapping can hide is code that leans on a `SeqCst` access to order
 //! the relaxed accesses around it, which the memory model does not give.
 
-#[cfg(not(loom))]
+#[cfg(not(all(loom, test)))]
 pub(crate) use std::hint::spin_loop;
-#[cfg(not(loom))]
+#[cfg(not(all(loom, test)))]
 pub(crate) use std::sync::atomic::{fence, AtomicBool, AtomicPtr, AtomicU64, AtomicUsize};
 
-#[cfg(loom)]
-pub(crate) use self::model::{fence, spin_loop, AtomicBool, AtomicPtr, AtomicU64, AtomicUsize};
-// The models' alone (`db::loom_models`): the library's own build under the
-// cfg, which its tests link through the self dev-dependency, names none.
 #[cfg(all(loom, test))]
-pub(crate) use self::model::AtomicU32;
+pub(crate) use self::model::{
+    fence, spin_loop, AtomicBool, AtomicPtr, AtomicU32, AtomicU64, AtomicUsize,
+};
 
 /// A word a shared table's stripe is: the generic protocol's view of an
 /// `AtomicU32`, so that the stripe's code runs over the table's own words
@@ -70,7 +71,7 @@ impl LockWord for std::sync::atomic::AtomicU32 {
     }
 }
 
-#[cfg(loom)]
+#[cfg(all(loom, test))]
 mod model {
     // Spelled out where used, never brought in by a `use`: the door's rule
     // for code its build compiles out (tests/source.rs) reads a `use` of a
