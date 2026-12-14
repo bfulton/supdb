@@ -164,9 +164,16 @@ fn a_segment_the_open_cannot_map_is_that_failure_and_not_a_missing_one() {
         Some(e.as_io().kind()),
         "{e}"
     );
+    // The system's own code for a mapping of a directory: Linux answers
+    // no such device, macOS an invalid argument.
+    let refused = if cfg!(target_os = "macos") {
+        libc::EINVAL
+    } else {
+        libc::ENODEV
+    };
     assert_eq!(
         under.and_then(std::io::Error::raw_os_error),
-        Some(libc::ENODEV),
+        Some(refused),
         "{e}"
     );
     let _ = std::fs::remove_dir_all(&dir);
