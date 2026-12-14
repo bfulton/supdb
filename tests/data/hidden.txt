@@ -10,8 +10,7 @@
 #        module (crate:: for the crate's root).
 # class: arm         an option the suite prices a shape by; the note names
 #                    the arms that set it, each of which the suite defines,
-#                    and the suite sets the field
-#        statistic   a count the suite reads
+#                    and the suite sets the field or calls the method
 #        suite       what the suite calls or sets from its environment
 #        internal    named across the crate's modules or by a public item
 #        experiment  an option no arm sets, to be sorted: gone, or an arm's
@@ -25,35 +24,8 @@ Blob::record_region_place	internal	called across the crate's modules and by the 
 Blob::verify_key_pieces	internal	called across the crate's modules and by the tests
 Blob::z_records_len	internal	called across the crate's modules and by the tests
 Blob::z_source_facts	internal	called across the crate's modules and by the tests
-Db::ahead_cold	statistic	read by the suite's counters
 Db::crash	suite	the suite's recovery workloads end a store's process with it
-Db::fill_deferred	statistic	read by the suite's counters
-Db::fill_owed_due	statistic	read by the suite's counters
-Db::forms_by_partition	statistic	read by the suite's counters
-Db::forms_drop_reasons	statistic	read by the suite's counters
-Db::forms_rebased	statistic	read by the suite's counters
-Db::forms_recut	statistic	read by the suite's counters
-Db::heads_beside_copies	statistic	read by the suite's counters
-Db::heads_past_fill	statistic	read by the suite's counters
-Db::maint_cpu_us	statistic	read by the suite's counters
-Db::mapped_by_length	statistic	read by the suite's counters
-Db::mapped_by_site	statistic	read by the suite's counters
-Db::memory_census	statistic	read by the suite's counters
-Db::merge_in_flight_bytes	statistic	read by the suite's counters
-Db::merges_in_flight	statistic	read by the suite's counters
-Db::one_counts	statistic	read by the suite's counters
-Db::open_replayed	statistic	read by the suite's counters
-Db::pass_steps	statistic	read by the suite's counters
 Db::piece_pool_counts	internal	called across the crate's modules and by the tests
-Db::promotions	statistic	read by the suite's counters
-Db::seal_table_snapshots	statistic	read by the suite's counters
-Db::settle_apply_abandons	statistic	read by the suite's counters
-Db::settle_lean	statistic	read by the suite's counters
-Db::settle_sheds_declined	statistic	read by the suite's counters
-Db::upkeep_abandon_state	statistic	read by the suite's counters
-Db::upkeep_abandons	statistic	read by the suite's counters
-Db::upkeep_abandons_pinned	statistic	read by the suite's counters
-Db::upkeep_behind_writes	statistic	read by the suite's counters
 Db::zpages_settle	suite	the suite settles the compact form before an arm's timed reads with it
 Db::zpages_settle_with	internal	called across the crate's modules and by the tests
 Options::adaptive_shape	arm	supdb-ingestshape, supdb-shapeidle
@@ -163,34 +135,12 @@ Options::zpages_stride_step_direct	arm	supdb-zsparsebuildstep
 Options::zpages_under_cipher	arm	supdb-cipherautoaheadflat, supdb-cipherautolandmodel, supdb-ciphernoauto
 Options::zpages_warm	arm	supdb-nocachezpagesnowarm
 Options::zpages_writer_census	arm	supdb-cache64tofitautozpagesdropnowritercensus
-Reader::cache_bindings	statistic	read by the suite's counters
-Reader::cache_copies_grants	statistic	read by the suite's counters
-Reader::cache_growths	statistic	read by the suite's counters
-Reader::cond_again	statistic	read by the suite's counters
-Reader::forms_by_partition	statistic	read by the suite's counters
-Reader::forms_trim_looks	statistic	read by the suite's counters
-Reader::forms_trim_us	statistic	read by the suite's counters
-Reader::forms_trims	statistic	read by the suite's counters
-Reader::memory_census	statistic	read by the suite's counters
-Reader::merge_syncs	statistic	read by the suite's counters
-Reader::options	statistic	read by the suite's counters
-Reader::settle_density	statistic	read by the suite's counters
-Reader::share_idle_counts	statistic	read by the suite's counters
-Reader::shared_fall_asks	statistic	read by the suite's counters
-Reader::shared_lean_ops	statistic	read by the suite's counters
-Reader::shared_rmw_below	statistic	read by the suite's counters
-Reader::zpage_heat	statistic	read by the suite's counters
 SegmentOptions::job_buffers	internal	where a store's job gets its writers' buffers, mapped or kept; set by the store, never by a caller, whose default is the allocator's
-StoreCipher::cache_bytes_set	statistic	read by the suite's counters
-StoreCipher::merges_beside_cache	statistic	read by the suite's counters
-StoreCipher::merges_beside_cache_set	statistic	read by the suite's counters
+StoreCipher::merges_beside_cache	arm	supdb-cipherautomergestream
 blob::ZSource	internal	what a form file's build reads of a segment (Blob::z_source_facts), named across the crate's modules
-crate::db::OneCounts	internal	what Db::one_counts gives the suite
 db::JobBuffers	internal	the type of SegmentOptions::job_buffers, which a public struct carries, its fields the crate's
 db::ZCounts	internal	the compact form's counts the suite reads (Reader::zpage_counts)
-db::ZHeat	internal	what Reader::zpage_heat gives the suite
 db::ZRound	internal	a settle's round, named by Db::zpages_settle_with
 db::ZStride	internal	the type of Options::zpages_stride, an arm's
-db::idle_process_sleeps	statistic	read by the suite's counters
 db::zlz4	internal	the compact form's codec, which the suite's probes call
 db::zpages	internal	the compact form's module, whose types the suite and the tests name

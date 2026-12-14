@@ -939,7 +939,7 @@ pub fn phase_mark(arm: &str, phase: &str, edge: &str) {
 /// compact form's reads, decodes, scan walks and groups, memo hits and
 /// misses and prefetch asks over the window, so that a mix's cost under
 /// the form is read beside its time by kind, and the upkeep thread's pass
-/// by its steps (`Db::pass_steps`), the fills and the fills cut for the
+/// by its steps (`Stats::pass_us`), the fills and the fills cut for the
 /// writer, so that a scan's wait for the pass in flight is read against
 /// the step it waited out, and the fills left for a later pass beside the
 /// passes that were due by one alone (`Db::fill_deferred`,

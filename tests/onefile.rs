@@ -133,7 +133,7 @@ fn a_store_in_one_file_reads_as_itself_and_keeps_no_segment_under_a_name() {
         db.settle().unwrap();
         assert!(db.levels().0 > 1, "partitions, so merges ran");
         assert_eq!(dump(&db), model);
-        let c = db.one_counts().expect("a store in one file");
+        let c = db.stats().one.expect("a store in one file");
         assert!(c.files > 0 && c.held > 0, "{c:?}");
         assert_eq!(own_files(&d), Vec::<String>::new(), "{c:?}");
         assert!(d.join("store.one").is_file());
@@ -141,7 +141,7 @@ fn a_store_in_one_file_reads_as_itself_and_keeps_no_segment_under_a_name() {
         // kept, not the options.
         db.close().unwrap();
         let db = Db::open(&d, Options::default()).unwrap();
-        let c = db.one_counts().expect("a store in one file");
+        let c = db.stats().one.expect("a store in one file");
         // The table is of the slot the open took: what that slot names
         // waits for a later one before its room is another file's.
         assert!(c.durable > 0 && c.listed == c.files, "{c:?}");
@@ -182,11 +182,11 @@ fn room_a_merge_retires_is_written_over_and_the_file_stops_growing_in(
         load(&mut db, &mut model, 3000, &format!("r{round}"));
         db.flush().unwrap();
         db.settle().unwrap();
-        let c = db.one_counts().unwrap();
+        let c = db.stats().one.unwrap();
         ends.push(c.end);
         given.push(c.forgotten);
     }
-    let c = db.one_counts().unwrap();
+    let c = db.stats().one.unwrap();
     assert!(c.reused > 0, "no room was used twice: {c:?}");
     // The rounds after the fourth give back about a megabyte of room
     // apiece and write as much again, into that room: the file grows by a
@@ -250,13 +250,13 @@ fn a_reader_holding_a_retired_segment_reads_it_whatever_was_written_since_in(
     )
     .unwrap();
     assert_eq!(seen, old, "the snapshot read room written over");
-    let waiting = db.one_counts().unwrap();
+    let waiting = db.stats().one.unwrap();
     drop(held);
     load(&mut db, &mut model, 100, "last");
     db.flush().unwrap();
     db.settle().unwrap();
     assert!(
-        db.one_counts().unwrap().free > waiting.free,
+        db.stats().one.unwrap().free > waiting.free,
         "the snapshot's room never came back"
     );
     assert_eq!(dump(&db), model);
@@ -327,7 +327,7 @@ fn a_slot_that_names_room_since_written_over_is_refused_in(small: fn(bool) -> Op
         db.flush().unwrap();
         db.settle().unwrap();
     }
-    assert!(db.one_counts().unwrap().reused > 0);
+    assert!(db.stats().one.unwrap().reused > 0);
     db.close().unwrap();
     // The slots of then, over the data file of now: damage of the kind
     // a newest slot lost leaves, the open falling back to one that names
@@ -375,7 +375,7 @@ fn a_checkpoint_of_a_store_in_one_file_is_a_store_of_files() {
     db.close().unwrap();
     std::fs::remove_dir_all(&d).unwrap();
     let copy = Db::open(&cp, Options::default()).unwrap();
-    assert!(copy.one_counts().is_none());
+    assert!(copy.stats().one.is_none());
     assert_eq!(dump(&copy), at);
 }
 
@@ -489,7 +489,7 @@ fn a_seal_cut_between_its_landing_and_its_sync_leaves_room_nobody_names_in(
     // after the count below is room the open takes beside a named
     // segment, which read as the unnamed seal's in one run of two.
     db.zpages_settle().unwrap();
-    let before = db.one_counts().unwrap();
+    let before = db.stats().one.unwrap();
     let len_before = std::fs::metadata(d.join("store.one")).unwrap().len();
     // A seal's segments in place and read from, their sync not begun: the
     // manifest on the device names nothing of them, and the log holds
@@ -511,7 +511,7 @@ fn a_seal_cut_between_its_landing_and_its_sync_leaves_room_nobody_names_in(
     // nothing names them.
     let w = Db::open(&whole, small(true)).unwrap();
     assert_eq!(dump(&w), model);
-    let c = w.one_counts().unwrap();
+    let c = w.stats().one.unwrap();
     assert!(
         c.held <= before.held,
         "the open took an unnamed seal's room: {c:?} {before:?}"
@@ -627,7 +627,7 @@ fn a_data_file_beside_no_slot_is_refused_and_a_creations_alone_is_swept_in(
         std::fs::write(d.join(s), b"").unwrap();
     }
     let mut db = Db::open(&d, small(true)).unwrap();
-    assert!(db.one_counts().is_none());
+    assert!(db.stats().one.is_none());
     assert!(!d.join("store.one").exists());
     let mut model = BTreeMap::new();
     load(&mut db, &mut model, 500, "a");
@@ -663,7 +663,7 @@ fn a_store_of_files_stays_one_whatever_the_option_says_in(small: fn(bool) -> Opt
     db.flush().unwrap();
     db.close().unwrap();
     let mut db = Db::open(&d, small(true)).unwrap();
-    assert!(db.one_counts().is_none());
+    assert!(db.stats().one.is_none());
     load(&mut db, &mut model, 2000, "b");
     db.flush().unwrap();
     db.settle().unwrap();
@@ -771,7 +771,7 @@ fn form_files_are_kept_in_the_data_file_and_found_by_the_open_after_a_kill_in(
     // one that rode where the store has been quiet a second: from there
     // the store gone as a kill takes it opens with every form file it had.
     wait_for("every file of the table listed", || {
-        let c = db.one_counts().unwrap();
+        let c = db.stats().one.unwrap();
         c.listed == c.files
     });
     let d = kill(db, &d);
@@ -843,7 +843,7 @@ fn a_store_under_a_cipher_is_kept_in_one_file_and_reads_as_itself() {
         db.settle().unwrap();
         assert!(db.levels().0 > 1, "partitions, so merges ran");
         assert_eq!(dump(&db), model);
-        let c = db.one_counts().expect("a store in one file");
+        let c = db.stats().one.expect("a store in one file");
         assert!(c.files > 0 && c.held > 0 && c.reused > 0, "{c:?}");
         // No envelope under a name of its own: the directory holds the
         // marker, the lock, the log, the slots and the data file.
@@ -866,7 +866,7 @@ fn a_store_under_a_cipher_is_kept_in_one_file_and_reads_as_itself() {
             ..Options::default()
         };
         let db = Db::open(&d, opened).unwrap();
-        let c = db.one_counts().expect("a store in one file");
+        let c = db.stats().one.expect("a store in one file");
         assert!(c.durable > 0 && c.listed > 0, "{c:?}");
         assert_eq!(dump(&db), model);
         for i in [0u32, 1, 1999, 3999] {
@@ -926,7 +926,7 @@ fn an_envelope_is_given_the_room_it_fills() {
     db.commit().unwrap();
     db.flush().unwrap();
     db.settle().unwrap();
-    let c = db.one_counts().unwrap();
+    let c = db.stats().one.unwrap();
     assert!(
         c.held > 2 << 20,
         "the premise: an envelope of several megabytes: {c:?}"
@@ -981,7 +981,7 @@ fn an_opens_publish_tells_the_table_its_manifest_is_on_the_device_in(
         // Opened at rest, the table is of the slot the open took and the
         // open publishes nothing.
         let mut db = Db::open(&d, small(background)).unwrap();
-        let taken = db.one_counts().unwrap().durable;
+        let taken = db.stats().one.unwrap().durable;
         // A run of keys above the store's greatest, committed and killed:
         // a file of the directory's own under its temp name, which the
         // next open finishes as a piece and names in a manifest.
@@ -992,12 +992,12 @@ fn an_opens_publish_tells_the_table_its_manifest_is_on_the_device_in(
             model.insert(k, v);
         }
         db.commit().unwrap();
-        let at_kill = db.one_counts().unwrap().durable;
+        let at_kill = db.stats().one.unwrap().durable;
         assert_eq!(at_kill, taken, "the premise: nothing published since");
         let d = kill(db, &d);
         let db = Db::open(&d, small(background)).unwrap();
         assert_eq!(dump(&db), model);
-        let c = db.one_counts().unwrap();
+        let c = db.stats().one.unwrap();
         assert!(
             c.durable > at_kill,
             "the open's own manifest is on the device: {c:?}, the slot taken {at_kill}"
@@ -1036,7 +1036,7 @@ fn an_index_is_named_by_the_manifest_that_names_its_segment_in(
     load(&mut db, &mut model, 4000, "a");
     db.flush().unwrap();
     assert!(db.levels().0 > 1, "partitions, so merges landed");
-    let c = db.one_counts().unwrap();
+    let c = db.stats().one.unwrap();
     let d = kill(db, &d);
     let mut db = Db::open(&d, small(false)).unwrap();
     assert_eq!(dump(&db), model);
@@ -1053,11 +1053,11 @@ fn an_index_is_named_by_the_manifest_that_names_its_segment_in(
         model.insert(key(i), v);
     }
     db.commit().unwrap();
-    let (segs, syncs) = (db.segments(), db.one_counts().unwrap().syncs);
+    let (segs, syncs) = (db.segments(), db.stats().one.unwrap().syncs);
     db.seal().unwrap();
     db.settle().unwrap();
     assert!(db.levels().1 >= 1, "a piece stands: {:?}", db.levels());
-    let c = db.one_counts().unwrap();
+    let c = db.stats().one.unwrap();
     // One sync of the data file a piece, its index covered by it: where
     // the index is written behind its piece's sync it wants a second, a
     // flush of the device more at every landing.
@@ -1375,7 +1375,7 @@ fn a_look_ahead_of_a_seal_is_made_again_once_the_seal_has_landed() {
     wait_for("the run's index in the table under its name", || {
         Db::one_names(&d).iter().any(|n| n.ends_with(".oidx"))
     });
-    let c = db.one_counts().unwrap();
+    let c = db.stats().one.unwrap();
     assert!(
         db.seal_waits().looks_held == held + 1 && c.listed == 0 && c.syncs == 0,
         "the premise: one look, held since before the seal was handed, \
@@ -1455,7 +1455,7 @@ fn a_failed_sync_of_the_tables_description_lists_nothing_it_was_for() {
     // Premise, at the fixture: the form files are built, and the table
     // holds files no manifest lists. They stay unlisted while the fault
     // stands, whenever the failed sync comes.
-    let before = db.one_counts().unwrap();
+    let before = db.stats().one.unwrap();
     assert!(
         db.zpage_counts().builds > 0 && before.files > before.listed,
         "premise: form files built and not yet listed: {before:?}, {}",
@@ -1467,7 +1467,7 @@ fn a_failed_sync_of_the_tables_description_lists_nothing_it_was_for() {
         assert!(
             t.elapsed() < std::time::Duration::from_secs(60),
             "waited a minute for the table's sync, failed: {:?}, in flight {:?}, {}",
-            db.one_counts(),
+            db.stats().one,
             db.in_flight(),
             forms(&db)
         );
@@ -1477,7 +1477,7 @@ fn a_failed_sync_of_the_tables_description_lists_nothing_it_was_for() {
     // pause it answers is past the look that took the failure, whatever
     // that look would have published.
     drop(db.pause_segment_work());
-    let c = db.one_counts().unwrap();
+    let c = db.stats().one.unwrap();
     assert_eq!(
         c.listed, listed,
         "a failed sync listed what it was for: {c:?}"
@@ -1743,7 +1743,7 @@ fn a_data_file_with_no_room_to_grow_is_answered_in(
             db.levels().1 > pieces && !db.in_flight().0
         });
     }
-    let grown = db.one_counts().unwrap().growths;
+    let grown = db.stats().one.unwrap().growths;
     let pieces = db.levels().1;
     // The merge, and the flush, led to by refusing any room, free in the
     // data file or not: each is the first writer to ask, the merge once it
@@ -1771,12 +1771,12 @@ fn a_data_file_with_no_room_to_grow_is_answered_in(
         Refused::Flush => db
             .flush()
             .err()
-            .unwrap_or_else(|| panic!("{tag}: the flush found room: {:?}", db.one_counts())),
+            .unwrap_or_else(|| panic!("{tag}: the flush found room: {:?}", db.stats().one)),
         Refused::Merge => {
             db.hold_merge_start(false);
             db.settle()
                 .err()
-                .unwrap_or_else(|| panic!("{tag}: the merge found room: {:?}", db.one_counts()))
+                .unwrap_or_else(|| panic!("{tag}: the merge found room: {:?}", db.stats().one))
         }
     };
     assert!(
@@ -1784,7 +1784,7 @@ fn a_data_file_with_no_room_to_grow_is_answered_in(
         "{tag}: the refusal's answer: {e}"
     );
     assert_eq!(
-        db.one_counts().unwrap().growths,
+        db.stats().one.unwrap().growths,
         grown,
         "{tag}: the file grew"
     );

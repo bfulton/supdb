@@ -47,7 +47,7 @@ fn a_plan_that_collects_a_landing_plans_again_from_the_landed_store() {
         piece(&mut db, &keys);
         until("the seal's landing", &|| !db.in_flight().0);
     }
-    assert_eq!(db.merges_in_flight(), 1);
+    assert_eq!(db.stats().merges_in_flight, 1);
     let first = merging(&d, &fences, &all, &mut seen);
     // The plan held; a seal's landing brings the segment work to it with
     // the merge still held at its own landing.
@@ -76,7 +76,7 @@ fn a_plan_that_collects_a_landing_plans_again_from_the_landed_store() {
         next, first,
         "the merge after the landing took the range the landing had just rewritten"
     );
-    assert_eq!(db.merges_in_flight(), 1);
+    assert_eq!(db.stats().merges_in_flight, 1);
     db.hold_merge_landing(false);
     db.flush().unwrap();
     db.settle().unwrap();

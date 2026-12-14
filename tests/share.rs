@@ -188,7 +188,7 @@ fn a_handles_write_shares_the_table_and_the_writer_takes_it_back() {
     // more than its one entry: they closed the table, and the handle's
     // next write is refused until a commit shares again.
     assert_eq!(
-        r.share_idle_counts(),
+        [r.stats().share_closed, r.stats().share_settled],
         [1, 1],
         "scans beside a handle alive and idle left the table shared"
     );
@@ -736,7 +736,7 @@ fn a_run_of_ordered_ingest_closes_for_a_handle_that_asks() {
     model.insert(b"handle".to_vec(), b"first".to_vec());
     hold(&db, &model, "the run closed");
     assert_eq!(
-        r.share_idle_counts()[0],
+        r.stats().share_closed,
         1,
         "the hold's scans beside a handle idle through them left the table open"
     );
@@ -1161,7 +1161,7 @@ fn a_write_refused_for_its_size_is_no_write_the_handle_asked() {
     assert!(db.live_shared());
     let s = db.reader().unwrap();
     let mut scans = 0;
-    while s.share_idle_counts()[0] == 0 {
+    while s.stats().share_closed == 0 {
         assert!(
             scans < 50,
             "refused writes held the table against the scans"
@@ -1891,7 +1891,7 @@ fn idle_leave(name: &str, o: Options) {
         }
     }
     assert_eq!(
-        r.share_idle_counts(),
+        [r.stats().share_closed, r.stats().share_settled],
         [0, 0],
         "a scan beside a handle that writes closed the table"
     );
@@ -1922,7 +1922,7 @@ fn idle_leave(name: &str, o: Options) {
     // settling it.
     let blocks = db.reader_scans().1;
     let mut scans = 0;
-    while r.share_idle_counts()[0] == 0 {
+    while r.stats().share_closed == 0 {
         assert!(scans < 100, "the scans never closed the table");
         r.scan(&key(0), 50, kv(&mut |_, _| {})).unwrap();
         scans += 1;
@@ -1937,7 +1937,7 @@ fn idle_leave(name: &str, o: Options) {
     }
     assert_eq!(scans, 13, "the rent of a table of 600 entries");
     assert_eq!(
-        r.share_idle_counts(),
+        [r.stats().share_closed, r.stats().share_settled],
         [1, 1],
         "the close found a write in the table with none to be in it"
     );
@@ -2015,7 +2015,7 @@ fn idle_leave(name: &str, o: Options) {
             std::thread::yield_now();
         }
         let mut scans = 0;
-        while r.share_idle_counts()[0] == 1 {
+        while r.stats().share_closed == 1 {
             assert!(scans < 100, "the scans never closed the table");
             r.scan(&key(0), 50, kv(&mut |_, _| {})).unwrap();
             scans += 1;
@@ -2025,7 +2025,7 @@ fn idle_leave(name: &str, o: Options) {
             "the held write ended before the close: the window is not open"
         );
         assert_eq!(
-            r.share_idle_counts(),
+            [r.stats().share_closed, r.stats().share_settled],
             [2, 1],
             "a scan settled the table with a write in it"
         );
@@ -2074,7 +2074,10 @@ fn idle_leave(name: &str, o: Options) {
     drop(w2);
     // The third table closed and settled by the scans; the second was
     // settled by the freeze, which a scan's count does not hold.
-    assert!(scan_until(&r, &model, || r.share_idle_counts() == [3, 2]));
+    assert!(scan_until(&r, &model, || [
+        r.stats().share_closed,
+        r.stats().share_settled
+    ] == [3, 2]));
     assert!(!db.sharing());
 
     // The writer's own write meets the closed table as a full one: sealed,
@@ -2128,13 +2131,13 @@ fn a_closed_table_settles_only_past_the_writers_pin() {
                 std::thread::yield_now();
             }
             assert!(
-                scan_until(&r, model, || r.share_idle_counts()[0] == 1),
+                scan_until(&r, model, || r.stats().share_closed == 1),
                 "the handle's scans never closed the table"
             );
             for _ in 0..50 {
                 assert!(scan_until(&r, model, || true));
             }
-            let held = r.share_idle_counts();
+            let held = [r.stats().share_closed, r.stats().share_settled];
             out.store(true, Ordering::Release);
             (r, held)
         });
@@ -2158,7 +2161,10 @@ fn a_closed_table_settles_only_past_the_writers_pin() {
             [1, 0],
             "the table settled while the writer was pinned below its close"
         );
-        assert!(scan_until(&r, model, || r.share_idle_counts() == [1, 1]));
+        assert!(scan_until(&r, model, || [
+            r.stats().share_closed,
+            r.stats().share_settled
+        ] == [1, 1]));
         assert!(!db.sharing());
         hold(&db, model, "settled past the writer's pin");
     });
@@ -2169,7 +2175,10 @@ fn a_closed_table_settles_only_past_the_writers_pin() {
     drop(w);
     let r = db.reader().unwrap();
     assert!(db.live_shared() && db.sharing());
-    assert!(scan_until(&r, &model, || r.share_idle_counts() == [2, 2]));
+    assert!(scan_until(&r, &model, || [
+        r.stats().share_closed,
+        r.stats().share_settled
+    ] == [2, 2]));
     let (k, v) = (key(5), b"over-the-empty".to_vec());
     db.put(&k, &v);
     model.insert(k, v);
@@ -2196,7 +2205,10 @@ fn a_conditional_write_meets_a_closed_table_as_a_full_one() {
     model.insert(held.clone(), v);
     drop(w);
     let r = db.reader().unwrap();
-    assert!(scan_until(&r, &model, || r.share_idle_counts() == [1, 1]));
+    assert!(scan_until(&r, &model, || [
+        r.stats().share_closed,
+        r.stats().share_settled
+    ] == [1, 1]));
     assert!(db.live_shared() && !db.sharing());
     let h = db.reader().unwrap();
     for (k, expect) in [
@@ -2320,7 +2332,10 @@ fn a_shared_tables_seal_lays_the_record_at_a_times_bytes() {
         }
         let s = db.reader().unwrap();
         assert!(
-            scan_until(&s, &model, || s.share_idle_counts() == [1, 1]),
+            scan_until(&s, &model, || [
+                s.stats().share_closed,
+                s.stats().share_settled
+            ] == [1, 1]),
             "lays {lays}: the scans never settled the table"
         );
         let (k, v) = (key(3), b"the-writers".to_vec());

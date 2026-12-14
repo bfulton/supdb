@@ -1660,7 +1660,10 @@ fn count_share(st: &mut Stats, z: &Db, r: &Db) {
         for (a, b) in st.share.iter_mut().zip(d.share_counts()) {
             *a += b;
         }
-        for (a, b) in st.share[4..].iter_mut().zip(d.share_idle_counts()) {
+        for (a, b) in st.share[4..].iter_mut().zip([
+            d.stats().reader.share_closed,
+            d.stats().reader.share_settled,
+        ]) {
             *a += b;
         }
     }
@@ -3837,7 +3840,8 @@ fn run_seed_inner(seed: u64, want_cache: bool, verbose: bool) -> Result<Stats, S
                     }
                 }
             }
-            let closes = |z: &Db, r: &Db| z.share_idle_counts()[0] + r.share_idle_counts()[0];
+            let closes =
+                |z: &Db, r: &Db| z.stats().reader.share_closed + r.stats().reader.share_closed;
             if writers.is_some() && idle_rng.chance(10) {
                 idle = !idle;
                 idle_from = closes(&z, &r);
@@ -4160,16 +4164,17 @@ fn run_seed_inner(seed: u64, want_cache: bool, verbose: bool) -> Result<Stats, S
                     handles.clear();
                     writers = None;
                     count_share(&mut st, &z, &r);
-                    st.abandons += z.upkeep_abandons() + r.upkeep_abandons();
+                    st.abandons += z.stats().upkeep_abandons + r.stats().upkeep_abandons;
                     st.cuts += z.merge_cap_cuts() + r.merge_cap_cuts();
-                    st.bindings += z.cache_bindings() + r.cache_bindings();
+                    st.bindings +=
+                        z.stats().reader.cache_bindings + r.stats().reader.cache_bindings;
                     st.beside += z.seal_waits().merges_beside + r.seal_waits().merges_beside;
                     st.owed += z.seal_waits().drains_owed + r.seal_waits().drains_owed;
                     if let Some(c) = z.cipher_counts() {
                         st.evicted += c.cache.evicted_units;
                         st.fills += c.cache.fills;
                     }
-                    if let Some(c) = z.one_counts() {
+                    if let Some(c) = z.stats().one {
                         st.one += c.files + c.reused;
                     }
                     count_tailed(&mut st, &z, &dz);
@@ -4177,7 +4182,7 @@ fn run_seed_inner(seed: u64, want_cache: bool, verbose: bool) -> Result<Stats, S
                     st.zreads += z.zpage_counts().reads + z.zpage_counts().scans;
                     st.switches += z.forms_off_counts()[..2].iter().sum::<u64>();
                     st.in_place += z.puts_in_place();
-                    st.recuts += z.forms_recut().0 + r.forms_recut().0;
+                    st.recuts += z.stats().forms_recut + r.stats().forms_recut;
                     count_point(&mut st, &z);
                     count_point(&mut st, &r);
                     count_heads(&mut st, &z);
@@ -4514,16 +4519,16 @@ fn run_seed_inner(seed: u64, want_cache: bool, verbose: bool) -> Result<Stats, S
     drop(handles);
     drop(writers);
     count_share(&mut st, &z, &r);
-    st.abandons += z.upkeep_abandons() + r.upkeep_abandons();
+    st.abandons += z.stats().upkeep_abandons + r.stats().upkeep_abandons;
     st.cuts += z.merge_cap_cuts() + r.merge_cap_cuts();
-    st.bindings += z.cache_bindings() + r.cache_bindings();
+    st.bindings += z.stats().reader.cache_bindings + r.stats().reader.cache_bindings;
     st.beside += z.seal_waits().merges_beside + r.seal_waits().merges_beside;
     st.owed += z.seal_waits().drains_owed + r.seal_waits().drains_owed;
     if let Some(c) = z.cipher_counts() {
         st.evicted += c.cache.evicted_units;
         st.fills += c.cache.fills;
     }
-    if let Some(c) = z.one_counts() {
+    if let Some(c) = z.stats().one {
         st.one += c.files + c.reused;
     }
     count_tailed(&mut st, &z, &dz);
@@ -4531,7 +4536,7 @@ fn run_seed_inner(seed: u64, want_cache: bool, verbose: bool) -> Result<Stats, S
     st.zreads += z.zpage_counts().reads + z.zpage_counts().scans;
     st.switches += z.forms_off_counts()[..2].iter().sum::<u64>();
     st.in_place += z.puts_in_place();
-    st.recuts += z.forms_recut().0 + r.forms_recut().0;
+    st.recuts += z.stats().forms_recut + r.stats().forms_recut;
     count_point(&mut st, &z);
     count_point(&mut st, &r);
     count_heads(&mut st, &z);
@@ -5356,10 +5361,10 @@ fn run_concurrent(seed: u64, secs_ops: usize, snapshots: bool) -> Result<(u64, u
     }
     // Under `ZFUZZ_ONEFILE` a seed whose store kept nothing in its data
     // file ran a store of files.
-    if one_file_on() && db.one_counts().is_none_or(|c| c.files == 0) {
+    if one_file_on() && db.stats().one.is_none_or(|c| c.files == 0) {
         return Err(format!(
             "seed {seed} ({cfg:?}): the store kept no file in its data file: {:?}",
-            db.one_counts()
+            db.stats().one
         ));
     }
     let (owned, given, _) = db.heads_owned_counts();

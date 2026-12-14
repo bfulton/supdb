@@ -599,7 +599,7 @@ fn a_one_file_life(name: &str) {
     std::thread::spawn(move || read_some(&h, keys))
         .join()
         .unwrap();
-    let c = db.one_counts().expect("a store in one file");
+    let c = db.stats().one.expect("a store in one file");
     assert!(c.files > 2 && c.reused > 0, "{c:?}");
     assert!(db.zpage_counts().reads > 0 && db.zpage_counts().form_files > 1);
     // The pin, and a round whose merges retire what it reads.
@@ -610,9 +610,9 @@ fn a_one_file_life(name: &str) {
     read_some(&db, keys);
     read_some(&pinned, keys);
     assert!(
-        db.one_counts().unwrap().files > db.segments() as u64,
+        db.stats().one.unwrap().files > db.segments() as u64,
         "the pin holds files the merges retired: {:?}",
-        db.one_counts()
+        db.stats().one
     );
     drop(db);
     #[cfg(target_os = "linux")]
@@ -628,7 +628,7 @@ fn a_one_file_life(name: &str) {
         "no mapping of the data file survives the last handle"
     );
     let db = Db::open(&d, opts).unwrap();
-    assert!(db.one_counts().is_some());
+    assert!(db.stats().one.is_some());
     read_some(&db, keys);
     drop(db);
     #[cfg(target_os = "linux")]

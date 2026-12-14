@@ -691,12 +691,12 @@ fn a_handles_lean_path_answers_as_the_store_was_written() {
     db.seal().unwrap();
     assert_eq!(db.frozen_tables(), 1, "the frozen table");
     let mut got: Vec<Vec<Vec<u8>>> = Vec::new();
-    let ops0 = r.shared_lean_ops();
+    let ops0 = r.stats().shared_lean_ops;
     let probes0 = r.placed_live_probes();
     got.push(handle_values(&r, b"frozen"));
     got.push(handle_values(&r, b"part"));
     assert_eq!(
-        r.shared_lean_ops(),
+        r.stats().shared_lean_ops,
         ops0,
         "reads the live table does not end"
     );
@@ -727,7 +727,7 @@ fn a_handles_lean_path_answers_as_the_store_was_written() {
     got.push(handle_values(&r, b"base"));
     // The reads of `k` and of `part` after its put, the put of `k`'s
     // length and its read-modify-write.
-    assert_eq!(r.shared_lean_ops() - ops0, 7, "the lean operations");
+    assert_eq!(r.stats().shared_lean_ops - ops0, 7, "the lean operations");
     got.push(vec![r.rewrites_made().to_be_bytes().to_vec()]);
     drop(r);
     db.hold_seal_landing(false);
@@ -839,10 +839,10 @@ fn a_key_the_live_table_lacks_is_read_from_its_partition_alone() {
     }
     // A key the table holds, and then a store with a frozen table.
     assert!(r.put(&keys[5], b"live").unwrap());
-    let ops0 = r.shared_lean_ops();
+    let ops0 = r.stats().shared_lean_ops;
     got.push(handle_values(&r, &keys[5]));
     assert_eq!(
-        r.shared_lean_ops() - ops0,
+        r.stats().shared_lean_ops - ops0,
         1,
         "the table's key is the lean probe's"
     );
@@ -902,7 +902,7 @@ fn a_handle_whose_read_fell_below_the_table_asks_for_the_next_partition_first() 
             // whose slots the read does not ask for
             // (`common::stride_switch`).
             if !common::stride_switch() {
-                assert_eq!(r.shared_fall_asks(), want, "always {always}: {what}");
+                assert_eq!(r.stats().shared_fall_asks, want, "always {always}: {what}");
             }
         };
         got.push(handle_values(&r, b"hot"));
@@ -966,7 +966,7 @@ fn a_handles_rmw_of_a_key_the_table_lacks_reads_it_below_in_one_pin() {
     // slots the read does not ask for (`common::stride_switch`).
     let asks = |want: u64, what: &str| {
         if !common::stride_switch() {
-            assert_eq!(r.shared_fall_asks(), want, "{what}");
+            assert_eq!(r.stats().shared_fall_asks, want, "{what}");
         }
     };
     let mut got: Vec<Vec<Vec<u8>>> = Vec::new();
@@ -981,7 +981,7 @@ fn a_handles_rmw_of_a_key_the_table_lacks_reads_it_below_in_one_pin() {
         assert_eq!(r.point_lean_reads().0 - lone0, n, "the reads below");
     }
     assert_eq!(
-        r.shared_rmw_below(),
+        r.stats().shared_rmw_below,
         n,
         "the first touches read below in their pin"
     );
@@ -992,7 +992,7 @@ fn a_handles_rmw_of_a_key_the_table_lacks_reads_it_below_in_one_pin() {
     // ahead itself, so the first second touch after a first touch asks,
     // and its overwrite ends the run of reads below: the get after it asks
     // nothing.
-    let ops0 = r.shared_lean_ops();
+    let ops0 = r.stats().shared_lean_ops;
     got.push(rmw(&keys[0], &[8u8; 16]));
     asks(n, "a second touch after a first");
     let mut fresh = b"pk-0000".to_vec();
@@ -1003,7 +1003,7 @@ fn a_handles_rmw_of_a_key_the_table_lacks_reads_it_below_in_one_pin() {
         got.push(rmw(k, &[8u8; 16]));
     }
     assert_eq!(
-        r.shared_lean_ops() - ops0,
+        r.stats().shared_lean_ops - ops0,
         20,
         "a second touch is the lean overwrite's"
     );
@@ -1136,11 +1136,11 @@ fn a_closure_that_panics_inside_an_rmw_leaves_its_key_free() {
         );
         // The premise: the same rmw, with a closure that returns, is made
         // inside the hold this case is for.
-        let ops0 = r.shared_lean_ops();
+        let ops0 = r.stats().shared_lean_ops;
         let mut got = Vec::new();
         assert!(r.rmw(key, second, |x| got.push(x.to_vec())).unwrap());
         assert_eq!(
-            r.shared_lean_ops() - ops0,
+            r.stats().shared_lean_ops - ops0,
             lean,
             "{what}: the lean overwrites"
         );
@@ -1164,7 +1164,7 @@ fn a_closure_that_panics_past_an_rmws_put_leaves_the_put_and_its_key_free() {
     let r = db.reader().unwrap();
     let other = db.reader().unwrap();
     let key = &keys[0][..];
-    let below0 = r.shared_rmw_below();
+    let below0 = r.stats().shared_rmw_below;
     let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         r.rmw(key, b"second", |old| {
             assert_eq!(old, key);
@@ -1175,7 +1175,7 @@ fn a_closure_that_panics_past_an_rmws_put_leaves_the_put_and_its_key_free() {
         caught.unwrap_err().downcast_ref::<&str>().copied(),
         Some("the closure's")
     );
-    assert_eq!(r.shared_rmw_below() - below0, 1, "the read was below");
+    assert_eq!(r.stats().shared_rmw_below - below0, 1, "the read was below");
     assert_eq!(handle_values(&r, key), vec![b"second".to_vec()]);
     let mut got = Vec::new();
     assert!(r.rmw(key, b"third", |x| got.push(x.to_vec())).unwrap());
@@ -1302,7 +1302,7 @@ fn rmws_on_threads_over_keys_a_fresh_table_lacks_each_replace_the_value_they_rea
                         assert_eq!(read.len(), 1, "one value read: {read:?}");
                         mine.push((k, read.pop().unwrap(), v));
                     }
-                    (mine, (r.shared_rmw_below(), r.cond_again()))
+                    (mine, (r.stats().shared_rmw_below, r.stats().cond_again))
                 })
             })
             .collect();
@@ -1410,7 +1410,11 @@ fn a_handles_rmw_that_another_write_comes_between_reads_again() {
             vec![b"from b".to_vec()],
             "{what}: the value the put replaced"
         );
-        assert_eq!(a.cond_again() as usize, n + 1, "{what}: read again once");
+        assert_eq!(
+            a.stats().cond_again as usize,
+            n + 1,
+            "{what}: read again once"
+        );
         assert_eq!(
             handle_values(&a, key),
             vec![b"from a".to_vec()],
@@ -1490,7 +1494,7 @@ fn threads_incrementing_hot_keys_on_condition_lose_no_update() {
                             }
                         }
                     }
-                    (refused, r.cond_again())
+                    (refused, r.stats().cond_again)
                 })
             })
             .collect();
@@ -1887,7 +1891,7 @@ fn a_conditional_insert_that_loses_its_slot_is_checked_again() {
             "{what}: checked again and refused"
         );
         assert_eq!(
-            a.cond_again(),
+            a.stats().cond_again,
             if delete { 2 } else { 1 },
             "{what}: the insert lost its slot"
         );
@@ -2106,7 +2110,7 @@ fn an_rmws_closure_is_served_its_reads_and_refused_its_writes_of_its_key() {
     ] {
         let what = String::from_utf8_lossy(key);
         assert!(r.put(key, first).unwrap());
-        let ops0 = r.shared_lean_ops();
+        let ops0 = r.stats().shared_lean_ops;
         let mut inside = 0;
         let db_put_key = key.to_vec();
         let db_ref = &mut db;
@@ -2145,7 +2149,7 @@ fn an_rmws_closure_is_served_its_reads_and_refused_its_writes_of_its_key() {
         assert_eq!(inside, 1, "{what}");
         // The rmw's own, and the read through `r` inside it.
         assert_eq!(
-            r.shared_lean_ops() - ops0,
+            r.stats().shared_lean_ops - ops0,
             lean + 1,
             "{what}: premise, the path this case is for"
         );

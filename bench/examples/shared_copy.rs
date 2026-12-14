@@ -346,9 +346,13 @@ fn main() {
         assert_eq!(n, ops as u64, "every read found its key");
         // Each phase of read-modify-writes is held to the path it is for
         // by the count of those the table overwrote where the value lay.
-        let lean = r.shared_lean_ops();
+        let lean = r.stats().shared_lean_ops;
         timed("rmw", &mut |at| rmws(&r, &keys, &vals, &mut sink, at));
-        assert_eq!(r.shared_lean_ops() - lean, ops as u64, "each in place");
+        assert_eq!(
+            r.stats().shared_lean_ops - lean,
+            ops as u64,
+            "each in place"
+        );
         // The operations again with each value of another length than its
         // key holds when its turn comes: a key's lengths alternate over
         // its turns, the first of them off the length every phase so far
@@ -364,11 +368,11 @@ fn main() {
                 vec![(n % 251) as u8 + 1; if *o { other_len(len) } else { len }]
             })
             .collect();
-        let lean = r.shared_lean_ops();
+        let lean = r.stats().shared_lean_ops;
         timed("rmw-resized", &mut |at| {
             rmws_resized(&r, &keys, &resized, &mut sink, at)
         });
-        assert_eq!(r.shared_lean_ops() - lean, 0, "none in place");
+        assert_eq!(r.stats().shared_lean_ops - lean, 0, "none in place");
         // And again over keys each appended to once, outside the phase:
         // a value put back at the key's own length, then one behind it.
         for (i, o) in off.iter().enumerate() {
@@ -378,7 +382,7 @@ fn main() {
             }
             assert!(r.append(&k, &fill[..8]).unwrap(), "an append refused");
         }
-        let lean = r.shared_lean_ops();
+        let lean = r.stats().shared_lean_ops;
         timed("rmw-appended", &mut |at| {
             rmws_appended(&r, &keys, &vals, &mut sink, at)
         });
@@ -389,7 +393,7 @@ fn main() {
             p.len()
         };
         assert_eq!(
-            r.shared_lean_ops() - lean,
+            r.stats().shared_lean_ops - lean,
             (ops - firsts) as u64,
             "in place but a key's first, which read two values"
         );

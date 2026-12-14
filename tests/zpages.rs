@@ -3786,7 +3786,10 @@ fn a_cache_in_the_records_place_has_the_heads_copied_at_the_census() {
             scan(&db, &model, &format!("round {round}"));
         }
         assert_eq!(
-            db.cache_copies_grants(),
+            (
+                db.stats().reader.cache_copies_grants,
+                db.stats().reader.cache_copies_revokes
+            ),
             (u64::from(!no_grant(case)), 0),
             "{name}: the records' place granted or not, {} B held",
             db.block_cache_bytes()
@@ -3807,7 +3810,14 @@ fn a_cache_in_the_records_place_has_the_heads_copied_at_the_census() {
             model.get_mut(&k).unwrap().push(v);
             inject.set_budget(budget(&db));
             db.commit().unwrap();
-            assert_eq!(db.cache_copies_grants(), (1, 1), "{name}: taken back");
+            assert_eq!(
+                (
+                    db.stats().reader.cache_copies_grants,
+                    db.stats().reader.cache_copies_revokes
+                ),
+                (1, 1),
+                "{name}: taken back"
+            );
         }
         if case == Case::NoGrantNear {
             let last = spaced_key(2999);
@@ -3855,7 +3865,7 @@ fn a_cache_in_the_records_place_has_the_heads_copied_at_the_census() {
             assert_eq!((made, given), (parts, 0), "{name}: every partition's heads");
             assert_eq!(bytes, 8 * model.len() as u64, "{name}: eight bytes a key");
             assert_eq!(
-                db.heads_beside_copies(),
+                db.stats().heads_beside_copies,
                 parts,
                 "{name}: each for the cache in the records' place, the model saying misfit"
             );
@@ -3865,7 +3875,7 @@ fn a_cache_in_the_records_place_has_the_heads_copied_at_the_census() {
                 (0, 0, 0),
                 "{name}: the model's word alone, and it says misfit"
             );
-            assert_eq!(db.heads_beside_copies(), 0, "{name}");
+            assert_eq!(db.stats().heads_beside_copies, 0, "{name}");
         }
         scan(&db, &model, "after the look");
         drop(db);
@@ -3948,8 +3958,8 @@ fn under_the_raw_gate_heads_are_copied_once_the_stores_files_outgrow_the_fill() 
     let (made, given, bytes) = db.heads_owned_counts();
     assert_eq!((made, given), (parts, 0), "every partition's heads copied");
     assert_eq!(bytes, 8 * model.len() as u64);
-    assert_eq!(db.heads_past_fill(), parts, "each for the line");
-    assert_eq!(db.heads_beside_copies(), 0);
+    assert_eq!(db.stats().heads_past_fill, parts, "each for the line");
+    assert_eq!(db.stats().heads_beside_copies, 0);
     scan(&db, &model, "after the look");
     // Past once, the store is one whose cache the kernel shrinks: with
     // the budget far over it again, the partitions a rewrite lands
@@ -3971,7 +3981,7 @@ fn under_the_raw_gate_heads_are_copied_once_the_stores_files_outgrow_the_fill() 
         "the landed partitions' heads"
     );
     assert_eq!((made2, given2), (made + landed, 0));
-    assert_eq!(db.heads_past_fill(), made2);
+    assert_eq!(db.stats().heads_past_fill, made2);
     scan(&db, &model, "the copies of the landed partitions");
     drop(db);
     let _ = std::fs::remove_dir_all(&dir);
@@ -4051,7 +4061,7 @@ fn a_bursts_pieces_carry_a_store_past_the_fill_line() {
         c.model_whole_bytes
     );
     assert_eq!(
-        (db.heads_owned_counts().0, db.heads_past_fill()),
+        (db.heads_owned_counts().0, db.stats().heads_past_fill),
         (parts, parts),
         "every partition's heads copied for the line the piece crossed"
     );
@@ -4093,12 +4103,12 @@ fn at_the_census_the_controller_copies_heads_only_where_the_model_says_the_store
     assert_eq!((made, given), (parts, 0), "every partition's heads copied");
     assert_eq!(bytes, 8 * model.len() as u64);
     assert_eq!(
-        db.heads_beside_copies(),
+        db.stats().heads_beside_copies,
         0,
         "by the model's word, none for a grant of the records' place"
     );
     assert_eq!(
-        db.heads_past_fill(),
+        db.stats().heads_past_fill,
         0,
         "and none for the fill line, which is the raw gate's"
     );
@@ -4241,7 +4251,7 @@ fn the_injected_clock_waits_for_a_sample_on_its_thread() {
         "every partition's heads copied"
     );
     assert_eq!(
-        db.heads_beside_copies(),
+        db.stats().heads_beside_copies,
         0,
         "by the model's word, none for a grant of the records' place"
     );
@@ -8093,7 +8103,7 @@ fn wait_for(what: &str, cond: impl Fn() -> bool) {
 #[cfg(target_os = "linux")]
 fn wait_for_merge(db: &Db, landed: u64) {
     wait_for("a merge of the pieces", || {
-        db.merges_in_flight() >= 1 || db.seal_waits().merges > landed
+        db.stats().merges_in_flight >= 1 || db.seal_waits().merges > landed
     });
 }
 
@@ -10484,7 +10494,7 @@ fn a_merges_outputs_have_their_form_files_when_it_lands() {
             assert_eq!(
                 (
                     db.seal_waits().merges > landed,
-                    db.merges_in_flight() >= 1,
+                    db.stats().merges_in_flight >= 1,
                     c.finish_builds,
                     c.sel_installs
                 ),
@@ -10520,7 +10530,7 @@ fn a_merges_outputs_have_their_form_files_when_it_lands() {
             let samples = db.zpage_counts().samples;
             db.hold_zpage_build(false);
             wait_for("the builds at the outputs' finish to end", || {
-                db.zpage_counts().finish_live == 0 && db.merges_in_flight() == 0
+                db.zpage_counts().finish_live == 0 && db.stats().merges_in_flight == 0
             });
             db.settle().unwrap();
             // Every live partition has its file, built at its output's
@@ -10688,7 +10698,7 @@ fn a_merge_waiting_for_a_build_slot_holds_nothing_of_a_ciphers_cache() {
         std::thread::sleep(std::time::Duration::from_millis(5));
     }
     let (gave, c, z) = (gave(&db), pager(&db), db.zpage_counts());
-    let waiting = z.finish_live == 1 && db.merges_in_flight() >= 1;
+    let waiting = z.finish_live == 1 && db.stats().merges_in_flight >= 1;
     db.hold_zpage_build(false);
     assert!(waiting, "the merge stopped waiting for its slot: {z:?}");
     assert!(
@@ -10697,7 +10707,7 @@ fn a_merge_waiting_for_a_build_slot_holds_nothing_of_a_ciphers_cache() {
          a build's slot: {c:?}"
     );
     wait_for("the builds at the outputs' finish to end", || {
-        db.zpage_counts().finish_live == 0 && db.merges_in_flight() == 0
+        db.zpage_counts().finish_live == 0 && db.stats().merges_in_flight == 0
     });
     db.settle().unwrap();
     check(&r, &model, &keys, "after the merge waited for its slot");
@@ -10779,7 +10789,7 @@ fn an_output_being_built_at_its_finish_is_not_built_ahead_again() {
     );
     db.hold_zpage_build(false);
     wait_for("the builds at the outputs' finish to end", || {
-        db.zpage_counts().finish_live == 0 && db.merges_in_flight() == 0
+        db.zpage_counts().finish_live == 0 && db.stats().merges_in_flight == 0
     });
     db.settle().unwrap();
     let c = db.zpage_counts();
@@ -11991,7 +12001,7 @@ fn a_form_file_built_at_a_merges_finish_in_a_coding_taken_back_is_built_again() 
     );
     db.hold_zpage_build(false);
     wait_for("the builds at the outputs' finish to end", || {
-        db.zpage_counts().finish_live == 0 && db.merges_in_flight() == 0
+        db.zpage_counts().finish_live == 0 && db.stats().merges_in_flight == 0
     });
     db.settle().unwrap();
     // Every live partition served, by the files installed now
@@ -13926,7 +13936,7 @@ fn a_rewarm_due_beside_a_merge_in_flight_waits_for_its_landing() {
         db.seal().unwrap();
         let release = Release(&db);
         wait_for("a merge of the first partition", || {
-            db.merges_in_flight() >= 1
+            db.stats().merges_in_flight >= 1
         });
         // A scan the looks have seen, so that the stretch below is
         // counted from it; then every form file out of the cache.
@@ -13955,10 +13965,13 @@ fn a_rewarm_due_beside_a_merge_in_flight_waits_for_its_landing() {
         advance_tick(&db, ms(100));
         let c = db.zpage_counts();
         assert_eq!(c.rewarms, r0, "{what}: waiting for the merge: {c:?}");
-        assert!(db.merges_in_flight() >= 1, "{what}: the merge still held");
+        assert!(
+            db.stats().merges_in_flight >= 1,
+            "{what}: the merge still held"
+        );
         // The merge lands; a rewarm waiting for it is made at the next look.
         db.hold_merge_landing(false);
-        wait_for("the merge's landing", || db.merges_in_flight() == 0);
+        wait_for("the merge's landing", || db.stats().merges_in_flight == 0);
         advance_tick(&db, ms(100));
         advance_tick(&db, ms(100));
         let c = db.zpage_counts();
@@ -14028,7 +14041,7 @@ fn a_rewarm_is_asked_for_at_the_turn_after_the_scan_and_not_the_step() {
             model.insert(k.clone(), vec![v]);
         }
         db.commit().unwrap();
-        assert_eq!(db.merges_in_flight(), 0, "{what}: nothing merging");
+        assert_eq!(db.stats().merges_in_flight, 0, "{what}: nothing merging");
         // A scan the looks have seen, then every form file out of the
         // cache and 600 ms of the clock with no scan. The quiet is counted
         // from the first look that finds no scan since the last, and the
@@ -16823,7 +16836,7 @@ fn a_merges_outputs_are_built_in_the_stride_form_at_their_finish() {
         db.settle().unwrap();
         wait_for("the builds at the outputs' finish to end", || {
             let c = db.zpage_counts();
-            c.finish_builds >= 1 && c.finish_live == 0 && db.merges_in_flight() == 0
+            c.finish_builds >= 1 && c.finish_live == 0 && db.stats().merges_in_flight == 0
         });
         let c = db.zpage_counts();
         assert_eq!(
@@ -16957,7 +16970,7 @@ fn a_merges_outputs_built_at_their_finish_keep_why_the_stride_form_does_not_hold
     db.settle().unwrap();
     wait_for("the builds at the outputs' finish to end", || {
         let c = db.zpage_counts();
-        c.finish_builds >= 1 && c.finish_live == 0 && db.merges_in_flight() == 0
+        c.finish_builds >= 1 && c.finish_live == 0 && db.stats().merges_in_flight == 0
     });
     let c = db.zpage_counts();
     assert_eq!(
@@ -17607,7 +17620,7 @@ fn a_finish_in_flight_at_a_crash_is_through_or_held_when_the_crash_returns() {
         wait_for("the merge landed with its output's finish held", || {
             let c = db.zpage_counts();
             c.finish_starts > c0.finish_starts
-                && db.merges_in_flight() == 0
+                && db.stats().merges_in_flight == 0
                 && db.zpage_build_waiting()
         });
         let started = (db.zpage_counts().finish_starts - c0.finish_starts) as usize;
@@ -17693,7 +17706,7 @@ fn a_finish_in_flight_across_a_promotion_is_the_one_build_of_its_form_file() {
     db.seal().unwrap();
     wait_for("the merge landed with its outputs' finishes held", || {
         let c = db.zpage_counts();
-        c.finish_live >= 1 && db.merges_in_flight() == 0 && db.zpage_build_waiting()
+        c.finish_live >= 1 && db.stats().merges_in_flight == 0 && db.zpage_build_waiting()
     });
     let promoted = db.promotions().0;
     numbered_run(&mut db, &mut model, 20_000, 1_500, 0xF1A2);
@@ -17880,7 +17893,7 @@ fn handles_on_threads_read_stride_files_while_merges_retire_them() {
         // retire, and their stride files serve those reads meanwhile.
         db.hold_merge_landing(true);
         db.seal().unwrap();
-        let started = until(&db, |db| db.merges_in_flight() > 0);
+        let started = until(&db, |db| db.stats().merges_in_flight > 0);
         let served = db.zpage_counts().stride_reads;
         let read = started && until(&db, |db| db.zpage_counts().stride_reads >= served + 64);
         let c = db.zpage_counts();
@@ -18296,7 +18309,7 @@ fn a_merges_outputs_are_built_in_the_block_form_where_the_room_is_short() {
     db.settle().unwrap();
     wait_for("the builds at the outputs' finish to end", || {
         let c = db.zpage_counts();
-        c.finish_builds >= 1 && c.finish_live == 0 && db.merges_in_flight() == 0
+        c.finish_builds >= 1 && c.finish_live == 0 && db.stats().merges_in_flight == 0
     });
     let c = db.zpage_counts();
     assert!(
@@ -20337,7 +20350,7 @@ fn a_merges_outputs_keep_the_form_of_the_partition_they_rewrite() {
             db.settle().unwrap();
             wait_for("the builds at the outputs' finish to end", || {
                 let c = db.zpage_counts();
-                c.finish_builds > was && c.finish_live == 0 && db.merges_in_flight() == 0
+                c.finish_builds > was && c.finish_live == 0 && db.stats().merges_in_flight == 0
             });
             if round == 0 {
                 let c = db.zpage_counts();

@@ -818,7 +818,7 @@ fn an_upkeep_thread_the_writes_outran_gives_its_forms_up_until_a_scan() {
     assert_eq!(kept, 1, "one table kept for the look");
     db.hold_upkeep_pass(false);
     let t = std::time::Instant::now();
-    while db.upkeep_abandons() == 0 {
+    while db.stats().upkeep_abandons == 0 {
         assert!(
             t.elapsed().as_secs() < 60,
             "the thread never gave its forms up"
@@ -851,7 +851,7 @@ fn an_upkeep_thread_the_writes_outran_gives_its_forms_up_until_a_scan() {
     )
     .unwrap();
     assert!(again == model, "and the scans after it");
-    assert!(db.upkeep_abandons() >= 1);
+    assert!(db.stats().upkeep_abandons >= 1);
 }
 
 /// And the pass's own pin asks: a pass held pinned while a table the writer
@@ -918,16 +918,16 @@ fn an_upkeep_pass_that_pins_a_landed_table_gives_its_forms_up() {
         !asked,
         "the writer asks nothing: kept {kept}, lives {lives}, look {look}"
     );
-    assert_eq!(db.upkeep_abandons(), 0);
+    assert_eq!(db.stats().upkeep_abandons, 0);
     db.hold_upkeep_pinned(false);
-    while db.upkeep_abandons() == 0 {
+    while db.stats().upkeep_abandons == 0 {
         assert!(
             t.elapsed().as_secs() < 60,
             "the pass never gave its forms up"
         );
         std::thread::sleep(std::time::Duration::from_millis(2));
     }
-    assert_eq!(db.upkeep_abandons_pinned(), 1, "the pin's own ask");
+    assert_eq!(db.stats().upkeep_abandons_pinned, 1, "the pin's own ask");
     assert!(db.upkeep_outran());
     let mut scanned = Model::new();
     db.scan(
@@ -1028,7 +1028,7 @@ fn a_settle_hears_the_ask_between_the_writes_it_applies() {
             round += 1;
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
-        assert_eq!(db.upkeep_abandons(), 0, "looks {looks}");
+        assert_eq!(db.stats().upkeep_abandons, 0, "looks {looks}");
         // One freeze past the pin, and its landing: what the pass's own
         // pin holds and nobody else does.
         let (_, _, lives0, _) = db.upkeep_abandon_state();
@@ -1053,27 +1053,31 @@ fn a_settle_hears_the_ask_between_the_writes_it_applies() {
             std::thread::sleep(std::time::Duration::from_millis(2));
         }
         assert_eq!(
-            db.upkeep_abandons(),
+            db.stats().upkeep_abandons,
             0,
             "looks {looks}: held, nothing heard yet"
         );
         db.hold_upkeep_applying(false);
         if looks {
-            while db.upkeep_abandons() == 0 {
+            while db.stats().upkeep_abandons == 0 {
                 assert!(
                     t.elapsed().as_secs() < 60,
                     "the pass never gave its forms up"
                 );
                 std::thread::sleep(std::time::Duration::from_millis(2));
             }
-            assert_eq!(db.settle_apply_abandons(), 1, "heard inside the apply");
+            assert_eq!(
+                db.stats().settle_apply_abandons,
+                1,
+                "heard inside the apply"
+            );
             assert!(db.upkeep_outran());
         }
         // The thread's pass joined: off, the batch ran to its end with the
         // ask unheard inside it, whatever a look after it made of the ask.
         db.settle().unwrap();
         assert_eq!(
-            db.settle_apply_abandons(),
+            db.stats().settle_apply_abandons,
             u64::from(looks),
             "looks {looks}: heard inside the apply where it looks, and only there"
         );
@@ -1364,7 +1368,7 @@ fn the_builder_ahead_leaves_the_partitions_whose_pages_are_not_in_memory() {
         db.scan(key(0).as_bytes(), 3, kv(&mut |_k, v| sink += v.len()))
             .unwrap();
         db.settle().unwrap();
-        let cold = db.ahead_cold();
+        let cold = db.stats().ahead_cold;
         let built = db.forms_events()[10];
         m.check(&db, "every key right whatever the builder left");
         (parts as u64, cold, built)
@@ -1464,7 +1468,10 @@ fn a_fill_the_writer_wants_its_upkeep_back_from_stops_at_its_next_block() {
         // burst whole and begins its fill with the writer wanting it.
         db.hold_upkeep_pinned(false);
         check(&db, &want, "after the burst");
-        let (steps, walked, _passes, cuts) = db.pass_steps();
+        let (steps, walked, _passes, cuts) = {
+            let s = db.stats();
+            (s.pass_us, s.fill_walked, s.fill_passes, s.fill_cuts)
+        };
         let c = db.upkeep_counts();
         let h = db.reader().unwrap();
         check(&h, &want, "through a handle after the burst");
@@ -1565,15 +1572,18 @@ fn a_fill_with_a_newer_commit_posted_is_left_for_the_pass_caught_up() {
         // the pass caught up walks the store.
         let blocks = u64::from(KEYS / 64);
         let t = std::time::Instant::now();
-        while db.pass_steps().1 < blocks {
+        while db.stats().fill_walked < blocks {
             assert!(
                 t.elapsed() < std::time::Duration::from_secs(60),
                 "a fill walked the store: {:?}",
-                db.pass_steps()
+                {
+                    let s = db.stats();
+                    (s.pass_us, s.fill_walked, s.fill_passes, s.fill_cuts)
+                }
             );
             std::thread::sleep(std::time::Duration::from_millis(1));
         }
-        let deferred = db.fill_deferred();
+        let deferred = db.stats().fill_deferred;
         check(&db, &want, "after the bursts");
         let h = db.reader().unwrap();
         check(&h, &want, "through a handle after the bursts");
@@ -1631,7 +1641,7 @@ fn a_fill_left_for_a_later_pass_is_made_by_a_pass_with_nothing_to_file() {
         db.scan(&key(0), 8, kv(&mut |_, _| n += 1)).unwrap();
         assert_eq!(n, 8);
         let built0 = db.blocks_built().1;
-        let walked0 = db.pass_steps().1;
+        let walked0 = db.stats().fill_walked;
         let _held = Watchdog::arm("the held pass or a commit behind it never returned");
         db.hold_upkeep_pinned(true);
         let mut want: HashMap<u32, &str> = HashMap::new();
@@ -1664,20 +1674,23 @@ fn a_fill_left_for_a_later_pass_is_made_by_a_pass_with_nothing_to_file() {
         db.settle().unwrap();
         let did = format!(
             "steps {:?}, upkeep {:?}, refusals {:?}",
-            db.pass_steps(),
+            {
+                let s = db.stats();
+                (s.pass_us, s.fill_walked, s.fill_passes, s.fill_cuts)
+            },
             db.upkeep_counts(),
             db.settle_refusals()
         );
         assert!(
-            db.fill_deferred() >= 1,
+            db.stats().fill_deferred >= 1,
             "{name}: the held pass left its fill with the empty commit behind it: {did}"
         );
         assert!(
-            db.fill_owed_due() >= 1,
+            db.stats().fill_owed_due >= 1,
             "{name}: the empty commit's pass was due by the fill owed alone: {did}"
         );
         assert!(
-            db.pass_steps().1 - walked0 >= u64::from(KEYS / 64),
+            db.stats().fill_walked - walked0 >= u64::from(KEYS / 64),
             "{name}: the fill the held pass left was made by no pass: {did}"
         );
         assert!(
@@ -2304,7 +2317,7 @@ fn a_runs_piece_carries_its_facts_wherever_it_is_finished() {
         "{:?}",
         db.seal_waits()
     );
-    assert_eq!(db.merges_in_flight(), 1, "the flush's merge, held");
+    assert_eq!(db.stats().merges_in_flight, 1, "the flush's merge, held");
     assert!(db.levels().1 >= 1, "the run a piece: {:?}", db.levels());
     // Crashed once the piece is named durably, so that no close's work
     // moves it.
@@ -8050,7 +8063,7 @@ fn a_cache_bound_after_its_tables_were_complete_reads_no_shed_block_as_clean() {
         m.check(&db, &format!("{name}: after the burst"));
         let h = db.reader().unwrap();
         m.check(&h, &format!("{name}: a handle after the burst"));
-        (filled, db.cache_bindings())
+        (filled, db.stats().reader.cache_bindings)
     };
     let ((bytes, complete), _) = run("bound-after-complete-dry", 1 << 40);
     assert!(
@@ -8116,8 +8129,8 @@ fn the_caches_own_budget_grows_into_the_room_the_partitions_leave() {
         let h = db.reader().unwrap();
         m.check(&h, &format!("{name}: a handle"));
         (
-            db.cache_growths(),
-            db.cache_bindings(),
+            db.stats().reader.cache_growths,
+            db.stats().reader.cache_bindings,
             db.block_cache_bytes(),
         )
     };
@@ -8302,7 +8315,7 @@ fn a_scanned_stores_cache_takes_the_raw_records_place() {
             if blocks > 1 || round % 16 == 0 {
                 m.check_scans(&db, &format!("{name}: round {round}"));
             }
-            if case == Case::SqueezedEarly && db.cache_copies_grants().0 > 0 {
+            if case == Case::SqueezedEarly && db.stats().reader.cache_copies_grants > 0 {
                 break;
             }
         }
@@ -8338,12 +8351,15 @@ fn a_scanned_stores_cache_takes_the_raw_records_place() {
                 "{name}: a budget of {budget} B stands over a place of {place}"
             );
         }
-        let (grants, revokes) = db.cache_copies_grants();
+        let (grants, revokes) = (
+            db.stats().reader.cache_copies_grants,
+            db.stats().reader.cache_copies_revokes,
+        );
         let out = (
-            db.cache_growths(),
+            db.stats().reader.cache_growths,
             grants,
             revokes,
-            db.cache_bindings(),
+            db.stats().reader.cache_bindings,
             before,
             db.block_cache_bytes(),
         );
@@ -8968,13 +8984,13 @@ fn a_cache_kept_to_fit_gives_the_allocator_back_the_pages_its_sheds_freed() {
         let (db, m) = burst_into_forms_with(&name, 8 << 10, fit, |o| o.forms_trim_bytes = stride);
         // Asked at a shed, made at the thread's next turn.
         for _ in 0..400 {
-            if db.forms_trims() > 0 {
+            if db.stats().reader.forms_trims > 0 {
                 break;
             }
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
         m.check(&db, &name);
-        (db.forms_trims_begun(), db.forms_trims())
+        (db.forms_trims_begun(), db.stats().reader.forms_trims)
     };
     let (begun, trims) = run(true, 1);
     assert!(
@@ -9022,7 +9038,11 @@ fn the_segment_work_goes_on_while_a_trim_is_in_progress() {
         );
         std::thread::sleep(std::time::Duration::from_millis(1));
     }
-    assert_eq!(db.forms_trims(), 0, "held where the trim would begin");
+    assert_eq!(
+        db.stats().reader.forms_trims,
+        0,
+        "held where the trim would begin"
+    );
     let release = db.release_trim_after(std::time::Duration::from_secs(20));
     let t = std::time::Instant::now();
     m.append(&mut db, "key-99999", "v9-after-the-hold");
@@ -9036,7 +9056,7 @@ fn the_segment_work_goes_on_while_a_trim_is_in_progress() {
         "a flush waited {took:?} on a trim in progress"
     );
     assert_eq!(
-        db.forms_trims(),
+        db.stats().reader.forms_trims,
         0,
         "the trim is held still when the flush has been answered"
     );
@@ -9044,7 +9064,7 @@ fn the_segment_work_goes_on_while_a_trim_is_in_progress() {
     // Let go, the thread makes the trim it holds.
     db.hold_trim(false);
     let t = std::time::Instant::now();
-    while db.forms_trims() == 0 {
+    while db.stats().reader.forms_trims == 0 {
         assert!(
             t.elapsed() < std::time::Duration::from_secs(10),
             "the trim was not made once the hold was lifted"
@@ -9654,7 +9674,7 @@ fn differential_budgeted(
     }
     m.check(&r, &format!("{name}: the handle at the end"));
     m.check(&db, &format!("{name}: the writer at the end"));
-    db.cache_bindings()
+    db.stats().reader.cache_bindings
 }
 
 /// The differential runs above, kept to fit or not, on the upkeep inline
@@ -10511,7 +10531,11 @@ fn a_settles_conversion_leaves_the_fill_its_walk() {
             events,
             "{name}: a form converted before any reached the dense count"
         );
-        assert_eq!(db.settle_lean().1, 0, "{name}: a settle converted early");
+        assert_eq!(
+            db.stats().settle_converted,
+            0,
+            "{name}: a settle converted early"
+        );
         let passes = db.upkeep_counts()[0];
         // Twelve more keys of the first block: five deltas and twelve.
         for k in 40..52u32 {
@@ -10523,7 +10547,7 @@ fn a_settles_conversion_leaves_the_fill_its_walk() {
             db.upkeep_counts()[0] > passes,
             "{name}: the thread made no pass, so nothing above tested it"
         );
-        let by_settle = db.settle_lean().1;
+        let by_settle = db.stats().settle_converted;
         let from_form = db.forms_events()[13] - events;
         let (_, sparse, copies, _) = db.block_cache_kinds();
         assert_eq!(
@@ -11522,7 +11546,7 @@ fn a_read_consults_the_pieces_over_its_range() {
         db.seal().unwrap();
     }
     wait_for("the sixth seal landed beside the partitioning held", || {
-        db.merges_in_flight() == 1 && !db.in_flight().0 && db.levels() == (0, 6)
+        db.stats().merges_in_flight == 1 && !db.in_flight().0 && db.levels() == (0, 6)
     });
     db.hold_merge_start(false);
     db.settle().unwrap();
@@ -12383,7 +12407,7 @@ fn overlay_model_z(
             "the scans went through the form files: {c:?}"
         );
     }
-    let counts = (db.blocks_built(), db.cache_bindings());
+    let counts = (db.blocks_built(), db.stats().reader.cache_bindings);
     db.close().unwrap();
     counts
 }
@@ -13228,14 +13252,14 @@ fn a_flush_that_does_not_partition_merges_the_rest_in_the_background() {
             }
         }
         db.commit().unwrap();
-        assert_eq!(db.merges_in_flight(), 0, "no merge before the flush");
+        assert_eq!(db.stats().merges_in_flight, 0, "no merge before the flush");
         db.hold_merge_start(true);
         db.flush().unwrap();
         let (parts, pieces) = db.levels();
         assert_eq!(
             parts, 0,
             "schedules {schedules}, away {away}: nothing partitioned in the flush ({pieces} pieces, {} merges in flight, promotions {:?})",
-            db.merges_in_flight(),
+            db.stats().merges_in_flight,
             db.promotions()
         );
         assert!(
@@ -13243,7 +13267,7 @@ fn a_flush_that_does_not_partition_merges_the_rest_in_the_background() {
             "schedules {schedules}, away {away}: overlapping pieces, which no promotion tiles: {pieces}"
         );
         assert_eq!(
-            db.merges_in_flight(),
+            db.stats().merges_in_flight,
             usize::from(schedules),
             "schedules {schedules}, away {away}: the merge the flush started, held at its start"
         );
@@ -13353,7 +13377,7 @@ fn owed_store(name: &str, away: bool) -> (PathBuf, Options, Db) {
     db.hold_merge_landing(true);
     db.flush().unwrap();
     assert_eq!(
-        db.merges_in_flight(),
+        db.stats().merges_in_flight,
         1,
         "{name}: the first flush's merge, held"
     );
@@ -13377,7 +13401,7 @@ fn owed_store(name: &str, away: bool) -> (PathBuf, Options, Db) {
         "{name}: paid before the merge landed"
     );
     assert_eq!(
-        db.merges_in_flight(),
+        db.stats().merges_in_flight,
         1,
         "{name}: the merge still in flight"
     );
@@ -13460,23 +13484,23 @@ fn a_drain_owes_until_the_last_merge_in_flight_lands() {
     let high: Vec<u32> = (3800..4000).collect();
     db.hold_merge_landing(true);
     let mut rounds = 0;
-    while db.merges_in_flight() < 1 && rounds < 50 {
+    while db.stats().merges_in_flight < 1 && rounds < 50 {
         load(&mut db, &low);
         rounds += 1;
     }
-    assert_eq!(db.merges_in_flight(), 1, "a first merge in flight");
+    assert_eq!(db.stats().merges_in_flight, 1, "a first merge in flight");
     // Past its start before the start is held, or the first is held there
     // too and lands only once the second is let go.
     wait_for("the first merge at its landing", || {
         db.merge_waits_at_landing()
     });
     db.hold_merge_start(true);
-    while db.merges_in_flight() < 2 && rounds < 100 {
+    while db.stats().merges_in_flight < 2 && rounds < 100 {
         load(&mut db, &high);
         rounds += 1;
     }
     assert_eq!(
-        db.merges_in_flight(),
+        db.stats().merges_in_flight,
         2,
         "a second merge in flight beside it"
     );
@@ -13496,7 +13520,7 @@ fn a_drain_owes_until_the_last_merge_in_flight_lands() {
         db.seal_waits().merges > before.merges
     });
     assert!(
-        db.merges_in_flight() >= 1,
+        db.stats().merges_in_flight >= 1,
         "the second merge held in flight"
     );
     assert_eq!(
@@ -13511,7 +13535,7 @@ fn a_drain_owes_until_the_last_merge_in_flight_lands() {
         before.flush_owed_paid + 1,
         "paid at the last landing"
     );
-    assert_eq!(db.merges_in_flight(), 0);
+    assert_eq!(db.stats().merges_in_flight, 0);
     owed_every_key(&db, "two merges landed");
     db.close().unwrap();
 }
@@ -13527,7 +13551,7 @@ fn a_failed_landing_leaves_nothing_owed() {
     db.fail_next_slot_sync();
     let asleep = idle(&h);
     db.hold_merge_landing(false);
-    wait_for("the merge's landing", || db.merges_in_flight() == 0);
+    wait_for("the merge's landing", || db.stats().merges_in_flight == 0);
     wait_for("the segment work asleep after the failed landing", || {
         let c = idle(&h);
         c.sleeps + c.clock_sleeps > asleep.sleeps + asleep.clock_sleeps
@@ -13568,14 +13592,18 @@ fn inline_a_drain_owed_to_a_seals_merge_is_paid_at_the_commits_after() {
     db.hold_merge_landing(true);
     let order = owed_order();
     let mut i = 0usize;
-    while db.merges_in_flight() == 0 && i < order.len() {
+    while db.stats().merges_in_flight == 0 && i < order.len() {
         for &k in &order[i..(i + 20).min(order.len())] {
             db.put(&owed_key(k), &owed_val(k));
         }
         db.commit().unwrap();
         i += 20;
     }
-    assert_eq!(db.merges_in_flight(), 1, "a merge the seals started, held");
+    assert_eq!(
+        db.stats().merges_in_flight,
+        1,
+        "a merge the seals started, held"
+    );
     for &k in &order[i..] {
         db.put(&owed_key(k), &owed_val(k));
     }
@@ -13623,7 +13651,7 @@ fn a_flush_that_does_not_partition_leaves_a_merge_in_flight_to_land() {
         loop {
             db.commit().unwrap();
             let paid = db.seal_waits().flush_owed_paid;
-            if (paid == 1 && db.levels().1 == 0 && db.merges_in_flight() == 0)
+            if (paid == 1 && db.levels().1 == 0 && db.stats().merges_in_flight == 0)
                 || t.elapsed() > std::time::Duration::from_secs(30)
             {
                 break;
@@ -13662,7 +13690,11 @@ fn a_settle_after_a_drain_that_owed_leaves_nothing_owed() {
             1,
             "away {away}: the settle paid what was owed"
         );
-        assert_eq!(db.merges_in_flight(), 0, "away {away}: nothing in flight");
+        assert_eq!(
+            db.stats().merges_in_flight,
+            0,
+            "away {away}: nothing in flight"
+        );
         let (parts, pieces) = db.levels();
         assert!(
             parts >= 1 && pieces == 0,
@@ -14514,21 +14546,21 @@ fn a_held_logs_burst_is_lent_and_never_waited_for() {
         let watch = Watchdog::arm("a commit of a burst never returned beside a held thread");
         db.hold_upkeep_pass(true);
         let holds = db.upkeep_counts()[4];
-        let before = db.upkeep_behind_writes();
+        let before = db.stats().upkeep_behind_writes;
         write(&mut db, &mut want, 300, "a");
-        let first = db.upkeep_behind_writes();
+        let first = db.stats().upkeep_behind_writes;
         write(&mut db, &mut want, 300, "b");
         write(&mut db, &mut want, 300, "c");
-        let third = db.upkeep_behind_writes();
+        let third = db.stats().upkeep_behind_writes;
         assert_eq!(db.upkeep_counts()[4], holds, "{name}: no commit held");
         db.hold_upkeep_pass(false);
         check(&db, &want, "after the burst");
         db.settle().unwrap();
         // A batch too small to wake the thread for, behind the scans above.
         db.hold_upkeep_pass(true);
-        let at = db.upkeep_behind_writes();
+        let at = db.stats().upkeep_behind_writes;
         write(&mut db, &mut want, 100, "d");
-        let small = u64::from(db.upkeep_behind_writes() != at);
+        let small = u64::from(db.stats().upkeep_behind_writes != at);
         db.hold_upkeep_pass(false);
         drop(watch);
         check(&db, &want, "after the small batch");
@@ -14594,7 +14626,7 @@ fn a_default_burst_is_filed_by_its_commits() {
     let mut n = 0u32;
     db.scan(&key(0), 100, kv(&mut |_, _| n += 1)).unwrap();
     assert_eq!(n, 100);
-    let (holds, lent) = (db.upkeep_counts()[4], db.upkeep_behind_writes());
+    let (holds, lent) = (db.upkeep_counts()[4], db.stats().upkeep_behind_writes);
     let mut x = 0x2545_F491_4F6C_DD1Du64;
     for round in 0..4u32 {
         for _ in 0..300 {
@@ -14607,7 +14639,7 @@ fn a_default_burst_is_filed_by_its_commits() {
         }
         db.commit().unwrap();
         assert_eq!(
-            (db.upkeep_counts()[4], db.upkeep_behind_writes()),
+            (db.upkeep_counts()[4], db.stats().upkeep_behind_writes),
             (holds, lent),
             "commit {round}: nothing lent and nothing held for"
         );
@@ -16172,12 +16204,12 @@ fn the_copies_survive_a_merge_with(compact: bool) {
     assert!(held > 0, "forms held before the merge: {held}");
     // The merge: the flush folds the pieces into their partitions, and
     // no key comes or goes.
-    let rebased0 = db.forms_rebased();
+    let rebased0 = db.stats().forms_rebased;
     db.flush().unwrap();
     m.flushed();
     db.settle().unwrap();
     assert_eq!(db.levels(), (parts, 0), "the pieces merged");
-    let carried0 = db.forms_rebased() - rebased0;
+    let carried0 = db.stats().forms_rebased - rebased0;
     assert!(carried0 > 0, "the forms were carried across the merge");
     let (after, _, _, _) = db.canonical_forms();
     assert!(after > 0, "copies survived the merge: {after}");
@@ -16201,12 +16233,12 @@ fn the_copies_survive_a_merge_with(compact: bool) {
     // A merge that loses a key cuts different blocks, and that
     // partition's forms start afresh; the others, rewritten over the same
     // keys by the same merge, are carried each on its own.
-    let rebased1 = db.forms_rebased();
+    let rebased1 = db.stats().forms_rebased;
     db.flush().unwrap();
     m.flushed();
     db.settle().unwrap();
     assert_eq!(
-        db.forms_rebased() - rebased1,
+        db.stats().forms_rebased - rebased1,
         carried0 - 1,
         "the partition that deleted a key is not carried, and only it"
     );
@@ -16316,12 +16348,12 @@ fn same_blocks_carries(long: bool) -> (u64, u64, u64, [u64; 2]) {
     db.commit().unwrap();
     db.seal().unwrap();
     db.settle().unwrap();
-    let rebased0 = db.forms_rebased();
+    let rebased0 = db.stats().forms_rebased;
     db.flush().unwrap();
     m.flushed();
     db.settle().unwrap();
     assert_eq!(db.levels(), (parts, 0), "the pieces merged");
-    let carried = db.forms_rebased() - rebased0;
+    let carried = db.stats().forms_rebased - rebased0;
     m.check(&db, "after a merge that keeps every key");
     // Writes over every partition, and the store's first key replaced by
     // one below it of the same length: the count kept, the first block's
@@ -16340,11 +16372,11 @@ fn same_blocks_carries(long: bool) -> (u64, u64, u64, [u64; 2]) {
     )
     .unwrap();
     db.commit().unwrap();
-    let rebased1 = db.forms_rebased();
+    let rebased1 = db.stats().forms_rebased;
     db.flush().unwrap();
     m.flushed();
     db.settle().unwrap();
-    let after = db.forms_rebased() - rebased1;
+    let after = db.stats().forms_rebased - rebased1;
     m.check(&db, "after a merge that replaced the first key");
     // And the store's last key replaced by one above it of the same
     // length: every block's first key kept, the last key not.
@@ -16362,11 +16394,11 @@ fn same_blocks_carries(long: bool) -> (u64, u64, u64, [u64; 2]) {
     )
     .unwrap();
     db.commit().unwrap();
-    let rebased2 = db.forms_rebased();
+    let rebased2 = db.stats().forms_rebased;
     db.flush().unwrap();
     m.flushed();
     db.settle().unwrap();
-    let last = db.forms_rebased() - rebased2;
+    let last = db.stats().forms_rebased - rebased2;
     m.check(&db, "after a merge that replaced the last key");
     std::hint::black_box(sink);
     let asked = db.same_blocks_asked();
@@ -18088,7 +18120,7 @@ fn a_seal_far_from_reads_builds_no_copy() {
         db.hold_seal_landing(false);
         db.settle().unwrap();
         assert_eq!(
-            (db.seal_snapshots(), db.seal_table_snapshots()),
+            (db.seal_snapshots(), db.stats().seal_table_snapshots),
             (u64::from(far), u64::from(far)),
             "a copy only under the arm"
         );
@@ -18149,7 +18181,7 @@ fn a_seal_far_from_reads_builds_no_copy() {
         // The flush's own landings count as near for their ranks; this
         // seal, with no scan in the store's life, is far, and its count is
         // taken from the flush's, whatever the flush built.
-        let drained = (db.seal_snapshots(), db.seal_table_snapshots());
+        let drained = (db.seal_snapshots(), db.stats().seal_table_snapshots);
         for k in (0..6000u32).step_by(7) {
             m.append(&mut db, &key(k), "unread");
         }
@@ -18161,7 +18193,7 @@ fn a_seal_far_from_reads_builds_no_copy() {
         assert_eq!(
             (
                 db.seal_snapshots() - drained.0,
-                db.seal_table_snapshots() - drained.1
+                db.stats().seal_table_snapshots - drained.1
             ),
             (u64::from(far), u64::from(far)),
             "no scan in the store's life: a copy only under the arm"
@@ -18175,7 +18207,7 @@ fn a_seal_far_from_reads_builds_no_copy() {
         assert_eq!(db.pieces_ranked().0, pieces, "the scan ranked them");
         // A seal after a scan, through the block path: its copy, and its
         // pieces ranked at the landing, before anything scans again.
-        let before = db.seal_table_snapshots();
+        let before = db.stats().seal_table_snapshots;
         for k in (0..6000u32).step_by(11) {
             m.append(&mut db, &key(k), "read");
         }
@@ -18183,7 +18215,7 @@ fn a_seal_far_from_reads_builds_no_copy() {
         db.seal().unwrap();
         db.settle().unwrap();
         assert_eq!(
-            db.seal_table_snapshots(),
+            db.stats().seal_table_snapshots,
             before + 1,
             "a seal after a scan through the block path builds its copy"
         );
@@ -18205,7 +18237,7 @@ fn a_seal_far_from_reads_builds_no_copy() {
         db.flush().unwrap();
         m.flushed();
         assert_eq!(
-            db.seal_table_snapshots(),
+            db.stats().seal_table_snapshots,
             1,
             "a drain's copy, nobody having scanned"
         );
@@ -19916,7 +19948,7 @@ fn the_writer_waits_on_the_merges_once_the_pieces_cost_more_than_a_tables_share(
                 load(&mut db);
                 let pieces = census(&db, "room_pieces_n");
                 most = most.max(pieces);
-                if merges && released.is_none() && db.merges_in_flight() > 0 {
+                if merges && released.is_none() && db.stats().merges_in_flight > 0 {
                     // The merge let go a fifth of a second on: a seal that
                     // waits on it meanwhile is woken by its landing.
                     released = Some(merge_holds_off_after(
@@ -19959,7 +19991,7 @@ fn the_writer_waits_on_the_merges_once_the_pieces_cost_more_than_a_tables_share(
         } else {
             assert_eq!(waits, 0, "{name}: nothing in flight, nothing waited for");
             assert!(most > 24, "{name}: the pieces stood past the allowance");
-            assert_eq!(db.merges_in_flight(), 0, "{name}");
+            assert_eq!(db.stats().merges_in_flight, 0, "{name}");
             // And a top under the floor is counted, not squeezed for.
             assert_eq!(census(&db, "room_top"), 0, "{name}");
             assert!(census(&db, "room_under_floor_n") > 0, "{name}");
@@ -20033,7 +20065,7 @@ fn the_writer_waits_through_the_plan_a_landing_is_owed() {
     let hold = std::time::Duration::from_millis(200);
     // What the writer's next seal does behind the held plan.
     let behind = |db: &mut Db, what: &str| {
-        assert_eq!(db.merges_in_flight(), 0, "{what}: no merge in flight");
+        assert_eq!(db.stats().merges_in_flight, 0, "{what}: no merge in flight");
         let pieces = census(db, "room_pieces_n");
         if pieces <= census(db, "room_piece_allow_n") {
             // The segment work let go before the test ends on its premise.
@@ -20085,7 +20117,9 @@ fn the_writer_waits_through_the_plan_a_landing_is_owed() {
     }
     db.hold_merge_landing(true);
     piece(&mut db).unwrap();
-    until("the first range's merge", &|| db.merges_in_flight() == 1);
+    until("the first range's merge", &|| {
+        db.stats().merges_in_flight == 1
+    });
     // A scan, so the merge's landing plans the next (`merge_chains`).
     let mut n = 0;
     db.scan(b"", 10, kv(&mut |_, _| n += 1)).unwrap();
@@ -20162,7 +20196,9 @@ fn a_state_retired_while_the_writer_is_parked_is_freed_while_it_is_parked() {
     }
     db.hold_merge_landing(true);
     piece(&mut db).unwrap();
-    until("the first range's merge", &|| db.merges_in_flight() == 1);
+    until("the first range's merge", &|| {
+        db.stats().merges_in_flight == 1
+    });
     until("the fourth seal's landing", &|| !db.in_flight().0);
 
     let parks = db.wake_counts().room.0;
@@ -21089,7 +21125,7 @@ fn a_handed_tables_seal_snapshot_serves_the_state_that_freezes_it() {
         // The copy made, its publish refused -- the seal's time is counted
         // after both -- and set on the table.
         wait_for("the seal's snapshot", || {
-            db.seal_waits().seal_snap_ns > 0 && db.seal_table_snapshots() == 1
+            db.seal_waits().seal_snap_ns > 0 && db.stats().seal_table_snapshots == 1
         });
         assert_eq!(
             db.seal_snapshots(),
@@ -24156,7 +24192,7 @@ fn a_syncing_commit_a_scan_follows_holds_for_its_filing() {
             // The first burst has no run on record; from the second on, a
             // burst of one commit has one.
             if round > 0 {
-                if db.upkeep_behind_writes() == 0 {
+                if db.stats().upkeep_behind_writes == 0 {
                     caught_up += 1;
                 } else {
                     behind_any += 1;
@@ -24247,7 +24283,7 @@ fn a_syncing_commits_burst_batches_are_paced_behind_the_thread() {
             }
             db.commit().unwrap();
             if paced {
-                let behind = db.upkeep_behind_writes();
+                let behind = db.stats().upkeep_behind_writes;
                 assert!(
                     behind <= share.max(1000),
                     "commit {round}: the thread trails by at most the share {share}, not {behind}"
@@ -25201,7 +25237,7 @@ fn a_merge_in_flight_at_a_crash_is_through_before_the_crash_returns() {
             db.seal().unwrap();
         }
         wait_for("the first partitioning, held at its start", || {
-            db.merges_in_flight() == 1
+            db.stats().merges_in_flight == 1
         });
         // The pieces durable, so that the segments written after this
         // are the merge's alone.
@@ -28022,7 +28058,9 @@ fn a_flush_drains_pieces_cut_at_fences_a_merge_replaced_in_a_round() {
     db.commit().unwrap();
     db.seal().unwrap();
     wait("the first seal's landing", &|| db.frozen_tables() == 0);
-    wait("the merge its landing plans", &|| db.merges_in_flight() > 0);
+    wait("the merge its landing plans", &|| {
+        db.stats().merges_in_flight > 0
+    });
     // The second seal, held before it writes: its pieces are cut at the
     // fences that stand now.
     for i in (0..KEYS).step_by(20) {
@@ -28034,7 +28072,7 @@ fn a_flush_drains_pieces_cut_at_fences_a_merge_replaced_in_a_round() {
     let merged = db.seal_waits().merges;
     db.hold_merge_start(false);
     wait("the merge's landing", &|| {
-        db.seal_waits().merges > merged && db.merges_in_flight() == 0
+        db.seal_waits().merges > merged && db.stats().merges_in_flight == 0
     });
     assert!(
         unaligned_pieces(&d).2 >= 2 * parts - 2,

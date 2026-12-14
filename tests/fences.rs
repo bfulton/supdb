@@ -860,7 +860,9 @@ fn a_capped_merge_takes_the_range_that_holds_the_most_pieces() {
     for _ in 0..2 {
         piece(&mut db, &[1], &keys);
     }
-    until("the first range's merge", &|| db.merges_in_flight() == 1);
+    until("the first range's merge", &|| {
+        db.stats().merges_in_flight == 1
+    });
     for _ in 0..2 {
         piece(&mut db, &[2, 3], &keys);
     }
@@ -882,7 +884,7 @@ fn a_capped_merge_takes_the_range_that_holds_the_most_pieces() {
     assert_eq!(db.seal_waits().merges, merges0 + 1);
     db.hold_merge_landing(true);
     db.hold_merge_plan(false);
-    until("the second merge", &|| db.merges_in_flight() == 1);
+    until("the second merge", &|| db.stats().merges_in_flight == 1);
     db.hold_merge_plan(true);
     db.hold_merge_landing(false);
     until("the second merge's landing", &|| {
@@ -928,7 +930,7 @@ fn due_ranges_are_each_merged_once_before_any_is_merged_twice() {
         piece(&mut db, &keys);
         until("the seal's landing", &|| !db.in_flight().0);
     }
-    assert_eq!(db.merges_in_flight(), 1);
+    assert_eq!(db.stats().merges_in_flight, 1);
     let mut merged: Vec<usize> = Vec::new();
     for step in 0..4u64 {
         // The merge in flight, held before its landing with its
@@ -947,7 +949,7 @@ fn due_ranges_are_each_merged_once_before_any_is_merged_twice() {
         piece(&mut db, &keys);
         db.hold_merge_landing(true);
         db.hold_merge_plan(false);
-        until("the next merge", &|| db.merges_in_flight() == 1);
+        until("the next merge", &|| db.stats().merges_in_flight == 1);
         until("the seal's landing", &|| !db.in_flight().0);
     }
     let mut first = merged[..3].to_vec();
@@ -1155,7 +1157,7 @@ fn a_burst_the_writers_forms_cover_is_not_chained_through() {
         // The premise of the cases a state of the cache makes.
         match store {
             Store::BudgetBound => assert!(
-                db.cache_bindings() > 0,
+                db.stats().reader.cache_bindings > 0,
                 "{store:?}: the writer's budget bound"
             ),
             Store::FormsOff => assert!(
@@ -1164,7 +1166,7 @@ fn a_burst_the_writers_forms_cover_is_not_chained_through() {
                 db.forms_off_counts()
             ),
             Store::Covered => assert_eq!(
-                (db.cache_bindings(), db.forms_off_counts()[0]),
+                (db.stats().reader.cache_bindings, db.forms_off_counts()[0]),
                 (0, 0),
                 "{store:?}: nothing bound and no forms given up"
             ),
@@ -1311,7 +1313,7 @@ fn a_third_merge_runs_only_in_a_stretch_of_writes_nobody_reads() {
         }
         let want = if case == Reads::None { 3 } else { 2 };
         assert_eq!(
-            db.merges_in_flight(),
+            db.stats().merges_in_flight,
             want,
             "{case:?}: merges in flight while held"
         );
@@ -1328,7 +1330,7 @@ fn a_third_merge_runs_only_in_a_stretch_of_writes_nobody_reads() {
         db.hold_merge_landing(false);
         drop(handle);
         db.settle().unwrap();
-        assert_eq!(db.merges_in_flight(), 0, "{case:?}: settled");
+        assert_eq!(db.stats().merges_in_flight, 0, "{case:?}: settled");
         db.flush().unwrap();
         db.settle().unwrap();
         let after = partition_fences(&d);
@@ -1420,7 +1422,7 @@ fn a_second_merge_runs_beside_the_first_over_ranges_it_does_not_hold() {
         }
         let want = par.min(2);
         assert_eq!(
-            db.merges_in_flight(),
+            db.stats().merges_in_flight,
             want,
             "par {par}: merges in flight while held"
         );
@@ -1436,7 +1438,7 @@ fn a_second_merge_runs_beside_the_first_over_ranges_it_does_not_hold() {
         );
         db.hold_merge_landing(false);
         db.settle().unwrap();
-        assert_eq!(db.merges_in_flight(), 0, "par {par}: settled");
+        assert_eq!(db.stats().merges_in_flight, 0, "par {par}: settled");
         assert_eq!(
             db.seal_waits().merges - merges0,
             want as u64,
@@ -1540,7 +1542,7 @@ fn a_piece_cut_at_fences_a_re_cut_replaced_reads_older_than_the_pieces_after_it(
     // have reached that hold, and one that had not was held at its start
     // for good, the planner's join waiting on it.
     wait_for("the first partitioning, at its landing", || {
-        db.merges_in_flight() == 1 && db.merge_waits_at_landing()
+        db.stats().merges_in_flight == 1 && db.merge_waits_at_landing()
     });
     // A third piece, sealed with the store unpartitioned: its landing plans
     // the first partitioning again and joins the one in flight first.
@@ -1554,7 +1556,7 @@ fn a_piece_cut_at_fences_a_re_cut_replaced_reads_older_than_the_pieces_after_it(
     db.hold_merge_start(true);
     db.hold_merge_landing(false);
     wait_for("the re-cut started after the first landed", || {
-        !db.merge_plan_joining() && db.merges_in_flight() == 1
+        !db.merge_plan_joining() && db.stats().merges_in_flight == 1
     });
     db.plan_joins_merge(false);
     let old = partition_fences(&d);
@@ -2497,7 +2499,7 @@ fn a_run_of_tied_keys_in_a_store_kept_in_one_file_lands_under_a_short_name() {
     let prefix = b"tenant-00000042/".repeat(19)[..300].to_vec();
     let mut db = Db::create(&d, opts()).unwrap();
     assert!(
-        db.one_counts().is_some(),
+        db.stats().one.is_some(),
         "premise: a store kept in one file"
     );
     let mut model = Model::new();

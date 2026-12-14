@@ -581,7 +581,7 @@ pub trait Engine {
     }
 
     /// The writer's tables dropped whole by the site that asked, and the
-    /// rebase's refusals by check (`Db::forms_drop_reasons`), one line, for
+    /// rebase's refusals by check (`Stats::forms_drops`), one line, for
     /// the same probe; empty for an engine with nothing to say.
     fn forms_drop_reasons(&self) -> String {
         String::new()
@@ -612,7 +612,7 @@ pub trait Engine {
     }
 }
 
-/// What a supdb open replayed (`supdb::Db::open_replayed`): the log's bytes
+/// What a supdb open replayed (`supdb::Stats::open_replayed_log_bytes`): the log's bytes
 /// it walked, the live table's bytes it rebuilt, and the seal threshold the
 /// reopened store holds its live table to (`supdb::Reader::seal_threshold`).
 #[derive(Clone, Copy, Debug)]
@@ -5577,10 +5577,11 @@ impl ThreadWriter for SupdbSharedWriter<'_> {
     }
     fn counters(&self) -> Vec<(&'static str, u64)> {
         let mut c = handle_counters(&self.r);
-        c.push(("lean", self.r.shared_lean_ops()));
-        c.push(("rmw_below", self.r.shared_rmw_below()));
-        c.push(("rmw_again", self.r.cond_again()));
-        c.push(("fall_asks", self.r.shared_fall_asks()));
+        let st = self.r.stats();
+        c.push(("lean", st.shared_lean_ops));
+        c.push(("rmw_below", st.shared_rmw_below));
+        c.push(("rmw_again", st.cond_again));
+        c.push(("fall_asks", st.shared_fall_asks));
         c.push(("freezes", self.freezes.get()));
         c.push(("freeze_us", self.freeze_us.get()));
         c
@@ -6343,11 +6344,12 @@ impl Engine for Supdb {
         supdb_range(db, from, n)
     }
     fn trail(&self) -> Option<u64> {
-        self.db.as_ref().map(|db| db.upkeep_behind_writes())
+        self.db.as_ref().map(|db| db.stats().upkeep_behind_writes)
     }
     fn replayed(&self) -> Option<Replayed> {
         let db = self.db.as_ref()?;
-        let [log_bytes, table_bytes] = db.open_replayed();
+        let st = db.stats();
+        let (log_bytes, table_bytes) = (st.open_replayed_log_bytes, st.open_replayed_table_bytes);
         Some(Replayed {
             log_bytes,
             table_bytes,
@@ -6375,7 +6377,8 @@ impl Engine for Supdb {
         // files: the files moved for outgrowing their room, each a copy of
         // what was written of it, the growths in place, the data file's
         // syncs and its room used again.
-        let oc = db.one_counts();
+        let st = db.stats();
+        let oc = st.one;
         let one = |f: fn(&supdb::OneCounts) -> u64| oc.as_ref().map_or(0, f) as f64;
         let ev = db.forms_events();
         let sd = db.settle_density();
@@ -6471,10 +6474,10 @@ impl Engine for Supdb {
             // The merges in flight now and their inputs' megabytes: read at
             // a load's sync, what the cell leaves the background to merge
             // (`Db::merge_in_flight_bytes`).
-            ("merges_in_flight", db.merges_in_flight() as f64),
+            ("merges_in_flight", st.merges_in_flight as f64),
             (
                 "merge_in_flight_mb",
-                db.merge_in_flight_bytes() as f64 / (1u64 << 20) as f64,
+                st.merge_in_flight_bytes as f64 / (1u64 << 20) as f64,
             ),
             ("wal_rotations", db.seal_waits().wal_rotations as f64),
             ("freeze_ms", db.seal_waits().freeze_ns as f64 / 1e6),
@@ -6504,7 +6507,7 @@ impl Engine for Supdb {
             ("seal_snap_ms", db.seal_waits().seal_snap_ns as f64 / 1e6),
             ("frozen_sorts", db.frozen_sorts() as f64),
             // The copies for scans the seals set on their tables.
-            ("seal_table_copies", db.seal_table_snapshots() as f64),
+            ("seal_table_copies", st.seal_table_snapshots as f64),
             // What the upkeep thread spent, and the passes it spent it in.
             ("upkeep_ms", db.upkeep_counts()[6] as f64 / 1e3),
             // The writer's holds for the thread and their time
@@ -6516,16 +6519,19 @@ impl Engine for Supdb {
             ("upkeep_skipped", db.upkeep_counts()[7] as f64),
             // The times the upkeep thread gave its forms up, and of those
             // the ones its own pin decided.
-            ("upkeep_abandons", db.upkeep_abandons() as f64),
-            ("upkeep_abandons_pinned", db.upkeep_abandons_pinned() as f64),
-            ("settle_apply_abandons", db.settle_apply_abandons() as f64),
+            ("upkeep_abandons", st.upkeep_abandons as f64),
+            ("upkeep_abandons_pinned", st.upkeep_abandons_pinned as f64),
+            ("settle_apply_abandons", st.settle_apply_abandons as f64),
             // The times the cache's own budget bound
             // (`Options::scan_cache_auto`).
-            ("cache_bindings", db.cache_bindings() as f64),
-            ("cache_growths", db.cache_growths() as f64),
-            ("cache_copies_grants", db.cache_copies_grants().0 as f64),
-            ("cache_copies_revokes", db.cache_copies_grants().1 as f64),
-            ("merge_syncs", db.merge_syncs() as f64),
+            ("cache_bindings", st.reader.cache_bindings as f64),
+            ("cache_growths", st.reader.cache_growths as f64),
+            ("cache_copies_grants", st.reader.cache_copies_grants as f64),
+            (
+                "cache_copies_revokes",
+                st.reader.cache_copies_revokes as f64,
+            ),
+            ("merge_syncs", st.reader.merge_syncs as f64),
             // The store's shape as it stands: what a read has to consult.
             ("segments", db.segments() as f64),
             ("partitions", db.levels().0 as f64),
@@ -6563,9 +6569,9 @@ impl Engine for Supdb {
             ("share_populated", db.share_populated() as f64),
             // The live tables scans closed with no handle writing, and
             // settled, the store's cache back with no commit
-            // (`Reader::share_idle_counts`).
-            ("share_closed", db.share_idle_counts()[0] as f64),
-            ("share_settled", db.share_idle_counts()[1] as f64),
+            // (`ReaderStats::share_closed`).
+            ("share_closed", st.reader.share_closed as f64),
+            ("share_settled", st.reader.share_settled as f64),
             // What the forms' upkeep did: see `Db::forms_events`.
             ("blk_by_upkeep", ev[0] as f64),
             ("table_drops", ev[1] as f64),
@@ -6621,8 +6627,8 @@ impl Engine for Supdb {
             ("heads_owned", db.heads_owned_counts().0 as f64),
             ("heads_disowned", db.heads_owned_counts().1 as f64),
             ("heads_owned_mb", (db.heads_owned_counts().2 >> 20) as f64),
-            ("heads_beside_copies", db.heads_beside_copies() as f64),
-            ("heads_past_fill", db.heads_past_fill() as f64),
+            ("heads_beside_copies", st.heads_beside_copies as f64),
+            ("heads_past_fill", st.heads_past_fill as f64),
             ("form_heads_ahead", db.settle_ahead_asks()[0] as f64),
             ("table_lines_ahead", db.settle_ahead_asks()[1] as f64),
             // The writer's settles: see `Db::settle_density`.
@@ -6635,7 +6641,7 @@ impl Engine for Supdb {
             ("settle_blocks", sd[2] as f64),
             ("settle_built", db.settle_built() as f64),
             ("settle_shed", db.settle_shed() as f64),
-            ("settle_sheds_declined", db.settle_sheds_declined() as f64),
+            ("settle_sheds_declined", st.settle_sheds_declined as f64),
             ("walk_sparse", wk[1] as f64),
             ("walk_other", wk[2] as f64),
             // Seeks that hinted their stride window's directory: see
@@ -6655,29 +6661,29 @@ impl Engine for Supdb {
             ("upkeep_wait_us", uk[3] as f64),
             ("upkeep_partial", uk[8] as f64),
             ("upkeep_cpu_us", uk[9] as f64),
-            ("maint_cpu_us", db.maint_cpu_us() as f64),
+            ("maint_cpu_us", st.maint_cpu_us as f64),
             ("convert_build_us", db.convert_us().0 as f64),
             ("convert_total_us", db.convert_us().1 as f64),
-            // The maintenance pass's steps: see `Db::pass_steps`.
-            ("pass_settle_us", db.pass_steps().0[0] as f64),
-            ("pass_snap_us", db.pass_steps().0[1] as f64),
-            ("pass_fillwalk_us", db.pass_steps().0[2] as f64),
-            ("pass_fillbuild_us", db.pass_steps().0[3] as f64),
-            ("fill_walked", db.pass_steps().1 as f64),
-            ("fill_passes", db.pass_steps().2 as f64),
-            ("fill_cuts", db.pass_steps().3 as f64),
-            ("fill_deferred", db.fill_deferred() as f64),
-            ("fill_owed_due", db.fill_owed_due() as f64),
-            ("ahead_skip_cold", db.ahead_cold() as f64),
+            // The maintenance pass's steps: see `Stats::pass_us`.
+            ("pass_settle_us", st.pass_us[0] as f64),
+            ("pass_snap_us", st.pass_us[1] as f64),
+            ("pass_fillwalk_us", st.pass_us[2] as f64),
+            ("pass_fillbuild_us", st.pass_us[3] as f64),
+            ("fill_walked", st.fill_walked as f64),
+            ("fill_passes", st.fill_passes as f64),
+            ("fill_cuts", st.fill_cuts as f64),
+            ("fill_deferred", st.fill_deferred as f64),
+            ("fill_owed_due", st.fill_owed_due as f64),
+            ("ahead_skip_cold", st.ahead_cold as f64),
             ("forms_cloned", db.forms_cloned() as f64),
-            ("settle_placed", db.settle_lean().0 as f64),
-            ("settle_converted", db.settle_lean().1 as f64),
-            ("forms_trims", db.forms_trims() as f64),
-            ("forms_trim_looks", db.forms_trim_looks() as f64),
-            ("forms_trim_us", db.forms_trim_us() as f64),
-            ("forms_rebased", db.forms_rebased() as f64),
-            ("forms_recut", db.forms_recut().0 as f64),
-            ("deltas_recut", db.forms_recut().1 as f64),
+            ("settle_placed", st.settle_placed as f64),
+            ("settle_converted", st.settle_converted as f64),
+            ("forms_trims", st.reader.forms_trims as f64),
+            ("forms_trim_looks", st.reader.forms_trim_looks as f64),
+            ("forms_trim_us", st.reader.forms_trim_us as f64),
+            ("forms_rebased", st.forms_rebased as f64),
+            ("forms_recut", st.forms_recut as f64),
+            ("deltas_recut", st.deltas_recut as f64),
             ("pin_barriers", uk[10] as f64),
             // Point reads of a partition answered through its ordered
             // index, and the ones that left it for the hash: the writer's
@@ -6968,7 +6974,8 @@ impl Engine for Supdb {
 
     fn forms_drop_reasons(&self) -> String {
         self.db.as_ref().map_or(String::new(), |db| {
-            let (drops, refusals) = db.forms_drop_reasons();
+            let st = db.stats();
+            let (drops, refusals) = (st.forms_drops, st.rebase_refusals);
             let f = |a: &[u64; 16]| {
                 a.iter()
                     .enumerate()
@@ -6991,7 +6998,8 @@ impl Engine for Supdb {
         // among them, and how many the state holds for it -- a table held
         // past the look is the trim's to make at the next publish, which a
         // store that is only read may never make.
-        let (_, kept, lives, look) = db.upkeep_abandon_state();
+        let st = db.stats();
+        let (kept, lives, look) = (st.replaced_kept, st.table_lives, st.upkeep_look_lives);
         c.push(("look_lives_n".into(), lives));
         c.push(("look_at_n".into(), if look == u64::MAX { 0 } else { look }));
         c.push(("replaced_kept_n".into(), kept as u64));
@@ -11616,7 +11624,7 @@ mod tests {
         e.db.as_ref().unwrap().hold_merge_start(true);
         let val = [5u8; 100];
         let mut seals = 0;
-        while e.db.as_ref().unwrap().merges_in_flight() == 0 {
+        while e.db.as_ref().unwrap().stats().merges_in_flight == 0 {
             assert!(seals < 64, "no merge started after {seals} seals");
             let keys: Vec<Vec<u8>> = (0..200u64)
                 .map(|i| format!("{:016}", i * 64 + seals).into_bytes())
@@ -13424,7 +13432,7 @@ mod tests {
                     assert_eq!(z.name(), "supdb-cipheronefile");
                     let o = z.db.as_ref().unwrap().options();
                     assert!(o.one_file && o.zpages_under_cipher);
-                    assert!(z.db.as_ref().unwrap().one_counts().is_some());
+                    assert!(z.db.as_ref().unwrap().stats().one.is_some());
                     let z =
                         Supdb::create_ingest_cipherauto_onefile(&dir("ingestcipherautoonefile"))
                             .unwrap();

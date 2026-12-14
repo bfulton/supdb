@@ -277,15 +277,16 @@ pub use db::vault::{
     key_id as cipher_key_id, rewrap as cipher_rewrap, store_id as cipher_store_id, CipherCounts,
     CipherMark, PagerCounts, StoreCipher,
 };
-/// A test's counts of a store kept in one file (`Options::one_file`).
+/// What a store kept in one file has done with its data file
+/// (`Options::one_file`, `Stats::one`).
 #[cfg(not(target_family = "wasm"))]
-#[doc(hidden)]
 pub use db::OneCounts;
 #[cfg(not(target_family = "wasm"))]
 pub use db::{
     BackgroundIo, CondWrite, Db, Encryption, Isolation, KeyCheck, Options, Page, ReadAdvice,
-    Reader, SegmentOptions, SegmentWrite, SegmentWriter, SyncPolicy, Txn, Upkeep, ZPages, ZStride,
-    MAX_KEY_LEN, MAX_VALUE_LEN, MERGE_AHEAD_WINDOW, STORE_FORMAT, STORE_FORMAT_OLDEST,
+    Reader, ReaderStats, SegmentOptions, SegmentWrite, SegmentWriter, Stats, SyncPolicy, Txn,
+    Upkeep, ZHeat, ZPages, ZStride, MAX_KEY_LEN, MAX_VALUE_LEN, MERGE_AHEAD_WINDOW, STORE_FORMAT,
+    STORE_FORMAT_OLDEST,
 };
 #[cfg(all(not(target_family = "wasm"), feature = "testing"))]
 pub use db::{CreateSeam, HelperFault, ZInject};

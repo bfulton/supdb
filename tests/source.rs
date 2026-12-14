@@ -8754,7 +8754,7 @@ fn the_writers_key_is_made_where_a_store_is_and_nowhere_else() {
 #[test]
 fn a_writers_key_made_elsewhere_fails() {
     let text = std::fs::read_to_string(root().join("src/db.rs")).unwrap();
-    let at = "    pub fn shared_lean_ops(&self) -> u64 {\n";
+    let at = "    pub fn stats(&self) -> ReaderStats {\n";
     assert_eq!(text.matches(at).count(), 1, "the red input's anchor");
     let elsewhere = text.replacen(
         at,
@@ -8762,10 +8762,7 @@ fn a_writers_key_made_elsewhere_fails() {
         1,
     );
     let e = writer_keys_check(&elsewhere).expect_err("a key in a reader's method");
-    assert!(
-        e.contains("a writer's key made in Reader::shared_lean_ops"),
-        "{e}"
-    );
+    assert!(e.contains("a writer's key made in Reader::stats"), "{e}");
     let proof = text.replacen(
         at,
         &format!("{at}        let _w = unsafe {{ Writing::for_test() }};\n"),
@@ -8773,7 +8770,7 @@ fn a_writers_key_made_elsewhere_fails() {
     );
     let e = writer_keys_check(&proof).expect_err("a test's proof in the library");
     assert!(
-        e.contains("a test's proof made outside test code, in Reader::shared_lean_ops"),
+        e.contains("a test's proof made outside test code, in Reader::stats"),
         "{e}"
     );
     let open = "        let mut wkey = unsafe { WriterKey::new() };\n";
@@ -9731,7 +9728,9 @@ mod tests {
 // (scripts/ratchet.py): a new hidden item is growth, declared or refused.
 
 /// The classes a row of `tests/data/hidden.txt` may give.
-const HIDDEN_CLASSES: [&str; 5] = ["arm", "statistic", "suite", "internal", "experiment"];
+/// A count the suite reads has none: it is a field of `Stats` or
+/// `ReaderStats`, documented, or a test's under the feature.
+const HIDDEN_CLASSES: [&str; 4] = ["arm", "suite", "internal", "experiment"];
 
 /// The module path of a file under `src/` (`src/db/zfile.rs` is
 /// `db::zfile`, `src/lib.rs` the crate's root, `crate`).
@@ -9926,7 +9925,13 @@ fn check_hidden(src: &BTreeMap<String, String>, listed: &str, engines: &str) -> 
         }
         if class == "arm" {
             let field = item.rsplit("::").next().unwrap_or("");
-            let set = [format!("{field}:"), format!(".{field} =")];
+            // A field set in a literal or by assignment, or a builder's
+            // method called with the arm's value.
+            let set = [
+                format!("{field}:"),
+                format!(".{field} ="),
+                format!(".{field}("),
+            ];
             if !set.iter().any(|s| engines.contains(s.as_str())) {
                 bad.push(format!(
                     "tests/data/hidden.txt: {item} is an arm's and the suite sets no `{field}`"
@@ -10027,8 +10032,25 @@ fn a_row_with_no_item_fails_and_so_does_an_arm_the_suite_does_not_have() {
         .replace(&format!(".{field} ="), ".planted_field =");
     let e = check_hidden(&src, &listed, &unset).expect_err("a field the suite never sets");
     assert!(e.contains(&format!("the suite sets no `{field}`")), "{e}");
-    // And a row of a class the list does not have.
-    let classed = listed.replacen("\tinternal\t", "\tseam\t", 1);
-    let e = check_hidden(&src, &classed, &engines).expect_err("a class the list lacks");
-    assert!(e.contains("a class the list does not have"), "{e}");
+    // An arm's builder method, set by its call: held while the suite calls
+    // it and refused where it does not.
+    let method = "StoreCipher::merges_beside_cache";
+    assert_eq!(
+        hidden_rows(&listed)
+            .unwrap()
+            .get(method)
+            .map(|(c, _)| c.as_str()),
+        Some("arm"),
+        "premise: the list has a builder method's arm row"
+    );
+    let uncalled = engines.replace(".merges_beside_cache(", ".planted_method(");
+    let e = check_hidden(&src, &listed, &uncalled).expect_err("a method the suite never calls");
+    assert!(e.contains("the suite sets no `merges_beside_cache`"), "{e}");
+    // And a row of a class the list does not have, a statistic's among
+    // them: a count the suite reads is a field of the stats.
+    for class in ["seam", "statistic"] {
+        let classed = listed.replacen("\tinternal\t", &format!("\t{class}\t"), 1);
+        let e = check_hidden(&src, &classed, &engines).expect_err("a class the list lacks");
+        assert!(e.contains("a class the list does not have"), "{e}");
+    }
 }

@@ -765,7 +765,7 @@ or late, and the default is the one whose reads come first.
 A supdb arm's recovery also records what its open replayed: the log's
 bytes it walked, the WAL's valid frames and the files of the runs of
 ordered ingest it took, and the live table's bytes the replay rebuilt
-(`Db::open_replayed`), beside the seal threshold the reopened store holds
+(`Stats::open_replayed_log_bytes`), beside the seal threshold the reopened store holds
 its live table to. The threshold grows with the store's data
 (`Reader::seal_threshold`), and with it the table and the log a killed
 store's open replays. That growth is the price of two levels, accepted: a

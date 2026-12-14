@@ -432,6 +432,7 @@ impl StoreCipher {
     /// follows the room: what decides a store's budget, where the budget
     /// itself is a reading of the room that moves with the process and is
     /// shared between the stores of the process that follow it.
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn cache_bytes_set(&self) -> Option<u64> {
         self.cache
@@ -480,6 +481,7 @@ impl StoreCipher {
     }
 
     /// Whether `merges_beside_cache` is set: a test's look at an arm.
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn merges_beside_cache_set(&self) -> bool {
         self.beside

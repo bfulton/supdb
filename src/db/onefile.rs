@@ -377,7 +377,7 @@ impl Ext {
     }
 }
 
-/// A test's counts of what a store in one file did.
+/// What a store kept in one file has done with its data file (`Stats::one`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct OneCounts {
     /// The data file's length as reserved.

@@ -47,7 +47,7 @@ fn the_stores_here_are_kept_in_one_file_under_the_switch() {
     let d = dir("dur-base-one");
     let db = Db::create(&d, base()).unwrap();
     assert_eq!(
-        db.one_counts().is_some(),
+        db.stats().one.is_some(),
         common::one_file_switch(),
         "a store built on base() keeps a data file only under the switch"
     );
@@ -7279,13 +7279,13 @@ fn a_drop_between_a_flushs_drain_and_the_merges_landing_drops_what_was_owed() {
     // What the store leaves the background to merge, as the suite reads it
     // at a load's sync: the one merge, and its inputs' bytes, which are
     // files the manifest names.
-    assert_eq!(db.merges_in_flight(), 1, "one merge in flight");
+    assert_eq!(db.stats().merges_in_flight, 1, "one merge in flight");
     let (_, _, named) = ss_newest(&d).expect("a manifest");
     let named_bytes: u64 = named
         .iter()
         .map(|(n, _)| std::fs::metadata(d.join(n)).map_or(0, |m| m.len()))
         .sum();
-    let in_flight = db.merge_in_flight_bytes();
+    let in_flight = db.stats().merge_in_flight_bytes;
     assert!(
         in_flight > 0 && in_flight <= named_bytes,
         "the merge's inputs' bytes {in_flight} within the named files' {named_bytes}"
@@ -8067,7 +8067,7 @@ fn sy_hashed_as(step: SyHashed, laid: bool) {
     let mut model = SsModel::new();
     let mut db = Db::create(&d, opts.clone()).unwrap();
     assert_eq!(
-        db.one_counts().is_some(),
+        db.stats().one.is_some(),
         opts.one_file,
         "premise: the store is kept in one file exactly where its options say"
     );
@@ -8285,7 +8285,7 @@ fn sy_run(step: SyRun) {
     let mut model = SsModel::new();
     let mut db = Db::create(&d, opts.clone()).unwrap();
     assert_eq!(
-        db.one_counts().is_some(),
+        db.stats().one.is_some(),
         opts.one_file,
         "premise: the store is kept in one file exactly where its options say"
     );
@@ -8435,7 +8435,7 @@ fn a_sync_after_a_seals_owed_directory_fsync_failed_answers_it() {
     let mut model = SsModel::new();
     let mut db = Db::create(&d, opts.clone()).unwrap();
     assert_eq!(
-        db.one_counts().is_some(),
+        db.stats().one.is_some(),
         opts.one_file,
         "premise: the store is kept in one file exactly where its options say"
     );
@@ -8514,7 +8514,7 @@ fn sy_barrier_then_seal(pending: bool) {
     let mut model = SsModel::new();
     let mut db = Db::create(&d, opts.clone()).unwrap();
     assert_eq!(
-        db.one_counts().is_some(),
+        db.stats().one.is_some(),
         opts.one_file,
         "premise: the store is kept in one file exactly where its options say"
     );
@@ -12093,7 +12093,7 @@ fn a_failed_owed_slot_sync_at_a_merges_start(tag: &str, base: Options) {
     };
     let mut db = Db::create(&d, opts.clone()).unwrap();
     assert_eq!(
-        db.one_counts().is_some(),
+        db.stats().one.is_some(),
         opts.one_file,
         "premise: the store is kept in one file exactly where its options say"
     );
@@ -17346,7 +17346,7 @@ fn sy_merge() {
     let mut model = SsModel::new();
     let mut db = Db::create(&d, opts.clone()).unwrap();
     assert_eq!(
-        db.one_counts().is_some(),
+        db.stats().one.is_some(),
         opts.one_file,
         "premise: the store is kept in one file exactly where its options say"
     );
@@ -20725,7 +20725,7 @@ fn a_merge_from_every_key_planned_beside_the_first_is_cut_below_the_limit() {
     }
     db.commit().unwrap();
     assert_eq!(
-        (db.merges_in_flight(), db.levels().0),
+        (db.stats().merges_in_flight, db.levels().0),
         (1, 0),
         "premise: the first partitioning in flight and no partition"
     );
@@ -20986,14 +20986,14 @@ fn two_merges_beside_each_other_take_ids_of_their_own() {
     }
     let mut x = 0x1234_5678u64;
     let mut at = 0;
-    while db.merges_in_flight() < 2 {
+    while db.stats().merges_in_flight < 2 {
         assert!(at < 40, "premise: two merges in flight beside each other");
         let mut batch = dense.clone();
         x = x.wrapping_mul(6364136223846793005).wrapping_add(1);
         put(&mut db, &mut batch, x | 1);
         at += 1;
     }
-    let held = db.merges_in_flight();
+    let held = db.stats().merges_in_flight;
     db.hold_merge_start(false);
     db.flush()
         .unwrap_or_else(|e| panic!("the flush after {held} merges held: {e}"));
@@ -21308,7 +21308,7 @@ fn a_kept_slot_failure_with_no_frames(merge: bool) {
     };
     let mut db = Db::create(&d, opts.clone()).unwrap();
     assert!(
-        db.one_counts().is_some(),
+        db.stats().one.is_some(),
         "{tag}: premise: the store is kept in one file"
     );
     let writes: std::sync::Arc<std::sync::Mutex<Vec<supdb::db::SlotWrite>>> = Default::default();

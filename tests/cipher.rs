@@ -247,10 +247,10 @@ fn a_store_under_a_cipher_reads_as_itself_and_is_ciphertext_in_its_directory() {
         // Kept as the tests' switch says: in the store's data file, with
         // envelopes there to count, or as files of the directory.
         assert_eq!(
-            db.one_counts().is_some_and(|c| c.files > 2),
+            db.stats().one.is_some_and(|c| c.files > 2),
             common::one_file_switch(),
             "{:?}",
-            db.one_counts()
+            db.stats().one
         );
         assert_eq!(
             c.cache.fills, 0,
@@ -841,7 +841,9 @@ fn a_writer_parked_for_the_merges_holds_none_of_the_cache() {
     }
     db.hold_merge_landing(true);
     piece(&mut db, 1000).unwrap();
-    until("the first range's merge", &|| db.merges_in_flight() == 1);
+    until("the first range's merge", &|| {
+        db.stats().merges_in_flight == 1
+    });
     until("the fourth seal's landing", &|| !db.in_flight().0);
 
     let parks = db.wake_counts().room.0;

@@ -1457,12 +1457,150 @@ pub struct ZCounts {
     pub group_bytes: u64,
 }
 
+/// What a store has counted of its own work, as `Db::stats` reads it: the
+/// writer's and the background's counts over the store's life, and what
+/// stands in flight at the read. Every field is a plain number read from
+/// the store's counters at the call, none of them synchronised with the
+/// others, so a figure is the counter's at its own load and two fields
+/// are not one instant. New fields may come in a minor release.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Stats {
+    /// The counts the writer's own handle keeps (`Reader::stats`).
+    pub reader: ReaderStats,
+    /// Microseconds of CPU the segment work's thread has used, as of the
+    /// last turn of its loop; zero where the segment work runs inline.
+    pub maint_cpu_us: u64,
+    /// Microseconds the maintenance pass spent in each of its steps: the
+    /// log read and settle; the snapshot's and runs' refresh with the
+    /// builds ahead installed; the complete-table fill's walk over the
+    /// blocks; and that fill's builds.
+    pub pass_us: [u64; 4],
+    /// Blocks the complete-table fill walked.
+    pub fill_walked: u64,
+    /// Passes of the upkeep stamped.
+    pub fill_passes: u64,
+    /// Fills that stopped at a block for the writer.
+    pub fill_cuts: u64,
+    /// Fills left for a later pass because the writer had posted a newer
+    /// commit.
+    pub fill_deferred: u64,
+    /// Passes due by a fill a pass before had left and by nothing else.
+    pub fill_owed_due: u64,
+    /// Partitions the builder ahead left to the scans for the page cache
+    /// holding too few of their pages.
+    pub ahead_cold: u64,
+    /// Copies of heads made under the raw gate, the store's files whole
+    /// past the fill share of its budget.
+    pub heads_past_fill: u64,
+    /// Copies of heads made for a grant of the records' place alone.
+    pub heads_beside_copies: u64,
+    /// Partition merges started and not yet landed, at the read.
+    pub merges_in_flight: usize,
+    /// The bytes of those merges' inputs.
+    pub merge_in_flight_bytes: u64,
+    /// The bytes the open walked of the log (the WAL's valid frames and the
+    /// runs of ordered ingest it took), zero for a store `Db::create` made.
+    pub open_replayed_log_bytes: u64,
+    /// The bytes of the live table the open's replay rebuilt, as the seal
+    /// threshold counts them.
+    pub open_replayed_table_bytes: u64,
+    /// Partitions whose forms were carried across a merge that rewrote
+    /// them over the same keys.
+    pub forms_rebased: u64,
+    /// Sparse forms kept across a rewrite with their cuts resolved again.
+    pub forms_recut: u64,
+    /// The deltas resolved for those forms.
+    pub deltas_recut: u64,
+    /// Patches the settle wrote in place over a form's own run.
+    pub settle_placed: u64,
+    /// Sparse forms the settle converted to copies where it grew them
+    /// dense.
+    pub settle_converted: u64,
+    /// The times the fills' room went and nothing was shed.
+    pub settle_sheds_declined: u64,
+    /// Asks to give the forms up a settle heard between the writes it
+    /// applies.
+    pub settle_apply_abandons: u64,
+    /// The times the upkeep thread gave its forms up because the writes
+    /// outran it.
+    pub upkeep_abandons: u64,
+    /// Of those, the ones the thread's own pin decided.
+    pub upkeep_abandons_pinned: u64,
+    /// Writes lent to the upkeep thread and not yet filed, by its last
+    /// report.
+    pub upkeep_behind_writes: u64,
+    /// Snapshots the seal thread set on the table it was writing.
+    pub seal_table_snapshots: u64,
+    /// The writer's tables dropped whole, by the site that asked: 1 the log
+    /// read when the rebase refused, 2 a settle's error, 3 a refill, 4 a
+    /// direct run's close, 5 a freeze, 6 a freeze's carry, 7 the upkeep's
+    /// abandon, 8 the forms given up, 10 a batch dropped, 11 a run's batch
+    /// cut out of a table that stands.
+    pub forms_drops: [u64; 16],
+    /// The rebase's refusals, by the check that made them.
+    pub rebase_refusals: [u64; 16],
+    /// Live tables made over the store's life.
+    pub table_lives: u64,
+    /// The live table the upkeep last looked at, by its number in
+    /// `table_lives`, or `u64::MAX` before its first look.
+    pub upkeep_look_lives: u64,
+    /// Replaced tables the published state keeps for that look.
+    pub replaced_kept: usize,
+    /// What a store kept in one file has done with its data file, or
+    /// `None` for a store of files (`Options::one_file`).
+    pub one: Option<OneCounts>,
+}
+
+/// What a handle has counted, as `Reader::stats` reads it: its own reads'
+/// and writes' counts, and the store's counts every handle shares. Read
+/// as `Stats` is, a counter at a time. New fields may come in a minor
+/// release.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ReaderStats {
+    /// Gets, puts and read-modify-writes this handle's lean path over a
+    /// shared live table answered.
+    pub shared_lean_ops: u64,
+    /// Read-modify-writes this handle made of a key the live table lacked,
+    /// read below it.
+    pub shared_rmw_below: u64,
+    /// Reads this handle asked for their partition's slot ahead of the live
+    /// table's probe.
+    pub shared_fall_asks: u64,
+    /// Conditional writes this handle made again, having lost the key to
+    /// another writer's write (`Reader::put_if`, `Reader::rmw`).
+    pub cond_again: u64,
+    /// The times a handle's own cache budget bound
+    /// (`Options::scan_cache_auto`).
+    pub cache_bindings: u64,
+    /// The times a handle's cache budget grew into the room the partitions
+    /// leave.
+    pub cache_growths: u64,
+    /// The times a handle's cache budget was granted the raw records'
+    /// place.
+    pub cache_copies_grants: u64,
+    /// The times such a grant was taken back.
+    pub cache_copies_revokes: u64,
+    /// The trims `Options::forms_trim_bytes` has made.
+    pub forms_trims: u64,
+    /// The looks at the allocator the trim thread made, trims and not.
+    pub forms_trim_looks: u64,
+    /// The microseconds those looks took.
+    pub forms_trim_us: u64,
+    /// Syncs merge writers made behind them (`SegmentOptions::sync_ahead`).
+    pub merge_syncs: u64,
+    /// Closes scans have begun over a shared live table no handle wrote.
+    pub share_closed: u64,
+    /// Of those, the ones settled.
+    pub share_settled: u64,
+}
+
 /// One partition's form file as `Db::zpage_heat` reports it: the partition's
 /// lower fence and keys, the file's bytes, the groups decoded from it over
 /// its life, counted in sixteens (`zfile::ZFile::decodes16`), the time those
 /// decodes took where the form file times them (`Options::z_times_decodes`),
 /// and whether it is the record coding's.
-#[doc(hidden)]
 #[derive(Clone, Debug)]
 pub struct ZHeat {
     pub lo: Vec<u8>,
@@ -29379,7 +29517,6 @@ static IDLE_PROCESS_SLEEPS: AtomicU64 = AtomicU64::new(0);
 /// process: zero over a run whose every store was opened with
 /// `Options::idle_sleep` off, which the instruction count holds its probes
 /// to (scripts/cost.sh).
-#[doc(hidden)]
 pub fn idle_process_sleeps() -> u64 {
     IDLE_PROCESS_SLEEPS.load(AtomicOrdering::Relaxed)
 }
@@ -31973,7 +32110,7 @@ struct Shared {
     convert_build_ns: AtomicU64,
     convert_total_ns: AtomicU64,
     /// The maintenance pass's steps, nanoseconds over the store's life, for
-    /// a decomposition of what a scan waits for (`Db::pass_steps`): the
+    /// a decomposition of what a scan waits for (`Stats::pass_us`): the
     /// log read and settle; the snapshot's and runs' refresh with the
     /// builds ahead installed and the settled blocks built; the
     /// complete-table fill's walk over the blocks; and the forms that
@@ -32629,7 +32766,7 @@ struct Shared {
     abandons: AtomicU64,
     /// The writer's tables dropped whole, by the site that asked
     /// (`Reader::drop_blocks_for`), and `rebase_tables`'s refusals by the
-    /// check that refused: a probe's counts (`Db::forms_drop_reasons`).
+    /// check that refused: a probe's counts (`Stats::forms_drops`).
     drop_reasons: [AtomicU64; 16],
     rebase_refusals: [AtomicU64; 16],
     abandons_pinned: AtomicU64,
@@ -34611,7 +34748,7 @@ pub struct Db {
     /// a loose run if it fails (`flush`).
     drain_run: Option<LooseRun>,
     mem_bytes: usize,
-    /// What the open that made this handle replayed (`Db::open_replayed`):
+    /// What the open that made this handle replayed (`Stats::open_replayed_log_bytes`):
     /// the log's bytes it walked, the WAL's valid bytes and the runs'
     /// files, and the live table's bytes the replay rebuilt. Zero for a
     /// store `Db::create` made.
@@ -35557,33 +35694,12 @@ impl Reader {
             .fetch_and(!OWN_SEAL_HELD, AtomicOrdering::AcqRel);
     }
 
-    /// A test's: the conditional writes this handle made again -- an
-    /// insert of a key the live table lacked that lost its slot to another
-    /// writer's insert (`Reader::put_if`), or a read-modify-write that
-    /// another writer's write of the key came after the read of
-    /// (`Reader::rmw`) -- and so probed, or read and probed, again.
-    #[doc(hidden)]
-    pub fn cond_again(&self) -> u64 {
-        self.cond_again.get()
-    }
-
     /// A test's: `Db::shared_writes_held`, through a handle, for a test
     /// whose writer is inside the commit the held write is to land in.
     #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn shared_writes_held(&self) -> u64 {
         self.shared.shared_writes_held.load(AtomicOrdering::Acquire)
-    }
-
-    /// The closes scans have begun over a shared live table no handle
-    /// wrote, and those settled (`Reader::leave_idle`), over the store's
-    /// life; through a handle as through the writer.
-    #[doc(hidden)]
-    pub fn share_idle_counts(&self) -> [u64; 2] {
-        [
-            self.shared.share_idle[0].load(AtomicOrdering::Relaxed),
-            self.shared.share_idle[1].load(AtomicOrdering::Relaxed),
-        ]
     }
 
     /// A test's: whether the state this handle reads holds a shared table
@@ -39265,13 +39381,6 @@ impl Reader {
         )
     }
 
-    /// The syncs merge writers made behind them over the store's life
-    /// (`SegmentOptions::sync_ahead`).
-    #[doc(hidden)]
-    pub fn merge_syncs(&self) -> u64 {
-        self.shared.merge_syncs.load(AtomicOrdering::Relaxed)
-    }
-
     /// The outputs merges ended ahead of a key whose record could take
     /// them past the key section's limit, over the store's life
     /// (`Emitter::cut`).
@@ -39404,7 +39513,10 @@ impl Reader {
             .collect()
     }
 
-    #[doc(hidden)]
+    /// Each partition's form file as it stands, with the groups read from
+    /// it over its life (`ZHeat`): a listing for a probe of which
+    /// partitions the reads go to, which allocates and pins the state for
+    /// its walk, so it is read between passes and not inside one.
     pub fn zpage_heat(&self) -> Vec<ZHeat> {
         let _entered = self.enter();
         let mut out = Vec::new();
@@ -39726,25 +39838,29 @@ impl Reader {
         self.state().mem.entries.len()
     }
 
-    /// A test's: the gets, puts and read-modify-writes this handle's lean
-    /// path answered.
-    #[doc(hidden)]
-    pub fn shared_lean_ops(&self) -> u64 {
-        self.lean_ops.get()
-    }
-
-    /// A test's: the read-modify-writes this handle made of a key the
-    /// live table lacked, read below it in their own pin.
-    #[doc(hidden)]
-    pub fn shared_rmw_below(&self) -> u64 {
-        self.rmw_below.get()
-    }
-
-    /// A test's: the reads this handle asked for their partition's slot
-    /// ahead of the live table's probe.
-    #[doc(hidden)]
-    pub fn shared_fall_asks(&self) -> u64 {
-        self.fall_asks.get()
+    /// What this handle has counted of its reads and writes, and the
+    /// store's counts every handle shares (`ReaderStats`). It loads
+    /// counters and takes nothing: a read of it is not an operation of the
+    /// store's and moves none of them.
+    pub fn stats(&self) -> ReaderStats {
+        let sh = &self.shared;
+        let ld = |a: &AtomicU64| a.load(AtomicOrdering::Relaxed);
+        ReaderStats {
+            shared_lean_ops: self.lean_ops.get(),
+            shared_rmw_below: self.rmw_below.get(),
+            shared_fall_asks: self.fall_asks.get(),
+            cond_again: self.cond_again.get(),
+            cache_bindings: ld(&sh.cache_bindings),
+            cache_growths: ld(&sh.cache_growths),
+            cache_copies_grants: ld(&sh.cache_copies_grants),
+            cache_copies_revokes: ld(&sh.cache_copies_revokes),
+            forms_trims: ld(&sh.trims),
+            forms_trim_looks: ld(&sh.trim_looks),
+            forms_trim_us: ld(&sh.trim_ns) / 1000,
+            merge_syncs: ld(&sh.merge_syncs),
+            share_closed: ld(&sh.share_idle[0]),
+            share_settled: ld(&sh.share_idle[1]),
+        }
     }
 
     /// A test's: the live table's probes this handle's placed reads made
@@ -42735,25 +42851,6 @@ impl Reader {
         }
     }
 
-    /// The trims `Options::forms_trim_bytes` has made over the store's
-    /// life, for a test and the suite's counters.
-    #[doc(hidden)]
-    pub fn forms_trims(&self) -> u64 {
-        self.shared.trims.load(AtomicOrdering::Relaxed)
-    }
-
-    /// The looks at the allocator the trim thread made, trims and not.
-    #[doc(hidden)]
-    pub fn forms_trim_looks(&self) -> u64 {
-        self.shared.trim_looks.load(AtomicOrdering::Relaxed)
-    }
-
-    /// The microseconds those looks took, the trim thread's.
-    #[doc(hidden)]
-    pub fn forms_trim_us(&self) -> u64 {
-        self.shared.trim_ns.load(AtomicOrdering::Relaxed) / 1000
-    }
-
     /// The requests for a look the trim thread has taken up, a test's
     /// to wait on (`Db::hold_trim`).
     #[cfg(feature = "testing")]
@@ -43060,13 +43157,13 @@ impl Reader {
     }
 
     /// A refusal of `rebase_tables`, counted by where it was made
-    /// (`Db::forms_drop_reasons`), for the caller to drop everything on.
+    /// (`Stats::forms_drops`), for the caller to drop everything on.
     fn refuse_rebase(&self, at: usize) -> bool {
         self.shared.rebase_refusals[at.min(15)].fetch_add(1, AtomicOrdering::Relaxed);
         false
     }
 
-    /// `drop_blocks`, counted by the site that asked (`Db::forms_drop_reasons`).
+    /// `drop_blocks`, counted by the site that asked (`Stats::forms_drops`).
     fn drop_blocks_for(&self, why: usize) {
         self.shared.drop_reasons[why.min(15)].fetch_add(1, AtomicOrdering::Relaxed);
         self.drop_blocks();
@@ -44176,14 +44273,6 @@ impl Reader {
         self.fs().window_resumes.get()[0]
     }
 
-    /// EXPERIMENT: the settles' backlog density: settles, keys, and the
-    /// blocks those keys fall in. Keys over blocks is what prices a patch
-    /// against a build.
-    #[doc(hidden)]
-    pub fn settle_density(&self) -> [u64; 3] {
-        self.fs().settle_density.get()
-    }
-
     /// EXPERIMENT: the canonical forms table's size: forms held, their
     /// bytes, how many walks took one, and whether the table is complete.
     pub fn canonical_forms(&self) -> (usize, usize, usize, bool) {
@@ -45133,7 +45222,7 @@ impl Reader {
     /// declined (too small) or has not reached.
     fn complete_forms(&self, unsealed: &Snapshot) -> Result<bool> {
         // The fill's walk and its builds apart, on the thread's clock, for
-        // `Db::pass_steps`, recorded at every exit.
+        // `Stats::pass_us`, recorded at every exit.
         struct FillStamp<'a> {
             ns: &'a [AtomicU64; 4],
             walked_ctr: &'a AtomicU64,
@@ -48229,37 +48318,6 @@ impl Reader {
         (clean + sparse + copies + wide, bytes)
     }
 
-    /// PROTOTYPE: the bytes the cache counts itself holding, for a test
-    /// to hold against a walk of it.
-    /// The times a handle's own cache budget bound
-    /// (`Options::scan_cache_auto`): for a test, and the suite's counters.
-    #[doc(hidden)]
-    pub fn cache_bindings(&self) -> u64 {
-        self.shared.cache_bindings.load(AtomicOrdering::Relaxed)
-    }
-
-    /// The times a handle's own cache budget grew into the room the
-    /// partitions leave (`Options::scan_cache_auto_room`).
-    #[doc(hidden)]
-    pub fn cache_growths(&self) -> u64 {
-        self.shared.cache_growths.load(AtomicOrdering::Relaxed)
-    }
-
-    /// The times a handle's own cache budget was granted the raw records'
-    /// place, and the times a grant was taken back
-    /// (`Options::scan_cache_copies_fit`).
-    #[doc(hidden)]
-    pub fn cache_copies_grants(&self) -> (u64, u64) {
-        (
-            self.shared
-                .cache_copies_grants
-                .load(AtomicOrdering::Relaxed),
-            self.shared
-                .cache_copies_revokes
-                .load(AtomicOrdering::Relaxed),
-        )
-    }
-
     /// A test's: the shares of the partitions' record regions and of their
     /// ordered indexes that a read reaches with no fault of the page
     /// tables' now, asked of each one's source (`Bytes::mapped_share`), by
@@ -48396,7 +48454,6 @@ impl Reader {
     /// owner reached, so `census_cap` is a figure to hold against the
     /// allocator's bytes in use; what it leaves out is the segment work's
     /// own, the threads' stacks and every handle but this one.
-    #[doc(hidden)]
     pub fn memory_census(&self) -> Vec<(String, u64)> {
         self.memory_census_with(&[])
     }
@@ -48410,7 +48467,6 @@ impl Reader {
     /// and of its ordered index resident. It takes the writer's upkeep home
     /// as the census does, so it is read where a pass is not timed, or
     /// where the pass it precedes is a probe's.
-    #[doc(hidden)]
     pub fn forms_by_partition(&self) -> Vec<String> {
         let _e = self.enter();
         let segs = self.segs();
@@ -49761,19 +49817,6 @@ impl Reader {
 }
 
 impl Db {
-    /// What a store kept in one file has done with its data file, or
-    /// nothing for a store of files (`Options::one_file`).
-    #[doc(hidden)]
-    pub fn one_counts(&self) -> Option<OneCounts> {
-        // A plain store's table is the store's own registration, and a
-        // store under a cipher keeps its envelopes in its vault's, found
-        // by the directory the engine names its files in.
-        match &self.one {
-            Some(o) => Some(o.one().counts()),
-            None => vault::one_of(&self.dir).map(|o| o.counts()),
-        }
-    }
-
     /// A test's: the next sync of a store in one file's data file fails,
     /// as a writeback error fails it (`Options::one_file`): with `own`, a
     /// sync through a file's own handle -- a seal's or a merge's segment,
@@ -52217,7 +52260,7 @@ impl Db {
         let mut empty_tmps: Vec<(u64, PathBuf)> = Vec::new();
         let mut noteless: Vec<PathBuf> = Vec::new();
         // The log's bytes this open walks, the runs' files and the WAL's
-        // valid frames (`Db::open_replayed`).
+        // valid frames (`Stats::open_replayed_log_bytes`).
         let mut replay_log_bytes = 0u64;
         for (id, tmp) in direct_tmps {
             let tmp_len = vault::len(&tmp);
@@ -58924,24 +58967,6 @@ impl Db {
         Db::ask_abandon(&self.opts, &self.shared, self.state(), from);
     }
 
-    /// EXPERIMENT: partitions whose copies were carried across a merge
-    /// that rewrote them over the same keys, rather than dropped.
-    #[doc(hidden)]
-    pub fn forms_rebased(&self) -> u64 {
-        self.shared.forms_rebased.load(AtomicOrdering::Relaxed)
-    }
-
-    /// The sparse forms kept across a partition's rewrite with their cuts
-    /// resolved again, and the deltas resolved for them
-    /// (`Options::rebase_recuts_sparse`).
-    #[doc(hidden)]
-    pub fn forms_recut(&self) -> (u64, u64) {
-        (
-            self.shared.forms_recut.load(AtomicOrdering::Relaxed),
-            self.shared.deltas_recut.load(AtomicOrdering::Relaxed),
-        )
-    }
-
     /// Frozen tables a reader sorted over this store's life, because the
     /// seal, the freeze or another reader had not sorted them first.
     pub fn frozen_sorts(&self) -> u64 {
@@ -59162,8 +59187,8 @@ impl Db {
     }
 
     /// The writer's settles over the store's life: settles run, keys
-    /// settled, and blocks those keys grouped into
-    /// (`Reader::settle_density`).
+    /// settled, and blocks those keys grouped into. It takes the writer's
+    /// upkeep home first, since the counts are the upkeep's.
     pub fn settle_density(&self) -> [u64; 3] {
         self.take_back_upkeep();
         self.r.fs().settle_density.get()
@@ -59201,15 +59226,6 @@ impl Db {
     pub fn settle_shed(&self) -> u64 {
         self.take_back_upkeep();
         self.r.fs().settle_shed.get()
-    }
-
-    /// The times the fills' room went and nothing was shed, the commit's
-    /// fill standing to build the forms again.
-    #[doc(hidden)]
-    pub fn settle_sheds_declined(&self) -> u64 {
-        self.shared
-            .settle_sheds_declined
-            .load(AtomicOrdering::Relaxed)
     }
 
     /// The writer's own writes a settle filed with their cut unresolved,
@@ -59321,9 +59337,7 @@ impl Reader {
         self.fs().dir_prefetches.get()
     }
 
-    /// The options the store was opened with, for a test that holds an
-    /// arm to the one option it differs by.
-    #[doc(hidden)]
+    /// The options the store was opened with.
     pub fn options(&self) -> &Options {
         &self.opts
     }
@@ -60529,6 +60543,7 @@ impl Db {
     /// and of them the ones cut open-ended against fences a landing since
     /// closed, promoted on their keys (`Maint::promote_ranges`); for a test
     /// that asserts the arm was reached.
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn promotions(&self) -> (u64, u64) {
         let c = &self.shared.seal_counts;
@@ -61545,21 +61560,6 @@ impl Db {
         self.shared.merge_hold.load(AtomicOrdering::Acquire) & MERGE_HOLD_JOINING != 0
     }
 
-    /// A test's: the partition merges in flight now, started and not yet
-    /// landed (`Options::merge_parallel`).
-    #[doc(hidden)]
-    pub fn merges_in_flight(&self) -> usize {
-        self.shared.in_merge.load(AtomicOrdering::Acquire)
-    }
-
-    /// The bytes of the merges in flight now, their inputs as each merge's
-    /// start summed them: what a caller that stops here leaves the
-    /// background to merge, which the suite reports at a load's sync.
-    #[doc(hidden)]
-    pub fn merge_in_flight_bytes(&self) -> u64 {
-        self.shared.in_merge_bytes.load(AtomicOrdering::Acquire)
-    }
-
     /// A test's: whether the segment work last found the store short of
     /// memory (`Options::forms_fit_when_short`).
     #[cfg(feature = "testing")]
@@ -61610,17 +61610,6 @@ impl Db {
             self.shared.in_seal.load(AtomicOrdering::Acquire) > 0,
             self.shared.in_merge.load(AtomicOrdering::Acquire) > 0,
         )
-    }
-
-    /// What the open that made this handle replayed: the log's bytes it
-    /// walked -- the WAL's valid frames and the files of the runs of
-    /// ordered ingest it took -- and the bytes of the live table the
-    /// replay rebuilt, as the seal threshold counts them. Both zero for a
-    /// store `Db::create` made: the quantities a store's log and live
-    /// table cost a restart (`Reader::seal_threshold`).
-    #[doc(hidden)]
-    pub fn open_replayed(&self) -> [u64; 2] {
-        self.open_replayed
     }
 
     /// The live table's bytes as the seal threshold counts them: what the
@@ -65182,62 +65171,67 @@ impl Db {
         }
     }
 
-    /// EXPERIMENT: what the upkeep thread did over this store's life:
-    /// passes, the times the writer took the upkeep back, the times it
-    /// waited for a pass in flight, the microseconds it waited, the
-    /// commits that held for their pass, the microseconds they held, and
-    /// the microseconds the thread spent in its passes, the passes that
-    /// found another table live than their commit's and filed nothing,
-    /// the passes cut short, the microseconds of the passes the thread
-    /// was on a core for, and the barriers the sweeps issued for the pins
-    /// (`Readers`). Atomics only: a read of them takes nothing back from
-    /// the thread.
-    #[doc(hidden)]
-    /// Microseconds of CPU the segment work's thread has used, as of the
-    /// last turn of its loop; zero where the segment work runs inline.
-    pub fn maint_cpu_us(&self) -> u64 {
-        self.shared.maint_cpu_ns.load(AtomicOrdering::Relaxed) / 1000
-    }
-
-    /// Partitions the builder ahead left to the scans for the page cache
-    /// holding too few of their pages, over
-    /// the store's life.
-    #[doc(hidden)]
-    pub fn ahead_cold(&self) -> u64 {
-        self.shared.ahead_cold.load(AtomicOrdering::Relaxed)
-    }
-
-    /// Fills the upkeep thread left for a later pass because the writer had
-    /// posted a newer commit.
-    #[doc(hidden)]
-    pub fn fill_deferred(&self) -> u64 {
-        self.shared.fill_deferred.load(AtomicOrdering::Relaxed)
-    }
-
-    /// Passes of the upkeep thread that were due by a fill a pass before
-    /// had left and by nothing else (`FormsState::fill_owed`): the passes
-    /// that filed nothing while the fill stayed unmade.
-    #[doc(hidden)]
-    pub fn fill_owed_due(&self) -> u64 {
-        self.shared.fill_owed_due.load(AtomicOrdering::Relaxed)
-    }
-
-    /// The maintenance pass's steps, microseconds over the store's life
-    /// -- the log read and settle; the snapshot's and runs' refresh with
-    /// the builds ahead installed and the settled blocks built; the
-    /// complete-table fill's walk over the blocks; and that fill's builds
-    /// -- then the blocks the fill walked, the passes stamped and the fills
-    /// that stopped at a block for the writer.
-    /// Atomics only: a read takes nothing back from the thread.
-    #[doc(hidden)]
-    pub fn pass_steps(&self) -> ([u64; 4], u64, u64, u64) {
-        let ns = &self.shared.pass_ns;
-        (
-            [0, 1, 2, 3].map(|i| ns[i].load(AtomicOrdering::Relaxed) / 1000),
-            self.shared.fill_walked.load(AtomicOrdering::Relaxed),
-            self.shared.fill_passes.load(AtomicOrdering::Relaxed),
-            self.shared.fill_cuts.load(AtomicOrdering::Relaxed),
-        )
+    /// What the store has counted of its own work, the writer's handle's
+    /// counts among them (`Stats`). It loads counters and pins the
+    /// published state for the tables it keeps; it takes nothing back from
+    /// the background threads, so it can be read beside them, and a read of
+    /// it moves none of the counts.
+    pub fn stats(&self) -> Stats {
+        let sh = &self.shared;
+        let ld = |a: &AtomicU64| a.load(AtomicOrdering::Relaxed);
+        let arr = |a: &[AtomicU64; 16]| {
+            let mut out = [0u64; 16];
+            for (o, x) in out.iter_mut().zip(a.iter()) {
+                *o = x.load(AtomicOrdering::Relaxed);
+            }
+            out
+        };
+        let (replaced_kept, table_lives) = {
+            let _e = self.enter();
+            let st = self.state();
+            (st.replaced().len(), st.lives)
+        };
+        // A plain store's table is the store's own registration, and a
+        // store under a cipher keeps its envelopes in its vault's, found
+        // by the directory the engine names its files in.
+        let one = match &self.one {
+            Some(o) => Some(o.one().counts()),
+            None => vault::one_of(&self.dir).map(|o| o.counts()),
+        };
+        Stats {
+            reader: self.r.stats(),
+            maint_cpu_us: ld(&sh.maint_cpu_ns) / 1000,
+            pass_us: [0, 1, 2, 3].map(|i| ld(&sh.pass_ns[i]) / 1000),
+            fill_walked: ld(&sh.fill_walked),
+            fill_passes: ld(&sh.fill_passes),
+            fill_cuts: ld(&sh.fill_cuts),
+            fill_deferred: ld(&sh.fill_deferred),
+            fill_owed_due: ld(&sh.fill_owed_due),
+            ahead_cold: ld(&sh.ahead_cold),
+            heads_past_fill: ld(&sh.heads_events[3]),
+            heads_beside_copies: ld(&sh.heads_events[2]),
+            merges_in_flight: sh.in_merge.load(AtomicOrdering::Acquire),
+            merge_in_flight_bytes: sh.in_merge_bytes.load(AtomicOrdering::Acquire),
+            open_replayed_log_bytes: self.open_replayed[0],
+            open_replayed_table_bytes: self.open_replayed[1],
+            forms_rebased: ld(&sh.forms_rebased),
+            forms_recut: ld(&sh.forms_recut),
+            deltas_recut: ld(&sh.deltas_recut),
+            settle_placed: ld(&sh.settle_placed),
+            settle_converted: ld(&sh.settle_converted),
+            settle_sheds_declined: ld(&sh.settle_sheds_declined),
+            settle_apply_abandons: ld(&sh.apply_abandons),
+            upkeep_abandons: ld(&sh.abandons),
+            upkeep_abandons_pinned: ld(&sh.abandons_pinned),
+            upkeep_behind_writes: self.upkeep_behind(),
+            seal_table_snapshots: sh.snap_on_table.load(AtomicOrdering::Acquire),
+            forms_drops: arr(&sh.drop_reasons),
+            rebase_refusals: arr(&sh.rebase_refusals),
+            table_lives,
+            upkeep_look_lives: ld(&sh.upkeep_lives),
+            replaced_kept,
+            one,
+        }
     }
 
     /// Microseconds the fill's dense conversions spent building their
@@ -65397,20 +65391,6 @@ impl Db {
         )
     }
 
-    /// The copies of heads made under the raw gate, the store's files
-    /// whole past the fill share of its budget.
-    #[doc(hidden)]
-    pub fn heads_past_fill(&self) -> u64 {
-        self.shared.heads_events[3].load(AtomicOrdering::Relaxed)
-    }
-
-    /// The copies of heads made for a grant of the records' place alone,
-    /// the controller's model saying the raw form does not fit.
-    #[doc(hidden)]
-    pub fn heads_beside_copies(&self) -> u64 {
-        self.shared.heads_events[2].load(AtomicOrdering::Relaxed)
-    }
-
     /// A test's: the writes counted since the store's last scan, by the
     /// commit's hand-over (`upkeep_since_scan`) and by the pass
     /// (`Reader::settle_due`), each of which reads whether scans are
@@ -65436,7 +65416,6 @@ impl Db {
 
     /// `Reader::memory_census` with the table a `sync` handed to a seal
     /// without freezing it, which only the writer holds.
-    #[doc(hidden)]
     pub fn memory_census(&self) -> Vec<(String, u64)> {
         let handed: Vec<_> = self.mem_handed.iter().cloned().collect();
         let mut c = self.r.memory_census_with(&handed);
@@ -65472,7 +65451,6 @@ impl Db {
     }
 
     /// The writer's block cache by partition (`Reader::forms_by_partition`).
-    #[doc(hidden)]
     pub fn forms_by_partition(&self) -> Vec<String> {
         self.r.forms_by_partition()
     }
@@ -65527,17 +65505,6 @@ impl Db {
         self.shared.forms_cloned.load(AtomicOrdering::Relaxed)
     }
 
-    /// Patches the settle has written in place over a copy's own run and
-    /// sparse forms it has converted to copies where it grew them dense,
-    /// over the store's life.
-    #[doc(hidden)]
-    pub fn settle_lean(&self) -> (u64, u64) {
-        (
-            self.shared.settle_placed.load(AtomicOrdering::Relaxed),
-            self.shared.settle_converted.load(AtomicOrdering::Relaxed),
-        )
-    }
-
     /// Writes the settles have read from their batches' gathered records,
     /// over the store's life.
     #[cfg(feature = "testing")]
@@ -65573,13 +65540,6 @@ impl Db {
     #[doc(hidden)]
     pub fn hold_upkeep_applying(&self, on: bool) {
         Db::set_hold_bit(&self.shared.upkeep_hold_at, 4, on);
-    }
-
-    /// The asks to give the forms up a settle heard between the writes it
-    /// applies, over this store's life (`Options::settle_apply_looks`).
-    #[doc(hidden)]
-    pub fn settle_apply_abandons(&self) -> u64 {
-        self.shared.apply_abandons.load(AtomicOrdering::Relaxed)
     }
 
     /// Whether the upkeep thread is waiting at a hold: for a test.
@@ -65701,42 +65661,6 @@ impl Db {
         }
     }
 
-    /// The times the upkeep thread gave its forms up because the writes
-    /// outran it.
-    #[doc(hidden)]
-    pub fn upkeep_abandons(&self) -> u64 {
-        self.shared.abandons.load(AtomicOrdering::Relaxed)
-    }
-
-    /// The writer's tables dropped whole by the site that asked -- 1 the
-    /// log read when the rebase refused, 2 a settle's error, 3 a refill,
-    /// 4 a direct run's close, 5 a freeze, 6 a freeze's carry, 7 the
-    /// upkeep's abandon, 8 the forms given up, 10 a batch dropped
-    /// (`Db::drop_staged`), 11 a run's batch cut out of a table that
-    /// stands (`Db::forget_cut_entries`) -- and the rebase's refusals
-    /// by the check that made them, in the order they stand in
-    /// `Reader::rebase_tables`: a probe's counts.
-    #[doc(hidden)]
-    pub fn forms_drop_reasons(&self) -> ([u64; 16], [u64; 16]) {
-        let get = |a: &[AtomicU64; 16]| {
-            let mut out = [0u64; 16];
-            for (o, x) in out.iter_mut().zip(a.iter()) {
-                *o = x.load(AtomicOrdering::Relaxed);
-            }
-            out
-        };
-        (
-            get(&self.shared.drop_reasons),
-            get(&self.shared.rebase_refusals),
-        )
-    }
-
-    /// Of those, the ones the thread's own pin decided.
-    #[doc(hidden)]
-    pub fn upkeep_abandons_pinned(&self) -> u64 {
-        self.shared.abandons_pinned.load(AtomicOrdering::Relaxed)
-    }
-
     /// Whether the writes have outrun the upkeep since the last scan:
     /// nothing is filed into forms until a scan comes.
     #[cfg(feature = "testing")]
@@ -65747,6 +65671,7 @@ impl Db {
 
     /// Whether the upkeep thread is asked to give its forms up and has not
     /// yet, and what `State::replaced` keeps: for a test.
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn upkeep_abandon_state(&self) -> (bool, usize, u64, u64) {
         let _e = self.enter();
@@ -65759,13 +65684,16 @@ impl Db {
         )
     }
 
-    /// Writes lent to the upkeep thread and not yet filed, by its last
-    /// report: what a paced commit holds to at most its batch.
-    #[doc(hidden)]
-    pub fn upkeep_behind_writes(&self) -> u64 {
-        self.upkeep_behind()
-    }
-
+    /// EXPERIMENT: what the upkeep thread did over this store's life:
+    /// passes, the times the writer took the upkeep back, the times it
+    /// waited for a pass in flight, the microseconds it waited, the
+    /// commits that held for their pass, the microseconds they held, and
+    /// the microseconds the thread spent in its passes, the passes that
+    /// found another table live than their commit's and filed nothing,
+    /// the passes cut short, the microseconds of the passes the thread
+    /// was on a core for, and the barriers the sweeps issued for the pins
+    /// (`Readers`). Atomics only: a read of them takes nothing back from
+    /// the thread.
     pub fn upkeep_counts(&self) -> [u64; 11] {
         let l = &self.shared.upkeep;
         [
@@ -65887,14 +65815,12 @@ impl Db {
     /// say alone which are the engine's. It takes the list's lock for a
     /// copy and asks the kernel each block's pages, and takes nothing of a
     /// store's, so a thread beside a pass can read it. For the suite.
-    #[doc(hidden)]
     pub fn mapped_by_length() -> Vec<(usize, usize, usize, usize)> {
         blocks::by_length()
     }
     /// The jobs' large mappings standing now, by site and in bytes,
     /// process-wide (`blocks::big_live`): what of `mapped_by_length` is a
     /// job's array and not a table's block. For the suite.
-    #[doc(hidden)]
     pub fn mapped_by_site() -> Vec<(&'static str, usize)> {
         blocks::big_live()
     }
@@ -65941,15 +65867,6 @@ impl Db {
     #[doc(hidden)]
     pub fn seal_snapshots(&self) -> u64 {
         self.shared.snap_sealed.load(AtomicOrdering::Relaxed)
-    }
-
-    /// Snapshots the seal thread set on the table it was writing
-    /// (`FrozenSnaps`) over this store's life, a table `sync` handed while
-    /// it is live among them. For a test: a count seen here is a cell a
-    /// reader of the table finds set.
-    #[doc(hidden)]
-    pub fn seal_table_snapshots(&self) -> u64 {
-        self.shared.snap_on_table.load(AtomicOrdering::Acquire)
     }
 }
 
@@ -80573,7 +80490,7 @@ mod cipher_looks {
                 db.seal().unwrap();
             }
             let t = std::time::Instant::now();
-            while db.merges_in_flight() == 0 {
+            while db.stats().merges_in_flight == 0 {
                 assert!(
                     t.elapsed() < std::time::Duration::from_secs(60),
                     "away {away}: no merge started over the pieces"
@@ -86787,7 +86704,7 @@ mod one_file_marks {
         let mut model = BTreeMap::new();
         let mut db = Db::create(&d, opts.clone()).unwrap();
         assert!(
-            db.one_counts().is_some(),
+            db.stats().one.is_some(),
             "{tag}: premise: the store is kept in one file"
         );
         for k in 0..400_000 {
