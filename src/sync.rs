@@ -27,9 +27,11 @@ pub(crate) use std::hint::spin_loop;
 pub(crate) use std::sync::atomic::{fence, AtomicBool, AtomicPtr, AtomicU64, AtomicUsize};
 
 #[cfg(loom)]
-pub(crate) use self::model::{
-    fence, spin_loop, AtomicBool, AtomicPtr, AtomicU32, AtomicU64, AtomicUsize,
-};
+pub(crate) use self::model::{fence, spin_loop, AtomicBool, AtomicPtr, AtomicU64, AtomicUsize};
+// The models' alone (`db::loom_models`): the library's own build under the
+// cfg, which its tests link through the self dev-dependency, names none.
+#[cfg(all(loom, test))]
+pub(crate) use self::model::AtomicU32;
 
 /// A word a shared table's stripe is: the generic protocol's view of an
 /// `AtomicU32`, so that the stripe's code runs over the table's own words
