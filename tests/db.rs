@@ -27391,9 +27391,28 @@ fn a_release_inside_a_read_keeps_the_reads_state() {
         "the snapshot's state was freed under the read walking it"
     );
     assert_eq!(h.isolation(), Isolation::Latest);
-    // The read's end unpinned: the writer's next operation sweeps it.
+    // The read's end unpinned: a sweep after it, the settle's included,
+    // frees what the read held.
     db.put(&11u32.to_be_bytes(), b"later");
     db.commit().unwrap();
+    // What the read held is freed by whichever sweep takes the list: the
+    // upkeep thread's pass sweeps at its own leave, and the writer's sweep
+    // that finds the list in its hands leaves its part to it, so a count
+    // read while that sweep walks counts the states it is about to free
+    // (three in two thousand runs, eight at once). Settled and waited for
+    // by the count; the read's pin, gone at its end, holds nothing this
+    // waits on, and a pin the read left standing fails the wait.
+    db.settle().unwrap();
+    db.zpages_settle().unwrap();
+    let since = std::time::Instant::now();
+    while db.retired_states() != 0 {
+        assert!(
+            since.elapsed() < std::time::Duration::from_secs(60),
+            "the read's end let the state go: {} still retired",
+            db.retired_states()
+        );
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
     assert_eq!(db.retired_states(), 0, "the read's end let the state go");
     drop(h);
     drop(db);
