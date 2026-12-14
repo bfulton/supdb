@@ -19742,12 +19742,19 @@ fn a_failed_seals_copy_is_given_back_when_the_store_closes() {
 
 /// The holds on a merge's landing and on the plan let go from a thread of
 /// the test's own, `after` from now, through a handle: for a test whose
-/// writer waits on what a hold keeps from happening.
-fn merge_holds_off_after(db: &Db, after: std::time::Duration) -> std::thread::JoinHandle<()> {
+/// writer waits on what a hold keeps from happening. The join answers the
+/// instant just before the holds were let go, so a test can hold a wait's
+/// end to the release that ended it.
+fn merge_holds_off_after(
+    db: &Db,
+    after: std::time::Duration,
+) -> std::thread::JoinHandle<std::time::Instant> {
     let h = db.reader().unwrap();
     std::thread::spawn(move || {
         std::thread::sleep(after);
+        let at = std::time::Instant::now();
         h.hold_merges_from_handle(false, false);
+        at
     })
 }
 
@@ -19810,6 +19817,7 @@ fn the_writer_waits_on_the_merges_once_the_pieces_cost_more_than_a_tables_share(
         for cycle in 1..=cycles {
             db.hold_merge_landing(merges);
             let mut released = None;
+            let mut woke = None;
             for round in 0..2000 {
                 load(&mut db);
                 let pieces = census(&db, "room_pieces_n");
@@ -19822,7 +19830,13 @@ fn the_writer_waits_on_the_merges_once_the_pieces_cost_more_than_a_tables_share(
                         std::time::Duration::from_millis(200),
                     ));
                 }
-                if census(&db, "room_piece_waits_n") >= cycle || (!merges && pieces > 24) {
+                if census(&db, "room_piece_waits_n") >= cycle {
+                    // The load that waited has returned: the writer was
+                    // woken no later than now.
+                    woke = Some(std::time::Instant::now());
+                    break;
+                }
+                if !merges && pieces > 24 {
                     break;
                 }
                 assert!(
@@ -19831,7 +19845,18 @@ fn the_writer_waits_on_the_merges_once_the_pieces_cost_more_than_a_tables_share(
                 );
             }
             if let Some(r) = released {
-                r.join().unwrap();
+                // Woken by the merge's landing, not before it: the wait
+                // the writer came out of ended after the merge was let go.
+                // Measured from the release, not from how long the wait
+                // lasted, which is the runner's speed between the merge
+                // seen in flight and the wait's start.
+                let at = r.join().unwrap();
+                let woke = woke.expect("a wait in the cycle");
+                assert!(
+                    woke >= at,
+                    "{name}: cycle {cycle}: the writer woke {:?} before the merge was let go",
+                    at - woke
+                );
             }
             // The merges in flight landed before the next is held.
             db.settle().unwrap();
@@ -19842,10 +19867,6 @@ fn the_writer_waits_on_the_merges_once_the_pieces_cost_more_than_a_tables_share(
             assert_eq!(
                 waits, cycles,
                 "{name}: the writer waited on each held merge"
-            );
-            assert!(
-                census(&db, "room_piece_wait_max_ms_n") >= 100,
-                "{name}: woken by the merge's landing, not before it"
             );
             // Eight pieces take the top to nothing; the seal that made the
             // ninth was handed before its landing read so.
