@@ -34583,7 +34583,7 @@ impl Cursor<'_> {
     fn end(&mut self, r: Result<()>) -> Result<()> {
         self.next = None;
         match self.entered.take() {
-            Some(e) => e.finish(r).inspect_err(|_| self.bufs.items.clear()),
+            Some(e) => e.finish_apart(r).inspect_err(|_| self.bufs.items.clear()),
             None => r,
         }
     }
@@ -34600,7 +34600,7 @@ struct Entered<'a> {
     r: &'a Reader,
 }
 
-impl Entered<'_> {
+impl<'a> Entered<'a> {
     /// The read's end with its answer in hand, for a scan or a count that
     /// ran to its end: the look `leave` makes at the handle's two bytes
     /// made here, inline, and the rest of `leave` after it. The look is
@@ -34616,6 +34616,29 @@ impl Entered<'_> {
     /// its own at the start (`Reader::read_all_paged`).
     #[inline(always)]
     fn finish<T>(self, r: Result<T>) -> Result<T> {
+        let (rd, r) = self.look(r);
+        rd.leave_looked();
+        r
+    }
+
+    /// `finish` for a cursor's end, its leave made by `leave_by` itself:
+    /// `leave_looked` keeps the scan and the count for its callers, which
+    /// the compiler inlines or calls in each binary as it did before the
+    /// cursor. A third caller made it a call on every scan of the suite's,
+    /// and made inline always, its body cost a scan of the work probe's
+    /// some three hundred instructions of moves.
+    #[inline(always)]
+    fn finish_apart<T>(self, r: Result<T>) -> Result<T> {
+        let (rd, r) = self.look(r);
+        rd.leave_by(1, false);
+        r
+    }
+
+    /// The end's look, made once for `finish` and `finish_apart`: the
+    /// guard given up without its leave, and the answer as the look
+    /// leaves it.
+    #[inline(always)]
+    fn look<T>(self, r: Result<T>) -> (&'a Reader, Result<T>) {
         let rd = self.r;
         std::mem::forget(self);
         let r = if rd.attn.get() != 0
@@ -34625,8 +34648,7 @@ impl Entered<'_> {
         } else {
             r
         };
-        rd.leave_looked();
-        r
+        (rd, r)
     }
 }
 
@@ -37034,9 +37056,6 @@ impl Reader {
 
     /// `leave` for a read that has made the end's look itself, inline,
     /// since the look may change what the read answers (`Entered::finish`).
-    /// Inlined as `finish` is: with a third reader of it (`Cursor`) the
-    /// compiler made it a call of its own on every scan.
-    #[inline(always)]
     fn leave_looked(&self) {
         self.leave_by(1, false);
     }
