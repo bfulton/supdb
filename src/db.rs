@@ -40422,7 +40422,10 @@ impl Reader {
     /// fills one behind the other -- the stride's heads, the directory word
     /// the record hint had to read, the first record -- and the window is
     /// known before a head is read, so the directory's fill rides the
-    /// heads' and the chain is two.
+    /// heads' and the chain is two. Out of line: a build without the
+    /// `cipher` feature inlined it into `scan_blocks`, and the scan took
+    /// eleven instructions more for it (`cost`, the `scan` probe).
+    #[inline(never)]
     fn scan_seek(&self, seg: &Seg, cursor: &[u8]) -> (usize, bool) {
         if self.zc(seg).is_some() {
             return self.cache_seek_exact(seg, cursor, 0);
