@@ -7616,16 +7616,16 @@ pub(crate) mod tests {
         let held = Vault::create(&real, &cipher(3).cache_room(move |_| Some(room))).unwrap();
         let (v, d) = (held.vault().clone(), held.dir());
         let budget = |want: u64, what: &str| {
-            let t = std::time::Instant::now();
-            while v.pager().budget() != want {
-                assert!(
-                    t.elapsed() < std::time::Duration::from_secs(10),
-                    "{what}: a budget of {} for {want}, {} coming",
-                    v.pager().budget(),
-                    v.coming.bytes()
-                );
-                std::thread::sleep(std::time::Duration::from_millis(5));
-            }
+            crate::bytes::wait_for_with(
+                || v.pager().budget() == want,
+                || {
+                    format!(
+                        "{what}: a budget of {} for {want}, {} coming",
+                        v.pager().budget(),
+                        v.coming.bytes()
+                    )
+                },
+            );
         };
         budget(room, "the room alone");
         // Written in two parts, the second past what was said.

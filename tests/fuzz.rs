@@ -254,7 +254,6 @@
 //!   `concurrent_range`, and whether its readers claim snapshots.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use supdb::db::SlotWrite;
@@ -346,13 +345,6 @@ fn under_cipher() -> bool {
 }
 
 type Model = BTreeMap<Vec<u8>, Vec<Vec<u8>>>;
-
-fn scratch(name: &str) -> PathBuf {
-    let d = std::env::temp_dir().join(format!("supdb-next-fuzz-{name}-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&d);
-    std::fs::create_dir_all(&d).unwrap();
-    d
-}
 
 struct Rng(u64);
 
@@ -3600,7 +3592,10 @@ fn run_seed_inner(seed: u64, want_cache: bool, verbose: bool) -> Result<Stats, S
         },
         if ZPAGES.get() { "z" } else { "" }
     );
-    let (dz, dr) = (scratch(&format!("{tag}-z")), scratch(&format!("{tag}-r")));
+    let (dz, dr) = (
+        common::scratch(&format!("{tag}-z")),
+        common::scratch(&format!("{tag}-r")),
+    );
     if verbose {
         eprintln!("seed {seed}{}: {cfg:?}", pin_note());
     }
@@ -4975,7 +4970,7 @@ fn parse_c(v: &[u8]) -> (u32, u32) {
 fn run_concurrent(seed: u64, secs_ops: usize, snapshots: bool) -> Result<(u64, u64), String> {
     let mut rng = Rng::new(seed ^ 0xC0FFEE);
     let cfg = pick_cfg(&mut rng, false);
-    let dir = scratch(&format!("c{seed}"));
+    let dir = common::scratch(&format!("c{seed}"));
     let heads_flip = env_flag("ZFUZZ_HEADSFLIP") && env_flag("ZFUZZ_ZPAGES");
     let convert = convert_on();
     // Under `ZFUZZ_STRIDE` the store forced with the stride form under it,

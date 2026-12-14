@@ -36,12 +36,7 @@ type Kept = (usize, usize, usize);
 /// `room`: the room the store reads through the seam (limit, others,
 /// kernel), or the platform's where none is given.
 fn life(name: &str, room: Option<(u64, u64, u64)>) -> Life {
-    let d = std::env::temp_dir().join(format!(
-        "supdb-next-jobsmapped-{name}-{}",
-        std::process::id()
-    ));
-    let _ = std::fs::remove_dir_all(&d);
-    std::fs::create_dir_all(&d).unwrap();
+    let d = common::scratch(&format!("jobsmapped-{name}"));
     // The files are listed by name: a store of files (`common::files`).
     let opts = common::files(common::options());
     let opts = Options {
@@ -185,12 +180,7 @@ fn a_jobs_large_arrays_are_mapped_and_go_with_the_job() {
     );
     assert!(files.keys().any(|n| n.starts_with("par-")));
     // Last, since a crashed store's blocks are never unmapped.
-    let d = std::env::temp_dir().join(format!(
-        "supdb-next-jobsmapped-crash-{}",
-        std::process::id()
-    ));
-    let _ = std::fs::remove_dir_all(&d);
-    std::fs::create_dir_all(&d).unwrap();
+    let d = common::scratch("jobsmapped-crash");
     let opts = || Options {
         zpages: supdb::ZPages::Off,
         ..Options::default()

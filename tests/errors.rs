@@ -12,14 +12,7 @@ use std::path::PathBuf;
 use supdb::{Db, ErrorKind, Options};
 
 mod common;
-use common::{kv, vf};
-
-fn scratch(name: &str) -> PathBuf {
-    let d = std::env::temp_dir().join(format!("supdb-next-errors-{name}-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&d);
-    std::fs::create_dir_all(&d).unwrap();
-    d
-}
+use common::{kv, scratch, vf};
 
 fn k(i: u32) -> Vec<u8> {
     format!("key {i:08}").into_bytes()

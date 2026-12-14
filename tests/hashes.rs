@@ -10,19 +10,11 @@
 //!
 //! The counts are the process's, so this binary holds one test.
 
-use std::path::PathBuf;
 use supdb::flatindex::{key_hash, slot_steps, SlotSteps};
 use supdb::{Db, Options};
 
 mod common;
 use common::vf;
-
-fn scratch(name: &str) -> PathBuf {
-    let d = std::env::temp_dir().join(format!("supdb-next-hashes-{name}-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&d);
-    std::fs::create_dir_all(&d).unwrap();
-    d
-}
 
 /// splitmix64, for keys no hash was chosen against.
 fn mix(x: u64) -> u64 {
@@ -116,7 +108,7 @@ fn minus(a: SlotSteps, b: SlotSteps) -> SlotSteps {
 /// answerer: the form file for every one of them under the switch, and for
 /// none without it.
 fn steps_of(name: &str, keys: &[Vec<u8>]) -> [SlotSteps; 3] {
-    let d = scratch(name);
+    let d = common::scratch(name);
     let mut db = Db::create(
         &d,
         Options {

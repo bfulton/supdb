@@ -7,18 +7,10 @@
 //! scan through the block cache answers without, while the point read
 //! beside it, through the memtable, is right.
 
-use std::path::PathBuf;
 use supdb::{Db, Options, Upkeep};
 
 mod common;
-use common::{kv, partition_fences, vf};
-
-fn scratch(name: &str) -> PathBuf {
-    let d = std::env::temp_dir().join(format!("supdb-next-settle-{name}-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&d);
-    std::fs::create_dir_all(&d).unwrap();
-    d
-}
+use common::{kv, partition_fences, scratch, vf, wait_for, wait_for_with, wait_past};
 
 /// A scan through the writer, as the model it answers.
 fn scan_model(db: &Db) -> std::collections::BTreeMap<Vec<u8>, Vec<Vec<u8>>> {
@@ -356,11 +348,9 @@ fn a_copys_identity_is_its_partitions_and_not_the_one_a_rewrite_left() {
         db.seal().unwrap();
     }
     db.hold_seal_durable(false);
-    let t = std::time::Instant::now();
-    while db.seal_waits().merges == merges_before {
-        assert!(t.elapsed().as_secs() < 60, "the merge never landed");
-        std::thread::sleep(std::time::Duration::from_millis(2));
-    }
+    wait_past("the merge to land", merges_before, || {
+        db.seal_waits().merges
+    });
     db.hold_upkeep_pass(false);
     db.settle().unwrap();
     db.settle().unwrap();
@@ -2089,11 +2079,7 @@ fn copies_of_records(
 /// The store's merges landed past `before`, and the writer's look across
 /// them made.
 fn merged_past(db: &mut Db, before: u64) {
-    let t = std::time::Instant::now();
-    while db.seal_waits().merges == before {
-        assert!(t.elapsed().as_secs() < 60, "the merge never landed");
-        std::thread::sleep(std::time::Duration::from_millis(2));
-    }
+    wait_past("the merge to land", before, || db.seal_waits().merges);
     db.settle().unwrap();
     db.settle().unwrap();
 }
@@ -2885,14 +2871,11 @@ fn a_look_that_lands_inside_a_freeze_asks_the_upkeep_to_give_nothing_up() {
                 // pass is in flight or posted: a sixty-write pass is never
                 // cut short and re-posted, so the hold below holds the
                 // second round's pass and no other.
-                let t = std::time::Instant::now();
-                while db.upkeep_counts()[0] == passes {
-                    assert!(
-                        t.elapsed().as_secs() < 60,
-                        "{between_the_reads}: the first round's pass"
-                    );
-                    std::thread::sleep(std::time::Duration::from_millis(1));
-                }
+                wait_past(
+                    &format!("{between_the_reads}: the first round's pass"),
+                    passes,
+                    || db.upkeep_counts()[0],
+                );
                 db.look_inside_a_freeze(between_the_reads);
                 db.hold_upkeep_pinned(true);
             }
@@ -2908,14 +2891,10 @@ fn a_look_that_lands_inside_a_freeze_asks_the_upkeep_to_give_nothing_up() {
                 // thread's next poll, and one that pinned after the freeze
                 // found another table live and was skipped: no look came,
                 // and the writer waited out the hold's minute.
-                let t = std::time::Instant::now();
-                while !db.upkeep_holding() {
-                    assert!(
-                        t.elapsed().as_secs() < 60,
-                        "{between_the_reads}: the second round's pass pinned"
-                    );
-                    std::thread::sleep(std::time::Duration::from_millis(1));
-                }
+                wait_for_with(
+                    || db.upkeep_holding(),
+                    || format!("{between_the_reads}: the second round's pass pinned"),
+                );
                 db.hold_upkeep_pinned(false);
             }
             db.seal().unwrap();
@@ -3680,18 +3659,12 @@ fn a_patch_in_place_writes_the_value_its_commit_holds() {
         db.put(&keys[i], &[b'S'; 100]);
     }
     db.hold_upkeep_pass(false);
-    let t = std::time::Instant::now();
-    while db.settle_lean().0 == placed {
-        assert!(
-            t.elapsed().as_secs() < 60,
-            "the upkeep thread never filed the batch in place"
-        );
-        std::thread::sleep(std::time::Duration::from_millis(1));
-    }
-    while db.upkeep_behind_writes() > 0 {
-        assert!(t.elapsed().as_secs() < 60, "the pass never reported");
-        std::thread::sleep(std::time::Duration::from_millis(1));
-    }
+    wait_past(
+        "the upkeep thread to file the batch in place",
+        placed,
+        || db.settle_lean().0,
+    );
+    wait_for("the pass to report", || db.upkeep_behind_writes() == 0);
     let (placed_now, converted_now) = db.settle_lean();
     assert!(
         converted_now > converted && placed_now - placed >= batch.len() as u64 / 2,

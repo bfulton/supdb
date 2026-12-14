@@ -26,9 +26,7 @@ fn anon_resident() -> u64 {
 /// until the close and nothing but the close frees it.
 #[test]
 fn a_closed_stores_blocks_are_not_resident() {
-    let d = std::env::temp_dir().join(format!("supdb-next-mapped-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&d);
-    std::fs::create_dir_all(&d).unwrap();
+    let d = common::scratch("mapped");
     let opts = Options {
         seal_bytes: 1 << 30,
         ..common::options()
@@ -98,8 +96,7 @@ fn memory_files() -> (usize, usize) {
 /// and holds a descriptor for none of them; a closed one has neither.
 /// Called from the one test, since the count is the process's.
 fn a_closed_store_under_a_cipher_holds_no_memory_file() {
-    let d = std::env::temp_dir().join(format!("supdb-next-mapped-cipher-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&d);
+    let d = common::scratch_name("mapped-cipher");
     assert_eq!(memory_files(), (0, 0));
     let cipher = supdb::StoreCipher::new(common::Gcm::new(&[9; 32]), common::Gcm::new);
     let opts = || Options {

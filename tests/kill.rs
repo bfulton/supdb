@@ -21,7 +21,7 @@
 #![cfg(target_os = "linux")]
 
 use std::io::{BufRead, BufReader, Write};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Command, Stdio};
 
 use supdb::{Db, Options, SyncPolicy};
@@ -33,13 +33,6 @@ const ENV: &str = "SUPDB_KILL_CHILD";
 const BATCH: u32 = 100;
 const ROUNDS: u32 = 10;
 const TEST: &str = "a_killed_writers_acknowledged_batches_are_all_there";
-
-fn dir(name: &str) -> PathBuf {
-    let d = std::env::temp_dir().join(format!("supdb-next-kill-{name}-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&d);
-    std::fs::create_dir_all(&d).unwrap();
-    d
-}
 
 fn key(batch: u32, j: u32) -> Vec<u8> {
     format!("b{batch:08}-{j:04}").into_bytes()
@@ -79,7 +72,7 @@ fn a_killed_writers_acknowledged_batches_are_all_there() {
     let exe = std::env::current_exe().unwrap();
     let mut seed = 0x5EED_u64;
     for round in 0..ROUNDS {
-        let d = dir(&format!("{round}"));
+        let d = common::scratch(&format!("{round}"));
         let mut c = Command::new(&exe)
             .args(["--exact", TEST, "--nocapture", "--test-threads=1"])
             .env(ENV, &d)
@@ -220,7 +213,7 @@ fn a_killed_buffered_writer_loses_nothing_it_acknowledged() {
         buffered_child(Path::new(&d));
     }
     let exe = std::env::current_exe().unwrap();
-    let d = dir("buffered");
+    let d = common::scratch("buffered");
     let mut c = Command::new(&exe)
         .args(["--exact", BUFFERED_TEST, "--nocapture", "--test-threads=1"])
         .env(BUFFERED_ENV, &d)

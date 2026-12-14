@@ -20,9 +20,9 @@ use std::process::{Command, Output};
 
 use supdb_bench::engines::{self, Batch};
 use supdb_bench::run::{
-    churn_before_cold, churn_buffer_bytes, churn_caches, churn_contrast, cold_cache_bytes,
-    cold_premise_holds, cold_reads, flush_own_caches, sign_test_holds, ColdCell, ColdReads,
-    ColdStep, Plan, COLD_ROUND, COLD_ROUNDS,
+    churn_before_cold, churn_buffer_bytes, churn_contrast, cold_cache_bytes, cold_premise_holds,
+    cold_reads, cold_reads_timed, sign_test_holds, ColdCell, ColdReads, ColdStep, Plan, COLD_ROUND,
+    COLD_ROUNDS,
 };
 use supdb_bench::workload::{Payload, Rng};
 use supdb_bench::Scale;
@@ -33,12 +33,14 @@ fn alone() -> std::sync::MutexGuard<'static, ()> {
     ALONE.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// A cold cell whose churn did not take is refused, by its words, and
-/// one whose churn took is not: the premise held at the fixture with
-/// the churn handed in, a liar's that walks nothing before a cold round against the
-/// machine's, over one store; and an attempt whose control the churn
-/// reached is taken again and the cell stands. A store too small for
-/// the rounds is refused before a get.
+/// A cold cell whose churn did not take is refused, by its words, and one
+/// whose churn took is not, over one store: an attempt whose control read
+/// as dear as its cold rounds is taken again and the cell stands on the
+/// second, and a cell whose cold rounds are no dearer in either attempt is
+/// refused. The prices are the test's (`cold_reads_timed`), since whether
+/// the machine's churn took is the host's; over the machine's own churn
+/// the cell is a cell, read or refused, with its buffers given back. A
+/// store too small for the rounds is refused before a get.
 #[test]
 fn cold_reads_whose_churn_did_not_take_are_refused() {
     let _alone = alone();
@@ -78,15 +80,26 @@ fn cold_reads_whose_churn_did_not_take_are_refused() {
     }
     batch.flush(e.as_mut()).unwrap();
     e.sync().unwrap();
-    let got = read(cold_reads(
+    let cell = cold_reads(
         e.as_mut(),
         "lmdb-nosync",
         size,
         &km,
         &plan,
         &mut churn_before_cold,
-    ))
+    )
     .unwrap_or_else(|err| panic!("the machine's churn: {err}"));
+    let got = match cell {
+        ColdCell::Read(got) => got,
+        ColdCell::Refused(r) => {
+            assert!(
+                r.words.contains("cannot say its reads were cold"),
+                "{}",
+                r.words
+            );
+            r.last
+        }
+    };
     assert_eq!((got.round, got.rounds), (COLD_ROUND, COLD_ROUNDS));
     assert_eq!(got.reads, COLD_ROUND * COLD_ROUNDS as u64);
     assert_eq!(churn_buffer_bytes(), 0, "a cell gives its buffers back");
@@ -97,67 +110,50 @@ fn cold_reads_whose_churn_did_not_take_are_refused() {
     // milliseconds inside one control round raises the unchurned mean
     // past the cold one with every other pair unchanged
     // (`a_stalled_control_round_leaves_the_cell_standing_on_its_pairs`).
+    // Over the real caches, what is certain: a cell of its rounds, read or
+    // refused by its words, never an error of the pass, and its buffers
+    // given back. Whether the churn took is the host's (a disturbed
+    // control read as fresh as its cold rounds in five tries of five on a
+    // hosted ARM runner), so the premise's verdicts are held below to
+    // prices the test sets (`cold_reads_timed`).
+    // An attempt whose control read as dear as its cold rounds, as a
+    // machine that disturbs one makes it: taken again, the second
+    // attempt's control as it should be, and the cell stands on the
+    // second, the first carried with it.
+    let mut rescued = |step: ColdStep, _secs: f64| match step {
+        ColdStep::Control(0) => 2e-3,
+        ColdStep::Cold(0) => 1e-3,
+        ColdStep::Control(_) => 1e-3,
+        ColdStep::Cold(_) => 2e-3,
+    };
+    let got = read(cold_reads_timed(
+        e.as_mut(),
+        "lmdb-nosync",
+        size,
+        &km,
+        &plan,
+        &mut |_| {},
+        &mut rescued,
+    ))
+    .unwrap_or_else(|err| panic!("a disturbed first attempt: {err}"));
+    let first = got.first.as_ref().expect("the disturbed attempt, carried");
+    assert!(!cold_premise_holds(first.slower), "{got:?}");
     assert!(cold_premise_holds(got.slower), "{got:?}");
-    // An attempt whose control the churn reached, as the machine
-    // disturbs one: taken again, the second attempt's control left
-    // alone, and the cell stands. Churned, the first attempt's control
-    // reads about as cold as its cold rounds, slower in eight to eleven
-    // of sixteen when there were sixteen, so it fails the test in most
-    // tries and not all: the fixture tries up to five times for one that
-    // does, and asserts it came.
-    let mut disturb = |step: ColdStep| {
-        if step == ColdStep::Control(1) {
-            flush_own_caches();
-        } else {
-            churn_caches();
-        }
-    };
-    let rescued = (0..5).find_map(|_| {
-        let got = read(cold_reads(
-            e.as_mut(),
-            "lmdb-nosync",
-            size,
-            &km,
-            &plan,
-            &mut disturb,
-        ))
-        .unwrap_or_else(|err| panic!("a disturbed first attempt: {err}"));
-        got.first
-            .as_ref()
-            .map(|f| f.slower)
-            .map(|first| (first, got))
-    });
-    let (first, got) = rescued.expect("a disturbed first attempt that failed the test");
-    assert!(!cold_premise_holds(first));
-    assert!(got.slower * 2 > got.rounds);
-    // No churn at all: both attempts fail, and the cell is refused by its
+    assert_eq!(churn_buffer_bytes(), 0, "a cell gives its buffers back");
+    // No churn that took: the cold rounds no dearer than the control in
+    // either attempt, both fail the test, and the cell is refused by its
     // words, never read.
-    // The liar walks the core's own caches before the control, as the
-    // machine's does, and nothing before a cold round.
-    let mut liar = |step: ColdStep| {
-        if let ColdStep::Control(_) = step {
-            flush_own_caches();
-        }
-    };
-    // A liar's attempt passes the test by chance about one time in a
-    // hundred, so a cell passes it about one time in fifty: of two cells,
-    // one is refused.
-    let tries: Vec<_> = (0..2)
-        .map(|_| {
-            read(cold_reads(
-                e.as_mut(),
-                "lmdb-nosync",
-                size,
-                &km,
-                &plan,
-                &mut liar,
-            ))
-        })
-        .collect();
-    let err = match tries.into_iter().find_map(Result::err) {
-        Some(err) => err,
-        None => panic!("no churn, and two cold cells passed for cold"),
-    };
+    let mut liar = |_step: ColdStep, _secs: f64| 1e-3;
+    let err = read(cold_reads_timed(
+        e.as_mut(),
+        "lmdb-nosync",
+        size,
+        &km,
+        &plan,
+        &mut |_| {},
+        &mut liar,
+    ))
+    .expect_err("no churn that took, and the cell was read as cold");
     assert!(err.contains("cannot say its reads were cold"), "{err}");
     assert!(err.contains("the attempt before it"), "{err}");
     assert_eq!(
@@ -184,70 +180,23 @@ fn cold_reads_whose_churn_did_not_take_are_refused() {
 
 /// A cell read, or its refusal's words as the error: what a caller that
 /// keeps a refused cell out of its samples is handed either way.
-/// A store whose `stall`-th get after it is armed waits `ms`
-/// milliseconds, as a vCPU the host takes for that long does: the stall
-/// lands inside one timed round and no other.
-struct Stalling {
-    inner: Box<dyn engines::Engine>,
-    armed: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    ms: u64,
-}
-
-impl engines::Engine for Stalling {
-    fn name(&self) -> &'static str {
-        "stalling"
-    }
-    fn features(&self) -> engines::Features {
-        self.inner.features()
-    }
-    fn write_batch(&mut self, items: &[(&[u8], &[u8])]) -> engines::Res<()> {
-        self.inner.write_batch(items)
-    }
-    fn get(&mut self, key: &[u8]) -> engines::Res<usize> {
-        if self.armed.swap(false, std::sync::atomic::Ordering::Relaxed) {
-            std::thread::sleep(std::time::Duration::from_millis(self.ms));
-        }
-        self.inner.get(key)
-    }
-    fn range(&mut self, from: &[u8], n: usize) -> engines::Res<usize> {
-        self.inner.range(from, n)
-    }
-    fn sync(&mut self) -> engines::Res<()> {
-        self.inner.sync()
-    }
-    fn size_bytes(&self) -> u64 {
-        self.inner.size_bytes()
-    }
-    fn thread_reader(&self) -> engines::Res<engines::ReaderOpener> {
-        self.inner.thread_reader()
-    }
-}
-
-/// The phase the cold cell's test once failed in, made on purpose: one
-/// get of one control round held 10 ms, as the host holds a vCPU. The
-/// unchurned mean rises past the cold one, 10 ms over the control's
-/// 8,192 gets, while every other pair stands as it stood, so the cell is
-/// read and stands on its pairs; a test that asked the means for more
-/// than the cell holds failed on it.
+/// The phase the cold cell's test once failed in, held through the
+/// cell's clock: one control round of the first attempt priced 20 ms
+/// dearer, as a vCPU the host holds for that long makes it. The unchurned
+/// mean rises past the cold one, while every other pair stands as it
+/// stood, so the cell is read at its first attempt and stands on its
+/// pairs; a test that asked the means for more than the cell holds failed
+/// on it.
 #[test]
 fn a_stalled_control_round_leaves_the_cell_standing_on_its_pairs() {
     let _alone = alone();
-    if cold_cache_bytes().is_none() {
-        eprintln!("the machine read no last-level cache: no cold cell to test");
-        return;
-    }
     let root = std::env::temp_dir().join(format!("supdb-next-coldstall-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
     std::fs::create_dir_all(&root).unwrap();
     let plan = Plan::new(Scale::Quick, vec![], 30_000, 4);
     let payload = Payload::new(plan.value_size, plan.compress, 0xE1);
     let size = 20_000;
-    let armed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let mut e = Stalling {
-        inner: engines::open("lmdb-nosync", &root, 1).unwrap(),
-        armed: armed.clone(),
-        ms: 10,
-    };
+    let mut e = engines::open("lmdb-nosync", &root, 1).unwrap();
     let km = plan.keymap(size);
     let mut vrng = Rng::new(0xE1);
     let mut kb = [0u8; 16];
@@ -256,36 +205,41 @@ fn a_stalled_control_round_leaves_the_cell_standing_on_its_pairs() {
         km.key_into(i, &mut kb);
         batch.push(&kb, payload.get(&mut vrng));
         if batch.len() == 1000 {
-            batch.flush(&mut e).unwrap();
+            batch.flush(e.as_mut()).unwrap();
         }
     }
-    batch.flush(&mut e).unwrap();
-    engines::Engine::sync(&mut e).unwrap();
-    // The fourth control round of the first attempt, and nothing else.
+    batch.flush(e.as_mut()).unwrap();
+    e.sync().unwrap();
+    // A control round 1 ms and a cold one 1.5, and the fourth control round
+    // of the first attempt 20 ms more: its mean past the cold one's over
+    // `COLD_ROUNDS` rounds.
     let mut controls = 0;
-    let mut before = |step: ColdStep| {
-        if step == ColdStep::Control(0) {
+    let mut stalled = |step: ColdStep, _secs: f64| match step {
+        ColdStep::Control(a) => {
             controls += 1;
-            if controls == 4 {
-                armed.store(true, std::sync::atomic::Ordering::Relaxed);
+            if a == 0 && controls == 4 {
+                21e-3
+            } else {
+                1e-3
             }
         }
-        churn_before_cold(step);
+        ColdStep::Cold(_) => 1.5e-3,
     };
-    let got = read(cold_reads(
-        &mut e,
+    let got = read(cold_reads_timed(
+        e.as_mut(),
         "lmdb-nosync",
         size,
         &km,
         &plan,
-        &mut before,
+        &mut |_| {},
+        &mut stalled,
     ))
     .unwrap_or_else(|err| panic!("a cell with one stalled control round: {err}"));
     assert!(got.first.is_none(), "taken at its first attempt: {got:?}");
+    assert_eq!(got.slower, COLD_ROUNDS - 1, "{got:?}");
     assert!(cold_premise_holds(got.slower), "{got:?}");
     // The stall is the control's: its mean is past the cold one's.
     assert!(got.unchurned_ns > got.cold_ns, "{got:?}");
-    assert!(got.unchurned_window.wall_us >= 10_000, "{got:?}");
     drop(e);
     let _ = std::fs::remove_dir_all(&root);
 }

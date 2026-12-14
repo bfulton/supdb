@@ -56,9 +56,7 @@ fn lift(was: libc::rlimit) {
 
 #[test]
 fn a_step_out_of_descriptors_answers_the_systems_kind_and_code() {
-    let dir = std::env::temp_dir().join(format!("supdb-next-nofile-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = common::scratch("nofile");
     let mut db = Db::create(
         &dir,
         Options {

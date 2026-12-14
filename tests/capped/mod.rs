@@ -8,17 +8,9 @@
 //! and nothing else.
 #![allow(dead_code)]
 
-use std::path::PathBuf;
 use supdb::{Db, Options};
 
-use crate::common::{kv, partition_fences, seg_names, vf};
-
-pub fn scratch(name: &str) -> PathBuf {
-    let d = std::env::temp_dir().join(format!("supdb-next-fences-{name}-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&d);
-    std::fs::create_dir_all(&d).unwrap();
-    d
-}
+use crate::common::{kv, partition_fences, scratch, seg_names, vf, wait_for};
 
 /// Every key reads back its one value through the writer, and a scan of
 /// the whole store lists the keys in order, once each.
@@ -140,11 +132,7 @@ pub fn piece_in(db: &mut Db, fences: &Fences, ranges: &[usize], keys: &[Vec<u8>]
 }
 
 pub fn until(what: &str, f: &dyn Fn() -> bool) {
-    let t = std::time::Instant::now();
-    while !f() {
-        assert!(t.elapsed().as_secs() < 30, "never: {what}");
-        std::thread::sleep(std::time::Duration::from_millis(1));
-    }
+    wait_for(what, f);
 }
 
 /// The range, of `ranges`, a merge in flight has written anew: the
@@ -162,11 +150,7 @@ pub fn merging(
             .filter(|n| n.starts_with("par-") && !seen.contains(n))
             .collect()
     };
-    let t = std::time::Instant::now();
-    while fresh(seen).is_empty() {
-        assert!(t.elapsed().as_secs() < 30, "no merge wrote a partition");
-        std::thread::sleep(std::time::Duration::from_millis(1));
-    }
+    wait_for("a merge to write a partition", || !fresh(seen).is_empty());
     // A merge may cut its range in two: every partition it wrote lies in
     // one of the ranges as they stood, found by its lower fence.
     let new = fresh(seen);

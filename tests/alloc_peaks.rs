@@ -21,6 +21,7 @@
 //! end are printed beside its line.
 #![cfg(target_os = "linux")]
 
+mod common;
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicIsize, Ordering};
 use supdb::{Db, Options, ZPages, ZStride};
@@ -208,8 +209,7 @@ fn the_peaks_by_phase_and_thread() {
         .ok()
         .and_then(|s| s.parse().ok())
         .unwrap_or(600_000);
-    let dir = std::env::temp_dir().join(format!("supdb-next-alloc-peaks-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
+    let dir = common::scratch_name("alloc-peaks");
     let val = vec![0x5au8; 100];
     // `PROBE_MEMO_SLAB=1`: the handles' memos in slabs of their own
     // (`Options::zpages_memo_slab`), mappings too.

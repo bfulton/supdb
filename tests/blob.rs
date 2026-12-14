@@ -17,17 +17,11 @@
 //! It also pins the property a correctness test would otherwise let rot: that
 //! the native path stays zero-copy.
 
-use std::path::{Path, PathBuf};
+mod common;
+use std::path::Path;
 use supdb::bytes::{Bytes, MmapBytes, VecBytes};
 use supdb::SegmentWriter;
 use supdb::{Blob, BlobOptions, SegmentOptions};
-
-fn scratch(name: &str) -> PathBuf {
-    let d = std::env::temp_dir().join(format!("supdb-blobtest-{name}"));
-    let _ = std::fs::remove_dir_all(&d);
-    std::fs::create_dir_all(&d).expect("scratch dir");
-    d.join("segment.supdb")
-}
 
 /// A key-multivalue segment shaped like a term index: a few thousand
 /// keys, wildly uneven run lengths, values grouped by key.
@@ -149,7 +143,7 @@ fn reads_what_was_written_opts<B: Bytes>(
 
 #[test]
 fn blob_reads_back_every_key_of_a_segment() {
-    let path = scratch("agree");
+    let path = common::scratch("agree").join("segment.supdb");
     let want = build(&path, 500, false);
     let blob = Blob::open(unsafe { MmapBytes::open(&path) }.unwrap()).expect("blob open");
     assert!(blob.zero_copy(), "the native path must not copy");
@@ -182,7 +176,7 @@ impl Bytes for Copying {
 
 #[test]
 fn a_source_that_cannot_lend_answers_the_same() {
-    let path = scratch("copying");
+    let path = common::scratch("copying").join("segment.supdb");
     let want = build(&path, 300, false);
     let raw = std::fs::read(&path).unwrap();
     let blob = Blob::open(Copying(raw)).expect("blob open over a copying source");
@@ -406,7 +400,7 @@ fn a_source_that_lends_by_the_piece_answers_the_same() {
         ("compact", false, true),
         ("compressed", true, false),
     ] {
-        let path = scratch(&format!("piecewise-{name}"));
+        let path = common::scratch(&format!("piecewise-{name}")).join("segment.supdb");
         let want = build_opts(&path, 600, compress, 256, compact);
         let raw = std::fs::read(&path).unwrap();
         let mapped = Blob::open(unsafe { MmapBytes::open(&path) }.unwrap()).expect("blob open");
@@ -457,7 +451,7 @@ fn a_section_verified_at_first_read_answers_the_same() {
         ("compact", false, true),
         ("compressed", true, false),
     ] {
-        let path = scratch(&format!("lazy-{name}"));
+        let path = common::scratch(&format!("lazy-{name}")).join("segment.supdb");
         let want = build_opts(&path, 1200, compress, 256, compact);
         let mapped = Blob::open(unsafe { MmapBytes::open(&path) }.unwrap()).expect("blob open");
         let (lazy, checks) = Blob::open_checked_as_read(
@@ -501,7 +495,7 @@ fn a_section_verified_at_first_read_answers_the_same() {
 /// rising one a piece.
 #[test]
 fn a_sections_checks_say_all_only_once_its_last_piece_is_verified() {
-    let path = scratch("lazy-all");
+    let path = common::scratch("lazy-all").join("segment.supdb");
     build_opts(&path, 3000, false, 256, false);
     let bytes = std::fs::read(&path).unwrap();
     let (off, len) = {
@@ -537,7 +531,7 @@ fn a_sections_checks_say_all_only_once_its_last_piece_is_verified() {
 /// bytes the section does not hold.
 #[test]
 fn a_flip_is_found_by_the_first_read_that_touches_it() {
-    let path = scratch("lazy-flip");
+    let path = common::scratch("lazy-flip").join("segment.supdb");
     let want = build_opts(&path, 3000, false, 256, false);
     let clean = std::fs::read(&path).unwrap();
     let (key_off, key_len) = {
@@ -548,7 +542,7 @@ fn a_flip_is_found_by_the_first_read_that_touches_it() {
         .expect("the section's header");
     let (crc_off, shift) = (hdr.crc_off, hdr.piece_shift);
     let lead = key_off % (1usize << shift);
-    let flipped = scratch("lazy-flipped");
+    let flipped = common::scratch("lazy-flipped").join("segment.supdb");
     // A flip in the section's header lies in a piece the open's parse read,
     // which the open verifies before it hands the reader over: refused,
     // by the parse where the word it lies in says what no section does and
@@ -691,7 +685,7 @@ impl Bytes for Planned {
 /// planned and nothing else answers its read.
 #[test]
 fn a_read_of_a_key_with_no_value_touches_what_its_plan_names() {
-    let path = scratch("bare-planned");
+    let path = common::scratch("bare-planned").join("segment.supdb");
     let mut w = SegmentWriter::create(&path, &SegmentOptions::default()).expect("create");
     w.set_inline_max(0);
     for k in 0..64u32 {
@@ -845,7 +839,7 @@ fn counts_keys_with_a_value<B: Bytes>(
 /// counts (`SparseBlob::dictionary_counts`) listing the keys that hold one.
 #[test]
 fn a_record_with_no_value_is_no_key_of_a_scan_from_a_key() {
-    let path = scratch("bare-records");
+    let path = common::scratch("bare-records").join("segment.supdb");
     let want = build_bare(&path);
     let raw = std::fs::read(&path).unwrap();
     let records = 64;
@@ -897,7 +891,7 @@ fn blob_source<B: Bytes>(blob: &Blob<B>) -> &B {
 /// and opens over a source that says it checked it.
 #[test]
 fn a_source_by_the_piece_that_checks_nothing_has_its_row_verified_at_open() {
-    let path = scratch("piecewise-unchecked-row");
+    let path = common::scratch("piecewise-unchecked-row").join("segment.supdb");
     build_opts(&path, 3000, false, 256, false);
     let clean = std::fs::read(&path).unwrap();
     let mapped = unsafe { MmapBytes::open(&path) }.unwrap();
@@ -1088,7 +1082,7 @@ fn refusal<B: Bytes, E: std::fmt::Display>(open: Result<Blob<B>, E>) -> Option<S
 /// three bytes.
 #[test]
 fn a_piece_whose_crc_moves_in_its_top_byte_alone_is_refused_by_the_piece() {
-    let path = scratch("piecewise-top-byte");
+    let path = common::scratch("piecewise-top-byte").join("segment.supdb");
     build_opts(&path, 3000, false, 256, false);
     let clean = std::fs::read(&path).unwrap();
     let (key_off, key_len) = {
@@ -1303,7 +1297,7 @@ fn advice_trace<B: Bytes>(blob: &Blob<Advised<B>>) -> AdviceTrace {
 #[test]
 fn the_advice_by_rank_answers_the_same_for_a_source_by_the_piece() {
     for (name, compact) in [("plain", false), ("compact", true)] {
-        let path = scratch(&format!("advice-{name}"));
+        let path = common::scratch(&format!("advice-{name}")).join("segment.supdb");
         let want = build_opts(&path, 600, false, 256, compact);
         let raw = std::fs::read(&path).unwrap();
         let keys = want.len();
@@ -1396,7 +1390,7 @@ fn an_ask_ahead_over_a_source_by_the_piece_is_the_span_whatever_its_first_page()
         src.resident(0, 0);
         (n, src.take())
     }
-    let path = scratch("ask-whole");
+    let path = common::scratch("ask-whole").join("segment.supdb");
     build_opts(&path, 600, false, 256, false);
     let raw = std::fs::read(&path).unwrap();
     let whole = Blob::open(Advised::new(VecBytes(raw.clone()))).expect("open whole");
@@ -1567,9 +1561,9 @@ fn holds_to_the_file<B: Bytes>(
 /// both kinds of fixed and prefixed run.
 #[test]
 fn compact_records_read_the_same_through_both_sources() {
-    let path = scratch("compact-agree");
+    let path = common::scratch("compact-agree").join("segment.supdb");
     let want = build_opts(&path, 700, false, 256, true);
-    let full = scratch("compact-agree-full");
+    let full = common::scratch("compact-agree-full").join("segment.supdb");
     build_opts(&full, 700, false, 256, false);
     let (a, b) = (
         std::fs::metadata(&path).unwrap().len(),
@@ -1592,7 +1586,7 @@ fn compressed_blocks_read_the_same_as_plain_ones() {
     // A compressed segment takes the chunked and solo arms of `with_extent`
     // that a plain one never reaches, and its inline runs stay uncompressed
     // in the key section either way.
-    let path = scratch("compressed");
+    let path = common::scratch("compressed").join("segment.supdb");
     let want = build(&path, 200, true);
     let blob = Blob::open(unsafe { MmapBytes::open(&path) }.unwrap()).expect("blob open");
     reads_what_was_written(&blob, &want);
@@ -1600,7 +1594,7 @@ fn compressed_blocks_read_the_same_as_plain_ones() {
 
 #[test]
 fn scanning_walks_the_dictionary_in_key_order_with_counts() {
-    let path = scratch("scan");
+    let path = common::scratch("scan").join("segment.supdb");
     let want = build(&path, 400, false);
     let blob = Blob::open(unsafe { MmapBytes::open(&path) }.unwrap()).expect("blob open");
 
@@ -1683,7 +1677,7 @@ fn scanning_walks_the_dictionary_in_key_order_with_counts() {
 /// embedded in a browser means the worker dying mid-query.
 #[test]
 fn damaged_objects_do_not_panic_the_caller() {
-    let path = scratch("damage");
+    let path = common::scratch("damage").join("segment.supdb");
     build(&path, 120, false);
     let clean = std::fs::read(&path).unwrap();
 
@@ -1733,7 +1727,7 @@ fn damaged_objects_do_not_panic_the_caller() {
 /// read costs; this is where that change would surface.
 #[test]
 fn a_fixed_width_schema_counts_without_touching_a_block() {
-    let path = scratch("fixed");
+    let path = common::scratch("fixed").join("segment.supdb");
     // Small blocks, so the largest run is many times a block: it must still
     // arrive as one extent.
     let opts = SegmentOptions {
@@ -1805,7 +1799,7 @@ fn a_count_from_the_extent_list_checks_two_quantities_not_one() {
     // 23 strides of 4.
     let key = b"term=00000016";
     for (name, inline_max) in [("guard-inline", 256), ("guard-block", 0)] {
-        let path = scratch(name);
+        let path = common::scratch(name).join("segment.supdb");
         let mut w = SegmentWriter::create(&path, &SegmentOptions::default()).expect("create");
         w.set_inline_max(inline_max);
         w.begin(key).expect("begin");
@@ -1827,7 +1821,7 @@ fn a_count_from_the_extent_list_checks_two_quantities_not_one() {
     }
 
     // The same key really is fixed width at its own width, and is answered.
-    let path = scratch("guard-ok");
+    let path = common::scratch("guard-ok").join("segment.supdb");
     let mut w = SegmentWriter::create(&path, &SegmentOptions::default()).expect("create");
     w.begin(key).expect("begin");
     for i in 0..17u32 {
@@ -1852,7 +1846,7 @@ fn a_count_from_the_extent_list_checks_two_quantities_not_one() {
 /// pins the native half, `web/test/node.mjs` pins the JS half.
 #[test]
 fn a_corrupted_block_byte_fails_the_read_rather_than_under_returning() {
-    let path = scratch("corrupt-block");
+    let path = common::scratch("corrupt-block").join("segment.supdb");
     let want = build(&path, 120, false);
     // k=4 holds 1,500 values: too many to live in its index record, so the
     // run is in a block and the damage has somewhere to land. A key whose run
@@ -1931,7 +1925,7 @@ fn a_corrupted_block_byte_fails_the_read_rather_than_under_returning() {
 
 #[test]
 fn a_truncated_object_is_refused_at_open() {
-    let path = scratch("truncated");
+    let path = common::scratch("truncated").join("segment.supdb");
     build(&path, 50, false);
     let clean = std::fs::read(&path).unwrap();
     let cut = clean[..clean.len() / 2].to_vec();
@@ -1951,7 +1945,7 @@ fn the_writer_stores_uniform_runs_without_prefixes() {
     // with no varint prefixes and flagged `Ext::FIXED`; a mixed run is not.
     // The reader has to branch on the flag, and a run large enough to spill
     // to a block has to keep the flag across every extent it spans.
-    let path = scratch("fixed-runs");
+    let path = common::scratch("fixed-runs").join("segment.supdb");
     let mut w = SegmentWriter::create(&path, &SegmentOptions::default()).expect("create");
     let mut want: Vec<(Vec<u8>, Vec<Vec<u8>>)> = Vec::new();
     let mut a = Vec::new();
@@ -2008,7 +2002,7 @@ fn a_walk_over_a_compressed_block_decompresses_each_chunk_once() {
     //
     // Nothing is wrong with the bytes either way, which is why no correctness
     // check ever saw this and why the assertion below counts work instead.
-    let path = scratch("dec-reuse");
+    let path = common::scratch("dec-reuse").join("segment.supdb");
     // inline_max 0 keeps every run in a block. An inline run lives in the key
     // section and is never compressed, so a fixture that inlines measures
     // nothing at all.
@@ -2046,7 +2040,7 @@ fn a_walk_over_a_compressed_block_decompresses_each_chunk_once() {
 #[test]
 fn a_walk_by_the_piece_across_its_windows_answers_as_the_mapped_one() {
     for compact in [false, true] {
-        let path = scratch(&format!("piecewise-windows-{compact}"));
+        let path = common::scratch(&format!("piecewise-windows-{compact}")).join("segment.supdb");
         let opts = SegmentOptions {
             compact_records: compact,
             ..SegmentOptions::default()
@@ -2121,7 +2115,7 @@ impl Bytes for StopsLending {
 /// from there walks nothing.
 #[test]
 fn a_seek_over_a_section_that_does_not_read_answers_the_end() {
-    let path = scratch("seek-unread");
+    let path = common::scratch("seek-unread").join("segment.supdb");
     let want = build_opts(&path, 300, false, 256, false);
     let src = StopsLending {
         bytes: std::fs::read(&path).unwrap(),
@@ -2150,11 +2144,12 @@ fn a_scan_hands_out_the_bytes_read_all_does() {
     // short cut for the common shape has to come back correctly for the
     // rest, mid-scan, in both directions.
     for compress in [false, true] {
-        let path = scratch(if compress {
+        let path = common::scratch(if compress {
             "scan-bytes-lz4"
         } else {
             "scan-bytes"
-        });
+        })
+        .join("segment.supdb");
         let want = build(&path, 400, compress);
         let blob = Blob::open(unsafe { MmapBytes::open(&path) }.expect("map")).expect("open");
 
@@ -2223,7 +2218,7 @@ fn a_scan_hands_out_the_bytes_read_all_does() {
 /// `Bytes::piecewise`, two questions).
 #[test]
 fn a_reader_checked_as_read_lends_by_the_piece_and_is_not_authenticated() {
-    let path = scratch("checked-not-authenticated");
+    let path = common::scratch("checked-not-authenticated").join("segment.supdb");
     build_opts(&path, 3000, false, 256, false);
     let plain = Blob::open(unsafe { MmapBytes::open(&path) }.unwrap()).unwrap();
     assert!(!plain.source().piecewise() && !plain.source().authenticated());

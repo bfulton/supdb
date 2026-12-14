@@ -14683,15 +14683,9 @@ mod tests {
         let (asked, all) = cold("seg-asked");
         ask_ahead(&asked, 0, asked.len() as usize);
         let (left, _) = cold("seg-left");
-        let t = std::time::Instant::now();
-        let mut res = pages(&asked).0;
-        while res * 4 < all * 3 && t.elapsed() < std::time::Duration::from_secs(5) {
-            std::thread::sleep(std::time::Duration::from_millis(10));
-            res = pages(&asked).0;
-        }
-        assert!(
-            res * 4 >= all * 3,
-            "{res} of {all} pages resident after the ask"
+        crate::bytes::wait_for_with(
+            || pages(&asked).0 * 4 >= all * 3,
+            || format!("{} of {all} pages resident after the ask", pages(&asked).0),
         );
         let untouched = pages(&left).0;
         assert!(
@@ -15561,12 +15555,13 @@ mod tests {
         let z = on.scan_at(&fx.memo, &fx.blob, 0, want, &mut sink).unwrap();
         assert_eq!((z.seen, z.prefetches), (want, 1), "{z:?}");
         let k = (want - first).div_ceil(mean).min(ZPREFETCH_PAGES);
-        let t = std::time::Instant::now();
-        while resident(1, k).0 < resident(1, k).1 && t.elapsed().as_secs() < 5 {
-            std::thread::sleep(std::time::Duration::from_millis(5));
-        }
-        let (res, all) = resident(1, k);
-        assert_eq!(res, all, "the {k} pages asked for came in");
+        crate::bytes::wait_for_with(
+            || {
+                let (res, all) = resident(1, k);
+                res == all
+            },
+            || format!("the {k} pages asked for came in: {:?}", resident(1, k)),
+        );
         // The walk touched the pages it crossed, the ones asked for or the
         // one after; past those, nothing came in.
         assert_eq!(resident(1 + k + 2, 3).0, 0, "and no more than them");

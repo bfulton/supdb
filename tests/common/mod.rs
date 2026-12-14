@@ -5,6 +5,88 @@
 //! that and nothing else.
 #![allow(dead_code)]
 
+/// A scratch directory of the caller's own, emptied and made:
+/// `$TMPDIR/supdb-next-<name>.<n>-<pid>`, where `n` counts the asks of the
+/// process, so no two asks share one, whatever names they give, and no two
+/// processes do. The one helper of the tests: no test file makes its own
+/// (tests/source.rs holds it).
+pub fn scratch(name: &str) -> std::path::PathBuf {
+    let d = scratch_name(name);
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).expect("a scratch directory");
+    d
+}
+
+/// A scratch place's path, unique as `scratch`'s, with nothing made there:
+/// for a test that hands the path to what makes it.
+pub fn scratch_name(name: &str) -> std::path::PathBuf {
+    scratch_name_in(&std::env::temp_dir(), name)
+}
+
+/// `scratch` under another root than the temp directory (`/dev/shm`, for
+/// a tmpfs): emptied and made.
+pub fn scratch_in(root: &std::path::Path, name: &str) -> std::path::PathBuf {
+    let d = scratch_name_in(root, name);
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).expect("a scratch directory");
+    d
+}
+
+/// `scratch_name` under another root than the temp directory.
+pub fn scratch_name_in(root: &std::path::Path, name: &str) -> std::path::PathBuf {
+    static ASKS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = ASKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    root.join(format!("supdb-next-{name}.{n}-{}", std::process::id()))
+}
+
+/// How long a wait waits before it fails: an event a test causes comes in
+/// well under it, whatever the load beside it.
+pub const WAIT: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Waits until `count` stands past `base`, and returns the count it read;
+/// fails the test with `what` if it does not within `WAIT`. `base` is the
+/// count read before the event was caused, and is passed, so that the wait
+/// is for the event's own mark: a count read only after the event stands
+/// where the event left it, and a wait past it never ends.
+pub fn wait_past(what: &str, base: u64, mut count: impl FnMut() -> u64) -> u64 {
+    let seen = std::cell::Cell::new(base);
+    wait_for_with(
+        || {
+            seen.set(count());
+            seen.get() > base
+        },
+        || {
+            format!(
+                "{what}: the count stands at {}, not past {base}",
+                seen.get()
+            )
+        },
+    );
+    seen.get()
+}
+
+/// Waits until `done` holds, and fails the test with `what` if it does not
+/// within `WAIT`: for a state a seam holds, or a count reaching a mark the
+/// test fixed before it caused the event. An event's count that moves from
+/// wherever it stood is waited for by `wait_past`, with its baseline.
+pub fn wait_for(what: &str, done: impl FnMut() -> bool) {
+    wait_for_with(done, || what.to_string());
+}
+
+/// `wait_for`, with the failure's words made at the failure: for a wait
+/// that says what it saw.
+pub fn wait_for_with(mut done: impl FnMut() -> bool, what: impl FnOnce() -> String) {
+    let t = std::time::Instant::now();
+    while !done() {
+        if t.elapsed() > WAIT {
+            panic!("waited {WAIT:?} for: {}", what());
+        }
+        // The one sleep of a wait (tests/data/sleeps.txt): it paces the
+        // reads of the count, and decides nothing.
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+}
+
 /// A scan's callback as a trait object. `scan` and `read_all` are generic
 /// over the callback, so every closure handed to one compiles its own copy
 /// of the engine's whole read path into the test binary: `tests/db.rs` held
@@ -688,27 +770,24 @@ pub fn watchdog_exit(what: &str) -> ! {
 /// than hanging. Dropped as the waits end, or by the unwind of a failure
 /// in them, so an assertion reports itself and not the watchdog.
 pub struct Watchdog {
-    done: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    done: Option<std::sync::mpsc::Sender<()>>,
     watch: Option<std::thread::JoinHandle<()>>,
 }
 
 impl Watchdog {
     pub fn arm(what: &'static str) -> Watchdog {
-        let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let watch = {
-            let done = done.clone();
-            std::thread::spawn(move || {
-                let t = std::time::Instant::now();
-                while !done.load(std::sync::atomic::Ordering::Relaxed) {
-                    if t.elapsed() > std::time::Duration::from_secs(60) {
-                        watchdog_exit(what);
-                    }
-                    std::thread::sleep(std::time::Duration::from_millis(20));
-                }
-            })
-        };
+        let (done, rx) = std::sync::mpsc::channel::<()>();
+        let watch = std::thread::spawn(move || {
+            // The drop's hang-up ends the wait; a minute with neither ends
+            // the process.
+            if let Err(std::sync::mpsc::RecvTimeoutError::Timeout) =
+                rx.recv_timeout(std::time::Duration::from_secs(60))
+            {
+                watchdog_exit(what);
+            }
+        });
         Watchdog {
-            done,
+            done: Some(done),
             watch: Some(watch),
         }
     }
@@ -716,7 +795,7 @@ impl Watchdog {
 
 impl Drop for Watchdog {
     fn drop(&mut self) {
-        self.done.store(true, std::sync::atomic::Ordering::Relaxed);
+        drop(self.done.take());
         if let Some(w) = self.watch.take() {
             let _ = w.join();
         }
@@ -798,8 +877,7 @@ impl Witness {
     pub fn new(name: &str) -> Witness {
         use std::io::{Read, Write};
         let pages = 64usize;
-        let path =
-            std::env::temp_dir().join(format!("supdb-next-witness-{name}-{}", std::process::id()));
+        let path = scratch_name(&format!("witness-{name}"));
         let mut f = std::fs::File::create(&path).unwrap();
         let bytes: Vec<u8> = (0..pages * 4096).map(|i| (i % 251) as u8).collect();
         f.write_all(&bytes).unwrap();

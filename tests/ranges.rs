@@ -27,19 +27,13 @@
 //!   plan more than one block's bytes, and scattered keys must plan disjoint
 //!   ranges.
 
+mod common;
 use std::cell::RefCell;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::rc::Rc;
 use supdb::bytes::Bytes;
 use supdb::SegmentWriter;
 use supdb::{Blob, SegmentOptions};
-
-fn scratch(name: &str) -> PathBuf {
-    let d = std::env::temp_dir().join(format!("supdb-rangestest-{name}"));
-    let _ = std::fs::remove_dir_all(&d);
-    std::fs::create_dir_all(&d).expect("scratch dir");
-    d.join("store.supdb")
-}
 
 /// A byte source that cannot lend and remembers every read.
 ///
@@ -215,7 +209,7 @@ fn assert_exact(rig: &mut Rig, keys: &[Vec<u8>]) {
 
 #[test]
 fn the_plan_is_exactly_what_a_read_touches() {
-    let path = scratch("exact");
+    let path = common::scratch("exact").join("store.supdb");
     let names = build(&path, 60, false);
     let mut rig = Rig::open(&path);
 
@@ -247,7 +241,7 @@ fn the_plan_is_exactly_what_a_read_touches() {
 
 #[test]
 fn a_plan_for_many_keys_is_the_merged_union_and_a_shared_fetch() {
-    let path = scratch("many");
+    let path = common::scratch("many").join("store.supdb");
     let names = build(&path, 60, false);
     let mut rig = Rig::open(&path);
 
@@ -293,7 +287,7 @@ fn a_plan_for_many_keys_is_the_merged_union_and_a_shared_fetch() {
 
 #[test]
 fn extent_counts_need_no_plan_because_they_read_nothing() {
-    let path = scratch("fixedcount");
+    let path = common::scratch("fixedcount").join("store.supdb");
     // Fixed-width values, so `count_fixed` applies to every key.
     let mut w = SegmentWriter::create(&path, &SegmentOptions::default()).expect("create");
     for k in 0..80u32 {
@@ -338,14 +332,14 @@ fn the_plan_is_exact_through_compressed_blocks_too() {
     // Compression is off by default; a file written with it on reads through
     // the chunked and solo-decompress arms of `with_extent`, whose unit of
     // transfer is the *stored* (compressed) block. The plan must follow.
-    let path = scratch("compressed");
+    let path = common::scratch("compressed").join("store.supdb");
     let names = build(&path, 40, true);
     // The compression has to be real, or this test checks the plain path
     // while claiming to check the compressed one. Asserted by size against
     // the same data written plain -- the trap being that a rising counter
     // has no repeated sequences for LZ4 to match, so a fixture can be
     // "compressed" and byte-identical.
-    let plain = scratch("compressed-plain");
+    let plain = common::scratch("compressed-plain").join("store.supdb");
     build(&plain, 40, false);
     let (sz_p, sz_c) = (
         std::fs::metadata(&plain).unwrap().len(),
@@ -363,7 +357,7 @@ fn the_plan_is_exact_through_compressed_blocks_too() {
 
 #[test]
 fn open_ranges_names_exactly_what_open_reads() {
-    let path = scratch("openplan");
+    let path = common::scratch("openplan").join("store.supdb");
     build(&path, 60, false);
     let data = std::fs::read(&path).unwrap();
 
@@ -404,7 +398,7 @@ fn a_file_with_unreplayed_log_records_is_refused_not_misread() {
     // superblock's two words pointed at it. That is deliberate -- the
     // guarantee is the *reader's*, and it has to hold for any file handed to
     // it, including one no writer here would produce.
-    let path = scratch("logbytes");
+    let path = common::scratch("logbytes").join("store.supdb");
     let mut w = SegmentWriter::create(&path, &SegmentOptions::default()).expect("create");
     for k in 0..20 {
         let key = format!("term={k:08}").into_bytes();

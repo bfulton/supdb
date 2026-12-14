@@ -38,13 +38,13 @@ use common::zpg_mappings;
 use common::Witness;
 use common::{kv, vf};
 
+/// A scratch directory (`common::scratch`), with this thread's witness made
+/// beside it (`common::witness_here`): each store of this file stands beside
+/// a witness made before the store was.
 fn scratch(name: &str) -> PathBuf {
-    let d = std::env::temp_dir().join(format!("supdb-next-zpages-{name}-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&d);
-    std::fs::create_dir_all(&d).unwrap();
     #[cfg(target_os = "linux")]
     common::witness_here(name);
-    d
+    common::scratch(&format!("zpages-{name}"))
 }
 
 /// A fixed xorshift stream: the values written and the shuffle.
@@ -1435,14 +1435,9 @@ fn a_build_in_flight_at_a_crash_is_through_or_held_when_the_crash_returns() {
         }
         let published = db.manifest_seq();
         let model = ordered_load(&mut db, 3000, 0xC4A5);
-        let t = std::time::Instant::now();
-        while !db.zpage_build_waiting() {
-            assert!(
-                t.elapsed() < JOB_WALL,
-                "{name}: the build never reached its hold"
-            );
-            std::thread::sleep(std::time::Duration::from_millis(2));
-        }
+        common::wait_for(&format!("{name}: the build reaching its hold"), || {
+            db.zpage_build_waiting()
+        });
         // The load's flush is answered at its seal's readable landing
         // (`Options::drain_answers_readable`), ahead of the manifest that
         // names the partition, and the build starts at that landing too. A
@@ -1450,14 +1445,11 @@ fn a_build_in_flight_at_a_crash_is_through_or_held_when_the_crash_returns() {
         // the open makes a piece: no partition and no form file, one run in
         // twenty here and every run with the seal held short of durable.
         // This test is of a build over a partition the manifest names.
-        let t = std::time::Instant::now();
-        while db.manifest_seq() == published {
-            assert!(
-                t.elapsed() < JOB_WALL,
-                "{name}: the drain's manifest was never published"
-            );
-            std::thread::sleep(std::time::Duration::from_millis(1));
-        }
+        common::wait_past(
+            &format!("{name}: the drain's manifest published"),
+            published,
+            || db.manifest_seq(),
+        );
         if !held {
             db.hold_zpage_build(false);
         }
@@ -2107,14 +2099,7 @@ fn a_settle_asks_nothing_back_of_a_partition_its_build_has_in_flight() {
     let r = regions_of(&seg);
     let pages = r.rec.1.div_ceil(4096);
     assert!(pages > 150, "{pages} pages of records");
-    let t = std::time::Instant::now();
-    while !db.zpage_build_waiting() {
-        assert!(
-            t.elapsed() < std::time::Duration::from_secs(120),
-            "no build reached its rename"
-        );
-        std::thread::sleep(std::time::Duration::from_millis(1));
-    }
+    common::wait_for("a build reaching its rename", || db.zpage_build_waiting());
     let dropped = cached_pages(&seg, r.rec.0, r.rec.1);
     assert!(
         dropped * 4 < pages,
@@ -3394,11 +3379,11 @@ fn a_raw_partitions_heads_are_held_in_memory_out_of_core() {
         assert_eq!(db.heads_owned_counts(), (0, 0, 0), "nothing copied in core");
         // Out of core and scanned: every partition's heads, a few a look.
         db.zgate_set(1);
-        let t = std::time::Instant::now();
-        while owned && db.heads_owned_counts().0 < parts && t.elapsed().as_secs() < 20 {
-            std::thread::sleep(std::time::Duration::from_millis(2));
-        }
-        if !owned {
+        if owned {
+            common::wait_for("every partition's heads copied", || {
+                db.heads_owned_counts().0 >= parts
+            });
+        } else {
             std::thread::sleep(std::time::Duration::from_millis(100));
         }
         let (made, given, bytes) = db.heads_owned_counts();
@@ -3499,10 +3484,9 @@ fn a_partitions_heads_are_given_back_where_a_form_file_serves_it() {
     );
     // The gate at the census: the raw form serves every partition.
     db.zgate_set(1);
-    let t = std::time::Instant::now();
-    while db.heads_owned_counts().0 < c.partitions && t.elapsed().as_secs() < 20 {
-        std::thread::sleep(std::time::Duration::from_millis(2));
-    }
+    common::wait_for("every partition's heads copied", || {
+        db.heads_owned_counts().0 >= c.partitions
+    });
     let (made, _, bytes) = db.heads_owned_counts();
     assert_eq!(made, c.partitions, "every partition's heads copied");
     assert_eq!(bytes, 8 * model.len() as u64, "eight bytes a key");
@@ -3513,10 +3497,7 @@ fn a_partitions_heads_are_given_back_where_a_form_file_serves_it() {
     let held = db.reader().unwrap();
     held.snapshot();
     db.zgate_set(2);
-    let t = std::time::Instant::now();
-    while db.heads_owned_counts().2 > 0 && t.elapsed().as_secs() < 20 {
-        std::thread::sleep(std::time::Duration::from_millis(2));
-    }
+    common::wait_for("the copies given back", || db.heads_owned_counts().2 == 0);
     let (made, given, bytes) = db.heads_owned_counts();
     assert_eq!(bytes, 0, "no copy held under the form files");
     assert_eq!(given, made, "every copy made was given back");
@@ -3531,14 +3512,9 @@ fn a_partitions_heads_are_given_back_where_a_form_file_serves_it() {
     drop(held);
     // Nothing reads or writes the store from here to the assertion: the
     // look that gave the copies up is what frees them, on a later turn.
-    let t = std::time::Instant::now();
-    while db.heads_retired_waiting() > 0 && t.elapsed().as_secs() < 20 {
-        std::thread::sleep(std::time::Duration::from_millis(2));
-    }
-    assert_eq!(
-        db.heads_retired_waiting(),
-        0,
-        "freed once no reader is pinned before them"
+    common::wait_for(
+        "the copies freed once no reader is pinned before them",
+        || db.heads_retired_waiting() == 0,
     );
     check(&db, "the copies freed");
     db.close().unwrap();
@@ -3588,25 +3564,26 @@ fn a_heads_copy_refused_leaves_the_partition_on_its_mapping() {
     // for every partition's and is refused.
     db.refuse_blocks(supdb::db::BlockSite::Heads, 0, u64::MAX);
     db.zgate_set(1);
-    let t = std::time::Instant::now();
-    while db.blocks_refused() < 2 * c.partitions as usize && t.elapsed().as_secs() < 20 {
-        check(&db, "while refused");
-        std::thread::sleep(std::time::Duration::from_millis(2));
-    }
-    assert!(
-        db.blocks_refused() >= 2 * c.partitions as usize,
-        "two looks refused at every partition: {} refused",
-        db.blocks_refused()
+    common::wait_for_with(
+        || {
+            check(&db, "while refused");
+            db.blocks_refused() >= 2 * c.partitions as usize
+        },
+        || {
+            format!(
+                "two looks refused at every partition: {} refused",
+                db.blocks_refused()
+            )
+        },
     );
     assert_eq!(db.heads_owned_counts(), (0, 0, 0), "no copy made");
     check(&db, "the copies refused");
     // The refusal lifted: the next look copies every partition's.
     db.refuse_blocks(supdb::db::BlockSite::Heads, 0, 0);
-    let t = std::time::Instant::now();
-    while db.heads_owned_counts().0 < c.partitions && t.elapsed().as_secs() < 20 {
+    common::wait_for("every partition's heads copied once given", || {
         check(&db, "the refusal lifted");
-        std::thread::sleep(std::time::Duration::from_millis(2));
-    }
+        db.heads_owned_counts().0 >= c.partitions
+    });
     let (made, _, bytes) = db.heads_owned_counts();
     assert_eq!(
         made, c.partitions,
@@ -3684,10 +3661,9 @@ fn under_the_forms_gate_a_declined_partitions_heads_are_copied_and_a_waiting_one
         "every partition declined for its size: {c:?}"
     );
     scans(&db, &model, "declined");
-    let t = std::time::Instant::now();
-    while db.heads_owned_counts().0 < c.partitions && t.elapsed().as_secs() < 20 {
-        std::thread::sleep(std::time::Duration::from_millis(2));
-    }
+    common::wait_for("every declined partition's heads copied", || {
+        db.heads_owned_counts().0 >= c.partitions
+    });
     let (made, given, bytes) = db.heads_owned_counts();
     assert_eq!((made, given), (c.partitions, 0), "copied and kept");
     assert_eq!(bytes, 8 * model.len() as u64, "eight bytes a key");
@@ -4138,7 +4114,7 @@ fn at_the_census_the_controller_copies_heads_only_where_the_model_says_the_store
         "building: {:?}",
         db.zpage_counts()
     );
-    wait_for_job("the build at its hold", || db.zpage_build_waiting());
+    common::wait_for("the build at its hold", || db.zpage_build_waiting());
     same_window(
         &scanned(&db, &first, 50),
         &window(&model, &first, 50),
@@ -4200,7 +4176,7 @@ fn the_injected_clock_waits_for_a_sample_on_its_thread() {
         |db| db.hold_zpage_thread(supdb::db::ZThread::Sample, true, std::time::Duration::ZERO),
     );
     let parts = db.zpage_counts().partitions;
-    wait_for_job("the sample at its hold", || {
+    common::wait_for("the sample at its hold", || {
         db.zpage_thread_held(supdb::db::ZThread::Sample)
     });
     let held = db.zpage_counts();
@@ -4280,7 +4256,7 @@ fn a_sample_held_at_a_crash_ends_and_says_so() {
             )
         },
     );
-    wait_for_job("the sample at its hold", || {
+    common::wait_for("the sample at its hold", || {
         db.zpage_thread_held(supdb::db::ZThread::Sample)
     });
     let r = db.reader().unwrap();
@@ -4357,7 +4333,7 @@ fn the_injected_clock_waits_for_a_rewarm_on_its_thread() {
     assert_eq!(one, 1, "the scan");
     advance_tick(&db, std::time::Duration::from_millis(200));
     advance_tick(&db, std::time::Duration::from_millis(200));
-    wait_for_job("the rewarm at its hold", || {
+    common::wait_for("the rewarm at its hold", || {
         db.zpage_thread_held(supdb::db::ZThread::Rewarm)
     });
     let held = db.zpage_counts();
@@ -4446,7 +4422,7 @@ fn a_rewarm_held_at_a_crash_ends_and_says_so() {
     assert_eq!(one, 1, "the scan");
     advance_tick(&db, std::time::Duration::from_millis(200));
     advance_tick(&db, std::time::Duration::from_millis(200));
-    wait_for_job("the rewarm at its hold", || {
+    common::wait_for("the rewarm at its hold", || {
         db.zpage_thread_held(supdb::db::ZThread::Rewarm)
     });
     let c = r.zpage_counts();
@@ -5510,18 +5486,10 @@ fn the_empty_key_is_read_through_a_form_file_as_any_other() {
 /// next turn, and a test that reads the directory before any settle waits
 /// for that.
 fn builds_collected(db: &Db) {
-    let t = std::time::Instant::now();
-    loop {
-        let c = db.zpage_counts();
-        if !building(&c) {
-            return;
-        }
-        assert!(
-            t.elapsed() < JOB_WALL,
-            "a build in flight was not collected: {c:?}"
-        );
-        std::thread::sleep(std::time::Duration::from_millis(2));
-    }
+    common::wait_for_with(
+        || !building(&db.zpage_counts()),
+        || format!("a build in flight collected: {:?}", db.zpage_counts()),
+    );
 }
 
 fn store_without_form_files(
@@ -5544,27 +5512,18 @@ fn store_without_form_files(
     .unwrap();
     let model = ordered_load(&mut db, n, seed);
     // The first build started at a landing and waits at the hold.
-    let t = std::time::Instant::now();
-    while db.zpage_counts().build_starts == 0 {
-        assert!(
-            t.elapsed() < JOB_WALL,
-            "no build started: {:?}",
-            db.zpage_counts()
-        );
-        std::thread::sleep(std::time::Duration::from_millis(2));
-    }
+    common::wait_for_with(
+        || db.zpage_counts().build_starts > 0,
+        || format!("a build started: {:?}", db.zpage_counts()),
+    );
     // And at its hold: a build that has started is in its pages until it
     // reaches the rename, and a merge landed before then cancels it, which
     // one run in twelve beside a build did while this waited for the start
     // alone.
-    while !db.zpage_build_waiting() {
-        assert!(
-            t.elapsed() < JOB_WALL,
-            "the build did not reach its hold: {:?}",
-            db.zpage_counts()
-        );
-        std::thread::sleep(std::time::Duration::from_millis(2));
-    }
+    common::wait_for_with(
+        || db.zpage_build_waiting(),
+        || format!("the build at its hold: {:?}", db.zpage_counts()),
+    );
     let c = db.zpage_counts();
     assert!(c.partitions >= 3 && c.form_files == 0, "{c:?}");
     assert_eq!(c.build_starts, 1, "one build in flight, held: {c:?}");
@@ -5691,13 +5650,17 @@ fn the_second_forms_settle_is_woken_by_a_warms_end() {
     let before = db.wake_counts().z_job;
     let ends = db.zpage_counts().job_ends;
     let lift = std::thread::spawn(move || {
-        let t = std::time::Instant::now();
-        while h.wake_counts().z_job.0 <= before.0
-            && t.elapsed() < std::time::Duration::from_secs(20)
-        {
-            std::thread::sleep(std::time::Duration::from_millis(1));
-        }
+        // The hold is lifted whatever the wait finds, so that the settle
+        // parked on it has an end; a wait that ran out fails at the join.
+        let parked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            common::wait_past("the settle parked on the held warm", before.0, || {
+                h.wake_counts().z_job.0
+            })
+        }));
         h.hold_zpage_warm(false);
+        if let Err(e) = parked {
+            std::panic::resume_unwind(e);
+        }
     });
     db.zpages_settle().unwrap();
     let after = db.wake_counts().z_job;
@@ -5733,13 +5696,17 @@ fn settle_woken(dir: &Path, mut db: Db, model: &Model) {
     let before = db.wake_counts().z_job;
     let h = db.reader().unwrap();
     let lift = std::thread::spawn(move || {
-        let t = std::time::Instant::now();
-        while h.wake_counts().z_job.0 <= before.0
-            && t.elapsed() < std::time::Duration::from_secs(20)
-        {
-            std::thread::sleep(std::time::Duration::from_millis(1));
-        }
+        // The hold is lifted whatever the wait finds, so that the settle
+        // parked on it has an end; a wait that ran out fails at the join.
+        let parked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            common::wait_past("the settle parked on the held build", before.0, || {
+                h.wake_counts().z_job.0
+            })
+        }));
         h.hold_zpage_build(false);
+        if let Err(e) = parked {
+            std::panic::resume_unwind(e);
+        }
     });
     db.zpages_settle().unwrap();
     let after = db.wake_counts().z_job;
@@ -6787,18 +6754,16 @@ fn a_warm_under_a_cipher_asks_for_the_envelope_and_decrypts_nothing() {
     // Where its bytes lie: a file of its own, or a range of the store's
     // data file.
     let env_len = common::store_len(&envelopes[0]) as usize;
-    let t = std::time::Instant::now();
-    let share = loop {
-        let share =
-            common::cached_pages(&envelopes[0], 0, env_len) as f64 / env_len.div_ceil(4096) as f64;
-        if share >= 0.9 || t.elapsed() > std::time::Duration::from_secs(20) {
-            break share;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(20));
-    };
-    assert!(
-        share >= 0.9,
-        "the warm asked for the envelope: {share} of it in the cache, {c:?}"
+    let share =
+        || common::cached_pages(&envelopes[0], 0, env_len) as f64 / env_len.div_ceil(4096) as f64;
+    common::wait_for_with(
+        || share() >= 0.9,
+        || {
+            format!(
+                "the warm asked for the envelope: {} of it in the cache, {c:?}",
+                share()
+            )
+        },
     );
     assert_eq!(
         db.cipher_counts().unwrap().cache.fills,
@@ -6834,18 +6799,14 @@ fn a_refused_form_file_is_built_again_at_the_open_without_a_settle() {
         (1, 0),
         "at the open: {c:?}"
     );
-    let t = std::time::Instant::now();
-    loop {
-        let c = db.zpage_counts();
-        if c.form_files == 1 {
-            break;
-        }
-        assert!(
-            c.build_failed == 0 && t.elapsed() < JOB_WALL,
-            "no build after the open: {c:?}"
-        );
-        std::thread::sleep(std::time::Duration::from_millis(2));
-    }
+    common::wait_for_with(
+        || {
+            let c = db.zpage_counts();
+            assert_eq!(c.build_failed, 0, "no build after the open: {c:?}");
+            c.form_files == 1
+        },
+        || format!("a build after the open: {:?}", db.zpage_counts()),
+    );
     let c = db.zpage_counts();
     assert_eq!(
         (c.rejected_damage, c.builds, c.form_files, c.attached),
@@ -7613,13 +7574,10 @@ fn the_model_moves_the_rung_between_fits_and_suspect_on_the_injected_budget() {
     let tick = |db: &Db, secs: u64| {
         for _ in 0..secs {
             jobs_ended(db);
-            inject.advance(std::time::Duration::from_secs(1));
+            // The count read before the clock moves (`advance_tick`).
             let was = db.zpage_counts().sel_s1;
-            let t = std::time::Instant::now();
-            while db.zpage_counts().sel_s1 == was && t.elapsed().as_secs() < 5 {
-                std::thread::sleep(std::time::Duration::from_millis(5));
-            }
-            assert!(db.zpage_counts().sel_s1 > was, "the tick read the model");
+            inject.advance(std::time::Duration::from_secs(1));
+            common::wait_past("the tick read the model", was, || db.zpage_counts().sel_s1);
         }
     };
     tick(&db, 2);
@@ -7836,7 +7794,7 @@ fn blocked_store_at(
 /// the heat under them.
 ///
 /// And the clock moves only once any job of the controller's running has
-/// ended (`while_running`), so that no wait in this file moves it under a
+/// ended (`jobs_ended`), so that no wait in this file moves it under a
 /// job.
 #[cfg(target_os = "linux")]
 fn advance_tick(db: &Db, d: std::time::Duration) {
@@ -7847,26 +7805,26 @@ fn advance_tick(db: &Db, d: std::time::Duration) {
     wait_tick_past(db, was);
 }
 
+/// The builds taken in (`ZCounts::build_collected`), read for a wait past
+/// `base`, and a census tick of the injected clock where the count is not
+/// past it yet: only a turn takes a returned build in.
+#[cfg(target_os = "linux")]
+fn collected_or_step(db: &Db, base: u64) -> u64 {
+    let n = db.zpage_counts().build_collected;
+    if n <= base {
+        wait_steps(db, 1);
+    }
+    n
+}
+
 /// A tick of the controller ended past the count of them `was`.
 #[cfg(target_os = "linux")]
 fn wait_tick_past(db: &Db, was: u64) {
-    let t = std::time::Instant::now();
-    // A minute: the tick is the segment work's turn, ten milliseconds
-    // apart, and under the gate's stress of twelve processes a turn came
-    // more than twenty seconds late once.
-    while db.zpage_counts().tick_ends == was && t.elapsed().as_secs() < 60 {
-        std::thread::sleep(std::time::Duration::from_millis(2));
-    }
-    assert!(db.zpage_counts().tick_ends > was, "the tick ended");
+    // The wait's minute (`common::wait_for`): the tick is the segment
+    // work's turn, ten milliseconds apart, and under the gate's stress of
+    // twelve processes a turn came more than twenty seconds late once.
+    common::wait_past("the tick ended", was, || db.zpage_counts().tick_ends);
 }
-
-/// How long a wait gives a job of the controller's the wall before it is
-/// read as stuck. The builder's builds and warms ran at the idle CPU class,
-/// which runs only when no other thread wants the core, when this was
-/// measured: on a host whose every core is busy -- four copies of this
-/// binary at once -- a build of milliseconds took thirteen seconds, and one
-/// waited for by the wall still ran past thirty.
-const JOB_WALL: std::time::Duration = std::time::Duration::from_secs(300);
 
 /// Whether a job of the controller's is pending by the counts and not
 /// parked at a test's hold that is still set (`Db::zpage_build_held`, not
@@ -7898,8 +7856,13 @@ fn running(db: &Db, c: &supdb::db::ZCounts) -> bool {
 }
 
 /// The wall waited out, the injected clock held, for as long as a job of
-/// the controller's is pending (`running`) and `JOB_WALL` allows: whether
-/// it settled. Every move of the clock waits here first (`jobs_ended`). A wait that
+/// the controller's is pending (`running`), and a job still running at the
+/// wait's minute (`common::wait_for`) a failure: what every move of the
+/// injected clock past a store's open waits for first. A job of the
+/// builder's runs at the idle CPU class, which runs only when no other
+/// thread wants the core: on a host whose every core was busy -- four
+/// copies of this binary at once -- a build of milliseconds took thirteen
+/// seconds, and one waited for by the wall still ran past thirty. A wait that
 /// moved the clock on while a job ran made the job as long on that clock
 /// as the host was slow, and the controller reads its last build's wall
 /// off that clock -- the dwell before a trial is ten times it -- so a test
@@ -7909,25 +7872,10 @@ fn running(db: &Db, c: &supdb::db::ZCounts) -> bool {
 /// Held, a job takes no time on the clock, as on a host fast enough to
 /// finish it between two ticks.
 #[cfg(target_os = "linux")]
-fn while_running(db: &Db) -> bool {
-    let t = std::time::Instant::now();
-    while running(db, &db.zpage_counts()) {
-        if t.elapsed() >= JOB_WALL {
-            return false;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(2));
-    }
-    true
-}
-
-/// `while_running`, and a job still running at `JOB_WALL` a failure: what
-/// every move of the injected clock past a store's open waits for first.
-#[cfg(target_os = "linux")]
 fn jobs_ended(db: &Db) {
-    assert!(
-        while_running(db),
-        "a job of the controller's ran past {JOB_WALL:?}: {:?}",
-        db.zpage_counts()
+    common::wait_for_with(
+        || !running(db, &db.zpage_counts()),
+        || format!("the controller's jobs ended: {:?}", db.zpage_counts()),
     );
 }
 
@@ -7940,21 +7888,16 @@ fn jobs_ended(db: &Db) {
 /// ticking through the job, and the clock still moves under no job.
 #[cfg(target_os = "linux")]
 fn settled_or(db: &Db, cond: &impl Fn(&supdb::db::ZCounts) -> bool) -> bool {
-    let t = std::time::Instant::now();
-    loop {
-        let c = db.zpage_counts();
-        if cond(&c) {
-            return true;
-        }
-        if !running(db, &c) {
-            return false;
-        }
-        assert!(
-            t.elapsed() < JOB_WALL,
-            "a job of the controller's ran past {JOB_WALL:?}: {c:?}"
-        );
-        std::thread::sleep(std::time::Duration::from_millis(2));
-    }
+    let mut held = false;
+    common::wait_for_with(
+        || {
+            let c = db.zpage_counts();
+            held = cond(&c);
+            held || !running(db, &c)
+        },
+        || format!("the controller's jobs settled: {:?}", db.zpage_counts()),
+    );
+    held
 }
 
 /// Ticks of the injected clock until `cond` holds of the counts, at most
@@ -8063,28 +8006,6 @@ fn drive_to(
     settled_or(db, &reached)
 }
 
-/// `cond` waited for, up to `JOB_WALL`: for what a job of the builder's
-/// brings -- a build at its hold, the builds ahead done -- on a thread of
-/// the idle class, which ten seconds did not bound on a loaded host.
-#[cfg(target_os = "linux")]
-fn wait_for_job(what: &str, cond: impl Fn() -> bool) {
-    let t = std::time::Instant::now();
-    while !cond() {
-        assert!(t.elapsed() < JOB_WALL, "{what}");
-        std::thread::sleep(std::time::Duration::from_millis(5));
-    }
-}
-
-/// `cond` waited for, up to ten seconds.
-#[cfg(target_os = "linux")]
-fn wait_for(what: &str, cond: impl Fn() -> bool) {
-    let t = std::time::Instant::now();
-    while !cond() {
-        assert!(t.elapsed().as_secs() < 10, "{what}");
-        std::thread::sleep(std::time::Duration::from_millis(5));
-    }
-}
-
 /// A partition merge in flight at some moment since `landed` of them had
 /// landed (`Db::seal_waits`), waited for: one in flight now, or one landed
 /// since. A wait for one in flight alone is a bet on the poll: the merge a
@@ -8095,7 +8016,7 @@ fn wait_for(what: &str, cond: impl Fn() -> bool) {
 /// first run on a hosted runner.
 #[cfg(target_os = "linux")]
 fn wait_for_merge(db: &Db, landed: u64) {
-    wait_for("a merge of the pieces", || {
+    common::wait_for("a merge of the pieces", || {
         db.merges_in_flight() >= 1 || db.seal_waits().merges > landed
     });
 }
@@ -8580,7 +8501,7 @@ fn auto_serves_raw_until_the_form_file_is_whole() {
         "building: {:?}",
         db.zpage_counts()
     );
-    wait_for_job("the build at its hold", || db.zpage_build_waiting());
+    common::wait_for("the build at its hold", || db.zpage_build_waiting());
     reads(&r, &keys, &inject, 640, &mut at, 1);
     let c = db.zpage_counts();
     assert_eq!((c.gate, c.phase), (1, 2), "{c:?}");
@@ -8635,7 +8556,7 @@ fn auto_returns_to_raw_when_the_limit_is_lifted_and_gives_the_disk_back() {
         (1, c.partitions, 0),
         "{c:?}"
     );
-    wait_for("the dead names unlinked", || form_files(&dir).is_empty());
+    common::wait_for("the dead names unlinked", || form_files(&dir).is_empty());
     drop(r);
     db.close().unwrap();
     let _ = std::fs::remove_dir_all(&dir);
@@ -8741,7 +8662,7 @@ fn a_cancelled_build_counts_as_a_switch() {
     let mut at = 0usize;
     db.hold_zpage_build(true);
     assert!(drive_to(&db, &r, &keys, &inject, &mut at, 640, 1, 2, 400));
-    wait_for_job("the build at its hold", || db.zpage_build_waiting());
+    common::wait_for("the build at its hold", || db.zpage_build_waiting());
     // The reads stop faulting: three evidence intervals under half the
     // entry threshold, and the build is given up.
     assert!(
@@ -9441,16 +9362,16 @@ fn a_drop_of_a_partitions_raw_pages_under_a_cipher_gives_its_plaintext_back() {
             kept = Some((dir, db, model));
             continue;
         }
-        let t = std::time::Instant::now();
-        while dropped() < raw / 2 {
-            assert!(
-                t.elapsed() < std::time::Duration::from_secs(20),
-                "{what}: {} bytes given back of {raw}: {:?}",
-                dropped(),
-                db.cipher_counts().unwrap().cache
-            );
-            std::thread::sleep(std::time::Duration::from_millis(5));
-        }
+        common::wait_for_with(
+            || dropped() >= raw / 2,
+            || {
+                format!(
+                    "{what}: {} bytes given back of {raw}: {:?}",
+                    dropped(),
+                    db.cipher_counts().unwrap().cache
+                )
+            },
+        );
         let keys: Vec<Vec<u8>> = model.keys().step_by(97).cloned().collect();
         let r = db.reader().unwrap();
         check(&r, &model, &keys, &what);
@@ -9576,7 +9497,7 @@ fn form_files_an_earlier_open_left_under_a_cipher_are_dormant_and_then_attached(
 /// in, the warms after the install as well as the builds
 /// (`ZCounts::warm_starts`, `warm_collected`, `job_ends`): the sums the
 /// waits here read a job in flight by, so a job counted started and never
-/// ended would hold every wait in this file for `JOB_WALL`.
+/// ended would hold every wait in this file to its end.
 #[cfg(target_os = "linux")]
 #[test]
 fn a_lifted_hold_holds_nothing_and_the_builders_jobs_balance_at_rest() {
@@ -9814,11 +9735,12 @@ fn the_crossing_asks_for_the_raw_pages_of_a_cold_partition_with_no_form_file() {
             db.hold_zpage_rename(true);
             inject.set_budget(raw * 3 / 2);
             let held_at = |what: &str, at: &str| {
-                let t = std::time::Instant::now();
-                while !db.zpage_build_held() && t.elapsed() < JOB_WALL {
-                    wait_steps(&db, 1);
-                }
-                assert!(db.zpage_build_held(), "{what}: a build held at its {at}");
+                common::wait_for(&format!("{what}: a build held at its {at}"), || {
+                    db.zpage_build_held() || {
+                        wait_steps(&db, 1);
+                        false
+                    }
+                });
             };
             for built in 1..=2u64 {
                 held_at(what, "start");
@@ -9885,7 +9807,7 @@ fn the_crossing_asks_for_the_raw_pages_of_a_cold_partition_with_no_form_file() {
         );
         if !ahead {
             if on && cold {
-                wait_for(&format!("{what}: the raw pages in the cache"), || {
+                common::wait_for(&format!("{what}: the raw pages in the cache"), || {
                     pars.iter().all(|f| share(f) >= 0.8)
                 });
             } else if cold {
@@ -9942,7 +9864,7 @@ fn the_builders_turn_comes_at_a_jobs_end_and_not_only_at_a_step() {
             db.zpage_counts()
         );
         if on {
-            wait_for_job(&format!("{what}: every partition built ahead"), || {
+            common::wait_for(&format!("{what}: every partition built ahead"), || {
                 db.zpage_counts().prebuilt >= parts
             });
             let c = db.zpage_counts();
@@ -10251,11 +10173,7 @@ fn the_sample_waits_for_the_last_build_ahead() {
         "past FITS with a build ahead in flight: {:?}",
         db.zpage_counts()
     );
-    let t = std::time::Instant::now();
-    while !db.zpage_build_waiting() {
-        assert!(t.elapsed() < JOB_WALL, "the build never reached its hold");
-        std::thread::sleep(std::time::Duration::from_millis(5));
-    }
+    common::wait_for("the build reaching its hold", || db.zpage_build_waiting());
     wait_steps(&db, 3);
     assert_eq!(
         reading(&db.zpage_counts()),
@@ -10274,14 +10192,9 @@ fn the_sample_waits_for_the_last_build_ahead() {
         "the first build ahead in, the next started: {:?}",
         db.zpage_counts()
     );
-    let t = std::time::Instant::now();
-    while !db.zpage_build_waiting() {
-        assert!(
-            t.elapsed() < JOB_WALL,
-            "the next build never reached its hold"
-        );
-        std::thread::sleep(std::time::Duration::from_millis(2));
-    }
+    common::wait_for("the next build reaching its hold", || {
+        db.zpage_build_waiting()
+    });
     let f = db.zpage_counts();
     assert!(f.partitions >= 3, "{f:?}");
     let left = f.partitions - (f.prebuilt + f.ahead_cold).min(f.partitions);
@@ -10477,7 +10390,7 @@ fn a_merges_outputs_have_their_form_files_when_it_lands() {
         db.seal().unwrap();
         wait_for_merge(&db, before);
         if on {
-            wait_for("builds at the outputs' finish, at their hold", || {
+            common::wait_for("builds at the outputs' finish, at their hold", || {
                 db.zpage_build_waiting() && db.zpage_counts().finish_live >= 1
             });
             // Twenty ticks with the builds parked: with a slot for every
@@ -10510,21 +10423,24 @@ fn a_merges_outputs_have_their_form_files_when_it_lands() {
             // installs from it. Two mechanisms reach the install; this test
             // is of the refresh, so the sample is taken in first, ticked
             // for since only a tick takes it in.
-            let t = std::time::Instant::now();
-            while {
-                let c = db.zpage_counts();
-                c.samples_collected < c.samples
-            } {
-                assert!(
-                    t.elapsed() < JOB_WALL,
-                    "{what}: a sample in flight past {JOB_WALL:?}: {:?}",
-                    db.zpage_counts()
-                );
-                wait_steps(&db, 1);
-            }
+            common::wait_for_with(
+                || {
+                    let c = db.zpage_counts();
+                    c.samples_collected >= c.samples || {
+                        wait_steps(&db, 1);
+                        false
+                    }
+                },
+                || {
+                    format!(
+                        "{what}: the sample in flight taken in: {:?}",
+                        db.zpage_counts()
+                    )
+                },
+            );
             let samples = db.zpage_counts().samples;
             db.hold_zpage_build(false);
-            wait_for("the builds at the outputs' finish to end", || {
+            common::wait_for("the builds at the outputs' finish to end", || {
                 db.zpage_counts().finish_live == 0 && db.merges_in_flight() == 0
             });
             db.settle().unwrap();
@@ -10655,7 +10571,7 @@ fn a_merge_waiting_for_a_build_slot_holds_nothing_of_a_ciphers_cache() {
     let before = db.seal_waits().merges;
     db.seal().unwrap();
     wait_for_merge(&db, before);
-    wait_for(
+    common::wait_for(
         "a build at its hold and a merge waiting for the slot",
         || {
             let c = db.zpage_counts();
@@ -10687,20 +10603,34 @@ fn a_merge_waiting_for_a_build_slot_holds_nothing_of_a_ciphers_cache() {
     // The merge waits still, and the cache has given back what the handle
     // read past the budget, or does so now.
     let gave = |db: &Db| pager(db).evicted_bytes - first.evicted_bytes;
-    let t = std::time::Instant::now();
-    while gave(&db) < read - 2 * cache && t.elapsed() < std::time::Duration::from_secs(10) {
-        std::thread::sleep(std::time::Duration::from_millis(5));
-    }
+    // Waited for by the count, and the build's hold lifted whatever the
+    // wait finds, before anything is asserted.
+    let given = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        common::wait_for_with(
+            || gave(&db) >= read - 2 * cache,
+            || {
+                format!(
+                    "the cache gave back {} bytes of the {read} a handle read while a merge \
+                     waited for a build's slot: {:?}",
+                    gave(&db),
+                    pager(&db)
+                )
+            },
+        )
+    }));
     let (gave, c, z) = (gave(&db), pager(&db), db.zpage_counts());
     let waiting = z.finish_live == 1 && db.merges_in_flight() >= 1;
     db.hold_zpage_build(false);
     assert!(waiting, "the merge stopped waiting for its slot: {z:?}");
+    if let Err(e) = given {
+        std::panic::resume_unwind(e);
+    }
     assert!(
         gave >= read - 2 * cache,
         "the cache gave back {gave} bytes of the {read} a handle read while a merge waited for \
          a build's slot: {c:?}"
     );
-    wait_for("the builds at the outputs' finish to end", || {
+    common::wait_for("the builds at the outputs' finish to end", || {
         db.zpage_counts().finish_live == 0 && db.merges_in_flight() == 0
     });
     db.settle().unwrap();
@@ -10753,7 +10683,7 @@ fn an_output_being_built_at_its_finish_is_not_built_ahead_again() {
         "{what}: a file beside every partition before the rewrite: {:?}",
         form_files(&dir)
     );
-    wait_for_job("the builds ahead to end", || !db.zpage_build_waiting());
+    common::wait_for("the builds ahead to end", || !db.zpage_build_waiting());
     let starts = db.zpage_counts().build_starts;
     db.hold_zpage_build(true);
     let mut rng = Rng(0x5EED);
@@ -10769,7 +10699,7 @@ fn an_output_being_built_at_its_finish_is_not_built_ahead_again() {
     let before = db.seal_waits().merges;
     db.seal().unwrap();
     wait_for_merge(&db, before);
-    wait_for("builds at the outputs' finish, at their hold", || {
+    common::wait_for("builds at the outputs' finish, at their hold", || {
         db.zpage_build_waiting() && db.zpage_counts().finish_live >= 1
     });
     // Twenty ticks with the outputs' builds parked and the merge landed:
@@ -10782,7 +10712,7 @@ fn an_output_being_built_at_its_finish_is_not_built_ahead_again() {
         "{what}: a build ahead started on an output being built at its finish: {c:?}"
     );
     db.hold_zpage_build(false);
-    wait_for("the builds at the outputs' finish to end", || {
+    common::wait_for("the builds at the outputs' finish to end", || {
         db.zpage_counts().finish_live == 0 && db.merges_in_flight() == 0
     });
     db.settle().unwrap();
@@ -11168,10 +11098,14 @@ fn builds_ahead_at_landing_start_past_the_percent_and_only_from_resident_records
             witness.holds(&format!("{what}: swapped"));
             assert!(done, "{what}: swapped: {:?}", db.zpage_counts());
             // The files' pages come in behind the advice, asynchronously.
-            let t0 = std::time::Instant::now();
-            while pages_of(&forms).0 * 2 < fp && t0.elapsed() < std::time::Duration::from_secs(20) {
-                std::thread::sleep(std::time::Duration::from_millis(20));
-            }
+            common::wait_for_with(
+                || pages_of(&forms).0 * 2 >= fp,
+                || {
+                    let (rc, _) = pages_of(&records);
+                    let (fc, _) = pages_of(&forms);
+                    format!("{what}: past: records {rc}/{rp} forms {fc}/{fp}")
+                },
+            );
             let (rc, _) = pages_of(&records);
             let (fc, _) = pages_of(&forms);
             witness.holds(&format!("{what}: past"));
@@ -11278,18 +11212,16 @@ fn a_settle_waits_for_the_form_files_the_store_asked_for() {
         // device's reads throttled. So the ask is waited out whole first:
         // with no pressure on the cache the kernel reads every page it asked
         // for.
-        let t0 = std::time::Instant::now();
-        loop {
-            let (size, resident) = resident_under(&dir, "zpg-");
-            if resident >= size {
-                break;
-            }
-            assert!(
-                t0.elapsed() < std::time::Duration::from_secs(60),
-                "{what}: the crossing's ask unanswered: {resident} of {size}"
-            );
-            std::thread::sleep(std::time::Duration::from_millis(20));
-        }
+        common::wait_for_with(
+            || {
+                let (size, resident) = resident_under(&dir, "zpg-");
+                resident >= size
+            },
+            || {
+                let (size, resident) = resident_under(&dir, "zpg-");
+                format!("{what}: the crossing's ask unanswered: {resident} of {size}")
+            },
+        );
         // Put out and held to the kernel's count, again where it fell
         // short; under `Case::Short` the first is not made, as a drop that
         // takes nothing.
@@ -11704,7 +11636,7 @@ fn a_build_ahead_over_resident_records_holds_no_sample() {
             "{what}: past FITS with a build ahead in flight: {:?}",
             db.zpage_counts()
         );
-        wait_for_job(&format!("{what}: the build at its hold"), || {
+        common::wait_for(&format!("{what}: the build at its hold"), || {
             db.zpage_build_waiting()
         });
         inject.set_records_resident(0.0);
@@ -11973,7 +11905,7 @@ fn a_form_file_built_at_a_merges_finish_in_a_coding_taken_back_is_built_again() 
         db.commit().unwrap();
     }
     db.seal().unwrap();
-    wait_for("builds at the outputs' finish, at their hold", || {
+    common::wait_for("builds at the outputs' finish, at their hold", || {
         db.zpage_build_waiting() && db.zpage_counts().finish_live >= 1
     });
     assert_eq!(db.zpage_counts().coding_repicks, 0, "nothing grew yet");
@@ -11994,7 +11926,7 @@ fn a_form_file_built_at_a_merges_finish_in_a_coding_taken_back_is_built_again() 
         db.zpage_counts()
     );
     db.hold_zpage_build(false);
-    wait_for("the builds at the outputs' finish to end", || {
+    common::wait_for("the builds at the outputs' finish to end", || {
         db.zpage_counts().finish_live == 0 && db.merges_in_flight() == 0
     });
     db.settle().unwrap();
@@ -12974,26 +12906,21 @@ fn codings(db: &Db) -> Vec<bool> {
 #[cfg(target_os = "linux")]
 fn hot_look(db: &Db, by: std::time::Duration) {
     let inject = db.options().zpages_inject.clone().unwrap();
-    let asked = std::time::Instant::now();
-    while !db.zpage_hot_asks_in() {
-        assert!(
-            asked.elapsed().as_secs() < 60,
-            "the kernel brought in the pages the hot-raw policy asked for: {:?}",
-            db.zpage_counts()
-        );
-        std::thread::sleep(std::time::Duration::from_millis(2));
-    }
+    common::wait_for_with(
+        || db.zpage_hot_asks_in(),
+        || {
+            format!(
+                "the kernel brought in the pages the hot-raw policy asked for: {:?}",
+                db.zpage_counts()
+            )
+        },
+    );
     jobs_ended(db);
     let was = db.zpage_counts().hot_looks;
     inject.advance(by);
-    let t = std::time::Instant::now();
-    while db.zpage_counts().hot_looks == was && t.elapsed().as_secs() < 60 {
-        std::thread::sleep(std::time::Duration::from_millis(2));
-    }
-    assert!(
-        db.zpage_counts().hot_looks > was,
-        "the hot-raw policy looked"
-    );
+    common::wait_past("the hot-raw policy looked", was, || {
+        db.zpage_counts().hot_looks
+    });
 }
 
 /// Looks of the hot-raw policy, each a period on, until `cond` holds of the
@@ -13036,15 +12963,15 @@ fn partitions_cached(dir: &Path, out: bool) {
 /// leaves the asked one.
 #[cfg(target_os = "linux")]
 fn hot_asks_follow_the_kernel(db: &Db, dir: &Path, asked: bool, what: &str) {
-    let came = std::time::Instant::now();
-    while !db.zpage_hot_asks_in() {
-        assert!(
-            came.elapsed().as_secs() < 60,
-            "{what}: the asked partition's pages came: {:?}",
-            db.zpage_counts()
-        );
-        std::thread::sleep(std::time::Duration::from_millis(2));
-    }
+    common::wait_for_with(
+        || db.zpage_hot_asks_in(),
+        || {
+            format!(
+                "{what}: the asked partition's pages came: {:?}",
+                db.zpage_counts()
+            )
+        },
+    );
     partitions_cached(dir, true);
     assert_eq!(
         db.zpage_hot_asks_in(),
@@ -13267,15 +13194,15 @@ fn the_controller_serves_the_hottest_partition_raw_within_the_budget() {
                     .into_iter()
                     .filter(|p| p.file_name().unwrap().to_string_lossy().starts_with("zpg-"))
             };
-            let came = std::time::Instant::now();
-            while !db.zpage_hot_asks_in() {
-                assert!(
-                    came.elapsed().as_secs() < 60,
-                    "{what}: the asked file's pages came: {:?}",
-                    db.zpage_counts()
-                );
-                std::thread::sleep(std::time::Duration::from_millis(2));
-            }
+            common::wait_for_with(
+                || db.zpage_hot_asks_in(),
+                || {
+                    format!(
+                        "{what}: the asked file's pages came: {:?}",
+                        db.zpage_counts()
+                    )
+                },
+            );
             zpgs().for_each(|p| evict(&p));
             assert!(
                 !db.zpage_hot_asks_in(),
@@ -13401,15 +13328,14 @@ fn scans_after_a_quiet_stretch_have_the_cold_form_files_asked_for() {
             "{what}: every cold file asked for: {c:?}"
         );
         // The asks land in the cache.
-        let t = std::time::Instant::now();
-        let mut warm = resident_under(&dir, "zpg-").1;
-        while warm * 10 < size * 9 && t.elapsed().as_secs() < 30 {
-            std::thread::sleep(std::time::Duration::from_millis(20));
-            warm = resident_under(&dir, "zpg-").1;
-        }
-        assert!(
-            warm * 10 >= size * 9,
-            "{what}: the form files back in the cache: {warm} of {size}"
+        common::wait_for_with(
+            || resident_under(&dir, "zpg-").1 * 10 >= size * 9,
+            || {
+                format!(
+                    "{what}: the form files back in the cache: {} of {size}",
+                    resident_under(&dir, "zpg-").1
+                )
+            },
         );
         // The trim runs on the rewarm's thread before its asks, so the
         // files back in the cache are past it.
@@ -13453,17 +13379,12 @@ fn scans_after_a_quiet_stretch_have_the_cold_form_files_asked_for() {
         for p in form_files(&dir) {
             let _ = common::store_file(&p);
         }
-        let t = std::time::Instant::now();
-        while form_files(&dir).iter().any(|p| {
-            let len = common::store_len(p) as usize;
-            cached_pages(p, 0, len) < len.div_ceil(4096)
-        }) {
-            assert!(
-                t.elapsed().as_secs() < 30,
-                "{what}: the form files read back whole"
-            );
-            std::thread::sleep(std::time::Duration::from_millis(20));
-        }
+        common::wait_for(&format!("{what}: the form files read back whole"), || {
+            form_files(&dir).iter().all(|p| {
+                let len = common::store_len(p) as usize;
+                cached_pages(p, 0, len) >= len.div_ceil(4096)
+            })
+        });
         for _ in 0..5 {
             advance_tick(&db, std::time::Duration::from_millis(300));
         }
@@ -13928,7 +13849,7 @@ fn a_rewarm_due_beside_a_merge_in_flight_waits_for_its_landing() {
         db.commit().unwrap();
         db.seal().unwrap();
         let release = Release(&db);
-        wait_for("a merge of the first partition", || {
+        common::wait_for("a merge of the first partition", || {
             db.merges_in_flight() >= 1
         });
         // A scan the looks have seen, so that the stretch below is
@@ -13961,7 +13882,7 @@ fn a_rewarm_due_beside_a_merge_in_flight_waits_for_its_landing() {
         assert!(db.merges_in_flight() >= 1, "{what}: the merge still held");
         // The merge lands; a rewarm waiting for it is made at the next look.
         db.hold_merge_landing(false);
-        wait_for("the merge's landing", || db.merges_in_flight() == 0);
+        common::wait_for("the merge's landing", || db.merges_in_flight() == 0);
         advance_tick(&db, ms(100));
         advance_tick(&db, ms(100));
         let c = db.zpage_counts();
@@ -14052,8 +13973,8 @@ fn a_rewarm_is_asked_for_at_the_turn_after_the_scan_and_not_the_step() {
         // The scan that ends the stretch, and the clock left where it is.
         db.scan(b"", 1, kv(&mut |_, _| one += 1)).unwrap();
         if every {
-            wait_for(&format!("{what}: the rewarm at a turn"), || {
-                db.zpage_counts().rewarms > r0
+            common::wait_past(&format!("{what}: the rewarm at a turn"), r0, || {
+                db.zpage_counts().rewarms
             });
         } else {
             // Thirty turns and more of the loop, and no step among them.
@@ -16819,7 +16740,7 @@ fn a_merges_outputs_are_built_in_the_stride_form_at_their_finish() {
         }
         db.seal().unwrap();
         db.settle().unwrap();
-        wait_for("the builds at the outputs' finish to end", || {
+        common::wait_for("the builds at the outputs' finish to end", || {
             let c = db.zpage_counts();
             c.finish_builds >= 1 && c.finish_live == 0 && db.merges_in_flight() == 0
         });
@@ -16953,7 +16874,7 @@ fn a_merges_outputs_built_at_their_finish_keep_why_the_stride_form_does_not_hold
     }
     db.seal().unwrap();
     db.settle().unwrap();
-    wait_for("the builds at the outputs' finish to end", || {
+    common::wait_for("the builds at the outputs' finish to end", || {
         let c = db.zpage_counts();
         c.finish_builds >= 1 && c.finish_live == 0 && db.merges_in_flight() == 0
     });
@@ -17158,10 +17079,12 @@ fn a_build_in_flight_at_the_crossing_has_the_file_it_dropped_asked_back() {
         // starts, and is held before its first write.
         db.hold_zpage_build(true);
         inject.set_budget(raw * 3 / 2);
-        let t = std::time::Instant::now();
-        while !db.zpage_build_waiting() && t.elapsed() < JOB_WALL {
-            wait_steps(&db, 1);
-        }
+        common::wait_for(&format!("{what}: a build ahead at its hold"), || {
+            db.zpage_build_waiting() || {
+                wait_steps(&db, 1);
+                false
+            }
+        });
         let c = db.zpage_counts();
         assert!(
             db.zpage_build_waiting() && (c.build_starts, c.prebuilt) == (1, 0),
@@ -17246,7 +17169,7 @@ fn a_build_in_flight_at_the_crossing_has_the_file_it_dropped_asked_back() {
             resident as f64 / size as f64
         };
         if on {
-            wait_for(&format!("{what}: {held} in the cache"), || {
+            common::wait_for(&format!("{what}: {held} in the cache"), || {
                 share(&dir) >= 0.9
             });
         } else {
@@ -17602,7 +17525,7 @@ fn a_finish_in_flight_at_a_crash_is_through_or_held_when_the_crash_returns() {
         }
         db.commit().unwrap();
         db.seal().unwrap();
-        wait_for("the merge landed with its output's finish held", || {
+        common::wait_for("the merge landed with its output's finish held", || {
             let c = db.zpage_counts();
             c.finish_starts > c0.finish_starts
                 && db.merges_in_flight() == 0
@@ -17689,7 +17612,7 @@ fn a_finish_in_flight_across_a_promotion_is_the_one_build_of_its_form_file() {
     }
     db.commit().unwrap();
     db.seal().unwrap();
-    wait_for("the merge landed with its outputs' finishes held", || {
+    common::wait_for("the merge landed with its outputs' finishes held", || {
         let c = db.zpage_counts();
         c.finish_live >= 1 && db.merges_in_flight() == 0 && db.zpage_build_waiting()
     });
@@ -17848,19 +17771,15 @@ fn handles_on_threads_read_stride_files_while_merges_retire_them() {
             }
         }));
     }
-    // Whether `done` came to hold within half a minute. The hold is let go
-    // before anything is asserted of it: a merge held at its landing is
-    // joined by the store's close, and a panic with the hold on would wait
-    // in the drop for ever.
+    // Whether `done` came to hold within the wait's minute
+    // (`common::wait_for`). The hold is let go before anything is asserted
+    // of it: a merge held at its landing is joined by the store's close,
+    // and a panic with the hold on would wait in the drop for ever.
     fn until(db: &Db, done: impl Fn(&Db) -> bool) -> bool {
-        let t = std::time::Instant::now();
-        while !done(db) {
-            if t.elapsed().as_secs() >= 30 {
-                return false;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(2));
-        }
-        true
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            common::wait_for("the round's state", || done(db))
+        }))
+        .is_ok()
     }
     for round in 1..=ROUNDS {
         let before = form_files(&dir);
@@ -18292,7 +18211,7 @@ fn a_merges_outputs_are_built_in_the_block_form_where_the_room_is_short() {
     }
     db.seal().unwrap();
     db.settle().unwrap();
-    wait_for("the builds at the outputs' finish to end", || {
+    common::wait_for("the builds at the outputs' finish to end", || {
         let c = db.zpage_counts();
         c.finish_builds >= 1 && c.finish_live == 0 && db.merges_in_flight() == 0
     });
@@ -18384,21 +18303,16 @@ fn convert_look(db: &Db, by: std::time::Duration) {
     jobs_ended(db);
     let was = db.zpage_counts().stride_convert_looks;
     inject.advance(by);
-    let t = std::time::Instant::now();
     let mut nudged = std::time::Instant::now();
-    while db.zpage_counts().stride_convert_looks == was && t.elapsed().as_secs() < 60 {
-        std::thread::sleep(std::time::Duration::from_millis(2));
-        if nudged.elapsed().as_millis() >= 200 {
+    common::wait_past("the conversion looked", was, || {
+        let looks = db.zpage_counts().stride_convert_looks;
+        if looks <= was && nudged.elapsed().as_millis() >= 200 {
             jobs_ended(db);
             inject.advance(std::time::Duration::from_millis(100));
             nudged = std::time::Instant::now();
         }
-    }
-    assert!(
-        db.zpage_counts().stride_convert_looks > was,
-        "the conversion looked: {:?}",
-        db.zpage_counts()
-    );
+        looks
+    });
 }
 
 /// `heat_up` over keys that may hold more than one value: `n` reads of
@@ -19357,10 +19271,12 @@ fn the_conversion_looks_beside_a_build_and_starts_the_move_that_is_due_when_it_e
     let c0 = db.zpage_counts();
     db.hold_zpage_build(true);
     db.zpages_convert_ask(1);
-    let t = std::time::Instant::now();
-    while !db.zpage_build_waiting() && t.elapsed() < JOB_WALL {
-        wait_steps(&db, 1);
-    }
+    common::wait_for(&format!("{what}: a conversion's build at its hold"), || {
+        db.zpage_build_waiting() || {
+            wait_steps(&db, 1);
+            false
+        }
+    });
     let held = db.zpage_counts();
     assert!(
         db.zpage_build_waiting() && held.build_starts == c0.build_starts + 1,
@@ -19392,15 +19308,16 @@ fn the_conversion_looks_beside_a_build_and_starts_the_move_that_is_due_when_it_e
     // A look just made, so that the period is not out when the builder
     // comes free: the turn that takes the held build in starts the move
     // that is due, a millisecond of the clock later and not a period.
-    // The build is given the wall to end in before the clock moves, a
-    // census tick at a time, each well under the period.
+    // The build is given the wall to end in before the clock moves (each
+    // tick waits out the jobs running first, `jobs_ended`), a census tick
+    // at a time, each well under the period.
     convert_look(&db, sec);
     db.hold_zpage_build(false);
-    let t = std::time::Instant::now();
-    while db.zpage_counts().build_collected == held.build_collected && t.elapsed() < JOB_WALL {
-        std::thread::sleep(std::time::Duration::from_millis(100));
-        wait_steps(&db, 1);
-    }
+    common::wait_past(
+        &format!("{what}: the held build taken in"),
+        held.build_collected,
+        || collected_or_step(&db, held.build_collected),
+    );
     // One tick more, still inside the period: the turn that took the
     // build in is through, where the count of the collect is read from
     // inside it.
@@ -19482,11 +19399,12 @@ fn a_partitions_own_build_comes_before_a_conversion_that_is_due() {
     // first job and the second are read only with the second held.
     db.hold_zpage_rename(true);
     convert_look(&db, sec);
-    let t = std::time::Instant::now();
-    while !db.zpage_build_waiting() && t.elapsed() < JOB_WALL {
-        wait_steps(&db, 1);
-        std::thread::sleep(std::time::Duration::from_millis(20));
-    }
+    common::wait_for(&format!("{what}: a job at its hold"), || {
+        db.zpage_build_waiting() || {
+            wait_steps(&db, 1);
+            false
+        }
+    });
     let held = db.zpage_counts();
     assert!(
         db.zpage_build_waiting()
@@ -19497,11 +19415,11 @@ fn a_partitions_own_build_comes_before_a_conversion_that_is_due() {
     db.hold_zpage_build(true);
     db.hold_zpage_rename(false);
     // The first build to be taken in, and the turn that took it through.
-    let t = std::time::Instant::now();
-    while db.zpage_counts().build_collected == c1.build_collected && t.elapsed() < JOB_WALL {
-        wait_steps(&db, 1);
-        std::thread::sleep(std::time::Duration::from_millis(20));
-    }
+    common::wait_past(
+        &format!("{what}: the first build taken in"),
+        c1.build_collected,
+        || collected_or_step(&db, c1.build_collected),
+    );
     wait_steps(&db, 1);
     let c = db.zpage_counts();
     assert_eq!(
@@ -19521,11 +19439,12 @@ fn a_partitions_own_build_comes_before_a_conversion_that_is_due() {
     );
     // The move that waited for it starts at the turn that took the build
     // in, whichever turn that was, and is the one job held now.
-    let t = std::time::Instant::now();
-    while !db.zpage_build_waiting() && t.elapsed() < JOB_WALL {
-        wait_steps(&db, 1);
-        std::thread::sleep(std::time::Duration::from_millis(20));
-    }
+    common::wait_for(&format!("{what}: a job at its hold"), || {
+        db.zpage_build_waiting() || {
+            wait_steps(&db, 1);
+            false
+        }
+    });
     let c = db.zpage_counts();
     assert!(
         db.zpage_build_waiting()
@@ -19596,11 +19515,12 @@ fn a_conversions_file_is_dropped_as_it_is_written_and_asked_back() {
         db.hold_zpage_rename(true);
         inject.set_convert_price(std::time::Duration::from_millis(200));
         convert_look(&db, sec);
-        let t = std::time::Instant::now();
-        while !db.zpage_build_waiting() && t.elapsed() < JOB_WALL {
-            wait_steps(&db, 1);
-            std::thread::sleep(std::time::Duration::from_millis(20));
-        }
+        common::wait_for(&format!("{what}: a conversion at its hold"), || {
+            db.zpage_build_waiting() || {
+                wait_steps(&db, 1);
+                false
+            }
+        });
         let held = db.zpage_counts();
         assert!(
             db.zpage_build_waiting() && held.build_starts == c0.build_starts + 1,
@@ -19632,13 +19552,11 @@ fn a_conversions_file_is_dropped_as_it_is_written_and_asked_back() {
         // Taken in alone: the job behind it is held at its start.
         db.hold_zpage_build(true);
         db.hold_zpage_rename(false);
-        let t = std::time::Instant::now();
-        while db.zpage_counts().build_collected == held.build_collected
-            && t.elapsed().as_secs() < 60
-        {
-            wait_steps(&db, 1);
-            std::thread::sleep(std::time::Duration::from_millis(20));
-        }
+        common::wait_past(
+            &format!("{what}: the held conversion taken in"),
+            held.build_collected,
+            || collected_or_step(&db, held.build_collected),
+        );
         wait_steps(&db, 1);
         let c = db.zpage_counts();
         assert_eq!(
@@ -19726,10 +19644,12 @@ fn a_conversion_in_flight_is_priced_as_made() {
         let first = keys_of_partition(&db, &model, 0);
         db.hold_zpage_build(true);
         db.zpages_convert_ask(0);
-        let t = std::time::Instant::now();
-        while !db.zpage_build_waiting() && t.elapsed() < JOB_WALL {
-            wait_steps(&db, 1);
-        }
+        common::wait_for(&format!("{what}: a move at its hold"), || {
+            db.zpage_build_waiting() || {
+                wait_steps(&db, 1);
+                false
+            }
+        });
         let held = db.zpage_counts();
         assert!(
             db.zpage_build_waiting() && held.build_starts == c0.build_starts + 1,
@@ -19791,10 +19711,12 @@ fn a_conversion_in_flight_is_priced_as_made() {
         inject.set_budget(c0.file_bytes * 100);
         db.hold_zpage_build(true);
         db.zpages_convert_ask(1);
-        let t = std::time::Instant::now();
-        while !db.zpage_build_waiting() && t.elapsed() < JOB_WALL {
-            wait_steps(&db, 1);
-        }
+        common::wait_for(&format!("{what}: a move at its hold"), || {
+            db.zpage_build_waiting() || {
+                wait_steps(&db, 1);
+                false
+            }
+        });
         let held = db.zpage_counts();
         assert!(
             db.zpage_build_waiting() && held.build_starts == c0.build_starts + 1,
@@ -19969,7 +19891,7 @@ fn a_settle_waiting_for_a_conversions_build_holds_nothing_of_the_cache() {
     // the peak the window read was the 24 megabytes the cache held at its
     // start, one run in eighty, with nothing in the window past the line
     // the build breathes at.
-    wait_for_job(
+    common::wait_for(
         "the cache given back to its budget before the window",
         || db.cipher_counts().unwrap().cache.held <= cache,
     );
@@ -19990,8 +19912,8 @@ fn a_settle_waiting_for_a_conversions_build_holds_nothing_of_the_cache() {
                 }
             }
             let lift = Lift(&r);
-            wait_for_job("the conversion's build started", || {
-                lift.0.zpage_counts().build_starts > c0.build_starts
+            common::wait_past("the conversion's build started", c0.build_starts, || {
+                lift.0.zpage_counts().build_starts
             });
             let mut read = 0u64;
             for k in &keys {
@@ -20332,7 +20254,7 @@ fn a_merges_outputs_keep_the_form_of_the_partition_they_rewrite() {
             }
             db.seal().unwrap();
             db.settle().unwrap();
-            wait_for("the builds at the outputs' finish to end", || {
+            common::wait_for("the builds at the outputs' finish to end", || {
                 let c = db.zpage_counts();
                 c.finish_builds > was && c.finish_live == 0 && db.merges_in_flight() == 0
             });
@@ -21928,4 +21850,175 @@ fn a_big_endian_keyed_partition_is_a_stride_file_and_agrees_with_the_raw_form_ev
         let _ = std::fs::remove_dir_all(&dz);
         let _ = std::fs::remove_dir_all(&dr);
     }
+}
+
+/// A scan through a form file that leaves service, by each of the two ways
+/// the walk hands the rest to the raw form (`Reader::part_scan_z`), held by
+/// the store's state rather than met when a schedule puts it there. One
+/// page, not one the attach samples, is damaged in a copy. Through the
+/// block cache (`Options::scan_block_cache`) the cache's walk is the form
+/// file's, in service at its start: it meets the page, the form file
+/// leaves service there, and the rest is walked raw, a fallback. Over the
+/// bare partitions, with the page met first by a read, the form file is out
+/// of service before the walk: the cursor's seek is refused and the
+/// partition's walk is the raw form's from its first record. Every scan
+/// answers as the model does, and the walks are counted raw.
+#[test]
+fn a_scan_through_a_form_file_that_leaves_service_is_walked_raw_from_where_it_stopped() {
+    let (dir, model, keys) = one_partition("scan-leaves-src", 4500, 0x5CA7);
+    let file = form_files(&dir).remove(0);
+    let good = common::store_file(&file);
+    let t = Trailer::decode(&good[good.len() - ZTRAILER..]).unwrap();
+    let pages = t.n_pages as usize;
+    let sampled = supdb::db::zpage_samples(pages);
+    let p = (pages / 2..pages)
+        .find(|p| !sampled.contains(p))
+        .expect("a page the attach does not sample");
+    assert!(p > 0, "premise: the walk crosses sound pages before it");
+    let want: Vec<(Vec<u8>, Vec<u8>)> = model
+        .iter()
+        .flat_map(|(k, vs)| vs.iter().map(move |v| (k.clone(), v.clone())))
+        .collect();
+    let scan_all = |db: &Db, what: &str| {
+        let mut got = Vec::new();
+        db.scan(
+            b"",
+            keys.len() + 1,
+            kv(&mut |k, v| got.push((k.to_vec(), v.to_vec()))),
+        )
+        .unwrap();
+        assert!(got == want, "{what}: the scan answers as the model does");
+    };
+    for cache in [true, false] {
+        let work = scratch(&format!("scan-leaves-{cache}"));
+        copy_dir(&dir, &work);
+        let target = form_files(&work).remove(0);
+        {
+            use std::os::unix::fs::FileExt;
+            let f = std::fs::OpenOptions::new()
+                .write(true)
+                .open(&target)
+                .unwrap();
+            let at = p * ZPAGE + 100;
+            f.write_at(&[good[at] ^ 0x40], at as u64).unwrap();
+        }
+        let db = Db::open(
+            &work,
+            forced_files(|o| {
+                o.zpages_eager = false;
+                o.zpages_stride = supdb::ZStride::Off;
+                o.scan_block_cache = cache;
+            }),
+        )
+        .unwrap();
+        let c = db.zpage_counts();
+        assert_eq!(
+            (c.form_files, c.rejected_damage, c.damaged),
+            (1, 0, 0),
+            "cache {cache}: premise: the form file attached, in service: {c:?}"
+        );
+        if !cache {
+            // The page met by a read first: out of service before the walk.
+            let probe = keys_of_page(&target, p, &keys);
+            check(&db, &model, &probe, "the read that meets the page");
+            let c = db.zpage_counts();
+            assert_eq!(
+                (c.fallbacks, c.damaged),
+                (1, 1),
+                "premise: the read took the form file out of service: {c:?}"
+            );
+        }
+        let before = db.zpage_counts();
+        scan_all(&db, &format!("cache {cache}"));
+        let after = db.zpage_counts();
+        assert_eq!(after.damaged, 1, "cache {cache}: {after:?}");
+        assert!(
+            after.raw_scans > before.raw_scans,
+            "cache {cache}: the walk counted raw: {before:?} {after:?}"
+        );
+        if cache {
+            assert_eq!(
+                (before.fallbacks, after.fallbacks),
+                (0, 1),
+                "the walk met the page and fell back: {after:?}"
+            );
+        } else {
+            assert_eq!(
+                after.fallbacks, before.fallbacks,
+                "out of service before the walk, no check failed in it: {after:?}"
+            );
+            assert_eq!(
+                after.scans, before.scans,
+                "no walk served by the form file: {after:?}"
+            );
+        }
+        // And again, the form file out of service from the start.
+        scan_all(&db, &format!("cache {cache}, again"));
+        db.close().unwrap();
+        let _ = std::fs::remove_dir_all(&work);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A key in the range of a fence entry no page holds that is not the
+/// entry's record is absent, answered from the fence (`ZFile::locate`):
+/// held here with the point filter off, where with it on the filter
+/// answers such a key first and the fence is asked only on the filter's
+/// false positive, which the keys and the filter's hash decide. With the
+/// fence's answer taken out, the read goes to the raw form, which the
+/// count of reads served raw for their entry says.
+#[test]
+fn a_key_beside_a_record_no_page_holds_is_absent_by_the_fence() {
+    let dir = scratch("nopage-fence");
+    let mut db = Db::create(
+        &dir,
+        forced(|o| {
+            o.inline_bytes = 1 << 17;
+            o.zpages_point_filter = false;
+            o.zpages_stride = supdb::ZStride::Off;
+        }),
+    )
+    .unwrap();
+    let mut model = Model::new();
+    let mut rng = Rng(0x0A9F);
+    for i in 0..3000 {
+        let (k, v) = (spaced_key(i), suite_value(&mut rng));
+        db.append(&k, &v);
+        model.entry(k).or_default().push(v);
+    }
+    let big = b"o-seventy-thousand".to_vec();
+    db.append(&big, &vec![b'o'; 70_000]);
+    model
+        .entry(big.clone())
+        .or_default()
+        .push(vec![b'o'; 70_000]);
+    db.commit().unwrap();
+    db.flush().unwrap();
+    db.zpages_settle().unwrap();
+    let c = db.zpage_counts();
+    assert_eq!(
+        (c.partitions, c.form_files, c.build_nopage),
+        (1, 1, 1),
+        "premise: one record no page holds: {c:?}"
+    );
+    let probes = vec![[&big[..], &[0u8]].concat(), [&big[..], &[0xffu8]].concat()];
+    let before = db.zpage_counts();
+    check(&db, &model, &probes, "keys beside the record no page holds");
+    let c = db.zpage_counts();
+    assert_eq!(
+        (c.nopage_reads, c.decodes, c.rawserves, c.fallbacks),
+        (
+            before.nopage_reads,
+            before.decodes,
+            before.rawserves,
+            before.fallbacks
+        ),
+        "answered from the fence, nothing decoded and nothing read raw: {c:?}"
+    );
+    assert!(
+        c.reads + c.counts >= before.reads + before.counts + 4,
+        "each read and count served: {c:?}"
+    );
+    db.close().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
 }

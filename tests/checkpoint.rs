@@ -20,11 +20,7 @@ use common::{kv, seg_names, vf};
 /// A fresh directory for a store, and beside it the path a checkpoint of
 /// it goes to, which does not exist.
 fn dirs(name: &str) -> (PathBuf, PathBuf) {
-    let root = std::env::temp_dir().join(format!(
-        "supdb-next-checkpoint-{name}-{}",
-        std::process::id()
-    ));
-    let _ = std::fs::remove_dir_all(&root);
+    let root = common::scratch(&format!("checkpoint-{name}"));
     std::fs::create_dir_all(root.join("store")).unwrap();
     (root.join("store"), root.join("checkpoint"))
 }
@@ -424,8 +420,7 @@ fn a_checkpoint_on_another_filesystem_is_a_copy() {
         "no second filesystem at /dev/shm beside {}: the copy cannot be tested on this host",
         d.display()
     );
-    let c = shm.join(format!("supdb-next-checkpoint-copy-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&c);
+    let c = common::scratch_name_in(shm, "checkpoint-copy");
     // Each file under its name in both directories: a store of files.
     let mut db = a_store_with_everything(&d, common::files(small(true)));
     let _ = Db::trace_dir_io(shm, true);

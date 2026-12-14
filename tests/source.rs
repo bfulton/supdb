@@ -34,6 +34,7 @@
 //! count silent. `SUPDB_WALL_ROOT` reads another tree than this crate's, for
 //! a red input made by a script.
 
+mod common;
 mod lex;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -6471,9 +6472,7 @@ fn a_set_up_step_that_writes_the_environment_unlisted_fails() {
 
 #[test]
 fn every_file_under_the_workflows_is_read() {
-    let r = PathBuf::from(std::env::var_os("TMPDIR").unwrap_or_else(|| "/tmp".into()))
-        .join(format!("supdb-next-workflows-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&r);
+    let r = common::scratch_name("workflows");
     let w = r.join(".github/workflows");
     std::fs::create_dir_all(w.join("nested/deeper")).expect("dirs");
     for (f, t) in [
@@ -9788,4 +9787,322 @@ fn a_forms_impl_of_the_crates_error_is_counted_and_of_stds_is_not() {
         format!("{t}\ntrait WallProbe {{}}\nimpl WallProbe for std::io::Error {{}}\n")
     });
     check(&src, &listed).expect("an impl of std's io::Error is std's");
+}
+
+// ---------------------------------------------------------------------------
+// The sleeps: a sleep in a test is an item with its reason.
+//
+// Every `sleep` in `tests/` and in the library's test code (`cfg(test)`)
+// is counted by (file, scope) and held exactly to `tests/data/sleeps.txt`,
+// where each kept one says why no count can stand in for it; across a
+// change, `sh scripts/check.sh lists` holds the file to going down
+// (scripts/ratchet.py). A test waits for the count an event leaves
+// (`tests/common`'s `wait_for`), never for time to pass. The count reads
+// the code: a call (`thread::sleep(..)`, `sleep(..)`), and the function
+// handed over as a value (`.unlent(thread::sleep)`), but not a method of
+// that name (`.sleep()`) or its definition (`fn sleep`). A `use` that
+// brings a sleep in is refused, since a call through a rename holds no
+// `sleep` the count sees. `SUPDB_SLEEPS_PRINT=1` prints the measured table
+// in the file's format.
+// ---------------------------------------------------------------------------
+
+type SleepKey = (String, String);
+
+/// Every `.rs` file under `tests/`, by path from the root.
+fn test_sources(root: &Path) -> BTreeMap<String, String> {
+    fn walk(dir: &Path, root: &Path, out: &mut BTreeMap<String, String>) {
+        let mut entries: Vec<PathBuf> = std::fs::read_dir(dir)
+            .expect("tests/ lists")
+            .map(|e| e.expect("an entry").path())
+            .collect();
+        entries.sort();
+        for p in entries {
+            if p.is_dir() {
+                walk(&p, root, out);
+            } else if p.extension().is_some_and(|e| e == "rs") {
+                let rel = p
+                    .strip_prefix(root)
+                    .unwrap()
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                let bytes = std::fs::read(&p).expect("a file under tests/ reads");
+                out.insert(rel, String::from_utf8_lossy(&bytes).into_owned());
+            }
+        }
+    }
+    let mut out = BTreeMap::new();
+    walk(&root.join("tests"), root, &mut out);
+    out
+}
+
+/// The library's sources and the tests', together.
+fn all_sources(root: &Path) -> BTreeMap<String, String> {
+    let mut out = sources(root);
+    out.extend(test_sources(root));
+    out
+}
+
+/// The sleeps of `src`, by (file, scope), with the lines of each; or the
+/// lines that bring a sleep in by a `use`.
+#[allow(clippy::type_complexity)]
+fn sleeps_measure(
+    src: &BTreeMap<String, String>,
+) -> Result<(BTreeMap<SleepKey, usize>, BTreeMap<SleepKey, Vec<usize>>), String> {
+    let mut counts: BTreeMap<SleepKey, usize> = BTreeMap::new();
+    let mut at: BTreeMap<SleepKey, Vec<usize>> = BTreeMap::new();
+    let mut errs = Vec::new();
+    for (f, text) in src.iter().filter(|(f, _)| f.ends_with(".rs")) {
+        let all = f.starts_with("tests/");
+        let lines = regions(text);
+        let (s, line_of) = joined(&lines, true);
+        let ws = words(&s);
+        for (k, (i, w)) in ws.iter().enumerate() {
+            if w != "sleep" {
+                continue;
+            }
+            let l = &lines[line_of[*i]];
+            if !all && !l.test {
+                continue;
+            }
+            if k > 0 && ws[k - 1].1 == "fn" {
+                continue;
+            }
+            let before = back_ws(&s, *i);
+            if before > 0 && s[before - 1] == '.' {
+                continue;
+            }
+            // Inside a `use`: the last `use` before it with no `;` between.
+            let in_use = ws[..k]
+                .iter()
+                .rev()
+                .find(|(_, w)| w == "use")
+                .is_some_and(|(u, _)| !s[*u..*i].contains(&';'));
+            let ln = line_of[*i] + 1;
+            if in_use {
+                errs.push(format!(
+                    "{f}:{ln}: a use that brings a sleep in, which the sleep count cannot follow through a rename: call it as thread::sleep"
+                ));
+                continue;
+            }
+            let key = (f.clone(), l.scope.clone());
+            *counts.entry(key.clone()).or_insert(0) += 1;
+            at.entry(key).or_default().push(ln);
+        }
+    }
+    if errs.is_empty() {
+        Ok((counts, at))
+    } else {
+        Err(errs.join("\n"))
+    }
+}
+
+/// `tests/data/sleeps.txt`: file, scope, count, reason.
+fn sleeps_parse(text: &str) -> Result<BTreeMap<SleepKey, usize>, String> {
+    let mut out = BTreeMap::new();
+    for (i, l) in text.lines().enumerate() {
+        if l.starts_with('#') || l.trim().is_empty() {
+            continue;
+        }
+        let c: Vec<&str> = l.split('\t').collect();
+        let bad = |why: &str| format!("tests/data/sleeps.txt line {}: {why}: {l}", i + 1);
+        if c.len() < 4 || c[3].trim().is_empty() {
+            return Err(bad("four columns, the last a reason"));
+        }
+        let n: usize = c[2]
+            .parse()
+            .map_err(|_| bad("a count that is not a number"))?;
+        if n == 0 {
+            return Err(bad("a count of zero"));
+        }
+        if out.insert((c[0].into(), c[1].into()), n).is_some() {
+            return Err(bad("a key listed twice"));
+        }
+    }
+    Ok(out)
+}
+
+/// The sleeps' verdict over `src` against the listed table.
+fn sleeps_check(src: &BTreeMap<String, String>, listed: &str) -> Result<(), String> {
+    let want = sleeps_parse(listed)?;
+    let (have, at) = sleeps_measure(src)?;
+    if std::env::var_os("SUPDB_SLEEPS_PRINT").is_some() {
+        for ((file, scope), n) in &have {
+            let lines: Vec<String> = at[&(file.clone(), scope.clone())]
+                .iter()
+                .map(|l| l.to_string())
+                .collect();
+            println!("{file}\t{scope}\t{n}\t? {}", lines.join(","));
+        }
+    }
+    let keys: BTreeSet<&SleepKey> = have.keys().chain(want.keys()).collect();
+    let mut errs = Vec::new();
+    for k in keys {
+        let (h, w) = (
+            have.get(k).copied().unwrap_or(0),
+            want.get(k).copied().unwrap_or(0),
+        );
+        if h == w {
+            continue;
+        }
+        let (file, scope) = k;
+        let lines = at
+            .get(k)
+            .map(|v| {
+                v.iter()
+                    .map(|l| l.to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            })
+            .unwrap_or_default();
+        errs.push(if h > w {
+            format!("{file} {scope}: {h} > {w} listed: a sleep with no reason (lines {lines}); wait for the count the event leaves, or list it with why none can")
+        } else {
+            format!("{file} {scope}: {h} < {w} listed: lower tests/data/sleeps.txt")
+        });
+    }
+    if errs.is_empty() {
+        Ok(())
+    } else {
+        Err(errs.join("\n"))
+    }
+}
+
+fn sleeps_listed(root: &Path) -> String {
+    std::fs::read_to_string(root.join("tests/data/sleeps.txt"))
+        .expect("tests/data/sleeps.txt reads")
+}
+
+#[test]
+fn every_sleep_in_a_test_is_listed_with_its_reason() {
+    let root = root();
+    if let Err(e) = sleeps_check(&all_sources(&root), &sleeps_listed(&root)) {
+        panic!("the sleeps:\n{e}");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The scratch directory: one helper (`tests/common`'s `scratch`), unique by
+// construction. No other file under `tests/` names the temp directory or
+// spells a store's scratch name by hand, so no file keeps a copy of its own.
+// ---------------------------------------------------------------------------
+
+/// The lines of `src` (the tests' files) that make a scratch place by hand.
+fn scratch_copies(src: &BTreeMap<String, String>) -> Vec<String> {
+    let home = "tests/common/mod.rs";
+    // Spelled in two pieces, so this file's own text is not a hit.
+    let prefix = ["supdb", "next-"].join("-");
+    let mut out = Vec::new();
+    for (f, text) in src.iter().filter(|(f, _)| f.ends_with(".rs") && *f != home) {
+        for (i, l) in regions(text).iter().enumerate() {
+            let c: Vec<char> = l.flat.chars().collect();
+            if words(&c).iter().any(|(_, w)| w == "temp_dir") {
+                out.push(format!(
+                    "{f}:{}: the temp directory named outside tests/common: make a scratch place with common::scratch",
+                    i + 1
+                ));
+            } else if l.code.contains(&prefix) {
+                out.push(format!(
+                    "{f}:{}: a scratch name spelled by hand: make it with common::scratch",
+                    i + 1
+                ));
+            }
+        }
+    }
+    out
+}
+
+#[test]
+fn the_tests_make_scratch_places_through_the_one_helper() {
+    let copies = scratch_copies(&test_sources(&root()));
+    assert!(copies.is_empty(), "{}", copies.join("\n"));
+}
+
+#[test]
+fn a_helper_of_a_files_own_fails_the_scratch_check() {
+    let helper = "fn dir(name: &str) -> PathBuf {\n    let d = std::env::temp_dir().join(name);\n    let _ = std::fs::remove_dir_all(&d);\n    d\n}\n";
+    for (f, planted) in [
+        ("tests/planted.rs", helper.to_string()),
+        (
+            "tests/planted.rs",
+            format!(
+                "fn d() -> String {{ format!(\"{}x-{{}}\", std::process::id()) }}\n",
+                ["supdb", "next-"].join("-")
+            ),
+        ),
+        (
+            "tests/common/other.rs",
+            "use std::env::temp_dir;\nfn d() { let _ = temp_dir(); }\n".to_string(),
+        ),
+    ] {
+        let mut src = test_sources(&root());
+        src.insert(f.to_string(), planted.clone());
+        let e = scratch_copies(&src);
+        assert!(
+            e.iter().any(|l| l.starts_with(&format!("{f}:"))),
+            "{planted}: {e:?}"
+        );
+    }
+    // The helper's own file is the one place the temp directory is named.
+    assert!(test_sources(&root())["tests/common/mod.rs"].contains("temp_dir"));
+}
+
+#[test]
+fn an_unlisted_sleep_fails_and_a_listed_one_passes() {
+    let root = root();
+    let listed = sleeps_listed(&root);
+    // A sleep put first in a test of tests/db.rs, which lists none for it.
+    let probe = "a_sleep_planted_for_the_check";
+    let planted = |body: &str| {
+        let mut src = all_sources(&root);
+        let t = src["tests/db.rs"].clone();
+        src.insert(
+            "tests/db.rs".into(),
+            format!("{t}\n#[test]\nfn {probe}() {{\n{body}\n}}\n"),
+        );
+        src
+    };
+    for body in [
+        "    std::thread::sleep(std::time::Duration::from_millis(1));",
+        "    thread::sleep(D);",
+        "    let f = std::thread::sleep;\n    f(D);",
+        "    [D].into_iter().for_each(std::thread::sleep);",
+    ] {
+        let e = sleeps_check(&planted(body), &listed).expect_err(body);
+        assert!(
+            e.contains(&format!("tests/db.rs {probe}: 1 > 0 listed")),
+            "{body}: {e}"
+        );
+    }
+    // Brought in by a use: refused, whatever it is called by.
+    for body in [
+        "    use std::thread::sleep;\n    sleep(D);",
+        "    use std::thread::{sleep as nap};\n    nap(D);",
+        "    use std::thread::{\n        self,\n        sleep,\n    };\n    sleep(D);",
+    ] {
+        let e = sleeps_check(&planted(body), &listed).expect_err(body);
+        assert!(e.contains("a use that brings a sleep in"), "{body}: {e}");
+    }
+    // Listed, it passes; a method or a definition of the name is no sleep.
+    let src = planted("    std::thread::sleep(D);");
+    let more = format!("{listed}tests/db.rs\t{probe}\t1\ta reason\n");
+    sleeps_check(&src, &more).expect("listed");
+    let src = planted("    gate.sleep();\n    fn sleep() {}");
+    sleeps_check(&src, &listed).expect("a method and a definition");
+    // In the library, test code counts and the engine's does not.
+    let mut src = all_sources(&root);
+    let t = src["src/db/zselect.rs"].clone();
+    src.insert(
+        "src/db/zselect.rs".into(),
+        format!("{t}\nfn engine_pause() {{ std::thread::sleep(D); }}\n#[cfg(test)]\nmod planted_sleeps {{\n    fn {probe}() {{\n        std::thread::sleep(D);\n    }}\n}}\n"),
+    );
+    let e = sleeps_check(&src, &listed).expect_err("a unit test's sleep");
+    assert!(
+        e.contains(&format!("src/db/zselect.rs {probe}: 1 > 0 listed"))
+            && !e.contains("engine_pause"),
+        "{e}"
+    );
+    // A listed one gone: the file is lowered.
+    let more = format!("{listed}tests/db.rs\t{probe}\t1\ta reason\n");
+    let e = sleeps_check(&all_sources(&root), &more).expect_err("lowered");
+    assert!(e.contains("lower tests/data/sleeps.txt"), "{e}");
 }

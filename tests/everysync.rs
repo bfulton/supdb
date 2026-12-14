@@ -22,14 +22,9 @@ use supdb::{Db, Options, Reader, SyncPolicy};
 mod common;
 mod cutfs;
 
-const KEPT: &str = "the store refuses every commit, sync, flush and settle until it is reopened";
+use common::{scratch, wait_for, wait_for_with};
 
-fn dir(name: &str) -> PathBuf {
-    let d = std::env::temp_dir().join(format!("supdb-next-{name}-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&d);
-    std::fs::create_dir_all(&d).unwrap();
-    std::fs::canonicalize(&d).unwrap()
-}
+const KEPT: &str = "the store refuses every commit, sync, flush and settle until it is reopened";
 
 /// The calls of the layer's that are a sync or start one: `fsync`,
 /// `fdatasync`, a `sync_file_range` that waits, and `writeback`, one that
@@ -242,20 +237,19 @@ fn workload(
     // outcome the segment work takes in at its next turn, so the last
     // calls are the ones a build's failure is held to.
     let before = made();
-    let t = std::time::Instant::now();
-    loop {
-        let z = db.zpage_counts();
-        if z.build_starts == z.build_collected {
-            break;
-        }
-        assert!(
-            t.elapsed() < std::time::Duration::from_secs(120),
-            "a build of a form file was not collected: {} started, {} collected",
-            z.build_starts,
-            z.build_collected
-        );
-        std::thread::sleep(std::time::Duration::from_micros(200));
-    }
+    wait_for_with(
+        || {
+            let z = db.zpage_counts();
+            z.build_starts == z.build_collected
+        },
+        || {
+            let z = db.zpage_counts();
+            format!(
+                "a build of a form file collected: {} started, {} collected",
+                z.build_starts, z.build_collected
+            )
+        },
+    );
     told.last = (told.answers.len(), before);
     let before = made();
     told.call("the last flush".into(), true, before, db.flush());
@@ -606,7 +600,7 @@ fn every_sync_of(arm: &Arm) {
         kinds,
         finish,
     } = arm;
-    let d = dir(&format!("everysync-{name}"));
+    let d = std::fs::canonicalize(scratch(&format!("everysync-{name}"))).unwrap();
     let s = cutfs::watch(&[&d]);
     let writer = std::thread::current().id();
     // The count, with nothing failed.
@@ -836,7 +830,7 @@ fn every_sync_failed_in_turn_is_kept_and_the_store_reopens_to_what_returned() {
 /// refused file's partition gone from the directory in both).
 #[test]
 fn a_form_builds_refused_write_is_tried_again_and_kept_by_nothing() {
-    let d = dir("everysync-build-write");
+    let d = std::fs::canonicalize(scratch("everysync-build-write")).unwrap();
     let s = cutfs::watch(&[&d]);
     let opts = Options {
         sync: SyncPolicy::Always,
@@ -921,7 +915,7 @@ fn a_form_builds_refused_write_is_tried_again_and_kept_by_nothing() {
 /// store keeps.
 #[test]
 fn a_form_file_is_synced_through_the_handle_that_wrote_it() {
-    let d = dir("everysync-build-handle");
+    let d = std::fs::canonicalize(scratch("everysync-build-handle")).unwrap();
     let s = cutfs::watch(&[&d]);
     let opts = Options {
         sync: SyncPolicy::Always,
@@ -1101,6 +1095,38 @@ const CHANGES_NOTHING: &[(&str, &str)] = &[
     ),
 ];
 
+/// The calls the profiler runtime of the cover group's build makes through
+/// libc (`supdb_cover`, scripts/cover.sh): its own writes of the profile it
+/// leaves at the process's exit, which no file of the store is.
+const PROFILE_RUNTIME: &[(&str, &str)] = &[
+    (
+        "fopen",
+        "the profiler runtime's own write of its profile (supdb_cover)",
+    ),
+    (
+        "fdopen",
+        "the profiler runtime's own write of its profile (supdb_cover)",
+    ),
+    (
+        "fprintf",
+        "the profiler runtime's own write of its profile (supdb_cover)",
+    ),
+    (
+        "ftruncate",
+        "the profiler runtime's own write of its profile (supdb_cover)",
+    ),
+];
+
+/// The excuses of this build: `CHANGES_NOTHING`, and the profiler
+/// runtime's calls under the cover group's.
+fn excused() -> Vec<(&'static str, &'static str)> {
+    let mut out = CHANGES_NOTHING.to_vec();
+    if cfg!(supdb_cover) {
+        out.extend_from_slice(PROFILE_RUNTIME);
+    }
+    out
+}
+
 /// What of `imported` the layer leaves to libc and nothing excuses, and
 /// what of the excuses names no such call.
 fn unbound(
@@ -1197,21 +1223,29 @@ fn the_layer_binds_every_call_of_the_binary_that_changes_a_file() {
             "the layer binds `{n}`, a call on no file"
         );
     }
-    unbound(&imported, &door, CHANGES_NOTHING).unwrap_or_else(|e| panic!("{e}"));
+    unbound(&imported, &door, &excused()).unwrap_or_else(|e| panic!("{e}"));
+    // The profiler runtime's calls are excused under the cover group's
+    // build alone: the same names, made by a binary without the cfg, fail.
+    let mut runtime = imported.clone();
+    runtime.extend(PROFILE_RUNTIME.iter().map(|(n, _)| n.to_string()));
+    let e = unbound(&runtime, &door, CHANGES_NOTHING).expect_err("the runtime's calls");
+    for (n, _) in PROFILE_RUNTIME {
+        assert!(e.contains(&format!("libc's own `{n}`")), "{n}: {e}");
+    }
     // The check, held to firing: a call the layer binds left to libc, an
     // excuse taken away, an excuse of nothing.
     let mut loose = imported.clone();
     loose.insert("fdatasync".into());
-    let e = unbound(&loose, &door, CHANGES_NOTHING).expect_err("fdatasync left to libc");
+    let e = unbound(&loose, &door, &excused()).expect_err("fdatasync left to libc");
     assert!(e.contains("libc's own `fdatasync`"), "{e}");
-    let less: Vec<_> = CHANGES_NOTHING
+    let less: Vec<_> = excused()
         .iter()
         .filter(|(n, _)| *n != "mmap")
         .copied()
         .collect();
     let e = unbound(&imported, &door, &less).expect_err("mmap unexcused");
     assert!(e.contains("libc's own `mmap`"), "{e}");
-    let mut more = CHANGES_NOTHING.to_vec();
+    let mut more = excused();
     more.push(("no_such_call", "r"));
     more.push(("malloc", "r"));
     let e = unbound(&imported, &door, &more).expect_err("excuses of nothing");
@@ -1342,7 +1376,7 @@ fn the_library_maps_no_file_to_write_through() {
 /// which the description that met it will not report again.
 #[test]
 fn a_reopened_stores_failed_sync_for_its_spare_run_is_kept() {
-    let d = dir("everysync-spare-look");
+    let d = std::fs::canonicalize(scratch("everysync-spare-look")).unwrap();
     let s = cutfs::watch(&[&d]);
     let opts = Options {
         sync: SyncPolicy::Always,
@@ -1371,17 +1405,17 @@ fn a_reopened_stores_failed_sync_for_its_spare_run_is_kept() {
         Some(libc::EIO)
     }));
     let mut db = Db::open(&d, opts).unwrap();
-    let t = std::time::Instant::now();
     // 3: the file tried and not made (`Db::run_spare_state`).
-    while db.run_spare_state() != 3 {
-        assert!(
-            t.elapsed() < std::time::Duration::from_secs(60),
-            "the spare run file's sync was not failed: state {}, fired {}",
-            db.run_spare_state(),
-            fired.load(Ordering::SeqCst)
-        );
-        std::thread::sleep(std::time::Duration::from_millis(1));
-    }
+    wait_for_with(
+        || db.run_spare_state() == 3,
+        || {
+            format!(
+                "the spare run file's sync failed: state {}, fired {}",
+                db.run_spare_state(),
+                fired.load(Ordering::SeqCst)
+            )
+        },
+    );
     assert!(fired.load(Ordering::SeqCst), "premise: the sync failed");
     db.append(b"z00000", b"after");
     let answers = [
@@ -1429,7 +1463,7 @@ fn a_reopened_stores_failed_sync_for_its_spare_run_is_kept() {
 /// writeback.
 #[test]
 fn a_sync_in_flight_across_another_descriptions_failed_writeback_covers_what_it_read() {
-    let d = dir("everysync-inflight");
+    let d = std::fs::canonicalize(scratch("everysync-inflight")).unwrap();
     let s = cutfs::watch(&[&d]);
     let opts = Options {
         sync: SyncPolicy::Always,
@@ -1460,6 +1494,9 @@ fn a_sync_in_flight_across_another_descriptions_failed_writeback_covers_what_it_
             }
         };
         if mine {
+            // Bounded and silent (tests/data/sleeps.txt): the hold runs
+            // inside the layer's `extern "C"` call, where a panic aborts
+            // the binary, and it ends by the bound if the test dies first.
             let t = std::time::Instant::now();
             while !g2.load(Ordering::SeqCst) && t.elapsed() < std::time::Duration::from_secs(60) {
                 std::thread::sleep(std::time::Duration::from_micros(200));
@@ -1480,11 +1517,9 @@ fn a_sync_in_flight_across_another_descriptions_failed_writeback_covers_what_it_
         }
     }));
     let wait = |what: &str, f: &dyn Fn() -> bool| {
-        let t = std::time::Instant::now();
-        while !f() {
-            assert!(
-                t.elapsed() < std::time::Duration::from_secs(20),
-                "{what}: never; the trail's end:\n  {}",
+        wait_for_with(f, || {
+            format!(
+                "{what}; the trail's end:\n  {}",
                 s.trail()
                     .iter()
                     .rev()
@@ -1493,9 +1528,8 @@ fn a_sync_in_flight_across_another_descriptions_failed_writeback_covers_what_it_
                     .cloned()
                     .collect::<Vec<_>>()
                     .join("\n  ")
-            );
-            std::thread::sleep(std::time::Duration::from_millis(1));
-        }
+            )
+        });
     };
     let mut db = Db::create(&d, opts.clone()).unwrap();
     let batch = |db: &mut Db, b: u32| {
@@ -1600,7 +1634,7 @@ fn a_sync_in_flight_across_another_descriptions_failed_writeback_covers_what_it_
 fn a_failed_sync_loses_nothing_a_returned_sync_had_read_whatever_is_in_flight() {
     use std::os::unix::fs::FileExt;
     const PAGE: usize = 4096;
-    let d = dir("everysync-layer-returned");
+    let d = std::fs::canonicalize(scratch("everysync-layer-returned")).unwrap();
     let s = cutfs::watch(&[&d]);
     let path = d.join("file");
     let open = || {
@@ -1624,6 +1658,9 @@ fn a_failed_sync_loses_nothing_a_returned_sync_had_read_whatever_is_in_flight() 
     s.in_flight(Arc::new(move |what, _| {
         if what == "fdatasync" && a2.swap(false, Ordering::SeqCst) {
             h2.store(true, Ordering::SeqCst);
+            // Bounded and silent (tests/data/sleeps.txt): the hold runs
+            // inside the layer's `extern "C"` call, where a panic aborts
+            // the binary, and it ends by the bound if the test dies first.
             let t = std::time::Instant::now();
             while !g2.load(Ordering::SeqCst) && t.elapsed() < std::time::Duration::from_secs(60) {
                 std::thread::sleep(std::time::Duration::from_micros(200));
@@ -1632,14 +1669,7 @@ fn a_failed_sync_loses_nothing_a_returned_sync_had_read_whatever_is_in_flight() 
     }));
     first.write_all_at(&[2u8; PAGE], 0).unwrap();
     let in_flight = std::thread::spawn(move || first.sync_data());
-    let t = std::time::Instant::now();
-    while !held.load(Ordering::SeqCst) {
-        assert!(
-            t.elapsed() < std::time::Duration::from_secs(60),
-            "the first sync never came to the seam"
-        );
-        std::thread::sleep(std::time::Duration::from_millis(1));
-    }
+    wait_for("the first sync at the seam", || held.load(Ordering::SeqCst));
     // A page written and synced through the second, which returns.
     let second = open();
     second.write_all_at(&[3u8; PAGE], PAGE as u64).unwrap();
@@ -1710,7 +1740,7 @@ fn a_failed_sync_loses_nothing_a_returned_sync_had_read_whatever_is_in_flight() 
 fn a_failed_sync_loses_nothing_a_sync_that_answered_had_read_before_its_record() {
     use std::os::unix::fs::FileExt;
     const PAGE: usize = 4096;
-    let d = dir("everysync-layer-answered");
+    let d = std::fs::canonicalize(scratch("everysync-layer-answered")).unwrap();
     let s = cutfs::watch(&[&d]);
     let path = d.join("file");
     let open = || {
@@ -1734,6 +1764,9 @@ fn a_failed_sync_loses_nothing_a_sync_that_answered_had_read_before_its_record()
     s.returned(Arc::new(move |what, _| {
         if what == "fdatasync" && a2.swap(false, Ordering::SeqCst) {
             h2.store(true, Ordering::SeqCst);
+            // Bounded and silent (tests/data/sleeps.txt): the hold runs
+            // inside the layer's `extern "C"` call, where a panic aborts
+            // the binary, and it ends by the bound if the test dies first.
             let t = std::time::Instant::now();
             while !g2.load(Ordering::SeqCst) && t.elapsed() < std::time::Duration::from_secs(60) {
                 std::thread::sleep(std::time::Duration::from_micros(200));
@@ -1743,14 +1776,9 @@ fn a_failed_sync_loses_nothing_a_sync_that_answered_had_read_before_its_record()
     let second = open();
     second.write_all_at(&[3u8; PAGE], PAGE as u64).unwrap();
     let answered = std::thread::spawn(move || second.sync_data());
-    let t = std::time::Instant::now();
-    while !held.load(Ordering::SeqCst) {
-        assert!(
-            t.elapsed() < std::time::Duration::from_secs(60),
-            "the second sync never came to the seam"
-        );
-        std::thread::sleep(std::time::Duration::from_millis(1));
-    }
+    wait_for("the second sync at the seam", || {
+        held.load(Ordering::SeqCst)
+    });
     // The third's fdatasync fails.
     let third = open();
     third.write_all_at(&[4u8; PAGE], 2 * PAGE as u64).unwrap();

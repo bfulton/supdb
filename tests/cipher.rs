@@ -67,12 +67,6 @@ fn one_at_a_time() -> std::sync::MutexGuard<'static, ()> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-fn scratch(name: &str) -> PathBuf {
-    let d = std::env::temp_dir().join(format!("supdb-next-cipher-{name}-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&d);
-    d
-}
-
 /// The names in `dir` itself: what a search of the device reads, and what
 /// a copy of the directory is made of.
 fn dir_names(dir: &Path) -> Vec<String> {
@@ -197,7 +191,7 @@ fn files_holding(dir: &Path, needle: &[u8]) -> Vec<String> {
 #[test]
 fn a_store_under_a_cipher_checked_at_first_read_decrypts_no_more_at_its_open() {
     let n = 30_000;
-    let dir = scratch("keycheck");
+    let dir = common::scratch_name("keycheck");
     {
         let mut db = Db::create(&dir, under(1)).unwrap();
         fill(&mut db, n);
@@ -236,7 +230,7 @@ fn a_store_under_a_cipher_checked_at_first_read_decrypts_no_more_at_its_open() {
 #[test]
 fn a_store_under_a_cipher_reads_as_itself_and_is_ciphertext_in_its_directory() {
     let n = 30_000;
-    let dir = scratch("reads");
+    let dir = common::scratch_name("reads");
     {
         let mut db = Db::create(&dir, under(1)).unwrap();
         fill(&mut db, n);
@@ -295,7 +289,7 @@ fn a_store_under_a_cipher_reads_as_itself_and_is_ciphertext_in_its_directory() {
     }
     // The control: in the clear, the same search finds the keys and the
     // values in the files and a fence in a name.
-    let plain = scratch("reads-plain");
+    let plain = common::scratch_name("reads-plain");
     {
         // A store of files, whose partitions' names are the directory's.
         let mut db = Db::create(&plain, common::files(small())).unwrap();
@@ -460,7 +454,7 @@ fn refused_as_found(
 #[test]
 fn a_store_under_a_cipher_opens_under_no_other() {
     let n = 4_000;
-    let dir = scratch("refusals");
+    let dir = common::scratch_name("refusals");
     {
         let mut db = Db::create(&dir, under(1)).unwrap();
         fill(&mut db, n);
@@ -481,7 +475,7 @@ fn a_store_under_a_cipher_opens_under_no_other() {
     holds(&Db::open(&dir, under(1)).unwrap(), n);
 
     // And the other way: a cipher given to a store in the clear.
-    let plain = scratch("refusals-plain");
+    let plain = common::scratch_name("refusals-plain");
     {
         let mut db = Db::create(&plain, small()).unwrap();
         fill(&mut db, n);
@@ -506,7 +500,7 @@ fn a_store_under_a_cipher_opens_under_no_other() {
 #[test]
 fn a_sealed_manifest_of_a_newer_layout_is_refused_and_not_taken_for_torn() {
     let n = 2_000;
-    let dir = scratch("sealed-slot-newer");
+    let dir = common::scratch_name("sealed-slot-newer");
     {
         let mut db = Db::create(&dir, under(1)).unwrap();
         fill(&mut db, n);
@@ -558,34 +552,25 @@ fn a_sealed_manifest_of_a_newer_layout_is_refused_and_not_taken_for_torn() {
 #[test]
 fn a_stores_close_and_its_crash_each_end_its_caches_evictor() {
     let evictor = |db: &Db| {
-        let t = std::time::Instant::now();
-        loop {
-            let tid = db.cipher_counts().unwrap().cache.evictor_tid;
-            if tid != 0 {
-                let task = PathBuf::from(format!("/proc/self/task/{tid}"));
-                assert!(task.exists(), "the premise: the evictor {tid} runs");
-                return task;
-            }
-            assert!(
-                t.elapsed() < std::time::Duration::from_secs(60),
-                "the evictor never made its first look"
-            );
-            std::thread::sleep(std::time::Duration::from_millis(1));
-        }
+        common::wait_for("the evictor's first look", || {
+            db.cipher_counts().unwrap().cache.evictor_tid != 0
+        });
+        let tid = db.cipher_counts().unwrap().cache.evictor_tid;
+        let task = PathBuf::from(format!("/proc/self/task/{tid}"));
+        assert!(task.exists(), "the premise: the evictor {tid} runs");
+        task
     };
     let gone = |task: &Path, how: &str| {
-        let t = std::time::Instant::now();
-        while task.exists() {
-            assert!(
-                t.elapsed() < std::time::Duration::from_secs(10),
-                "the evictor ({}) runs on past the store's {how}",
+        common::wait_for(
+            &format!(
+                "the evictor ({}) to end with the store's {how}",
                 task.display()
-            );
-            std::thread::sleep(std::time::Duration::from_millis(1));
-        }
+            ),
+            || !task.exists(),
+        );
     };
     for how in ["close", "crash"] {
-        let dir = scratch(&format!("evictor-{how}"));
+        let dir = common::scratch_name(&format!("evictor-{how}"));
         let mut db = Db::create(&dir, under(1)).unwrap();
         fill(&mut db, 200);
         let task = evictor(&db);
@@ -701,7 +686,7 @@ fn a_cursor_under_a_cipher_holds_its_state_and_none_of_the_cache() {
     let n = 100_000;
     let cache: u64 = 2 << 20;
     let slack: u64 = 8 << 20;
-    let dir = scratch("cursor-cache");
+    let dir = common::scratch_name("cursor-cache");
     let mut db = Db::create(
         &dir,
         Options {
@@ -741,18 +726,21 @@ fn a_cursor_under_a_cipher_holds_its_state_and_none_of_the_cache() {
     db.scan(b"", usize::MAX, kv(&mut |_k, _v| seen += 1))
         .unwrap();
     assert_eq!(seen, n);
-    let t = std::time::Instant::now();
-    let c2 = loop {
-        let c2 = db.cipher_counts().unwrap().cache;
-        if c2.held <= c2.budget {
-            break c2;
-        }
-        assert!(
-            t.elapsed() < std::time::Duration::from_secs(20),
-            "the cache stayed over its budget beside a standing cursor: {c2:?}"
-        );
-        std::thread::sleep(std::time::Duration::from_millis(5));
-    };
+    common::wait_for_with(
+        || {
+            let c = db.cipher_counts().unwrap().cache;
+            c.held <= c.budget
+        },
+        || {
+            format!(
+                "the cache over its budget beside a standing cursor to come under it: {:?}",
+                db.cipher_counts().unwrap().cache
+            )
+        },
+    );
+    // Taken after the wait: what is read of it below, the units given back
+    // and the peak, only grows.
+    let c2 = db.cipher_counts().unwrap().cache;
     assert!(c2.evicted_units > before, "nothing was given back: {c2:?}");
     assert!(
         c2.peak < cache + slack,
@@ -782,7 +770,7 @@ fn a_snapshot_taken_inside_a_read_under_a_cipher_holds_none_of_the_cache() {
     let n = 100_000;
     let cache: u64 = 2 << 20;
     let slack: u64 = 8 << 20;
-    let dir = scratch("snapshot-inside");
+    let dir = common::scratch_name("snapshot-inside");
     let mut db = Db::create(
         &dir,
         Options {
@@ -824,18 +812,19 @@ fn a_snapshot_taken_inside_a_read_under_a_cipher_holds_none_of_the_cache() {
     db.scan(b"", usize::MAX, kv(&mut |_k, _v| seen += 1))
         .unwrap();
     assert_eq!(seen, n);
-    let t = std::time::Instant::now();
-    let c = loop {
-        let c = db.cipher_counts().unwrap().cache;
-        if c.held <= c.budget {
-            break c;
-        }
-        assert!(
-            t.elapsed() < std::time::Duration::from_secs(20),
-            "the cache stayed over its budget with nothing reading: {c:?}"
-        );
-        std::thread::sleep(std::time::Duration::from_millis(5));
-    };
+    common::wait_for_with(
+        || {
+            let c = db.cipher_counts().unwrap().cache;
+            c.held <= c.budget
+        },
+        || {
+            format!(
+                "the cache back within its budget with nothing reading: {:?}",
+                db.cipher_counts().unwrap().cache
+            )
+        },
+    );
+    let c = db.cipher_counts().unwrap().cache;
     assert!(c.evicted_units > before, "nothing was given back: {c:?}");
     assert!(
         c.peak < cache + slack,
@@ -861,7 +850,7 @@ fn a_writer_parked_for_the_merges_holds_none_of_the_cache() {
     let mb = |x: u64| x << 20;
     let cache: u64 = 2 << 20;
     let slack: u64 = 8 << 20;
-    let dir = scratch("parked-writer");
+    let dir = common::scratch_name("parked-writer");
     let inject = std::sync::Arc::new(supdb::ZInject::new());
     inject.set_room(mb(32), mb(18), mb(6));
     inject.set_room_piece(mb(4));
@@ -894,13 +883,7 @@ fn a_writer_parked_for_the_merges_holds_none_of_the_cache() {
         db.commit().unwrap();
         db.seal()
     };
-    let until = |what: &str, f: &dyn Fn() -> bool| {
-        let t = std::time::Instant::now();
-        while !f() {
-            assert!(t.elapsed().as_secs() < 30, "never: {what}");
-            std::thread::sleep(std::time::Duration::from_millis(1));
-        }
-    };
+    let until = |what: &str, f: &dyn Fn() -> bool| common::wait_for(what, f);
     // The store, partitioned; three seals' pieces under the trigger and a
     // fourth that makes every range due, the first range's merge held.
     for _ in 0..7 {
@@ -929,11 +912,15 @@ fn a_writer_parked_for_the_merges_holds_none_of_the_cache() {
     let returned = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let back = returned.clone();
     let beside = std::thread::spawn(move || {
-        let t = std::time::Instant::now();
-        while h.wake_counts().room.0 <= parks && t.elapsed().as_secs() < 30 {
-            std::thread::sleep(std::time::Duration::from_millis(1));
-        }
-        let parked_at = h.wake_counts().room.0 > parks;
+        // A wait that runs out reads as no park, and the thread goes on to
+        // lift the merges' hold, so that the writer it would park has an
+        // end: the premise is asserted after the join.
+        let parked_at = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            common::wait_past("the writer parked for room", parks, || {
+                h.wake_counts().room.0
+            })
+        }))
+        .is_ok();
         // The store read through twice beside the parked writer: several
         // times the cache, which gives back as the scans go or holds them
         // at its second line.
@@ -987,7 +974,7 @@ fn a_snapshot_under_a_cipher_holds_its_state_and_none_of_the_cache() {
     let n = 100_000;
     let cache: u64 = 2 << 20;
     let slack: u64 = 8 << 20;
-    let dir = scratch("snapshot");
+    let dir = common::scratch_name("snapshot");
     let mut db = Db::create(
         &dir,
         Options {
@@ -1011,18 +998,19 @@ fn a_snapshot_under_a_cipher_holds_its_state_and_none_of_the_cache() {
         db.scan(b"", usize::MAX, kv(&mut |_k, _v| seen += 1))
             .unwrap();
         assert_eq!(seen, n, "{what}");
-        let t = std::time::Instant::now();
-        let c = loop {
-            let c = db.cipher_counts().unwrap().cache;
-            if c.held <= c.budget {
-                break c;
-            }
-            assert!(
-                t.elapsed() < std::time::Duration::from_secs(20),
-                "{what}: the cache stayed over its budget with nothing reading: {c:?}"
-            );
-            std::thread::sleep(std::time::Duration::from_millis(5));
-        };
+        common::wait_for_with(
+            || {
+                let c = db.cipher_counts().unwrap().cache;
+                c.held <= c.budget
+            },
+            || {
+                format!(
+                    "{what}: the cache back within its budget with nothing reading: {:?}",
+                    db.cipher_counts().unwrap().cache
+                )
+            },
+        );
+        let c = db.cipher_counts().unwrap().cache;
         assert!(
             c.evicted_units > before,
             "{what}: nothing was given back: {c:?}"
@@ -1105,7 +1093,7 @@ fn a_read_waits_a_breath_for_a_cache_far_past_its_budget() {
     let _quiet = one_at_a_time();
     let n = 150_000;
     let cache: u64 = 2 << 20;
-    let dir = scratch("swamped");
+    let dir = common::scratch_name("swamped");
     let mut db = Db::create(
         &dir,
         Options {
@@ -1164,18 +1152,18 @@ fn a_read_waits_a_breath_for_a_cache_far_past_its_budget() {
         );
         release.send(()).unwrap();
     });
-    let t = std::time::Instant::now();
-    loop {
-        let c = db.cipher_counts().unwrap().cache;
-        if c.held <= c.budget {
-            break;
-        }
-        assert!(
-            t.elapsed() < std::time::Duration::from_secs(20),
-            "the cache stayed over its budget with nothing reading: {c:?}"
-        );
-        std::thread::sleep(std::time::Duration::from_millis(5));
-    }
+    common::wait_for_with(
+        || {
+            let c = db.cipher_counts().unwrap().cache;
+            c.held <= c.budget
+        },
+        || {
+            format!(
+                "the cache back within its budget with nothing reading: {:?}",
+                db.cipher_counts().unwrap().cache
+            )
+        },
+    );
 }
 
 /// The block cache's builders build through a cache the store does not
@@ -1268,7 +1256,7 @@ fn builders_build_through_a_small_cache(
     let _quiet = one_at_a_time();
     let inline = matches!(upkeep, Upkeep::Inline);
     let cache: u64 = 2 << 20;
-    let dir = scratch(name);
+    let dir = common::scratch_name(name);
     let v = |i: u32, round: u32| {
         let mut x = v(i, round);
         x.resize(x.len() + pad, b'w');
@@ -1453,7 +1441,7 @@ fn a_walk_of_changed_bytes_takes_no_failure_of_the_process_for_a_refusal() {
 /// rests on.
 #[test]
 fn a_changed_byte_is_refused_or_is_where_the_log_ends() {
-    let dir = scratch("tamper");
+    let dir = common::scratch_name("tamper");
     let history = with_a_history(&dir, 3);
     let pristine = snapshot(&dir);
     let (mut refused, mut unread, mut earlier, mut whole) = (0, 0, 0, 0);
@@ -1548,7 +1536,7 @@ fn a_store_whose_read_met_a_changed_byte_answers_every_operation_after_it() {
 
 fn a_poisoned_store_answers_every_operation(tag: &str, sync: supdb::SyncPolicy) {
     let opts = || Options { sync, ..tiny(3) };
-    let dir = scratch(&format!("poisoned-{tag}"));
+    let dir = common::scratch_name(&format!("poisoned-{tag}"));
     let _ = with_a_history(&dir, 3);
     let pristine = snapshot(&dir);
     let mut walked: Vec<String> = Vec::new();
@@ -1705,7 +1693,7 @@ fn a_write_on_a_read_answers_the_failure_its_read_met(tag: &str, write: &WriteOn
         share_on_write: true,
         ..tiny(7)
     };
-    let dir = scratch(tag);
+    let dir = common::scratch_name(tag);
     {
         let mut db = Db::create(&dir, opts()).unwrap();
         for i in 0..n {
@@ -1774,7 +1762,7 @@ fn a_write_on_a_read_answers_the_failure_its_read_met(tag: &str, write: &WriteOn
 /// one that lost it.
 #[test]
 fn a_log_cut_anywhere_opens_as_the_commits_before_the_cut() {
-    let dir = scratch("cut");
+    let dir = common::scratch_name("cut");
     let history = with_a_history(&dir, 4);
     let pristine = snapshot(&dir);
     let (log, bytes) = pristine
@@ -1818,7 +1806,7 @@ fn a_log_cut_anywhere_opens_as_the_commits_before_the_cut() {
 #[test]
 fn an_envelope_nobody_names_is_swept_and_one_missing_is_refused() {
     let n = 4_000;
-    let dir = scratch("orphan");
+    let dir = common::scratch_name("orphan");
     // A store of files: the envelopes here are copied, torn and removed by
     // their paths. What a store kept in one file does with room no
     // manifest names, and with a place its manifest names that is not
@@ -1877,7 +1865,7 @@ fn an_envelope_nobody_names_is_swept_and_one_missing_is_refused() {
 /// the store.
 #[test]
 fn a_fall_back_under_a_cipher_past_a_slot_whose_log_retired_is_refused() {
-    let dir = scratch("fallback-log");
+    let dir = common::scratch_name("fallback-log");
     let opts = || Options {
         seal_rotates_wal: true,
         recycle_wal: false,
@@ -1970,7 +1958,7 @@ fn a_fall_back_under_a_cipher_past_a_slot_whose_log_retired_is_refused() {
 #[test]
 fn a_crash_and_a_copy_open_as_what_was_committed() {
     let n = 12_000;
-    let dir = scratch("crash");
+    let dir = common::scratch_name("crash");
     {
         let mut db = Db::create(&dir, under(6)).unwrap();
         for i in 0..n {
@@ -1998,7 +1986,7 @@ fn a_crash_and_a_copy_open_as_what_was_committed() {
     holds(&db, n);
     db.flush().unwrap();
     db.settle().unwrap();
-    let copy = scratch("crash-copy");
+    let copy = common::scratch_name("crash-copy");
     std::fs::create_dir_all(&copy).unwrap();
     restore(&copy, &snapshot(&dir));
     let twin = Db::open(&copy, under(6)).unwrap();
@@ -2019,7 +2007,7 @@ fn a_crash_and_a_copy_open_as_what_was_committed() {
 #[test]
 fn a_recycled_log_under_a_cipher_holds_what_was_committed_and_no_more() {
     use std::os::unix::fs::MetadataExt;
-    let dir = scratch("recycle");
+    let dir = common::scratch_name("recycle");
     let opts = || Options {
         recycle_wal: true,
         seal_bytes: 64 << 10,
@@ -2229,7 +2217,7 @@ fn a_recycled_log_under_a_cipher_holds_what_was_committed_and_no_more() {
 #[test]
 fn an_ordered_run_under_a_cipher_keeps_its_commits_through_the_log() {
     let n = 24_000u32;
-    let dir = scratch("runs");
+    let dir = common::scratch_name("runs");
     let opts = || under(15);
     let check = |db: &Db, upto: u32, what: &str| {
         let mut at = 0u32;
@@ -2353,7 +2341,7 @@ fn an_ordered_run_under_a_cipher_keeps_its_commits_through_the_log() {
 /// closes under the name it keeps, so nothing renames it on the way.
 #[test]
 fn a_closed_runs_segment_is_sealed_where_it_closes() {
-    let dir = scratch("run-close");
+    let dir = common::scratch_name("run-close");
     let mut db = Db::create(&dir, under(17)).unwrap();
     for i in 0..2_000u32 {
         db.append(&k(i), &v(i, 0));
@@ -2391,7 +2379,7 @@ fn a_runs_table_reads_its_run_while_the_cache_turns_over() {
     let n = 120_000u32;
     let run = 40_000u32;
     let cache: u64 = 2 << 20;
-    let dir = scratch("run-map");
+    let dir = common::scratch_name("run-map");
     let opts = || Options {
         encryption: Encryption::Cipher(cipher(16).cache_bytes(cache)),
         // The run is one table: no seal at a share of the store.
@@ -2489,18 +2477,18 @@ fn a_runs_table_reads_its_run_while_the_cache_turns_over() {
             .unwrap();
         assert_eq!(got.len(), 1, "key {i}");
     }
-    let t = std::time::Instant::now();
-    loop {
-        let c = db.cipher_counts().unwrap().cache;
-        if c.held <= c.budget {
-            break;
-        }
-        assert!(
-            t.elapsed() < std::time::Duration::from_secs(20),
-            "the cache stayed over its budget with nothing reading: {c:?}"
-        );
-        std::thread::sleep(std::time::Duration::from_millis(5));
-    }
+    common::wait_for_with(
+        || {
+            let c = db.cipher_counts().unwrap().cache;
+            c.held <= c.budget
+        },
+        || {
+            format!(
+                "the cache back within its budget with nothing reading: {:?}",
+                db.cipher_counts().unwrap().cache
+            )
+        },
+    );
     for i in (0..run).step_by(11) {
         let mut got: Vec<Vec<u8>> = Vec::new();
         db.read_all(&top(i), vf(&mut |x| got.push(x.to_vec())))
@@ -2518,7 +2506,7 @@ fn a_runs_table_reads_its_run_while_the_cache_turns_over() {
 #[test]
 fn the_compact_form_under_a_cipher_is_built_read_and_found_again() {
     let n = 12_000;
-    let dir = scratch("forced");
+    let dir = common::scratch_name("forced");
     let asked = || Options {
         direct_ingest: true,
         zpages: supdb::ZPages::Always,
@@ -2647,25 +2635,29 @@ fn a_form_larger_than_its_cache(eager: bool) {
         zpages_eager: eager,
         ..small()
     };
-    let dir = scratch(if eager {
+    let dir = common::scratch_name(if eager {
         "formlarger-eager"
     } else {
         "formlarger"
     });
     let slack: u64 = 8 << 20;
     let settled = |db: &Db, what: &str| {
-        let t = std::time::Instant::now();
-        loop {
-            let c = db.cipher_counts().unwrap().cache;
-            if c.held <= c.budget {
-                return c;
-            }
-            assert!(
-                t.elapsed() < std::time::Duration::from_secs(20),
-                "{what}: the cache stayed over its budget with nothing reading: {c:?}"
-            );
-            std::thread::sleep(std::time::Duration::from_millis(5));
-        }
+        let mut held = None;
+        common::wait_for_with(
+            || {
+                let c = db.cipher_counts().unwrap().cache;
+                let ok = c.held <= c.budget;
+                held = Some(c);
+                ok
+            },
+            || {
+                format!(
+                    "{what}: the cache back within its budget with nothing reading: {:?}",
+                    db.cipher_counts().unwrap().cache
+                )
+            },
+        );
+        held.expect("read at the wait's end")
     };
     let (forms, form_bytes) = {
         let mut db = Db::create(&dir, opts()).unwrap();
@@ -2810,7 +2802,7 @@ fn a_store_whose_cache_follows_its_room_holds_what_the_room_allows() {
             ..small()
         }
     };
-    let dir = scratch("follows");
+    let dir = common::scratch_name("follows");
     let slack: u64 = 8 << 20;
     // What the cache may hold past its budget and the slack: what was read
     // into it while its evictor could not give back -- off its core, by the
@@ -2835,18 +2827,17 @@ fn a_store_whose_cache_follows_its_room_holds_what_the_room_allows() {
     };
 
     let until = |db: &Db, what: &str, done: &dyn Fn(&supdb::PagerCounts) -> bool| {
-        let t = std::time::Instant::now();
-        loop {
-            let c = db.cipher_counts().unwrap().cache;
-            if done(&c) {
-                return c;
-            }
-            assert!(
-                t.elapsed() < std::time::Duration::from_secs(20),
-                "never: {what}: {c:?}"
-            );
-            std::thread::sleep(std::time::Duration::from_millis(5));
-        }
+        let mut held = None;
+        common::wait_for_with(
+            || {
+                let c = db.cipher_counts().unwrap().cache;
+                let ok = done(&c);
+                held = Some(c);
+                ok
+            },
+            || format!("{what}: {:?}", db.cipher_counts().unwrap().cache),
+        );
+        held.expect("read at the wait's end")
     };
     let mut db = Db::create(&dir, opts(&room)).unwrap();
     let born = std::time::Instant::now();
@@ -2929,7 +2920,7 @@ fn a_store_whose_cache_follows_its_room_holds_what_the_room_allows() {
 fn a_walk_through_a_form_file_under_a_cipher_asks_for_the_pages_it_will_cross() {
     for (stride, name) in [(true, "walkasks-stride"), (false, "walkasks-block")] {
         for clear in [false, true] {
-            let dir = scratch(&format!("{name}-{clear}"));
+            let dir = common::scratch_name(&format!("{name}-{clear}"));
             let n = 20_000u32;
             let opts = Options {
                 encryption: if clear {
@@ -3026,7 +3017,7 @@ fn form_build_rests(name: &str, stride: bool) {
         zpages_eager: false,
         ..base()
     };
-    let dir = scratch(name);
+    let dir = common::scratch_name(name);
     let largest = {
         let mut db = Db::create(&dir, opts()).unwrap();
         for i in 0..n {
@@ -3130,7 +3121,7 @@ fn form_build_rests(name: &str, stride: bool) {
 #[test]
 fn an_attach_decrypts_what_it_reads_of_a_form_file_and_not_the_file() {
     let n = 60_000;
-    let dir = scratch("attach");
+    let dir = common::scratch_name("attach");
     let opts = || Options {
         encryption: Encryption::Cipher(cipher(13)),
         zpages: supdb::ZPages::Always,
@@ -3175,7 +3166,7 @@ fn a_form_file_is_built_through_a_cache_its_partition_does_not_fit() {
     let n = 150_000;
     let cache: u64 = 2 << 20;
     let slack: u64 = 8 << 20;
-    let dir = scratch("formbuild");
+    let dir = common::scratch_name("formbuild");
     let opts = |zpages| Options {
         encryption: Encryption::Cipher(cipher(14).cache_bytes(cache)),
         zpages,
@@ -3235,7 +3226,7 @@ fn a_build_drops_the_ciphertext_behind_its_walk_where_it_is_told_to() {
     let _quiet = one_at_a_time();
     let n = 100_000;
     let cached = |drop_behind: bool| {
-        let dir = scratch(if drop_behind {
+        let dir = common::scratch_name(if drop_behind {
             "dropbehind"
         } else {
             "keepbehind"
@@ -3283,7 +3274,7 @@ fn a_build_drops_the_ciphertext_behind_its_walk_where_it_is_told_to() {
 #[test]
 fn a_form_file_goes_with_its_segment_whether_or_not_this_open_knew_it() {
     let n = 12_000;
-    let dir = scratch("formgone");
+    let dir = common::scratch_name("formgone");
     let opts = |zpages| Options {
         zpages,
         zpages_min_bytes: 0,
@@ -3359,7 +3350,7 @@ fn a_changed_byte_in_a_stride_file_takes_the_form_out_of_service_and_not_the_sto
 }
 
 fn form_file_damage(name: &str, stride: bool) {
-    let dir = scratch(name);
+    let dir = common::scratch_name(name);
     let opts = || Options {
         zpages: supdb::ZPages::Always,
         zpages_min_bytes: 0,
@@ -3484,17 +3475,27 @@ fn form_file_damage(name: &str, stride: bool) {
     }
     // Rounds of reads until one meets a chunk the evictor gave back, which
     // is its thread's to do in its own time: every round answers whole.
-    let t = std::time::Instant::now();
     let mut round = 0;
-    while db.zpage_counts().damaged == 0 && t.elapsed().as_secs() < 60 {
-        for &i in &keys {
-            let mut got = Vec::new();
-            db.read_all(&k(i), vf(&mut |x| got.push(x.to_vec())))
-                .unwrap_or_else(|e| panic!("round {round}, key {i}: the store refused: {e}"));
-        }
-        round += 1;
-        std::thread::sleep(std::time::Duration::from_millis(5));
-    }
+    common::wait_for_with(
+        || {
+            if db.zpage_counts().damaged > 0 {
+                return true;
+            }
+            for &i in &keys {
+                let mut got = Vec::new();
+                db.read_all(&k(i), vf(&mut |x| got.push(x.to_vec())))
+                    .unwrap_or_else(|e| panic!("round {round}, key {i}: the store refused: {e}"));
+            }
+            round += 1;
+            false
+        },
+        || {
+            format!(
+                "a chunk that failed in service took its form file out: {:?}",
+                db.zpage_counts()
+            )
+        },
+    );
     assert_eq!(
         read_digest(&db).unwrap(),
         want,
@@ -3517,7 +3518,7 @@ fn form_file_damage(name: &str, stride: bool) {
 #[test]
 fn a_store_handed_to_another_key_opens_under_that_one() {
     let n = 4_000;
-    let dir = scratch("rewrap");
+    let dir = common::scratch_name("rewrap");
     {
         let mut db = Db::create(&dir, under(8)).unwrap();
         fill(&mut db, n);
@@ -3605,7 +3606,7 @@ fn marker_bound(dir: &Path) -> (u32, u64) {
 #[test]
 fn a_rewrap_beside_an_open_that_owes_its_marker_is_not_written_over() {
     let n = 2_000;
-    let dir = scratch("rewrap-beside-open");
+    let dir = common::scratch_name("rewrap-beside-open");
     {
         let mut db = Db::create(&dir, under(8)).unwrap();
         fill(&mut db, n);
@@ -3664,7 +3665,7 @@ fn a_rewrap_beside_an_open_that_owes_its_marker_is_not_written_over() {
 #[test]
 fn a_rewrap_writes_over_the_marker_it_read_and_no_other() {
     let n = 2_000;
-    let dir = scratch("rewrap-over-anew");
+    let dir = common::scratch_name("rewrap-over-anew");
     {
         let mut db = Db::create(&dir, under(8)).unwrap();
         fill(&mut db, n);
@@ -3747,7 +3748,7 @@ fn a_rewrap_writes_over_the_marker_it_read_and_no_other() {
 fn a_merge_reading_its_inputs_beside_the_cache_fills_nothing_of_them() {
     let _quiet = one_at_a_time();
     let build = |name: &str, stream: bool| -> (u64, u64) {
-        let d = scratch(name);
+        let d = common::scratch_name(name);
         let mut db = Db::create(
             &d,
             Options {
@@ -3828,7 +3829,7 @@ fn a_merge_reading_its_inputs_beside_the_cache_fills_nothing_of_them() {
 fn a_merge_under_a_cipher_asks_ahead_for_its_cold_inputs() {
     let _quiet = one_at_a_time();
     let build = |name: &str, window: Option<usize>| -> (u64, u64, u64) {
-        let d = scratch(name);
+        let d = common::scratch_name(name);
         let mut db = Db::create(
             &d,
             Options {
@@ -3899,7 +3900,7 @@ fn a_merge_under_a_cipher_asks_ahead_for_its_cold_inputs() {
 #[cfg(target_os = "linux")]
 #[test]
 fn a_segment_landed_after_a_scan_has_its_envelope_advised_as_a_plain_ones() {
-    let dir = scratch("advice-landed");
+    let dir = common::scratch_name("advice-landed");
     let mut db = Db::create(&dir, under(14)).unwrap();
     fill(&mut db, 20_000);
     // The segments' envelopes mapped now, each with the kernel's advice:
@@ -3992,7 +3993,7 @@ fn a_segment_landed_after_a_scan_has_its_envelope_advised_as_a_plain_ones() {
 /// open vaults refuses that one before it reaches the lock, by its words.
 #[test]
 fn a_refused_second_open_leaves_the_markers_temp_name_and_the_open_after_clears_it() {
-    let d = scratch("second-open-marker-tmp");
+    let d = common::scratch_name("second-open-marker-tmp");
     let mut db = Db::create(&d, under(3)).unwrap();
     db.append(b"k", b"v");
     db.commit().unwrap();
@@ -4030,7 +4031,7 @@ fn a_refused_second_open_leaves_the_markers_temp_name_and_the_open_after_clears_
 #[test]
 fn a_file_in_another_kinds_place_fails_its_check() {
     let _one = one_at_a_time();
-    let dir = scratch("kinds");
+    let dir = common::scratch_name("kinds");
     let opts = || common::files(under(5));
     {
         let mut db = Db::create(&dir, opts()).unwrap();
@@ -4087,7 +4088,7 @@ fn a_file_in_another_kinds_place_fails_its_check() {
 #[test]
 fn a_changed_byte_in_a_logs_header_is_refused() {
     let _one = one_at_a_time();
-    let dir = scratch("loghead");
+    let dir = common::scratch_name("loghead");
     let history = with_a_history(&dir, 7);
     let pristine = snapshot(&dir);
     let (log, bytes) = pristine
@@ -4162,7 +4163,7 @@ fn a_changed_byte_in_a_logs_header_is_refused() {
 #[test]
 fn a_marker_of_another_layout_is_refused_by_the_open() {
     let _one = one_at_a_time();
-    let dir = scratch("marker-version");
+    let dir = common::scratch_name("marker-version");
     {
         let mut db = Db::create(&dir, under(8)).unwrap();
         fill(&mut db, 2000);
@@ -4211,7 +4212,7 @@ fn a_marker_of_another_layout_is_refused_by_the_open() {
 #[test]
 fn a_loose_log_chained_in_place_opens_either_side_of_the_write() {
     let _one = one_at_a_time();
-    let dir = scratch("loose-chained");
+    let dir = common::scratch_name("loose-chained");
     let opts = || Options {
         sync: supdb::SyncPolicy::EveryN(1_000_000),
         seal_bytes: 16 << 10,
@@ -4311,7 +4312,7 @@ fn a_loose_log_chained_in_place_opens_either_side_of_the_write() {
 #[test]
 fn a_retired_log_put_back_from_another_history_is_refused() {
     let _one = one_at_a_time();
-    let dir = scratch("splice");
+    let dir = common::scratch_name("splice");
     let opts = || Options {
         recycle_wal: false,
         seal_rotates_wal: true,
@@ -4412,7 +4413,7 @@ fn a_retired_log_put_back_from_another_history_is_refused() {
 #[test]
 fn a_refused_open_leaves_the_markers_temp_name_where_it_lay() {
     let _one = one_at_a_time();
-    let dir = scratch("refused-marker-tmp");
+    let dir = common::scratch_name("refused-marker-tmp");
     let opts = || Options {
         sync: supdb::SyncPolicy::Always,
         ..under(13)
@@ -4462,12 +4463,8 @@ fn a_refused_open_leaves_the_markers_temp_name_where_it_lay() {
 /// destination is not made.
 #[test]
 fn a_checkpoint_under_a_cipher_is_refused_and_nothing_changes() {
-    let d = scratch("checkpoint");
-    let dest = std::env::temp_dir().join(format!(
-        "supdb-next-cipher-checkpoint-dest-{}",
-        std::process::id()
-    ));
-    let _ = std::fs::remove_dir_all(&dest);
+    let d = common::scratch_name("checkpoint");
+    let dest = common::scratch_name("checkpoint-dest");
     let mut db = Db::create(&d, under(31)).unwrap();
     fill(&mut db, 3_000);
     holds(&db, 3_000);
@@ -4507,7 +4504,7 @@ fn a_checkpoint_under_a_cipher_is_refused_and_nothing_changes() {
 /// batch whole and nothing before it.
 #[test]
 fn a_write_past_one_sealed_record_is_sealed_as_several() {
-    let dir = scratch("sealed-split");
+    let dir = common::scratch_name("sealed-split");
     let opts = Options {
         direct_ingest: false,
         ..under(1)
@@ -4581,7 +4578,7 @@ fn a_write_past_one_sealed_record_is_sealed_as_several() {
 /// acknowledged opens.
 #[test]
 fn a_sealed_write_refused_after_a_record_landed_keeps_the_page_on_the_file() {
-    let dir = scratch("sealed-refused-part");
+    let dir = common::scratch_name("sealed-refused-part");
     let opts = Options {
         direct_ingest: false,
         ..under(1)
@@ -4663,7 +4660,7 @@ fn a_sealed_write_refused_leaves_the_next_files_link_at_the_last_record_on_the_f
         out
     };
     for how in ["seal", "write", "part", "record"] {
-        let dir = scratch(&format!("sealed-refused-rotated-{how}"));
+        let dir = common::scratch_name(&format!("sealed-refused-rotated-{how}"));
         let opts = Options {
             direct_ingest: false,
             seal_rotates_wal: true,
@@ -4747,7 +4744,7 @@ fn a_sealed_write_refused_leaves_the_next_files_link_at_the_last_record_on_the_f
 #[test]
 fn a_changed_record_of_a_covered_write_sealed_as_several_is_read_past() {
     for changed in [1usize, 3] {
-        let dir = scratch(&format!("sealed-split-covered-{changed}"));
+        let dir = common::scratch_name(&format!("sealed-split-covered-{changed}"));
         let opts = Options {
             direct_ingest: false,
             seal_rotates_wal: false,
@@ -4831,7 +4828,7 @@ fn a_changed_record_of_a_covered_write_sealed_as_several_is_read_past() {
 /// and opened again: the five and the commit after them, each read.
 #[test]
 fn a_sealed_spill_past_one_record_keeps_the_batches_before_the_one_cut() {
-    let dir = scratch("sealed-spill-split");
+    let dir = common::scratch_name("sealed-spill-split");
     let opts = Options {
         direct_ingest: false,
         sync: supdb::SyncPolicy::Explicit,
@@ -4969,7 +4966,7 @@ impl supdb::crypt::KeyWrap for Service {
 #[test]
 fn a_key_service_that_fails_is_answered_at_each_step_and_changes_nothing() {
     let n = 2_000;
-    let dir = scratch("service");
+    let dir = common::scratch_name("service");
     let svc = Service::new(41, true);
     let words = |e: supdb::Error| (e.as_io().kind(), e.to_string());
 
@@ -5067,7 +5064,7 @@ fn a_key_service_that_fails_is_answered_at_each_step_and_changes_nothing() {
     // A marker of v0.1.0's under an `Aead`, which the first open writes
     // anew: a service that cannot wrap fails that open, and the
     // directory, the old marker in it, is as found.
-    let old = scratch("service-v2");
+    let old = common::scratch_name("service-v2");
     let master = Gcm::new(&[43; 32]);
     let plain = Service::new(43, false);
     {
@@ -5135,7 +5132,7 @@ enum Splice {
 fn splice_after_a_cut_is_refused(how: Splice) {
     let _one = one_at_a_time();
     let behind = how == Splice::Behind;
-    let dir = scratch(&format!("splice-{how:?}"));
+    let dir = common::scratch_name(&format!("splice-{how:?}"));
     let opts = || Options {
         recycle_wal: false,
         seal_rotates_wal: true,
@@ -5312,7 +5309,7 @@ fn a_store_behind_the_mark_or_another_store_is_refused() {
     .into_iter()
     .enumerate()
     {
-        let dir = scratch(&format!("mark-{p}"));
+        let dir = common::scratch_name(&format!("mark-{p}"));
         let opts = |c: StoreCipher| Options {
             encryption: Encryption::Cipher(c),
             sync: policy,
@@ -5360,7 +5357,7 @@ fn a_store_behind_the_mark_or_another_store_is_refused() {
         // A flush makes every commit durable, the log synced or not: the
         // mark says so.
         let at_flush = {
-            let f = scratch(&format!("mark-flush-{p}"));
+            let f = common::scratch_name(&format!("mark-flush-{p}"));
             let mut fdb = Db::create(&f, opts(cipher(53))).unwrap();
             round(&mut fdb, 0);
             let m0 = fdb.cipher_mark().unwrap();
@@ -5407,7 +5404,7 @@ fn a_store_behind_the_mark_or_another_store_is_refused() {
         holds_rounds(&Db::open(&dir, opts(cipher(51).expect(first))).unwrap(), 0);
         // Another store under the same key in its place: refused by its
         // id, as found.
-        let other = scratch(&format!("mark-other-{p}"));
+        let other = common::scratch_name(&format!("mark-other-{p}"));
         {
             let mut db = Db::create(&other, opts(cipher(51))).unwrap();
             round(&mut db, 9);
@@ -5443,7 +5440,7 @@ fn a_store_behind_the_mark_or_another_store_is_refused() {
         let _ = std::fs::remove_dir_all(&dir);
     }
     // A store is not made under a mark.
-    let dir = scratch("mark-create");
+    let dir = common::scratch_name("mark-create");
     let mark = supdb::CipherMark::from_bytes([1; 24]);
     let e = Db::create(&dir, under_cipher(cipher(52).expect(mark)))
         .err()
@@ -5497,7 +5494,7 @@ fn holds_rounds(db: &Db, r: u32) {
 fn a_log_of_the_old_form_past_the_bound_is_refused() {
     let fixture =
         Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/v0.1.0/files-cipher/store");
-    let dir = scratch("old-form-bound");
+    let dir = common::scratch_name("old-form-bound");
     std::fs::create_dir_all(&dir).unwrap();
     for e in std::fs::read_dir(&fixture).unwrap() {
         let e = e.unwrap();
@@ -5575,7 +5572,7 @@ fn a_log_of_the_old_form_past_the_bound_is_refused() {
 /// makes there opens at the next open.
 #[test]
 fn a_bare_log_file_after_a_cut_is_begun_again_where_the_store_goes_on() {
-    let dir = scratch("bare-after-cut");
+    let dir = common::scratch_name("bare-after-cut");
     let opts = || Options {
         sync: supdb::SyncPolicy::Explicit,
         seal_rotates_wal: false,
@@ -5684,7 +5681,7 @@ fn a_pieces_standing_cost_by_mode() {
         ("cipher", false, true),
         ("cipheronefile", true, true),
     ] {
-        let dir = scratch(&format!("piece-cost-{name}"));
+        let dir = common::scratch_name(&format!("piece-cost-{name}"));
         let mut db = Db::create(
             &dir,
             Options {
@@ -5751,7 +5748,7 @@ fn the_rooms_figure_for_a_piece_is_its_stores_modes() {
         ("cipher", false, true, 12 << 10),
         ("cipheronefile", true, true, 9 << 10),
     ] {
-        let dir = scratch(&format!("piece-figure-{name}"));
+        let dir = common::scratch_name(&format!("piece-figure-{name}"));
         let db = Db::create(
             &dir,
             Options {

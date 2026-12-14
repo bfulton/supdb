@@ -34,9 +34,7 @@ struct Life {
 /// read through a handle key by key twice and scanned once, the handle
 /// dropped before the store closes.
 fn life(name: &str, slab: bool) -> Life {
-    let d = std::env::temp_dir().join(format!("supdb-next-memoslab-{name}-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&d);
-    std::fs::create_dir_all(&d).unwrap();
+    let d = common::scratch(&format!("memoslab-{name}"));
     // The form named and not the tests' switch's: the memo is the block
     // form's, and a stride file decodes nothing into it.
     let opts = Options {
