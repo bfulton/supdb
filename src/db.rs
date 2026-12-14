@@ -5237,7 +5237,7 @@ const RUN_NOTE_CHAINED: u64 = 0x5355_5044_5255_4e32;
 /// (`DIRECT_MARK_NAMED`). A value's writer does not know it, so the bytes
 /// of a marker inside a value, whatever CRC they carry, are no marker of
 /// the run's: the search past a walk's end (`RunWalk::named_from`) finds
-/// only the run's own. Version 6's runs, and 7's in one file; a run whose
+/// only the run's own. Version 4's runs, and 5's in one file; a run whose
 /// note is of the two kinds before is walked unseeded, as it was written.
 const RUN_NOTE_SEEDED: u64 = 0x5355_5044_5255_4e33;
 const RUN_NOTE_SEEDED_CHAINED: u64 = 0x5355_5044_5255_4e34;
@@ -24237,37 +24237,22 @@ const MANIFEST_CLEAN: u32 = 1;
 /// rewritten before anything of the new kind is.
 ///
 /// Version 4 has a run's commit markers name what a returned sync had
-/// covered of the run's file (`DIRECT_MARK_NAMED`), each under a CRC that
-/// takes the marker's own words, so that an open refuses a run with a
-/// durable commit missing where it cut the file at the damage. A release
-/// from before it ends its walk of such a run at the first marker, as at
-/// one a crash tore, and cuts every commit of the run away, so the
-/// version says it first. A store of version 2, or 1, reads as it did --
-/// a run it left is of the markers before, walked to its last good one
-/// with nothing named -- and is a version-4 store from the open on. The
-/// number between is a store's kept in one file
-/// (`STORE_FORMAT_ONE_BEFORE`).
-///
-/// Version 6 has a manifest name a partition by its fields, each fence
-/// front-coded and under a length a key's own fits (`MANIFEST_MAGIC`,
-/// `manifest_names_v4`), where a name was written whole in hex under a
-/// two-byte length, which held a fence to 1,024 bytes; a store kept in one
-/// file lists its files' names under four-byte lengths; a segment's key
-/// index hashes its keys under a seed its header carries (`format::MAGIC`,
-/// version 0008; `flatindex::Seed`); and a run's note carries a seed drawn
-/// as the run begins, the note standing twice in the superblock page, and
-/// every marker's CRC xored with the seed's (`RUN_NOTE_SEEDED`): a marker's
-/// bytes inside a value, whatever CRC they carry, are no marker of the
-/// run's, so the open's search past a walk's end, which refuses where a
-/// marker names more than the walk read, finds the run's own alone. A
-/// release from before it refuses the slot's magic as a newer release's,
-/// and such a segment at its magic, and reads the seeded note's kind as no
-/// note. A store of version 4, 2 or 1 reads as it did -- its segments of
-/// 0007 by FNV-1a, until a merge writes them again, and a run it left, its
-/// note of the kinds before, walked unseeded -- and is a version-6 store
-/// from the open on, both slots rewritten. Version 5 is a store's kept in
-/// one file beside version 4 (`STORE_FORMAT_ONE_V4`), and 7 a version-6
-/// one.
+/// covered of the run's file (`DIRECT_MARK_NAMED`), each under a CRC
+/// xored with that of a seed the run's note carries (`RUN_NOTE_SEEDED`),
+/// the note standing twice in the superblock page, so that an open
+/// refuses a run with a durable commit missing where it cut the file at
+/// the damage, and finds no marker of the run's inside a value; has a
+/// manifest name a partition by its fields, each fence front-coded and
+/// under a length a key's own fits (`MANIFEST_MAGIC`, `manifest_names_v4`),
+/// where version 2 wrote a name whole in hex under a two-byte length; and
+/// has a segment's key index hash its keys under a seed its header carries
+/// (`format::MAGIC`, version 0008; `flatindex::Seed`). A release of version
+/// 2 refuses the slot's magic as a newer release's, and such a segment at
+/// its magic. A store of version 2, or 1, reads as it did -- its segments
+/// of 0007 by FNV-1a until a merge writes them again, and a run it left,
+/// its note and markers of the kinds before, walked unseeded to its last
+/// good marker with nothing named -- and is a version-4 store from the
+/// open on, both slots rewritten.
 ///
 /// What a release promises: it opens a store of any version from
 /// `STORE_FORMAT_OLDEST` to its own, and refuses any other with an error
@@ -24275,33 +24260,26 @@ const MANIFEST_CLEAN: u32 = 1;
 /// a store it would misread. A store whose manifests record no version was
 /// written before versions were, and is version 1; its files' magics hold
 /// it to that as they did before.
-pub const STORE_FORMAT: u32 = 6;
+pub const STORE_FORMAT: u32 = 4;
 
 /// The format version of a store kept in one file (`Options::one_file`):
-/// version 6's log, its runs, its segments' bytes and its manifests, with
+/// version 4's log, its runs, its segments' bytes and its manifests, with
 /// the segments, their ordered indexes and their form files extents of the
 /// store's data file, which each manifest lists the places of behind its
-/// own bytes (`onefile::One::image`). A release from before it finds none
-/// of the files such a manifest names, so the version says it first.
-pub const STORE_FORMAT_ONE: u32 = 7;
-
-/// A store kept in one file as it was beside version 4, its names under
-/// two-byte lengths, its segments hashed by FNV-1a and its runs' markers
-/// unseeded: read, and `STORE_FORMAT_ONE` from the open on, as a version-4
-/// store of files is version 6.
-const STORE_FORMAT_ONE_V4: u32 = 5;
+/// own bytes, each name under a four-byte length (`onefile::One::image`).
+/// A release from before it finds none of the files such a manifest names,
+/// so the version says it first.
+pub const STORE_FORMAT_ONE: u32 = 5;
 
 /// A store kept in one file as it was beside version 2, its runs of the
-/// markers before version 4's: read, and `STORE_FORMAT_ONE` from the open
-/// on, as a version-2 store of files is version 6.
+/// markers before version 4's and its table's names under two-byte
+/// lengths: read, and `STORE_FORMAT_ONE` from the open on, as a version-2
+/// store of files is version 4.
 const STORE_FORMAT_ONE_BEFORE: u32 = 3;
 
 /// Whether `format` is of a store kept in one file.
 fn store_format_in_one(format: u32) -> bool {
-    matches!(
-        format,
-        STORE_FORMAT_ONE | STORE_FORMAT_ONE_V4 | STORE_FORMAT_ONE_BEFORE
-    )
+    matches!(format, STORE_FORMAT_ONE | STORE_FORMAT_ONE_BEFORE)
 }
 
 /// The oldest store format version this release opens.
@@ -24328,8 +24306,7 @@ fn check_store_format(dir: &Path, format: u32) -> Result<()> {
         std::io::ErrorKind::Unsupported,
         format!(
             "the store at {} is format version {format}, {whose}; this release reads {reads}, \
-             and {STORE_FORMAT_ONE_BEFORE}, {STORE_FORMAT_ONE_V4} and {STORE_FORMAT_ONE}, stores kept \
-             in one file",
+             and {STORE_FORMAT_ONE_BEFORE} and {STORE_FORMAT_ONE}, stores kept in one file",
             dir.display()
         ),
     ))
@@ -25707,12 +25684,11 @@ mod store_format {
     /// kind for a boundary a run of ordered ingest left unsynced, and the
     /// run's place in the sequence with it: the note in a run's file, in
     /// its two kinds. Version 4 moves the tag of a run's commit marker,
-    /// which names what a sync had covered; version 6 moves the manifest's,
-    /// whose body writes a partition's name by its fields, and the
-    /// segment's, whose key index is keyed, and adds the note's two seeded
-    /// kinds, whose seed's CRC every marker's is xored with; version 3 is a
-    /// version-2 store kept in one file, 5 a version-4 one and 7 a
-    /// version-6 one.
+    /// which names what a sync had covered, the manifest's, whose body
+    /// writes a partition's name by its fields, and the segment's, whose
+    /// key index is keyed, and adds the note's two seeded kinds, whose
+    /// seed's CRC every marker's is xored with; version 3 is a version-2
+    /// store kept in one file, and 5 a version-4 one.
     ///
     /// The form file's two magics are a pair because a form file holds one
     /// of two bodies, and the stride form's magic joined version 2 without
@@ -25721,33 +25697,33 @@ mod store_format {
     /// trailer at the block form's length, refuses it at the magic as
     /// damage and builds the form again, which a derived file is for -- a
     /// refusal, never a misread, so nothing a release reads changed. The
-    /// ordered index's magic moved inside version 6 on the same ground
+    /// ordered index's magic moved with version 4 on the same ground
     /// (`ordindex::MAGIC`, "SUPDORD1" to "SUPDORD2", which binds the index
     /// to its segment's key section): a derived file no manifest names,
     /// which each release refuses at the other's magic and rebuilds from
     /// its segment's keys, once.
     #[test]
     fn store_format_names_the_files_magics() {
-        let version_4 = (
+        let version_2 = (
             0x5355_5044_4200_0007u64,
             *b"SUPDBMAN\x03",
             (*b"SUPDBWL", 4u8, 5u8, 6u8),
             0x3144_524f_4450_5553u64,
             (*b"SUPDZPG2", *b"SUPDZST1"),
             (0x5355_5044_5255_4e31u64, 0x5355_5044_5255_4e32u64),
-            *b"SUPE",
+            *b"SUPD",
         );
-        let version_6 = (
+        let version_4 = (
             0x5355_5044_4200_0008u64,
             *b"SUPDBMAN\x04",
-            version_4.2,
+            version_2.2,
             0x3244_524f_4450_5553u64,
-            version_4.4,
+            version_2.4,
             (
-                version_4.5,
+                version_2.5,
                 (0x5355_5044_5255_4e33u64, 0x5355_5044_5255_4e34u64),
             ),
-            version_4.6,
+            *b"SUPE",
         );
         let now = (
             crate::format::MAGIC,
@@ -25761,17 +25737,16 @@ mod store_format {
             ),
             DIRECT_MARK_NAMED,
         );
+        // What a version-2 store's files carry is still read by its magic,
+        // but for the ordered index, which is rebuilt.
         assert_eq!(
-            (
-                STORE_FORMAT_ONE_BEFORE,
-                STORE_FORMAT_ONE_V4,
-                STORE_FORMAT_ONE
-            ),
-            (3, 5, 7)
+            (crate::format::MAGIC_FNV, *MANIFEST_MAGIC_V3, DIRECT_MARK),
+            (version_2.0, version_2.1, version_2.6)
         );
+        assert_eq!((STORE_FORMAT_ONE_BEFORE, STORE_FORMAT_ONE), (3, 5));
         assert_eq!(
             (STORE_FORMAT, now),
-            (6, version_6),
+            (4, version_4),
             "a file's magic moved without the store's format version: \
              move STORE_FORMAT, this table and STORE_FORMAT_OLDEST together"
         );
@@ -26193,13 +26168,14 @@ mod store_format {
         let _ = std::fs::remove_dir_all(&d);
     }
 
-    /// A store kept in one file as version 4's was (`STORE_FORMAT_ONE_V4`)
+    /// A store kept in one file as version 2's was (`STORE_FORMAT_ONE_BEFORE`)
     /// -- version-3 slots, each with its table's names under two-byte
     /// lengths -- is read, and is `STORE_FORMAT_ONE` from its open on, in
-    /// both slots, with the wide table.
+    /// both slots, with the wide table, as a store of files of the version
+    /// before is this one's.
     #[test]
-    fn a_store_in_one_file_of_version_4_is_this_formats_from_its_open() {
-        let d = fresh("format-one-v4");
+    fn a_store_in_one_file_of_the_format_before_is_this_formats_from_its_open() {
+        let d = fresh("format-one-upgrade");
         let opts = Options {
             one_file: true,
             ..Options::default()
@@ -26226,7 +26202,7 @@ mod store_format {
                 m.covered,
                 &m.names,
                 &m.pending,
-                Some(STORE_FORMAT_ONE_V4),
+                Some(STORE_FORMAT_ONE_BEFORE),
             );
             old.extend_from_slice(&onefile::One::narrowed(m.seq, section));
             std::fs::write(d.join(name), old).unwrap();
@@ -26237,96 +26213,28 @@ mod store_format {
             moved > 0
                 && before
                     .iter()
-                    .all(|m| (m.version, m.format) == (3, STORE_FORMAT_ONE_V4))
+                    .all(|m| (m.version, m.format) == (3, STORE_FORMAT_ONE_BEFORE))
                 && before.iter().any(|m| !m.extents.is_empty()),
-            "the premise: every slot version 4's, its table read: {:?}",
+            "the premise: every slot of the format before, its table read: {:?}",
             before
                 .iter()
                 .map(|m| (m.version, m.format, m.extents.len()))
                 .collect::<Vec<_>>()
         );
-        let db = Db::open(&d, opts.clone()).expect("a store in one file of version 4");
+        let names = before[0].names.clone();
+        assert!(!names.is_empty());
+        let db = Db::open(&d, opts.clone()).expect("a store in one file of the format before");
         let slots = manifest_read_all(&d).unwrap().0;
         assert!(
             slots.len() == 2
                 && slots
                     .iter()
                     .all(|m| (m.version, m.format) == (4, STORE_FORMAT_ONE)),
-            "a slot of version 4's outlived the open: {:?}",
+            "a slot of the format before outlived the open: {:?}",
             slots
                 .iter()
                 .map(|m| (m.version, m.format))
                 .collect::<Vec<_>>()
-        );
-        assert_eq!(db.count(b"k00999").unwrap(), 1);
-        drop(db);
-        // The wide tables the open wrote, read back: the files they name
-        // are the files the narrow ones named, and the store reopens.
-        let rows = |ms: &[Manifest]| {
-            let mut v: Vec<String> = ms
-                .iter()
-                .flat_map(|m| m.extents.iter().map(|r| r.0.clone()))
-                .collect();
-            v.sort();
-            v.dedup();
-            v
-        };
-        let after = manifest_read_all(&d).unwrap().0;
-        assert_eq!(rows(&after), rows(&before), "the files the tables name");
-        let db = Db::open(&d, opts.clone()).expect("the store reopens");
-        assert_eq!(db.count(b"k00999").unwrap(), 1);
-        drop(db);
-        let _ = std::fs::remove_dir_all(&d);
-    }
-
-    /// A store kept in one file as it was before version 4
-    /// (`STORE_FORMAT_ONE_BEFORE`) is read, and is `STORE_FORMAT_ONE` from
-    /// its open on, in both slots, as a store of files of the version
-    /// before is this one's.
-    #[test]
-    fn a_store_in_one_file_of_the_format_before_is_this_formats_from_its_open() {
-        let d = fresh("format-one-upgrade");
-        let opts = Options {
-            one_file: true,
-            ..Options::default()
-        };
-        let mut db = Db::create(&d, opts.clone()).unwrap();
-        for i in 0..1000u32 {
-            db.append(format!("k{i:05}").as_bytes(), b"v");
-        }
-        db.commit().unwrap();
-        db.close().unwrap();
-        // Each slot's version word moved back, under the slot's CRC: the
-        // word stands sixteen bytes before the body's end, and the table
-        // of the store's extents behind the body is as it was.
-        let mut moved = 0;
-        for name in MANIFEST_SLOTS {
-            let Ok(mut b) = std::fs::read(d.join(name)) else {
-                continue;
-            };
-            let len = u32::from_le_bytes(b[17..21].try_into().unwrap()) as usize;
-            let body = 25..25 + len;
-            let word = body.end - 16..body.end - 12;
-            assert_eq!(b[word.clone()], STORE_FORMAT_ONE.to_le_bytes());
-            b[word].copy_from_slice(&STORE_FORMAT_ONE_BEFORE.to_le_bytes());
-            let crc = block::crc32_resume(crc32(&b[9..17]), &b[body]);
-            b[21..25].copy_from_slice(&crc.to_le_bytes());
-            std::fs::write(d.join(name), b).unwrap();
-            moved += 1;
-        }
-        let before = manifest_read_all(&d).unwrap().0;
-        assert!(
-            moved > 0 && before.iter().all(|m| m.format == STORE_FORMAT_ONE_BEFORE),
-            "the premise: every slot of the format before"
-        );
-        let names = before[0].names.clone();
-        assert!(!names.is_empty() && !before[0].extents.is_empty());
-        let db = Db::open(&d, opts.clone()).expect("a store in one file of the format before");
-        let slots = manifest_read_all(&d).unwrap().0;
-        assert!(
-            slots.len() == 2 && slots.iter().all(|m| m.format == STORE_FORMAT_ONE),
-            "a slot of the format before outlived the open: {:?}",
-            slots.iter().map(|m| m.format).collect::<Vec<_>>()
         );
         assert_eq!(slots[0].names, names);
         let held = |db: &Db| {
@@ -26341,7 +26249,20 @@ mod store_format {
         };
         assert_eq!(held(&db), 1000);
         db.close().unwrap();
-        let db = Db::open(&d, opts).unwrap();
+        // The wide tables the open wrote, read back: the files they name
+        // are the files the narrow ones named, and the store reopens.
+        let rows = |ms: &[Manifest]| {
+            let mut v: Vec<String> = ms
+                .iter()
+                .flat_map(|m| m.extents.iter().map(|r| r.0.clone()))
+                .collect();
+            v.sort();
+            v.dedup();
+            v
+        };
+        let after = manifest_read_all(&d).unwrap().0;
+        assert_eq!(rows(&after), rows(&before), "the files the tables name");
+        let db = Db::open(&d, opts).expect("the store reopens");
         assert_eq!(held(&db), 1000);
         drop(db);
         let _ = std::fs::remove_dir_all(&d);
@@ -26363,7 +26284,7 @@ mod store_format {
             newer.to_string(),
             format!(
                 "the store at /store is format version {}, a newer release's; \
-                 this release reads versions 1 to 6, and 3, 5 and 7, stores kept in one file",
+                 this release reads versions 1 to 4, and 3 and 5, stores kept in one file",
                 STORE_FORMAT_ONE + 1
             )
         );
