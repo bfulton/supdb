@@ -12,7 +12,7 @@
 #![cfg(feature = "cipher")]
 #![cfg(target_os = "linux")]
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use supdb::{Db, Encryption, Options, StoreCipher};
 
 mod common;
@@ -47,12 +47,6 @@ fn small() -> Options {
         l0_trigger: 2,
         ..base()
     }
-}
-
-fn scratch(name: &str) -> PathBuf {
-    let d = std::env::temp_dir().join(format!("supdb-next-cipher-{name}-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&d);
-    d
 }
 
 fn k(i: u32) -> Vec<u8> {
@@ -144,24 +138,28 @@ fn a_store_larger_than_its_cache_reads_as_itself_within_it() {
         encryption: Encryption::Cipher(cipher(9).cache_bytes(cache)),
         ..small()
     };
-    let dir = scratch("larger");
+    let dir = common::scratch_name("larger");
     // What a read in flight may hold beyond the budget: a megabyte is what
     // the cache gives back at a time, and a scan or a merge rests every
     // thousand keys or so.
     let slack: u64 = 8 << 20;
     let settled = |db: &Db, what: &str| {
-        let t = std::time::Instant::now();
-        loop {
-            let c = db.cipher_counts().unwrap().cache;
-            if c.held <= c.budget {
-                return c;
-            }
-            assert!(
-                t.elapsed() < std::time::Duration::from_secs(20),
-                "{what}: the cache stayed over its budget with nothing reading: {c:?}"
-            );
-            std::thread::sleep(std::time::Duration::from_millis(5));
-        }
+        let mut held = None;
+        common::wait_for_with(
+            || {
+                let c = db.cipher_counts().unwrap().cache;
+                let ok = c.held <= c.budget;
+                held = Some(c);
+                ok
+            },
+            || {
+                format!(
+                    "{what}: the cache back within its budget with nothing reading: {:?}",
+                    db.cipher_counts().unwrap().cache
+                )
+            },
+        );
+        held.expect("read at the wait's end")
     };
     {
         let mut db = Db::create(&dir, opts()).unwrap();

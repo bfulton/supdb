@@ -74,9 +74,7 @@ fn a_crashed_store_holds_no_descriptor() {
         let under: Vec<(&str, Options)> = Vec::new();
         under
     }) {
-        let d =
-            std::env::temp_dir().join(format!("supdb-next-crashfds-{name}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&d);
+        let d = common::scratch_name(&format!("crashfds-{name}"));
         // Once, for what a first store leaves the process for good: a
         // thread pool's or the cache's.
         for round in 0..3 {

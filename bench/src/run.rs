@@ -8331,7 +8331,11 @@ pub fn churn_caches_of(total: usize) {
 /// A store of fewer keys than the two sets of rounds take reads shorter
 /// rounds; one of fewer than `2 * COLD_ROUNDS` keys reads none.
 /// `before` runs ahead of every round: `churn_before_cold` on every real
-/// path, and a test's liar on the others.
+/// path, and a test's liar on the others. `time` takes each round's
+/// measured seconds, with the step the round was, and gives the seconds
+/// the cell counts: the measurement itself on every real path
+/// (`cold_reads`), and a test's script of the rounds' prices on the others
+/// (`cold_reads_timed`).
 fn cold_reads_w<const N: usize>(
     e: &mut dyn Engine,
     arm: &str,
@@ -8339,6 +8343,7 @@ fn cold_reads_w<const N: usize>(
     km: &KeyMap,
     plan: &Plan,
     before: &mut dyn FnMut(ColdStep),
+    time: &mut dyn FnMut(ColdStep, f64) -> f64,
 ) -> Result<ColdCell, String> {
     let round = COLD_ROUND.min(size / (2 * COLD_ROUNDS as u64));
     if round == 0 {
@@ -8390,13 +8395,15 @@ fn cold_reads_w<const N: usize>(
         let (mut uw, mut cw) = (Window::default(), Window::default());
         let mut control = Vec::with_capacity(COLD_ROUNDS);
         for b in &control_keys {
-            before(ColdStep::Control(attempt));
-            control.push(uw.add(|| timed(e, b))?);
+            let step = ColdStep::Control(attempt);
+            before(step);
+            control.push(uw.add(|| timed(e, b).map(|s| time(step, s)))?);
         }
         let mut churned = Vec::with_capacity(COLD_ROUNDS);
         for a in &cold_keys {
-            before(ColdStep::Cold(attempt));
-            churned.push(cw.add(|| timed(e, a))?);
+            let step = ColdStep::Cold(attempt);
+            before(step);
+            churned.push(cw.add(|| timed(e, a).map(|s| time(step, s)))?);
         }
         phase_mark(arm, COLD_WORKLOAD, "end");
         let slower = churned.iter().zip(&control).filter(|(c, u)| c > u).count();
@@ -8448,7 +8455,8 @@ fn cold_reads_w<const N: usize>(
     unreachable!("the second attempt returns")
 }
 
-/// `cold_reads_w` at the keys' width, chosen once.
+/// `cold_reads_w` at the keys' width, chosen once, each round counted at
+/// the time it took.
 pub fn cold_reads(
     e: &mut dyn Engine,
     arm: &str,
@@ -8457,9 +8465,26 @@ pub fn cold_reads(
     plan: &Plan,
     before: &mut dyn FnMut(ColdStep),
 ) -> Result<ColdCell, String> {
+    cold_reads_timed(e, arm, size, km, plan, before, &mut |_, secs| secs)
+}
+
+/// `cold_reads` with each round's seconds given by `time`, from the step
+/// the round was and the seconds it took: a test's, so that the cell's
+/// rescue of a disturbed attempt, its refusal and its pairs are held to
+/// prices the test sets and not to what the host's caches did. The reads
+/// are made all the same, and their bytes checked.
+pub fn cold_reads_timed(
+    e: &mut dyn Engine,
+    arm: &str,
+    size: u64,
+    km: &KeyMap,
+    plan: &Plan,
+    before: &mut dyn FnMut(ColdStep),
+    time: &mut dyn FnMut(ColdStep, f64) -> f64,
+) -> Result<ColdCell, String> {
     by_width!(
         km.width(),
-        cold_reads_w::<N>(e, arm, size, km, plan, before)
+        cold_reads_w::<N>(e, arm, size, km, plan, before, time)
     )
 }
 

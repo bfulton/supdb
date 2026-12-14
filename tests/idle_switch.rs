@@ -12,9 +12,7 @@ use supdb::Db;
 
 #[test]
 fn with_the_switch_set_a_store_at_rest_never_sleeps() {
-    let d = std::env::temp_dir().join(format!("supdb-next-idle-switch-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&d);
-    std::fs::create_dir_all(&d).unwrap();
+    let d = common::scratch("idle-switch");
     let opts = supdb::Options {
         idle_sleep: false,
         ..common::options()
@@ -32,7 +30,8 @@ fn with_the_switch_set_a_store_at_rest_never_sleeps() {
     assert_eq!(n, 100);
     // A stretch of wall with nothing done is the quantity: unset, the loop
     // sleeps within two quiet looks a second apart and the upkeep thread a
-    // second past its last pass.
+    // second past its last pass. Kept (tests/data/sleeps.txt): what is
+    // awaited is an absence over wall time, which no count can mark.
     std::thread::sleep(std::time::Duration::from_millis(3500));
     let c = h.idle_counts();
     assert_eq!(

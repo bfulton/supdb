@@ -34,6 +34,7 @@
 //! count silent. `SUPDB_WALL_ROOT` reads another tree than this crate's, for
 //! a red input made by a script.
 
+mod common;
 mod lex;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -56,6 +57,69 @@ const ENC: &[&str] = &[
 /// against the cipher's tokens with every line staged `stays`, so a new
 /// cipher-named predicate there is growth.
 const SEAM: &[&str] = &["src/bytes.rs", "src/db/onefile.rs"];
+
+/// The crate's error vocabulary, which both sides name as they name std's
+/// `io::Error`: the error every public function answers with, its kinds,
+/// its `Result`, and the module that holds them, whose constructors the
+/// encryption side calls to mark a kind (`error::marked`). A path to one of
+/// these items counts on neither side. A list of the items, not a pattern:
+/// any other path from either side is judged as it was.
+const NEUTRAL: &[&str] = &[
+    "crate::Error",
+    "crate::ErrorKind",
+    "crate::Result",
+    "crate::error",
+];
+
+/// The files of that vocabulary, held the other way: they name nothing of
+/// either side, so that neither reaches the other through them.
+const NEUTRAL_FILES: &[&str] = &["src/error.rs"];
+
+/// `NEUTRAL` as module paths, for the walk of a path (`paths_out`).
+fn neutral_paths() -> Vec<Vec<String>> {
+    NEUTRAL
+        .iter()
+        .map(|p| {
+            p.strip_prefix("crate::")
+                .expect("a crate path")
+                .split("::")
+                .map(String::from)
+                .collect()
+        })
+        .collect()
+}
+
+/// The paths out of a file of the error vocabulary: every path from
+/// `crate` or `super` that leaves it, each a hit at its first word.
+fn neutral_paths_out(file: &str, s: &[char]) -> Vec<usize> {
+    let mut hits = Vec::new();
+    let mut seen = BTreeSet::new();
+    let own = vec![module_of(file)];
+    for (at, w) in words(s) {
+        if w != "super" && w != "crate" || seen.contains(&at) {
+            continue;
+        }
+        let b = back_ws(s, at);
+        if b >= 2 && s[b - 1] == ':' && s[b - 2] == ':' {
+            continue;
+        }
+        let p = if w == "crate" {
+            Vec::new()
+        } else {
+            let m = module_of(file);
+            m[..m.len().saturating_sub(1)].to_vec()
+        };
+        let k = skip_ws(s, at + w.len());
+        if starts(s, k, "::") {
+            walk_path(s, k, p, at, &own, &mut hits, &mut seen);
+        } else if word_at(s, k).as_deref() == Some("as") {
+            hits.push(at);
+        }
+    }
+    hits.sort();
+    hits.dedup();
+    hits
+}
 
 /// The crate root: the modules and the re-exports of both sides. Counted
 /// against the cipher's tokens with every line staged `stays`, since a
@@ -97,7 +161,8 @@ const FORM: &[&str] = &[
 /// (`one_of`), whose callers do with it what they do for a plain store --
 /// and the I/O trace the tests read, and the mark a failed sync or
 /// barrier answers with (`SyncFailed`: `sync_failed`, `is_sync_failure`,
-/// `context` and `reworded`, which keep it, and `unmarked`, which takes it
+/// `context`, `damaged`, `reworded` and `copied`, which keep it or the
+/// raw code under it, and `unmarked`, which takes it
 /// off a failure of files the store does not keep), which says of a sync's answer what a
 /// party that hears it keeps. Any other
 /// `vault::name` a form writes is counted under its own name. `vault::real`
@@ -157,7 +222,9 @@ const DOOR: &[&str] = &[
     "sync_failed",
     "is_sync_failure",
     "context",
+    "damaged",
     "reworded",
+    "copied",
     "unmarked",
 ];
 
@@ -410,7 +477,12 @@ fn inline_mods(s: &[char]) -> Vec<(usize, usize, String)> {
 /// -- a module, an item, a glob, an element of a group -- or ends above
 /// them; `use crate as x` and `extern crate`.
 fn paths_out(file: &str, s: &[char]) -> Vec<usize> {
-    let allowed: Vec<Vec<String>> = ENC.iter().chain(SEAM).map(|f| module_of(f)).collect();
+    let allowed: Vec<Vec<String>> = ENC
+        .iter()
+        .chain(SEAM)
+        .map(|f| module_of(f))
+        .chain(neutral_paths())
+        .collect();
     let mods = inline_mods(s);
     let here = |p: usize| {
         let mut m = module_of(file);
@@ -782,7 +854,20 @@ fn impls(s: &[char]) -> Vec<(usize, String, BTreeSet<String>)> {
             }
             e += 1;
         }
-        // The self type is the header's last path, after any `for`.
+        // The self type is the header's last path, after any `for`; one
+        // written from `std`, `core` or `alloc` is the standard library's,
+        // whatever its last word, which a type of the crate's may share
+        // (`impl From<ZError> for std::io::Error` beside `crate::Error`).
+        let self_path = match top.iter().rposition(|w| w == "for") {
+            Some(i) => &top[i + 1..],
+            None => &top[..],
+        };
+        if self_path
+            .first()
+            .is_some_and(|w| matches!(w.as_str(), "std" | "core" | "alloc"))
+        {
+            continue;
+        }
         let name = top
             .iter()
             .rev()
@@ -1284,16 +1369,32 @@ fn measure(src: &BTreeMap<String, String>) -> Result<(BTreeMap<Key, usize>, Vec<
         ));
     }
     for f in src.keys().filter(|f| f.ends_with(".rs")) {
-        let listed = [ENC, SEAM, ROOT, FORM]
+        let listed = [ENC, SEAM, ROOT, FORM, NEUTRAL_FILES]
             .iter()
             .any(|l| l.contains(&f.as_str()));
         if !listed {
             errs.push(format!(
-                "{f} is on neither side of the wall: name it in tests/source.rs (ENC, FORM, SEAM or ROOT)"
+                "{f} is on neither side of the wall: name it in tests/source.rs (ENC, FORM, SEAM, ROOT or NEUTRAL_FILES)"
             ));
         }
     }
-    for f in ENC.iter().chain(SEAM).chain(ROOT).chain(FORM) {
+    for f in NEUTRAL_FILES.iter().filter(|f| src.contains_key(**f)) {
+        let lines = regions(&src[*f]);
+        let (flat, line_flat) = joined(&lines, true);
+        for at in neutral_paths_out(f, &flat) {
+            errs.push(format!(
+                "{f}:{}: the error vocabulary names an item of the crate's outside it",
+                line_flat[at] + 1
+            ));
+        }
+    }
+    for f in ENC
+        .iter()
+        .chain(SEAM)
+        .chain(ROOT)
+        .chain(FORM)
+        .chain(NEUTRAL_FILES)
+    {
         if !src.contains_key(*f) {
             errs.push(format!(
                 "{f} is listed in tests/source.rs and is not in src/"
@@ -1312,6 +1413,7 @@ fn measure(src: &BTreeMap<String, String>) -> Result<(BTreeMap<Key, usize>, Vec<
     let enc_types: BTreeSet<String> = ENC
         .iter()
         .chain(SEAM)
+        .chain(NEUTRAL_FILES)
         .flat_map(|f| {
             let lines = regions(&src[*f]);
             types_defined(&joined(&lines, true).0)
@@ -6412,9 +6514,7 @@ fn a_set_up_step_that_writes_the_environment_unlisted_fails() {
 
 #[test]
 fn every_file_under_the_workflows_is_read() {
-    let r = PathBuf::from(std::env::var_os("TMPDIR").unwrap_or_else(|| "/tmp".into()))
-        .join(format!("supdb-next-workflows-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&r);
+    let r = common::scratch_name("workflows");
     let w = r.join(".github/workflows");
     std::fs::create_dir_all(w.join("nested/deeper")).expect("dirs");
     for (f, t) in [
@@ -7979,7 +8079,7 @@ fn a_seals_token_made_another_way_fails() {
         &edit(
             "src/db/zfile.rs",
             "use std::sync::Arc;\n",
-            "use std::sync::Arc;\n#[allow(dead_code)]\nstruct Fake;\nimpl crate::bytes::Bytes for Fake {\n    fn len(&self) -> u64 {\n        0\n    }\n    fn read_at(&self, _: u64, _: &mut [u8]) -> std::io::Result<()> {\n        Ok(())\n    }\n    fn lend_at(&self, _: u64, _: usize, t: T) -> Option<&[u8]> {\n        None\n    }\n}\n",
+            "use std::sync::Arc;\n#[allow(dead_code)]\nstruct Fake;\nimpl crate::bytes::Bytes for Fake {\n    fn len(&self) -> u64 {\n        0\n    }\n    fn read_at(&self, _: u64, _: &mut [u8]) -> supdb::Result<()> {\n        Ok(())\n    }\n    fn lend_at(&self, _: u64, _: usize, t: T) -> Option<&[u8]> {\n        None\n    }\n}\n",
         ),
         &["src/db/zfile.rs (Fake::lend_at): `fn lend_at(&self, _: u64, _: usize, t: T) -> Option<&[u8]> {` names `lend_at`"],
     );
@@ -8809,7 +8909,8 @@ fn a_writers_key_made_elsewhere_fails() {
 //   names a read's end, or is on `READS_THROUGH` with the read it reads
 //   through;
 // - the ends are what they are taken for: `Reader::end_slow` asks the
-//   cache's check, and `Entered::finish` goes to it.
+//   cache's check, and `Entered::finish` goes to it through the end's
+//   look (`Entered::look`), as the cursor's `Entered::finish_apart` does.
 //
 // What it cannot see: a read written with none of the listed functions,
 // one that walks the segments itself and hands nothing to a callback, and
@@ -9002,8 +9103,15 @@ fn read_ends_check(db_rs: &str) -> Result<(), String> {
     if !has("Reader::end_slow", ".check()") {
         bad.push("Reader::end_slow does not ask the cache's check".to_string());
     }
-    if !has("Entered::finish", ".end_slow(") {
-        bad.push("Entered::finish does not go to Reader::end_slow".to_string());
+    // `Entered::finish` and the cursor's `Entered::finish_apart` share
+    // the end's look (`Entered::look`), which goes to it.
+    if !has("Entered::look", ".end_slow(") {
+        bad.push("Entered::look does not go to Reader::end_slow".to_string());
+    }
+    for end in ["Entered::finish", "Entered::finish_apart"] {
+        if !has(end, ".look(") {
+            bad.push(format!("{end} does not go to Reader::end_slow"));
+        }
     }
     if bad.is_empty() {
         Ok(())
@@ -9039,13 +9147,13 @@ fn a_read_that_does_not_end_in_the_caches_check_fails() {
             "Reader::read_values: line ",
         ),
         (
-            "        let r = self.scan_in(from, limit, f);\n        entered.finish(r)\n",
-            "        let r = self.scan_in(from, limit, f);\n        drop(entered);\n        r\n",
+            "        let r = self.scan_in(from, limit, f);\n        entered.finish(r).map_err(crate::Error::from)\n",
+            "        let r = self.scan_in(from, limit, f);\n        drop(entered);\n        r.map_err(crate::Error::from)\n",
             "Reader::scan: line ",
         ),
         (
-            "        let r = self.count_in(key);\n        entered.finish(r)\n",
-            "        let r = self.count_in(key);\n        drop(entered);\n        r\n",
+            "        let r = self.count_in(key);\n        entered.finish(r).map_err(crate::Error::from)\n",
+            "        let r = self.count_in(key);\n        drop(entered);\n        r.map_err(crate::Error::from)\n",
             "Reader::count: line ",
         ),
         (
@@ -9078,7 +9186,7 @@ fn a_read_that_does_not_end_in_the_caches_check_fails() {
         let e = read_ends_check(&text.replacen(from, to, 1)).expect_err(says);
         assert!(e.contains(says), "{says}: {e}");
     }
-    let at = "    pub fn scan<F: FnMut(&[u8], &[u8])>(&self, from: &[u8], limit: usize, f: F) -> Result<usize> {\n";
+    let at = "    pub fn scan<F: FnMut(&[u8], &[u8])>(\n";
     assert_eq!(text.matches(at).count(), 1, "the red input's anchor");
     let new = "    pub fn read_first<F: FnMut(&[u8])>(&self, key: &[u8], mut f: F) -> Result<u64> {\n        \
                let _e = self.enter();\n        let st = self.state();\n        \
@@ -9221,8 +9329,10 @@ fn call_args(s: &[char], open: usize) -> (Vec<(usize, usize)>, usize) {
 /// (`error_bindings`). The words are the `format!`'s literal, or the
 /// message as written. Such a site drops the mark a failed sync carries
 /// (`vault::SyncFailed`), and with it the store's keeping of the failure:
-/// every one goes through `vault::context` or `vault::reworded`, which
-/// keep the mark, or is named in `REWORDED_EXEMPT` with its reason.
+/// every one goes through `vault::context`, `vault::damaged` or
+/// `vault::reworded`, which keep the mark, the caught error's kind (but
+/// for `damaged`'s) and the caught error as the source, or is named in
+/// `REWORDED_EXEMPT` with its reason.
 fn rewordings(src: &BTreeMap<String, String>) -> Vec<(String, usize, String, String)> {
     let mut out = Vec::new();
     for (file, text) in src.iter().filter(|(f, _)| f.ends_with(".rs")) {
@@ -9270,6 +9380,10 @@ fn rewordings(src: &BTreeMap<String, String>) -> Vec<(String, usize, String, Str
                 from = skip_ws(&s, from + 1);
             }
             let mut caught = error_bindings(&s[fn_at..i]);
+            // An error of a caught one's kind, whatever its words: a new
+            // error in the caught one's place, which leaves the caught one
+            // and the payload it carried behind.
+            let mut kinded = false;
             if ctor == "Error::new(" {
                 let kind: String = s[args[0].0..args[0].1]
                     .iter()
@@ -9277,6 +9391,7 @@ fn rewordings(src: &BTreeMap<String, String>) -> Vec<(String, usize, String, Str
                     .collect();
                 if let Some(name) = kind.strip_suffix(".kind()") {
                     caught.insert(name.to_string());
+                    kinded = true;
                 }
             }
             let words_of = |from: usize, to: usize| {
@@ -9322,15 +9437,16 @@ fn rewordings(src: &BTreeMap<String, String>) -> Vec<(String, usize, String, Str
                 for &(a, b) in &fargs[1..] {
                     shown.extend(words_of(a, b));
                 }
-                if shown.iter().any(|w| caught.contains(w)) {
+                if kinded || shown.iter().any(|w| caught.contains(w)) {
                     out.push((file.clone(), line_of[i] + 1, literal, fn_name.clone()));
                 }
             } else {
                 let msg: String = s[from..back_ws(&s, to)].iter().collect();
-                if let Some(name) = msg.strip_suffix(".to_string()") {
-                    if caught.contains(name) {
-                        out.push((file.clone(), line_of[i] + 1, msg, fn_name.clone()));
-                    }
+                let named = msg
+                    .strip_suffix(".to_string()")
+                    .is_some_and(|name| caught.contains(name));
+                if kinded || named {
+                    out.push((file.clone(), line_of[i] + 1, msg, fn_name.clone()));
                 }
             }
         }
@@ -9343,54 +9459,34 @@ fn rewordings(src: &BTreeMap<String, String>) -> Vec<(String, usize, String, Str
 /// sites of the function carry those words and the reason. A site is
 /// exempt by its name and its count: a second site under a name is red
 /// until it is counted here with the first.
-///
-/// The reads are here because they are counted: a `map_err` through
-/// `vault::context` on a read's path moved the code around the call, a
-/// few instructions a key on every read and scan of a store where nothing
-/// has failed (`scripts/cost.sh` against the base: `Reader::scan_blocks`
-/// +18.79 a scan, `compact_run` +16 an op), for a mark no read can carry.
 const REWORDED_EXEMPT: &[(&str, &str, &str, usize, &str)] = &[
-    (
-        "src/db.rs",
-        "kept_copy",
-        "e.to_string()",
-        1,
-        "a copy of the kept answer, which `kept_answer` words and never marks",
-    ),
-    (
-        "src/db.rs",
-        "merge_refusal_named",
-        "{e} (a merge {shape}, over {inputs} inputs)",
-        1,
-        "a writer's refusal of a key section past its limit alone (`is_recs_refusal`), never a sync's",
-    ),
-    (
-        "src/db.rs",
-        "pending_whole",
-        "refused: the newest manifest slot names {name} pending, a segment",
-        1,
-        "an open's refusal of a segment a newer release wrote (`ErrorKind::Unsupported`), never a sync's",
-    ),
     (
         "src/db/vault.rs",
         "master",
         "the caller's cipher could not be placed in memory kept out of a core file: {e}",
         1,
-        "the placement of the caller's key in locked memory, never a sync's",
+        "the placement of the caller's key in locked memory, kept as its words: no error to carry",
     ),
     (
-        "src/db/vault.rs",
-        "step_failed",
-        "the caller's cipher {step}: {e}",
+        "src/error.rs",
+        "marked",
+        "Marked(kind, e)",
         1,
-        "the caller's cipher's own failure to seal or open, never a sync's",
+        "the library's mark of a kind, which carries the caught error whole",
     ),
     (
         "src/db/vault.rs",
-        "context",
-        "{what}: {e}",
-        2,
-        "`context` itself, which marks what it words where the caught error was marked",
+        "sync_failed",
+        "SyncFailed(e)",
+        1,
+        "the mark itself, which carries the caught error whole",
+    ),
+    (
+        "src/db/vault.rs",
+        "copied",
+        "e.to_string()",
+        1,
+        "`copied` itself, a copy of an error with no raw code under it: its kind and its words, the mark left to whoever rewords it",
     ),
     (
         "src/db/zfile.rs",
@@ -9426,148 +9522,7 @@ const REWORDED_EXEMPT: &[(&str, &str, &str, usize, &str)] = &[
         "z sample: a group fails its own walk: {e}",
         1,
         "a group's walk: a ZError, never a sync's",
-    ),
-    (
-        "src/db.rs",
-        "compact_run",
-        "compact read: {e}",
-        1,
-        "a merge's read of an input's values, on whose path no sync is issued: never a sync's",
-    ),
-    (
-        "src/db.rs",
-        "part_via_ord",
-        "segment read: {e}",
-        1,
-        "a read of a segment's bytes, on whose path no sync is issued: never a sync's",
-    ),
-    (
-        "src/db.rs",
-        "part_read_z",
-        "segment read: {e}",
-        1,
-        "a read of a segment's bytes, on whose path no sync is issued: never a sync's",
-    ),
-    (
-        "src/db.rs",
-        "part_count_z",
-        "segment count: {e}",
-        1,
-        "a read of a segment's bytes, on whose path no sync is issued: never a sync's",
-    ),
-    (
-        "src/db.rs",
-        "part_scan_z",
-        "segment scan: {e}",
-        1,
-        "a read of a segment's bytes, on whose path no sync is issued: never a sync's",
-    ),
-    (
-        "src/db.rs",
-        "part_scan_rest",
-        "segment scan: {e}",
-        1,
-        "a read of a segment's bytes, on whose path no sync is issued: never a sync's",
-    ),
-    (
-        "src/db.rs",
-        "part_values_z",
-        "segment scan read: {e}",
-        2,
-        "a read of a segment's bytes, on whose path no sync is issued: never a sync's",
-    ),
-    (
-        "src/db.rs",
-        "raw_scan",
-        "segment scan: {e}",
-        1,
-        "a read of a segment's bytes, on whose path no sync is issued: never a sync's",
-    ),
-    (
-        "src/db.rs",
-        "cache_values",
-        "block cache read: {e}",
-        1,
-        "a read of a segment's bytes, on whose path no sync is issued: never a sync's",
-    ),
-    (
-        "src/db.rs",
-        "read_placed",
-        "segment read: {e}",
-        1,
-        "a read of a segment's bytes, on whose path no sync is issued: never a sync's",
-    ),
-    (
-        "src/db.rs",
-        "read_layers",
-        "segment read: {e}",
-        1,
-        "a read of a segment's bytes, on whose path no sync is issued: never a sync's",
-    ),
-    (
-        "src/db.rs",
-        "read_lone",
-        "segment read: {e}",
-        1,
-        "a read of a segment's bytes, on whose path no sync is issued: never a sync's",
-    ),
-    (
-        "src/db.rs",
-        "read_sources",
-        "segment read: {e}",
-        1,
-        "a read of a segment's bytes, on whose path no sync is issued: never a sync's",
-    ),
-    (
-        "src/db.rs",
-        "scan_merged",
-        "segment scan read: {e}",
-        1,
-        "a read of a segment's bytes, on whose path no sync is issued: never a sync's",
-    ),
-    (
-        "src/db.rs",
-        "count_in",
-        "segment count: {e}",
-        1,
-        "a read of a segment's bytes, on whose path no sync is issued: never a sync's",
-    ),
-    (
-        "src/db.rs",
-        "emit_over",
-        "block cache read: {e}",
-        1,
-        "a read of a segment's bytes, on whose path no sync is issued: never a sync's",
-    ),
-    (
-        "src/db.rs",
-        "scan",
-        "segment scan: {e}",
-        1,
-        "a read of a segment's bytes, on whose path no sync is issued: never a sync's",
-    ),
-    (
-        "src/db.rs",
-        "scan_until",
-        "segment scan: {e}",
-        1,
-        "a read of a segment's bytes, on whose path no sync is issued: never a sync's",
-    ),
-    (
-        "src/db.rs",
-        "values_at",
-        "block cache read: {e}",
-        1,
-        "a read of a segment's bytes, on whose path no sync is issued: never a sync's",
-    ),
-    (
-        "src/db.rs",
-        "values",
-        "segment scan read: {e}",
-        1,
-        "a read of a segment's bytes, on whose path no sync is issued: never a sync's",
-    ),
-];
+    ),];
 
 /// What is wrong with `hits` against `REWORDED_EXEMPT`: each site under no
 /// exemption, and each exemption that does not name as many sites as it
@@ -9582,7 +9537,7 @@ fn rewording_faults(hits: &[(String, usize, String, String)]) -> Vec<String> {
         .iter()
         .filter(|(f, _, lit, func)| under(f, func, lit).is_none())
         .map(|(f, ln, lit, func)| {
-            format!("{f}:{ln}: {func}: \"{lit}\": outside vault::context and vault::reworded")
+            format!("{f}:{ln}: {func}: \"{lit}\": outside vault's rewordings")
         })
         .collect();
     for (i, (ef, efn, el, n, why)) in REWORDED_EXEMPT.iter().enumerate() {
@@ -9627,14 +9582,14 @@ fn a_site_planted_beside_an_exempt_one_is_red() {
         "premise: the tree is green"
     );
     hits.push((
-        "src/db.rs".to_string(),
+        "src/db/zfile.rs".to_string(),
         1,
-        "segment scan: {e}".to_string(),
-        "raw_scan".to_string(),
+        "z build: the stride trailer: {e}".to_string(),
+        "write_stride".to_string(),
     ));
     let faults = rewording_faults(&hits);
     assert!(
-        faults.len() == 1 && faults[0].contains("raw_scan") && faults[0].contains("names 2"),
+        faults.len() == 1 && faults[0].contains("write_stride") && faults[0].contains("names 2"),
         "a second site under an exempt name: {faults:?}"
     );
     hits.pop();
@@ -9654,55 +9609,58 @@ fn a_site_planted_beside_an_exempt_one_is_red() {
 /// The check finds a site planted in each of the shapes it reads, on one
 /// line and across lines -- the caught error shown inline, under another
 /// name, by position and through `to_string`, under a kind that is the
-/// caught error's own, and the caught error's words alone -- and none in a
+/// caught error's own, the caught error's words alone, and an error of its kind in words of its own -- and none in a
 /// test module, through `context` or `reworded`, or that shows no error.
 #[test]
 fn a_planted_rewording_is_found() {
     let planted = r#"
-fn a(e: std::io::Error) -> std::io::Error {
+fn a(e: std::io::Error) -> supdb::Error {
     err(&format!("segment read: {e}"))
 }
-fn b(r: std::io::Result<()>) -> std::io::Result<()> {
+fn b(r: supdb::Result<()>) -> supdb::Result<()> {
     r.map_err(|e| {
         std::io::Error::other(format!(
             "seal finish: {e:?}"
         ))
     })
 }
-fn c(e: std::io::Error) -> std::io::Error {
+fn c(e: std::io::Error) -> supdb::Error {
     std::io::Error::new(std::io::ErrorKind::InvalidData, format!("x: {e}"))
 }
-fn d(e: std::io::Error) -> std::io::Error {
+fn d(e: std::io::Error) -> supdb::Error {
     vault::context(e, "segment read")
 }
-fn h(e: std::io::Error) -> std::io::Error {
+fn h(e: std::io::Error) -> supdb::Error {
     std::io::Error::new(e.kind(), format!("of its kind: {e}"))
 }
-fn i(r: std::io::Result<()>) -> std::io::Result<()> {
+fn i(r: supdb::Result<()>) -> supdb::Result<()> {
     r.map_err(|failed| err(&format!("another name: {failed}")))
 }
-fn j(e: std::io::Error) -> std::io::Error {
+fn j(e: std::io::Error) -> supdb::Error {
     std::io::Error::other(format!("by position: {}", e))
 }
-fn k(e: &std::io::Error) -> std::io::Error {
+fn k(e: &std::io::Error) -> supdb::Error {
     err(&format!("its words: {}", e.to_string()))
 }
-fn l(held: &Option<std::io::Error>) -> std::io::Error {
+fn l(held: &Option<std::io::Error>) -> supdb::Error {
     let kept = held.as_ref().expect("one");
     std::io::Error::new(kept.kind(), kept.to_string())
 }
-fn m(e: std::io::Error) -> std::io::Error {
+fn m(e: std::io::Error) -> supdb::Error {
     vault::reworded(&e, format!("of its kind: {e}"))
 }
-fn n(count: u64) -> std::io::Error {
+fn n(count: u64) -> supdb::Error {
     std::io::Error::new(std::io::ErrorKind::Other, format!("{} keys", count))
 }
-fn f(n: u64) -> std::io::Error {
+fn f(n: u64) -> supdb::Error {
     err(&format!("{n} keys: {e_count}"))
+}
+fn m(e: std::io::Error) -> supdb::Error {
+    std::io::Error::new(e.kind(), "of its kind, in words of its own")
 }
 #[cfg(test)]
 mod tests {
-    fn g(e: std::io::Error) -> std::io::Error {
+    fn g(e: std::io::Error) -> supdb::Error {
         err(&format!("in a test: {e}"))
     }
 }
@@ -9721,7 +9679,8 @@ mod tests {
             "another name: {failed}",
             "by position: {}",
             "its words: {}",
-            "kept.to_string()"
+            "kept.to_string()",
+            "\"of its kind, in words of its own\""
         ],
         "{hits:?}"
     );
@@ -10065,4 +10024,464 @@ fn a_row_with_no_item_fails_and_so_does_an_arm_the_suite_does_not_have() {
         let e = check_hidden(&src, &classed, &engines).expect_err("a class the list lacks");
         assert!(e.contains("a class the list does not have"), "{e}");
     }
+}
+
+/// The `io::ErrorKind`s the library names outside its tests, each with the
+/// line it is named on, and the kinds `error.rs`'s map (`kind_of`) gives an
+/// arm of their own.
+fn io_kinds_named(
+    src: &BTreeMap<String, String>,
+) -> (Vec<(String, usize, String)>, BTreeSet<String>) {
+    const OURS: &[&str] = &[
+        "Io", "Damaged", "Exists", "NoStore", "Locked", "Refused", "WrongKey", "Kept", "Internal",
+    ];
+    let mut named = Vec::new();
+    for (file, text) in src
+        .iter()
+        .filter(|(f, _)| f.ends_with(".rs") && *f != "src/error.rs")
+    {
+        for (ln, l) in regions(text).iter().enumerate() {
+            if l.test {
+                continue;
+            }
+            let code = l.code.as_str();
+            let mut at = 0;
+            while let Some(i) = code[at..].find("ErrorKind::") {
+                let start = at + i;
+                let name: String = code[start + "ErrorKind::".len()..]
+                    .chars()
+                    .take_while(|c| c.is_alphanumeric() || *c == '_')
+                    .collect();
+                // The library's own kind, named as `crate::ErrorKind` or
+                // `supdb::ErrorKind`, is not one of the system's.
+                let ours = code[..start].ends_with("crate::") || code[..start].ends_with("supdb::");
+                if !(ours || name.is_empty() || OURS.contains(&name.as_str())) {
+                    named.push((file.clone(), ln + 1, name));
+                }
+                at = start + "ErrorKind::".len();
+            }
+        }
+    }
+    let map = &src["src/error.rs"];
+    let body = &map[map.find("fn kind_of").expect("the map")..];
+    let body = &body[..body.find("\n}\n").expect("the map's end")];
+    let mut arms = BTreeSet::new();
+    let mut at = 0;
+    while let Some(i) = body[at..].find("K::") {
+        let s = at + i + 3;
+        let name: String = body[s..]
+            .chars()
+            .take_while(|c| c.is_alphanumeric() || *c == '_')
+            .collect();
+        arms.insert(name);
+        at = s;
+    }
+    (named, arms)
+}
+
+/// No error becomes the system's (`ErrorKind::Io`) by falling through the
+/// map: every `io::ErrorKind` the library makes an error of, or matches
+/// one by, has an arm of its own in `kind_of`, which reads the library's
+/// kind from it.
+#[test]
+fn every_io_kind_the_library_names_has_its_arm_in_the_map() {
+    let (named, arms) = io_kinds_named(&sources(&root()));
+    assert!(
+        named.len() > 50,
+        "premise: the library's kinds found: {}",
+        named.len()
+    );
+    let missing: Vec<String> = named
+        .iter()
+        .filter(|(_, _, k)| !arms.contains(k))
+        .map(|(f, ln, k)| format!("{f}:{ln}: ErrorKind::{k}"))
+        .collect();
+    assert!(
+        missing.is_empty(),
+        "kinds the library names with no arm of their own in error.rs's map:\n  {}",
+        missing.join("\n  ")
+    );
+}
+
+/// A kind named in the library and taken out of the map is found.
+#[test]
+fn a_kind_the_map_has_no_arm_for_is_found() {
+    let mut src = sources(&root());
+    let map = src["src/error.rs"].replace("K::Deadlock", "K::Other");
+    src.insert("src/error.rs".to_string(), map);
+    let (named, arms) = io_kinds_named(&src);
+    assert!(
+        named.iter().any(|(_, _, k)| k == "Deadlock") && !arms.contains("Deadlock"),
+        "the planted gap is found"
+    );
+}
+
+/// The error vocabulary names nothing of either side: a path to the
+/// cipher's module planted in `error.rs` is refused.
+#[test]
+fn the_error_vocabulary_naming_a_side_fails() {
+    let listed = couplings(&root());
+    let src = edited("src/error.rs", |t| {
+        format!("{t}\npub(crate) fn probe() -> usize {{ crate::crypt::NONCE }}\n")
+    });
+    let e = check(&src, &listed).expect_err("a path to the cipher from the error module");
+    assert!(
+        e.contains("src/error.rs:") && e.contains("names an item of the crate's outside it"),
+        "{e}"
+    );
+}
+
+/// The error vocabulary is named by the encryption side as std's is, and
+/// nothing else of the crate is: a path from the cipher's module to the
+/// segment reader stays a path out, beside every `crate::Result` there.
+#[test]
+fn the_encryption_side_naming_the_crate_beyond_its_error_fails() {
+    let listed = couplings(&root());
+    let src = edited("src/crypt.rs", |t| {
+        format!("{t}\npub fn probe() -> crate::Result<usize> {{ Ok(crate::blob::Blob::<crate::bytes::VecBytes>::probe_len()) }}\n")
+    });
+    let e = check(&src, &listed).expect_err("a path to the reader from the cipher");
+    assert!(
+        e.contains("src/crypt.rs path out of the encryption modules code: 1 > 0"),
+        "{e}"
+    );
+}
+
+/// A form's method given to the crate's `Error`, named bare, is counted
+/// as a method of a type both sides name; one given to std's `io::Error`,
+/// written from `std`, is std's and not counted, though its last word is
+/// the same.
+#[test]
+fn a_forms_impl_of_the_crates_error_is_counted_and_of_stds_is_not() {
+    let listed = couplings(&root());
+    let src = edited("src/db/zpages.rs", |t| {
+        format!("{t}\nuse crate::Error;\ntrait WallProbe {{}}\nimpl WallProbe for Error {{}}\n")
+    });
+    let e = check(&src, &listed).expect_err("a form's impl of the crate's error");
+    assert!(
+        e.contains("src/db/zpages.rs impl of a seam or encryption type code: 1 > 0"),
+        "{e}"
+    );
+    let src = edited("src/db/zpages.rs", |t| {
+        format!("{t}\ntrait WallProbe {{}}\nimpl WallProbe for std::io::Error {{}}\n")
+    });
+    check(&src, &listed).expect("an impl of std's io::Error is std's");
+}
+
+// ---------------------------------------------------------------------------
+// The sleeps: a sleep in a test is an item with its reason.
+//
+// Every `sleep` in `tests/` and in the library's test code (`cfg(test)`)
+// is counted by (file, scope) and held exactly to `tests/data/sleeps.txt`,
+// where each kept one says why no count can stand in for it; across a
+// change, `sh scripts/check.sh lists` holds the file to going down
+// (scripts/ratchet.py). A test waits for the count an event leaves
+// (`tests/common`'s `wait_for`), never for time to pass. The count reads
+// the code: a call (`thread::sleep(..)`, `sleep(..)`), and the function
+// handed over as a value (`.unlent(thread::sleep)`), but not a method of
+// that name (`.sleep()`) or its definition (`fn sleep`). A `use` that
+// brings a sleep in is refused, since a call through a rename holds no
+// `sleep` the count sees. `SUPDB_SLEEPS_PRINT=1` prints the measured table
+// in the file's format.
+// ---------------------------------------------------------------------------
+
+type SleepKey = (String, String);
+
+/// Every `.rs` file under `tests/`, by path from the root.
+fn test_sources(root: &Path) -> BTreeMap<String, String> {
+    fn walk(dir: &Path, root: &Path, out: &mut BTreeMap<String, String>) {
+        let mut entries: Vec<PathBuf> = std::fs::read_dir(dir)
+            .expect("tests/ lists")
+            .map(|e| e.expect("an entry").path())
+            .collect();
+        entries.sort();
+        for p in entries {
+            if p.is_dir() {
+                walk(&p, root, out);
+            } else if p.extension().is_some_and(|e| e == "rs") {
+                let rel = p
+                    .strip_prefix(root)
+                    .unwrap()
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                let bytes = std::fs::read(&p).expect("a file under tests/ reads");
+                out.insert(rel, String::from_utf8_lossy(&bytes).into_owned());
+            }
+        }
+    }
+    let mut out = BTreeMap::new();
+    walk(&root.join("tests"), root, &mut out);
+    out
+}
+
+/// The library's sources and the tests', together.
+fn all_sources(root: &Path) -> BTreeMap<String, String> {
+    let mut out = sources(root);
+    out.extend(test_sources(root));
+    out
+}
+
+/// The sleeps of `src`, by (file, scope), with the lines of each; or the
+/// lines that bring a sleep in by a `use`.
+#[allow(clippy::type_complexity)]
+fn sleeps_measure(
+    src: &BTreeMap<String, String>,
+) -> Result<(BTreeMap<SleepKey, usize>, BTreeMap<SleepKey, Vec<usize>>), String> {
+    let mut counts: BTreeMap<SleepKey, usize> = BTreeMap::new();
+    let mut at: BTreeMap<SleepKey, Vec<usize>> = BTreeMap::new();
+    let mut errs = Vec::new();
+    for (f, text) in src.iter().filter(|(f, _)| f.ends_with(".rs")) {
+        let all = f.starts_with("tests/");
+        let lines = regions(text);
+        let (s, line_of) = joined(&lines, true);
+        let ws = words(&s);
+        for (k, (i, w)) in ws.iter().enumerate() {
+            if w != "sleep" {
+                continue;
+            }
+            let l = &lines[line_of[*i]];
+            if !all && !l.test {
+                continue;
+            }
+            if k > 0 && ws[k - 1].1 == "fn" {
+                continue;
+            }
+            let before = back_ws(&s, *i);
+            if before > 0 && s[before - 1] == '.' {
+                continue;
+            }
+            // Inside a `use`: the last `use` before it with no `;` between.
+            let in_use = ws[..k]
+                .iter()
+                .rev()
+                .find(|(_, w)| w == "use")
+                .is_some_and(|(u, _)| !s[*u..*i].contains(&';'));
+            let ln = line_of[*i] + 1;
+            if in_use {
+                errs.push(format!(
+                    "{f}:{ln}: a use that brings a sleep in, which the sleep count cannot follow through a rename: call it as thread::sleep"
+                ));
+                continue;
+            }
+            let key = (f.clone(), l.scope.clone());
+            *counts.entry(key.clone()).or_insert(0) += 1;
+            at.entry(key).or_default().push(ln);
+        }
+    }
+    if errs.is_empty() {
+        Ok((counts, at))
+    } else {
+        Err(errs.join("\n"))
+    }
+}
+
+/// `tests/data/sleeps.txt`: file, scope, count, reason.
+fn sleeps_parse(text: &str) -> Result<BTreeMap<SleepKey, usize>, String> {
+    let mut out = BTreeMap::new();
+    for (i, l) in text.lines().enumerate() {
+        if l.starts_with('#') || l.trim().is_empty() {
+            continue;
+        }
+        let c: Vec<&str> = l.split('\t').collect();
+        let bad = |why: &str| format!("tests/data/sleeps.txt line {}: {why}: {l}", i + 1);
+        if c.len() < 4 || c[3].trim().is_empty() {
+            return Err(bad("four columns, the last a reason"));
+        }
+        let n: usize = c[2]
+            .parse()
+            .map_err(|_| bad("a count that is not a number"))?;
+        if n == 0 {
+            return Err(bad("a count of zero"));
+        }
+        if out.insert((c[0].into(), c[1].into()), n).is_some() {
+            return Err(bad("a key listed twice"));
+        }
+    }
+    Ok(out)
+}
+
+/// The sleeps' verdict over `src` against the listed table.
+fn sleeps_check(src: &BTreeMap<String, String>, listed: &str) -> Result<(), String> {
+    let want = sleeps_parse(listed)?;
+    let (have, at) = sleeps_measure(src)?;
+    if std::env::var_os("SUPDB_SLEEPS_PRINT").is_some() {
+        for ((file, scope), n) in &have {
+            let lines: Vec<String> = at[&(file.clone(), scope.clone())]
+                .iter()
+                .map(|l| l.to_string())
+                .collect();
+            println!("{file}\t{scope}\t{n}\t? {}", lines.join(","));
+        }
+    }
+    let keys: BTreeSet<&SleepKey> = have.keys().chain(want.keys()).collect();
+    let mut errs = Vec::new();
+    for k in keys {
+        let (h, w) = (
+            have.get(k).copied().unwrap_or(0),
+            want.get(k).copied().unwrap_or(0),
+        );
+        if h == w {
+            continue;
+        }
+        let (file, scope) = k;
+        let lines = at
+            .get(k)
+            .map(|v| {
+                v.iter()
+                    .map(|l| l.to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            })
+            .unwrap_or_default();
+        errs.push(if h > w {
+            format!("{file} {scope}: {h} > {w} listed: a sleep with no reason (lines {lines}); wait for the count the event leaves, or list it with why none can")
+        } else {
+            format!("{file} {scope}: {h} < {w} listed: lower tests/data/sleeps.txt")
+        });
+    }
+    if errs.is_empty() {
+        Ok(())
+    } else {
+        Err(errs.join("\n"))
+    }
+}
+
+fn sleeps_listed(root: &Path) -> String {
+    std::fs::read_to_string(root.join("tests/data/sleeps.txt"))
+        .expect("tests/data/sleeps.txt reads")
+}
+
+#[test]
+fn every_sleep_in_a_test_is_listed_with_its_reason() {
+    let root = root();
+    if let Err(e) = sleeps_check(&all_sources(&root), &sleeps_listed(&root)) {
+        panic!("the sleeps:\n{e}");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The scratch directory: one helper (`tests/common`'s `scratch`), unique by
+// construction. No other file under `tests/` names the temp directory or
+// spells a store's scratch name by hand, so no file keeps a copy of its own.
+// ---------------------------------------------------------------------------
+
+/// The lines of `src` (the tests' files) that make a scratch place by hand.
+fn scratch_copies(src: &BTreeMap<String, String>) -> Vec<String> {
+    let home = "tests/common/mod.rs";
+    // Spelled in two pieces, so this file's own text is not a hit.
+    let prefix = ["supdb", "next-"].join("-");
+    let mut out = Vec::new();
+    for (f, text) in src.iter().filter(|(f, _)| f.ends_with(".rs") && *f != home) {
+        for (i, l) in regions(text).iter().enumerate() {
+            let c: Vec<char> = l.flat.chars().collect();
+            if words(&c).iter().any(|(_, w)| w == "temp_dir") {
+                out.push(format!(
+                    "{f}:{}: the temp directory named outside tests/common: make a scratch place with common::scratch",
+                    i + 1
+                ));
+            } else if l.code.contains(&prefix) {
+                out.push(format!(
+                    "{f}:{}: a scratch name spelled by hand: make it with common::scratch",
+                    i + 1
+                ));
+            }
+        }
+    }
+    out
+}
+
+#[test]
+fn the_tests_make_scratch_places_through_the_one_helper() {
+    let copies = scratch_copies(&test_sources(&root()));
+    assert!(copies.is_empty(), "{}", copies.join("\n"));
+}
+
+#[test]
+fn a_helper_of_a_files_own_fails_the_scratch_check() {
+    let helper = "fn dir(name: &str) -> PathBuf {\n    let d = std::env::temp_dir().join(name);\n    let _ = std::fs::remove_dir_all(&d);\n    d\n}\n";
+    for (f, planted) in [
+        ("tests/planted.rs", helper.to_string()),
+        (
+            "tests/planted.rs",
+            format!(
+                "fn d() -> String {{ format!(\"{}x-{{}}\", std::process::id()) }}\n",
+                ["supdb", "next-"].join("-")
+            ),
+        ),
+        (
+            "tests/common/other.rs",
+            "use std::env::temp_dir;\nfn d() { let _ = temp_dir(); }\n".to_string(),
+        ),
+    ] {
+        let mut src = test_sources(&root());
+        src.insert(f.to_string(), planted.clone());
+        let e = scratch_copies(&src);
+        assert!(
+            e.iter().any(|l| l.starts_with(&format!("{f}:"))),
+            "{planted}: {e:?}"
+        );
+    }
+    // The helper's own file is the one place the temp directory is named.
+    assert!(test_sources(&root())["tests/common/mod.rs"].contains("temp_dir"));
+}
+
+#[test]
+fn an_unlisted_sleep_fails_and_a_listed_one_passes() {
+    let root = root();
+    let listed = sleeps_listed(&root);
+    // A sleep put first in a test of tests/db.rs, which lists none for it.
+    let probe = "a_sleep_planted_for_the_check";
+    let planted = |body: &str| {
+        let mut src = all_sources(&root);
+        let t = src["tests/db.rs"].clone();
+        src.insert(
+            "tests/db.rs".into(),
+            format!("{t}\n#[test]\nfn {probe}() {{\n{body}\n}}\n"),
+        );
+        src
+    };
+    for body in [
+        "    std::thread::sleep(std::time::Duration::from_millis(1));",
+        "    thread::sleep(D);",
+        "    let f = std::thread::sleep;\n    f(D);",
+        "    [D].into_iter().for_each(std::thread::sleep);",
+    ] {
+        let e = sleeps_check(&planted(body), &listed).expect_err(body);
+        assert!(
+            e.contains(&format!("tests/db.rs {probe}: 1 > 0 listed")),
+            "{body}: {e}"
+        );
+    }
+    // Brought in by a use: refused, whatever it is called by.
+    for body in [
+        "    use std::thread::sleep;\n    sleep(D);",
+        "    use std::thread::{sleep as nap};\n    nap(D);",
+        "    use std::thread::{\n        self,\n        sleep,\n    };\n    sleep(D);",
+    ] {
+        let e = sleeps_check(&planted(body), &listed).expect_err(body);
+        assert!(e.contains("a use that brings a sleep in"), "{body}: {e}");
+    }
+    // Listed, it passes; a method or a definition of the name is no sleep.
+    let src = planted("    std::thread::sleep(D);");
+    let more = format!("{listed}tests/db.rs\t{probe}\t1\ta reason\n");
+    sleeps_check(&src, &more).expect("listed");
+    let src = planted("    gate.sleep();\n    fn sleep() {}");
+    sleeps_check(&src, &listed).expect("a method and a definition");
+    // In the library, test code counts and the engine's does not.
+    let mut src = all_sources(&root);
+    let t = src["src/db/zselect.rs"].clone();
+    src.insert(
+        "src/db/zselect.rs".into(),
+        format!("{t}\nfn engine_pause() {{ std::thread::sleep(D); }}\n#[cfg(test)]\nmod planted_sleeps {{\n    fn {probe}() {{\n        std::thread::sleep(D);\n    }}\n}}\n"),
+    );
+    let e = sleeps_check(&src, &listed).expect_err("a unit test's sleep");
+    assert!(
+        e.contains(&format!("src/db/zselect.rs {probe}: 1 > 0 listed"))
+            && !e.contains("engine_pause"),
+        "{e}"
+    );
+    // A listed one gone: the file is lowered.
+    let more = format!("{listed}tests/db.rs\t{probe}\t1\ta reason\n");
+    let e = sleeps_check(&all_sources(&root), &more).expect_err("lowered");
+    assert!(e.contains("lower tests/data/sleeps.txt"), "{e}");
 }

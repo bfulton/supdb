@@ -69,8 +69,7 @@ fn a_store_of_long_names_opens_in_a_process_that_made_none() {
     if std::env::var_os(CHILD).is_some() {
         return;
     }
-    let d = std::env::temp_dir().join(format!("supdb-next-longnames-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&d);
+    let d = common::scratch_name("longnames");
     let out = std::process::Command::new(std::env::current_exe().unwrap())
         .args([
             "the_child_writes_a_store_of_long_names",

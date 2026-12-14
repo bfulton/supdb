@@ -1604,6 +1604,36 @@ such citation to its commit.
   Done when errors are a type whose kinds a caller matches, a `Txn` reads
   its writes by key, a scan can be held as an iterator with the callback's
   rate unmoved, and a job builds at `rust-version`.
+- [ ] **A cursor that lends in place from the mapped walk.** A scan held as
+  a cursor (`Reader::cursor`) copies each value it hands over, where the
+  callback is lent each value in place, and on the ordered load's store it
+  reads behind LMDB in cells the callback wins in both sittings: the scan
+  on one thread 0.90x in one sitting, the scan on two threads 0.98x and
+  the mixed scan on two threads 0.92x in the other, where the callback
+  reads 1.27-1.96x
+  (`sh bench/scripts/pair.sh supdb-cursor lmdb 300000 --passes load,scan,scan-threaded,mixes,scan-mixed,lag --reps 4`
+  beside the same for `supdb lmdb`, at `9ba8e0d8`). On the shuffled
+  load's store the cursor reads 1.7-1.95x of LMDB at every point. A value
+  is lent only for its callback's length, so the cursor walks a page at
+  a time and copies it; lending in place needs each source's walk to stop
+  and resume between two values in the state the cursor holds --
+  `Blob::scan_at_in`, the block path (`Reader::scan_blocks`) and the
+  merges over pieces and the live table -- with what they lend kept
+  standing until the next value is asked for. `supdb-cursor` is the arm
+  that measures it. Done when the cursor reads at or above LMDB in every
+  scan cell of both loads, in both sittings.
+- [ ] **A scan with the registers it had before the error type.** With
+  every public call answering `supdb::Result` (`69f814ac`),
+  `Reader::scan` on the compact and stride scans moves three values through
+  the stack that it kept in registers: 422,979 instructions of its own
+  over `lag0_probe supdb-nocachezpages 100000 1` toggled on
+  `supdb_bench::engines::supdb_range`, where `c92220ab` reads 414,979, and
+  `Reader::scan` +1.001 an op in `sh scripts/cost.sh 80ca119 scan_z` at
+  `eb36ca7c`, held by a bound in `scripts/cost-hot.txt`. The scan's own
+  conversion of its answer is not it: `scan` answering `io::Result` reads
+  the same. The spill is in a function the change reaches that is inlined
+  into `scan`. Done when that function is named, the spill is taken out,
+  `lag0_probe`'s `scan` reads 414,979 or less, and the bound is gone.
 - [ ] **Tests that wait for a count, and runs nobody starts.** Tests sleep
   where a count would say the event happened, the test files each carry a
   copy of the scratch-directory helper, nothing measures which lines the
@@ -1612,3 +1642,24 @@ such citation to its commit.
   `tests/common` has the one helper, a coverage run names the engine's
   lines no test reaches, and a scheduled job runs the fuzz for hours under
   each switch and banks what it finds.
+- [ ] **Wave 1's lines no test reaches.** The code and tests merged after
+  `tests/data/unreached.txt` was measured left 163 functions with lines no
+  test reaches beyond their rows (a whole cover run of ddf5f02d), listed as
+  measured, most of kind `untested`: `Maint::plan_once`, `Db::create` and
+  `Db::open`'s refusals, `Blob::check_as_read`'s lazy key checks among
+  them. Done when each is reached by a test or given the kind its lines
+  are, with its reason, and the list stands at what the tests reach.
+- [ ] **A cover job every change runs.** The cover group runs by hand
+  (`.github/workflows/cover.yml`), since three whole runs of it on one
+  tree do not agree: eighteen functions differ between them within their
+  rows -- `Reader::abandon_by_writer`, `ZFile::seek`,
+  `ZCursor::walk_inner`, `Reader::part_seek_z`,
+  `Reader::memory_census_with`, `Maint::idle_now`, `Maint::fall_asleep`,
+  `Reader::cache_seek_exact`, `Reader::cache_cut`,
+  `Reader::publish_snapshot`, `Seg::may_reach`, `SeqTo::load`,
+  `SnapArena::reserve`, `OrdIndex::top_late`, `Encrypted::keep_with` and
+  the race rows `Db::seal_live`, `Maint::second_look_due` and
+  `Reader::settle_each` -- and `Snapshot::peek`'s row stands for an
+  inlining the instrumented build decides. Done when three whole runs on
+  an unchanged tree agree on every row and the group is back in
+  `ci.yml`.

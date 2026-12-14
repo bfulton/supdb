@@ -40,6 +40,7 @@ Reader::ord_point_reads	-	a test seam or a counter: reads or sets the store's bo
 Reader::read_all	read,read_z,read_s,work
 Reader::scan	scan,scan_long,scan_z,scan_long_z,scan_s,scan_long_s,work,land
 Reader::scan_page	-	a scan by the page: `scan` beneath it, which the scan probes count, and a copy of the last key a page hands over; no probe walks by the page
+Reader::cursor	-	a scan held as a cursor: `scan`'s walk beneath it, a page at a time, which the scan probes count, and a copy of each value it hands over; no probe scans by a cursor (bench/examples/cursor_probe prices it beside the callback)
 Reader::forms_trims_begun	-	a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
 Reader::retired_waiting	-	a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
 Reader::block_state	-	a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
@@ -417,6 +418,9 @@ Reader::delete_if	-	the same write's delete, as Reader::delete
 Reader::cond_insert_held	-	a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
 Reader::hold_cond_inserts	-	a test seam that holds a conditional write between its probe and its insert, at no key, entry, block or step of an operation
 Reader::hold_rmw_reads	-	a test seam that holds a read-modify-write between its read and its put on condition, at no key, entry, block or step of an operation
+Reader::hold_drain_ask	-	a test seam that holds a flush between handing its seal and asking for its drain, at no key, entry, block or step of an operation
+Reader::drain_ask_held	-	a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
+Reader::release_drain_ask	-	a test seam that lets the flush go from that hold, at no key, entry, block or step of an operation
 Reader::hold_own_seals	-	a test seam that holds the writer's own write into a shared live table past each seal it makes for room, at no key, entry, block or step of an operation
 Reader::own_seal_held	-	a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
 Reader::release_own_seal	-	a test seam that lets the writer's own write go from that hold, at no key, entry, block or step of an operation

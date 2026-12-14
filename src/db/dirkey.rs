@@ -334,7 +334,7 @@ mod sys {
         format!("{doing}: {e}{hint}")
     }
 
-    pub fn state(dir: &Path) -> Result<DirState> {
+    pub fn state(dir: &Path) -> crate::Result<DirState> {
         let d = std::fs::File::open(dir)?;
         Ok(match policy(&d)? {
             None => DirState::Plain,
@@ -347,7 +347,7 @@ mod sys {
         })
     }
 
-    pub fn protect(dir: &Path, key: &DirKey) -> Result<()> {
+    pub fn protect(dir: &Path, key: &DirKey) -> crate::Result<()> {
         let d = std::fs::File::open(dir)?;
         let refuse = |e: Error, doing: &str| super::refused(dir, &why(&e, doing));
         let identifier = add(&d, key).map_err(|e| refuse(e, "the kernel did not take the key"))?;
@@ -358,32 +358,33 @@ mod sys {
             return Ok(());
         }
         let mut arg = want;
-        ask(&d, SET_POLICY, &mut arg).map_err(|e| {
+        (ask(&d, SET_POLICY, &mut arg).map_err(|e| {
             // The key was handed over for nothing: given back, unless a
             // store already open under it holds it too, which the kernel
             // answers by keeping it.
             let _ = remove(&d, identifier);
             refuse(e, "the directory was not encrypted")
-        })
+        }))
+        .map_err(crate::Error::from)
     }
 
-    pub fn unlock(dir: &Path, key: &DirKey) -> Result<()> {
+    pub fn unlock(dir: &Path, key: &DirKey) -> crate::Result<()> {
         let d = std::fs::File::open(dir)?;
         let Some(has) = policy(&d)? else {
-            return Err(super::refused(
+            return Err(crate::Error::from(super::refused(
                 dir,
                 "a key was given, and the directory is not encrypted",
-            ));
+            )));
         };
         let identifier = add(&d, key)
             .map_err(|e| super::refused(dir, &why(&e, "the kernel did not take the key")))?;
         if has != ours(identifier) {
             // Not this store's key: handed over, and so given back.
             let _ = remove(&d, identifier);
-            return Err(super::refused(
+            return Err(crate::Error::from(super::refused(
                 dir,
                 "the directory is encrypted under another key or another policy",
-            ));
+            )));
         }
         Ok(())
     }
@@ -419,41 +420,40 @@ mod sys {
         }
     }
 
-    pub fn lock(dir: &Path, key: &DirKey) -> Result<bool> {
+    pub fn lock(dir: &Path, key: &DirKey) -> crate::Result<bool> {
         let d = filesystem_root(dir)?;
         // The identifier is the kernel's to derive, so the key is handed
         // over to learn it; a key not held before is held for the moment
         // between the two requests.
         let identifier = add(&d, key)?;
-        remove(&d, identifier)
+        remove(&d, identifier).map_err(crate::Error::from)
     }
 }
 
 #[cfg(not(target_os = "linux"))]
 mod sys {
     use super::{DirKey, DirState};
-    use std::io::Result;
     use std::path::Path;
 
     const NONE: &str = "a key was given, and this platform has no directory encryption supdb can \
                         ask for (Linux's, on ext4 or f2fs)";
 
-    pub fn state(_dir: &Path) -> Result<DirState> {
+    pub fn state(_dir: &Path) -> crate::Result<DirState> {
         Ok(DirState::Plain)
     }
-    pub fn protect(dir: &Path, _key: &DirKey) -> Result<()> {
-        Err(super::refused(dir, NONE))
+    pub fn protect(dir: &Path, _key: &DirKey) -> crate::Result<()> {
+        Err(super::refused(dir, NONE).into())
     }
-    pub fn unlock(dir: &Path, _key: &DirKey) -> Result<()> {
-        Err(super::refused(dir, NONE))
+    pub fn unlock(dir: &Path, _key: &DirKey) -> crate::Result<()> {
+        Err(super::refused(dir, NONE).into())
     }
-    pub fn lock(dir: &Path, _key: &DirKey) -> Result<bool> {
-        Err(super::refused(dir, NONE))
+    pub fn lock(dir: &Path, _key: &DirKey) -> crate::Result<bool> {
+        Err(super::refused(dir, NONE).into())
     }
 }
 
 /// What the kernel says of the directory at `dir`.
-pub fn state(dir: &Path) -> Result<DirState> {
+pub fn state(dir: &Path) -> crate::Result<DirState> {
     sys::state(dir)
 }
 
@@ -467,20 +467,20 @@ pub fn state(dir: &Path) -> Result<DirState> {
 /// A store does not do this at its close: the key is one a second store,
 /// or a second process, may be open under, and a key given up under them
 /// is their next file refused. The caller knows when the last has closed.
-pub fn lock(dir: &Path, key: &DirKey) -> Result<bool> {
+pub fn lock(dir: &Path, key: &DirKey) -> crate::Result<bool> {
     sys::lock(dir, key)
 }
 
 /// `Db::create`'s half: the directory encrypted under the key, before
 /// anything is written into it, or the refusal.
 pub(crate) fn protect(dir: &Path, key: &DirKey) -> Result<()> {
-    sys::protect(dir, key)
+    sys::protect(dir, key).map_err(std::io::Error::from)
 }
 
 /// `Db::open`'s half, with a key: the key handed over and the directory's
 /// policy held to it, or the refusal.
 pub(crate) fn unlock(dir: &Path, key: &DirKey) -> Result<()> {
-    sys::unlock(dir, key)
+    sys::unlock(dir, key).map_err(std::io::Error::from)
 }
 
 /// `Db::open`'s half, with no key: an encrypted directory whose key the

@@ -223,6 +223,9 @@ pub mod index;
 // On wasm its writer half (`plan`, `encode`, the slack and fence arithmetic)
 // has no caller, because there is no writer there. Allowed on that target
 // only, so the native build keeps telling the truth about dead code.
+/// The library's error and the kinds a caller matches on.
+mod error;
+pub use error::{Error, ErrorKind, Result};
 /// The read path, over any `Bytes` source. Compiles on every target.
 pub mod blob;
 /// Where a reader's bytes come from. The seam the wasm build needed.
@@ -283,10 +286,10 @@ pub use db::vault::{
 pub use db::OneCounts;
 #[cfg(not(target_family = "wasm"))]
 pub use db::{
-    BackgroundIo, CondWrite, Db, Encryption, Isolation, KeyCheck, Options, Page, ReadAdvice,
-    Reader, ReaderStats, SegmentOptions, SegmentWrite, SegmentWriter, Stats, SyncPolicy, Txn,
-    Upkeep, ZHeat, ZPages, ZStride, MAX_KEY_LEN, MAX_VALUE_LEN, MERGE_AHEAD_WINDOW, STORE_FORMAT,
-    STORE_FORMAT_OLDEST,
+    BackgroundIo, CondWrite, Cursor, Db, Encryption, Isolation, KeyCheck, Options, Page,
+    ReadAdvice, Reader, ReaderStats, SegmentOptions, SegmentWrite, SegmentWriter, Stats,
+    SyncPolicy, Txn, Upkeep, ZHeat, ZPages, ZStride, MAX_KEY_LEN, MAX_VALUE_LEN,
+    MERGE_AHEAD_WINDOW, STORE_FORMAT, STORE_FORMAT_OLDEST,
 };
 #[cfg(all(not(target_family = "wasm"), feature = "testing"))]
 pub use db::{CreateSeam, HelperFault, ZInject};

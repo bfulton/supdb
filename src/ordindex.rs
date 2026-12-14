@@ -735,15 +735,15 @@ impl OrdIndex {
     /// describing a different segment -- an orphan a crashed merge left
     /// under an id handed out again later -- is refused here rather than
     /// believed.
-    pub fn open(path: &Path, keys: usize) -> Result<OrdIndex> {
-        Self::over(crate::db::vault::map(path)?, keys, None)
+    pub fn open(path: &Path, keys: usize) -> crate::Result<OrdIndex> {
+        Self::over(crate::db::vault::map(path)?, keys, None).map_err(crate::Error::from)
     }
 
     /// `open` for the index of the segment whose key-section checksum row
     /// has the CRC-32C `row_crc`: one bound to another segment, or to none,
     /// is refused (`SOURCE_AT`). What a store opens its indexes by.
-    pub fn open_bound(path: &Path, keys: usize, row_crc: u32) -> Result<OrdIndex> {
-        Self::over(crate::db::vault::map(path)?, keys, Some(row_crc))
+    pub fn open_bound(path: &Path, keys: usize, row_crc: u32) -> crate::Result<OrdIndex> {
+        Self::over(crate::db::vault::map(path)?, keys, Some(row_crc)).map_err(crate::Error::from)
     }
 
     /// `open` over a mapping already made.

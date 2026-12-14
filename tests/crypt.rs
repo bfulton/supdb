@@ -19,13 +19,6 @@ use common::{kv, vf, Gcm};
 
 const KEY: [u8; 32] = [7; 32];
 
-fn scratch(name: &str) -> PathBuf {
-    let d = std::env::temp_dir().join(format!("supdb-crypttest-{name}-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&d);
-    std::fs::create_dir_all(&d).expect("scratch dir");
-    d
-}
-
 type Written = Vec<(Vec<u8>, Vec<Vec<u8>>)>;
 
 /// A segment whose runs straddle the inline bound: values in the index
@@ -106,7 +99,7 @@ fn answers<B: Bytes>(blob: &Blob<B>, want: &Written) -> Walked {
 #[test]
 fn an_encrypted_segment_answers_as_the_plain_one_does() {
     for compress in [false, true] {
-        let dir = scratch(if compress { "agree-lz4" } else { "agree" });
+        let dir = common::scratch(if compress { "agree-lz4" } else { "agree" });
         let path = dir.join("segment.supdb");
         let want = build(&path, 400, compress);
         let plain = Blob::open(unsafe { MmapBytes::open(&path) }.unwrap()).expect("plain open");
@@ -174,7 +167,7 @@ fn an_encrypted_segment_answers_as_the_plain_one_does() {
 
 #[test]
 fn the_sparse_reader_walks_an_encrypted_dictionary() {
-    let dir = scratch("sparse");
+    let dir = common::scratch("sparse");
     let path = dir.join("segment.supdb");
     let want = build(&path, 600, false);
     let (enc, _) = encrypt_file(&path, &KEY, &EncryptOptions::default());
@@ -210,7 +203,7 @@ fn the_sparse_reader_walks_an_encrypted_dictionary() {
 /// One reader, four threads: the remembered chunk is each thread's own.
 #[test]
 fn threads_share_one_encrypted_reader() {
-    let dir = scratch("threads");
+    let dir = common::scratch("threads");
     let path = dir.join("segment.supdb");
     let want = build(&path, 300, false);
     let (enc, _) = encrypt_file(&path, &KEY, &EncryptOptions::default());
@@ -238,7 +231,7 @@ fn threads_share_one_encrypted_reader() {
 /// a segment, a segment is not an envelope, and each says so at open.
 #[test]
 fn an_envelope_and_a_segment_are_not_mistaken_for_each_other() {
-    let dir = scratch("mistaken");
+    let dir = common::scratch("mistaken");
     let path = dir.join("segment.supdb");
     build(&path, 50, false);
     let (enc, _) = encrypt_file(&path, &KEY, &EncryptOptions::default());
@@ -249,7 +242,7 @@ fn an_envelope_and_a_segment_are_not_mistaken_for_each_other() {
 
 #[test]
 fn the_wrong_key_opens_nothing_and_the_header_reads_without_one() {
-    let dir = scratch("wrongkey");
+    let dir = common::scratch("wrongkey");
     let path = dir.join("segment.supdb");
     build(&path, 50, false);
     let opts = EncryptOptions {
@@ -276,7 +269,7 @@ fn the_wrong_key_opens_nothing_and_the_header_reads_without_one() {
 /// answer.
 #[test]
 fn a_changed_byte_is_an_error_and_never_another_answer() {
-    let dir = scratch("changed");
+    let dir = common::scratch("changed");
     let path = dir.join("segment.supdb");
     let want = build(&path, 120, false);
     let (enc, _) = encrypt_file(&path, &KEY, &EncryptOptions::default());
@@ -359,7 +352,7 @@ fn envelope_now() -> Vec<u8> {
 }
 
 /// What a reader makes of a recorded envelope under `context`.
-fn read_record(recorded: &[u8], context: &[u8]) -> std::io::Result<Vec<u8>> {
+fn read_record(recorded: &[u8], context: &[u8]) -> supdb::Result<Vec<u8>> {
     let (_, key, ..) = on_record();
     let e = Encrypted::open_for(
         VecBytes(recorded.to_vec()),

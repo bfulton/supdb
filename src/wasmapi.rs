@@ -33,8 +33,8 @@
 
 use crate::blob::{Blob, SparseBlob};
 use crate::bytes::{short, Bytes, VecBytes};
+use crate::Result;
 use std::cell::RefCell;
-use std::io::Result;
 
 /// The largest object this ABI addresses.
 const MAX_OBJECT: u64 = u32::MAX as u64;
@@ -105,7 +105,7 @@ impl Bytes for HostBytes {
     fn len(&self) -> u64 {
         self.len
     }
-    fn read_at(&self, off: u64, dst: &mut [u8]) -> Result<()> {
+    fn read_at(&self, off: u64, dst: &mut [u8]) -> std::io::Result<()> {
         let end = off
             .checked_add(dst.len() as u64)
             .ok_or_else(|| short(off, dst.len(), self.len))?;
@@ -114,9 +114,13 @@ impl Bytes for HostBytes {
         }
         let rc = unsafe { supdb_host_read(off as u32, dst.as_mut_ptr(), dst.len() as u32) };
         if rc != 0 {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::Other,
-                format!("the host refused a read of {} bytes at {off}", dst.len()),
+            // The host's own failure to read, as a device's would be.
+            return Err(crate::error::marked(
+                crate::ErrorKind::Io,
+                std::io::Error::new(
+                    std::io::ErrorKind::Other,
+                    format!("the host refused a read of {} bytes at {off}", dst.len()),
+                ),
             ));
         }
         Ok(())
@@ -153,6 +157,10 @@ struct State {
     blobs: Vec<Option<AnyBlob>>,
     out: Vec<u8>,
     err: String,
+    /// The last failure's kind, by its name (`ErrorKind::name`), beside its
+    /// words: the browser is handed the name, so no list of kinds is kept
+    /// on its side.
+    kind: &'static str,
 }
 
 thread_local! {
@@ -160,11 +168,28 @@ thread_local! {
         blobs: Vec::new(),
         out: Vec::new(),
         err: String::new(),
+        kind: "",
     });
 }
 
+/// A call of the host's refused by this interface before any reader is
+/// asked: a handle or an object the ABI does not take.
 fn fail<T>(msg: impl Into<String>, sentinel: T) -> T {
-    STATE.with(|s| s.borrow_mut().err = msg.into());
+    fail_as(crate::ErrorKind::Refused, msg.into(), sentinel)
+}
+
+/// A reader's failure, its words and its kind.
+fn fail_err<T>(e: impl Into<crate::Error>, sentinel: T) -> T {
+    let e = e.into();
+    fail_as(e.kind(), e.to_string(), sentinel)
+}
+
+fn fail_as<T>(kind: crate::ErrorKind, msg: String, sentinel: T) -> T {
+    STATE.with(|s| {
+        let mut st = s.borrow_mut();
+        st.err = msg;
+        st.kind = kind.name();
+    });
     sentinel
 }
 
@@ -173,6 +198,7 @@ fn with_blob<T>(h: u32, sentinel: T, f: impl FnOnce(&AnyBlob, &mut Vec<u8>) -> R
     let taken = STATE.with(|s| {
         let mut st = s.borrow_mut();
         st.err.clear();
+        st.kind = "";
         match st.blobs.get_mut(h as usize) {
             Some(slot) => slot.take(),
             None => None,
@@ -193,7 +219,7 @@ fn with_blob<T>(h: u32, sentinel: T, f: impl FnOnce(&AnyBlob, &mut Vec<u8>) -> R
     });
     match r {
         Ok(v) => v,
-        Err(e) => fail(e.to_string(), sentinel),
+        Err(e) => fail_err(e, sentinel),
     }
 }
 
@@ -201,6 +227,7 @@ fn put(state_blob: AnyBlob) -> u32 {
     STATE.with(|s| {
         let mut st = s.borrow_mut();
         st.err.clear();
+        st.kind = "";
         st.blobs.push(Some(state_blob));
         (st.blobs.len() - 1) as u32
     })
@@ -248,6 +275,18 @@ pub extern "C" fn supdb_error_ptr() -> *const u8 {
 #[no_mangle]
 pub extern "C" fn supdb_error_len() -> u32 {
     STATE.with(|s| s.borrow().err.len() as u32)
+}
+
+/// The last failure's kind (`ErrorKind::name`), as `supdb_error_*` give
+/// its words: a pointer to its name and the name's length.
+#[no_mangle]
+pub extern "C" fn supdb_error_kind_ptr() -> *const u8 {
+    STATE.with(|s| s.borrow().kind.as_ptr())
+}
+
+#[no_mangle]
+pub extern "C" fn supdb_error_kind_len() -> u32 {
+    STATE.with(|s| s.borrow().kind.len() as u32)
 }
 
 /// Pointer to the framed result of the last call that produced one.
@@ -308,12 +347,13 @@ pub unsafe extern "C" fn supdb_open_plan(ptr: *const u8, len: u32, object_len: f
         Ok(ranges) => STATE.with(|s| {
             let mut st = s.borrow_mut();
             st.err.clear();
+            st.kind = "";
             let mut out = std::mem::take(&mut st.out);
             let n = frame_ranges(&ranges, &mut out);
             st.out = out;
             n
         }),
-        Err(e) => fail(e.to_string(), u32::MAX),
+        Err(e) => fail_err(e, u32::MAX),
     }
 }
 
@@ -331,7 +371,7 @@ pub unsafe extern "C" fn supdb_open_mem(ptr: *mut u8, len: u32) -> u32 {
     let v = unsafe { Vec::from_raw_parts(ptr, len as usize, len as usize) };
     match Blob::open(VecBytes(v)) {
         Ok(b) => put(AnyBlob::Mem(b)),
-        Err(e) => fail(e.to_string(), u32::MAX),
+        Err(e) => fail_err(e, u32::MAX),
     }
 }
 
@@ -346,7 +386,7 @@ pub extern "C" fn supdb_open_host() -> u32 {
     }
     match Blob::open(src) {
         Ok(b) => put(AnyBlob::Host(b)),
-        Err(e) => fail(e.to_string(), u32::MAX),
+        Err(e) => fail_err(e, u32::MAX),
     }
 }
 
@@ -367,7 +407,7 @@ macro_rules! on {
         match $b {
             AnyBlob::Mem(x) => x.$m($($a),*),
             AnyBlob::Host(x) => x.$m($($a),*),
-            AnyBlob::Sparse(_) => return Err(sparse_only(stringify!($m))),
+            AnyBlob::Sparse(_) => return Err(crate::Error::from(sparse_only(stringify!($m)))),
         }
     };
 }
@@ -388,13 +428,13 @@ macro_rules! any {
 fn as_sparse<'a>(b: &'a AnyBlob, what: &str) -> Result<&'a SparseBlob<HostBytes>> {
     match b {
         AnyBlob::Sparse(x) => Ok(x),
-        _ => Err(std::io::Error::new(
+        _ => Err(crate::Error::from(std::io::Error::new(
             std::io::ErrorKind::Unsupported,
             format!(
                 "{what}: this reader holds its whole index; the dictionary range calls are for \
                  a reader opened with supdb_open_host_sparse"
             ),
-        )),
+        ))),
     }
 }
 
@@ -663,18 +703,20 @@ pub extern "C" fn supdb_open_sparse_plan_opts(phase: u32, flags: u32) -> u32 {
         _ => Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
             "supdb_open_sparse_plan: phase is 1 or 2",
-        )),
+        )
+        .into()),
     };
     match r {
         Ok(ranges) => STATE.with(|s| {
             let mut st = s.borrow_mut();
             st.err.clear();
+            st.kind = "";
             let mut out = std::mem::take(&mut st.out);
             let n = frame_ranges(&ranges, &mut out);
             st.out = out;
             n
         }),
-        Err(e) => fail(e.to_string(), u32::MAX),
+        Err(e) => fail_err(e, u32::MAX),
     }
 }
 
@@ -700,7 +742,7 @@ pub extern "C" fn supdb_open_host_sparse_opts(flags: u32) -> u32 {
     };
     match SparseBlob::open_with(src, opts) {
         Ok(b) => put(AnyBlob::Sparse(b)),
-        Err(e) => fail(e.to_string(), u32::MAX),
+        Err(e) => fail_err(e, u32::MAX),
     }
 }
 
@@ -751,10 +793,10 @@ pub unsafe extern "C" fn supdb_dict_plan(
             1 => sb.dictionary_plan(lo, hi),
             2 => sb.dictionary_plan_records(lo, hi)?,
             _ => {
-                return Err(std::io::Error::new(
+                return Err(crate::Error::from(std::io::Error::new(
                     std::io::ErrorKind::InvalidInput,
                     "supdb_dict_plan: phase is 1 or 2",
-                ))
+                )))
             }
         };
         Ok(frame_ranges(&ranges, out))
@@ -815,14 +857,14 @@ pub unsafe extern "C" fn supdb_dict_ranges(
             match sb.ranges_for_exts(exts) {
                 Ok(r) => all.extend(r),
                 Err(e) => {
-                    failed = Some(e);
+                    failed = Some(std::io::Error::from(e));
                     return false;
                 }
             }
             true
         })?;
         if let Some(e) = failed {
-            return Err(e);
+            return Err(crate::Error::from(e));
         }
         all.sort_unstable();
         // Merge the overlapping and the adjacent, as every plan is.
@@ -865,12 +907,12 @@ pub unsafe extern "C" fn supdb_dict_read_concat(h: u32, kptr: *const u8, klen: u
                 n += 1;
                 out.extend_from_slice(v);
             }) {
-                failed = Some(e);
+                failed = Some(std::io::Error::from(e));
             }
             false
         })?;
         if let Some(e) = failed {
-            return Err(e);
+            return Err(crate::Error::from(e));
         }
         out[0..4].copy_from_slice(&(n as u32).to_le_bytes());
         Ok(out.len() as u32)

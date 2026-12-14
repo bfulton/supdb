@@ -118,9 +118,7 @@ fn copy(name: &str) -> PathBuf {
 
 /// `copy` to a directory named for `test`, for a second test of one store.
 fn copy_as(name: &str, test: &str) -> PathBuf {
-    let d = std::env::temp_dir().join(format!("supdb-next-v4-{test}-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&d);
-    std::fs::create_dir_all(&d).unwrap();
+    let d = common::scratch(&format!("v4-{test}"));
     for f in std::fs::read_dir(fixture_dir(name).join("store")).unwrap() {
         let f = f.unwrap();
         std::fs::copy(f.path(), d.join(f.file_name())).unwrap();
@@ -395,8 +393,7 @@ fn with_timestamp(mut seg: Vec<u8>, ts: u64) -> Vec<u8> {
 #[test]
 fn todays_seal_writes_the_checked_in_segment_byte_for_byte() {
     let e = expected("files-clean");
-    let d = std::env::temp_dir().join(format!("supdb-next-v4-seal-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&d);
+    let d = common::scratch_name("v4-seal");
     let opts = Options {
         hash_seed: Some([0x5eed_0004, 0x5eed_0005]),
         direct_ingest: false,

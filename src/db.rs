@@ -1692,7 +1692,7 @@ impl std::fmt::Debug for CreateSeam {
 /// whatever this says: damage a read passed over is refused where a merge
 /// next takes the segment, that merge is not made, and nothing unverified
 /// is written again under a new checksum. A `flush` whose merge is so
-/// refused answers the refusal (`ErrorKind::InvalidData`, the input named),
+/// refused answers the refusal (`ErrorKind::Damaged`, the input named),
 /// and the refusal is kept, the store's damage: every flush after it that
 /// asks for a merge of the input answers it without reading the input
 /// again, and so does every `Db::settle`, until the store is opened again.
@@ -6957,10 +6957,14 @@ const WATCH_SYNC_LIVE: u8 = 8;
 const RECORD_MAX: usize = u32::MAX as usize;
 
 /// What the store answers once it has kept a failure it cannot take back
-/// (`Db::lost`): `words`, what failed and why, of the failure's `kind`,
-/// after words that say what the store does about it.
-fn kept_answer(kind: std::io::ErrorKind, words: &str) -> std::io::Error {
-    std::io::Error::new(kind, format!("{KEPT_PREFIX}: {words}"))
+/// (`Db::lost`): what failed, `what`, and the failure `e`, of its kind and
+/// with it as the source, after words that say what the store does about
+/// it. Not itself marked a failed sync: it is the keeping's answer.
+fn kept_answer(what: &str, e: &std::io::Error) -> std::io::Error {
+    crate::error::marked(
+        crate::ErrorKind::Kept,
+        vault::unmarked(vault::reworded(e, format!("{KEPT_PREFIX}: {what}: {e}"))),
+    )
 }
 
 /// The words every kept failure's answer begins with (`kept_answer`).
@@ -6981,7 +6985,7 @@ const KEPT_GONE: &str = "the store's segment work has stopped";
 /// A kept answer again, for the next call (`Db::lost`): `io::Error` is
 /// not `Clone`.
 fn kept_copy(e: &std::io::Error) -> std::io::Error {
-    std::io::Error::new(e.kind(), e.to_string())
+    crate::error::marked(crate::ErrorKind::Kept, vault::copied(e))
 }
 
 const WAL_DEL: u8 = 1;
@@ -13131,7 +13135,7 @@ impl SegmentWriter {
         opts: &SegmentOptions,
         write: &SegmentWrite,
         reserve: usize,
-    ) -> Result<SegmentWriter> {
+    ) -> crate::Result<SegmentWriter> {
         let mut w = SegmentWriter::create(path, opts)?;
         // Every field of `SegmentWrite`, and the reserve. If a setter is
         // added to this writer without a field beside it here, this stops
@@ -13171,7 +13175,7 @@ impl SegmentWriter {
         write: &SegmentWrite,
         generation: u64,
         items: &[(&[u8], &[&[u8]])],
-    ) -> Result<usize> {
+    ) -> crate::Result<usize> {
         let lengths: Vec<(usize, usize)> = items
             .iter()
             .map(|(k, vals)| {
@@ -13214,7 +13218,7 @@ impl SegmentWriter {
     /// tests' seams beside them took registers from that caller's loop, a
     /// spill a key of the seal probe's.
     #[inline(never)]
-    pub fn create(path: &Path, opts: &SegmentOptions) -> Result<SegmentWriter> {
+    pub fn create(path: &Path, opts: &SegmentOptions) -> crate::Result<SegmentWriter> {
         // Read as well as write: `finish` reads the streamed records back to
         // compute the key section's checksum row.
         let file = vault::create_rw(path)?;
@@ -13351,17 +13355,21 @@ impl SegmentWriter {
     /// A commit marker after the records so far, in the records-first
     /// layout: what `recover_direct` cuts at. A batch of a direct segment
     /// ends with one, before its sync, so a crash leaves whole batches.
-    pub fn mark(&mut self) -> Result<()> {
+    pub fn mark(&mut self) -> crate::Result<()> {
         if self.open_key.is_some() {
-            return Err(err("segment writer: mark while a key is open"));
+            return Err(crate::Error::from(err(
+                "segment writer: mark while a key is open",
+            )));
         }
         if self.layout()? != Layout::RecordsFirst {
-            return Err(err(
+            return Err(crate::Error::from(err(
                 "segment writer: a marker needs the records-first layout",
-            ));
+            )));
         }
         if !self.marks {
-            return Err(err("segment writer: mark on a writer not set to mark"));
+            return Err(crate::Error::from(err(
+                "segment writer: mark on a writer not set to mark",
+            )));
         }
         // The batch's records, hashed and written as one; the CRC of the
         // concatenation is the CRC the records chained one by one gave.
@@ -13610,14 +13618,14 @@ impl SegmentWriter {
         self.out.file_written()
     }
 
-    pub fn sync(&mut self) -> Result<()> {
+    pub fn sync(&mut self) -> crate::Result<()> {
         // One compare for everything a sync may have to answer first
         // (`AlignedWriter::fault`): a test's seam, a write that failed
         // since the last sync, a sync that failed.
         if self.out.fault != 0 {
-            return self.sync_attended();
+            return self.sync_attended().map_err(crate::Error::from);
         }
-        self.sync_with(false, true)
+        self.sync_with(false, true).map_err(crate::Error::from)
     }
 
     /// A sync whose writer has something to answer (`AlignedWriter::fault`):
@@ -13767,7 +13775,7 @@ impl SegmentWriter {
     /// The keys and values a direct segment's stream holds up to its last
     /// commit marker, in order: what a crash left acknowledged
     /// (`walk_run`), each copied out.
-    pub fn recover_direct(path: &Path) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
+    pub fn recover_direct(path: &Path) -> crate::Result<Vec<(Vec<u8>, Vec<u8>)>> {
         let run = SegmentWriter::walk_run(path)?;
         Ok((0..run.len())
             .map(|i| {
@@ -14094,7 +14102,7 @@ impl SegmentWriter {
     /// file that is no merge's output (`merge_note_end`).
     #[cfg(feature = "testing")]
     #[doc(hidden)]
-    pub fn merge_end_of(path: &Path) -> Result<Option<u64>> {
+    pub fn merge_end_of(path: &Path) -> crate::Result<Option<u64>> {
         Ok(merge_note_end(&SegmentWriter::head_of(path)?))
     }
 
@@ -14224,23 +14232,27 @@ impl SegmentWriter {
     /// writer refuses anything else rather than build an index whose
     /// directory disagrees with its records, and refuses a key longer than
     /// [`MAX_KEY_LEN`] bytes.
-    pub fn begin(&mut self, key: &[u8]) -> Result<()> {
+    pub fn begin(&mut self, key: &[u8]) -> crate::Result<()> {
         if self.deferred.is_some() {
-            return Err(err(
+            return Err(crate::Error::from(err(
                 "segment writer: a writer whose keys are deferred takes streamed records only",
-            ));
+            )));
         }
         if self.open_key.is_some() {
-            return Err(err("segment writer: begin while a key is open"));
+            return Err(crate::Error::from(err(
+                "segment writer: begin while a key is open",
+            )));
         }
         if key.len() > u16::MAX as usize {
-            return Err(err("segment writer: key longer than 65,535 bytes"));
+            return Err(crate::Error::from(err(
+                "segment writer: key longer than 65,535 bytes",
+            )));
         }
         if let Some(&(s, l)) = self.spans.last() {
             if key <= &self.key_arena[s..s + l] {
-                return Err(err(
+                return Err(crate::Error::from(err(
                     "segment writer: keys must arrive in strictly increasing order",
-                ));
+                )));
             }
         }
         self.layout()?;
@@ -14267,13 +14279,13 @@ impl SegmentWriter {
     }
 
     /// Close the open key: place its run in a block and record the extent.
-    pub fn end(&mut self) -> Result<()> {
+    pub fn end(&mut self) -> crate::Result<()> {
         self.end_with(false)
     }
 
     /// `end`, with the extent flagged as a tombstone: this run supersedes
     /// every older value of the key, in every older segment.
-    pub fn end_with(&mut self, tombstone: bool) -> Result<()> {
+    pub fn end_with(&mut self, tombstone: bool) -> crate::Result<()> {
         let (start, len) = self
             .open_key
             .take()
@@ -14284,11 +14296,15 @@ impl SegmentWriter {
         // since `value` took each length as 32 bits and a run's offsets are
         // 32 bits too, and the run, prefixed, after.
         if self.raw.len() > self.max_extent {
-            return self.end_cut(start, len, tombstone);
+            return self
+                .end_cut(start, len, tombstone)
+                .map_err(crate::Error::from);
         }
         let (last, flag) = crate::index::encode_run(&self.raw, &self.lens, &mut self.run);
         if self.run.len() > self.max_extent {
-            return self.end_cut(start, len, tombstone);
+            return self
+                .end_cut(start, len, tombstone)
+                .map_err(crate::Error::from);
         }
         self.last = last as usize;
         // A put is its key and value and a delete its key and sixteen, as
@@ -14301,9 +14317,9 @@ impl SegmentWriter {
         self.lens.clear();
         let n = self.run.len();
         if self.records >= Ext::FIXED {
-            return Err(err(
+            return Err(crate::Error::from(err(
                 "segment writer: a key's values exceed the extent's count",
-            ));
+            )));
         }
         let count = self.records | flag | if tombstone { Ext::TOMBSTONE } else { 0 };
         let layout = self.layout()?;
@@ -14380,7 +14396,7 @@ impl SegmentWriter {
                 self.recs_len += wrote;
                 self.hashes.push(self.seed.hash(key));
                 if self.recs_len > flatindex::MAX_RECS {
-                    return Err(err(RECS_REFUSED));
+                    return Err(crate::Error::from(err(RECS_REFUSED)));
                 }
             }
             Layout::BlocksFirst => {
@@ -14551,11 +14567,11 @@ impl SegmentWriter {
     /// carry inline, an empty one, or a blocks-first layout take the three
     /// calls. A key or a value past the limits
     /// `begin` and `value` name is refused as they refuse it.
-    pub fn put_one(&mut self, key: &[u8], value: &[u8]) -> Result<()> {
+    pub fn put_one(&mut self, key: &[u8], value: &[u8]) -> crate::Result<()> {
         if self.deferred.is_some() {
-            return Err(err(
+            return Err(crate::Error::from(err(
                 "segment writer: a writer whose keys are deferred takes streamed records only",
-            ));
+            )));
         }
         if value.is_empty() || !inlines(self.inline_max, value.len()) {
             self.begin(key)?;
@@ -14563,16 +14579,20 @@ impl SegmentWriter {
             return self.end();
         }
         if self.open_key.is_some() {
-            return Err(err("segment writer: begin while a key is open"));
+            return Err(crate::Error::from(err(
+                "segment writer: begin while a key is open",
+            )));
         }
         if key.len() > u16::MAX as usize {
-            return Err(err("segment writer: key longer than 65,535 bytes"));
+            return Err(crate::Error::from(err(
+                "segment writer: key longer than 65,535 bytes",
+            )));
         }
         if let Some(&(s, l)) = self.spans.last() {
             if key <= &self.key_arena[s..s + l] {
-                return Err(err(
+                return Err(crate::Error::from(err(
                     "segment writer: keys must arrive in strictly increasing order",
-                ));
+                )));
             }
         }
         let layout = self.layout()?;
@@ -14616,7 +14636,7 @@ impl SegmentWriter {
         self.recs_len += wrote;
         self.hashes.push(self.seed.hash(key));
         if self.recs_len > flatindex::MAX_RECS {
-            return Err(err(RECS_REFUSED));
+            return Err(crate::Error::from(err(RECS_REFUSED)));
         }
         self.spans.push((start, key.len()));
         Ok(())
@@ -14848,8 +14868,10 @@ impl SegmentWriter {
     // by an instruction a key (the seal probe, +102,550 over 100,000 keys
     // against 1ebd01f2; -99,984 with this).
     #[inline(never)]
-    pub fn finish(self, generation: u64) -> Result<()> {
-        self.finish_unsynced(generation)?.sync_all()
+    pub fn finish(self, generation: u64) -> crate::Result<()> {
+        self.finish_unsynced(generation)?
+            .sync_all()
+            .map_err(crate::Error::from)
     }
 
     /// `finish` with the fsync left to the caller, which gets the file
@@ -15988,7 +16010,7 @@ impl PieceWriter {
         // already are, sorted: 2.2ns a key against the 20.2ns a later pass
         // spends reading them back out of the finished segment.
         self.1.push(k);
-        self.0.begin(k)
+        self.0.begin(k).map_err(std::io::Error::from)
     }
 
     /// Infallible at the call so it can sit inside a read callback.
@@ -16015,7 +16037,7 @@ impl PieceWriter {
             self.2.any = true;
             self.2.bare |= self.0.records == 0;
         }
-        self.0.end_with(tombstone)
+        self.0.end_with(tombstone).map_err(std::io::Error::from)
     }
 
     /// `begin`, one `value` and `end` as one call
@@ -16023,7 +16045,7 @@ impl PieceWriter {
     /// `begin` puts it.
     fn put_one(&mut self, k: &[u8], v: &[u8]) -> Result<()> {
         self.1.push(k);
-        self.0.put_one(k, v)
+        self.0.put_one(k, v).map_err(std::io::Error::from)
     }
 
     /// `SegmentWriter::one_len`.
@@ -16125,7 +16147,7 @@ impl PieceWriter {
         self.0.set_merge_output(end_seq)
     }
     fn sync(&mut self) -> Result<()> {
-        self.0.sync()
+        self.0.sync().map_err(std::io::Error::from)
     }
 
     fn write_out(&mut self) -> Result<()> {
@@ -16552,14 +16574,17 @@ impl Seg {
         let src = vault::map(dir.join(name)).map_err(|e| {
             // A manifest naming a segment that is not on disk is a damaged
             // store, not a missing file, and saying so is the difference
-            // between a diagnosis and an ENOENT.
-            vault::context(
-                e,
-                &format!(
-                    "the manifest names segment {}, which is not in the store",
-                    vault::shown(dir, name)
-                ),
-            )
+            // between a diagnosis and an ENOENT. Any other failure to map
+            // it is the failure's own, of its kind.
+            let shown = vault::shown(dir, name);
+            if e.kind() == std::io::ErrorKind::NotFound {
+                vault::damaged(
+                    e,
+                    &format!("the manifest names segment {shown}, which is not in the store"),
+                )
+            } else {
+                vault::context(e, &format!("segment {shown}"))
+            }
         })?;
         let file_len = crate::bytes::Bytes::len(&src);
         let blob = Blob::open_with(
@@ -16570,7 +16595,7 @@ impl Seg {
                 ..Default::default()
             },
         )
-        .map_err(|e| Seg::refused(dir, name, e))?;
+        .map_err(|e| Seg::refused(dir, name, std::io::Error::from(e)))?;
         // A plain segment opened outside a phase of point reads keeps
         // the kernel's default advice, which reads around a fault; a
         // paged mapping's envelope is opened advised for reads far
@@ -16829,7 +16854,7 @@ impl Seg {
         write_ord(dir, name, &b.finish_bound_in(row), true)?;
         let ord = crate::ordindex::OrdIndex::open_bound(&path, blob.keys(), row).map_err(|e| {
             vault::context(
-                e,
+                std::io::Error::from(e),
                 &format!("ordered index rebuilt after `{first}` and refused again"),
             )
         })?;
@@ -16997,7 +17022,7 @@ impl Seg {
                 },
                 carried,
             )
-            .map_err(|e| Seg::refused(dir, name, e))?;
+            .map_err(|e| Seg::refused(dir, name, std::io::Error::from(e)))?;
         if let Some(c) = &checks {
             c.keep_for(damage.clone(), name);
         }
@@ -18333,6 +18358,12 @@ const COND_HELD: u8 = 2;
 const HOLD_RMW_READ: u8 = 4;
 const HOLD_OWN_SEAL: u8 = 8;
 const OWN_SEAL_HELD: u8 = 16;
+/// The writer's flush held between handing its seal and asking for the
+/// drain (`Reader::hold_drain_ask`), with the bit it sets while it waits.
+#[cfg(feature = "testing")]
+const HOLD_DRAIN_ASK: u8 = 32;
+#[cfg(feature = "testing")]
+const DRAIN_ASK_HELD: u8 = 64;
 
 /// A test's: the wait of the holds `Shared::cond_hold` keeps
 /// (`Reader::hold_cond`, `Db::hold_own_seal`), while any of `bits` is set,
@@ -25464,11 +25495,14 @@ fn no_store(dir: &Path, names: &[String], verdict: &DirVerdict) -> std::io::Erro
         }
         _ => format!("files of another, {}", dir_found(names)),
     };
-    std::io::Error::new(
-        std::io::ErrorKind::NotFound,
-        format!(
-            "no store at {}: {found}; Db::create makes the store there",
-            dir.display()
+    crate::error::marked(
+        crate::ErrorKind::NoStore,
+        std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            format!(
+                "no store at {}: {found}; Db::create makes the store there",
+                dir.display()
+            ),
         ),
     )
 }
@@ -27227,7 +27261,7 @@ mod store_format {
         let e = Db::open(&d, Options::default())
             .err()
             .expect("a newer store refused");
-        assert_eq!(e.kind(), std::io::ErrorKind::Unsupported, "{e}");
+        assert_eq!(e.kind(), crate::ErrorKind::Unsupported, "{e}");
         assert!(e.to_string().contains("a newer release's"), "{e}");
         assert_eq!(
             the_directory(&d),
@@ -27333,8 +27367,9 @@ mod store_format {
     /// The words a store of format version 1 is refused in, whatever
     /// shows its version: the store's version and the ones this release
     /// reads.
-    fn refused_as_version_1(d: &Path, e: &std::io::Error) {
-        assert_eq!(e.kind(), std::io::ErrorKind::Unsupported, "{e}");
+    fn refused_as_version_1(d: &Path, e: &crate::Error) {
+        assert_eq!(e.kind(), crate::ErrorKind::Unsupported, "{e}");
+        assert_eq!(e.as_io().kind(), std::io::ErrorKind::Unsupported, "{e}");
         assert_eq!(
             e.to_string(),
             format!(
@@ -27452,7 +27487,7 @@ mod store_format {
         std::fs::write(d.join(slot_after(&m, m.seq + 1)), newer).unwrap();
         let before = the_directory(&d);
         let e = Db::open(&d, Options::default()).err().expect("refused");
-        assert_eq!(e.kind(), std::io::ErrorKind::Unsupported, "{e}");
+        assert_eq!(e.kind(), crate::ErrorKind::Unsupported, "{e}");
         let version = format!("manifest version {}", MANIFEST_MAGIC[8] + 1);
         assert!(e.to_string().contains(&version), "{e}");
         assert_eq!(the_directory(&d), before);
@@ -27603,10 +27638,7 @@ fn merge_refusal_named(
         None => "from every key, with no fences".to_string(),
         Some(n) => format!("of {n} fences"),
     };
-    std::io::Error::new(
-        e.kind(),
-        format!("{e} (a merge {shape}, over {inputs} inputs)"),
-    )
+    vault::reworded(&e, format!("{e} (a merge {shape}, over {inputs} inputs)"))
 }
 
 /// Whether `e` is a writer's refusal of a key section past its limit.
@@ -29307,7 +29339,7 @@ fn compact_run<R: MergeRest>(plan: MergePlan, rest: R) -> Result<MergeOut> {
             for &(i, rank) in &tied[start..] {
                 blobs[i]
                     .values_at(rank, |v| w.value(v))
-                    .map_err(|e| err(&format!("compact read: {e}")))?;
+                    .map_err(|e| vault::context(std::io::Error::from(e), "compact read"))?;
             }
             Ok(())
         })
@@ -29412,6 +29444,7 @@ fn merge_open_inputs<R: MergeRest>(
             // Damage the input's own checks found is the input's
             // (`InputDamage`); any other failure is worded keeping a
             // failed sync's mark (`vault::context`).
+            let e = std::io::Error::from(e);
             let input = format!("{what} input {}", vault::shown(dir, name));
             if e.kind() == std::io::ErrorKind::InvalidData && !vault::is_sync_failure(&e) {
                 InputDamage::error(name, format!("{input}: {e}"))
@@ -32635,7 +32668,7 @@ struct Shared {
     /// Why the queue stopped: the first failure's kind, and what failed and
     /// why in its own words, which the store's answer carries
     /// (`Shared::kept_err`).
-    wedge_cause: std::sync::Mutex<Option<(std::io::ErrorKind, String)>>,
+    wedge_cause: std::sync::Mutex<Option<(&'static str, std::io::Error)>>,
     /// A test's: the next readable landing fails as a `Seg::open` would.
     fail_landing: std::sync::atomic::AtomicBool,
     /// A test's: the seams of a closing run's presync, one byte the
@@ -33795,12 +33828,12 @@ impl Shared {
     /// instruction, so no test on this host tells the two apart.
     #[cold]
     #[inline(never)]
-    fn wedge(&self, what: &str, e: &std::io::Error) {
+    fn wedge(&self, what: &'static str, e: &std::io::Error) {
         // The flag set under the cause's lock, so a reader that sees it
         // and asks for the cause (`kept_err`) waits for the cause.
         let mut cause = self.wedge_cause.lock().unwrap_or_else(|p| p.into_inner());
         if cause.is_none() {
-            *cause = Some((e.kind(), format!("{what}: {e}")));
+            *cause = Some((what, vault::copied(e)));
         }
         self.seal_wedged.store(true, AtomicOrdering::Release);
         drop(cause);
@@ -33828,14 +33861,14 @@ impl Shared {
     #[cold]
     #[inline(never)]
     fn kept_err(&self) -> std::io::Error {
-        let cause = self
-            .wedge_cause
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .clone();
-        let (kind, why) =
-            cause.unwrap_or_else(|| (std::io::ErrorKind::Other, KEPT_SEAL.to_string()));
-        kept_answer(kind, &why)
+        let cause = self.wedge_cause.lock().unwrap_or_else(|p| p.into_inner());
+        match cause.as_ref() {
+            Some((what, e)) => kept_answer(what, e),
+            None => crate::error::marked(
+                crate::ErrorKind::Kept,
+                std::io::Error::other(format!("{KEPT_PREFIX}: {KEPT_SEAL}")),
+            ),
+        }
     }
 
     /// `e` kept for the writer's next commit, unless an error is waiting.
@@ -35340,12 +35373,206 @@ enum Hand {
     Pace(u64),
 }
 
+/// A scan held as a cursor (`Reader::cursor`): it holds the handle's pin
+/// and the one state it took at its making until it is dropped or has
+/// answered that it has nothing left, and walks that state a page of keys
+/// at a time, each page by the scan's own walk, copied into the cursor.
+///
+/// It is not an `Iterator`, since an item borrows the cursor: the key and
+/// value `next_value` hands over are the cursor's copies, valid until the next
+/// call of `next_value` or the cursor's drop, whichever comes first. A caller
+/// who keeps one copies it.
+///
+/// Between pages the cursor holds nothing of the store's files, only its
+/// copies, and says so to a store under a cipher (`Slot::page`), so a
+/// cursor left standing keeps its state but none of the cache.
+pub struct Cursor<'a> {
+    /// The rest between two pages (`Reader::unlend`): the handle's slot
+    /// says it holds nothing of a file until the next page, since the
+    /// cursor holds only its copies. First, so that a drop ends it before
+    /// the read.
+    rest: Option<Unlent>,
+    r: &'a Reader,
+    /// The read the cursor is, ended at its last page or its drop.
+    entered: Option<Entered<'a>>,
+    /// Where the next page starts, `None` once the walk has ended.
+    next: Option<Vec<u8>>,
+    /// The keys the cursor may still hand over.
+    left: usize,
+    /// The whole scan's length, by which each page's walk is advised.
+    span: usize,
+    /// The page's copies.
+    bufs: CursorBufs,
+    /// The next item `next_value` hands over.
+    at: usize,
+}
+
+/// A cursor's page: each value with its key, copied into `buf` one after
+/// the other, and where each lies there. Handed from one cursor to the
+/// next on a thread (`CURSOR_BUFS`), so a scan of a few keys grows no
+/// buffer of its own.
+#[derive(Default)]
+struct CursorBufs {
+    buf: Vec<u8>,
+    items: Vec<CursorItem>,
+}
+
+/// The last pages a cursor on this thread gave back, if they are not too
+/// large to keep: a cursor is the thread's that made it.
+const CURSOR_BUFS_KEPT: usize = 1 << 20;
+
+std::thread_local! {
+    static CURSOR_BUFS: std::cell::Cell<Option<CursorBufs>> =
+        const { std::cell::Cell::new(None) };
+}
+
+impl CursorBufs {
+    fn take() -> CursorBufs {
+        CURSOR_BUFS
+            .try_with(std::cell::Cell::take)
+            .ok()
+            .flatten()
+            .unwrap_or_default()
+    }
+
+    fn give(mut b: CursorBufs) {
+        if b.buf.capacity() > CURSOR_BUFS_KEPT
+            || b.items.capacity() * std::mem::size_of::<CursorItem>() > CURSOR_BUFS_KEPT
+        {
+            return;
+        }
+        b.buf.clear();
+        b.items.clear();
+        let _ = CURSOR_BUFS.try_with(|c| c.set(Some(b)));
+    }
+}
+
+/// One value of a cursor's page: where its key's bytes begin in
+/// `CursorBufs::buf`, the key's length, and the value's, whose bytes follow
+/// the key's.
+#[derive(Clone, Copy)]
+struct CursorItem {
+    at: usize,
+    key: u32,
+    value: u32,
+}
+
+impl Cursor<'_> {
+    /// The next value of the scan with its key, `None` once the scan has
+    /// handed over all it will: see the type for how long they are lent.
+    /// The call that answers `None` the first time ends the cursor's read,
+    /// with the answer a scan's end gives (a failure a store under a cipher
+    /// met while it was read). An error ends the cursor: every call after
+    /// it answers `None`.
+    pub fn next_value(&mut self) -> crate::Result<Option<(&[u8], &[u8])>> {
+        if self.at == self.bufs.items.len() {
+            self.fill()?;
+            if self.at == self.bufs.items.len() {
+                return Ok(None);
+            }
+        }
+        let it = self.bufs.items[self.at];
+        self.at += 1;
+        let (k, n) = (it.key as usize, it.value as usize);
+        debug_assert!(
+            it.at + k + n <= self.bufs.buf.len(),
+            "an item inside its page"
+        );
+        // SAFETY: `fill` pushed the item after copying its key and value
+        // into `buf` at `at`, and `buf` is cleared only with the items.
+        Ok(Some(unsafe {
+            (
+                self.bufs.buf.get_unchecked(it.at..it.at + k),
+                self.bufs.buf.get_unchecked(it.at + k..it.at + k + n),
+            )
+        }))
+    }
+
+    /// The next page, walked in the cursor's state: at most `SCAN_REST`
+    /// keys, as a long scan under a cipher walks between its rests. The
+    /// read ends at the call after the page that reached the scan's end or
+    /// its limit, which finds nothing left, and at an error.
+    fn fill(&mut self) -> Result<()> {
+        self.bufs.buf.clear();
+        self.bufs.items.clear();
+        self.at = 0;
+        let Some(from) = self.next.take() else {
+            return self.end(Ok(()));
+        };
+        let r = self.r;
+        self.rest = None;
+        let want = self.left.min(SCAN_REST);
+        let CursorBufs { buf, items } = &mut self.bufs;
+        // A key's length is a 16-bit word (`MAX_KEY_LEN`) and a value's a
+        // 32-bit one (`MAX_VALUE_LEN`).
+        // A page holds at least a value a key: its items are made room for
+        // once, and its bytes grow only past what the thread's last page
+        // left (`CursorBufs`), so a value is one look at the room and its
+        // two copies.
+        items.reserve(want);
+        let walked = r.scan_body(&from, want, self.span, |k, v| {
+            let (at, n) = (buf.len(), k.len() + v.len());
+            if buf.capacity() - at < n {
+                buf.reserve(n);
+            }
+            // SAFETY: `n` bytes of room past `at`, made just above, which
+            // the two copies fill whole before the length takes them in;
+            // `k` and `v` are the walk's and never `buf`'s.
+            unsafe {
+                let p = buf.as_mut_ptr().add(at);
+                std::ptr::copy_nonoverlapping(k.as_ptr(), p, k.len());
+                std::ptr::copy_nonoverlapping(v.as_ptr(), p.add(k.len()), v.len());
+                buf.set_len(at + n);
+            }
+            items.push(CursorItem {
+                at,
+                key: k.len() as u32,
+                value: v.len() as u32,
+            });
+        });
+        let n = match walked {
+            Ok(n) => n,
+            Err(e) => {
+                self.bufs.items.clear();
+                return self.end(Err(e));
+            }
+        };
+        self.left -= n;
+        if n < want || self.left == 0 {
+            return Ok(());
+        }
+        // The least key above the last: the last with a zero after it.
+        let last = self.bufs.items.last().expect("a page of keys");
+        let mut next = self.bufs.buf[last.at..last.at + last.key as usize].to_vec();
+        next.push(0);
+        self.next = Some(next);
+        self.rest = Some(r.unlend());
+        Ok(())
+    }
+
+    /// The cursor's read ended with `r`, the walk's answer: the state and
+    /// the pin given up, and the answer what a scan's end makes of it.
+    fn end(&mut self, r: Result<()>) -> Result<()> {
+        self.next = None;
+        match self.entered.take() {
+            Some(e) => e.finish_apart(r).inspect_err(|_| self.bufs.items.clear()),
+            None => r,
+        }
+    }
+}
+
+impl Drop for Cursor<'_> {
+    fn drop(&mut self) {
+        CursorBufs::give(std::mem::take(&mut self.bufs));
+    }
+}
+
 /// A read in progress on a handle; dropping it ends the read.
 struct Entered<'a> {
     r: &'a Reader,
 }
 
-impl Entered<'_> {
+impl<'a> Entered<'a> {
     /// The read's end with its answer in hand, for a scan or a count that
     /// ran to its end: the look `leave` makes at the handle's two bytes
     /// made here, inline, and the rest of `leave` after it. The look is
@@ -35361,6 +35588,29 @@ impl Entered<'_> {
     /// its own at the start (`Reader::read_all_paged`).
     #[inline(always)]
     fn finish<T>(self, r: Result<T>) -> Result<T> {
+        let (rd, r) = self.look(r);
+        rd.leave_looked();
+        r
+    }
+
+    /// `finish` for a cursor's end, its leave made by `leave_by` itself:
+    /// `leave_looked` keeps the scan and the count for its callers, which
+    /// the compiler inlines or calls in each binary as it did before the
+    /// cursor. A third caller made it a call on every scan of the suite's,
+    /// and made inline always, its body cost a scan of the work probe's
+    /// some three hundred instructions of moves.
+    #[inline(always)]
+    fn finish_apart<T>(self, r: Result<T>) -> Result<T> {
+        let (rd, r) = self.look(r);
+        rd.leave_by(1, false);
+        r
+    }
+
+    /// The end's look, made once for `finish` and `finish_apart`: the
+    /// guard given up without its leave, and the answer as the look
+    /// leaves it.
+    #[inline(always)]
+    fn look<T>(self, r: Result<T>) -> (&'a Reader, Result<T>) {
         let rd = self.r;
         std::mem::forget(self);
         let r = if rd.attn.get() != 0
@@ -35370,8 +35620,7 @@ impl Entered<'_> {
         } else {
             r
         };
-        rd.leave_looked();
-        r
+        (rd, r)
     }
 }
 
@@ -35474,18 +35723,21 @@ impl Reader {
     /// `commit` freezes it, and the write is made again after that.
     /// `InvalidInput`, with nothing written, for a key longer than
     /// [`MAX_KEY_LEN`] or a value longer than [`MAX_VALUE_LEN`].
-    pub fn put(&self, key: &[u8], value: &[u8]) -> Result<bool> {
+    pub fn put(&self, key: &[u8], value: &[u8]) -> crate::Result<bool> {
         self.write_shared(key, SharedWrite::Put(value))
+            .map_err(crate::Error::from)
     }
 
     /// `value` added to `key`'s values, as `put` writes: see there.
-    pub fn append(&self, key: &[u8], value: &[u8]) -> Result<bool> {
+    pub fn append(&self, key: &[u8], value: &[u8]) -> crate::Result<bool> {
         self.write_shared(key, SharedWrite::Append(value))
+            .map_err(crate::Error::from)
     }
 
     /// Every value of `key` ended, as `put` writes: see there.
-    pub fn delete(&self, key: &[u8]) -> Result<bool> {
+    pub fn delete(&self, key: &[u8]) -> crate::Result<bool> {
         self.write_shared(key, SharedWrite::Delete)
+            .map_err(crate::Error::from)
     }
 
     /// `put` on condition: `value` put over `key` only where the key's
@@ -35495,13 +35747,20 @@ impl Reader {
     /// handles lose no write between a read and a put. `Refused`, with
     /// nothing written, where the newest value is another; `Full` where
     /// `put` would answer `false`.
-    pub fn put_if(&self, key: &[u8], expect: Option<&[u8]>, value: &[u8]) -> Result<CondWrite> {
+    pub fn put_if(
+        &self,
+        key: &[u8],
+        expect: Option<&[u8]>,
+        value: &[u8],
+    ) -> crate::Result<CondWrite> {
         self.write_shared_if(key, expect, SharedWrite::Put(value))
+            .map_err(crate::Error::from)
     }
 
     /// `delete` on condition, as `put_if` writes: see there.
-    pub fn delete_if(&self, key: &[u8], expect: Option<&[u8]>) -> Result<CondWrite> {
+    pub fn delete_if(&self, key: &[u8], expect: Option<&[u8]>) -> crate::Result<CondWrite> {
         self.write_shared_if(key, expect, SharedWrite::Delete)
+            .map_err(crate::Error::from)
     }
 
     /// A handle's conditional write: in the live table where it holds the
@@ -35753,6 +36012,34 @@ impl Reader {
         Db::set_hold_bit(&self.shared.cond_hold, HOLD_OWN_SEAL, on);
     }
 
+    /// A test's: while `on`, a flush waits between handing its seal to the
+    /// segment work and asking for the drain, until `release_drain_ask`:
+    /// the window in which the seal may land, readable and then whole,
+    /// before the ask is taken. Through a handle, since the writer is
+    /// inside its flush.
+    #[cfg(feature = "testing")]
+    #[doc(hidden)]
+    pub fn hold_drain_ask(&self, on: bool) {
+        Db::set_hold_bit(&self.shared.cond_hold, HOLD_DRAIN_ASK, on);
+    }
+
+    /// A test's: whether a flush waits in a hold of `hold_drain_ask`.
+    #[cfg(feature = "testing")]
+    #[doc(hidden)]
+    pub fn drain_ask_held(&self) -> bool {
+        self.shared.cond_hold.load(AtomicOrdering::Acquire) & DRAIN_ASK_HELD != 0
+    }
+
+    /// A test's: the flush that waits in a hold of `hold_drain_ask` let go,
+    /// to ask for its drain.
+    #[cfg(feature = "testing")]
+    #[doc(hidden)]
+    pub fn release_drain_ask(&self) {
+        self.shared
+            .cond_hold
+            .fetch_and(!DRAIN_ASK_HELD, AtomicOrdering::AcqRel);
+    }
+
     /// A test's: whether the writer's own write waits in a hold of
     /// `hold_own_seals`.
     #[cfg(feature = "testing")]
@@ -35962,7 +36249,7 @@ impl Reader {
     /// `f` makes of the store is served, the key's own included, which
     /// reads the values `f` is given; a write `f` makes of a key under the
     /// hold -- the key, or in a table that does not rewrite another key on
-    /// its stripe -- is refused with `ErrorKind::Deadlock`, through any
+    /// its stripe -- is refused with `ErrorKind::Refused`, through any
     /// handle, and the writer's own is answered by its next commit; and any
     /// write through this handle is refused the same way while `f` runs.
     /// Another thread's read or write of the key waits for the hold.
@@ -35979,7 +36266,7 @@ impl Reader {
     /// the values as they stood before it. `false` where the live table is
     /// full, as `put` answers, nothing written, and what `f` was given then
     /// no read of the key's.
-    pub fn rmw(&self, key: &[u8], value: &[u8], mut f: impl FnMut(&[u8])) -> Result<bool> {
+    pub fn rmw(&self, key: &[u8], value: &[u8], mut f: impl FnMut(&[u8])) -> crate::Result<bool> {
         // As `put` refuses a key or a value past its limit.
         write_fits(key, value)?;
         self.may_write_shared()?;
@@ -36028,7 +36315,7 @@ impl Reader {
                 // Full, or refused under this thread's own hold.
                 SharedRmw::Whole(false) => {
                     return match stripe_refusal() {
-                        Some(e) => Err(e),
+                        Some(e) => Err(crate::Error::from(e)),
                         None => Ok(false),
                     };
                 }
@@ -36044,6 +36331,7 @@ impl Reader {
         }
         drop(l);
         self.rmw_spread(st, hash, key, value, hint, &mut f)
+            .map_err(crate::Error::from)
     }
 
     /// Whether this handle may write the shared live table, its slot among
@@ -40014,7 +40302,7 @@ impl Reader {
             Some(true) if seg.raw().key_at(rank) == Some(key) => Some(
                 seg.raw()
                     .values_at(rank, &mut *f)
-                    .map_err(|e| err(&format!("segment read: {e}")))?,
+                    .map_err(|e| vault::context(std::io::Error::from(e), "segment read"))?,
             ),
             _ => None,
         };
@@ -40194,7 +40482,7 @@ impl Reader {
         };
         let served = z
             .read_all(&self.zmemo, seg.blob.for_zfile(), key, f)
-            .map_err(|e| err(&format!("segment read: {e}")))?;
+            .map_err(|e| vault::context(e, "segment read"))?;
         self.zmemo_take();
         match served {
             zfile::ZRead::Served { n, decoded } => {
@@ -40225,7 +40513,7 @@ impl Reader {
         let raw = || {
             seg.raw()
                 .count(key)
-                .map_err(|e| err(&format!("segment count: {e}")))
+                .map_err(|e| vault::context(std::io::Error::from(e), "segment count"))
         };
         if !self.z_on() {
             return raw();
@@ -40296,7 +40584,7 @@ impl Reader {
         };
         let r = z
             .scan_at(&self.zmemo, seg.blob.for_zfile(), rank, n, f)
-            .map_err(|e| err(&format!("segment scan: {e}")))?;
+            .map_err(|e| vault::context(e, "segment scan"))?;
         self.zmemo_take();
         self.zbump_by(|s| &s.zscangroups, r.decoded);
         self.zbump_by(|s| &s.zinplace, r.inplace);
@@ -40338,7 +40626,7 @@ impl Reader {
     ) -> Result<usize> {
         seg.raw()
             .scan_either(rank, n, f)
-            .map_err(|e| err(&format!("segment scan: {e}")))
+            .map_err(|e| vault::context(e, "segment scan"))
     }
 
     /// A scan's seek of a partition: the rank of the first key at or after
@@ -40407,7 +40695,7 @@ impl Reader {
         let raw = |f: &mut F| {
             seg.raw()
                 .values_at(rank, &mut *f)
-                .map_err(|e| err(&format!("segment scan read: {e}")))
+                .map_err(|e| vault::context(std::io::Error::from(e), "segment scan read"))
         };
         if !self.z_on() {
             return raw(f);
@@ -40417,7 +40705,7 @@ impl Reader {
         };
         let served = z
             .values_at(&self.zmemo, seg.blob.for_zfile(), rank, f)
-            .map_err(|e| err(&format!("segment scan read: {e}")))?;
+            .map_err(|e| vault::context(e, "segment scan read"))?;
         self.zmemo_take();
         match served {
             zfile::ZRead::Served { n, decoded } => {
@@ -40504,19 +40792,22 @@ impl Reader {
         } else {
             blob.scan_either(rank, n, &mut *f)
         };
-        r.map_err(|e| err(&format!("segment scan: {e}")))
+        r.map_err(|e| vault::context(e, "segment scan"))
     }
 
     /// `Blob::values_at` for the block cache: the values of the record at
     /// `rank`, through the form file where `zc` says so (`part_values_z`)
     /// and through the door otherwise.
+    /// Never inlined, as `cursor_values` beside it is
+    /// (`PartReader::values_at`).
+    #[inline(never)]
     fn cache_values<F: FnMut(&[u8])>(&self, seg: &Seg, rank: usize, f: &mut F) -> Result<u64> {
         if self.zc(seg).is_some() {
             self.part_values_z(seg, rank, f)
         } else {
             seg.raw()
                 .values_at(rank, &mut *f)
-                .map_err(|e| err(&format!("block cache read: {e}")))
+                .map_err(|e| vault::context(std::io::Error::from(e), "block cache read"))
         }
     }
 
@@ -40967,9 +41258,10 @@ impl Reader {
     /// Every value `key` holds, each handed to `f` in the order it was
     /// written. Returns the number of values handed: zero for a key that
     /// holds none, absent or deleted.
-    pub fn read_all<F: FnMut(&[u8])>(&self, key: &[u8], f: F) -> Result<u64> {
+    pub fn read_all<F: FnMut(&[u8])>(&self, key: &[u8], f: F) -> crate::Result<u64> {
         let _entered = self.enter();
         self.read_all_in::<F, false>(key, f)
+            .map_err(crate::Error::from)
     }
 
     /// A read's answer where a piece of a key section of the store has
@@ -41318,7 +41610,9 @@ impl Reader {
                     .read_all_fixed_hashed(key, self.placed_word(seg, key), f)
                 {
                     Ok(k) => n += k,
-                    Err(e) => return Some(Err(err(&format!("segment read: {e}")))),
+                    Err(e) => {
+                        return Some(Err(vault::context(std::io::Error::from(e), "segment read")))
+                    }
                 }
             }
         }
@@ -41441,7 +41735,9 @@ impl Reader {
                     .read_all_fixed_hashed(key, self.placed_word(seg, key), f)
                 {
                     Ok(k) => n += k,
-                    Err(e) => return Some(Err(err(&format!("segment read: {e}")))),
+                    Err(e) => {
+                        return Some(Err(vault::context(std::io::Error::from(e), "segment read")))
+                    }
                 }
             }
         }
@@ -41531,7 +41827,9 @@ impl Reader {
                     .read_all_fixed_hashed(key, self.placed_word(seg, key), f)
                 {
                     Ok(k) => below = k,
-                    Err(e) => return Some(Err(err(&format!("segment read: {e}")))),
+                    Err(e) => {
+                        return Some(Err(vault::context(std::io::Error::from(e), "segment read")))
+                    }
                 }
             }
         }
@@ -41654,7 +41952,7 @@ impl Reader {
         let seg_read = |seg: &Seg, f: &mut F| {
             seg.raw()
                 .read_all_fixed_hashed(key, seg.word(key), f)
-                .map_err(|e| err(&format!("segment read: {e}")))
+                .map_err(|e| vault::context(std::io::Error::from(e), "segment read"))
         };
         if start == 0 {
             if let Some(seg) = part {
@@ -41895,10 +42193,15 @@ impl Reader {
     /// handed over. A key counts toward the limit only where it holds a
     /// value: a key a delete left no value of is no key of a scan's,
     /// wherever the delete and the values it took lie.
-    pub fn scan<F: FnMut(&[u8], &[u8])>(&self, from: &[u8], limit: usize, f: F) -> Result<usize> {
+    pub fn scan<F: FnMut(&[u8], &[u8])>(
+        &self,
+        from: &[u8],
+        limit: usize,
+        f: F,
+    ) -> crate::Result<usize> {
         let entered = self.enter();
         let r = self.scan_in(from, limit, f);
-        entered.finish(r)
+        entered.finish(r).map_err(crate::Error::from)
     }
 
     /// `scan` as one page of a walk taken a page at a time: the keys it
@@ -41912,7 +42215,7 @@ impl Reader {
         from: &[u8],
         limit: usize,
         mut f: F,
-    ) -> Result<Page> {
+    ) -> crate::Result<Page> {
         if limit == 0 {
             return Ok(Page {
                 keys: 0,
@@ -41932,6 +42235,33 @@ impl Reader {
             last
         });
         Ok(Page { keys, next })
+    }
+
+    /// `scan` as a cursor: the keys from `from` on, in key order, at most
+    /// `limit` of them, each key's values in append order, one value at a
+    /// time (`Cursor::next_value`). The cursor takes the store's state once, here,
+    /// and holds it and the handle's pin until it is dropped or has answered
+    /// that it has nothing left, so every value it hands over is of that one
+    /// state, whatever is written or published meanwhile, in a store in
+    /// the clear and under a cipher alike; a read made through this handle
+    /// while the cursor stands reads that state too, as a read inside a
+    /// scan's callback does. The cursor copies each value it hands over,
+    /// where `scan` lends its callback each value in place: a caller who
+    /// can take a scan's values in a callback takes them with no copy.
+    pub fn cursor(&self, from: &[u8], limit: usize) -> Cursor<'_> {
+        let entered = self.enter();
+        self.note_read(true);
+        self.zcensus_begin(true);
+        Cursor {
+            r: self,
+            rest: None,
+            entered: Some(entered),
+            next: (limit > 0).then(|| from.to_vec()),
+            left: limit,
+            span: limit,
+            bufs: CursorBufs::take(),
+            at: 0,
+        }
     }
 
     /// `wait` run with nothing of the store's files lent to this handle's
@@ -49484,10 +49814,9 @@ impl Reader {
             for (j, c) in l0.iter_mut().enumerate() {
                 if c.key == Some(key) {
                     if j + 1 >= start {
-                        c.seg
-                            .raw()
-                            .values_at(c.rank, &mut emit)
-                            .map_err(|e| err(&format!("segment scan read: {e}")))?;
+                        c.seg.raw().values_at(c.rank, &mut emit).map_err(|e| {
+                            vault::context(std::io::Error::from(e), "segment scan read")
+                        })?;
                     }
                     c.rank += 1;
                     c.key = c.seg.raw().key_at(c.rank);
@@ -49523,10 +49852,10 @@ impl Reader {
     /// Values of `key` across every source. O(extents) per segment touched:
     /// each extent carries its record count (`Ext::count`, format v5), so no
     /// block is read. The memtable keeps a live count per key.
-    pub fn count(&self, key: &[u8]) -> Result<u64> {
+    pub fn count(&self, key: &[u8]) -> crate::Result<u64> {
         let entered = self.enter();
         let r = self.count_in(key);
-        entered.finish(r)
+        entered.finish(r).map_err(crate::Error::from)
     }
 
     #[inline(always)]
@@ -49552,7 +49881,7 @@ impl Reader {
         let raw_count = |s: &Seg| {
             s.raw()
                 .count_hashed(key, s.word(key))
-                .map_err(|e| err(&format!("segment count: {e}")))
+                .map_err(|e| vault::context(std::io::Error::from(e), "segment count"))
         };
         let part = segs[..np].get(at).filter(|s| holds(s));
         let l0 = st.pieces_over(np, at);
@@ -50573,7 +50902,7 @@ impl Db {
     #[cold]
     #[inline(never)]
     fn keep_lost(&mut self, e: std::io::Error) -> std::io::Error {
-        self.keep(kept_answer(e.kind(), &format!("{KEPT_LOG}: {e}")))
+        self.keep(kept_answer(KEPT_LOG, &e))
     }
 
     /// The segment work's kept failure (`Shared::wedge`) kept as the
@@ -50959,14 +51288,14 @@ impl Db {
     /// Creates a store in `dir`, which is absent, empty, or holds a
     /// creation a crash ended before it finished. Any other directory -- a
     /// store, whole or damaged, or files of another -- is refused with
-    /// `ErrorKind::AlreadyExists` and left as found.
+    /// `ErrorKind::Exists` and left as found.
     ///
     /// Never inlined: once a store, and inlined into a caller that also
     /// runs a loop an operation, the store's making -- the door, the lock,
     /// the log, the reader table and the run's spare -- took registers from
     /// that caller's loop, two moves an operation of the merge probe's.
     #[inline(never)]
-    pub fn create(dir: &Path, mut opts: Options) -> Result<Db> {
+    pub fn create(dir: &Path, mut opts: Options) -> crate::Result<Db> {
         check_options(&opts)?;
         hold_seal_under_recs(&mut opts);
         let starts_random = opts.read_advice.starts_random();
@@ -50992,7 +51321,7 @@ impl Db {
         let names = vault::names(dir)?;
         let first = dir_verdict(&names);
         if matches!(first, DirVerdict::Store | DirVerdict::Other) {
-            return Err(create_refused(dir, &names, &first));
+            return Err(crate::Error::from(create_refused(dir, &names, &first)));
         }
         #[cfg(feature = "testing")]
         if let Some(seam) = &opts.create_seam {
@@ -51079,7 +51408,7 @@ impl Db {
             // The vault let go first: its directory is the real one again.
             #[cfg(feature = "cipher")]
             drop(held);
-            return Err(put_back(dir, found, lock, e));
+            return Err(crate::Error::from(put_back(dir, found, lock, e)));
         }
         let mut lock = Some(lock.expect("the creation's lock, taken above"));
         let real = dir.to_path_buf();
@@ -51664,6 +51993,7 @@ impl Db {
             Ok(db)
         })();
         made.map_err(|e| put_back(&real, found, lock.take(), e))
+            .map_err(crate::Error::from)
     }
 
     /// An open's verdict on `dir` before it reads a store there
@@ -51698,8 +52028,9 @@ impl Db {
     }
 
     /// Opens the store in `dir`, and never makes one: a directory that
-    /// holds no store is answered with `ErrorKind::NotFound`, and nothing is
-    /// written into it (`Db::create` makes a store).
+    /// holds no store, and a directory that is not there, are answered with
+    /// `ErrorKind::NoStore`, and nothing is written (`Db::create` makes a
+    /// store).
     ///
     /// Open from the directory alone. A segment the manifest names is
     /// complete: the manifest is written after the segment's fsync, and a
@@ -51758,8 +52089,21 @@ impl Db {
     /// A store with one slot file, which the shape before the slots left,
     /// gets the other, the directory fsynced before it is made and after,
     /// before the open removes anything.
-    pub fn open(dir: &Path, mut opts: Options) -> Result<Db> {
+    pub fn open(dir: &Path, mut opts: Options) -> crate::Result<Db> {
         check_options(&opts)?;
+        // No directory: no store, said as an open says it of an empty one,
+        // the system's answer under it, before anything asks the directory
+        // anything else.
+        if let Err(e) = vault::dir_exists(dir) {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                let what = format!("no store at {}: there is no directory there", dir.display());
+                return Err(crate::error::marked(
+                    crate::ErrorKind::NoStore,
+                    vault::context(e, &what),
+                )
+                .into());
+            }
+        }
         hold_seal_under_recs(&mut opts);
         // An open opens a store and never makes one: a directory with no
         // store in it -- empty, holding only files of another, or what a
@@ -51873,7 +52217,7 @@ impl Db {
         // which has one from birth: refused before anything is synced,
         // removed or written (`Db::no_slot_refusal`).
         if slots.is_empty() {
-            return Err(Db::no_slot_refusal(dir, named, held.is_some())?);
+            return Err(Db::no_slot_refusal(dir, named, held.is_some())?.into());
         }
         let manifest: Manifest = slots.remove(0);
         // Both slots made durable as the page cache holds them before
@@ -51952,7 +52296,9 @@ impl Db {
                     ))
                 };
                 if opts.manifest_pending {
-                    return Err(refused("which opens under no manifest_pending".into()));
+                    return Err(crate::Error::from(refused(
+                        "which opens under no manifest_pending".into(),
+                    )));
                 }
                 match &held {
                     None => {
@@ -52395,7 +52741,9 @@ impl Db {
                 }
                 Some((start, chained)) => {
                     if runs.insert(start, (id, tmp, chained)).is_some() {
-                        return Err(err("two runs of ordered ingest start at one sequence"));
+                        return Err(crate::Error::from(err(
+                            "two runs of ordered ingest start at one sequence",
+                        )));
                     }
                 }
             }
@@ -52478,20 +52826,20 @@ impl Db {
             for (&start, (id, tmp, chained)) in &runs {
                 if start < at {
                     if !Db::run_walked(&mut run_walks, *id, tmp)?.is_empty() {
-                        return Err(err(
+                        return Err(crate::Error::from(err(
                             "a run of ordered ingest starts inside the sequence the log's frames hold",
-                        ));
+                        )));
                     }
                     continue;
                 }
                 if *chained {
-                    return Err(std::io::Error::new(
+                    return Err(crate::Error::from(std::io::Error::new(
                         std::io::ErrorKind::InvalidData,
                         format!(
                             "a record is lost: the history ends at sequence {at}, and a run of \
                              ordered ingest that began at {start} says everything before it was synced"
                         ),
-                    ));
+                    )));
                 }
             }
             let cut = !runs.is_empty() || !noteless.is_empty();
@@ -52669,7 +53017,7 @@ impl Db {
             )?;
             links.push(link);
             if let Some(e) = refused.take() {
-                return Err(e);
+                return Err(crate::Error::from(e));
             }
             // A file the log ended at answers no frame of its own applied
             // (`replay_frames`), and the sequence the fill reached.
@@ -52694,7 +53042,7 @@ impl Db {
             from = run_held(from, u64::MAX)?;
         }
         if named > from {
-            return Err(Wal::named_past(named, from));
+            return Err(crate::Error::from(Wal::named_past(named, from)));
         }
         // A store behind the mark the caller holds, where no walk ahead of
         // the replay was made to say so (`log_named_past_runs`).
@@ -54016,8 +54364,8 @@ impl Db {
                 // not know: not a torn seal, and not this release's to
                 // sweep. The store is refused before anything is removed.
                 Err(e) if e.kind() == std::io::ErrorKind::Unsupported => {
-                    return Err(std::io::Error::new(
-                        e.kind(),
+                    return Err(vault::reworded(
+                        &e,
                         format!(
                             "refused: the newest manifest slot names {name} pending, a segment \
                              a newer release wrote: {e}; nothing was removed"
@@ -54882,13 +55230,20 @@ impl Db {
     /// a store whose handles write a shared live table
     /// (`Options::shared_writers`) the check and the write are made in one
     /// hold of the key, as a handle's `put_if` makes them.
-    pub fn put_if(&mut self, key: &[u8], expect: Option<&[u8]>, value: &[u8]) -> Result<bool> {
+    pub fn put_if(
+        &mut self,
+        key: &[u8],
+        expect: Option<&[u8]>,
+        value: &[u8],
+    ) -> crate::Result<bool> {
         self.write_if(key, expect, SharedWrite::Put(value))
+            .map_err(crate::Error::from)
     }
 
     /// `delete` on condition, as `put_if` writes: see there.
-    pub fn delete_if(&mut self, key: &[u8], expect: Option<&[u8]>) -> Result<bool> {
+    pub fn delete_if(&mut self, key: &[u8], expect: Option<&[u8]>) -> crate::Result<bool> {
         self.write_if(key, expect, SharedWrite::Delete)
+            .map_err(crate::Error::from)
     }
 
     fn write_if(&mut self, key: &[u8], expect: Option<&[u8]>, w: SharedWrite<'_>) -> Result<bool> {
@@ -54974,6 +55329,16 @@ impl Db {
         }
     }
 
+    /// A test's: the flush waits until the test lets it go
+    /// (`Reader::release_drain_ask`).
+    #[cfg(feature = "testing")]
+    #[cold]
+    fn hold_drain_ask(&self) {
+        let h = &self.shared.cond_hold;
+        h.fetch_or(DRAIN_ASK_HELD, AtomicOrdering::AcqRel);
+        cond_hold_wait(h, DRAIN_ASK_HELD);
+    }
+
     /// A test's: the writer's own write waits until the test lets it go
     /// (`Reader::release_own_seal`).
     #[cold]
@@ -55035,7 +55400,7 @@ impl Db {
             }
             if let Err(e) = self.seal() {
                 self.shared_local = l;
-                self.pending_err.get_or_insert(e);
+                self.pending_err.get_or_insert(std::io::Error::from(e));
                 return;
             }
             self.own_seal_hold();
@@ -55084,6 +55449,7 @@ impl Db {
         Txn {
             db: self,
             ops: Vec::new(),
+            staged: std::cell::OnceCell::new(),
         }
     }
 
@@ -55139,13 +55505,13 @@ impl Db {
     /// (`Options::shared_writers`, or a table shared on demand) stages
     /// nothing: each write is in the table as it lands, as a handle's is,
     /// and a commit's `Err` there is of a write the store did not take.
-    pub fn commit(&mut self) -> Result<()> {
+    pub fn commit(&mut self) -> crate::Result<()> {
         let _op = self.op();
         if let Some(e) = self.pending_err.take() {
-            return Err(self.refuse_commit(e));
+            return Err(crate::Error::from(self.refuse_commit(e)));
         }
         if let Some(e) = self.shared.take_maint_err() {
-            return Err(self.refuse_for_maint(e));
+            return Err(crate::Error::from(self.refuse_for_maint(e)));
         }
         // Nothing is staged after a hand-off -- the sync that handed the
         // table committed everything, and a write since would have taken
@@ -55167,7 +55533,7 @@ impl Db {
             self.commit_direct()?;
         } else {
             if let Err(e) = self.log_commit() {
-                return Err(self.fail_staged(e));
+                return Err(crate::Error::from(self.fail_staged(e)));
             }
             self.unsynced = self.unsynced.saturating_add(1);
             let due = match self.opts.sync {
@@ -55193,7 +55559,7 @@ impl Db {
             }
             if due {
                 if let Err(e) = self.sync_wal() {
-                    return Err(self.sync_failed(e));
+                    return Err(crate::Error::from(self.sync_failed(e)));
                 }
                 // The mark, behind the sync where the commit syncs: what
                 // a handle reads as committed is what the policy has made
@@ -55211,7 +55577,11 @@ impl Db {
             ($e:expr) => {
                 match $e {
                     Ok(v) => v,
-                    Err(e) => return self.owed(e),
+                    Err(e) => {
+                        return self
+                            .owed(std::io::Error::from(e))
+                            .map_err(crate::Error::from)
+                    }
                 }
             };
         }
@@ -55239,7 +55609,7 @@ impl Db {
             }
             let lent = if background {
                 if let Some(e) = self.shared.upkeep.take_err() {
-                    return self.owed(e);
+                    return self.owed(e).map_err(crate::Error::from);
                 }
                 tail!(self.finish_hand())
             } else {
@@ -55594,7 +55964,7 @@ impl Db {
     /// (`Options::shared_writers`, or a table shared on demand) stages
     /// nothing, and there is nothing for this to drop: each write is in
     /// the table as it lands.
-    pub fn rollback(&mut self) -> Result<()> {
+    pub fn rollback(&mut self) -> crate::Result<()> {
         let _op = self.op();
         let pending = self.pending_err.take();
         let refusal = std::mem::take(&mut self.pending_refusal);
@@ -55602,11 +55972,11 @@ impl Db {
         if let Some(l) = &self.lost {
             let e = kept_copy(l);
             self.pending_err = Some(kept_copy(l));
-            return Err(e);
+            return Err(crate::Error::from(e));
         }
         match pending {
-            Some(e) if !refusal => Err(e),
-            _ => dropped,
+            Some(e) if !refusal => Err(crate::Error::from(e)),
+            _ => dropped.map_err(crate::Error::from),
         }
     }
 
@@ -56565,9 +56935,9 @@ impl Db {
             let job = {
                 let shared = shared.clone();
                 move |_: &SealReadable| -> Result<Vec<String>> {
-                    let (seg, ordf, names) = rx
-                        .recv()
-                        .map_err(|_| err("the writer's close of the run went away"))??;
+                    let (seg, ordf, names) = rx.recv().map_err(|_| {
+                        std::io::Error::other("the writer's close of the run went away")
+                    })??;
                     seal_hold_wait(&shared, SEAL_HOLD_DURABLE);
                     if shared.fail_seal_sync.load(AtomicOrdering::Relaxed)
                         && shared.fail_seal_sync.swap(false, AtomicOrdering::AcqRel)
@@ -56822,8 +57192,8 @@ impl Db {
     /// backpressure); a table a `sync` handed without a freeze
     /// (`hand_tail`) is a seal in flight beside them, holding no place in
     /// the list, and the seals land in the order they were handed.
-    pub fn seal(&mut self) -> Result<()> {
-        self.seal_live(false)
+    pub fn seal(&mut self) -> crate::Result<()> {
+        self.seal_live(false).map_err(crate::Error::from)
     }
 
     /// `seal`, and with `force` of a live table that reads empty too: a
@@ -57916,20 +58286,20 @@ impl Db {
     /// A failure the store keeps (`SyncPolicy`, `Db::lost`) is the answer
     /// of the settle that meets it and of every settle after it until the
     /// store is reopened, which waits for nothing.
-    pub fn settle(&mut self) -> Result<()> {
+    pub fn settle(&mut self) -> crate::Result<()> {
         let _op = self.op();
         // The writer's kept failure first (`Db::lost`); the segment
         // work's, which the writer may not yet have looked at, is the
         // first answer of its join below (`Maint::join_seal`), kept as it
         // comes back (`Db::heard`).
         if let Some(l) = &self.lost {
-            return Err(kept_copy(l));
+            return Err(crate::Error::from(kept_copy(l)));
         }
         // A failed fdatasync of the open run's file by the writer's helper,
         // which the writer hears at its next sync of the run and a settle
         // syncs nothing of: kept here as that sync keeps it (`run_failed`).
         if let Some(e) = self.direct.as_mut().and_then(|d| d.w.0.helper_failed()) {
-            return Err(self.run_failed(e));
+            return Err(crate::Error::from(self.run_failed(e)));
         }
         // The upkeep first: every join after it touches the writer's
         // upkeep, and a touch takes it back from the thread untouched.
@@ -57945,7 +58315,7 @@ impl Db {
         // Checked at first read, a settle's `Ok` is every piece verified
         // (`bench/DESIGN.md`): a store that kept a failed piece answers it.
         if let Some(why) = self.shared.store_checks.damage() {
-            return Err(err(why));
+            return Err(crate::Error::from(err(why)));
         }
         Ok(())
     }
@@ -57980,7 +58350,7 @@ impl Db {
     /// names the barrier is for guarded as after a failed barrier of the
     /// writer's own: `Ok` once the guards are durable, the kept failure
     /// where they cannot be made.
-    pub fn sync(&mut self) -> Result<()> {
+    pub fn sync(&mut self) -> crate::Result<()> {
         // With no frames, nothing but a segment holds a commit: the sync's
         // promise is the drain's (`Options::held_frames`).
         if self.wal.frameless {
@@ -58177,7 +58547,7 @@ impl Db {
     /// sync or barrier of the store's files -- is the answer of the flush
     /// that meets it and of every flush after it until the store is
     /// reopened, which seals nothing.
-    pub fn flush(&mut self) -> Result<()> {
+    pub fn flush(&mut self) -> crate::Result<()> {
         self.flush_drain()?;
         // Every commit so far is in a segment a slot on the device names:
         // what a mark may say (`cipher_mark`).
@@ -58207,6 +58577,12 @@ impl Db {
         // the ask, which lands it or stops the queue.
         let sealed = self.seal().and_then(|_| {
             self.shared.drain_steps.stamp(1);
+            // The tests' hold between the hand-over and the ask, which the
+            // library as it ships does not have.
+            #[cfg(feature = "testing")]
+            if self.shared.cond_hold.load(AtomicOrdering::Relaxed) & HOLD_DRAIN_ASK != 0 {
+                self.hold_drain_ask();
+            }
             // Asked once the seal is handed: a drain owed nothing here --
             // no frame, file or run behind no sync (`owes_sync`), and the
             // drain's own run, which its close keeps aside rather than
@@ -58237,6 +58613,7 @@ impl Db {
                 && !self.owes_sync()
                 && self.drain_run.is_none();
             self.maint_request(MaintAsk::Drain { early })
+                .map_err(crate::Error::from)
         });
         self.draining = false;
         self.shared.drain_steps.stamp(13);
@@ -58262,7 +58639,7 @@ impl Db {
         if presync.is_some() {
             return Err(self.keep_wedged());
         }
-        let sealed = sealed.map_err(|e| self.heard(e));
+        let sealed = sealed.map_err(|e| self.heard(std::io::Error::from(e)));
         if sealed.is_ok() {
             // Every seal handed before the drain has landed with its
             // fsyncs done, or the drain was answered at its seal's readable
@@ -58304,7 +58681,7 @@ impl Db {
     /// or `dest` is looked at.
     // The door (tests/data/door.txt): the caller's destination; refused under a cipher above it.
     #[allow(clippy::disallowed_methods)]
-    pub fn checkpoint(&mut self, dest: &Path) -> Result<()> {
+    pub fn checkpoint(&mut self, dest: &Path) -> crate::Result<()> {
         // A checkpoint links or copies the store's files into a directory
         // of the caller's, which is neither under the store's cipher -- its
         // files are envelopes the store's slots name, and memory files --
@@ -58312,20 +58689,20 @@ impl Db {
         // directory fails and the copy behind it writes the plaintext out.
         // Refused, until a checkpoint is made for either.
         if self.vault.is_some() || dirkey::state(&self.dir)? != dirkey::DirState::Plain {
-            return Err(std::io::Error::new(
+            return Err(crate::Error::from(std::io::Error::new(
                 std::io::ErrorKind::Unsupported,
                 "a checkpoint is of a store in the clear: this one is encrypted, and a \
                  checkpoint would write it out as it is read",
-            ));
+            )));
         }
         if dest.symlink_metadata().is_ok() {
-            return Err(std::io::Error::new(
+            return Err(crate::Error::from(std::io::Error::new(
                 std::io::ErrorKind::AlreadyExists,
                 format!(
                     "a checkpoint is made at a path that does not exist, and {} does",
                     dest.display()
                 ),
-            ));
+            )));
         }
         // Refused before the store is drained for it: a name to be made
         // under, in a directory that is there.
@@ -58336,12 +58713,13 @@ impl Db {
         self.flush()?;
         let unsealed = self.unsealed_keys();
         if unsealed != 0 {
-            return Err(err(&format!(
+            return Err(crate::Error::from(err(&format!(
                 "a checkpoint is of a drained store, and the flush left {unsealed} keys unsealed"
-            )));
+            ))));
         }
         let _op = self.op();
         self.maint_request(MaintAsk::Checkpoint(dest.to_path_buf()))
+            .map_err(crate::Error::from)
     }
 
     /// The state the writer's operation holds moved to whatever is
@@ -59061,7 +59439,7 @@ impl Db {
     /// `false` until the writer's next commit, and what installing a
     /// table costs is paid here, where a thread is given its handle, and
     /// not inside its first operation.
-    pub fn writer(&mut self) -> Result<Reader> {
+    pub fn writer(&mut self) -> crate::Result<Reader> {
         let r = self.reader()?;
         r.may_write_shared()?;
         self.commit()?;
@@ -59075,15 +59453,15 @@ impl Db {
     /// committed. A put overwrites nothing while a handle is live
     /// (`Db::put_pinned`), so what a handle claimed after a commit reads
     /// was committed, and stays as it read it.
-    pub fn reader(&self) -> Result<Reader> {
+    pub fn reader(&self) -> crate::Result<Reader> {
         if self.opts.put_in_place {
             let _e = self.enter();
             let mem = self.mem();
             if !mem.ordered && mem.log_len() > mem.committed_at().0 {
-                return Err(err(
+                return Err(crate::Error::from(err(
                     "put_in_place: a handle is claimed with nothing staged, since a \
                      staged put may have overwritten a committed value; commit first",
-                ));
+                )));
             }
         }
         self.r.reader()
@@ -59407,9 +59785,9 @@ impl Reader {
     /// thread reads through it at a time, and a thread that wants its
     /// own asks for its own. The table grows past its first 256 slots as
     /// handles come (`Grown`), and the first 256 pin as cheaply as ever.
-    pub fn reader(&self) -> Result<Reader> {
+    pub fn reader(&self) -> crate::Result<Reader> {
         let _e = self.enter();
-        self.new_reader(true)
+        self.new_reader(true).map_err(crate::Error::from)
     }
 
     /// A handle for the store's segment work (`Maint`): the writer's view,
@@ -60563,15 +60941,14 @@ impl Db {
     pub fn release_seal_landing_once_taken(&self) -> std::thread::JoinHandle<bool> {
         let shared = self.shared.clone();
         std::thread::spawn(move || {
-            let t = std::time::Instant::now();
-            let mut taken = true;
-            while !shared.maint_err.load(AtomicOrdering::Acquire).is_null() {
-                if t.elapsed() > std::time::Duration::from_secs(30) {
-                    taken = false;
-                    break;
-                }
+            // Polled every millisecond, half a minute's polls at most, each
+            // sleeping before it looks: every line of the poll is taken at
+            // its first look, whether the writer took the error before it or
+            // after, so no line of the seam is a schedule's (`cover`).
+            let taken = (0..30_000).any(|_| {
                 std::thread::sleep(std::time::Duration::from_millis(1));
-            }
+                shared.maint_err.load(AtomicOrdering::Acquire).is_null()
+            });
             std::thread::sleep(std::time::Duration::from_millis(200));
             shared
                 .seal_hold
@@ -61949,8 +62326,8 @@ impl Db {
     /// their headers: what the log held is in segments. A store dropped
     /// without its close is not closed: under `SyncPolicy::Explicit` what
     /// its log held goes to the file as it drops, unsynced.
-    pub fn close(mut self) -> Result<()> {
-        self.close_inner()
+    pub fn close(mut self) -> crate::Result<()> {
+        self.close_inner().map_err(crate::Error::from)
     }
 
     fn close_inner(&mut self) -> Result<()> {
@@ -62295,7 +62672,7 @@ impl Db {
     /// it a flush returns before the segment work's later steps, and the
     /// arm would measure the raw form.
     #[doc(hidden)]
-    pub fn zpages_settle(&mut self) -> Result<()> {
+    pub fn zpages_settle(&mut self) -> crate::Result<()> {
         self.zpages_settle_with(&mut |_, _| {})
     }
 
@@ -62305,7 +62682,10 @@ impl Db {
     /// schedule of the segment work makes happen on purpose. It is not
     /// called by a round that has nothing to give.
     #[doc(hidden)]
-    pub fn zpages_settle_with(&mut self, between: &mut dyn FnMut(&mut Db, ZRound)) -> Result<()> {
+    pub fn zpages_settle_with(
+        &mut self,
+        between: &mut dyn FnMut(&mut Db, ZRound),
+    ) -> crate::Result<()> {
         if self.opts.zpages != ZPages::Always {
             return Ok(());
         }
@@ -62316,7 +62696,7 @@ impl Db {
         if matches!(self.maint, MaintHome::Away(_)) {
             self.settle()?;
             self.maint_request(MaintAsk::ZSettle)?;
-            return self.z_settle_end();
+            return self.z_settle_end().map_err(crate::Error::from);
         }
         for _ in 0..ZSETTLE_ROUNDS {
             self.settle()?;
@@ -62427,7 +62807,7 @@ impl Db {
         // A build that finished after the landing that retired its segment
         // wrote a file nothing claims, and so did a build the rounds ran
         // out before.
-        self.z_settle_end()
+        self.z_settle_end().map_err(crate::Error::from)
     }
 
     /// The end of `zpages_settle`, whichever home the segment work has: the
@@ -62617,14 +62997,127 @@ impl Db {
 pub struct Txn<'a> {
     db: &'a mut Db,
     ops: Vec<(Vec<u8>, Option<Vec<u8>>)>,
+    /// Where each key's staged operations are, built at the first read
+    /// and kept by every staging after it: a transaction that never reads
+    /// pays nothing for it, and one that reads searches its writes by key
+    /// rather than in order.
+    staged: std::cell::OnceCell<Staged>,
+}
+
+/// A transaction's staged operations by key: for each key, the puts it
+/// stages since its last staged delete, as a chain through `next` over
+/// positions in `Txn::ops`, and whether a delete is staged at all.
+struct Staged {
+    keys: std::collections::HashMap<Box<[u8]>, StagedKey, StagedHash>,
+    /// For each position in `ops`, the position of the key's next staged
+    /// put, or `STAGED_END`.
+    next: Vec<u32>,
+}
+
+/// One key's chain in `Staged`: its first and last staged put since its
+/// last staged delete (`STAGED_END` for none), how many, and whether a
+/// delete is staged, so the store's values are not read.
+struct StagedKey {
+    first: u32,
+    last: u32,
+    puts: u64,
+    deleted: bool,
+}
+
+const STAGED_END: u32 = u32::MAX;
+
+/// The staged index's hash: the tables' keyed hash (`Seed::table_hash`)
+/// under one seed a process draws at its first transaction's first read,
+/// where the standard map's would draw keys and run SipHash at every read,
+/// a few hundred instructions against a read of a batch of one.
+#[derive(Clone, Copy)]
+struct StagedHash(flatindex::Seed);
+
+impl StagedHash {
+    fn new() -> StagedHash {
+        static SEED: std::sync::OnceLock<flatindex::Seed> = std::sync::OnceLock::new();
+        StagedHash(*SEED.get_or_init(flatindex::Seed::draw))
+    }
+}
+
+impl std::hash::BuildHasher for StagedHash {
+    type Hasher = StagedHasher;
+    fn build_hasher(&self) -> StagedHasher {
+        StagedHasher(self.0, 0)
+    }
+}
+
+/// A hash of one key: a slice's hash writes its length and then its
+/// bytes, and the keyed hash takes the length in with the bytes.
+struct StagedHasher(flatindex::Seed, u64);
+
+impl std::hash::Hasher for StagedHasher {
+    fn write(&mut self, bytes: &[u8]) {
+        self.1 = self.0.table_hash(bytes);
+    }
+    fn write_usize(&mut self, _len: usize) {}
+    fn finish(&self) -> u64 {
+        self.1
+    }
+}
+
+impl Staged {
+    fn build(ops: &[(Vec<u8>, Option<Vec<u8>>)]) -> Staged {
+        let mut s = Staged {
+            keys: std::collections::HashMap::with_capacity_and_hasher(ops.len(), StagedHash::new()),
+            next: Vec::with_capacity(ops.len()),
+        };
+        for (i, (k, v)) in ops.iter().enumerate() {
+            s.stage(i, k, v.is_some());
+        }
+        s
+    }
+
+    /// Stage the operation at position `i` of `ops`: a put of `key` where
+    /// `put`, else a delete.
+    fn stage(&mut self, i: usize, key: &[u8], put: bool) {
+        let i = u32::try_from(i).expect("a transaction stages fewer than 2^32 operations");
+        debug_assert_eq!(self.next.len(), i as usize, "staged in the order of `ops`");
+        self.next.push(STAGED_END);
+        let e = match self.keys.get_mut(key) {
+            Some(e) => e,
+            None => self.keys.entry(key.into()).or_insert(StagedKey {
+                first: STAGED_END,
+                last: STAGED_END,
+                puts: 0,
+                deleted: false,
+            }),
+        };
+        if !put {
+            *e = StagedKey {
+                first: STAGED_END,
+                last: STAGED_END,
+                puts: 0,
+                deleted: true,
+            };
+            return;
+        }
+        match e.last {
+            STAGED_END => e.first = i,
+            last => self.next[last as usize] = i,
+        }
+        e.last = i;
+        e.puts += 1;
+    }
 }
 
 impl Txn<'_> {
     pub fn append(&mut self, key: &[u8], value: &[u8]) {
+        if let Some(s) = self.staged.get_mut() {
+            s.stage(self.ops.len(), key, true);
+        }
         self.ops.push((key.to_vec(), Some(value.to_vec())));
     }
 
     pub fn delete(&mut self, key: &[u8]) {
+        if let Some(s) = self.staged.get_mut() {
+            s.stage(self.ops.len(), key, false);
+        }
         self.ops.push((key.to_vec(), None));
     }
 
@@ -62638,7 +63131,12 @@ impl Txn<'_> {
     /// (`Options::shared_writers`) a handle's write of the key in between
     /// is not seen by the check, which `Db::put_if` and `Reader::put_if`
     /// make in one hold of the key.
-    pub fn put_if(&mut self, key: &[u8], expect: Option<&[u8]>, value: &[u8]) -> Result<bool> {
+    pub fn put_if(
+        &mut self,
+        key: &[u8],
+        expect: Option<&[u8]>,
+        value: &[u8],
+    ) -> crate::Result<bool> {
         if !self.holds_newest(key, expect)? {
             return Ok(false);
         }
@@ -62648,7 +63146,7 @@ impl Txn<'_> {
     }
 
     /// A delete staged on condition, as `put_if` stages a put: see there.
-    pub fn delete_if(&mut self, key: &[u8], expect: Option<&[u8]>) -> Result<bool> {
+    pub fn delete_if(&mut self, key: &[u8], expect: Option<&[u8]>) -> crate::Result<bool> {
         if !self.holds_newest(key, expect)? {
             return Ok(false);
         }
@@ -62678,47 +63176,47 @@ impl Txn<'_> {
     }
 
     /// The key's values as this transaction sees them: the store's, then its
-    /// own staged operations applied in order. A key the transaction has not
-    /// touched reads straight through.
-    pub fn read_all<F: FnMut(&[u8])>(&self, key: &[u8], mut f: F) -> Result<u64> {
-        if !self.ops.iter().any(|(k, _)| k.as_slice() == key) {
+    /// own staged operations applied in order, so a staged delete drops
+    /// the store's values and the puts staged before it. A key the
+    /// transaction has not touched reads straight through. The first read
+    /// indexes the staged operations by key, and the staging after it keeps
+    /// the index, so a read finds its key's operations without passing the
+    /// others.
+    pub fn read_all<F: FnMut(&[u8])>(&self, key: &[u8], mut f: F) -> crate::Result<u64> {
+        let staged = self.staged.get_or_init(|| Staged::build(&self.ops));
+        let Some(e) = staged.keys.get(key) else {
             return self.db.read_all(key, f);
+        };
+        let mut n = 0;
+        if !e.deleted {
+            n = self.db.read_all(key, &mut f)?;
         }
-        let mut vals: Vec<Vec<u8>> = Vec::new();
-        self.db.read_all(key, |v| vals.push(v.to_vec()))?;
-        for (k, v) in &self.ops {
-            if k.as_slice() == key {
-                match v {
-                    Some(v) => vals.push(v.clone()),
-                    None => vals.clear(),
-                }
-            }
+        let mut i = e.first;
+        while i != STAGED_END {
+            let v = self.ops[i as usize].1.as_deref();
+            f(v.expect("a key's chain holds its puts"));
+            i = staged.next[i as usize];
         }
-        for v in &vals {
-            f(v);
-        }
-        Ok(vals.len() as u64)
+        Ok(n + e.puts)
     }
 
-    pub fn count(&self, key: &[u8]) -> Result<u64> {
-        let mut n = self.db.count(key)?;
-        for (k, v) in &self.ops {
-            if k.as_slice() == key {
-                match v {
-                    Some(_) => n += 1,
-                    None => n = 0,
-                }
-            }
+    /// The key's values as this transaction sees them, counted as
+    /// `read_all` reads them.
+    pub fn count(&self, key: &[u8]) -> crate::Result<u64> {
+        let staged = self.staged.get_or_init(|| Staged::build(&self.ops));
+        match staged.keys.get(key) {
+            None => self.db.count(key),
+            Some(e) if e.deleted => Ok(e.puts),
+            Some(e) => Ok(self.db.count(key)? + e.puts),
         }
-        Ok(n)
     }
 
     /// Apply every staged operation and commit them as one batch. A
     /// transaction with a key longer than [`MAX_KEY_LEN`] or a value longer
     /// than [`MAX_VALUE_LEN`] is refused whole with `InvalidInput`, before
     /// any of it is applied.
-    pub fn commit(self) -> Result<()> {
-        let Txn { db, ops } = self;
+    pub fn commit(self) -> crate::Result<()> {
+        let Txn { db, ops, .. } = self;
         ops.iter()
             .try_for_each(|(k, v)| write_fits(k, v.as_deref().unwrap_or(&[])))?;
         for (k, v) in ops {
@@ -62813,6 +63311,10 @@ impl<T> IdCache<T> {
         loop {
             // SAFETY: this call's until the swap publishes it.
             unsafe { (*node).next = head };
+            // A test's: another put lands between the read of the head
+            // and the swap (`race_held`).
+            #[cfg(test)]
+            race_held::id_cache_before_swap();
             match self.head.compare_exchange_weak(
                 head,
                 node,
@@ -64238,6 +64740,10 @@ impl Lend {
         let mut waited: Option<std::time::Instant> = None;
         loop {
             let s = self.state.load(AtomicOrdering::Acquire);
+            // A test's: the thread's move between the writer's read of the
+            // word and its swap (`race_held`).
+            #[cfg(test)]
+            race_held::lend_seam(self, race_held::TakeAt::Read);
             debug_assert!(s & LEND_LENT != 0, "the writer's upkeep is lent");
             if s & LEND_BUSY == 0 {
                 // In the cell: taken by clearing the word, which also
@@ -64274,9 +64780,13 @@ impl Lend {
             // finds it; one that ended before shows here as no pass.
             waited.get_or_insert_with(std::time::Instant::now);
             self.set_waiter(std::thread::current());
+            #[cfg(test)]
+            race_held::lend_seam(self, race_held::TakeAt::Ask);
             if self.state.fetch_or(LEND_WANT, AtomicOrdering::AcqRel) & LEND_BUSY == 0 {
                 continue;
             }
+            #[cfg(test)]
+            race_held::lend_seam(self, race_held::TakeAt::Park);
             std::thread::park_timeout(std::time::Duration::from_millis(1));
         }
     }
@@ -65641,16 +66151,21 @@ impl Db {
         std::thread::spawn(move || {
             let t = std::time::Instant::now();
             let waited = |t: &std::time::Instant| t.elapsed() < std::time::Duration::from_secs(60);
-            while shared.kept_holding.load(AtomicOrdering::Acquire) & 2 == 0 && waited(&t) {
-                std::thread::sleep(std::time::Duration::from_micros(200));
-            }
+            // Each poll sleeps before it looks, so that every line of it is
+            // taken at its first look whether its condition held there or
+            // not (`cover`).
+            let poll = |until: &dyn Fn() -> bool| {
+                std::iter::repeat(()).any(|()| {
+                    std::thread::sleep(std::time::Duration::from_micros(200));
+                    until() || !waited(&t)
+                })
+            };
+            poll(&|| shared.kept_holding.load(AtomicOrdering::Acquire) & 2 != 0);
             let landed = shared.tables_landed.load(AtomicOrdering::Acquire);
             shared
                 .seal_hold
                 .fetch_and(!SEAL_HOLD_LANDING, AtomicOrdering::AcqRel);
-            while shared.tables_landed.load(AtomicOrdering::Acquire) == landed && waited(&t) {
-                std::thread::sleep(std::time::Duration::from_micros(200));
-            }
+            poll(&|| shared.tables_landed.load(AtomicOrdering::Acquire) != landed);
             let ok = waited(&t);
             shared.kept_hold.fetch_and(!2, AtomicOrdering::AcqRel);
             ok
@@ -67079,7 +67594,7 @@ impl<'s> BuildCtx<'s> {
         let held = &ov.held[o.pieces.start as usize..o.pieces.end as usize];
         let nc = src.l0.len();
         let key = o.key;
-        let read = |e: std::io::Error| err(&format!("block cache read: {e}"));
+        let read = |e: crate::Error| vault::context(e.into(), "block cache read");
         // A key no partition record of its own and one source holds emits
         // that source whatever the search finds: the search names the
         // oldest source to emit, and a lone source is at or past it. The
@@ -67738,6 +68253,9 @@ impl<'s> BuildCtx<'s> {
         if self.fit {
             blk.fit();
         }
+        // A test's: what the copy holds and has room for (`race_held`).
+        #[cfg(test)]
+        race_held::copied_from_deltas(self.fit, &blk);
         Ok(blk)
     }
     /// The first rank in `rank..end` whose key is not below `uk`, or `end`,
@@ -67916,7 +68434,7 @@ impl<'a> PartReader<'a> {
         };
         let (got, _) = c
             .walk_run_ahead(None, n, want - n, f)
-            .map_err(|e| err(&format!("segment scan: {e}")))?;
+            .map_err(|e| vault::context(e, "segment scan"))?;
         self.at = rank + got;
         self.took(got);
         if got < n {
@@ -67952,7 +68470,7 @@ impl<'a> PartReader<'a> {
         };
         let (got, at) = c
             .walk_run_ahead(Some(key), end - rank, want - (end - rank), f)
-            .map_err(|e| err(&format!("segment scan: {e}")))?;
+            .map_err(|e| vault::context(e, "segment scan"))?;
         self.at = rank + got;
         self.took(got);
         Ok(if got >= end - rank {
@@ -68012,16 +68530,15 @@ impl<'a> PartReader<'a> {
     }
 
     /// `Reader::cache_values` of the record at `rank`: from the cursor where
-    /// it stands on the record, its group open already.
+    /// it stands on the record, its group open already. A test and two
+    /// calls: its two reads, each with an error arm, inlined here put
+    /// spills in `Reader::scan_blocks`, which only builds a `PartReader`,
+    /// and the whole of it out of line put one in `BuildCtx::copy_block`,
+    /// which calls it a key (the scan and land probes of `cost`).
     fn values_at<F: FnMut(&[u8])>(&mut self, rank: usize, f: &mut F) -> Result<u64> {
         if self.on && self.at == rank {
             if let Some(c) = self.cur.as_mut().filter(|c| !c.fell_back()) {
-                // A run that ended at a group's last record left the next
-                // group to the next read; a record read there is its first.
-                c.resume();
-                return c
-                    .values(f)
-                    .map_err(|e| err(&format!("block cache read: {e}")));
+                return cursor_values(c, f);
             }
         }
         self.rd.cache_values(self.seg, rank, f)
@@ -68035,6 +68552,17 @@ impl<'a> PartReader<'a> {
         }
         self.at = usize::MAX;
     }
+}
+
+/// `PartReader::values_at` from its cursor, standing on the record: out of
+/// the line of every walk that holds a `PartReader`, with its error arm.
+#[inline(never)]
+fn cursor_values<F: FnMut(&[u8])>(c: &mut zfile::ZCursor<'_>, f: &mut F) -> Result<u64> {
+    // A run that ended at a group's last record left the next group to the
+    // next read; a record read there is its first.
+    c.resume();
+    c.values(f)
+        .map_err(|e| vault::context(e, "block cache read"))
 }
 
 impl Drop for PartReader<'_> {
@@ -68080,10 +68608,13 @@ impl PWalk<'_> {
     /// The values at the position, handed to `f`.
     fn values<F: FnMut(&[u8])>(&self, f: &mut F) -> Result<u64> {
         match self {
-            PWalk::Raw { seg, rank, .. } => seg.raw().values_at(*rank, &mut *f),
+            PWalk::Raw { seg, rank, .. } => seg
+                .raw()
+                .values_at(*rank, &mut *f)
+                .map_err(std::io::Error::from),
             PWalk::Z(c) => c.values(f),
         }
-        .map_err(|e| err(&format!("segment scan read: {e}")))
+        .map_err(|e| vault::context(e, "segment scan read"))
     }
 
     /// One key on.
@@ -70587,7 +71118,7 @@ impl Maint {
     /// turn's end has to post: it posts nothing more (`stop_posted`).
     #[cold]
     #[inline(never)]
-    fn stop_seals_as(&mut self, what: &str, e: &std::io::Error) {
+    fn stop_seals_as(&mut self, what: &'static str, e: &std::io::Error) {
         self.seals_stopped = true;
         if self.collecting {
             self.stop_posted = true;
@@ -70753,7 +71284,7 @@ impl Maint {
             let joined = job
                 .handle
                 .join()
-                .map_err(|_| err("seal thread panicked"))
+                .map_err(|_| std::io::Error::other("seal thread panicked"))
                 .and_then(|r| r);
             if let Err(e) = joined {
                 self.stop_seals(&e);
@@ -71275,7 +71806,7 @@ impl Maint {
         let joined = self
             .r
             .unlent(|| handle.join())
-            .map_err(|_| err("seal thread panicked"));
+            .map_err(|_| std::io::Error::other("seal thread panicked"));
         self.shared.drain_steps.stamp(10);
         let waited = t.elapsed().as_nanos() as u64;
         let counts = &self.shared.seal_counts;
@@ -79304,7 +79835,7 @@ impl Maint {
         let joined = self
             .r
             .unlent(|| handle.join())
-            .map_err(|_| err("compaction thread panicked"))?;
+            .map_err(|_| std::io::Error::other("compaction thread panicked"))?;
         let MergeOut {
             names: outputs,
             kept_keys,
@@ -79860,6 +80391,47 @@ mod streaming_writes {
             }
             assert_eq!(biased, 1, "one key crosses the seam, compact {compact}");
         }
+    }
+}
+
+#[cfg(test)]
+mod seg_missing {
+    use super::*;
+
+    /// A segment the store's record names and the directory does not hold
+    /// is the store's damage where the open maps it: `InvalidData` in words
+    /// that say it is not in the store, the missing file's `NotFound` and
+    /// its code under them. No open of a store reaches it -- the open's look
+    /// at its manifest slot refuses such a store first, in its own words --
+    /// so the map is asked for a name the directory does not hold here.
+    #[test]
+    fn a_segment_not_in_the_directory_is_damage_with_the_missing_file_under_it() {
+        let dir =
+            std::env::temp_dir().join(format!("supdb-next-seg-missing-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let name = "seg-00000000-0000000000000001.sup";
+        let e = Seg::open_full(&dir, name, false, false, true, true, None)
+            .err()
+            .expect("no file to map");
+        assert_eq!(e.kind(), std::io::ErrorKind::InvalidData, "{e}");
+        assert_eq!(crate::Error::from(e).kind(), crate::ErrorKind::Damaged);
+        let e = Seg::open_full(&dir, name, false, false, true, true, None)
+            .err()
+            .expect("no file to map");
+        let words = e.to_string();
+        assert!(
+            words.starts_with(&format!(
+                "the manifest names segment {name}, which is not in the store: "
+            )),
+            "{words}"
+        );
+        let under = std::error::Error::source(&e)
+            .and_then(|s| s.downcast_ref::<std::io::Error>())
+            .expect("the missing file under the damage");
+        assert_eq!(under.kind(), std::io::ErrorKind::NotFound, "{under}");
+        assert_eq!(under.raw_os_error(), Some(libc::ENOENT));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 
@@ -80555,28 +81127,29 @@ mod cipher_looks {
                 db.commit().unwrap();
                 db.seal().unwrap();
             }
-            let t = std::time::Instant::now();
-            while db.stats().merges_in_flight == 0 {
-                assert!(
-                    t.elapsed() < std::time::Duration::from_secs(60),
-                    "away {away}: no merge started over the pieces"
-                );
-                // The segment work inline lands and plans at a commit.
-                db.commit().unwrap();
-                std::thread::sleep(std::time::Duration::from_millis(2));
-            }
+            crate::bytes::wait_for_with(
+                || {
+                    if db.stats().merges_in_flight > 0 {
+                        return true;
+                    }
+                    // The segment work inline lands and plans at a commit.
+                    db.commit().unwrap();
+                    false
+                },
+                || format!("away {away}: a merge started over the pieces"),
+            );
             let pager = db.shared.pager.clone().expect("a store under a cipher");
             // The cache back under its budget with nothing reading, and
             // its peak started again there: what follows is the drop's.
-            let t = std::time::Instant::now();
-            while pager.held() > pager.budget() {
-                assert!(
-                    t.elapsed() < std::time::Duration::from_secs(20),
-                    "away {away}: the cache stayed over its budget before the drop: {:?}",
-                    pager.counts()
-                );
-                std::thread::sleep(std::time::Duration::from_millis(2));
-            }
+            crate::bytes::wait_for_with(
+                || pager.held() <= pager.budget(),
+                || {
+                    format!(
+                        "away {away}: the cache back under its budget before the drop: {:?}",
+                        pager.counts()
+                    )
+                },
+            );
             pager.restart_peak();
             let before = pager.counts();
             drop(db);
@@ -80652,9 +81225,10 @@ mod cipher_looks {
                 let decoy = decoy.clone();
                 std::thread::spawn(move || {
                     let t = std::time::Instant::now();
-                    while owed(&decoy) == 0 && t.elapsed() < std::time::Duration::from_secs(20) {
-                        std::thread::sleep(std::time::Duration::from_millis(2));
-                    }
+                    crate::bytes::wait_for(
+                        "a form owed to what the gate holds, or the bound",
+                        || owed(&decoy) > 0 || t.elapsed() >= std::time::Duration::from_secs(20),
+                    );
                     drop(gate);
                 })
             };
@@ -80792,24 +81366,14 @@ mod cipher_looks {
             db.commit().unwrap();
             db.seal().unwrap();
         }
-        let wait = |what: &str, done: &dyn Fn() -> bool| {
-            let t = std::time::Instant::now();
-            while !done() {
-                assert!(
-                    t.elapsed() < std::time::Duration::from_secs(60),
-                    "waiting for {what}"
-                );
-                std::thread::sleep(std::time::Duration::from_millis(2));
-            }
-        };
         // A merge held before it reads, and no seal left to write an
         // envelope of its own.
-        wait("a merge over the pieces and the seals' landings", &|| {
+        crate::bytes::wait_for("a merge over the pieces and the seals' landings", || {
             db.in_flight() == (false, true)
         });
         let gate = vault::tests::gate_persists(&dir);
         db.hold_merge_start(false);
-        wait("the merge's first output at its envelope", &|| {
+        crate::bytes::wait_for("the merge's first output at its envelope", || {
             vault::tests::persist_gate_reached(&dir)
         });
         let pager = db.shared.pager.clone().expect("a store under a cipher");
@@ -80838,12 +81402,18 @@ mod cipher_looks {
         );
         // The merge still stands at its gate, and the cache has given back
         // what the handle read past the budget, or does so now.
-        let t = std::time::Instant::now();
         let gave = || pager.counts().evicted_bytes - before.evicted_bytes;
-        while gave() < read - 2 * cache && t.elapsed() < std::time::Duration::from_secs(10) {
-            std::thread::sleep(std::time::Duration::from_millis(5));
-        }
-        let (gave, c) = (gave(), pager.counts());
+        crate::bytes::wait_for_with(
+            || gave() >= read - 2 * cache,
+            || {
+                format!(
+                    "the cache to give back the {read} bytes a handle read while a merge wrote \
+                     an envelope, all but twice its budget: it gave back {}: {:?}",
+                    gave(),
+                    pager.counts()
+                )
+            },
+        );
         // The output at the gate was announced where it was opened
         // (`vault::expect`): its share of the inputs' bytes, a partition's
         // worth, which the file holds by now.
@@ -80854,11 +81424,6 @@ mod cipher_looks {
         assert!(
             (128 << 10..=1 << 20).contains(&said),
             "a merge's first output announced as {said} bytes"
-        );
-        assert!(
-            gave >= read - 2 * cache,
-            "the cache gave back {gave} bytes of the {read} a handle read while a merge wrote \
-             an envelope: {c:?}"
         );
         // The merge goes on from where it stood, over inputs whose pages
         // the cache gave back under it meanwhile: every key it was lent
@@ -80910,16 +81475,6 @@ mod cipher_looks {
     #[test]
     fn a_merge_and_a_seal_under_a_cipher_hear_of_a_directory_fsync_failed_while_they_wrote() {
         let heard = "a sync of this directory failed through another description";
-        let wait = |what: &str, done: &dyn Fn() -> bool| {
-            let t = std::time::Instant::now();
-            while !done() {
-                assert!(
-                    t.elapsed() < std::time::Duration::from_secs(60),
-                    "waiting for {what}"
-                );
-                std::thread::sleep(std::time::Duration::from_millis(2));
-            }
-        };
         let key = |i: u32| format!("k{i:08}").into_bytes();
         let opts = Options {
             encryption: Encryption::Cipher(vault::tests::cipher(6)),
@@ -80954,12 +81509,12 @@ mod cipher_looks {
             db.commit().unwrap();
             db.seal().unwrap();
         }
-        wait("a merge held before it reads, every seal landed", &|| {
+        crate::bytes::wait_for("a merge held before it reads, every seal landed", || {
             db.in_flight() == (false, true)
         });
         let gate = vault::tests::gate_persists(&dir);
         db.hold_merge_start(false);
-        wait("the merge's first output at its envelope", &|| {
+        crate::bytes::wait_for("the merge's first output at its envelope", || {
             vault::tests::persist_gate_reached(&dir)
         });
         vault::mark_failed_dir(&dir);
@@ -80983,13 +81538,13 @@ mod cipher_looks {
         db.commit().unwrap();
         let gate = vault::tests::gate_persists(&dir);
         db.seal().unwrap();
-        wait(
+        crate::bytes::wait_for(
             "the seal's readable landing and its envelope at the gate",
-            &|| db.levels() != (0, 0) && vault::tests::persist_gate_reached(&dir),
+            || db.levels() != (0, 0) && vault::tests::persist_gate_reached(&dir),
         );
         vault::mark_failed_dir(&dir);
         drop(gate);
-        wait("the seal's end", &|| !db.in_flight().0);
+        crate::bytes::wait_for("the seal's end", || !db.in_flight().0);
         assert!(
             db.seals_wedged(),
             "the seal named its envelope over a failed fsync it never heard of"
@@ -81096,16 +81651,16 @@ mod cipher_looks {
                 );
             }
             let pager = db.shared.pager.clone().expect("a store under a cipher");
-            let t = std::time::Instant::now();
-            while pager.held() > pager.budget() {
-                assert!(
-                    t.elapsed() < std::time::Duration::from_secs(20),
-                    "handle {through_handle}: the cache stayed over its budget before the \
-                     scan: {:?}",
-                    pager.counts()
-                );
-                std::thread::sleep(std::time::Duration::from_millis(2));
-            }
+            crate::bytes::wait_for_with(
+                || pager.held() <= pager.budget(),
+                || {
+                    format!(
+                        "handle {through_handle}: the cache back under its budget before the \
+                         scan: {:?}",
+                        pager.counts()
+                    )
+                },
+            );
             // The evictor's time off its core so far, by the kernel's count
             // of the thread's wait to run, beside the pager's own waits for
             // the readers' pins.
@@ -82147,20 +82702,28 @@ mod shared_table {
         const WRITERS: u64 = 4;
         let m = table(256 << 20);
         let stop = std::sync::atomic::AtomicBool::new(false);
+        // The readers that have counted a read of a written key: the run
+        // ends only once every one has, whenever the scheduler first ran
+        // it, so a reader paused past the writers' last round still reads.
+        let have_read = std::sync::atomic::AtomicUsize::new(0);
         let go = std::sync::Barrier::new(WRITERS as usize);
         let uniform = |v: &[u8]| v.iter().all(|&b| b == v[0]);
         std::thread::scope(|s| {
             let readers: Vec<_> = (0..2)
                 .map(|_| {
-                    let (m, stop) = (&m, &stop);
+                    let (m, stop, have_read) = (&m, &stop, &have_read);
                     s.spawn(move || {
                         let mut seen = 0u64;
                         while !stop.load(Relaxed) {
+                            let before = seen;
                             for i in 0..KEYS {
                                 if let Some(Some(v)) = head_value(m, &key(i)) {
                                     assert!(uniform(&v), "a value torn between two writes");
                                     seen += 1;
                                 }
+                            }
+                            if before == 0 && seen > 0 {
+                                have_read.fetch_add(1, Relaxed);
                             }
                         }
                         seen
@@ -82170,10 +82733,11 @@ mod shared_table {
                     // A walk of the entries by number, as a snapshot's sort
                     // and a seal take them: every entry under the length is
                     // written whole.
-                    let (m, stop) = (&m, &stop);
+                    let (m, stop, have_read) = (&m, &stop, &have_read);
                     s.spawn(move || {
                         let mut seen = 0u64;
                         while !stop.load(Relaxed) {
+                            let before = seen;
                             for id in 0..m.len() {
                                 let e = m.entry(id);
                                 let head = MemTable::head(e);
@@ -82186,6 +82750,9 @@ mod shared_table {
                                     assert!(uniform(v) && v.len() == 100, "entry {id}'s head");
                                 }
                                 seen += 1;
+                            }
+                            if before == 0 && seen > 0 {
+                                have_read.fetch_add(1, Relaxed);
                             }
                         }
                         seen
@@ -82225,6 +82792,13 @@ mod shared_table {
                 })
                 .collect();
             let done: Vec<_> = writers.into_iter().map(|h| h.join()).collect();
+            // Every reader's read of a written key waited for, then the
+            // stop: bounded, and the stop stored whatever the wait found,
+            // so a reader that never reads fails the test and parks none.
+            let all_read = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                crate::bytes::wait_for("a reader read nothing", || have_read.load(Relaxed) == 3)
+            }))
+            .is_ok();
             stop.store(true, Relaxed);
             let reads: Vec<_> = readers.into_iter().map(|h| h.join()).collect();
             for d in done {
@@ -82238,6 +82812,7 @@ mod shared_table {
                     Err(p) => std::panic::resume_unwind(p),
                 }
             }
+            assert!(all_read, "a reader read nothing");
         });
         let st = m.shared.as_deref().unwrap();
         assert_eq!(st.claimed.load(Acquire), KEYS as usize, "one entry a key");
@@ -84650,7 +85225,10 @@ mod quiet_litmus {
     /// read its pin. Rounds of a million until one shows it, twenty at
     /// most. Under qemu-user, which runs the guest's threads on the host's
     /// with a translation that orders their accesses its own way, the
-    /// outcome is not asked for (`supdb_emulated`).
+    /// outcome is not asked for (`supdb_emulated`); nor under the cover
+    /// group's instrumentation (`supdb_cover`), whose counter updates
+    /// between the pair's store and load keep the processors from showing
+    /// it. Both still run every round.
     #[test]
     fn a_handles_leave_and_a_retirement_can_miss_each_other() {
         let _alone = crate::db::spin_alone();
@@ -84660,7 +85238,8 @@ mod quiet_litmus {
             ran += 1_000_000;
         }
         println!("rounds whose leave and retirement missed each other: {missed} of {ran}");
-        #[cfg(not(supdb_emulated))]
+        assert!(missed > 0 || ran == 20_000_000, "the rounds ran: {ran}");
+        #[cfg(not(any(supdb_emulated, supdb_cover)))]
         assert!(missed > 0, "the processors never showed the pair's outcome");
     }
 
@@ -84692,9 +85271,11 @@ mod quiet_litmus {
     /// The same pair without the look's barrier: where a load after the
     /// pin's store can pass it, the processors show the outcome the barrier
     /// is for. Rounds of a million until one shows it, twenty at most, as
-    /// the leave's test runs; under qemu-user the outcome is not asked for
-    /// (`supdb_emulated`). A load can pass the pin on x86-64, where the pin
-    /// and the reads after it are plain moves, and on aarch64 with RCpc,
+    /// the leave's test runs; under qemu-user and the cover group's
+    /// instrumentation the outcome is not asked for (`supdb_emulated`,
+    /// `supdb_cover`), and the rounds still run. A load can pass the pin
+    /// on x86-64, where the pin and the reads after it are plain moves,
+    /// and on aarch64 with RCpc,
     /// where an acquiring load is `ldapr`. On aarch64 without it the pin's
     /// release store (`stlr`) is followed by its recheck's acquiring load
     /// (`ldar`), which ARMv8 orders after it: the read's pin is seen before
@@ -84716,8 +85297,9 @@ mod quiet_litmus {
             ran += 1_000_000;
         }
         println!("rounds whose fenced pin and bare look missed each other: {missed} of {ran}");
+        assert!(missed > 0 || ran == 20_000_000, "the rounds ran: {ran}");
         #[cfg(all(
-            not(supdb_emulated),
+            not(any(supdb_emulated, supdb_cover)),
             any(
                 target_arch = "x86_64",
                 all(target_arch = "aarch64", target_feature = "rcpc")
@@ -84725,7 +85307,7 @@ mod quiet_litmus {
         ))]
         assert!(missed > 0, "the processors never showed the pair's outcome");
         #[cfg(all(
-            not(supdb_emulated),
+            not(any(supdb_emulated, supdb_cover)),
             target_arch = "aarch64",
             not(target_feature = "rcpc")
         ))]
@@ -85174,14 +85756,9 @@ mod finish_coding {
             epoch: std::time::Instant::now(),
         };
         finish.build(&name);
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
-        while db.shared.z_finish_live.load(AtomicOrdering::Acquire) > 0 {
-            assert!(
-                std::time::Instant::now() < deadline,
-                "the finish build ends"
-            );
-            std::thread::sleep(std::time::Duration::from_millis(5));
-        }
+        crate::bytes::wait_for("the finish build ends", || {
+            db.shared.z_finish_live.load(AtomicOrdering::Acquire) == 0
+        });
         let coded = db
             .shared
             .z_finish_coded
@@ -85211,14 +85788,9 @@ mod finish_coding {
             ..finish
         };
         finish.build(&name);
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
-        while db.shared.z_finish_live.load(AtomicOrdering::Acquire) > 0 {
-            assert!(
-                std::time::Instant::now() < deadline,
-                "the finish build ends"
-            );
-            std::thread::sleep(std::time::Duration::from_millis(5));
-        }
+        crate::bytes::wait_for("the finish build ends", || {
+            db.shared.z_finish_live.load(AtomicOrdering::Acquire) == 0
+        });
         let bytes = std::fs::read(segs.join(zfile::zpg_name(id, end))).unwrap();
         assert_eq!(
             zpages::trailer_magic(&bytes[bytes.len() - zpages::ZTRAILER..]),
@@ -85287,10 +85859,9 @@ mod finish_coding {
         let shared = db.shared.clone();
         let lift = std::thread::spawn(move || {
             let t = std::time::Instant::now();
-            while shared.z_finish_wakers.counts().0 <= before.0 && t.elapsed() < WAKE_TEST_DEADLINE
-            {
-                std::thread::sleep(std::time::Duration::from_millis(1));
-            }
+            crate::bytes::wait_for("the wait's park, or the deadline", || {
+                shared.z_finish_wakers.counts().0 > before.0 || t.elapsed() >= WAKE_TEST_DEADLINE
+            });
             shared
                 .zbuild_hold
                 .fetch_and(!ZHOLD_START, AtomicOrdering::AcqRel);
@@ -85351,13 +85922,6 @@ mod finish_coding {
             trace: false,
             epoch: std::time::Instant::now(),
         };
-        let wait = |what: &str, cond: &dyn Fn() -> bool| {
-            let t = std::time::Instant::now();
-            while !cond() {
-                assert!(t.elapsed() < std::time::Duration::from_secs(60), "{what}");
-                std::thread::sleep(std::time::Duration::from_millis(1));
-            }
-        };
         let holds = || std::sync::Arc::strong_count(&db.shared);
         let jobs = || db.shared.life.jobs.load(AtomicOrdering::SeqCst);
         let (held, counted) = (holds(), jobs());
@@ -85365,7 +85929,7 @@ mod finish_coding {
             .finish_end_pause
             .store(true, AtomicOrdering::Release);
         finish.build(&name);
-        wait("the finish build says it has ended", &|| {
+        crate::bytes::wait_for("the finish build says it has ended", || {
             db.shared.z_finish_live.load(AtomicOrdering::Acquire) == 0
         });
         // The premise: the build ran, and its thread stands at its word.
@@ -85387,7 +85951,7 @@ mod finish_coding {
             (1, 1),
             "the holds of the store's shared state a builder keeps past its word, and its count"
         );
-        wait("the builder's thread ends", &|| {
+        crate::bytes::wait_for("the builder's thread ends", || {
             holds() == held && jobs() == counted
         });
         db.close().unwrap();
@@ -85466,14 +86030,9 @@ mod finish_coding {
             .store(true, AtomicOrdering::Release);
         finish.build(&Db::seg_name(7, 7));
         drop(finish);
-        let t = std::time::Instant::now();
-        while db.shared.z_finish_live.load(AtomicOrdering::Acquire) != 0 {
-            assert!(
-                t.elapsed() < std::time::Duration::from_secs(60),
-                "the build's end"
-            );
-            std::thread::sleep(std::time::Duration::from_millis(1));
-        }
+        crate::bytes::wait_for("the build's end", || {
+            db.shared.z_finish_live.load(AtomicOrdering::Acquire) == 0
+        });
         let shared = db.shared.clone();
         let (tx, rx) = std::sync::mpsc::channel();
         let closing = std::thread::spawn(move || {
@@ -85482,14 +86041,9 @@ mod finish_coding {
         });
         // The close at its join of the build's thread, which lingers: a
         // close that only waited for the count never comes to it.
-        let t = std::time::Instant::now();
-        while !shared.finish_joining.load(AtomicOrdering::Acquire) {
-            assert!(
-                t.elapsed() < std::time::Duration::from_secs(60),
-                "the close never joined the build's thread"
-            );
-            std::thread::sleep(std::time::Duration::from_millis(1));
-        }
+        crate::bytes::wait_for("the close's join of the build's thread", || {
+            shared.finish_joining.load(AtomicOrdering::Acquire)
+        });
         assert!(
             rx.try_recv().is_err(),
             "the close returned with a build's thread running"
@@ -85647,13 +86201,6 @@ mod finish_coding {
             ..Options::default()
         };
         let mut db = Db::create(&dir, opts).unwrap();
-        let wait = |what: &str, f: &dyn Fn() -> bool| {
-            let t = std::time::Instant::now();
-            while !f() {
-                assert!(t.elapsed().as_secs() < 60, "{what} never came");
-                std::thread::sleep(std::time::Duration::from_millis(1));
-            }
-        };
         // One partition over every key, then two pieces inside it: the
         // second's landing plans their merge.
         for j in 0..4000u32 {
@@ -85669,9 +86216,9 @@ mod finish_coding {
             }
             db.commit().unwrap();
             db.seal().unwrap();
-            wait("the seal's landing", &|| !db.in_flight().0);
+            crate::bytes::wait_for("the seal's landing", || !db.in_flight().0);
         }
-        wait("the merge at its directory's sync", &|| {
+        crate::bytes::wait_for("the merge at its directory's sync", || {
             db.merge_waits_at_sync()
         });
         assert_eq!(
@@ -86712,17 +87259,6 @@ mod one_file_marks {
     use std::sync::atomic::AtomicBool;
     use std::sync::Arc;
 
-    fn wait(what: &str, f: impl Fn() -> bool) {
-        let t = std::time::Instant::now();
-        while !f() {
-            assert!(
-                t.elapsed() < std::time::Duration::from_secs(60),
-                "{what}: never"
-            );
-            std::thread::sleep(std::time::Duration::from_millis(1));
-        }
-    }
-
     fn key(k: u32) -> Vec<u8> {
         format!("key-{k:06}").into_bytes()
     }
@@ -86788,9 +87324,9 @@ mod one_file_marks {
             }
             db.commit().unwrap();
             db.seal().unwrap();
-            wait("the seal's landing", || !db.in_flight().0);
+            crate::bytes::wait_for("the seal's landing", || !db.in_flight().0);
         }
-        wait("the merge's start", || db.in_flight().1);
+        crate::bytes::wait_for("the merge's start", || db.in_flight().1);
         before(&mut db);
         let one = vault::one_under(&d).expect("the store's table");
         let armed = Arc::new(AtomicBool::new(true));
@@ -86809,7 +87345,7 @@ mod one_file_marks {
         }
         let p = Parked { go, one };
         db.hold_merge_start(false);
-        wait("the merge's output at its sync", || {
+        crate::bytes::wait_for("the merge's output at its sync", || {
             parked.load(AtomicOrdering::Acquire)
         });
         (db, d, opts, p, model)
@@ -86879,13 +87415,15 @@ mod one_file_marks {
             }
             db.commit().unwrap();
             db.seal().unwrap();
-            wait("the third seal's freeze", || db.segments() > segs);
+            crate::bytes::wait_past("the third seal's freeze", segs as u64, || {
+                db.segments() as u64
+            });
         });
         model.extend(third);
         let heard = p.one.heard();
         db.fail_next_one_sync(true);
         db.hold_seal_durable(false);
-        wait("the queue's stop", || db.seals_wedged());
+        crate::bytes::wait_for("the queue's stop", || db.seals_wedged());
         assert!(
             !db.one_sync_fault_pending(),
             "premise: the seal's sync took the failure, the merge parked in its own"
@@ -86896,9 +87434,11 @@ mod one_file_marks {
             "premise: nothing heard before the merge's sync goes on"
         );
         p.release();
-        wait("the merge's sync hearing of the seal's failure", || {
-            p.one.heard() > heard
-        });
+        crate::bytes::wait_past(
+            "the merge's sync hearing of the seal's failure",
+            heard,
+            || p.one.heard(),
+        );
         assert_eq!(
             db.levels(),
             (1, 3),
@@ -86952,13 +87492,13 @@ mod one_file_marks {
             "premise: nothing heard before the merge's sync goes on"
         );
         p.release();
-        wait("the merge's end", || !db.in_flight().1);
+        crate::bytes::wait_for("the merge's end", || !db.in_flight().1);
         // The count falls where the segment work takes the merge up, before
         // it has the thread's answer (`Maint::join_merge`): a commit between
         // the two answered `Ok`, once in a gate, and every run with that
         // join held there. What the commit below reads is the answer left
         // for the writer.
-        wait("the merge's failure left for the writer", || {
+        crate::bytes::wait_for("the merge's failure left for the writer", || {
             !db.shared.maint_err.load(AtomicOrdering::Acquire).is_null()
         });
         assert!(
@@ -87226,10 +87766,9 @@ mod wakes {
         let _ = db.hand_seal(
             move |_| {
                 let t = std::time::Instant::now();
-                while shared.seal_wakers.counts().0 <= before.0 && t.elapsed() < WAKE_TEST_DEADLINE
-                {
-                    std::thread::sleep(std::time::Duration::from_millis(1));
-                }
+                crate::bytes::wait_for("the join's park, or the deadline", || {
+                    shared.seal_wakers.counts().0 > before.0 || t.elapsed() >= WAKE_TEST_DEADLINE
+                });
                 Err(err("a seal that fails before it names anything"))
             },
             table,
@@ -87615,5 +88154,591 @@ mod platform_reading {
             drop(db);
             let _ = std::fs::remove_dir_all(&d);
         }
+    }
+}
+
+/// Branches of the lock-free hand-overs and of the builder ahead's keys
+/// that only some schedules reach in a whole run, each held here through a
+/// seam of this module's, `cfg(test)` alone: the thread-local hooks the
+/// functions call at the point a concurrent thread would move.
+#[cfg(test)]
+mod race_held {
+    use super::*;
+    use std::cell::{Cell, RefCell};
+
+    thread_local! {
+        static ID_CACHE_SWAP: Cell<Option<Box<dyn FnOnce()>>> = const { Cell::new(None) };
+        /// Each copy `BuildCtx::copy_from_deltas` made on this thread:
+        /// whether it was asked to fit, and the room its buffers hold past
+        /// what they hold.
+        static DELTA_COPIES: RefCell<Vec<(bool, usize)>> = const { RefCell::new(Vec::new()) };
+        #[allow(clippy::type_complexity)]
+        static LEND_SEAM: RefCell<Option<Box<dyn FnMut(&Lend, TakeAt)>>> =
+            const { RefCell::new(None) };
+    }
+
+    /// `BuildCtx::copy_from_deltas`'s: the copy it is about to return.
+    pub(super) fn copied_from_deltas(fit: bool, blk: &CachedBlock) {
+        let slack = (blk.keys.capacity() - blk.keys.len())
+            + (blk.vals.capacity() - blk.vals.len())
+            + (blk.ents.capacity() - blk.ents.len()) * std::mem::size_of::<[u32; 4]>();
+        DELTA_COPIES.with(|c| c.borrow_mut().push((fit, slack)));
+    }
+
+    /// A copy made from a sparse form's deltas, where the forms are kept to
+    /// fit (`Options::forms_to_fit`), is fitted: its buffers hold no room
+    /// past what they hold. In a whole run a copy was asked to fit only
+    /// where the store's bound or a shortage of memory made the forms fit.
+    #[test]
+    fn a_copy_from_deltas_where_forms_fit_holds_no_room() {
+        let d =
+            std::env::temp_dir().join(format!("supdb-next-race-held-fit-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let opts = Options {
+            seal_bytes: 1 << 20,
+            partition_bytes: Some(64 << 10),
+            scan_block_cache: true,
+            upkeep: Upkeep::Inline,
+            forms_to_fit: true,
+            ..Options::default()
+        };
+        let mut db = Db::create(&d, opts).unwrap();
+        let key = |k: u32| format!("key-{k:05}").into_bytes();
+        for k in (0..1200).step_by(3) {
+            db.append(&key(k), format!("p{k}").as_bytes());
+        }
+        db.commit().unwrap();
+        db.flush().unwrap();
+        DELTA_COPIES.with(|c| c.borrow_mut().clear());
+        let before = db.forms_events()[13];
+        for off in [0u32, 3, 6, 9, 12] {
+            for k in (off..1200).step_by(15) {
+                db.append(&key(k), format!("u{k}").as_bytes());
+                if k % 45 == off {
+                    db.append(&key(k), format!("v{k}").as_bytes());
+                }
+                if k % 75 == off {
+                    db.append(&key(k + 1), b"new");
+                }
+            }
+            db.commit().unwrap();
+            db.scan(&key(0), usize::MAX, |_, _| ()).unwrap();
+        }
+        assert!(
+            db.forms_events()[13] > before,
+            "premise: dense forms were converted from their own deltas"
+        );
+        let copies = DELTA_COPIES.with(|c| c.borrow().clone());
+        assert!(
+            !copies.is_empty() && copies.iter().all(|&(fit, _)| fit),
+            "premise: the copies made here, each asked to fit: {copies:?}"
+        );
+        assert!(
+            copies.iter().all(|&(_, slack)| slack == 0),
+            "a copy kept to fit holds room past what it holds: {copies:?}"
+        );
+        drop(db);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// `IdCache::put`'s: the hook set on this thread, once, between the
+    /// read of the head and the swap.
+    pub(super) fn id_cache_before_swap() {
+        if let Some(f) = ID_CACHE_SWAP.with(|c| c.take()) {
+            f();
+        }
+    }
+
+    /// Where `Lend::take_back` stands when it calls the hook.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(super) enum TakeAt {
+        /// The word read, before the swap that takes the upkeep.
+        Read,
+        /// A pass in flight, before the ask that the thread stop.
+        Ask,
+        /// The ask found the pass still in flight: before the park.
+        Park,
+    }
+
+    /// `Lend::take_back`'s: the hook set on this thread, taken out while
+    /// it runs so that nothing it calls reaches it again.
+    pub(super) fn lend_seam(lend: &Lend, at: TakeAt) {
+        let Some(mut f) = LEND_SEAM.with(|c| c.borrow_mut().take()) else {
+            return;
+        };
+        f(lend, at);
+        LEND_SEAM.with(|c| *c.borrow_mut() = Some(f));
+    }
+
+    fn with_lend_seam<R>(f: impl FnMut(&Lend, TakeAt) + 'static, body: impl FnOnce() -> R) -> R {
+        LEND_SEAM.with(|c| *c.borrow_mut() = Some(Box::new(f)));
+        let r = body();
+        LEND_SEAM.with(|c| *c.borrow_mut() = None);
+        r
+    }
+
+    /// `f` on a thread of its own, its answer or its panic, and a panic of
+    /// the test's own where it has not ended in a minute: a swap or a take
+    /// back that loops for good is a failure with an end.
+    fn ends<T: Send + 'static>(what: &str, f: impl FnOnce() -> T + Send + 'static) -> T {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)));
+        });
+        match rx.recv_timeout(std::time::Duration::from_secs(60)) {
+            Ok(Ok(v)) => v,
+            Ok(Err(p)) => std::panic::resume_unwind(p),
+            Err(_) => panic!("{what}: still waiting a minute on"),
+        }
+    }
+
+    fn to() -> UpkeepTo {
+        UpkeepTo {
+            gen: 1,
+            log: 0,
+            len: 0,
+            wm: 0,
+            force: false,
+            lent: 0,
+            big: 0,
+            lives: 0,
+        }
+    }
+
+    /// Two puts of one cache that read the same head: the second lands
+    /// between the first's read and its swap, the first's swap fails and
+    /// is made again over the head that stands, and both entries are
+    /// found. With the failed swap's head not taken again (`Err(now)`
+    /// dropped), the first's node points past the second's and the second
+    /// is lost, which the read of it here says.
+    #[test]
+    fn a_put_whose_swap_another_put_beat_puts_over_the_head_that_stands() {
+        ends("the put another put beat", put_beaten);
+    }
+
+    fn put_beaten() {
+        let cache: &'static IdCache<u32> = Box::leak(Box::default());
+        cache.put(1, std::sync::Arc::new(10));
+        let beaten = std::rc::Rc::new(Cell::new(false));
+        let b = beaten.clone();
+        ID_CACHE_SWAP.with(|c| {
+            c.set(Some(Box::new(move || {
+                cache.put(2, std::sync::Arc::new(20));
+                b.set(true);
+            })))
+        });
+        cache.put(3, std::sync::Arc::new(30));
+        assert!(beaten.get(), "premise: the second put came between");
+        let mut ids = Vec::new();
+        let mut p = cache.head.load(AtomicOrdering::Acquire);
+        while !p.is_null() {
+            // SAFETY: the cache's, published whole.
+            let n = unsafe { &*p };
+            ids.push(n.id);
+            p = n.next;
+        }
+        assert_eq!(ids, vec![3, 2, 1], "every put stands, the last first");
+        for (id, v) in [(1, 10), (2, 20), (3, 30)] {
+            assert_eq!(cache.get(id).map(|a| *a), Some(v), "id {id}");
+        }
+    }
+
+    /// The writer's take back of a lent upkeep, at each place the thread
+    /// can move under it, the thread's moves made by the seam:
+    ///
+    /// - the thread goes to sleep between the writer's read of the word and
+    ///   its swap: the swap fails, is made again over the word that stands,
+    ///   and keeps the sleep for the lend after;
+    /// - the thread's pass ends between the writer's read and its ask: the
+    ///   ask finds no pass and the writer takes the upkeep without a park;
+    /// - the pass is still in flight at the ask: the writer parks until the
+    ///   pass puts the upkeep back and wakes it.
+    ///
+    /// The places reached are the hook's account, and a wait is counted
+    /// where the writer met a pass.
+    #[test]
+    fn a_take_back_holds_each_move_the_thread_makes_under_it() {
+        ends("the take backs", take_backs);
+    }
+
+    fn take_backs() {
+        // The sleep between the read and the swap.
+        let lend = Lend::default();
+        lend.lend(FormsState::new(), to());
+        let seen = std::rc::Rc::new(RefCell::new(Vec::new()));
+        let s = seen.clone();
+        let fs = with_lend_seam(
+            move |l, at| {
+                s.borrow_mut().push(at);
+                if s.borrow().len() == 1 {
+                    l.state.fetch_or(LEND_ASLEEP, AtomicOrdering::AcqRel);
+                }
+            },
+            || lend.take_back(),
+        );
+        drop(fs);
+        assert_eq!(
+            *seen.borrow(),
+            vec![TakeAt::Read, TakeAt::Read],
+            "the swap failed once and was made again"
+        );
+        assert_eq!(
+            lend.state.load(AtomicOrdering::Acquire),
+            LEND_ASLEEP,
+            "the word clear but for the sleep, kept for the lend after"
+        );
+        assert_eq!(lend.waits.load(AtomicOrdering::Relaxed), 0);
+
+        // The pass ends between the read and the ask.
+        let lend = std::rc::Rc::new(Lend::default());
+        lend.lend(FormsState::new(), to());
+        let (out, _) = lend.take_out().expect("premise: the thread takes it out");
+        let out = Cell::new(Some(out));
+        let seen = std::rc::Rc::new(RefCell::new(Vec::new()));
+        let s = seen.clone();
+        let fs = with_lend_seam(
+            move |l, at| {
+                s.borrow_mut().push(at);
+                if at == TakeAt::Ask {
+                    l.put_back(out.take(), None, None);
+                }
+            },
+            || lend.take_back(),
+        );
+        drop(fs);
+        assert_eq!(
+            *seen.borrow(),
+            vec![TakeAt::Read, TakeAt::Ask, TakeAt::Read],
+            "the ask found the pass over and took the upkeep without a park"
+        );
+        assert_eq!(lend.state.load(AtomicOrdering::Acquire), 0);
+        assert_eq!(
+            lend.waits.load(AtomicOrdering::Relaxed),
+            1,
+            "a wait counted"
+        );
+
+        // The pass still in flight at the ask: put back from another
+        // thread once the ask is made, which the ask itself found busy, so
+        // the writer parks whenever the put back comes.
+        let lend: &'static Lend = Box::leak(Box::default());
+        lend.lend(FormsState::new(), to());
+        let (out, _) = lend.take_out().expect("premise: the thread takes it out");
+        struct SendFs(FormsState);
+        // SAFETY: the upkeep crosses to the thread that puts it back, as
+        // the store's own hand-over makes it cross (`Lend`).
+        unsafe impl Send for SendFs {}
+        let out = SendFs(out);
+        let seen = std::rc::Rc::new(RefCell::new(Vec::new()));
+        let s = seen.clone();
+        let fs = with_lend_seam(
+            move |_, at| s.borrow_mut().push(at),
+            || {
+                let h = std::thread::spawn(move || {
+                    let out = out;
+                    crate::bytes::wait_for("the writer waits on the pass", || {
+                        lend.state.load(AtomicOrdering::Acquire) & LEND_WANT != 0
+                    });
+                    lend.put_back(Some(out.0), None, None);
+                });
+                let fs = lend.take_back();
+                h.join().unwrap();
+                fs
+            },
+        );
+        drop(fs);
+        assert_eq!(
+            seen.borrow()[..3],
+            [TakeAt::Read, TakeAt::Ask, TakeAt::Park],
+            "the ask met the pass and the writer parked"
+        );
+        assert_eq!(lend.state.load(AtomicOrdering::Acquire), 0);
+        assert_eq!(lend.waits.load(AtomicOrdering::Relaxed), 1);
+    }
+
+    /// The builder ahead's keys settled in each order a key filed since the
+    /// last settle can stand against the run settled before: below every
+    /// key there, between two, equal to one -- a key written again after an
+    /// install, filed at its new place, which the settle keeps over the old
+    /// -- and past every one; a key filed twice since folded to one. Held
+    /// here on the keys themselves, where a whole run's builder reached the
+    /// one key written again only where a commit fell after its install.
+    #[test]
+    fn a_settle_keeps_each_key_once_at_its_newest_filing() {
+        let mut since = Since::default();
+        let file = |since: &mut Since, k: &[u8]| {
+            let at = since.keys.len() as u32;
+            since.keys.extend_from_slice(k);
+            since.fresh.push((at, k.len() as u32));
+            (at, k.len() as u32)
+        };
+        let b = file(&mut since, b"b");
+        let d = file(&mut since, b"d");
+        since.settle();
+        assert_eq!(since.sorted, vec![b, d], "premise: a settled run");
+        assert!(since.fresh.is_empty());
+        let a = file(&mut since, b"a");
+        let d2 = file(&mut since, b"d");
+        let c = file(&mut since, b"c");
+        let e = file(&mut since, b"e");
+        let e2 = file(&mut since, b"e");
+        since.settle();
+        let keys: Vec<&[u8]> = since.sorted.iter().map(|&x| since.key(x)).collect();
+        assert_eq!(
+            keys,
+            vec![&b"a"[..], b"b", b"c", b"d", b"e"],
+            "each key once, in order"
+        );
+        assert_eq!(since.sorted[0], a);
+        assert_eq!(since.sorted[1], b, "a key not filed again keeps its place");
+        assert_eq!(since.sorted[2], c);
+        assert_eq!(
+            since.sorted[3], d2,
+            "the key filed again is its newest filing"
+        );
+        assert!(
+            since.sorted[4] == e || since.sorted[4] == e2,
+            "a key filed twice since is one"
+        );
+        // Settled again with nothing filed, the run stands.
+        let before = since.sorted.clone();
+        since.settle();
+        assert_eq!(since.sorted, before);
+    }
+
+    /// The layered read-modify-write of a table that recycles what a put
+    /// replaces, through a handle's readers as `Reader::rmw` calls it: the
+    /// chain the put replaced, one put over its tombstone, is retired for
+    /// reuse by the writer that replaced it. In a whole run only a
+    /// handle's rmw the lean path declined came here, which a schedule
+    /// decided; here the table that does not rewrite in place is called
+    /// directly. With the retire taken out, nothing is kept, which the
+    /// count of retired ranges says.
+    #[test]
+    fn a_layered_rmw_over_a_recycling_table_retires_the_chain_it_replaced() {
+        let m = MemTable::new_shared(
+            BlockShape {
+                index_populated: false,
+                seed: crate::db::test_seed(),
+                pool: None,
+                tables: None,
+            },
+            1 << 20,
+            0,
+            true,
+            true,
+            false,
+            false,
+            false,
+            false,
+        )
+        .unwrap();
+        let st = m.shared.as_deref().unwrap();
+        assert!(
+            st.recycles && !m.rewrites,
+            "premise: the table this path is for"
+        );
+        let rd = Readers::new(false);
+        let mut l = TableLocal::default();
+        let k = b"the key".to_vec();
+        let h = m.hash(&k);
+        assert!(m
+            .write_shared(&mut l, Some(&rd), h, &k, SharedWrite::Put(b"first"))
+            .unwrap());
+        assert!(
+            l.retired.is_empty(),
+            "premise: the first put replaced nothing"
+        );
+        let mut given = Vec::new();
+        let done = m.rmw_shared(&mut l, Some(&rd), h, &k, b"second, longer", &mut |v| {
+            given.push(v.to_vec())
+        });
+        assert!(matches!(done, SharedRmw::Whole(true)));
+        assert_eq!(given, vec![b"first".to_vec()]);
+        assert_eq!(
+            l.retired.len(),
+            1,
+            "the replaced chain retired by the writer that replaced it"
+        );
+    }
+
+    /// A shared read-modify-write of a key the table lacks is the spread
+    /// path's (the read takes sources past the live table), and one whose
+    /// new value finds no room in a full table is refused whole, the key's
+    /// old value standing. Both are decided by what the table holds, which
+    /// a whole run reached by whichever writes came first.
+    #[test]
+    fn a_shared_rmw_of_a_key_the_table_lacks_spreads_and_a_full_tables_refuses() {
+        let m = MemTable::new_shared(
+            BlockShape {
+                index_populated: false,
+                seed: crate::db::test_seed(),
+                pool: None,
+                tables: None,
+            },
+            1 << 20,
+            0,
+            true,
+            true,
+            false,
+            false,
+            false,
+            false,
+        )
+        .unwrap();
+        let st = m.shared.as_deref().unwrap();
+        assert!(
+            st.recycles && !m.rewrites,
+            "premise: the table this path is for"
+        );
+        let rd = Readers::new(false);
+        let mut l = TableLocal::default();
+        let absent = b"a key never written".to_vec();
+        let mut given = Vec::new();
+        let done = m.rmw_shared(
+            &mut l,
+            Some(&rd),
+            m.hash(&absent),
+            &absent,
+            b"v",
+            &mut |v| given.push(v.to_vec()),
+        );
+        assert!(matches!(done, SharedRmw::Spread), "the key the table lacks");
+        assert!(given.is_empty(), "nothing read for it");
+        // A key with a value, then the table filled until it refuses.
+        let k = b"the key".to_vec();
+        let h = m.hash(&k);
+        assert!(m
+            .write_shared(&mut l, Some(&rd), h, &k, SharedWrite::Put(b"old"))
+            .unwrap());
+        let big = vec![7u8; 64 << 10];
+        let mut filled = 0u32;
+        loop {
+            let f = format!("fill-{filled:06}").into_bytes();
+            if !m
+                .write_shared(&mut l, Some(&rd), m.hash(&f), &f, SharedWrite::Put(&big))
+                .unwrap()
+            {
+                break;
+            }
+            filled += 1;
+            assert!(filled < 1 << 12, "the table never filled");
+        }
+        assert!(
+            filled > 0,
+            "premise: the table took writes before it filled"
+        );
+        let mut given = Vec::new();
+        let done = m.rmw_shared(&mut l, Some(&rd), h, &k, &big, &mut |v| {
+            given.push(v.to_vec())
+        });
+        assert!(
+            matches!(done, SharedRmw::Whole(false)),
+            "a full table refuses the new value"
+        );
+    }
+
+    /// The builder ahead's install at a scan that finds the builder ended
+    /// and nobody having joined it: the channel drained to its end, the
+    /// builder joined by the install, its keys since given up, and the
+    /// builder marked done. In a whole run the install met the ended
+    /// builder unjoined only where its thread had ended before the scan
+    /// and no settle came between; here the scan waits for the thread's
+    /// end. Its forms are installed with the keys written since spliced in,
+    /// which the reads after say.
+    #[test]
+    fn an_install_that_finds_the_builder_ended_joins_it() {
+        let d =
+            std::env::temp_dir().join(format!("supdb-next-race-held-ahead-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let opts = Options {
+            seal_bytes: 1 << 20,
+            partition_bytes: Some(2 << 10),
+            l0_trigger: 64,
+            scan_block_cache: true,
+            scan_cache_ahead: true,
+            scan_cache_ahead_min_blocks: 0,
+            ahead_in_core_scans_div: 0,
+            // No upkeep thread: a pass of its in the window between the
+            // builder's end and the look stopped or installed the builder
+            // first, and the window is the test's alone.
+            upkeep: Upkeep::Inline,
+            zpages: ZPages::Auto,
+            ..Options::default()
+        };
+        let mut db = Db::create(&d, opts).unwrap();
+        let key = |k: u32| format!("key-{k:05}").into_bytes();
+        for k in (0..1200).step_by(3) {
+            db.append(&key(k), b"p");
+        }
+        db.commit().unwrap();
+        db.flush().unwrap();
+        for k in (0..1200).step_by(3) {
+            db.append(&key(k), b"r1");
+        }
+        db.commit().unwrap();
+        db.seal().unwrap();
+        db.settle().unwrap();
+        let installed0 = db.forms_events()[4];
+        let started0 = db.forms_events()[2];
+        db.scan(&key(0), 3, |_, _| ()).unwrap();
+        assert_eq!(
+            db.forms_events()[2],
+            started0 + 1,
+            "premise: the scan started a builder"
+        );
+        let ended = || {
+            db.take_back_upkeep();
+            db.r.fs().ahead.borrow().as_ref().is_some_and(|a| {
+                !a.done.get() && a.handle.as_ref().is_some_and(|h| h.is_finished())
+            })
+        };
+        crate::bytes::wait_for_with(ended, || {
+            db.take_back_upkeep();
+            let ahead = db.r.fs().ahead.borrow();
+            format!(
+                "the builder's thread ended, unjoined: {}",
+                match ahead.as_ref() {
+                    None => "no builder ahead".to_string(),
+                    Some(a) => format!(
+                        "done {}, handle {}",
+                        a.done.get(),
+                        match &a.handle {
+                            None => "joined",
+                            Some(h) if h.is_finished() => "finished",
+                            Some(_) => "running",
+                        }
+                    ),
+                }
+            )
+        });
+        for k in (1..1200).step_by(50) {
+            db.append(&key(k), b"since");
+        }
+        db.commit().unwrap();
+        db.scan(&key(0), 3, |_, _| ()).unwrap();
+        {
+            db.take_back_upkeep();
+            let ahead = db.r.fs().ahead.borrow();
+            let a = ahead.as_ref().expect("the builder stays, as the mark");
+            assert!(a.done.get(), "the install met the channel's end");
+            assert!(a.handle.is_none(), "and joined the builder");
+            assert!(a.since.borrow().is_empty(), "the keys since given up");
+        }
+        assert!(
+            db.forms_events()[4] > installed0,
+            "forms installed from the builder"
+        );
+        for k in (1..1200).step_by(50) {
+            let mut got = Vec::new();
+            db.read_all(&key(k), |v| got.push(v.to_vec())).unwrap();
+            assert_eq!(
+                got.last().map(|v| v.as_slice()),
+                Some(&b"since"[..]),
+                "key {k}"
+            );
+        }
+        drop(db);
+        let _ = std::fs::remove_dir_all(&d);
     }
 }

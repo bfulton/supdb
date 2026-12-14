@@ -10,19 +10,11 @@
 use std::io::{Read, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::process::CommandExt;
-use std::path::PathBuf;
 use std::process::{Command, Stdio};
 
 use supdb::Db;
 
 mod common;
-
-fn dir(name: &str) -> PathBuf {
-    let d = std::env::temp_dir().join(format!("supdb-next-lock-{name}-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&d);
-    std::fs::create_dir_all(&d).unwrap();
-    d
-}
 
 /// A store closed while a forked child of this process still holds a copy
 /// of its `LOCK`'s descriptor opens again at once, and the open that took
@@ -73,7 +65,7 @@ fn opts(cipher: bool) -> supdb::Options {
 }
 
 fn closed_beside_a_forked_child(cipher: bool) {
-    let d = dir(&format!("fork-window-{cipher}"));
+    let d = common::scratch(&format!("fork-window-{cipher}"));
     let mut db = Db::create(&d, opts(cipher)).unwrap();
     db.append(b"k", b"v");
     db.commit().unwrap();
@@ -145,11 +137,7 @@ fn closed_beside_a_forked_child(cipher: bool) {
     // A second open in this process is refused: by the lock in the clear,
     // and under a cipher by the store's registry of its open vaults, which
     // the open asks before it reaches the lock.
-    let refused = if cipher {
-        std::io::ErrorKind::AlreadyExists
-    } else {
-        std::io::ErrorKind::WouldBlock
-    };
+    let refused = supdb::ErrorKind::Locked;
     assert_eq!(
         second,
         Some(Some(refused)),

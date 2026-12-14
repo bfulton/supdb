@@ -54,6 +54,8 @@ function memCache(bytes) {
 const fails = [];
 let opened = 0;
 let refused = 0;
+// The refusals' kinds, by name, and how many of each.
+const kinds = new Map();
 
 // `f`'s outcome: its value, or "error" for an Error thrown. A trap is a
 // failure of the case, whatever it was marked.
@@ -86,6 +88,13 @@ for (const [file, shape, verdict, name] of cases) {
     if (r.error) {
       refused++;
       if (pristine) fails.push(`REFUSED ${name} ${how}: ${r.error.message}`);
+      // A refusal carries the library's kind (supdb::ErrorKind), and a case
+      // every reader refuses is refused for its bytes.
+      const kind = r.error.kind;
+      kinds.set(kind, (kinds.get(kind) || 0) + 1);
+      if (verdict === "refuse" && kind !== "Damaged" && kind !== "Unsupported") {
+        fails.push(`KIND ${name} ${how}: ${kind}: ${r.error.message}`);
+      }
       continue;
     }
     opened++;
@@ -183,6 +192,11 @@ if (large === 0) fails.push("LARGE: no pristine case was opened past the limit")
 for (const f of fails.slice(0, 40)) console.log(f);
 console.log(
   `hostile: ${cases.length} cases, ${opened} opened, ${refused} refused, ` +
-    `${large} opens past 4 GiB refused, ${fails.length} failures`,
+    `${large} opens past 4 GiB refused, ${fails.length} failures; ` +
+    `refused as ${[...kinds].map(([k, n]) => `${k} ${n}`).join(", ") || "nothing"}`,
 );
+if (refused > 0 && !kinds.has("Damaged")) {
+  console.error("hostile: no refusal carried the kind Damaged");
+  process.exit(1);
+}
 process.exit(fails.length ? 1 : 0);

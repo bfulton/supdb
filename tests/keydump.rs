@@ -268,9 +268,7 @@ fn regions(pid: u32) -> Vec<Region> {
 /// as a dump reads it, and in the core file the child's abort writes.
 #[test]
 fn a_core_file_and_swap_hold_no_key() {
-    let dir = std::env::temp_dir().join(format!("supdb-next-keydump-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = common::scratch("keydump");
     let mut child = Command::new(std::env::current_exe().unwrap())
         .args([
             "--exact",

@@ -107,9 +107,7 @@ fn copy(name: &str) -> PathBuf {
 
 /// `copy` to a directory named for `test`, for a second test of one store.
 fn copy_as(name: &str, test: &str) -> PathBuf {
-    let d = std::env::temp_dir().join(format!("supdb-next-v010-{test}-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&d);
-    std::fs::create_dir_all(&d).unwrap();
+    let d = common::scratch(&format!("v010-{test}"));
     for f in std::fs::read_dir(fixture(name).join("store")).unwrap() {
         let f = f.unwrap();
         std::fs::copy(f.path(), d.join(f.file_name())).unwrap();

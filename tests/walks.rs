@@ -19,13 +19,6 @@ const ORD_REBUILD: usize = 1;
 const WRITE_FACTS: usize = 2;
 const BARE: usize = 3;
 
-fn dir(name: &str) -> PathBuf {
-    let d = std::env::temp_dir().join(format!("supdb-next-{name}-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&d);
-    std::fs::create_dir_all(&d).unwrap();
-    d
-}
-
 fn opts(check: KeyCheck) -> Options {
     Options {
         compact: false,
@@ -38,7 +31,7 @@ fn opts(check: KeyCheck) -> Options {
 /// indexes carry no facts: each batch holds a delete of a key nothing
 /// holds, so neither is named a partition.
 fn two_pieces(name: &str) -> PathBuf {
-    let d = dir(name);
+    let d = common::scratch(name);
     let mut db = Db::create(&d, opts(KeyCheck::AtOpen)).unwrap();
     for batch in ["a", "b"] {
         for k in 0u32..3_000 {
@@ -150,7 +143,7 @@ fn an_opens_walk_for_a_pieces_facts_is_read_around_a_fault() {
 /// of, stands advised random after the open as the pieces do.
 #[test]
 fn an_aligned_pieces_walk_is_read_around_a_fault_and_a_partition_advised_random() {
-    let d = dir("walks-aligned");
+    let d = common::scratch("walks-aligned");
     // Partitions, then keys over them in the log a crash leaves, which
     // the open after it seals into pieces aligned to the partitions'
     // fences, as a recovery does.
@@ -271,7 +264,7 @@ fn an_opens_rebuild_of_an_index_is_read_around_a_fault() {
 /// and advised random again after it.
 #[test]
 fn an_opens_walk_of_an_old_stores_partitions_is_read_around_a_fault() {
-    let d = dir("walks-bare");
+    let d = common::scratch("walks-bare");
     let o = Options {
         seal_bytes: 1 << 30,
         direct_ingest: false,
@@ -358,7 +351,7 @@ fn drop_cache(d: &Path) {
 #[cfg(all(target_os = "linux", not(supdb_emulated)))]
 #[test]
 fn a_cold_stores_piece_checks_ask_for_their_pieces() {
-    let d = dir("walks-pieces");
+    let d = common::scratch("walks-pieces");
     let mut db = Db::create(&d, opts(KeyCheck::AtFirstRead)).unwrap();
     let n = 20_000u32;
     for i in 0..n {
@@ -452,7 +445,7 @@ const CHECKED_KEYS: u32 = 20_000;
 /// order in batches, settled and closed.
 #[cfg(all(target_os = "linux", not(supdb_emulated)))]
 fn checked_store(name: &str) -> PathBuf {
-    let d = dir(name);
+    let d = common::scratch(name);
     let mut db = Db::create(&d, opts(KeyCheck::AtFirstRead)).unwrap();
     let n = CHECKED_KEYS;
     for i in 0..n {

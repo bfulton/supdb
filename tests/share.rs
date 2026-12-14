@@ -17,13 +17,6 @@ use supdb::{Db, Options, SyncPolicy};
 mod common;
 use common::{kv, vf, Watchdog};
 
-fn scratch(name: &str) -> PathBuf {
-    let d = std::env::temp_dir().join(format!("supdb-next-share-{name}-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&d);
-    std::fs::create_dir_all(&d).unwrap();
-    d
-}
-
 /// The held log with no frames, which is where a store shares, and
 /// everything else as the engine ships it: the block cache, the upkeep
 /// thread and ordered ingest, each of which a shared table stands down.
@@ -109,7 +102,7 @@ fn hold(db: &Db, model: &Model, when: &str) {
 
 /// A handle's write made, the writer's commit asked wherever it was
 /// refused, as a caller's remedy for a full table is.
-fn write(db: &mut Db, mut once: impl FnMut() -> std::io::Result<bool>) {
+fn write(db: &mut Db, mut once: impl FnMut() -> supdb::Result<bool>) {
     for _ in 0..8 {
         if once().unwrap() {
             return;
@@ -122,7 +115,7 @@ fn write(db: &mut Db, mut once: impl FnMut() -> std::io::Result<bool>) {
 /// A store loaded in key order and written out of it, scanned so that its
 /// block cache holds forms, and with writes unsealed in its live table.
 fn loaded(name: &str, o: Options) -> (PathBuf, Db, Model) {
-    let d = scratch(name);
+    let d = common::scratch(name);
     let mut db = Db::create(&d, o).unwrap();
     let mut model = Model::new();
     for i in 0..3000 {
@@ -276,7 +269,7 @@ fn a_handles_write_shares_the_table_and_the_writer_takes_it_back() {
 
 /// A handle's write of a key, asking the writer behind `db` wherever it
 /// is refused, from a thread that shares the writer with others.
-fn write_locked(db: &Mutex<Db>, mut once: impl FnMut() -> std::io::Result<bool>) {
+fn write_locked(db: &Mutex<Db>, mut once: impl FnMut() -> supdb::Result<bool>) {
     for _ in 0..1000 {
         if once().unwrap() {
             return;
@@ -717,7 +710,7 @@ fn a_seal_with_no_handle_writing_makes_the_next_table_the_writers() {
 #[test]
 fn a_run_of_ordered_ingest_closes_for_a_handle_that_asks() {
     let _w = Watchdog::arm("the open run's test waited a minute");
-    let d = scratch("run");
+    let d = common::scratch("run");
     let mut db = Db::create(&d, options()).unwrap();
     let mut model = Model::new();
     for i in 0..500 {
@@ -796,7 +789,7 @@ fn a_store_that_logs_its_writes_shares_nothing() {
             },
         ),
     ] {
-        let d = scratch(name);
+        let d = common::scratch(name);
         let mut db = Db::create(&d, o).unwrap();
         let r = db.reader().unwrap();
         assert!(
@@ -1307,7 +1300,7 @@ fn the_rent_is_the_writers_work_beside_no_handle() {
 fn a_shared_tables_piece_reads_newer_than_the_piece_before_it() {
     let _w = Watchdog::arm("the pieces' order waited a minute");
     for flushed in [false, true] {
-        let d = scratch(if flushed { "order-flushed" } else { "order" });
+        let d = common::scratch(if flushed { "order-flushed" } else { "order" });
         let o = Options {
             // Pieces that stay pieces: nothing merges them before the read.
             l0_trigger: 64,
@@ -1528,7 +1521,7 @@ fn the_option_stands_down_beside_what_it_cannot_share_under() {
             },
         ),
     ] {
-        let d = scratch(name);
+        let d = common::scratch(name);
         let mut db = Db::create(&d, o).unwrap_or_else(|e| panic!("{name}: {e}"));
         let r = db.reader().unwrap();
         assert!(
@@ -1543,7 +1536,7 @@ fn the_option_stands_down_beside_what_it_cannot_share_under() {
     }
     // Every table shared by option: the choice is not the writer's to take
     // back, with no handle writing or with nothing in the table.
-    let d = scratch("always");
+    let d = common::scratch("always");
     let mut db = Db::create(
         &d,
         Options {
@@ -1667,7 +1660,7 @@ fn a_claim_to_write_commits_what_is_staged() {
 /// no slot for it after.
 #[test]
 fn a_claim_to_write_is_refused_where_no_handle_may_write() {
-    let d = scratch("writer-refused");
+    let d = common::scratch("writer-refused");
     let mut db = Db::create(
         &d,
         Options {
@@ -2259,7 +2252,7 @@ fn a_shared_tables_seal_lays_the_record_at_a_times_bytes() {
     let mut files: Vec<BTreeMap<String, Vec<u8>>> = Vec::new();
     let mut laid = Vec::new();
     for lays in [true, false] {
-        let d = scratch(if lays { "lays" } else { "lays-off" });
+        let d = common::scratch(if lays { "lays" } else { "lays-off" });
         let o = Options {
             seal_lays_runs: lays,
             // Every seal builds the copy the lay reads.

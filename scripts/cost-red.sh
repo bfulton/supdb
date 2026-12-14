@@ -482,9 +482,9 @@ same_as_head T
 # T. A cost in the load the point-read probe makes before its toggle.
 copy "$R/h"
 edit "$R/h/src/db.rs" \
-    '    pub fn commit(&mut self) -> Result<()> {
+    '    pub fn commit(&mut self) -> crate::Result<()> {
         let _op = self.op();' \
-    '    pub fn commit(&mut self) -> Result<()> {
+    '    pub fn commit(&mut self) -> crate::Result<()> {
         for i in 0..1000u32 {
             std::hint::black_box(i);
         }

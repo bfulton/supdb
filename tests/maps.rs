@@ -9,7 +9,6 @@
 //! reads a verdict.
 
 use std::collections::BTreeMap;
-use std::path::PathBuf;
 
 use supdb::db::BlockSite;
 use supdb::{Db, Options, Reader};
@@ -18,13 +17,6 @@ mod common;
 use common::{kv, vf};
 
 type Store = BTreeMap<Vec<u8>, Vec<Vec<u8>>>;
-
-fn dir(name: &str) -> PathBuf {
-    let d = std::env::temp_dir().join(format!("supdb-next-maps-{name}-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&d);
-    std::fs::create_dir_all(&d).unwrap();
-    d
-}
 
 /// Every key the store reads and its values, in order.
 fn all(r: &Reader) -> Store {
@@ -71,7 +63,7 @@ fn a_refused_batch(
     write: &dyn Fn(&mut Db),
     batch_keys: &[&[u8]],
 ) {
-    let d = dir(tag);
+    let d = common::scratch(tag);
     let mut db = Db::create(&d, o.clone()).unwrap();
     prep(&mut db, &d);
     db.commit().unwrap();
@@ -87,7 +79,7 @@ fn a_refused_batch(
     let e = db.commit().expect_err("the refusal is the commit's answer");
     assert_eq!(
         e.kind(),
-        std::io::ErrorKind::OutOfMemory,
+        supdb::ErrorKind::Io,
         "{tag}: the kernel's kind: {e}"
     );
     assert_eq!(
@@ -300,8 +292,8 @@ fn a_refused_fresh_table_as_a_run_is_left_refuses_the_batch() {
 /// store as before the batch -- the log unstaged it first, and the writer's
 /// reads are bound to the table's last commit. `how` is the way into the
 /// drop: a write refused, `rollback`, a commit whose log write fails.
-fn a_refused_drop_keeps_the_failure(tag: &str, how: &dyn Fn(&mut Db) -> std::io::Result<()>) {
-    let d = dir(tag);
+fn a_refused_drop_keeps_the_failure(tag: &str, how: &dyn Fn(&mut Db) -> supdb::Result<()>) {
+    let d = common::scratch(tag);
     let o = opts();
     let mut db = Db::create(&d, o.clone()).unwrap();
     puts(&mut db, 512);
@@ -378,7 +370,7 @@ fn a_failed_commits_drop_refused_keeps_the_failure() {
 /// it.
 #[test]
 fn a_refused_fresh_table_fails_the_flush_and_freezes_nothing() {
-    let d = dir("freeze");
+    let d = common::scratch("freeze");
     let o = opts();
     let mut db = Db::create(&d, o.clone()).unwrap();
     puts(&mut db, 100);
@@ -387,7 +379,7 @@ fn a_refused_fresh_table_fails_the_flush_and_freezes_nothing() {
     db.refuse_blocks(BlockSite::IndexDoubling, 0, 1);
     let e = db.flush().expect_err("the refusal is the flush's answer");
     assert_eq!(db.blocks_refused(), 1, "the premise, a block refused");
-    assert_eq!(e.kind(), std::io::ErrorKind::OutOfMemory, "{e}");
+    assert_eq!(e.kind(), supdb::ErrorKind::Io, "{e}");
     assert_eq!(all(&db), before, "the store reads as before");
     db.flush().unwrap_or_else(|e| panic!("the next flush: {e}"));
     assert_eq!(all(&db), before, "and after the seal");
@@ -420,7 +412,7 @@ fn shared_opts() -> Options {
 /// after it land; the store flushed and reopened reads as before and the
 /// writes after.
 fn a_refused_shared_write(tag: &str, site: BlockSite) {
-    let d = dir(tag);
+    let d = common::scratch(tag);
     let o = shared_opts();
     let mut db = Db::create(&d, o.clone()).unwrap();
     let h = db.writer().unwrap();
@@ -437,11 +429,11 @@ fn a_refused_shared_write(tag: &str, site: BlockSite) {
         1,
         "{tag}: the premise, a block refused"
     );
-    assert_eq!(e.kind(), std::io::ErrorKind::OutOfMemory, "{tag}: {e}");
+    assert_eq!(e.kind(), supdb::ErrorKind::Io, "{tag}: {e}");
     let e = h
         .put_if(b"third", None, b"three")
         .expect_err("a write that finds the table full for a refusal answers it");
-    assert_eq!(e.kind(), std::io::ErrorKind::OutOfMemory, "{tag}: {e}");
+    assert_eq!(e.kind(), supdb::ErrorKind::Io, "{tag}: {e}");
     // The writer's own write into the table the refusal filled answers it
     // too, through its commit, and is not written to a table sealed in
     // its place (`Db::write_shared_own`).
@@ -449,7 +441,7 @@ fn a_refused_shared_write(tag: &str, site: BlockSite) {
     let e = db
         .commit()
         .expect_err("the writer's write answers the refusal");
-    assert_eq!(e.kind(), std::io::ErrorKind::OutOfMemory, "{tag}: {e}");
+    assert_eq!(e.kind(), supdb::ErrorKind::Io, "{tag}: {e}");
     assert_eq!(
         all(&h),
         before,
@@ -499,7 +491,7 @@ fn a_refused_shared_slab_block_refuses_a_handles_write() {
 /// the same.
 #[test]
 fn a_scan_refused_its_snapshot_answers_the_refusal() {
-    let d = dir("snapshot");
+    let d = common::scratch("snapshot");
     let o = opts();
     let mut db = Db::create(&d, o.clone()).unwrap();
     puts(&mut db, 200);
@@ -527,7 +519,7 @@ fn a_scan_refused_its_snapshot_answers_the_refusal() {
         db.blocks_refused() >= 2,
         "the premise: the mapping and the allocator's block refused"
     );
-    assert_eq!(e.kind(), std::io::ErrorKind::OutOfMemory, "{e}");
+    assert_eq!(e.kind(), supdb::ErrorKind::Io, "{e}");
     assert!(
         e.to_string().contains("(injected)"),
         "the refusal's own words: {e}"

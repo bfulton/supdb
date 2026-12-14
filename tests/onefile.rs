@@ -16,20 +16,7 @@ use std::path::{Path, PathBuf};
 use supdb::{Db, Options};
 
 mod common;
-use common::{kv, vf};
-
-/// `dir` for a body two tests run, the plain store's and the one under a
-/// cipher: each under a name of its own.
-fn tdir(tag: &str, name: &str) -> PathBuf {
-    dir(&format!("{tag}{name}"))
-}
-
-fn dir(name: &str) -> PathBuf {
-    let d = std::env::temp_dir().join(format!("supdb-next-onefile-{name}-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&d);
-    std::fs::create_dir_all(&d).unwrap();
-    d
-}
+use common::{kv, scratch, vf, wait_for, wait_past};
 
 /// A store in one file that seals and merges at a few tens of kilobytes,
 /// the segment work on a thread of its own or inline.
@@ -121,7 +108,7 @@ fn listing(d: &Path) -> Vec<String> {
 #[test]
 fn a_store_in_one_file_reads_as_itself_and_keeps_no_segment_under_a_name() {
     for background in [true, false] {
-        let d = dir(if background {
+        let d = scratch(if background {
             "reads-bg"
         } else {
             "reads-inline"
@@ -173,7 +160,7 @@ fn room_a_merge_retires_is_written_over_and_the_file_stops_growing_in(
     small: fn(bool) -> Options,
     tag: &str,
 ) {
-    let d = tdir(tag, "reuse");
+    let d = scratch(&format!("{tag}reuse"));
     let mut model = BTreeMap::new();
     let mut db = Db::create(&d, small(true)).unwrap();
     let mut ends = Vec::new();
@@ -224,7 +211,7 @@ fn a_reader_holding_a_retired_segment_reads_it_whatever_was_written_since_in(
     small: fn(bool) -> Options,
     tag: &str,
 ) {
-    let d = tdir(tag, "pinned");
+    let d = scratch(&format!("{tag}pinned"));
     let mut model = BTreeMap::new();
     let mut db = Db::create(&d, small(true)).unwrap();
     load(&mut db, &mut model, 3000, "old");
@@ -276,7 +263,10 @@ fn a_store_killed_at_a_landing_reads_every_commit_under_a_cipher() {
 
 fn a_store_killed_at_a_landing_reads_every_commit_in(small: fn(bool) -> Options, tag: &str) {
     for background in [true, false] {
-        let d = tdir(tag, if background { "kill-bg" } else { "kill-inline" });
+        let d = scratch(&format!(
+            "{tag}{}",
+            if background { "kill-bg" } else { "kill-inline" }
+        ));
         let mut model = BTreeMap::new();
         let mut db = Db::create(&d, small(background)).unwrap();
         load(&mut db, &mut model, 3000, "a");
@@ -310,7 +300,7 @@ fn a_slot_that_names_room_since_written_over_is_refused_under_a_cipher() {
 }
 
 fn a_slot_that_names_room_since_written_over_is_refused_in(small: fn(bool) -> Options, tag: &str) {
-    let d = tdir(tag, "fallback");
+    let d = scratch(&format!("{tag}fallback"));
     let mut model = BTreeMap::new();
     let mut db = Db::create(&d, small(true)).unwrap();
     load(&mut db, &mut model, 3000, "a");
@@ -352,7 +342,7 @@ fn a_slot_that_names_room_since_written_over_is_refused_in(small: fn(bool) -> Op
 
 #[test]
 fn a_checkpoint_of_a_store_in_one_file_is_a_store_of_files() {
-    let root = dir("checkpoint");
+    let root = scratch("checkpoint");
     let (d, cp) = (root.join("store"), root.join("copy"));
     std::fs::create_dir_all(&d).unwrap();
     let mut model = BTreeMap::new();
@@ -403,7 +393,7 @@ fn the_option_is_refused_beside_the_manifest_shapes_it_cannot_keep_in(
                 ..small(true)
             },
         );
-        let d = tdir(tag, &format!("refuse-{name}"));
+        let d = scratch(&format!("{tag}refuse-{name}"));
         let e = Db::create(&d, o).err().expect("refused");
         assert!(e.to_string().contains("one_file"), "{name}: {e}");
         assert!(!d.join("store.one").exists(), "{name}: nothing was made");
@@ -446,17 +436,6 @@ fn kill(db: Db, d: &Path) -> PathBuf {
     to
 }
 
-fn wait_for(what: &str, mut done: impl FnMut() -> bool) {
-    let t = std::time::Instant::now();
-    while !done() {
-        assert!(
-            t.elapsed() < std::time::Duration::from_secs(60),
-            "waited a minute for {what}"
-        );
-        std::thread::sleep(std::time::Duration::from_millis(2));
-    }
-}
-
 #[test]
 fn a_seal_cut_between_its_landing_and_its_sync_leaves_room_nobody_names() {
     a_seal_cut_between_its_landing_and_its_sync_leaves_room_nobody_names_in(small, "");
@@ -476,7 +455,7 @@ fn a_seal_cut_between_its_landing_and_its_sync_leaves_room_nobody_names_in(
     small: fn(bool) -> Options,
     tag: &str,
 ) {
-    let root = tdir(tag, "unsynced");
+    let root = scratch(&format!("{tag}unsynced"));
     let (d, whole, cut) = (root.join("store"), root.join("whole"), root.join("cut"));
     std::fs::create_dir_all(&d).unwrap();
     let mut model = BTreeMap::new();
@@ -497,7 +476,9 @@ fn a_seal_cut_between_its_landing_and_its_sync_leaves_room_nobody_names_in(
     db.hold_seal_durable(true);
     let segs = db.segments();
     load(&mut db, &mut model, 2000, "b");
-    wait_for("the seal's readable landing", || db.segments() > segs);
+    wait_past("the seal's readable landing", segs as u64, || {
+        db.segments() as u64
+    });
     assert_eq!(dump(&db), model);
     let paused = db.pause_segment_work();
     copy_files(&d, &whole);
@@ -547,7 +528,7 @@ fn a_data_file_cut_under_a_place_its_manifest_names_is_refused_in(
     small: fn(bool) -> Options,
     tag: &str,
 ) {
-    let d = tdir(tag, "cut-named");
+    let d = scratch(&format!("{tag}cut-named"));
     let mut model = BTreeMap::new();
     let mut db = Db::create(&d, small(true)).unwrap();
     load(&mut db, &mut model, 3000, "a");
@@ -595,7 +576,7 @@ fn a_data_file_beside_no_slot_is_refused_and_a_creations_alone_is_swept_in(
     small: fn(bool) -> Options,
     tag: &str,
 ) {
-    let d = tdir(tag, "no-slot");
+    let d = scratch(&format!("{tag}no-slot"));
     let mut model = BTreeMap::new();
     let mut db = Db::create(&d, small(true)).unwrap();
     load(&mut db, &mut model, 3000, "a");
@@ -625,7 +606,7 @@ fn a_data_file_beside_no_slot_is_refused_and_a_creations_alone_is_swept_in(
     // that only a slot names: refused as a store from before manifests,
     // format version 1, which this release does not read, and left as
     // found.
-    let d = tdir(tag, "no-slot-new");
+    let d = scratch(&format!("{tag}no-slot-new"));
     let d = kill(Db::create(&d, small(true)).unwrap(), &d);
     for s in ["manifest", "manifest.alt"] {
         std::fs::write(d.join(s), b"").unwrap();
@@ -634,7 +615,7 @@ fn a_data_file_beside_no_slot_is_refused_and_a_creations_alone_is_swept_in(
     let e = Db::open(&d, small(true))
         .err()
         .expect("no slot beside an empty data file");
-    assert_eq!(e.kind(), std::io::ErrorKind::Unsupported, "{e}");
+    assert_eq!(e.kind(), supdb::ErrorKind::Unsupported, "{e}");
     assert!(
         e.to_string().starts_with(&format!(
             "the store at {} is format version 1, an older release's",
@@ -658,7 +639,7 @@ fn a_store_of_files_stays_one_whatever_the_option_says_under_a_cipher() {
 }
 
 fn a_store_of_files_stays_one_whatever_the_option_says_in(small: fn(bool) -> Options, tag: &str) {
-    let d = tdir(tag, "files");
+    let d = scratch(&format!("{tag}files"));
     let mut model = BTreeMap::new();
     let mut db = Db::create(
         &d,
@@ -700,7 +681,7 @@ fn a_store_in_one_file_is_refused_under_the_manifest_shapes_it_cannot_keep_in(
     small: fn(bool) -> Options,
     tag: &str,
 ) {
-    let d = tdir(tag, "refuse-open");
+    let d = scratch(&format!("{tag}refuse-open"));
     let mut model = BTreeMap::new();
     let mut db = Db::create(&d, small(true)).unwrap();
     load(&mut db, &mut model, 1000, "a");
@@ -759,7 +740,7 @@ fn form_files_are_kept_in_the_data_file_and_found_by_the_open_after_a_kill_in(
     small: fn(bool) -> Options,
     tag: &str,
 ) {
-    let d = tdir(tag, "forms");
+    let d = scratch(&format!("{tag}forms"));
     let mut model = BTreeMap::new();
     let forced = || Options {
         zpages: supdb::ZPages::Always,
@@ -840,7 +821,7 @@ fn on_device(d: &Path, needle: &[u8]) -> bool {
 #[cfg(feature = "cipher")]
 fn a_store_under_a_cipher_is_kept_in_one_file_and_reads_as_itself() {
     for background in [true, false] {
-        let d = dir(if background {
+        let d = scratch(if background {
             "sealed-bg"
         } else {
             "sealed-inline"
@@ -894,7 +875,7 @@ fn a_store_under_a_cipher_is_kept_in_one_file_and_reads_as_itself() {
         assert_eq!(listing(&d), before);
     }
     // The control: the same writes with no cipher are found.
-    let d = dir("sealed-control");
+    let d = scratch("sealed-control");
     let mut model = BTreeMap::new();
     let mut db = Db::create(&d, small(true)).unwrap();
     load(&mut db, &mut model, 4000, "a");
@@ -916,7 +897,7 @@ fn a_store_under_a_cipher_is_kept_in_one_file_and_reads_as_itself() {
 #[test]
 #[cfg(feature = "cipher")]
 fn an_envelope_is_given_the_room_it_fills() {
-    let d = dir("sealed-room");
+    let d = scratch("sealed-room");
     let opts = Options {
         seal_bytes: 16 << 20,
         partition_bytes: Some(16 << 20),
@@ -966,14 +947,14 @@ fn an_opens_publish_tells_the_table_its_manifest_is_on_the_device_in(
     tag: &str,
 ) {
     for background in [true, false] {
-        let d = tdir(
-            tag,
+        let d = scratch(&format!(
+            "{tag}{}",
             if background {
                 "open-publish-bg"
             } else {
                 "open-publish-inline"
-            },
-        );
+            }
+        ));
         let mut model = BTreeMap::new();
         let mut db = Db::create(&d, small(background)).unwrap();
         load(&mut db, &mut model, 2000, "a");
@@ -1036,7 +1017,7 @@ fn an_index_is_named_by_the_manifest_that_names_its_segment_in(
     small: fn(bool) -> Options,
     tag: &str,
 ) {
-    let d = tdir(tag, "index-with-piece");
+    let d = scratch(&format!("{tag}index-with-piece"));
     let mut model = BTreeMap::new();
     // The segment work inside the writer's own operations: every landing
     // a commit drove has written its manifest when the commit returns,
@@ -1107,7 +1088,7 @@ fn a_close_lists_what_was_built_since_the_last_landing_under_a_cipher() {
 }
 
 fn a_close_lists_what_was_built_since_the_last_landing_in(small: fn(bool) -> Options, tag: &str) {
-    let d = tdir(tag, "close-lists");
+    let d = scratch(&format!("{tag}close-lists"));
     let opts = || Options {
         zpages: supdb::ZPages::Always,
         zpages_min_bytes: 0,
@@ -1160,7 +1141,7 @@ fn a_place_holding_another_files_first_page_is_refused_by_its_row_in(
     small: fn(bool) -> Options,
     tag: &str,
 ) {
-    let d = tdir(tag, "head-check");
+    let d = scratch(&format!("{tag}head-check"));
     let mut model = BTreeMap::new();
     let mut db = Db::create(&d, small(true)).unwrap();
     load(&mut db, &mut model, 3000, "a");
@@ -1257,7 +1238,7 @@ fn a_seal_whose_data_file_sync_fails_is_named_by_no_manifest_in(
     small: fn(bool) -> Options,
     tag: &str,
 ) {
-    let root = tdir(tag, "own-sync");
+    let root = scratch(&format!("{tag}own-sync"));
     let (d, cut) = (root.join("store"), root.join("cut"));
     std::fs::create_dir_all(&d).unwrap();
     let mut model = BTreeMap::new();
@@ -1277,7 +1258,7 @@ fn a_seal_whose_data_file_sync_fails_is_named_by_no_manifest_in(
     // The seal's table frozen and its segment on its way: in the data file
     // and published in the clear, a memory file until its envelope is
     // written at its durable step under a cipher.
-    wait_for("the seal's freeze", || db.segments() > segs);
+    wait_past("the seal's freeze", segs as u64, || db.segments() as u64);
     db.fail_next_one_sync(true);
     db.hold_seal_durable(false);
     // The seals queued behind the failed one never land, so the seal
@@ -1362,7 +1343,7 @@ fn a_seal_whose_data_file_sync_fails_is_named_by_no_manifest_in(
 /// is one it runs ahead of.
 #[test]
 fn a_look_ahead_of_a_seal_is_made_again_once_the_seal_has_landed() {
-    let d = dir("look-ahead");
+    let d = scratch("look-ahead");
     let opts = || Options {
         one_file: true,
         publish_in_background: true,
@@ -1371,8 +1352,8 @@ fn a_look_ahead_of_a_seal_is_made_again_once_the_seal_has_landed() {
     let mut db = Db::create(&d, opts()).unwrap();
     let held = db.seal_waits().looks_held;
     db.hold_one_look(true);
-    wait_for("the segment work's turn at its look", || {
-        db.seal_waits().looks_held > held
+    wait_past("the segment work's turn at its look", held, || {
+        db.seal_waits().looks_held
     });
     let mut model = BTreeMap::new();
     for i in 0..1000u32 {
@@ -1416,7 +1397,7 @@ fn a_look_ahead_of_a_seal_is_made_again_once_the_seal_has_landed() {
 #[cfg(target_os = "linux")]
 #[test]
 fn a_failed_sync_of_the_tables_description_lists_nothing_it_was_for() {
-    let root = tdir("", "table-sync");
+    let root = scratch("table-sync");
     let (d, killed) = (root.join("store"), root.join("killed"));
     std::fs::create_dir_all(&d).unwrap();
     // The compact form forced: form files, built after a landing, are the
@@ -1471,17 +1452,17 @@ fn a_failed_sync_of_the_tables_description_lists_nothing_it_was_for() {
         forms(&db)
     );
     let listed = before.listed;
-    let t = std::time::Instant::now();
-    while db.one_sync_fault_pending() {
-        assert!(
-            t.elapsed() < std::time::Duration::from_secs(60),
-            "waited a minute for the table's sync, failed: {:?}, in flight {:?}, {}",
-            db.stats().one,
-            db.in_flight(),
-            forms(&db)
-        );
-        std::thread::sleep(std::time::Duration::from_millis(2));
-    }
+    common::wait_for_with(
+        || !db.one_sync_fault_pending(),
+        || {
+            format!(
+                "the table's sync, failed: {:?}, in flight {:?}, {}",
+                db.stats().one,
+                db.in_flight(),
+                forms(&db)
+            )
+        },
+    );
     // The segment work takes a pause at the head of its loop alone, so a
     // pause it answers is past the look that took the failure, whatever
     // that look would have published.
@@ -1537,7 +1518,7 @@ fn a_merge_whose_own_sync_of_the_data_file_fails_is_kept() {
 }
 
 fn a_merge_whose_own_sync_fails_is_kept_in(tag: &str, background: bool, asked: bool) {
-    let root = tdir("", &format!("merge-sync-{tag}"));
+    let root = scratch(&format!("merge-sync-{tag}"));
     let d = root.join("store");
     std::fs::create_dir_all(&d).unwrap();
     let opts = Options {
@@ -1626,7 +1607,7 @@ fn try_load(
     model: &mut BTreeMap<Vec<u8>, Vec<u8>>,
     n: u32,
     tag: &str,
-) -> std::io::Result<()> {
+) -> supdb::Result<()> {
     let mut staged = Vec::new();
     for j in 0..n {
         let i = (j.wrapping_mul(7919)) % n;
@@ -1705,7 +1686,7 @@ fn a_data_file_with_no_room_to_grow_is_answered_in(
     tag: &str,
     who: Refused,
 ) {
-    let root = tdir(tag, &format!("no-room-{who:?}"));
+    let root = scratch(&format!("{tag}no-room-{who:?}"));
     let d = root.join("store");
     std::fs::create_dir_all(&d).unwrap();
     // No form file is built: the writer refused is the seal or the merge

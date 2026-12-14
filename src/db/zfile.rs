@@ -1363,7 +1363,10 @@ impl<'a> ZCursor<'a> {
         );
         match self.group {
             Group::None => Ok(0),
-            Group::Raw => self.raw().values_at(self.rank, &mut *f),
+            Group::Raw => self
+                .raw()
+                .values_at(self.rank, &mut *f)
+                .map_err(std::io::Error::from),
             Group::Stride(body) => self.stride_values(body, f),
             Group::Coded(payload, count) => {
                 // The record where it lies, or decoded on its own into a
@@ -1391,18 +1394,23 @@ impl<'a> ZCursor<'a> {
                     Ok(n)
                 } else {
                     self.zfile.fail(self.page);
-                    self.raw().values_at(self.rank, &mut *f)
+                    self.raw()
+                        .values_at(self.rank, &mut *f)
+                        .map_err(std::io::Error::from)
                 }
             }
             Group::Page(_) | Group::Buf(_) | Group::Memo(..) => {
                 match parse_record(self.group(), self.off) {
-                    Some((_, exts, tail, _)) => self.raw().read_exts_inline(&exts, tail, &mut *f),
+                    Some((_, exts, tail, _)) => (self.raw().read_exts_inline(&exts, tail, &mut *f))
+                        .map_err(std::io::Error::from),
                     None => {
                         // The first decode walked every record of the group
                         // whole, so this is a group changed under the mapping:
                         // the page out of service and the raw form's values.
                         self.zfile.fail(self.page);
-                        self.raw().values_at(self.rank, &mut *f)
+                        self.raw()
+                            .values_at(self.rank, &mut *f)
+                            .map_err(std::io::Error::from)
                     }
                 }
             }
@@ -2195,7 +2203,10 @@ impl<'a> ZCursor<'a> {
     fn stride_values<F: FnMut(&[u8])>(&self, body: &StrideBody, f: &mut F) -> Result<u64> {
         let zfile = self.zfile;
         if zfile.damaged() {
-            return self.raw().values_at(self.rank, &mut *f);
+            return self
+                .raw()
+                .values_at(self.rank, &mut *f)
+                .map_err(std::io::Error::from);
         }
         let memo = self.memo;
         let file = zfile.stride_bytes();
@@ -2215,7 +2226,10 @@ impl<'a> ZCursor<'a> {
             // A page whose check failed, which took it and the file out of
             // service (`ZFile::stride_page`); never `Absent` inside the
             // run, where the position is. The raw form's values.
-            StrideAt::Bad(_) | StrideAt::Absent => self.raw().values_at(self.rank, &mut *f),
+            StrideAt::Bad(_) | StrideAt::Absent => self
+                .raw()
+                .values_at(self.rank, &mut *f)
+                .map_err(std::io::Error::from),
         }
     }
 
@@ -4867,7 +4881,7 @@ impl ZFile {
             },
         };
         put_buf(buf);
-        r
+        r.map_err(std::io::Error::from)
     }
 
     /// How many values `key` has in this partition: the dispatch's two
@@ -5324,7 +5338,7 @@ impl ZFile {
             },
         };
         put_buf(buf);
-        r
+        r.map_err(std::io::Error::from)
     }
 
     /// `Blob::key_at` through the form file: the key of the record at `rank`
@@ -14748,15 +14762,9 @@ mod tests {
         let (asked, all) = cold("seg-asked");
         ask_ahead(&asked, 0, asked.len() as usize);
         let (left, _) = cold("seg-left");
-        let t = std::time::Instant::now();
-        let mut res = pages(&asked).0;
-        while res * 4 < all * 3 && t.elapsed() < std::time::Duration::from_secs(5) {
-            std::thread::sleep(std::time::Duration::from_millis(10));
-            res = pages(&asked).0;
-        }
-        assert!(
-            res * 4 >= all * 3,
-            "{res} of {all} pages resident after the ask"
+        crate::bytes::wait_for_with(
+            || pages(&asked).0 * 4 >= all * 3,
+            || format!("{} of {all} pages resident after the ask", pages(&asked).0),
         );
         let untouched = pages(&left).0;
         assert!(
@@ -15626,12 +15634,13 @@ mod tests {
         let z = on.scan_at(&fx.memo, &fx.blob, 0, want, &mut sink).unwrap();
         assert_eq!((z.seen, z.prefetches), (want, 1), "{z:?}");
         let k = (want - first).div_ceil(mean).min(ZPREFETCH_PAGES);
-        let t = std::time::Instant::now();
-        while resident(1, k).0 < resident(1, k).1 && t.elapsed().as_secs() < 5 {
-            std::thread::sleep(std::time::Duration::from_millis(5));
-        }
-        let (res, all) = resident(1, k);
-        assert_eq!(res, all, "the {k} pages asked for came in");
+        crate::bytes::wait_for_with(
+            || {
+                let (res, all) = resident(1, k);
+                res == all
+            },
+            || format!("the {k} pages asked for came in: {:?}", resident(1, k)),
+        );
         // The walk touched the pages it crossed, the ones asked for or the
         // one after; past those, nothing came in.
         assert_eq!(resident(1 + k + 2, 3).0, 0, "and no more than them");

@@ -1051,11 +1051,11 @@ fn marker_key_id(bytes: &[u8]) -> Result<u64> {
 
 /// The caller's name for the key of the store in `dir`, read without the
 /// key; `None` for a directory that holds no store under a cipher.
-pub fn key_id(dir: &Path) -> Result<Option<u64>> {
+pub fn key_id(dir: &Path) -> crate::Result<Option<u64>> {
     match std::fs::read(dir.join(MARKER)) {
-        Ok(bytes) => marker_key_id(&bytes).map(Some),
+        Ok(bytes) => marker_key_id(&bytes).map(Some).map_err(crate::Error::from),
         Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(e),
+        Err(e) => Err(crate::Error::from(e)),
     }
 }
 
@@ -1063,11 +1063,13 @@ pub fn key_id(dir: &Path) -> Result<Option<u64>> {
 /// beside a mark of the store (`CipherMark`); `None` for a directory that
 /// holds no store under a cipher. Drawn at random where the store is made
 /// and never changed, a copy of the store's directory included.
-pub fn store_id(dir: &Path) -> Result<Option<[u8; 16]>> {
+pub fn store_id(dir: &Path) -> crate::Result<Option<[u8; 16]>> {
     match std::fs::read(dir.join(MARKER)) {
-        Ok(bytes) => marker_read(&bytes).map(|m| Some(m.store_id)),
+        Ok(bytes) => marker_read(&bytes)
+            .map(|m| Some(m.store_id))
+            .map_err(crate::Error::from),
         Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(e),
+        Err(e) => Err(crate::Error::from(e)),
     }
 }
 
@@ -1092,7 +1094,7 @@ fn marker_unwrap(m: &Marker, under: &DynWrap) -> Result<Key> {
 
 /// The caller's cipher's failure at `step`, kept in its kind.
 fn step_failed(step: &str, e: Error) -> Error {
-    Error::new(e.kind(), format!("the caller's cipher {step}: {e}"))
+    context(e, &format!("the caller's cipher {step}"))
 }
 
 /// The marker of this release's layout for a store of `store_id` whose key
@@ -1165,7 +1167,7 @@ fn first_bound(dir: &Path) -> Result<u64> {
 ///
 /// A store open under `from`, here or elsewhere, goes on as it was -- it
 /// holds its own key already -- and opens under `to` the next time.
-pub fn rewrap(dir: &Path, from: &StoreCipher, to: &StoreCipher) -> Result<()> {
+pub fn rewrap(dir: &Path, from: &StoreCipher, to: &StoreCipher) -> crate::Result<()> {
     // The caller's ciphers are asked with nothing held, and the marker is
     // written only over the bytes the wrap was made from, read again
     // under the exclusion its writers share (`marker_excl`): an open of a
@@ -1192,13 +1194,13 @@ pub fn rewrap(dir: &Path, from: &StoreCipher, to: &StoreCipher) -> Result<()> {
         )?;
         let _excl = marker_excl(dir)?;
         if std::fs::read(dir.join(MARKER))? == read {
-            return write_marker(dir, &bytes);
+            return write_marker(dir, &bytes).map_err(crate::Error::from);
         }
     }
-    Err(Error::other(
+    Err(crate::Error::from(Error::other(
         "the store's marker changed under every attempt to write it again: it is being \
          handed to another key elsewhere; nothing was written",
-    ))
+    )))
 }
 
 /// How many times `rewrap` reads a marker that changed under it.
@@ -2705,9 +2707,12 @@ impl Vault {
     fn register(self) -> Result<Held> {
         let mut reg = door_lock(&REGISTRY, "the door's stores under a cipher");
         if reg.iter().any(|v| v.decoy == self.decoy) {
-            return Err(Error::new(
-                ErrorKind::AlreadyExists,
-                "the store under a cipher is open in this process already",
+            return Err(crate::error::marked(
+                crate::ErrorKind::Locked,
+                Error::new(
+                    ErrorKind::AlreadyExists,
+                    "the store under a cipher is open in this process already",
+                ),
             ));
         }
         let vault = Arc::new(self);
@@ -2767,12 +2772,15 @@ impl Vault {
                     .flatten()
                     .all(|e| e.file_name() == "LOCK");
                 if bare {
-                    return Err(Error::new(
-                        ErrorKind::NotFound,
-                        format!(
-                            "no store at {}: the directory holds nothing of one; a store is \
-                             made there by a creation",
-                            real.display()
+                    return Err(crate::error::marked(
+                        crate::ErrorKind::NoStore,
+                        Error::new(
+                            ErrorKind::NotFound,
+                            format!(
+                                "no store at {}: the directory holds nothing of one; a store is \
+                                 made there by a creation",
+                                real.display()
+                            ),
                         ),
                     ));
                 }
@@ -3495,11 +3503,16 @@ impl Vault {
         for (seg, ord) in pairs {
             let Some(entry) = self.files().get(seg).cloned() else {
                 if named {
-                    return Err(Error::new(
-                        ErrorKind::NotFound,
-                        format!(
-                            "a manifest names a file the store does not hold ({})",
-                            label(seg, None)
+                    // The store's own record names it: damage, whatever an
+                    // open that skips a missing file reads of its kind.
+                    return Err(crate::error::marked(
+                        crate::ErrorKind::Damaged,
+                        Error::new(
+                            ErrorKind::NotFound,
+                            format!(
+                                "a manifest names a file the store does not hold ({})",
+                                label(seg, None)
+                            ),
                         ),
                     ));
                 }
@@ -6838,7 +6851,44 @@ impl std::fmt::Display for SyncFailed {
     }
 }
 
-impl std::error::Error for SyncFailed {}
+impl std::error::Error for SyncFailed {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.0)
+    }
+}
+
+/// A step's failure as the library words it (`context`, `damaged`,
+/// `reworded`, `copied`): the step's words, and the error the step met as the source,
+/// so a caller reaches the error the device answered -- its kind and its
+/// raw code -- through `source()`, as the words show it.
+#[derive(Debug)]
+struct Step {
+    words: String,
+    cause: Error,
+}
+
+impl std::fmt::Display for Step {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.words)
+    }
+}
+
+impl std::error::Error for Step {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.cause)
+    }
+}
+
+/// `words` over `cause`, of `kind`, and marked a failed sync where
+/// `marked` (`SyncFailed`): the one shape every rewording makes.
+fn stepped(kind: ErrorKind, words: String, cause: Error, marked: bool) -> Error {
+    let e = Error::new(kind, Step { words, cause });
+    if marked {
+        Error::new(kind, SyncFailed(e))
+    } else {
+        e
+    }
+}
 
 /// `e`, the failure of a sync or a barrier, marked as one (`SyncFailed`):
 /// of its kind, in its own words.
@@ -6873,31 +6923,46 @@ pub(crate) fn unmarked(e: Error) -> Error {
     }
 }
 
-/// `e` reworded as `what: e`, of `e`'s kind where it is a failed sync,
-/// and marked so still (`SyncFailed`); any other error as the plain error
-/// every caller made of it with the crate's `err` before
-/// (`ErrorKind::InvalidData`). With `reworded`, the ways the library words
-/// an error from a caught one (`tests/source.rs`).
+/// `e` reworded as `what: e`: of `e`'s kind, `e` its source, and marked
+/// a failed sync where `e` is (`SyncFailed`). With `damaged`, `reworded`
+/// and `copied`, the ways the library words an error from a caught one
+/// (`tests/source.rs`), each through `stepped`.
 #[cold]
 #[inline(never)]
 pub(crate) fn context(e: Error, what: &str) -> Error {
-    if is_sync_failure(&e) {
-        Error::new(e.kind(), SyncFailed(Error::other(format!("{what}: {e}"))))
-    } else {
-        Error::new(std::io::ErrorKind::InvalidData, format!("{what}: {e}"))
-    }
+    let (kind, marked) = (e.kind(), is_sync_failure(&e));
+    stepped(kind, format!("{what}: {e}"), e, marked)
+}
+
+/// `e` reworded as `what: e` and read as damage of the store
+/// (`ErrorKind::InvalidData`), `e` its source and marked a failed sync
+/// where `e` is: a file the store's own record names and the directory
+/// does not hold.
+#[cold]
+#[inline(never)]
+pub(crate) fn damaged(e: Error, what: &str) -> Error {
+    let marked = is_sync_failure(&e);
+    stepped(ErrorKind::InvalidData, format!("{what}: {e}"), e, marked)
 }
 
 /// `e` in `words`, which show it otherwise than `context` does: of `e`'s
-/// kind, and marked a failed sync where `e` is (`SyncFailed`). With `e`'s
-/// own words, a copy of it, which `io::Error` does not make.
+/// kind, a copy of `e` its source (`copied`), and marked a failed sync where
+/// `e` is (`SyncFailed`).
 #[cold]
 #[inline(never)]
 pub(crate) fn reworded(e: &Error, words: String) -> Error {
-    if is_sync_failure(e) {
-        Error::new(e.kind(), SyncFailed(Error::other(words)))
-    } else {
-        Error::new(e.kind(), words)
+    stepped(e.kind(), words, copied(e), is_sync_failure(e))
+}
+
+/// A copy of `e`, which `io::Error` does not make: its kind and its words,
+/// and the raw code under it as its source where it has one, unmarked --
+/// a kept answer given again (`Db::lost`) or the cause of a rewording.
+#[cold]
+#[inline(never)]
+pub(crate) fn copied(e: &Error) -> Error {
+    match crate::error::raw_code(e) {
+        Some(c) => stepped(e.kind(), e.to_string(), Error::from_raw_os_error(c), false),
+        None => Error::new(e.kind(), e.to_string()),
     }
 }
 
@@ -7990,16 +8055,16 @@ pub(crate) mod tests {
         let held = Vault::create(&real, &cipher(3).cache_room(move |_| Some(room))).unwrap();
         let (v, d) = (held.vault().clone(), held.dir());
         let budget = |want: u64, what: &str| {
-            let t = std::time::Instant::now();
-            while v.pager().budget() != want {
-                assert!(
-                    t.elapsed() < std::time::Duration::from_secs(10),
-                    "{what}: a budget of {} for {want}, {} coming",
-                    v.pager().budget(),
-                    v.coming.bytes()
-                );
-                std::thread::sleep(std::time::Duration::from_millis(5));
-            }
+            crate::bytes::wait_for_with(
+                || v.pager().budget() == want,
+                || {
+                    format!(
+                        "{what}: a budget of {} for {want}, {} coming",
+                        v.pager().budget(),
+                        v.coming.bytes()
+                    )
+                },
+            );
         };
         budget(room, "the room alone");
         // Written in two parts, the second past what was said.

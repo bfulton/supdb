@@ -5196,6 +5196,132 @@ fn sink_holds(v: &[u8]) -> bool {
     }
 }
 
+/// `supdb` with every scan held as a cursor (`Reader::cursor`) where the
+/// default arm gives it a callback, on the writer's handle and the
+/// threads' alike: `supdb-cursor`, the same store and every other call
+/// handed through to it. The pair against `supdb` prices the cursor's
+/// making and its copies over the same store; chosen by hand, as `ab
+/// --arms supdb,supdb-cursor`. An engine of its own, so that the suite's
+/// read path, which the cost job counts through and holds to the same
+/// text on both sides of a count (`scripts/cost.sh`), is the default
+/// arm's untouched.
+pub struct SupdbCursor {
+    inner: Supdb,
+    /// The scans made through a cursor on the writer's handle.
+    scans: u64,
+    /// The threads' handles' scans, summed as each is dropped.
+    threads: std::sync::Arc<std::sync::atomic::AtomicU64>,
+}
+
+impl SupdbCursor {
+    pub fn create(path: &Path) -> Res<SupdbCursor> {
+        Ok(SupdbCursor {
+            inner: Supdb::create(path)?,
+            scans: 0,
+            threads: Default::default(),
+        })
+    }
+}
+
+impl Engine for SupdbCursor {
+    fn name(&self) -> &'static str {
+        "supdb-cursor"
+    }
+    fn range(&mut self, from: &[u8], n: usize) -> Res<usize> {
+        let db = self.inner.db.as_ref().ok_or("db closed")?;
+        self.scans += 1;
+        supdb_range_cursor(db, from, n)
+    }
+    fn thread_reader(&self) -> Res<ReaderOpener> {
+        let db = self.inner.db.as_ref().ok_or("db closed")?;
+        let r = db.reader().map_err(|e| e.to_string())?;
+        let tally = self.threads.clone();
+        Ok(Box::new(move || {
+            Ok(Box::new(CursorReader { r, scans: 0, tally }) as Box<dyn ThreadReader>)
+        }))
+    }
+    // The scans made through a cursor: the writer's handle's and the
+    // threads', so the arm shows the path was taken.
+    fn counters(&self) -> Vec<(&'static str, f64)> {
+        let mut c = self.inner.counters();
+        c.push(("cursor_scans", self.scans as f64));
+        c.push((
+            "cursor_scans_threads",
+            self.threads.load(std::sync::atomic::Ordering::Relaxed) as f64,
+        ));
+        c
+    }
+    fn features(&self) -> Features {
+        self.inner.features()
+    }
+    fn write_batch(&mut self, items: &[(&[u8], &[u8])]) -> Res<()> {
+        self.inner.write_batch(items)
+    }
+    fn appends(&self) -> bool {
+        self.inner.appends()
+    }
+    fn update_batch(&mut self, items: &[(&[u8], &[u8])]) -> Res<()> {
+        self.inner.update_batch(items)
+    }
+    fn stage_batch(&mut self, items: &[(&[u8], &[u8])]) -> Res<()> {
+        self.inner.stage_batch(items)
+    }
+    fn get(&mut self, key: &[u8]) -> Res<usize> {
+        self.inner.get(key)
+    }
+    fn trail(&self) -> Option<u64> {
+        self.inner.trail()
+    }
+    fn replayed(&self) -> Option<Replayed> {
+        self.inner.replayed()
+    }
+    fn zpage_heat(&self) -> String {
+        self.inner.zpage_heat()
+    }
+    fn forms_by_partition(&self) -> Vec<String> {
+        self.inner.forms_by_partition()
+    }
+    fn forms_drop_reasons(&self) -> String {
+        self.inner.forms_drop_reasons()
+    }
+    fn memory_census(&self) -> Vec<(String, u64)> {
+        self.inner.memory_census()
+    }
+    fn zpages_state(&self) -> Option<ZState> {
+        self.inner.zpages_state()
+    }
+    fn hold_snapshot(&mut self) -> Res<Option<SnapshotHold>> {
+        self.inner.hold_snapshot()
+    }
+    fn thread_writers(&mut self, n: usize) -> Res<Vec<WriterOpener<'_>>> {
+        self.inner.thread_writers(n)
+    }
+    fn memtable_entries(&self) -> Option<u64> {
+        self.inner.memtable_entries()
+    }
+    fn rewrites(&self) -> Option<u64> {
+        self.inner.rewrites()
+    }
+    fn background(&self) -> Vec<(&'static str, u64)> {
+        self.inner.background()
+    }
+    fn sync(&mut self) -> Res<()> {
+        self.inner.sync()
+    }
+    fn settle(&mut self) -> Res<()> {
+        self.inner.settle()
+    }
+    fn compact(&mut self) -> Res<()> {
+        self.inner.compact()
+    }
+    fn fold(&mut self) -> Res<()> {
+        self.inner.fold()
+    }
+    fn size_bytes(&self) -> u64 {
+        self.inner.size_bytes()
+    }
+}
+
 /// One read, whichever handle answers it: the writer's own in `Engine`,
 /// under its read-your-writes isolation, or a thread's from `Db::reader`.
 fn supdb_get(r: &supdb::Reader, key: &[u8]) -> Res<usize> {
@@ -5210,6 +5336,42 @@ fn supdb_range(r: &supdb::Reader, from: &[u8], n: usize) -> Res<usize> {
     r.scan(from, n, |_k, v| bytes += consume(v))
         .map_err(|e| e.to_string())?;
     Ok(bytes)
+}
+
+/// `supdb_range` with the scan held as a cursor (`Reader::cursor`).
+fn supdb_range_cursor(r: &supdb::Reader, from: &[u8], n: usize) -> Res<usize> {
+    let mut bytes = 0usize;
+    let mut c = r.cursor(from, n);
+    while let Some((_k, v)) = c.next_value().map_err(|e| e.to_string())? {
+        bytes += consume(v);
+    }
+    Ok(bytes)
+}
+
+/// A thread's reader on the arm that scans through a cursor: the handle,
+/// and its count of cursors handed to the store's when it is dropped,
+/// after the thread's clock has stopped.
+struct CursorReader {
+    r: supdb::Reader,
+    scans: u64,
+    tally: std::sync::Arc<std::sync::atomic::AtomicU64>,
+}
+
+impl Drop for CursorReader {
+    fn drop(&mut self) {
+        self.tally
+            .fetch_add(self.scans, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+impl ThreadReader for CursorReader {
+    fn get(&mut self, key: &[u8]) -> Res<usize> {
+        supdb_get(&self.r, key)
+    }
+    fn range(&mut self, from: &[u8], n: usize) -> Res<usize> {
+        self.scans += 1;
+        supdb_range_cursor(&self.r, from, n)
+    }
 }
 
 impl ThreadReader for supdb::Reader {
@@ -9096,7 +9258,9 @@ impl Engine for Segment {
         let Some(w) = self.writer.take() else {
             return Ok(());
         };
-        let e = |e: std::io::Error| e.to_string();
+        fn e(e: impl std::fmt::Display) -> String {
+            e.to_string()
+        }
         let plain = self.plain.clone();
         w.finish(1).map_err(e)?;
         if self.envelope == Envelope::None {
@@ -9310,6 +9474,7 @@ pub fn guarantee(arm: &str) -> Option<Guarantee> {
         | "supdb-cipherzpages"
         | "supdb-cipherzstride"
         | "supdb-nocacheordread"
+        | "supdb-cursor"
         | "supdb-nocachezpages"
         | "supdb-nocachezpagesnodrop"
         | "supdb-nocachezpagesnowarm"
@@ -9720,6 +9885,7 @@ fn open_arm(arm: &str, dir: &Path, map_gb: usize) -> Res<Box<dyn Engine>> {
         "supdb-ingestcipher" => supdb_arm(Supdb::create_ingest_cipher, dir)?,
         "supdb-ingestciphernoauto" => supdb_arm(Supdb::create_ingest_ciphernoauto, dir)?,
         "supdb-nocacheordread" => supdb_arm(Supdb::create_nocache_ordread, dir)?,
+        "supdb-cursor" => Box::new(SupdbCursor::create(dir)?),
         "supdb-nocachezpages" => supdb_arm(Supdb::create_nocache_zpages, dir)?,
         "supdb-nocachezpagesnodrop" => supdb_arm(Supdb::create_nocache_zpages_nodrop, dir)?,
         "supdb-nocachezpagesnowarm" => supdb_arm(Supdb::create_nocache_zpages_nowarm, dir)?,
@@ -12466,6 +12632,82 @@ mod tests {
             }
         }
         assert!(!takes_record("faster", KeyShape::Long.key_len(), 100));
+    }
+
+    /// `supdb-cursor` is `supdb` with its scans held as cursors: named,
+    /// durable like `supdb`, opened under its name by the dispatch, over a
+    /// `supdb` store of the default policy, and its scans -- the writer's
+    /// handle's and a thread's -- are made through a cursor and hand over
+    /// what the default's do, which the counters a pairing prints say, and
+    /// the default's none.
+    #[test]
+    fn the_cursor_arm_differs_from_supdb_in_how_a_scan_is_handed_over_alone() {
+        let root = std::env::temp_dir().join(format!("supdb-bench-cursor-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let at = |name: &str| {
+            let d = root.join(name);
+            std::fs::create_dir_all(&d).unwrap();
+            d
+        };
+        let mut arm = SupdbCursor::create(&at("arm")).unwrap();
+        let mut base = Supdb::create(&at("base")).unwrap();
+        assert_eq!(arm.name(), "supdb-cursor");
+        assert_eq!(base.name(), "supdb");
+        assert_eq!(arm.inner.name(), "supdb", "the default arm's store inside");
+        assert_eq!(guarantee("supdb-cursor"), guarantee("supdb"));
+        assert_eq!(arm.features(), base.features());
+        assert_eq!(
+            open("supdb-cursor", &at("opened"), 1).unwrap().name(),
+            "supdb-cursor"
+        );
+        let value = [7u8; 100];
+        let keys: Vec<[u8; 16]> = (0..5_000u64)
+            .map(|i| {
+                let mut k = [0u8; 16];
+                crate::workload::db_key_into(i, &mut k);
+                k
+            })
+            .collect();
+        let engines: [&mut dyn Engine; 2] = [&mut arm, &mut base];
+        for e in engines {
+            for chunk in keys.chunks(1_000) {
+                let items: Vec<(&[u8], &[u8])> =
+                    chunk.iter().map(|k| (&k[..], &value[..])).collect();
+                e.write_batch(&items).unwrap();
+            }
+            e.sync().unwrap();
+        }
+        let mut scans = 0f64;
+        for k in keys.iter().step_by(97) {
+            for n in [1, 100, 2_000] {
+                assert_eq!(arm.range(k, n).unwrap(), base.range(k, n).unwrap());
+                scans += 1.0;
+            }
+        }
+        let count = |e: &dyn Engine, name: &str| {
+            e.counters()
+                .iter()
+                .find(|(n, _)| *n == name)
+                .map_or(0.0, |c| c.1)
+        };
+        assert_eq!(count(&arm, "cursor_scans"), scans, "every scan");
+        assert_eq!(count(&base, "cursor_scans"), 0.0, "the default's path");
+        let mut handle_scans = 0f64;
+        let mut got = [0usize; 2];
+        let engines: [&dyn Engine; 2] = [&arm, &base];
+        for (i, e) in engines.into_iter().enumerate() {
+            let mut r = (e.thread_reader().unwrap())().unwrap();
+            for k in keys.iter().step_by(101) {
+                got[i] += r.range(k, 100).unwrap();
+                handle_scans += (i == 0) as u8 as f64;
+            }
+            drop(r);
+        }
+        assert_eq!(got[0], got[1], "the threads' scans hand over the same");
+        assert_eq!(count(&arm, "cursor_scans_threads"), handle_scans);
+        assert_eq!(count(&base, "cursor_scans_threads"), 0.0);
+        drop((arm, base));
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// `supdb-nocacheordread` is the nocache policy with `ordread` alone
