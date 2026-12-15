@@ -17594,8 +17594,17 @@ impl Room {
     /// its ask and before it tries the order, the holder after it lets the
     /// order go and before it looks for an ask.
     fn ordered(&self, read: &mut dyn FnMut()) -> bool {
+        self.ordered_in::<true>(read)
+    }
+
+    /// `ordered`, with its two fences where `FENCED`, and without them in
+    /// the bare copy its litmus runs to show what they are for.
+    #[inline(always)]
+    fn ordered_in<const FENCED: bool>(&self, read: &mut dyn FnMut()) -> bool {
         self.asked.store(true, AtomicOrdering::SeqCst);
-        std::sync::atomic::fence(AtomicOrdering::SeqCst);
+        if FENCED {
+            std::sync::atomic::fence(AtomicOrdering::SeqCst);
+        }
         let mut mine = false;
         loop {
             let held = match self.order.try_lock() {
@@ -17614,7 +17623,9 @@ impl Room {
                 mine = true;
             }
             drop(held);
-            std::sync::atomic::fence(AtomicOrdering::SeqCst);
+            if FENCED {
+                std::sync::atomic::fence(AtomicOrdering::SeqCst);
+            }
             if !self.asked.load(AtomicOrdering::SeqCst) {
                 return mine;
             }
@@ -24467,7 +24478,21 @@ impl MemTable {
     /// claimed count. The freeze holds that in a checked build
     /// (`shared_whole`).
     fn advance_shared(&self, st: &SharedTable) {
-        std::sync::atomic::fence(AtomicOrdering::SeqCst);
+        #[cfg(test)]
+        if ADVANCE_BARE.with(|b| b.get()) {
+            return self.advance_shared_in::<false>(st);
+        }
+        self.advance_shared_in::<true>(st)
+    }
+
+    /// `advance_shared`, with its fence where `FENCED`, and without it in
+    /// the bare copy its litmus runs on a thread that asks for it
+    /// (`ADVANCE_BARE`) to show what the fence is for.
+    #[inline(always)]
+    fn advance_shared_in<const FENCED: bool>(&self, st: &SharedTable) {
+        if FENCED {
+            std::sync::atomic::fence(AtomicOrdering::SeqCst);
+        }
         loop {
             let n = self.entries.len.load(AtomicOrdering::Acquire);
             if n >= st.claimed.load(AtomicOrdering::Acquire) {
@@ -24497,6 +24522,13 @@ impl MemTable {
             .as_deref()
             .is_none_or(|st| self.entries.len() == st.claimed.load(AtomicOrdering::SeqCst))
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A litmus's: this thread's `advance_shared` without its fence
+    /// (`two_writers_inserting_at_once_without_the_fence_can_leave_the_length_short`).
+    static ADVANCE_BARE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// A stripe held across a caller's closure (`shared_lock`'s word and the
@@ -69284,7 +69316,16 @@ impl<const N: usize> Wakers<N> {
     /// inline at the change; the take out of line.
     #[inline]
     fn wake(&self) {
-        std::sync::atomic::fence(AtomicOrdering::SeqCst);
+        self.wake_in::<true>()
+    }
+
+    /// `wake`, with its fence where `FENCED`, and without it in the bare
+    /// copy its litmus runs to show what the fence is for.
+    #[inline(always)]
+    fn wake_in<const FENCED: bool>(&self) {
+        if FENCED {
+            std::sync::atomic::fence(AtomicOrdering::SeqCst);
+        }
         for s in &self.slots {
             if !s.thread.load(AtomicOrdering::Relaxed).is_null() {
                 self.take(s);
@@ -69342,6 +69383,13 @@ impl<const N: usize> Waiting<'_, N> {
     /// where a wake has not left it named, then the fence.
     #[inline(always)]
     fn arm(&self) {
+        self.arm_in::<true>()
+    }
+
+    /// `arm`, with its fence where `FENCED`, and without it in the bare
+    /// copy its litmus runs to show what the fence is for.
+    #[inline(always)]
+    fn arm_in<const FENCED: bool>(&self) {
         if let Some(s) = self.slot {
             if s.thread.load(AtomicOrdering::Relaxed).is_null() {
                 if let Ok(p) = WAKE_ME.try_with(|me| std::sync::Arc::into_raw(me.clone())) {
@@ -69349,7 +69397,9 @@ impl<const N: usize> Waiting<'_, N> {
                 }
             }
         }
-        std::sync::atomic::fence(AtomicOrdering::SeqCst);
+        if FENCED {
+            std::sync::atomic::fence(AtomicOrdering::SeqCst);
+        }
     }
 
     /// A turn's sleep, to a wake or the floor.
@@ -82914,9 +82964,9 @@ mod shared_table {
     /// each may load the other's head unwritten and stop, the length one
     /// short with both written, and the next round's inserts carry it on,
     /// so it is read at every round's end.
-    #[test]
-    fn two_writers_inserting_at_once_leave_the_length_past_both() {
-        const ROUNDS: usize = 200_000;
+    /// The rounds of `rounds` whose length was short at their end, the
+    /// writers' `advance_shared` fenced or bare (`ADVANCE_BARE`).
+    fn advance_rounds(rounds: usize, bare: bool) -> usize {
         let m = table(64 << 20);
         let started = std::sync::atomic::AtomicUsize::new(0);
         let done = std::sync::atomic::AtomicUsize::new(0);
@@ -82930,8 +82980,9 @@ mod shared_table {
             for t in 0..2usize {
                 let (m, started, done, short) = (&m, &started, &done, &short);
                 s.spawn(move || {
+                    super::ADVANCE_BARE.with(|b| b.set(bare));
                     let mut l = TableLocal::default();
-                    for r in 0..ROUNDS {
+                    for r in 0..rounds {
                         started.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
                         wait(started, 2 * (r + 1));
                         let k = key((2 * r + t) as u64);
@@ -82947,12 +82998,45 @@ mod shared_table {
                 });
             }
         });
+        // The last round's short length is carried by no later insert.
+        if m.len() == 2 * rounds {
+            short.load(Relaxed)
+        } else {
+            short.load(Relaxed).max(1)
+        }
+    }
+
+    #[test]
+    fn two_writers_inserting_at_once_leave_the_length_past_both() {
+        let _alone = crate::db::spin_alone();
+        let missed = advance_rounds(200_000, false);
+        crate::db::litmus_line(&format!("advance shared: 200000 rounds, {missed} missed"));
         assert_eq!(
-            short.load(Relaxed),
-            0,
+            missed, 0,
             "rounds that left the length under both writers' entries"
         );
-        assert_eq!(m.len(), 2 * ROUNDS);
+    }
+
+    /// The same without the fence in `advance_shared` (`ADVANCE_BARE`):
+    /// each writer's store of its entry's head is a plain store, which its
+    /// loads of the other's head may pass on x86-64 and aarch64 both.
+    /// Runs of 200,000 rounds until one shows it, twenty at most; under
+    /// qemu-user and the cover group's instrumentation the outcome is not
+    /// asked for (`supdb_emulated`, `supdb_cover`), and the rounds still
+    /// run.
+    #[test]
+    fn two_writers_inserting_at_once_without_the_fence_can_leave_the_length_short() {
+        let _alone = crate::db::spin_alone();
+        let (mut ran, mut missed) = (0, 0);
+        while missed == 0 && ran < 20 * 200_000 {
+            missed += advance_rounds(200_000, true);
+            ran += 200_000;
+        }
+        crate::db::litmus_line(&format!(
+            "advance shared bare: {ran} rounds, {missed} missed"
+        ));
+        #[cfg(not(any(supdb_emulated, supdb_cover)))]
+        assert!(missed > 0, "the processors never showed the pair's outcome");
     }
 
     /// The slab's length waits at an entry claimed and not yet written,
@@ -85051,6 +85135,17 @@ pub(crate) fn spin_alone() -> std::sync::MutexGuard<'static, ()> {
     ALONE.lock().unwrap_or_else(|p| p.into_inner())
 }
 
+/// A litmus test's rounds and misses, one line on the process's standard
+/// error, written there itself rather than through `eprintln!`, which the
+/// test harness captures: so every litmus's counts, fenced and bare, stand
+/// in the hosted logs whether it passed or not, and the arm64 jobs' are
+/// read from them.
+#[cfg(test)]
+pub(crate) fn litmus_line(line: &str) {
+    use std::io::Write;
+    let _ = writeln!(std::io::stderr().lock(), "litmus {line}");
+}
+
 #[cfg(test)]
 mod quiet_litmus {
     use super::{Readers, RetireList};
@@ -85237,7 +85332,7 @@ mod quiet_litmus {
             missed += rounds(1_000_000, Pair::Leave);
             ran += 1_000_000;
         }
-        println!("rounds whose leave and retirement missed each other: {missed} of {ran}");
+        crate::db::litmus_line(&format!("quiet leave bare: {ran} rounds, {missed} missed"));
         assert!(missed > 0 || ran == 20_000_000, "the rounds ran: {ran}");
         #[cfg(not(any(supdb_emulated, supdb_cover)))]
         assert!(missed > 0, "the processors never showed the pair's outcome");
@@ -85264,7 +85359,7 @@ mod quiet_litmus {
             return;
         }
         let missed = rounds(2_000_000, Pair::Asym);
-        println!("rounds whose fenced pin and look missed each other: {missed} of 2000000");
+        crate::db::litmus_line(&format!("quiet asym: 2000000 rounds, {missed} missed"));
         assert_eq!(missed, 0, "a fenced pin and a look that missed each other");
     }
 
@@ -85296,7 +85391,7 @@ mod quiet_litmus {
             missed += rounds(1_000_000, Pair::AsymBare);
             ran += 1_000_000;
         }
-        println!("rounds whose fenced pin and bare look missed each other: {missed} of {ran}");
+        crate::db::litmus_line(&format!("quiet asym bare: {ran} rounds, {missed} missed"));
         assert!(missed > 0 || ran == 20_000_000, "the rounds ran: {ran}");
         #[cfg(all(
             not(any(supdb_emulated, supdb_cover)),
@@ -85321,7 +85416,7 @@ mod quiet_litmus {
     fn a_snapshots_release_and_the_quiet_sweeps_look_never_miss_each_other() {
         let _alone = crate::db::spin_alone();
         let missed = rounds(2_000_000, Pair::Release);
-        println!("rounds whose release and look missed each other: {missed} of 2000000");
+        crate::db::litmus_line(&format!("quiet release: 2000000 rounds, {missed} missed"));
         assert_eq!(missed, 0, "a release and a look that missed each other");
     }
 }
@@ -87553,9 +87648,9 @@ mod room_order {
     /// reading read before both changes: an asker found the order held and
     /// the holder found no ask as it let go. A million rounds, or three
     /// seconds where the box is slow.
-    #[test]
-    fn a_reading_begins_after_every_ask() {
-        let _alone = crate::db::spin_alone();
+    /// The rounds run, those in which one side read for both, and those
+    /// missed; `FENCED` false runs the bare copy (`Room::ordered_in`).
+    fn room_rounds<const FENCED: bool>() -> (usize, usize, usize) {
         const ROUNDS: usize = 1_000_000;
         const STOP: usize = usize::MAX;
         let room = Arc::new(Room::default());
@@ -87584,7 +87679,7 @@ mod room_order {
                         std::hint::spin_loop();
                     }
                     input.fetch_add(1, AtomicOrdering::SeqCst);
-                    room.ordered(&mut || {
+                    room.ordered_in::<FENCED>(&mut || {
                         seen.store(input.load(AtomicOrdering::SeqCst), AtomicOrdering::SeqCst)
                     });
                     done.fetch_add(1, AtomicOrdering::AcqRel);
@@ -87613,9 +87708,47 @@ mod room_order {
         go.store(STOP, AtomicOrdering::Release);
         a.join().unwrap();
         b.join().unwrap();
-        eprintln!("room order litmus: {rounds} rounds, {left} with an ask left to the holder, {missed} missed");
+        (rounds, left, missed)
+    }
+
+    #[test]
+    fn a_reading_begins_after_every_ask() {
+        let _alone = crate::db::spin_alone();
+        let (rounds, left, missed) = room_rounds::<true>();
+        litmus_line(&format!(
+            "room order: {rounds} rounds, {missed} missed, {left} with an ask left to the holder"
+        ));
         assert!(rounds > 1000, "the litmus ran {rounds} rounds");
         assert_eq!(missed, 0, "a round's last reading began before an ask");
+    }
+
+    /// The pair without its fences (`Room::ordered_in`): the holder's
+    /// release of the order is a store its load of the ask may pass, and
+    /// the asker's ask one its try of the order may pass. On x86-64 every
+    /// lock operation is a full barrier and the outcome cannot show; on
+    /// arm64 the holder's load passed its release of the order on Apple's
+    /// processors, where the lock's release is not followed by the order
+    /// an acquiring load after a release store has (Linux's futex lock
+    /// gives back with a releasing exchange, which ARMv8 orders before the
+    /// load). Runs of three seconds until one shows it, twenty at most,
+    /// the outcome asked for on Apple's alone; its line read elsewhere.
+    #[test]
+    fn a_reading_and_an_ask_without_the_fences_can_miss_each_other() {
+        let _alone = crate::db::spin_alone();
+        let (mut ran, mut missed, mut runs) = (0, 0, 0);
+        while missed == 0 && runs < 20 {
+            let (r, _, m) = room_rounds::<false>();
+            ran += r;
+            missed += m;
+            runs += 1;
+        }
+        litmus_line(&format!("room order bare: {ran} rounds, {missed} missed"));
+        #[cfg(all(
+            not(any(supdb_emulated, supdb_cover)),
+            target_arch = "aarch64",
+            target_os = "macos"
+        ))]
+        assert!(missed > 0, "the processors never showed the pair's outcome");
     }
 }
 
@@ -87634,9 +87767,10 @@ mod wakes {
     /// each side's read passes its own write in the store buffer, and x86
     /// showed that outcome 9 to 3,230 times in 200,000 rounds; the test
     /// runs a million, or three seconds where the box is slow.
-    #[test]
-    fn a_wake_reaches_a_waiter_whose_condition_it_changed() {
-        let _alone = crate::db::spin_alone();
+    /// The rounds run, those in which each side saw the other's write,
+    /// and those missed; `FENCED` false runs the bare copy
+    /// (`Waiting::arm_in`, `Wakers::wake_in`).
+    fn wake_rounds<const FENCED: bool>() -> (usize, usize, usize) {
         const ROUNDS: usize = 1_000_000;
         const STOP: usize = usize::MAX;
         let wakers = Arc::new(Wakers::<1>::new());
@@ -87664,7 +87798,7 @@ mod wakes {
                     // done, as a waiter that parks would leave it.
                     drop(held.take());
                     let w = wakers.enter();
-                    w.arm();
+                    w.arm_in::<FENCED>();
                     seen.store(cond.load(AtomicOrdering::Relaxed), AtomicOrdering::Relaxed);
                     held = Some(w);
                     done.fetch_add(1, AtomicOrdering::AcqRel);
@@ -87686,7 +87820,7 @@ mod wakes {
                     }
                     let before = wakers.woken.load(AtomicOrdering::Relaxed);
                     cond.store(true, AtomicOrdering::Relaxed);
-                    wakers.wake();
+                    wakers.wake_in::<FENCED>();
                     let woke = wakers.woken.load(AtomicOrdering::Relaxed) != before;
                     found.store(woke, AtomicOrdering::Relaxed);
                     done.fetch_add(1, AtomicOrdering::AcqRel);
@@ -87718,11 +87852,41 @@ mod wakes {
         changer.join().unwrap();
         // The rounds raced: in some each side saw the other's write, so
         // the two were not run one after the other.
-        eprintln!("wake litmus: {rounds} rounds, {both} both seen, {missed} missed");
+        (rounds, both, missed)
+    }
+
+    #[test]
+    fn a_wake_reaches_a_waiter_whose_condition_it_changed() {
+        let _alone = crate::db::spin_alone();
+        let (rounds, both, missed) = wake_rounds::<true>();
+        litmus_line(&format!(
+            "wake: {rounds} rounds, {missed} missed, {both} both seen"
+        ));
         assert_eq!(
             missed, 0,
             "a waiter read its condition unchanged and its changer found no waiter"
         );
+    }
+
+    /// The pair without its fences (`Waiting::arm_in`, `Wakers::wake_in`):
+    /// the name and the condition are plain stores, which the loads after
+    /// them may pass on x86-64 and aarch64 both. Runs of three seconds
+    /// until one shows it, twenty at most; under qemu-user and the cover
+    /// group's instrumentation the outcome is not asked for
+    /// (`supdb_emulated`, `supdb_cover`), and the rounds still run.
+    #[test]
+    fn a_wake_and_a_waiter_without_the_fences_can_miss_each_other() {
+        let _alone = crate::db::spin_alone();
+        let (mut ran, mut missed, mut runs) = (0, 0, 0);
+        while missed == 0 && runs < 20 {
+            let (r, _, m) = wake_rounds::<false>();
+            ran += r;
+            missed += m;
+            runs += 1;
+        }
+        litmus_line(&format!("wake bare: {ran} rounds, {missed} missed"));
+        #[cfg(not(any(supdb_emulated, supdb_cover)))]
+        assert!(missed > 0, "the processors never showed the pair's outcome");
     }
 
     /// Spun until `go` reads `r` or the stop, which is returned.

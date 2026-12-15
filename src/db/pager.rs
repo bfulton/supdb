@@ -221,13 +221,7 @@ impl Hold {
     /// first.
     fn pin(&self) {
         idle_class_holds_nothing();
-        loop {
-            let e = self.pager.era.load(Ordering::SeqCst);
-            self.at.store(e, Ordering::SeqCst);
-            if self.pager.era.load(Ordering::SeqCst) == e {
-                return;
-            }
-        }
+        stand_at::<true>(&self.pager.era, &self.at);
     }
 
     /// A point where this thread reads nothing it was lent before: the
@@ -897,10 +891,7 @@ impl Pager {
     /// Whether every hold is at `era` or past it.
     #[cfg(feature = "cipher")]
     fn holds_past(&self, era: u64) -> bool {
-        lock(&self.holds).iter().all(|a| {
-            let at = a.load(Ordering::SeqCst);
-            at == 0 || at >= era
-        })
+        lock(&self.holds).iter().all(|a| held_past::<true>(a, era))
     }
 
     /// The store's reader table, once the store has one.
@@ -1287,7 +1278,7 @@ impl Pager {
         // Every reader that could have been lent a byte of a marked unit
         // pinned before now. The epoch and the era move after the marks,
         // and the pins are read after they move.
-        let era = self.era.fetch_add(1, Ordering::SeqCst) + 1;
+        let era = era_moved::<true>(&self.era);
         let grace = self.grace.read().unwrap_or_else(|e| e.into_inner()).clone();
         let tag = grace.as_ref().map(|g| g.bump());
         let mut nap = Duration::from_micros(20);
@@ -2042,14 +2033,7 @@ impl Paged {
                     // back and the unit taken back from that mark too,
                     // which this thread is in time for: it has been pinned
                     // since before the mark, and the mark waits for it.
-                    if state
-                        .compare_exchange(DYING, HOT, Ordering::SeqCst, Ordering::SeqCst)
-                        .is_ok()
-                        && unit.load(Ordering::SeqCst) != LIVE
-                    {
-                        let _ =
-                            state.compare_exchange(HOT, DYING, Ordering::SeqCst, Ordering::SeqCst);
-                    }
+                    lend_rescued::<true>(state, unit);
                 }
                 EMPTY => {
                     if state
@@ -2150,33 +2134,13 @@ impl Paged {
         if hot || !present {
             return 0;
         }
-        if self.unit[u]
-            .compare_exchange(LIVE, EVICTING, Ordering::SeqCst, Ordering::SeqCst)
-            .is_err()
-        {
+        if !evicting::<true>(&self.unit[u]) {
             return 0;
         }
         let mut bytes = 0u64;
         for (i, s) in self.state[lo..hi].iter().enumerate() {
-            loop {
-                match s.load(Ordering::SeqCst) {
-                    EMPTY => break,
-                    DYING => {
-                        bytes += self.chunk_len(lo + i) as u64;
-                        break;
-                    }
-                    // A fill that began before the mark: it finishes, and
-                    // its reader pinned before the mark too.
-                    BUSY => std::thread::yield_now(),
-                    was => {
-                        if s.compare_exchange(was, DYING, Ordering::SeqCst, Ordering::SeqCst)
-                            .is_ok()
-                        {
-                            bytes += self.chunk_len(lo + i) as u64;
-                            break;
-                        }
-                    }
-                }
+            if dying::<true>(s) {
+                bytes += self.chunk_len(lo + i) as u64;
             }
         }
         bytes
@@ -3790,10 +3754,10 @@ impl PairWord for Flag {
 }
 
 /// A flag under the model checker.
-#[cfg(all(loom, feature = "cipher"))]
+#[cfg(all(test, loom, feature = "cipher"))]
 struct LoomFlag(loom::sync::atomic::AtomicBool);
 
-#[cfg(all(loom, feature = "cipher"))]
+#[cfg(all(test, loom, feature = "cipher"))]
 impl PairWord for LoomFlag {
     fn load(&self, order: Ordering) -> bool {
         self.0.load(order)
@@ -3852,6 +3816,102 @@ fn around_then_back<const FENCED: bool, W: PairWord, R>(
     around.store(to, Ordering::SeqCst);
     pair_fence::<FENCED, W>();
     get()
+}
+
+/// The ordering of a pair's accesses where its sides are each a write and
+/// a read of the other's word with no fence between (`stand_at`,
+/// `era_moved`, `held_past`; `lend_rescued`, `evicting`, `dying`):
+/// sequentially consistent, or relaxed in the bare copy a litmus runs to
+/// show what the ordering is for.
+#[cfg(feature = "cipher")]
+#[inline(always)]
+const fn pair_order<const FENCED: bool>() -> Ordering {
+    if FENCED {
+        Ordering::SeqCst
+    } else {
+        Ordering::Relaxed
+    }
+}
+
+/// A hold stood at the era as it stands (`Hold::pin`): `at` written and
+/// the era read again, so an era the evictor moved between the two is not
+/// the one left standing. Against the evictor's move of the era and its
+/// read of the holds (`era_moved`, `held_past`), the store-buffering
+/// shape: whichever of the two came second sees the first. The era stood
+/// at.
+#[cfg(feature = "cipher")]
+#[inline(always)]
+fn stand_at<const FENCED: bool>(era: &AtomicU64, at: &AtomicU64) -> u64 {
+    loop {
+        let e = era.load(pair_order::<FENCED>());
+        at.store(e, pair_order::<FENCED>());
+        if era.load(pair_order::<FENCED>()) == e {
+            return e;
+        }
+    }
+}
+
+/// The evictor's move of the era past its marks (`Pager::give`): the era
+/// moved to.
+#[cfg(feature = "cipher")]
+#[inline(always)]
+fn era_moved<const FENCED: bool>(era: &AtomicU64) -> u64 {
+    era.fetch_add(1, pair_order::<FENCED>()) + 1
+}
+
+/// Whether the hold `at` is at `era` or past it, or holds nothing, read
+/// after the era moved (`Pager::holds_past`).
+#[cfg(feature = "cipher")]
+#[inline(always)]
+fn held_past<const FENCED: bool>(at: &AtomicU64, era: u64) -> bool {
+    let at = at.load(pair_order::<FENCED>());
+    at == 0 || at >= era
+}
+
+/// A dying chunk lent again by the reader that took its unit back
+/// (`Paged::slow`): the chunk said lent, then the unit read again, and
+/// where the evictor has marked it since, the chunk put back to dying.
+/// Against the evictor's mark (`evicting`, then `dying`), the
+/// store-buffering shape: either the reader reads the unit marked, or the
+/// mark reads the chunk lent and marks it dying again.
+#[cfg(feature = "cipher")]
+#[inline(always)]
+fn lend_rescued<const FENCED: bool>(state: &AtomicU8, unit: &AtomicU8) {
+    let o = pair_order::<FENCED>();
+    if state.compare_exchange(DYING, HOT, o, o).is_ok() && unit.load(o) != LIVE {
+        let _ = state.compare_exchange(HOT, DYING, o, o);
+    }
+}
+
+/// The evictor's mark of a unit (`Paged::mark`): true where it was `LIVE`
+/// and is marked now.
+#[cfg(feature = "cipher")]
+#[inline(always)]
+fn evicting<const FENCED: bool>(unit: &AtomicU8) -> bool {
+    let o = pair_order::<FENCED>();
+    unit.compare_exchange(LIVE, EVICTING, o, o).is_ok()
+}
+
+/// A chunk of a unit just marked (`evicting`) made dying: true where it is
+/// present and dying now, false where it is empty. A fill that began
+/// before the mark is waited out: it finishes, and its reader pinned
+/// before the mark too.
+#[cfg(feature = "cipher")]
+#[inline(always)]
+fn dying<const FENCED: bool>(s: &AtomicU8) -> bool {
+    let o = pair_order::<FENCED>();
+    loop {
+        match s.load(o) {
+            EMPTY => return false,
+            DYING => return true,
+            BUSY => std::thread::yield_now(),
+            was => {
+                if s.compare_exchange(was, DYING, o, o).is_ok() {
+                    return true;
+                }
+            }
+        }
+    }
 }
 
 /// The cache's two store-buffering pairs (`pair_fence`) under the model
@@ -5581,9 +5641,12 @@ mod tests {
     /// is missed where each side read the other's word as it stood before
     /// the round: the outcome the fence is for.
     mod pairs {
-        use super::super::{around_then_back, back_then_around, clear_told, tell, Flag};
+        use super::super::{
+            around_then_back, back_then_around, clear_told, dying, era_moved, evicting, held_past,
+            lend_rescued, stand_at, tell, Flag, DYING, EVICTING, HOT, LIVE,
+        };
         use std::sync::atomic::{
-            AtomicBool, AtomicU64,
+            AtomicBool, AtomicU64, AtomicU8,
             Ordering::{Acquire, Relaxed, Release},
         };
         use std::sync::{Arc, OnceLock};
@@ -5614,6 +5677,15 @@ mod tests {
         fn spin_alone() -> std::sync::MutexGuard<'static, ()> {
             static ALONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
             ALONE.lock().unwrap_or_else(|p| p.into_inner())
+        }
+
+        /// A litmus's rounds and misses on the process's standard error,
+        /// past the test harness's capture, as the engine's are
+        /// (`db::litmus_line`, which the wall keeps this module from
+        /// naming): read from the hosted logs.
+        fn litmus_line(line: &str) {
+            use std::io::Write;
+            let _ = writeln!(std::io::stderr().lock(), "litmus {line}");
         }
 
         /// A round's delay for a side: 0 to 15 turns, from the round and
@@ -5745,7 +5817,7 @@ mod tests {
         fn a_fills_telling_and_the_evictors_look_never_miss_each_other() {
             let _alone = spin_alone();
             let missed = telling::<true>(2_000_000);
-            println!("rounds whose telling and look missed each other: {missed} of 2000000");
+            litmus_line(&format!("cache telling: 2000000 rounds, {missed} missed"));
             assert_eq!(missed, 0, "a telling and a look that missed each other");
         }
 
@@ -5763,7 +5835,9 @@ mod tests {
                 missed += telling::<false>(1_000_000);
                 ran += 1_000_000;
             }
-            println!("rounds whose bare telling and look missed each other: {missed} of {ran}");
+            litmus_line(&format!(
+                "cache telling bare: {ran} rounds, {missed} missed"
+            ));
             #[cfg(not(supdb_emulated))]
             assert!(missed > 0, "the processors never showed the pair's outcome");
         }
@@ -5780,8 +5854,153 @@ mod tests {
         fn an_envelopes_set_and_an_advice_never_miss_each_other() {
             let _alone = spin_alone();
             let missed = advice::<true>(1_000_000);
-            println!("rounds whose set and advice missed each other: {missed} of 1000000");
+            litmus_line(&format!("cache advice: 1000000 rounds, {missed} missed"));
             assert_eq!(missed, 0, "a set and an advice that missed each other");
+        }
+
+        /// Two sides started together round after round, each with its own
+        /// jitter, `a` and `b` each returning what it read; `setup` before
+        /// each round, and `judge` given both, true for a round missed.
+        /// The rounds missed of `n`.
+        fn race(
+            n: u64,
+            setup: impl Fn(u64),
+            a: impl Fn(u64) -> u64 + Send + 'static,
+            b: impl Fn(u64) -> u64 + Send + 'static,
+            judge: impl Fn(u64, u64, u64) -> bool,
+        ) -> u64 {
+            // The round both start on; each side's round done; what each read.
+            let w = Arc::new([
+                AtomicU64::new(0),
+                AtomicU64::new(0),
+                AtomicU64::new(0),
+                AtomicU64::new(0),
+                AtomicU64::new(0),
+            ]);
+            let side = |k: usize, f: Box<dyn Fn(u64) -> u64 + Send>| {
+                let w = w.clone();
+                std::thread::spawn(move || {
+                    for i in 1..=n {
+                        wait(&w[0], i);
+                        delay(jitter(i, k as u64));
+                        let got = f(i);
+                        w[2 + k].store(got, Relaxed);
+                        w[k].store(i, Release);
+                    }
+                })
+            };
+            let (sa, sb) = (side(1, Box::new(a)), side(2, Box::new(b)));
+            let mut missed = 0;
+            for i in 1..=n {
+                setup(i);
+                w[0].store(i, Release);
+                wait(&w[1], i);
+                wait(&w[2], i);
+                missed += u64::from(judge(i, w[3].load(Relaxed), w[4].load(Relaxed)));
+            }
+            sa.join().unwrap();
+            sb.join().unwrap();
+            missed
+        }
+
+        /// The rounds of `n` whose hold stood at the era before the
+        /// evictor's move while the evictor read the hold holding nothing:
+        /// `stand_at` against `era_moved` and `held_past`, the hold starting
+        /// each round at nothing, as a rest leaves it.
+        fn eras<const FENCED: bool>(n: u64) -> u64 {
+            let w = Arc::new((AtomicU64::new(1), AtomicU64::new(0)));
+            let (ws, wa, wb) = (w.clone(), w.clone(), w.clone());
+            race(
+                n,
+                move |i| {
+                    ws.0.store(i, Relaxed);
+                    ws.1.store(0, Relaxed);
+                },
+                move |_| stand_at::<FENCED>(&wa.0, &wa.1),
+                move |_| {
+                    let era = era_moved::<FENCED>(&wb.0);
+                    u64::from(held_past::<FENCED>(&wb.1, era))
+                },
+                // Stood at the era before the move, and the evictor read
+                // nothing held: it gives back what the hold reads.
+                |i, stood, past| stood == i && past == 1,
+            )
+        }
+
+        /// The rounds of `n` that left a chunk lent in a unit the evictor
+        /// marked: `lend_rescued` against `evicting` and `dying`, the chunk
+        /// dying and its unit taken back at each round's start.
+        fn rescues<const FENCED: bool>(n: u64) -> u64 {
+            let w = Arc::new((AtomicU8::new(DYING), AtomicU8::new(LIVE)));
+            let (ws, wa, wb, wj) = (w.clone(), w.clone(), w.clone(), w.clone());
+            race(
+                n,
+                move |_| {
+                    ws.0.store(DYING, Relaxed);
+                    ws.1.store(LIVE, Relaxed);
+                },
+                move |_| {
+                    lend_rescued::<FENCED>(&wa.0, &wa.1);
+                    0
+                },
+                move |_| u64::from(evicting::<FENCED>(&wb.1) && dying::<FENCED>(&wb.0)),
+                move |_, _, _| wj.0.load(Acquire) == HOT && wj.1.load(Acquire) == EVICTING,
+            )
+        }
+
+        #[test]
+        fn a_holds_stand_and_the_evictors_move_never_miss_each_other() {
+            let _alone = spin_alone();
+            let missed = eras::<true>(1_000_000);
+            litmus_line(&format!("cache era: 1000000 rounds, {missed} missed"));
+            assert_eq!(missed, 0, "a hold stood at an era the evictor moved past");
+        }
+
+        /// Relaxed, the hold's store of its era is a plain store, which its
+        /// read of the era again may pass on x86-64 and aarch64 both, so
+        /// the processors show the evictor reading the hold empty while the
+        /// hold stands at the era before the move. Rounds of a million until
+        /// one shows it, twenty at most; under qemu-user and the cover
+        /// group's instrumentation the outcome is not asked for
+        /// (`supdb_emulated`, `supdb_cover`).
+        #[test]
+        fn a_holds_stand_and_the_evictors_move_relaxed_can_miss_each_other() {
+            let _alone = spin_alone();
+            let (mut ran, mut missed) = (0, 0);
+            while missed == 0 && ran < 20_000_000 {
+                missed += eras::<false>(1_000_000);
+                ran += 1_000_000;
+            }
+            litmus_line(&format!("cache era bare: {ran} rounds, {missed} missed"));
+            #[cfg(not(any(supdb_emulated, supdb_cover)))]
+            assert!(missed > 0, "the processors never showed the pair's outcome");
+        }
+
+        #[test]
+        fn a_rescue_and_a_mark_never_leave_a_chunk_lent_in_a_marked_unit() {
+            let _alone = spin_alone();
+            let missed = rescues::<true>(1_000_000);
+            litmus_line(&format!("cache rescue: 1000000 rounds, {missed} missed"));
+            assert_eq!(missed, 0, "a chunk left lent in a unit the evictor marked");
+        }
+
+        /// Relaxed, each side's write is a read-modify-write, which x86-64
+        /// makes a full barrier whatever its ordering: there the outcome
+        /// cannot show. On aarch64 a relaxed compare-and-swap is followed by
+        /// no barrier, and the load after it may pass its store. Rounds of a
+        /// million until one shows it, twenty at most, its line read from
+        /// the arm64 jobs; asked for nowhere until they have shown it.
+        #[test]
+        fn a_rescue_and_a_mark_relaxed_can_leave_a_chunk_lent_in_a_marked_unit() {
+            let _alone = spin_alone();
+            let (mut ran, mut missed) = (0, 0);
+            while missed == 0 && ran < 20_000_000 {
+                missed += rescues::<false>(1_000_000);
+                ran += 1_000_000;
+            }
+            litmus_line(&format!("cache rescue bare: {ran} rounds, {missed} missed"));
+            #[cfg(all(not(any(supdb_emulated, supdb_cover)), target_arch = "x86_64"))]
+            assert_eq!(missed, 0, "read-modify-writes x86-64 makes full barriers");
         }
     }
 }
