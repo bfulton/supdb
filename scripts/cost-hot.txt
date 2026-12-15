@@ -713,15 +713,20 @@ scan_at_probe::scans
 # them and given back, where they were the allocator's: counted at
 # 30b132e4 against 80ca119, each row a piece's or a landing's and none a
 # key's. Giving a buffer back is a new function, a lock, a push and three
-# counts, held at its whole count: `BlockPool::give` 2,880 over land's run
-# and 3,920 over merge's. Each buffer's drop asks its pool before it frees:
+# counts, held at its whole count: `BlockPool::give` over land's run and
+# merge's. Since the pool holds its blocks by length (`blocks::Held`), a
+# give finds its length's stack before its push, and a new length's stack
+# is made: 4,470 over land's run at both of two sittings of 6a2797d6c, and
+# 5,842 and 5,803 over merge's, where 30b132e4 read 2,880 and 3,920; the
+# merge's `Source::alloc` gave back more than the difference (its line
+# below). Each buffer's drop asks its pool before it frees:
 # `drop_glue` over the engine 8,194 over land's run where it read 6,1xx
 # (the line above, 0.0612 before) and +176 over seal's, and `blocks::free`
 # +168 over land's. And the writer's choice of buffer is a match and a
 # count on the pool's `Arc` where it was a flag's load: `SegmentWriter::
 # create` +579 over seal's run where its line held 530 (the line above).
-~land: supdb::db::blocks::BlockPool::give 0.03
-~merge: supdb::db::blocks::BlockPool::give 0.02
+~land: supdb::db::blocks::BlockPool::give 0.045
+~merge: supdb::db::blocks::BlockPool::give 0.03
 ~seal: core::ptr::drop_glue 0.002
 ~land: supdb::db::blocks::free 0.002
 # The same choice and the same drop where a run of ordered ingest opens
@@ -968,6 +973,10 @@ scan_at_probe::scans
 ~land: supdb::db::Maint::publish_segs_with 0.0032
 ~land: supdb::db::Index::with_slots 0.0145
 ~commit_durable,commit_buffered: supdb::db::blocks::PieceBuf::kept_block 0.0007
+# `kept_block`'s least take walks the pool's lengths (`blocks::Held`), not
+# its blocks: 73 over the commit probes' run at both of two sittings of
+# 6a2797d6c, where the line held 66.
+~commit_durable,commit_buffered: supdb::db::blocks::PieceBuf::kept_block 0.0008
 ~commit_durable,commit_buffered: supdb::db::blocks::alloc 0.0007
 ~shared_rmw_resized: supdb::db::ByteArena::install_shared 0.0057
 ~shared_rmw_appended: supdb::db::ByteArena::install_shared 0.0085
@@ -991,20 +1000,16 @@ scan_at_probe::scans
 ~work: supdb::db::Db::put_pinned 12.416
 ~shared_update_mixed: supdb::db::Reader::write_shared 25.358
 # Source::alloc (merge), the merge's own sum on a whole probe: 71 calls on
-# each side, +36 instructions a call on the merged tree over 80ca119, the
-# base's charge of each block (e242edd1 +776 over 80ca119 at one sitting)
-# and the branch's role asked of the store's refusal (+754 over 54013813).
-# Its count moves between sittings of one binary, on both sides alike:
-# `BlockPool::take`, inlined into it (blocks.rs, `take`'s `rposition`),
-# walks the pool's held list for a block of the length asked, so a sitting
-# reads as many steps as the list held at each ask -- 79 more at one than
-# at another -- and a take or a miss where a block of the length was given
-# back in time or not, which the store's other threads decide. Eight
-# sittings of 80ca119 read 5,866 to 6,514, eleven of the merged tree
-# 7,838 to 8,492 (ROADMAP's entry says where); the
-# line at the widest gain, 2,626 over the run (ROADMAP, "A cost count that
-# follows the pool's held list").
-~merge: supdb::db::blocks::Source::alloc 0.0132
+# each side, the base's charge of each block and the branch's role asked
+# of the store's refusal (e242edd1 +776 and 54013813 +754 over 80ca119).
+# The pool holds its blocks by length (`blocks::Held`), so a take walks the
+# few lengths given, not the blocks held: the head reads 6,429 at both of
+# two sittings of one binary (6a2797d6c, `sh scripts/cost.sh 80ca119 merge
+# land commit_durable commit_buffered`), where the merged tree read 7,838
+# to 8,492 over eleven. 80ca119's take still walks its list, so the base
+# moves between sittings: 5,825 to 6,514 over ten. The line is at the
+# widest gain, 604 over the run.
+~merge: supdb::db::blocks::Source::alloc 0.0032
 # The library as it ships, without the `cipher` and `testing` features
 # (this branch). Read by instruction (`--dump-instr=yes`, the probes
 # built as cost.sh builds them) against 80ca119 and against the bases this
@@ -1093,6 +1098,11 @@ scan_at_probe::scans
 # instruction for instruction: commit 552 in both builds and land 192,024
 # against 192,274 at 80ca119 (its `RawVec<u8>`, 250, no longer called).
 ~commit_durable,commit_buffered,land: alloc::raw_vec::RawVec::grow_one (over the engine) 0.0039
+# The pool's stacks by length (`blocks::Held`) are `Vec<usize>`, which runs
+# that body too: land's count of it moves under `(over the engine)`, +456
+# there and -634 under the other name, -178 between them, at both of two
+# sittings of 6a2797d6c.
+~land: alloc::raw_vec::RawVec::grow_one (over the engine) 0.0046
 # The scan's walk out of line where the base inlined it (`scan_seek`,
 # `BlockTable::resnap`, `BuildCtx::overlay_window`: the scan probe's
 # reading is at each): in land's rounds, which scan, `scan_seek` counts
