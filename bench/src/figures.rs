@@ -263,18 +263,20 @@ pub fn render_all(runs: &Path, out: &Path, scale: Scale) -> io::Result<Vec<Rende
     // figure of ids at a path that survives a change of host. Each
     // guarantee's figures come from the class whose row of them is the
     // newest.
-    let ids = |r: &Row| r.keys == crate::workload::KeyShape::Ids && r.value_size == VALUE_SIZE;
     let suite = latest.values().any(|r| r.suite_shape());
-    let copies: [(&dyn Fn(&Row) -> bool, &str); 2] = [
-        (&|r: &Row| r.suite_shape() || !suite, LATEST),
-        (&ids, LATEST_IDS),
-    ];
-    for (want, dir) in copies {
+    let want = |dir: &str, r: &Row| {
+        if dir == LATEST_IDS {
+            r.keys == crate::workload::KeyShape::Ids && r.value_size == VALUE_SIZE
+        } else {
+            r.suite_shape() || !suite
+        }
+    };
+    for dir in [LATEST, LATEST_IDS] {
         let to = out.join(dir);
         for g in GUARANTEES {
             let newest = latest
                 .iter()
-                .filter(|(_, r)| want(r))
+                .filter(|(_, r)| want(dir, r))
                 .filter_map(|(class, _)| {
                     let from = out.join(class.replace('/', "_"));
                     written
