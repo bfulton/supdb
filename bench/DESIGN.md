@@ -447,6 +447,58 @@ have: the default's forms, maintained at every commit, held about the
 store's own size during a shuffled load until they were gated on a
 reader being there.
 
+A divided pass is a different pass, too, where its first commit pays for
+what the passes before it wrote. A sync asks the device to flush its
+write cache, and a flush covers every byte the device took since the
+last one, whoever wrote it. On this host a sync that follows megabytes
+written back with no flush asked takes 0.7 ms for each of them, 12 ms
+after 16 MB, 35 after 48 and 100 after 145, in sixteen rounds of sixteen
+half a second after the write, in three of four at seven and a half
+seconds and in none of twenty at twenty seconds or more, the guest
+having flushed nothing between: the host writes them out by itself, at a
+moment the guest does not see (`python3 scripts/flushprobe.py DIR 145 7.5
+12`, and the same at 16 and 48 megabytes and at waits of 0.5, 2, 12, 20
+and 40 seconds, twice, at `616682e8`). The default arm's last form builds at ten
+million keys leave 98 to 146 MB written so, seven seconds before B, the
+first mix that writes, and B at a tenth of its operations is 0.10 to
+0.17 s. B's first commit took 0.8 to 2.2 ms in eleven reps of twelve and
+97 ms in the twelfth, which read 0.65 million operations a second beside
+the others' 0.98 to 1.57 (`SUPDB_MIX_KINDS=1 bench ab --arms
+supdb,lmdb-nordahead --size 10000000 --bound 1342177280 --passes
+read,read-threaded,scan,scan-threaded,mixes --reps 3 --ops-div 10`, four
+times, at `f3380150`, whose `commit_first_us` is that commit's time);
+under `strace -f -T` at `5488cd3c`, both arms the default, it took 60 to
+96 ms in five passes of six, the calls of the fast pass and the slow
+ones the same and the device's flush time across the sync equal to the
+sync's. With the
+store's filesystem synced once a second beside the run (`sync -f`), no
+rep of thirty read under 0.96 million a second, at `f3380150` and at
+`5fea7c09` and `5488cd3c`, whose B is then one cell: 1.03 to 1.54 million a second in twelve reps
+of the one and 0.96 to 1.47 in twelve of the other, the two binaries by
+turns in two sittings and both orders, with LMDB's own B beside them at
+0.35 to 0.44 and 0.25 to 0.39. So a bounded row's
+cell for a mix that writes is read by its reps, and each rep by its first
+commit, before its median, and two rows are not compared in such a cell
+at all: the first commit paid in one rep in twelve of those runs and in
+five passes in six under the trace an hour before them, on one host.
+What it pays is the engine's,
+since the engine's builds left the bytes, and it is the price of the
+first commit after a wave of builds, which a mix of a sixth of a second
+states as a third of itself.
+
+A divided read pass's p99 is its first touches, where the arm reads
+through a mapping. The reading thread of the held arm's pass takes about
+5,730 minor faults at three million keys under 1.25 GiB whatever its
+count of reads, and FASTER's none: 1.9% of the divided pass's 300,000
+reads and 0.19% of a whole pass's three million. Divided, its p99 reads
+2.6 to 3.5 µs beside FASTER's 0.83 to 0.96; whole, 0.83 to 0.96 beside
+0.83 to 0.92 (`SUPDB_READ_TAIL=1 bench ab --arms supdb-heldpart,faster
+--size 3000000 --bound 1342177280 --passes read --reps 3 --ops-div 10`,
+and `--ops-div 1`, each twice, at `ee598891`, whose `readtail` line is
+the pass's percentiles and its thread's faults). So a bounded row's read
+p99 is read beside the pass's faults as a share of its reads before it
+is called the read path's.
+
 The load's two byte quantities are taken apart, and they are not the same
 question. Device bytes written per byte stored is a flow: the device's
 write counter across the load, what the engine made the disk do to take
@@ -1424,11 +1476,12 @@ gives RocksDB every macro its own build defines on the target, and
 `scripts/rocksdb_platform.py`, in `lint`, holds that list to RocksDB's own
 detection run on the host. On Linux the macros change no instruction of the
 suite's RocksDB operations and no sync's cost (see the pull request that
-brought them). The macOS rows before the change, `quick/20261203T023728Z-d01d0aa`
-and `quick/20261203T061025Z-8047cc6`, hold RocksDB's durable cells with
-`fsync`: those cells are not the durable group's, and its unsynced cells and
-LMDB's are unaffected. The first macOS row after the change is a definition
-step for RocksDB's durable cells. On Linux the preallocation moves one
+brought them). The macOS rows before the change, the four from
+`quick/20261203T023728Z-d01d0aa` to `quick/20261204T034539Z-a7408a6`, hold
+RocksDB's durable cells with `fsync`: those cells are not the durable
+group's, and its unsynced cells and LMDB's are unaffected. The first macOS
+row after the change, `quick/20261204T061236Z-bcdbe9b`, is a definition step
+for RocksDB's durable cells. On Linux the preallocation moves one
 quantity: RocksDB allocates its files ahead (`fallocate` with
 `FALLOC_FL_KEEP_SIZE`) and gives back what it did not write when it closes
 one, so the store's blocks after the load, read while it is open, count
@@ -1450,12 +1503,12 @@ as the store grows past the MANIFEST's allocation.
 
 ## Scale
 
-Three. `quick` gates pull requests; `full` is the number; `ooc` is the
+Three. `quick` gates a change; `full` is the number; `ooc` is the
 out-of-core regime reached under a memory bound.
 
 | scale | top of the ladder | reps | where |
 |---|---|---|---|
-| `quick` | 300 000 keys | 5 | every pull request, on a GitHub Actions runner |
+| `quick` | 300 000 keys | 5 | every run of `ci`, on each of the three hosted platforms |
 | `full` | the rung at which the store is at least 1.5× the machine's memory | 7 | on demand or scheduled, on a quiet machine |
 | `ooc` | ten million keys, from three million, under `--bound BYTES`: each pass's process in a group of its own with that memory limit, made for the pass and joined before the process runs anything, the run's own process in none of them -- under cgroup v1 under a group the run makes and never enters, under cgroup v2 beside a leaf the run moves itself into in a delegated service (`systemd-run -p Delegate=yes -p MemorySwapMax=0`); a v2 group that is not delegated and has the limit on it is shared by the run and its passes, held to the bound | 3 | on demand, on a quiet Linux machine with the cgroup v1 memory controller writable (`scripts/ooc.sh`), or by hand on a hosted runner (`ooc-hosted.yml`), its own class |
 
@@ -1491,7 +1544,30 @@ of the bound for the process, and the rest to the log in whole pages.
 The in-core roster's arm of the guarantee, `supdb-held`, is the buffered
 arm's shape, which leaves partitioning a flush to the background and had
 never run under a bound, so the bounded roster has the shape it runs
-everywhere else. The bound is chosen so that
+everywhere else. That shape pays its shuffled load for its scans. With
+the partitioning the flush is 2.4 to 2.9 s of a shuffled load of 4.1 to
+4.5 at three million keys under 1.25 GiB, and without it 0.6 to 1.7 of
+2.4 to 3.2: `supdb-heldpart` reads 0.66 to 0.73 million keys a second and
+`supdb-held` 0.93 to 1.23, which beside FASTER, which has no ordered
+scan, reads 0.94 to 1.16 against 0.91 to 1.01. At ten million keys the
+two read 0.57 and 0.95, and `supdb-held` 1.17 and 1.30 beside FASTER's
+1.07 and 1.11 (`SUPDB_LOAD_PHASES=1 bench ab --arms
+supdb-heldpart,supdb-held --size 3000000 --bound 1342177280 --passes
+load,read,scan,mixes --reps 2 --ops-div 10`, and `--arms supdb-held,faster
+--passes load --reps 3`, each in both orders, and at `--size 10000000
+--reps 1`, at `035e0e59`). The read, the scan and the mixes after the load
+do not tell the two apart at three million keys, where the arm run first
+leads by a tenth in either order. What the partitioning buys is the scans
+a smaller bound leaves: at ten million keys under 1 GiB the lag sweep's
+scan after the load reads 2.5 and 3.1 million entries a second with it and
+0.27 and 0.30 without, at seven and thirteen times the major faults, and
+the scan after the one-percent burst 7.9 and 8.2 million against 0.56 and
+0.39 (`bench ab --arms supdb-heldpart,supdb-held --size 10000000 --bound
+1073741824 --ops-div 10 --reps 1 --passes load,lag`, and in the other
+order). So the shuffled load under a bound is a price the roster's held
+arm pays FASTER for scans in order under that bound, and what the
+partitioning itself costs is open (`ROADMAP.md`, "The held arm under a
+bound beside FASTER"). The bound is chosen so that
 the top rung is out of core for every engine: a store of ten million keys
 is 1.3 GB in LMDB and 1.4 in supdb's raw form, so under 1.5 GiB LMDB's
 fits and supdb's sits at the edge of its budget, and under 1.25 GiB both
@@ -1980,6 +2056,18 @@ had an engine cell worse than every row of three and 4 of 44 than every
 row of ten. The window does not see a tenth, and is not asked to: the
 pairing does that, and the window is a report of drift.
 
+Replayed over the series, each row against only its last rows, of the 46
+quick rows with ten before them a comparator, code no engine change
+touches, read below every one of its last three rows in 20, of its last
+five in 9 and of its last ten in 7 (`python3 scripts/band_depth.py`, at
+`0a502e0`). The case that asked: two hosted sittings of one engine, each
+failed against one class's three rows, on sixteen and fifteen of 2,288
+quantities and no cell in both; the first's cells stood at 0.94-0.98 of the
+three rows' median where the second read 1.03-1.08, and the second's rates
+at 0.94-0.98 where the first had read 0.99-1.02 (`bench gate ROW` over the
+`quick-row` artifacts of `ci`'s runs 47367585233 and 47412032200). A kill
+fails the row at any depth.
+
 A row with a pass killed under its bound fails whatever its cells read,
 and the gate names each kill: its roster did not fit the bound, which is
 the number to move. That holds a kill in a rep the run cut and took
@@ -2045,6 +2133,12 @@ The price is a verdict withheld when the machine dips and the engine is
 fine. Over the twenty-six rows banked in this class, the floors call the
 machine out of band on five, and in only one of those does that withhold a
 verdict that would otherwise have been given.
+
+The thin band's price is a class's first ten rows, which get a report and no
+verdict: a step lands unfailed where a class is new and is caught where one
+is deep. A hosted runner's label has landed on five CPU models and none
+holds ten rows, so that is where it is paid (ROADMAP, "A verdict on a hosted
+class").
 
 That is the whole rule. The window is the only parameter and it is stated
 once, here.
@@ -2255,13 +2349,18 @@ where the eye lands first, and remove anything the reader would not miss.
 Every figure is SVG, drawn from `runs/` by one program, so a figure that
 disagrees with the data is a bug in that program and not a stale file.
 
-The set it draws is committed under `docs/figures/<scale>/<class>/`, with
-`latest/` a copy of the newest row's class so the README can embed a
-figure by a path that survives a change of host, and the checks hold the
-committed set to the rows: `bench/scripts/figures.sh --check` (the
-`figures` group) draws the set again and fails where the committed one
-differs, so a committed figure is never older than its rows and never
-edited by hand. A row's banking commit redraws them
+The set it draws is committed under `docs/figures/<scale>/<class>/`, each
+guarantee's figures from the class's newest row that draws any: a row is
+of the arms it ran, and a row of some of the roster's is the newest of
+the guarantees it carries and of no other. `latest/` is a copy of each
+guarantee's figures from the class whose row of them is the newest, so
+the README can embed a figure by a path that survives a change of host,
+and the checks hold the committed set to the rows:
+`bench/scripts/figures.sh --check` (the `figures` group) draws the set
+again and fails where the committed one differs, or where a figure a
+document embeds is not in it (`scripts/embeds.py`), so a committed figure
+is never older than its rows and never edited by hand. A row's banking
+commit redraws them
 (`sh bench/scripts/figures.sh`), and a change to the renderer redraws
 every one, which is the diff that shows what the change did.
 
