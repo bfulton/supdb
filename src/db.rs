@@ -20744,7 +20744,12 @@ impl<T> Grown<T> {
     /// a sweep reads it after its bump, and a pin in a chunk made before
     /// the bump is one that walk has to see. An acquire after the bump's
     /// read-modify-write is not ordered by it in the language model;
-    /// on x86-64 and ARMv8 the two compile alike.
+    /// on x86-64 and ARMv8 the two compile alike. What holds a pin in a
+    /// chunk made beside a sweep is the pin's own sequentially consistent
+    /// store and its read of the epoch again (`Readers::pin_at`), against
+    /// the sweep's bump: this read and the chunk's publish weakened alone
+    /// pass the grown table's model, and the pin's store weakened fails it
+    /// (`scripts/loom.sh`'s red input `pin-grown`).
     #[inline(always)]
     fn grew(&self) -> bool {
         !self.more[0].load(AtomicOrdering::SeqCst).is_null()
@@ -24531,6 +24536,10 @@ impl MemTable {
 thread_local! {
     /// A litmus's: this thread's `advance_shared` without its fence
     /// (`two_writers_inserting_at_once_without_the_fence_can_leave_the_length_short`).
+    /// A switch and not a const: the litmus reaches `advance_shared`
+    /// through a whole shared write (`MemTable::write_shared`), and a const
+    /// carried there would compile a second copy of the writer's path for
+    /// one test. Read only in test builds.
     static ADVANCE_BARE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
@@ -33448,7 +33457,12 @@ struct RetireList<T> {
     /// counted itself after its reader's unpin, so the pins read again are
     /// read past the unpin. Each side writes and then reads what the other
     /// wrote, the store-buffering shape, so this word and the head's swap
-    /// and splice are sequentially consistent.
+    /// and splice are sequentially consistent. What orders it is the
+    /// head's: the holder's splice reads the later sweep's take of the list,
+    /// and so its count before it. This word's read after the put back
+    /// weakened alone passes the sweeps' model, and the later sweep's count
+    /// and take weakened fail it (`scripts/loom.sh`'s red input
+    /// `later-sweep`).
     asks: crate::sync::AtomicU64,
     /// A test's hold (`Reader::hold_sweep_taken`): a sweep on the upkeep
     /// thread waits with the list taken, past its read of the pins and
@@ -85389,9 +85403,18 @@ mod quiet_litmus {
     /// Without a fence on the leave's side the processors show the pair's
     /// outcome: a leave that read the list empty beside a retirement that
     /// read its pin. Rounds of a million until one shows it, twenty at
-    /// most. Under qemu-user, which runs the guest's threads on the host's
-    /// with a translation that orders their accesses its own way, the
-    /// outcome is not asked for (`supdb_emulated`); nor under the cover
+    /// most. Asked for on x86-64 and on Apple's aarch64, which show it in
+    /// every run: hosted x86-64 missed 23 to 906 times before the rounds
+    /// stopped, and Apple's 8,137 to 13,685 times in a million. On ARM
+    /// Linux the line is read and nothing asked: the leave's unpin is a
+    /// release store (`stlr`) and its read of the length a relaxed load
+    /// (`ldr`), which ARMv8 lets pass the store, and Neoverse cores pass it
+    /// rarely and in bursts, one chunk of a million after several with
+    /// none: hosted ARM Linux read 12, 10, 1, 2 and 0 misses at 2, 7, 4, 7
+    /// and 20 million rounds, so twenty million with none is a draw of the
+    /// same shape. Under qemu-user, which runs the guest's threads on the
+    /// host's with a translation that orders their accesses its own way,
+    /// the outcome is not asked for (`supdb_emulated`); nor under the cover
     /// group's instrumentation (`supdb_cover`), whose counter updates
     /// between the pair's store and load keep the processors from showing
     /// it. Both still run every round.
@@ -85405,7 +85428,13 @@ mod quiet_litmus {
         }
         crate::db::litmus_line(&format!("quiet leave bare: {ran} rounds, {missed} missed"));
         assert!(missed > 0 || ran == 20_000_000, "the rounds ran: {ran}");
-        #[cfg(not(any(supdb_emulated, supdb_cover)))]
+        #[cfg(all(
+            not(any(supdb_emulated, supdb_cover)),
+            any(
+                target_arch = "x86_64",
+                all(target_arch = "aarch64", target_os = "macos")
+            )
+        ))]
         assert!(missed > 0, "the processors never showed the pair's outcome");
     }
 
@@ -87813,7 +87842,14 @@ mod room_order {
             missed += m;
             runs += 1;
         }
-        litmus_line(&format!("room order bare: {ran} rounds, {missed} missed"));
+        litmus_line(&format!(
+            "room order bare: {ran} rounds, {missed} missed{}",
+            if cfg!(target_arch = "x86_64") {
+                " (x86-64 cannot show it: its lock operations are full barriers)"
+            } else {
+                ""
+            }
+        ));
         #[cfg(all(
             not(any(supdb_emulated, supdb_cover)),
             target_arch = "aarch64",

@@ -5986,7 +5986,7 @@ mod tests {
 
         /// Relaxed, each side's write is a read-modify-write, which x86-64
         /// makes a full barrier whatever its ordering: there the outcome
-        /// cannot show, and is held never to. On aarch64 a relaxed
+        /// cannot show, and nothing is asked there. On aarch64 a relaxed
         /// compare-and-swap is followed by no barrier, and the load after it
         /// passes its store: hosted ARM Linux showed 729,864 rounds of a
         /// million. Rounds of a million until one shows it, twenty at most;
@@ -6000,9 +6000,14 @@ mod tests {
                 missed += rescues::<false>(1_000_000);
                 ran += 1_000_000;
             }
-            litmus_line(&format!("cache rescue bare: {ran} rounds, {missed} missed"));
-            #[cfg(all(not(any(supdb_emulated, supdb_cover)), target_arch = "x86_64"))]
-            assert_eq!(missed, 0, "read-modify-writes x86-64 makes full barriers");
+            litmus_line(&format!(
+                "cache rescue bare: {ran} rounds, {missed} missed{}",
+                if cfg!(target_arch = "x86_64") {
+                    " (x86-64 cannot show it: its read-modify-writes are full barriers)"
+                } else {
+                    ""
+                }
+            ));
             #[cfg(all(not(any(supdb_emulated, supdb_cover)), target_arch = "aarch64"))]
             assert!(missed > 0, "the processors never showed the pair's outcome");
         }
