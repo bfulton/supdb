@@ -183,7 +183,7 @@ fn idle_blocks() -> std::collections::HashSet<(usize, usize)> {
         list.retain(|w| w.strong_count() > 0);
         list.iter().filter_map(std::sync::Weak::upgrade).collect()
     };
-    pools.iter().flat_map(|p| p.held().clone()).collect()
+    pools.iter().flat_map(|p| p.held().blocks()).collect()
 }
 
 /// One length of the mapped blocks alive (`by_length`): the length, how
@@ -737,7 +737,7 @@ impl Source {
 /// the kernel when it is turned off or dropped, which is the last table's
 /// drop or the store's, whichever is later.
 pub(crate) struct BlockPool {
-    held: Mutex<Vec<(usize, usize)>>,
+    held: Mutex<Held>,
     bytes: AtomicUsize,
     cap: usize,
     on: std::sync::atomic::AtomicBool,
@@ -769,7 +769,7 @@ impl BlockPool {
 
     pub(crate) fn new(cap: usize, on: bool) -> BlockPool {
         BlockPool {
-            held: Mutex::new(Vec::new()),
+            held: Mutex::new(Held::default()),
             bytes: AtomicUsize::new(0),
             cap,
             on: std::sync::atomic::AtomicBool::new(on),
@@ -796,16 +796,14 @@ impl BlockPool {
         )
     }
 
-    fn held(&self) -> std::sync::MutexGuard<'_, Vec<(usize, usize)>> {
+    fn held(&self) -> std::sync::MutexGuard<'_, Held> {
         self.held.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// A held block of exactly `len` bytes, the most recently given first,
     /// whose pages are the likeliest still in the core's caches.
     fn take(&self, len: usize) -> Option<*mut u8> {
-        let mut held = self.held();
-        let i = held.iter().rposition(|&(_, n)| n == len)?;
-        let (p, _) = held.remove(i);
+        let p = self.held().take(len)?;
         self.bytes.fetch_sub(len, Ordering::Relaxed);
         self.takes.fetch_add(1, Ordering::Relaxed);
         Some(p as *mut u8)
@@ -816,20 +814,7 @@ impl BlockPool {
     /// or where none is the largest held, which its taker grows; with the
     /// block's own length.
     fn take_least(&self, len: usize) -> Option<(*mut u8, usize)> {
-        let mut held = self.held();
-        let fits = held
-            .iter()
-            .enumerate()
-            .filter(|&(_, &(_, n))| n >= len)
-            .min_by_key(|&(_, &(_, n))| n)
-            .map(|(i, _)| i);
-        let i = fits.or_else(|| {
-            held.iter()
-                .enumerate()
-                .max_by_key(|&(_, &(_, n))| n)
-                .map(|(i, _)| i)
-        })?;
-        let (p, n) = held.remove(i);
+        let (p, n) = self.held().take_least(len)?;
         self.bytes.fetch_sub(n, Ordering::Relaxed);
         self.takes.fetch_add(1, Ordering::Relaxed);
         Some((p as *mut u8, n))
@@ -845,7 +830,7 @@ impl BlockPool {
         if self.bytes.load(Ordering::Relaxed) + len > self.cap {
             return false;
         }
-        held.push((p as usize, len));
+        held.give(p as usize, len);
         self.bytes.fetch_add(len, Ordering::Relaxed);
         self.gives.fetch_add(1, Ordering::Relaxed);
         true
@@ -870,9 +855,9 @@ impl BlockPool {
         self.on.load(Ordering::Relaxed)
     }
 
-    /// Every held block unmapped.
+    /// Every held block unmapped, outside the lock.
     fn release(&self) {
-        let blocks: Vec<(usize, usize)> = std::mem::take(&mut *self.held());
+        let blocks = self.held().drain();
         for (p, len) in blocks {
             self.bytes.fetch_sub(len, Ordering::Relaxed);
             // SAFETY: a block a source mapped with this length and gave
@@ -889,6 +874,85 @@ impl BlockPool {
             self.takes.load(Ordering::Relaxed),
             self.gives.load(Ordering::Relaxed),
         )
+    }
+}
+
+/// A pool's held blocks, by length: each length the pool was given, in
+/// the order it was first given, with its blocks in the order given. An
+/// ask walks the lengths, a handful (an arena's block, a slab's, an
+/// index's doublings), and never the blocks: the list this replaced was
+/// walked block by block at each ask, and how far, and whether one of the
+/// length was there, followed what the store's other threads had given
+/// back, which moved the merge's count of `Source::alloc` between
+/// sittings of one binary. A length stays once emptied, so its stack's
+/// room is kept for the next table's blocks.
+#[derive(Default)]
+struct Held {
+    lens: Vec<(usize, Vec<usize>)>,
+}
+
+impl Held {
+    fn give(&mut self, p: usize, len: usize) {
+        match self.lens.iter_mut().find(|(n, _)| *n == len) {
+            Some((_, q)) => q.push(p),
+            None => self.lens.push((len, vec![p])),
+        }
+    }
+
+    /// The most recently given block of `len` bytes.
+    fn take(&mut self, len: usize) -> Option<usize> {
+        self.lens.iter_mut().find(|(n, _)| *n == len)?.1.pop()
+    }
+
+    /// The smallest held length that is `len` or more, its block given
+    /// first; or where none is, the largest held length, its block given
+    /// last: the order the list's walk took them in.
+    fn take_least(&mut self, len: usize) -> Option<(usize, usize)> {
+        let mut fit: Option<usize> = None;
+        let mut most: Option<usize> = None;
+        for (i, (n, q)) in self.lens.iter().enumerate() {
+            if q.is_empty() {
+                continue;
+            }
+            if *n >= len && fit.is_none_or(|f| *n < self.lens[f].0) {
+                fit = Some(i);
+            }
+            if most.is_none_or(|m| *n > self.lens[m].0) {
+                most = Some(i);
+            }
+        }
+        let (i, first) = match fit {
+            Some(i) => (i, true),
+            None => (most?, false),
+        };
+        let (n, q) = &mut self.lens[i];
+        let p = if first { q.remove(0) } else { q.pop()? };
+        Some((p, *n))
+    }
+
+    /// How many blocks are held: a test's.
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.lens.iter().map(|(_, q)| q.len()).sum()
+    }
+
+    /// Every held block, by address and length.
+    fn blocks(&self) -> Vec<(usize, usize)> {
+        self.lens
+            .iter()
+            .flat_map(|(n, q)| q.iter().map(move |&p| (p, *n)))
+            .collect()
+    }
+
+    /// Every held block, by address and length, taken out: the lengths'
+    /// stacks keep their room.
+    fn drain(&mut self) -> Vec<(usize, usize)> {
+        let mut out = Vec::with_capacity(self.lens.iter().map(|(_, q)| q.len()).sum());
+        for (n, q) in &mut self.lens {
+            let n = *n;
+            out.extend(q.drain(..).map(|p| (p, n)));
+        }
+        out
     }
 }
 
@@ -1882,6 +1946,106 @@ pub(crate) fn vm_flags(p: *const u8) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The pool's held blocks by length (`Held`) answer every ask as the
+    /// list they replaced did: the list kept here as the model, given and
+    /// asked the same draws. `take` is the list's last block of the length
+    /// (`rposition`), `take_least` its smallest fitting length's first
+    /// block (`min_by_key` keeps the first of a tie) or else its largest
+    /// length's last (`max_by_key` keeps the last), and a drain gives back
+    /// every block once.
+    #[test]
+    fn the_held_blocks_by_length_answer_as_the_list_did() {
+        #[derive(Default)]
+        struct List(Vec<(usize, usize)>);
+        impl List {
+            fn take(&mut self, len: usize) -> Option<usize> {
+                let i = self.0.iter().rposition(|&(_, n)| n == len)?;
+                Some(self.0.remove(i).0)
+            }
+            fn take_least(&mut self, len: usize) -> Option<(usize, usize)> {
+                let fits = self
+                    .0
+                    .iter()
+                    .enumerate()
+                    .filter(|&(_, &(_, n))| n >= len)
+                    .min_by_key(|&(_, &(_, n))| n)
+                    .map(|(i, _)| i);
+                let i = fits.or_else(|| {
+                    self.0
+                        .iter()
+                        .enumerate()
+                        .max_by_key(|&(_, &(_, n))| n)
+                        .map(|(i, _)| i)
+                })?;
+                Some(self.0.remove(i))
+            }
+        }
+        // A few lengths, as a store has (an arena's block, a slab's, an
+        // index's doublings), and asks of lengths no block has.
+        const LENS: [usize; 6] = [4096, 8192, 65536, 1 << 20, 3 << 20, 4 << 20];
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut draw = |n: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % n) as usize
+        };
+        let (mut held, mut list) = (Held::default(), List::default());
+        let mut next = 0x1000usize;
+        let (mut takes, mut leasts, mut misses) = (0, 0, 0);
+        for step in 0..20_000 {
+            match draw(10) {
+                0..=3 => {
+                    let len = LENS[draw(LENS.len() as u64)];
+                    next += 0x1000;
+                    held.give(next, len);
+                    list.0.push((next, len));
+                }
+                4..=6 => {
+                    let len = LENS[draw(LENS.len() as u64)] + draw(3) * 17;
+                    let (a, b) = (held.take(len), list.take(len));
+                    assert_eq!(a, b, "take({len}) at step {step}");
+                    if a.is_some() {
+                        takes += 1
+                    } else {
+                        misses += 1
+                    }
+                }
+                7..=8 => {
+                    let len = LENS[draw(LENS.len() as u64)] + draw(3) * 17;
+                    let (a, b) = (held.take_least(len), list.take_least(len));
+                    assert_eq!(a, b, "take_least({len}) at step {step}");
+                    if a.is_some() {
+                        leasts += 1
+                    } else {
+                        misses += 1
+                    }
+                }
+                _ => {
+                    let mut a = held.blocks();
+                    let mut b = list.0.clone();
+                    a.sort_unstable();
+                    b.sort_unstable();
+                    assert_eq!(a, b, "the blocks held at step {step}");
+                    assert_eq!(held.len(), list.0.len());
+                }
+            }
+            if step % 5_000 == 4_999 {
+                let mut a = held.drain();
+                let mut b = std::mem::take(&mut list.0);
+                a.sort_unstable();
+                b.sort_unstable();
+                assert_eq!(a, b, "the drain at step {step}");
+                assert_eq!(held.len(), 0);
+            }
+        }
+        // The premise: each kind of answer was given, many times.
+        assert!(
+            takes > 1_000 && leasts > 1_000 && misses > 100,
+            "{takes} {leasts} {misses}"
+        );
+    }
 
     /// The store-buffering litmus of `Charge`: a block's bytes are added
     /// and the top read (`Charge::add`) while a landing sets the top and
