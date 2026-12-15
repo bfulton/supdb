@@ -17931,7 +17931,10 @@ struct MemTable {
     /// copies a chain between two equal readings of its record's lock
     /// (`copy_chain`).
     rewrites: bool,
-    closed: std::sync::atomic::AtomicBool,
+    /// Whether the table is closed to writes (`close_to_writes`,
+    /// `write_reads_closed`): loom's under `cfg(loom)` (`crate::sync`), for
+    /// the model of a close beside a write.
+    closed: crate::sync::AtomicBool,
     settled: std::sync::atomic::AtomicBool,
     /// A test's: an overwrite in place waits inside the record's lock while
     /// bit 0 stands (`Reader::hold_rewrites`); bit 1 says one is waiting there.
@@ -21372,7 +21375,7 @@ impl MemTable {
             slim_entries: false,
             records: false,
             rewrites: false,
-            closed: std::sync::atomic::AtomicBool::new(false),
+            closed: crate::sync::AtomicBool::new(false),
             settled: std::sync::atomic::AtomicBool::new(false),
             rewrite_hold: std::sync::atomic::AtomicU8::new(0),
             slim: Slab::new(src(blocks::FOR_SLAB)),
@@ -21640,7 +21643,7 @@ impl MemTable {
             shared: None,
             records: false,
             rewrites: false,
-            closed: std::sync::atomic::AtomicBool::new(false),
+            closed: crate::sync::AtomicBool::new(false),
             settled: std::sync::atomic::AtomicBool::new(false),
             rewrite_hold: std::sync::atomic::AtomicU8::new(0),
         }
@@ -32796,7 +32799,9 @@ struct Shared {
     /// `State::lives` at the writer's upkeep's last look at the log: the
     /// tables live from there on are the ones a look may still have to
     /// read, and `State::replaced` keeps those. Nothing before a look.
-    upkeep_lives: AtomicU64,
+    /// Loom's under `cfg(loom)` (`crate::sync`), for the model of a look
+    /// beside a publish (`look_stands`).
+    upkeep_lives: crate::sync::AtomicU64,
     /// `Options::upkeep_keep_bytes` as resolved at open: the bytes the
     /// tables kept for the upkeep's look may take, `u64::MAX` where
     /// nothing bounds them but the count.
@@ -35848,7 +35853,7 @@ impl Reader {
         // a freeze's or a scan's (`Db::close_shared`,
         // `Reader::leave_idle`): read after the pin, for a handle and for
         // the writer alike.
-        if mem.closed.load(AtomicOrdering::SeqCst) {
+        if write_reads_closed(&mem.closed) {
             return Ok(CondWrite::Full);
         }
         let hash = mem.hash(key);
@@ -36219,7 +36224,7 @@ impl Reader {
         // A table its freeze has closed takes no write (`Db::close_shared`):
         // read after the pin, so that a write that reads it open is one the
         // freeze waits for.
-        if mem.closed.load(AtomicOrdering::SeqCst) {
+        if write_reads_closed(&mem.closed) {
             return Ok(false);
         }
         let hold = self
@@ -36311,7 +36316,7 @@ impl Reader {
             return Ok(false);
         }
         // And as a put to a table its freeze has closed is.
-        if mem.closed.load(AtomicOrdering::SeqCst) {
+        if write_reads_closed(&mem.closed) {
             return Ok(false);
         }
         let hash = mem.hash(key);
@@ -38884,10 +38889,8 @@ impl Reader {
         // write reads `closed` after it has pinned, so one that read it
         // open pinned below the epoch bumped here, and one pinned at or
         // past it reads it closed.
-        mem.closed.store(true, AtomicOrdering::SeqCst);
         let rd = &self.shared.readers;
-        let tag = rd.bump();
-        rd.sync_pins();
+        let tag = close_to_writes(&mem.closed, rd);
         st.idle_tag.store(tag, AtomicOrdering::Release);
         self.shared.share_idle[0].fetch_add(1, AtomicOrdering::Relaxed);
         self.settle_idle(mem, st, tag);
@@ -42835,17 +42838,19 @@ impl Reader {
                     holding & (KEPT_HOLD_FREEZE | KEPT_HOLD_ASK) != 0
                 });
             }
-            self.shared
-                .upkeep_lives
-                .store(st.lives, AtomicOrdering::SeqCst);
-            // The tables kept for this look are read: dropped here, with
-            // the snapshot copies they hold, and not at the next publish.
-            st.replaced().clear();
-            // And from the state a publish swapped in since this look
-            // took its own: that publish copied the list before the store
-            // above, and its own trim after its swap may have come before
-            // it too. Whichever of the two came second sees the other.
-            let cur_p = self.shared.state.load(AtomicOrdering::SeqCst);
+            // The tables kept for this look are read: dropped, with the
+            // snapshot copies they hold, between the store and the read,
+            // and not at the next publish. And from the state a publish
+            // swapped in since this look took its own: that publish copied
+            // the list before the store, and its own trim after its swap
+            // may have come before it too. Whichever of the two came second
+            // sees the other (`look_stands`).
+            let cur_p = look_stands(
+                &self.shared.upkeep_lives,
+                st.lives,
+                || st.replaced().clear(),
+                &self.shared.state,
+            );
             if !std::ptr::eq(cur_p, st) {
                 // SAFETY: the look runs inside a pinned operation, and a
                 // state is freed only past every pinned slot.
@@ -51775,7 +51780,7 @@ impl Db {
                 apply_abandons: AtomicU64::new(0),
                 resume_forms: std::sync::atomic::AtomicBool::new(false),
                 upkeep: Lend::default(),
-                upkeep_lives: AtomicU64::new(u64::MAX),
+                upkeep_lives: crate::sync::AtomicU64::new(u64::MAX),
                 keep_bytes: Db::resolve_keep_bytes(&opts, platform),
                 frozen_bytes,
                 seal_div: Db::seal_div_of(&opts),
@@ -53629,7 +53634,7 @@ impl Db {
             apply_abandons: AtomicU64::new(0),
             resume_forms: std::sync::atomic::AtomicBool::new(false),
             upkeep: Lend::default(),
-            upkeep_lives: AtomicU64::new(u64::MAX),
+            upkeep_lives: crate::sync::AtomicU64::new(u64::MAX),
             keep_bytes: Db::resolve_keep_bytes(&opts, platform),
             frozen_bytes,
             seal_div: Db::seal_div_of(&opts),
@@ -55412,7 +55417,7 @@ impl Db {
                 // writes either (`Reader::leave_idle`): read after the
                 // operation's pin, as a handle reads it, so that a write
                 // that reads it open is one the close waits out.
-                !mem.closed.load(AtomicOrdering::SeqCst)
+                !write_reads_closed(&mem.closed)
                     && mem
                         .write_shared(&mut l, Some(&self.shared.readers), mem.hash(key), key, w)
                         .unwrap_or(false)
@@ -59152,7 +59157,7 @@ impl Db {
     fn replaced_from_in(opts: &Options, shared: &Shared, sharing: bool) -> Option<Keep> {
         (!sharing && opts.commit_forms() && opts.scan_block_cache && !opts.freeze_settles()).then(
             || Keep {
-                from: shared.upkeep_lives.load(AtomicOrdering::SeqCst),
+                from: look_lives(&shared.upkeep_lives),
                 bytes: shared.keep_bytes,
             },
         )
@@ -65831,7 +65836,7 @@ impl Db {
             forms_drops: arr(&sh.drop_reasons),
             rebase_refusals: arr(&sh.rebase_refusals),
             table_lives,
-            upkeep_look_lives: ld(&sh.upkeep_lives),
+            upkeep_look_lives: sh.upkeep_lives.load(AtomicOrdering::Relaxed),
             replaced_kept,
             one,
         }
@@ -70325,6 +70330,62 @@ fn sweep_quiet_lists(
         l.sweep_past(rd);
     }
     QuietEnd::Sleep
+}
+
+/// The writer's upkeep's look stands at `lives` (`Reader::note_over`): the
+/// position stored, `between` run (the look's own list dropped), then the
+/// state read, whose list the caller trims where it is another's. A
+/// publish swaps its state in and then reads the position
+/// (`Db::swap_state`, `look_lives`) to trim the list it copied before the
+/// swap: the store-buffering shape, each side's two accesses sequentially
+/// consistent, so whichever of the two came second sees the other. The
+/// list's lock in `between` is no part of the order
+/// (`loom_models::a_look_beside_a_publish_trims_what_it_read`,
+/// `scripts/loom.sh`'s red input `look`).
+fn look_stands<T>(
+    at: &crate::sync::AtomicU64,
+    lives: u64,
+    between: impl FnOnce(),
+    state: &crate::sync::AtomicPtr<T>,
+) -> *mut T {
+    at.store(lives, AtomicOrdering::SeqCst);
+    between();
+    state.load(AtomicOrdering::SeqCst)
+}
+
+/// A publish's read of where the upkeep's look stands, after its swap: the
+/// other half of `look_stands`'s pair.
+#[inline]
+fn look_lives(at: &crate::sync::AtomicU64) -> u64 {
+    at.load(AtomicOrdering::SeqCst)
+}
+
+/// A shared table closed to writes by a scan (`Reader::leave_idle`): the
+/// flag, then the epoch bumped and the pins' barrier, before the caller
+/// reads the writers' pins against the tag returned. A write pins and then
+/// reads the flag (`write_reads_closed`), so one that read the table open
+/// pinned below the tag, and one pinned at or past it reads it closed: the
+/// store-buffering shape. What orders this side's flag before its reads of
+/// the pins is the bump's sequentially consistent read-modify-write, a
+/// full barrier on x86-64 and a fence under loom's mapping; the write's
+/// side, the pin's own sequentially consistent store and its read of the
+/// epoch again (`Readers::pin_at`). The flag's ordering alone is no fence
+/// of either side (`loom_models::a_write_beside_a_close_reads_it_closed_or_is_waited_for`,
+/// `scripts/loom.sh`'s red input `close`). A freeze's close
+/// (`Db::close_shared`) is the same flag and the same bump, with the
+/// writers' list read between under its lock.
+fn close_to_writes(closed: &crate::sync::AtomicBool, rd: &Readers) -> u64 {
+    closed.store(true, AtomicOrdering::SeqCst);
+    let tag = rd.bump();
+    rd.sync_pins();
+    tag
+}
+
+/// A write's read of whether its shared table is closed, after its pin:
+/// the other half of `close_to_writes`'s pair.
+#[inline(always)]
+fn write_reads_closed(closed: &crate::sync::AtomicBool) -> bool {
+    closed.load(AtomicOrdering::SeqCst)
 }
 
 /// A snapshot's end (`Reader::release`), past its flag: the unpin and the
