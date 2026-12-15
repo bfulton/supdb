@@ -1180,10 +1180,27 @@ fn an_upkeep_pass_that_pins_a_landed_table_gives_its_forms_up() {
 /// reads around and filed by it (the commit's own filing off, as in the
 /// test above). Both halves run, and the scan after each reads every
 /// write.
+///
+/// The premise is the burst lent right after a scan, with the thread's
+/// forms standing: rounds of writes before it freeze tables that land
+/// behind the thread's pin, the thread gives its forms up on the ask, and
+/// with no forms it has no block to settle a write into, so no apply and
+/// no look, until a scan builds them again; and a burst that fills the
+/// live table freezes one that lands behind the pin before the look, and
+/// the thread gives its forms up there instead. So the burst is one, into
+/// a table the fixture has sealed, after a scan it makes and asserts, and
+/// the hold is waited for with nothing more written: a loop that wrote
+/// rounds until the thread held made those rounds itself wherever the
+/// thread came late to its core, and waited out its bound. Each half runs
+/// after 0, 1, 3, 10 and 45 rounds of writes, which before the fixture's
+/// seal and scan left the thread with no forms at 10 and past.
 #[test]
 fn a_settle_hears_the_ask_between_the_writes_it_applies() {
-    for looks in [true, false] {
-        let d = scratch(&format!("apply-looks-{looks}"));
+    for (looks, before) in [true, false]
+        .into_iter()
+        .flat_map(|l| [0u32, 1, 3, 10, 45].map(|n| (l, n)))
+    {
+        let d = scratch(&format!("apply-looks-{looks}-{before}"));
         let mut db = Db::create(
             &d,
             Options {
@@ -1228,39 +1245,62 @@ fn a_settle_hears_the_ask_between_the_writes_it_applies() {
             .unwrap();
             assert_eq!(seen, keys, "every key {when}");
         };
+        // Rounds of writes with no scan between: past a few, tables the
+        // writer froze have landed behind the thread's pass and its forms
+        // are given up.
+        for r in 0..before {
+            for i in 0..1000u32 {
+                let k = (i * 19 + r * 7) % keys;
+                db.put(&key(k), b"s");
+                want.insert(k, "s".to_string());
+            }
+            db.commit().unwrap();
+        }
+        // Sealed, as after the load: the burst goes into an empty table,
+        // which it does not fill.
+        db.flush().unwrap();
+        db.settle().unwrap();
         check(&db, &want, "before the burst");
         // The first commit after a scan files its batch at the commit.
         db.put(&key(0), b"w");
         want.insert(0, "w".to_string());
         db.commit().unwrap();
         db.settle().unwrap();
+        // The premise: the scan's forms stand for the burst.
+        assert!(
+            !db.upkeep_outran(),
+            "looks {looks}, {before} rounds: the forms stand after the scan"
+        );
         let settled0 = db.settle_density()[1];
-        // A burst's batches, lent to the thread, which files them and
-        // holds at its apply's first look.
+        let (abandons_at, apply_at) =
+            (db.stats().upkeep_abandons, db.stats().settle_apply_abandons);
+        let lives_at = db.upkeep_abandon_state().2;
+        // One burst's batch, lent to the thread, which files it and holds
+        // at its apply's first look; nothing more is written until it does.
         db.hold_upkeep_applying(true);
         let t = std::time::Instant::now();
         let mut x = 0x2545_F491_4F6C_DD1Du64;
-        let mut round = 0u32;
-        wait_for_with(
-            || {
-                if db.upkeep_holding() {
-                    return true;
-                }
-                for _ in 0..1000 {
-                    x ^= x << 13;
-                    x ^= x >> 7;
-                    x ^= x << 17;
-                    let k = (x % keys as u64) as u32;
-                    db.put(&key(k), format!("b{round}").as_bytes());
-                    want.insert(k, format!("b{round}"));
-                }
-                db.commit().unwrap();
-                round += 1;
-                false
-            },
-            || format!("looks {looks}: the thread held inside an apply"),
+        for _ in 0..1000 {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            let k = (x % keys as u64) as u32;
+            db.put(&key(k), b"b");
+            want.insert(k, "b".to_string());
+        }
+        db.commit().unwrap();
+        // The premise: the burst froze no table, so nothing lands behind
+        // the thread's pin before its look, and no ask is made.
+        assert_eq!(
+            db.upkeep_abandon_state().2,
+            lives_at,
+            "looks {looks}, {before} rounds: the burst froze a table"
         );
-        assert_eq!(db.stats().upkeep_abandons, 0, "looks {looks}");
+        wait_for_with(
+            || db.upkeep_holding(),
+            || format!("looks {looks}, {before} rounds: the thread held inside an apply"),
+        );
+        assert_eq!(db.stats().upkeep_abandons, abandons_at, "looks {looks}");
         // One freeze past the pin, and its landing: what the pass's own
         // pin holds and nobody else does.
         let (_, _, lives0, _) = db.upkeep_abandon_state();
@@ -1283,14 +1323,17 @@ fn a_settle_hears_the_ask_between_the_writes_it_applies() {
             || db.tables_landed(),
         );
         let abandons0 = db.stats().upkeep_abandons;
-        assert_eq!(abandons0, 0, "looks {looks}: held, nothing heard yet");
+        assert_eq!(
+            abandons0, abandons_at,
+            "looks {looks}: held, nothing heard yet"
+        );
         db.hold_upkeep_applying(false);
         if looks {
             wait_past("the pass giving its forms up", abandons0, || {
                 db.stats().upkeep_abandons
             });
             assert_eq!(
-                db.stats().settle_apply_abandons,
+                db.stats().settle_apply_abandons - apply_at,
                 1,
                 "heard inside the apply"
             );
@@ -1300,7 +1343,7 @@ fn a_settle_hears_the_ask_between_the_writes_it_applies() {
         // ask unheard inside it, whatever a look after it made of the ask.
         db.settle().unwrap();
         assert_eq!(
-            db.stats().settle_apply_abandons,
+            db.stats().settle_apply_abandons - apply_at,
             u64::from(looks),
             "looks {looks}: heard inside the apply where it looks, and only there"
         );
@@ -26098,10 +26141,23 @@ fn a_store_that_overwrites_its_puts_answers_the_last_put() {
     }
     db.commit().unwrap();
     let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let (keys2, stop2) = (keys.clone(), stop.clone());
+    // The handle's thread reads beside the rounds of puts: it says what it
+    // has read after each pass of the keys, and the writer waits before
+    // each round for a pass more than at its last wait. The thread reads
+    // nothing before the writer's first wait, so that a writer that waits
+    // for nothing has a handle that read nothing: a thread nobody waited
+    // for met the stop before its first read where it had no core until
+    // the rounds were done.
+    let read = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let waited = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (keys2, stop2, read2, waited2) = (keys.clone(), stop.clone(), read.clone(), waited.clone());
     let reads = std::thread::spawn(move || {
+        use std::sync::atomic::Ordering::Relaxed;
+        while !waited2.load(Relaxed) && !stop2.load(Relaxed) {
+            std::thread::yield_now();
+        }
         let mut n = 0u64;
-        while !stop2.load(std::sync::atomic::Ordering::Relaxed) {
+        while !stop2.load(Relaxed) {
             for k in &keys2 {
                 h.read_all(
                     k,
@@ -26114,11 +26170,24 @@ fn a_store_that_overwrites_its_puts_answers_the_last_put() {
                 .unwrap();
                 n += 1;
             }
+            read2.store(n, Relaxed);
         }
         n
     });
+    // The writer's wait: a pass of the handle's more than `seen`, or the
+    // thread's end by a failure of its own, which the join answers.
+    let another = |seen: &mut u64| {
+        use std::sync::atomic::Ordering::Relaxed;
+        waited.store(true, Relaxed);
+        while read.load(Relaxed) == *seen && !reads.is_finished() {
+            std::thread::yield_now();
+        }
+        *seen = read.load(Relaxed);
+    };
     let before = db.puts_in_place();
+    let mut seen = 0u64;
     for round in 1..200u32 {
+        another(&mut seen);
         for k in &keys {
             let v = fill(round, 24);
             db.put(k, &v);
@@ -26127,7 +26196,11 @@ fn a_store_that_overwrites_its_puts_answers_the_last_put() {
         db.commit().unwrap();
     }
     stop.store(true, std::sync::atomic::Ordering::Relaxed);
-    assert!(reads.join().unwrap() > 0, "the handle read");
+    let n = reads.join().unwrap();
+    assert!(
+        n >= 199 * keys.len() as u64,
+        "the handle read {n} times, and not a pass of the keys at each round's wait"
+    );
     assert_eq!(
         db.puts_in_place(),
         before,

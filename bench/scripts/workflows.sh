@@ -5,9 +5,9 @@
 #   sh scripts/workflows.sh
 #
 # A workflow's `run:` block is a shell script that nothing compiles and, for
-# the three self-hosted workflows, nothing runs either -- `quiet-bench` and
-# `runner-smoke` are dispatch-only and `apple-silicon`'s sweep needs a Mac
-# that is usually not attached. Both pickup watchdogs reached this repository
+# the self-hosted workflows, nothing runs either -- `quiet-bench` and
+# `runner-smoke` are dispatch-only, on a Mac that is usually not attached.
+# Both pickup watchdogs reached this repository
 # with a block of an older draft left pasted after their `exit 1`: a stray
 # `;;`, a second `case`, a second `done`. Neither had ever been able to
 # start, and the only thing that would ever have said so was a dispatch on a

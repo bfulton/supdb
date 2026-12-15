@@ -10258,28 +10258,31 @@ fn a_second_seal_landed_by_a_drain_never_overwrites_the_last_durable_slot() {
     let opts = os_opts(&base());
     let (d, mut db, mut model, t) = os_start("os-two-seals", &opts);
     // A seal in flight when the flush's own seal is handed: the drain
-    // lands both (`join_seal(true)`). The first table is large enough that
-    // its seal is still writing when the flush asks for the drain; timing,
-    // so the attempt is repeated until the watch saw it.
-    let mut n = OS_KEYS;
-    let (mut states, mut failures) = (0, Vec::new());
-    for attempt in 0..20u32 {
-        os_round(&mut db, &mut model, &format!("a{attempt}"), n, OS_KEYS / 2);
-        n += OS_KEYS / 2;
-        db.seal().unwrap();
-        os_round(&mut db, &mut model, &format!("b{attempt}"), n, 100);
-        n += 100;
-        OsTracker::arm(&t, true);
-        db.flush().unwrap();
-        OsTracker::arm(&t, false);
-        db.settle().unwrap();
-        let (k, f) = os_check_built(&t, &model, &opts);
-        states += k;
-        failures.extend(f);
-        if t.lock().unwrap().reached(true) {
-            break;
-        }
-    }
+    // lands both (`join_seal(true)`). The first is kept in flight by the
+    // hold on the poll's landings (`Db::hold_readable_landing`), which the
+    // drain's own joins are not held by, and waited for by the count a
+    // poll leaves where it met the seal's readable phase and landed
+    // nothing (`a_torn_second_seal_slot`). The round before it is settled
+    // first and the hold set after: a seal of the round's own at
+    // `seal_bytes` is landed by the writer's join past the hold.
+    let n = OS_KEYS;
+    os_round(&mut db, &mut model, "a", n, OS_KEYS / 2);
+    db.settle().unwrap();
+    os_round(&mut db, &mut model, "a2", n + OS_KEYS / 2, 100);
+    let polls = db.seal_waits().readable_held;
+    db.hold_readable_landing(true);
+    db.seal().unwrap();
+    assert!(db.in_flight().0, "the seal held is in flight");
+    common::wait_past("the first seal's readable phase held", polls, || {
+        db.seal_waits().readable_held
+    });
+    os_round(&mut db, &mut model, "b", n + OS_KEYS / 2 + 100, 100);
+    OsTracker::arm(&t, true);
+    db.flush().unwrap();
+    OsTracker::arm(&t, false);
+    db.hold_readable_landing(false);
+    db.settle().unwrap();
+    let (states, failures) = os_check_built(&t, &model, &opts);
     db.watch_slot_writes(None);
     drop(db);
     let t = OsTracker::taken(t);

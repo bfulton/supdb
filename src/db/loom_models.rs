@@ -22,9 +22,10 @@
 //! memory.
 
 use super::{
-    asleep_seen, publish_over, raise_asleep, release_and_sweep, retire_bumped, retire_in,
-    seq_begin, seq_kept, seq_write_begin, shared_lock, shared_release, sweep_quiet_lists, QuietEnd,
-    QuietList, Readers, RetireList,
+    asleep_seen, close_to_writes, look_lives, look_stands, publish_over, raise_asleep,
+    release_and_sweep, retire_bumped, retire_in, seq_begin, seq_kept, seq_write_begin, shared_lock,
+    shared_release, sweep_quiet_lists, write_reads_closed, QuietEnd, QuietList, Readers,
+    RetireList,
 };
 use crate::sync::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64};
 use loom::cell::UnsafeCell;
@@ -525,5 +526,85 @@ fn a_stripe_hold_excludes_another() {
         );
         let (lo, hi) = (s.lo.load(Acquire), s.hi.load(Acquire));
         assert_eq!(lo, hi, "the value as one hold left it");
+    });
+}
+
+/// Two sweeps of one list, as a publish's and a reader's leave make them,
+/// with nothing after (no quiet sweep): the list holds an item a reader's
+/// pin holds; one sweep keeps it on that pin and puts it back, while the
+/// reader unpins and its leave's sweep finds the list in the first one's
+/// hands and leaves its part to it (`RetireList::asks`). The first reads
+/// the count of sweeps again after its put back and sweeps again: the
+/// item is freed whichever way the two cross.
+#[test]
+fn a_sweep_that_keeps_an_item_beside_a_leaves_sweep_leaves_nothing_behind() {
+    model(2, || {
+        let rd = Arc::new(Readers::with_slots(false, 1));
+        let list = Arc::new(RetireList::<u64>::new());
+        let slot = rd.claim_in(0..1).expect("a slot");
+        rd.pin(slot);
+        list.push(rd.bump(), 0);
+        let (r, l) = (rd.clone(), list.clone());
+        let leaver = loom::thread::spawn(move || {
+            r.unpin(slot);
+            l.sweep(|low| r.oldest_for(low));
+        });
+        list.sweep(|low| rd.oldest_for(low));
+        leaver.join().unwrap();
+        assert_eq!(list.len(), 0, "an item left behind past every pin");
+    });
+}
+
+/// A write beside a scan's close of its shared table (`close_to_writes`,
+/// `write_reads_closed`, as `Reader::leave_idle` and a handle's write make
+/// them): the write pins and reads the flag, while the close writes the
+/// flag, bumps the epoch and reads the write's pin as the close's settle
+/// does. Either the write reads the table closed, or the close reads its
+/// pin below the tag and waits it out. The write keeps its pin to the end.
+#[test]
+fn a_write_beside_a_close_reads_it_closed_or_is_waited_for() {
+    model(2, || {
+        let rd = Arc::new(Readers::with_slots(false, 1));
+        let closed = Arc::new(AtomicBool::new(false));
+        let slot = rd.claim_in(0..1).expect("a slot");
+        let (r, c) = (rd.clone(), closed.clone());
+        let writer = loom::thread::spawn(move || {
+            r.pin(slot);
+            !write_reads_closed(&c)
+        });
+        let tag = close_to_writes(&closed, &rd);
+        let e = rd.slots[slot].epoch.load(SeqCst);
+        let out = e == 0 || e >= tag;
+        let open = writer.join().unwrap();
+        assert!(
+            !(open && out),
+            "a write read the table open while the close found its pin out"
+        );
+    });
+}
+
+/// The writer's upkeep's look beside a publish (`look_stands`,
+/// `look_lives`, as `Reader::note_over` and `Db::swap_state` make them):
+/// the look stores where it stands and reads the state; the publish swaps
+/// a state in and reads where the look stands. Either the look reads the
+/// state swapped in and trims its list, or the publish reads the look's
+/// position and trims its own.
+#[test]
+fn a_look_beside_a_publish_trims_what_it_read() {
+    model(2, || {
+        let lives = Arc::new(AtomicU64::new(1));
+        let state = Arc::new(AtomicPtr::new(std::ptr::null_mut::<u8>()));
+        let swapped_in = std::ptr::NonNull::<u8>::dangling().as_ptr();
+        let (l, st) = (lives.clone(), state.clone());
+        let publisher = loom::thread::spawn(move || {
+            assert!(publish_over(&st, std::ptr::null_mut(), swapped_in));
+            look_lives(&l)
+        });
+        let read = look_stands(&lives, 2, || {}, &state);
+        let seen = publisher.join().unwrap();
+        assert!(
+            read == swapped_in || seen == 2,
+            "a look and a publish that missed each other"
+        );
     });
 }

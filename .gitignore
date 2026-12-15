@@ -10,6 +10,10 @@ perf.data*
 # two reached the repository root in a commit of the cover work.
 *.profraw
 
+# Python's compiled modules. One was committed beside the script it was
+# compiled from and stayed there.
+__pycache__/
+
 # Build artifacts of the browser reader: `web/build.sh` writes the module, and
 # the floor it is measured against is its own crate with its own target dir.
 /web/supdb.wasm

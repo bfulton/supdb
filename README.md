@@ -130,25 +130,27 @@ installed anywhere:
 
 1. Fork the repository.
 2. Under Actions, choose the `ci` workflow and run it by hand on a branch.
-   A run by hand has no pull request's base and no push's before, so
-   `scripts/base.sh` gives the merge-base of the branch's head and the
-   fork's `main`, and the quick jobs pair the suite built at the head
-   against the suite built there. Its `arms` input takes a comma-separated
+   Its `base` input names the commit to pair against, the fork's `main` by
+   default: `scripts/base.sh` gives the merge-base of the branch's head and
+   it, and the quick jobs pair the suite built at the head against the
+   suite built there, the job's log naming it. Its `arms` input takes a comma-separated
    list, `supdb,lmdb` for instance, and pairs those arms alone; empty, it
    pairs every arm.
-3. When the `quick` job ends, download its `quick-row` artifact: the head's
-   rounds as rows under `drift/quick/`, one a runner's machine, holding the
-   raw samples of every quantity and the machine as the row records it,
-   and the figures drawn from them, with the pairing's verdict and the
-   series' report of drift in the job's log.
+3. When the `quick` job ends, download its `quick-drift` artifact: the
+   head's rounds as rows under `drift/quick/`, one a runner's machine,
+   holding the raw samples of every quantity and the machine as the row
+   records it, and the figures drawn from them, with the pairing's verdict
+   and the series' report of drift in the job's log. The `quick-row` jobs
+   take one row of every arm on each hosted platform, each published as a
+   `quick-row-<runner>` artifact with one JSON row under `quick/`.
    [`bench/DESIGN.md`](bench/DESIGN.md) names every quantity and says how
    it is measured.
 
 The row's class is the runner's CPU model, and the hosted runners rotate
-between several, so the series has a band for a class only once three rows
-of it are committed; the `bank-row` workflow proposes the hosted rows as a
-pull request after each merge that changes more than rows and figures, and
-merging one is a person's decision.
+between several, so the series reads a row against its class once ten rows
+of it are committed. A change is measured once, by the run on its branch,
+and the `quick-row` rows of a merged change are committed with the next
+one.
 
 ## Usage
 

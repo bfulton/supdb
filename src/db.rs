@@ -17594,8 +17594,17 @@ impl Room {
     /// its ask and before it tries the order, the holder after it lets the
     /// order go and before it looks for an ask.
     fn ordered(&self, read: &mut dyn FnMut()) -> bool {
+        self.ordered_in::<true>(read)
+    }
+
+    /// `ordered`, with its two fences where `FENCED`, and without them in
+    /// the bare copy its litmus runs to show what they are for.
+    #[inline(always)]
+    fn ordered_in<const FENCED: bool>(&self, read: &mut dyn FnMut()) -> bool {
         self.asked.store(true, AtomicOrdering::SeqCst);
-        std::sync::atomic::fence(AtomicOrdering::SeqCst);
+        if FENCED {
+            std::sync::atomic::fence(AtomicOrdering::SeqCst);
+        }
         let mut mine = false;
         loop {
             let held = match self.order.try_lock() {
@@ -17614,7 +17623,9 @@ impl Room {
                 mine = true;
             }
             drop(held);
-            std::sync::atomic::fence(AtomicOrdering::SeqCst);
+            if FENCED {
+                std::sync::atomic::fence(AtomicOrdering::SeqCst);
+            }
             if !self.asked.load(AtomicOrdering::SeqCst) {
                 return mine;
             }
@@ -17920,7 +17931,10 @@ struct MemTable {
     /// copies a chain between two equal readings of its record's lock
     /// (`copy_chain`).
     rewrites: bool,
-    closed: std::sync::atomic::AtomicBool,
+    /// Whether the table is closed to writes (`close_to_writes`,
+    /// `write_reads_closed`): loom's under `cfg(loom)` (`crate::sync`), for
+    /// the model of a close beside a write.
+    closed: crate::sync::AtomicBool,
     settled: std::sync::atomic::AtomicBool,
     /// A test's: an overwrite in place waits inside the record's lock while
     /// bit 0 stands (`Reader::hold_rewrites`); bit 1 says one is waiting there.
@@ -20730,7 +20744,12 @@ impl<T> Grown<T> {
     /// a sweep reads it after its bump, and a pin in a chunk made before
     /// the bump is one that walk has to see. An acquire after the bump's
     /// read-modify-write is not ordered by it in the language model;
-    /// on x86-64 and ARMv8 the two compile alike.
+    /// on x86-64 and ARMv8 the two compile alike. What holds a pin in a
+    /// chunk made beside a sweep is the pin's own sequentially consistent
+    /// store and its read of the epoch again (`Readers::pin_at`), against
+    /// the sweep's bump: this read and the chunk's publish weakened alone
+    /// pass the grown table's model, and the pin's store weakened fails it
+    /// (`scripts/loom.sh`'s red input `pin-grown`).
     #[inline(always)]
     fn grew(&self) -> bool {
         !self.more[0].load(AtomicOrdering::SeqCst).is_null()
@@ -21361,7 +21380,7 @@ impl MemTable {
             slim_entries: false,
             records: false,
             rewrites: false,
-            closed: std::sync::atomic::AtomicBool::new(false),
+            closed: crate::sync::AtomicBool::new(false),
             settled: std::sync::atomic::AtomicBool::new(false),
             rewrite_hold: std::sync::atomic::AtomicU8::new(0),
             slim: Slab::new(src(blocks::FOR_SLAB)),
@@ -21629,7 +21648,7 @@ impl MemTable {
             shared: None,
             records: false,
             rewrites: false,
-            closed: std::sync::atomic::AtomicBool::new(false),
+            closed: crate::sync::AtomicBool::new(false),
             settled: std::sync::atomic::AtomicBool::new(false),
             rewrite_hold: std::sync::atomic::AtomicU8::new(0),
         }
@@ -24467,7 +24486,21 @@ impl MemTable {
     /// claimed count. The freeze holds that in a checked build
     /// (`shared_whole`).
     fn advance_shared(&self, st: &SharedTable) {
-        std::sync::atomic::fence(AtomicOrdering::SeqCst);
+        #[cfg(test)]
+        if ADVANCE_BARE.with(|b| b.get()) {
+            return self.advance_shared_in::<false>(st);
+        }
+        self.advance_shared_in::<true>(st)
+    }
+
+    /// `advance_shared`, with its fence where `FENCED`, and without it in
+    /// the bare copy its litmus runs on a thread that asks for it
+    /// (`ADVANCE_BARE`) to show what the fence is for.
+    #[inline(always)]
+    fn advance_shared_in<const FENCED: bool>(&self, st: &SharedTable) {
+        if FENCED {
+            std::sync::atomic::fence(AtomicOrdering::SeqCst);
+        }
         loop {
             let n = self.entries.len.load(AtomicOrdering::Acquire);
             if n >= st.claimed.load(AtomicOrdering::Acquire) {
@@ -24497,6 +24530,17 @@ impl MemTable {
             .as_deref()
             .is_none_or(|st| self.entries.len() == st.claimed.load(AtomicOrdering::SeqCst))
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A litmus's: this thread's `advance_shared` without its fence
+    /// (`two_writers_inserting_at_once_without_the_fence_can_leave_the_length_short`).
+    /// A switch and not a const: the litmus reaches `advance_shared`
+    /// through a whole shared write (`MemTable::write_shared`), and a const
+    /// carried there would compile a second copy of the writer's path for
+    /// one test. Read only in test builds.
+    static ADVANCE_BARE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// A stripe held across a caller's closure (`shared_lock`'s word and the
@@ -32764,7 +32808,9 @@ struct Shared {
     /// `State::lives` at the writer's upkeep's last look at the log: the
     /// tables live from there on are the ones a look may still have to
     /// read, and `State::replaced` keeps those. Nothing before a look.
-    upkeep_lives: AtomicU64,
+    /// Loom's under `cfg(loom)` (`crate::sync`), for the model of a look
+    /// beside a publish (`look_stands`).
+    upkeep_lives: crate::sync::AtomicU64,
     /// `Options::upkeep_keep_bytes` as resolved at open: the bytes the
     /// tables kept for the upkeep's look may take, `u64::MAX` where
     /// nothing bounds them but the count.
@@ -33411,7 +33457,12 @@ struct RetireList<T> {
     /// counted itself after its reader's unpin, so the pins read again are
     /// read past the unpin. Each side writes and then reads what the other
     /// wrote, the store-buffering shape, so this word and the head's swap
-    /// and splice are sequentially consistent.
+    /// and splice are sequentially consistent. What orders it is the
+    /// head's: the holder's splice reads the later sweep's take of the list,
+    /// and so its count before it. This word's read after the put back
+    /// weakened alone passes the sweeps' model, and the later sweep's count
+    /// and take weakened fail it (`scripts/loom.sh`'s red input
+    /// `later-sweep`).
     asks: crate::sync::AtomicU64,
     /// A test's hold (`Reader::hold_sweep_taken`): a sweep on the upkeep
     /// thread waits with the list taken, past its read of the pins and
@@ -35816,7 +35867,7 @@ impl Reader {
         // a freeze's or a scan's (`Db::close_shared`,
         // `Reader::leave_idle`): read after the pin, for a handle and for
         // the writer alike.
-        if mem.closed.load(AtomicOrdering::SeqCst) {
+        if write_reads_closed(&mem.closed) {
             return Ok(CondWrite::Full);
         }
         let hash = mem.hash(key);
@@ -36187,7 +36238,7 @@ impl Reader {
         // A table its freeze has closed takes no write (`Db::close_shared`):
         // read after the pin, so that a write that reads it open is one the
         // freeze waits for.
-        if mem.closed.load(AtomicOrdering::SeqCst) {
+        if write_reads_closed(&mem.closed) {
             return Ok(false);
         }
         let hold = self
@@ -36279,7 +36330,7 @@ impl Reader {
             return Ok(false);
         }
         // And as a put to a table its freeze has closed is.
-        if mem.closed.load(AtomicOrdering::SeqCst) {
+        if write_reads_closed(&mem.closed) {
             return Ok(false);
         }
         let hash = mem.hash(key);
@@ -38852,10 +38903,8 @@ impl Reader {
         // write reads `closed` after it has pinned, so one that read it
         // open pinned below the epoch bumped here, and one pinned at or
         // past it reads it closed.
-        mem.closed.store(true, AtomicOrdering::SeqCst);
         let rd = &self.shared.readers;
-        let tag = rd.bump();
-        rd.sync_pins();
+        let tag = close_to_writes(&mem.closed, rd);
         st.idle_tag.store(tag, AtomicOrdering::Release);
         self.shared.share_idle[0].fetch_add(1, AtomicOrdering::Relaxed);
         self.settle_idle(mem, st, tag);
@@ -42803,17 +42852,19 @@ impl Reader {
                     holding & (KEPT_HOLD_FREEZE | KEPT_HOLD_ASK) != 0
                 });
             }
-            self.shared
-                .upkeep_lives
-                .store(st.lives, AtomicOrdering::SeqCst);
-            // The tables kept for this look are read: dropped here, with
-            // the snapshot copies they hold, and not at the next publish.
-            st.replaced().clear();
-            // And from the state a publish swapped in since this look
-            // took its own: that publish copied the list before the store
-            // above, and its own trim after its swap may have come before
-            // it too. Whichever of the two came second sees the other.
-            let cur_p = self.shared.state.load(AtomicOrdering::SeqCst);
+            // The tables kept for this look are read: dropped, with the
+            // snapshot copies they hold, between the store and the read,
+            // and not at the next publish. And from the state a publish
+            // swapped in since this look took its own: that publish copied
+            // the list before the store, and its own trim after its swap
+            // may have come before it too. Whichever of the two came second
+            // sees the other (`look_stands`).
+            let cur_p = look_stands(
+                &self.shared.upkeep_lives,
+                st.lives,
+                || st.replaced().clear(),
+                &self.shared.state,
+            );
             if !std::ptr::eq(cur_p, st) {
                 // SAFETY: the look runs inside a pinned operation, and a
                 // state is freed only past every pinned slot.
@@ -51743,7 +51794,7 @@ impl Db {
                 apply_abandons: AtomicU64::new(0),
                 resume_forms: std::sync::atomic::AtomicBool::new(false),
                 upkeep: Lend::default(),
-                upkeep_lives: AtomicU64::new(u64::MAX),
+                upkeep_lives: crate::sync::AtomicU64::new(u64::MAX),
                 keep_bytes: Db::resolve_keep_bytes(&opts, platform),
                 frozen_bytes,
                 seal_div: Db::seal_div_of(&opts),
@@ -53597,7 +53648,7 @@ impl Db {
             apply_abandons: AtomicU64::new(0),
             resume_forms: std::sync::atomic::AtomicBool::new(false),
             upkeep: Lend::default(),
-            upkeep_lives: AtomicU64::new(u64::MAX),
+            upkeep_lives: crate::sync::AtomicU64::new(u64::MAX),
             keep_bytes: Db::resolve_keep_bytes(&opts, platform),
             frozen_bytes,
             seal_div: Db::seal_div_of(&opts),
@@ -55380,7 +55431,7 @@ impl Db {
                 // writes either (`Reader::leave_idle`): read after the
                 // operation's pin, as a handle reads it, so that a write
                 // that reads it open is one the close waits out.
-                !mem.closed.load(AtomicOrdering::SeqCst)
+                !write_reads_closed(&mem.closed)
                     && mem
                         .write_shared(&mut l, Some(&self.shared.readers), mem.hash(key), key, w)
                         .unwrap_or(false)
@@ -59120,7 +59171,7 @@ impl Db {
     fn replaced_from_in(opts: &Options, shared: &Shared, sharing: bool) -> Option<Keep> {
         (!sharing && opts.commit_forms() && opts.scan_block_cache && !opts.freeze_settles()).then(
             || Keep {
-                from: shared.upkeep_lives.load(AtomicOrdering::SeqCst),
+                from: look_lives(&shared.upkeep_lives),
                 bytes: shared.keep_bytes,
             },
         )
@@ -65799,7 +65850,7 @@ impl Db {
             forms_drops: arr(&sh.drop_reasons),
             rebase_refusals: arr(&sh.rebase_refusals),
             table_lives,
-            upkeep_look_lives: ld(&sh.upkeep_lives),
+            upkeep_look_lives: sh.upkeep_lives.load(AtomicOrdering::Relaxed),
             replaced_kept,
             one,
         }
@@ -69284,7 +69335,16 @@ impl<const N: usize> Wakers<N> {
     /// inline at the change; the take out of line.
     #[inline]
     fn wake(&self) {
-        std::sync::atomic::fence(AtomicOrdering::SeqCst);
+        self.wake_in::<true>()
+    }
+
+    /// `wake`, with its fence where `FENCED`, and without it in the bare
+    /// copy its litmus runs to show what the fence is for.
+    #[inline(always)]
+    fn wake_in<const FENCED: bool>(&self) {
+        if FENCED {
+            std::sync::atomic::fence(AtomicOrdering::SeqCst);
+        }
         for s in &self.slots {
             if !s.thread.load(AtomicOrdering::Relaxed).is_null() {
                 self.take(s);
@@ -69342,6 +69402,13 @@ impl<const N: usize> Waiting<'_, N> {
     /// where a wake has not left it named, then the fence.
     #[inline(always)]
     fn arm(&self) {
+        self.arm_in::<true>()
+    }
+
+    /// `arm`, with its fence where `FENCED`, and without it in the bare
+    /// copy its litmus runs to show what the fence is for.
+    #[inline(always)]
+    fn arm_in<const FENCED: bool>(&self) {
         if let Some(s) = self.slot {
             if s.thread.load(AtomicOrdering::Relaxed).is_null() {
                 if let Ok(p) = WAKE_ME.try_with(|me| std::sync::Arc::into_raw(me.clone())) {
@@ -69349,7 +69416,9 @@ impl<const N: usize> Waiting<'_, N> {
                 }
             }
         }
-        std::sync::atomic::fence(AtomicOrdering::SeqCst);
+        if FENCED {
+            std::sync::atomic::fence(AtomicOrdering::SeqCst);
+        }
     }
 
     /// A turn's sleep, to a wake or the floor.
@@ -70275,6 +70344,62 @@ fn sweep_quiet_lists(
         l.sweep_past(rd);
     }
     QuietEnd::Sleep
+}
+
+/// The writer's upkeep's look stands at `lives` (`Reader::note_over`): the
+/// position stored, `between` run (the look's own list dropped), then the
+/// state read, whose list the caller trims where it is another's. A
+/// publish swaps its state in and then reads the position
+/// (`Db::swap_state`, `look_lives`) to trim the list it copied before the
+/// swap: the store-buffering shape, each side's two accesses sequentially
+/// consistent, so whichever of the two came second sees the other. The
+/// list's lock in `between` is no part of the order
+/// (`loom_models::a_look_beside_a_publish_trims_what_it_read`,
+/// `scripts/loom.sh`'s red input `look`).
+fn look_stands<T>(
+    at: &crate::sync::AtomicU64,
+    lives: u64,
+    between: impl FnOnce(),
+    state: &crate::sync::AtomicPtr<T>,
+) -> *mut T {
+    at.store(lives, AtomicOrdering::SeqCst);
+    between();
+    state.load(AtomicOrdering::SeqCst)
+}
+
+/// A publish's read of where the upkeep's look stands, after its swap: the
+/// other half of `look_stands`'s pair.
+#[inline]
+fn look_lives(at: &crate::sync::AtomicU64) -> u64 {
+    at.load(AtomicOrdering::SeqCst)
+}
+
+/// A shared table closed to writes by a scan (`Reader::leave_idle`): the
+/// flag, then the epoch bumped and the pins' barrier, before the caller
+/// reads the writers' pins against the tag returned. A write pins and then
+/// reads the flag (`write_reads_closed`), so one that read the table open
+/// pinned below the tag, and one pinned at or past it reads it closed: the
+/// store-buffering shape. What orders this side's flag before its reads of
+/// the pins is the bump's sequentially consistent read-modify-write, a
+/// full barrier on x86-64 and a fence under loom's mapping; the write's
+/// side, the pin's own sequentially consistent store and its read of the
+/// epoch again (`Readers::pin_at`). The flag's ordering alone is no fence
+/// of either side (`loom_models::a_write_beside_a_close_reads_it_closed_or_is_waited_for`,
+/// `scripts/loom.sh`'s red input `close`). A freeze's close
+/// (`Db::close_shared`) is the same flag and the same bump, with the
+/// writers' list read between under its lock.
+fn close_to_writes(closed: &crate::sync::AtomicBool, rd: &Readers) -> u64 {
+    closed.store(true, AtomicOrdering::SeqCst);
+    let tag = rd.bump();
+    rd.sync_pins();
+    tag
+}
+
+/// A write's read of whether its shared table is closed, after its pin:
+/// the other half of `close_to_writes`'s pair.
+#[inline(always)]
+fn write_reads_closed(closed: &crate::sync::AtomicBool) -> bool {
+    closed.load(AtomicOrdering::SeqCst)
 }
 
 /// A snapshot's end (`Reader::release`), past its flag: the unpin and the
@@ -82165,6 +82290,85 @@ mod shared_table {
         }
     }
 
+    thread_local! {
+        /// The readers this thread's test starts read nothing until a writer
+        /// waits for them (`Beside::reader`, `readers_held_off`): the phase
+        /// in which a test whose writers waited for no reader has its
+        /// readers read nothing.
+        static HELD_OFF: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    /// `test` with its readers held off until a writer first waits for them.
+    fn readers_held_off(test: fn()) {
+        HELD_OFF.with(|h| h.set(true));
+        test();
+    }
+
+    /// What holds a test's writes beside its readers' reads. Each reader
+    /// says what it has read so far after every pass over the keys, and each
+    /// writer waits, at every stretch of its writes, until every reader has
+    /// read more than at the writer's last wait (`another`): so every
+    /// stretch of every writer's has a read of every reader's after it. The
+    /// readers were threads no writer waited for, read until the writers
+    /// were done, and a reader whose thread got no core before then looked
+    /// at the stop before its first read and read nothing: three readers
+    /// and four writers on a hosted runner's three cores, beside the other
+    /// tests' threads.
+    struct Beside {
+        read: Vec<std::sync::atomic::AtomicU64>,
+        ended: Vec<std::sync::atomic::AtomicBool>,
+        held_off: std::sync::atomic::AtomicBool,
+    }
+
+    /// A reader's thread, running: dropped at its end, by its return or a
+    /// failure of its own, so that no writer waits on a reader that is gone.
+    struct Reading<'a>(&'a std::sync::atomic::AtomicBool);
+
+    impl Drop for Reading<'_> {
+        fn drop(&mut self) {
+            self.0.store(true, Relaxed);
+        }
+    }
+
+    impl Beside {
+        fn new(readers: usize) -> Beside {
+            Beside {
+                read: (0..readers).map(|_| Default::default()).collect(),
+                ended: (0..readers).map(|_| Default::default()).collect(),
+                held_off: HELD_OFF.with(|h| h.get()).into(),
+            }
+        }
+
+        /// Reader `r`'s start, before its first read: where the test holds
+        /// its readers off, it waits here for a writer's first wait, or for
+        /// the stop where no writer waits at all.
+        fn reader(&self, r: usize, stop: &std::sync::atomic::AtomicBool) -> Reading<'_> {
+            while self.held_off.load(Relaxed) && !stop.load(Relaxed) {
+                std::thread::yield_now();
+            }
+            Reading(&self.ended[r])
+        }
+
+        /// What reader `r` has read so far, said after each of its passes.
+        fn read(&self, r: usize, so_far: u64) {
+            self.read[r].store(so_far, Relaxed);
+        }
+
+        /// A writer's wait: until every reader has read more than at this
+        /// writer's last wait, whose counts `seen` carries, zeros before the
+        /// first. A reader that has ended is not waited for; its join says
+        /// how it ended.
+        fn another(&self, seen: &mut [u64]) {
+            self.held_off.store(false, Relaxed);
+            for (r, seen) in seen.iter_mut().enumerate() {
+                while self.read[r].load(Relaxed) == *seen && !self.ended[r].load(Relaxed) {
+                    std::thread::yield_now();
+                }
+                *seen = self.read[r].load(Relaxed);
+            }
+        }
+    }
+
     fn table(cap: usize) -> MemTable {
         shaped(cap, false)
     }
@@ -82694,12 +82898,14 @@ mod shared_table {
     /// one entry, found once by a walk of the entries and once in the
     /// index, the slab's length reaches every entry claimed, and each key's
     /// chain holds a tombstone and a value for every put of it and a
-    /// tombstone for every delete -- no write lost to another's.
+    /// tombstone for every delete -- no write lost to another's. The
+    /// writers wait for the readers at every quarter of a round (`Beside`).
     #[test]
     fn writers_on_threads_make_one_entry_a_key_and_lose_no_write() {
         const KEYS: u64 = 2000;
         const ROUNDS: u64 = 12;
         const WRITERS: u64 = 4;
+        const STRETCH: u64 = KEYS / 4;
         let m = table(256 << 20);
         let stop = std::sync::atomic::AtomicBool::new(false);
         // The readers that have counted a read of a written key: the run
@@ -82707,12 +82913,14 @@ mod shared_table {
         // it, so a reader paused past the writers' last round still reads.
         let have_read = std::sync::atomic::AtomicUsize::new(0);
         let go = std::sync::Barrier::new(WRITERS as usize);
+        let beside = Beside::new(3);
         let uniform = |v: &[u8]| v.iter().all(|&b| b == v[0]);
         std::thread::scope(|s| {
             let readers: Vec<_> = (0..2)
-                .map(|_| {
-                    let (m, stop, have_read) = (&m, &stop, &have_read);
+                .map(|r| {
+                    let (m, stop, beside, have_read) = (&m, &stop, &beside, &have_read);
                     s.spawn(move || {
+                        let _reading = beside.reader(r, stop);
                         let mut seen = 0u64;
                         while !stop.load(Relaxed) {
                             let before = seen;
@@ -82725,6 +82933,7 @@ mod shared_table {
                             if before == 0 && seen > 0 {
                                 have_read.fetch_add(1, Relaxed);
                             }
+                            beside.read(r, seen);
                         }
                         seen
                     })
@@ -82733,8 +82942,9 @@ mod shared_table {
                     // A walk of the entries by number, as a snapshot's sort
                     // and a seal take them: every entry under the length is
                     // written whole.
-                    let (m, stop, have_read) = (&m, &stop, &have_read);
+                    let (m, stop, beside, have_read) = (&m, &stop, &beside, &have_read);
                     s.spawn(move || {
+                        let _reading = beside.reader(2, stop);
                         let mut seen = 0u64;
                         while !stop.load(Relaxed) {
                             let before = seen;
@@ -82754,6 +82964,7 @@ mod shared_table {
                             if before == 0 && seen > 0 {
                                 have_read.fetch_add(1, Relaxed);
                             }
+                            beside.read(2, seen);
                         }
                         seen
                     })
@@ -82761,9 +82972,10 @@ mod shared_table {
                 .collect();
             let writers: Vec<_> = (0..WRITERS)
                 .map(|w| {
-                    let (m, go) = (&m, &go);
+                    let (m, go, beside) = (&m, &go, &beside);
                     s.spawn(move || {
                         let mut l = TableLocal::default();
+                        let mut read = [0u64; 3];
                         // One writer's inserts held open between the claim
                         // and the write, so that the walk meets numbers
                         // claimed and not written while the others write
@@ -82786,6 +82998,12 @@ mod shared_table {
                                     m.write_shared(&mut l, None, m.hash(&k), &k, w).unwrap(),
                                     "the table filled"
                                 );
+                                // After the stretch's puts and never before
+                                // a round's first: a reader reads nothing of
+                                // a table no writer has put to.
+                                if (i + 1).is_multiple_of(STRETCH) {
+                                    beside.another(&mut read);
+                                }
                             }
                         }
                     })
@@ -82808,7 +83026,10 @@ mod shared_table {
             }
             for r in reads {
                 match r {
-                    Ok(n) => assert!(n > 0, "a reader read nothing"),
+                    Ok(n) => assert!(
+                        n >= ROUNDS * (KEYS / STRETCH),
+                        "a reader read {n} times, and not once more at each of a writer's waits"
+                    ),
                     Err(p) => std::panic::resume_unwind(p),
                 }
             }
@@ -82914,9 +83135,9 @@ mod shared_table {
     /// each may load the other's head unwritten and stop, the length one
     /// short with both written, and the next round's inserts carry it on,
     /// so it is read at every round's end.
-    #[test]
-    fn two_writers_inserting_at_once_leave_the_length_past_both() {
-        const ROUNDS: usize = 200_000;
+    /// The rounds of `rounds` whose length was short at their end, the
+    /// writers' `advance_shared` fenced or bare (`ADVANCE_BARE`).
+    fn advance_rounds(rounds: usize, bare: bool) -> usize {
         let m = table(64 << 20);
         let started = std::sync::atomic::AtomicUsize::new(0);
         let done = std::sync::atomic::AtomicUsize::new(0);
@@ -82930,8 +83151,9 @@ mod shared_table {
             for t in 0..2usize {
                 let (m, started, done, short) = (&m, &started, &done, &short);
                 s.spawn(move || {
+                    super::ADVANCE_BARE.with(|b| b.set(bare));
                     let mut l = TableLocal::default();
-                    for r in 0..ROUNDS {
+                    for r in 0..rounds {
                         started.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
                         wait(started, 2 * (r + 1));
                         let k = key((2 * r + t) as u64);
@@ -82947,12 +83169,55 @@ mod shared_table {
                 });
             }
         });
+        // The last round's short length is carried by no later insert.
+        if m.len() == 2 * rounds {
+            short.load(Relaxed)
+        } else {
+            short.load(Relaxed).max(1)
+        }
+    }
+
+    #[test]
+    fn two_writers_inserting_at_once_leave_the_length_past_both() {
+        let _alone = crate::db::spin_alone();
+        let missed = advance_rounds(200_000, false);
+        crate::db::litmus_line(&format!("advance shared: 200000 rounds, {missed} missed"));
         assert_eq!(
-            short.load(Relaxed),
-            0,
+            missed, 0,
             "rounds that left the length under both writers' entries"
         );
-        assert_eq!(m.len(), 2 * ROUNDS);
+    }
+
+    /// The same without the fence in `advance_shared` (`ADVANCE_BARE`):
+    /// each writer's store of its entry's head is a release store, which
+    /// its acquiring loads of the other's head may pass on x86-64, where
+    /// both are plain moves, and on aarch64 with RCpc, where the load is
+    /// `ldapr`. On aarch64 without it the store is `stlr` and the load
+    /// `ldar`, which ARMv8 orders: four million rounds of hosted ARM Linux
+    /// showed no miss, and there the line is read and nothing asked. Runs
+    /// of 200,000 rounds until one shows it, twenty at most; under
+    /// qemu-user and the cover and tsan groups' instrumentation the outcome
+    /// is not asked for (`supdb_emulated`, `supdb_cover`, `supdb_tsan`), and
+    /// the rounds still run.
+    #[test]
+    fn two_writers_inserting_at_once_without_the_fence_can_leave_the_length_short() {
+        let _alone = crate::db::spin_alone();
+        let (mut ran, mut missed) = (0, 0);
+        while missed == 0 && ran < 20 * 200_000 {
+            missed += advance_rounds(200_000, true);
+            ran += 200_000;
+        }
+        crate::db::litmus_line(&format!(
+            "advance shared bare: {ran} rounds, {missed} missed"
+        ));
+        #[cfg(all(
+            not(any(supdb_emulated, supdb_cover, supdb_tsan)),
+            any(
+                target_arch = "x86_64",
+                all(target_arch = "aarch64", target_feature = "rcpc")
+            )
+        ))]
+        assert!(missed > 0, "the processors never showed the pair's outcome");
     }
 
     /// The slab's length waits at an entry claimed and not yet written,
@@ -83208,20 +83473,25 @@ mod shared_table {
     }
 
     /// Three writers' puts and deletes over 64 keys beside `readers`
-    /// readers, each read whole; the value arena's bytes after.
+    /// readers, each read whole, the writers waiting for the readers at
+    /// every stretch of their puts (`Beside`); the value arena's bytes
+    /// after.
     fn writers_over_few_keys(readers: usize) -> usize {
         const KEYS: u64 = 64;
         const PUTS: u64 = 150_000;
         const WRITERS: u64 = 3;
+        const STRETCH: u64 = 4096;
         let m = shaped(256 << 20, true);
         let rd = Readers::new(false);
         let stop = std::sync::atomic::AtomicBool::new(false);
+        let beside = Beside::new(readers);
         let uniform = |v: &[u8]| v.iter().all(|&b| b == v[0]);
         std::thread::scope(|s| {
             let readers: Vec<_> = (0..readers)
-                .map(|_| {
-                    let (m, rd, stop) = (&m, &rd, &stop);
+                .map(|r| {
+                    let (m, rd, stop, beside) = (&m, &rd, &stop, &beside);
                     s.spawn(move || {
+                        let _reading = beside.reader(r, stop);
                         let slot = rd.claim().unwrap();
                         let mut seen = 0u64;
                         while !stop.load(Relaxed) {
@@ -83236,6 +83506,7 @@ mod shared_table {
                                 }
                                 rd.unpin(slot);
                             }
+                            beside.read(r, seen);
                         }
                         rd.release(slot);
                         seen
@@ -83244,9 +83515,10 @@ mod shared_table {
                 .collect();
             let writers: Vec<_> = (0..WRITERS)
                 .map(|w| {
-                    let (m, rd) = (&m, &rd);
+                    let (m, rd, beside) = (&m, &rd, &beside);
                     s.spawn(move || {
                         let mut l = TableLocal::default();
+                        let mut read = vec![0u64; beside.read.len()];
                         for n in 0..PUTS {
                             let k = key((n * 7 + w) % KEYS);
                             let v = [(1 + (n + w) % 250) as u8; 100];
@@ -83260,6 +83532,9 @@ mod shared_table {
                                     .unwrap(),
                                 "the table filled"
                             );
+                            if (n + 1).is_multiple_of(STRETCH) {
+                                beside.another(&mut read);
+                            }
                         }
                     })
                 })
@@ -83274,7 +83549,10 @@ mod shared_table {
             }
             for r in reads {
                 match r {
-                    Ok(n) => assert!(n > 0, "a reader read nothing"),
+                    Ok(n) => assert!(
+                        n >= PUTS / STRETCH,
+                        "a reader read {n} times, and not once more at each of a writer's waits"
+                    ),
                     Err(p) => std::panic::resume_unwind(p),
                 }
             }
@@ -83324,11 +83602,13 @@ mod shared_table {
     /// Writers on threads overwrite a few keys in place, over and over,
     /// while readers copy them under their records' locks: no copy is a
     /// value that is not one put's whole, each a run of one byte, which a
-    /// copy that kept bytes a writer was writing would show.
+    /// copy that kept bytes a writer was writing would show. The writers
+    /// wait for the readers at every stretch of their puts (`Beside`).
     #[test]
     fn readers_copy_values_writers_overwrite_and_no_copy_is_torn() {
         const KEYS: u64 = 16;
         const PUTS: u64 = 200_000;
+        const STRETCH: u64 = 4096;
         let m = rewriting(64 << 20);
         {
             let mut l = TableLocal::default();
@@ -83340,11 +83620,13 @@ mod shared_table {
             }
         }
         let stop = std::sync::atomic::AtomicBool::new(false);
+        let beside = Beside::new(2);
         std::thread::scope(|s| {
             let readers: Vec<_> = (0..2)
-                .map(|_| {
-                    let (m, stop) = (&m, &stop);
+                .map(|r| {
+                    let (m, stop, beside) = (&m, &stop, &beside);
                     s.spawn(move || {
+                        let _reading = beside.reader(r, stop);
                         let mut seen = 0u64;
                         while !stop.load(Relaxed) {
                             for i in 0..KEYS {
@@ -83357,6 +83639,7 @@ mod shared_table {
                                 );
                                 seen += 1;
                             }
+                            beside.read(r, seen);
                         }
                         seen
                     })
@@ -83364,25 +83647,39 @@ mod shared_table {
                 .collect();
             let writers: Vec<_> = (0..2u64)
                 .map(|w| {
-                    let m = &m;
+                    let (m, beside) = (&m, &beside);
                     s.spawn(move || {
                         let mut l = TableLocal::default();
+                        let mut read = [0u64; 2];
                         for n in 0..PUTS {
                             let k = key((n + w) % KEYS);
                             let v = [(2 + (n * 2 + w) % 250) as u8; 256];
                             assert!(m
                                 .write_shared(&mut l, None, m.hash(&k), &k, SharedWrite::Put(&v))
                                 .unwrap());
+                            if (n + 1).is_multiple_of(STRETCH) {
+                                beside.another(&mut read);
+                            }
                         }
                     })
                 })
                 .collect();
-            for h in writers {
-                h.join().unwrap();
-            }
+            let done: Vec<_> = writers.into_iter().map(|h| h.join()).collect();
             stop.store(true, Relaxed);
-            for h in readers {
-                assert!(h.join().unwrap() > 0, "a reader read nothing");
+            let reads: Vec<_> = readers.into_iter().map(|h| h.join()).collect();
+            for d in done {
+                if let Err(p) = d {
+                    std::panic::resume_unwind(p);
+                }
+            }
+            for r in reads {
+                match r {
+                    Ok(n) => assert!(
+                        n >= PUTS / STRETCH,
+                        "a reader read {n} times, and not once more at each of a writer's waits"
+                    ),
+                    Err(p) => std::panic::resume_unwind(p),
+                }
             }
         });
     }
@@ -83991,6 +84288,22 @@ mod shared_table {
     #[test]
     fn writers_on_threads_reuse_one_anothers_ranges_lazy() {
         as_lazy(writers_on_threads_reuse_one_anothers_ranges);
+    }
+
+    // Each test of writers beside readers again with its readers held off
+    // until a writer first waits for them (`Beside`): with the writers'
+    // waits taken out, the readers of these read nothing and each fails.
+    #[test]
+    fn writers_on_threads_make_one_entry_a_key_and_lose_no_write_readers_held_off() {
+        readers_held_off(writers_on_threads_make_one_entry_a_key_and_lose_no_write);
+    }
+    #[test]
+    fn writers_reuse_beside_pinned_readers_and_no_read_is_torn_readers_held_off() {
+        readers_held_off(writers_reuse_beside_pinned_readers_and_no_read_is_torn);
+    }
+    #[test]
+    fn readers_copy_values_writers_overwrite_and_no_copy_is_torn_readers_held_off() {
+        readers_held_off(readers_copy_values_writers_overwrite_and_no_copy_is_torn);
     }
 
     /// A table of records made whole or not, of `cap` bytes, on huge
@@ -85051,6 +85364,17 @@ pub(crate) fn spin_alone() -> std::sync::MutexGuard<'static, ()> {
     ALONE.lock().unwrap_or_else(|p| p.into_inner())
 }
 
+/// A litmus test's rounds and misses, one line on the process's standard
+/// error, written there itself rather than through `eprintln!`, which the
+/// test harness captures: so every litmus's counts, fenced and bare, stand
+/// in the hosted logs whether it passed or not, and the arm64 jobs' are
+/// read from them.
+#[cfg(test)]
+pub(crate) fn litmus_line(line: &str) {
+    use std::io::Write;
+    let _ = writeln!(std::io::stderr().lock(), "litmus {line}");
+}
+
 #[cfg(test)]
 mod quiet_litmus {
     use super::{Readers, RetireList};
@@ -85223,9 +85547,18 @@ mod quiet_litmus {
     /// Without a fence on the leave's side the processors show the pair's
     /// outcome: a leave that read the list empty beside a retirement that
     /// read its pin. Rounds of a million until one shows it, twenty at
-    /// most. Under qemu-user, which runs the guest's threads on the host's
-    /// with a translation that orders their accesses its own way, the
-    /// outcome is not asked for (`supdb_emulated`); nor under the cover
+    /// most. Asked for on x86-64 and on Apple's aarch64, which show it in
+    /// every run: hosted x86-64 missed 23 to 906 times before the rounds
+    /// stopped, and Apple's 8,137 to 13,685 times in a million. On ARM
+    /// Linux the line is read and nothing asked: the leave's unpin is a
+    /// release store (`stlr`) and its read of the length a relaxed load
+    /// (`ldr`), which ARMv8 lets pass the store, and Neoverse cores pass it
+    /// rarely and in bursts, one chunk of a million after several with
+    /// none: hosted ARM Linux read 12, 10, 1, 2 and 0 misses at 2, 7, 4, 7
+    /// and 20 million rounds, so twenty million with none is a draw of the
+    /// same shape. Under qemu-user, which runs the guest's threads on the
+    /// host's with a translation that orders their accesses its own way,
+    /// the outcome is not asked for (`supdb_emulated`); nor under the cover
     /// group's instrumentation (`supdb_cover`), whose counter updates
     /// between the pair's store and load keep the processors from showing
     /// it. Both still run every round.
@@ -85237,9 +85570,15 @@ mod quiet_litmus {
             missed += rounds(1_000_000, Pair::Leave);
             ran += 1_000_000;
         }
-        println!("rounds whose leave and retirement missed each other: {missed} of {ran}");
+        crate::db::litmus_line(&format!("quiet leave bare: {ran} rounds, {missed} missed"));
         assert!(missed > 0 || ran == 20_000_000, "the rounds ran: {ran}");
-        #[cfg(not(any(supdb_emulated, supdb_cover)))]
+        #[cfg(all(
+            not(any(supdb_emulated, supdb_cover)),
+            any(
+                target_arch = "x86_64",
+                all(target_arch = "aarch64", target_os = "macos")
+            )
+        ))]
         assert!(missed > 0, "the processors never showed the pair's outcome");
     }
 
@@ -85264,7 +85603,7 @@ mod quiet_litmus {
             return;
         }
         let missed = rounds(2_000_000, Pair::Asym);
-        println!("rounds whose fenced pin and look missed each other: {missed} of 2000000");
+        crate::db::litmus_line(&format!("quiet asym: 2000000 rounds, {missed} missed"));
         assert_eq!(missed, 0, "a fenced pin and a look that missed each other");
     }
 
@@ -85296,7 +85635,7 @@ mod quiet_litmus {
             missed += rounds(1_000_000, Pair::AsymBare);
             ran += 1_000_000;
         }
-        println!("rounds whose fenced pin and bare look missed each other: {missed} of {ran}");
+        crate::db::litmus_line(&format!("quiet asym bare: {ran} rounds, {missed} missed"));
         assert!(missed > 0 || ran == 20_000_000, "the rounds ran: {ran}");
         #[cfg(all(
             not(any(supdb_emulated, supdb_cover)),
@@ -85321,7 +85660,7 @@ mod quiet_litmus {
     fn a_snapshots_release_and_the_quiet_sweeps_look_never_miss_each_other() {
         let _alone = crate::db::spin_alone();
         let missed = rounds(2_000_000, Pair::Release);
-        println!("rounds whose release and look missed each other: {missed} of 2000000");
+        crate::db::litmus_line(&format!("quiet release: 2000000 rounds, {missed} missed"));
         assert_eq!(missed, 0, "a release and a look that missed each other");
     }
 }
@@ -87553,9 +87892,9 @@ mod room_order {
     /// reading read before both changes: an asker found the order held and
     /// the holder found no ask as it let go. A million rounds, or three
     /// seconds where the box is slow.
-    #[test]
-    fn a_reading_begins_after_every_ask() {
-        let _alone = crate::db::spin_alone();
+    /// The rounds run, those in which one side read for both, and those
+    /// missed; `FENCED` false runs the bare copy (`Room::ordered_in`).
+    fn room_rounds<const FENCED: bool>() -> (usize, usize, usize) {
         const ROUNDS: usize = 1_000_000;
         const STOP: usize = usize::MAX;
         let room = Arc::new(Room::default());
@@ -87584,7 +87923,7 @@ mod room_order {
                         std::hint::spin_loop();
                     }
                     input.fetch_add(1, AtomicOrdering::SeqCst);
-                    room.ordered(&mut || {
+                    room.ordered_in::<FENCED>(&mut || {
                         seen.store(input.load(AtomicOrdering::SeqCst), AtomicOrdering::SeqCst)
                     });
                     done.fetch_add(1, AtomicOrdering::AcqRel);
@@ -87613,9 +87952,54 @@ mod room_order {
         go.store(STOP, AtomicOrdering::Release);
         a.join().unwrap();
         b.join().unwrap();
-        eprintln!("room order litmus: {rounds} rounds, {left} with an ask left to the holder, {missed} missed");
+        (rounds, left, missed)
+    }
+
+    #[test]
+    fn a_reading_begins_after_every_ask() {
+        let _alone = crate::db::spin_alone();
+        let (rounds, left, missed) = room_rounds::<true>();
+        litmus_line(&format!(
+            "room order: {rounds} rounds, {missed} missed, {left} with an ask left to the holder"
+        ));
         assert!(rounds > 1000, "the litmus ran {rounds} rounds");
         assert_eq!(missed, 0, "a round's last reading began before an ask");
+    }
+
+    /// The pair without its fences (`Room::ordered_in`): the holder's
+    /// release of the order is a store its load of the ask may pass, and
+    /// the asker's ask one its try of the order may pass. On x86-64 every
+    /// lock operation is a full barrier and the outcome cannot show; on
+    /// arm64 the holder's load passed its release of the order on Apple's
+    /// processors, where the lock's release is not followed by the order
+    /// an acquiring load after a release store has (Linux's futex lock
+    /// gives back with a releasing exchange, which ARMv8 orders before the
+    /// load). Runs of three seconds until one shows it, twenty at most,
+    /// the outcome asked for on Apple's alone; its line read elsewhere.
+    #[test]
+    fn a_reading_and_an_ask_without_the_fences_can_miss_each_other() {
+        let _alone = crate::db::spin_alone();
+        let (mut ran, mut missed, mut runs) = (0, 0, 0);
+        while missed == 0 && runs < 20 {
+            let (r, _, m) = room_rounds::<false>();
+            ran += r;
+            missed += m;
+            runs += 1;
+        }
+        litmus_line(&format!(
+            "room order bare: {ran} rounds, {missed} missed{}",
+            if cfg!(target_arch = "x86_64") {
+                " (x86-64 cannot show it: its lock operations are full barriers)"
+            } else {
+                ""
+            }
+        ));
+        #[cfg(all(
+            not(any(supdb_emulated, supdb_cover)),
+            target_arch = "aarch64",
+            target_os = "macos"
+        ))]
+        assert!(missed > 0, "the processors never showed the pair's outcome");
     }
 }
 
@@ -87634,9 +88018,10 @@ mod wakes {
     /// each side's read passes its own write in the store buffer, and x86
     /// showed that outcome 9 to 3,230 times in 200,000 rounds; the test
     /// runs a million, or three seconds where the box is slow.
-    #[test]
-    fn a_wake_reaches_a_waiter_whose_condition_it_changed() {
-        let _alone = crate::db::spin_alone();
+    /// The rounds run, those in which each side saw the other's write,
+    /// and those missed; `FENCED` false runs the bare copy
+    /// (`Waiting::arm_in`, `Wakers::wake_in`).
+    fn wake_rounds<const FENCED: bool>() -> (usize, usize, usize) {
         const ROUNDS: usize = 1_000_000;
         const STOP: usize = usize::MAX;
         let wakers = Arc::new(Wakers::<1>::new());
@@ -87664,7 +88049,7 @@ mod wakes {
                     // done, as a waiter that parks would leave it.
                     drop(held.take());
                     let w = wakers.enter();
-                    w.arm();
+                    w.arm_in::<FENCED>();
                     seen.store(cond.load(AtomicOrdering::Relaxed), AtomicOrdering::Relaxed);
                     held = Some(w);
                     done.fetch_add(1, AtomicOrdering::AcqRel);
@@ -87686,7 +88071,7 @@ mod wakes {
                     }
                     let before = wakers.woken.load(AtomicOrdering::Relaxed);
                     cond.store(true, AtomicOrdering::Relaxed);
-                    wakers.wake();
+                    wakers.wake_in::<FENCED>();
                     let woke = wakers.woken.load(AtomicOrdering::Relaxed) != before;
                     found.store(woke, AtomicOrdering::Relaxed);
                     done.fetch_add(1, AtomicOrdering::AcqRel);
@@ -87718,11 +88103,41 @@ mod wakes {
         changer.join().unwrap();
         // The rounds raced: in some each side saw the other's write, so
         // the two were not run one after the other.
-        eprintln!("wake litmus: {rounds} rounds, {both} both seen, {missed} missed");
+        (rounds, both, missed)
+    }
+
+    #[test]
+    fn a_wake_reaches_a_waiter_whose_condition_it_changed() {
+        let _alone = crate::db::spin_alone();
+        let (rounds, both, missed) = wake_rounds::<true>();
+        litmus_line(&format!(
+            "wake: {rounds} rounds, {missed} missed, {both} both seen"
+        ));
         assert_eq!(
             missed, 0,
             "a waiter read its condition unchanged and its changer found no waiter"
         );
+    }
+
+    /// The pair without its fences (`Waiting::arm_in`, `Wakers::wake_in`):
+    /// the name and the condition are plain stores, which the loads after
+    /// them may pass on x86-64 and aarch64 both. Runs of three seconds
+    /// until one shows it, twenty at most; under qemu-user and the cover
+    /// group's instrumentation the outcome is not asked for
+    /// (`supdb_emulated`, `supdb_cover`), and the rounds still run.
+    #[test]
+    fn a_wake_and_a_waiter_without_the_fences_can_miss_each_other() {
+        let _alone = crate::db::spin_alone();
+        let (mut ran, mut missed, mut runs) = (0, 0, 0);
+        while missed == 0 && runs < 20 {
+            let (r, _, m) = wake_rounds::<false>();
+            ran += r;
+            missed += m;
+            runs += 1;
+        }
+        litmus_line(&format!("wake bare: {ran} rounds, {missed} missed"));
+        #[cfg(not(any(supdb_emulated, supdb_cover)))]
+        assert!(missed > 0, "the processors never showed the pair's outcome");
     }
 
     /// Spun until `go` reads `r` or the stop, which is returned.

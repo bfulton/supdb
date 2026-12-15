@@ -472,6 +472,18 @@ pub(crate) unsafe fn free(p: *mut u8, len: usize, mapped: bool) {
 /// (`Reader::room_top`). The top is set once, as the table is made, and
 /// is no bound on what a block may take: the table is sealed at the next
 /// commit, never refused a block.
+/// The ordering of a store-buffering pair's accesses (`Charge::add`,
+/// `Charge::set_top`): sequentially consistent, or relaxed in the bare
+/// copy a litmus runs to show what the ordering is for.
+#[inline(always)]
+const fn pair_order<const FENCED: bool>() -> Ordering {
+    if FENCED {
+        Ordering::SeqCst
+    } else {
+        Ordering::Relaxed
+    }
+}
+
 #[derive(Debug)]
 pub(crate) struct Charge {
     bytes: AtomicUsize,
@@ -507,9 +519,17 @@ impl Charge {
     /// sequentially consistent, so one of the two reads the other's write
     /// (`a_block_past_a_top_set_beside_it_marks_the_table_full`).
     pub(crate) fn add(&self, len: usize) {
+        self.add_in::<true>(len)
+    }
+
+    /// `add`, its count and its read of the top sequentially consistent
+    /// where `FENCED`, and relaxed where not: the bare pair its litmus runs
+    /// to show what the ordering is for.
+    #[inline(always)]
+    fn add_in<const FENCED: bool>(&self, len: usize) {
         self.store.fetch_add(len, Ordering::Relaxed);
-        let now = self.bytes.fetch_add(len, Ordering::SeqCst) + len;
-        if now >= self.top.load(Ordering::SeqCst) {
+        let now = self.bytes.fetch_add(len, pair_order::<FENCED>()) + len;
+        if now >= self.top.load(pair_order::<FENCED>()) {
             self.full.store(true, Ordering::Relaxed);
         }
     }
@@ -546,9 +566,16 @@ impl Charge {
     /// The table's top set to `top`: full at once where its blocks are
     /// there already.
     pub(crate) fn set_top(&self, top: usize) {
-        // The fence of `add`'s: the top written, then the count read.
-        self.top.store(top, Ordering::SeqCst);
-        if self.bytes.load(Ordering::SeqCst) >= top {
+        self.set_top_in::<true>(top)
+    }
+
+    /// `set_top`, its write of the top and its read of the count
+    /// sequentially consistent where `FENCED` -- the fence of `add`'s: the
+    /// top written, then the count read -- and relaxed where not.
+    #[inline(always)]
+    fn set_top_in<const FENCED: bool>(&self, top: usize) {
+        self.top.store(top, pair_order::<FENCED>());
+        if self.bytes.load(pair_order::<FENCED>()) >= top {
             self.full.store(true, Ordering::Relaxed);
         }
     }
@@ -2051,12 +2078,11 @@ mod tests {
     /// and the top read (`Charge::add`) while a landing sets the top and
     /// reads the bytes (`Charge::set_top`), the two started together round
     /// after round, the block taking the table from under the new top to
-    /// past it. The outcome the fence forbids is a table past its top that
-    /// neither marked full. Run a million rounds, or three seconds where
-    /// the box is slow.
-    #[test]
-    fn a_block_past_a_top_set_beside_it_marks_the_table_full() {
-        let _alone = crate::db::spin_alone();
+    /// past it. The outcome the ordering forbids is a table past its top
+    /// that neither marked full. A million rounds, or `secs` seconds where
+    /// the box is slow; the rounds run and those missed. `FENCED` false is
+    /// the pair relaxed (`Charge::add_in`, `Charge::set_top_in`).
+    fn charge_rounds<const FENCED: bool>(secs: u64) -> (usize, usize) {
         use std::sync::atomic::AtomicPtr;
         use std::sync::Arc;
         const ROUNDS: usize = 1_000_000;
@@ -2085,9 +2111,9 @@ mod tests {
                     // sides have said they are done with it.
                     let c = unsafe { &*cur.load(Ordering::Acquire) };
                     if adds {
-                        c.add(8);
+                        c.add_in::<FENCED>(8);
                     } else {
-                        c.set_top(8);
+                        c.set_top_in::<FENCED>(8);
                     }
                     done.fetch_add(1, Ordering::AcqRel);
                 }
@@ -2097,7 +2123,7 @@ mod tests {
         let (mut missed, mut rounds) = (0usize, 0usize);
         let began = std::time::Instant::now();
         for r in 1..=ROUNDS {
-            if began.elapsed() > std::time::Duration::from_secs(3) {
+            if began.elapsed() > std::time::Duration::from_secs(secs) {
                 break;
             }
             rounds = r;
@@ -2117,7 +2143,14 @@ mod tests {
         go.store(STOP, Ordering::Release);
         adder.join().unwrap();
         setter.join().unwrap();
-        eprintln!("charge litmus: {rounds} rounds, {missed} missed");
+        (rounds, missed)
+    }
+
+    #[test]
+    fn a_block_past_a_top_set_beside_it_marks_the_table_full() {
+        let _alone = crate::db::spin_alone();
+        let (rounds, missed) = charge_rounds::<true>(3);
+        crate::db::litmus_line(&format!("charge: {rounds} rounds, {missed} missed"));
         assert!(rounds > 1000, "the litmus ran {rounds} rounds");
         // Not under qemu-user (`supdb_emulated`): it runs a guest's
         // sequentially consistent store as the host's plain one, with no
@@ -2133,6 +2166,28 @@ mod tests {
             missed, 0,
             "a table past its top that neither its block nor the top's setter marked full"
         );
+    }
+
+    /// The pair relaxed: the setter's write of the top a plain store and
+    /// its read of the count a plain load, which x86-64 and aarch64 both
+    /// let pass the store, so the processors show a table past its top
+    /// that neither side marked full. Runs of three seconds until one
+    /// shows it, twenty at most. Under qemu-user and the cover group's
+    /// instrumentation the outcome is not asked for (`supdb_emulated`,
+    /// `supdb_cover`), and the rounds still run.
+    #[test]
+    fn a_block_and_a_top_set_relaxed_can_miss_each_other() {
+        let _alone = crate::db::spin_alone();
+        let (mut ran, mut missed, mut runs) = (0, 0, 0);
+        while missed == 0 && runs < 20 {
+            let (r, m) = charge_rounds::<false>(3);
+            ran += r;
+            missed += m;
+            runs += 1;
+        }
+        crate::db::litmus_line(&format!("charge bare: {ran} rounds, {missed} missed"));
+        #[cfg(not(any(supdb_emulated, supdb_cover)))]
+        assert!(missed > 0, "the processors never showed the pair's outcome");
     }
 
     /// A source that populates hands out a zeroed block it maps with every

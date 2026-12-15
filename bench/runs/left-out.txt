@@ -1,0 +1,4 @@
+# Rows a hosted run measured that were read and are not history, one a line:
+# the row's file name, then why (bench/CLAUDE.md, "A red gate reads its own
+# control first"). scripts/hosted_rows.py takes no row named here, and counts
+# the request it was measured for as read.

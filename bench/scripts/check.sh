@@ -20,6 +20,12 @@
 #        nothing else may be running on the machine. QUICK_PHASE,
 #        QUICK_SLICE and QUICK_SITTING run one phase, as CI's jobs do; ARMS=a,b runs those
 #        arms alone, and KEYS=ids the row over random ids
+#        QUICK_PHASE=row is the other measurement, apart from the gate:
+#        one quick-scale run of every arm on this host, written under
+#        runs-ci/ (ignored) as the row the series takes from a hosted run
+#        (scripts/hosted_rows.py), then the gate against runs/ as a report
+#        and the figures; ARMS=a,b says so in runs-ci/partial, since a row
+#        of some arms is a look and never the series'
 # enc    the encrypted comparators (Cargo.toml, feature `enc`): the binary
 #        built with LMDB's 1.0 line and RocksDB's encrypted Env in the
 #        released LMDB's place, linted, the arms' own tests run and each
@@ -90,7 +96,9 @@ for g in $groups; do
       sh scripts/fmt.sh --check
       sh scripts/workflows.sh
       python3 scripts/policy_defaults.py
-      python3 scripts/bank_commit.py --self-test
+      python3 scripts/hosted_rows.py --self-test
+      python3 scripts/embeds.py --self-test
+      python3 scripts/band_depth.py --self-test
       python3 scripts/alternate.py --self-test
       sh scripts/quick-gate.sh --self-test
       sh scripts/pair-gate.sh --self-test
@@ -141,11 +149,60 @@ for g in $groups; do
       ;;
     quick)
       say quick
-      # The head against its base, every arm of the quick row, its slices
-      # read as one family (scripts/quick-gate.sh); the phase and the slice
-      # from CI's jobs, every phase where none is named. The base is the
-      # engine's scripts/check.sh's to decide (QUICK_BASE).
-      sh scripts/quick-gate.sh "${QUICK_PHASE:-all}"
+      if [ "${QUICK_PHASE:-}" = row ]; then
+        # One row of every arm on this host, the series' measurement
+        # (`ci`'s `quick-row` legs), apart from the pairing's verdict.
+        cargo build --release --bin bench
+        bin="$(sh scripts/target.sh)/release/bench"
+        rm -rf runs-ci
+        # `ARMS`, where set, names the arms to run (`ci`'s `arms` input): a
+        # reader reproducing a row runs two arms in a fraction of the time.
+        # `KEYS`, where set, names the keys' shape (`ci`'s `keys` input,
+        # `bench run --keys`): `ids` takes the row of random ids, a series
+        # of its own beside the numbered keys'. The loop above runs over
+        # `$groups`, so the positional parameters are free to hold the
+        # run's options.
+        arms="${ARMS:-}"
+        keys="${KEYS:-}"
+        set -- --scale quick --out runs-ci
+        if [ -n "$arms" ]; then
+          set -- "$@" --arms "$arms"
+        fi
+        if [ -n "$keys" ]; then
+          set -- "$@" --keys "$keys"
+        fi
+        # A row of some arms is a look: the run says so beside it, before
+        # its first pass, where whoever takes a run's rows for the series
+        # reads it (scripts/hosted_rows.py).
+        if [ -n "$arms" ]; then
+          mkdir -p runs-ci
+          printf '%s\n' "$arms" > runs-ci/partial
+        fi
+        "$bin" run "$@"
+        # Then the gate against the committed series, a report of drift as
+        # the pairing's is (scripts/quick-gate.sh): its 1, a regression, and
+        # its 3, a class short of its window, are read and fail nothing;
+        # its 2, or any other exit, is a gate that did not run. A row a kill
+        # cut is not under runs-ci/quick/, and the gate reads none.
+        st=0
+        "$bin" gate runs-ci/quick/*.json --runs runs || st=$?
+        case $st in
+          0 | 1 | 3) ;;
+          *)
+            echo "quick: the series' gate exited $st" >&2
+            exit 2
+            ;;
+        esac
+        # And the figures, from the row just written, so the renderer is
+        # exercised on every host the checks run on.
+        "$bin" figures --runs runs-ci --out runs-ci/figures --scale quick
+      else
+        # The head against its base, every arm of the quick row, its
+        # slices read as one family (scripts/quick-gate.sh); the phase and
+        # the slice from CI's jobs, every phase where none is named. The
+        # base is the engine's scripts/check.sh's to decide (QUICK_BASE).
+        sh scripts/quick-gate.sh "${QUICK_PHASE:-all}"
+      fi
       ;;
     *)
       echo "unknown group: $g (build test lint figures quick)" >&2

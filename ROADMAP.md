@@ -301,6 +301,40 @@ such citation to its commit.
   reads level or ahead in both orders of a pairing under both bounds, or
   the difference is stated in `bench/DESIGN.md` as what the held arm's
   ordered scans and reopen cost it.
+  The shuffled load and the p99 are decomposed, under 1.25 GiB; the bursts
+  and the mixes are not. The shuffled load's difference is the flush's
+  partitioning, which `bench/DESIGN.md` states as a price with what it
+  buys: the suite's `sync` of a supdb arm is a `flush`, which seals and
+  partitions (`engines.rs`, `Supdb::sync`), FASTER's is a checkpoint of
+  its log, and `supdb-held`, the same arm with the partitioning left to
+  the background, reads the load level with FASTER or ahead at both sizes
+  in both orders, on a host where FASTER's own cell reads 0.9 to 1.1
+  million a second; in the rows it reads 1.2 to 1.8 on the 2.10GHz hosts
+  and 0.8 to 1.2 on the 2.30GHz ones. The commits take 1.3 to 1.6 s
+  against FASTER's 1.05 to 1.35 at three million keys and 5.0 to 5.3
+  against 7.0 to 7.1 at ten; the sync is 3.1 to 3.8 s of the held arm's
+  5.0 to 6.0 at three million and 12 of 19 at ten, against FASTER's 1.9 to
+  2.5 and 1.7 to 2.0 (`SUPDB_LOAD_PHASES=1 bench ab --arms
+  supdb-heldpart,faster --size 3000000 --bound 1342177280 --passes load
+  --reps 3`, three times, and `--size 10000000 --reps 1`, twice, at
+  `f3380150`). Through that sync its caller is idle while the merges write
+  510 to 640 MB at three million keys, where the ordered load of the same
+  keys puts 456 to 458 on the device (that command with both arms the held
+  one and one rep, under `strace -f -tt -T -y`). What is open there is
+  a partitioning that writes the store once. The read's p99 at three
+  million keys is the divided pass's first touches of the store's mapping,
+  about 5,730 of them whatever the count of reads, and reads 0.83 to 0.96
+  µs beside FASTER's 0.83 to 0.92 in a whole pass (`bench/DESIGN.md`);
+  which pages they are, and whether an ask at the open takes them off the
+  reads, is not read yet. At ten million keys the p99 is a major fault,
+  which the reading thread takes on 1.3% to 10% of its reads, and it lands
+  deeper among them as their share grows: 17 µs at 1.3% of the reads, 53 to 75 at
+  2.3% to 3.3%, 74 to 89 at 3.5% to 4.0% and 86 to 106 at 6.7% to 10%, in
+  the four rows and in `SUPDB_READ_TAIL=1 bench ab --arms
+  supdb-heldpart,faster --size 10000000 --bound 1342177280 --passes read
+  --reps 3 --ops-div 10` at `ee598891`, against FASTER's 40 to 73, whose
+  every read past its memory is a read of the device: its median is 26 µs
+  where the held arm's is 0.5.
 - [ ] **Buffered bursts at a million keys and up.** The full row at
   `a728c4c` reads the buffered arm's lag bursts at 0.62x to 0.84x of
   RocksDB's at one and three million keys, and its one-percent burst below
@@ -319,6 +353,23 @@ such citation to its commit.
   0.88x of `supdb-nozpages` at ten million keys under both bounds. Done when
   it reads level, or the trade is priced against `supdb-noland` in the
   roster. Design: `docs/engine.md`, "Out of core: the second form".
+- [ ] **A build's flush left to the next commit.** A form build that keeps
+  its file in the page cache writes it back and asks the device for no
+  flush (`BuildPlan::sync`), so the next sync pays it: at ten million keys
+  under 1.25 GiB the last builds leave 98 to 146 MB owed seven seconds
+  before B's first commit, which is then 60 to 100 ms in some reps and 1 ms
+  in the rest, the host deciding (`bench/DESIGN.md`, "Scale"). With every
+  build syncing its own file (`plan.sync = true` at both sites that set it
+  from `drop_output`, over `f3380150`) the device owes 0.05 to 0.14 MB at
+  that commit in four passes of four and no read, scan or mix cell read
+  slower in a sitting of two turns each, but the shuffled load's four
+  medians read 0.27 to 0.29 million a second against the head's 0.30 to
+  0.32 (`bench ab --arms supdb,supdb --size 10000000 --bound 1342177280
+  --passes load --reps 2 --ops-div 10`, the two binaries by turns). So the
+  candidate is one flush where the builders' queue empties with no commit
+  behind it. Done when B's first commit reads with its others in every rep
+  of a bounded pairing at ten million keys, with the loads level in both
+  orders.
 - [ ] **A scan pass that reads at a third with every count the same.** In
   the bounded comparison with the freeze at three million keys, three reps
   of sixty over twenty sittings read the lag sweep's first scans, on the
@@ -555,15 +606,6 @@ such citation to its commit.
   above `1701c3f`'s in two sittings, and the read counts no more than
   main's with ThreadSanitizer's group green.
 
-- [ ] **RocksDB's durable cells on macOS with the drive flushed.** The
-  macOS rows banked before RocksDB was built with its own build's macros
-  (`quick/20261203T023728Z-d01d0aa`, `quick/20261203T061025Z-8047cc6`) hold
-  `rocksdb-tuned`'s commits synced with `fsync`, which leaves them in the
-  drive's cache, beside an engine and an LMDB that flush it: its durable
-  load, A and F read at 0.39x to 0.73x of its unsynced arm where LMDB's
-  read 0.06x to 0.31x of its own and the engine's 0.04x to 0.38x. Done when
-  a hosted macOS row taken after the change is banked with RocksDB's
-  durable-to-unsynced ratios in line with the other two engines'.
 - [ ] **The bounded figure across what it turns on.** Under the bound the
   default arm reads the compact form, a compressed second copy of each
   partition which the bound nearly holds at the suite's values, half of
@@ -805,6 +847,15 @@ such citation to its commit.
   was left out. Done when an ARM Linux row's class names its CPU (the
   implementer and part `/proc/cpuinfo` does print), the rows already
   banked keep the class they have, and a test holds both.
+
+- [ ] **The merged tree is read only as a branch's.** `ci` runs once a
+  change, on its branch with `main` brought in, and nothing runs after the
+  merge, so a request merged over a `main` that moved after its run leaves
+  a tree no run read. A rule holds it today: such a request brings `main`
+  in and runs again (`CLAUDE.md`, "Checks"). Done when the repository
+  refuses that merge itself: `main`'s ruleset requires `ci`'s checks at
+  the request's head commit and a branch that holds `main`'s head, and a
+  request made stale by another's merge is shown refused.
 
 - [ ] **The paged log's walk at the plain walk's count.** An open walks a
   paged log where it lies (`Wal::replay_frames`, `Laid`), with no copy of
@@ -1650,3 +1701,28 @@ such citation to its commit.
   inlining the instrumented build decides. Done when three whole runs on
   an unchanged tree agree on every row and the group is back in
   `ci.yml`.
+
+- [ ] **Readers beside writers that no writer waits for.** Five tests in
+  `tests/db.rs` start readers that loop until a stop the writer sets when
+  its rounds are done, wait for none of them, and hold the sum of their
+  reads to a threshold:
+  `readers_on_threads_keep_answering_through_the_ordered_index`,
+  `readers_through_seals_and_merges`, `reader_threads_over_blocks_tuned`
+  (its lending arms wait once, mid-run, for a scan of each reader's),
+  `reader_handles_across_seals_see_every_value_once_and_in_order` and
+  `readers_on_threads_keep_answering_beside_three_frozen_tables`. A reader
+  given no core passes them where the others read enough, and all of them
+  starved fails them with nothing wrong. Five more cannot fail so and hold
+  nothing beside the writes: `a_retire_list_frees_each_item_once_and_never_early`
+  (`src/db.rs`), whose "never early" is checked in its sweepers' loop
+  alone; the fuzz's `run_concurrent`, whose every value check is its
+  readers'; and
+  `handles_share_the_table_and_the_writer_takes_it_back_round_after_round`
+  (`tests/share.rs`),
+  `handles_on_threads_write_one_live_table_and_every_write_lands` and
+  `handles_overwrite_in_place_beside_reads_and_scans_and_every_value_is_whole`
+  (`tests/shared.rs`), which wait for the watcher's first read after the
+  writers are joined. Each is read off its source; none has been run with
+  its readers starved. Done when each holds its readers' reads beside its
+  writes by a count the writer waits on, as `shared_table::Beside` does,
+  and fails with the wait taken out.
