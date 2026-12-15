@@ -164,7 +164,7 @@ struct Wrong(String);
 
 type Step<T> = Result<T, Wrong>;
 
-fn io<T>(what: &str, r: std::io::Result<T>) -> Step<T> {
+fn io<T>(what: &str, r: supdb::Result<T>) -> Step<T> {
     r.map_err(|e| Wrong(format!("{what}: {e}")))
 }
 
