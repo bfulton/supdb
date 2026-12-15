@@ -280,7 +280,7 @@ def bank(hub, runs, named, say=print):
         say(f"{len(new)} row{'' if len(new) == 1 else 's'} written under {runs}/quick/.")
         say("Read each against the series, redraw the figures, and commit both:")
         for name in new:
-            say(f"  ./target/release/bench gate runs/quick/{name} --runs runs")
+            say(f'  "$(sh scripts/target.sh)/release/bench" gate runs/quick/{name} --runs runs')
         say("  sh scripts/figures.sh")
         say(f"A row that is not to be history is removed and named in runs/{LEFT_OUT}, with why.")
     else:

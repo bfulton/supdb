@@ -153,6 +153,7 @@ for g in $groups; do
         # One row of every arm on this host, the series' measurement
         # (`ci`'s `quick-row` legs), apart from the pairing's verdict.
         cargo build --release --bin bench
+        bin="$(sh scripts/target.sh)/release/bench"
         rm -rf runs-ci
         # `ARMS`, where set, names the arms to run (`ci`'s `arms` input): a
         # reader reproducing a row runs two arms in a fraction of the time.
@@ -177,14 +178,14 @@ for g in $groups; do
           mkdir -p runs-ci
           printf '%s\n' "$arms" > runs-ci/partial
         fi
-        ./target/release/bench run "$@"
+        "$bin" run "$@"
         # Then the gate against the committed series, a report of drift as
         # the pairing's is (scripts/quick-gate.sh): its 1, a regression, and
         # its 3, a class short of its window, are read and fail nothing;
         # its 2, or any other exit, is a gate that did not run. A row a kill
         # cut is not under runs-ci/quick/, and the gate reads none.
         st=0
-        ./target/release/bench gate runs-ci/quick/*.json --runs runs || st=$?
+        "$bin" gate runs-ci/quick/*.json --runs runs || st=$?
         case $st in
           0 | 1 | 3) ;;
           *)
@@ -194,7 +195,7 @@ for g in $groups; do
         esac
         # And the figures, from the row just written, so the renderer is
         # exercised on every host the checks run on.
-        ./target/release/bench figures --runs runs-ci --out runs-ci/figures --scale quick
+        "$bin" figures --runs runs-ci --out runs-ci/figures --scale quick
       else
         # The head against its base, every arm of the quick row, its
         # slices read as one family (scripts/quick-gate.sh); the phase and
