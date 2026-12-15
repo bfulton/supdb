@@ -1165,3 +1165,20 @@ scan_at_probe::scans
 # inline always removed it here (411,979) and cost work_probe's scan
 # +329 a scan (work: Reader::scan +2.743 at 338519a1 against 80ca119).
 ~scan_z,scan_long_z,scan_s,scan_long_s: supdb::db::Reader::scan 1.07
+# The same register allocation, again, where this branch meets the error
+# type (the merge of 8316c526, 1ad74f3a): Reader::scan's text and every
+# function it inlines (scan_in, enter, finish, leave_looked inline in
+# both) read the same on both sides, and over lag0_probe
+# supdb-nocachezpages 100000 1 it counts 424,979 against 8316c526's
+# 422,979 and this branch's 418,979 before the merge: two a scan more
+# than the base. Read by instruction (`--dump-instr=yes`): three argument
+# registers held in stack slots where the base held them in r12, r13 and
+# rbp (`mov %rdx,X(%rsp)`, `mov %rsi,X(%rsp)`, `mov %r8,X(%rsp)`), seven
+# more loads from the frame and four fewer moves between registers, one
+# more `Cell::get` and two more `NonNull` loads reloaded where they were
+# kept, a flag tested in a register (`test %bpl,%bpl`) where the base
+# compared its slot (`cmpb $X,X(%rsp)`), and a `jmp`/`jne` pair laid out
+# as one `je`: no call, count or check that the base does not make.
+# Against 80ca119 +3.001 an op on scan_z and scan_s, +2.916 on
+# scan_long_z and scan_long_s; every probe's whole under 80ca119's.
+~scan_z,scan_long_z,scan_s,scan_long_s: supdb::db::Reader::scan 3.21
