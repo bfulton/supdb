@@ -37,6 +37,10 @@ on:
         description: 'Keys for the quick job: numbered (the default) or ids, random 64-bit ids'
         required: false
         default: ''
+      base:
+        description: 'The commit the quick gate pairs the head against (scripts/base.sh takes its merge-base with the head); main by default'
+        required: false
+        default: 'origin/main'
 
 permissions:
   contents: read
@@ -138,8 +142,9 @@ jobs:
     # The quick gate's two builds (bench/scripts/quick-gate.sh): the suite
     # at the run's head and at its base, built once here and handed to the
     # slices, which pair them on runners of their own; the base is the one
-    # scripts/base.sh decides from the event, as the lists' and the cost
-    # job's is.
+    # scripts/base.sh decides from the dispatch's `base` (main by default)
+    # or a tag's push, as the lists' and the cost job's is, and the step
+    # prints it.
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
@@ -178,6 +183,7 @@ jobs:
       - name: The head's and the base's binaries
         env:
           QUICK_PHASE: build
+          SUPDB_BASE: ${{ inputs.base }}
           SUPDB_PUSH_BEFORE: ${{ github.event.before }}
         run: sh scripts/check.sh quick
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

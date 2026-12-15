@@ -5034,6 +5034,11 @@ const CI_ENV: &[(&str, &str, &str)] = &[
         "the quick group's keys, numbered or ids, as the person who dispatched the run named them",
     ),
     (
+        "SUPDB_BASE",
+        "${{ inputs.base }}",
+        "the commit the quick gate pairs the head against, as the person who dispatched the run named it; empty on a tag's push, where scripts/base.sh takes the push's before",
+    ),
+    (
         "QUICK_PHASE",
         "build",
         "the quick group's phase this job runs, its share of the one group: the two builds",

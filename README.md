@@ -130,10 +130,10 @@ installed anywhere:
 
 1. Fork the repository.
 2. Under Actions, choose the `ci` workflow and run it by hand on a branch.
-   A run by hand has no pull request's base and no push's before, so
-   `scripts/base.sh` gives the merge-base of the branch's head and the
-   fork's `main`, and the quick jobs pair the suite built at the head
-   against the suite built there. Its `arms` input takes a comma-separated
+   Its `base` input names the commit to pair against, the fork's `main` by
+   default: `scripts/base.sh` gives the merge-base of the branch's head and
+   it, and the quick jobs pair the suite built at the head against the
+   suite built there, the job's log naming it. Its `arms` input takes a comma-separated
    list, `supdb,lmdb` for instance, and pairs those arms alone; empty, it
    pairs every arm.
 3. When the `quick` job ends, download its `quick-drift` artifact: the
