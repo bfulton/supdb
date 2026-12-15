@@ -83079,12 +83079,16 @@ mod shared_table {
     }
 
     /// The same without the fence in `advance_shared` (`ADVANCE_BARE`):
-    /// each writer's store of its entry's head is a plain store, which its
-    /// loads of the other's head may pass on x86-64 and aarch64 both.
-    /// Runs of 200,000 rounds until one shows it, twenty at most; under
-    /// qemu-user and the cover group's instrumentation the outcome is not
-    /// asked for (`supdb_emulated`, `supdb_cover`), and the rounds still
-    /// run.
+    /// each writer's store of its entry's head is a release store, which
+    /// its acquiring loads of the other's head may pass on x86-64, where
+    /// both are plain moves, and on aarch64 with RCpc, where the load is
+    /// `ldapr`. On aarch64 without it the store is `stlr` and the load
+    /// `ldar`, which ARMv8 orders: four million rounds of hosted ARM Linux
+    /// showed no miss, and there the line is read and nothing asked. Runs
+    /// of 200,000 rounds until one shows it, twenty at most; under
+    /// qemu-user and the cover and tsan groups' instrumentation the outcome
+    /// is not asked for (`supdb_emulated`, `supdb_cover`, `supdb_tsan`), and
+    /// the rounds still run.
     #[test]
     fn two_writers_inserting_at_once_without_the_fence_can_leave_the_length_short() {
         let _alone = crate::db::spin_alone();
@@ -83096,7 +83100,13 @@ mod shared_table {
         crate::db::litmus_line(&format!(
             "advance shared bare: {ran} rounds, {missed} missed"
         ));
-        #[cfg(not(any(supdb_emulated, supdb_cover)))]
+        #[cfg(all(
+            not(any(supdb_emulated, supdb_cover, supdb_tsan)),
+            any(
+                target_arch = "x86_64",
+                all(target_arch = "aarch64", target_feature = "rcpc")
+            )
+        ))]
         assert!(missed > 0, "the processors never showed the pair's outcome");
     }
 

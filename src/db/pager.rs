@@ -5986,10 +5986,12 @@ mod tests {
 
         /// Relaxed, each side's write is a read-modify-write, which x86-64
         /// makes a full barrier whatever its ordering: there the outcome
-        /// cannot show. On aarch64 a relaxed compare-and-swap is followed by
-        /// no barrier, and the load after it may pass its store. Rounds of a
-        /// million until one shows it, twenty at most, its line read from
-        /// the arm64 jobs; asked for nowhere until they have shown it.
+        /// cannot show, and is held never to. On aarch64 a relaxed
+        /// compare-and-swap is followed by no barrier, and the load after it
+        /// passes its store: hosted ARM Linux showed 729,864 rounds of a
+        /// million. Rounds of a million until one shows it, twenty at most;
+        /// under qemu-user and the cover group's instrumentation the outcome
+        /// is not asked for (`supdb_emulated`, `supdb_cover`).
         #[test]
         fn a_rescue_and_a_mark_relaxed_can_leave_a_chunk_lent_in_a_marked_unit() {
             let _alone = spin_alone();
@@ -6001,6 +6003,8 @@ mod tests {
             litmus_line(&format!("cache rescue bare: {ran} rounds, {missed} missed"));
             #[cfg(all(not(any(supdb_emulated, supdb_cover)), target_arch = "x86_64"))]
             assert_eq!(missed, 0, "read-modify-writes x86-64 makes full barriers");
+            #[cfg(all(not(any(supdb_emulated, supdb_cover)), target_arch = "aarch64"))]
+            assert!(missed > 0, "the processors never showed the pair's outcome");
         }
     }
 }
