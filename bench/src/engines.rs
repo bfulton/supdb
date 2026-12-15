@@ -10976,7 +10976,11 @@ mod tests {
     /// The arms that open the store as another arm does and stay, each
     /// with why: a pin of the default no other arm prices, or a sweep
     /// whose point is the default where its variable is unset.
-    const SAME_SHAPE_KEPT: [(&str, &str); 2] = [
+    const SAME_SHAPE_KEPT: [(&str, &str); 3] = [
+        (
+            "supdb-cursor",
+            "the same store as supdb on purpose: the arm prices the read through Reader::cursor against the callback, its scans counted (cursor_scans)",
+        ),
         (
             "supdb-l0",
             "a sweep of L0TRIG: unset it is the engine's trigger by design, set it is the sweep's point",
