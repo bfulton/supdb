@@ -395,7 +395,8 @@ jobs:
     # the whole history, and the pull requests' refs for the notes cited at
     # commits no tree of main holds (scripts/cited.py). A run started on a
     # branch has no event's value to pass, and its base is where the branch
-    # left main (scripts/base.sh); a tag's push names its before.
+    # left main (scripts/base.sh), or the dispatch's `base` where it names
+    # one, as the quick gate reads it; a tag's push names its before.
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
@@ -412,6 +413,7 @@ jobs:
           git fetch --no-tags origin '+refs/pull/*/head:refs/remotes/pull/*'
       - name: The lists, against the base
         env:
+          SUPDB_BASE: ${{ inputs.base }}
           SUPDB_PUSH_BEFORE: ${{ github.event.before }}
         run: sh scripts/check.sh lists
 

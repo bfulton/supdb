@@ -5036,7 +5036,7 @@ const CI_ENV: &[(&str, &str, &str)] = &[
     (
         "SUPDB_BASE",
         "${{ inputs.base }}",
-        "the commit the quick gate pairs the head against, as the person who dispatched the run named it; empty on a tag's push, where scripts/base.sh takes the push's before",
+        "the commit the quick gate pairs the head against and the lists are read against, as the person who dispatched the run named it; empty on a tag's push, where scripts/base.sh takes the push's before",
     ),
     (
         "QUICK_PHASE",
