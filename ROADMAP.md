@@ -750,6 +750,14 @@ such citation to its commit.
   and what a cell costs to run; and `README.md`, `CONTRIBUTING.md`, both
   `CLAUDE.md` and the workflows name that command and restate none of
   it.
+- [ ] **The tools in Rust.** Under `scripts/` and `bench/scripts/` stand
+  38 shell scripts and 22 Python programs, sixteen thousand lines, the
+  gates against a base among them (`bench/scripts/quick-gate.sh`,
+  `bench/scripts/alternate.py`). Done when `supdev` and `sup` are Rust
+  and nothing under either directory is shell or Python but what installs
+  the toolchain a Rust build needs (`scripts/toolchain.sh`), with the
+  second reader (`scripts/layout.py`), written from `docs/layout.md`
+  alone, still linking nothing of the crate.
 - [ ] **A quick slice past four fifths of its limit.** The `quick-slice`
   jobs' limit of 250 minutes is 1.3 times the longest slice as one run
   measured it (`ci.yml`), and the same slice of the same binaries spans
