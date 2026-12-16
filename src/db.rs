@@ -12983,6 +12983,11 @@ pub struct SegmentWriter {
     /// block; one that does not shrink is written verbatim. Inline runs live
     /// in the key section and are untouched either way.
     compress: bool,
+    /// The chunk size its compressed blocks are cut at, and the one the
+    /// superblock's flags say at the finish (`format::chunk_flags`): one
+    /// quantity for both, `block::CHUNK` unless a test sets another
+    /// (`set_chunk_bytes`).
+    chunk: usize,
     /// Whether this writer's blocks carry checksums
     /// (`SegmentOptions::checksums`): this writer's alone, and recorded in
     /// the superblock's flags at the finish (`format::SB_NO_BLOCK_SUMS`), so
@@ -13282,6 +13287,7 @@ impl SegmentWriter {
             mark_start: 0,
             mark_synced: 0,
             compress: false,
+            chunk: block::CHUNK,
             checksums: opts.checksums,
             chunk_rows: Vec::new(),
             head_reserve: 0,
@@ -14149,6 +14155,23 @@ impl SegmentWriter {
         self.compress = on;
     }
 
+    /// A test's: the chunk size the compressed blocks are cut at, a power
+    /// of two from 512 bytes to 64 KiB, which the file's superblock then
+    /// names for its readers. Must be set before the first key. No writer
+    /// of the library's sets one: the size is `block::CHUNK` in every file
+    /// a store or a caller writes.
+    #[cfg(feature = "testing")]
+    #[doc(hidden)]
+    pub fn set_chunk_bytes(&mut self, bytes: usize) -> crate::Result<()> {
+        if crate::format::chunk_flags(bytes).is_none() {
+            return Err(crate::Error::from(err(
+                "segment writer: a chunk size is a power of two from 512 bytes to 64 KiB",
+            )));
+        }
+        self.chunk = bytes;
+        Ok(())
+    }
+
     /// Leave `bytes` free after the superblock page for the block table and
     /// a copy of the fence, so a sparse open whose first probe is that
     /// generous needs no second round trip. Must be set before the first
@@ -14727,9 +14750,9 @@ impl SegmentWriter {
         // which is what lets a reader fetch the chunks an extent spans
         // instead of the block.
         let uncompressed = payload.len() as u32;
-        let chunked = self.compress && payload.len() > block::CHUNK;
+        let chunked = self.compress && payload.len() > self.chunk;
         let stored: Option<Vec<u8>> = if chunked {
-            let c = block::write_chunked_sz(&payload, block::CHUNK, self.checksums);
+            let c = block::write_chunked_sz(&payload, self.chunk, self.checksums);
             if c.len() < payload.len() {
                 Some(c)
             } else {
@@ -15299,7 +15322,8 @@ impl SegmentWriter {
             0
         } else {
             crate::format::SB_NO_BLOCK_SUMS
-        };
+        } | crate::format::chunk_flags(self.chunk)
+            .ok_or_else(|| err("segment writer: a chunk size no file names"))?;
         let fields: [u64; 16] = [
             generation,
             generation,

@@ -462,7 +462,7 @@ Each superblock slot holds 16 `u64` fields followed by a magic and a checksum:
 | 48 | 8 | u64 | 6 `blk_off` | Block table offset, a multiple of 8 | Used. |
 | 56 | 8 | u64 | 7 `blk_stored` | `16 + 96·nblocks` | Used. |
 | 64 | 8 | u64 | 8 `blk_uncompressed` | = field 7 | Must equal field 7. |
-| 72 | 8 | u64 | 9 `flags` | Bit 0 (`SB_NO_BLOCK_SUMS`): blocks carry no CRCs. 0 in a store. | Any other bit set: the segment is refused. |
+| 72 | 8 | u64 | 9 `flags` | Bit 0 (`SB_NO_BLOCK_SUMS`): blocks carry no CRCs. Bits 8-15: the chunk size of the file's chunked blocks (section 6.11) as a power of two, 9 to 16, and 0 for 4096; 12 is not written. 0 in a store. | Any other bit set, or a chunk size the reader does not know: the segment is refused. |
 | 80 | 8 | u64 | 10 | 0 | Ignored. |
 | 88 | 8 | u64 | 11 | 0 | Ignored. |
 | 96 | 8 | u64 | 12 `high_water` | File length | A file shorter than this is refused. |
@@ -705,11 +705,11 @@ The table entry tells the block's form. There is no codec byte.
 | LZ4 | `stored ≠ uncompressed`, flag bit 1 clear | One LZ4 block (section 1.2) of `stored` bytes, decoding to `uncompressed` bytes |
 | chunked | `stored ≠ uncompressed`, flag bit 1 set | Chunk header, then chunks (below) |
 
-Chunked layout, with `n` = ⌈uncompressed / 4096⌉:
+Chunked layout, with `cs` the file's chunk size (superblock flags bits 8-15; 4096 in a store) and `n` = ⌈uncompressed / cs⌉:
 
 | Offset | Size | Field |
 |---|---|---|
-| 0 | 4 | `chunk_size` = 4096 (read from here; 0 is refused) |
+| 0 | 4 | `chunk_size` = `cs`; any other value is refused |
 | 4 | 4 | `n`, 1..2²⁰ |
 | 8 | 4·(n + 1) | `start[0..=n]`: chunk `i`'s offset from the end of this header. `start[n]` is the chunk bytes' total. Must not decrease. |
 | 8 + 4(n + 1) | 4·n | `crc[i]`: CRC-32C of chunk `i`'s stored bytes, or 0 when block CRCs are off |

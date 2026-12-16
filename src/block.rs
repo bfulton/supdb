@@ -545,7 +545,8 @@ pub fn chunk_header_len(n: usize) -> usize {
 /// from the first of those chunks' start to the last one's end. Nothing
 /// else of `dst` is written.
 ///
-/// The directory is held to the block before any of it is believed. Its
+/// The directory is held to the file and to the block before any of it is
+/// believed: `chunk` is the chunk size the file's superblock names. Its
 /// chunk checksums cover each chunk's stored bytes and nothing of the
 /// directory, so what the directory says is checked against what it has to
 /// agree with: the count of chunks is the block's length over the chunk
@@ -555,6 +556,7 @@ pub fn chunk_header_len(n: usize) -> usize {
 /// buffer held where nothing had been decoded.
 pub fn read_chunked_range(
     blk: &[u8],
+    chunk: usize,
     uncompressed: usize,
     a: usize,
     b: usize,
@@ -578,6 +580,13 @@ pub fn read_chunked_range(
     let n = u32::from_le_bytes(blk[4..8].try_into().unwrap()) as usize;
     if cs == 0 || n == 0 || n > (1 << 20) {
         return Err(bad("implausible chunk directory"));
+    }
+    // The size is the file's, which its superblock says under a checksum
+    // (`format::SB_CHUNK_SHIFT`): whether a chunk is stored as it is or
+    // compressed is read off its place's length below, which follows this
+    // word, and nothing else covers the word.
+    if cs != chunk {
+        return Err(bad("the block's chunk size is not its file's"));
     }
     let header = chunk_header_len(n);
     if blk.len() < header {
@@ -781,7 +790,7 @@ mod checksum_tests {
         let src = payload();
         let blk = write_chunked_sz(&src, 1024, true);
         let mut out = vec![0u8; src.len()];
-        read_chunked_range(&blk, src.len(), 0, src.len(), &mut out, true).unwrap();
+        read_chunked_range(&blk, 1024, src.len(), 0, src.len(), &mut out, true).unwrap();
         assert_eq!(out, src);
     }
 
@@ -801,7 +810,7 @@ mod checksum_tests {
             let mut damaged = blk.clone();
             damaged[off] ^= 0x01;
             let mut out = vec![0u8; src.len()];
-            match read_chunked_range(&damaged, src.len(), 0, src.len(), &mut out, true) {
+            match read_chunked_range(&damaged, 1024, src.len(), 0, src.len(), &mut out, true) {
                 Err(_) => caught += 1,
                 Ok(_) => {
                     if out == src {
@@ -846,7 +855,7 @@ mod checksum_tests {
             // asked, a larger one as a smaller.
             let mut out = vec![0u8; src.len()];
             assert!(
-                read_chunked_range(&damaged, src.len(), 0, 1, &mut out, false).is_err(),
+                read_chunked_range(&damaged, 1024, src.len(), 0, 1, &mut out, false).is_err(),
                 "a count of {count} for {n} chunks"
             );
             all.push(damaged);
@@ -864,7 +873,7 @@ mod checksum_tests {
             for (a, b) in ranges {
                 // What a reused buffer holds before a decode: not the block.
                 let mut out = vec![0xa5u8; src.len()];
-                match read_chunked_range(damaged, src.len(), a, b, &mut out, true) {
+                match read_chunked_range(damaged, 1024, src.len(), a, b, &mut out, true) {
                     Err(_) => refused += 1,
                     Ok((lo, hi)) => {
                         assert!(lo <= a && b <= hi, "{a}..{b} answered as {lo}..{hi}");
@@ -880,6 +889,128 @@ mod checksum_tests {
         assert!(
             refused > all.len() && right > 0,
             "{refused} refused, {right} right"
+        );
+    }
+
+    /// Every word of a chunk directory, moved to every value that could
+    /// pass for one, fails the decode or leaves it right, for each chunk
+    /// read alone, the block whole and its last bytes: over a block whose
+    /// chunks all compress, one with chunks stored as they are, and one of
+    /// two chunks.
+    ///
+    /// The size word: every value from one to past the block's length,
+    /// those that keep the count of chunks among them, each refused for
+    /// not being the file's. The control beside it is the reader this
+    /// replaces, which took the size from the word: told the damaged size
+    /// as the file's, it answers other bytes with `Ok` for at least one
+    /// value in the block of two chunks, where a size that keeps the count
+    /// and makes the compressed last chunk's place as long as its stored
+    /// bytes has those bytes handed out. The count: every value from none
+    /// to past its own. Each start: every value from nothing to past the
+    /// stored bytes' end, and the word's ends. Each checksum: each of its
+    /// bits.
+    #[test]
+    fn every_word_of_a_chunk_directory_moved_fails_the_decode_or_leaves_it_right() {
+        let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+        let mut noise = |n: usize| -> Vec<u8> {
+            (0..n)
+                .map(|_| {
+                    seed ^= seed << 13;
+                    seed ^= seed >> 7;
+                    seed ^= seed << 17;
+                    seed as u8
+                })
+                .collect()
+        };
+        // Chunks that compress, then two that do not, then one that does.
+        let mut mixed = payload()[..3072].to_vec();
+        mixed.extend(noise(2048));
+        mixed.extend(&payload()[..700]);
+        let mut through_the_word = 0usize;
+        for (src, chunk) in [
+            (payload(), 1024usize),
+            (mixed, 1024),
+            (payload()[..5000].to_vec(), 4096),
+        ] {
+            let blk = write_chunked_sz(&src, chunk, true);
+            let n = u32::from_le_bytes(blk[4..8].try_into().unwrap()) as usize;
+            let header = chunk_header_len(n);
+            let stored = blk.len() - header;
+            let mut ranges: Vec<(usize, usize)> = (0..n)
+                .map(|i| (i * chunk, ((i + 1) * chunk).min(src.len())))
+                .collect();
+            ranges.push((0, src.len()));
+            ranges.push((src.len() - 10, src.len()));
+            // Whether every range is refused or right, read as a file at
+            // `file` bytes a chunk: how many were refused, or none where
+            // one answered other bytes.
+            let held = |damaged: &[u8], file: usize| -> Option<usize> {
+                let mut refused = 0;
+                for &(a, b) in &ranges {
+                    let mut out = vec![0xa5u8; src.len()];
+                    match read_chunked_range(damaged, file, src.len(), a, b, &mut out, true) {
+                        Err(_) => refused += 1,
+                        Ok((lo, hi)) if lo <= a && b <= hi && out[lo..hi] == src[lo..hi] => {}
+                        Ok(_) => return None,
+                    }
+                }
+                Some(refused)
+            };
+            let word = |at: usize, v: u32| {
+                let mut damaged = blk.clone();
+                damaged[at..at + 4].copy_from_slice(&v.to_le_bytes());
+                damaged
+            };
+            assert_eq!(held(&blk, chunk), Some(0), "the block as written");
+            let mut kept_count = 0;
+            for size in (1..=src.len() + 2).filter(|&s| s != chunk) {
+                let damaged = word(0, size as u32);
+                kept_count += usize::from(src.len().div_ceil(size) == n);
+                assert_eq!(
+                    held(&damaged, chunk),
+                    Some(ranges.len()),
+                    "a size word of {size} in a file of {chunk}"
+                );
+                let e = read_chunked_range(&damaged, chunk, src.len(), 0, 1, &mut [0; 8192], true)
+                    .expect_err("refused");
+                assert!(
+                    e.to_string()
+                        .contains("the block's chunk size is not its file's"),
+                    "{e}"
+                );
+                through_the_word += usize::from(held(&damaged, size).is_none());
+            }
+            assert!(kept_count > 0, "no other size keeps {n} chunks");
+            for count in (0..n as u32 + 4).filter(|&c| c as usize != n) {
+                assert_eq!(
+                    held(&word(4, count), chunk),
+                    Some(ranges.len()),
+                    "a count of {count}"
+                );
+            }
+            for i in 0..=n {
+                let values = (0..=stored as u32 + 2).chain([u32::MAX, u32::MAX - 1, 1 << 31]);
+                for v in values {
+                    assert!(
+                        held(&word(8 + 4 * i, v), chunk).is_some(),
+                        "start {i} of {n} moved to {v}"
+                    );
+                }
+            }
+            for i in 0..n {
+                let at = 8 + 4 * (n + 1) + 4 * i;
+                let was = u32::from_le_bytes(blk[at..at + 4].try_into().unwrap());
+                for bit in 0..32 {
+                    assert!(
+                        held(&word(at, was ^ (1 << bit)), chunk).is_some_and(|refused| refused > 0),
+                        "bit {bit} of checksum {i}"
+                    );
+                }
+            }
+        }
+        assert!(
+            through_the_word > 0,
+            "the control: no size word, believed, answered other bytes"
         );
     }
 
@@ -900,7 +1031,8 @@ mod checksum_tests {
                 (0, 8192),
             ] {
                 let mut out = vec![0xa5u8; src.len()];
-                let (lo, hi) = read_chunked_range(&blk, src.len(), a, b, &mut out, true).unwrap();
+                let (lo, hi) =
+                    read_chunked_range(&blk, chunk, src.len(), a, b, &mut out, true).unwrap();
                 assert_eq!(lo, a / chunk * chunk, "chunks of {chunk}, {a}..{b}");
                 let last = b.saturating_sub(1) / chunk;
                 assert_eq!(
@@ -912,8 +1044,10 @@ mod checksum_tests {
                 assert!(out[..lo].iter().chain(&out[hi..]).all(|&x| x == 0xa5));
             }
             let mut out = vec![0u8; src.len()];
-            assert!(read_chunked_range(&blk, src.len(), 8000, 8193, &mut out, true).is_err());
-            assert!(read_chunked_range(&blk, src.len() + 1, 0, 1, &mut out, true).is_err());
+            assert!(
+                read_chunked_range(&blk, chunk, src.len(), 8000, 8193, &mut out, true).is_err()
+            );
+            assert!(read_chunked_range(&blk, chunk, src.len() + 1, 0, 1, &mut out, true).is_err());
         }
     }
 

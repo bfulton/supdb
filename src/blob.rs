@@ -389,6 +389,16 @@ fn pick_super(head: &[u8], object_len: u64) -> Result<Super> {
             ),
         ));
     }
+    if crate::format::chunk_of(sb.flags).is_none() {
+        return Err(Error::new(
+            ErrorKind::Unsupported,
+            format!(
+                "the superblock names a chunk size this reader does not know (flags {:#x}): a \
+                 newer writer's",
+                sb.flags & crate::format::SB_CHUNK_BITS
+            ),
+        ));
+    }
     if sb.high_water > object_len {
         return Err(corrupt(
             "the superblock describes more bytes than the object holds: it is truncated",
@@ -1034,6 +1044,9 @@ pub struct Blob<B: Bytes> {
     /// Which reader this is, for the thread's scratch: the decoded span it
     /// remembers is this reader's or nobody's.
     id: u64,
+    /// The chunk size of the file's compressed blocks, as its superblock
+    /// says it (`format::chunk_of`).
+    chunk: usize,
     /// How many times a block was actually decompressed. The saving is
     /// invisible to any correctness check -- the bytes are identical either
     /// way -- so a test needs to be able to count the work instead.
@@ -1353,6 +1366,9 @@ impl<B: Bytes> Blob<B> {
     pub fn open_with(src: B, opts: BlobOptions) -> crate::Result<Blob<B>> {
         let sb = open_head(&src)?;
         let opts = opts.for_file(&sb);
+        // Known by here: the superblock was refused otherwise (`pick_super`).
+        let chunk = crate::format::chunk_of(sb.flags)
+            .ok_or_else(|| corrupt("the superblock names no chunk size"))?;
         let key = Sec::read(&src, sb.key_off, sb.key_stored as usize)?;
         let blk = Sec::read(&src, sb.blk_off, sb.blk_stored as usize)?;
         let idx = match key.pieces(&src) {
@@ -1438,6 +1454,7 @@ impl<B: Bytes> Blob<B> {
             opts,
             verified: verified.into_iter().map(AtomicU64::new).collect(),
             id: NEXT_BLOB_ID.fetch_add(1, AtomicOrdering::Relaxed),
+            chunk,
             decodes: AtomicU64::new(0),
             #[cfg(debug_assertions)]
             advised_random: std::sync::atomic::AtomicBool::new(false),
@@ -2502,6 +2519,7 @@ impl<B: Bytes> Blob<B> {
                         self.decodes.fetch_add(1, AtomicOrdering::Relaxed);
                         let (lo, hi) = block::read_chunked_range(
                             raw,
+                            self.chunk,
                             un,
                             a,
                             b,
@@ -3900,6 +3918,9 @@ impl<B: Bytes> SparseBlob<B> {
     pub fn open_with(src: B, opts: BlobOptions) -> crate::Result<SparseBlob<B>> {
         let sb = open_head(&src)?;
         let opts = opts.for_file(&sb);
+        // Known by here: the superblock was refused otherwise (`pick_super`).
+        let chunk = crate::format::chunk_of(sb.flags)
+            .ok_or_else(|| corrupt("the superblock names no chunk size"))?;
         let sec_len = sb.key_stored as usize;
         if sec_len < flatindex::HEADER_BYTES {
             return Err(crate::Error::from(corrupt(
@@ -4031,6 +4052,7 @@ impl<B: Bytes> SparseBlob<B> {
                 verified: verified.into_iter().map(AtomicU64::new).collect(),
                 open_ahead: (0, 0),
                 id: NEXT_BLOB_ID.fetch_add(1, AtomicOrdering::Relaxed),
+                chunk,
                 decodes: AtomicU64::new(0),
                 #[cfg(debug_assertions)]
                 advised_random: std::sync::atomic::AtomicBool::new(false),
