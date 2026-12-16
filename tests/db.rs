@@ -20007,8 +20007,13 @@ fn merge_holds_off_after(
 /// there may have looked before; the second looked after. The wait the
 /// writer is in is then the pieces', and ends with the merge's landing
 /// and no sooner. The join answers the instant just before the hold was
-/// let go.
-fn merge_holds_off_under_the_parked_writer(db: &Db) -> std::thread::JoinHandle<std::time::Instant> {
+/// let go, and whether the writer was parked on the merge then: a pieces'
+/// wait counted with the merge still held (`waits`, the count before the
+/// first load) is a writer that came out before the landing.
+fn merge_holds_off_under_the_parked_writer(
+    db: &Db,
+    waits: u64,
+) -> std::thread::JoinHandle<(std::time::Instant, bool)> {
     let h = db.reader().unwrap();
     std::thread::spawn(move || {
         let census = |name: &str| {
@@ -20017,6 +20022,7 @@ fn merge_holds_off_under_the_parked_writer(db: &Db) -> std::thread::JoinHandle<s
                 .find(|(k, _)| k == name)
                 .map_or(0, |(_, v)| *v)
         };
+        let mut parked = false;
         wait_then_go_on(|| {
             wait_for(
                 "a merge at its hold beside pieces past the allowance",
@@ -20026,13 +20032,14 @@ fn merge_holds_off_under_the_parked_writer(db: &Db) -> std::thread::JoinHandle<s
                 },
             );
             let parks = h.wake_counts().room.0;
-            wait_past("the writer's second park on the merge", parks + 1, || {
-                h.wake_counts().room.0
+            wait_for("the writer's second park on the merge", || {
+                h.wake_counts().room.0 > parks + 1 || census("room_piece_waits_n") > waits
             });
+            parked = census("room_piece_waits_n") == waits;
         });
         let at = std::time::Instant::now();
         h.hold_merges_from_handle(false, false);
-        at
+        (at, parked)
     })
 }
 
@@ -20098,7 +20105,8 @@ fn the_writer_waits_on_the_merges_once_the_pieces_cost_more_than_a_tables_share(
             // writer's: the load that waits returns only once the merge is
             // let go, and the seal whose landing makes a merge due may be
             // the one whose pieces the next waits on.
-            let released = merges.then(|| merge_holds_off_under_the_parked_writer(&db));
+            let waits = census(&db, "room_piece_waits_n");
+            let released = merges.then(|| merge_holds_off_under_the_parked_writer(&db, waits));
             let mut woke = None;
             for round in 0..2000 {
                 load(&mut db);
@@ -20119,9 +20127,14 @@ fn the_writer_waits_on_the_merges_once_the_pieces_cost_more_than_a_tables_share(
                 );
             }
             if let Some(r) = released {
-                // Woken by the merge's landing, not before it: the wait
-                // the writer came out of ended after the merge was let go.
-                let at = r.join().unwrap();
+                // Woken by the merge's landing, not before it: the writer
+                // was parked on the merge when it was let go, and the wait
+                // it came out of ended after that.
+                let (at, parked) = r.join().unwrap();
+                assert!(
+                    parked,
+                    "{name}: cycle {cycle}: the writer was not parked on the merge when it was let go"
+                );
                 let woke = woke.expect("a wait in the cycle");
                 assert!(
                     woke >= at,
