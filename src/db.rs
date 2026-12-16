@@ -17178,7 +17178,8 @@ impl Seg {
 
     /// Could this segment hold `key`? A fence answers exactly; a Bloom
     /// answers with false positives and never a false negative. The reads
-    /// ask `may_hold_kw`, over the key's one hash; this is the tests'.
+    /// ask `covers` and `filter_may`, over the key's one word here
+    /// (`SegWord`); this is the tests'.
     #[cfg(test)]
     #[inline]
     fn may_hold(&self, key: &[u8]) -> bool {
@@ -17197,45 +17198,80 @@ impl Seg {
     /// segment carries, or FNV-1a's for a segment from before seeds: a
     /// table's word is its own (`Seed::table_hash`) and a file draws its
     /// seed when it is written, so no word a read took is a segment's. A
-    /// call of its own, as `KeyWord::of` is.
+    /// call of its own, as `KeyWord::of` is, and one a read makes once a
+    /// segment (`SegWord`).
     #[inline(never)]
-    fn word(&self, key: &[u8]) -> u64 {
-        self.key_hash.hash(key)
+    fn word(&self, key: &[u8]) -> SegWord {
+        SegWord {
+            w: self.key_hash.hash(key),
+            #[cfg(debug_assertions)]
+            of: self.blob.id(),
+        }
     }
 
-    /// `may_hold` for the reads, over the key's word in this segment.
+    /// The bits of `w`, which is this segment's word and no other's: for
+    /// this segment's filter, its slots and its lookup.
     #[inline(always)]
-    fn may_hold_kw(&self, key: &[u8]) -> bool {
-        if self.below_lo(key) {
+    fn bits(&self, w: SegWord) -> u64 {
+        #[cfg(debug_assertions)]
+        assert!(
+            w.of == self.blob.id(),
+            "a key's word under one segment's seed was handed to another segment"
+        );
+        w.w
+    }
+
+    /// Whether `key` lies within this segment's fences: what `may_hold`
+    /// asks before the filter, with no word taken.
+    #[inline(always)]
+    fn covers(&self, key: &[u8]) -> bool {
+        !self.below_lo(key) && self.hi.as_ref().is_none_or(|h| key < h.as_slice())
+    }
+
+    /// Whether this segment's filter lets the key whose word here is `w`
+    /// through; a segment without a filter lets every key through.
+    #[inline(always)]
+    fn filter_may(&self, w: SegWord) -> bool {
+        self.bloom
+            .as_ref()
+            .is_none_or(|b| b.maybe_contains_word(self.bits(w)))
+    }
+
+    /// `may_hold` for a read that may never look the key up here, the
+    /// partition of a read over every source: the fences alone where the
+    /// segment has no filter, with no word taken; with a filter, by the
+    /// word its ask takes, left in `word` for the lookup.
+    #[inline(always)]
+    fn may_hold_lazy(&self, key: &[u8], word: &mut Option<SegWord>) -> bool {
+        if !self.covers(key) {
             return false;
         }
-        if self.hi.as_ref().is_none_or(|h| key < h.as_slice()) {
-            self.bloom
-                .as_ref()
-                .is_none_or(|b| b.maybe_contains_word(self.word(key)))
-        } else {
-            false
+        if self.bloom.is_none() {
+            return true;
         }
+        let w = self.word(key);
+        *word = Some(w);
+        self.filter_may(w)
     }
 
-    /// A hint to fetch the lines a point read of `key`, its word `kw`,
-    /// will load first here: the filter's block, where the segment has a
-    /// filter, else the index's first hash slot. Nothing is read.
-    #[inline]
-    fn prefetch_probe(&self, key: &[u8]) {
+    /// A hint to fetch the lines a point read of the key whose word here
+    /// is `w` will load first: the filter's block, where the segment has
+    /// a filter, else the index's first hash slot. Nothing is read.
+    #[inline(always)]
+    fn prefetch_probe(&self, w: SegWord) {
         match &self.bloom {
-            Some(b) => b.prefetch_word(self.word(key)),
-            None => self.prefetch_slot(key),
+            Some(b) => b.prefetch_word(self.bits(w)),
+            None => self.prefetch_slot(w),
         }
     }
 
-    /// A hint to fetch the line of the first hash slot a lookup of `key`,
-    /// its word `kw`, reads, by the address the open took (`slot_ask`);
-    /// nothing is read, and nothing is asked of an index without a slot
-    /// table.
-    #[inline]
-    fn prefetch_slot(&self, key: &[u8]) {
-        if let Some(a) = self.slot_addr(self.word(key)) {
+    /// A hint to fetch the line of the first hash slot a lookup of the
+    /// key whose word here is `w` reads, by the address the open took
+    /// (`slot_ask`); nothing is read, and nothing is asked of an index
+    /// without a slot table.
+    #[inline(always)]
+    fn prefetch_slot(&self, w: SegWord) {
+        if let Some(a) = self.slot_addr(self.bits(w)) {
             prefetch_lines(a as *const u8, crate::flatindex::SLOT_BYTES);
         }
     }
@@ -18782,6 +18818,134 @@ impl KeyWord {
         KeyWord {
             h: seed.table_hash(key),
             seed: seed.words(),
+        }
+    }
+}
+
+/// A key's index word under one segment's seed (`Seg::word`): that
+/// segment's alone, for its filter, its first slot and its lookup. A read
+/// takes it once a segment, where it asks for the segment's first lines,
+/// and hands it to each: taken again at the filter and again at the
+/// lookup, as it was when keyed hashes came, a read over the pieces the
+/// scrambled mixes leave hashed its key 7.75 times at three hundred
+/// thousand keys, 147 instructions of its 1,174 where one FNV word had
+/// been 55 of 1,025. Under debug assertions, which every test's build
+/// has, it remembers its segment, by the blob's id, which no other open
+/// blob has, and the segment refuses another's (`Seg::bits`).
+#[derive(Clone, Copy)]
+struct SegWord {
+    w: u64,
+    #[cfg(debug_assertions)]
+    of: u64,
+}
+
+/// What a read took ahead of the live table's probe (`Reader::fall_ask`):
+/// the key's word under the live table's seed, its partition, and its word
+/// in that partition, whose first slot was asked for with it, where the
+/// store has the partition.
+#[derive(Clone, Copy)]
+struct Fell {
+    kw: KeyWord,
+    at: usize,
+    part: Option<SegWord>,
+}
+
+/// The words of the pieces over a read's range, each taken once under its
+/// own segment's seed where the read asks for the segment's first lines
+/// (`PieceWords::ask`): those of the newest `PLACED_ASKS` pieces. A piece
+/// older than those takes its word where it is probed.
+///
+/// One store a piece and one load: kept by the pieces whose fences hold
+/// the key, a bit a piece, the bookkeeping came to eighteen instructions
+/// a piece where the word it saved is nineteen.
+struct PieceWords {
+    /// Newest first: `w[j]` is the word of the `j`-th newest piece,
+    /// written for every `j` below `n`.
+    w: [std::mem::MaybeUninit<SegWord>; PLACED_ASKS],
+    n: usize,
+}
+
+impl PieceWords {
+    /// No piece's word yet: what `ask` fills, in place. Made where the
+    /// read keeps it and never moved: handed back by value from the
+    /// placing, it was copied at every read, a hundred instructions of a
+    /// get.
+    #[inline(always)]
+    fn unasked() -> PieceWords {
+        PieceWords {
+            w: [std::mem::MaybeUninit::uninit(); PLACED_ASKS],
+            n: 0,
+        }
+    }
+
+    /// Takes the words of the newest `PLACED_ASKS` of the pieces `l0`,
+    /// which the state holds oldest first, each with the ask for the lines
+    /// its probe loads first, the newest piece's first.
+    #[inline(always)]
+    fn ask(&mut self, l0: &[std::sync::Arc<Seg>], key: &[u8]) {
+        debug_assert!(self.n == 0, "one read asks its pieces once");
+        let mut n = 0;
+        for (seg, w) in l0.iter().rev().zip(self.w.iter_mut()) {
+            let word = seg.word(key);
+            seg.prefetch_probe(word);
+            w.write(word);
+            n += 1;
+        }
+        self.n = n;
+    }
+
+    /// `ask`, and the ask of every piece older than it reaches, whose
+    /// word is taken again where the piece is probed: the general read's,
+    /// which asks every piece over its range.
+    #[inline(always)]
+    fn ask_all(&mut self, l0: &[std::sync::Arc<Seg>], key: &[u8]) {
+        self.ask(l0, key);
+        for seg in l0.iter().rev().skip(PLACED_ASKS) {
+            seg.prefetch_probe(seg.word(key));
+        }
+    }
+
+    /// The word of `seg`, the `j`-th newest of the pieces `ask` took.
+    #[inline(always)]
+    fn of(&self, j: usize, seg: &Seg, key: &[u8]) -> SegWord {
+        if j < self.n {
+            // SAFETY: `ask` wrote the first `n`.
+            unsafe { self.w[j].assume_init() }
+        } else {
+            seg.word(key)
+        }
+    }
+
+    /// `of` where `seg` may hold `key`, by its filter and its fences: the
+    /// word its lookup takes.
+    ///
+    /// The filter first where the word is here: it turns away almost
+    /// every key the piece does not hold in a dozen instructions over a
+    /// line the ask has sent for, where a fence that is not open is a
+    /// compare of the key's bytes, thirty instructions a piece of every
+    /// read over a store whose pieces are aligned to its partitions,
+    /// every one of which holds the key within its fences. A piece older
+    /// than the asks reach is asked its fences first, as it was, since
+    /// its word is a hash not yet taken.
+    #[inline(always)]
+    fn held(&self, j: usize, seg: &Seg, key: &[u8]) -> Option<SegWord> {
+        if j < self.n {
+            // SAFETY: `ask` wrote the first `n`.
+            let w = unsafe { self.w[j].assume_init() };
+            if seg.filter_may(w) && seg.covers(key) {
+                Some(w)
+            } else {
+                None
+            }
+        } else if seg.covers(key) {
+            let w = seg.word(key);
+            if seg.filter_may(w) {
+                Some(w)
+            } else {
+                None
+            }
+        } else {
+            None
         }
     }
 }
@@ -35906,7 +36070,7 @@ impl Reader {
         &self,
         st: &State,
         key: &[u8],
-        hint: (bool, Option<(KeyWord, usize)>),
+        hint: (bool, Option<Fell>),
         vals: &mut Vec<u8>,
         ends: &mut Vec<usize>,
     ) -> Result<()> {
@@ -35973,7 +36137,7 @@ impl Reader {
         hash: u64,
         key: &[u8],
         value: &[u8],
-        mut hint: (bool, Option<(KeyWord, usize)>),
+        mut hint: (bool, Option<Fell>),
         f: &mut dyn FnMut(&[u8]),
     ) -> Result<bool> {
         let mem = &st.mem;
@@ -41258,7 +41422,7 @@ impl Reader {
         kw: Option<KeyWord>,
         hash: u64,
         mem_empty: bool,
-        holds: impl Fn(&Seg) -> bool,
+        words: &PieceWords,
     ) -> (usize, Probed<'s>) {
         let mem = &*st.mem;
         let fr_ix = 1 + l0.len();
@@ -41285,10 +41449,9 @@ impl Reader {
             if !seg.tombs {
                 continue;
             }
-            let exts = if !holds(seg) {
-                None
-            } else {
-                seg.raw().lookup_hashed(key, seg.word(key))
+            let exts = match words.held(l0.len() - 1 - i, seg, key) {
+                None => None,
+                Some(w) => seg.raw().lookup_hashed(key, seg.bits(w)),
             };
             if i < 64 {
                 if exts.is_some() {
@@ -41436,7 +41599,7 @@ impl Reader {
     /// live table's seed (`KeyWord`) and partition, for the read below
     /// it, where the ask was made.
     #[inline(always)]
-    fn fall_ask(&self, st: &State, key: &[u8]) -> Option<(KeyWord, usize)> {
+    fn fall_ask(&self, st: &State, key: &[u8]) -> Option<Fell> {
         if !((self.lean_fell.get() || self.opts.shared_fall_always)
             && st.parts > 0
             && !(self.opts.zpages != ZPages::Off && self.z_on()))
@@ -41445,11 +41608,15 @@ impl Reader {
         }
         let kw = KeyWord::of(&st.mem.head.seed, key);
         let at = st.part_of(key);
-        if let Some(seg) = st.segs[..st.parts].get(at) {
-            seg.prefetch_slot(key);
-        }
+        // The partition's word once, for this ask and for the lookup the
+        // read below makes with it (`Fell`).
+        let part = st.segs[..st.parts].get(at).map(|seg| {
+            let w = seg.word(key);
+            seg.prefetch_slot(w);
+            w
+        });
         self.fall_asks.set(self.fall_asks.get() + 1);
-        Some((kw, at))
+        Some(Fell { kw, at, part })
     }
 
     /// The point read of `key` below the lean probe of a shared table:
@@ -41462,7 +41629,7 @@ impl Reader {
         st: &State,
         key: &[u8],
         live_absent: bool,
-        pre: Option<(KeyWord, usize)>,
+        pre: Option<Fell>,
         mut f: F,
     ) -> Result<u64> {
         if let Some(n) = self.read_lone(st, key, live_absent, pre, &mut f) {
@@ -41481,11 +41648,17 @@ impl Reader {
     /// `key` (`State::part_of`), for the lookup to take: the partitions
     /// tile the key space, so the one placed holds the key in its range,
     /// and a partition carries no filter to ask.
+    ///
+    /// `had` is that word where the read took it already, with the ask
+    /// for the partition's first slot (`Fell`, `Reader::place_at`).
     #[inline(always)]
-    fn placed_word(&self, seg: &Seg, key: &[u8]) -> u64 {
+    fn placed_word(&self, seg: &Seg, key: &[u8], had: Option<SegWord>) -> u64 {
         debug_assert!(!seg.below_lo(key) && seg.hi.as_ref().is_none_or(|h| key < h.as_slice()));
         debug_assert!(seg.bloom.is_none(), "a partition carries no filter: each of Seg's three constructors gives a level-1 (`par-`) segment `bloom: None`");
-        seg.word(key)
+        seg.bits(match had {
+            Some(w) => w,
+            None => seg.word(key),
+        })
     }
 
     /// The live table's read of `key` where it is a shared table of
@@ -41523,7 +41696,7 @@ impl Reader {
         st: &State,
         key: &[u8],
         live_absent: bool,
-        pre: Option<(KeyWord, usize)>,
+        pre: Option<Fell>,
         f: &mut F,
     ) -> Option<Result<u64>> {
         if !self.opts.point_lone_on() {
@@ -41547,12 +41720,13 @@ impl Reader {
         // three hundred thousand keys, F's gets read 0.99x and 0.95x of
         // this order and the scrambled mixes' 1.04-1.16x slower.
         let kw = match pre {
-            Some((kw, _)) => kw,
+            Some(fell) => fell.kw,
             None => KeyWord::of(&mem.head.seed, key),
         };
-        let (at, l0) = match pre {
-            Some((_, at)) => Reader::place_at(st, key, at, false),
-            None => Reader::place(st, key),
+        let mut words = PieceWords::unasked();
+        let (at, l0, part_word) = match pre {
+            Some(fell) => Reader::place_at(st, key, fell.at, fell.part, false, &mut words),
+            None => Reader::place(st, key, &mut words),
         };
         // The live table first: the values of the key's chain newest
         // first, the first `live_n` of `live`. They are slices of the
@@ -41629,11 +41803,13 @@ impl Reader {
         let mut runs = [std::mem::MaybeUninit::<(&[u8], usize)>::uninit(); LAYERS_PIECES];
         let mut held = 0;
         if !cut {
-            for seg in l0.iter().rev() {
-                if !seg.may_hold_kw(key) {
+            for (j, seg) in l0.iter().rev().enumerate() {
+                // The piece's word as the ask took it, for its filter and
+                // its lookup (`PieceWords`).
+                let Some(w) = words.held(j, seg, key) else {
                     continue;
-                }
-                if let Some(c) = seg.raw().find_fixed_hashed(key, seg.word(key))? {
+                };
+                if let Some(c) = seg.raw().find_fixed_hashed(key, seg.bits(w))? {
                     // More records above the newest tombstone than the
                     // frame keeps: the general read's.
                     if held == LAYERS_PIECES {
@@ -41656,7 +41832,7 @@ impl Reader {
             if let Some(seg) = segs[..np].get(at) {
                 match seg
                     .raw()
-                    .read_all_fixed_hashed(key, self.placed_word(seg, key), f)
+                    .read_all_fixed_hashed(key, self.placed_word(seg, key, part_word), f)
                 {
                     Ok(k) => n += k,
                     Err(e) => {
@@ -41731,9 +41907,13 @@ impl Reader {
         }
         let kw = KeyWord::of(&mem.head.seed, key);
         let mh = mem.hash_with(key, kw);
-        for seg in l0 {
-            seg.prefetch_probe(key);
-        }
+        // Each piece's word once, where its first lines are asked for.
+        let mut words = PieceWords::unasked();
+        words.ask(l0, key);
+        debug_assert!(
+            l0.len() <= PLACED_ASKS,
+            "every piece of a layered read is asked"
+        );
         // Newest first, to the newest tombstone: `cut` once one is found.
         // A source the pass does not reach, being older than the
         // tombstone, keeps a count of no values, so the values after the
@@ -41763,10 +41943,10 @@ impl Reader {
         if !cut {
             for i in (0..l0.len()).rev() {
                 let seg = &l0[i];
-                if !seg.may_hold_kw(key) {
+                let Some(w) = words.held(l0.len() - 1 - i, seg, key) else {
                     continue;
-                }
-                if let Some(c) = seg.raw().find_fixed_hashed(key, seg.word(key))? {
+                };
+                if let Some(c) = seg.raw().find_fixed_hashed(key, seg.bits(w))? {
                     runs[i] = (c.run, c.records);
                     if c.tomb {
                         cut = true;
@@ -41781,7 +41961,7 @@ impl Reader {
             if let Some(seg) = segs[..np].get(at) {
                 match seg
                     .raw()
-                    .read_all_fixed_hashed(key, self.placed_word(seg, key), f)
+                    .read_all_fixed_hashed(key, self.placed_word(seg, key, None), f)
                 {
                     Ok(k) => n += k,
                     Err(e) => {
@@ -41820,7 +42000,7 @@ impl Reader {
         st: &State,
         key: &[u8],
         live_absent: bool,
-        pre: Option<(KeyWord, usize)>,
+        pre: Option<Fell>,
         f: &mut F,
     ) -> Option<Result<u64>> {
         if !self.opts.point_lone_on() {
@@ -41848,7 +42028,7 @@ impl Reader {
         }
         // The key's word, which the live table and the partition both take.
         let kw = match pre {
-            Some((kw, _)) => kw,
+            Some(fell) => fell.kw,
             None => KeyWord::of(&mem.head.seed, key),
         };
         // The live table over the partition: the key's chain there read
@@ -41866,14 +42046,14 @@ impl Reader {
         };
         let mut below = 0;
         if !tomb {
-            let at = match pre {
-                Some((_, at)) => at,
-                None => st.part_of(key),
+            let (at, part_word) = match pre {
+                Some(fell) => (fell.at, fell.part),
+                None => (st.part_of(key), None),
             };
             if let Some(seg) = segs.get(at) {
                 match seg
                     .raw()
-                    .read_all_fixed_hashed(key, self.placed_word(seg, key), f)
+                    .read_all_fixed_hashed(key, self.placed_word(seg, key, part_word), f)
                 {
                     Ok(k) => below = k,
                     Err(e) => {
@@ -41896,21 +42076,31 @@ impl Reader {
     /// the asks for the lines their probes load first. Inlined at both of
     /// the read's places for it, since as a closure it was a call and fifty
     /// instructions of every read.
+    ///
+    /// With them, the words the asks were made with, for the probes to
+    /// take: the key's in its partition, and its in each of the newest
+    /// pieces (`PieceWords`).
     #[inline(always)]
-    fn place<'s>(st: &'s State, key: &[u8]) -> (usize, &'s [std::sync::Arc<Seg>]) {
+    fn place<'s>(
+        st: &'s State,
+        key: &[u8],
+        words: &mut PieceWords,
+    ) -> (usize, &'s [std::sync::Arc<Seg>], Option<SegWord>) {
         let at = st.part_of(key);
-        Reader::place_at(st, key, at, true)
+        Reader::place_at(st, key, at, None, true, words)
     }
 
     /// `place` for a key whose partition `at` the read has, its slot
-    /// asked for already where `ask_slot` is false.
+    /// asked for already, with the word `part`, where `ask_slot` is false.
     #[inline(always)]
     fn place_at<'s>(
         st: &'s State,
         key: &[u8],
         at: usize,
+        part: Option<SegWord>,
         ask_slot: bool,
-    ) -> (usize, &'s [std::sync::Arc<Seg>]) {
+        words: &mut PieceWords,
+    ) -> (usize, &'s [std::sync::Arc<Seg>], Option<SegWord>) {
         let (segs, np) = (&st.segs, st.parts);
         let l0 = st.pieces_placed(at);
         debug_assert!(
@@ -41921,13 +42111,16 @@ impl Reader {
         // no tombstone masks the partition, and the tables' probes and the
         // pieces' filters are the lead for it. The newest pieces' filters,
         // which the walk asks first.
-        if let Some(seg) = segs[..np].get(at).filter(|_| ask_slot) {
-            seg.prefetch_slot(key);
-        }
-        for seg in l0.iter().rev().take(PLACED_ASKS) {
-            seg.prefetch_probe(key);
-        }
-        (at, l0)
+        let part = match segs[..np].get(at).filter(|_| ask_slot) {
+            Some(seg) => {
+                let w = seg.word(key);
+                seg.prefetch_slot(w);
+                Some(w)
+            }
+            None => part,
+        };
+        words.ask(l0, key);
+        (at, l0, part)
     }
 
     /// A point read over every source that may hold the key: the
@@ -41953,8 +42146,13 @@ impl Reader {
         };
         let np = segs.partition_point(|s| s.level > 0);
         let at = st.part_of(key);
-        let holds = |s: &Seg| s.may_hold_kw(key);
-        let part = segs[..np].get(at).filter(|s| holds(s));
+        // The key's word in its partition where a step of the read took
+        // it, for the steps after: each segment's word is taken once
+        // (`SegWord`).
+        let mut part_word = None;
+        let part = segs[..np]
+            .get(at)
+            .filter(|s| s.may_hold_lazy(key, &mut part_word));
         let l0 = st.pieces_over(np, at);
         // The form's dispatch under either option that may serve the
         // partition, and only with the gate at the form (below).
@@ -41968,14 +42166,13 @@ impl Reader {
         // Without them D read 0.90-0.95x and the scrambled D 0.95-0.97x at
         // three hundred thousand keys.
         let tombs = st.has_tombstones();
-        if !l0.is_empty() || tombs {
-            for seg in l0 {
-                seg.prefetch_probe(key);
-            }
-            if !part_z && tombs {
-                if let Some(seg) = part {
-                    seg.prefetch_slot(key);
-                }
+        let mut words = PieceWords::unasked();
+        words.ask_all(l0, key);
+        if !part_z && tombs {
+            if let Some(seg) = part {
+                let w = part_word.unwrap_or_else(|| seg.word(key));
+                seg.prefetch_slot(w);
+                part_word = Some(w);
             }
         }
         if np == 0 {
@@ -41992,17 +42189,20 @@ impl Reader {
         // The newest-first pass tombstones require, and what it found of
         // each source it probed.
         let (start, probed) = if tombs {
-            self.tomb_pass(st, l0, key, kw, hash, mem_empty, holds)
+            self.tomb_pass(st, l0, key, kw, hash, mem_empty, &words)
         } else {
             (0, Probed::default())
         };
         let mut n = 0u64;
         // The segment read lends the extents on the index's frame.
-        let seg_read = |seg: &Seg, f: &mut F| {
+        let seg_read_w = |seg: &Seg, w: SegWord, f: &mut F| {
             seg.raw()
-                .read_all_fixed_hashed(key, seg.word(key), f)
+                .read_all_fixed_hashed(key, seg.bits(w), f)
                 .map_err(|e| vault::context(std::io::Error::from(e), "segment read"))
         };
+        // The partition's, by the word a step above took where one did.
+        let seg_read =
+            |seg: &Seg, f: &mut F| seg_read_w(seg, part_word.unwrap_or_else(|| seg.word(key)), f);
         if start == 0 {
             if let Some(seg) = part {
                 // The form's dispatch under either option that may serve
@@ -42036,10 +42236,21 @@ impl Reader {
             }
         }
         for (i, seg) in l0.iter().enumerate() {
-            if 1 + i < start || !probed.piece(i).unwrap_or_else(|| holds(seg)) {
+            if 1 + i < start {
                 continue;
             }
-            n += seg_read(seg, &mut f)?;
+            // What the tombstone pass found of the piece, or its fences
+            // and its filter asked now: by the word its ask took.
+            let j = l0.len() - 1 - i;
+            let w = match probed.piece(i) {
+                Some(false) => None,
+                Some(true) => Some(words.of(j, seg, key)),
+                None => words.held(j, seg, key),
+            };
+            let Some(w) = w else {
+                continue;
+            };
+            n += seg_read_w(seg, w, &mut f)?;
         }
         for (i, fr) in st.frozen.iter().enumerate() {
             if fr_ix + i < start {
@@ -49928,24 +50139,26 @@ impl Reader {
         };
         let np = segs.partition_point(|s| s.level > 0);
         let at = st.part_of(key);
-        let holds = |s: &Seg| s.may_hold_kw(key);
-        let raw_count = |s: &Seg| {
+        // Each segment's word once, as the read takes it (`SegWord`).
+        let mut part_word = None;
+        let part = segs[..np]
+            .get(at)
+            .filter(|s| s.may_hold_lazy(key, &mut part_word));
+        let raw_count = |s: &Seg, w: SegWord| {
             s.raw()
-                .count_hashed(key, s.word(key))
+                .count_hashed(key, s.bits(w))
                 .map_err(|e| vault::context(std::io::Error::from(e), "segment count"))
         };
-        let part = segs[..np].get(at).filter(|s| holds(s));
         let l0 = st.pieces_over(np, at);
         let part_z = self.opts.zpages != ZPages::Off && self.z_on();
         let tombs = st.has_tombstones();
-        if !l0.is_empty() || tombs {
-            for seg in l0 {
-                seg.prefetch_probe(key);
-            }
-            if !part_z && tombs {
-                if let Some(seg) = part {
-                    seg.prefetch_slot(key);
-                }
+        let mut words = PieceWords::unasked();
+        words.ask_all(l0, key);
+        if !part_z && tombs {
+            if let Some(seg) = part {
+                let w = part_word.unwrap_or_else(|| seg.word(key));
+                seg.prefetch_slot(w);
+                part_word = Some(w);
             }
         }
         let fr_ix = 1 + l0.len();
@@ -49953,7 +50166,7 @@ impl Reader {
         // The newest-first pass tombstones require, and what it found of
         // each source it probed.
         let (start, probed) = if tombs {
-            self.tomb_pass(st, l0, key, kw, hash, mem_empty, holds)
+            self.tomb_pass(st, l0, key, kw, hash, mem_empty, &words)
         } else {
             (0, Probed::default())
         };
@@ -49965,15 +50178,27 @@ impl Reader {
                 if part_z {
                     n += self.part_count_z(seg, key)?;
                 } else {
-                    n += raw_count(seg)?;
+                    n += raw_count(seg, part_word.unwrap_or_else(|| seg.word(key)))?;
                 }
             }
         }
         for (i, seg) in l0.iter().enumerate() {
-            if 1 + i < start || !probed.piece(i).unwrap_or_else(|| holds(seg)) {
+            if 1 + i < start {
                 continue;
             }
-            n += raw_count(seg)?;
+            // As the read: what the tombstone pass found of the piece, or
+            // its fences and its filter asked now, by the word its ask
+            // took.
+            let j = l0.len() - 1 - i;
+            let w = match probed.piece(i) {
+                Some(false) => None,
+                Some(true) => Some(words.of(j, seg, key)),
+                None => words.held(j, seg, key),
+            };
+            let Some(w) = w else {
+                continue;
+            };
+            n += raw_count(seg, w)?;
         }
         for (i, fr) in st.frozen.iter().enumerate() {
             if fr_ix + i < start {
@@ -80902,6 +81127,468 @@ mod landing_facts {
             let back = BlockedBloom::from_words(&words).expect("whole blocks");
             assert_eq!(back.magic, b.magic, "a filter read back reduces as it did");
         }
+    }
+}
+
+#[cfg(test)]
+mod piece_words {
+    use super::*;
+
+    fn key(k: u32) -> Vec<u8> {
+        format!("key-{k:012}").into_bytes()
+    }
+
+    /// A level-0 piece of the keys `keys`, in order, written under a seed
+    /// of its own (`id`'s) and opened under the fences `lo` and `hi`, as a
+    /// seal's aligned piece is. The file may hold keys outside the fences,
+    /// as a piece's does that a cut left under two names.
+    fn piece(
+        dir: &Path,
+        id: u64,
+        keys: &[u32],
+        lo: &[u8],
+        hi: Option<&[u8]>,
+    ) -> std::sync::Arc<Seg> {
+        let opts = Options::default();
+        let mut sopts = Db::segment_opts(&opts);
+        sopts.seed = Some(flatindex::Seed::from_words([id, !id]));
+        let name = fenced_name(NAME_PCS, id, id, lo, hi);
+        let tmp = dir.join(format!("seal-{id:08}.tmp"));
+        let mut w = PieceWriter::create(&tmp, &sopts, 0, opts.inline_bytes).unwrap();
+        for &k in keys {
+            w.begin(&key(k)).unwrap();
+            w.value(format!("v{id}-{k}").as_bytes());
+            w.end_with(false).unwrap();
+        }
+        let (seg, ord) = w.finish_unsynced().unwrap();
+        drop(seg);
+        write_ord_unsynced(dir, &name, &ord).unwrap();
+        std::fs::rename(&tmp, dir.join(&name)).unwrap();
+        let seg = Seg::open(
+            dir,
+            &name,
+            false,
+            false,
+            true,
+            KeyCheck::AtOpen,
+            &Default::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            seg.key_hash,
+            flatindex::KeyHash::Seeded(sopts.seed.unwrap())
+        );
+        assert!(seg.bloom.is_some(), "a piece carries a filter");
+        std::sync::Arc::new(seg)
+    }
+
+    /// The words a read takes of the pieces over its key
+    /// (`PieceWords::ask`) are each piece's own: for more pieces than the
+    /// read asks ahead, every one under a seed of its own, some fenced
+    /// below the key and some above it, the word handed for a piece is
+    /// that piece's hash of the key; it is handed for the lookup where the
+    /// piece's fences hold the key and its filter lets the key through,
+    /// as the tests' own ask says (`Seg::may_hold`), and nowhere else, a
+    /// key the piece's file holds outside its fences included; and the
+    /// lookup by it finds the key in every piece that holds it and in no
+    /// other. A word taken under another piece's seed finds nothing, and
+    /// under debug assertions the piece refuses it (`Seg::bits`).
+    #[test]
+    fn a_read_hands_each_piece_its_own_word() {
+        let dir =
+            std::env::temp_dir().join(format!("supdb-next-piece-words-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        const PIECES: u32 = PLACED_ASKS as u32 + 4;
+        // The fences by turn: open, a middle range, and from a key up.
+        let fences = |s: u32| -> (Vec<u8>, Option<Vec<u8>>) {
+            match s % 3 {
+                0 => (Vec::new(), None),
+                1 => (key(1_000), Some(key(3_000))),
+                _ => (key(2_000), None),
+            }
+        };
+        let within = |s: u32, k: u32| match s % 3 {
+            0 => true,
+            1 => (1_000..3_000).contains(&k),
+            _ => k >= 2_000,
+        };
+        // What a piece's file holds, its fences aside, and what the piece
+        // holds: the file's keys within the fences.
+        let filed = |s: u32, k: u32| k < 4_000 && (k % PIECES == s || k % 5 == s % 5);
+        let holds = |s: u32, k: u32| filed(s, k) && within(s, k);
+        let l0: Vec<std::sync::Arc<Seg>> = (0..PIECES)
+            .map(|s| {
+                let keys: Vec<u32> = (0..4_000).filter(|&k| filed(s, k)).collect();
+                assert!(keys.len() > 100, "piece {s} holds keys");
+                let (lo, hi) = fences(s);
+                piece(&dir, u64::from(s) + 1, &keys, &lo, hi.as_deref())
+            })
+            .collect();
+        assert!(l0.len() > PLACED_ASKS, "pieces older than the asks reach");
+        // Every piece's word of one key is its own.
+        let one = key(2_500);
+        let mut seen: Vec<u64> = l0.iter().map(|s| s.key_hash.hash(&one)).collect();
+        seen.sort_unstable();
+        seen.dedup();
+        assert_eq!(seen.len(), l0.len(), "a seed a piece");
+        let mut probes: Vec<Vec<u8>> = (0..4_200).step_by(7).map(key).collect();
+        probes.extend([
+            Vec::new(),
+            vec![0xff; 16],
+            key(999),
+            key(1_000),
+            key(2_999),
+            key(3_000),
+        ]);
+        let (mut found, mut passed, mut out, mut late) = (0u32, 0u32, 0u32, 0u32);
+        let (mut shut, mut shut_late) = (0u32, 0u32);
+        for p in &probes {
+            let k: Option<u32> = std::str::from_utf8(p)
+                .ok()
+                .and_then(|t| t.strip_prefix("key-"))
+                .and_then(|t| t.parse().ok());
+            let mut words = PieceWords::unasked();
+            words.ask(&l0, p);
+            assert_eq!(words.n, PLACED_ASKS, "the newest pieces' words");
+            for (i, seg) in l0.iter().enumerate() {
+                let s = i as u32;
+                let in_fences = match k {
+                    Some(k) => within(s, k),
+                    // The empty key is below every fence and the key of
+                    // 0xff bytes above every one.
+                    None => p.is_empty() && s.is_multiple_of(3) || !p.is_empty() && s % 3 != 1,
+                };
+                let j = l0.len() - 1 - i;
+                let of = words.of(j, seg, p);
+                assert_eq!(seg.bits(of), seg.key_hash.hash(p), "piece {s}, {p:?}");
+                let held = words.held(j, seg, p);
+                assert_eq!(
+                    held.is_some(),
+                    seg.may_hold(p),
+                    "piece {s}, {p:?}: the filter"
+                );
+                if !in_fences {
+                    assert!(held.is_none(), "piece {s}, {p:?}: the fences");
+                    out += 1;
+                    // A key the file holds, which the filter lets through
+                    // and the fences alone keep out.
+                    if k.is_some_and(|k| filed(s, k)) {
+                        assert!(seg.filter_may(of), "piece {s}, {p:?}: a filter's own key");
+                        shut += 1;
+                        shut_late += u32::from(j >= PLACED_ASKS);
+                    }
+                }
+                let has = k.is_some_and(|k| holds(s, k));
+                match held {
+                    Some(w) => {
+                        passed += 1;
+                        assert_eq!(
+                            seg.raw().lookup_hashed(p, seg.bits(w)).is_some(),
+                            has,
+                            "piece {s}, {p:?}: the lookup by the word handed"
+                        );
+                        found += u32::from(has);
+                        late += u32::from(has && j >= PLACED_ASKS);
+                    }
+                    None => assert!(!has, "piece {s}, {p:?}: a piece's key its filter refused"),
+                }
+            }
+        }
+        // What the loop met: keys found, by pieces past the asks too;
+        // filters that turned a key away within the fences; and fences
+        // that left a key out.
+        assert!(
+            found > 1_000 && late > 50,
+            "{found} found, {late} past the asks"
+        );
+        assert!(
+            passed < found + found / 4,
+            "{passed} passed a filter, {found} held"
+        );
+        assert!(out > 5_000, "{out} left out by a fence");
+        assert!(
+            shut > 100 && shut_late > 5,
+            "{shut} of a file's keys kept out by a fence alone, {shut_late} past the asks"
+        );
+        // A word under one piece's seed is no other piece's: it finds
+        // nothing there.
+        let (a, b) = (&l0[0], &l0[3]);
+        let both: Vec<u32> = (0..4_000).filter(|&k| holds(0, k) && holds(3, k)).collect();
+        assert!(both.len() > 20, "keys the two open pieces both hold");
+        for &k in &both {
+            let p = key(k);
+            assert!(b.raw().lookup_hashed(&p, b.key_hash.hash(&p)).is_some());
+            assert!(
+                b.raw().lookup_hashed(&p, a.key_hash.hash(&p)).is_none(),
+                "key {k} found by another piece's word"
+            );
+        }
+        drop(l0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Each of the point read's paths, called by name over one store,
+    /// answers as the model does where it answers at all: a partition
+    /// under five pieces of a seal each, every piece under a seed of its
+    /// own and several holding the key, then a sixth with tombstones, a
+    /// live table over them, and that table sealed. The placed read, the layered read, the
+    /// general read and the count each take the pieces' words from the
+    /// read's asks, the general read's and the count's through the
+    /// tombstone pass once a tombstone stands; a word handed to the wrong
+    /// piece finds nothing there and is refused (`Seg::bits`). The
+    /// two-source read first, over the partition alone, and it and the
+    /// placed read again by the partition's word an ask ahead took
+    /// (`Fell`).
+    #[test]
+    fn each_read_over_pieces_answers_as_the_model() {
+        let dir = std::env::temp_dir().join(format!(
+            "supdb-next-piece-words-reads-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        // `shared_fall_always`, so that a read may take its partition's
+        // word ahead of the live table (`Reader::fall_ask`) whatever the
+        // handle has seen.
+        let opts = Options {
+            zpages: ZPages::Off,
+            l0_trigger: 64,
+            shared_fall_always: true,
+            ..Options::default()
+        };
+        let mut db = Db::create(&dir, opts).unwrap();
+        let mut model: std::collections::BTreeMap<Vec<u8>, Vec<Vec<u8>>> = Default::default();
+        let add = |db: &mut Db,
+                   model: &mut std::collections::BTreeMap<_, Vec<Vec<u8>>>,
+                   k: u32,
+                   v: String| {
+            db.append(&key(k), v.as_bytes());
+            model.entry(key(k)).or_default().push(v.into_bytes());
+        };
+        // The partition: the even keys.
+        for k in (0..2_000).step_by(2) {
+            add(&mut db, &mut model, k, format!("v0-{k}"));
+        }
+        db.commit().unwrap();
+        db.flush().unwrap();
+        assert_eq!(db.levels(), (1, 0), "a partition, no piece");
+        let probes: Vec<Vec<u8>> = (0..2_010)
+            .map(key)
+            .chain([Vec::new(), vec![0xff; 16], b"key-".to_vec()])
+            .collect();
+        let all = probes.len() as u32;
+        // The two-source read over the partition alone, by the word it
+        // takes itself and by the one the ask ahead took (`Fell`).
+        {
+            let _e = db.enter();
+            let st = db.state();
+            let mut lone = 0;
+            for p in &probes {
+                let want = model.get(p).cloned().unwrap_or_default();
+                let fell = db.fall_ask(st, p);
+                assert!(
+                    fell.is_some_and(|f| f.part.is_some()),
+                    "the ask ahead took the partition's word"
+                );
+                for pre in [None, fell] {
+                    let mut got: Vec<Vec<u8>> = Vec::new();
+                    let mut f = |v: &[u8]| got.push(v.to_vec());
+                    if let Some(n) = db.read_lone(st, p, false, pre, &mut f) {
+                        assert_eq!(
+                            n.unwrap() as usize,
+                            want.len(),
+                            "the two-source read's count: {p:?}"
+                        );
+                        assert_eq!(got, want, "the two-source read: {p:?}");
+                        lone += 1;
+                    }
+                }
+            }
+            assert_eq!(lone, 2 * all, "every two-source read answered, both ways");
+        }
+        // Five pieces over it: a fifth of the keys in each, and every
+        // seventh key in all five.
+        for r in 0..5u32 {
+            for k in 0..2_000 {
+                if k % 5 == r || k % 7 == 0 {
+                    add(&mut db, &mut model, k, format!("p{r}-{k}"));
+                }
+            }
+            db.commit().unwrap();
+            db.seal().unwrap();
+            db.settle().unwrap();
+            assert_eq!(db.levels(), (1, r as usize + 1), "a piece a seal");
+        }
+        // Every path over every probe: (placed, layered) reads that
+        // answered, which the others are held to as well as the model.
+        // The placed read by the words it takes itself, and again by the
+        // partition's word from the ask ahead (`Fell`).
+        let check =
+            |db: &Db, model: &std::collections::BTreeMap<Vec<u8>, Vec<Vec<u8>>>, when: &str| {
+                let _e = db.enter();
+                let st = db.state();
+                let (mut placed, mut layered) = (0u32, 0u32);
+                for p in &probes {
+                    let want = model.get(p).cloned().unwrap_or_default();
+                    let mut got: Vec<Vec<u8>> = Vec::new();
+                    let n = db
+                        .read_sources(st, p, |v: &[u8]| got.push(v.to_vec()))
+                        .unwrap();
+                    assert_eq!(got, want, "{when}, the general read: {p:?}");
+                    assert_eq!(
+                        n as usize,
+                        want.len(),
+                        "{when}, the general read's count: {p:?}"
+                    );
+                    assert_eq!(
+                        db.count_in(p).unwrap() as usize,
+                        want.len(),
+                        "{when}, the count: {p:?}"
+                    );
+                    let fell = db.fall_ask(st, p);
+                    assert!(
+                        fell.is_some_and(|f| f.part.is_some()),
+                        "{when}: the ask ahead took the partition's word"
+                    );
+                    let mut answered = [false; 2];
+                    for (way, pre) in [None, fell].into_iter().enumerate() {
+                        got.clear();
+                        let mut f = |v: &[u8]| got.push(v.to_vec());
+                        if let Some(n) = db.read_placed(st, p, false, pre, &mut f) {
+                            assert_eq!(
+                                n.unwrap() as usize,
+                                want.len(),
+                                "{when}, the placed read's count, way {way}: {p:?}"
+                            );
+                            assert_eq!(got, want, "{when}, the placed read, way {way}: {p:?}");
+                            answered[way] = true;
+                        }
+                    }
+                    assert_eq!(
+                        answered[0], answered[1],
+                        "{when}: the placed read both ways: {p:?}"
+                    );
+                    placed += u32::from(answered[0]);
+                    got.clear();
+                    let mut f = |v: &[u8]| got.push(v.to_vec());
+                    if let Some(n) = db.read_layers(st, p, &mut f) {
+                        assert_eq!(
+                            n.unwrap() as usize,
+                            want.len(),
+                            "{when}, the layered read's count: {p:?}"
+                        );
+                        assert_eq!(got, want, "{when}, the layered read: {p:?}");
+                        layered += 1;
+                    }
+                }
+                (placed, layered)
+            };
+        // The premise: five pieces over the one range, a seed each, and
+        // keys that several of them hold.
+        {
+            let _e = db.enter();
+            let st = db.state();
+            let l0 = st.pieces_over(st.parts, 0);
+            assert_eq!((st.parts, l0.len()), (1, 5));
+            let one = key(700);
+            let mut seen: Vec<u64> = l0.iter().map(|s| s.key_hash.hash(&one)).collect();
+            seen.sort_unstable();
+            seen.dedup();
+            assert_eq!(seen.len(), 5, "a seed a piece");
+            assert!(
+                l0.iter()
+                    .all(|s| s.raw().lookup_hashed(&one, s.key_hash.hash(&one)).is_some()),
+                "key 700 in every piece"
+            );
+            assert!(!st.has_tombstones(), "no tombstone yet");
+        }
+        assert_eq!(
+            check(&db, &model, "five pieces"),
+            (all, all),
+            "every read answered on both paths"
+        );
+        // A sixth piece, of tombstones each with a value after it: a
+        // record of the common shape still, as every record so far is.
+        for k in (0..2_000).step_by(11) {
+            db.delete(&key(k));
+            model.insert(key(k), Vec::new());
+            add(&mut db, &mut model, k, format!("t-{k}"));
+        }
+        db.commit().unwrap();
+        db.seal().unwrap();
+        db.settle().unwrap();
+        assert_eq!(db.levels(), (1, 6), "the piece of tombstones");
+        {
+            let _e = db.enter();
+            assert!(db.state().has_tombstones(), "a tombstone stands");
+        }
+        assert_eq!(
+            check(&db, &model, "a piece of tombstones"),
+            (all, all),
+            "every read answered on both paths"
+        );
+        // A live table over all of it, with values and tombstones.
+        let bare = |k: u32| !k.is_multiple_of(13) && k.is_multiple_of(17);
+        for k in 0..2_010 {
+            if k % 13 == 0 {
+                add(&mut db, &mut model, k, format!("l-{k}"));
+            } else if bare(k) {
+                db.delete(&key(k));
+                model.insert(key(k), Vec::new());
+            }
+        }
+        db.commit().unwrap();
+        assert_eq!(check(&db, &model, "a live table over them"), (all, all));
+        // And that table sealed, a seventh piece: a tombstone with no
+        // value after it is no record of the common shape, and the lean
+        // reads leave its key to the general one, with any key whose
+        // probe meets such a record of its tag on the way, which follows
+        // the seeds drawn. Every path that answers still answers as the
+        // model.
+        db.seal().unwrap();
+        db.settle().unwrap();
+        assert_eq!(db.levels(), (1, 7), "the live table's piece");
+        let bares = (0..2_010).filter(|&k| bare(k)).count() as u32;
+        let (placed, layered) = check(&db, &model, "a piece of bare tombstones");
+        assert!(
+            placed <= all - bares && layered <= all - bares && placed.min(layered) > all / 2,
+            "{placed} placed and {layered} layered reads of {all}, {bares} keys under a bare tombstone"
+        );
+        db.close().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A piece refuses a word taken under another piece's seed, in every
+    /// build that has debug assertions, which every test's has: the
+    /// check each read's hand-over is held to.
+    #[cfg(debug_assertions)]
+    #[test]
+    fn a_piece_refuses_anothers_word() {
+        let dir = std::env::temp_dir().join(format!(
+            "supdb-next-piece-words-refuse-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let keys: Vec<u32> = (0..200).collect();
+        let a = piece(&dir, 1, &keys, &[], None);
+        let b = piece(&dir, 2, &keys, &[], None);
+        let p = key(7);
+        assert_eq!(a.bits(a.word(&p)), a.key_hash.hash(&p));
+        let w = a.word(&p);
+        let refused = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| b.bits(w)));
+        drop((a, b));
+        let _ = std::fs::remove_dir_all(&dir);
+        let e = refused.expect_err("another piece's word taken");
+        let said = e
+            .downcast_ref::<String>()
+            .map(String::as_str)
+            .or_else(|| e.downcast_ref::<&str>().copied())
+            .unwrap_or("");
+        assert!(
+            said.contains("was handed to another segment"),
+            "the refusal's words: {said}"
+        );
     }
 }
 

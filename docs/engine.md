@@ -1140,7 +1140,10 @@ of a key's word, and a segment's index takes the low bits and the top
 byte). A read takes the key's word once under the live table's seed and
 each other source hashes the key under its own, which a segment from
 before seeds does by FNV-1a; the compact form's filter and the memo's key
-table take the segment's word (`BLOOM_SIG` 2).
+table take the segment's word (`BLOOM_SIG` 2). A segment's word is taken
+once a read, where the read asks for the segment's first lines, and handed
+to its filter and its lookup (`SegWord`), and with the word in hand a
+piece's filter is asked before its fences are compared (`PieceWords::held`).
 
 A segment's hash folds the key's words, each moved by a secret, and folds
 the result again under the other two, so that its spread is a random

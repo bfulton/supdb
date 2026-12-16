@@ -37,7 +37,8 @@ supdb::db::Reader::leave
 supdb::db::Reader::leave_looked
 supdb::db::Reader::advise
 supdb::db::State::pieces_over
-supdb::db::Seg::may_hold_kw
+supdb::db::Seg::may_hold_lazy
+supdb::db::PieceWords::held
 supdb::flatindex::Seed::hash
 supdb::db::key_cmp
 supdb::blob::Blob::read_exts
@@ -523,6 +524,15 @@ scan_at_probe::scans
 # of scripts/cost-red.sh (B). Each bound is its count in the run.
 ~read,read_z,read_s,work: supdb::db::KeyWord::of 24
 ~read,read_z,read_s,work: supdb::db::Seg::word 19
+# The tombstone pass of a read over every source is a call of its own
+# (`Reader::tomb_pass`): it took its question of a piece as a closure, a
+# copy of it inlined into each of its two callers, and takes the read's
+# words (`PieceWords`) now, one function both call. In `work`, the one
+# probe that runs it, it counts 52.1 an op where
+# `read_sources` loses 28.4 and `count` 16.2, the probe's total down 4.9
+# (COST_BASE=80ca119, the tree at 5ea3dc87c's successor). The bound is its
+# count in the run, rounded up.
+~work: supdb::db::Reader::tomb_pass 52.2
 ~read_z,read_s: supdb::db::Reader::part_read_z 2.6
 ~read_z,read_s: supdb::db::Reader::read_placed 2
 ~read_z: supdb::db::zpages::group_seek 0.45
