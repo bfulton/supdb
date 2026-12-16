@@ -1048,49 +1048,42 @@ pub struct Blob<B: Bytes> {
 }
 
 /// The thread's reused buffers for a source that cannot lend and for
-/// decompression. A reader is shared between threads, so the buffers are
-/// the thread's rather than the reader's; `Cell` rather than `RefCell` on
-/// purpose: they are held across a user callback, and a callback that
-/// re-enters the reader should get a fresh buffer rather than a panic. A
-/// host callback here is JavaScript.
+/// decompression, and which block and which chunk-aligned span of it the
+/// decompression buffer holds, for which reader. A reader is shared
+/// between threads, so the buffers are the thread's rather than the
+/// reader's; `Cell` rather than `RefCell` on purpose: they are held
+/// across a user callback, and a callback that re-enters the reader
+/// should get a fresh buffer rather than a panic. A host callback here
+/// is JavaScript.
+///
+/// The decompression buffer was once nothing more than a reused buffer:
+/// `with_run` decompressed the chunks covering one extent, handed them
+/// out, and kept no record of what was in the buffer. A run of values is
+/// laid down in key order, so a walk over them asks for the same chunk
+/// once per value -- about forty times over at four kibibyte chunks and
+/// hundred byte values. Remembering what is already decoded makes the
+/// walk pay once.
+///
+/// What `dec_at` says is said of the buffer in `dec`, and goes where the
+/// buffer goes: a read takes the buffer for its length and puts it back
+/// after its callback under what that buffer holds (`Blob::with_extent`).
+/// Put back with the record left as a read inside the callback had
+/// written it, of a buffer of its own, the next read of the inner read's
+/// place was served bytes nothing had decoded there (`tests/blob.rs`,
+/// `a_read_inside_a_read_leaves_every_later_read_right`).
 struct Scratch {
     raw: Cell<Vec<u8>>,
-    dec: Cell<Decoded>,
-}
-
-/// The decompression buffer, and which block and which span of it the
-/// buffer holds, for which reader.
-///
-/// The buffer was once nothing more than a reused buffer: `with_run`
-/// decompressed the chunks covering one extent, handed them out, and kept
-/// no record of what was in the buffer. A run of values is laid down in key
-/// order, so a walk over them asks for the same chunk once per value --
-/// about forty times over at four kibibyte chunks and hundred byte values.
-/// Remembering what is already decoded makes the walk pay once.
-///
-/// One value, taken and put back whole: what the buffer holds is said of
-/// the buffer and goes where it goes. The two were once two cells, and a
-/// read from inside a read's callback, finding the buffer taken, decoded
-/// into a fresh one and wrote what that one held into the thread's one
-/// record; the outer read then put its own buffer back under it, and the
-/// next read of the inner read's place was served bytes nothing had decoded
-/// there (`tests/blob.rs`,
-/// `a_read_inside_a_read_leaves_every_later_read_right`).
-#[derive(Default)]
-struct Decoded {
-    buf: Vec<u8>,
-    /// Reader id, block, and the span decoded.
-    at: Option<(u64, u32, usize, usize)>,
+    dec: Cell<Vec<u8>>,
+    /// Reader id, block, and the chunk-aligned span decoded.
+    dec_at: Cell<Option<(u64, u32, usize, usize)>>,
 }
 
 thread_local! {
     static SCRATCH: Scratch = const {
         Scratch {
             raw: Cell::new(Vec::new()),
-            dec: Cell::new(Decoded {
-                buf: Vec::new(),
-                at: None,
-            }),
+            dec: Cell::new(Vec::new()),
+            dec_at: Cell::new(None),
         }
     };
 }
@@ -2259,7 +2252,7 @@ impl<B: Bytes> Blob<B> {
             }
             let loc = self.loc_of(e.block)?;
             let (a, b) = chunk_span(&loc, e);
-            out.push((block_at(&loc, a)?, (b - a) as u64));
+            out.push((block_at(&loc, a), (b - a) as u64));
         }
         Ok(())
     }
@@ -2343,6 +2336,19 @@ impl<B: Bytes> Blob<B> {
         if let Some(cell) = self.verified.get(w) {
             cell.fetch_or(bit, AtomicOrdering::Relaxed);
         }
+    }
+
+    /// The span of a block the thread's decompression buffer holds, when
+    /// it is this reader's.
+    fn dec_at(&self) -> Option<(u32, usize, usize)> {
+        SCRATCH.with(|s| match s.dec_at.get() {
+            Some((id, b, lo, hi)) if id == self.id => Some((b, lo, hi)),
+            _ => None,
+        })
+    }
+
+    fn set_dec_at(&self, at: Option<(u32, usize, usize)>) {
+        SCRATCH.with(|s| s.dec_at.set(at.map(|(b, lo, hi)| (self.id, b, lo, hi))));
     }
 
     /// Verify only the chunks `lo..hi` of a block actually touches.
@@ -2459,7 +2465,7 @@ impl<B: Bytes> Blob<B> {
         let (c0, c1) = chunk_span(&loc, &e);
         let mut raw_buf = SCRATCH.with(|s| s.raw.take());
         let out = (|| -> Result<R> {
-            let raw = take(&self.src, block_at(&loc, c0)?, c1 - c0, &mut raw_buf)?;
+            let raw = take(&self.src, block_at(&loc, c0), c1 - c0, &mut raw_buf)?;
             if loc.is_plain() {
                 if a < c0 || b > c0 + raw.len() {
                     return Err(corrupt("extent runs past its block"));
@@ -2475,49 +2481,50 @@ impl<B: Bytes> Blob<B> {
                 return Err(corrupt("extent runs past its block"));
             }
             let mut dec = SCRATCH.with(|s| s.dec.take());
+            // What the buffer holds when the callback is called: what it
+            // is put back under.
+            let mut held = None;
             let r = (|| -> Result<R> {
-                if dec.buf.len() < un {
-                    dec.buf.resize(un, 0);
-                    dec.at = None;
+                if dec.len() < un {
+                    dec.resize(un, 0);
+                    self.set_dec_at(None);
                 }
-                // What the buffer holds of this block, when it is this
-                // reader's; nobody's while it is decoded into, so that a
-                // decode that fails leaves it so.
-                let have = match dec.at.take() {
-                    Some((id, blk, lo, hi)) if id == self.id && blk == e.block => Some((lo, hi)),
-                    _ => None,
-                };
-                let held = if loc.chunked {
+                if loc.chunked {
                     // Reuse when this extent falls inside the span the
                     // buffer already holds for this block: the chunks a
                     // decode says it decoded, at the block's own chunk
                     // size, which is the directory's and not this reader's.
-                    match have {
-                        Some((l, h)) if l <= a && b <= h => (l, h),
-                        _ => {
-                            self.decodes.fetch_add(1, AtomicOrdering::Relaxed);
-                            block::read_chunked_range(
-                                raw,
-                                un,
-                                a,
-                                b,
-                                &mut dec.buf[..un],
-                                self.opts.verify_checksums,
-                            )?
-                        }
+                    let have = self.dec_at();
+                    let hit = matches!(have, Some((blk, l, h))
+                        if blk == e.block && l <= a && b <= h);
+                    if !hit {
+                        self.set_dec_at(None);
+                        self.decodes.fetch_add(1, AtomicOrdering::Relaxed);
+                        let (lo, hi) = block::read_chunked_range(
+                            raw,
+                            un,
+                            a,
+                            b,
+                            &mut dec[..un],
+                            self.opts.verify_checksums,
+                        )?;
+                        self.set_dec_at(Some((e.block, lo, hi)));
                     }
                 } else {
                     self.verify(e.block, loc, raw, 0, 0, raw.len())?;
-                    if have != Some((0, un)) {
+                    let have = self.dec_at();
+                    if !matches!(have, Some((blk, 0, h)) if blk == e.block && h == un) {
+                        self.set_dec_at(None);
                         self.decodes.fetch_add(1, AtomicOrdering::Relaxed);
-                        block::decompress_into(raw, &mut dec.buf, un)?;
+                        block::decompress_into(raw, &mut dec, un)?;
+                        self.set_dec_at(Some((e.block, 0, un)));
                     }
-                    (0, un)
-                };
-                dec.at = Some((self.id, e.block, held.0, held.1));
-                f(&dec.buf[a..b])
+                }
+                held = self.dec_at();
+                f(&dec[a..b])
             })();
             SCRATCH.with(|s| s.dec.set(dec));
+            self.set_dec_at(held);
             r
         })();
         SCRATCH.with(|s| s.raw.set(raw_buf));
@@ -3797,17 +3804,14 @@ fn round_to_pieces(v: &mut [(u64, u64)], sec_off: u64, hdr: &flatindex::Header) 
 }
 
 /// Where byte `at` of a block's stored bytes lies in the file. The block's
-/// offset is a word of the block table, which no checksum covers: one that
-/// with `at` passes the end of 64 bits names no place, and is damage.
-#[inline]
-fn block_at(loc: &BlockLoc, at: usize) -> Result<u64> {
-    match loc.off.checked_add(at as u64) {
-        Some(off) => Ok(off),
-        None => {
-            core::hint::cold_path();
-            Err(corrupt("the block table names a block past any file's end"))
-        }
-    }
+/// offset is a word of the block table, which no checksum covers, and the
+/// sum wraps where a damaged one would pass the end of 64 bits: the bytes
+/// read there are held to the block's checksums as any are, and a build
+/// with overflow checks is not stopped by a file. A checked sum was two
+/// instructions a value of a scan (`scripts/cost.sh`).
+#[inline(always)]
+fn block_at(loc: &BlockLoc, at: usize) -> u64 {
+    loc.off.wrapping_add(at as u64)
 }
 
 /// Where the fence lies in the section: from its offset array to the start

@@ -32,7 +32,7 @@
 supdb::db::Reader::read_all
 supdb::db::Reader::read_all_in
 supdb::db::Reader::part_read_z
-supdb::db::Reader::enter
+supdb::db::Reader::enter_in
 supdb::db::Reader::leave
 supdb::db::Reader::leave_looked
 supdb::db::Reader::advise

@@ -38316,26 +38316,52 @@ impl Reader {
     /// were fixed at the snapshot. The writer's own handle pins nothing
     /// and holds nothing: it publishes nothing while a borrow of itself
     /// is out. The guard ends the read.
+    ///
+    /// The guard is made here, in the caller, of the handle the caller
+    /// has, and the start itself answers nothing (`enter_in`): an
+    /// operation begun under a move of the handle's isolation leaves the
+    /// start by a jump (`enter_moved`), and a start that answered the
+    /// guard either kept the handle across a call for it, a register
+    /// saved and restored at every operation's start, or answered what
+    /// the jump did, which each caller then took from the answer, an
+    /// instruction an operation (`scripts/cost.sh`, read by instruction).
+    #[inline(always)]
     fn enter(&self) -> Entered<'_> {
+        self.enter_in();
+        Entered { r: self }
+    }
+
+    /// `enter`'s start, out of line.
+    #[inline(never)]
+    fn enter_in(&self) {
         self.enter_by(1)
     }
 
     /// `enter` for one of the writer's own operations (`Db::op`): deeper
     /// by `WRITER_OP`, which is how the handle knows it is in one, at the
     /// cost of the constant it adds and nothing counted beside it.
+    #[inline(always)]
     fn enter_writer(&self) -> Entered<'_> {
+        self.enter_writer_in();
+        Entered { r: self }
+    }
+
+    /// `enter_writer`'s start, out of line, as `enter_in` is `enter`'s.
+    #[inline(never)]
+    fn enter_writer_in(&self) {
         self.enter_by(1 + WRITER_OP)
     }
 
     #[inline(always)]
-    fn enter_by(&self, by: u32) -> Entered<'_> {
+    fn enter_by(&self, by: u32) {
         let depth = self.depth.get();
         self.depth.set(depth + by);
         if depth > 0 {
             if depth >= MOVED {
-                self.enter_moved(depth & !MARKS);
+                // A jump, and nothing kept across it (`enter`).
+                return self.enter_moved(depth & !MARKS);
             }
-            return Entered { r: self };
+            return;
         }
         if self.pin_slot.is_some() {
             // The writer's own: pinned and held, and read as its latest,
@@ -38388,7 +38414,6 @@ impl Reader {
                 }
             }
         }
-        Entered { r: self }
     }
 
     /// The end of an operation the guard ends (`Entered`, `Op`).
@@ -38416,6 +38441,14 @@ impl Reader {
         let depth = self.depth.get() - by;
         self.depth.set(depth);
         if depth > 0 {
+            // The depth read again, by a load of its own: tested on the
+            // value just stored, the count was kept in a register for it
+            // and every operation's end was a load, a decrement and a
+            // store where it had been a decrement in place, two
+            // instructions (`scripts/cost.sh`, read by instruction).
+            // SAFETY: a read of a field of `self`, which is borrowed;
+            // volatile only so that it is a load of its own.
+            let depth = unsafe { std::ptr::read_volatile(self.depth.as_ptr()) };
             if depth >= RESTED {
                 self.leave_marked(depth, by, census);
             }
@@ -43144,8 +43177,10 @@ impl Reader {
         // holds the handle's snapshot until its walk ends, which is how
         // this one knows, and walks by it and by the handle's tables,
         // which nothing below may then move.
-        if self.fs().scan_keys.try_borrow_mut().is_err() {
-            return self.scan_nested(from, limit, f);
+        // Asked only of a scan that is not the handle's one operation
+        // in progress, which the depth says in a compare.
+        if self.depth.get() != 1 && self.scan_inside() {
+            return self.scan_nested_of(from, limit, f);
         }
         self.advise(!self.scan_wants_readahead(span));
         // `Prefetch` never changes mode, so `advise` above is a no-op for it.
@@ -43305,7 +43340,8 @@ impl Reader {
         true
     }
 
-    /// A scan made from inside a scan's callback through the same handle.
+    /// A scan made from inside a scan's callback through the same handle
+    /// (`scan_body`).
     ///
     /// The scan it is inside is in the middle of its walk: it holds the
     /// handle's snapshot of the unsealed keys and, where it walks by the
@@ -43321,13 +43357,19 @@ impl Reader {
     /// callback, at the state and the commit the handle reads there; what
     /// it gives up is the block cache's forms, and the advice, which stays
     /// the outer scan's.
-    #[cold]
+    ///
+    /// Its callback is walked as a trait object, so that the walks below
+    /// are compiled for it once, here, and a scan outside any callback
+    /// keeps the one call of each that the compiler writes into it:
+    /// called from here as well with the caller's own type,
+    /// `scan_partitions` stood apart from every scan, thirty-five
+    /// instructions a scan (`scripts/cost.sh`).
     #[inline(never)]
-    fn scan_nested<F: FnMut(&[u8], &[u8])>(
+    fn scan_nested(
         &self,
         from: &[u8],
         limit: usize,
-        f: F,
+        f: &mut dyn FnMut(&[u8], &[u8]),
     ) -> Result<usize> {
         let unsealed = self.nested_snapshot()?;
         let mc = unsealed.cursor(from);
@@ -43335,6 +43377,27 @@ impl Reader {
             return self.scan_partitions(from, limit, mc, &unsealed, f);
         }
         self.scan_merged(from, limit, mc, &unsealed, f)
+    }
+
+    /// `scan_nested` for a callback of the caller's type, which it takes
+    /// by value, out of line and off the scan's path.
+    #[cold]
+    #[inline(never)]
+    fn scan_nested_of<F: FnMut(&[u8], &[u8])>(
+        &self,
+        from: &[u8],
+        limit: usize,
+        mut f: F,
+    ) -> Result<usize> {
+        self.scan_nested(from, limit, &mut f)
+    }
+
+    /// Whether a scan of this handle's is in the middle of its walk: it
+    /// holds the handle's snapshot until the walk ends (`scan_body`).
+    #[cold]
+    #[inline(never)]
+    fn scan_inside(&self) -> bool {
+        self.fs().scan_keys.try_borrow_mut().is_err()
     }
 
     /// The unsealed keys in order for `scan_nested`: the frozen tables'

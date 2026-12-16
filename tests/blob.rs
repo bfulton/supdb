@@ -2568,7 +2568,8 @@ fn a_damaged_chunk_directory_fails_the_read_or_answers_right() {
 /// table's words are covered by no checksum, and the place of a run in a
 /// block stored as it is, is the block's offset and the run's chunk
 /// summed: the sum passed the end of its word, which a build with overflow
-/// checks stopped the process at.
+/// checks stopped the process at. It wraps, and what is read there fails
+/// the block's checksums.
 #[test]
 fn a_block_offset_at_the_end_of_its_word_is_refused() {
     for compress in [false, true] {
