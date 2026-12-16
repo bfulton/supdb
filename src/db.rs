@@ -84457,15 +84457,21 @@ mod shared_table {
     /// `ldapr`. On aarch64 without it the store is `stlr` and the load
     /// `ldar`, which ARMv8 orders: four million rounds of hosted ARM Linux
     /// showed no miss, and there the line is read and nothing asked. Runs
-    /// of 200,000 rounds until one shows it, twenty at most; under
-    /// qemu-user and the cover and tsan groups' instrumentation the outcome
-    /// is not asked for (`supdb_emulated`, `supdb_cover`, `supdb_tsan`), and
-    /// the rounds still run.
+    /// of 200,000 rounds until one shows it, two hundred at most: hosted
+    /// Apple silicon shows it about once in a million rounds (sixteen
+    /// misses in the eighteen million rounds of fifteen runs of this
+    /// test, the longest wait 3,200,000 rounds and one run of 4,000,000
+    /// with none, which a cap of twenty runs failed), where x86-64 shows
+    /// ten or more in each run; forty million rounds there are about a
+    /// minute.
+    /// Under qemu-user and the cover and tsan groups' instrumentation the
+    /// outcome is not asked for (`supdb_emulated`, `supdb_cover`,
+    /// `supdb_tsan`), and the rounds still run.
     #[test]
     fn two_writers_inserting_at_once_without_the_fence_can_leave_the_length_short() {
         let _alone = crate::db::spin_alone();
         let (mut ran, mut missed) = (0, 0);
-        while missed == 0 && ran < 20 * 200_000 {
+        while missed == 0 && ran < 200 * 200_000 {
             missed += advance_rounds(200_000, true);
             ran += 200_000;
         }

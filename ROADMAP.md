@@ -197,16 +197,21 @@ such citation to its commit.
   -- run --scale quick --reps 1 --top 100000 --bottom 100000 --arms
   supdb-ingest`, both orders) and 0.998x [0.917, 1.060] at ten (`... --rounds
   8 -- ab --arms supdb-ingest,supdb-heldnoframes --size 100000 --passes
-  load,lag --reps 10`), neither of which excludes the hosted figure. Not
-  known: whether the head's rounds on the hosted runners are the base's
-  with more of them in the slow shape, which is memory placement, or
-  every round shifted, which is a cost an update; the slice's rows by
-  round say which. Beside it, the definition: a burst of a thousand
-  updates timed once is a cell of a millisecond, and three hundred
-  updates at thirty thousand keys, so whether the one percent point is a
-  cell at these rungs is open. Done when the cell is named by a count
-  taken on a machine that shows it, or the point is a cell long enough to
-  carry its statistic, and the pairing reads it level.
+  load,lag --reps 10`), neither of which excludes the hosted figure. Against
+  `80ca119` at `b8468908b` the cell read 0.960x [0.917, 1.009] and 0.957x
+  [0.919, 0.999] in two sittings of the quick gate (`ci` runs 49818891242
+  and 49818968650), and the same point read 0.89x to 1.03x across the
+  nine arms, worse in one arm a sitting (`supdb-noadvice` in the first,
+  this one in the second) and in no arm twice. Not known: whether the
+  head's rounds on the hosted runners are the base's with more of them in
+  the slow shape, which is memory placement, or every round shifted,
+  which is a cost an update; the slice's rows by round say which. Beside
+  it, the definition: a burst of a thousand updates timed once is a cell
+  of a millisecond, and three hundred updates at thirty thousand keys, so
+  whether the one percent point is a cell at these rungs is open. Done
+  when the cell is named by a count taken on a machine that shows it, or
+  the point is a cell long enough to carry its statistic, and the pairing
+  reads it level.
 - [ ] **The first read after an ordered recovery, 0.85x of 80ca119.**
   One suite over two engines, 80ca119's and 5c38c6b9's (80ca119's `bench`
   built over each engine's `src/`, `Cargo.toml` and `Cargo.lock`), two
@@ -230,10 +235,27 @@ such citation to its commit.
   0.86x, medians of 180 alternated reads). What it is: a cost of the first
   read alone, in the microseconds after the open returns. The next read,
   of another key, is level (3.73 against 3.71 us, medians of 240), and so
-  is the first read taken 2 ms after the open (0.98x). Done when the
-  line, the page-table walk or the wait the first read meets on this
-  engine and not on 80ca119's is named by a stamp inside the read, fixed,
-  and the pairing above reads within a tenth.
+  is the first read taken 2 ms after the open (0.98x). One hash a segment
+  a read (`b8468908b`) added to it: against `5ea3dc87c` the first read
+  reads 0.907x [0.883, 0.941] and the first after a cold open 0.930x
+  [0.868, 0.960] at thirty thousand keys on `supdb-heldnoframes`, the
+  shuffled recovery's and LMDB's within (`python3
+  bench/scripts/alternate.py run BASE HEAD OUT --first base|head --rounds
+  60 --set SUPDB_HASH_SEED=3,4 -- ab --arms supdb-heldnoframes,lmdb --size
+  30000 --passes recover --reps 5`, two sittings, then `alternate.py
+  read`), and the quick gate of `ci` run 49818814532 reads the three
+  first reads after an ordered recovery below the base's in 102 of 108
+  engine cells, 0.93x at the median and 19 worse, the shuffled
+  recoveries and the comparators level. By count that get is 874
+  instructions in both builds and misses 91 lines of code against 82
+  and 26 of data against 25
+  (`SUPDB_HASH_SEED=3,4 valgrind --tool=callgrind --cache-sim=yes --collect-atstart=no --toggle-collect='<supdb_bench::engines::Supdb as supdb_bench::engines::Engine>::get' --dump-after='supdb_bench::run::phase_mark' bench ab --arms supdb-heldnoframes,supdb-heldnoframes --size 30000 --one-process --reps 1 --passes recover`,
+  the dump after the pass's end mark): `Reader::read_sources` is laid
+  over nine more lines of code, which the process has not run before its
+  first read. Done when the line, the page-table walk or the wait the
+  first read meets on this engine and not on 80ca119's is named by a
+  stamp inside the read, fixed, and the pairing above reads within a
+  tenth.
 - [ ] **A form builder under a cipher out of the foreground's cores.** The
   first work after the first tag (the owner, 2026-11-29), which ships the
   builder as it is here. Under a cipher the form builder runs in the normal
@@ -706,38 +728,69 @@ such citation to its commit.
   arm's, the comparators' included; no banked row has them yet. Done when
   a full row at the final tree carries them, drawn as figures with the
   comparators' beside them.
-- [ ] **`ycsbs-E` at ten thousand keys behind `80ca119` on `supdb-ingest`,
-  where the mixes follow the load with nothing between.** The quick gate
-  against `80ca119` reads it worse at `01d893a0` (0.931, interval 0.885
-  to 0.983) and at `bd9bc7f1` (0.891, 0.831 to 0.932), and `54013813`
-  against `80ca119` reads it level (1.007). Locally, both builds from
-  `QUICK_BASE=80ca119 sh bench/scripts/quick-gate.sh build`, each
-  process `bench run --scale quick --reps 1 --top 10000 --bottom 10000
-  --arms supdb-ingest`, the head's with `--without beside,multi` as the
-  gate runs it, alternated a process at a time for 30 rounds: the head's
-  rate over the base's is 0.955 and 0.861 at the median in two sittings,
-  the head behind in 20 and 28 rounds, `ycsb-E`, `ycsbs-D` and `ycsbs-C`
-  beside it level. The mix is 1,666 operations, 1,585 scans of 50 and
-  81 inserts in one commit, about 1.3 ms. Level between the two by
-  count: instructions a scan 3,533 and 3,548 and an insert 2,937 and
-  2,930 (callgrind cut at `phase_mark`), first-touch faults (3 to 19 on
-  the reader, none on the upkeep), scan walks (2,825), TLB and call
-  interrupts, and the window's syscalls (`strace -f -tt -T -y`). The
-  time is the reader's own (its thread's CPU clock equals its wall on
-  the first scan), the scans after the first 2 to 7% slower, and the
-  first scan two-moded (about 30 or 100 to 135 µs) on both sides. With
-  `beside` run before the mixes, the scans after the first are level
-  against `54013813`. Taken away and still behind: both builds with their
-  functions aligned to 64 bytes (`-Cllvm-args=-align-all-functions=6`),
-  0.924; the upkeep's tick and the platform's reading held while a mix
-  runs (the reads inside the mixes 10 to 1), 0.890. What is left
-  uncounted is the memory side, which this guest has no counter for;
-  callgrind's cache model doubles the instruction misses across the scan
-  loop on equal instructions. Done when the final timing against
-  `80ca119` reads the cell within.
 
 ## Low priority
 
+- [ ] **A store opened from C.** The library exports no C interface to a
+  store: `src/wasmapi.rs` is the browser reader's, over a finished
+  segment. `experiments/ffi/capi/` is a C ABI over a store, written for a
+  measurement and built by no check: it opens under one arm's options,
+  restated there, and it appends, commits, flushes and reads a key. Done
+  when a header and a library built from this repository open a store
+  under the caller's options and write, commit, read, scan and close it,
+  with a handle for a second thread's reads, a group of
+  `scripts/check.sh` builds and tests them, and a usage guide for C
+  stands.
+- [ ] **A store opened from Python.** `experiments/ffi/supdbpy.c` is a
+  CPython type over the experiment's C ABI that reads a key, as bytes or
+  as a view of the store's own, and writes nothing; no check builds it.
+  Done when a Python package opens, writes, commits, reads and scans a
+  store, a group of `scripts/check.sh` builds and tests it, and a usage
+  guide for Python stands.
+- [ ] **A store opened from JavaScript.** `web/` reads a finished segment
+  through the wasm module, in a browser and, in its tests, under Node,
+  and opens no store: nothing in JavaScript writes or commits. Done when
+  a package for a JavaScript runtime outside the browser opens, writes,
+  commits, reads and scans a store, a group of `scripts/check.sh` builds
+  and tests it, and a usage guide for JavaScript stands.
+- [ ] **`sup`, a command that opens a store.** The crate builds a library
+  and no binary. `examples/crypt.rs` encrypts, decrypts and reads the
+  header of a finished file from a command line, and `scripts/layout.py`
+  reads every file of a store from `docs/layout.md`. No call checks every
+  block of a store: a block is checked by the read that reaches it. And
+  `Db::stats` counts the store's work, not its keys and bytes. Ubuntu's
+  `sup` package (the Software Upgrade Protocol) installs a command of
+  that name. Done when `sup`, a binary built from this repository, gets,
+  puts, deletes and scans a store's keys, checkpoints it, says what it
+  holds (its format, its keys, its bytes), verifies every block of it,
+  and encrypts and decrypts a finished file, a group of
+  `scripts/check.sh` tests it, and `README.md` shows it.
+- [ ] **`supdev`, one command for the work on the tree.** Setting up is
+  `scripts/deps.sh`, the checks are `scripts/check.sh` and its groups, a
+  pairing is `bench/scripts/pair.sh`, and a change is held against its
+  base by two of the groups, `pair` and `quick`, which
+  `bench/scripts/alternate.py` reads; sixty scripts stand under
+  `scripts/` and `bench/scripts/`, and what a change is held to on its
+  way to `main` is told in `bench/DESIGN.md` (the pairing gate) and again
+  in `CONTRIBUTING.md`, both `CLAUDE.md` and `ci.yml`. Done when `supdev`,
+  one command at the root, sets up, checks, measures a cell or a row, and
+  holds a change at each of three events (a default changed, a request
+  opened, a merge to `main`) to one rule read from one place: the cells
+  the change names are better, no other cell is worse, and the disk's
+  bytes and the recovery's time are shown and judged by nothing. The
+  events run tiers of the cells by time (under ten minutes, under thirty,
+  all of them), a tier's cells chosen by what is lost, what moved lately
+  and what a cell costs to run; and `README.md`, `CONTRIBUTING.md`, both
+  `CLAUDE.md` and the workflows name that command and restate none of
+  it.
+- [ ] **The tools in Rust.** Under `scripts/` and `bench/scripts/` stand
+  38 shell scripts and 22 Python programs, sixteen thousand lines, the
+  gates against a base among them (`bench/scripts/quick-gate.sh`,
+  `bench/scripts/alternate.py`). Done when `supdev` and `sup` are Rust
+  and nothing under either directory is shell or Python but what installs
+  the toolchain a Rust build needs (`scripts/toolchain.sh`), with the
+  second reader (`scripts/layout.py`), written from `docs/layout.md`
+  alone, still linking nothing of the crate.
 - [ ] **A quick slice past four fifths of its limit.** The `quick-slice`
   jobs' limit of 250 minutes is 1.3 times the longest slice as one run
   measured it (`ci.yml`), and the same slice of the same binaries spans
@@ -1341,7 +1394,7 @@ such citation to its commit.
   not (keys and values through the API, any file handed to the read-only
   readers or the wasm module); what each `Encryption` mode protects; what
   counts as a vulnerability; what an embedder must do; and what is said and
-  not fixed: the unkeyed index hash, a blob replaced only by rename, the
+  not fixed: a blob replaced only by rename, the
   browser's short-lived read-only credentials and its running `supdb.wasm`
   unhashed; under a kernel key, that a device read at several moments shows
   which blocks changed and can be put back block by block, and that `lock`
@@ -1812,3 +1865,59 @@ such citation to its commit.
   itself), its self-test feeds it the gate's present answers, and its
   counts at the default depths are printed beside DESIGN.md's at the
   commit that prints them.
+- [ ] **A keyed read's cost a source.** Every hash of a key is under a
+  seed, a table's its own and a file's drawn when the file is written
+  (`docs/engine.md`, hashes keyed against chosen keys). A point read with
+  one segment is cheaper for it than under FNV-1a, 439 instructions
+  against 482 at a hundred thousand keys, and each piece beyond it dearer
+  by about 47: 19 for the piece's word (`Seg::word`) and the rest its
+  filter's arithmetic, which one word for every piece let the compiler
+  take once a read. Over three pieces the cold rounds of `read-cold` read
+  965 a get against 865 at `80ca119`
+  (`valgrind --tool=callgrind --collect-atstart=no --toggle-collect='<supdb_bench::engines::Supdb as supdb_bench::engines::Engine>::get' --dump-after='supdb_bench::run::phase_mark' bench ab --arms supdb-heldnoframes,supdb-heldnoframes --size 100000 --one-process --reps 1 --passes load,read,read-threaded,scan,scan-threaded,mixes,scan-mixed,mixes-scrambled,read-cold`,
+  the dump of 16,384 gets, the census's and the clock's functions counted
+  out, at `b8468908b` and at `80ca119`); at three hundred thousand keys,
+  where the pieces have fences and the filter is asked before them, the
+  two are level. In the quick gate against `80ca119` at `b8468908b`, two
+  sittings (`ci` runs 49818891242 and 49818968650), `read-cold` reads
+  within a tenth in every arm at every size and `ycsbs-D` at three
+  hundred thousand keys in every arm; `ycsbs-D` at a hundred thousand
+  reads 0.96x to 1.00x across the nine arms, one cell of the eighteen
+  worse (`supdb-nocache`, 0.963x [0.937, 0.993]) and that cell within in
+  the other sitting. Open, each to be priced by a pairing: the filter's
+  finished word and block carried from a piece's ask to its test
+  (`PieceWords`); the order of the asks, which `Reader::read_placed`
+  takes ahead of the live table by a measurement made when an ask cost no
+  hash; a frozen table's seed compared and its word taken again at every
+  probe (`Reader::frozen_hash`); and `Reader::sweep_retired_states`, 99
+  instructions a read against 82 in a state that runs it at each read.
+  Done when the cold rounds' get over three pieces counts no more than
+  `80ca119`'s, with a seed a file kept, or each of the four is priced and
+  turned down in `bench/DESIGN.md`.
+- [ ] **`supdb-ingest`'s read p99 at three hundred thousand keys, 0.94x
+  of `80ca119` in two sittings of three.** The quick gate against
+  `80ca119` read `supdb-ingest`'s `read p99_us` at 300000 worse at
+  `b65bc146f` (0.936x [0.868, 0.987], `ci` run 49699735448) and in one of
+  the two sittings at `b8468908b` (0.939x [0.894, 0.995], run
+  49818968650; 0.990x [0.912, 1.084] in run 49818891242). The arm's read
+  rate at that size reads within in both sittings at `b8468908b`, one
+  thread and three, and the p99 of every other arm at that size within
+  in all three. Nothing is known of it but the cell: not whether the
+  quantity moves by a bucket of the histogram at this latency, nor which
+  change it came with. Done when two sittings of a pairing of the arm
+  alone (`python3 bench/scripts/alternate.py run BASE HEAD OUT --first
+  base|head --rounds 20 -- run --scale quick --reps 1 --top 300000
+  --bottom 300000 --arms supdb-ingest`, then `alternate.py read`) read
+  the cell within, or the read the p99 lands on is named by a count and
+  fixed.
+- [ ] **An install ends where a refresh fails on a source it does not
+  use.** `scripts/apt.sh` tries an install with the lists the host has
+  and fetches them afresh where that fails; where `apt-get update` ends
+  non-zero it stops, and the update ends non-zero when any source
+  refuses, one the packages do not come from included. In `ci` run
+  49818968650 a runner's lists named a `uuid-dev` the archive no longer
+  served, the refresh fetched Ubuntu's lists and was refused by
+  `packages.microsoft.com` (403), and `quick-row (ubuntu-24.04)` ended at
+  its set-up. Done when the second install is tried after a refresh that
+  fetched the lists of the sources its packages come from, and the
+  script's line names the source that refused.
