@@ -115,6 +115,9 @@ where the word is defined in the source, by the item's name;
 - **the three readers.** `Blob` over a source that lends, `Blob` over one
   that copies, and `SparseBlob`, which fetches only what a read plans. They
   are tested against each other (`tests/blob.rs`).
+- **byte source.** What a reader reads a segment through: a mapping, bytes
+  in memory, a page cache over a network, an envelope (`Bytes`,
+  `MmapBytes`, `VecBytes`).
 - **lend, slice.** A byte source *lends* when it hands out a borrow of its
   own memory and copies nothing (`Bytes::slice_at`). A reader that borrows
   everything is *zero-copy* (`Blob::zero_copy`). See also *lend* under
@@ -174,7 +177,8 @@ where the word is defined in the source, by the item's name;
   only when asked (`SyncPolicy`).
 - **held log.** Under `SyncPolicy::Explicit` a commit's frames stay in the
   process, a *held batch*, until a sync, a rotation or a cap writes them. A
-  held batch a durable manifest covers is dropped unwritten (`WalHeld`,
+  held batch a durable manifest covers is dropped unwritten. Writing the
+  held batches to the file is a *spill* (`WalHeld`,
   `Options::wal_hold_bytes`).
 - **barrier.** A sync the device must complete: of a file's data, or of the
   directory to make a name durable, a *directory barrier* (`Db::owes_sync`).
@@ -254,9 +258,11 @@ where the word is defined in the source, by the item's name;
 - **manifest.** The list of the store's live segments and the log sequence
   they cover. What it names is the store; what it does not is swept
   (`Manifest`).
-- **slot.** One of the two files, `manifest` and `manifest.alt`, a manifest
-  is written to. A publish never writes the slot holding the newest
-  manifest known durable (`SlotChoice`).
+- **slot.** (1) One of the two files, `manifest` and `manifest.alt`, a
+  manifest is written to. A publish never writes the slot holding the
+  newest manifest known durable (`SlotChoice`). (2) A reader's place in the
+  reader table, where it records its pin (`Readers::pin`). (3) A place in a
+  key section's hash table, which a key's seeded hash picks.
 - **pending.** Of a name in a slot: a segment named at its seal's landing
   before its sync, which the open takes only once it reads back whole. An
   arm (`Options::manifest_pending`).
@@ -297,9 +303,10 @@ where the word is defined in the source, by the item's name;
   block (`Cached`).
 - **raw form.** The segment as written. Every path can read it, and every
   other form falls back to it (`zselect::GATE_RAW`).
-- **compact form, z form.** A partition's records in groups that each
-  compress into one 4,096-byte page. It costs CPU on a read and saves page
-  faults (`zpages::ZPAGE`, `src/db/zpages.rs`).
+- **compact form, z form, block form.** A partition's records in groups
+  that each compress into one 4,096-byte page. It costs CPU on a read and
+  saves page faults. Beside the stride form it is called the *block form*
+  (`zpages::ZPAGE`, `src/db/zpages.rs`).
 - **form file.** The file that holds a partition's compact form, named
   `zpg-` (`ZFile`).
 - **group.** (1) The records compressed together inside a form file's page
@@ -312,7 +319,19 @@ where the word is defined in the source, by the item's name;
 - **stride form.** A form file's other body, for a partition whose keys are
   an exact run of numbers and whose values have one width: a value lies at
   its rank times the width, and nothing is searched (`ZStride`,
-  `zpages::StrideTrailer`).
+  `zpages::StrideTrailer`). The `stride` group runs the tests with it
+  forced (see *switch*); a key section's fence has a stride of its own
+  (*fence* (2)).
+- **convert.** (1) Move a partition between the stride form and the block
+  form as its reads change; each move is a build (`ZFile::stride_heat`,
+  `Options::zpages_stride_convert`). (2) In the block cache, turn a sparse
+  form a settle grew dense into a merged copy (`settle_converted`).
+- **warm.** Read a form file into the page cache once it is attached, on
+  the builder's thread at idle priority, so a restarted store's first
+  reads of it do not fault (`zfile::warm_file`, `Options::zpages_warm`).
+- **hot raw.** Under the controller, with the compact form serving, the
+  partitions whose reads cost the most served from the raw form instead,
+  within the memory budget (`Options::zpages_hot_raw`).
 - **sparse.** (1) The stride form for keys with gaps
   (`zpages::StrideSparse`). (2) A reader that fetches only the ranges a
   read plans (`SparseBlob`). (3) A block cache form that holds a few keys
@@ -337,7 +356,13 @@ where the word is defined in the source, by the item's name;
 - **stand down.** Of a mechanism: switched off while another is in use.
 - **block cache.** Merged copies of the partition blocks that scans read
   over unsealed keys, so a scan walks one sorted copy. Each built block is
-  a form (`Options::scan_block_cache`, `BlockTable`).
+  a form: *clean*, no unsealed key in it, the partition walked as it is;
+  *sparse*, a few slipped in at their ranks; a merged copy where they are
+  dense; or *wide*, the open last block, whose sources are merged as they
+  are walked (`Cached`, `Options::scan_block_cache`, `BlockTable`).
+- **shed.** Drop a built block of the block cache past its budget, the
+  least recently touched of a few sampled; a scan that wants it builds it
+  again (`Options::scan_cache_bytes`).
 - **upkeep.** Keeping the block cache's forms and the scan snapshot current
   with each commit's writes (`Upkeep`, `FormsState`).
 - **lend.** (1) The writer handing its upkeep to the upkeep thread through
@@ -350,6 +375,8 @@ where the word is defined in the source, by the item's name;
 - **ahead.** Asking for bytes or work before the walk reaches them: an
   advice to the kernel, or a builder running before a reader
   (`MERGE_AHEAD_WINDOW`, `Ahead`).
+- **trim.** Give the allocator's free pages back to the system, on a thread
+  of its own, once forms freed enough (`trim_free_memory`, `heap::trim`).
 - **fill.** (1) Packing records into a form file's page
   (`zpages::fill_page`). (2) Building a block cache form
   (`FormsState::fill_owed`).
@@ -370,6 +397,9 @@ where the word is defined in the source, by the item's name;
 - **epoch.** A counter bumped at each publish that replaces something. What
   was replaced is freed once no reader is pinned before the bump
   (`Readers`).
+- **quiet sweep.** The sweep a background thread makes once, before it
+  sleeps, over every list of what is retired, so nothing waits on a
+  sleeper to be freed (`Shared::sweep_quiet`).
 - **handle.** The read API on another thread (`Reader`, `Db::reader`).
 - **snapshot.** (1) The store as of now, held until released
   (`Reader::snapshot`). (2) The *scan snapshot*: the unsealed keys, sorted,
@@ -435,7 +465,9 @@ where the word is defined in the source, by the item's name;
 - **cost.** The group that counts, by function, the instructions a store in
   the clear pays an operation, against the base (`scripts/cost.sh`).
 - **switch.** An environment variable that reruns the tests in another
-  shape (`SUPDB_TEST_STRIDE`, `SUPDB_TEST_ONEFILE`).
+  shape: the `stride` group sets `SUPDB_TEST_STRIDE`, the stride form
+  forced, and the `onefile` group `SUPDB_TEST_ONEFILE`, the store in one
+  file.
 - **arm.** (1) An option kept so that the suite can price a shape against
   the default in one process (`Options`). (2) In the suite: see below.
 - **experiment, prototype.** Marks in an option's doc, `EXPERIMENT` and

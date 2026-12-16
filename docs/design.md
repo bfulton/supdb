@@ -18,15 +18,16 @@ writer, and any number of readers on other threads that take no lock.
 The design buys reads. A point read and an ordered scan are what it is
 built to answer fast, from a file mapped on a server and from a browser
 fetching byte ranges of the same file out of object storage. It pays for
-them first in bytes on disk, since nothing a reader touches is compressed
-by default. Each quantity the design is willing to lose is stated as one
+them first in bytes on disk: a segment is not compressed by default, and
+the compressed form of a partition is a second copy, built only where the
+store outgrows its memory (see [Forms](#forms)). Each quantity the design is willing to lose is stated as one
 in `bench/DESIGN.md`, with what the loss buys.
 
 Three decisions carry most of the rest:
 
 - **The index is read where it lies.** A segment's key index is a hash
   table over records in the file, laid out so that a lookup is arithmetic
-  on mapped bytes. Nothing of a partition is decoded at open or rebuilt in
+  on mapped bytes. Nothing of a segment is decoded at open or rebuilt in
   memory, so readers in different processes share one copy.
 - **A named file never changes.** Every file the manifest names is
   written once under a temporary name and renamed; the log and the
@@ -97,6 +98,7 @@ A store in the clear is a directory:
 | `zpg-*.zpg` | a segment's form file |
 | `direct-<id>.tmp` | a run of ordered ingest, not yet named |
 | `*.tmp` | any other file before its rename |
+| `cov-*`, `wal-<id>.aside`, `<name>.guard`, `dir-lost` | left by a recovery: a run an open took, a log set aside, a failed directory sync (each in the glossary) |
 
 The manifest names the live segments and the log sequence they cover; the
 log holds every commit past that sequence. A segment the manifest does
@@ -163,9 +165,9 @@ piece by piece at the first read that touches each (`Options::key_check`);
 a block's are verified by the read that reaches it. Damage fails the open
 or the read. It never answers as an absent key.
 
-One reader reads this format over any byte source (`Bytes`). Over a
-mapping it borrows every byte and copies nothing. Over a source that can
-only copy, it reads whole sections once. A third reader, `SparseBlob`,
+`Blob` reads this format over any byte source (`Bytes`): a mapping, bytes
+in memory, an envelope. Over a mapping it borrows every byte and copies
+nothing. Over a source that can only copy, it reads whole sections once. A third reader, `SparseBlob`,
 fetches only the ranges a read plans, for a segment behind a network: the
 superblock's extension and a head reserve let it open in one round trip.
 The three are tested against each other.
@@ -184,7 +186,9 @@ work on recent data, which is found in memory tables and overlapping
 pieces until a merge has placed it.
 
 A commit appends its batch to the log as frames, ends it with a commit
-frame, and, where the policy syncs, makes one `fdatasync`. The same writes
+frame, and, where the policy syncs, makes one `fdatasync`. Each record
+takes the next sequence number, one count for the whole store's history,
+so a manifest can say what it covers by one number. The same writes
 go into the live table, a hash table in memory, where reads find them.
 
 The log is laid in 4,096-byte pages. Each page begins with a header that
@@ -196,7 +200,10 @@ ends before it.
 
 When the live table reaches the seal threshold, the commit freezes it,
 starts a new one, and hands the frozen table to a seal thread, which
-writes it out as a segment. The log is not touched by a seal: it rotates
+writes it out as a segment. The segment work then *lands* the seal, in
+the order seals were handed, in two steps: readable, when its segment is
+published to readers and its frozen table let go, and durable, when its
+sync has returned and a manifest names it. The log is not touched by a seal: it rotates
 by size, and a log file is retired once a durable manifest covers every
 record in it, and kept to be taken again as a later log file
 (`Options::recycle_wal`). Commits continue while seals run; a bounded number of frozen
@@ -251,12 +258,13 @@ information the reader already holds.
 
 Where pieces lie wholly above their partition's last key, as an ordered
 load's do, they become partitions by rename and nothing is rewritten. This
-is promotion. A piece holding a delete with no value after it is not
-promoted.
+is promotion. A piece holding a key whose last write is a delete is not
+promoted, since a partition holds no key without a value: a scan counts a
+partition's records as the keys it answers.
 
 A delete is a tombstone. A read starts at the newest source that holds a
-tombstone for its key. Every merge writes the bottom level, so a tombstone
-never outlives a merge: values under it are dropped, and a key with nothing
+tombstone for its key. A merge writes partitions, and nothing lies below
+a partition, so a tombstone never outlives a merge: values under it are dropped, and a key with nothing
 left is left out.
 
 Both writers of segments, the seal and the merge, go through
@@ -381,8 +389,14 @@ The threads of a store:
   is the writer's, lent: one atomic word says who holds it, every
   hand-over is one operation on that word, and the writer never takes a
   lock the upkeep thread holds;
-- builders of form files, and the threads that warm, sample and trim
-  forms;
+- the **manifest thread**, which syncs the slots the segment work writes,
+  through a directory handle of its own;
+- a segment writer's **helper**, which syncs the file in slices as it is
+  written and hashes its key section's checksum pieces
+  (`SegmentOptions::sync_ahead`);
+- **form builders**, and beside them threads that warm a form file into
+  the page cache, sample a partition to choose its coding, and give the
+  allocator's free pages back once forms are freed (the trim thread);
 - under a cipher, the cache's evictor.
 
 `Db::settle` waits for the seals and merges in flight, joining the upkeep
@@ -418,8 +432,8 @@ is synced before a manifest names it, and the manifest is written last.
 
 An open takes the lock, reads both slots, takes the newest valid one, and
 checks the store's format version before anything else. It syncs both
-slots as it found them and holds the slot it takes to the directory before
-it removes or writes anything; where the slot cannot be the store, it
+slots as it found them and checks the slot it takes against the directory
+before it removes or writes anything; where the slot cannot be the store, it
 refuses and leaves every file as found. A log file whose first sector is
 zero is an empty log. Then it removes what the manifest does not name and
 replays the log, and the runs of ordered ingest, as one history past the

@@ -1629,12 +1629,13 @@ such citation to its commit.
   and keeps the failure only where that fails too (`Db::guard_names`);
   `docs/engine.md` and `docs/design.md` say so. Done when the owner's rule
   and the source say the same.
-- [ ] **A design a newcomer can read.** `docs/engine.md` is the record of
-  the measurements each decision cites, and the words the code, the tests
-  and the errors share (form, stride, landing, settle, look, door) are
-  defined nowhere. Done when a glossary defines each word once and a
-  design of a length to be read in a sitting says what the store is and
-  why, the measurements kept beside it.
+- [ ] **The crate's opening docs as current as the design.** The head of
+  `src/lib.rs` keeps the findings of the first design document, with their
+  figures and the history of which survived, where `CLAUDE.md` holds the
+  crate docs to factual, current and simple, and it calls a seal's output a
+  sorted run, where `docs/glossary.md` gives *run* a key's values and a run
+  of ordered ingest. Done when the crate root says what `docs/design.md`
+  says of the store, in the glossary's words, and points to it.
 - [ ] **An API a caller can program against.** An error is an `io::Error`
   with words, which the tests match on; a `Txn`'s read of its own writes
   searches them in order; a scan is given to a callback and there is no
