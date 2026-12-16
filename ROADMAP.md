@@ -1635,13 +1635,6 @@ such citation to its commit.
   defined nowhere. Done when a glossary defines each word once and a
   design of a length to be read in a sitting says what the store is and
   why, the measurements kept beside it.
-- [ ] **An API a caller can program against.** An error is an `io::Error`
-  with words, which the tests match on; a `Txn`'s read of its own writes
-  searches them in order; a scan is given to a callback and there is no
-  iterator; and no job builds the crates at the manifests' `rust-version`.
-  Done when errors are a type whose kinds a caller matches, a `Txn` reads
-  its writes by key, a scan can be held as an iterator with the callback's
-  rate unmoved, and a job builds at `rust-version`.
 - [ ] **A cursor that lends in place from the mapped walk.** A scan held as
   a cursor (`Reader::cursor`) copies each value it hands over, where the
   callback is lent each value in place, and on the ordered load's store it
@@ -1672,14 +1665,6 @@ such citation to its commit.
   the same. The spill is in a function the change reaches that is inlined
   into `scan`. Done when that function is named, the spill is taken out,
   `lag0_probe`'s `scan` reads 414,979 or less, and the bound is gone.
-- [ ] **Tests that wait for a count, and runs nobody starts.** Tests sleep
-  where a count would say the event happened, the test files each carry a
-  copy of the scratch-directory helper, nothing measures which lines the
-  tests reach, and the fuzz runs for as long as a gate lets it. Done when a
-  sleep in a test is an item with its reason, as an allowance is,
-  `tests/common` has the one helper, a coverage run names the engine's
-  lines no test reaches, and a scheduled job runs the fuzz for hours under
-  each switch and banks what it finds.
 - [ ] **Wave 1's lines no test reaches.** The code and tests merged after
   `tests/data/unreached.txt` was measured left 163 functions with lines no
   test reaches beyond their rows (a whole cover run of ddf5f02d), listed as
