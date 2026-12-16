@@ -50499,6 +50499,16 @@ impl Reader {
         }
     }
 
+    /// A test's: whether a merge's thread has written and dir-fsynced its
+    /// outputs and waits at `Db::hold_merge_landing`. A handle's, and so
+    /// the writer's: a test whose writer is parked on the merge reads it
+    /// from a thread beside it.
+    #[cfg(feature = "testing")]
+    #[doc(hidden)]
+    pub fn merge_waits_at_landing(&self) -> bool {
+        self.shared.merge_hold.load(AtomicOrdering::Acquire) & MERGE_HOLD_WAITING != 0
+    }
+
     /// A test's: `Db::merge_plan_waits` and `Db::retired_states` from a
     /// handle, read without entering, so that the read is not an
     /// operation whose end sweeps.
@@ -61585,14 +61595,6 @@ impl Db {
     pub fn seal_sync_fault_pending(&self) -> bool {
         self.shared.fail_seal_sync.load(AtomicOrdering::Acquire)
             || self.shared.fail_seal_dir_sync.load(AtomicOrdering::Acquire)
-    }
-
-    /// A test's: whether a merge's thread has written and dir-fsynced its
-    /// outputs and waits at `hold_merge_landing`.
-    #[cfg(feature = "testing")]
-    #[doc(hidden)]
-    pub fn merge_waits_at_landing(&self) -> bool {
-        self.shared.merge_hold.load(AtomicOrdering::Acquire) & MERGE_HOLD_WAITING != 0
     }
 
     /// A test's: the live log's next write hands the file the first
