@@ -39253,7 +39253,7 @@ impl Reader {
     /// Whether this handle's slot says it holds nothing of the store's
     /// files, in a store under a cipher: a cursor's rest.
     fn lent_nothing(&self) -> bool {
-        self.shared.pager.is_some()
+        attn_paged(self.attn.get())
             && !self.page_snap.get()
             && self.slot.or(self.pin_slot).is_some()
             && self.shared.readers.page_is_idle_at(self.own())
