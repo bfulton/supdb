@@ -720,26 +720,27 @@ such citation to its commit.
   a package for a JavaScript runtime outside the browser opens, writes,
   commits, reads and scans a store, a group of `scripts/check.sh` builds
   and tests it, and a usage guide for JavaScript stands.
-- [ ] **A command that opens a store.** The crate builds a library and no
-  binary. `examples/crypt.rs` encrypts, decrypts and reads the header of
-  a finished file from a command line, and `scripts/layout.py` reads
-  every file of a store from `docs/layout.md`. No call checks every block
-  of a store: a block is checked by the read that reaches it. And
-  `Db::stats` counts the store's work, not its keys and bytes. Done when
-  a binary built from this repository gets, puts, deletes and scans a
-  store's keys, checkpoints it, says what it holds (its format, its keys,
-  its bytes), verifies every block of it, and encrypts and decrypts a
-  finished file, a group of `scripts/check.sh` tests it, and `README.md`
-  shows it.
-- [ ] **One command for the work on the tree.** Setting up is
+- [ ] **`sup`, a command that opens a store.** The crate builds a library
+  and no binary. `examples/crypt.rs` encrypts, decrypts and reads the
+  header of a finished file from a command line, and `scripts/layout.py`
+  reads every file of a store from `docs/layout.md`. No call checks every
+  block of a store: a block is checked by the read that reaches it. And
+  `Db::stats` counts the store's work, not its keys and bytes. Ubuntu's
+  `sup` package (the Software Upgrade Protocol) installs a command of
+  that name. Done when `sup`, a binary built from this repository, gets,
+  puts, deletes and scans a store's keys, checkpoints it, says what it
+  holds (its format, its keys, its bytes), verifies every block of it,
+  and encrypts and decrypts a finished file, a group of
+  `scripts/check.sh` tests it, and `README.md` shows it.
+- [ ] **`supdev`, one command for the work on the tree.** Setting up is
   `scripts/deps.sh`, the checks are `scripts/check.sh` and its groups, a
   pairing is `bench/scripts/pair.sh`, and a change is held against its
   base by two of the groups, `pair` and `quick`, which
   `bench/scripts/alternate.py` reads; sixty scripts stand under
   `scripts/` and `bench/scripts/`, and what a change is held to on its
   way to `main` is told in `bench/DESIGN.md` (the pairing gate) and again
-  in `CONTRIBUTING.md`, both `CLAUDE.md` and `ci.yml`. Done when one
-  command at the root sets up, checks, measures a cell or a row, and
+  in `CONTRIBUTING.md`, both `CLAUDE.md` and `ci.yml`. Done when `supdev`,
+  one command at the root, sets up, checks, measures a cell or a row, and
   holds a change at each of three events (a default changed, a request
   opened, a merge to `main`) to one rule read from one place: the cells
   the change names are better, no other cell is worse, and the disk's
