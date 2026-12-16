@@ -86419,6 +86419,13 @@ mod finish_coding {
             SEAL_HOLD_DURABLE | SEAL_HOLD_READABLE
         };
         db.shared.seal_hold.fetch_or(hold, AtomicOrdering::AcqRel);
+        if before_names {
+            // The wait's one way out its wake (`Reader::set_wait_floor`):
+            // on the floor it ships with, a timeout that lands between the
+            // stop's flag and the stop's wake ends the wait by its own
+            // look, and the wake is counted for nobody.
+            db.shared.set_wait_floor(WAKE_TEST_FLOOR);
+        }
         db.seal().unwrap();
         let slots = |dir: &Path| {
             let mut v: Vec<(String, Vec<u8>)> = std::fs::read_dir(dir)
@@ -86557,9 +86564,14 @@ mod finish_coding {
             db.seal().unwrap();
             crate::bytes::wait_for("the seal's landing", || !db.in_flight().0);
         }
-        crate::bytes::wait_for("the merge at its directory's sync", || {
-            db.merge_waits_at_sync()
-        });
+        // Counted in flight too: the count is the segment work's thread's,
+        // published once the merge's thread is on its list
+        // (`Maint::publish_in_merge`), and the merge's thread can reach
+        // its hold first.
+        crate::bytes::wait_for(
+            "the merge at its directory's sync, counted in flight",
+            || db.merge_waits_at_sync() && db.in_flight().1,
+        );
         assert_eq!(
             db.in_flight(),
             (false, true),
