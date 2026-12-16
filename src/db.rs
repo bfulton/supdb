@@ -34636,6 +34636,11 @@ impl<const N: usize> Counts<N> {
 /// and the positions all of them are current to. Apart from the
 /// `Reader` that holds it because the writer's can be lent: see
 /// `FormsCell`.
+/// What a snapshot kept for the scans inside a scan's callback is of
+/// (`FormsState::nested_keys`): the state's generation, its live table by
+/// address, and how many of the table's entries the handle reads.
+type NestedOf = (u64, usize, usize);
+
 struct FormsState {
     /// PROTOTYPE: the block cache's table for each segment, by position
     /// in `segs`, made on first use and dropped whenever the segments
@@ -34648,6 +34653,13 @@ struct FormsState {
     /// ext-kv scan phase spent 15 minutes a rep in that walk, twice -- once
     /// through the live table and once through the frozen one.
     scan_keys: std::cell::RefCell<Option<(u64, std::sync::Arc<Snapshot>)>>,
+    /// The unsealed keys for a scan made from inside a scan's callback
+    /// (`Reader::scan_nested`), with the state's generation, its live
+    /// table and the entries of it the snapshot covers: an order of the
+    /// keys and nothing copied of their values, built at the first such
+    /// scan of a state as far as the handle reads it and taken by every
+    /// one after. Borrowed for a look and never across a callback.
+    nested_keys: std::cell::RefCell<Option<(NestedOf, std::sync::Arc<Snapshot>)>>,
     /// The refusal a snapshot's build met (`Reader::refresh_snapshot_to`),
     /// with `scan_keys` left empty for it: what the read that finds the
     /// cache empty answers.
@@ -34928,6 +34940,7 @@ impl FormsState {
         FormsState {
             tables: std::cell::RefCell::new(Vec::new()),
             scan_keys: std::cell::RefCell::new(None),
+            nested_keys: std::cell::RefCell::new(None),
             snap_refused: std::cell::Cell::new(None),
             cache_used: std::cell::Cell::new(false),
             cache_bytes: std::cell::Cell::new(0),
@@ -42741,6 +42754,13 @@ impl Reader {
         span: usize,
         mut f: F,
     ) -> Result<usize> {
+        // A scan from inside a scan's callback: the scan it is inside
+        // holds the handle's snapshot until its walk ends, which is how
+        // this one knows, and walks by it and by the handle's tables,
+        // which nothing below may then move.
+        if self.fs().scan_keys.try_borrow_mut().is_err() {
+            return self.scan_nested(from, limit, f);
+        }
         self.advise(!self.scan_wants_readahead(span));
         // `Prefetch` never changes mode, so `advise` above is a no-op for it.
         // Instead the segments are told exactly which value bytes this scan
@@ -42876,6 +42896,60 @@ impl Reader {
         self.scan_merged(from, limit, mc, unsealed, f)
     }
 
+    /// A scan made from inside a scan's callback through the same handle.
+    ///
+    /// The scan it is inside is in the middle of its walk: it holds the
+    /// handle's snapshot of the unsealed keys and, where it walks by the
+    /// block cache, the table of the partition it is in, and it goes on
+    /// by both when the callback returns. So this scan reads the log no
+    /// further, settles nothing, refreshes no snapshot and makes no table
+    /// (each of those moved what the other held, and the first ended the
+    /// process: "RefCell already borrowed"). It walks the merge of the
+    /// sources, which holds nothing of the handle's across a callback,
+    /// over an order of the unsealed keys of its own
+    /// (`nested_snapshot`), with every value read where it lies under
+    /// the handle's watermark. It answers what the scan would outside the
+    /// callback, at the state and the commit the handle reads there; what
+    /// it gives up is the block cache's forms, and the advice, which stays
+    /// the outer scan's.
+    #[cold]
+    #[inline(never)]
+    fn scan_nested<F: FnMut(&[u8], &[u8])>(
+        &self,
+        from: &[u8],
+        limit: usize,
+        f: F,
+    ) -> Result<usize> {
+        let unsealed = self.nested_snapshot()?;
+        let mc = unsealed.cursor(from);
+        if !self.state().segs_bare && !self.segs().iter().any(|s| s.level == 0) {
+            return self.scan_partitions(from, limit, mc, &unsealed, f);
+        }
+        self.scan_merged(from, limit, mc, &unsealed, f)
+    }
+
+    /// The unsealed keys in order for `scan_nested`: the frozen tables'
+    /// and the live one's as far as this handle reads it, with no value
+    /// copied, so that nothing in it is ever behind a write -- each key's
+    /// values are read through its table under the handle's watermark.
+    /// Kept for the state, the table and the length it was built over,
+    /// and built again where any of the three has moved.
+    fn nested_snapshot(&self) -> Result<std::sync::Arc<Snapshot>> {
+        let of: NestedOf = (
+            self.state().gen,
+            std::sync::Arc::as_ptr(self.mem()) as usize,
+            self.mem_len(),
+        );
+        if let Some((at, snap)) = self.fs().nested_keys.borrow().as_ref() {
+            if *at == of {
+                return Ok(snap.clone());
+            }
+        }
+        let snap = std::sync::Arc::new(self.build_snapshot(of.2)?);
+        *self.fs().nested_keys.borrow_mut() = Some((of, snap.clone()));
+        Ok(snap)
+    }
+
     /// PROTOTYPE: every cached block dropped, and the flag that says a
     /// write need not look.
     /// PROTOTYPE: the writes since this handle last looked, from the
@@ -42898,6 +42972,8 @@ impl Reader {
             // A new state counts its own scans from zero, so the count
             // this handle last maintained at belongs to the old one.
             self.fs().scans_seen.set(0);
+            // The keys kept for scans inside a scan are the old state's.
+            *self.fs().nested_keys.borrow_mut() = None;
             if !stands {
                 self.fs().log_seen.set(0);
                 self.fs().snap_entries.set(0);
