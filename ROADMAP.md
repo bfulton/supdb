@@ -1889,3 +1889,19 @@ such citation to its commit.
   its set-up. Done when the second install is tried after a refresh that
   fetched the lists of the sources its packages come from, and the
   script's line names the source that refused.
+- [ ] **The piece wait's test never stands in a store of two partitions.**
+  `the_writer_waits_on_the_merges_once_the_pieces_cost_more_than_a_tables_share`
+  runs in one partition, where a merge is in flight four pieces before
+  the top is nothing. In two or more a seal leaves a piece in each, the
+  landing that makes a merge due is the one that takes the top to
+  nothing, and the writer waits through the plan that landing is owed
+  into the merge it starts: the shape the test once deadlocked in, with
+  its own thread the one to let the merge go. The thread that lets it go
+  now waits for a merge at its hold (`Reader::merge_waits_at_landing`)
+  before it counts the writer's parks, and no test holds that condition:
+  in one partition the merge is at the hold before the pieces pass the
+  allowance, so the test cannot tell the condition from none. Held once
+  by hand, the test's body in partitions of eight megabytes with every
+  fsync slowed 30 ms. Done when the test runs a second store in
+  partitions small enough to split inside its five cycles, with what it
+  asserts of the pieces standing said per partition.
