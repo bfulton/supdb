@@ -187,10 +187,27 @@ such citation to its commit.
   0.86x, medians of 180 alternated reads). What it is: a cost of the first
   read alone, in the microseconds after the open returns. The next read,
   of another key, is level (3.73 against 3.71 us, medians of 240), and so
-  is the first read taken 2 ms after the open (0.98x). Done when the
-  line, the page-table walk or the wait the first read meets on this
-  engine and not on 80ca119's is named by a stamp inside the read, fixed,
-  and the pairing above reads within a tenth.
+  is the first read taken 2 ms after the open (0.98x). One hash a segment
+  a read (`b8468908b`) added to it: against `5ea3dc87c` the first read
+  reads 0.907x [0.883, 0.941] and the first after a cold open 0.930x
+  [0.868, 0.960] at thirty thousand keys on `supdb-heldnoframes`, the
+  shuffled recovery's and LMDB's within (`python3
+  bench/scripts/alternate.py run BASE HEAD OUT --first base|head --rounds
+  60 --set SUPDB_HASH_SEED=3,4 -- ab --arms supdb-heldnoframes,lmdb --size
+  30000 --passes recover --reps 5`, two sittings, then `alternate.py
+  read`), and the quick gate of `ci` run 49818814532 reads the three
+  first reads after an ordered recovery below the base's in 102 of 108
+  engine cells, 0.93x at the median and 19 worse, the shuffled
+  recoveries and the comparators level. By count that get is 874
+  instructions in both builds and misses 91 lines of code against 82
+  and 26 of data against 25
+  (`SUPDB_HASH_SEED=3,4 valgrind --tool=callgrind --cache-sim=yes --collect-atstart=no --toggle-collect='<supdb_bench::engines::Supdb as supdb_bench::engines::Engine>::get' --dump-after='supdb_bench::run::phase_mark' bench ab --arms supdb-heldnoframes,supdb-heldnoframes --size 30000 --one-process --reps 1 --passes recover`,
+  the dump after the pass's end mark): `Reader::read_sources` is laid
+  over nine more lines of code, which the process has not run before its
+  first read. Done when the line, the page-table walk or the wait the
+  first read meets on this engine and not on 80ca119's is named by a
+  stamp inside the read, fixed, and the pairing above reads within a
+  tenth.
 - [ ] **A form builder under a cipher out of the foreground's cores.** The
   first work after the first tag (the owner, 2026-11-29), which ships the
   builder as it is here. Under a cipher the form builder runs in the normal
@@ -1284,7 +1301,7 @@ such citation to its commit.
   not (keys and values through the API, any file handed to the read-only
   readers or the wasm module); what each `Encryption` mode protects; what
   counts as a vulnerability; what an embedder must do; and what is said and
-  not fixed: the unkeyed index hash, a blob replaced only by rename, the
+  not fixed: a blob replaced only by rename, the
   browser's short-lived read-only credentials and its running `supdb.wasm`
   unhashed; under a kernel key, that a device read at several moments shows
   which blocks changed and can be put back block by block, and that `lock`
