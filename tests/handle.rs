@@ -10,8 +10,8 @@
 //! the call it was made inside is held to the same: over stores with
 //! nothing sealed, with everything sealed, with unsealed writes and deletes
 //! over sealed keys, with several seals and partitions, with and without
-//! the scan's block cache, through a handle under each isolation and
-//! through the writer's own.
+//! the scan's block cache, under a cipher where the library has one,
+//! through a handle under each isolation and through the writer's own.
 
 mod common;
 use common::{kv, vf};
@@ -192,6 +192,8 @@ struct Shape {
     /// Seals and partitions of a few tens of kilobytes, so that the keys
     /// lie in several partitions with pieces over them.
     small: bool,
+    /// Under a cipher, where the library is built with one.
+    cipher: bool,
 }
 
 const SHAPES: &[Shape] = &[
@@ -204,6 +206,7 @@ const SHAPES: &[Shape] = &[
         staged: false,
         cache: true,
         small: false,
+        cipher: false,
     },
     Shape {
         name: "sealed",
@@ -214,6 +217,7 @@ const SHAPES: &[Shape] = &[
         staged: false,
         cache: true,
         small: false,
+        cipher: false,
     },
     Shape {
         name: "unsealed over sealed",
@@ -224,6 +228,7 @@ const SHAPES: &[Shape] = &[
         staged: false,
         cache: true,
         small: false,
+        cipher: false,
     },
     Shape {
         name: "deletes over sealed",
@@ -234,6 +239,7 @@ const SHAPES: &[Shape] = &[
         staged: false,
         cache: true,
         small: false,
+        cipher: false,
     },
     Shape {
         name: "three seals",
@@ -244,6 +250,7 @@ const SHAPES: &[Shape] = &[
         staged: false,
         cache: true,
         small: false,
+        cipher: false,
     },
     Shape {
         name: "staged over sealed",
@@ -254,6 +261,7 @@ const SHAPES: &[Shape] = &[
         staged: true,
         cache: true,
         small: false,
+        cipher: false,
     },
     Shape {
         name: "no block cache",
@@ -264,6 +272,7 @@ const SHAPES: &[Shape] = &[
         staged: true,
         cache: false,
         small: false,
+        cipher: false,
     },
     Shape {
         name: "partitions and pieces",
@@ -274,6 +283,29 @@ const SHAPES: &[Shape] = &[
         staged: true,
         cache: true,
         small: true,
+        cipher: false,
+    },
+    Shape {
+        name: "under a cipher",
+        keys: 300,
+        seals: 2,
+        unsealed: true,
+        deletes: true,
+        staged: true,
+        cache: true,
+        small: false,
+        cipher: true,
+    },
+    Shape {
+        name: "under a cipher, partitions and pieces",
+        keys: 2500,
+        seals: 4,
+        unsealed: true,
+        deletes: true,
+        staged: false,
+        cache: true,
+        small: true,
+        cipher: true,
     },
     Shape {
         name: "unsealed, no block cache",
@@ -284,12 +316,34 @@ const SHAPES: &[Shape] = &[
         staged: false,
         cache: false,
         small: false,
+        cipher: false,
     },
 ];
 
-/// The shapes.
+/// The shapes the library as built can make: those under a cipher only
+/// where it has one, which is on Linux.
 fn shapes() -> impl Iterator<Item = &'static Shape> {
-    SHAPES.iter()
+    SHAPES
+        .iter()
+        .filter(|s| !s.cipher || cfg!(all(feature = "cipher", target_os = "linux")))
+}
+
+#[cfg(all(feature = "cipher", target_os = "linux"))]
+fn under_a_cipher(o: Options) -> Options {
+    let cipher = supdb::StoreCipher::new(common::Gcm::new(&[7; 32]), common::Gcm::new)
+        .key_id(7)
+        // A cache smaller than the store, so that what a read is lent is
+        // given back under the reads after it.
+        .cache_bytes(64 << 10);
+    Options {
+        encryption: supdb::Encryption::Cipher(cipher),
+        ..o
+    }
+}
+
+#[cfg(not(all(feature = "cipher", target_os = "linux")))]
+fn under_a_cipher(o: Options) -> Options {
+    o
 }
 
 impl Shape {
@@ -309,6 +363,9 @@ impl Shape {
                 l0_trigger: 2,
                 ..opts
             };
+        }
+        if self.cipher {
+            opts = under_a_cipher(opts);
         }
         let mut db = Db::create(&dir, opts).expect("create");
         let mut round = 0usize;
@@ -590,6 +647,333 @@ fn a_handle_set_back_from_dirty_reads_no_staged_write() {
             // And once the writer commits, what was staged is read.
             db.commit().expect("commit");
             same(&all.plain(&r), &dirty, &format!("{what}: committed"));
+        }
+    }
+}
+
+/// A callback that moves its handle's isolation -- a snapshot taken, one
+/// released, the isolation set -- while the writer commits and seals
+/// between: each read made after a move, inside the callback, answers as a
+/// read through a handle that made the same move outside any callback, and
+/// the read the callback belongs to answers as it would have with no
+/// callback at all, the store as it stood when the read began.
+#[test]
+fn a_callback_that_moves_its_handle_leaves_the_read_it_is_in_right() {
+    let all = Call::Scan(b"".to_vec(), usize::MAX);
+    let some = Call::Scan(key(100), 30);
+    for shape in shapes().filter(|s| !s.staged) {
+        for seal in [false, true] {
+            for outer in [
+                all.clone(),
+                Call::Page(key(40), 120),
+                Call::Read(key(1)),
+                Call::Cursor(b"".to_vec(), usize::MAX),
+            ] {
+                for begun_under in [Isolation::Latest, Isolation::Snapshot, Isolation::Dirty] {
+                    let mut db = shape.build("moves");
+                    let what = format!(
+                        "{}, sealing {seal}, {outer:?} begun under {begun_under:?}",
+                        shape.name
+                    );
+                    let r = db.reader().expect("a handle");
+                    r.set_isolation(begun_under);
+                    let want_outer = outer.expect(&r);
+                    // What the handle reads before the callback.
+                    let held = all.plain(&r);
+                    let at = places(&want_outer);
+                    let at = [at[at.len() / 2]];
+                    let mut round = 0;
+                    let mut after = None;
+                    let got = outer.run(&r, Some(&at), &mut || {
+                        // The store moves on under the read.
+                        round += 1;
+                        write_round(&mut db, shape.keys, round, seal);
+                        // A snapshot taken here is of the store as it is
+                        // here, and under a snapshot held already it is a
+                        // call that does nothing.
+                        let now = match begun_under {
+                            Isolation::Snapshot => held.clone(),
+                            _ => whole(&db, Isolation::Latest),
+                        };
+                        r.snapshot();
+                        assert_eq!(r.isolation(), Isolation::Snapshot);
+                        same(
+                            &all.plain(&r),
+                            &now,
+                            &format!("{what}: under a snapshot taken inside"),
+                        );
+                        round += 1;
+                        write_round(&mut db, shape.keys, round, seal);
+                        same(
+                            &all.plain(&r),
+                            &now,
+                            &format!("{what}: the snapshot, the store moved on"),
+                        );
+                        assert_eq!(some.plain(&r), some.plain(&r));
+                        // Released, a read sees the last commit.
+                        r.release();
+                        assert_eq!(r.isolation(), Isolation::Latest);
+                        let now = whole(&db, Isolation::Latest);
+                        same(&all.plain(&r), &now, &format!("{what}: released inside"));
+                        // Under `Dirty`, what the writer has staged too.
+                        db.append(&key(2), b"staged inside");
+                        r.set_isolation(Isolation::Dirty);
+                        let dirty = whole(&db, Isolation::Dirty);
+                        assert_ne!(dirty, now, "{what}: the staged write is read by nobody");
+                        same(&all.plain(&r), &dirty, &format!("{what}: dirty inside"));
+                        r.set_isolation(Isolation::Latest);
+                        same(
+                            &all.plain(&r),
+                            &now,
+                            &format!("{what}: latest again inside"),
+                        );
+                        db.commit().expect("commit");
+                        // And a snapshot left held when the callback ends.
+                        r.snapshot();
+                        after = Some(whole(&db, Isolation::Latest));
+                        same(
+                            &all.plain(&r),
+                            after.as_ref().unwrap(),
+                            &format!("{what}: a snapshot left held"),
+                        );
+                        round += 1;
+                        write_round(&mut db, shape.keys, round, seal);
+                    });
+                    // A read under `Dirty` reads the live table as it
+                    // stands at each key it comes to, so what the callback
+                    // wrote is its to see or not: it is held to ending.
+                    if begun_under != Isolation::Dirty {
+                        same(
+                            &got,
+                            &want_outer,
+                            &format!("{what}: the read the callback was in"),
+                        );
+                    }
+                    // The snapshot the callback left held is the handle's.
+                    let after = after.expect("the callback ran");
+                    assert_eq!(r.isolation(), Isolation::Snapshot, "{what}");
+                    same(
+                        &all.plain(&r),
+                        &after,
+                        &format!("{what}: the snapshot left held"),
+                    );
+                    write_round(&mut db, shape.keys, round + 1, seal);
+                    same(
+                        &all.plain(&r),
+                        &after,
+                        &format!("{what}: the snapshot left held, later"),
+                    );
+                    r.release();
+                    same(
+                        &all.plain(&r),
+                        &whole(&db, Isolation::Latest),
+                        &format!("{what}: released"),
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// Cursors made, read and ended in any order with the calls begun while
+/// they stood: each hands over the store as it was at its making, whatever
+/// its handle has been moved to since, and the calls around it answer as
+/// they would with no cursor there.
+///
+/// A cursor is an operation of its handle's that ends when its caller lets
+/// it: one made inside a scan's callback and kept past it, one dropped
+/// inside a read begun while it stood, one made under a snapshot taken
+/// inside a callback, each beside a cursor that stands through all of it.
+#[test]
+fn cursors_made_and_ended_inside_calls_read_what_they_took() {
+    let all = Call::Scan(b"".to_vec(), usize::MAX);
+    let rows = |a: &Answer| match a {
+        Answer::Scan(_, rows) => rows.clone(),
+        _ => unreachable!(),
+    };
+    let next = |c: &mut supdb::Cursor<'_>| {
+        c.next_value()
+            .expect("cursor")
+            .map(|(k, v)| (k.to_vec(), v.to_vec()))
+    };
+    let rest = |c: &mut supdb::Cursor<'_>| {
+        let mut got = Rows::new();
+        while let Some(row) = next(c) {
+            got.push(row);
+        }
+        got
+    };
+    for shape in shapes().filter(|s| !s.staged) {
+        let what = shape.name;
+        let mut db = shape.build("cursors");
+        let r = db.reader().expect("a handle");
+        let first = whole(&db, Isolation::Latest);
+        let from = |k: &[u8]| -> Rows {
+            rows(&first)
+                .into_iter()
+                .filter(|(key, _)| key.as_slice() >= k)
+                .collect()
+        };
+        // One that stands through everything below, read a little first.
+        let mut standing = r.cursor(b"", usize::MAX);
+        let mut stood: Rows = (0..3)
+            .map(|_| next(&mut standing).expect("a value"))
+            .collect();
+        // One to drop inside a call, one made inside a scan's callback and
+        // kept past it, one made under a snapshot taken there.
+        let mut dropped = Some(r.cursor(&key(5), usize::MAX));
+        next(dropped.as_mut().unwrap());
+        // And one read to its end inside a call, which ends it there.
+        let mut ended = r.cursor(&key(5), 3);
+        let mut kept: Option<supdb::Cursor<'_>> = None;
+        let mut kept_first = None;
+        let mut snapped: Option<supdb::Cursor<'_>> = None;
+        let mut second = None;
+        let mut last: Option<supdb::Cursor<'_>> = None;
+        let got = all.run(&r, Some(&[4, 6]), &mut || {
+            if second.is_some() {
+                // The callback again, the handle under the snapshot it
+                // took: a cursor made and nothing else, so that the scan
+                // goes on from the cursor's making.
+                last = Some(r.cursor(b"", usize::MAX));
+                return;
+            }
+            kept = Some(r.cursor(&key(9), usize::MAX));
+            kept_first = next(kept.as_mut().unwrap());
+            // The store moves on, sealed and unsealed, and the handle
+            // with it.
+            write_round(&mut db, shape.keys, 1, true);
+            write_round(&mut db, shape.keys, 2, false);
+            r.snapshot();
+            let now = whole(&db, Isolation::Latest);
+            assert_ne!(now, first, "{what}: the store did not move");
+            snapped = Some(r.cursor(b"", usize::MAX));
+            stood.push(next(&mut standing).expect("a value"));
+            // A cursor ended inside a scan begun while it stood: the scan
+            // goes on under what it began under.
+            let inside = all.run(&r, Some(&[7]), &mut || {
+                dropped.take();
+                assert!(
+                    !rest(&mut ended).is_empty(),
+                    "{what}: a cursor of three keys"
+                );
+                stood.push(next(&mut standing).expect("a value"));
+            });
+            same(
+                &inside,
+                &now,
+                &format!("{what}: the scan a cursor was dropped in"),
+            );
+            same(&all.plain(&r), &now, &format!("{what}: after the drop"));
+            second = Some(now);
+        });
+        same(
+            &got,
+            &first,
+            &format!("{what}: the scan the cursors were made in"),
+        );
+        let second = second.expect("the callback ran");
+        // The store moves on again, and each cursor reads what it took.
+        write_round(&mut db, shape.keys, 3, false);
+        let mut kept = kept.expect("made inside");
+        let mut snapped = snapped.expect("made inside");
+        let mut of_kept: Rows = kept_first.into_iter().collect();
+        let mut of_snapped = Rows::new();
+        // A value of each in turn, across their pages.
+        loop {
+            let (a, b, c) = (next(&mut standing), next(&mut kept), next(&mut snapped));
+            if a.is_none() && b.is_none() && c.is_none() {
+                break;
+            }
+            stood.extend(a);
+            of_kept.extend(b);
+            of_snapped.extend(c);
+        }
+        assert!(rest(&mut standing).is_empty());
+        assert!(
+            stood == rows(&first),
+            "{what}: the cursor that stood throughout"
+        );
+        assert!(
+            of_kept == from(&key(9)),
+            "{what}: the cursor made in a callback"
+        );
+        assert!(
+            of_snapped == rows(&second),
+            "{what}: the cursor made under a snapshot"
+        );
+        let mut last = last.expect("made inside");
+        assert!(
+            rest(&mut last) == rows(&second),
+            "{what}: the cursor made last"
+        );
+        drop((standing, kept, snapped, last, ended));
+        // The snapshot the callback took is the handle's.
+        assert_eq!(r.isolation(), Isolation::Snapshot);
+        same(
+            &all.plain(&r),
+            &second,
+            &format!("{what}: the snapshot taken inside"),
+        );
+        r.release();
+        same(
+            &all.plain(&r),
+            &whole(&db, Isolation::Latest),
+            &format!("{what}: released"),
+        );
+    }
+}
+
+/// In a store under a cipher, a read made while a cursor of its handle
+/// rests between two pages holds what it is lent.
+///
+/// A cursor copies each page and between two pages holds nothing of the
+/// store's files, which its handle's slot says, so that the cache may give
+/// back what the page was read from. A read begun while the cursor stood
+/// was taken for a read inside a read, which holds what the outer one
+/// does, and said nothing: it read the store's files with the slot saying
+/// it held none of them, which a build with debug assertions stops at
+/// ("read with nothing pinned") and any other leaves to the evictor.
+#[cfg(all(feature = "cipher", target_os = "linux"))]
+#[test]
+fn a_read_while_a_cursor_rests_under_a_cipher_holds_what_it_reads() {
+    let all = Call::Scan(b"".to_vec(), usize::MAX);
+    for shape in shapes().filter(|s| s.cipher && s.keys > 1024) {
+        let db = shape.build("rest");
+        for (name, r) in handles(&db) {
+            let what = format!("{}, {name}", shape.name);
+            let model = &handles(&db)
+                .into_iter()
+                .find(|(n, _)| *n == name)
+                .expect("the same isolation")
+                .1;
+            let want = all.plain(model);
+            let Answer::Scan(_, rows) = &want else {
+                unreachable!()
+            };
+            assert!(rows.len() > 1024, "{what}: {} values, one page", rows.len());
+            // Every call between two values of a cursor of several pages,
+            // a cursor inside the cursor among them, at a few places and
+            // across a page's end.
+            for inner in calls(shape.keys) {
+                let want_inner = inner.expect(model);
+                let got = Call::Cursor(b"".to_vec(), usize::MAX).run(
+                    &r,
+                    Some(&[0, 1, 500, 1023, 1024, 1025, rows.len() - 1]),
+                    &mut || {
+                        same(
+                            &inner.plain(&r),
+                            &want_inner,
+                            &format!("{what}: {inner:?} inside"),
+                        );
+                    },
+                );
+                same(
+                    &got,
+                    &want,
+                    &format!("{what}: the cursor, {inner:?} inside"),
+                );
+            }
         }
     }
 }
