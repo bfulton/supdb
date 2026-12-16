@@ -2259,7 +2259,7 @@ impl<B: Bytes> Blob<B> {
             }
             let loc = self.loc_of(e.block)?;
             let (a, b) = chunk_span(&loc, e);
-            out.push((loc.off + a as u64, (b - a) as u64));
+            out.push((block_at(&loc, a)?, (b - a) as u64));
         }
         Ok(())
     }
@@ -2459,7 +2459,7 @@ impl<B: Bytes> Blob<B> {
         let (c0, c1) = chunk_span(&loc, &e);
         let mut raw_buf = SCRATCH.with(|s| s.raw.take());
         let out = (|| -> Result<R> {
-            let raw = take(&self.src, loc.off + c0 as u64, c1 - c0, &mut raw_buf)?;
+            let raw = take(&self.src, block_at(&loc, c0)?, c1 - c0, &mut raw_buf)?;
             if loc.is_plain() {
                 if a < c0 || b > c0 + raw.len() {
                     return Err(corrupt("extent runs past its block"));
@@ -2488,13 +2488,12 @@ impl<B: Bytes> Blob<B> {
                     _ => None,
                 };
                 let held = if loc.chunked {
-                    // Reuse when this extent falls inside the chunk span the
-                    // buffer already holds for this block.
-                    let lo = a / block::CHUNK * block::CHUNK;
-                    let hi = b.div_ceil(block::CHUNK) * block::CHUNK;
-                    let hi = hi.min(un);
+                    // Reuse when this extent falls inside the span the
+                    // buffer already holds for this block: the chunks a
+                    // decode says it decoded, at the block's own chunk
+                    // size, which is the directory's and not this reader's.
                     match have {
-                        Some((l, h)) if l <= lo && hi <= h => (l, h),
+                        Some((l, h)) if l <= a && b <= h => (l, h),
                         _ => {
                             self.decodes.fetch_add(1, AtomicOrdering::Relaxed);
                             block::read_chunked_range(
@@ -2504,8 +2503,7 @@ impl<B: Bytes> Blob<B> {
                                 b,
                                 &mut dec.buf[..un],
                                 self.opts.verify_checksums,
-                            )?;
-                            (lo, hi)
+                            )?
                         }
                     }
                 } else {
@@ -3795,6 +3793,20 @@ fn round_to_pieces(v: &mut [(u64, u64)], sec_off: u64, hdr: &flatindex::Header) 
         let a2 = (a / piece * piece).max(sec_off);
         let b2 = (b.div_ceil(piece) * piece).min(end);
         *r = (a2, b2 - a2);
+    }
+}
+
+/// Where byte `at` of a block's stored bytes lies in the file. The block's
+/// offset is a word of the block table, which no checksum covers: one that
+/// with `at` passes the end of 64 bits names no place, and is damage.
+#[inline]
+fn block_at(loc: &BlockLoc, at: usize) -> Result<u64> {
+    match loc.off.checked_add(at as u64) {
+        Some(off) => Ok(off),
+        None => {
+            core::hint::cold_path();
+            Err(corrupt("the block table names a block past any file's end"))
+        }
     }
 }
 

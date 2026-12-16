@@ -2321,8 +2321,13 @@ fn three_readers(path: &Path) -> Option<[Box<dyn KeyRead>; 3]> {
 /// this one, reads as wrong. A value spans two chunks and a block holds
 /// thirteen of them, so the keys lie in several blocks.
 fn build_chunked(path: &Path, keys: usize) -> Vec<(Vec<u8>, Vec<u8>)> {
+    build_blocks(path, keys, true)
+}
+
+/// `build_chunked`, the blocks compressed or stored as they are.
+fn build_blocks(path: &Path, keys: usize, compress: bool) -> Vec<(Vec<u8>, Vec<u8>)> {
     let mut w = SegmentWriter::create(path, &SegmentOptions::default()).expect("create");
-    w.set_compress(true);
+    w.set_compress(compress);
     w.set_inline_max(0);
     let mut want = Vec::new();
     for i in 0..keys {
@@ -2447,5 +2452,181 @@ fn a_read_inside_a_read_leaves_every_later_read_right() {
         .expect("walk");
         assert_eq!(walked, want, "{}: a walk with reads inside it", r.name());
         all_right(r, "reads inside a walk");
+    }
+}
+
+/// Where each compressed block of the file lies and how long it is stored,
+/// which for a block compressed in chunks is where its chunk directory
+/// begins: the stored bytes a read of each key's run fetches.
+fn stored_blocks(path: &Path, keys: &[(Vec<u8>, Vec<u8>)]) -> Vec<(usize, usize)> {
+    let blob = Blob::open(unsafe { MmapBytes::open(path) }.expect("map")).expect("open");
+    let mut blocks = std::collections::BTreeSet::new();
+    for (key, _) in keys {
+        let (exts, _) = blob.lookup_full(key).expect("the key");
+        for e in exts.iter().filter(|e| !e.is_inline()) {
+            for (off, len) in blob.ranges_for_exts(&[*e]).expect("plan") {
+                blocks.insert((off as usize, len as usize));
+            }
+        }
+    }
+    blocks.into_iter().collect()
+}
+
+/// Each field of a block's chunk directory, damaged one at a time, fails
+/// the reads that reach it or leaves them right: never `Ok` with other
+/// bytes.
+///
+/// The directory is the chunk size, the count of chunks, where each chunk's
+/// stored bytes begin and end, and each chunk's checksum, which covers the
+/// chunk's stored bytes and nothing of the directory. A count made smaller
+/// than the chunks a read asked for was clamped to: the read decoded the
+/// chunks the count allowed, none where its own lay past them, and handed
+/// out whatever the buffer held there, with `Ok`.
+///
+/// Every field of every block's directory, each to a handful of other
+/// values, through the three readers: each read is refused or is the bytes
+/// written, and each field's damage is seen to reach a read, by a refusal.
+#[test]
+fn a_damaged_chunk_directory_fails_the_read_or_answers_right() {
+    let dir = common::scratch("chunk-directory");
+    let path = dir.join("segment.supdb");
+    let want = build_chunked(&path, 15);
+    let raw = std::fs::read(&path).unwrap();
+    let blocks = stored_blocks(&path, &want);
+    assert!(blocks.len() >= 2, "{} blocks", blocks.len());
+    let word = |bytes: &[u8], at: usize| u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap());
+    let damaged = dir.join("damaged.supdb");
+    let (mut files, mut most) = (0usize, 0usize);
+    for &(at, stored) in &blocks {
+        let (size, n) = (word(&raw, at), word(&raw, at + 4) as usize);
+        assert_eq!(
+            size, 4096,
+            "the block at {at} is not one compressed in chunks"
+        );
+        assert!(
+            n >= 2 && 8 + 4 * (2 * n + 1) < stored,
+            "a directory of {n} chunks"
+        );
+        most = most.max(n);
+        // The size, the count, n + 1 starts, n checksums.
+        for field in 0..2 + (n + 1) + n {
+            let at = at + 4 * field;
+            let was = word(&raw, at);
+            let mut to = vec![
+                was ^ 1,
+                was ^ 0x100,
+                was ^ 0x8000_0000,
+                was.wrapping_add(1),
+                was.wrapping_sub(1),
+                was.wrapping_mul(2),
+                was / 2,
+                0,
+                1,
+                u32::MAX,
+            ];
+            to.sort_unstable();
+            to.dedup();
+            to.retain(|&v| v != was);
+            let mut refused = 0usize;
+            for v in to {
+                let mut bytes = raw.clone();
+                bytes[at..at + 4].copy_from_slice(&v.to_le_bytes());
+                std::fs::write(&damaged, &bytes).unwrap();
+                files += 1;
+                let Some(readers) = three_readers(&damaged) else {
+                    refused += 1;
+                    continue;
+                };
+                for r in readers.iter() {
+                    for (i, (key, value)) in want.iter().enumerate() {
+                        match r.get(key) {
+                            Err(_) => refused += 1,
+                            Ok(got) => assert!(
+                                got.len() == 1 && &got[0] == value,
+                                "{}: key {i} reads wrongly with Ok, word {field} of the \
+                                 directory of {n} chunks at {at} moved from {was} to {v}",
+                                r.name()
+                            ),
+                        }
+                    }
+                }
+            }
+            assert!(
+                refused > 0,
+                "word {field} of the directory of {n} chunks: no damage to it reached a read"
+            );
+        }
+    }
+    assert!(
+        most >= 14 && files > 300,
+        "{files} files, {most} chunks at most"
+    );
+}
+
+/// A block table that names a block at the end of 64 bits fails the reads
+/// of the block, for a block stored as it is and one compressed. The
+/// table's words are covered by no checksum, and the place of a run in a
+/// block stored as it is, is the block's offset and the run's chunk
+/// summed: the sum passed the end of its word, which a build with overflow
+/// checks stopped the process at.
+#[test]
+fn a_block_offset_at_the_end_of_its_word_is_refused() {
+    for compress in [false, true] {
+        let dir = common::scratch(&format!("block-offset-{compress}"));
+        let path = dir.join("segment.supdb");
+        let want = build_blocks(&path, 15, compress);
+        let raw = std::fs::read(&path).unwrap();
+        let blocks = stored_blocks(&path, &want);
+        // The last block's offset. A read of a block stored as it is
+        // fetches the chunks its run spans, so what is planned for the last
+        // key begins some chunks into its block: the block's offset is the
+        // one such number that is no multiple of a chunk, since the blocks
+        // before it are not, and that the file holds, in its block table
+        // and in each copy of it.
+        let (start, _) = *blocks.last().unwrap();
+        let (last, places) = (0..=16)
+            .filter_map(|chunks| start.checked_sub(chunks * 4096))
+            .filter(|at| at % 4096 != 0)
+            .find_map(|at| {
+                let word = (at as u64).to_le_bytes();
+                let places: Vec<usize> = (0..raw.len() - 8)
+                    .filter(|&i| raw[i..i + 8] == word)
+                    .collect();
+                (!places.is_empty()).then_some((at, places))
+            })
+            .expect("the table's word for the last block");
+        assert!(
+            compress || start > last,
+            "the last key's run begins in its block's first chunk, and its place is no sum"
+        );
+        let damaged = dir.join("damaged.supdb");
+        let mut refused = 0;
+        for at in places.iter().map(|&p| vec![p]).chain([places.clone()]) {
+            let mut bytes = raw.clone();
+            for p in at {
+                bytes[p..p + 8].copy_from_slice(&(u64::MAX - 100).to_le_bytes());
+            }
+            std::fs::write(&damaged, &bytes).unwrap();
+            let Some(readers) = three_readers(&damaged) else {
+                refused += 1;
+                continue;
+            };
+            for r in readers.iter() {
+                for (i, (key, value)) in want.iter().enumerate() {
+                    match r.get(key) {
+                        Err(_) => refused += 1,
+                        Ok(got) => assert!(
+                            got.len() == 1 && &got[0] == value,
+                            "{}: key {i} reads wrongly with Ok",
+                            r.name()
+                        ),
+                    }
+                }
+            }
+        }
+        assert!(
+            refused > 0,
+            "compress {compress}: the damage reached no read"
+        );
     }
 }

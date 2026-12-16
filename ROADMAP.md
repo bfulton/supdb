@@ -14,6 +14,38 @@ such citation to its commit.
 
 ## High priority
 
+- [ ] **A chunk size damaged to one that fits its block answers `Ok`
+  with other bytes.** A block compressed in chunks begins with a
+  directory: the chunk size, the count, where each chunk's stored bytes
+  begin and end, and each chunk's checksum, which covers the chunk's
+  stored bytes and nothing of the directory. A reader holds the directory
+  to what it must agree with (`block::read_chunked_range`): the count is
+  the block's length in chunks, a chunk asked for is one the directory
+  has, and a chunk decodes to exactly its place's length; a damaged count,
+  start or checksum is refused, with checksums on
+  (`tests/blob.rs`, `a_damaged_chunk_directory_fails_the_read_or_answers_right`).
+  A chunk is stored as it is where its stored length is its place's
+  length and compressed otherwise, and the place's length follows the
+  chunk size. So a chunk size moved to one that keeps the count and makes
+  a compressed chunk's place exactly as long as its stored bytes has
+  those bytes handed out as the chunk, their checksum matching: in a block
+  of two chunks one such size exists for every compressed last chunk (a
+  block of 8,192 bytes in chunks of 4,096 whose second chunk is stored in
+  277 bytes, the size moved to 7,915: a read of its last ten bytes
+  answers `Ok` with ten others), in a block of more it exists where the
+  arithmetic lands. Three ways. The block table's checksum of a chunked
+  block's stored bytes, which covers the directory and is written already
+  (`SegmentWriter::flush_block`), verified at a reader's first touch of
+  the block: no format change, and the price is the whole stored block
+  read and hashed once a block a reader where a read now touches the
+  directory and its own chunks. A reader that refuses any chunk size but
+  the one every writer in the tree writes (`block::CHUNK`): no format
+  change and no cost, and the size stops being a writer's choice. A
+  checksum of the directory in the directory: a new layout, so a new
+  magic and `STORE_FORMAT`. Done when every value of every word of a
+  chunk directory is refused or harmless, with the read of one chunk
+  still touching the directory and that chunk alone, or the price stated
+  in `bench/DESIGN.md`.
 - [ ] **The full rewrite of a store ten times its bound at the writer's
   pace.** Under a bound the writer waits on the merges once the pieces
   standing cost more than a table's share (`Db::pieces_over`;

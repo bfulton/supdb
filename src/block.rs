@@ -416,15 +416,23 @@ pub fn compress(src: &[u8]) -> Option<Vec<u8>> {
     }
 }
 
-/// Decompress into a caller-owned buffer, allocating nothing.
+/// Decompress into a caller-owned buffer, allocating nothing. A stream
+/// that decodes to another length than `uncompressed` is refused: the
+/// length is the block table's, which no checksum covers, and a stream
+/// that ends short of it leaves the rest of the buffer as it was.
 pub fn decompress_into(src: &[u8], dst: &mut Vec<u8>, uncompressed: usize) -> crate::Result<()> {
     if dst.len() < uncompressed {
         dst.resize(uncompressed, 0);
     }
-    (lz4_flex::block::decompress_into(src, &mut dst[..uncompressed])
-        .map(|_| ())
-        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e)))
-    .map_err(crate::Error::from)
+    let invalid =
+        |e: String| crate::Error::from(std::io::Error::new(std::io::ErrorKind::InvalidData, e));
+    match lz4_flex::block::decompress_into(src, &mut dst[..uncompressed]) {
+        Ok(n) if n == uncompressed => Ok(()),
+        Ok(n) => Err(invalid(format!(
+            "a block decodes to {n} bytes and its table says {uncompressed}"
+        ))),
+        Err(e) => Err(invalid(e.to_string())),
+    }
 }
 
 /// A block compressed in independently-decodable chunks.
@@ -532,6 +540,19 @@ pub fn chunk_header_len(n: usize) -> usize {
     8 + 4 * (n + 1) + 4 * n
 }
 
+/// Decode the chunks of a chunked block that `a..b` of its uncompressed
+/// bytes lie in, each into its place in `dst`, and answer the span decoded:
+/// from the first of those chunks' start to the last one's end. Nothing
+/// else of `dst` is written.
+///
+/// The directory is held to the block before any of it is believed. Its
+/// chunk checksums cover each chunk's stored bytes and nothing of the
+/// directory, so what the directory says is checked against what it has to
+/// agree with: the count of chunks is the block's length over the chunk
+/// size, every chunk asked for is one the directory has, and a chunk
+/// decodes to exactly its length. A count that fell short of the chunks
+/// asked for was once clamped to, and the read answered with whatever the
+/// buffer held where nothing had been decoded.
 pub fn read_chunked_range(
     blk: &[u8],
     uncompressed: usize,
@@ -539,28 +560,37 @@ pub fn read_chunked_range(
     b: usize,
     dst: &mut [u8],
     verify: bool,
-) -> crate::Result<()> {
+) -> crate::Result<(usize, usize)> {
     // These bytes may not be a chunk directory at all -- under Retain::Reclaim
     // the space a superseded value occupied can have been written over. Decode
     // defensively and report it, rather than trusting a length read out of
     // whatever now lives here.
     let bad = |what: &str| {
-        std::io::Error::new(
+        crate::Error::from(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
             format!("not a valid chunked block ({what}); its space may have been reused"),
-        )
+        ))
     };
     if blk.len() < 8 {
-        return Err(crate::Error::from(bad("truncated header")));
+        return Err(bad("truncated header"));
     }
     let cs = u32::from_le_bytes(blk[0..4].try_into().unwrap()) as usize;
     let n = u32::from_le_bytes(blk[4..8].try_into().unwrap()) as usize;
     if cs == 0 || n == 0 || n > (1 << 20) {
-        return Err(crate::Error::from(bad("implausible chunk directory")));
+        return Err(bad("implausible chunk directory"));
     }
     let header = chunk_header_len(n);
     if blk.len() < header {
-        return Err(crate::Error::from(bad("directory extends past the block")));
+        return Err(bad("directory extends past the block"));
+    }
+    // The chunks are the block's bytes cut at the chunk size, so their
+    // count is decided by the two; with it every chunk `a..b` lies in is
+    // one the directory has, and `i * cs` below is inside the block.
+    if n != uncompressed.div_ceil(cs) {
+        return Err(bad("the chunk count is not the block's length in chunks"));
+    }
+    if a > b || b > uncompressed || uncompressed > dst.len() {
+        return Err(bad("a range outside the block"));
     }
     let start = |i: usize| -> usize {
         u32::from_le_bytes(blk[8 + 4 * i..12 + 4 * i].try_into().unwrap()) as usize
@@ -575,28 +605,36 @@ pub fn read_chunked_range(
     };
     let first = a / cs;
     let last = (b.saturating_sub(1)) / cs;
-    for i in first..=last.min(n - 1) {
+    for i in first..=last {
         let (s0, s1) = (start(i), start(i + 1));
-        if s1 < s0 || header + s1 > blk.len() {
-            return Err(crate::Error::from(bad("chunk offsets out of range")));
-        }
-        let raw = &blk[header + s0..header + s1];
+        // The end checked without a wrap: a start is any 32 bits, and on a
+        // target of 32-bit words `header + s1` is a sum that can pass its
+        // own end.
+        let raw = match header.checked_add(s1) {
+            Some(end) if s0 <= s1 && end <= blk.len() => &blk[header + s0..end],
+            _ => return Err(bad("chunk offsets out of range")),
+        };
         // Verify before decoding. LZ4 decodes many corrupted inputs into
         // plausible bytes, so a successful decompression is not evidence that
         // the bytes are the ones that were written.
         if verify && crc32(raw) != stored_crc(i) {
-            return Err(crate::Error::from(bad("chunk checksum mismatch")));
+            return Err(bad("chunk checksum mismatch"));
         }
         let lo = i * cs;
         let hi = ((i + 1) * cs).min(uncompressed);
         if raw.len() == hi - lo {
             dst[lo..hi].copy_from_slice(raw);
         } else {
-            lz4_flex::block::decompress_into(raw, &mut dst[lo..hi])
+            // A chunk that decodes short of its length leaves the rest of
+            // its place as it was, with no error from the decoder.
+            let got = lz4_flex::block::decompress_into(raw, &mut dst[lo..hi])
                 .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+            if got != hi - lo {
+                return Err(bad("a chunk decodes to another length than its place"));
+            }
         }
     }
-    Ok(())
+    Ok((first * cs, ((last + 1) * cs).min(uncompressed)))
 }
 
 #[cfg(test)]
@@ -765,7 +803,7 @@ mod checksum_tests {
             let mut out = vec![0u8; src.len()];
             match read_chunked_range(&damaged, src.len(), 0, src.len(), &mut out, true) {
                 Err(_) => caught += 1,
-                Ok(()) => {
+                Ok(_) => {
                     if out == src {
                         caught += 1; // byte was padding; output still correct
                     } else {
@@ -781,16 +819,101 @@ mod checksum_tests {
         assert!(caught > 0);
     }
 
+    /// A damaged directory fails the decode or leaves it right, for a range
+    /// of one chunk, of several and of the whole block: each byte of the
+    /// directory, each to three other values, and the count to every count
+    /// from none to past its own. A decode that answers has written the
+    /// range asked for, and the bytes are the block's.
     #[test]
-    fn a_damaged_chunk_directory_does_not_panic() {
+    fn a_damaged_chunk_directory_fails_the_decode_or_leaves_it_right() {
         let src = payload();
         let blk = write_chunked_sz(&src, 1024, true);
-        for off in 0..64.min(blk.len()) {
+        let n = u32::from_le_bytes(blk[4..8].try_into().unwrap());
+        assert_eq!(n, 8);
+        let header = chunk_header_len(n as usize);
+        let mut all: Vec<Vec<u8>> = Vec::new();
+        for off in 0..header {
+            for flip in [0x01u8, 0x80, 0xff] {
+                let mut damaged = blk.clone();
+                damaged[off] ^= flip;
+                all.push(damaged);
+            }
+        }
+        for count in (0..n + 3).filter(|&c| c != n) {
             let mut damaged = blk.clone();
-            damaged[off] ^= 0xff;
+            damaged[4..8].copy_from_slice(&count.to_le_bytes());
+            // A count that is not the block's is refused with no checksum
+            // asked, a larger one as a smaller.
             let mut out = vec![0u8; src.len()];
-            // Either an error or a correct decode; never a panic.
-            let _ = read_chunked_range(&damaged, src.len(), 0, src.len(), &mut out, true);
+            assert!(
+                read_chunked_range(&damaged, src.len(), 0, 1, &mut out, false).is_err(),
+                "a count of {count} for {n} chunks"
+            );
+            all.push(damaged);
+        }
+        let ranges = [
+            (0, src.len()),
+            (0, 1),
+            (1024, 2048),
+            (3000, 3001),
+            (5000, 8192),
+            (8191, 8192),
+        ];
+        let (mut refused, mut right) = (0, 0);
+        for damaged in &all {
+            for (a, b) in ranges {
+                // What a reused buffer holds before a decode: not the block.
+                let mut out = vec![0xa5u8; src.len()];
+                match read_chunked_range(damaged, src.len(), a, b, &mut out, true) {
+                    Err(_) => refused += 1,
+                    Ok((lo, hi)) => {
+                        assert!(lo <= a && b <= hi, "{a}..{b} answered as {lo}..{hi}");
+                        assert!(
+                            out[lo..hi] == src[lo..hi],
+                            "{a}..{b} decoded wrongly with Ok"
+                        );
+                        right += 1;
+                    }
+                }
+            }
+        }
+        assert!(
+            refused > all.len() && right > 0,
+            "{refused} refused, {right} right"
+        );
+    }
+
+    /// A decode answers the span it decoded, at the block's own chunk size,
+    /// and writes nothing else of the buffer: what a reader that keeps the
+    /// buffer says the buffer holds.
+    #[test]
+    fn a_decode_answers_the_span_it_decoded_and_writes_no_more() {
+        let src = payload();
+        for chunk in [512usize, 1024, 4096, 5000, 8192, 10_000] {
+            let blk = write_chunked_sz(&src, chunk, true);
+            for (a, b) in [
+                (0, 1),
+                (1500, 1501),
+                (1500, 2600),
+                (4096, 4096),
+                (8000, 8192),
+                (0, 8192),
+            ] {
+                let mut out = vec![0xa5u8; src.len()];
+                let (lo, hi) = read_chunked_range(&blk, src.len(), a, b, &mut out, true).unwrap();
+                assert_eq!(lo, a / chunk * chunk, "chunks of {chunk}, {a}..{b}");
+                let last = b.saturating_sub(1) / chunk;
+                assert_eq!(
+                    hi,
+                    ((last + 1) * chunk).min(src.len()),
+                    "chunks of {chunk}, {a}..{b}"
+                );
+                assert!(out[lo..hi] == src[lo..hi]);
+                assert!(out[..lo].iter().chain(&out[hi..]).all(|&x| x == 0xa5));
+            }
+            let mut out = vec![0u8; src.len()];
+            assert!(read_chunked_range(&blk, src.len(), 8000, 8193, &mut out, true).is_err());
+            assert!(read_chunked_range(&blk, src.len() + 1, 0, 1, &mut out, true).is_err());
         }
     }
 
