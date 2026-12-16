@@ -19997,6 +19997,52 @@ fn merge_holds_off_after(
     })
 }
 
+/// A merge held at its landing, let go once the writer is parked on it,
+/// by a thread with a handle that stands from before the first load: the
+/// writer parked is the test's own thread, and starts nobody. The thread
+/// waits for a merge at the hold beside pieces past the allowance. From
+/// there nothing lands, so the pieces stay past it, and every look the
+/// writer takes in `Db::land_seal` finds them over until the hold is let
+/// go. A park is counted after its look, so the first park counted from
+/// there may have looked before; the second looked after. The wait the
+/// writer is in is then the pieces', and ends with the merge's landing
+/// and no sooner. The join answers the instant just before the hold was
+/// let go, and whether the writer was parked on the merge then: a pieces'
+/// wait counted with the merge still held (`waits`, the count before the
+/// first load) is a writer that came out before the landing.
+fn merge_holds_off_under_the_parked_writer(
+    db: &Db,
+    waits: u64,
+) -> std::thread::JoinHandle<(std::time::Instant, bool)> {
+    let h = db.reader().unwrap();
+    std::thread::spawn(move || {
+        let census = |name: &str| {
+            h.memory_census()
+                .iter()
+                .find(|(k, _)| k == name)
+                .map_or(0, |(_, v)| *v)
+        };
+        let mut parked = false;
+        wait_then_go_on(|| {
+            wait_for(
+                "a merge at its hold beside pieces past the allowance",
+                || {
+                    h.merge_waits_at_landing()
+                        && census("room_pieces_n") > census("room_piece_allow_n")
+                },
+            );
+            let parks = h.wake_counts().room.0;
+            wait_for("the writer's second park on the merge", || {
+                h.wake_counts().room.0 > parks + 1 || census("room_piece_waits_n") > waits
+            });
+            parked = census("room_piece_waits_n") == waits;
+        });
+        let at = std::time::Instant::now();
+        h.hold_merges_from_handle(false, false);
+        (at, parked)
+    })
+}
+
 /// The pieces a store's seals make stand as bytes no top makes room for,
 /// and a writer that outruns its merges would take the room in them: once
 /// the pieces standing cost more than one table's share, the live table's
@@ -20049,26 +20095,23 @@ fn the_writer_waits_on_the_merges_once_the_pieces_cost_more_than_a_tables_share(
         };
         let mut most = 0;
         // Five times over where merges run: a merge held in flight, the
-        // writer loading until it waits on it, the merge let go half way
-        // through the wait. The pieces are held each time; the loop does
-        // not walk.
+        // writer loading until it waits on it, the merge let go once the
+        // writer is parked on it. The pieces are held each time; the loop
+        // does not walk.
         let cycles = if merges { 5 } else { 1 };
         for cycle in 1..=cycles {
             db.hold_merge_landing(merges);
-            let mut released = None;
+            // Started before the first load, and by no reading of the
+            // writer's: the load that waits returns only once the merge is
+            // let go, and the seal whose landing makes a merge due may be
+            // the one whose pieces the next waits on.
+            let waits = census(&db, "room_piece_waits_n");
+            let released = merges.then(|| merge_holds_off_under_the_parked_writer(&db, waits));
             let mut woke = None;
             for round in 0..2000 {
                 load(&mut db);
                 let pieces = census(&db, "room_pieces_n");
                 most = most.max(pieces);
-                if merges && released.is_none() && db.stats().merges_in_flight > 0 {
-                    // The merge let go a fifth of a second on: a seal that
-                    // waits on it meanwhile is woken by its landing.
-                    released = Some(merge_holds_off_after(
-                        &db,
-                        std::time::Duration::from_millis(200),
-                    ));
-                }
                 if census(&db, "room_piece_waits_n") >= cycle {
                     // The load that waited has returned: the writer was
                     // woken no later than now.
@@ -20084,12 +20127,14 @@ fn the_writer_waits_on_the_merges_once_the_pieces_cost_more_than_a_tables_share(
                 );
             }
             if let Some(r) = released {
-                // Woken by the merge's landing, not before it: the wait
-                // the writer came out of ended after the merge was let go.
-                // Measured from the release, not from how long the wait
-                // lasted, which is the runner's speed between the merge
-                // seen in flight and the wait's start.
-                let at = r.join().unwrap();
+                // Woken by the merge's landing, not before it: the writer
+                // was parked on the merge when it was let go, and the wait
+                // it came out of ended after that.
+                let (at, parked) = r.join().unwrap();
+                assert!(
+                    parked,
+                    "{name}: cycle {cycle}: the writer was not parked on the merge when it was let go"
+                );
                 let woke = woke.expect("a wait in the cycle");
                 assert!(
                     woke >= at,
