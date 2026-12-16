@@ -698,6 +698,28 @@ such citation to its commit.
 
 ## Low priority
 
+- [ ] **A store opened from C.** The library exports no C interface to a
+  store: `src/wasmapi.rs` is the browser reader's, over a finished
+  segment. `experiments/ffi/capi/` is a C ABI over a store, written for a
+  measurement and built by no check: it opens under one arm's options,
+  restated there, and it appends, commits, flushes and reads a key. Done
+  when a header and a library built from this repository open a store
+  under the caller's options and write, commit, read, scan and close it,
+  with a handle for a second thread's reads, a group of
+  `scripts/check.sh` builds and tests them, and a usage guide for C
+  stands.
+- [ ] **A store opened from Python.** `experiments/ffi/supdbpy.c` is a
+  CPython type over the experiment's C ABI that reads a key, as bytes or
+  as a view of the store's own, and writes nothing; no check builds it.
+  Done when a Python package opens, writes, commits, reads and scans a
+  store, a group of `scripts/check.sh` builds and tests it, and a usage
+  guide for Python stands.
+- [ ] **A store opened from JavaScript.** `web/` reads a finished segment
+  through the wasm module, in a browser and, in its tests, under Node,
+  and opens no store: nothing in JavaScript writes or commits. Done when
+  a package for a JavaScript runtime outside the browser opens, writes,
+  commits, reads and scans a store, a group of `scripts/check.sh` builds
+  and tests it, and a usage guide for JavaScript stands.
 - [ ] **A quick slice past four fifths of its limit.** The `quick-slice`
   jobs' limit of 250 minutes is 1.3 times the longest slice as one run
   measured it (`ci.yml`), and the same slice of the same binaries spans
