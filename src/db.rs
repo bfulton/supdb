@@ -1536,7 +1536,8 @@ pub struct Stats {
     /// read when the rebase refused, 2 a settle's error, 3 a refill, 4 a
     /// direct run's close, 5 a freeze, 6 a freeze's carry, 7 the upkeep's
     /// abandon, 8 the forms given up, 10 a batch dropped, 11 a run's batch
-    /// cut out of a table that stands.
+    /// cut out of a table that stands, 12 a handle that had read the log
+    /// past where it reads now.
     pub forms_drops: [u64; 16],
     /// The rebase's refusals, by the check that made them.
     pub rebase_refusals: [u64; 16],
@@ -42896,6 +42897,29 @@ impl Reader {
         self.scan_merged(from, limit, mc, unsealed, f)
     }
 
+    /// The handle has read the log past where it reads to now: it read
+    /// under `Dirty`, to the log's end, and reads under a commit again,
+    /// or it began an operation under a commit, read on from inside it
+    /// after its caller moved its isolation (`moved`), and is back in
+    /// the operation. Its snapshot, its tables and what it filed toward
+    /// them hold writes it no longer reads, a staged one among them, and
+    /// nothing in them says which: all of it is dropped and the log read
+    /// again from its start, as far as the handle reads. A scan under
+    /// `Latest` after one under `Dirty` answered the writer's staged
+    /// values out of the forms the first had built.
+    #[cold]
+    #[inline(never)]
+    fn log_behind(&self) -> bool {
+        self.fs().log_seen.set(0);
+        self.fs().snap_entries.set(0);
+        *self.fs().scan_keys.borrow_mut() = None;
+        self.fs().snap_added.borrow_mut().clear();
+        self.fs().snap_stale.borrow_mut().clear();
+        self.drop_blocks_for(12);
+        self.sync_log();
+        true
+    }
+
     /// A scan made from inside a scan's callback through the same handle.
     ///
     /// The scan it is inside is in the middle of its walk: it holds the
@@ -42997,8 +43021,11 @@ impl Reader {
         if self.understudy && self.opts.upkeep_yields {
             n = n.min(seen.saturating_add(UPKEEP_YIELD_ENTRIES));
         }
-        if seen >= n {
+        if seen == n {
             return moved;
+        }
+        if seen > n {
+            return self.log_behind();
         }
         let file = self.fs().cache_used.get();
         // A handle with no snapshot and no tables has nothing to file: the

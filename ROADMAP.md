@@ -690,21 +690,6 @@ such citation to its commit.
   arm's, the comparators' included; no banked row has them yet. Done when
   a full row at the final tree carries them, drawn as figures with the
   comparators' beside them.
-- [ ] **A handle's scan behind a run's batch a kept failure cut.** A commit
-  on an open ordered run that answers a kept failure cuts its batch out of
-  the run's table and leaves the table live (`Db::cut_run_at_mark`,
-  `Db::drop_staged_run`). The writer drops its own scan forms there
-  (`Db::forget_cut_entries`); a handle under `Isolation::Dirty` that scanned
-  the staged batch before the cut keeps its snapshot, the state's generation
-  unmoved and the table's log no longer than the handle last read it
-  (`Reader::sync_log`), and its next scan hands the dropped batch back. Its
-  point reads, and a scan begun by a handle that had not scanned the batch,
-  read none of it (`tests/durable.rs`, `a_cut_run`). Two ways in: the cut
-  publishes a state the handle's snapshot does not stand in, or `sync_log`
-  reads a log shorter than it has seen as a cut, which is a branch on the
-  scan's path and is counted (`scripts/check.sh cost`) before it lands. Done
-  when `a_cut_run_scanned_first`, which pins the handle's scan at the whole
-  batch today, holds it to what it holds the writer to.
 - [ ] **`ycsbs-E` at ten thousand keys behind `80ca119` on `supdb-ingest`,
   where the mixes follow the load with nothing between.** The quick gate
   against `80ca119` reads it worse at `01d893a0` (0.931, interval 0.885

@@ -479,3 +479,117 @@ fn a_call_inside_a_callback_answers_as_it_does_outside() {
         }
     }
 }
+
+/// What a store holds, read through a handle made for the reading and
+/// under `isolation`, outside any callback: every key and value, in order.
+fn whole(db: &Db, isolation: Isolation) -> Answer {
+    let r = db.reader().expect("a handle");
+    r.set_isolation(isolation);
+    Call::Scan(b"".to_vec(), usize::MAX).plain(&r)
+}
+
+/// A round of writes over a store, committed: appends to some keys, a
+/// delete of others, new keys, each saying which round wrote it.
+fn write_round(db: &mut Db, keys: usize, round: usize, seal: bool) {
+    for i in (round % 3..keys).step_by(3) {
+        db.append(&key(i), format!("round {round}").as_bytes());
+    }
+    for i in (round % 13..keys).step_by(13) {
+        db.delete(&key(i));
+    }
+    db.append(format!("k{:05}-new-{round}", 17 * round).as_bytes(), b"new");
+    db.commit().expect("commit");
+    if seal {
+        db.flush().expect("flush");
+    }
+}
+
+/// A handle that has read under `Dirty` and is set back under a commit
+/// reads no staged write: not under `Latest`, not under a snapshot, by a
+/// scan or by a point read, and reads the staged writes again under
+/// `Dirty`.
+///
+/// A scan under `Dirty` reads the log to its end and builds the handle's
+/// snapshot and its block cache's forms from what it read. Set back to
+/// `Latest`, the handle read the log only as far as the last commit, found
+/// nothing new there, and scanned the forms it had: the writer's staged
+/// values, answered as committed, in every store with a sealed partition
+/// and the block cache on.
+#[test]
+fn a_handle_set_back_from_dirty_reads_no_staged_write() {
+    let all = Call::Scan(b"".to_vec(), usize::MAX);
+    for shape in shapes().filter(|s| !s.staged) {
+        for seal in [false, true] {
+            let mut db = shape.build("dirty");
+            let what = format!("{}, sealing {seal}", shape.name);
+            write_round(&mut db, shape.keys, 1, seal);
+            let r = db.reader().expect("a handle");
+            let committed = whole(&db, Isolation::Latest);
+            same(
+                &all.plain(&r),
+                &committed,
+                &format!("{what}: before anything is staged"),
+            );
+            // Staged: an append to a key, a new key, a delete, a put.
+            db.append(&key(2), b"staged");
+            db.append(b"k00002-staged-alone", b"staged");
+            db.delete(&key(4));
+            db.put(&key(5), b"staged put");
+            let dirty = whole(&db, Isolation::Dirty);
+            assert_ne!(dirty, committed, "{what}: nothing is staged");
+            let points = [key(2), b"k00002-staged-alone".to_vec(), key(4), key(5)];
+            let point = |isolation| -> Vec<Answer> {
+                let model = db.reader().expect("a handle");
+                model.set_isolation(isolation);
+                points
+                    .iter()
+                    .map(|k| Call::Read(k.clone()).plain(&model))
+                    .collect()
+            };
+            let read = |r: &Reader| -> Vec<Answer> {
+                points
+                    .iter()
+                    .map(|k| Call::Read(k.clone()).plain(r))
+                    .collect()
+            };
+            for round in 0..2 {
+                let what = format!("{what}, round {round}");
+                r.set_isolation(Isolation::Dirty);
+                same(&all.plain(&r), &dirty, &format!("{what}: under dirty"));
+                assert_eq!(
+                    read(&r),
+                    point(Isolation::Dirty),
+                    "{what}: points under dirty"
+                );
+                r.set_isolation(Isolation::Latest);
+                same(
+                    &all.plain(&r),
+                    &committed,
+                    &format!("{what}: latest after dirty"),
+                );
+                assert_eq!(
+                    read(&r),
+                    point(Isolation::Latest),
+                    "{what}: points under latest"
+                );
+                r.set_isolation(Isolation::Dirty);
+                same(&all.plain(&r), &dirty, &format!("{what}: dirty again"));
+                r.set_isolation(Isolation::Snapshot);
+                same(
+                    &all.plain(&r),
+                    &committed,
+                    &format!("{what}: a snapshot after dirty"),
+                );
+                assert_eq!(
+                    read(&r),
+                    point(Isolation::Latest),
+                    "{what}: points under a snapshot"
+                );
+                r.release();
+            }
+            // And once the writer commits, what was staged is read.
+            db.commit().expect("commit");
+            same(&all.plain(&r), &dirty, &format!("{what}: committed"));
+        }
+    }
+}
