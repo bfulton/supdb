@@ -1726,3 +1726,66 @@ such citation to its commit.
   its readers starved. Done when each holds its readers' reads beside its
   writes by a count the writer waits on, as `shared_table::Beside` does,
   and fails with the wait taken out.
+- [ ] **The cost probes' shape before `testing`.** `scripts/cost.sh` builds
+  the head's probes (`bench/examples/*_probe.rs` and the others that read
+  `supdb_testing`) with `--cfg supdb_testing` and the base's without it:
+  the cfg chooses how a probe pins its options. A base that has the
+  `testing` feature as well is refused ("both sides have the `testing`
+  feature"). So once the cost base moves past the commit that made
+  `testing` a feature, nothing can be counted until that branch is gone.
+  Done when the probes' `cfg(not(supdb_testing))` branches,
+  `bench/build.rs`'s cfg and cost.sh's shape choice are taken out in one
+  commit, and `sh scripts/check.sh cost` counts green against a base that
+  has the feature.
+- [ ] **A cost bound written once a function.** `scripts/cost-hot.txt`
+  holds 42 (probe, function) keys on more than one `~` line, each written
+  when a later change raised the bound again. `scripts/cost-diff.py` holds a
+  function to the largest of its bounds, so the smaller lines and the
+  reasons above them say nothing a count is held to. Done when each key is
+  on one line, its reasons joined above it, and `cost-diff.py` refuses a
+  key named twice, with a red input of its own.
+- [ ] **The install's retry stops at a source it does not need.**
+  `scripts/apt.sh`'s retry runs one `apt-get update`. A 403 from a
+  third-party source the install never reads (packages.microsoft.com on
+  the hosted runners) fails that update, and the job with it, twice in
+  one day of hosted runs. Done when the retry updates only the sources the
+  install reads (or drops the others first), and a red input holds it: a
+  source that answers 403.
+- [ ] **A settle's rewarm under a cipher that left 0.88 of its records
+  mapped.** `a_settles_raw_rewarm_under_a_cipher_asks_for_the_envelopes_and_decrypts_nothing`
+  (`tests/zpages.rs`) failed once in the `stride` group, beside a whole
+  gate's load, in its "late true" case at room 1 GiB: "what came back is
+  mapped: records 0.88, indexes 1.00", against a floor of 0.9. It did not
+  fail alone (0 of 30), as the whole binary (0 of 3), or eight at once (0
+  of 64). A settle's `WILLNEED` that falls short under memory pressure and
+  is never asked again would read exactly so, and an ask of the kernel is
+  held to the kernel's count after it. So the question is whether the
+  engine asks again, not where the test's floor sits. Done when the
+  shortfall is made by its phase (memory pressure held across the settle,
+  with `memory.stat` and `smaps` read beside it), and the engine either
+  asks again up to the count or the floor is shown to be the test's.
+- [ ] **A comparator that leans with its code unchanged.** The quick read
+  (`scripts/alternate.py read`) withholds an engine cell only behind a
+  comparator whose ordered load moved between the builds. When the
+  comparator's code is the same in both builds and its cells lean in a
+  pass, that is a lean of the sitting, and the engine cells of the same
+  pass are no more resolved than the lean. Today they are judged worse:
+  one hosted pairing with no engine code changed between its builds
+  called three threaded-scan cells worse at 0.97-0.98x, while
+  rocksdb-tuned leaned 0.97-0.98x in the same passes. Done when the read
+  holds an engine cell to the lean of the comparators in its pass, and a
+  red input pairs two builds of one engine and a moved suite.
+- [ ] **band_depth.py at the gate's depth.** `bench/scripts/band_depth.py`
+  replays `bench gate` over the banked rows with each row held to only its
+  last N rows of its class, N=3,5,10 by default. By depth, it counts the
+  rows whose comparators read below their band, whose floors were out of
+  band, and whose engine cells were worse. Under the gate as it stands, a
+  class short of a full window of ten is "not judged" (exit 3,
+  `MIN_HISTORY = WINDOW`), so every depth below ten reads nothing. The
+  counts DESIGN.md cites (20, 9 and 7 rows of 46, comparators below their
+  last 3, 5 and 10) hold only at `0a502e0`. Done when the script replays
+  the depth it is asked for through a gate that reads a short band as a
+  report (a flag on `bench gate`, or the script holding the window
+  itself), its self-test feeds it the gate's present answers, and its
+  counts at the default depths are printed beside DESIGN.md's at the
+  commit that prints them.
