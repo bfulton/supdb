@@ -1634,8 +1634,12 @@ such citation to its commit.
   figures and the history of which survived, where `CLAUDE.md` holds the
   crate docs to factual, current and simple, and it calls a seal's output a
   sorted run, where `docs/glossary.md` gives *run* a key's values and a run
-  of ordered ingest. Done when the crate root says what `docs/design.md`
-  says of the store, in the glossary's words, and points to it.
+  of ordered ingest. `ErrorKind::code`'s doc names
+  `wasmapi::supdb_error_kind`, which does not exist: the exports are
+  `supdb_error_kind_ptr` and `supdb_error_kind_len`. Done when the crate
+  root says what `docs/design.md` says of the store, in the glossary's
+  words, and points to it, and `ErrorKind::code` names the exports that
+  exist.
 - [ ] **A cursor that lends in place from the mapped walk.** A scan held as
   a cursor (`Reader::cursor`) copies each value it hands over, where the
   callback is lent each value in place, and on the ordered load's store it
