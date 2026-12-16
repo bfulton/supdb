@@ -1048,34 +1048,49 @@ pub struct Blob<B: Bytes> {
 }
 
 /// The thread's reused buffers for a source that cannot lend and for
-/// decompression, and which block and which chunk-aligned span of it the
-/// decompression buffer holds, for which reader. A reader is shared
-/// between threads, so the buffers are the thread's rather than the
-/// reader's; `Cell` rather than `RefCell` on purpose: they are held
-/// across a user callback, and a callback that re-enters the reader
-/// should get a fresh buffer rather than a panic. A host callback here
-/// is JavaScript.
-///
-/// The decompression buffer was once nothing more than a reused buffer:
-/// `with_run` decompressed the chunks covering one extent, handed them
-/// out, and kept no record of what was in the buffer. A run of values is
-/// laid down in key order, so a walk over them asks for the same chunk
-/// once per value -- about forty times over at four kibibyte chunks and
-/// hundred byte values. Remembering what is already decoded makes the
-/// walk pay once.
+/// decompression. A reader is shared between threads, so the buffers are
+/// the thread's rather than the reader's; `Cell` rather than `RefCell` on
+/// purpose: they are held across a user callback, and a callback that
+/// re-enters the reader should get a fresh buffer rather than a panic. A
+/// host callback here is JavaScript.
 struct Scratch {
     raw: Cell<Vec<u8>>,
-    dec: Cell<Vec<u8>>,
-    /// Reader id, block, and the chunk-aligned span decoded.
-    dec_at: Cell<Option<(u64, u32, usize, usize)>>,
+    dec: Cell<Decoded>,
+}
+
+/// The decompression buffer, and which block and which span of it the
+/// buffer holds, for which reader.
+///
+/// The buffer was once nothing more than a reused buffer: `with_run`
+/// decompressed the chunks covering one extent, handed them out, and kept
+/// no record of what was in the buffer. A run of values is laid down in key
+/// order, so a walk over them asks for the same chunk once per value --
+/// about forty times over at four kibibyte chunks and hundred byte values.
+/// Remembering what is already decoded makes the walk pay once.
+///
+/// One value, taken and put back whole: what the buffer holds is said of
+/// the buffer and goes where it goes. The two were once two cells, and a
+/// read from inside a read's callback, finding the buffer taken, decoded
+/// into a fresh one and wrote what that one held into the thread's one
+/// record; the outer read then put its own buffer back under it, and the
+/// next read of the inner read's place was served bytes nothing had decoded
+/// there (`tests/blob.rs`,
+/// `a_read_inside_a_read_leaves_every_later_read_right`).
+#[derive(Default)]
+struct Decoded {
+    buf: Vec<u8>,
+    /// Reader id, block, and the span decoded.
+    at: Option<(u64, u32, usize, usize)>,
 }
 
 thread_local! {
     static SCRATCH: Scratch = const {
         Scratch {
             raw: Cell::new(Vec::new()),
-            dec: Cell::new(Vec::new()),
-            dec_at: Cell::new(None),
+            dec: Cell::new(Decoded {
+                buf: Vec::new(),
+                at: None,
+            }),
         }
     };
 }
@@ -2330,19 +2345,6 @@ impl<B: Bytes> Blob<B> {
         }
     }
 
-    /// The span of a block the thread's decompression buffer holds, when
-    /// it is this reader's.
-    fn dec_at(&self) -> Option<(u32, usize, usize)> {
-        SCRATCH.with(|s| match s.dec_at.get() {
-            Some((id, b, lo, hi)) if id == self.id => Some((b, lo, hi)),
-            _ => None,
-        })
-    }
-
-    fn set_dec_at(&self, at: Option<(u32, usize, usize)>) {
-        SCRATCH.with(|s| s.dec_at.set(at.map(|(b, lo, hi)| (self.id, b, lo, hi))));
-    }
-
     /// Verify only the chunks `lo..hi` of a block actually touches.
     ///
     /// Whole-block verification is the fallback, never skipping: a block with
@@ -2474,43 +2476,48 @@ impl<B: Bytes> Blob<B> {
             }
             let mut dec = SCRATCH.with(|s| s.dec.take());
             let r = (|| -> Result<R> {
-                if dec.len() < un {
-                    dec.resize(un, 0);
-                    self.set_dec_at(None);
+                if dec.buf.len() < un {
+                    dec.buf.resize(un, 0);
+                    dec.at = None;
                 }
-                if loc.chunked {
+                // What the buffer holds of this block, when it is this
+                // reader's; nobody's while it is decoded into, so that a
+                // decode that fails leaves it so.
+                let have = match dec.at.take() {
+                    Some((id, blk, lo, hi)) if id == self.id && blk == e.block => Some((lo, hi)),
+                    _ => None,
+                };
+                let held = if loc.chunked {
                     // Reuse when this extent falls inside the chunk span the
                     // buffer already holds for this block.
                     let lo = a / block::CHUNK * block::CHUNK;
                     let hi = b.div_ceil(block::CHUNK) * block::CHUNK;
                     let hi = hi.min(un);
-                    let have = self.dec_at();
-                    let hit = matches!(have, Some((blk, l, h))
-                        if blk == e.block && l <= lo && hi <= h);
-                    if !hit {
-                        self.set_dec_at(None);
-                        self.decodes.fetch_add(1, AtomicOrdering::Relaxed);
-                        block::read_chunked_range(
-                            raw,
-                            un,
-                            a,
-                            b,
-                            &mut dec[..un],
-                            self.opts.verify_checksums,
-                        )?;
-                        self.set_dec_at(Some((e.block, lo, hi)));
+                    match have {
+                        Some((l, h)) if l <= lo && hi <= h => (l, h),
+                        _ => {
+                            self.decodes.fetch_add(1, AtomicOrdering::Relaxed);
+                            block::read_chunked_range(
+                                raw,
+                                un,
+                                a,
+                                b,
+                                &mut dec.buf[..un],
+                                self.opts.verify_checksums,
+                            )?;
+                            (lo, hi)
+                        }
                     }
                 } else {
                     self.verify(e.block, loc, raw, 0, 0, raw.len())?;
-                    let have = self.dec_at();
-                    if !matches!(have, Some((blk, 0, h)) if blk == e.block && h == un) {
-                        self.set_dec_at(None);
+                    if have != Some((0, un)) {
                         self.decodes.fetch_add(1, AtomicOrdering::Relaxed);
-                        block::decompress_into(raw, &mut dec, un)?;
-                        self.set_dec_at(Some((e.block, 0, un)));
+                        block::decompress_into(raw, &mut dec.buf, un)?;
                     }
-                }
-                f(&dec[a..b])
+                    (0, un)
+                };
+                dec.at = Some((self.id, e.block, held.0, held.1));
+                f(&dec.buf[a..b])
             })();
             SCRATCH.with(|s| s.dec.set(dec));
             r

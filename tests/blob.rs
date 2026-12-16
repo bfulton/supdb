@@ -2235,3 +2235,217 @@ fn a_reader_checked_as_read_lends_by_the_piece_and_is_not_authenticated() {
     assert!(!blob.source().authenticated(), "checks of one section");
     let _ = std::fs::remove_dir_all(path.parent().unwrap());
 }
+
+/// One key's values through a reader, whichever of the three it is: what
+/// the tests of a read inside a read and of a damaged chunk directory ask
+/// of each, so that each is held to the others' answers.
+trait KeyRead: Sync {
+    fn name(&self) -> &'static str;
+    /// `key`'s values, each handed to `f`.
+    fn values(&self, key: &[u8], f: &mut dyn FnMut(&[u8])) -> supdb::Result<u64>;
+    /// Every key from `from` on in key order, each value handed to `f`
+    /// with its key from inside the reader's walk.
+    fn walk(&self, from: &[u8], f: &mut dyn FnMut(&[u8], &[u8])) -> supdb::Result<()>;
+    /// `key`'s values, copied out.
+    fn get(&self, key: &[u8]) -> supdb::Result<Vec<Vec<u8>>> {
+        let mut out = Vec::new();
+        self.values(key, &mut |v| out.push(v.to_vec()))?;
+        Ok(out)
+    }
+}
+
+impl KeyRead for Blob<MmapBytes> {
+    fn name(&self) -> &'static str {
+        "mapped"
+    }
+    fn values(&self, key: &[u8], f: &mut dyn FnMut(&[u8])) -> supdb::Result<u64> {
+        self.read_all(key, common::vf(f))
+    }
+    fn walk(&self, from: &[u8], f: &mut dyn FnMut(&[u8], &[u8])) -> supdb::Result<()> {
+        self.scan(from, usize::MAX, common::kv(f)).map(|_| ())
+    }
+}
+
+impl KeyRead for Blob<Copying> {
+    fn name(&self) -> &'static str {
+        "copying"
+    }
+    fn values(&self, key: &[u8], f: &mut dyn FnMut(&[u8])) -> supdb::Result<u64> {
+        self.read_all(key, common::vf(f))
+    }
+    fn walk(&self, from: &[u8], f: &mut dyn FnMut(&[u8], &[u8])) -> supdb::Result<()> {
+        self.scan(from, usize::MAX, common::kv(f)).map(|_| ())
+    }
+}
+
+impl KeyRead for supdb::SparseBlob<VecBytes> {
+    fn name(&self) -> &'static str {
+        "sparse"
+    }
+    fn values(&self, key: &[u8], f: &mut dyn FnMut(&[u8])) -> supdb::Result<u64> {
+        let mut found: Option<(Vec<supdb::index::Ext>, Vec<u8>)> = None;
+        let mut next = key.to_vec();
+        next.push(0);
+        self.dictionary_walk(key, Some(&next), |_, e, t| {
+            found = Some((e.to_vec(), t.to_vec()));
+            false
+        })?;
+        match found {
+            Some((exts, tail)) => self.read_exts(&exts, &tail, common::vf(f)),
+            None => Ok(0),
+        }
+    }
+    fn walk(&self, from: &[u8], f: &mut dyn FnMut(&[u8], &[u8])) -> supdb::Result<()> {
+        let mut failed = None;
+        self.dictionary_walk(from, None, |k, e, t| {
+            failed = self.read_exts(e, t, common::vf(&mut |v| f(k, v))).err();
+            failed.is_none()
+        })?;
+        failed.map_or(Ok(()), Err)
+    }
+}
+
+/// The three readers over one file.
+fn three_readers(path: &Path) -> Option<[Box<dyn KeyRead>; 3]> {
+    let raw = std::fs::read(path).unwrap();
+    Some([
+        Box::new(Blob::open(unsafe { MmapBytes::open(path) }.expect("map")).ok()?),
+        Box::new(Blob::open(Copying(raw.clone())).ok()?),
+        Box::new(supdb::SparseBlob::open(VecBytes(raw)).ok()?),
+    ])
+}
+
+/// A segment of compressed blocks whose every run lies in a block: `keys`
+/// keys of one value each, five thousand bytes that say which key and which
+/// offset they are, so that a chunk of another key, or of another place in
+/// this one, reads as wrong. A value spans two chunks and a block holds
+/// thirteen of them, so the keys lie in several blocks.
+fn build_chunked(path: &Path, keys: usize) -> Vec<(Vec<u8>, Vec<u8>)> {
+    let mut w = SegmentWriter::create(path, &SegmentOptions::default()).expect("create");
+    w.set_compress(true);
+    w.set_inline_max(0);
+    let mut want = Vec::new();
+    for i in 0..keys {
+        let key = format!("key{i:04}").into_bytes();
+        let value: Vec<u8> = (0..5000usize).map(|at| (i * 37 + at / 96) as u8).collect();
+        w.begin(&key).unwrap();
+        w.value(&value);
+        w.end().unwrap();
+        want.push((key, value));
+    }
+    w.finish(1).expect("finish");
+    want
+}
+
+/// A read made from inside a read's callback leaves every later read right.
+///
+/// The thread's decompression buffer is taken for the length of a read and
+/// put back after its callback, and it says which block's chunks it holds.
+/// A read from inside the callback found the buffer gone, decoded into one
+/// of its own and said so, and the outer read then put its buffer back
+/// under what the inner one had said of the other: the next read of the
+/// inner read's key was served the outer buffer's bytes at that place, which
+/// nothing had decoded, with `Ok`.
+///
+/// Every nesting of two and of three reads over keys of one chunk, of one
+/// block and of two blocks, on each reader and across two readers, and
+/// after each one every key read again: against what was written, and
+/// against a reader of another kind that a thread of its own has read
+/// nothing but that key through.
+#[test]
+fn a_read_inside_a_read_leaves_every_later_read_right() {
+    let path = common::scratch("reenter").join("segment.supdb");
+    let want = build_chunked(&path, 40);
+    let readers = three_readers(&path).expect("open");
+    {
+        let blob = Blob::open(unsafe { MmapBytes::open(&path) }.expect("map")).expect("open");
+        assert!(
+            blob.blocks() >= 3,
+            "{} blocks: no two keys lie apart",
+            blob.blocks()
+        );
+        let before = blob.decodes();
+        blob.read_all(&want[0].0, common::vf(&mut |_| {})).unwrap();
+        assert!(
+            blob.decodes() > before,
+            "the fixture's blocks are not compressed"
+        );
+    }
+    // Keys of one block's first chunks, of its later ones, and of others.
+    let picks = [0usize, 1, 2, 5, 11, 13, 14, 27, 39];
+    let all_right = |r: &dyn KeyRead, after: &str| {
+        for (i, (key, value)) in want.iter().enumerate() {
+            let got = r.get(key).expect("read");
+            assert!(
+                got.len() == 1 && &got[0] == value,
+                "{}: key {i} reads wrongly with Ok after {after}",
+                r.name()
+            );
+            let other = &readers[(picks.len() + i) % 3];
+            let theirs = std::thread::scope(|s| s.spawn(|| other.get(key)).join().unwrap());
+            assert_eq!(
+                got,
+                theirs.expect("read"),
+                "{} against {}",
+                r.name(),
+                other.name()
+            );
+        }
+    };
+    for (ri, r) in readers.iter().enumerate() {
+        let r: &dyn KeyRead = &**r;
+        let other: &dyn KeyRead = &*readers[(ri + 1) % 3];
+        for &a in &picks {
+            for &b in &picks {
+                // b inside a.
+                let mut inner = Vec::new();
+                r.values(&want[a].0, &mut |_| {
+                    inner = r.get(&want[b].0).expect("inner")
+                })
+                .expect("outer");
+                assert_eq!(inner, [want[b].1.clone()], "{}: {b} inside {a}", r.name());
+                all_right(r, &format!("{b} inside {a}"));
+                // b through another reader inside a.
+                r.values(&want[a].0, &mut |_| {
+                    inner = other.get(&want[b].0).expect("inner")
+                })
+                .expect("outer");
+                assert_eq!(inner, [want[b].1.clone()]);
+                all_right(r, &format!("{b} of {} inside {a}", other.name()));
+                all_right(other, &format!("{b} inside {a} of {}", r.name()));
+            }
+        }
+        // Three deep, and the outer read's own bytes after the inner ones.
+        for w in picks.windows(3) {
+            let (a, b, c) = (w[0], w[2], w[1]);
+            let mut outer = Vec::new();
+            r.values(&want[a].0, &mut |v| {
+                r.values(&want[b].0, &mut |_| {
+                    assert_eq!(r.get(&want[c].0).expect("innermost"), [want[c].1.clone()]);
+                    assert_eq!(r.get(&want[b].0).expect("innermost"), [want[b].1.clone()]);
+                })
+                .expect("inner");
+                outer = v.to_vec();
+            })
+            .expect("outer");
+            assert_eq!(outer, want[a].1, "{}: the outer read's bytes", r.name());
+            all_right(r, &format!("{c} inside {b} inside {a}"));
+        }
+        // A read of another key, and a walk, inside each step of a walk.
+        let mut walked = Vec::new();
+        r.walk(b"", &mut |k, v| {
+            let b = (walked.len() * 7 + 3) % want.len();
+            assert_eq!(r.get(&want[b].0).expect("inner"), [want[b].1.clone()]);
+            if walked.len() % 9 == 4 {
+                let mut inner = Vec::new();
+                r.walk(&want[b].0, &mut |k, v| inner.push((k.to_vec(), v.to_vec())))
+                    .expect("a walk inside a walk");
+                assert_eq!(inner, want[b..], "{}: a walk inside a walk", r.name());
+            }
+            walked.push((k.to_vec(), v.to_vec()));
+        })
+        .expect("walk");
+        assert_eq!(walked, want, "{}: a walk with reads inside it", r.name());
+        all_right(r, "reads inside a walk");
+    }
+}
