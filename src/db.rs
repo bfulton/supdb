@@ -42846,6 +42846,9 @@ impl Reader {
     /// handed over. A key counts toward the limit only where it holds a
     /// value: a key a delete left no value of is no key of a scan's,
     /// wherever the delete and the values it took lie.
+    ///
+    /// `f` may call this handle: see the crate's "Calls from inside a
+    /// callback".
     pub fn scan<F: FnMut(&[u8], &[u8])>(
         &self,
         from: &[u8],

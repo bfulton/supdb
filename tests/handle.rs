@@ -977,3 +977,117 @@ fn a_read_while_a_cursor_rests_under_a_cipher_holds_what_it_reads() {
         }
     }
 }
+
+/// The options of a store whose handles write (`Options::shared_writers`).
+fn shared() -> Options {
+    Options {
+        sync: supdb::SyncPolicy::Explicit,
+        held_frames: false,
+        scan_block_cache: false,
+        upkeep: supdb::Upkeep::Inline,
+        direct_ingest: false,
+        shared_writers: true,
+        ..common::options()
+    }
+}
+
+/// A handle that writes, called from inside its own callbacks: a write
+/// from inside a read's callback lands and is read by the reads after it,
+/// inside the callback and out; and a read-modify-write's closure is
+/// served its reads, the key's own among them, and refused its writes, by
+/// the words the method's documentation gives.
+#[test]
+fn a_handle_that_writes_is_called_from_inside_its_callbacks() {
+    let dir = common::scratch("handle-writes");
+    let mut db = Db::create(&dir, shared()).expect("create");
+    for i in 0..300 {
+        db.put(&key(i), format!("first {i}").as_bytes());
+    }
+    db.commit().expect("commit");
+    let w = db.writer().expect("a handle that writes");
+    let other = db.writer().expect("another");
+    let all = Call::Scan(b"".to_vec(), usize::MAX);
+    let value = |r: &Reader, i: usize| match Call::Read(key(i)).plain(r) {
+        Answer::Read(_, values) => values,
+        _ => unreachable!(),
+    };
+    let mut step = 0usize;
+    for outer in [
+        Call::Scan(b"".to_vec(), 40),
+        Call::Page(key(10), 20),
+        Call::Read(key(7)),
+        Call::Cursor(b"".to_vec(), 60),
+    ] {
+        outer.run(&w, Some(&[0, 3]), &mut || {
+            step += 1;
+            let i = 200 + step;
+            assert!(w.put(&key(i), b"put inside").expect("put"), "{outer:?}");
+            assert_eq!(
+                value(&w, i),
+                [b"put inside".to_vec()],
+                "{outer:?}: a put read inside"
+            );
+            assert!(w.append(&key(i), b"appended inside").expect("append"));
+            assert!(w.delete(&key(i + 50)).expect("delete"));
+            assert!(
+                value(&w, i + 50).is_empty(),
+                "{outer:?}: a delete read inside"
+            );
+            let mut given = Vec::new();
+            let put = w.rmw(&key(i + 20), b"rmw inside", |v| given.push(v.to_vec()));
+            assert!(put.expect("rmw"), "{outer:?}");
+            assert_eq!(given, [format!("first {}", i + 20).into_bytes()]);
+            // What the handle scans from inside is what another handle
+            // scans now.
+            same(
+                &all.plain(&w),
+                &all.plain(&other),
+                &format!("{outer:?}: a scan inside"),
+            );
+        });
+        same(
+            &all.plain(&w),
+            &all.plain(&other),
+            &format!("{outer:?}: after"),
+        );
+    }
+    // Inside a read-modify-write's closure.
+    let before = all.plain(&other);
+    let mut ran = 0;
+    let put = w.rmw(&key(3), b"modified", |v| {
+        ran += 1;
+        assert_eq!(v, b"first 3");
+        // The key's own read, a scan, a count and a cursor are served.
+        assert_eq!(value(&w, 3), [b"first 3".to_vec()]);
+        same(&all.plain(&w), &before, "a scan inside a read-modify-write");
+        assert_eq!(Call::Count(key(3)).plain(&w), Answer::Count(1));
+        same(
+            &Call::Cursor(key(1), 9).plain(&w),
+            &Call::Scan(key(1), 9).plain(&w),
+            "a cursor inside a read-modify-write",
+        );
+        // A write through the handle, of any key, is refused, and so is
+        // another handle's write of the key held.
+        for refused in [
+            w.put(&key(3), b"x"),
+            w.put(&key(280), b"x"),
+            w.append(&key(3), b"x"),
+            w.delete(&key(3)),
+            w.rmw(&key(281), b"x", |_| {}),
+            other.put(&key(3), b"x"),
+        ] {
+            let e = refused.expect_err("a write under the hold");
+            assert_eq!(e.kind(), supdb::ErrorKind::Refused, "{e}");
+        }
+    });
+    assert!(put.expect("rmw") && ran == 1);
+    assert_eq!(value(&w, 3), [b"modified".to_vec()]);
+    assert_eq!(value(&other, 3), [b"modified".to_vec()]);
+    for i in [280, 281] {
+        assert_eq!(
+            value(&other, i),
+            [format!("first {i}").into_bytes()],
+            "a refused write landed"
+        );
+    }
+}

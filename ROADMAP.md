@@ -14,6 +14,22 @@ such citation to its commit.
 
 ## High priority
 
+- [ ] **A read-modify-write inside a read-modify-write's closure, through
+  another handle, leaves the thread waiting on its own hold.**
+  (`Options::shared_writers`, experimental.) A thread says which stripe it
+  holds across a closure in one word (`STRIPE_MARK`), by which a write of
+  its own under the hold is refused and a read of its own served. A
+  `Reader::rmw` made from inside the closure through a second handle, of a
+  key on another stripe, writes its stripe into the word and clears the
+  word at its end, and the outer hold is then nobody's: the closure's next
+  write of the key it holds, through the second handle, waits for the
+  stripe the thread itself holds, for good, where it is refused before the
+  inner call (seen at `b8468908`: `a.rmw(k20, .., |_| { b.rmw(k21, .., |_| {}); b.put(k20, ..) })`
+  gives no answer in ten seconds). Through the handle the outer call was
+  made on, the inner one is refused (`Reader::held_local`), which
+  `tests/handle.rs` holds. Done when a second hold begun under a hold is
+  refused or kept beside the first, with the litmus that waits without it,
+  and the shared writes' probes counted (`scripts/check.sh cost`).
 - [ ] **A chunk size damaged to one that fits its block answers `Ok`
   with other bytes.** A block compressed in chunks begins with a
   directory: the chunk size, the count, where each chunk's stored bytes
