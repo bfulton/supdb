@@ -156,6 +156,13 @@ fn layer(ctl: &Path) {
             None
         }));
         answers.extend(failing(case, &mut db));
+        // The premise: the rule failed one call of the case's step, the
+        // store's own, before anything after it ran.
+        assert_eq!(
+            s.faults(),
+            1,
+            "case {case}: the rule failed nothing of the case's step"
+        );
         answers.extend(batches(&mut db, 6, BATCHES));
         let other_failed = other.sync_data().is_err();
         drop(other);
