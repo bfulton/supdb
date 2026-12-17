@@ -2103,6 +2103,12 @@ pub struct Options {
     #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub run_opens_below_fence: bool,
+    /// A test's: the store opens with the hold before a merge reads its
+    /// inputs set (`Db::hold_merge_start`), so that a merge the open's
+    /// first plan starts writes nothing before a test lets it go.
+    #[cfg(feature = "testing")]
+    #[doc(hidden)]
+    pub merge_hold_start: bool,
     /// A test's: the first manifest slot the open writes is torn, the
     /// first half of its image written and the write failed, and the open
     /// answers that failure (`Db::tear_next_slot_write` is the segment
@@ -5653,6 +5659,15 @@ impl Options {
         false
     }
     #[cfg(feature = "testing")]
+    fn merge_hold_start(&self) -> bool {
+        self.merge_hold_start
+    }
+    #[cfg(not(feature = "testing"))]
+    #[inline(always)]
+    fn merge_hold_start(&self) -> bool {
+        false
+    }
+    #[cfg(feature = "testing")]
     fn tear_open_slot_write(&self) -> bool {
         self.tear_open_slot_write
     }
@@ -5799,6 +5814,8 @@ impl Default for Options {
             merge_past_recs: false,
             #[cfg(feature = "testing")]
             run_opens_below_fence: false,
+            #[cfg(feature = "testing")]
+            merge_hold_start: false,
             #[cfg(feature = "testing")]
             tear_open_slot_write: false,
             #[cfg(feature = "testing")]
@@ -53936,7 +53953,11 @@ impl Db {
             forms_short: std::sync::atomic::AtomicBool::new(false),
             seal_hold: std::sync::atomic::AtomicU8::new(0),
             owed_slots_held: AtomicU64::new(0),
-            merge_hold: std::sync::atomic::AtomicU8::new(0),
+            merge_hold: std::sync::atomic::AtomicU8::new(if opts.merge_hold_start() {
+                MERGE_HOLD_START
+            } else {
+                0
+            }),
             plan_hold: std::sync::atomic::AtomicU8::new(0),
             forms_position_hold: std::sync::atomic::AtomicBool::new(false),
             seal_wedged: std::sync::atomic::AtomicBool::new(false),
@@ -66422,6 +66443,19 @@ impl Db {
     #[doc(hidden)]
     pub fn pieces_widened(&self) -> usize {
         self.shared.pieces_widened
+    }
+
+    /// A test's: the names of the live level-0 pieces, as the manifest
+    /// holds them, a store under a cipher's among them.
+    #[cfg(feature = "testing")]
+    #[doc(hidden)]
+    pub fn piece_names(&self) -> Vec<String> {
+        let _op = self.op();
+        self.segs()
+            .iter()
+            .filter(|s| s.level == 0)
+            .map(|s| s.name.clone())
+            .collect()
     }
 
     /// A test's: whether the live table is a run of ordered ingest's.

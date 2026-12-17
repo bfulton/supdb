@@ -2133,8 +2133,16 @@ fn copy_as_killed(db: &Db, from: &std::path::Path, to: &std::path::Path) {
     let _ = std::fs::remove_dir_all(to);
     std::fs::create_dir_all(to).unwrap();
     for e in std::fs::read_dir(from).unwrap().flatten() {
-        if e.file_type().unwrap().is_file() {
-            std::fs::copy(e.path(), to.join(e.file_name())).unwrap();
+        if e.file_type().is_ok_and(|t| t.is_file()) {
+            // A form file's builder, which the pause does not hold, may
+            // remove a file between the listing and its copy: one the kill
+            // would not have left.
+            match std::fs::copy(e.path(), to.join(e.file_name())) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                r => {
+                    r.unwrap();
+                }
+            }
         }
     }
     drop(paused);
@@ -2754,18 +2762,19 @@ fn a_key_below_the_last_fence_after_a_rollback_merges_into_its_partition() {
 /// none of the store's keys, so the run's first key lies below each of
 /// their fences, and the run takes a key in each of their ranges after it:
 /// one piece over the partitions from the one that holds its first key to
-/// the last. What the store left holds, its directory, the piece's name and
-/// its keys, the premise asserted here.
+/// the last. What the store holds, its directory, its options, the piece's
+/// name and the run's keys, the premise asserted here.
 struct BelowFence {
     d: PathBuf,
+    opts: fn() -> Options,
     model: Model,
     piece: String,
     run: Vec<Vec<u8>>,
 }
 
-fn a_piece_below_its_fence(name: &str, emptied: usize) -> BelowFence {
+fn a_piece_below_its_fence(name: &str, emptied: usize, opts: fn() -> Options) -> BelowFence {
     let d = scratch(name);
-    let mut db = Db::create(&d, emptied_options()).unwrap();
+    let mut db = Db::create(&d, opts()).unwrap();
     let key = |k: u32| format!("key-{k:05}").into_bytes();
     let mut model = Model::new();
     for k in 0..6000 {
@@ -2774,13 +2783,15 @@ fn a_piece_below_its_fence(name: &str, emptied: usize) -> BelowFence {
     }
     db.commit().unwrap();
     db.flush().unwrap();
-    let fences: Vec<Vec<u8>> = partition_fences(&d).into_iter().map(|f| f.0).collect();
+    let fences =
+        |db: &Db| -> Vec<Vec<u8>> { db.partition_ranges().into_iter().map(|p| p.lo).collect() };
+    let standing = fences(&db);
     assert!(
-        fences.len() > emptied + 1,
+        standing.len() > emptied + 1,
         "premise: partitions {}",
-        fences.len()
+        standing.len()
     );
-    let low = fences[fences.len() - emptied].clone();
+    let low = standing[standing.len() - emptied].clone();
     let top: Vec<Vec<u8>> = model.range(low.clone()..).map(|(k, _)| k.clone()).collect();
     for k in &top {
         db.delete(k);
@@ -2788,36 +2799,27 @@ fn a_piece_below_its_fence(name: &str, emptied: usize) -> BelowFence {
     }
     db.commit().unwrap();
     db.flush().unwrap();
-    drop(db);
     assert_eq!(
-        partition_fences(&d)
-            .into_iter()
-            .map(|f| f.0)
-            .collect::<Vec<_>>(),
-        fences,
+        fences(&db),
+        standing,
         "premise: the emptied partitions stand with their fences"
     );
+    let before = db.piece_names();
+    drop(db);
     let greatest = model.keys().next_back().unwrap().clone();
     assert!(greatest < low, "premise: the greatest key below the fences");
-    let pieces = |d: &std::path::Path| -> Vec<String> {
-        seg_names(d)
-            .into_iter()
-            .filter(|n| n.starts_with("pcs-"))
-            .collect()
-    };
-    let before = pieces(&d);
     // Counted again at the open from what the store holds, the greatest
     // key stands below the emptied partitions' fences.
     let mut db = Db::open(
         &d,
         Options {
             run_opens_below_fence: true,
-            ..emptied_options()
+            ..opts()
         },
     )
     .unwrap();
     let mut run = vec![[greatest.as_slice(), b"x"].concat()];
-    for f in &fences[fences.len() - emptied..] {
+    for f in &standing[standing.len() - emptied..] {
         run.push([f.as_slice(), b"-run"].concat());
     }
     for k in &run {
@@ -2833,10 +2835,10 @@ fn a_piece_below_its_fence(name: &str, emptied: usize) -> BelowFence {
     // Sealed, so that the next open replays nothing into its live table.
     db.seal().unwrap();
     db.settle().unwrap();
-    drop(db);
-    let last_fence = fences.last().unwrap();
+    let last_fence = standing.last().unwrap();
     let hex: String = last_fence.iter().map(|b| format!("{b:02x}")).collect();
-    let laid: Vec<String> = pieces(&d)
+    let laid: Vec<String> = db
+        .piece_names()
         .into_iter()
         .filter(|n| !before.contains(n) && n.contains(&format!("-{hex}-.sup")))
         .collect();
@@ -2845,14 +2847,16 @@ fn a_piece_below_its_fence(name: &str, emptied: usize) -> BelowFence {
         1,
         "premise: one piece named over the last fence {:?}: {:?}",
         String::from_utf8_lossy(last_fence),
-        pieces(&d)
+        db.piece_names()
     );
+    drop(db);
     assert!(
         run[0] < low,
         "premise: the run's first key below the fences"
     );
     BelowFence {
         d,
+        opts,
         model,
         piece: laid[0].clone(),
         run,
@@ -2883,15 +2887,19 @@ fn above(db: &mut Db, s: &mut BelowFence, tag: &str, n: usize) {
 
 /// The store a writer before the check left, opened by today's, with the
 /// piece `emptied` partitions below its fence: the open widens the piece
-/// (`Db::pieces_widened`) and writes nothing; every key reads its values
-/// by point, by a handle and by scan; the merges a flush and the settles
-/// after it start lay the keys over the partitions that hold them and
-/// retire the piece; and the open after that finds nothing to widen.
-fn a_piece_below_its_fence_reads_and_merges(emptied: usize) {
-    let mut s = a_piece_below_its_fence(&format!("below-fence-{emptied}"), emptied);
-    let listing = seg_names(&s.d);
-    let mut db = Db::open(&s.d, emptied_options()).unwrap();
+/// (`Db::pieces_widened`), and the pieces are read unaligned; every key
+/// reads its value by point, by a handle and by scan; the merges the
+/// settles and a flush start lay the keys over the partitions that hold
+/// them and retire the piece; and the open after that finds nothing to
+/// widen.
+fn a_piece_below_its_fence_reads_and_merges(name: &str, emptied: usize, opts: fn() -> Options) {
+    let mut s = a_piece_below_its_fence(name, emptied, opts);
+    let mut db = Db::open(&s.d, (s.opts)()).unwrap();
     assert_eq!(db.pieces_widened(), 1, "the open widened the piece");
+    assert!(
+        db.piece_names().contains(&s.piece) && !db.pieces_aligned(),
+        "the widened piece stands unaligned"
+    );
     hold_below("opened", &db, &s);
     for round in 0..3 {
         above(&mut db, &mut s, &format!("r{round}"), 2000);
@@ -2902,30 +2910,60 @@ fn a_piece_below_its_fence_reads_and_merges(emptied: usize) {
     db.flush().unwrap_or_else(|e| panic!("the flush: {e}"));
     hold_below("flushed", &db, &s);
     assert!(
-        !seg_names(&s.d).contains(&s.piece),
+        !db.piece_names().contains(&s.piece),
         "the merge retired the piece {}",
         s.piece
     );
+    // Each switch held to its mechanism: a form file built, and segments
+    // kept in the store's one file.
+    let clear = matches!((s.opts)().encryption, supdb::Encryption::None);
+    if common::stride_switch() && clear {
+        assert!(
+            common::store_names(&s.d)
+                .iter()
+                .any(|n| n.starts_with("zpg-")),
+            "the stride switch built no form file"
+        );
+    }
+    if common::one_file_switch() {
+        assert!(
+            !supdb::Db::one_names(&s.d).is_empty(),
+            "the one-file switch kept nothing in the store's one file"
+        );
+    }
     drop(db);
-    let db = Db::open(&s.d, emptied_options()).unwrap();
+    let db = Db::open(&s.d, (s.opts)()).unwrap();
     assert_eq!(db.pieces_widened(), 0, "nothing to widen once merged");
     hold_below("reopened", &db, &s);
-    assert!(
-        listing.contains(&s.piece),
-        "premise: the piece stood before the open"
-    );
     drop(db);
     let _ = std::fs::remove_dir_all(&s.d);
 }
 
 #[test]
 fn a_piece_laid_below_its_fence_reads_and_merges_after_the_open() {
-    a_piece_below_its_fence_reads_and_merges(1);
+    a_piece_below_its_fence_reads_and_merges("below-fence-1", 1, emptied_options);
 }
 
 #[test]
 fn a_piece_laid_below_its_fence_by_three_partitions_reads_and_merges() {
-    a_piece_below_its_fence_reads_and_merges(3);
+    a_piece_below_its_fence_reads_and_merges("below-fence-3", 3, emptied_options);
+}
+
+/// The same under a cipher, whose runs a writer before the check laid the
+/// same way.
+#[test]
+#[cfg(target_os = "linux")]
+#[cfg(feature = "cipher")]
+fn a_piece_laid_below_its_fence_under_a_cipher_reads_and_merges() {
+    fn opts() -> Options {
+        Options {
+            encryption: supdb::Encryption::Cipher(
+                supdb::StoreCipher::new(common::Gcm::new(&[7; 32]), common::Gcm::new).key_id(7),
+            ),
+            ..emptied_options()
+        }
+    }
+    a_piece_below_its_fence_reads_and_merges("below-fence-cipher", 2, opts);
 }
 
 /// The open that widens the piece writes nothing: the directory as it
@@ -2935,7 +2973,7 @@ fn a_piece_laid_below_its_fence_by_three_partitions_reads_and_merges() {
 /// same.
 #[test]
 fn a_piece_laid_below_its_fence_is_widened_again_after_a_crash_before_its_merge() {
-    let s = a_piece_below_its_fence("below-fence-crash", 1);
+    let s = a_piece_below_its_fence("below-fence-crash", 1, emptied_options);
     let files = |d: &std::path::Path| -> Vec<(String, Vec<u8>)> {
         let mut v: Vec<(String, Vec<u8>)> = std::fs::read_dir(d)
             .unwrap()
@@ -2955,14 +2993,22 @@ fn a_piece_laid_below_its_fence_is_widened_again_after_a_crash_before_its_merge(
         v
     };
     let before = files(&s.d);
+    // The merge the widened piece makes due is held before it reads its
+    // inputs: nothing is written that the open did not write.
     let opts = || Options {
-        // The merges hold off: nothing is written that the open did not.
-        l0_trigger: 1 << 20,
+        merge_hold_start: true,
+        // And a form file's build, which the stride switch makes at the
+        // open of any store.
+        zpages_hold_build: true,
         ..emptied_options()
     };
     let db = Db::open(&s.d, opts()).unwrap();
     assert_eq!(db.pieces_widened(), 1, "the open widened the piece");
     hold_below("opened", &db, &s);
+    // The merge over the widened piece's ranges is due at the first plan
+    // after the open, and the crash comes while it is in flight, before it
+    // reads.
+    wait_for("the merge over the piece in flight", || db.in_flight().1);
     db.crash();
     let after = files(&s.d);
     let changed: Vec<String> = before
@@ -2993,7 +3039,7 @@ fn a_piece_laid_below_its_fence_is_widened_again_after_a_crash_before_its_merge(
 /// piece's opens a run.
 #[test]
 fn a_piece_laid_below_its_fence_counts_in_the_greatest_key() {
-    let s = a_piece_below_its_fence("below-fence-greatest", 1);
+    let s = a_piece_below_its_fence("below-fence-greatest", 1, emptied_options);
     let mut db = Db::open(&s.d, emptied_options()).unwrap();
     assert_eq!(db.pieces_widened(), 1, "the open widened the piece");
     let last = s.run.last().unwrap().clone();
@@ -3021,7 +3067,7 @@ fn a_piece_laid_below_its_fence_counts_in_the_greatest_key() {
 /// piece is retired.
 #[test]
 fn the_merge_over_a_piece_below_its_fence_holds_at_each_crash_window() {
-    let mut s = a_piece_below_its_fence("below-fence-windows", 1);
+    let mut s = a_piece_below_its_fence("below-fence-windows", 1, emptied_options);
     let db = Db::open(&s.d, emptied_options()).unwrap();
     assert_eq!(db.pieces_widened(), 1, "the open widened the piece");
     let mut db = Held::new(db);
