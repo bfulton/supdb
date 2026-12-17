@@ -182,10 +182,8 @@ pub fn append_phase(workload: &str) -> String {
 /// (`append_phase`), and the tails beside the segment work time both
 /// their rates over the one rewrite.
 pub fn secs_cell(workload: &str, quantity: &str) -> Option<(String, String)> {
-    let (base, suffix) = match quantity.find("_per_s") {
-        Some(i) => (&quantity[..i], &quantity[i + "_per_s".len()..]),
-        None => return None,
-    };
+    let i = quantity.find("_per_s")?;
+    let (base, suffix) = (&quantity[..i], &quantity[i + "_per_s".len()..]);
     if !(suffix.is_empty() || suffix.starts_with('_')) {
         return None;
     }
@@ -10521,7 +10519,7 @@ mod tests {
     /// partition and is the state the refusal is for.
     #[test]
     fn the_ordered_load_asks_whether_a_stride_arm_built_the_stride_form() {
-        let mut counting = Counting::new(None, Path::new("."), None).unwrap();
+        let counting = Counting::new(None, Path::new("."), None).unwrap();
         let plan = Plan::new(Scale::Quick, vec![], 1_000, 4);
         let payload = Payload::new(plan.value_size, plan.compress, 0xE1);
         let covered = ZState {
@@ -10533,7 +10531,7 @@ mod tests {
             stride_files: 3,
             ..ZState::default()
         };
-        let mut phase = |z: Option<ZState>| {
+        let phase = |z: Option<ZState>| {
             let mut e = Telling { z, gets: 0 };
             ordered_load(
                 &mut e,
@@ -10541,7 +10539,7 @@ mod tests {
                 1_000,
                 &plan,
                 &payload,
-                &mut counting,
+                &counting,
             )
         };
         assert!(phase(Some(covered)).is_ok());
