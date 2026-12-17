@@ -1,8 +1,8 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="760" height="420" viewBox="0 0 760 420" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" fill="#1b1b1b">
 <rect width="760" height="420" fill="white"/>
-<text x="72" y="28" font-size="15" font-weight="600">At 3×10⁵ keys supdb is 1.1× behind FASTER</text>
+<text x="72" y="28" font-size="15" font-weight="600">At 3×10⁵ keys supdb is level with FASTER</text>
 <text x="72" y="47" font-size="12">Ordered scans against merge lag, updates_per_s_lag100pct, in memory until a checkpoint, to 3×10⁵ keys</text>
-<text x="72" y="64" font-size="11" fill="#6b6b6b">x86_64/intel-r-xeon-r-6975p-c/4c/16g/hypervisor · b279090 · 2026-12-05 · median and its 94% interval over 5 reps</text>
+<text x="72" y="64" font-size="11" fill="#6b6b6b">x86_64/intel-r-xeon-r-6975p-c/4c/16g/hypervisor · 51cbf0b · 2026-12-17 · median and its 94% interval over 5 reps</text>
 <line x1="72" y1="372" x2="610" y2="372" stroke="#c8c8c8" stroke-width="1"/>
 <line x1="72" y1="88" x2="72" y2="372" stroke="#c8c8c8" stroke-width="1"/>
 <line x1="98.3" y1="372" x2="98.3" y2="378" stroke="#c8c8c8" stroke-width="1"/>
@@ -14,17 +14,20 @@
 <text x="610" y="408" font-size="11" text-anchor="end" fill="#6b6b6b">keys</text>
 <line x1="67" y1="372.0" x2="72" y2="372.0" stroke="#c8c8c8" stroke-width="1"/>
 <text x="63" y="376.0" font-size="11" text-anchor="end" fill="#6b6b6b">0</text>
-<line x1="67" y1="277.3" x2="72" y2="277.3" stroke="#c8c8c8" stroke-width="1"/>
-<text x="63" y="281.3" font-size="11" text-anchor="end" fill="#6b6b6b">2M</text>
-<line x1="67" y1="182.7" x2="72" y2="182.7" stroke="#c8c8c8" stroke-width="1"/>
-<text x="63" y="186.7" font-size="11" text-anchor="end" fill="#6b6b6b">4M</text>
+<line x1="67" y1="301.0" x2="72" y2="301.0" stroke="#c8c8c8" stroke-width="1"/>
+<text x="63" y="305.0" font-size="11" text-anchor="end" fill="#6b6b6b">1M</text>
+<line x1="67" y1="230.0" x2="72" y2="230.0" stroke="#c8c8c8" stroke-width="1"/>
+<text x="63" y="234.0" font-size="11" text-anchor="end" fill="#6b6b6b">2M</text>
+<line x1="67" y1="159.0" x2="72" y2="159.0" stroke="#c8c8c8" stroke-width="1"/>
+<text x="63" y="163.0" font-size="11" text-anchor="end" fill="#6b6b6b">3M</text>
 <line x1="67" y1="88.0" x2="72" y2="88.0" stroke="#c8c8c8" stroke-width="1"/>
-<text x="63" y="92.0" font-size="11" text-anchor="end" fill="#6b6b6b">6M</text>
+<text x="63" y="92.0" font-size="11" text-anchor="end" fill="#6b6b6b">4M</text>
 <text x="10" y="80" font-size="11" text-anchor="start" fill="#6b6b6b">ops/s</text>
-<path d="M98.3,175.0 L255.1,183.1 L426.9,177.5 L583.7,180.5 L583.7,203.6 L426.9,205.1 L255.1,200.9 L98.3,199.8 Z" fill="#8c8c8c" fill-opacity="0.10"/>
-<path d="M98.3,170.9 L255.1,210.7 L426.9,212.5 L583.7,214.2 L583.7,227.6 L426.9,249.8 L255.1,248.8 L98.3,215.9 Z" fill="#1b1b1b" fill-opacity="0.10"/>
-<path d="M98.3,187.1 L255.1,193.8 L426.9,184.5 L583.7,199.5 " fill="none" stroke="#8c8c8c" stroke-width="1.6" stroke-linejoin="round" stroke-linecap="round"/>
-<path d="M98.3,180.5 L255.1,236.0 L426.9,224.8 L583.7,220.8 " fill="none" stroke="#1b1b1b" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/>
-<text x="618.0" y="203.5" font-size="11" fill="#8c8c8c">FASTER</text>
-<text x="618.0" y="224.8" font-size="11" fill="#1b1b1b">supdb (in memory until a sync)</text>
+<path d="M98.3,103.0 L255.1,105.1 L426.9,92.0 L583.7,118.2 L583.7,167.6 L426.9,117.6 L255.1,129.3 L98.3,117.3 Z" fill="#8c8c8c" fill-opacity="0.10"/>
+<path d="M98.3,88.8 L255.1,113.4 L426.9,156.5 L583.7,138.7 L583.7,169.2 L426.9,213.4 L255.1,172.1 L98.3,116.3 Z" fill="#1b1b1b" fill-opacity="0.10"/>
+<path d="M98.3,109.7 L255.1,109.8 L426.9,103.5 L583.7,157.2 " fill="none" stroke="#8c8c8c" stroke-width="1.6" stroke-linejoin="round" stroke-linecap="round"/>
+<path d="M98.3,98.7 L255.1,127.2 L426.9,187.2 L583.7,159.8 " fill="none" stroke="#1b1b1b" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/>
+<text x="618.0" y="161.2" font-size="11" fill="#8c8c8c">FASTER</text>
+<line x1="612.0" y1="159.8" x2="616.0" y2="170.2" stroke="#1b1b1b" stroke-width="0.75"/>
+<text x="618.0" y="174.2" font-size="11" fill="#1b1b1b">supdb (in memory until a sync)</text>
 </svg>
