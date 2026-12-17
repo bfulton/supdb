@@ -9579,6 +9579,72 @@ pub struct PartitionRange {
 /// is named by one.
 type Fence = (Vec<u8>, Option<Vec<u8>>);
 
+/// The fences a piece over `piece` whose first key is `first`, below its
+/// low fence, is read and merged by (`Db::widen_below_fence`): the low
+/// fence of the partition of `parts` whose range holds `first` -- the
+/// empty fence where none does, which is below every key -- and the
+/// piece's own high fence.
+fn widened_fences(parts: &[Fence], piece: (&[u8], &Option<Vec<u8>>), first: &[u8]) -> Fence {
+    let lo = parts
+        .iter()
+        .find(|(lo, hi)| {
+            (lo.is_empty() || lo.as_slice() <= first)
+                && hi.as_ref().is_none_or(|h| first < h.as_slice())
+        })
+        .map(|p| p.0.clone())
+        .unwrap_or_default();
+    debug_assert!(
+        piece.0.is_empty() || lo.as_slice() < piece.0,
+        "a piece widened to a fence not below its own"
+    );
+    (lo, piece.1.clone())
+}
+
+#[cfg(test)]
+mod widened_tests {
+    use super::*;
+
+    fn f(lo: &str, hi: Option<&str>) -> Fence {
+        (lo.as_bytes().to_vec(), hi.map(|h| h.as_bytes().to_vec()))
+    }
+
+    /// A piece named over a partition other than the last, its first key
+    /// two partitions below: it takes the low fence of the partition that
+    /// holds that key and keeps its own high fence, so a merge over it
+    /// spans the partitions from there to its own and no further.
+    #[test]
+    fn a_piece_over_a_middle_partition_takes_the_partition_of_its_first_key() {
+        let parts = [
+            f("", Some("d")),
+            f("d", Some("h")),
+            f("h", Some("m")),
+            f("m", Some("r")),
+            f("r", None),
+        ];
+        let piece = f("m", Some("r"));
+        assert_eq!(
+            widened_fences(&parts, (&piece.0, &piece.1), b"e"),
+            f("d", Some("r"))
+        );
+        // At a partition's fence exactly, that partition's.
+        assert_eq!(
+            widened_fences(&parts, (&piece.0, &piece.1), b"h"),
+            f("h", Some("r"))
+        );
+        // Below every fence but the first's: the first partition's.
+        assert_eq!(
+            widened_fences(&parts, (&piece.0, &piece.1), b"a"),
+            f("", Some("r"))
+        );
+        // Over the last partition, open above.
+        let last = f("r", None);
+        assert_eq!(
+            widened_fences(&parts, (&last.0, &last.1), b"n"),
+            f("m", None)
+        );
+    }
+}
+
 fn hex(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
 }
@@ -60557,7 +60623,7 @@ impl Db {
     #[cold]
     #[inline(never)]
     fn widen_below_fence(segs: &mut [Seg]) -> usize {
-        let parts: Vec<(Vec<u8>, Option<Vec<u8>>)> = segs
+        let parts: Vec<Fence> = segs
             .iter()
             .filter(|s| s.level > 0)
             .map(|s| (s.lo.clone(), s.hi.clone()))
@@ -60567,18 +60633,7 @@ impl Db {
             let Some(first) = s.blob.0.key_at(0) else {
                 continue;
             };
-            // The partition whose range holds the first key; the empty
-            // fence of the first where none stands, which is below every
-            // key.
-            let lo = parts
-                .iter()
-                .find(|(lo, hi)| {
-                    (lo.is_empty() || lo.as_slice() <= first)
-                        && hi.as_ref().is_none_or(|h| first < h.as_slice())
-                })
-                .map(|p| p.0.clone())
-                .unwrap_or_default();
-            s.lo = lo;
+            (s.lo, s.hi) = widened_fences(&parts, (&s.lo, &s.hi), first);
             widened += 1;
         }
         widened
