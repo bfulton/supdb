@@ -114,9 +114,11 @@ figures draws every figure for the latest row of each class at --scale (default 
        --out (default figures), from --runs (default runs)
 cells  where the engine stands against each comparator, from the rows the figures are drawn
        from: for each class at --scale (default every scale) under --runs (default runs), the
-       guarantee's own engine arm against each comparator at every rung, won, level or lost by
-       the rule the figures' titles are worded by, counted by comparator and then listed a
-       cell a line; --counts for the counts alone. Reads the rows and writes nothing
+       guarantee's own engine arm against each comparator at every rung, won, level or lost
+       over the reps' rounds by the rule the figures' titles are worded by (DESIGN.md,
+       Figures), or unpaired where the arms' samples are not the same rounds, counted by
+       comparator and then listed a cell a line; --counts for the counts alone. Reads the
+       rows and writes nothing
 machine prints the machine fields as a row records them, and its derived class";
 
 /// The bound an argument names, checked and not yet entered: `None` with

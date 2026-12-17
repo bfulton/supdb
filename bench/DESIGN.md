@@ -2340,12 +2340,19 @@ size: a bar hides the knee, and the knee is the finding.
   `supdb-held`). The context and the provenance (class, engine commit,
   date, reps) are the two lines under it.
 - A cell is a workload's quantity at a rung within a guarantee, and its
-  verdict against a comparator is the ratio of the two arms' medians, in
-  the direction the quantity is good: level within five percent of one,
-  won above it and lost below. The titles word a comparator by it (ahead,
-  level, behind) and `bench cells` lists it at every rung and counts it by
-  comparator, both from one function (`cells::standing`) over the same
-  rows.
+  verdict against a comparator is read over its rounds. A round is a rep,
+  in which every arm ran once, and a round's factor is the engine's
+  sample against the comparator's in the direction the quantity is good.
+  Won: ahead by more than 5% on average, the geometric mean of the
+  rounds' factors, and behind by more than 5% in no round. Lost is the
+  mirror, the two arms exchanged. Otherwise level. Where the two arms'
+  samples are not the same rounds (they hold different counts, or one
+  holds fewer than the reps it ran, as after a cold cell refused) the
+  cell is unpaired and has no verdict. The titles word a comparator by
+  the verdict (ahead, level, behind, and no word for an unpaired one),
+  the factor beside the word the ratio of the two medians, and `bench
+  cells` lists it at every rung and counts it by comparator, both from
+  one function (`cells::standing`) over the same rows.
 - A figure is a comparison: in the memory guarantee, whose two arms do
   not run the same workloads, a cell one arm has alone is drawn nowhere.
 - One typeface, two sizes. Black on white. A palette that reads in

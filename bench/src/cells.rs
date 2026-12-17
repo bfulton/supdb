@@ -42,14 +42,19 @@ pub const COMPARATORS: [&str; 8] = [
     "faster",
 ];
 
-/// How far from the comparator a cell is before it is not level with it.
-pub const LEVEL: f64 = 0.05;
+/// What the rounds' mean factor has to be over for the cell to be won.
+pub const AHEAD: f64 = 1.05;
+
+/// What no round's factor may be under for the cell to be won.
+pub const NO_ROUND_UNDER: f64 = 0.95;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Verdict {
     Won,
     Level,
     Lost,
+    /// The two arms' samples are not the same rounds, so none is given.
+    Unpaired,
 }
 
 impl Verdict {
@@ -58,17 +63,31 @@ impl Verdict {
             Verdict::Won => "won",
             Verdict::Level => "level",
             Verdict::Lost => "lost",
+            Verdict::Unpaired => "unpaired",
         }
     }
 }
 
-/// A cell against one comparator: the verdict, and the engine's factor in
-/// whichever direction the quantity is good, over one where the engine is
-/// the better.
+/// One arm's samples of a cell, and the reps the arm ran at the rung
+/// (`figures::reps_run`): the samples are the arm's rounds, sample i of
+/// rep i, where they are as many as the reps.
+#[derive(Clone, Copy, Debug)]
+pub struct Reps<'a> {
+    pub samples: &'a [f64],
+    pub whole: usize,
+}
+
+/// A cell against one comparator: the verdict; the ratio of the two
+/// medians in whichever direction the quantity is good, over one where
+/// the engine is the better, which is the factor a title prints; and the
+/// geometric mean of the rounds' factors, where the arms have rounds.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Standing {
     pub verdict: Verdict,
     pub factor: f64,
+    pub mean: Option<f64>,
+    /// The samples each arm holds, the engine's first.
+    pub samples: (usize, usize),
 }
 
 /// Whether more of the quantity is better, as the gate has it; a quantity
@@ -77,26 +96,65 @@ pub fn up(quantity: &str) -> bool {
     higher_is_better(quantity).unwrap_or(true)
 }
 
-/// The rule, and the one place it is written: the engine's reps of a cell
-/// against a comparator's. The factor is the ratio of the two medians in
-/// the direction the quantity is good; the cell is level within `LEVEL` of
-/// one, won above it and lost below. No standing where either arm has no
-/// median above zero.
-pub fn standing(up: bool, mine: &[f64], theirs: &[f64]) -> Option<Standing> {
-    let m = Samples::new(mine.to_vec()).median();
-    let c = Samples::new(theirs.to_vec()).median();
+/// Whether `a` is ahead of `b` over their rounds: each round's factor is
+/// `a`'s sample against `b`'s in the direction the quantity is good, no
+/// round's is under `NO_ROUND_UNDER`, and their geometric mean is over
+/// `AHEAD`. The mean is held in logarithms against the threshold's own, a
+/// round at a time, so rounds all at the threshold are not over it. A
+/// round with a zero on both sides has no factor and is ahead for
+/// neither.
+fn ahead(up: bool, a: &[f64], b: &[f64]) -> bool {
+    let factor = |(a, b): (&f64, &f64)| if up { a / b } else { b / a };
+    let rounds = || a.iter().zip(b).map(factor);
+    rounds().all(|f| f >= NO_ROUND_UNDER)
+        && rounds().map(|f| f.ln() - AHEAD.ln()).sum::<f64>() > 0.0
+}
+
+/// The rule, and the one place it is written (DESIGN.md, "Figures"): the
+/// engine's reps of a cell against a comparator's. A round is a rep, in
+/// which every arm ran once, so sample i of each arm is one round. Won:
+/// ahead by more than five percent on average, the geometric mean of the
+/// rounds' factors, and behind by more than five percent in no round.
+/// Lost: the same with the arms exchanged. Level otherwise. Unpaired,
+/// and no verdict, where the samples are not the same rounds: the arms
+/// hold different counts, or one holds fewer than the reps it ran, a rep
+/// left out that the samples do not name. No standing at all where either
+/// arm has no median above zero.
+pub fn standing(up: bool, mine: Reps, theirs: Reps) -> Option<Standing> {
+    let m = Samples::new(mine.samples.to_vec()).median();
+    let c = Samples::new(theirs.samples.to_vec()).median();
     if !(c > 0.0 && m > 0.0) {
         return None;
     }
     let factor = if up { m / c } else { c / m };
-    let verdict = if (factor - 1.0).abs() < LEVEL {
-        Verdict::Level
-    } else if factor >= 1.0 {
+    let (a, b) = (mine.samples, theirs.samples);
+    let samples = (a.len(), b.len());
+    if a.len() != b.len() || a.len() != mine.whole || b.len() != theirs.whole {
+        return Some(Standing {
+            verdict: Verdict::Unpaired,
+            factor,
+            mean: None,
+            samples,
+        });
+    }
+    let logs: f64 = a
+        .iter()
+        .zip(b)
+        .map(|(a, b)| if up { a / b } else { b / a }.ln())
+        .sum();
+    let verdict = if ahead(up, a, b) {
         Verdict::Won
-    } else {
+    } else if ahead(up, b, a) {
         Verdict::Lost
+    } else {
+        Verdict::Level
     };
-    Some(Standing { verdict, factor })
+    Some(Standing {
+        verdict,
+        factor,
+        mean: Some((logs / a.len() as f64).exp()),
+        samples,
+    })
 }
 
 /// A comparison's cell at one rung: the guarantee's own arm there, and
@@ -236,11 +294,12 @@ pub fn render(scale: Scale, cells: &[Cell], list: bool) -> String {
             own.dedup();
             let _ = writeln!(
                 s,
-                "  {} against {comp}: won {}, level {}, lost {}, of {} cells",
+                "  {} against {comp}: won {}, level {}, lost {}, unpaired {}, of {} cells",
                 own.join(" and "),
                 n(Verdict::Won),
                 n(Verdict::Level),
                 n(Verdict::Lost),
+                n(Verdict::Unpaired),
                 of.len()
             );
         }
@@ -258,9 +317,18 @@ pub fn render(scale: Scale, cells: &[Cell], list: bool) -> String {
             ))
         });
         for c in cells {
+            // The rounds' mean where the arms have rounds, and the reps
+            // each holds where they have not.
+            let by = match c.standing.mean {
+                Some(mean) => format!("{mean:>8.3}x over {} rounds", c.standing.samples.0),
+                None => format!(
+                    "{} and {} samples, no rounds",
+                    c.standing.samples.0, c.standing.samples.1
+                ),
+            };
             let _ = writeln!(
                 s,
-                "  {:<5} {:>8.3}x  {} against {}  {}  {} {} at {} keys",
+                "  {:<8} {by}, medians {:.3}x  {} against {}  {}  {} {} at {} keys",
                 c.standing.verdict.word(),
                 c.standing.factor,
                 c.own,
@@ -345,43 +413,143 @@ mod tests {
 
     use Guarantee::{Buffered, Durable, Memory};
 
+    /// The standing of two arms that each hold every rep they ran.
+    fn whole(up: bool, mine: &[f64], theirs: &[f64]) -> Option<Standing> {
+        let reps = |samples| Reps {
+            samples,
+            whole: samples.len(),
+        };
+        standing(up, reps(mine), reps(theirs))
+    }
+
     fn word(up: bool, mine: &[f64], theirs: &[f64]) -> &'static str {
-        standing(up, mine, theirs).map_or("none", |s| s.verdict.word())
+        whole(up, mine, theirs).map_or("none", |s| s.verdict.word())
     }
 
-    /// The rule's edges, a rate: level is strictly within `LEVEL` of one,
-    /// so a factor of 1.05 is won and one of 0.95 lost, and the reps are
-    /// read by their median.
+    const C: [f64; 5] = [100.0; 5];
+
+    /// Won is ahead by more than five percent on average and behind by
+    /// more than five percent in no round: rounds a hundredth behind and
+    /// a fifth ahead by turns are won, and one round six percent behind
+    /// is level whatever the others are.
     #[test]
-    fn a_rate_is_level_strictly_within_a_twentieth_of_the_comparator() {
-        let c = [100.0; 3];
-        assert_eq!(word(true, &[105.0; 3], &c), "won");
-        assert_eq!(word(true, &[104.9; 3], &c), "level");
-        assert_eq!(word(true, &[100.0; 3], &c), "level");
-        assert_eq!(word(true, &[95.1; 3], &c), "level");
-        assert_eq!(word(true, &[95.0; 3], &c), "lost");
-        let s = standing(true, &[150.0; 3], &c).expect("a standing");
-        assert_eq!((s.verdict, s.factor), (Verdict::Won, 1.5));
-        let s = standing(true, &[50.0; 3], &c).expect("a standing");
-        assert_eq!((s.verdict, s.factor), (Verdict::Lost, 0.5));
-        // The median, which one rep far out does not move.
-        assert_eq!(word(true, &[100.0, 100.0, 900.0], &c), "level");
-        assert_eq!(word(true, &[1.0, 200.0, 200.0], &c), "won");
+    fn a_cell_is_won_by_its_mean_and_by_no_round_far_behind() {
+        assert_eq!(word(true, &[99.0, 120.0, 99.0, 120.0, 99.0], &C), "won");
+        assert_eq!(word(true, &[94.0, 130.0, 130.0, 130.0, 130.0], &C), "level");
+        // The medians alone would have said level of the first of these
+        // and won of the second.
+        assert_eq!(word(true, &[103.0, 103.0, 103.0, 200.0, 200.0], &C), "won");
+        assert_eq!(word(true, &[94.0, 94.0, 130.0, 130.0, 130.0], &C), "level");
+        // A round is the two arms' samples of one rep: the same samples
+        // in another order are other rounds.
+        let c = [100.0, 200.0, 100.0];
+        assert_eq!(word(true, &[110.0, 220.0, 110.0], &c), "won");
+        assert_eq!(word(true, &[220.0, 110.0, 110.0], &c), "level");
     }
 
-    /// A cost is good the other way: the factor is the comparator's over
-    /// the engine's, and the same edges stand on it.
+    /// Each threshold's edge, from both sides: the mean has to be over
+    /// 1.05, and a round at 0.95 is not under it.
+    #[test]
+    fn the_edges_of_won_are_a_mean_over_and_a_round_not_under() {
+        assert_eq!(word(true, &[105.0; 5], &C), "level");
+        assert_eq!(word(true, &[105.01; 5], &C), "won");
+        assert_eq!(word(true, &[104.99; 5], &C), "level");
+        assert_eq!(word(true, &[95.0, 130.0, 130.0, 130.0, 130.0], &C), "won");
+        assert_eq!(
+            word(true, &[94.99, 130.0, 130.0, 130.0, 130.0], &C),
+            "level"
+        );
+        // The mean is the geometric one: four rounds at 0.96 and one at
+        // 1.5 average 1.068 and multiply out to under 1.05.
+        assert_eq!(word(true, &[96.0, 96.0, 96.0, 96.0, 150.0], &C), "level");
+        assert_eq!(word(true, &[96.0, 96.0, 96.0, 96.0, 151.0], &C), "won");
+        // Every round within the floor and the mean short of the mark.
+        assert_eq!(word(true, &[96.0, 104.0, 100.0, 108.0, 101.0], &C), "level");
+        assert_eq!(word(true, &C, &C), "level");
+    }
+
+    /// Lost is won with the arms exchanged, edge for edge.
+    #[test]
+    fn lost_is_the_mirror_of_won() {
+        assert_eq!(word(true, &C, &[99.0, 120.0, 99.0, 120.0, 99.0]), "lost");
+        assert_eq!(word(true, &C, &[94.0, 130.0, 130.0, 130.0, 130.0]), "level");
+        assert_eq!(word(true, &C, &[105.0; 5]), "level");
+        assert_eq!(word(true, &C, &[105.01; 5]), "lost");
+        assert_eq!(word(true, &C, &[95.0, 130.0, 130.0, 130.0, 130.0]), "lost");
+        assert_eq!(
+            word(true, &C, &[94.99, 130.0, 130.0, 130.0, 130.0]),
+            "level"
+        );
+        // And any two arms either way round: won one way is lost the other.
+        let (a, b) = ([7.0, 9.0, 8.0], [5.0, 8.0, 6.0]);
+        assert_eq!((word(true, &a, &b), word(true, &b, &a)), ("won", "lost"));
+        assert_eq!((word(false, &a, &b), word(false, &b, &a)), ("lost", "won"));
+    }
+
+    /// A cost is good the other way: a round's factor is the comparator's
+    /// sample over the engine's, and the same edges stand on it.
     #[test]
     fn a_cost_is_won_where_the_engines_is_the_lower() {
-        let m = [100.0; 3];
-        assert_eq!(word(false, &m, &[105.0; 3]), "won");
-        assert_eq!(word(false, &m, &[104.9; 3]), "level");
-        assert_eq!(word(false, &m, &[95.1; 3]), "level");
-        assert_eq!(word(false, &m, &[95.0; 3]), "lost");
-        let s = standing(false, &[50.0; 3], &[100.0; 3]).expect("a standing");
-        assert_eq!((s.verdict, s.factor), (Verdict::Won, 2.0));
+        assert_eq!(word(false, &C, &[99.0, 120.0, 99.0, 120.0, 99.0]), "won");
+        assert_eq!(
+            word(false, &C, &[94.0, 130.0, 130.0, 130.0, 130.0]),
+            "level"
+        );
+        assert_eq!(word(false, &C, &[105.0; 5]), "level");
+        assert_eq!(word(false, &C, &[105.01; 5]), "won");
+        assert_eq!(word(false, &[105.01; 5], &C), "lost");
+        assert_eq!(word(false, &C, &[95.0, 130.0, 130.0, 130.0, 130.0]), "won");
+        assert_eq!(
+            word(false, &C, &[94.99, 130.0, 130.0, 130.0, 130.0]),
+            "level"
+        );
         // And the direction is the gate's, by the quantity's name.
         assert!(up("reads_per_s") && !up("p50_us") && !up("bytes_on_disk_per_byte"));
+    }
+
+    /// What a standing carries beside its verdict: the ratio of the
+    /// medians, which a title prints, and the rounds' geometric mean.
+    #[test]
+    fn a_standing_carries_the_medians_ratio_and_the_rounds_mean() {
+        let s = whole(true, &[100.0, 400.0, 400.0], &[100.0; 3]).expect("a standing");
+        assert_eq!(
+            (s.verdict, s.factor, s.samples),
+            (Verdict::Won, 4.0, (3, 3))
+        );
+        let mean = s.mean.expect("the arms have rounds");
+        assert!((mean - 16f64.powf(1.0 / 3.0)).abs() < 1e-12, "{mean}");
+        let s = whole(false, &[200.0; 3], &[100.0; 3]).expect("a standing");
+        assert_eq!(
+            (s.verdict, s.factor, s.mean),
+            (Verdict::Lost, 0.5, Some(0.5))
+        );
+    }
+
+    /// No verdict where the samples are not the same rounds: the arms
+    /// hold different counts, or as many as each other and fewer than
+    /// the reps one ran. Counted apart from level, with the medians'
+    /// ratio still said.
+    #[test]
+    fn arms_whose_samples_are_not_the_same_rounds_are_unpaired() {
+        let reps = |samples, whole| Reps { samples, whole };
+        let (m, c) = ([300.0; 5], [100.0; 5]);
+        let unpaired = |mine, theirs| {
+            let s = standing(true, mine, theirs).expect("a standing");
+            assert_eq!(
+                (s.verdict, s.factor, s.mean),
+                (Verdict::Unpaired, 3.0, None)
+            );
+            s.samples
+        };
+        assert_eq!(unpaired(reps(&m[..4], 5), reps(&c, 5)), (4, 5));
+        assert_eq!(unpaired(reps(&m, 5), reps(&c[..3], 5)), (5, 3));
+        // As many as each other, each a rep short: which rep is not said.
+        assert_eq!(unpaired(reps(&m[..4], 5), reps(&c[..4], 5)), (4, 4));
+        assert_eq!(unpaired(reps(&m[..4], 4), reps(&c[..4], 5)), (4, 4));
+        assert_eq!(unpaired(reps(&m[..4], 5), reps(&c[..4], 4)), (4, 4));
+        // And whole on both sides, it has its rounds.
+        let s = standing(true, reps(&m[..4], 4), reps(&c[..4], 4)).expect("a standing");
+        assert_eq!(s.verdict, Verdict::Won);
     }
 
     #[test]
@@ -389,7 +557,18 @@ mod tests {
         assert_eq!(word(true, &[0.0; 3], &[100.0; 3]), "none");
         assert_eq!(word(true, &[100.0; 3], &[0.0; 3]), "none");
         assert_eq!(word(false, &[0.0; 3], &[0.0; 3]), "none");
-        assert_eq!(word(true, &[], &[100.0; 3]), "none");
+        assert_eq!(word(true, &[], &[]), "none");
+        // A round with a zero in it, the medians above zero: a round the
+        // engine's cost was nothing in is no round behind, one both were
+        // nothing in is ahead for neither, and one the comparator's rate
+        // was nothing in is no round behind either.
+        assert_eq!(word(false, &[0.0, 50.0, 50.0], &[100.0; 3]), "won");
+        assert_eq!(
+            word(false, &[0.0, 50.0, 50.0], &[0.0, 100.0, 100.0]),
+            "level"
+        );
+        assert_eq!(word(true, &[100.0; 3], &[0.0, 50.0, 50.0]), "won");
+        assert_eq!(word(true, &[0.0, 50.0, 50.0], &[100.0; 3]), "lost");
     }
 
     /// A row's cells: every rung, each guarantee's own arm against the
@@ -471,6 +650,23 @@ mod tests {
                 ("faster", Memory, "read", "reads_per_s", 10_000, &[100.0; 3]),
                 // A workload the engine alone ran.
                 ("supdb", Durable, "scan", "entries_per_s", 10_000, &[7.0; 3]),
+                // A cell the comparator holds two of its three reps of.
+                (
+                    "supdb",
+                    Durable,
+                    "read-cold",
+                    "reads_per_s",
+                    10_000,
+                    &[400.0; 3],
+                ),
+                (
+                    "lmdb",
+                    Durable,
+                    "read-cold",
+                    "reads_per_s",
+                    10_000,
+                    &[100.0; 2],
+                ),
             ],
         );
         let (cells, gave) = of_row("c", &r, &[]);
@@ -498,6 +694,7 @@ mod tests {
                 "supdb rocksdb-tuned read reads_per_s 10000 level 1.01",
                 "supdb lmdb read reads_per_s 30000 lost 0.50",
                 "supdb-heldnoframes faster read reads_per_s 10000 won 3.00",
+                "supdb lmdb read-cold reads_per_s 10000 unpaired 4.00",
             ]
         );
         assert_eq!(gave, [Buffered, Durable, Memory]);
@@ -550,6 +747,22 @@ mod tests {
             &[
                 ("supdb", Durable, "read", "reads_per_s", 10_000, &[200.0; 3]),
                 ("lmdb", Durable, "read", "reads_per_s", 10_000, &[100.0; 3]),
+                (
+                    "supdb",
+                    Durable,
+                    "read-cold",
+                    "reads_per_s",
+                    10_000,
+                    &[500.0; 3],
+                ),
+                (
+                    "lmdb",
+                    Durable,
+                    "read-cold",
+                    "reads_per_s",
+                    10_000,
+                    &[100.0; 2],
+                ),
             ],
         );
         // Written newest first, so that the order read is not the order
@@ -572,6 +785,7 @@ mod tests {
             got,
             [
                 ("20260102T000000Z", "lmdb", Verdict::Won, 2.0),
+                ("20260102T000000Z", "lmdb", Verdict::Unpaired, 5.0),
                 ("20260101T000000Z", "lmdb-nosync", Verdict::Won, 3.0),
             ]
         );
@@ -584,14 +798,18 @@ mod tests {
             text,
             format!(
                 "quick {class}\n  durable from the row 20260102T000000Z-2026010\n  buffered from the row \
-                 20260101T000000Z-2026010\n  supdb against lmdb: won 1, level 0, lost 0, of 1 cells\n  \
-                 supdb-ingest against lmdb-nosync: won 1, level 0, lost 0, of 1 cells\n  won      \
-                 2.000x  supdb against lmdb  durable  read reads_per_s at 10000 keys\n  won      \
-                 3.000x  supdb-ingest against lmdb-nosync  buffered  load ops_per_s at 10000 keys\n",
+                 20260101T000000Z-2026010\n  supdb against lmdb: won 1, level 0, lost 0, unpaired 1, of 2 \
+                 cells\n  supdb-ingest against lmdb-nosync: won 1, level 0, lost 0, unpaired 0, of 1 \
+                 cells\n  won         2.000x over 3 rounds, medians 2.000x  supdb against lmdb  durable  read \
+                 reads_per_s at 10000 keys\n  unpaired 3 and 2 samples, no rounds, medians 5.000x  supdb \
+                 against lmdb  durable  read-cold reads_per_s at 10000 keys\n  won         3.000x over 3 \
+                 rounds, medians 3.000x  supdb-ingest against lmdb-nosync  buffered  load ops_per_s at \
+                 10000 keys\n",
                 class = new.class()
             )
         );
         assert_eq!(render(Scale::Quick, &cells, false).lines().count(), 5);
+        assert_eq!(render(Scale::Quick, &cells, true).lines().count(), 8);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -614,6 +832,40 @@ mod tests {
                     30_000,
                     &[297.0; 3],
                 ),
+                // A comparator a rep short at the top rung is in no title.
+                (
+                    "lmdb-nordahead",
+                    Durable,
+                    "read",
+                    "reads_per_s",
+                    30_000,
+                    &[1.0; 2],
+                ),
+                // One round far behind is level, whatever the medians.
+                (
+                    "supdb",
+                    Durable,
+                    "scan",
+                    "entries_per_s",
+                    30_000,
+                    &[90.0, 300.0, 300.0],
+                ),
+                (
+                    "lmdb",
+                    Durable,
+                    "scan",
+                    "entries_per_s",
+                    30_000,
+                    &[100.0; 3],
+                ),
+                (
+                    "rocksdb-tuned",
+                    Durable,
+                    "scan",
+                    "entries_per_s",
+                    30_000,
+                    &[600.0; 3],
+                ),
             ],
         );
         let (comparisons, _) = comparisons(&r, &[]);
@@ -622,7 +874,11 @@ mod tests {
         let said: Vec<(&str, Verdict)> = against.iter().map(|(c, s)| (*c, s.verdict)).collect();
         assert_eq!(
             said,
-            [("lmdb", Verdict::Won), ("rocksdb-tuned", Verdict::Level)]
+            [
+                ("lmdb", Verdict::Won),
+                ("lmdb-nordahead", Verdict::Unpaired),
+                ("rocksdb-tuned", Verdict::Level)
+            ]
         );
         let dir =
             std::env::temp_dir().join(format!("supdb-bench-cells-title-{}", std::process::id()));
@@ -633,6 +889,10 @@ mod tests {
         assert_eq!(
             drawn[0].title,
             "At 3×10⁴ keys supdb is 3.0× ahead of LMDB, level with RocksDB"
+        );
+        assert_eq!(
+            drawn[1].title,
+            "At 3×10⁴ keys supdb is level with LMDB, 2.0× behind RocksDB"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }

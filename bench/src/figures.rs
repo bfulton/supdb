@@ -15,7 +15,7 @@
 //! reports that the palette is not a saturated categorical one, which is
 //! true and intended.
 
-use crate::cells::{at_rung, standing, Standing, Verdict};
+use crate::cells::{at_rung, standing, Reps, Standing, Verdict};
 use crate::gate::higher_is_better;
 use crate::row::{Guarantee, Row};
 use crate::run::{FLOOR_ARM, VALUE_SIZE};
@@ -163,10 +163,12 @@ pub(crate) struct Point {
     /// The reps the three are of, which a standing against a comparator
     /// is read from (`cells::standing`).
     pub(crate) samples: Vec<f64>,
+    /// The reps the arm ran at the rung (`reps_run`).
+    whole: usize,
 }
 
 impl Point {
-    fn new(size: u64, samples: &[f64]) -> Point {
+    fn new(size: u64, samples: &[f64], whole: usize) -> Point {
         let s = Samples::new(samples.to_vec());
         let (lo, hi) = s.median_ci(CI_CONF);
         Point {
@@ -175,8 +177,32 @@ impl Point {
             lo,
             hi,
             samples: s.values,
+            whole,
         }
     }
+
+    pub(crate) fn reps(&self) -> Reps<'_> {
+        Reps {
+            samples: &self.samples,
+            whole: self.whole,
+        }
+    }
+}
+
+/// The reps each arm of a row ran at each rung: the most samples any of
+/// its quantities holds there. A sample is pushed a rep, in the reps'
+/// order, so a quantity that holds as many is whole and its sample i is
+/// rep i; one that holds fewer was left out of some rep (a cold cell
+/// refused, a count with no reading), and which is not the samples' to say.
+fn reps_run(row: &Row) -> BTreeMap<(&str, u64), usize> {
+    let mut run: BTreeMap<(&str, u64), usize> = BTreeMap::new();
+    for m in &row.measurements {
+        if let Some(size) = m.size {
+            let n = run.entry((m.arm.as_str(), size)).or_default();
+            *n = (*n).max(m.samples.len());
+        }
+    }
+    run
 }
 
 pub(crate) struct Curve {
@@ -186,11 +212,8 @@ pub(crate) struct Curve {
 
 impl Curve {
     /// The arm's reps at a rung, where it has the rung.
-    pub(crate) fn at(&self, size: u64) -> Option<&[f64]> {
-        self.points
-            .iter()
-            .find(|p| p.size == size)
-            .map(|p| p.samples.as_slice())
+    pub(crate) fn at(&self, size: u64) -> Option<Reps<'_>> {
+        self.points.iter().find(|p| p.size == size).map(Point::reps)
     }
 }
 
@@ -427,6 +450,7 @@ fn render_ratios(latest: &BTreeMap<String, Row>, out: &Path) -> io::Result<Vec<R
         let mut arms: BTreeMap<String, Vec<(f64, Point)>> = BTreeMap::new();
         let mut kills: Vec<(String, f64, String)> = Vec::new();
         for r in rows {
+            let run = reps_run(r);
             for k in &r.killed {
                 let ratio = store_to_bound(r, k.size);
                 if !kills
@@ -443,9 +467,10 @@ fn render_ratios(latest: &BTreeMap<String, Row>, out: &Path) -> io::Result<Vec<R
             }) {
                 let Some(size) = m.size else { continue };
                 let ratio = store_to_bound(r, size);
-                arms.entry(m.arm.clone())
-                    .or_default()
-                    .push((ratio, Point::new(size, &m.samples)));
+                arms.entry(m.arm.clone()).or_default().push((
+                    ratio,
+                    Point::new(size, &m.samples, run[&(m.arm.as_str(), size)]),
+                ));
             }
         }
         let ratios: Vec<f64> = arms
@@ -557,13 +582,15 @@ fn ratio_figure(
             .iter()
             .find(|(a, _)| a == arm)
             .and_then(|(_, p)| p.iter().find(|(r, _)| (r - xmax).abs() < 1e-9))
-            .map(|(_, p)| p.samples.as_slice())
+            .map(|(_, p)| p.reps())
     };
     let mut parts = Vec::new();
     if let Some(m) = at("supdb") {
         for comp in ["lmdb-nordahead", "rocksdb-tuned"] {
             // A rate, and the cell's verdict by the one rule.
-            let Some(Standing { verdict, factor }) = at(comp).and_then(|c| standing(true, m, c))
+            let Some(Standing {
+                verdict, factor, ..
+            }) = at(comp).and_then(|c| standing(true, m, c))
             else {
                 continue;
             };
@@ -571,6 +598,7 @@ fn ratio_figure(
                 Verdict::Level => format!("level with {}", pretty(comp)),
                 Verdict::Won => format!("{factor:.1}× ahead of {}", pretty(comp)),
                 Verdict::Lost => format!("{:.1}× behind {}", 1.0 / factor, pretty(comp)),
+                Verdict::Unpaired => continue,
             });
         }
     }
@@ -873,6 +901,7 @@ pub fn tail_holds(row: &Row, m: &crate::row::Measurement) -> bool {
 /// row of its class gave, and the row's floors.
 pub(crate) fn comparisons(row: &Row, drawn: &[Guarantee]) -> (Vec<Comparison>, Floors) {
     let mut groups: Groups = BTreeMap::new();
+    let run = reps_run(row);
     let mut floors = Floors::default();
     for m in row.measurements.iter().filter(|m| {
         !crate::gate::is_audit(&m.workload)
@@ -906,7 +935,7 @@ pub(crate) fn comparisons(row: &Row, drawn: &[Guarantee]) -> (Vec<Comparison>, F
             .or_default()
             .entry(m.arm.clone())
             .or_default()
-            .push(Point::new(size, &m.samples));
+            .push(Point::new(size, &m.samples, run[&(m.arm.as_str(), size)]));
     }
     let mut out = Vec::new();
     for ((workload, quantity, unit, guarantee), mut arms) in groups {
@@ -1233,7 +1262,10 @@ fn figure(
 /// so "ahead" always means better and the factor is never below one. The
 /// second line is the context the message is read in. Which of ahead,
 /// level and behind a comparator is said with is the cell's verdict
-/// against it (`cells::standing`), which `bench cells` lists at every rung.
+/// against it, by its rounds (`cells::standing`; DESIGN.md, "Figures"),
+/// which `bench cells` lists at every rung; the factor beside the word is
+/// the ratio of the two medians. A comparator the rung has no rounds in
+/// common with is not named.
 fn message(
     workload: &str,
     guarantee: Guarantee,
@@ -1293,11 +1325,19 @@ fn message(
     // The guarantee's own engine arm against each comparator, by the one
     // rule (`cells::standing`).
     let against = at_rung(up, curves, top).map_or(Vec::new(), |(_, against)| against);
-    for (comp, Standing { verdict, factor }) in against {
+    for (
+        comp,
+        Standing {
+            verdict, factor, ..
+        },
+    ) in against
+    {
         match verdict {
             Verdict::Level => level.push(pretty(comp).to_string()),
             Verdict::Won => ahead.push(format!("{factor:.1}× ahead of {}", pretty(comp))),
             Verdict::Lost => behind.push(format!("{:.1}× behind {}", 1.0 / factor, pretty(comp))),
+            // No rounds the two arms share, so no word for it.
+            Verdict::Unpaired => {}
         }
     }
     let mut parts = Vec::new();
