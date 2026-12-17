@@ -20,6 +20,7 @@ sh scripts/ooc.sh 1610612736                     # out of core under a 1.5 GiB b
 ./target/release/bench run --resume runs/inflight/<utc>-<sha7>  # a cut run, taken up at its last whole rep
 ./target/release/bench gate runs/quick/<row>.json # a row against the series
 ./target/release/bench figures --scale quick    # every figure, from runs/
+./target/release/bench cells --scale quick      # every cell against each comparator, from runs/
 ./target/release/bench machine                  # the host as a row records it
 python3 scripts/charts.py ROW OUT                # the published figure set, from one row
 sh scripts/pair.sh A B SIZE [ab options]          # two arms paired, a sitting in each order

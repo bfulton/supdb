@@ -2352,7 +2352,9 @@ size: a bar hides the knee, and the knee is the finding.
   the verdict (ahead, level, behind, and no word for an unpaired one),
   the factor beside the word the ratio of the two medians, and `bench
   cells` lists it at every rung and counts it by comparator, both from
-  one function (`cells::standing`) over the same rows.
+  one function (`cells::standing`) over the same rows. The disk's bytes,
+  which the gate judges by nothing, are prices there: listed by their
+  factors and counted apart, in no count of won, level or lost.
 - A figure is a comparison: in the memory guarantee, whose two arms do
   not run the same workloads, a cell one arm has alone is drawn nowhere.
 - One typeface, two sizes. Black on white. A palette that reads in

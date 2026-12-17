@@ -117,8 +117,9 @@ cells  where the engine stands against each comparator, from the rows the figure
        guarantee's own engine arm against each comparator at every rung, won, level or lost
        over the reps' rounds by the rule the figures' titles are worded by (DESIGN.md,
        Figures), or unpaired where the arms' samples are not the same rounds, counted by
-       comparator and then listed a cell a line; --counts for the counts alone. Reads the
-       rows and writes nothing
+       comparator and then listed a cell a line; the disk's bytes, which the gate judges by
+       nothing, are prices, counted apart and listed last by their factors; --counts for the
+       counts alone. Reads the rows and writes nothing
 machine prints the machine fields as a row records them, and its derived class";
 
 /// The bound an argument names, checked and not yet entered: `None` with

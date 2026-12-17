@@ -10,7 +10,7 @@
 //! a class's newest that carries the guarantee (`figures::newest_rows`).
 
 use crate::figures::{comparisons, newest_rows, Curve};
-use crate::gate::higher_is_better;
+use crate::gate::{higher_is_better, judged_by_nothing};
 use crate::row::{Guarantee, Row};
 use crate::stats::Samples;
 use crate::Scale;
@@ -196,6 +196,16 @@ pub struct Cell {
     pub standing: Standing,
 }
 
+impl Cell {
+    /// Whether the cell is a price and no cell won or lost: a quantity the
+    /// gate judges by nothing (`gate::judged_by_nothing`), the disk's
+    /// bytes, which the design pays for its rates. Listed with its factor,
+    /// and counted apart.
+    pub fn price(&self) -> bool {
+        judged_by_nothing(&self.quantity)
+    }
+}
+
 /// The row's cells at every rung, but for the guarantees in `taken`, which
 /// a newer row of its class gave; and the guarantees this row gave, as
 /// the figures count them: the ones it has a comparison in.
@@ -259,7 +269,9 @@ fn guarantee_word(g: Guarantee) -> &'static str {
 
 /// The cells of one scale as `bench cells` prints them: class by class,
 /// the rows read, the counts by comparator, and with `list` every cell on
-/// a line of its own.
+/// a line of its own. The prices (`Cell::price`) are counted apart, in no
+/// count of won, level or lost, and listed after the cells by their
+/// factors.
 pub fn render(scale: Scale, cells: &[Cell], list: bool) -> String {
     let mut by_class: BTreeMap<&str, Vec<&Cell>> = BTreeMap::new();
     for c in cells {
@@ -288,19 +300,24 @@ pub fn render(scale: Scale, cells: &[Cell], list: bool) -> String {
             if of.is_empty() {
                 continue;
             }
-            let n = |v: Verdict| of.iter().filter(|c| c.standing.verdict == v).count();
+            let prices = of.iter().filter(|c| c.price()).count();
+            let n = |v: Verdict| {
+                of.iter()
+                    .filter(|c| !c.price() && c.standing.verdict == v)
+                    .count()
+            };
             let mut own: Vec<&str> = of.iter().map(|c| c.own.as_str()).collect();
             own.sort_unstable();
             own.dedup();
             let _ = writeln!(
                 s,
-                "  {} against {comp}: won {}, level {}, lost {}, unpaired {}, of {} cells",
+                "  {} against {comp}: won {}, level {}, lost {}, unpaired {}, of {} cells; {prices} prices",
                 own.join(" and "),
                 n(Verdict::Won),
                 n(Verdict::Level),
                 n(Verdict::Lost),
                 n(Verdict::Unpaired),
-                of.len()
+                of.len() - prices
             );
         }
         if !list {
@@ -308,8 +325,9 @@ pub fn render(scale: Scale, cells: &[Cell], list: bool) -> String {
         }
         let mut cells = cells;
         cells.sort_by(|a, b| {
-            (a.guarantee, &a.workload, &a.quantity, a.size, &a.comparator).cmp(&(
-                b.guarantee,
+            let key = |c: &'_ Cell| (c.price(), c.guarantee);
+            (key(a), &a.workload, &a.quantity, a.size, &a.comparator).cmp(&(
+                key(b),
                 &b.workload,
                 &b.quantity,
                 b.size,
@@ -329,7 +347,11 @@ pub fn render(scale: Scale, cells: &[Cell], list: bool) -> String {
             let _ = writeln!(
                 s,
                 "  {:<8} {by}, medians {:.3}x  {} against {}  {}  {} {} at {} keys",
-                c.standing.verdict.word(),
+                if c.price() {
+                    "price"
+                } else {
+                    c.standing.verdict.word()
+                },
                 c.standing.factor,
                 c.own,
                 c.comparator,
@@ -650,6 +672,23 @@ mod tests {
                 ("faster", Memory, "read", "reads_per_s", 10_000, &[100.0; 3]),
                 // A workload the engine alone ran.
                 ("supdb", Durable, "scan", "entries_per_s", 10_000, &[7.0; 3]),
+                // The disk's bytes: a price, whichever way it reads.
+                (
+                    "supdb",
+                    Durable,
+                    "load",
+                    "bytes_on_disk_per_byte",
+                    10_000,
+                    &[3.0; 3],
+                ),
+                (
+                    "lmdb",
+                    Durable,
+                    "load",
+                    "bytes_on_disk_per_byte",
+                    10_000,
+                    &[1.5; 3],
+                ),
                 // A cell the comparator holds two of its three reps of.
                 (
                     "supdb",
@@ -688,6 +727,7 @@ mod tests {
         assert_eq!(
             got,
             [
+                "supdb lmdb load bytes_on_disk_per_byte 10000 lost 0.50",
                 "supdb-ingest lmdb-nosync load ops_per_s 10000 lost 0.50",
                 "supdb lmdb read p50_us 10000 won 2.00",
                 "supdb lmdb read reads_per_s 10000 won 2.00",
@@ -697,10 +737,32 @@ mod tests {
                 "supdb lmdb read-cold reads_per_s 10000 unpaired 4.00",
             ]
         );
-        assert_eq!(gave, [Buffered, Durable, Memory]);
+        assert_eq!(gave, [Durable, Buffered, Memory]);
         assert!(cells
             .iter()
             .all(|c| c.class == "c" && c.utc == r.utc && c.sha == r.sha));
+        // The price is the quantity the gate judges by nothing, and it
+        // keeps the verdict the one function gives it.
+        let prices: Vec<&str> = cells
+            .iter()
+            .filter(|c| c.price())
+            .map(|c| c.quantity.as_str())
+            .collect();
+        assert_eq!(prices, ["bytes_on_disk_per_byte"]);
+        let text = render(Scale::Quick, &cells, true);
+        assert!(
+            text.contains(
+                "  supdb against lmdb: won 2, level 0, lost 1, unpaired 1, of 4 cells; 1 prices\n"
+            ),
+            "{text}"
+        );
+        assert!(
+            text.ends_with(
+                "  price       0.500x over 3 rounds, medians 0.500x  supdb against lmdb  durable  load \
+                 bytes_on_disk_per_byte at 10000 keys\n"
+            ),
+            "{text}"
+        );
         // A guarantee a newer row gave is not read from this one.
         let (cells, gave) = of_row("c", &r, &[Durable]);
         assert_eq!(gave, [Buffered, Memory]);
@@ -799,8 +861,8 @@ mod tests {
             format!(
                 "quick {class}\n  durable from the row 20260102T000000Z-2026010\n  buffered from the row \
                  20260101T000000Z-2026010\n  supdb against lmdb: won 1, level 0, lost 0, unpaired 1, of 2 \
-                 cells\n  supdb-ingest against lmdb-nosync: won 1, level 0, lost 0, unpaired 0, of 1 \
-                 cells\n  won         2.000x over 3 rounds, medians 2.000x  supdb against lmdb  durable  read \
+                 cells; 0 prices\n  supdb-ingest against lmdb-nosync: won 1, level 0, lost 0, unpaired 0, of 1 \
+                 cells; 0 prices\n  won         2.000x over 3 rounds, medians 2.000x  supdb against lmdb  durable  read \
                  reads_per_s at 10000 keys\n  unpaired 3 and 2 samples, no rounds, medians 5.000x  supdb \
                  against lmdb  durable  read-cold reads_per_s at 10000 keys\n  won         3.000x over 3 \
                  rounds, medians 3.000x  supdb-ingest against lmdb-nosync  buffered  load ops_per_s at \
