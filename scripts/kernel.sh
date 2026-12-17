@@ -70,6 +70,12 @@ mount_it() {
 }
 mount_it
 
+# Whether phase $1's output holds the test's line $2. The line ends a line
+# and need not begin one: under --nocapture the harness prints `test NAME
+# ... ` with no newline before the test runs, so the first line a phase
+# prints stands after that on the same line.
+said() { grep -q -- "$2\$" "$work/$1.out"; }
+
 # Runs phase $1, its output kept in $work/$1.out and printed. Its status is
 # the test's, and a phase that exits 0 without the line the test prints at
 # its end did not run: that fails here, apart from any verdict.
@@ -80,7 +86,7 @@ run() {
   st=$?
   cat "$work/$1.out"
   [ "$st" -ne 0 ] && return "$st"
-  grep -qx "kernel phase $1: ran" "$work/$1.out" || fail "phase $1 did not run"
+  said "$1" "kernel phase $1: ran" || fail "phase $1 did not run"
 }
 
 # Waits for the test's mark $1 while the phase runs as $2; false where the
@@ -115,7 +121,7 @@ for case in wal seal; do
   # The read's verdict: agrees, differs, or neither, which is a phase that
   # did not run and fails as one.
   if run "read-$case"; then
-    grep -qx "case $case: the layer agrees" "$work/read-$case.out" ||
+    said "read-$case" "case $case: the layer agrees" ||
       fail "read-$case ran and said nothing of $case"
   elif grep -q "case $case: the layer and the kernel differ" "$work/read-$case.out"; then
     echo "kernel.sh: $case: the layer and the kernel differ" >&2
@@ -143,7 +149,7 @@ echo 3 | sudo tee /proc/sys/vm/drop_caches >/dev/null || fail "could not drop th
 : >"$ctl/wb-dropped"
 wait "$pid" || fail "the writeback case failed"
 if run "read-wb"; then
-  grep -qx "case wb: the layer agrees" "$work/read-wb.out" ||
+  said read-wb "case wb: the layer agrees" ||
     fail "read-wb ran and said nothing of wb"
 elif grep -q "case wb: the layer and the kernel differ" "$work/read-wb.out"; then
   echo "kernel.sh: wb: the layer and the kernel differ" >&2
