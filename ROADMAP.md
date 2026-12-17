@@ -21,13 +21,17 @@ such citation to its commit.
   the count again under a new prefix; once the file has grown, the look
   finds that life's record first, refuses it as a batch above the floor,
   and the open cuts the file back to the torn record with every commit
-  that life synced (seed 1000790 of `cipher-rollback`). A first fix, the
+  that life synced (seed 1000790 of `cipher-rollback`). Seed 1023652 of
+  `cipher-rollback` takes the same walk over a live file appended behind
+  holes by three lives, both of `by_nonce`'s passes taking a record before
+  the fourth match is refused, red alone 13 of 13 at 7e479bd4b as at
+  51cbf0b17. A first fix, the
   open beginning the next log file where its walk looked past a hole
   (a87e743cd in this request's history), held that seed and its own test
   at every cut, and at depth refused an open after a power cut (seed
   1006224 of `cipher`) and lost synced commits after one (seed 1048349).
-  Done when a fix holds the three seeds, each at the phase that decides
-  it, and the `cipher` and `cipher-rollback` sets over 1000000..1050000.
+  Done when a fix holds the four seeds, 1023652 with the three, each at
+  the phase that decides it, and the `cipher` and `cipher-rollback` sets over 1000000..1050000.
 
 - [ ] **A piece of ordered ingest laid below its partition's fence, in a
   store written before the run's open checked it.** Such a writer opened a
@@ -495,12 +499,15 @@ such citation to its commit.
 - [ ] **The fuzz's seal step arms its failure after the batch's commit**,
   so a background seal of the batch can pass the step on one store before
   its arm, and the check that both stores or neither come to it fails
-  (seed 1014052 of `rollback`, about one run in five); armed on both
+  (seed 1014052 of `rollback`, about one run in five; seed 1023827 of
+  `cipher-rollback` at the landing, the second store's landing run before
+  its arm, ten runs in twelve alone, as often at main); armed on both
   before the batch's write and commit (e8ad058ab in this request's
   history) a seal met the arm before `commit r` in seeds 1005831, 1006184,
   1011089 and 1011576. Done when the batch's seal is held behind the arm
-  on both stores through a seam, held to 1014052's phase, to those four
-  seeds, and to the three rollback sets over 1000000..1012000.
+  on both stores through a seam, held to 1014052's phase and to
+  1023827's, to those four seeds, and to the three rollback sets over
+  1000000..1024000.
 - [ ] **A store under a cipher under a bound.** Its close and a read's
   settle, which killed it at five million keys under 640 MiB, hold nothing
   of the cache: twelve lag sweeps of twelve passed at `471ec44`, at worst
