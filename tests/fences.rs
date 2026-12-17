@@ -2583,3 +2583,165 @@ fn a_build_from_before_reads_a_long_fence_whole_or_finds_its_name_missing() {
     );
     let _ = std::fs::remove_dir_all(&d);
 }
+
+/// How the store's greatest key comes to be counted again from what it
+/// holds, below the last partition's low fence: a reopen, or a dropped
+/// batch (`Db::rollback`) in the same life.
+#[derive(Clone, Copy, Debug)]
+enum CountedAgain {
+    Reopen,
+    Rollback,
+}
+
+fn emptied_options() -> Options {
+    Options {
+        seal_bytes: 32 << 10,
+        partition_bytes: Some(32 << 10),
+        l0_trigger: 2,
+        ..common::options()
+    }
+}
+
+/// A store whose last partition holds none of its keys: keys written in
+/// order and flushed into partitions, every key of the last partition
+/// deleted and merged out, and the store's greatest key counted again
+/// from what it holds (`how`), so that it stands below the last
+/// partition's low fence. The store, its directory, the greatest key it
+/// holds and that fence, the premise asserted here.
+fn emptied_last_partition(name: &str, how: CountedAgain) -> (Db, PathBuf, Vec<u8>, Vec<u8>) {
+    let d = scratch(name);
+    let mut db = Db::create(&d, emptied_options()).unwrap();
+    let key = |k: u32| format!("key-{k:05}").into_bytes();
+    for k in 0..6000 {
+        db.append(&key(k), b"0");
+    }
+    db.commit().unwrap();
+    db.flush().unwrap();
+    let fences = partition_fences(&d);
+    assert!(fences.len() >= 2, "premise: partitions {}", fences.len());
+    let fence = fences[fences.len() - 1].0.clone();
+    let top: Vec<Vec<u8>> = (0..6000).map(key).filter(|k| *k >= fence).collect();
+    assert!(
+        !top.is_empty() && top.len() < 6000,
+        "premise: keys in the last partition"
+    );
+    for k in &top {
+        db.delete(k);
+    }
+    db.commit().unwrap();
+    db.flush().unwrap();
+    let db = match how {
+        CountedAgain::Reopen => {
+            drop(db);
+            Db::open(&d, emptied_options()).unwrap()
+        }
+        CountedAgain::Rollback => {
+            db.append(&key(0), b"dropped");
+            db.rollback().unwrap();
+            db
+        }
+    };
+    let mut held: Vec<Vec<u8>> = Vec::new();
+    db.scan(b"", usize::MAX, kv(&mut |k, _| held.push(k.to_vec())))
+        .unwrap();
+    let greatest = held.last().cloned().expect("premise: keys held");
+    let fences = partition_fences(&d);
+    assert_eq!(
+        fences.last().map(|f| &f.0),
+        Some(&fence),
+        "premise: the last partition stands with its fence"
+    );
+    assert!(
+        greatest < fence && top.iter().all(|k| values_of(&db, k).is_empty()),
+        "premise: the last partition holds no key, its fence {:?} above the greatest {:?}",
+        String::from_utf8_lossy(&fence),
+        String::from_utf8_lossy(&greatest)
+    );
+    (db, d, greatest, fence)
+}
+
+/// A key above the store's greatest and below the last partition's low
+/// fence, appended where a run of ordered ingest could open, then a lower
+/// key: the key is in the store whichever way it went, and reads back
+/// once whatever it went to has landed (`Db::run_opens_at`). Returns the
+/// key.
+fn append_between(db: &mut Db, greatest: &[u8], fence: &[u8]) -> Vec<u8> {
+    let mut k = greatest.to_vec();
+    k.push(b'x');
+    assert!(
+        greatest < k.as_slice() && k.as_slice() < fence,
+        "premise: the key between"
+    );
+    db.append(&k, b"between");
+    db.commit().unwrap();
+    db.append(greatest, b"lower");
+    db.commit().unwrap();
+    db.settle().unwrap();
+    k
+}
+
+/// The read's end: the key reads its value once its seal has landed, and
+/// after a reopen.
+fn a_key_below_the_last_fence_reads_after_its_seal(how: CountedAgain) {
+    let (mut db, d, greatest, fence) =
+        emptied_last_partition(&format!("below-fence-read-{how:?}"), how);
+    let k = append_between(&mut db, &greatest, &fence);
+    assert_eq!(
+        values_of(&db, &k),
+        vec![b"between".to_vec()],
+        "{how:?}: after the seal"
+    );
+    drop(db);
+    let db = Db::open(&d, emptied_options()).unwrap();
+    assert_eq!(
+        values_of(&db, &k),
+        vec![b"between".to_vec()],
+        "{how:?}: reopened"
+    );
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// The merge's end: keys written into the last partition again, then a
+/// flush, which merges what the key went to beside them into the
+/// partitions without a refusal, and the key reads its value.
+fn a_key_below_the_last_fence_merges_into_its_partition(how: CountedAgain) {
+    let (mut db, d, greatest, fence) =
+        emptied_last_partition(&format!("below-fence-merge-{how:?}"), how);
+    let k = append_between(&mut db, &greatest, &fence);
+    for i in 0..7 {
+        let mut t = fence.clone();
+        t.extend_from_slice(format!("-{i}").as_bytes());
+        db.append(&t, b"above");
+    }
+    db.commit().unwrap();
+    db.flush()
+        .unwrap_or_else(|e| panic!("{how:?}: the flush: {e}"));
+    assert_eq!(
+        values_of(&db, &k),
+        vec![b"between".to_vec()],
+        "{how:?}: merged"
+    );
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn a_key_below_the_last_fence_after_a_reopen_reads_after_its_seal() {
+    a_key_below_the_last_fence_reads_after_its_seal(CountedAgain::Reopen);
+}
+
+#[test]
+fn a_key_below_the_last_fence_after_a_rollback_reads_after_its_seal() {
+    a_key_below_the_last_fence_reads_after_its_seal(CountedAgain::Rollback);
+}
+
+#[test]
+fn a_key_below_the_last_fence_after_a_reopen_merges_into_its_partition() {
+    a_key_below_the_last_fence_merges_into_its_partition(CountedAgain::Reopen);
+}
+
+#[test]
+fn a_key_below_the_last_fence_after_a_rollback_merges_into_its_partition() {
+    a_key_below_the_last_fence_merges_into_its_partition(CountedAgain::Rollback);
+}

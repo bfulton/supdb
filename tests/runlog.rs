@@ -4222,3 +4222,111 @@ fn damage_to_the_last_syncs_commits_reads_as_a_torn_tail() {
     drop(db);
     let _ = std::fs::remove_dir_all(&d);
 }
+
+/// A batch dropped from a log that builds no frames (`Options::held_frames`
+/// off) gives back the sequence numbers its records took, as one dropped
+/// from a log with frames does (`Wal::unstage`): a run of ordered ingest
+/// that begins after it, with nothing owed a sync, says in its note that
+/// everything before it was synced, and a number no record holds would
+/// stand before the run as a gap. So a process's death that leaves the
+/// run's file ahead of every manifest leaves a store the open answers,
+/// with every commit of the run.
+///
+/// The ways a batch of such a log is dropped: a rollback, and a commit
+/// with a write refused for its size. A commit writes nothing of it to
+/// the log, so no write of the log fails one: the seam for that is held
+/// here to standing armed past a commit of a batch. Beside it the same
+/// ways under a log that holds frames, which reads the batch's first
+/// number back from its first frame.
+#[test]
+fn a_batch_dropped_from_a_log_with_no_frames_leaves_no_gap_before_a_run() {
+    let held = |frames: bool| Options {
+        sync: SyncPolicy::Explicit,
+        held_frames: frames,
+        ..common::options()
+    };
+    // No write of the log is there to fail under a commit of a batch.
+    {
+        let d = scratch("runlog-dropped-no-write");
+        let mut db = Db::create(&d, held(false)).unwrap();
+        db.put(&key(0), &VALUE);
+        db.fail_next_wal_write(0);
+        db.commit().unwrap();
+        assert!(
+            db.fail_no_wal_write(),
+            "premise: a commit of a log with no frames writes nothing to fail"
+        );
+        drop(db);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+    // Every way, whichever fails.
+    let mut fails: Vec<String> = Vec::new();
+    for (frames, way) in [false, true]
+        .into_iter()
+        .flat_map(|f| ["nothing dropped", "a rollback", "a refused write"].map(|w| (f, w)))
+    {
+        let opts = held(frames);
+        let d = scratch(&format!("runlog-dropped-{}", way.replace(' ', "-")));
+        let way = format!("{way}, frames {frames}");
+        let way = way.as_str();
+        let mut db = Db::create(&d, opts.clone()).unwrap();
+        let before = db.next_seq();
+        match way.split(',').next().unwrap() {
+            "a rollback" => {
+                for i in 0..3 {
+                    db.put(&key(900 + i), &VALUE);
+                }
+                assert!(db.next_seq() > before, "premise: the batch took numbers");
+                db.rollback().unwrap();
+            }
+            "a refused write" => {
+                db.put(&key(900), &VALUE);
+                db.put(&vec![b'k'; supdb::MAX_KEY_LEN + 1], &VALUE);
+                let e = db
+                    .commit()
+                    .expect_err("a commit of a batch with a refused write");
+                assert_eq!(e.kind(), supdb::ErrorKind::Refused, "{e}");
+                assert_eq!(
+                    e.to_string(),
+                    "a key of 65536 bytes is longer than the 65535 a store holds"
+                );
+            }
+            _ => {}
+        }
+        let after = db.next_seq();
+        // Two commits of ordered ingest, in a run that begins at the
+        // log's next number and says everything before it was synced.
+        for i in 0..2 {
+            db.append(&key(i), &VALUE);
+            db.commit().unwrap();
+        }
+        assert_eq!(begun_runs(&d).len(), 1, "{way}: premise: a run began");
+        // A process's death.
+        drop(db);
+        let db = match Db::open(&d, opts.clone()) {
+            Ok(db) => db,
+            Err(e) => {
+                fails.push(format!(
+                    "after {way}, two commits of a run and a death: {e}"
+                ));
+                continue;
+            }
+        };
+        for i in 0..2 {
+            assert_eq!(values(&db, &key(i)).len(), 1, "after {way}: commit {i}");
+        }
+        for i in 900..903 {
+            assert!(
+                values(&db, &key(i)).is_empty(),
+                "after {way}: a dropped put"
+            );
+        }
+        assert_eq!(
+            after, before,
+            "after {way}: the numbers the dropped batch's records took, given back"
+        );
+        drop(db);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+    assert!(fails.is_empty(), "{}", fails.join("\n"));
+}

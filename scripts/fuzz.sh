@@ -29,8 +29,9 @@
 # A set is the switches of one line of scripts/check.sh's test, stride and
 # onefile groups, and the two the gate runs under no range of its own: the
 # store under a cipher and the store in one file, each plain and with
-# batches dropped under every sync policy. The cargo line is the gate's,
-# with the harness's `--nocapture`, so that a range's counts are in its log:
+# batches dropped under every sync policy. The cargo line is the gate's for
+# the set's switches (`build_of`), with the harness's `--nocapture`, so that
+# a range's counts are in its log:
 # a switch's green is the fuzz's own count that the switch's mechanism
 # fired, which the range asserts (tests/fuzz.rs, `run_range`), and nothing
 # here reads a verdict the fuzz did not give.
@@ -63,6 +64,17 @@ set_of() {
     cipher)           echo "ZFUZZ_CIPHER=1: fuzz_range" ;;
     cipher-rollback)  echo "ZFUZZ_CIPHER=1 $VARY: fuzz_range" ;;
     *) return 1 ;;
+  esac
+}
+
+# A set's build, as the gate's line for its switches has it: the library
+# with its cipher (`--features cipher`) in the stride and onefile groups'
+# lines and in every line under ZFUZZ_CIPHER, which the fuzz refuses of a
+# build without it, and the library as it ships in the test group's others.
+build_of() {
+  case "$1" in
+    plain | share | rollback) echo "" ;;
+    *) echo "--features cipher" ;;
   esac
 }
 
@@ -116,15 +128,23 @@ for s in $sets; do
   }
 done
 
-# The binary once, by the gate's line, so that no range's time is a build's
-# and a build that fails is no range's failure.
-cargo test --profile checked --test fuzz --no-run
+# Each build the sets ask for once, by the gate's line, so that no range's
+# time is a build's and a build that fails is no range's failure.
+built=
+for s in $sets; do
+  build=$(build_of "$s")
+  case "$built" in *"[$build]"*) continue ;; esac
+  built="$built[$build]"
+  # shellcheck disable=SC2086
+  cargo test --profile checked $build --test fuzz --no-run
+done
 
 red=0
 for s in $sets; do
   spec=$(set_of "$s")
   switches=${spec%%:*}
   tests=${spec#*:}
+  build=$(build_of "$s")
   bank="$out/$s"
   rm -rf "$bank"
   mkdir -p "$bank"
@@ -144,12 +164,12 @@ for s in $sets; do
       # mappings match /proc/self/maps by the store's directory.
       tmp=$(mktemp -d "${TMPDIR:-/tmp}/supdb-fuzz.XXXXXX")
       tmp=$(cd "$tmp" && pwd -P)
-      line="$switches ZFUZZ_FROM=$at ZFUZZ_TO=$to cargo test --profile checked --test fuzz $t -- --exact --nocapture"
+      line="$switches ZFUZZ_FROM=$at ZFUZZ_TO=$to cargo test --profile checked${build:+ $build} --test fuzz $t -- --exact --nocapture"
       status=0
       # shellcheck disable=SC2086
       env TMPDIR="$tmp" $switches ZFUZZ_FROM="$at" ZFUZZ_TO="$to" \
         timeout "$((range_minutes * 60))" \
-        cargo test --profile checked --test fuzz "$t" -- --exact --nocapture \
+        cargo test --profile checked $build --test fuzz "$t" -- --exact --nocapture \
         >"$bank/range.log" 2>&1 || status=$?
       # The verdict is the harness's own line that the one test asked for
       # ran and passed: an exit of 0 from a run that ran none is no pass.
