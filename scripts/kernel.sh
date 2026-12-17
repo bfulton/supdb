@@ -32,7 +32,20 @@ mkdir -p "$mnt" "$ctl"
 loop=
 up=
 
-fail() { echo "kernel.sh: $*" >&2; exit 1; }
+# What the device says, once, where a phase or the script fails: the
+# filesystem's room in blocks and inodes, and the kernel's lines about it
+# after the failed and dropped writes.
+told=
+device_says() {
+  [ -n "$told" ] && return
+  told=1
+  echo "kernel.sh: what the device says" >&2
+  df -h "$mnt" >&2
+  df -i "$mnt" >&2
+  sudo dmesg | tail -n 80 >&2
+}
+
+fail() { echo "kernel.sh: $*" >&2; device_says; exit 1; }
 
 down() {
   [ -n "$up" ] && { sudo umount "$mnt" 2>/dev/null; sudo dmsetup remove "$name" 2>/dev/null; }
@@ -92,7 +105,7 @@ run() {
     >"$work/$1.out" 2>&1
   st=$?
   cat "$work/$1.out"
-  [ "$st" -ne 0 ] && return "$st"
+  [ "$st" -ne 0 ] && { device_says; return "$st"; }
   said "$1" "kernel phase $1: ran" || fail "phase $1 did not run"
 }
 
