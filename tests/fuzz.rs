@@ -2298,17 +2298,11 @@ fn seal_step(
     // background segment work where the held log builds frames, and that
     // seal met the arm on a store where it had not yet passed the step.
     // Waited for by the stores' counts, bounded.
-    let bound = std::time::Duration::from_secs(120);
     for (name, d) in [("z", &*z), ("r", &*r)] {
-        let began = std::time::Instant::now();
-        while d.in_flight().0 || d.frozen_tables() > 0 {
-            if began.elapsed() > bound {
-                return Err(format!(
-                    "{name}: a seal still in flight {bound:?} after the flush ahead of a seal step"
-                ));
-            }
-            std::thread::sleep(std::time::Duration::from_millis(1));
-        }
+        common::wait_for(
+            &format!("{name}: no seal in flight after the flush ahead of a seal step"),
+            || !d.in_flight().0 && d.frozen_tables() == 0,
+        );
     }
     // Each store's last manifest slot write from here, of which the one a
     // slot's failed fdatasync is for is the last: none follows a failure
@@ -2332,6 +2326,7 @@ fn seal_step(
     // another publish writes meanwhile does not answer the commit itself.
     // The hold lifts itself at its bound, which a writer that waited on
     // the held seal would meet, and says so.
+    let bound = std::time::Duration::from_secs(120);
     let deadline = std::time::Instant::now() + bound;
     z.hold_seal_landing_until(deadline);
     r.hold_seal_landing_until(deadline);
@@ -2359,31 +2354,33 @@ fn seal_step(
     // counted there passed the hold.
     for (name, d) in [("z", &*z), ("r", &*r)] {
         let sealing = d.in_flight().0;
-        loop {
-            let (held, frozen) = (d.seals_at_landing_hold(), d.frozen_tables());
-            if held > 1 || frozen > 1 {
-                let_go(z, r)?;
-                return Err(format!(
-                    "{name}: a seal step's batch left {held} seals at the hold and {frozen} frozen tables"
-                ));
-            }
-            if held == usize::from(sealing) {
-                break;
-            }
-            if !d.in_flight().0 {
-                let_go(z, r)?;
-                return Err(format!(
-                    "{name}: the seal of a seal step's batch landed past the hold"
-                ));
-            }
-            if std::time::Instant::now() >= deadline {
-                let_go(z, r)?;
-                return Err(format!(
-                    "{name}: a seal of a seal step's batch in flight and not at the hold by its bound {bound:?}"
-                ));
-            }
-            std::thread::sleep(std::time::Duration::from_millis(1));
-        }
+        let seen = std::cell::Cell::new((0, 0, sealing));
+        common::wait_for_with(
+            || {
+                let now = (
+                    d.seals_at_landing_hold(),
+                    d.frozen_tables(),
+                    d.in_flight().0,
+                );
+                seen.set(now);
+                now.0 > 1 || now.1 > 1 || now.0 == usize::from(sealing) || !now.2
+            },
+            || {
+                format!(
+                    "{name}: the seal of a seal step's batch at the hold, by its counts {seen:?}"
+                )
+            },
+        );
+        let (held, frozen, _) = seen.get();
+        let why = if held > 1 || frozen > 1 {
+            format!("left {held} seals at the hold and {frozen} frozen tables")
+        } else if held != usize::from(sealing) {
+            "landed past the hold".into()
+        } else {
+            continue;
+        };
+        let_go(z, r)?;
+        return Err(format!("{name}: the seal of a seal step's batch {why}"));
     }
     for d in [&*z, &*r] {
         match kind {
