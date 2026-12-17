@@ -112,17 +112,49 @@ fn read_amplification(quantity: &str) -> Option<&str> {
     quantity.strip_prefix(READ_AMPLIFICATION)
 }
 
-/// The one place that says a quantity is no cell (DESIGN.md, "Figures"):
-/// a diagnostic, recorded and drawn, with no verdict against a
-/// comparator and in no count. The cells are the times (rates, latencies)
-/// and three amplifications: read (`READ_AMPLIFICATION`), write (the
-/// load's `device_bytes_per_byte`, the device's bytes written a byte
-/// stored) and space (`bytes_on_disk_per_byte`, the store's files a byte
-/// stored). The diagnostics are a bounded row's five counts an operation
-/// (`run::COUNTS`): which thread read, the faults, the refaults and the
-/// device's latency.
+/// The amplifications a row records under their own names: write, the
+/// load's device bytes written a byte stored; space, the store's files a
+/// byte stored; and space under a held snapshot.
+pub const AMPLIFICATIONS: [&str; 3] = [
+    "device_bytes_per_byte",
+    "bytes_on_disk_per_byte",
+    "held_disk_bytes_per_byte",
+];
+
+/// A quantity's name less the suffix of its threads (`_3t`) or of its lag
+/// (`_lag10pct`).
+fn base(quantity: &str) -> &str {
+    let Some((head, tail)) = quantity.rsplit_once('_') else {
+        return quantity;
+    };
+    let number = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    let threads = tail.strip_suffix('t').is_some_and(number);
+    let lag = tail
+        .strip_prefix("lag")
+        .and_then(|s| s.strip_suffix("pct"))
+        .is_some_and(number);
+    if threads || lag {
+        head
+    } else {
+        quantity
+    }
+}
+
+/// The one place that says what is a cell (DESIGN.md, "Figures"). A
+/// quantity is a cell only where it is a time, by its name a rate
+/// (`_per_s`) or a duration (`_us`, `_ms`), or one of three
+/// amplifications: read (`READ_AMPLIFICATION`), write and space
+/// (`AMPLIFICATIONS`). Anything else is a diagnostic, recorded and drawn,
+/// with no verdict against a comparator and in no count: a bounded row's
+/// counts an operation (which thread read, the faults, the refaults, the
+/// device's latency an I/O), the parts of the load's device bytes, the
+/// memory a held snapshot kept, the batches a kill took, the bytes an
+/// open read and the records. So a quantity the suite gains is a
+/// diagnostic until it is named here.
 pub fn diagnostic(quantity: &str) -> bool {
-    crate::run::count_of(quantity).is_some()
+    let base = base(quantity);
+    let time = base.ends_with("_per_s") || base.ends_with("_us") || base.ends_with("_ms");
+    !(time || base == READ_AMPLIFICATION || AMPLIFICATIONS.contains(&base))
 }
 
 /// What a sample of the quantity is raised to before it is read, where
@@ -724,9 +756,42 @@ mod tests {
         ] {
             assert!(!diagnostic(q), "{q}");
         }
-        // Every one of the five counts is a diagnostic: a count the suite
-        // gains is one until this says otherwise.
+        // Every one of the five counts is a diagnostic, and so is what
+        // the list of cells does not name: a quantity the suite gains is
+        // one until it is named a cell.
         assert!(crate::run::COUNTS.iter().all(|(q, _)| diagnostic(q)));
+        for q in [
+            "handed_bytes_per_byte",
+            "fs_bytes_per_byte",
+            "held_memory_bytes_per_byte",
+            "unrecovered_batches",
+            "cold_open_read_bytes",
+            "cold_open_noverify_read_bytes",
+            "replayed_log_bytes",
+            "seal_threshold_bytes",
+            "read_us_per_io_3t",
+            "a_quantity_nobody_named",
+            "ops",
+        ] {
+            assert!(diagnostic(q), "{q}");
+        }
+        // The times, by their names, under any suffix; and space under
+        // a held snapshot.
+        for q in [
+            "ops_per_s_1t",
+            "entries_per_s_lag100pct",
+            "updates_per_s",
+            "p50_us",
+            "p999_us",
+            "commit_p99_us",
+            "first_read_us",
+            "cold_open_ms",
+            "cold_open_noverify_first_read_us",
+            "held_disk_bytes_per_byte",
+        ] {
+            assert!(!diagnostic(q), "{q}");
+        }
+        assert!(!up("held_disk_bytes_per_byte"));
         // An amplification is a cost, read amplification by its parts'
         // direction under its suffix.
         for q in [

@@ -2364,13 +2364,19 @@ size: a bar hides the knee, and the knee is the finding.
   (`device_read_bytes_per_op`). Write amplification is the device's
   bytes written a byte stored over the load (`device_bytes_per_byte`),
   and space amplification the store's files a byte stored
-  (`bytes_on_disk_per_byte`). Stored bytes are a cell like any other: the
-  design may spend them for its rates, an acceptable loss, and the cell
-  still reads lost. Every other count an operation is a diagnostic
-  (`cells::diagnostic`): which thread read, the faults, the refaults,
-  the device's latency. A diagnostic is recorded and drawn, has no
-  verdict and is in no count, and its figure's title says what it shows
-  and names no comparator. Read amplification under one byte an
+  (`bytes_on_disk_per_byte`, and `held_disk_bytes_per_byte` under a held
+  snapshot). Stored bytes are a cell like any other: the design may
+  spend them for its rates, an acceptable loss, and the cell still reads
+  lost. The list is of the cells (`cells::diagnostic`): a quantity is a
+  cell only as a time, named as a rate or a duration, or as one of the
+  three, and anything else is a diagnostic, so a quantity the suite
+  gains is one until it is named a cell. The diagnostics today: which
+  thread read, the faults, the refaults, the device's latency an I/O,
+  the two parts of the load's device bytes, the memory a held snapshot
+  kept, the batches a kill took, the bytes an open read and the
+  records. A diagnostic is recorded and drawn, has no verdict and is in
+  no count, and its figure's title says what it shows and names no
+  comparator. Read amplification under one byte an
   operation is read as one byte, so a cell both arms read next to
   nothing in is level.
 - A figure is a comparison: in the memory guarantee, whose two arms do
