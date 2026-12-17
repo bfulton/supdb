@@ -36,13 +36,14 @@ mkdir -p "$mnt" "$ctl"
 loop=
 up=
 
-# What the device says, once, where a phase or the script fails: the
-# filesystem's room in blocks and inodes, and the kernel's lines about it
-# after the failed and dropped writes.
-told=
+# What the device says where a phase or the script fails, once a failing
+# phase: the filesystem's room in blocks and inodes, its own header, and
+# the kernel's lines about it after the failed and dropped writes. The mark
+# is a file, since a write phase runs in a subshell and the script fails
+# after it; each phase clears it as it starts.
 device_says() {
-  [ -n "$told" ] && return
-  told=1
+  [ -e "$work/told" ] && return
+  : >"$work/told"
   echo "kernel.sh: what the device says" >&2
   df -h "$mnt" >&2
   df -i "$mnt" >&2
@@ -106,6 +107,7 @@ said() { grep -q -- "$2\$" "$work/$1.out"; }
 # the test's, and a phase that exits 0 without the line the test prints at
 # its end did not run: that fails here, apart from any verdict.
 run() {
+  rm -f "$work/told"
   SUPDB_KERNEL_PHASE=$1 SUPDB_KERNEL_CTL=$ctl SUPDB_KERNEL_DIR=$mnt \
     cargo test --profile checked --test kernel -- --nocapture --test-threads=1 \
     >"$work/$1.out" 2>&1
