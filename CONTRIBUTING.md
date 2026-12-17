@@ -15,8 +15,10 @@ with the script's exit: `setup` runs `scripts/deps.sh` and holds it to its
 `all deps ready` line, `check` runs `scripts/check.sh` with the same group
 names, whose header says what each group is, and `measure A B SIZE
 [options]` runs `bench/scripts/pair.sh`, a pairing of two arms, which is a
-timing run and needs the machine to itself. On a host with no cargo, `sh
-scripts/deps.sh` comes first.
+timing run and needs the machine to itself, and `cells` runs the suite's
+`bench cells`, which reads the rows under `bench/runs/` and says where the
+engine stands against each comparator, cell by cell. On a host with no
+cargo, `sh scripts/deps.sh` comes first.
 
 Rust stable with `rustfmt` and `clippy`; the browser reader also wants the
 `wasm32-unknown-unknown` target (`web/build.sh`). The `bench` group builds

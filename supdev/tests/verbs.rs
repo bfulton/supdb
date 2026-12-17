@@ -275,6 +275,104 @@ fn the_tree_is_the_nearest_above_the_working_directory() {
     );
 }
 
+/// A stand-in for cargo, which `cells` runs by the name `CARGO` gives:
+/// a file of shell, executable or not.
+fn cargo(tree: &Tree, body: &str, mode: u32) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let path = tree.0.join("cargo-stand-in");
+    std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).expect("the stand-in");
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).expect("its mode");
+    path
+}
+
+/// A tree with a suite in it, as far as `cells` looks.
+fn suite(name: &str) -> Tree {
+    let tree = Tree::new(name);
+    tree.script("scripts/check.sh", "exit 0");
+    tree.script("bench/Cargo.toml", "");
+    tree
+}
+
+fn cells(tree: &Tree, cargo: &Path, args: &[&str]) -> Ran {
+    ran(Command::new(env!("CARGO_BIN_EXE_supdev"))
+        .arg("cells")
+        .args(args)
+        .env("SUPDEV_ROOT", &tree.0)
+        .env("CARGO", cargo))
+}
+
+#[test]
+fn cells_is_the_suites_own_command_run_in_the_suites_directory() {
+    let tree = suite("cells-zero");
+    let stand_in = cargo(&tree, "pwd -P\nprintf '<%s>\\n' \"$@\"\nexit 0", 0o755);
+    let r = cells(&tree, &stand_in, &["--scale", "quick", "--counts"]);
+    assert_eq!(r.code, Some(0), "{}", r.err);
+    let bench = std::fs::canonicalize(tree.0.join("bench")).expect("the suite's directory");
+    assert_eq!(
+        r.out,
+        format!(
+            "{}\n<run>\n<--quiet>\n<--release>\n<--bin>\n<bench>\n<-->\n<cells>\n<--runs>\n<runs>\n\
+             <--scale>\n<quick>\n<--counts>\n",
+            bench.display()
+        )
+    );
+    assert_eq!(r.err, "");
+}
+
+#[test]
+fn cells_exits_as_its_child_does_and_says_which_did_not_run() {
+    let tree = suite("cells-verdicts");
+    for code in [1, 2, 101] {
+        let r = cells(&tree, &cargo(&tree, &format!("exit {code}"), 0o755), &[]);
+        assert_eq!(r.code, Some(code), "{}", r.err);
+        assert!(
+            r.err.contains(&format!("bench cells exited {code}")),
+            "{}",
+            r.err
+        );
+        assert!(!r.err.contains("did not run"), "{}", r.err);
+    }
+    // Killed by a signal, with a pass after it that is never reached.
+    let r = cells(
+        &tree,
+        &cargo(&tree, "kill -KILL $$\nsleep 5\nexit 0", 0o755),
+        &[],
+    );
+    assert_eq!(r.code, Some(2), "{}", r.err);
+    assert!(
+        r.err
+            .contains("bench cells did not run: killed by signal 9"),
+        "{}",
+        r.err
+    );
+    // Not executable: a file that would pass if it were run.
+    let r = cells(&tree, &cargo(&tree, "exit 0", 0o644), &[]);
+    assert_eq!(r.code, Some(2), "{}", r.err);
+    assert!(
+        r.err.contains("bench cells did not run: ") && r.err.contains("could not be started"),
+        "{}",
+        r.err
+    );
+    // Absent.
+    let r = cells(&tree, &tree.0.join("no-cargo"), &[]);
+    assert_eq!(r.code, Some(2), "{}", r.err);
+    assert!(
+        r.err.contains("bench cells did not run: ") && r.err.contains("could not be started"),
+        "{}",
+        r.err
+    );
+    // And a tree with no suite in it, the stand-in a pass that is not run.
+    let bare = Tree::new("cells-no-suite");
+    bare.script("scripts/check.sh", "exit 0");
+    let r = cells(&bare, &cargo(&bare, "echo ran\nexit 0", 0o755), &[]);
+    assert_eq!(r.code, Some(2), "{}", r.err);
+    assert!(
+        r.err.contains("bench cells did not run: no file ") && r.out.is_empty(),
+        "{}",
+        r.err
+    );
+}
+
 #[test]
 fn a_call_with_no_verb_or_an_unknown_one_runs_nothing() {
     let tree = Tree::new("verbs");

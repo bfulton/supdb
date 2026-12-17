@@ -6,12 +6,19 @@
 //!     supdev check [GROUP...]            sh scripts/check.sh
 //!     supdev check --list                the groups scripts/check.sh names
 //!     supdev measure A B SIZE [options]  sh bench/scripts/pair.sh
+//!     supdev cells [options]             the suite's `bench cells`
 //!
-//! The verdict is the script's: `supdev` exits with the script's exit. A
-//! script that did not run (it is not there, `sh` could not be started, a
-//! signal ended it) is told apart from one that ran and failed, by the
-//! words `did not run` and exit 2, which is what the scripts themselves
-//! answer where a check did not run. `setup` holds one thing more: a
+//! `cells` reads and writes no row: it is the suite's own listing of
+//! where the engine stands against each comparator, cell by cell, from
+//! the rows banked under `bench/runs/` (`bench/src/cells.rs`, the one
+//! definition of a cell's verdict), run through cargo in `bench/`, which
+//! builds the suite where it is not built.
+//!
+//! The verdict is the child's: `supdev` exits with its exit. A child that
+//! did not run (it is not there or cannot be executed, `sh` could not be
+//! started, a signal ended it) is told apart from one that ran and
+//! failed, by the words `did not run` and exit 2, which is what the
+//! scripts themselves answer where a check did not run. `setup` holds one thing more: a
 //! `scripts/deps.sh` that exits 0 without `all deps ready` as its last
 //! line has not said the host is ready, and that is exit 1.
 //!
@@ -27,7 +34,8 @@ const USAGE: &str = "\
 usage: supdev setup [GROUP...]            scripts/deps.sh, gated on its `all deps ready` line
        supdev check [GROUP...]            scripts/check.sh
        supdev check --list                the groups scripts/check.sh names
-       supdev measure A B SIZE [options]  bench/scripts/pair.sh";
+       supdev measure A B SIZE [options]  bench/scripts/pair.sh
+       supdev cells [--scale S] [--counts] the suite's cells against each comparator, from bench/runs";
 
 const DEPS: &str = "scripts/deps.sh";
 const CHECK: &str = "scripts/check.sh";
@@ -72,12 +80,18 @@ fn run(root: &Path, script: &str, args: &[String], last: Option<&mut Vec<u8>>) -
     }
     let mut cmd = Command::new("sh");
     cmd.arg(&path).args(args);
+    child(cmd, "sh", last)
+}
+
+/// The command run to its end, `program` what it is called where it
+/// could not be started.
+fn child(mut cmd: Command, program: &str, last: Option<&mut Vec<u8>>) -> Outcome {
     if last.is_some() {
         cmd.stdout(Stdio::piped());
     }
     let mut child = match cmd.spawn() {
         Ok(c) => c,
-        Err(e) => return Outcome::DidNotRun(format!("sh could not be started: {e}")),
+        Err(e) => return Outcome::DidNotRun(format!("{program} could not be started: {e}")),
     };
     if let (Some(last), Some(out)) = (last, child.stdout.take()) {
         let mut out = BufReader::new(out);
@@ -138,6 +152,26 @@ fn setup(root: &Path, args: &[String]) -> i32 {
         }
         outcome => verdict(DEPS, outcome),
     }
+}
+
+/// What `cells` runs, as its verdict names it.
+const CELLS: &str = "bench cells";
+
+/// `bench cells --runs runs ARGS`, by cargo in `bench/`, where cargo
+/// reads the suite's own configuration: the cargo that started `supdev`
+/// where one did (`CARGO`), else the one on the path.
+fn cells(root: &Path, args: &[String]) -> Outcome {
+    let bench = root.join("bench");
+    if !bench.join("Cargo.toml").is_file() {
+        return Outcome::DidNotRun(format!("no file {}", bench.join("Cargo.toml").display()));
+    }
+    let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+    let mut cmd = Command::new(&cargo);
+    cmd.current_dir(&bench)
+        .args(["run", "--quiet", "--release", "--bin", "bench", "--"])
+        .args(["cells", "--runs", "runs"])
+        .args(args);
+    child(cmd, &cargo.to_string_lossy(), None)
 }
 
 /// The groups `scripts/check.sh` names: its default set, the words of its
@@ -238,7 +272,7 @@ fn main() {
         println!("{USAGE}");
         return;
     }
-    if !matches!(verb.as_str(), "setup" | "check" | "measure") {
+    if !matches!(verb.as_str(), "setup" | "check" | "measure" | "cells") {
         eprintln!("supdev: no verb `{verb}`\n{USAGE}");
         std::process::exit(DID_NOT_RUN);
     }
@@ -253,6 +287,7 @@ fn main() {
         "setup" => setup(&root, rest),
         "check" if rest == ["--list"] => list(&root),
         "check" => verdict(CHECK, run(&root, CHECK, rest, None)),
+        "cells" => verdict(CELLS, cells(&root, rest)),
         _ => verdict(PAIR, run(&root, PAIR, rest, None)),
     };
     std::process::exit(code);

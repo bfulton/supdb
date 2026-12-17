@@ -4,7 +4,7 @@
 use std::path::{Path, PathBuf};
 use supdb_bench::bound::Bound;
 use supdb_bench::ledger::{self, Ledger};
-use supdb_bench::{engines, env, figures, gate, row, run, Scale};
+use supdb_bench::{cells, engines, env, figures, gate, row, run, Scale};
 
 /// Every allocation counted by its thread (`alloc_census`), in a build
 /// made to ask whose memory the allocator kept and in no other.
@@ -112,6 +112,11 @@ gate   compares ROW to the last ten rows of its class and scale under runs/ (--r
        row could not be read
 figures draws every figure for the latest row of each class at --scale (default full) into
        --out (default figures), from --runs (default runs)
+cells  where the engine stands against each comparator, from the rows the figures are drawn
+       from: for each class at --scale (default every scale) under --runs (default runs), the
+       guarantee's own engine arm against each comparator at every rung, won, level or lost by
+       the rule the figures' titles are worded by, counted by comparator and then listed a
+       cell a line; --counts for the counts alone. Reads the rows and writes nothing
 machine prints the machine fields as a row records them, and its derived class";
 
 /// The bound an argument names, checked and not yet entered: `None` with
@@ -246,6 +251,7 @@ fn main() {
         Some("ab") => cmd_ab(Args(args[1..].to_vec())),
         Some("gate") => cmd_gate(Args(args[1..].to_vec())),
         Some("figures") => cmd_figures(Args(args[1..].to_vec())),
+        Some("cells") => cmd_cells(Args(args[1..].to_vec())),
         Some("machine") => cmd_machine(),
         // The binary's stamp of the engine it was built from, of its
         // compiler and of the flags its engines were compiled with, as every
@@ -323,6 +329,40 @@ fn cmd_figures(a: Args) -> i32 {
             1
         }
     }
+}
+
+fn cmd_cells(a: Args) -> i32 {
+    let runs = PathBuf::from(a.get("--runs").unwrap_or("runs"));
+    let scales = match a.get("--scale") {
+        None => vec![Scale::Quick, Scale::Full, Scale::Ooc],
+        Some(s) => match Scale::parse(s) {
+            Some(s) => vec![s],
+            None => {
+                eprintln!("--scale quick|full|ooc\n\n{USAGE}");
+                return 2;
+            }
+        },
+    };
+    let mut any = false;
+    for scale in scales {
+        match cells::of_runs(&runs, scale) {
+            Ok(c) => {
+                any |= !c.is_empty();
+                print!("{}", cells::render(scale, &c, !a.has("--counts")));
+            }
+            Err(e) => {
+                eprintln!("cells: {e}");
+                return 1;
+            }
+        }
+    }
+    if !any {
+        println!(
+            "no rows under {} with a cell against a comparator",
+            runs.display()
+        );
+    }
+    0
 }
 
 fn cmd_gate(a: Args) -> i32 {

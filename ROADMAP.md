@@ -733,10 +733,12 @@ such citation to its commit.
   and encrypts and decrypts a finished file, a group of
   `scripts/check.sh` tests it, and `README.md` shows it.
 - [ ] **`supdev`, one command for the work on the tree.** `supdev`
-  (`supdev/`, `cargo supdev` at the root) sets up, checks and prices a
-  pairing, each verb a front over one script and exiting with its exit:
-  `setup` over `scripts/deps.sh`, `check` over `scripts/check.sh` and its
-  groups, `measure` over `bench/scripts/pair.sh`. It measures no row and
+  (`supdev/`, `cargo supdev` at the root) sets up, checks, prices a
+  pairing and lists the banked cells against each comparator, each verb a
+  front over one command and exiting with its exit: `setup` over
+  `scripts/deps.sh`, `check` over `scripts/check.sh` and its groups,
+  `measure` over `bench/scripts/pair.sh`, `cells` over the suite's `bench
+  cells`. It measures no row and
   holds no change: a change is held against its base by two of the
   groups, `pair` and `quick`, which `bench/scripts/alternate.py` reads;
   sixty scripts stand under `scripts/` and `bench/scripts/`, and what a
