@@ -389,6 +389,16 @@ fn pick_super(head: &[u8], object_len: u64) -> Result<Super> {
             ),
         ));
     }
+    if crate::format::chunk_of(sb.flags).is_none() {
+        return Err(Error::new(
+            ErrorKind::Unsupported,
+            format!(
+                "the superblock names a chunk size this reader does not know (flags {:#x}): a \
+                 newer writer's",
+                sb.flags & crate::format::SB_CHUNK_BITS
+            ),
+        ));
+    }
     if sb.high_water > object_len {
         return Err(corrupt(
             "the superblock describes more bytes than the object holds: it is truncated",
@@ -1034,6 +1044,9 @@ pub struct Blob<B: Bytes> {
     /// Which reader this is, for the thread's scratch: the decoded span it
     /// remembers is this reader's or nobody's.
     id: u64,
+    /// The chunk size of the file's compressed blocks, as its superblock
+    /// says it (`format::chunk_of`).
+    chunk: usize,
     /// How many times a block was actually decompressed. The saving is
     /// invisible to any correctness check -- the bytes are identical either
     /// way -- so a test needs to be able to count the work instead.
@@ -1063,6 +1076,14 @@ pub struct Blob<B: Bytes> {
 /// once per value -- about forty times over at four kibibyte chunks and
 /// hundred byte values. Remembering what is already decoded makes the
 /// walk pay once.
+///
+/// What `dec_at` says is said of the buffer in `dec`, and goes where the
+/// buffer goes: a read takes the buffer for its length and puts it back
+/// after its callback under what that buffer holds (`Blob::with_extent`).
+/// Put back with the record left as a read inside the callback had
+/// written it, of a buffer of its own, the next read of the inner read's
+/// place was served bytes nothing had decoded there (`tests/blob.rs`,
+/// `a_read_inside_a_read_leaves_every_later_read_right`).
 struct Scratch {
     raw: Cell<Vec<u8>>,
     dec: Cell<Vec<u8>>,
@@ -1345,6 +1366,9 @@ impl<B: Bytes> Blob<B> {
     pub fn open_with(src: B, opts: BlobOptions) -> crate::Result<Blob<B>> {
         let sb = open_head(&src)?;
         let opts = opts.for_file(&sb);
+        // Known by here: the superblock was refused otherwise (`pick_super`).
+        let chunk = crate::format::chunk_of(sb.flags)
+            .ok_or_else(|| corrupt("the superblock names no chunk size"))?;
         let key = Sec::read(&src, sb.key_off, sb.key_stored as usize)?;
         let blk = Sec::read(&src, sb.blk_off, sb.blk_stored as usize)?;
         let idx = match key.pieces(&src) {
@@ -1430,6 +1454,7 @@ impl<B: Bytes> Blob<B> {
             opts,
             verified: verified.into_iter().map(AtomicU64::new).collect(),
             id: NEXT_BLOB_ID.fetch_add(1, AtomicOrdering::Relaxed),
+            chunk,
             decodes: AtomicU64::new(0),
             #[cfg(debug_assertions)]
             advised_random: std::sync::atomic::AtomicBool::new(false),
@@ -2244,7 +2269,7 @@ impl<B: Bytes> Blob<B> {
             }
             let loc = self.loc_of(e.block)?;
             let (a, b) = chunk_span(&loc, e);
-            out.push((loc.off + a as u64, (b - a) as u64));
+            out.push((block_at(&loc, a), (b - a) as u64));
         }
         Ok(())
     }
@@ -2457,7 +2482,7 @@ impl<B: Bytes> Blob<B> {
         let (c0, c1) = chunk_span(&loc, &e);
         let mut raw_buf = SCRATCH.with(|s| s.raw.take());
         let out = (|| -> Result<R> {
-            let raw = take(&self.src, loc.off + c0 as u64, c1 - c0, &mut raw_buf)?;
+            let raw = take(&self.src, block_at(&loc, c0), c1 - c0, &mut raw_buf)?;
             if loc.is_plain() {
                 if a < c0 || b > c0 + raw.len() {
                     return Err(corrupt("extent runs past its block"));
@@ -2473,25 +2498,28 @@ impl<B: Bytes> Blob<B> {
                 return Err(corrupt("extent runs past its block"));
             }
             let mut dec = SCRATCH.with(|s| s.dec.take());
+            // What the buffer holds when the callback is called: what it
+            // is put back under.
+            let mut held = None;
             let r = (|| -> Result<R> {
                 if dec.len() < un {
                     dec.resize(un, 0);
                     self.set_dec_at(None);
                 }
                 if loc.chunked {
-                    // Reuse when this extent falls inside the chunk span the
-                    // buffer already holds for this block.
-                    let lo = a / block::CHUNK * block::CHUNK;
-                    let hi = b.div_ceil(block::CHUNK) * block::CHUNK;
-                    let hi = hi.min(un);
+                    // Reuse when this extent falls inside the span the
+                    // buffer already holds for this block: the chunks a
+                    // decode says it decoded, at the block's own chunk
+                    // size, which is the directory's and not this reader's.
                     let have = self.dec_at();
                     let hit = matches!(have, Some((blk, l, h))
-                        if blk == e.block && l <= lo && hi <= h);
+                        if blk == e.block && l <= a && b <= h);
                     if !hit {
                         self.set_dec_at(None);
                         self.decodes.fetch_add(1, AtomicOrdering::Relaxed);
-                        block::read_chunked_range(
+                        let (lo, hi) = block::read_chunked_range(
                             raw,
+                            self.chunk,
                             un,
                             a,
                             b,
@@ -2510,9 +2538,11 @@ impl<B: Bytes> Blob<B> {
                         self.set_dec_at(Some((e.block, 0, un)));
                     }
                 }
+                held = self.dec_at();
                 f(&dec[a..b])
             })();
             SCRATCH.with(|s| s.dec.set(dec));
+            self.set_dec_at(held);
             r
         })();
         SCRATCH.with(|s| s.raw.set(raw_buf));
@@ -3791,6 +3821,17 @@ fn round_to_pieces(v: &mut [(u64, u64)], sec_off: u64, hdr: &flatindex::Header) 
     }
 }
 
+/// Where byte `at` of a block's stored bytes lies in the file. The block's
+/// offset is a word of the block table, which no checksum covers, and the
+/// sum wraps where a damaged one would pass the end of 64 bits: the bytes
+/// read there are held to the block's checksums as any are, and a build
+/// with overflow checks is not stopped by a file. A checked sum was two
+/// instructions a value of a scan (`scripts/cost.sh`).
+#[inline(always)]
+fn block_at(loc: &BlockLoc, at: usize) -> u64 {
+    loc.off.wrapping_add(at as u64)
+}
+
 /// Where the fence lies in the section: from its offset array to the start
 /// of whichever region comes next, or the section end. The blob's exact
 /// length is in the array's last word, which is not resident yet, so the
@@ -3877,6 +3918,9 @@ impl<B: Bytes> SparseBlob<B> {
     pub fn open_with(src: B, opts: BlobOptions) -> crate::Result<SparseBlob<B>> {
         let sb = open_head(&src)?;
         let opts = opts.for_file(&sb);
+        // Known by here: the superblock was refused otherwise (`pick_super`).
+        let chunk = crate::format::chunk_of(sb.flags)
+            .ok_or_else(|| corrupt("the superblock names no chunk size"))?;
         let sec_len = sb.key_stored as usize;
         if sec_len < flatindex::HEADER_BYTES {
             return Err(crate::Error::from(corrupt(
@@ -4008,6 +4052,7 @@ impl<B: Bytes> SparseBlob<B> {
                 verified: verified.into_iter().map(AtomicU64::new).collect(),
                 open_ahead: (0, 0),
                 id: NEXT_BLOB_ID.fetch_add(1, AtomicOrdering::Relaxed),
+                chunk,
                 decodes: AtomicU64::new(0),
                 #[cfg(debug_assertions)]
                 advised_random: std::sync::atomic::AtomicBool::new(false),

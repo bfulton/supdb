@@ -87,5 +87,62 @@ pub(crate) const SB_FLAGS: usize = 9;
 /// is read with `BlobOptions::verify_checksums` off.
 pub(crate) const SB_NO_BLOCK_SUMS: u64 = 1;
 
+/// Where the flags say the chunk size of the file's compressed blocks
+/// (`block::write_chunked_sz`): bits 8 to 15, the size's power of two, and
+/// zero for `block::CHUNK`, which is what every file written before the
+/// bits carries and what a file at that size still does.
+///
+/// A block compressed in chunks says its chunk size in its own first word,
+/// which no checksum covers, and whether a chunk is stored as it is or
+/// compressed is read off its place's length, which follows that size: a
+/// size word damaged to one that kept the count and made a compressed
+/// chunk's place as long as its stored bytes had those bytes handed out
+/// as the chunk. So the file says the size once, here, under the
+/// superblock's checksum, and a reader holds every block's word to it
+/// (`block::read_chunked_range`).
+///
+/// No magic moves for it: a file at `block::CHUNK` sets nothing and reads
+/// through every reader as it did; a file at another size sets bits a
+/// reader from before them refuses as flags it does not know, where
+/// reading on it would have read the blocks rightly by their own words;
+/// and a reader with them reads every file from before them, each of whose
+/// writers chunked at `block::CHUNK` (the store that took its chunk size
+/// as an option was gone before the magic these readers read).
+pub(crate) const SB_CHUNK_SHIFT: u32 = 8;
+
+/// The bits of `SB_CHUNK_SHIFT`.
+pub(crate) const SB_CHUNK_BITS: u64 = 0xff << SB_CHUNK_SHIFT;
+
+/// The chunk sizes a file may name, as powers of two: 512 bytes to 64 KiB,
+/// a block's size.
+pub(crate) const CHUNK_POWERS: std::ops::RangeInclusive<u32> = 9..=16;
+
+/// The chunk size a file's flags name; none where they name one this
+/// build does not know, or `block::CHUNK` by its power and not by zero,
+/// which no writer writes.
+pub(crate) fn chunk_of(flags: u64) -> Option<usize> {
+    let power = ((flags & SB_CHUNK_BITS) >> SB_CHUNK_SHIFT) as u32;
+    if power == 0 {
+        return Some(crate::block::CHUNK);
+    }
+    // The range first: a power past it is no shift of a word.
+    if !CHUNK_POWERS.contains(&power) || 1usize << power == crate::block::CHUNK {
+        return None;
+    }
+    Some(1usize << power)
+}
+
+/// The flags of a file whose compressed blocks are chunked at `chunk`
+/// bytes; none for a size a file cannot name.
+#[cfg_attr(target_family = "wasm", allow(dead_code))]
+pub(crate) fn chunk_flags(chunk: usize) -> Option<u64> {
+    if chunk == crate::block::CHUNK {
+        return Some(0);
+    }
+    let power = chunk.trailing_zeros();
+    (chunk.is_power_of_two() && CHUNK_POWERS.contains(&power))
+        .then_some(u64::from(power) << SB_CHUNK_SHIFT)
+}
+
 /// Every flag this build knows.
-pub(crate) const SB_KNOWN_FLAGS: u64 = SB_NO_BLOCK_SUMS;
+pub(crate) const SB_KNOWN_FLAGS: u64 = SB_NO_BLOCK_SUMS | SB_CHUNK_BITS;

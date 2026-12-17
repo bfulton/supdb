@@ -1538,7 +1538,8 @@ pub struct Stats {
     /// read when the rebase refused, 2 a settle's error, 3 a refill, 4 a
     /// direct run's close, 5 a freeze, 6 a freeze's carry, 7 the upkeep's
     /// abandon, 8 the forms given up, 10 a batch dropped, 11 a run's batch
-    /// cut out of a table that stands.
+    /// cut out of a table that stands, 12 a handle that had read the log
+    /// past where it reads now.
     pub forms_drops: [u64; 16],
     /// The rebase's refusals, by the check that made them.
     pub rebase_refusals: [u64; 16],
@@ -13002,6 +13003,11 @@ pub struct SegmentWriter {
     /// block; one that does not shrink is written verbatim. Inline runs live
     /// in the key section and are untouched either way.
     compress: bool,
+    /// The chunk size its compressed blocks are cut at, and the one the
+    /// superblock's flags say at the finish (`format::chunk_flags`): one
+    /// quantity for both, `block::CHUNK` unless a test sets another
+    /// (`set_chunk_bytes`).
+    chunk: usize,
     /// Whether this writer's blocks carry checksums
     /// (`SegmentOptions::checksums`): this writer's alone, and recorded in
     /// the superblock's flags at the finish (`format::SB_NO_BLOCK_SUMS`), so
@@ -13301,6 +13307,7 @@ impl SegmentWriter {
             mark_start: 0,
             mark_synced: 0,
             compress: false,
+            chunk: block::CHUNK,
             checksums: opts.checksums,
             chunk_rows: Vec::new(),
             head_reserve: 0,
@@ -14168,6 +14175,23 @@ impl SegmentWriter {
         self.compress = on;
     }
 
+    /// A test's: the chunk size the compressed blocks are cut at, a power
+    /// of two from 512 bytes to 64 KiB, which the file's superblock then
+    /// names for its readers. Must be set before the first key. No writer
+    /// of the library's sets one: the size is `block::CHUNK` in every file
+    /// a store or a caller writes.
+    #[cfg(feature = "testing")]
+    #[doc(hidden)]
+    pub fn set_chunk_bytes(&mut self, bytes: usize) -> crate::Result<()> {
+        if crate::format::chunk_flags(bytes).is_none() {
+            return Err(crate::Error::from(err(
+                "segment writer: a chunk size is a power of two from 512 bytes to 64 KiB",
+            )));
+        }
+        self.chunk = bytes;
+        Ok(())
+    }
+
     /// Leave `bytes` free after the superblock page for the block table and
     /// a copy of the fence, so a sparse open whose first probe is that
     /// generous needs no second round trip. Must be set before the first
@@ -14746,9 +14770,9 @@ impl SegmentWriter {
         // which is what lets a reader fetch the chunks an extent spans
         // instead of the block.
         let uncompressed = payload.len() as u32;
-        let chunked = self.compress && payload.len() > block::CHUNK;
+        let chunked = self.compress && payload.len() > self.chunk;
         let stored: Option<Vec<u8>> = if chunked {
-            let c = block::write_chunked_sz(&payload, block::CHUNK, self.checksums);
+            let c = block::write_chunked_sz(&payload, self.chunk, self.checksums);
             if c.len() < payload.len() {
                 Some(c)
             } else {
@@ -15318,7 +15342,8 @@ impl SegmentWriter {
             0
         } else {
             crate::format::SB_NO_BLOCK_SUMS
-        };
+        } | crate::format::chunk_flags(self.chunk)
+            .ok_or_else(|| err("segment writer: a chunk size no file names"))?;
         let fields: [u64; 16] = [
             generation,
             generation,
@@ -34256,6 +34281,36 @@ pub struct Reader {
     /// says at once (`Reader::snapshot_settle`) is owed to the outermost
     /// operation's end (`leave_by`).
     snap_owed: std::cell::Cell<bool>,
+    /// What this handle's reads are to see from here on, where its caller
+    /// said so from inside one of its operations (`snapshot`, `release`,
+    /// `set_isolation` in a read's callback or while a cursor stands):
+    /// the isolation and the state, bounds and watermark taken at the
+    /// call. The operation in progress goes on under what it took; an
+    /// operation begun inside it reads under this (`enter_moved`), and the
+    /// outermost operation's end makes it the handle's (`leave_marked`).
+    /// `depth` carries `MOVED` while one is here.
+    moved: std::cell::Cell<Option<View>>,
+    /// What each operation that began under `moved` put aside to read
+    /// under it: the depth it began at and what the handle read under
+    /// there, taken back at its end.
+    moved_under: std::cell::RefCell<Vec<(u32, View)>>,
+    /// In a store under a cipher, the operations in progress that began
+    /// while this handle's slot said it held nothing of the store's files
+    /// -- a cursor of the handle's at rest between two pages
+    /// (`Cursor::rest`) -- by the depth each stands at: each said the
+    /// slot holds from its start (`break_rest`) and says it holds nothing
+    /// again at its end (`leave_marked`). `depth` carries `RESTED` while
+    /// one is here.
+    rests_broken: std::cell::RefCell<Vec<u32>>,
+    /// The cursors of this handle that stand (`Reader::cursor`), each one
+    /// of the operations `depth` counts. A cursor holds its copies and
+    /// nothing else between two calls, and ends when its caller lets it,
+    /// in any order with the operations begun while it stood; the others
+    /// are calls, which end in the order they began. So what an operation
+    /// puts aside at its start for its end (`moved_under`,
+    /// `rests_broken`) is kept by the calls in progress, `depth` less
+    /// this (`calls`), which no cursor's making or ending moves.
+    cursors: std::cell::Cell<u32>,
     /// The state pinned by `snapshot`, or null: what `state` answers
     /// instead of the writer's latest while it is held. An atomic only
     /// so the handle is `Send`; one thread touches it.
@@ -34658,6 +34713,11 @@ impl<const N: usize> Counts<N> {
 /// and the positions all of them are current to. Apart from the
 /// `Reader` that holds it because the writer's can be lent: see
 /// `FormsCell`.
+/// What a snapshot kept for the scans inside a scan's callback is of
+/// (`FormsState::nested_keys`): the state's generation, its live table by
+/// address, and how many of the table's entries the handle reads.
+type NestedOf = (u64, usize, usize);
+
 struct FormsState {
     /// PROTOTYPE: the block cache's table for each segment, by position
     /// in `segs`, made on first use and dropped whenever the segments
@@ -34670,6 +34730,13 @@ struct FormsState {
     /// ext-kv scan phase spent 15 minutes a rep in that walk, twice -- once
     /// through the live table and once through the frozen one.
     scan_keys: std::cell::RefCell<Option<(u64, std::sync::Arc<Snapshot>)>>,
+    /// The unsealed keys for a scan made from inside a scan's callback
+    /// (`Reader::scan_nested`), with the state's generation, its live
+    /// table and the entries of it the snapshot covers: an order of the
+    /// keys and nothing copied of their values, built at the first such
+    /// scan of a state as far as the handle reads it and taken by every
+    /// one after. Borrowed for a look and never across a callback.
+    nested_keys: std::cell::RefCell<Option<(NestedOf, std::sync::Arc<Snapshot>)>>,
     /// The refusal a snapshot's build met (`Reader::refresh_snapshot_to`),
     /// with `scan_keys` left empty for it: what the read that finds the
     /// cache empty answers.
@@ -34950,6 +35017,7 @@ impl FormsState {
         FormsState {
             tables: std::cell::RefCell::new(Vec::new()),
             scan_keys: std::cell::RefCell::new(None),
+            nested_keys: std::cell::RefCell::new(None),
             snap_refused: std::cell::Cell::new(None),
             cache_used: std::cell::Cell::new(false),
             cache_bytes: std::cell::Cell::new(0),
@@ -35630,6 +35698,11 @@ pub struct Cursor<'a> {
     /// the read.
     rest: Option<Unlent>,
     r: &'a Reader,
+    /// What the handle read under at the cursor's making: the isolation,
+    /// state, bounds and watermark every page is walked under, where the
+    /// handle's caller has moved what its reads see since
+    /// (`Reader::moved`).
+    view: View,
     /// The read the cursor is, ended at its last page or its drop.
     entered: Option<Entered<'a>>,
     /// Where the next page starts, `None` once the walk has ended.
@@ -35737,7 +35810,22 @@ impl Cursor<'_> {
             return self.end(Ok(()));
         };
         let r = self.r;
-        self.rest = None;
+        // What the page is read from is held from here: by the end of this
+        // cursor's own rest, or, where the handle's slot says it holds
+        // nothing for another cursor's, said so for this walk and given
+        // back after it.
+        let rested = self.rest.take().is_some();
+        let borrowed = !rested && r.lent_nothing();
+        if borrowed {
+            r.shared.readers.page_back_at(r.own());
+        }
+        // Under what the cursor took at its making, where the handle has
+        // been moved since.
+        let moved = (r.depth.get() & MOVED != 0).then(|| {
+            let was = r.view();
+            r.set_view(self.view);
+            was
+        });
         let want = self.left.min(SCAN_REST);
         let CursorBufs { buf, items } = &mut self.bufs;
         // A key's length is a 16-bit word (`MAX_KEY_LEN`) and a value's a
@@ -35767,15 +35855,24 @@ impl Cursor<'_> {
                 value: v.len() as u32,
             });
         });
+        if let Some(was) = moved {
+            r.set_view(was);
+        }
         let n = match walked {
             Ok(n) => n,
             Err(e) => {
+                if borrowed {
+                    r.shared.readers.page_idle_at(r.own());
+                }
                 self.bufs.items.clear();
                 return self.end(Err(e));
             }
         };
         self.left -= n;
         if n < want || self.left == 0 {
+            if borrowed {
+                r.shared.readers.page_idle_at(r.own());
+            }
             return Ok(());
         }
         // The least key above the last: the last with a zero after it.
@@ -35783,7 +35880,13 @@ impl Cursor<'_> {
         let mut next = self.bufs.buf[last.at..last.at + last.key as usize].to_vec();
         next.push(0);
         self.next = Some(next);
-        self.rest = Some(r.unlend());
+        // A rest, where nothing but cursors is in progress on the handle
+        // (`Reader::only_cursors`).
+        if r.only_cursors() {
+            self.rest = Some(r.unlend());
+        } else if borrowed {
+            r.shared.readers.page_idle_at(r.own());
+        }
         Ok(())
     }
 
@@ -35792,7 +35895,12 @@ impl Cursor<'_> {
     fn end(&mut self, r: Result<()>) -> Result<()> {
         self.next = None;
         match self.entered.take() {
-            Some(e) => e.finish_apart(r).inspect_err(|_| self.bufs.items.clear()),
+            Some(e) => {
+                // Counted out before its end, which then reads the calls
+                // in progress as they are (`Reader::cursors`).
+                self.r.cursors.set(self.r.cursors.get() - 1);
+                e.finish_apart(r).inspect_err(|_| self.bufs.items.clear())
+            }
             None => r,
         }
     }
@@ -35800,6 +35908,12 @@ impl Cursor<'_> {
 
 impl Drop for Cursor<'_> {
     fn drop(&mut self) {
+        // A cursor dropped before its end: counted out before the guard's
+        // drop ends its read (`Cursor::end`), with its rest ended first.
+        if self.entered.is_some() {
+            self.rest = None;
+            self.r.cursors.set(self.r.cursors.get() - 1);
+        }
         CursorBufs::give(std::mem::take(&mut self.bufs));
     }
 }
@@ -35865,6 +35979,42 @@ impl<'a> Entered<'a> {
 /// in `Reader::depth` (`Reader::enter_writer`): above any depth reads
 /// nested in callbacks reach.
 const WRITER_OP: u32 = 1 << 16;
+
+/// The bit `Reader::depth` carries while the handle's caller has moved
+/// what its reads see from inside one of its operations
+/// (`Reader::moved`): above `WRITER_OP` and any depth beside it. With it
+/// the outermost operation's end reads as a nested one's, which is the
+/// test every end makes already, and finds the move there
+/// (`Reader::leave_marked`): a move costs an operation that makes none
+/// nothing.
+const MOVED: u32 = 1 << 30;
+
+/// The bit `Reader::depth` carries while an operation is in progress that
+/// began inside a cursor's rest, in a store under a cipher
+/// (`Reader::rests_broken`): as `MOVED`, so that the operation's end,
+/// however it is reached, finds the rest to give back.
+const RESTED: u32 = 1 << 29;
+
+/// The bits `Reader::depth` carries beside the depth.
+const MARKS: u32 = MOVED | RESTED;
+
+/// What a handle's reads see: the isolation, and under it the state, the
+/// bounds on the live table's log and entries, and the watermark, as
+/// `Reader::enter_by` takes them at an operation's start and `snapshot`
+/// holds them.
+#[derive(Clone, Copy, PartialEq)]
+struct View {
+    isolation: Isolation,
+    held: *mut State,
+    log: usize,
+    len: usize,
+    wm: u64,
+}
+
+// SAFETY: the pointer is the one `Reader::held` keeps in an atomic so that
+// the handle is `Send`: a word of the handle's, read and followed only by
+// the one thread that has the handle, under the pin that keeps its state.
+unsafe impl Send for View {}
 
 /// One of the writer's operations in progress: its slot pinned and the
 /// state held from here until the guard drops. A pointer and not a
@@ -36585,7 +36735,7 @@ impl Reader {
         };
         // A handle holding a snapshot is pinned for as long as it holds it,
         // and a freeze waits for every writer's pin to move on.
-        if self.isolation.get() == Isolation::Snapshot {
+        if self.isolation_now() == Isolation::Snapshot {
             return Err(err(
                 "a handle holding a snapshot does not write: a freeze would wait for it",
             ));
@@ -38212,23 +38362,52 @@ impl Reader {
     /// were fixed at the snapshot. The writer's own handle pins nothing
     /// and holds nothing: it publishes nothing while a borrow of itself
     /// is out. The guard ends the read.
+    ///
+    /// The guard is made here, in the caller, of the handle the caller
+    /// has, and the start itself answers nothing (`enter_in`): an
+    /// operation begun under a move of the handle's isolation leaves the
+    /// start by a jump (`enter_moved`), and a start that answered the
+    /// guard either kept the handle across a call for it, a register
+    /// saved and restored at every operation's start, or answered what
+    /// the jump did, which each caller then took from the answer, an
+    /// instruction an operation (`scripts/cost.sh`, read by instruction).
+    #[inline(always)]
     fn enter(&self) -> Entered<'_> {
+        self.enter_in();
+        Entered { r: self }
+    }
+
+    /// `enter`'s start, out of line.
+    #[inline(never)]
+    fn enter_in(&self) {
         self.enter_by(1)
     }
 
     /// `enter` for one of the writer's own operations (`Db::op`): deeper
     /// by `WRITER_OP`, which is how the handle knows it is in one, at the
     /// cost of the constant it adds and nothing counted beside it.
+    #[inline(always)]
     fn enter_writer(&self) -> Entered<'_> {
+        self.enter_writer_in();
+        Entered { r: self }
+    }
+
+    /// `enter_writer`'s start, out of line, as `enter_in` is `enter`'s.
+    #[inline(never)]
+    fn enter_writer_in(&self) {
         self.enter_by(1 + WRITER_OP)
     }
 
     #[inline(always)]
-    fn enter_by(&self, by: u32) -> Entered<'_> {
+    fn enter_by(&self, by: u32) {
         let depth = self.depth.get();
         self.depth.set(depth + by);
         if depth > 0 {
-            return Entered { r: self };
+            if depth >= MOVED {
+                // A jump, and nothing kept across it (`enter`).
+                return self.enter_moved(depth & !MARKS);
+            }
+            return;
         }
         if self.pin_slot.is_some() {
             // The writer's own: pinned and held, and read as its latest,
@@ -38281,7 +38460,6 @@ impl Reader {
                 }
             }
         }
-        Entered { r: self }
     }
 
     /// The end of an operation the guard ends (`Entered`, `Op`).
@@ -38309,6 +38487,17 @@ impl Reader {
         let depth = self.depth.get() - by;
         self.depth.set(depth);
         if depth > 0 {
+            // The depth read again, by a load of its own: tested on the
+            // value just stored, the count was kept in a register for it
+            // and every operation's end was a load, a decrement and a
+            // store where it had been a decrement in place, two
+            // instructions (`scripts/cost.sh`, read by instruction).
+            // SAFETY: a read of a field of `self`, which is borrowed;
+            // volatile only so that it is a load of its own.
+            let depth = unsafe { std::ptr::read_volatile(self.depth.as_ptr()) };
+            if depth >= RESTED {
+                self.leave_marked(depth, by, census);
+            }
             return;
         }
         if self.pin_slot.is_some() {
@@ -38381,7 +38570,7 @@ impl Reader {
     /// plain store's read three instructions for a branch it never takes.
     #[inline(never)]
     fn end_slow<T>(&self, r: Result<T>) -> Result<T> {
-        if self.depth.get() == 1
+        if self.depth_plain() == 1
             && (self.page_snap.get() || self.attn_open.get() & ATTN_COUNTING != 0)
         {
             self.leave_slow();
@@ -38553,6 +38742,12 @@ impl Reader {
                         );
                     }
                 }
+            } else if !self.page_snap.get()
+                && self.slot.or(self.pin_slot).is_some()
+                && self.shared.readers.page_is_idle_at(self.own())
+            {
+                // Inside a cursor's rest (`break_rest`).
+                self.break_rest();
             }
             // Every read of a store under a cipher comes here, for the
             // cipher's looks, so the census is asked here what the inline
@@ -38836,12 +39031,18 @@ impl Reader {
 
     /// What this handle's reads see of the writer's work; `Latest` to
     /// begin with. Setting it releases a snapshot held.
+    ///
+    /// Set from inside an operation of this handle's -- a read's callback,
+    /// or while a cursor stands -- it is the isolation of every read begun
+    /// after the call, inside the operation and after it, each reading the
+    /// store as a read begun at the call would have. The operation in
+    /// progress goes on as it began.
     pub fn set_isolation(&self, isolation: Isolation) {
         if self.slot.is_none() {
             // The writer's own handle reads its own writes, always.
             return;
         }
-        if self.isolation.get() == Isolation::Snapshot {
+        if self.isolation_now() == Isolation::Snapshot {
             self.release();
         }
         // A snapshot is taken, pinned and held, as `snapshot` takes it: set
@@ -38851,11 +39052,263 @@ impl Reader {
             self.snapshot();
             return;
         }
+        if self.depth.get() > 0 {
+            if isolation != self.isolation_now() {
+                self.move_to(isolation);
+            }
+            return;
+        }
         self.isolation.set(isolation);
     }
 
     pub fn isolation(&self) -> Isolation {
-        self.isolation.get()
+        self.isolation_now()
+    }
+
+    /// The isolation the handle's caller last asked for: the handle's, or
+    /// the one a call inside the operation in progress moved it to
+    /// (`moved`).
+    fn isolation_now(&self) -> Isolation {
+        match self.moved.get() {
+            Some(to) => to.isolation,
+            None => self.isolation.get(),
+        }
+    }
+
+    /// What the handle reads under now, out of its cells.
+    fn view(&self) -> View {
+        View {
+            isolation: self.isolation.get(),
+            held: self.held.load(AtomicOrdering::Relaxed),
+            log: self.log_bound.get(),
+            len: self.len_bound.get(),
+            wm: self.wm.get(),
+        }
+    }
+
+    fn set_view(&self, v: View) {
+        self.isolation.set(v.isolation);
+        self.held.store(v.held, AtomicOrdering::Relaxed);
+        self.log_bound.set(v.log);
+        self.len_bound.set(v.len);
+        self.wm.set(v.wm);
+    }
+
+    /// The handle's caller moves what its reads see to `isolation`, from
+    /// inside one of the handle's operations: the store as a read begun
+    /// here under `isolation` would take it (`enter_by`), kept beside the
+    /// operation in progress, which reads on under what it took
+    /// (`moved`).
+    ///
+    /// The handle's cells are the operation's for its length. The move
+    /// was once written into them where it was asked: a snapshot taken in
+    /// a scan's callback gave the scan another state and another
+    /// watermark for the rest of its walk, and a release left it the
+    /// writer's latest state under the snapshot's watermark, as it left
+    /// every read made after it inside the callback.
+    #[cold]
+    #[inline(never)]
+    fn move_to(&self, isolation: Isolation) {
+        debug_assert!(self.slot.is_some() && self.depth.get() > 0);
+        let p = self.shared.state.load(AtomicOrdering::Acquire);
+        // SAFETY: inside an operation of this handle's its slot is pinned
+        // from the operation's start, or from the snapshot it began under,
+        // before this state was published: not freed under this handle.
+        let mem = &unsafe { &*p }.mem;
+        let (log, len, wm) = match isolation {
+            Isolation::Dirty => (usize::MAX, usize::MAX, SEE_ALL),
+            Isolation::Latest if mem.shared.as_deref().is_some_and(|st| st.lazy_len) => {
+                (usize::MAX, usize::MAX, SEE_ALL)
+            }
+            Isolation::Latest | Isolation::Snapshot => mem.committed_at(),
+        };
+        self.moved.set(Some(View {
+            isolation,
+            held: p,
+            log,
+            len,
+            wm,
+        }));
+        self.depth.set(self.depth.get() | MOVED);
+    }
+
+    /// An operation begun inside another after the handle's caller moved
+    /// what its reads see (`moved`): it reads under the move, and what
+    /// the handle read under at its start is put aside for its end
+    /// (`leave_marked`), under the calls in progress where it began
+    /// (`cursors`); `depth` is the depth it began at. An operation
+    /// begun where the handle reads under the move already puts nothing
+    /// aside.
+    #[cold]
+    #[inline(never)]
+    fn enter_moved(&self, depth: u32) {
+        let Some(to) = self.moved.get() else { return };
+        let was = self.view();
+        if was != to {
+            self.moved_under
+                .borrow_mut()
+                .push((depth - self.cursors.get(), was));
+            self.set_view(to);
+        }
+    }
+
+    /// An operation's end while `depth` carries a mark, `depth` being
+    /// what is left of it. Under `RESTED`, the end of an operation that
+    /// began inside a cursor's rest gives the rest back (`break_rest`).
+    /// Under `MOVED`, a nested operation's end gives back what it put
+    /// aside at its start, and the outermost one's makes the move the
+    /// handle's.
+    ///
+    /// The outermost: the handle is put where a caller who had made the
+    /// same calls outside any operation would have left it, through the
+    /// code that serves those calls. Moved to a snapshot, the handle takes
+    /// the snapshot's view, and the operation's pin, which is older than
+    /// the snapshot's state, is the snapshot's from here
+    /// (`snapshot_settle`, owed unless the operation began under a
+    /// snapshot, whose pin and whose words it keeps). Moved from a
+    /// snapshot to none, the operation ends under the snapshot it began
+    /// under and the snapshot is released after it. Otherwise the
+    /// operation ends as it began and the next begins under the new
+    /// isolation.
+    #[cold]
+    #[inline(never)]
+    fn leave_marked(&self, depth: u32, by: u32, census: bool) {
+        let plain = depth & !MARKS;
+        // The calls in progress once this one has ended: what each put
+        // aside at its start is under the count it began at.
+        let calls = plain.saturating_sub(self.cursors.get());
+        if depth & RESTED != 0 {
+            let mut broken = self.rests_broken.borrow_mut();
+            // The operation that began inside a cursor's rest ends: the
+            // slot holds nothing again, as the rest left it.
+            if broken.last().is_some_and(|&at| at == calls) {
+                broken.pop();
+                self.shared.readers.page_idle_at(self.own());
+            }
+            if broken.is_empty() || plain == 0 {
+                broken.clear();
+                self.depth.set(self.depth.get() & !RESTED);
+            }
+        }
+        if depth & MOVED == 0 {
+            if plain == 0 {
+                // The outermost operation's end, with the bit that hid it
+                // gone.
+                self.depth.set(by);
+                self.leave_by(by, census);
+            }
+            return;
+        }
+        if plain > 0 {
+            let mut under = self.moved_under.borrow_mut();
+            if under.last().is_some_and(|&(at, _)| at == calls) {
+                let (_, was) = under.pop().expect("just seen");
+                self.set_view(was);
+            }
+            return;
+        }
+        debug_assert!(self.moved_under.borrow().is_empty());
+        // As it stood before this end, less the bit.
+        self.depth.set(by);
+        let Some(to) = self.moved.take() else {
+            return self.leave_by(by, census);
+        };
+        match (self.isolation.get(), to.isolation) {
+            (was, Isolation::Snapshot) => {
+                self.set_view(to);
+                self.snap_owed.set(was != Isolation::Snapshot);
+                self.leave_by(by, census);
+            }
+            (Isolation::Snapshot, _) => {
+                self.leave_by(by, census);
+                self.release();
+                self.isolation.set(to.isolation);
+            }
+            _ => {
+                self.isolation.set(to.isolation);
+                self.leave_by(by, census);
+            }
+        }
+    }
+
+    /// An operation of a store under a cipher begins inside another of
+    /// this handle's whose slot says it holds nothing of the store's
+    /// files: a cursor at rest between two pages, which holds its copies
+    /// alone. What this operation is lent it holds, so the slot says it
+    /// holds from here, and at the operation's end says it holds nothing
+    /// again (`leave_marked`). A read made while a cursor stood read the
+    /// store's files with nothing said: the cache gives back what no slot
+    /// holds, under the read.
+    #[cold]
+    #[inline(never)]
+    fn break_rest(&self) {
+        // Under the calls in progress where this one began (`cursors`).
+        let calls = self.depth_plain() - 1 - self.cursors.get();
+        self.rests_broken.borrow_mut().push(calls);
+        self.depth.set(self.depth.get() | RESTED);
+        self.shared.readers.page_back_at(self.own());
+    }
+
+    /// A cursor made (`cursor`): one more of the operations in progress
+    /// that is no call (`cursors`). A cursor reads nothing at its making
+    /// and reads each page under what it took here (`Cursor::view`), so
+    /// what its start put aside as a call's start does -- what the handle
+    /// read under before a move (`enter_moved`), a rest (`break_rest`) --
+    /// is given back here and not at its end, which comes when its caller
+    /// likes: left for the end, the operation the cursor was made inside
+    /// went on under the cursor's view, and under a cipher with the slot
+    /// saying it held what the cursor did.
+    #[inline]
+    fn cursor_made(&self) {
+        if self.depth.get() >= RESTED {
+            self.cursor_made_marked();
+        }
+        self.cursors.set(self.cursors.get() + 1);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn cursor_made_marked(&self) {
+        let calls = self.depth_plain() - 1 - self.cursors.get();
+        let mut under = self.moved_under.borrow_mut();
+        if under.last().is_some_and(|&(at, _)| at == calls) {
+            let (_, was) = under.pop().expect("just seen");
+            self.set_view(was);
+        }
+        let mut broken = self.rests_broken.borrow_mut();
+        if broken.last().is_some_and(|&at| at == calls) {
+            broken.pop();
+            self.shared.readers.page_idle_at(self.own());
+            if broken.is_empty() {
+                self.depth.set(self.depth.get() & !RESTED);
+            }
+        }
+    }
+
+    /// Whether every operation in progress on this handle is a cursor:
+    /// then nothing the handle was lent of the store's files is held, a
+    /// cursor holding its copies alone, and a cursor may rest
+    /// (`Cursor::rest`). A cursor made inside a read's callback rested as
+    /// one made outside does, and its handle's slot said it held nothing
+    /// while the read whose callback it was went on reading what it had
+    /// been lent.
+    fn only_cursors(&self) -> bool {
+        self.depth_plain() == self.cursors.get()
+    }
+
+    /// Whether this handle's slot says it holds nothing of the store's
+    /// files, in a store under a cipher: a cursor's rest.
+    fn lent_nothing(&self) -> bool {
+        attn_paged(self.attn.get())
+            && !self.page_snap.get()
+            && self.slot.or(self.pin_slot).is_some()
+            && self.shared.readers.page_is_idle_at(self.own())
+    }
+
+    /// The handle's depth in its own operations, less what `depth`
+    /// carries beside it (`MARKS`).
+    fn depth_plain(&self) -> u32 {
+        self.depth.get() & !MARKS
     }
 
     /// Hold the store as it is now -- the segments, the memtables and
@@ -38864,44 +39317,40 @@ impl Reader {
     /// nothing else: the writer never waits for it.
     ///
     /// Taken inside an operation of this handle's (a read's callback, a
-    /// write's), the snapshot reads as of its taking, as one taken outside
-    /// does: the store and the last commit at the call. Its pin is the
-    /// operation's, which is older, so it keeps in memory, for as long as
-    /// it is held, every state the writer replaced between the operation's
-    /// start and the snapshot as well: the price of a snapshot that never
-    /// leaves what the operation walks unpinned.
+    /// write's, or while a cursor stands), the snapshot reads as of its
+    /// taking, as one taken outside does: the store and the last commit at
+    /// the call, for every read begun after it. The operation it was taken
+    /// inside goes on as it began. Its pin is the operation's, which is
+    /// older, so it keeps in memory, for as long as it is held, every
+    /// state the writer replaced between the operation's start and the
+    /// snapshot as well: the price of a snapshot that never leaves what
+    /// the operation walks unpinned.
     pub fn snapshot(&self) {
         let Some(slot) = self.slot else { return };
-        if self.isolation.get() == Isolation::Snapshot {
+        if self.isolation_now() == Isolation::Snapshot {
             return;
         }
         // Inside an operation of this handle's the slot is pinned from the
         // operation's start, which holds the state it took and every state
-        // published since: the snapshot's pin is that one. Pinned again
-        // here, at the epoch of a publish since, the slot held nothing of
-        // the operation's own state, which the next sweep freed under it.
-        if self.depth.get() == 0 {
-            self.shared.readers.pin_at(self.own());
+        // published since: the snapshot's pin is that one, and the
+        // snapshot is the handle's at the operation's end (`move_to`).
+        // Pinned again here, at the epoch of a publish since, the slot
+        // held nothing of the operation's own state, which the next sweep
+        // freed under it.
+        if self.depth.get() > 0 {
+            return self.move_to(Isolation::Snapshot);
         }
+        self.shared.readers.pin_at(self.own());
         let p = self.shared.state.load(AtomicOrdering::Acquire);
         self.held.store(p, AtomicOrdering::Relaxed);
-        // SAFETY: pinned above, or from the operation's start, before this
-        // state was replaced, so not freed under this handle.
+        // SAFETY: pinned above, so not freed under this handle.
         let mem = &unsafe { &*p }.mem;
         let (log, len, wm) = mem.committed_at();
         self.log_bound.set(log);
         self.len_bound.set(len);
         self.wm.set(wm);
         self.isolation.set(Isolation::Snapshot);
-        // Inside an operation of this handle's, a write's callback among
-        // them, the pin is that operation's too, and lent what a read is
-        // lent: what the snapshot says of itself waits for the outermost
-        // operation's end (`leave_by`).
-        if self.depth.get() == 0 {
-            self.snapshot_settle(slot);
-        } else {
-            self.snap_owed.set(true);
-        }
+        self.snapshot_settle(slot);
     }
 
     /// What a snapshot held outside any operation of its handle's says of
@@ -38950,15 +39399,27 @@ impl Reader {
     }
 
     /// Let the snapshot go: reads see the latest commit again.
+    ///
+    /// Inside an operation of this handle's, every read begun after the
+    /// call sees the last commit before the call, and the operation in
+    /// progress goes on as it began; the snapshot's pin is given up at
+    /// the operation's end.
     pub fn release(&self) {
         let Some(slot) = self.slot else { return };
-        if self.isolation.get() != Isolation::Snapshot {
+        if self.isolation_now() != Isolation::Snapshot {
             return;
+        }
+        // Inside an operation of this handle's the pin is that operation's
+        // too, which walks what it took under it, a snapshot it began
+        // under included: the handle reads under `Latest` from here
+        // (`move_to`), and the operation's end releases what it began
+        // under (`leave_marked`).
+        if self.depth.get() > 0 {
+            return self.move_to(Isolation::Latest);
         }
         self.held
             .store(std::ptr::null_mut(), AtomicOrdering::Relaxed);
         self.isolation.set(Isolation::Latest);
-        // Released inside the operation it was taken in: nothing owed.
         self.snap_owed.set(false);
         let snap = attn_paged(self.attn.get()) && self.page_snap.replace(false);
         if snap && self.shared.readers.page_is_idle_at(self.own()) {
@@ -38969,17 +39430,6 @@ impl Reader {
         self.shared.write_counts[slot]
             .1
             .store(false, AtomicOrdering::SeqCst);
-        // Inside an operation of this handle's the pin is that operation's
-        // too, which walks what it took under it: the operation's end,
-        // under `Latest` now, unpins (`leave_by`), and the quiet sweep
-        // takes what waited on it. The slot's word for the cache says its
-        // pin speaks again, as after the unpin below.
-        if self.depth.get() > 0 {
-            if snap {
-                self.shared.readers.page_set_at(self.own(), 0);
-            }
-            return;
-        }
         // The unpin and what the snapshot held swept by its end: a
         // handle's operations unpin and sweep nothing, and the segment
         // work, gone quiet with only snapshots' pins holding what waits,
@@ -42475,6 +42925,9 @@ impl Reader {
     /// handed over. A key counts toward the limit only where it holds a
     /// value: a key a delete left no value of is no key of a scan's,
     /// wherever the delete and the values it took lie.
+    ///
+    /// `f` may call this handle: see the crate's "Calls from inside a
+    /// callback".
     pub fn scan<F: FnMut(&[u8], &[u8])>(
         &self,
         from: &[u8],
@@ -42534,9 +42987,12 @@ impl Reader {
         let entered = self.enter();
         self.note_read(true);
         self.zcensus_begin(true);
+        let view = self.view();
+        self.cursor_made();
         Cursor {
             r: self,
             rest: None,
+            view,
             entered: Some(entered),
             next: (limit > 0).then(|| from.to_vec()),
             left: limit,
@@ -42763,6 +43219,15 @@ impl Reader {
         span: usize,
         mut f: F,
     ) -> Result<usize> {
+        // A scan from inside a scan's callback: the scan it is inside
+        // holds the handle's snapshot until its walk ends, which is how
+        // this one knows, and walks by it and by the handle's tables,
+        // which nothing below may then move.
+        // Asked only of a scan that is not the handle's one operation
+        // in progress, which the depth says in a compare.
+        if self.depth.get() != 1 && self.scan_inside() {
+            return self.scan_nested_of(from, limit, f);
+        }
         self.advise(!self.scan_wants_readahead(span));
         // `Prefetch` never changes mode, so `advise` above is a no-op for it.
         // Instead the segments are told exactly which value bytes this scan
@@ -42898,6 +43363,111 @@ impl Reader {
         self.scan_merged(from, limit, mc, unsealed, f)
     }
 
+    /// The handle has read the log past where it reads to now: it read
+    /// under `Dirty`, to the log's end, and reads under a commit again,
+    /// or it began an operation under a commit, read on from inside it
+    /// after its caller moved its isolation (`moved`), and is back in
+    /// the operation. Its snapshot, its tables and what it filed toward
+    /// them hold writes it no longer reads, a staged one among them, and
+    /// nothing in them says which: all of it is dropped and the log read
+    /// again from its start, as far as the handle reads. A scan under
+    /// `Latest` after one under `Dirty` answered the writer's staged
+    /// values out of the forms the first had built.
+    #[cold]
+    #[inline(never)]
+    fn log_behind(&self) -> bool {
+        self.fs().log_seen.set(0);
+        self.fs().snap_entries.set(0);
+        *self.fs().scan_keys.borrow_mut() = None;
+        self.fs().snap_added.borrow_mut().clear();
+        self.fs().snap_stale.borrow_mut().clear();
+        self.drop_blocks_for(12);
+        self.sync_log();
+        true
+    }
+
+    /// A scan made from inside a scan's callback through the same handle
+    /// (`scan_body`).
+    ///
+    /// The scan it is inside is in the middle of its walk: it holds the
+    /// handle's snapshot of the unsealed keys and, where it walks by the
+    /// block cache, the table of the partition it is in, and it goes on
+    /// by both when the callback returns. So this scan reads the log no
+    /// further, settles nothing, refreshes no snapshot and makes no table
+    /// (each of those moved what the other held, and the first ended the
+    /// process: "RefCell already borrowed"). It walks the merge of the
+    /// sources, which holds nothing of the handle's across a callback,
+    /// over an order of the unsealed keys of its own
+    /// (`nested_snapshot`), with every value read where it lies under
+    /// the handle's watermark. It answers what the scan would outside the
+    /// callback, at the state and the commit the handle reads there; what
+    /// it gives up is the block cache's forms, and the advice, which stays
+    /// the outer scan's.
+    ///
+    /// Its callback is walked as a trait object, so that the walks below
+    /// are compiled for it once, here, and a scan outside any callback
+    /// keeps the one call of each that the compiler writes into it:
+    /// called from here as well with the caller's own type,
+    /// `scan_partitions` stood apart from every scan, thirty-five
+    /// instructions a scan (`scripts/cost.sh`).
+    #[inline(never)]
+    fn scan_nested(
+        &self,
+        from: &[u8],
+        limit: usize,
+        f: &mut dyn FnMut(&[u8], &[u8]),
+    ) -> Result<usize> {
+        let unsealed = self.nested_snapshot()?;
+        let mc = unsealed.cursor(from);
+        if !self.state().segs_bare && !self.segs().iter().any(|s| s.level == 0) {
+            return self.scan_partitions(from, limit, mc, &unsealed, f);
+        }
+        self.scan_merged(from, limit, mc, &unsealed, f)
+    }
+
+    /// `scan_nested` for a callback of the caller's type, which it takes
+    /// by value, out of line and off the scan's path.
+    #[cold]
+    #[inline(never)]
+    fn scan_nested_of<F: FnMut(&[u8], &[u8])>(
+        &self,
+        from: &[u8],
+        limit: usize,
+        mut f: F,
+    ) -> Result<usize> {
+        self.scan_nested(from, limit, &mut f)
+    }
+
+    /// Whether a scan of this handle's is in the middle of its walk: it
+    /// holds the handle's snapshot until the walk ends (`scan_body`).
+    #[cold]
+    #[inline(never)]
+    fn scan_inside(&self) -> bool {
+        self.fs().scan_keys.try_borrow_mut().is_err()
+    }
+
+    /// The unsealed keys in order for `scan_nested`: the frozen tables'
+    /// and the live one's as far as this handle reads it, with no value
+    /// copied, so that nothing in it is ever behind a write -- each key's
+    /// values are read through its table under the handle's watermark.
+    /// Kept for the state, the table and the length it was built over,
+    /// and built again where any of the three has moved.
+    fn nested_snapshot(&self) -> Result<std::sync::Arc<Snapshot>> {
+        let of: NestedOf = (
+            self.state().gen,
+            std::sync::Arc::as_ptr(self.mem()) as usize,
+            self.mem_len(),
+        );
+        if let Some((at, snap)) = self.fs().nested_keys.borrow().as_ref() {
+            if *at == of {
+                return Ok(snap.clone());
+            }
+        }
+        let snap = std::sync::Arc::new(self.build_snapshot(of.2)?);
+        *self.fs().nested_keys.borrow_mut() = Some((of, snap.clone()));
+        Ok(snap)
+    }
+
     /// PROTOTYPE: every cached block dropped, and the flag that says a
     /// write need not look.
     /// PROTOTYPE: the writes since this handle last looked, from the
@@ -42920,6 +43490,8 @@ impl Reader {
             // A new state counts its own scans from zero, so the count
             // this handle last maintained at belongs to the old one.
             self.fs().scans_seen.set(0);
+            // The keys kept for scans inside a scan are the old state's.
+            *self.fs().nested_keys.borrow_mut() = None;
             if !stands {
                 self.fs().log_seen.set(0);
                 self.fs().snap_entries.set(0);
@@ -42943,8 +43515,11 @@ impl Reader {
         if self.understudy && self.opts.upkeep_yields {
             n = n.min(seen.saturating_add(UPKEEP_YIELD_ENTRIES));
         }
-        if seen >= n {
+        if seen == n {
             return moved;
+        }
+        if seen > n {
+            return self.log_behind();
         }
         let file = self.fs().cache_used.get();
         // A handle with no snapshot and no tables has nothing to file: the
@@ -43668,9 +44243,9 @@ impl Reader {
             return true;
         }
         if !self.understudy {
-            if self.depth.get() >= WRITER_OP {
+            if self.depth_plain() >= WRITER_OP {
                 let _ = self.build_rest();
-            } else if self.depth.get() == 1 {
+            } else if self.depth_plain() == 1 {
                 self.rest_ahead();
             }
             return false;
@@ -52152,6 +52727,10 @@ impl Db {
                 isolation: std::cell::Cell::new(Isolation::Dirty),
                 page_snap: std::cell::Cell::new(false),
                 snap_owed: std::cell::Cell::new(false),
+                moved: std::cell::Cell::new(None),
+                moved_under: std::cell::RefCell::new(Vec::new()),
+                rests_broken: std::cell::RefCell::new(Vec::new()),
+                cursors: std::cell::Cell::new(0),
                 held: AtomicPtr::new(std::ptr::null_mut()),
                 wm: std::cell::Cell::new(SEE_ALL),
                 opts,
@@ -54004,6 +54583,10 @@ impl Db {
             isolation: std::cell::Cell::new(Isolation::Dirty),
             page_snap: std::cell::Cell::new(false),
             snap_owed: std::cell::Cell::new(false),
+            moved: std::cell::Cell::new(None),
+            moved_under: std::cell::RefCell::new(Vec::new()),
+            rests_broken: std::cell::RefCell::new(Vec::new()),
+            cursors: std::cell::Cell::new(0),
             held: AtomicPtr::new(std::ptr::null_mut()),
             wm: std::cell::Cell::new(SEE_ALL),
             opts,
@@ -60140,6 +60723,10 @@ impl Reader {
             isolation: std::cell::Cell::new(Isolation::Dirty),
             page_snap: std::cell::Cell::new(false),
             snap_owed: std::cell::Cell::new(false),
+            moved: std::cell::Cell::new(None),
+            moved_under: std::cell::RefCell::new(Vec::new()),
+            rests_broken: std::cell::RefCell::new(Vec::new()),
+            cursors: std::cell::Cell::new(0),
             held: AtomicPtr::new(std::ptr::null_mut()),
             wm: std::cell::Cell::new(SEE_ALL),
             opts: self.opts.clone(),
@@ -60201,6 +60788,10 @@ impl Reader {
                 isolation: std::cell::Cell::new(Isolation::Dirty),
                 page_snap: std::cell::Cell::new(false),
                 snap_owed: std::cell::Cell::new(false),
+                moved: std::cell::Cell::new(None),
+                moved_under: std::cell::RefCell::new(Vec::new()),
+                rests_broken: std::cell::RefCell::new(Vec::new()),
+                cursors: std::cell::Cell::new(0),
                 held: AtomicPtr::new(std::ptr::null_mut()),
                 wm: std::cell::Cell::new(SEE_ALL),
                 opts: self.opts.clone(),
@@ -60332,6 +60923,10 @@ impl Reader {
             isolation: std::cell::Cell::new(Isolation::Latest),
             page_snap: std::cell::Cell::new(false),
             snap_owed: std::cell::Cell::new(false),
+            moved: std::cell::Cell::new(None),
+            moved_under: std::cell::RefCell::new(Vec::new()),
+            rests_broken: std::cell::RefCell::new(Vec::new()),
+            cursors: std::cell::Cell::new(0),
             held: AtomicPtr::new(std::ptr::null_mut()),
             wm: std::cell::Cell::new(SEE_ALL),
             opts: self.opts.clone(),
@@ -65226,6 +65821,10 @@ impl Reader {
             isolation: std::cell::Cell::new(Isolation::Dirty),
             page_snap: std::cell::Cell::new(false),
             snap_owed: std::cell::Cell::new(false),
+            moved: std::cell::Cell::new(None),
+            moved_under: std::cell::RefCell::new(Vec::new()),
+            rests_broken: std::cell::RefCell::new(Vec::new()),
+            cursors: std::cell::Cell::new(0),
             held: AtomicPtr::new(std::ptr::null_mut()),
             wm: std::cell::Cell::new(SEE_ALL),
             opts: self.opts.clone(),

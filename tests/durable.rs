@@ -3354,12 +3354,12 @@ fn a_run_cut_under_a_cipher_is_written_over_no_entry_a_reader_holds() {
 /// `cache` scans by the block cache's path (`Options::scan_block_cache`)
 /// over a partition, the count of such scans read; without it by the merge.
 ///
-/// A handle under `Isolation::Dirty` that scanned the batch staged is
-/// pinned beside the writer at what it answers today: its point reads
-/// read none of the batch, and its scan hands all of it back, its
-/// snapshot standing where the writer's is dropped (`ROADMAP.md`, "A
-/// handle's scan behind a run's batch a kept failure cut"). The pin goes
-/// red when that entry is done, and is then held to none.
+/// A handle under `Isolation::Dirty` that scanned the batch staged is held
+/// to what the writer is: its point reads read none of the batch, and
+/// neither does its scan. The cut moves no generation and leaves the
+/// table's log shorter than the handle last read it, which is how the
+/// handle's next scan knows its snapshot holds what it no longer reads
+/// (`Reader::log_behind`); before that it handed the whole batch back.
 fn a_cut_run_scanned_first(tag: &str, opts: Options, how: RunCut, cache: bool) {
     let d = scratch(&format!("dur-runcut-scan-{tag}"));
     let cause = "a test failed this landing";
@@ -3487,10 +3487,8 @@ fn a_cut_run_scanned_first(tag: &str, opts: Options, how: RunCut, cache: bool) {
     }
     assert_eq!(
         dirty_scan(&dirty),
-        batch.len(),
-        "{tag}: the pin: a Dirty handle that scanned the batch staged no longer scans all of \
-         it behind the cut. If it scans none, ROADMAP.md's entry (\"A handle's scan behind a \
-         run's batch a kept failure cut\") is done: hold it to none here and take the entry out"
+        0,
+        "{tag}: a Dirty handle that scanned the batch staged scans it behind the cut"
     );
     drop(dirty);
     drop(db);
