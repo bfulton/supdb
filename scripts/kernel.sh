@@ -17,6 +17,10 @@
 # only, which is a filesystem's choice and no part of what the layer models
 # (the kernel's writeback error, errseq, and the pages it loses). With none,
 # a failed write is answered to the sync as the page cache answers it.
+# A filesystem with no journal comes back by its check, as a boot would
+# bring it: after each cut the script runs e2fsck before it mounts again,
+# so the read sees what a crashed machine reads after its check. A check
+# that cannot correct the filesystem fails the script.
 #
 # Runs as the user who builds the tests; asks sudo for the device and the
 # mount. Needs the dm-flakey target: fails, saying so, where the kernel
@@ -139,6 +143,11 @@ for case in wal seal; do
   wait "$pid" || fail "the write of $case failed"
   sudo umount "$mnt" || fail "could not unmount after $case"
   swap linear
+  # The check a boot runs: 0 clean, 1 and 2 corrected, 4 or more not.
+  sudo e2fsck -fy "$dev"
+  checked=$?
+  echo "kernel.sh: the check after $case: exit $checked"
+  [ "$checked" -lt 4 ] || fail "the check after $case could not correct the filesystem"
   mount_it
   # The read's verdict: agrees, differs, or neither, which is a phase that
   # did not run and fails as one.
