@@ -8,6 +8,45 @@ The suite is a time series of measurements. There are no claims, no expected
 states, and no thresholds anyone typed. A run appends a row; a regression is a
 row outside the error bars its neighbours drew.
 
+The suite measures supdb against [LMDB](https://github.com/LMDB/lmdb),
+[RocksDB](https://github.com/facebook/rocksdb) and
+[FASTER](https://www.microsoft.com/en-us/research/project/faster/) on
+ordered and shuffled loads, point reads, ordered scans, and mixes in
+[YCSB](https://github.com/brianfrankcooper/YCSB)'s core proportions, over a
+ladder of store sizes in memory and under a memory bound set on each pass's
+process, and against floors that read the host with no engine in the way.
+Every comparison is matched in what it guarantees, durable against durable
+and buffered against buffered. A run writes one row of raw samples, `bench
+figures` draws every figure from the committed rows into `docs/figures/`,
+and `bench gate` reads a row against the last rows of its machine class. A
+change is gated by `sh scripts/check.sh quick`, which pairs every arm of
+the quick row in the suite built at the change against the suite built at
+its base ([The pairing gate](#the-pairing-gate)).
+
+## Reproducing a row
+
+The quick ladder runs on a hosted runner from a fork, with no toolchain
+installed anywhere:
+
+1. Fork the repository.
+2. Under Actions, run the `ci` workflow by hand on a branch. Its `base`
+   input names the commit to pair against, `origin/main` by default:
+   `scripts/base.sh` takes the merge-base of the branch's head and it, and
+   the quick jobs pair the suite built at the head against the suite built
+   there, the job's log naming it. Its `arms` input takes a comma-separated
+   list, `supdb,lmdb` for instance, and pairs those arms alone; empty, it
+   pairs every arm. Its `keys` input runs the ladder over random ids.
+3. When the `quick` job ends, download its `quick-drift` artifact: the
+   head's rounds as rows under `drift/`, holding the raw samples of every
+   quantity and the machine as the row records it, and the figures drawn
+   from them, with the pairing's verdict in the job's log. The `quick-row`
+   jobs take one row of every arm on each hosted platform, each published
+   as a `quick-row-<runner>` artifact.
+
+A row's class is the runner's CPU model, and the hosted runners rotate
+between several, so the series reads a row against its class once ten rows
+of it are committed ([Machines](#machines)).
+
 ## Workloads
 
 The workloads below, plus four floors. Each yields one or more quantities.
@@ -18,12 +57,12 @@ The workloads below, plus four floors. Each yields one or more quantities.
 | `load-shuffled` | the same keys in shuffled order | ops/s, p99 µs of a commit |
 | `read` | uniform point reads over the loaded set, on one thread and again on each of the class's reader-thread counts: two, doubling, one fewer than its cores | reads/s, p99 µs; reads/s per thread count |
 | `scan` | `size/100` scans of 100 entries, from uniform random starts, on one thread; `size` scans a thread again on each of the class's reader-thread counts | entries/s; entries/s per thread count |
-| `ycsb` | mixes A–F in [YCSB](https://github.com/brianfrankcooper/YCSB)'s core proportions but not its key distributions, on the loaded store: a Zipfian over the key space itself (the hot keys the lowest, contiguous) and D's reads uniform, a sixth of the keys in operations per mix | ops/s per mix |
+| `ycsb` | mixes A–F in YCSB's core proportions but not its key distributions, on the loaded store: a Zipfian over the key space itself (the hot keys the lowest, contiguous) and D's reads uniform, a sixth of the keys in operations per mix | ops/s per mix |
 | `scan-mixed` | the threaded `scan` passes again on the store the six mixes leave | entries/s per thread count |
 | `ycsbs` | core A–F again, on the store `scan-mixed` leaves, with YCSB's own key distributions: its scrambled Zipfian for A, B, C, E and F, and the latest distribution for D | ops/s per mix |
-| `threads` | `threads-A`, `threads-A-uniform`, `threads-RMW` and `threads-RMW-uniform`, on a store of their own, loaded in key order: point reads and updates from several threads at once, half reads and half updates (`A`) or every operation a read-modify-write (`RMW`), under YCSB's scrambled Zipfian or uniform keys. A read-modify-write is atomic where the engine has one: [FASTER](https://www.microsoft.com/en-us/research/project/faster/)'s `Rmw`, and supdb's, a handle's `Reader::rmw` or, with one writer, a read through the thread's handle and a put through the writer, each thread's puts made a hundred at a time in one hold of the writer and a put whose key another thread wrote since the read made over the writer's own read in that hold, the handle reading the writer's staged puts; elsewhere it is a get and a put, which another thread's update between them is lost to; on one thread and then on each of the class's reader-thread counts, a store's worth of operations a thread, each thread's updates committed a hundred at a time. In a row in core for the arms of the guarantee FASTER's is, whose comparator's own benchmark they are; `--passes mixes-threaded` runs them for every arm, a row of which is written under `runs/passes/` | ops/s per thread count |
+| `threads` | `threads-A`, `threads-A-uniform`, `threads-RMW` and `threads-RMW-uniform`, on a store of their own, loaded in key order: point reads and updates from several threads at once, half reads and half updates (`A`) or every operation a read-modify-write (`RMW`), under YCSB's scrambled Zipfian or uniform keys. A read-modify-write is atomic where the engine has one: FASTER's `Rmw`, and supdb's, a handle's `Reader::rmw` or, with one writer, a read through the thread's handle and a put through the writer, each thread's puts made a hundred at a time in one hold of the writer and a put whose key another thread wrote since the read made over the writer's own read in that hold, the handle reading the writer's staged puts; elsewhere it is a get and a put, which another thread's update between them is lost to; on one thread and then on each of the class's reader-thread counts, a store's worth of operations a thread, each thread's updates committed a hundred at a time. In a row in core for the arms of the guarantee FASTER's is, whose comparator's own benchmark they are; `--passes mixes-threaded` runs them for every arm, a row of which is written under `runs/passes/` | ops/s per thread count |
 | `scan-lag` | on the store the shuffled load leaves, the keys updated in slices to 0, 1, 10 and 100% of the store, each slice a burst of batches followed by the `scan` workload's scans with nothing merged between | entries/s of each point's scans; updates/s of each point's burst |
-| `snapshot-hold` | in core, on the store the lag sweep leaves, after its last point and its counts: the store synced and its background work done (`Engine::compact`), a snapshot taken -- supdb's `Reader::snapshot`, [LMDB](https://github.com/LMDB/lmdb)'s read transaction, [RocksDB](https://github.com/facebook/rocksdb)'s snapshot -- every key updated once in key order with nothing held and then again with the snapshot held, the store synced and its background work done after each; nothing timed, and no cell for an arm with no snapshot, nor off Linux, where no `/proc` gives the held files or the anonymous bytes | bytes on disk (the store's files, and the files it removed and still holds open or mapped) and the process's anonymous bytes: what the held rewrite grew each by less what the first did, per byte stored |
+| `snapshot-hold` | in core, on the store the lag sweep leaves, after its last point and its counts: the store synced and its background work done (`Engine::compact`), a snapshot taken -- supdb's `Reader::snapshot`, LMDB's read transaction, RocksDB's snapshot -- every key updated once in key order with nothing held and then again with the snapshot held, the store synced and its background work done after each; nothing timed, and no cell for an arm with no snapshot, nor off Linux, where no `/proc` gives the held files or the anonymous bytes | bytes on disk (the store's files, and the files it removed and still holds open or mapped) and the process's anonymous bytes: what the held rewrite grew each by less what the first did, per byte stored |
 | `recover` | a fresh store given the `load` workload's batches by a process of its own, each committed under the arm's guarantee with no sync behind the last, and one batch more staged and never committed; the process killed there, and the store it left opened in the run's process; then, outside that clock, the recovered store closed, its files synced and dropped from the page cache, and opened again cold under the arm's own options and, for a supdb arm, with the check of its key sections off and with it made at a piece's first read, in an order that turns | open ms, first read µs; for a buffered arm, acknowledged batches not recovered; cold open ms and the bytes it read from the device under each check; for a supdb arm, the log's bytes the open replayed, the live table's, and the seal threshold |
 | `recover-shuffled` | the same after the `load-shuffled` workload's batches | the same |
 | `beside` | on the store the lag sweep leaves, last: the arm's own handle updates keys drawn uniformly over the store, a store's worth (the divided count out of core), in batches, while one thread of its own reads keys drawn uniformly, every read and every commit timed; the reader takes the last commit before the read that follows it (`ThreadReader::fresh`, a new read transaction for LMDB and nothing for the engines whose every read takes the state standing), so each engine's reads see what its own handle would and no reader holds a writer's pages | reads/s, p50, p99 and p99.9 µs of a read; p99 and p99.9 µs of a commit; updates/s |
@@ -2099,7 +2138,7 @@ guarantee's figures from the class's newest row that draws any: a row is
 of the arms it ran, and a row of some of the roster's is the newest of
 the guarantees it carries and of no other. `latest/` is a copy of each
 guarantee's figures from the class whose row of them is the newest, so
-the README can embed a figure by a path that survives a change of host,
+a document can embed a figure by a path that survives a change of host,
 and the checks hold the committed set to the rows:
 `bench/scripts/figures.sh --check` (the `figures` group) draws the set
 again and fails where the committed one differs, or where a figure a
@@ -2116,7 +2155,7 @@ curve per arm, from the rows of one machine and one shape of keys and
 values at the newest row's commit, a point at every rung of each row's
 bound (`figures::render_ratios`). A row's bound is its class, so the
 rungs of one row reach a ratio or two and the bounds of a set of rows
-reach the rest. The README's is drawn from the two rows of numbered keys
+reach the rest. The committed one is drawn from the two rows of numbered keys
 at `5488cd3`, under 1 GiB and 1.25 GiB, the store at 0.26 to 1.08 times
 its bound; no row of values that do not compress is banked, so no `-c0`
 figure is drawn beside it.

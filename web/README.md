@@ -87,6 +87,23 @@ The fetcher is a parameter, `(offset, length) -> {bytes, total}`.
 adds SigV4 for S3. Credentials, the bucket and the object stay with the
 caller and are never stored.
 
+A segment read over ranged HTTP, from a Web Worker:
+
+```js
+import { openCached } from "./supdb.mjs";
+import { CachedBytes, httpRangeFetcher } from "./cache.mjs";
+
+const cache = await CachedBytes.open({
+  name: "day",                          // sparse pages persist in OPFS under this name
+  fetcher: httpRangeFetcher(url),
+  budgetBytes: 32 << 20,
+});
+const reader = await openCached(wasm, cache);
+const key = new TextEncoder().encode("term");
+await reader.ensure([key]);             // fetch the ranges the read will touch
+const values = reader.lookup(key);      // then read synchronously, with no miss
+```
+
 Some reads need no data at all. Every extent carries its record count, so
 `count` and `scanCounts` are sums over the resident extents, and a browser
 ranks a segment's whole term dictionary over ranged HTTP with no fetch after
@@ -151,7 +168,13 @@ each encrypted and tagged on its own. `crypt.mjs` reads one with WebCrypto's
 AES-GCM, as a wrapper around the fetcher:
 
 ```js
-fetcher: decryptingFetcher(httpRangeFetcher(url), await importKey(rawKey)),
+import { decryptingFetcher, importKey } from "./crypt.mjs";
+
+const cache = await CachedBytes.open({
+  name: "day",
+  fetcher: decryptingFetcher(httpRangeFetcher(url), await importKey(rawAesKey)),
+  budgetBytes: 32 << 20,
+});
 ```
 
 The wrapper answers plaintext offsets and asks the fetcher under it for the
