@@ -32,7 +32,7 @@ splitmix(x):
   return z ^ (z >> 31)
 ```
 
-**Superblock FNV** (`superblock` checksum; also the key hash of older segments). This is FNV-1a with the multiplier `0x00001000000001B3`, which is not the standard FNV-64 prime `0x00000100000001B3`. A library FNV-1a gives other values.
+**Superblock FNV** (`superblock` checksum; also the key hash of a section-version-3 segment, section 11). This is FNV-1a with the multiplier `0x00001000000001B3`, which is not the standard FNV-64 prime `0x00000100000001B3`. A library FNV-1a gives other values.
 
 ```
 h = 0xCBF29CE484222325
@@ -126,7 +126,7 @@ The last sequence has literals only and no offset. The container always gives th
 | `dir-lost` | literal | Marks a failed directory sync. Empty. | directory |
 | `<name>.guard` | any name | A hard link made after a failed directory sync. | directory |
 | `store.one` | literal | The data file of a store in one file (section 4). In a store of files, the open removes it. | directory |
-| `manifest.prev-*` | prefix | An old shape's spare slot. The open removes it. | directory |
+| `manifest.prev-*` | prefix | A spare slot of a manifest shape this release does not write. The open removes it. | directory |
 
 A name in the "extent" column is a file in format 4. In format 5 it is an extent of `store.one`, found through the manifest's table (section 3.4). Everything else is a file of the directory in both formats.
 
@@ -598,7 +598,7 @@ Every record starts:
 
 If bit 15 of `n` is set and `n` is not exactly `0x8000`, the record is malformed.
 
-**Compact form** (`n == 0x8000`). One run, inline, shorter than 16384 bytes. Nearly every record a store writes takes this form.
+**Compact form** (`n == 0x8000`). One run, inline, shorter than 16384 bytes. A record whose one run is inline and under 16384 bytes takes this form.
 
 | Position | Size | Type | Field |
 |---|---|---|---|
@@ -935,7 +935,7 @@ Each trailer also carries the segment's identity, which must equal the segment's
 | `file_len` | The segment file's length |
 | `row_crc` | Section 6.10 |
 | `rec_version` | 3 (`flatindex::REC_VERSION`) |
-| `rec_magic` | `0x5355504442000007`, for every segment |
+| `rec_magic` | `0x5355504442000007`, for every segment: the record layout's magic, which the superblock's does not move |
 
 ### 9.2 Block form
 
