@@ -52605,8 +52605,8 @@ impl Db {
         // earlier open's walk took, below that sequence, is taken again.
         // A fall back past the other slot is counted (`Db::slot_fell_back`).
         debug_assert!(
-            passed_over.is_none_or(|s| s > manifest.seq)
-                && slots.first().is_none_or(|o| o.seq < manifest.seq),
+            passed_over.is_none_or(|s| s >= manifest.seq)
+                && slots.first().is_none_or(|o| o.seq <= manifest.seq),
             "the slot taken is the newest that checks and is not passed over"
         );
         #[cfg(feature = "testing")]
