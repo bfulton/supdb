@@ -54256,17 +54256,25 @@ impl Db {
         }
     }
 
-    /// A run of ordered ingest opened at `key`, its first, where one may
-    /// open there (`run_opens_at`), and whether it did. Out of line and
-    /// cold, as the open is: asked only where no run is open.
+    /// An append that would begin a run of ordered ingest: the run opened
+    /// at `key`, its first, where one may open there (`run_opens_at`), and
+    /// the append made into it; where none may, the append made the hashed
+    /// way, the table not ordered. Out of line and cold, as the open is:
+    /// asked only where no run is open. The whole append and not an answer
+    /// handed back, so that the append beside it keeps nothing for a
+    /// return from here: an answer to branch on is a register kept in its
+    /// frame, an instruction of every append of the hashed way
+    /// (`scripts/cost-hot.txt`, the `work` probe's bound).
     #[cold]
     #[inline(never)]
-    fn open_direct_at(&mut self, key: &[u8]) -> bool {
+    fn append_opening(&mut self, key: &[u8], value: &[u8]) {
         if !self.run_opens_at(key) {
-            return false;
+            return self.append_hashed(key, value);
         }
         self.open_direct_table();
-        true
+        debug_assert!(self.mem().ordered, "the run's table is open");
+        // Over the open run now, the key above the greatest as it was.
+        self.append_pinned(key, value)
     }
 
     /// The empty live table replaced by an ordered one at a direct run's
@@ -54305,10 +54313,14 @@ impl Db {
             if self.max_key_stale {
                 self.refresh_max_key();
             }
-            // A run that is not open opens here where it may
-            // (`open_direct_at`), and a key it may not open at goes the
-            // hashed way below, the table not ordered.
-            if self.goes_direct(key, value) && (self.mem().ordered || self.open_direct_at(key)) {
+            if self.goes_direct(key, value) {
+                // A run that is not open opens where it may, and a key it
+                // may not open at goes the hashed way, the table not
+                // ordered: asked and answered behind a call this one does
+                // not come back from (`append_opening`).
+                if !self.mem().ordered {
+                    return self.append_opening(key, value);
+                }
                 // The run's file is the table's log: its room is made
                 // before anything of the record is laid (`append_ordered`),
                 // and a block refused refuses the batch.
@@ -54325,6 +54337,14 @@ impl Db {
                 return;
             }
         }
+        self.append_hashed(key, value);
+    }
+
+    /// An append into the hashed table and the log: `append_pinned`'s own
+    /// end, and what an append that opens no run comes to
+    /// (`append_opening`).
+    #[inline(always)]
+    fn append_hashed(&mut self, key: &[u8], value: &[u8]) {
         let hash = self.mem().prefetch(key);
         // Room before the log's append: a block refused refuses the batch
         // with nothing of this write taken (`MemTable::room`).

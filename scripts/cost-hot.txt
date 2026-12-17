@@ -769,6 +769,15 @@ scan_at_probe::scans
 # (`Db::open_direct_table`): `append_pinned` -358 over the run and this
 # +306 in the same count against 4036f56d, run once a run's table opens.
 ~commit_durable,commit_buffered: supdb::db::Db::open_direct_table 0.004
+# A run's first append is made behind `Db::append_opening`, which opens
+# the run where one may open at the key and calls the append again: its
+# instructions are counted on the row of the recursion's second level,
+# once a run opened, 173 where the toggle holds one, and the function's
+# own row is lower by them. Handed back to the append as an answer to
+# branch on, the question keeps a register in the append's frame, an
+# instruction of every append of the hashed way, and `work` reads one
+# over its bound; behind the call it reads the bound's own count.
+~commit_durable,commit_buffered: supdb::db::Db::append_pinned'2 0.002
 # A filter's blocks lie on lines of their own (`BloomBlock`, aligned to
 # 64), so their allocation and clear are the engine's, a `posix_memalign`
 # and a `memset`, where libc's `calloc` made both. Inlined into the walk
