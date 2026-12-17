@@ -54206,6 +54206,19 @@ impl Db {
         }
     }
 
+    /// A run of ordered ingest opened at `key`, its first, where one may
+    /// open there (`run_opens_at`), and whether it did. Out of line and
+    /// cold, as the open is: asked only where no run is open.
+    #[cold]
+    #[inline(never)]
+    fn open_direct_at(&mut self, key: &[u8]) -> bool {
+        if !self.run_opens_at(key) {
+            return false;
+        }
+        self.open_direct_table();
+        true
+    }
+
     /// The empty live table replaced by an ordered one at a direct run's
     /// first key (`append_pinned`). Out of line and cold: the append runs
     /// for every key, and this once a run.
@@ -54242,10 +54255,10 @@ impl Db {
             if self.max_key_stale {
                 self.refresh_max_key();
             }
-            if self.goes_direct(key, value) {
-                if !self.mem().ordered {
-                    self.open_direct_table();
-                }
+            // A run that is not open opens here where it may
+            // (`open_direct_at`), and a key it may not open at goes the
+            // hashed way below, the table not ordered.
+            if self.goes_direct(key, value) && (self.mem().ordered || self.open_direct_at(key)) {
                 // The run's file is the table's log: its room is made
                 // before anything of the record is laid (`append_ordered`),
                 // and a block refused refuses the batch.
@@ -55237,6 +55250,29 @@ impl Db {
         if best > self.max_key {
             self.max_key = best;
         }
+    }
+
+    /// Whether a run of ordered ingest opens at `key`, a key above the
+    /// store's greatest (`goes_direct`): only where `key` lies in the last
+    /// partition, at or above its low fence, since the run's piece is laid
+    /// over that partition (`close_run`). The store's greatest key can
+    /// stand below that fence: a partition keeps its fence when every key
+    /// it held is deleted and merged out, and the greatest key counted
+    /// from what the store holds (the open, `recount_max_key`) or raised
+    /// from a shared table's keys once they are frozen (`refresh_max_key`)
+    /// does not see the keys that made it. A key between the two goes to
+    /// the hashed table as any other write does.
+    ///
+    /// Asked once, where a run opens, and not for each of its writes:
+    /// while a run is open only its keys are written -- a handle's write
+    /// has the writer close the run before a shared table is installed
+    /// (`share`) -- and a fence a merge makes is a key the store holds or a
+    /// fence that stood, each at or below the run's first key, so the last
+    /// partition's fence does not rise above it while the run is open.
+    fn run_opens_at(&self, key: &[u8]) -> bool {
+        let segs = self.segs();
+        let np = segs.partition_point(|s| s.level > 0);
+        np == 0 || key >= segs[np - 1].lo.as_slice()
     }
 
     /// Never asked over a shared live table, whose writes go to it before
@@ -57192,6 +57228,14 @@ impl Db {
         // below is cut against the same state.
         let first_partition = self.seals_first_partition();
         let np = self.segs().partition_point(|s| s.level > 0);
+        // The piece is laid over the last partition, which holds the run's
+        // keys only from its low fence up (`run_opens_at`).
+        debug_assert!(
+            np == 0
+                || table.is_empty()
+                || table.key_of(table.entry(0)) >= self.segs()[np - 1].lo.as_slice(),
+            "a run's piece laid over the last partition holds a key below its fence"
+        );
         let name = if np == 0 {
             Db::seg_name(d.id, end_seq)
         } else {
