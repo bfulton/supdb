@@ -1883,7 +1883,14 @@ such citation to its commit.
   no comparator leaned in those passes (every comparator cell there 0.98x
   to 1.00x, within). The engine's source was the same in both builds and
   its binary was not, so a lean of the comparators is not all a read has
-  to hold an engine cell to. Done when the read
+  to hold an engine cell to. Three hosted pairings of one engine source,
+  its comments aside, against `main` at `7e479bd4` (`sh scripts/check.sh
+  quick` in `ci`) read the same threaded-scan cells three ways: at
+  `46f480b7`, supdb's and supdb-nozpages' at 0.988x to 1.000x, none
+  worse; at `6aa5024a`, a change of documents and comments, nine worse
+  at 0.976x to 0.991x with lmdb-nosync's leaning 0.974x to 0.987x; at
+  `4ee1ec7f`, a change of the suite's reading of rows, 34 worse at
+  0.948x to 0.99x with no comparator cell worse. Done when the read
   holds an engine cell to the lean of the comparators in its pass, and a
   red input pairs two builds of one engine and a moved suite.
 - [ ] **band_depth.py at the gate's depth.** `bench/scripts/band_depth.py`
