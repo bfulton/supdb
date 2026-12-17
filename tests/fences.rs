@@ -2773,6 +2773,18 @@ struct BelowFence {
 }
 
 fn a_piece_below_its_fence(name: &str, emptied: usize, opts: fn() -> Options) -> BelowFence {
+    a_piece_below_its_fence_at(name, emptied, opts, b"x")
+}
+
+/// `a_piece_below_its_fence` with the run's first key the store's
+/// greatest and `tag` after it: two stores built alike but for the
+/// run's first key.
+fn a_piece_below_its_fence_at(
+    name: &str,
+    emptied: usize,
+    opts: fn() -> Options,
+    tag: &[u8],
+) -> BelowFence {
     let d = scratch(name);
     let mut db = Db::create(&d, opts()).unwrap();
     let key = |k: u32| format!("key-{k:05}").into_bytes();
@@ -2818,7 +2830,7 @@ fn a_piece_below_its_fence(name: &str, emptied: usize, opts: fn() -> Options) ->
         },
     )
     .unwrap();
-    let mut run = vec![[greatest.as_slice(), b"x"].concat()];
+    let mut run = vec![[greatest.as_slice(), tag].concat()];
     for f in &standing[standing.len() - emptied..] {
         run.push([f.as_slice(), b"-run"].concat());
     }
@@ -3091,6 +3103,88 @@ fn a_piece_laid_below_its_fence_counts_in_the_greatest_key() {
     db.rollback().unwrap();
     drop(db);
     let _ = std::fs::remove_dir_all(&s.d);
+}
+
+fn emptied_files() -> Options {
+    common::files(emptied_options())
+}
+
+/// The check for segments the slot does not name still sees one beside a
+/// piece below its fence. A piece's name no longer fences out the keys
+/// below its low fence (`Db::name_takes`), so a real merge's output left
+/// unnamed in the range the name used to fence, whose last key nothing
+/// the slot names holds, is put beside such a piece: the open refuses it
+/// in the check's words and leaves the directory as it found it. The
+/// output is a twin store's, built alike but for the run's first key, at
+/// its merge's sync hold.
+#[test]
+fn a_segment_unnamed_beside_a_piece_below_its_fence_is_refused() {
+    let s = a_piece_below_its_fence_at("below-fence-unnamed", 1, emptied_files, b"x");
+    let mut t = a_piece_below_its_fence_at("below-fence-unnamed-twin", 1, emptied_files, b"y");
+    assert!(
+        !s.model.contains_key(&t.run[0]),
+        "premise: the twin's first key is not the store's"
+    );
+    let low = t.run[1].strip_suffix(b"-run".as_slice()).unwrap().to_vec();
+    let hex: String = low.iter().map(|b| format!("{b:02x}")).collect();
+    let before = seg_names(&t.d);
+    let db = Db::open(&t.d, emptied_files()).unwrap();
+    assert_eq!(db.pieces_widened(), 1, "the twin's open widened the piece");
+    let mut db = Held::new(db);
+    db.hold_merge_sync(true);
+    above(&mut db, &mut t, "w", 2000);
+    db.seal().unwrap();
+    wait_for("a merge at its sync hold", || db.merge_waits_at_sync());
+    let held = scratch("below-fence-unnamed-held");
+    copy_as_killed(&db, &t.d, &held);
+    db.hold_merge_sync(false);
+    drop(db);
+    // The twin's merge output over the range below the piece's named low
+    // fence: its last key is the twin's run's first.
+    let outputs: Vec<String> = seg_names(&held)
+        .into_iter()
+        .filter(|n| {
+            !before.contains(n) && n.starts_with("par-") && n.ends_with(&format!("-{hex}.sup"))
+        })
+        .collect();
+    assert_eq!(
+        outputs.len(),
+        1,
+        "premise: one output below the fence {:?}: {:?}",
+        String::from_utf8_lossy(&low),
+        seg_names(&held)
+    );
+    let stray = &outputs[0];
+    assert!(
+        !seg_names(&s.d).contains(stray),
+        "premise: the store has no file named {stray}"
+    );
+    std::fs::copy(held.join(stray), s.d.join(stray)).unwrap();
+    let found = common::store_names(&s.d);
+    let e = Db::open(&s.d, emptied_files())
+        .err()
+        .unwrap_or_else(|| panic!("the open took {stray} beside the piece"));
+    let words = e.to_string();
+    assert!(
+        words.contains(&format!(
+            "{stray} holds keys nothing the slot names holds, and neither does a run's temp name"
+        )),
+        "the refusal's words: {words}"
+    );
+    assert_eq!(
+        common::store_names(&s.d),
+        found,
+        "the refusal changed the directory"
+    );
+    // Without it the store opens and reads, the piece widened.
+    std::fs::remove_file(s.d.join(stray)).unwrap();
+    let db = Db::open(&s.d, emptied_files()).unwrap();
+    assert_eq!(db.pieces_widened(), 1, "the open widened the piece");
+    hold_below("without the stray output", &db, &s);
+    drop(db);
+    for d in [&s.d, &t.d, &held] {
+        let _ = std::fs::remove_dir_all(d);
+    }
 }
 
 /// The merge that lays the piece's keys over their partitions, killed at
