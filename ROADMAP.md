@@ -14,6 +14,34 @@ such citation to its commit.
 
 ## High priority
 
+- [ ] **A read-modify-write inside a read-modify-write's closure, through
+  another handle, leaves the thread waiting on its own hold.**
+  (`Options::shared_writers`, experimental.) A thread says which stripe it
+  holds across a closure in one word (`STRIPE_MARK`), by which a write of
+  its own under the hold is refused and a read of its own served. A
+  `Reader::rmw` made from inside the closure through a second handle, of a
+  key on another stripe, writes its stripe into the word and clears the
+  word at its end, and the outer hold is then nobody's: the closure's next
+  write of the key it holds, through the second handle, waits for the
+  stripe the thread itself holds, for good, where it is refused before the
+  inner call (seen at `b8468908`: `a.rmw(k20, .., |_| { b.rmw(k21, .., |_| {}); b.put(k20, ..) })`
+  gives no answer in ten seconds). Through the handle the outer call was
+  made on, the inner one is refused (`Reader::held_local`), which
+  `tests/handle.rs` holds. Done when a second hold begun under a hold is
+  refused or kept beside the first, with the litmus that waits without it,
+  and the shared writes' probes counted (`scripts/check.sh cost`).
+- [ ] **The instructions the fixes for calls inside a callback added,
+  taken back.** A handle called from inside its own callback answers
+  right (`tests/handle.rs`), and the functions that hold it so read more
+  by `scripts/check.sh cost`: the entry under its two names
+  (`Reader::enter_in`, and `Reader::enter_writer_in`, a call of its own
+  where `Db::op` held it inline), `Reader::scan`, `Reader::build_snapshot`,
+  `Reader::leave`, `Reader::may_write_shared`, `Blob::open_with` and
+  `Db::seal_table`. Each is let through by a `~` line of
+  `scripts/cost-hot.txt`, under "Calls from inside a callback", with its
+  counts and the commit that moved it: an exception made to move forward,
+  not a price the design pays. Done when those lines are gone and `cost`
+  is green without them.
 - [ ] **The full rewrite of a store ten times its bound at the writer's
   pace.** Under a bound the writer waits on the merges once the pieces
   standing cost more than a table's share (`Db::pieces_over`;
@@ -697,21 +725,6 @@ such citation to its commit.
   arm's, the comparators' included; no banked row has them yet. Done when
   a full row at the final tree carries them, drawn as figures with the
   comparators' beside them.
-- [ ] **A handle's scan behind a run's batch a kept failure cut.** A commit
-  on an open ordered run that answers a kept failure cuts its batch out of
-  the run's table and leaves the table live (`Db::cut_run_at_mark`,
-  `Db::drop_staged_run`). The writer drops its own scan forms there
-  (`Db::forget_cut_entries`); a handle under `Isolation::Dirty` that scanned
-  the staged batch before the cut keeps its snapshot, the state's generation
-  unmoved and the table's log no longer than the handle last read it
-  (`Reader::sync_log`), and its next scan hands the dropped batch back. Its
-  point reads, and a scan begun by a handle that had not scanned the batch,
-  read none of it (`tests/durable.rs`, `a_cut_run`). Two ways in: the cut
-  publishes a state the handle's snapshot does not stand in, or `sync_log`
-  reads a log shorter than it has seen as a cut, which is a branch on the
-  scan's path and is counted (`scripts/check.sh cost`) before it lands. Done
-  when `a_cut_run_scanned_first`, which pins the handle's scan at the whole
-  batch today, holds it to what it holds the writer to.
 
 ## Low priority
 
