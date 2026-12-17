@@ -14,6 +14,19 @@ such citation to its commit.
 
 ## High priority
 
+- [ ] **The README's figures, filled from one count.** `README.md`
+  holds `TBD` where its figures go: the cells each comparator wins, levels
+  and loses, the cells lost of all of them, each engine's bytes on disk
+  per byte stored, and the share of today's cells the first version
+  (`19131fa`) and today's engine win. Its sentences on what is lost (the
+  open after a crash against LMDB; FASTER's update-heavy mixes, update
+  bursts and shuffled load) were read from rows banked before the fixes
+  of #108, under a band on medians and not the verdicts `bench cells`
+  gives. Done when each figure is filled from rows run after the timed
+  passes' minimum and the cells' verdicts, each cited as the command that
+  reproduces it at its commit, its sentences are read again from the same
+  count, and a check in `lists` holds every figure to what `bench cells`
+  counts of the rows.
 - [ ] **A read-modify-write inside a read-modify-write's closure, through
   another handle, leaves the thread waiting on its own hold.**
   (`Options::shared_writers`, experimental.) A thread says which stripe it
@@ -549,7 +562,7 @@ such citation to its commit.
   against, and a store holds the cipher
   it is given to the first of those where it takes it.
 - [ ] **An export and an import in a standard format.** A store under a
-  cipher keeps no reader of an earlier layout (`README.md`), so the way
+  cipher keeps no reader of an earlier layout (`docs/rust.md`), so the way
   across a release that moves the layout is the caller's own scan and load.
   Wanted: one call that writes every key with its values, in key order, as
   JSON Lines, a key a line, streamed; and one that loads such a file into
@@ -668,7 +681,7 @@ such citation to its commit.
   they show is of a copy that fits beside a file that does not. The suite
   now divides a bounded rung's read passes by ten times its ratio to the
   bound (`Plan::at_rung`) and draws a point read against that ratio
-  across rows (`figures::render_ratios`), README's bounded figure. At ten
+  across rows (`figures::render_ratios`), the bounded figure. At ten
   times its bound supdb was killed, its own anonymous memory at 282 MB of
   a 332 MiB bound at thirty million keys (`sh bench/scripts/ooc.sh
   348127232 --arms supdb,lmdb-nordahead --top 30000000 --bottom 30000000
@@ -679,7 +692,7 @@ such citation to its commit.
   `faster` where FASTER is built) is banked at the final tree at twice the
   bound at ten million keys and at five and ten times it at thirty
   million, each at the suite's values and at values that do not compress
-  (`--compress 0`), three reps, and README's bounded figure is drawn from
+  (`--compress 0`), three reps, and the bounded figure is drawn from
   that set.
 - [ ] **RocksDB read as a tree of levels.** The tuned RocksDB arms size
   their write buffers to the store and their `sync` waits for the
@@ -883,7 +896,7 @@ such citation to its commit.
   what the store acknowledged after a device error" (`KEPT_LOG`, through
   `Db::keep_lost`), whatever the commit's error was and though no sync of a
   log failed. Done when it is kept in words that say a write could not be
-  put back, as the README names the case, and a test reads them.
+  put back, as `docs/rust.md` names the case, and a test reads them.
 - [ ] **The owed slot after a kept failure, held by a test.** A slot a drain
   wrote and left unsynced is synced after a failure is kept, at the drain's
   answer, a settle's and the close, and the logs it covers are retired
@@ -1685,12 +1698,12 @@ such citation to its commit.
   every 10 ms for the life of a store (`MAINT_POLL`); the store trims the
   host's heap from a thread of its own (`malloc_trim`); a segment is read
   through a mapping, so a file cut short under a running store ends the
-  process with `SIGBUS`, which `README.md` says and nothing answers; and
+  process with `SIGBUS`, which `docs/rust.md` says and nothing answers; and
   `MmapBytes::open` is a safe public function over a mapping another
   process can change. Done when an idle store's thread sleeps until it is
   woken, the trim is the caller's to turn on or is held to the store's own
   memory, `MmapBytes::open` is `unsafe` or the crate's own, and a file cut
-  short is an error at the read that reaches it, or stays the README's
+  short is an error at the read that reaches it, or stays `docs/rust.md`'s
   contract with the reason it costs a read to answer.
 - [ ] **A stopped store that cannot sleep.** Two shapes, found by reading
   at `98277838` and not counted, keep the segment work's loop polling for
