@@ -2474,7 +2474,7 @@ guarantee's figures from the class's newest row that draws any: a row is
 of the arms it ran, and a row of some of the roster's is the newest of
 the guarantees it carries and of no other. `latest/` is a copy of each
 guarantee's figures from the class whose row of them is the newest, so
-the README can embed a figure by a path that survives a change of host,
+a document can embed a figure by a path that survives a change of host,
 and the checks hold the committed set to the rows:
 `bench/scripts/figures.sh --check` (the `figures` group) draws the set
 again and fails where the committed one differs, or where a figure a
@@ -2491,11 +2491,22 @@ curve per arm, from the rows of one machine and one shape of keys and
 values at the newest row's commit, a point at every rung of each row's
 bound (`figures::render_ratios`). A row's bound is its class, so the
 rungs of one row reach a ratio or two and the bounds of a set of rows
-reach the rest. The README's is drawn from the two rows of numbered keys
+reach the rest. The one below is drawn from the two rows of numbered keys
 at `5488cd3`, under 1 GiB and 1.25 GiB, the store at 0.26 to 1.08 times
 its bound; no row of values that do not compress is banked, so no `-c0`
 figure is drawn beside it. Rows at two, five and ten times their bounds,
 at the suite's values and at `--compress 0`, are open work (`ROADMAP.md`).
+
+Four of the set, from the newest row of each scale, on the host class
+each names:
+
+![Point reads across the ladder, durable](../docs/figures/full/latest/full-read-reads_per_s-durable.svg)
+
+![Ordered loads across the ladder, durable](../docs/figures/full/latest/full-load-ops_per_s-durable.svg)
+
+![Shuffled loads across the ladder, durable](../docs/figures/full/latest/full-load-shuffled-ops_per_s-durable.svg)
+
+![Point reads against the store's ratio to its bound](../docs/figures/ooc/latest/ooc-read-reads_per_s-by-ratio.svg)
 
 ## Machines
 

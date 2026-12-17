@@ -685,7 +685,7 @@ impl MmapBytes {
     /// or any slice lent from it lives. A read of a page a file no longer
     /// holds ends the process with `SIGBUS`, and bytes changed under a
     /// lent slice break what Rust's references promise. A store's own
-    /// files keep this contract while the store is open (`README.md`).
+    /// files keep this contract while the store is open (`docs/rust.md`).
     pub unsafe fn open(path: &std::path::Path) -> Result<MmapBytes> {
         let file = std::fs::File::open(path)?;
         // SAFETY: the caller's contract, above.
@@ -694,8 +694,8 @@ impl MmapBytes {
 
     /// `open` for a file of a store, which the store's contract keeps
     /// whole and unchanged while it is open: it writes a file it has
-    /// named never again, and another process's change is the README's
-    /// contract with the host.
+    /// named never again, and another process's change is the host's to
+    /// keep from it (`docs/rust.md`).
     pub(crate) fn open_store(path: &std::path::Path) -> Result<MmapBytes> {
         // SAFETY: the store's contract, above.
         unsafe { MmapBytes::open(path) }
