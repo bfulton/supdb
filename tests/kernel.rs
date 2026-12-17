@@ -48,10 +48,15 @@ fn key(i: usize) -> Vec<u8> {
     format!("k{i:06}").into_bytes()
 }
 
+/// The store's options in every phase. Ordered ingest off: the cases are
+/// the log's fdatasync and a seal's fsync, and an ordered history under
+/// the default (`Options::direct_ingest`) syncs a run's file at each
+/// commit and never the log.
 fn opts() -> Options {
     Options {
         sync: SyncPolicy::Always,
         publish_in_background: false,
+        direct_ingest: false,
         ..Options::default()
     }
 }
