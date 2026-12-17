@@ -327,7 +327,7 @@ such citation to its commit.
   operations and bring them back when scans come. Done when A, B and F read
   level with `supdb-heldinplace` in both orders at a hundred and three
   hundred thousand keys, with E and the scan passes no slower. Design:
-  `docs/engine.md`, "The point mixes on one thread, by what is taken away".
+  `docs/measurements.md`, "Beside FASTER in memory".
 - [ ] **The upkeep thread's alertness beside point writes.** Backed off,
   the thread costs A a sixth less and E an unresolved amount. Done when E's
   price is counted at ten, a hundred and three hundred thousand keys and
@@ -343,8 +343,8 @@ such citation to its commit.
   Done when F's gets read level or ahead in both orders of a pairing at a
   hundred thousand keys, which "The forms stood down through point
   operations" closes with it if it stands
-  the forms down onto the shared table. Design: `docs/engine.md`, "Past
-  FASTER: what an operation costs".
+  the forms down onto the shared table. Design: `docs/measurements.md`, "The
+  shared table's operations".
 - [ ] **The held log's small bursts.** The one-percent burst at ten
   thousand keys reads 0.85x of FASTER and the full rewrite at a hundred
   thousand 0.96x in the quick row at `33bc663`. Done when both read level
@@ -415,7 +415,7 @@ such citation to its commit.
 - [ ] **The ordered load beside the builds ahead.** It reads 0.85x to
   0.88x of `supdb-nozpages` at ten million keys under both bounds. Done when
   it reads level, or the trade is priced against `supdb-noland` in the
-  roster. Design: `docs/engine.md`, "Out of core: the second form".
+  roster. Design: `docs/measurements.md`, "Builds ahead at the landings".
 - [ ] **A build's flush left to the next commit.** A form build that keeps
   its file in the page cache writes it back and asks the device for no
   flush (`BuildPlan::sync`), so the next sync pays it: at ten million keys
@@ -477,7 +477,7 @@ such citation to its commit.
   at 3.7e5 to 4.9e5 updates a second where the default's is 2.3e5 and
   RocksDB's 2.4e5. Done when it is ahead in both orders at both, with the
   burst no slower. Design:
-  `docs/engine.md`, "Out of core: keys that are no run of numbers".
+  `docs/measurements.md`, "Beside LMDB over random ids".
 - [ ] **The crossing off the landings' thread.** The crossing's asks run
   on the thread every landing goes through, beside the first reads. Done
   when they run off it and the read pass after the load reads one shape.
@@ -894,9 +894,9 @@ such citation to its commit.
 - [ ] **The owed slot after a kept failure, held by a test.** A slot a drain
   wrote and left unsynced is synced after a failure is kept, at the drain's
   answer, a settle's and the close, and the logs it covers are retired
-  behind it (`Maint::sync_owed_slot`; `docs/engine.md`, a failure the store
-  keeps). No test builds that state. Done when one holds a slot owed
-  (`Db::hold_owed_slot`), keeps a failure of another seal's, and reads the
+  behind it (`Maint::sync_owed_slot`; `docs/design.md`, "Crashes"). No test
+  builds that state. Done when one holds a slot owed (`Db::hold_owed_slot`),
+  keeps a failure of another seal's, and reads the
   slot synced, its logs retired and the store reopened whole, with the
   slot's own failed sync beside it retiring nothing.
 - [ ] **The wait for forced forms under a kept failure.** `Db::zpages_settle`
@@ -1048,22 +1048,22 @@ such citation to its commit.
   pass in flight and settles what the thread trailed by, and a merge the
   idle plan starts can run beside it. Done when that scan costs what the
   scans behind it do, at three million keys in memory and under both
-  bounds, with no burst slower. Design: `docs/engine.md`, "The first scan
-  after the buffered burst".
+  bounds, with no burst slower. Design: `docs/measurements.md`, "Threads and
+  publishing".
 - [ ] **The settle's cost a key.** Filing a write into its block's form
   is what E's commit and a burst's first scan pay. The buffered scrambled E
   at ten thousand keys reads level with LMDB and E's commit costs twice
   LMDB's. Done when both are ahead under both policies. Design:
-  `docs/engine.md`, "What filing a write costs".
+  `docs/measurements.md`, "What filing a write costs".
 - [ ] **A light form's conversion with a trigger of its own.** A form under
   the dense count is converted only on a walk something else started, so a
   store of light forms converts none. Done when the conversion is started
   by scans reading the form, priced on the scrambled E at every rung.
-  Design: `docs/engine.md`, "A settle's conversion leaves the fill its
-  walk".
+  Design: `docs/measurements.md`, "A settle's conversion leaves the fill
+  its walk".
 - [ ] **The index layouts the study found.** Done when one is built behind
   an option and priced in the suite's shape, or refuted there. Design:
-  `docs/index-theory.md`.
+  `docs/design.md`, "The segment".
 - [ ] **The writer's reads in the census.** No arm differs from the
   default in `zpages_writer_census` alone. Done when one does and the A and
   F mixes are priced with it.
@@ -1096,7 +1096,7 @@ such citation to its commit.
   --reps 10`, and at 30000, at `4485d54e` and with the suite at
   `b3a043dc`). Done when each lead a comparator holds in those rows has its
   pairing, and the scrambled E leads over ids under both policies.
-  Design: `docs/engine.md`, "Out of core: keys that are no run of numbers".
+  Design: `docs/measurements.md`, "Beside LMDB over random ids".
 - [ ] **A budget read where the load ends.** The selector's buy reads the
   budget with the process at its smallest. Done when it counts what the
   engine's structures are set to hold, as the stride choices do.
@@ -1736,7 +1736,7 @@ such citation to its commit.
   kept. The source answers a failed directory barrier for a new log or run
   name with a `.guard` link to each name and the directory synced again,
   and keeps the failure only where that fails too (`Db::guard_names`);
-  `docs/engine.md` and `docs/design.md` say so. Done when the owner's rule
+  `docs/design.md`, "Crashes", says so. Done when the owner's rule
   and the source say the same.
 - [ ] **The crate's opening docs as current as the design.** The head of
   `src/lib.rs` keeps the findings of the first design document, with their
@@ -1877,7 +1877,14 @@ such citation to its commit.
   no comparator leaned in those passes (every comparator cell there 0.98x
   to 1.00x, within). The engine's source was the same in both builds and
   its binary was not, so a lean of the comparators is not all a read has
-  to hold an engine cell to. Done when the read
+  to hold an engine cell to. Three hosted pairings of one engine source,
+  its comments aside, against `main` at `7e479bd4` (`sh scripts/check.sh
+  quick` in `ci`) read the same threaded-scan cells three ways: at
+  `46f480b7`, supdb's and supdb-nozpages' at 0.988x to 1.000x, none
+  worse; at `6aa5024a`, a change of documents and comments, nine worse
+  at 0.976x to 0.991x with lmdb-nosync's leaning 0.974x to 0.987x; at
+  `4ee1ec7f`, a change of the suite's reading of rows, 34 worse at
+  0.948x to 0.99x with no comparator cell worse. Done when the read
   holds an engine cell to the lean of the comparators in its pass, and a
   red input pairs two builds of one engine and a moved suite.
 - [ ] **band_depth.py at the gate's depth.** `bench/scripts/band_depth.py`
@@ -1896,7 +1903,7 @@ such citation to its commit.
   commit that prints them.
 - [ ] **A keyed read's cost a source.** Every hash of a key is under a
   seed, a table's its own and a file's drawn when the file is written
-  (`docs/engine.md`, hashes keyed against chosen keys). A point read with
+  (`docs/design.md`, "The segment"). A point read with
   one segment is cheaper for it than under FNV-1a, 439 instructions
   against 482 at a hundred thousand keys, and each piece beyond it dearer
   by about 47: 19 for the piece's word (`Seg::word`) and the rest its
@@ -1966,3 +1973,67 @@ such citation to its commit.
   fsync slowed 30 ms. Done when the test runs a second store in
   partitions small enough to split inside its five cycles, with what it
   asserts of the pieces standing said per partition.
+- [ ] **Doc comments that describe the forms' and the reader's old shape.**
+  `ZPages::Always` and `Options::zpages` say a scan of a covered partition
+  walks the raw form, where `Reader::part_scan_z` serves it from the form
+  file; the header of `src/db/zpages.rs` says the module waits for a
+  reader of the form file, and its stride table gives version 1's regions
+  alone. In `src/blob.rs`, `index_checksummed` names an in-place index
+  that carries no row, where a section that names none is refused;
+  `Super::log_off` names `Store::close`, which is gone; and `ranges_for`
+  says a plan's unit is the stored block, where `chunk_span` plans the
+  chunks a run spans. Done when each says what the code does.
+- [ ] **Code comments that cite figures no document holds.** Comments
+  repointed to `docs/measurements.md` cite figures it does not hold, for
+  want of a command or a commit: `src/db/zselect.rs` (the banked rung's
+  rates, and "rounds them to 54 thousand"), `src/db.rs` at
+  `compact_records` and `write_piece` ("has the figures"), the doc
+  comments of `recycle_wal`, `forms_convert_yield` and
+  `UPKEEP_ALERT_POLL_US`, `src/flatindex.rs` (C at 0.85x),
+  `bench/examples/zsize.rs`, `bench/examples/formfit.rs`, and
+  `tests/alloc_peaks.rs`. Done when each figure is cited as a command at
+  a commit or taken out of the comment.
+- [ ] **The block cache given back under pressure.** Two targets, hard and
+  soft, as a byte count or a share of what the platform says is
+  available, in place of `scan_cache_bytes`: regions freed with
+  `MADV_FREE` behind a validity word, or a watcher that sheds to a
+  target. Done when a bounded row reads the cache shrinking under
+  another tenant's growth and no scan cell moves.
+- [ ] **A published snapshot that is not copied whole at a merge.** A
+  merge into the published run copies its key bytes, so it is linear in
+  the run. Done when runs stand side by side and are folded rarely, and
+  the scan passes read no slower.
+- [ ] **Ordered ingest priced in the clear.** No arm runs
+  `direct_ingest: false` in the clear beside the default; only the cipher
+  and shared-writer arms run it off. Done when the arm is in the roster
+  and its row is read.
+- [ ] **Writers that share a barrier.** Whether concurrent writers share
+  one sync (group commit), or each has a log and a live table of its own.
+  Done when the design is chosen against a pairing of each with
+  RocksDB's group commit.
+- [ ] **Seals below 32 MB.** Below that a seal's merges rewrite more of
+  the live set than a seal saves. Done when a smaller seal is paired at
+  the row's rungs and the threshold is chosen by it.
+- [ ] **The compact form's other layouts.** Raw records read through a
+  page fence (L2), the ordered index's read as a third value of the gate
+  (L1, today the manual arm `supdb-nocacheordread`), a warm sized to the
+  cache's headroom, and a page size other than 4 KiB. The design that
+  names them is `docs/zpages-design.md` at `6889cc8`. Done when each is
+  priced against the compact form under a bound, or set aside here with
+  its price.
+- [ ] **A form for keys with gaps and runs of several values.** The stride
+  form holds one value of one width a key; a partition of variable-width
+  values, several values a key, or numbers the codec cannot render reads
+  raw or compact. A runs form (value offsets as monotone columns,
+  presence as bitmaps, listed segments) is designed in
+  `docs/runs-form-design.md` at `6889cc8`. Done when it is built and
+  paired against the sparse stride form and LMDB over random ids.
+- [ ] **The hash table at an exact load.** The table is sized to the next
+  power of two at or under three-quarters load, which costs bytes a key at
+  the sawtooth's top. An exact load lengthens misses unless a probe ends
+  them early (Robin Hood), a format change. Done when it is priced in
+  bytes and in a miss's time.
+- [ ] **The fault model and the cache's other tenants.** The controller's
+  model of faults a read takes ignores the other tenants of the cache and
+  the reads' skew. Done when the model's prediction is printed beside the
+  measured faults over a skewed mix under a bound with a second tenant.
