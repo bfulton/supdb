@@ -2344,14 +2344,17 @@ size: a bar hides the knee, and the knee is the finding.
   in which every arm ran once, and a round's factor is the engine's
   sample against the comparator's in the direction the quantity is good.
   Won: ahead by more than 5% on average, the geometric mean of the
-  rounds' factors, and behind by more than 5% in no round. Lost is the
-  mirror, the two arms exchanged. Otherwise level. Where the two arms'
+  rounds' factors, and behind by more than 5% in no round. A mixed win:
+  ahead by more than 5% on average, with a round behind by more than 5%.
+  Lost and a mixed loss are the mirrors, the two arms exchanged.
+  Otherwise level: the average within 5% either way. Where the two arms'
   samples are not the same rounds (they hold different counts, or one
   holds fewer than the reps it ran, as after a cold cell refused) the
   cell is unpaired and has no verdict. The titles word a comparator by
-  the verdict (ahead, level, behind, and no word for an unpaired one),
-  the factor beside the word the ratio of the two medians, and `bench
-  cells` lists it at every rung and counts it by comparator, both from
+  the verdict (ahead, level, behind, a mixed one "on mixed rounds", and
+  no word for an unpaired one), the factor beside the word the rounds'
+  mean, and `bench cells` lists it at every rung and counts it by
+  comparator under the six words, both from
   one function (`cells::standing`) over the same rows. The disk's bytes,
   which the gate judges by nothing, are prices there: listed by their
   factors and counted apart, in no count of won, level or lost.

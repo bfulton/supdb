@@ -588,17 +588,13 @@ fn ratio_figure(
     if let Some(m) = at("supdb") {
         for comp in ["lmdb-nordahead", "rocksdb-tuned"] {
             // A rate, and the cell's verdict by the one rule.
-            let Some(Standing {
-                verdict, factor, ..
-            }) = at(comp).and_then(|c| standing(true, m, c))
-            else {
+            let Some(standing) = at(comp).and_then(|c| standing(true, m, c)) else {
                 continue;
             };
-            parts.push(match verdict {
-                Verdict::Level => format!("level with {}", pretty(comp)),
-                Verdict::Won => format!("{factor:.1}× ahead of {}", pretty(comp)),
-                Verdict::Lost => format!("{:.1}× behind {}", 1.0 / factor, pretty(comp)),
-                Verdict::Unpaired => continue,
+            parts.push(match said(&standing, pretty(comp)) {
+                Some((Verdict::Level, name)) => format!("level with {name}"),
+                Some((_, phrase)) => phrase,
+                None => continue,
             });
         }
     }
@@ -1257,6 +1253,25 @@ fn figure(
     (s, title)
 }
 
+/// How a title says a cell's standing against the comparator `name`: by
+/// the verdict, with the rounds' mean factor, which is the average the
+/// verdict is taken on, turned so that it is over one. Ahead where the
+/// cell is won, behind where it is lost, either said to be on mixed
+/// rounds where a round went far the other way; the name alone where it is level, for
+/// the caller to say; and nothing where the arms have no rounds.
+fn said(standing: &Standing, name: &str) -> Option<(Verdict, String)> {
+    let mean = standing.mean?;
+    let phrase = match standing.verdict {
+        Verdict::Won => format!("{mean:.1}× ahead of {name}"),
+        Verdict::MixedWin => format!("{mean:.1}× ahead of {name} on mixed rounds"),
+        Verdict::Level => name.to_string(),
+        Verdict::MixedLoss => format!("{:.1}× behind {name} on mixed rounds", 1.0 / mean),
+        Verdict::Lost => format!("{:.1}× behind {name}", 1.0 / mean),
+        Verdict::Unpaired => return None,
+    };
+    Some((standing.verdict, phrase))
+}
+
 /// The title is the message: supdb's default against each comparator at
 /// the top rung, as a factor in whichever direction the quantity is good,
 /// so "ahead" always means better and the factor is never below one. The
@@ -1264,7 +1279,7 @@ fn figure(
 /// level and behind a comparator is said with is the cell's verdict
 /// against it, by its rounds (`cells::standing`; DESIGN.md, "Figures"),
 /// which `bench cells` lists at every rung; the factor beside the word is
-/// the ratio of the two medians. A comparator the rung has no rounds in
+/// the rounds' mean (`said`). A comparator the rung has no rounds in
 /// common with is not named.
 fn message(
     workload: &str,
@@ -1325,19 +1340,13 @@ fn message(
     // The guarantee's own engine arm against each comparator, by the one
     // rule (`cells::standing`).
     let against = at_rung(up, curves, top).map_or(Vec::new(), |(_, against)| against);
-    for (
-        comp,
-        Standing {
-            verdict, factor, ..
-        },
-    ) in against
-    {
-        match verdict {
-            Verdict::Level => level.push(pretty(comp).to_string()),
-            Verdict::Won => ahead.push(format!("{factor:.1}× ahead of {}", pretty(comp))),
-            Verdict::Lost => behind.push(format!("{:.1}× behind {}", 1.0 / factor, pretty(comp))),
+    for (comp, standing) in against {
+        match said(&standing, pretty(comp)) {
+            Some((Verdict::Level, name)) => level.push(name),
+            Some((Verdict::Won | Verdict::MixedWin, phrase)) => ahead.push(phrase),
+            Some((_, phrase)) => behind.push(phrase),
             // No rounds the two arms share, so no word for it.
-            Verdict::Unpaired => {}
+            None => {}
         }
     }
     let mut parts = Vec::new();

@@ -51,7 +51,11 @@ pub const NO_ROUND_UNDER: f64 = 0.95;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Verdict {
     Won,
+    /// Ahead on average, with a round far behind.
+    MixedWin,
     Level,
+    /// Behind on average, with a round far ahead.
+    MixedLoss,
     Lost,
     /// The two arms' samples are not the same rounds, so none is given.
     Unpaired,
@@ -61,7 +65,9 @@ impl Verdict {
     pub fn word(self) -> &'static str {
         match self {
             Verdict::Won => "won",
+            Verdict::MixedWin => "mixed win",
             Verdict::Level => "level",
+            Verdict::MixedLoss => "mixed loss",
             Verdict::Lost => "lost",
             Verdict::Unpaired => "unpaired",
         }
@@ -96,26 +102,29 @@ pub fn up(quantity: &str) -> bool {
     higher_is_better(quantity).unwrap_or(true)
 }
 
-/// Whether `a` is ahead of `b` over their rounds: each round's factor is
-/// `a`'s sample against `b`'s in the direction the quantity is good, no
-/// round's is under `NO_ROUND_UNDER`, and their geometric mean is over
-/// `AHEAD`. The mean is held in logarithms against the threshold's own, a
-/// round at a time, so rounds all at the threshold are not over it. A
-/// round with a zero on both sides has no factor and is ahead for
-/// neither.
-fn ahead(up: bool, a: &[f64], b: &[f64]) -> bool {
+/// Whether `a` is ahead of `b` on average over their rounds, and if so
+/// whether in every round: each round's factor is `a`'s sample against
+/// `b`'s in the direction the quantity is good; ahead on average is their
+/// geometric mean over `AHEAD`, and in every round is none of them under
+/// `NO_ROUND_UNDER`. The mean is held in logarithms against the
+/// threshold's own, a round at a time, so rounds all at the threshold are
+/// not over it. A round with a zero on both sides has no factor, and
+/// leaves neither arm ahead on average.
+fn ahead(up: bool, a: &[f64], b: &[f64]) -> Option<bool> {
     let factor = |(a, b): (&f64, &f64)| if up { a / b } else { b / a };
     let rounds = || a.iter().zip(b).map(factor);
-    rounds().all(|f| f >= NO_ROUND_UNDER)
-        && rounds().map(|f| f.ln() - AHEAD.ln()).sum::<f64>() > 0.0
+    (rounds().map(|f| f.ln() - AHEAD.ln()).sum::<f64>() > 0.0)
+        .then(|| rounds().all(|f| f >= NO_ROUND_UNDER))
 }
 
 /// The rule, and the one place it is written (DESIGN.md, "Figures"): the
 /// engine's reps of a cell against a comparator's. A round is a rep, in
 /// which every arm ran once, so sample i of each arm is one round. Won:
 /// ahead by more than five percent on average, the geometric mean of the
-/// rounds' factors, and behind by more than five percent in no round.
-/// Lost: the same with the arms exchanged. Level otherwise. Unpaired,
+/// rounds' factors, and behind by more than five percent in no round. A
+/// mixed win: ahead so on average, with a round behind by more than five
+/// percent. Lost and a mixed loss: the same with the arms exchanged.
+/// Level otherwise, the average within five percent either way. Unpaired,
 /// and no verdict, where the samples are not the same rounds: the arms
 /// hold different counts, or one holds fewer than the reps it ran, a rep
 /// left out that the samples do not name. No standing at all where either
@@ -142,12 +151,12 @@ pub fn standing(up: bool, mine: Reps, theirs: Reps) -> Option<Standing> {
         .zip(b)
         .map(|(a, b)| if up { a / b } else { b / a }.ln())
         .sum();
-    let verdict = if ahead(up, a, b) {
-        Verdict::Won
-    } else if ahead(up, b, a) {
-        Verdict::Lost
-    } else {
-        Verdict::Level
+    let verdict = match (ahead(up, a, b), ahead(up, b, a)) {
+        (Some(true), _) => Verdict::Won,
+        (Some(false), _) => Verdict::MixedWin,
+        (None, Some(true)) => Verdict::Lost,
+        (None, Some(false)) => Verdict::MixedLoss,
+        (None, None) => Verdict::Level,
     };
     Some(Standing {
         verdict,
@@ -311,10 +320,13 @@ pub fn render(scale: Scale, cells: &[Cell], list: bool) -> String {
             own.dedup();
             let _ = writeln!(
                 s,
-                "  {} against {comp}: won {}, level {}, lost {}, unpaired {}, of {} cells; {prices} prices",
+                "  {} against {comp}: won {}, mixed win {}, level {}, mixed loss {}, lost {}, \
+                 unpaired {}, of {} cells; {prices} prices",
                 own.join(" and "),
                 n(Verdict::Won),
+                n(Verdict::MixedWin),
                 n(Verdict::Level),
+                n(Verdict::MixedLoss),
                 n(Verdict::Lost),
                 n(Verdict::Unpaired),
                 of.len() - prices
@@ -346,7 +358,7 @@ pub fn render(scale: Scale, cells: &[Cell], list: bool) -> String {
             };
             let _ = writeln!(
                 s,
-                "  {:<8} {by}, medians {:.3}x  {} against {}  {}  {} {} at {} keys",
+                "  {:<10} {by}, medians {:.3}x  {} against {}  {}  {} {} at {} keys",
                 if c.price() {
                     "price"
                 } else {
@@ -452,21 +464,32 @@ mod tests {
 
     /// Won is ahead by more than five percent on average and behind by
     /// more than five percent in no round: rounds a hundredth behind and
-    /// a fifth ahead by turns are won, and one round six percent behind
-    /// is level whatever the others are.
+    /// a fifth ahead by turns are won, and with one round six percent
+    /// behind the win is a mixed one.
     #[test]
     fn a_cell_is_won_by_its_mean_and_by_no_round_far_behind() {
         assert_eq!(word(true, &[99.0, 120.0, 99.0, 120.0, 99.0], &C), "won");
-        assert_eq!(word(true, &[94.0, 130.0, 130.0, 130.0, 130.0], &C), "level");
+        assert_eq!(
+            word(true, &[94.0, 130.0, 130.0, 130.0, 130.0], &C),
+            "mixed win"
+        );
+        // The cell the owner named: rounds at 7.3, 0.59, 36.6, 5.8 and 6.8.
+        assert_eq!(
+            word(true, &[730.0, 59.0, 3660.0, 580.0, 680.0], &C),
+            "mixed win"
+        );
         // The medians alone would have said level of the first of these
         // and won of the second.
         assert_eq!(word(true, &[103.0, 103.0, 103.0, 200.0, 200.0], &C), "won");
-        assert_eq!(word(true, &[94.0, 94.0, 130.0, 130.0, 130.0], &C), "level");
+        assert_eq!(
+            word(true, &[94.0, 94.0, 130.0, 130.0, 130.0], &C),
+            "mixed win"
+        );
         // A round is the two arms' samples of one rep: the same samples
         // in another order are other rounds.
         let c = [100.0, 200.0, 100.0];
         assert_eq!(word(true, &[110.0, 220.0, 110.0], &c), "won");
-        assert_eq!(word(true, &[220.0, 110.0, 110.0], &c), "level");
+        assert_eq!(word(true, &[220.0, 110.0, 110.0], &c), "mixed win");
     }
 
     /// Each threshold's edge, from both sides: the mean has to be over
@@ -479,8 +502,14 @@ mod tests {
         assert_eq!(word(true, &[95.0, 130.0, 130.0, 130.0, 130.0], &C), "won");
         assert_eq!(
             word(true, &[94.99, 130.0, 130.0, 130.0, 130.0], &C),
-            "level"
+            "mixed win"
         );
+        // A round far behind, and the mean either side of the mark: a
+        // mixed win is a win on average, and short of one the cell is
+        // level whatever its rounds.
+        assert_eq!(word(true, &[90.0, 122.6], &[100.0; 2]), "mixed win");
+        assert_eq!(word(true, &[90.0, 122.4], &[100.0; 2]), "level");
+        assert_eq!(word(true, &[50.0, 200.0, 100.0], &[100.0; 3]), "level");
         // The mean is the geometric one: four rounds at 0.96 and one at
         // 1.5 average 1.068 and multiply out to under 1.05.
         assert_eq!(word(true, &[96.0, 96.0, 96.0, 96.0, 150.0], &C), "level");
@@ -494,13 +523,27 @@ mod tests {
     #[test]
     fn lost_is_the_mirror_of_won() {
         assert_eq!(word(true, &C, &[99.0, 120.0, 99.0, 120.0, 99.0]), "lost");
-        assert_eq!(word(true, &C, &[94.0, 130.0, 130.0, 130.0, 130.0]), "level");
+        assert_eq!(
+            word(true, &C, &[94.0, 130.0, 130.0, 130.0, 130.0]),
+            "mixed loss"
+        );
         assert_eq!(word(true, &C, &[105.0; 5]), "level");
         assert_eq!(word(true, &C, &[105.01; 5]), "lost");
         assert_eq!(word(true, &C, &[95.0, 130.0, 130.0, 130.0, 130.0]), "lost");
         assert_eq!(
             word(true, &C, &[94.99, 130.0, 130.0, 130.0, 130.0]),
-            "level"
+            "mixed loss"
+        );
+        assert_eq!(word(true, &[100.0; 2], &[90.0, 122.6]), "mixed loss");
+        assert_eq!(word(true, &[100.0; 2], &[90.0, 122.4]), "level");
+        let (a, b) = ([4.0, 9.0, 8.0], [5.0, 8.0, 6.0]);
+        assert_eq!(
+            (word(true, &a, &b), word(true, &b, &a)),
+            ("mixed win", "mixed loss")
+        );
+        assert_eq!(
+            (word(false, &a, &b), word(false, &b, &a)),
+            ("mixed loss", "mixed win")
         );
         // And any two arms either way round: won one way is lost the other.
         let (a, b) = ([7.0, 9.0, 8.0], [5.0, 8.0, 6.0]);
@@ -515,7 +558,7 @@ mod tests {
         assert_eq!(word(false, &C, &[99.0, 120.0, 99.0, 120.0, 99.0]), "won");
         assert_eq!(
             word(false, &C, &[94.0, 130.0, 130.0, 130.0, 130.0]),
-            "level"
+            "mixed win"
         );
         assert_eq!(word(false, &C, &[105.0; 5]), "level");
         assert_eq!(word(false, &C, &[105.01; 5]), "won");
@@ -523,7 +566,11 @@ mod tests {
         assert_eq!(word(false, &C, &[95.0, 130.0, 130.0, 130.0, 130.0]), "won");
         assert_eq!(
             word(false, &C, &[94.99, 130.0, 130.0, 130.0, 130.0]),
-            "level"
+            "mixed win"
+        );
+        assert_eq!(
+            word(false, &[94.99, 130.0, 130.0, 130.0, 130.0], &C),
+            "mixed loss"
         );
         // And the direction is the gate's, by the quantity's name.
         assert!(up("reads_per_s") && !up("p50_us") && !up("bytes_on_disk_per_byte"));
@@ -672,6 +719,16 @@ mod tests {
                 ("faster", Memory, "read", "reads_per_s", 10_000, &[100.0; 3]),
                 // A workload the engine alone ran.
                 ("supdb", Durable, "scan", "entries_per_s", 10_000, &[7.0; 3]),
+                // A round far behind among rounds far ahead.
+                (
+                    "supdb",
+                    Durable,
+                    "ycsb-A",
+                    "ops_per_s",
+                    10_000,
+                    &[90.0, 300.0, 300.0],
+                ),
+                ("lmdb", Durable, "ycsb-A", "ops_per_s", 10_000, &[100.0; 3]),
                 // The disk's bytes: a price, whichever way it reads.
                 (
                     "supdb",
@@ -735,6 +792,7 @@ mod tests {
                 "supdb lmdb read reads_per_s 30000 lost 0.50",
                 "supdb-heldnoframes faster read reads_per_s 10000 won 3.00",
                 "supdb lmdb read-cold reads_per_s 10000 unpaired 4.00",
+                "supdb lmdb ycsb-A ops_per_s 10000 mixed win 3.00",
             ]
         );
         assert_eq!(gave, [Durable, Buffered, Memory]);
@@ -752,13 +810,13 @@ mod tests {
         let text = render(Scale::Quick, &cells, true);
         assert!(
             text.contains(
-                "  supdb against lmdb: won 2, level 0, lost 1, unpaired 1, of 4 cells; 1 prices\n"
+                "  supdb against lmdb: won 2, mixed win 1, level 0, mixed loss 0, lost 1, unpaired 1, of 5 cells; 1 prices\n"
             ),
             "{text}"
         );
         assert!(
             text.ends_with(
-                "  price       0.500x over 3 rounds, medians 0.500x  supdb against lmdb  durable  load \
+                "  price         0.500x over 3 rounds, medians 0.500x  supdb against lmdb  durable  load \
                  bytes_on_disk_per_byte at 10000 keys\n"
             ),
             "{text}"
@@ -860,11 +918,11 @@ mod tests {
             text,
             format!(
                 "quick {class}\n  durable from the row 20260102T000000Z-2026010\n  buffered from the row \
-                 20260101T000000Z-2026010\n  supdb against lmdb: won 1, level 0, lost 0, unpaired 1, of 2 \
-                 cells; 0 prices\n  supdb-ingest against lmdb-nosync: won 1, level 0, lost 0, unpaired 0, of 1 \
-                 cells; 0 prices\n  won         2.000x over 3 rounds, medians 2.000x  supdb against lmdb  durable  read \
-                 reads_per_s at 10000 keys\n  unpaired 3 and 2 samples, no rounds, medians 5.000x  supdb \
-                 against lmdb  durable  read-cold reads_per_s at 10000 keys\n  won         3.000x over 3 \
+                 20260101T000000Z-2026010\n  supdb against lmdb: won 1, mixed win 0, level 0, mixed loss 0, lost 0, unpaired 1, of 2 \
+                 cells; 0 prices\n  supdb-ingest against lmdb-nosync: won 1, mixed win 0, level 0, mixed loss 0, lost 0, unpaired 0, of 1 \
+                 cells; 0 prices\n  won           2.000x over 3 rounds, medians 2.000x  supdb against lmdb  durable  read \
+                 reads_per_s at 10000 keys\n  unpaired   3 and 2 samples, no rounds, medians 5.000x  supdb \
+                 against lmdb  durable  read-cold reads_per_s at 10000 keys\n  won           3.000x over 3 \
                  rounds, medians 3.000x  supdb-ingest against lmdb-nosync  buffered  load ops_per_s at \
                  10000 keys\n",
                 class = new.class()
@@ -903,7 +961,7 @@ mod tests {
                     30_000,
                     &[1.0; 2],
                 ),
-                // One round far behind is level, whatever the medians.
+                // One round far behind among rounds far ahead: a mixed win.
                 (
                     "supdb",
                     Durable,
@@ -927,6 +985,30 @@ mod tests {
                     "entries_per_s",
                     30_000,
                     &[600.0; 3],
+                ),
+                (
+                    "supdb",
+                    Durable,
+                    "ycsb-A",
+                    "ops_per_s",
+                    30_000,
+                    &[100.0, 100.0, 130.0],
+                ),
+                (
+                    "lmdb",
+                    Durable,
+                    "ycsb-A",
+                    "ops_per_s",
+                    30_000,
+                    &[100.0, 101.0, 100.0],
+                ),
+                (
+                    "rocksdb-tuned",
+                    Durable,
+                    "ycsb-A",
+                    "ops_per_s",
+                    30_000,
+                    &[200.0, 200.0, 100.0],
                 ),
             ],
         );
@@ -954,7 +1036,14 @@ mod tests {
         );
         assert_eq!(
             drawn[1].title,
-            "At 3×10⁴ keys supdb is level with LMDB, 2.0× behind RocksDB"
+            "At 3×10⁴ keys supdb is 2.0× ahead of LMDB on mixed rounds, 3.0× behind RocksDB"
+        );
+        // The number beside the word is the rounds' mean, the average the
+        // word is taken on: a cell won by its rounds with medians that
+        // are equal is not said as 1.0× ahead.
+        assert_eq!(
+            drawn[2].title,
+            "At 3×10⁴ keys supdb is 1.1× ahead of LMDB, 1.5× behind RocksDB on mixed rounds"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
