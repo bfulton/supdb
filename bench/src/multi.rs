@@ -175,20 +175,29 @@ fn key_of(km: &KeyMap, k: u64, r: Option<u32>, buf: &mut [u8; COMPOSITE_MAX]) ->
 /// The longest key `key_of` writes: the long keys and a round.
 const COMPOSITE_MAX: usize = KEY_MAX + 4;
 
-/// Run `shape` over a fresh store `e` of `size` values: the appends in
-/// rounds, then `reads` point reads of a key's every value, each read's
-/// bytes held to what the key was given.
+/// How a store holds the keys of several values its appends gave it
+/// (`append`), which its reads follow (`read`): appended to a key the
+/// engine keeps whole, in a comparator's own form for them, or else each
+/// value under the key and its round.
+#[derive(Clone, Copy, Debug)]
+pub struct Form {
+    native: bool,
+    own: bool,
+}
+
+/// The appends of `shape` over a fresh store `e` of `size` values, in
+/// rounds, the closing sync inside the window: the store's form, the
+/// values appended and their seconds.
 /// The plan gives the batch, the keys' shape where the shape names none,
 /// and the values' compressibility.
-pub fn run(
+pub fn append(
     e: &mut dyn Engine,
     arm: &str,
     size: u64,
-    reads: u64,
     plan: &crate::run::Plan,
     shape: &Shape,
     own_form: bool,
-) -> Result<Multi, String> {
+) -> Result<(Form, u64, f64), String> {
     let (batch, plan_keys, compress) = (plan.batch, plan.keys, plan.compress);
     let native = e.appends();
     let can_scan = e.features().ordered_scan;
@@ -229,28 +238,52 @@ pub fn run(
     buf.flush(e)?;
     e.sync()?;
     let append_s = t.elapsed().as_secs_f64();
+    Ok((Form { native, own }, values, append_s))
+}
 
+/// `reads` point reads of a key's every value over the store `append`
+/// left in `form`, and on to `min` seconds (`run::stretch`), each read's
+/// bytes held to what the key was given: the reads made, their seconds and
+/// the p99 of a read in microseconds.
+#[allow(clippy::too_many_arguments)]
+pub fn read(
+    e: &mut dyn Engine,
+    arm: &str,
+    size: u64,
+    reads: u64,
+    plan: &crate::run::Plan,
+    shape: &Shape,
+    form: Form,
+    min: f64,
+) -> Result<(u64, f64, f64), String> {
+    let Form { native, own } = form;
+    let keys = shape.keys_for(size);
+    let km = KeyMap::new(shape.keys.unwrap_or(plan.keys), keys);
+    let mut kb = [0u8; COMPOSITE_MAX];
     let seed = shape.salt ^ 0x2EAD;
     let mut g = KeyGen::new(KeyDist::Uniform, keys, seed);
     let mut h = Hist::new();
     let mut got = 0u64;
     let t = Instant::now();
-    for _ in 0..reads {
-        let k = g.next();
-        let t0 = Instant::now();
-        let bytes = if native {
-            let n = key_of(&km, k, None, &mut kb);
-            e.get(&kb[..n])?
-        } else if own {
-            let n = key_of(&km, k, None, &mut kb);
-            e.read_all(&kb[..n])?
-        } else {
-            let n = key_of(&km, k, Some(0), &mut kb);
-            e.range(&kb[..n], shape.count(k) as usize)?
-        };
-        h.record(t0.elapsed().as_nanos() as u64);
-        got += bytes as u64;
-    }
+    let reads = crate::run::stretch(t, reads, min, |_, more| {
+        for _ in 0..more {
+            let k = g.next();
+            let t0 = Instant::now();
+            let bytes = if native {
+                let n = key_of(&km, k, None, &mut kb);
+                e.get(&kb[..n])?
+            } else if own {
+                let n = key_of(&km, k, None, &mut kb);
+                e.read_all(&kb[..n])?
+            } else {
+                let n = key_of(&km, k, Some(0), &mut kb);
+                e.range(&kb[..n], shape.count(k) as usize)?
+            };
+            h.record(t0.elapsed().as_nanos() as u64);
+            got += bytes as u64;
+        }
+        Ok(())
+    })?;
     let read_s = t.elapsed().as_secs_f64();
     // What the reads should have handed back, from the same draws again,
     // outside the clock.
@@ -262,10 +295,27 @@ pub fn run(
              where the keys were given {want}; a read of another store is not a measurement"
         ));
     }
+    Ok((reads, read_s, h.percentile(99.0) as f64 / 1e3))
+}
+
+/// Run `shape` over a fresh store `e` of `size` values: the appends in
+/// rounds (`append`), then `reads` point reads of a key's every value and
+/// on to the plan's minimum (`read`).
+pub fn run(
+    e: &mut dyn Engine,
+    arm: &str,
+    size: u64,
+    reads: u64,
+    plan: &crate::run::Plan,
+    shape: &Shape,
+    own_form: bool,
+) -> Result<Multi, String> {
+    let (form, values, append_s) = append(e, arm, size, plan, shape, own_form)?;
+    let (reads, read_s, p99) = read(e, arm, size, reads, plan, shape, form, plan.min_pass_secs)?;
     Ok(Multi {
         appends_s: values as f64 / append_s,
         reads_s: reads as f64 / read_s,
-        read_p99_us: h.percentile(99.0) as f64 / 1e3,
+        read_p99_us: p99,
     })
 }
 
@@ -313,9 +363,12 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    /// Its reads are their count alone, no minimum stretching them
+    /// (`run::stretch`), so that a read's bytes are held to the count's.
     fn plan() -> crate::run::Plan {
         let mut p = crate::run::Plan::new(crate::Scale::Quick, vec![], 4_000, 4);
         p.batch = 100;
+        p.min_pass_secs = 0.0;
         p
     }
 

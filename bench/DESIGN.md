@@ -36,6 +36,10 @@ The workloads below, plus four floors. Each yields one or more quantities.
 | `seek-floor` | bounded rows only: 1,024 reads of one page at page-aligned uniform offsets of the scan floor's file, its pages dropped from the cache first (`posix_fadvise(DONTNEED)`) and the kernel's readahead asked off (`RANDOM`), each read timed on its own; sampled with the other floors and after every rep of every rung, no engine: the device's random read, which every out-of-core point read costs before an engine adds anything | p50 µs, p99 µs |
 | `seek-floor-again` | the same offsets after a second drop | p50 µs, p99 µs |
 
+Every timed pass lasts at least a tenth of a second, its count of
+operations and then more of the same; a load is made again until its loads
+have lasted it ("The minimum pass", below).
+
 A read or a scan consumes what it returns: every value is copied out, into
 the reading thread's own buffer, on every arm, in the workloads above and in
 the mixes. A caller gets a value to use it, and a read that only measured the
@@ -1512,6 +1516,26 @@ out-of-core regime reached under a memory bound.
 | `full` | the rung at which the store is at least 1.5× the machine's memory | 7 | on demand or scheduled, on a quiet machine |
 | `ooc` | ten million keys, from three million, under `--bound BYTES`: each pass's process in a group of its own with that memory limit, made for the pass and joined before the process runs anything, the run's own process in none of them -- under cgroup v1 under a group the run makes and never enters, under cgroup v2 beside a leaf the run moves itself into in a delegated service (`systemd-run -p Delegate=yes -p MemorySwapMax=0`); a v2 group that is not delegated and has the limit on it is shared by the run and its passes, held to the bound | 3 | on demand, on a quiet Linux machine with the cgroup v1 memory controller writable (`scripts/ooc.sh`), or by hand on a hosted runner (`ooc-hosted.yml`), its own class |
 
+Each scale's time has the minimum a timed pass lasts in it (below,
+"The minimum pass"), and the minimum is paid where a pass is short: at
+the small rungs, by the fastest arms. By the count over the rate of a
+hosted row (`python3 scripts/pass_length.py cost
+runs/quick/20261204T190351Z-f22b2fc.json`), a quick rep's timed phases
+summed over arms and rungs are 168 s, and the minimum adds 132 s to them;
+the loads' and the appends' builds made again add their opens and primes
+beside that, untimed. A quick row of five reps is then some eleven minutes
+longer than its 33-50 on a hosted leg (`quick-row`, 90 minutes allowed).
+The quick gate's slices pay it in the head's process of each round: 21,
+43 and 40 s a round on `low-lmdb`, `low-rocksdb` and `low-buffered`, whose
+sittings took 34-80 minutes, and 4, 8 and 7 s on the top rung's three,
+whose sittings took 102-167 (the `quick-slice` jobs of `ci` run
+49964887318, at `7dc476a8`), so at twenty rounds the longest low sitting
+is under 95 minutes and the longest top sitting under three hours, inside
+the job's 250. A `full` row pays the same at its rungs to 300,000 keys and
+little above, where its passes already last longer than the minimum. An
+`ooc` row's passes are tens of seconds at its divided counts, and the
+minimum reaches almost none of them.
+
 A release's row is `bench run --scale full --release`, on a quiet
 machine at the commit tagged: every workload of a `full` row and the
 held-out one (`heldout`), which nothing else runs. A default is chosen on
@@ -1969,6 +1993,86 @@ what is written, so it costs its data and not its map. The scan floor's file
 is reclaimed once the floors are measured rather than held for the rung
 phase, and a rung whose filesystem cannot hold it is refused before it
 starts rather than dying on ENOSPC hours in.
+
+## The minimum pass
+
+Every timed pass lasts at least a tenth of a second (`run::MIN_PASS_SECS`).
+A pass's count of operations is its rung's -- a read a key, a sixth of the
+keys a mix (`ycsb_ops`), `size` scans a thread -- and at the engines' rates
+that is milliseconds at the small rungs and tens of them at the top: in the
+hosted row `20261204T190351Z-f22b2fc`, by the count over the rate, 1,554 of
+its 1,792 rate cells were passes under a tenth of a second, and supdb's
+`ycsbs-B` at 300,000 keys lasted 20 ms. One stall of the host is then most
+of a pass, and a rep at a fraction of the rate: that cell's five reps read
+2.5M, 0.25M, 2.4M, 2.6M and 2.7M ops/s.
+
+A tenth of a second is where the banked rows stop gaining from length. Over
+the 107 quick rows banked before the minimum, each cell's slowest rep over
+its median, binned by how long the pass lasted, reads at the ninety-ninth
+percentile 3.2-4.5x for passes under ten milliseconds, 2.3-3.4x between ten
+and a hundred, and 1.7-2.1x from a tenth of a second to ten seconds; at the
+ninetieth, 1.6-1.8x, 1.5-1.6x and 1.35-1.46x (`python3
+scripts/pass_length.py length` over the rows banked at `6889cc8e`). Past a
+tenth what separates a cell's reps is the host's speed over the sitting,
+which no length of pass takes away, and every tenth of a second more is
+paid by every pass of every arm (above, "Scale").
+
+A pass makes its count, as it always has, and then goes on with the same
+operations, drawn on from where its count stopped, until it has lasted the
+minimum (`run::stretch`). The clock is read only once the count is made,
+and then after each chunk of half what is left at the pass's own rate
+(`run::more_ops`), never inside one. A threaded pass's threads each make
+their share and go on to the minimum from their own release. Its cell is
+every operation over the whole window, and the row records both: the
+phase's operations (`ops`) and its seconds (`secs`), under the phase's
+thread or lag suffix.
+
+Past its count a pass's reads and updates are of keys the store holds, so
+the keys every pass after it meets are the count's, whatever the arm's
+rate. An insert is the one operation that would change them, so a mix's
+insert past its count (D's and E's, in both families) writes again a key
+the count inserted, the oldest first: at ten thousand keys a tenth of a
+second of D's inserts on the fastest arm would have been five times the
+store. What the operations past the count do change is how much each arm
+wrote: an arm that writes faster writes more in the minimum, and the pass
+after it stands on a store with more of that arm's own work in it, unmerged
+or compacted. That is the price of a pass that lasts long enough to read:
+the store after a writing pass is the arm's own at its own rate, as it is
+in a run of YCSB bounded by its time rather than its count.
+
+A pass that builds a store cannot go on past its count, since its count is
+the store: the ordered load, the shuffled load and the appends of keys of
+several values (`multi`). Each is made again into a fresh store, primed as
+every store a pass opens is, until the builds together have lasted the
+minimum, and the last is the store the phases after it read
+(`run::repeat_until_min`). Its rate is every build's keys over every
+build's seconds, its commits' tail is over every build's commits, and the
+quantities of a store -- the device's bytes, the bytes on disk, the
+stalls, the background a load's `sync` left -- are the last store's. The
+first build follows the pass before it, and the builds after it follow the
+same arm's own, so the predecessor an arm's load has (bench/CLAUDE.md, a
+predecessor every rep) is one build of several.
+
+Two phases are timed and not held to it, because their length is their
+definition (`run::min_pass_governs`). A lag point's burst is the point's
+share of the store, once: a longer burst is another point. A cold read is a
+round of a few hundred gets after a churn of the machine's caches
+(`COLD_ROUND`), and a longer round reads warm. Their seconds are recorded
+as every phase's are, and what would make their cells ride out a stall is
+open (`ROADMAP.md`). The recovery workloads' opens and first reads are
+single events, timed once each, and no pass; the floors are no arm's.
+
+`bench gate` refuses a row with a pass the minimum governs that lasted less
+than it in any rep, and a row that records seconds and has a rate cell
+whose window's are missing (`gate::short_passes`), the way it refuses a
+row with a phase that did no operation; the figures draw neither. A row
+that records no seconds was made before the minimum and is read as it was
+banked: as history, its passes the counts its rungs set. `--min-pass-ms`
+lowers the minimum for a look that is not the series' and for the tests'
+small stores, and a row made under it is refused. The first row after the
+minimum is a definition step of every cell the minimum reached, banked on
+its controls, and the quick gate's pairing of a head with it against a
+base without it reads every such cell's change as the change's.
 
 ## Rows
 
