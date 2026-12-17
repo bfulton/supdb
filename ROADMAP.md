@@ -1319,8 +1319,15 @@ such citation to its commit.
   drop that took nothing). The first prints the counts that tell its causes
   apart (`drops_again`, `drops_short`). At #35's head the ARM leg had failed
   a `tests/durable.rs` case not reached. The door's libc test fails a
-  vendored or offline registry. Done when every job of `ci.yml` passes at
-  main's head; a failure of either test before then is read by its counts.
+  vendored or offline registry. On macOS the bare room-order litmus
+  (`db::room_order::a_reading_and_an_ask_without_the_fences_can_miss_each_other`),
+  which fails when the processors never show the pair's outcome, failed
+  once in the `onefile` group at `46f480b7` (20,000,000 rounds, 0 missed),
+  where the same job's `test` group read 12 missed in 3,000,000 and
+  `stride` 20 in 1,000,000; the job passed when run again. Done when every
+  job of `ci.yml` passes at main's head, the litmus with a number of rounds
+  under which its outcome not showing is measured rare; a failure of any
+  of these tests before then is read by its counts.
 - [ ] **The count's verdict by function.** `sh scripts/cost.sh` exits red by
   function, so a function the other build inlines reads as a gain beside the
   caller that lost more; loop-head padding counts as instructions
@@ -1336,10 +1343,17 @@ such citation to its commit.
   (`cost-red`'s K step read +414 head against head at `4036f56d`), over the
   64 a function the cost group allows a toggled probe, so a head counted
   against a base near it can read red on it while every count against
-  `80ca119` reads it about 128,000 down. Done when the instructions that
-  move are named (`--dump-instr=yes` over two runs of one binary) and the
-  count is made the same run to run, or the function is held to a bound of
-  its measured spread.
+  `80ca119` reads it about 128,000 down. `blocks::Source::alloc` in
+  `merge` is a second: its line in `scripts/cost-hot.txt` allows 640 over
+  the run, and the base it is counted against reads 5,825 to 6,514 over
+  ten sittings by that line's own words. One sitting of the wrong-answer
+  fixes' gate read the base at 5,866 and the head +686, red; one sitting
+  of `sh scripts/cost.sh 13e55e210b9ff0ddb95d503f3b268068f403aa11 merge`
+  on main's tree (`604a1a61`) read the base at 6,514 and the head at
+  6,552. Done when the instructions that move are named
+  (`--dump-instr=yes` over two runs of one binary) and each count is made
+  the same run to run, or each function is held to a bound of its
+  measured spread.
 - [ ] **A count that moves with its source unchanged.** In `land`,
   `Reader::patch_block` reads one instruction a call over 283d193e's
   (+12,465 in 12,5xx calls) with its source and the source of every
@@ -1850,7 +1864,13 @@ such citation to its commit.
   pass are no more resolved than the lean. Today they are judged worse:
   one hosted pairing with no engine code changed between its builds
   called three threaded-scan cells worse at 0.97-0.98x, while
-  rocksdb-tuned leaned 0.97-0.98x in the same passes. Done when the read
+  rocksdb-tuned leaned 0.97-0.98x in the same passes. A second pairing,
+  at `7dc476a8`, changed the suite's code and no file under `src/`: four
+  threaded-scan cells of the engine read worse at 0.974x to 0.993x while
+  no comparator leaned in those passes (every comparator cell there 0.98x
+  to 1.00x, within). The engine's source was the same in both builds and
+  its binary was not, so a lean of the comparators is not all a read has
+  to hold an engine cell to. Done when the read
   holds an engine cell to the lean of the comparators in its pass, and a
   red input pairs two builds of one engine and a moved suite.
 - [ ] **band_depth.py at the gate's depth.** `bench/scripts/band_depth.py`
