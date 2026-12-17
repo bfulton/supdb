@@ -1327,6 +1327,23 @@ such citation to its commit.
   bisect by hunk of the branch's diff against 283d193e, hand-built since
   its halves do not compile apart, names the hunk, before the final count
   against main is read.
+- [ ] **A library function's count that moves with its placement.** Under
+  `read_z`'s toggle `__memcmp_avx2_movbe` takes its longer path when either
+  pointer's page offset, OR-ed with the other's, passes `0xfe0`, so the
+  process's environment moves its count. At `51cbf0b17` the probe binary
+  `sh scripts/cost.sh 80ca119 read_z` builds, run by hand under the
+  script's toggle, read 7,307,907 with four environment variables and
+  8,195,270 with a fifth of 2,088 bytes, 564,117 calls in each from the
+  same callers. That is +4.44 an op against the 2.0 an op and 5% that
+  `scripts/cost-diff.py` allows a library function (`LIB_SLACK`, `LIB_REL`).
+  One whole `cost` of `51cbf0b17` against `80ca119` read red by this line
+  alone; `read_z` of the same pair counted on another machine read
+  green. Done when placement cannot move a
+  library function's verdict under a toggle, either because it is read
+  from its calls and the lengths it is handed or because the script counts
+  both sides at a placement it fixes. The guard is a red input: one binary
+  counted against itself under two environments reads green, and a compare
+  the engine really added reads red.
 - [ ] **Main's #30 to #33 held under a cipher.** Handles that write a shared
   live table (`Options::shared_writers`), drains answered at the seal's
   readable landing (`drain_answers_readable`), copies claimed by key
