@@ -746,12 +746,6 @@ thread_local! {
     /// Whether a reopen's history seals and settles after its second commit
     /// (`reopened_history`), so that a manifest slot is written in it.
     static SEAL_IN_REOPEN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    /// Whether a reopen's first fdatasync of a log file is skipped, the
-    /// call answered and nothing synced (`every_step_of_a_reopen`): a
-    /// control's, the sync of the cut the open makes at the walk's end.
-    static SKIP_CUT_SYNC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    /// The syncs the last matrix under `SKIP_CUT_SYNC` skipped.
-    static CUT_SYNCS_SKIPPED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     /// The commits the last reopen past a kill held (`killed_history`).
     static REPLAYED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// The options the life after a kill opens under, where they are not
@@ -2944,23 +2938,9 @@ fn every_step_of_a_reopen(
 ) -> Vec<String> {
     let d = scratch(name);
     let s = cutfs::watch(&[&d]);
-    let skip_cut = || {
-        if SKIP_CUT_SYNC.with(|v| v.get()) {
-            let mut first = true;
-            s.skip(Box::new(move |w, p| {
-                let log = p
-                    .file_name()
-                    .is_some_and(|n| n.to_string_lossy().starts_with("wal-"));
-                let skip = first && log && w == "fdatasync";
-                first &= !skip;
-                skip
-            }));
-        }
-    };
     lay(&d, found);
     s.restore(Mode::Drop);
     let before = s.steps();
-    skip_cut();
     reopened_history(&d, opts, &s, from, n);
     let total = s.steps() - before;
     assert!(total > 10, "{name}: the reopen took {total} steps");
@@ -2971,7 +2951,6 @@ fn every_step_of_a_reopen(
             s.restore(Mode::Drop);
             lay(&d, found);
             s.restore(Mode::Drop);
-            skip_cut();
             s.cut_at(at);
             let (acked, done) = reopened_history(&d, opts, &s, from, n);
             let cut = s.cut_step();
@@ -2989,9 +2968,6 @@ fn every_step_of_a_reopen(
         if fails.len() >= 3 {
             break;
         }
-    }
-    if SKIP_CUT_SYNC.with(|v| v.get()) {
-        CUT_SYNCS_SKIPPED.with(|v| v.set(s.skipped()));
     }
     drop(s);
     let _ = std::fs::remove_dir_all(&d);
@@ -3371,44 +3347,6 @@ fn a_second_reopen_past_a_hole_holds_what_the_life_behind_it_synced_at_every_cut
     assert!(
         counts[..2].iter().all(|&c| c > 0),
         "cuts before the live log's writes and fdatasyncs: {counts:?} of {cuts:#?}"
-    );
-}
-
-/// The store a life past a hole appended behind and synced, with a torn
-/// record laid past its last, so that the open after cuts the log back to
-/// where its walk ended before it appends: with the cut's fdatasync
-/// skipped -- the call answered, nothing synced -- a power cut before any
-/// step of that reopen or of the commits after it still leaves a store
-/// that opens with what it held and every commit promised since. What the
-/// look past the hole rests on is that the life appends from where its
-/// walk ended, behind every record the walk took (asserted where the open
-/// begins its append); the cut's own sync is not it, since the first sync
-/// by policy, which every commit promised since waits on, makes the cut
-/// durable with the records written over it. Held to a count: the syncs
-/// skipped.
-#[cfg(feature = "cipher")]
-#[test]
-fn a_reopen_past_a_hole_holds_the_store_with_its_cut_unsynced_at_every_cut() {
-    const NAME: &str = "cut-past-a-hole-unsynced";
-    let opts = cipher(every(u32::MAX));
-    let (made, _, _) = holed_store(NAME, &opts, &[12], 14);
-    let mut found = a_life_after(NAME, &opts, &made, 14, 6);
-    let log = &mut found
-        .iter_mut()
-        .find(|(n, _)| n == "wal-00000000")
-        .unwrap()
-        .1;
-    log.extend_from_slice(&[0x5c; 200]);
-    SKIP_CUT_SYNC.with(|v| v.set(true));
-    CUT_SYNCS_SKIPPED.with(|v| v.set(0));
-    let cuts = every_step_of_a_reopen(NAME, &opts, &found, 20, 8, &mut |_| Ok(()));
-    SKIP_CUT_SYNC.with(|v| v.set(false));
-    let skipped = CUT_SYNCS_SKIPPED.with(|v| v.get());
-    println!("{NAME}: {} cuts, {skipped} cuts' syncs skipped", cuts.len());
-    assert!(
-        skipped as usize > cuts.len(),
-        "the cut's sync skipped in every reopen: {skipped} of {}",
-        cuts.len()
     );
 }
 

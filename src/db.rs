@@ -9264,6 +9264,14 @@ fn wal_whole_batches(pending: &[u8], at: usize, room: usize) -> (usize, usize) {
 
 #[cfg(test)]
 thread_local! {
+    /// A test's: this thread's opens leave the live log's tail past where
+    /// its walk ended and append behind it -- 1 under the check that it
+    /// does not, 2 with that check passed over.
+    static KEEP_TAIL: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+thread_local! {
     /// The cuts `wal_whole_end` made on this thread, each a pass of
     /// checksums over every frame handed it: what a test of the sealed
     /// log's open counts.
@@ -53702,8 +53710,14 @@ impl Db {
         // killed process rotated into has its name behind no barrier
         // (`rotate_wal`), and the cut's sync says its frames are durable.
         let mut cut_named = false;
+        // A test's liar: the open leaves the live log's tail past where its
+        // walk ended, so that this life appends behind it (`KEEP_TAIL`).
+        #[cfg(test)]
+        let keep_tail = KEEP_TAIL.with(|k| k.get());
+        #[cfg(not(test))]
+        let keep_tail = 0u8;
         if let Ok(len) = vault::len(&wal_path) {
-            if len > valid_len {
+            if len > valid_len && keep_tail == 0 {
                 let f = vault::open_write(&wal_path)?;
                 f.set_len(valid_len)?;
                 wal_opened.push((wal_id, f.sync_data().map(|()| valid_len)?));
@@ -53721,8 +53735,9 @@ impl Db {
         // hole at the open after finds what this one's walk found ahead of
         // anything this life writes (`vault::LogCipher::by_nonce`).
         debug_assert!(
-            vault::len(&wal_path).map_or(true, |n| n <= valid_len)
-                && (!cut || wal_opened.last() == Some(&(wal_id, valid_len))),
+            keep_tail > 1
+                || vault::len(&wal_path).map_or(true, |n| n <= valid_len)
+                    && (!cut || wal_opened.last() == Some(&(wal_id, valid_len))),
             "the live log appended from where its walk ended, its cut synced"
         );
         // A header written now, over a file replay found without one, says
@@ -90209,6 +90224,83 @@ mod cipher_holes {
              sequence 5, at or below sequence 11, which the records before it hold: the log \
              holds two histories of the store; nothing was removed"
         );
+    }
+
+    /// A life that appends behind the end of its walk -- a liar's open,
+    /// which leaves the live log's tail past where the walk ended
+    /// (`KEEP_TAIL`) -- is caught where the open begins its append, in the
+    /// checked profile. With that check passed over, the life's commits,
+    /// synced, stand behind a tail the walk did not take, and the open
+    /// after does not hold them: what the check is for.
+    #[test]
+    fn a_life_appending_past_its_walks_end_is_caught() {
+        let (covered, n) = (14, 18);
+        let (dir, log, records) = store("keep-tail", covered, n);
+        let mut bytes = std::fs::read(&log).unwrap();
+        let i = hole_at(&bytes, &records, covered);
+        let near = count(&bytes, records[i + 1].0);
+        make_hole(&mut bytes, records[i].0, near);
+        bytes.extend_from_slice(&[0x5c; 200]);
+        std::fs::write(&log, &bytes).unwrap();
+        let held = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| {
+                let p = e.unwrap().path();
+                (p.clone(), std::fs::read(&p).unwrap())
+            })
+            .collect::<Vec<_>>();
+        let lay = || {
+            for (p, b) in &held {
+                std::fs::write(p, b).unwrap();
+            }
+        };
+        // The premise: the open as it is cuts the tail, looks past the
+        // hole, and holds every commit.
+        let db = Db::open(&dir, opts()).unwrap();
+        assert_eq!(
+            db.cipher_counts().unwrap().looked_past,
+            1,
+            "the premise: the look"
+        );
+        holds(&db, n).unwrap();
+        drop(db);
+        lay();
+        // The liar under the check.
+        KEEP_TAIL.with(|k| k.set(1));
+        let caught = std::panic::catch_unwind(|| Db::open(&dir, opts()).map(drop));
+        KEEP_TAIL.with(|k| k.set(0));
+        let words = caught
+            .err()
+            .and_then(|p| {
+                p.downcast_ref::<String>()
+                    .cloned()
+                    .or_else(|| p.downcast_ref::<&str>().map(|s| s.to_string()))
+            })
+            .unwrap_or_default();
+        assert!(
+            words.contains("the live log appended from where its walk ended"),
+            "the check fires: {words:?}"
+        );
+        // And with it passed over.
+        lay();
+        let _ = std::fs::remove_file(dir.join("LOCK"));
+        KEEP_TAIL.with(|k| k.set(2));
+        let mut db = Db::open(&dir, opts()).unwrap();
+        KEEP_TAIL.with(|k| k.set(0));
+        for c in n..n + 5 {
+            db.put(&key(c), &val(c));
+            db.commit().unwrap();
+        }
+        db.sync().unwrap();
+        drop(db);
+        let after = Db::open(&dir, opts())
+            .map_err(|e| e.to_string())
+            .and_then(|db| holds(&db, n + 5));
+        assert!(
+            after.is_err(),
+            "without the check, the open after holds the life it missed: {after:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// The store a writer from before the look's one scan left, reopened
