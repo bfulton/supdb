@@ -712,6 +712,35 @@ such citation to its commit.
 
 ## Low priority
 
+- [ ] **The cover group's list is behind main.**
+  `tests/data/unreached.txt` was last made at `9d8b2249`, before the
+  merges that brought `main` the error kinds (`745f3e83`) and the `cipher`
+  feature off by default (`26b7d9a6`), and no cover run read the merged
+  tree. `sh scripts/check.sh cover` at `72d9559b` (main's tree with the
+  count's fix), on a four-core container, is red: 225 functions with
+  unreached lines their rows do not hold, 4039 lines unreached of 49445,
+  in 997 functions. `cover.yml` run 49973565431 at the same commit reads
+  265 functions and 4159 lines, and every one of the 225 is among them; a
+  hosted `cover` run on `main` is red by that much until this is done. Of
+  the 225, by `git blame` at `72d9559b` of each unreached line, against
+  `9d8b2249`: 73 functions whose unreached lines are all newer, 52 mixed,
+  and 100 whose lines are all older and now unreached, among them paths
+  only a store under a cipher takes, which the build without `--features
+  cipher` compiles and cannot open (`src/db/vault.rs`, `StoreCipher`). 182
+  rows can go down, and the four `race` rows are within their counts. The
+  hosted run's other 40 are 32 seams behind `feature = "testing"` and 8
+  functions only tests call, in binaries whose every test passed on the
+  runner; reversing the order of the binaries llvm-cov reads gives none of
+  them, leaving out the counts of `durable`'s parent process, `settle`,
+  `zpages` and `runlog` gives 15 of them beside 249 rows the hosted run
+  does not read, and the job kept no file that says more. Done when the
+  list is made again from a run of `main` with every new row a test owed
+  or a kind with its reason (a raise declared in `scripts/raises.txt`);
+  when the hosted-only rows are resolved by a hosted run that keeps
+  `target/cover`'s run.log, objects.txt, unreached.txt and llvm-cov's
+  warning count as an artifact; and when whether `scripts/cover.sh` reads
+  the `cipher` build beside the plain one, a line reached if either
+  reaches it, is decided by a count of what that build reaches.
 - [ ] **A quick slice past four fifths of its limit.** The `quick-slice`
   jobs' limit of 250 minutes is 1.3 times the longest slice as one run
   measured it (`ci.yml`), and the same slice of the same binaries spans
