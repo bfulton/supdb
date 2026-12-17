@@ -2352,15 +2352,15 @@ fn seal_step(
     }
     let after = [z.next_seq(), r.next_seq()];
     // The premise, by the counts: no frozen table stood when the batch was
-    // written, so its commit froze at most one; and every seal in flight
-    // is the batch's, waiting at the hold, having written nothing.
+    // written, so its commit froze at most one; only the writer hands a
+    // seal, so what is in flight once the commit returned is the batch's
+    // or nothing; and a seal of the batch waits at the hold, having
+    // written nothing, before the arm. One that lands without having been
+    // counted there passed the hold.
     for (name, d) in [("z", &*z), ("r", &*r)] {
+        let sealing = d.in_flight().0;
         loop {
-            let (held, frozen, sealing) = (
-                d.seals_at_landing_hold(),
-                d.frozen_tables(),
-                d.in_flight().0,
-            );
+            let (held, frozen) = (d.seals_at_landing_hold(), d.frozen_tables());
             if held > 1 || frozen > 1 {
                 let_go(z, r)?;
                 return Err(format!(
@@ -2369,6 +2369,12 @@ fn seal_step(
             }
             if held == usize::from(sealing) {
                 break;
+            }
+            if !d.in_flight().0 {
+                let_go(z, r)?;
+                return Err(format!(
+                    "{name}: the seal of a seal step's batch landed past the hold"
+                ));
             }
             if std::time::Instant::now() >= deadline {
                 let_go(z, r)?;
