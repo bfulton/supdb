@@ -536,7 +536,11 @@ pub enum SyncPolicy {
     Always,
     /// One sync per `n` commits, of everything committed so far, and
     /// always at `sync`, flush and close. What an open replayed after a
-    /// process's death is promised by the next of those, as a commit is.
+    /// process's death is promised by the next of those, as a commit is:
+    /// the open counts the commits it replayed from files of the log it
+    /// did not sync, so the loss stays bounded at `n` batches whichever
+    /// life wrote them, and the first sync after such an open can come
+    /// sooner than `n` commits.
     EveryN(u32),
     /// Nothing at a commit: the commit's frames stay in the process, and
     /// nothing is promised of it until a `sync`, a `flush` or the close,
@@ -57618,7 +57622,11 @@ impl Db {
         if !synced {
             // Synced when the policy is due and not otherwise: the seal no
             // longer rotates the file, so nothing about the seal needs the
-            // log synced.
+            // log synced. Due by a commit, the seal's own of what is
+            // staged, under either policy: the count `EveryN` keeps may
+            // stand at n with nothing staged, after an open that replayed
+            // as many, and it is the next commit's to pay, not a seal's
+            // that commits nothing.
             let staged = self.wal.staged();
             if let Err(e) = self.log_commit() {
                 return Err(self.fail_staged(e));
@@ -57628,7 +57636,7 @@ impl Db {
             }
             let due = match self.opts.sync {
                 SyncPolicy::Always => staged,
-                SyncPolicy::EveryN(n) => self.unsynced >= n.max(1),
+                SyncPolicy::EveryN(n) => staged && self.unsynced >= n.max(1),
                 SyncPolicy::Explicit => false,
             };
             if due {
