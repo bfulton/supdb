@@ -2894,13 +2894,47 @@ fn above(db: &mut Db, s: &mut BelowFence, tag: &str, n: usize) {
 /// widen.
 fn a_piece_below_its_fence_reads_and_merges(name: &str, emptied: usize, opts: fn() -> Options) {
     let mut s = a_piece_below_its_fence(name, emptied, opts);
-    let mut db = Db::open(&s.d, (s.opts)()).unwrap();
+    // The merge the widened piece makes due is held before it reads, while
+    // the store is read with the piece standing.
+    let mut db = Db::open(
+        &s.d,
+        Options {
+            merge_hold_start: true,
+            ..(s.opts)()
+        },
+    )
+    .unwrap();
     assert_eq!(db.pieces_widened(), 1, "the open widened the piece");
     assert!(
         db.piece_names().contains(&s.piece) && !db.pieces_aligned(),
         "the widened piece stands unaligned"
     );
     hold_below("opened", &db, &s);
+    assert!(
+        db.piece_names().contains(&s.piece),
+        "premise: the piece stood through the reads"
+    );
+    db.hold_merge_start(false);
+    // A checkpoint, of a store in the clear: its flush lays the piece's
+    // keys first, so the copy holds no piece to widen, and reads the same.
+    if matches!((s.opts)().encryption, supdb::Encryption::None) {
+        let cp = scratch(&format!("{name}-checkpoint"));
+        let _ = std::fs::remove_dir_all(&cp);
+        db.checkpoint(&cp).unwrap();
+        assert!(
+            !db.piece_names().contains(&s.piece),
+            "the checkpoint's flush left the piece"
+        );
+        let copy = Db::open(&cp, (s.opts)()).unwrap();
+        assert_eq!(
+            copy.pieces_widened(),
+            0,
+            "the checkpoint holds a piece to widen"
+        );
+        hold_below("the checkpoint", &copy, &s);
+        drop(copy);
+        let _ = std::fs::remove_dir_all(&cp);
+    }
     for round in 0..3 {
         above(&mut db, &mut s, &format!("r{round}"), 2000);
         db.settle()
