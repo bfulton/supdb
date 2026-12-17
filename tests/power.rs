@@ -4931,7 +4931,7 @@ fn the_manifest_thread_holds_a_directory_description_of_its_own() {
 
 // -- the count `EveryN` keeps, across a process's death ---------------------
 
-/// The key of a life's commit `i`: for the log, below every key before
+/// The key of a life's record `i`: for the log, below every key before
 /// it, which no run of ordered ingest takes; for a run, above them.
 fn lives_key(ordered: bool, i: usize) -> Vec<u8> {
     if ordered {
@@ -4954,12 +4954,12 @@ struct LivesCut {
 }
 
 /// Lives of a store under `EveryN(n)`, `lives[k]` commits in life `k`,
-/// each of one record, in the log or (`ordered`) in a run of ordered
-/// ingest; every life but the last ended by a drop, as a process's death
+/// each of `records` records, in the log or (`ordered`) in a run of
+/// ordered ingest; every life but the last ended by a drop, as a process's death
 /// leaves it, and the last by a power cut after its last commit returned,
 /// which keeps what a sync covered and nothing else. The store reopened
 /// holds a prefix of the commits.
-fn lives_cut(name: &str, n: u32, lives: &[usize], ordered: bool) -> LivesCut {
+fn lives_cut(name: &str, n: u32, lives: &[usize], ordered: bool, records: usize) -> LivesCut {
     let d = scratch(name);
     let s = cutfs::watch(&[&d]);
     let opts = every(n);
@@ -4981,11 +4981,13 @@ fn lives_cut(name: &str, n: u32, lives: &[usize], ordered: bool) -> LivesCut {
         steps.clear();
         for _ in 0..commits {
             let at = s.trail().len();
-            let key = lives_key(ordered, i);
-            if ordered {
-                db.append(&key, b"v");
-            } else {
-                db.put(&key, b"v");
+            for j in 0..records {
+                let key = lives_key(ordered, i * records + j);
+                if ordered {
+                    db.append(&key, b"v");
+                } else {
+                    db.put(&key, b"v");
+                }
             }
             db.commit().unwrap();
             steps.push(s.trail()[at..].to_vec());
@@ -4997,8 +4999,18 @@ fn lives_cut(name: &str, n: u32, lives: &[usize], ordered: bool) -> LivesCut {
     gone(db, &opts);
     s.restore(Mode::Drop);
     let db = Db::open(&d, opts.clone()).unwrap();
+    // A commit is there whole or not at all.
     let held: Vec<bool> = (0..total)
-        .map(|i| !read_vec(&db, &lives_key(ordered, i)).is_empty())
+        .map(|i| {
+            let there = (0..records)
+                .filter(|j| !read_vec(&db, &lives_key(ordered, i * records + j)).is_empty())
+                .count();
+            assert!(
+                there == 0 || there == records,
+                "{name}: lives {lives:?}: commit {i} is there in part, {there} of {records}"
+            );
+            there == records
+        })
         .collect();
     let kept = held.iter().take_while(|&&h| h).count();
     assert!(
@@ -5028,18 +5040,23 @@ fn lives_cut(name: &str, n: u32, lives: &[usize], ordered: bool) -> LivesCut {
 /// Every history is cut after each of its commits. A run of ordered
 /// ingest is the other file a commit can be in: the open that finds one
 /// makes it durable, and the log before it first, and counts nothing.
+/// The count is of commits and not of their records: a history whose
+/// commits hold three records each syncs where one of single records
+/// does, and no sooner.
 #[test]
 fn every_n_bounds_a_loss_at_n_batches_across_a_processs_death() {
     const N: u32 = 8;
     let n = N as usize;
     let mut replaying_opens = 0;
-    for (name, full, ordered) in [
-        ("lives-7-7", vec![7, 7], false),
-        ("lives-1-7", vec![1, 7], false),
-        ("lives-3x5", vec![3; 5], false),
-        ("lives-7x4", vec![7; 4], false),
-        ("lives-run-7-7", vec![7, 7], true),
-        ("lives-run-3x5", vec![3; 5], true),
+    for (name, full, ordered, records) in [
+        ("lives-7-7", vec![7, 7], false, 1),
+        ("lives-1-7", vec![1, 7], false, 1),
+        ("lives-3x5", vec![3; 5], false, 1),
+        ("lives-7x4", vec![7; 4], false, 1),
+        ("lives-7-7-of-3", vec![7, 7], false, 3),
+        ("lives-3x5-of-3", vec![3; 5], false, 3),
+        ("lives-run-7-7", vec![7, 7], true, 1),
+        ("lives-run-3x5", vec![3; 5], true, 1),
     ] {
         let total: usize = full.iter().sum();
         let mut worst = 0;
@@ -5054,7 +5071,7 @@ fn every_n_bounds_a_loss_at_n_batches_across_a_processs_death() {
                 lives.push(c.min(left));
                 left -= c.min(left);
             }
-            let got = lives_cut(name, N, &lives, ordered);
+            let got = lives_cut(name, N, &lives, ordered, records);
             assert!(
                 got.lost <= n,
                 "{name}: lives {lives:?} under EveryN({N}), cut after commit {cut}: \
@@ -5119,6 +5136,6 @@ fn every_n_bounds_a_loss_at_n_batches_across_a_processs_death() {
     // The controls, one life: seven commits and a cut lose seven, with no
     // sync an open's count could have brought forward, and the eighth
     // syncs them.
-    assert_eq!(lives_cut("lives-7", N, &[7], false).lost, 7);
-    assert_eq!(lives_cut("lives-8", N, &[8], false).lost, 0);
+    assert_eq!(lives_cut("lives-7", N, &[7], false, 1).lost, 7);
+    assert_eq!(lives_cut("lives-8", N, &[8], false, 1).lost, 0);
 }
