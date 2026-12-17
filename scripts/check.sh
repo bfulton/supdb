@@ -29,7 +29,8 @@
 # the other.
 #
 # Groups:
-#   build    the crate, release
+#   build    the crate, release, and the developer command (supdev/, a
+#            package of its own)
 #   test     cargo test (unit and integration, every target) on the library
 #            as it ships, its cipher off, optimized
 #            with overflow and invariant checks on, and a bounded seed
@@ -43,7 +44,9 @@
 #            on the build with it, `cipher`), and one with the
 #            `z` store's key sections checked as they are read
 #            (ZFUZZ_KEYCHECK), failing a range whose reopens left no
-#            segment on its checks or returned none to the plain mapping
+#            segment on its checks or returned none to the plain mapping;
+#            and the developer command's tests (supdev/), each verb held to
+#            its child's verdict by stand-in children
 #   stride   on the library built with its cipher (`cipher`), where with
 #            onefile the tests of a store under a cipher run, each group
 #            held to having run three of tests/cipher.rs's by name: the
@@ -81,6 +84,7 @@
 #            each with the cipher and without, and for the library as it
 #            ships, without the tests' seams and reading no environment
 #            (scripts/shipped/clippy.toml), with its cipher and without;
+#            and for the developer command (supdev/), both targets;
 #            rustdoc both ways; the format
 #            gate, on Linux the door (scripts/door: the
 #            library's file, mapping and advice calls by symbol) with its
@@ -327,6 +331,9 @@ for g in $groups; do
     build)
       say "build"
       cargo build --release
+      # The developer command, a package of its own, as `cargo supdev`
+      # builds it (.cargo/config.toml).
+      cargo build --release --manifest-path supdev/Cargo.toml --target-dir target/supdev
       ;;
     test)
       say "test"
@@ -371,6 +378,10 @@ for g in $groups; do
       # none to the plain mapping, fails.
       ZFUZZ_KEYCHECK=1 ZFUZZ_CACHE=all ZFUZZ_OPTVARY=1 ZFUZZ_FROM=0 ZFUZZ_TO=24 \
         cargo test --profile checked --test fuzz fuzz_range -- --exact
+      # The developer command's tests (supdev/): its verbs against
+      # stand-in children, and its reading of this script's groups.
+      cargo test --profile checked --no-fail-fast --manifest-path supdev/Cargo.toml \
+        --target-dir target/supdev
       ;;
     stride)
       say "stride"
@@ -451,6 +462,10 @@ for g in $groups; do
       cargo clippy --release --manifest-path ships/Cargo.toml --target-dir target/ships -- -D warnings
       cargo clippy --release --manifest-path ships/Cargo.toml --target-dir target/ships-cipher \
         --features cipher -- -D warnings
+      # The developer command (supdev/), every target.
+      say "lint: supdev/"
+      cargo clippy --release --all-targets --manifest-path supdev/Cargo.toml \
+        --target-dir target/supdev -- -D warnings
       # The macOS side of the tree's cfg guards, type-checked: every target
       # -- the library, its binaries, its unit and integration tests, its
       # examples -- as the macOS leg of CI lints them, which no Linux lint
@@ -480,6 +495,8 @@ for g in $groups; do
         CC_aarch64_apple_darwin="$cc_mac" \
           CFLAGS_aarch64_apple_darwin="-ffreestanding -I$PWD/scripts/macos-headers" \
           cargo clippy --release --all-targets --features cipher --target "$mac" -- -D warnings
+        cargo clippy --release --all-targets --manifest-path supdev/Cargo.toml \
+          --target-dir target/supdev --target "$mac" -- -D warnings
       fi
       sh scripts/fmt.sh --check
       # The crate's docs, built with rustdoc's warnings denied: a link from

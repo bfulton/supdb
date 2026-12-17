@@ -4,17 +4,27 @@
 
     git clone https://github.com/bfulton/supdb
     cd supdb
-    sh scripts/deps.sh             # what the checks need, installed where missing
-    sh scripts/check.sh            # build, test, stride, onefile, lint, wasm, ships, bench, lists -- what CI runs
-    sh scripts/check.sh lint       # or one group; the script's header lists them
+    cargo supdev setup             # what the checks need, installed where missing
+    cargo supdev check             # build, test, stride, onefile, lint, wasm, ships, bench, lists -- what CI runs
+    cargo supdev check lint        # or one group; `cargo supdev check --list` names them
+
+`supdev` is the developer command (`supdev/`), reached as `cargo supdev`
+from the root of the tree, or from anywhere in it as a bare `supdev` after
+`cargo install --path supdev`. It is a front over the scripts and exits
+with the script's exit: `setup` runs `scripts/deps.sh` and holds it to its
+`all deps ready` line, `check` runs `scripts/check.sh` with the same group
+names, whose header says what each group is, and `measure A B SIZE
+[options]` runs `bench/scripts/pair.sh`, a pairing of two arms, which is a
+timing run and needs the machine to itself. On a host with no cargo, `sh
+scripts/deps.sh` comes first.
 
 Rust stable with `rustfmt` and `clippy`; the browser reader also wants the
 `wasm32-unknown-unknown` target (`web/build.sh`). The `bench` group builds
 the comparators, which is a ten-minute C++ build the first time and needs
 libclang; `bench/scripts/libclang.sh` checks the host has one and installs
 it where it has not.
-`scripts/deps.sh` checks for all three and installs what is missing, and
-`sh scripts/deps.sh profile` adds perf and valgrind. CI calls the same
+`cargo supdev setup` checks for all three and installs what is missing, and
+`cargo supdev setup profile` adds perf and valgrind. CI calls the same
 check script with the same group names, so what passes here passes there.
 
 ## The suite
@@ -33,7 +43,7 @@ under `bench/runs/<scale>/`; `bench/DESIGN.md` is the specification and
   ten rows it prints what it read against the rows there are and fails on
   a killed pass alone.
 - `full` sizes its ladder past the machine's memory and takes hours. Run it
-  on a quiet machine (`sh scripts/check.sh quick` for the shape; `bench run
+  on a quiet machine (`cargo supdev check quick` for the shape; `bench run
   --scale full` for the run), and commit the row if it is worth keeping:
 
       git add bench/runs/

@@ -732,17 +732,20 @@ such citation to its commit.
   holds (its format, its keys, its bytes), verifies every block of it,
   and encrypts and decrypts a finished file, a group of
   `scripts/check.sh` tests it, and `README.md` shows it.
-- [ ] **`supdev`, one command for the work on the tree.** Setting up is
-  `scripts/deps.sh`, the checks are `scripts/check.sh` and its groups, a
-  pairing is `bench/scripts/pair.sh`, and a change is held against its
-  base by two of the groups, `pair` and `quick`, which
-  `bench/scripts/alternate.py` reads; sixty scripts stand under
-  `scripts/` and `bench/scripts/`, and what a change is held to on its
-  way to `main` is told in `bench/DESIGN.md` (the pairing gate) and again
-  in `CONTRIBUTING.md`, both `CLAUDE.md` and `ci.yml`. Done when `supdev`,
-  one command at the root, sets up, checks, measures a cell or a row, and
-  holds a change at each of three events (a default changed, a request
-  opened, a merge to `main`) to one rule read from one place: the cells
+- [ ] **`supdev`, one command for the work on the tree.** `supdev`
+  (`supdev/`, `cargo supdev` at the root) sets up, checks and prices a
+  pairing, each verb a front over one script and exiting with its exit:
+  `setup` over `scripts/deps.sh`, `check` over `scripts/check.sh` and its
+  groups, `measure` over `bench/scripts/pair.sh`. It measures no row and
+  holds no change: a change is held against its base by two of the
+  groups, `pair` and `quick`, which `bench/scripts/alternate.py` reads;
+  sixty scripts stand under `scripts/` and `bench/scripts/`, and what a
+  change is held to on its way to `main` is told in `bench/DESIGN.md`
+  (the pairing gate) and again in `CONTRIBUTING.md`, both `CLAUDE.md` and
+  `ci.yml`. Done when `supdev` measures a row as
+  it does a pairing, and holds a change at each of three events (a
+  default changed, a request opened, a merge to `main`) to one rule read
+  from one place: the cells
   the change names are better, no other cell is worse, and the disk's
   bytes and the recovery's time are shown and judged by nothing. The
   events run tiers of the cells by time (under ten minutes, under thirty,
