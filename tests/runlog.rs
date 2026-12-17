@@ -4225,18 +4225,19 @@ fn damage_to_the_last_syncs_commits_reads_as_a_torn_tail() {
 
 /// A batch dropped from a log that builds no frames (`Options::held_frames`
 /// off) gives back the sequence numbers its records took, as one dropped
-/// from a log with frames does (`Wal::unstage`). Kept, they stood as a gap
-/// no record ever filled, before a run of ordered ingest that began past
-/// them with nothing owed a sync and said so in its note: a process's
-/// death then left the run's file ahead of every manifest, and the open
-/// refused the store as one with a record lost, where nothing was.
+/// from a log with frames does (`Wal::unstage`): a run of ordered ingest
+/// that begins after it, with nothing owed a sync, says in its note that
+/// everything before it was synced, and a number no record holds would
+/// stand before the run as a gap. So a process's death that leaves the
+/// run's file ahead of every manifest leaves a store the open answers,
+/// with every commit of the run.
 ///
 /// The ways a batch of such a log is dropped: a rollback, and a commit
 /// with a write refused for its size. A commit writes nothing of it to
 /// the log, so no write of the log fails one: the seam for that is held
 /// here to standing armed past a commit of a batch. Beside it the same
-/// ways under a log that holds frames, which gave its numbers back
-/// already.
+/// ways under a log that holds frames, which reads the batch's first
+/// number back from its first frame.
 #[test]
 fn a_batch_dropped_from_a_log_with_no_frames_leaves_no_gap_before_a_run() {
     let held = |frames: bool| Options {

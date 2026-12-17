@@ -7827,13 +7827,10 @@ impl Wal {
     /// commit frame back already (`put_back`, `write`). A log with no
     /// frames gives back the numbers its records took by their count
     /// (`unframed_staged`), having no frame to read the first of them
-    /// from. It kept them once, on the reading that nothing holds such a
-    /// log's sequence to a count; a run of ordered ingest does, which
-    /// begins at the log's next number and, with nothing owed a sync, says
-    /// everything before it was synced (`RUN_NOTE_CHAINED`): the numbers
-    /// a dropped batch had spent stood before the run as a gap no record
-    /// ever filled, and an open that found the run's file ahead of its
-    /// manifest refused the store as one with a record lost.
+    /// from: a run of ordered ingest begins at the log's next number and,
+    /// with nothing owed a sync, says everything before it was synced
+    /// (`RUN_NOTE_CHAINED`), so a number no record holds would stand
+    /// before the run as a gap, which the open refuses as a record lost.
     #[cold]
     #[inline(never)]
     fn unstage(&mut self) {
@@ -53406,10 +53403,9 @@ impl Db {
         let unsynced = |i: usize| applied[i] && !log_synced.contains(&wal_ids[i]);
         // The commits replay read back from files no sync of this open
         // covered, which `SyncPolicy::EveryN` counts as it counts the
-        // commits this life writes: read back is not synced, and a count
-        // begun at none over them left the policy's sync n commits past
-        // the open, so a power cut before it took the commits of both
-        // lives, more than the n the policy bounds a loss at.
+        // commits this life writes: read back is not synced, so the count
+        // runs across a process's death, and the n-th commit since the
+        // last sync syncs them with its own.
         let replayed_unsynced = wal_ids
             .iter()
             .zip(&replayed_commits)

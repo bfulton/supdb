@@ -5031,11 +5031,8 @@ fn lives_cut(name: &str, n: u32, lives: &[usize], ordered: bool, records: usize)
 /// two of the policy's syncs does not move the bound: the commits an open
 /// replays out of the page cache are counted with the ones written after
 /// it (`Db::unsynced`), so the n-th commit since the last sync syncs them
-/// all, whichever life each was written in. Counted from none at the
-/// open, the policy's sync came n commits after it, and a cut before it
-/// took the commits of both lives: fourteen of fourteen under `EveryN(8)`
-/// with seven a life, and every commit of a store whose lives each ended
-/// before their n-th.
+/// all, whichever life each was written in, and a cut at any commit
+/// loses no more than the bound.
 ///
 /// Every history is cut after each of its commits. A run of ordered
 /// ingest is the other file a commit can be in: the open that finds one
