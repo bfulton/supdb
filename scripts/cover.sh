@@ -175,6 +175,17 @@ case "${COVER_SWITCH:-}" in
 esac
 
 export CARGO_TARGET_DIR="$target"
+# What the script reads of cargo's output it reads in the shape it sets
+# here, whatever the caller's environment or configuration says: no colour
+# (CARGO_TERM_COLOR=always, as the workflows set it, puts an escape before
+# the `     Running ` line the count below is anchored at), no progress bar
+# (whose erasure is written on the line of the status after it), no
+# hyperlinks, neither quiet (which drops the `Running` lines) nor verbose
+# (which adds one of the same words for every rustc it starts). The
+# variables, not flags: they reach every cargo below, and outrank a config
+# file's `[term]`.
+export CARGO_TERM_COLOR=never CARGO_TERM_PROGRESS_WHEN=never CARGO_TERM_HYPERLINKS=false \
+  CARGO_TERM_QUIET=false CARGO_TERM_VERBOSE=false
 # The flags the tree's own configuration gives a build, kept: RUSTFLAGS in
 # the environment replaces them. `supdb_cover` tells the tests the build is
 # this one (Cargo.toml): the profiler runtime's own writes of its profile,
@@ -228,7 +239,7 @@ run() {
   grep "^test result" "$target/run.log" | sort | uniq -c
 }
 # shellcheck disable=SC2086
-run cargo test --profile checked --no-fail-fast $targets
+run cargo test --profile checked --no-fail-fast $targets -- --color never
 # Every binary of the list ran: cargo names each as it starts it, and a
 # binary's tests may all be ignored ones (tests/alloc_peaks.rs).
 ran=$(grep -c "^     Running " "$target/run.log" || true)
@@ -237,10 +248,10 @@ ran=$(grep -c "^     Running " "$target/run.log" || true)
   exit 1
 }
 ZFUZZ_SHARE=all ZFUZZ_CACHE=all ZFUZZ_FROM=0 ZFUZZ_TO=24 \
-  run cargo test --profile checked --test fuzz fuzz_range -- --exact
+  run cargo test --profile checked --test fuzz fuzz_range -- --exact --color never
 ZFUZZ_ROLLBACK=1 ZFUZZ_CACHE=all ZFUZZ_OPTVARY=1 ZFUZZ_SYNCVARY=1 \
   ZFUZZ_FROM=0 ZFUZZ_TO=24 \
-  run cargo test --profile checked --test fuzz fuzz_range -- --exact
+  run cargo test --profile checked --test fuzz fuzz_range -- --exact --color never
 
 # The red inputs first: a report that has not failed where it must has
 # earned no verdict on the run.
