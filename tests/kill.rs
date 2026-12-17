@@ -4,7 +4,7 @@
 //! "durable" is held to -- process death, with the device's word taken for
 //! what it synced. Power loss, where what no sync covered is lost or torn,
 //! is held by `tests/power.rs` through the tests' file layer
-//! (`tests/cutfs`, `docs/engine.md`, "Crash injection").
+//! (`tests/cutfs`, `docs/design.md`, "Crashes").
 //!
 //! The test runs itself as the child: the test binary, told through the
 //! environment where the store is, opens it durable (`SyncPolicy::Always`,

@@ -7004,7 +7004,7 @@ fn an_eager_auto_store_buys_the_form_before_any_read() {
 /// percent over the raw-tail form's own bytes, which that form fits whole
 /// and fills past the share -- the shape a line at the budget itself
 /// picked the raw tails for, at ten million keys under 1.25 GiB
-/// (`docs/engine.md`). The
+/// (`docs/measurements.md`, "The coding is the selector's"). The
 /// first case's store with no reader before its pick builds the block
 /// coding, the raw tails waiting for a reader (`ZCounts::coding_unread`),
 /// since a pick made before any read is made partway through the store's
@@ -11737,13 +11737,14 @@ fn the_sample_waits_for_a_seal_in_flight_where_the_controller_suspects_at_the_cr
 /// back (`ZCounts::coding_repicks`): the lag sweep's store at ten million
 /// keys under 1.25 GiB took its reading four seconds into its load, doubled
 /// after it, and built every partition raw-tailed, a form the size of the
-/// raw records (`docs/engine.md`). A store of twenty thousand keys picks
-/// the raw tails under a budget whose fill share holds them half again,
-/// installs them, and then either doubles, ordered keys above its greatest,
-/// or has every key written again at the same size: grown, the partitions
-/// built after the growth are block-coded and the ones served before it
-/// keep their raw tails; rewritten, nothing is taken back and every build
-/// is raw-tailed. The reads answer the model through both.
+/// raw records (`docs/measurements.md`, "The coding is the selector's"). A
+/// store of twenty thousand keys picks the raw tails under a budget whose
+/// fill share holds them half again, installs them, and then either
+/// doubles, ordered keys above its greatest, or has every key written again
+/// at the same size: grown, the partitions built after the growth are
+/// block-coded and the ones served before it keep their raw tails;
+/// rewritten, nothing is taken back and every build is raw-tailed. The
+/// reads answer the model through both.
 #[cfg(target_os = "linux")]
 #[test]
 fn a_raw_tail_pick_is_taken_back_once_the_store_grows_past_the_fill_share() {

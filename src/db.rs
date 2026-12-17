@@ -1,11 +1,12 @@
 //! The engine: a WAL, a memtable, and immutable segments.
 //!
-//! `docs/engine.md` is the design brief, and every load-bearing decision
-//! here cites a measurement there. A durable commit is one framed append
-//! to the log and one fdatasync. Sealed segments are the format `Blob`
-//! reads, the browser's reader included. Sealing is off the commit path,
-//! and a store killed before its first seal opens from the log alone.
-//! `Db::checkpoint` makes a store of its own from the store as of the call.
+//! `docs/design.md` is the design brief, and every load-bearing decision
+//! here cites a measurement in `docs/measurements.md`. A durable commit is
+//! one framed append to the log and one fdatasync. Sealed segments are the
+//! format `Blob` reads, the browser's reader included. Sealing is off the
+//! commit path, and a store killed before its first seal opens from the log
+//! alone. `Db::checkpoint` makes a store of its own from the store as of
+//! the call.
 //!
 //! A batch commits atomically behind a commit frame and `Txn` builds one.
 //! Deletes are tombstones that the merge collects. Segments are compacted
@@ -858,11 +859,12 @@ pub enum ZPages {
     /// and buys the form by the ski rental or on the model's prediction,
     /// builds or attaches its files (and, past the budget's share
     /// `Options::zpages_land_pct`, builds them ahead at the landings), and
-    /// leaves the form when the reads stop blocking (`docs/engine.md`, the
-    /// controller). The default: in memory it runs its tick on the segment
-    /// work's thread, counts nothing and builds nothing, and a read pays
-    /// the hooks' loads and branches, twelve instructions by callgrind
-    /// (`CLAUDE.md`, a hook priced behind its flag).
+    /// leaves the form when the reads stop blocking
+    /// (`docs/measurements.md`, "The controller"). The default: in memory
+    /// it runs its tick on the segment work's thread, counts nothing and
+    /// builds nothing, and a read pays the hooks' loads and branches,
+    /// twelve instructions by callgrind (`CLAUDE.md`, a hook priced behind
+    /// its flag).
     #[default]
     Auto,
 }
@@ -1922,9 +1924,9 @@ pub struct Options {
     /// ceiling: it prices what the freed, resident bytes cost the cells
     /// out of core (`bench/scripts/pair.sh supdb-mmapthr supdb 10000000
     /// --bound 1073741824` with the row's passes, `--keys ids --reps 2
-    /// --ops-div 10` at `b1ffdf6`, both orders; `docs/engine.md`), and is
-    /// no default, since an allocator's threshold is the process's to set
-    /// and not a store's. Zero; the arm is `supdb-mmapthr`.
+    /// --ops-div 10` at `b1ffdf6`, both orders; `docs/measurements.md`),
+    /// and is no default, since an allocator's threshold is the process's
+    /// to set and not a store's. Zero; the arm is `supdb-mmapthr`.
     #[doc(hidden)]
     pub malloc_mmap_threshold: usize,
     /// A merge under a cipher asks the kernel for each input's key section
@@ -2157,12 +2159,12 @@ pub struct Options {
     /// E mix's first scans at three million keys in core settled the
     /// 40,827 writes the scrambled write mixes before it left, scattered
     /// over 24,459 blocks, in 43 of its 235 ms of scans, for blocks most of
-    /// which E never builds (`docs/engine.md`). Paired in the row's whole
-    /// order at three million keys the scrambled E read 1.06x and 1.02x for
-    /// it in two sittings, every rep its way and both under what a pairing
-    /// resolves, with 44,000 keys a sitting filed so: unresolved, so the
-    /// exact resolve, the shape before, is the default and
-    /// `supdb-settlelazyraw` is the arm.
+    /// which E never builds (`docs/measurements.md`, "Reading"). Paired in
+    /// the row's whole order at three million keys the scrambled E read
+    /// 1.06x and 1.02x for it in two sittings, every rep its way and both
+    /// under what a pairing resolves, with 44,000 keys a sitting filed so:
+    /// unresolved, so the exact resolve, the shape before, is the default
+    /// and `supdb-settlelazyraw` is the arm.
     #[doc(hidden)]
     pub settle_lazy_raw: bool,
     /// A copy's claim that its entries are its partition's records
@@ -2212,9 +2214,9 @@ pub struct Options {
     /// handle's buffers stayed in its arena, resident and nobody's -- at
     /// ten million keys under 1 GiB the arenas of the threaded passes'
     /// readers held most of the 57-68 MB free beside a group at its limit
-    /// (`docs/engine.md`, which form a workload calls for). A group of one
-    /// record longer than a cell keeps a buffer of the allocator's. Off;
-    /// `supdb-zmemoslab` turns it on.
+    /// (`docs/measurements.md`, "The allocator's threshold is the process's").
+    /// A group of one record longer than a cell keeps a buffer of the
+    /// allocator's. Off; `supdb-zmemoslab` turns it on.
     #[doc(hidden)]
     pub zpages_memo_slab: bool,
     /// A point read's first touch of a block-coded group of a
@@ -2239,8 +2241,9 @@ pub struct Options {
     /// of the group for a key read again. A megabyte a handle that reads
     /// the compact form by key, asked at every such read: where no key is
     /// read again it is a probe of a table the core's cache does not
-    /// hold, for nothing, the pairing in `docs/engine.md`.
-    /// `supdb-znopointkeys` has no table.
+    /// hold, for nothing, the pairing in `docs/measurements.md`, "The
+    /// handle's memo of decoded groups". `supdb-znopointkeys` has no
+    /// table.
     #[doc(hidden)]
     pub zpages_point_keys: bool,
     /// A point read through a form file asks the form file's filter before
@@ -2445,7 +2448,8 @@ pub struct Options {
     /// last merge with two files of twenty-four and its first pass walked
     /// the raw form, and the full rewrite's pass read the merges' outputs
     /// back for their builds, a third of the 3.7 GB it read at the device
-    /// (`docs/engine.md`). On; off is a seam the tests set.
+    /// (`docs/measurements.md`, "Form files built at a merge's finish"). On;
+    /// off is a seam the tests set.
     #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub zpages_build_at_finish: bool,
@@ -2525,14 +2529,15 @@ pub struct Options {
     /// cache whatever it is, came out short of the Zipfian's head
     /// partition by about that: no release in four reps of six where the
     /// block form's store released it in every one, and A 0.79x in six
-    /// pairs of six (`docs/engine.md`). The second drop is the file's
-    /// advice alone, and it is made of no partition the hot-raw policy has
-    /// asked for or released, whose seeks read the index, nor of a merge's
-    /// input or a build's. On the block form's engine alone it was a
-    /// trade, some mixes a tenth ahead and others a tenth behind in both
-    /// orders at each ten-million bound; beside the stride form it is what
-    /// lets the hot-raw policy make its release under 1 GiB, and it is on
-    /// with the form (`zpages_stride`, whose doc has the cells).
+    /// pairs of six (`docs/measurements.md`, "The raw files dropped once a
+    /// form serves"). The second drop is the file's advice alone, and it
+    /// is made of no partition the hot-raw policy has asked for or
+    /// released, whose seeks read the index, nor of a merge's input or a
+    /// build's. On the block form's engine alone it was a trade, some
+    /// mixes a tenth ahead and others a tenth behind in both orders at
+    /// each ten-million bound; beside the stride form it is what lets the
+    /// hot-raw policy make its release under 1 GiB, and it is on with the
+    /// form (`zpages_stride`, whose doc has the cells).
     /// `supdb-zstrideallcdrop` is the engine without it.
     #[doc(hidden)]
     pub zpages_drop_again: bool,
@@ -2569,8 +2574,8 @@ pub struct Options {
     /// (`zpages_stride_convert`) and every partition ends in the block
     /// form, the stand-down was what the arm read B at 0.76-0.84x of the
     /// default by, which serves its hottest partition raw there
-    /// (`docs/engine.md`). On with the form (`zpages_stride`);
-    /// `supdb-zstrideroomconvask` is the stand-down.
+    /// (`docs/measurements.md`, "The stride form"). On with the form
+    /// (`zpages_stride`); `supdb-zstrideroomconvask` is the stand-down.
     #[doc(hidden)]
     pub zpages_hot_raw_beside_stride: bool,
     /// A form file whose build dropped it from the page cache
@@ -2602,7 +2607,8 @@ pub struct Options {
     /// sittings, and level to a third faster under 1.25 GiB by which shape
     /// the default's pass took; no other cell was apart in both orders at
     /// either bound or at three million keys, the lag sweeps among them,
-    /// and in core none of the three acts (`docs/engine.md`). On;
+    /// and in core none of the three acts (`docs/measurements.md`, "The
+    /// load's end: dropped files asked back, the crossing's raw ask"). On;
     /// `supdb-znoaskdropped` leaves a dropped file to its faults, and
     /// `supdb-zblock` is the three off together.
     #[doc(hidden)]
@@ -2767,9 +2773,10 @@ pub struct Options {
     /// commits an inode change through the journal; an overwrite does not,
     /// and LMDB's commit is an overwrite. The write mixes' commits are where
     /// it pays, and the loads, whose commits are few and large, are where it
-    /// was first priced and read a tie (`docs/engine.md`, the open items).
-    /// Off is the log grown by its appends and a retired file removed: a
-    /// seam for the tests that build a log that is not recycled.
+    /// was first priced and read a tie (`docs/measurements.md`, "Recycled
+    /// log files, written ahead a run of small commits at a time"). Off is
+    /// the log grown by its appends and a retired file removed: a seam for
+    /// the tests that build a log that is not recycled.
     #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub recycle_wal: bool,
@@ -2847,8 +2854,9 @@ pub struct Options {
     /// scans and the builder ahead built and built it again, 11,000 blocks
     /// in a pass of 3,000 scans with the allocator's arena locks between
     /// the threads, 450-560 ms where the arm with no budget read the pass in
-    /// 36-38 (`docs/engine.md`). A budget given (`scan_cache_auto_bytes`) is
-    /// held as given unless the test's seam gives the page cache's budget
+    /// 36-38 (`docs/measurements.md`, "The block cache's budget grows into
+    /// the room"). A budget given (`scan_cache_auto_bytes`) is held as given
+    /// unless the test's seam gives the page cache's budget
     /// (`zpages_inject`). Off, a test's: the eighth as it was.
     #[cfg(feature = "testing")]
     #[doc(hidden)]
@@ -2934,7 +2942,8 @@ pub struct Options {
     /// while E, 1.6 million scans over one state, read 1.07-1.10x. A state
     /// scanned a hundred thousand times is one being scanned, and the
     /// builder's bet is placed where the scans that pay it are
-    /// (`docs/engine.md`). A test sets zero to start it at the first scan.
+    /// (`docs/measurements.md`, "The builder ahead, started by the scans
+    /// it serves"). A test sets zero to start it at the first scan.
     #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub ahead_out_of_core_scans: u64,
@@ -2952,8 +2961,9 @@ pub struct Options {
     /// twelve without; in core at a hundred thousand to a million keys
     /// the builder moved no lag pass either way, and what it buys is E,
     /// a hundred thousand scans over one state and 1.22x at a million
-    /// keys (`docs/engine.md`). Out of core `ahead_out_of_core_scans` is
-    /// the count. Zero starts it at a state's first scan, a seam the tests
+    /// keys (`docs/measurements.md`, "The builder ahead, started by the
+    /// scans it serves"). Out of core `ahead_out_of_core_scans` is the
+    /// count. Zero starts it at a state's first scan, a seam the tests
     /// start the builder with.
     #[cfg(feature = "testing")]
     #[doc(hidden)]
@@ -3126,7 +3136,8 @@ pub struct Options {
     /// 1.05-1.29x, where the scrambled A mix, whose commits do the filing,
     /// read 0.81-0.86x and the one-percent burst after a pass of scans at
     /// ten million keys 0.68x -- cells the comparators trail by three
-    /// times and more (`docs/engine.md`).
+    /// times and more (`docs/measurements.md`, "A commit near reads files
+    /// its batch and builds what it filed into").
     #[doc(hidden)]
     pub forms_settle_builds: bool,
     /// EXPERIMENT: a commit that files the first batch after a scan on the
@@ -3200,7 +3211,8 @@ pub struct Options {
     /// the share the thread filed beside the burst, which a durable
     /// commit keeps because its thread works through the fsync. Off,
     /// every commit lends, a seam the tests hold that shape with
-    /// (`docs/engine.md`).
+    /// (`docs/measurements.md`, "Bursts lent to the upkeep thread under
+    /// the held log").
     #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub upkeep_inline_bursts: bool,
@@ -3218,10 +3230,11 @@ pub struct Options {
     /// straight after a burst pay for it: the pass after a full rewrite
     /// runs at a tenth to a third of its rate behind a burst that was
     /// filed, and the burst and twice that pass together still take less
-    /// time (`docs/engine.md`, what a burst costs under the held log). A
-    /// batch too small to wake the thread for is handed as under every
-    /// policy. Off: a burst under the held log filed by its commits, as
-    /// under any other; `supdb-heldfiles` is the arm.
+    /// time (`docs/measurements.md`, "Bursts lent to the upkeep thread
+    /// under the held log"). A batch too small to wake the thread for is
+    /// handed as under every policy. Off: a burst under the held log
+    /// filed by its commits, as under any other; `supdb-heldfiles` is
+    /// the arm.
     #[doc(hidden)]
     pub held_bursts_lend: bool,
     /// A syncing commit's batch of a burst lent and paced, within this
@@ -3237,14 +3250,15 @@ pub struct Options {
     /// passes of 38-175 ms where LMDB's took 24. Paced at a quarter of a
     /// percent, that pass read 3.29x and 2.43x in two sittings, the tenth's
     /// and the hundredth's 1.02-1.41x, and the bursts 0.70-0.86x, above
-    /// RocksDB's in every point (`docs/engine.md`). Out of core a resolve
-    /// is a major fault, and paced at ten million keys under 1.25 GiB the
-    /// bursts ran at 0.29-0.86x, the writer held to the thread's faults, so
-    /// the share applies in core alone. At a twentieth of a percent the
-    /// passes after the bursts at three million keys read 1.09-1.75x and the
-    /// bursts 0.75-0.88x, the full rewrite's under RocksDB's, since every
-    /// batch was then a pass of the thread's (`supdb-pacesyncs5`). Zero
-    /// lends unpaced, the shape before: `supdb-nopacesyncs`.
+    /// RocksDB's in every point (`docs/measurements.md`, "A syncing commit
+    /// paced in core"). Out of core a resolve is a major fault, and paced at
+    /// ten million keys under 1.25 GiB the bursts ran at 0.29-0.86x, the
+    /// writer held to the thread's faults, so the share applies in core
+    /// alone. At a twentieth of a percent the passes after the bursts at
+    /// three million keys read 1.09-1.75x and the bursts 0.75-0.88x, the
+    /// full rewrite's under RocksDB's, since every batch was then a pass of
+    /// the thread's (`supdb-pacesyncs5`). Zero lends unpaced, the shape
+    /// before: `supdb-nopacesyncs`.
     #[doc(hidden)]
     pub upkeep_pace_syncs_bp: usize,
     /// EXPERIMENT: the head asks that are for a store out of core -- the
@@ -3301,8 +3315,9 @@ pub struct Options {
     /// the row's whole order over five sittings, the full rewrite's pass
     /// read 2.2-2.6x, the ten-percent pass 1.4-2.2x and the one-percent
     /// pass 1.3-1.5x, the bursts level or faster, ycsb-E level and
-    /// ycsbs-E about a twentieth slower (`docs/engine.md`). On;
-    /// `supdb-formson` keeps the forms on.
+    /// ycsbs-E about a twentieth slower (`docs/measurements.md`, "Scan
+    /// forms given up where blocks are not reused"). On; `supdb-formson`
+    /// keeps the forms on.
     #[doc(hidden)]
     pub scan_forms_off_unreused: bool,
     /// EXPERIMENT: `scan_forms_off_unreused`'s reading counts a scan that
@@ -3620,7 +3635,8 @@ pub struct Options {
     /// thousand (7/8), its pass 1.6x faster there with every dense form
     /// converted through the burst. A yield only while the thread is
     /// behind would take both; `supdb-noyield` and `supdb-ingestnoyield`
-    /// keep the fill that does not yield (`docs/engine.md`).
+    /// keep the fill that does not yield (`docs/measurements.md`, "The
+    /// fill gives the upkeep back").
     #[doc(hidden)]
     pub forms_convert_yield: bool,
     /// Whether a sparse form outlives the merge that rewrites its
@@ -3848,8 +3864,8 @@ pub struct Options {
     /// those fixed, at ten million keys under 1.25 GiB the full rewrite's
     /// pass read 1.56x and 1.88x in two sittings and the clean store's
     /// 1.14x and 1.53x, and in core at three million keys every lag pass
-    /// 1.13-1.80x and its bursts 1.05-1.11x (`docs/engine.md`). One, a
-    /// test's, is the shape before.
+    /// 1.13-1.80x and its bursts 1.05-1.11x (`docs/measurements.md`, "Two
+    /// merges in flight"). One, a test's, is the shape before.
     #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub merge_parallel: usize,
@@ -3867,10 +3883,10 @@ pub struct Options {
     /// 0.54x of LMDB's where the writer's stall had let it finish. Three
     /// merges at all times brought that pass level with the shipping
     /// engine and cost the mixes after it a tenth to a quarter, the third
-    /// merge running beside their reads (`docs/engine.md`, keys that are
-    /// no run of numbers); in a stretch nobody reads, the third merge's
-    /// device and CPU are no reader's. A merge started under the room
-    /// runs to its landing whatever comes after it. Three; zero is the
+    /// merge running beside their reads (`docs/measurements.md`, "A third
+    /// merge in quiet stretches"); in a stretch nobody reads, the third
+    /// merge's device and CPU are no reader's. A merge started under the
+    /// room runs to its landing whatever comes after it. Three; zero is the
     /// shape before, `supdb-quiet0`. The room rises only
     /// where the compact form is installed (`zselect::GATE_Z`), the store
     /// out of core by the controller's verdict: at any gate the third merge
@@ -3890,18 +3906,18 @@ pub struct Options {
     /// two sittings (488,000 and 443,000 entries a second against 157,000
     /// and 150,000), the burst it chains through 0.74x and 0.68x of the
     /// default's rate, twenty times LMDB's still, and undivided the pass
-    /// 1.47x with the suite's weighted sum level (`docs/engine.md`). No
-    /// merge lands in the suite's mixes, so they run the same code. An
-    /// earlier pairing, before the default's own loop planned a merge
-    /// when none is in flight (`merge_plan_idle`), read the undivided
-    /// weighted sum 1.06x of the default's time and kept it off. In core
-    /// the gate is at raw and nothing changes. The chain runs only where
-    /// the writer's block forms do not cover the store
-    /// (`Maint::forms_uncovered`): no block cache, a budget given or bound,
-    /// the forms given up for the merge path, scans far, or a point read
-    /// near, since a writer that holds a form for every block a piece
-    /// overlays walks no piece at all. Off, a test's: the chain only while
-    /// reads are around.
+    /// 1.47x with the suite's weighted sum level (`docs/measurements.md`,
+    /// "The merge chain runs through a burst's writes"). No merge lands in
+    /// the suite's mixes, so they run the same code. An earlier pairing,
+    /// before the default's own loop planned a merge when none is in flight
+    /// (`merge_plan_idle`), read the undivided weighted sum 1.06x of the
+    /// default's time and kept it off. In core the gate is at raw and
+    /// nothing changes. The chain runs only where the writer's block forms
+    /// do not cover the store (`Maint::forms_uncovered`): no block cache, a
+    /// budget given or bound, the forms given up for the merge path, scans
+    /// far, or a point read near, since a writer that holds a form for
+    /// every block a piece overlays walks no piece at all. Off, a test's:
+    /// the chain only while reads are around.
     #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub merge_chains_writes: bool,
@@ -3935,10 +3951,10 @@ pub struct Options {
     /// ten-percent burst took 76,000 major faults in five seconds and had
     /// not published, the tables frozen behind it stood with their
     /// snapshot copies, and the group killed the process in the full
-    /// rewrite (`docs/engine.md`, keys that are no run of numbers). The
-    /// bounds are the same vector either way. On; off, the record at every
-    /// boundary: `supdb-boundsbyrecord`, and `supdb-boundsold` with the
-    /// landing's walks.
+    /// rewrite (`docs/measurements.md`, "Block boundaries placed by the
+    /// ordered index's heads"). The bounds are the same vector either way.
+    /// On; off, the record at every boundary: `supdb-boundsbyrecord`, and
+    /// `supdb-boundsold` with the landing's walks.
     #[doc(hidden)]
     pub bounds_by_heads: bool,
     /// A landing takes its pieces' bounds before its publish
@@ -3966,8 +3982,9 @@ pub struct Options {
     /// and copied its key, hashed it and kept its spans as it went. The
     /// same bytes, a quarter fewer instructions on the seal's thread, and
     /// the shuffled load's drain at ten thousand keys 0.2 to 0.4 ms
-    /// shorter (`docs/engine.md`, the seal's record path). Off, the
-    /// record at a time: `supdb-sealputone` and `supdb-ingestsealputone`.
+    /// shorter (`docs/measurements.md`, "The seal lays runs a batch at a
+    /// time"). Off, the record at a time: `supdb-sealputone` and
+    /// `supdb-ingestsealputone`.
     #[doc(hidden)]
     pub seal_lays_runs: bool,
     /// Whether a segment's ordered index is fsynced when it is written. The
@@ -4159,9 +4176,10 @@ pub struct Options {
     /// million keys it read E 1.11x and 1.31x in two sittings, the
     /// point-read mixes 0.78-1.11x, unresolved, and the lag sweep's
     /// weighted sum 0.89x of the time with no compact form in either arm
-    /// (`docs/engine.md`, ycsb-E taken apart). Off: fitted only by
-    /// `forms_to_fit` or a bound budget; `supdb-nofitshort` is that shape,
-    /// and `supdb-nozpagesnofitshort` beside `supdb-nozpages`.
+    /// (`docs/measurements.md`, "Forms fitted when the store is short of
+    /// memory"). Off: fitted only by `forms_to_fit` or a bound budget;
+    /// `supdb-nofitshort` is that shape, and `supdb-nozpagesnofitshort`
+    /// beside `supdb-nozpages`.
     #[doc(hidden)]
     pub forms_fit_when_short: bool,
     /// Under `SyncPolicy::Explicit`, the most bytes of committed frames
@@ -4196,8 +4214,8 @@ pub struct Options {
     /// twenty-nine waited after the load for one builder at 0.25-0.6 s
     /// each, beside C's reads, and the install waited for them; with two
     /// the install came a second into C where it had come three to four,
-    /// and C read 1.46x and 1.39x in two sittings (`docs/engine.md`). 1 is
-    /// the one builder.
+    /// and C read 1.46x and 1.39x in two sittings (`docs/measurements.md`,
+    /// "Builds ahead at the landings"). 1 is the one builder.
     #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub zpages_ahead_builders: usize,
@@ -4286,12 +4304,13 @@ pub struct Options {
     /// times the raw form's time, and the suite's Zipfian puts four fifths
     /// of its reads on one partition of twenty-nine at ten million keys, so
     /// under a bound LMDB's B-tree fits whole the form that fits the bound
-    /// lost the mixes to the decode (`docs/engine.md`). On as shipped;
-    /// off, every covered partition served from its form file, is a test's
-    /// seam. Stands down beside the stride form
-    /// (`zpages_stride`), whose files count no decode or open: rated at no
-    /// heat, each was a partition of the median a block file's skew is read
-    /// against at nothing, until the heat and the median are counted by form.
+    /// lost the mixes to the decode (`docs/measurements.md`, "The hot
+    /// partitions served raw"). On as shipped; off, every covered partition
+    /// served from its form file, is a test's seam. Stands down beside the
+    /// stride form (`zpages_stride`), whose files count no decode or open:
+    /// rated at no heat, each was a partition of the median a block file's
+    /// skew is read against at nothing, until the heat and the median are
+    /// counted by form.
     #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub zpages_hot_raw: bool,
@@ -4306,15 +4325,16 @@ pub struct Options {
     /// budget: a model's share for the page cache's other tenants, which
     /// left three or four partitions raw at ten million keys under 1.25 GiB
     /// with 270-370 MB of the group unused through E, the tenants measuring
-    /// a quarter of the share (`docs/engine.md`). Where the platform gives
-    /// no page cache count the line stands. And the skew a candidate is
-    /// rated on is read over the last `HOT_RAW_WINDOW` looks' sampled
-    /// events and not the look's own: the Zipfian's fourth to eighth
-    /// partitions read forty to eighty samples a look under the point-read
-    /// mixes against the floor of `HOT_RAW_MIN_SAMPLES`, so under the line
-    /// nothing past the third was released before E's own scans made them
-    /// hot, and E's half second is too short for the asks to land. On;
-    /// `supdb-zhotline` is the line and the look's own window.
+    /// a quarter of the share (`docs/measurements.md`, "The hot partitions
+    /// served raw"). Where the platform gives no page cache count the line
+    /// stands. And the skew a candidate is rated on is read over the last
+    /// `HOT_RAW_WINDOW` looks' sampled events and not the look's own: the
+    /// Zipfian's fourth to eighth partitions read forty to eighty samples a
+    /// look under the point-read mixes against the floor of
+    /// `HOT_RAW_MIN_SAMPLES`, so under the line nothing past the third was
+    /// released before E's own scans made them hot, and E's half second is
+    /// too short for the asks to land. On; `supdb-zhotline` is the line and
+    /// the look's own window.
     #[doc(hidden)]
     pub zpages_hot_raw_slack: bool,
     /// With `zpages_hot_raw_slack`, the share of the budget a release leaves
@@ -4355,9 +4375,9 @@ pub struct Options {
     /// tenths of it on the two head loads. A seek from the top level
     /// reads one stride, eight lines, and pays their miss at the seek,
     /// which priced level against the gallop for keys two hundred ranks
-    /// apart (`docs/engine.md`); named a few keys ahead, the lines arrive
-    /// while the keys before are resolved. `supdb-settlegallop` is the
-    /// gallop.
+    /// apart (`docs/measurements.md`, "The settle's asks ahead"); named a
+    /// few keys ahead, the lines arrive while the keys before are
+    /// resolved. `supdb-settlegallop` is the gallop.
     #[doc(hidden)]
     pub settle_seek_ahead: usize,
     /// A settle's patch into a copy block asks for the lines it touches
@@ -4517,9 +4537,9 @@ pub struct Options {
     /// RocksDB's where the default is level with it, and the bursts level
     /// and 0.84-0.88x: the rewarm after the load trims the free chunks the
     /// bursts after it would have taken again, and every page they touch
-    /// is a fresh one the host prices (`docs/engine.md`). On the rewarm's
-    /// own thread; an arena's lock is held while its pages go. Off;
-    /// `supdb-rewarmtrim` trims.
+    /// is a fresh one the host prices (`docs/measurements.md`, "Files asked
+    /// back for the scans"). On the rewarm's own thread; an arena's lock is
+    /// held while its pages go. Off; `supdb-rewarmtrim` trims.
     #[doc(hidden)]
     pub zpages_rewarm_trims: bool,
     /// The rewarm's look (`Maint::z_rewarm_look`) is taken at every turn of
@@ -4580,18 +4600,18 @@ pub struct Options {
     /// it acts in the row's passes; in the lag sweep the builds ahead ask
     /// for the stride form and nothing installs one, the sweep's weighted
     /// sum level and the pass after the one-percent burst 0.88x and 0.82x.
-    /// In core nothing of it acts (`docs/engine.md` has the commands).
-    /// `supdb-zloadend` is the engine before them, `supdb-zstridealldropagain`
-    /// and `supdb-zstrideallcdrop` each take one back. Every read
-    /// path serves a stride partition from its file: the point reads, the
-    /// counts and a scan's walks by rank by its arms (`ZFile::stride`), and
-    /// the block cache's reads, the merge path's walks and the covered walk
-    /// of a scan over the partitions alone through the form file's cursor, which stands at a rank there
-    /// (`zfile::ZCursor`). Under a cipher the stride form is built from
-    /// its segment's records read by the piece and read back, attached and
-    /// served through the store's cache, a page of the file asked for
-    /// where a read holds it to its check, at every read
-    /// (`zfile::ZFile::asks`).
+    /// In core nothing of it acts (`docs/measurements.md`, "The stride form",
+    /// has the commands). `supdb-zloadend` is the engine before them,
+    /// `supdb-zstridealldropagain` and `supdb-zstrideallcdrop` each take one
+    /// back. Every read path serves a stride partition from its file: the point
+    /// reads, the counts and a scan's walks by rank by its arms
+    /// (`ZFile::stride`), and the block cache's reads, the merge path's walks
+    /// and the covered walk of a scan over the partitions alone through the
+    /// form file's cursor, which stands at a rank there (`zfile::ZCursor`).
+    /// Under a cipher the stride form is built from its segment's records read
+    /// by the piece and read back, attached and served through the store's
+    /// cache, a page of the file asked for where a read holds it to its check,
+    /// at every read (`zfile::ZFile::asks`).
     #[doc(hidden)]
     pub zpages_stride: ZStride,
     /// With `zpages_stride` at `Forced`, a build on the segment
@@ -4610,12 +4630,12 @@ pub struct Options {
     /// in two forms wherever the room has moved between its builds. The
     /// selector's own budget counts none of the page cache's other tenants,
     /// and its model predicted no fault for a stride form the pass after a
-    /// full rewrite found a quarter short of its pages (`docs/engine.md`,
-    /// which form a workload calls for); the pieces are the tenant a burst
-    /// adds, and the process's growth is in the budget read at the build.
-    /// On, priced with `zpages_stride`, whose doc has the cells;
-    /// `supdb-zstrideroom` is the arm beside `supdb-zstride`, which asks at
-    /// every build.
+    /// full rewrite found a quarter short of its pages
+    /// (`docs/measurements.md`, "The stride form"); the pieces are the
+    /// tenant a burst adds, and the process's growth is in the budget read
+    /// at the build. On, priced with `zpages_stride`, whose doc has the
+    /// cells; `supdb-zstrideroom` is the arm beside `supdb-zstride`, which
+    /// asks at every build.
     #[doc(hidden)]
     pub zpages_stride_room: bool,
     /// Under `zpages_stride` `Forced`, a stride file whose build
@@ -4706,12 +4726,12 @@ pub struct Options {
     /// kernel memory where the default's held 11, a hundred and eleven
     /// thousand buffer heads more by the kernel's own count: its group
     /// reached the limit a mix earlier, and the scrambled D and E mixes took
-    /// the major faults for it (`docs/engine.md`, the group's kernel memory;
-    /// `memory.kmem.usage_in_bytes` of the pass's group and `buffer_head` in
-    /// `/proc/slabinfo`, sampled beside one traced rep). By itself, beside
-    /// the stride form's other options, it read nothing behind in both
-    /// orders there and the threaded reads 1.2x to 1.3x, the scrambled E
-    /// 1.35x and 1.20x. On; `supdb-zstridealldropagain` keeps a
+    /// the major faults for it (`docs/measurements.md`, the group's kernel
+    /// memory; `memory.kmem.usage_in_bytes` of the pass's group and
+    /// `buffer_head` in `/proc/slabinfo`, sampled beside one traced rep). By
+    /// itself, beside the stride form's other options, it read nothing
+    /// behind in both orders there and the threaded reads 1.2x to 1.3x, the
+    /// scrambled E 1.35x and 1.20x. On; `supdb-zstridealldropagain` keeps a
     /// conversion's file in the cache as it is written.
     #[doc(hidden)]
     pub zpages_convert_drops_output: bool,
@@ -4771,8 +4791,8 @@ pub struct Options {
     /// beside the first readers -- and the worse where it does not: at ten
     /// million random ids under 1 GiB forty-four partitions were built
     /// sparse and twenty-four converted back through the read and scan
-    /// passes (`docs/engine.md`, keys that are no run of numbers). On;
-    /// `supdb-zsparsebuild` asks at the build.
+    /// passes (`docs/measurements.md`, "The sparse stride form, an arm").
+    /// On; `supdb-zsparsebuild` asks at the build.
     #[doc(hidden)]
     pub zpages_stride_sparse_waits: bool,
 }
@@ -15488,8 +15508,8 @@ pub struct SegmentOptions {
     /// (`flatindex::COMPACT`). Readers take either form. On by default:
     /// the suite's record is sixteen bytes smaller, its store a tenth, and
     /// a scan walks fewer bytes a key; off writes every record with its
-    /// extent, as before format 0007. `docs/engine.md` has the figures;
-    /// `supdb-fullrec` prices it.
+    /// extent, as before format 0007. `docs/measurements.md`, "The
+    /// segment", has the figures; `supdb-fullrec` prices it.
     pub compact_records: bool,
     /// The size of the pieces the writer hands the file, each written
     /// whole at a multiple of its size; the page cache sizes a folio by
@@ -15501,8 +15521,9 @@ pub struct SegmentOptions {
     /// address translation and was never measured to on this machine; a
     /// 2 MB folio takes a whole free 2 MB block, which a guest whose
     /// balloon reports free memory has handed back to its host, and the
-    /// write pays the host's fault for every page of it. `docs/engine.md`
-    /// has the figures; `supdb-pmd` and `supdb-ingestpmd` price 2 MB.
+    /// write pays the host's fault for every page of it.
+    /// `docs/measurements.md`, "Writing", has the figures; `supdb-pmd`
+    /// and `supdb-ingestpmd` price 2 MB.
     pub write_piece: usize,
     /// A thread behind the writer, started once the file is this long
     /// (`WriterHelper`): it syncs the file for every this many bytes the
@@ -20445,9 +20466,10 @@ impl pager::Grace for PagerGrace {
 /// store and makes a pinner's later load see the bump, so the pin is a
 /// plain store and a load; the sweep runs once a publish and the pin
 /// once a read. Priced as an arm pair, the fence's removal was not
-/// resolvable on a point read (`docs/engine.md`), so the fence is the
-/// default and the barrier the arm. Without `membarrier` the pin keeps
-/// its fence whatever the option says.
+/// resolvable on a point read (`docs/measurements.md`, "Threads and
+/// publishing"), so the fence is the default and the barrier the arm.
+/// Without `membarrier` the pin keeps its fence whatever the option
+/// says.
 pub(crate) struct Readers {
     epoch: crate::sync::AtomicU64,
     slots: Grown<Slot>,
@@ -44134,9 +44156,10 @@ impl Reader {
     /// walks every block of every partition at every pass a table is
     /// incomplete, a millisecond a pass at three million keys, and a
     /// burst's passes come a few batches apart; left while a commit is
-    /// posted, the burst held the writer for nothing (`docs/engine.md`). A
-    /// fill left is owed to the next pass (`FormsState::fill_owed`), which
-    /// is due by it whatever its commit added to the log.
+    /// posted, the burst held the writer for nothing
+    /// (`docs/measurements.md`, "The fill gives the upkeep back"). A fill
+    /// left is owed to the next pass (`FormsState::fill_owed`), which is
+    /// due by it whatever its commit added to the log.
     fn fill_deferred(&self) -> bool {
         self.understudy && self.shared.upkeep.state.load(AtomicOrdering::Acquire) & LEND_POSTED != 0
     }
@@ -44148,7 +44171,8 @@ impl Reader {
     /// before it standing and the pass published; the fill goes on at the
     /// thread's next pass. Waited out, the fill built 143 forms a pass at
     /// ten million keys under 1.25 GiB, and E's scans waited 735 ms of
-    /// 6.7 s on them (`docs/engine.md`). Off the thread, never.
+    /// 6.7 s on them (`docs/measurements.md`, "The fill gives the upkeep
+    /// back"). Off the thread, never.
     fn fill_wanted(&self) -> bool {
         self.understudy
             && !self.opts.upkeep_yields
@@ -65019,7 +65043,7 @@ const UPKEEP_ALERT: std::time::Duration = std::time::Duration::from_millis(100);
 /// after a lent batch it files and builds, against how often its passes
 /// re-read the entries the writer is rewriting, each re-read an ownership
 /// the writer's next update pays for. Priced in one process over a sweep
-/// of lengths (`docs/engine.md`).
+/// of lengths (`docs/measurements.md`, "Threads and publishing").
 const UPKEEP_ALERT_POLL_US: u32 = 200;
 const UPKEEP_WAKE_WRITES: usize = 256;
 /// How long the upkeep thread finds nothing lent to file before it sleeps
@@ -68690,9 +68714,9 @@ impl<'s> BuildCtx<'s> {
         let floor = BuildCtx::overlay_count(table, b);
         // The runs cover the block when their entries over it are most of
         // its keys: three quarters, a fraction the walk-against-copy
-        // pricing in `docs/engine.md` puts between. The snapshot has to
-        // carry its chains for the walk to stream them, and so does each
-        // base that has keys over the block.
+        // pricing in `docs/measurements.md`, "Reading", puts between. The
+        // snapshot has to carry its chains for the walk to stream them,
+        // and so does each base that has keys over the block.
         let over: usize = live
             + frozen
             + table
@@ -75176,15 +75200,15 @@ impl Maint {
     /// keys under 1 GiB began six seconds into its reads, the builder at
     /// the load's last five builds and then the warms of 29 files, with no
     /// look made until it was through and no rent before the second look
-    /// (`docs/engine.md`). The look prices and names the partition whose
-    /// move is due, and the build is started here, outside what the look is
-    /// timed by, where the builder is free and has nothing of the store's
-    /// own due it. A move left due -- the builder busy, or the look having
-    /// started another -- looks again at the first turn that could start
-    /// it, without waiting out the period (`z_conv_waits`). At that store a
-    /// look over 29 partitions took half a millisecond at the median and
-    /// 2.4 at the most, the thread's CPU the same, and a start 0.07
-    /// (`SUPDB_ZPAGES_TRACE`, the `look` line).
+    /// (`docs/measurements.md`, "The stride form"). The look prices and
+    /// names the partition whose move is due, and the build is started
+    /// here, outside what the look is timed by, where the builder is free
+    /// and has nothing of the store's own due it. A move left due -- the
+    /// builder busy, or the look having started another -- looks again at
+    /// the first turn that could start it, without waiting out the period
+    /// (`z_conv_waits`). At that store a look over 29 partitions took half
+    /// a millisecond at the median and 2.4 at the most, the thread's CPU
+    /// the same, and a start 0.07 (`SUPDB_ZPAGES_TRACE`, the `look` line).
     fn z_convert_tick(&mut self) {
         let now = self.z_now();
         let may_start = self.zbuild.is_none() && {
@@ -78355,11 +78379,12 @@ impl Maint {
     /// built raw-tailed at its finish, 1.14 GB of them asked for at the
     /// crossing, and the install served a form the size of the raw records
     /// through the whole sweep, its passes two to three times the other
-    /// reps' (`docs/engine.md`). Only the raw tails are taken back: a form
-    /// that faults loses more than a form that decodes, and a block pick
-    /// the store has shrunk under is the next reading's to change. Counted
-    /// (`ZCounts::coding_repicks`), with the files on record in the coding
-    /// it refuses (`ZCounts::finish_refused`).
+    /// reps' (`docs/measurements.md`, "The coding is the selector's"). Only
+    /// the raw tails are taken back: a form that faults loses more than a
+    /// form that decodes, and a block pick the store has shrunk under is the
+    /// next reading's to change. Counted (`ZCounts::coding_repicks`), with
+    /// the files on record in the coding it refuses
+    /// (`ZCounts::finish_refused`).
     fn z_repick(&mut self) {
         self.z_take_finish_codings();
         if self.z_coding_pick != Some(zselect::Coding::RawTails) {

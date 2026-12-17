@@ -59,6 +59,7 @@ Usage guide: [Rust](docs/rust.md). C, Python, and JavaScript are on the [roadmap
 ## Documentation
 
 - [Design](docs/design.md): how the engine works, and why.
+- [Measurements](docs/measurements.md): what each design decision stands on, each as a command at a commit.
 - [Benchmarks](bench/DESIGN.md): how each number is measured.
 - [File format](docs/layout.md): the byte layout of a store's files.
 - [Glossary](docs/glossary.md): the terms the code and the documents share.

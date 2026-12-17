@@ -138,8 +138,9 @@ where the word is defined in the source, by the item's name;
 - **promotion.** A piece whose keys all lie above its partition's last key
   becomes a partition by rename, with nothing rewritten
   (`Options::promote`).
-- **bare.** Of a record: holding no value. No partition this release
-  writes holds one (`Seg::bare`).
+- **bare.** Of a record: holding no value. A merge writes none; a
+  partition the slot does not mark clean is walked for one at open
+  (`Seg::bare`).
 - **job.** One piece of the segment work's background work: a merge, or a
   form file's build (`MergePlan`, `ZJob`).
 
@@ -272,8 +273,8 @@ where the word is defined in the source, by the item's name;
   check (`MANIFEST_SLOTS`, `Db::open`).
 - **store format version.** One number for the layout of a store's files,
   recorded in every manifest slot: 4 for a store of files, 5 for one kept
-  in one file. An open reads 2 and 3, the same two before them, and
-  rewrites their slots at 4 or 5; it refuses any other, version 1 and a
+  in one file. An open also reads 2, a store of files, and 3, one in one
+  file, and rewrites their slots at 4 or 5; it refuses any other, version 1 and a
   store with no slot among them, with an error that names the store's
   version and the ones it reads, before it changes anything
   (`STORE_FORMAT`, `STORE_FORMAT_ONE`, `STORE_FORMAT_OLDEST`,
@@ -480,7 +481,7 @@ where the word is defined in the source, by the item's name;
 - **step.** A call the cut layer numbers: a write, a truncation, a sync, a
   rename, an unlink, a link or a `mkdir` (`Session::steps`).
 - **model, litmus.** A *model* runs a lock-free protocol's own code under
-  the model checker across every interleaving its bounds admit
+  the model checker [loom](https://github.com/tokio-rs/loom) across every interleaving its bounds admit
   (`src/db/loom_models.rs`, `sh scripts/check.sh loom`); a *litmus* is a
   test of one ordering that fails without the fence it holds
   (`quiet_litmus`).
@@ -517,7 +518,7 @@ Each is specified in [`bench/DESIGN.md`](../bench/DESIGN.md).
   durable, buffered against buffered.
 - **ordered load, shuffled load.** The same keys loaded in key order and in
   shuffled order. Quoted together.
-- **mix.** A workload of YCSB's proportions, `ycsb` over the key space and
+- **mix.** A workload of [YCSB](https://github.com/brianfrankcooper/YCSB)'s proportions, `ycsb` over the key space and
   `ycsbs` under YCSB's own distributions.
 - **acceptable loss.** A quantity the design is willing to lose, stated
   with what it buys.

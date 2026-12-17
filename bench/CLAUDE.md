@@ -120,10 +120,11 @@ window-floor was 0.92 and the default supdb arm's 0.86 on six
 quantities, the fewest of any arm. The class is keyed on the CPU model,
 the core count, the memory and virtualisation, which does not pin the
 host a guest lands on, and the engine's own probes see the same
-host-to-host spread (`docs/engine.md` on memory placement). So a row
-whose comparators moved is a row about the machine: it cannot adjudicate
-the change beside it, whichever way it reads, and the change is priced
-within one sitting instead, and do not read its verdict as the change's.
+host-to-host spread (`CLAUDE.md`, "Measuring", on memory placement). So a
+row whose comparators moved is a row about the machine: it cannot
+adjudicate the change beside it, whichever way it reads, and the change is
+priced within one sitting instead, and do not read its verdict as the
+change's.
 
 Whether to bank it is a different question from whether to believe it. A
 row from a machine that was *disturbed* -- its floors dipping while its
@@ -1380,8 +1381,8 @@ repeated in `Cargo.toml` and cargo warns on every build that it is ignoring
 the engine's -- the warning is expected, the repetition is what keeps the
 measured engine the shipped one.
 
-**A picture in a document is a figure that cannot go stale.** The README
-carries three of the suite's figures, and the whole set is committed under
+**A picture in a document is a figure that cannot go stale.** A document
+may embed the suite's figures, and the whole set is committed under
 `docs/figures/`, which breaks the rule that a figure is drawn and never
 stored -- unless the stored copy is held to its source the way a formatted
 file is held to the formatter. `bench/scripts/figures.sh --check` draws the
