@@ -2096,6 +2096,13 @@ pub struct Options {
     #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub merge_past_recs: bool,
+    /// A test's: a run of ordered ingest opens at a key above the store's
+    /// greatest even where that key lies below the last partition's low
+    /// fence (`Db::run_opens_at` passed over), as a writer before the
+    /// check did, so that a test makes the store such a writer left.
+    #[cfg(feature = "testing")]
+    #[doc(hidden)]
+    pub run_opens_below_fence: bool,
     /// A test's: the first manifest slot the open writes is torn, the
     /// first half of its image written and the write failed, and the open
     /// answers that failure (`Db::tear_next_slot_write` is the segment
@@ -5637,6 +5644,15 @@ impl Options {
         false
     }
     #[cfg(feature = "testing")]
+    fn run_opens_below_fence(&self) -> bool {
+        self.run_opens_below_fence
+    }
+    #[cfg(not(feature = "testing"))]
+    #[inline(always)]
+    fn run_opens_below_fence(&self) -> bool {
+        false
+    }
+    #[cfg(feature = "testing")]
     fn tear_open_slot_write(&self) -> bool {
         self.tear_open_slot_write
     }
@@ -5781,6 +5797,8 @@ impl Default for Options {
             fail_open_dir_sync: false,
             #[cfg(feature = "testing")]
             merge_past_recs: false,
+            #[cfg(feature = "testing")]
+            run_opens_below_fence: false,
             #[cfg(feature = "testing")]
             tear_open_slot_write: false,
             #[cfg(feature = "testing")]
@@ -55296,7 +55314,7 @@ impl Db {
     fn run_opens_at(&self, key: &[u8]) -> bool {
         let segs = self.segs();
         let np = segs.partition_point(|s| s.level > 0);
-        np == 0 || key >= segs[np - 1].lo.as_slice()
+        np == 0 || key >= segs[np - 1].lo.as_slice() || self.opts.run_opens_below_fence()
     }
 
     /// Never asked over a shared live table, whose writes go to it before
@@ -57257,7 +57275,8 @@ impl Db {
         debug_assert!(
             np == 0
                 || table.is_empty()
-                || table.key_of(table.entry(0)) >= self.segs()[np - 1].lo.as_slice(),
+                || table.key_of(table.entry(0)) >= self.segs()[np - 1].lo.as_slice()
+                || self.opts.run_opens_below_fence(),
             "a run's piece laid over the last partition holds a key below its fence"
         );
         let name = if np == 0 {

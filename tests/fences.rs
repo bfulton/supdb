@@ -2745,3 +2745,105 @@ fn a_key_below_the_last_fence_after_a_reopen_merges_into_its_partition() {
 fn a_key_below_the_last_fence_after_a_rollback_merges_into_its_partition() {
     a_key_below_the_last_fence_merges_into_its_partition(CountedAgain::Rollback);
 }
+
+/// A store a writer before `Db::run_opens_at` left: a run of ordered
+/// ingest opened at a key above the store's greatest and below the last
+/// partition's low fence, and its piece laid over that partition, made
+/// through the seam that passes the check over
+/// (`Options::run_opens_below_fence`). The store, closed, its directory,
+/// the piece's key and the fence, the premise asserted here: a piece
+/// named over the fence whose first key lies below it.
+fn a_piece_below_its_fence(name: &str) -> (PathBuf, Vec<u8>, Vec<u8>) {
+    let (db, d, greatest, fence) = emptied_last_partition(name, CountedAgain::Reopen);
+    drop(db);
+    let mut db = Db::open(
+        &d,
+        Options {
+            run_opens_below_fence: true,
+            ..emptied_options()
+        },
+    )
+    .unwrap();
+    let pieces = |d: &std::path::Path| -> Vec<String> {
+        seg_names(d)
+            .into_iter()
+            .filter(|n| n.starts_with("pcs-"))
+            .collect()
+    };
+    let before = pieces(&d);
+    let k = append_between(&mut db, &greatest, &fence);
+    drop(db);
+    let laid: Vec<String> = pieces(&d)
+        .into_iter()
+        .filter(|n| !before.contains(n))
+        .collect();
+    let hex: String = fence.iter().map(|b| format!("{b:02x}")).collect();
+    assert!(
+        laid.iter().any(|n| n.contains(&hex)),
+        "premise: a piece named over the fence {:?} laid: {laid:?}",
+        String::from_utf8_lossy(&fence)
+    );
+    (d, k, fence)
+}
+
+/// The store a writer before the check left, opened by today's: what the
+/// piece's key reads, by point and by scan, and whether a merge over the
+/// last partition and a `settle` after it are answered.
+#[test]
+fn a_piece_laid_below_its_fence_by_a_writer_before_the_check() {
+    let (d, k, fence) = a_piece_below_its_fence("piece-below-fence");
+    let mut db = Db::open(&d, emptied_options()).unwrap();
+    let point = values_of(&db, &k);
+    let mut scanned = false;
+    db.scan(&k, 1, kv(&mut |s, _| scanned |= s == k.as_slice()))
+        .unwrap();
+    for i in 0..7 {
+        let mut t = fence.clone();
+        t.extend_from_slice(format!("-{i}").as_bytes());
+        db.append(&t, b"above");
+    }
+    db.commit().unwrap();
+    let flushed = db.flush();
+    let settled = db.settle();
+    let committed = {
+        db.append(&fence, b"again");
+        db.commit()
+    };
+    let mut later = Vec::new();
+    for life in 0..2 {
+        if life == 1 {
+            drop(db);
+            db = Db::open(&d, emptied_options()).unwrap();
+        }
+        for round in 0..3 {
+            for i in 0..2000 {
+                let mut t = fence.clone();
+                t.extend_from_slice(format!("-{life}{round}-{i:04}").as_bytes());
+                db.append(&t, b"above");
+            }
+            db.commit().unwrap();
+            db.append(&fence, b"closes");
+            let c = db.commit();
+            let st = db.settle();
+            let n: Vec<String> = seg_names(&d)
+                .into_iter()
+                .filter(|n| n.starts_with("pcs-"))
+                .collect();
+            later.push(format!(
+                "life {life} round {round}: commit {c:?} settle {st:?} pieces {n:?} k {:?}",
+                values_of(&db, &k)
+            ));
+        }
+        later.push(format!("life {life}: flush {:?}", db.flush()));
+    }
+    eprintln!(
+        "point {point:?}, scanned {scanned}, flush {flushed:?}, settle {settled:?}, commit {committed:?}\n{}",
+        later.join("\n")
+    );
+    assert_eq!(point, vec![b"between".to_vec()], "the point read");
+    assert!(scanned, "the scan");
+    flushed.unwrap();
+    settled.unwrap();
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
