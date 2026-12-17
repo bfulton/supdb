@@ -8582,11 +8582,6 @@ impl Wal {
     /// at this open, since the policy that wrote the directory was the
     /// last open's: a store that recycled and is opened recycling nothing
     /// meets the state its recycling left.
-    ///
-    /// `looked`, where given, is set where the walk took a record past one
-    /// that failed its check (under a cipher, `replay_view`): the file
-    /// holds records behind a hole the walk looked past, and the open
-    /// appends nothing behind it (`Db::open`).
     // The door (tests/data/door.txt): the log mapped through a handle vault::open gave.
     #[allow(clippy::disallowed_methods, clippy::disallowed_types)]
     #[allow(clippy::too_many_arguments)]
@@ -8597,7 +8592,6 @@ impl Wal {
         floor: u64,
         first: bool,
         named: Option<&mut u64>,
-        looked: Option<&mut bool>,
         link: &mut Option<vault::Link>,
         apply: impl FnMut(u8, u64, &[u8], &[u8]),
         fill: impl FnMut(u64, u64) -> Result<u64>,
@@ -8626,8 +8620,7 @@ impl Wal {
         #[cfg(unix)]
         let _ = mapped.advise(memmap2::Advice::Sequential);
         let buf: &[u8] = &mapped;
-        let walked =
-            Wal::replay_view(path, buf, id, from, floor, first, looked, link, apply, fill)?;
+        let walked = Wal::replay_view(path, buf, id, from, floor, first, link, apply, fill)?;
         // What the file's page headers name, for the caller that holds
         // them to where the history ends: read through this view and
         // behind the walk, which has been over every page the log's
@@ -8649,7 +8642,6 @@ impl Wal {
         from: u64,
         floor: u64,
         first: bool,
-        looked: Option<&mut bool>,
         link: &mut Option<vault::Link>,
         apply: impl FnMut(u8, u64, &[u8], &[u8]),
         fill: impl FnMut(u64, u64) -> Result<u64>,
@@ -8670,13 +8662,9 @@ impl Wal {
             return Wal::replay_frames(buf, paged, id, from, floor, first, apply, fill);
         };
         #[cfg(not(feature = "cipher"))]
-        {
-            let _ = looked;
-            match v {}
-        }
+        match v {}
         #[cfg(feature = "cipher")]
         return {
-            let mut looked = looked;
             // Under a cipher: the records unsealed, one after another to the
             // first that fails its check, into the frames a plain log holds
             // behind a plain header of the file's kind; those walked as a plain
@@ -8753,12 +8741,7 @@ impl Wal {
                     &mut frames,
                     |plain| wal_batch_first(plain, seed).map(|s| s <= from),
                 ) {
-                    Ok(true) => {
-                        if let Some(l) = looked.as_deref_mut() {
-                            *l = true;
-                        }
-                        continue;
-                    }
+                    Ok(true) => continue,
                     Ok(false) => break,
                     Err(_) if budget.spent() => break,
                     Err(e) => return Err(e),
@@ -53109,7 +53092,6 @@ impl Db {
                         at,
                         i == 0,
                         None,
-                        None,
                         &mut None,
                         |_, _, _, _| {},
                         &mut fill,
@@ -53255,9 +53237,6 @@ impl Db {
         // number is not the one after the record before it begins a
         // batch.
         let mut replayed_commits: Vec<u32> = Vec::with_capacity(wal_ids.len());
-        // Which files the walk took a record of past one that failed its
-        // check (`Wal::replay`): records stand behind a hole in the file.
-        let mut looked_past: Vec<bool> = Vec::with_capacity(wal_ids.len());
         let mut last_seq: Option<u64> = None;
         // The numbers the pieces of runs taken at an open hold, here or
         // above: no frame has them, and none is missing.
@@ -53291,7 +53270,6 @@ impl Db {
         for (i, &id) in wal_ids.iter().enumerate() {
             Wal::link_from_slot(slot_link, id, &mut link);
             let mut commits = 0u32;
-            let mut looked = false;
             let (next, valid, ended) = Wal::replay(
                 &Db::wal_path(dir, id),
                 id,
@@ -53299,7 +53277,6 @@ impl Db {
                 if held.is_some() { sealed } else { from },
                 i == 0,
                 Some(&mut named),
-                Some(&mut looked),
                 &mut link,
                 |kind, seq, k, v| {
                     if last_seq.and_then(|s| s.checked_add(1)) != Some(seq) {
@@ -53354,7 +53331,6 @@ impl Db {
             // (`replay_frames`), and the sequence the fill reached.
             applied.push(next != from && !ended);
             replayed_commits.push(commits);
-            looked_past.push(looked);
             from = next;
             valid_len = valid;
             replay_log_bytes += valid;
@@ -53439,7 +53415,7 @@ impl Db {
             .zip(&replayed_commits)
             .filter(|&(id, _)| !log_synced.contains(id))
             .fold(0u32, |n, (_, &c)| n.saturating_add(c));
-        let mut loose_wals: Vec<PathBuf> = (0..live_wal.min(applied.len()))
+        let loose_wals: Vec<PathBuf> = (0..live_wal.min(applied.len()))
             .filter(|&i| unsynced(i))
             .map(|i| Db::wal_path(dir, wal_ids[i]))
             .collect();
@@ -53617,14 +53593,14 @@ impl Db {
         // Older WALs are kept, not swept: their records are in the
         // memtable and the memtable is not durable. They retire at the
         // next seal, when a named segment covers them.
-        let mut retiring: Vec<PathBuf> = wal_ids
+        let retiring: Vec<PathBuf> = wal_ids
             .iter()
             .rev()
             .skip(1)
             .map(|&id| Db::wal_path(dir, id))
             .collect();
-        let mut wal_id = wal_ids.last().copied().unwrap_or(0);
-        let mut wal_path = Db::wal_path(dir, wal_id);
+        let wal_id = wal_ids.last().copied().unwrap_or(0);
+        let wal_path = Db::wal_path(dir, wal_id);
         // A batch that never committed is cut off before anything is
         // appended behind it: left in place, its records would sit in front
         // of the next batch's commit frame and be adopted by it.
@@ -53648,28 +53624,6 @@ impl Db {
                 }
             }
         }
-        // A live file whose walk took a record past one that failed its
-        // check holds records behind a hole, and is appended to no more:
-        // this life's records go to the next file, begun after the last
-        // record the walk kept, as a rotation begins one. Appended behind
-        // the hole, they changed the walk of the file at the next open --
-        // the look past a failed record searches every place past it, and
-        // a record of this life's could answer it first -- and that walk,
-        // refusing a batch above the floor, cut the file back to the hole
-        // with every commit this life had synced. The file is closed as a
-        // rotation closes one: loose where nothing synced what the walk
-        // applied, the new file's header saying so, and retired by the
-        // next seal; the new name's barrier is the first sync by policy's,
-        // before anything is acknowledged into it.
-        let begun_past = looked_past.get(live_wal).copied().unwrap_or(false);
-        if begun_past {
-            if !cut && live_wal < applied.len() && unsynced(live_wal) {
-                loose_wals.push(wal_path.clone());
-            }
-            retiring.insert(0, wal_path.clone());
-            wal_id += 1;
-            wal_path = Db::wal_path(dir, wal_id);
-        }
         // A header written now, over a file replay found without one, says
         // whether a file before it is loose.
         let kind = if loose_wals.is_empty() {
@@ -53680,13 +53634,13 @@ impl Db {
         // What the live file holds needs no sync where the replay applied
         // none of its frames, or the open synced it: above, or at its torn
         // tail's cut just now.
-        let settled = begun_past || cut || live_wal >= applied.len() || !unsynced(live_wal);
+        let settled = cut || live_wal >= applied.len() || !unsynced(live_wal);
         // And the directory that names the files it replayed and did not
         // sync: a file a killed process rotated into had its name behind
         // no barrier (`rotate_wal`), and the first sync by policy, which
         // makes its frames durable, owes its name the same (`sync_wal`).
         let replayed_dir_owed =
-            begun_past || (0..applied.len()).any(|i| unsynced(i) && !(cut_named && i == live_wal));
+            (0..applied.len()).any(|i| unsynced(i) && !(cut_named && i == live_wal));
         // The live file goes on after the last record its walk kept; a file
         // with no header yet takes the link the history before it ends at.
         // So does the file the log ended at, which is cut to its header:
@@ -55041,7 +54995,6 @@ impl Db {
                 at,
                 i == 0,
                 None,
-                None,
                 &mut None,
                 |_, _, _, _| {},
                 &mut fill,
@@ -55199,7 +55152,6 @@ impl Db {
                 at,
                 if sealed_floor { sealed } else { at },
                 i == 0,
-                None,
                 None,
                 &mut link,
                 |_, _, _, _| {},
@@ -56567,7 +56519,6 @@ impl Db {
                     next,
                     from,
                     true,
-                    None,
                     None,
                     &mut None,
                     &mut apply,
@@ -87988,7 +87939,6 @@ mod wal_frames {
             from,
             from,
             true,
-            None,
             None,
             &mut None,
             |kind, _, k, v| {

@@ -14,20 +14,20 @@ such citation to its commit.
 
 ## High priority
 
-- [ ] **A sealed log appended behind a hole by a writer from before the
-  open began the next file past it.** Such a writer's open looked past a
-  record of its live log that failed its check, found the record behind
-  it by its nonce's count alone, and appended its life's records behind
-  the hole, which `Db::open` now does not: it begins the next log file.
-  The look past the hole in the file that writer left can find one of its
-  life's records first, by a count that starts again at each life, and
-  refuses it as a batch above the floor. Its open then cuts the file back
-  to the hole, with every commit that life synced; where the life rotated
-  past it, the open refuses with "wal sequence gap" and removes nothing.
-  Done when an open finds such a file and walks it to the records that
-  follow one another past the hole, or refuses it with words that name
-  the hole, held by a test whose store a seam makes with the next file
-  passed over.
+- [ ] **An open under a cipher that looked past a torn record of its live
+  log appends behind it, and the open after can cut what that life
+  synced.** The look past a failed record (`LogCipher::by_nonce`) matches
+  a record by its nonce's count alone, and a later life's records start
+  the count again under a new prefix; once the file has grown, the look
+  finds that life's record first, refuses it as a batch above the floor,
+  and the open cuts the file back to the torn record with every commit
+  that life synced (seed 1000790 of `cipher-rollback`). A first fix, the
+  open beginning the next log file where its walk looked past a hole
+  (a87e743cd in this request's history), held that seed and its own test
+  at every cut, and at depth refused an open after a power cut (seed
+  1006224 of `cipher`) and lost synced commits after one (seed 1048349).
+  Done when a fix holds the three seeds, each at the phase that decides
+  it, and the `cipher` and `cipher-rollback` sets over 1000000..1050000.
 
 - [ ] **A piece of ordered ingest laid below its partition's fence, in a
   store written before the run's open checked it.** Such a writer opened a
@@ -492,6 +492,15 @@ such citation to its commit.
   the store made ends that thread and fails nothing. Done when a panic on
   any thread of a store fails the run that saw it, in the fuzz and in the
   tests' binaries, with a red input.
+- [ ] **The fuzz's seal step arms its failure after the batch's commit**,
+  so a background seal of the batch can pass the step on one store before
+  its arm, and the check that both stores or neither come to it fails
+  (seed 1014052 of `rollback`, about one run in five); armed on both
+  before the batch's write and commit (e8ad058ab in this request's
+  history) a seal met the arm before `commit r` in seeds 1005831, 1006184,
+  1011089 and 1011576. Done when the batch's seal is held behind the arm
+  on both stores through a seam, held to 1014052's phase, to those four
+  seeds, and to the three rollback sets over 1000000..1012000.
 - [ ] **A store under a cipher under a bound.** Its close and a read's
   settle, which killed it at five million keys under 640 MiB, hold nothing
   of the cache: twelve lag sweeps of twelve passed at `471ec44`, at worst
