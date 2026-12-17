@@ -31,19 +31,13 @@ fn scans(blob: &Blob<MmapBytes>, starts: &[[u8; 16]], len: usize) -> (usize, u64
     (seen, std::hint::black_box(sum))
 }
 
-/// The segment's seed pinned for the count (scripts/cost.sh) where the
-/// engine takes it as an option (`cfg(supdb_testing)`), from
-/// `SUPDB_HASH_SEED`; a tree before it reads that in the library.
-#[cfg(supdb_testing)]
+/// The segment's seed pinned for the count (scripts/cost.sh), as an
+/// option, from `SUPDB_HASH_SEED`.
 fn seg_opts() -> SegmentOptions {
     SegmentOptions {
         seed: supdb_bench::engines::hash_seed_env().map(supdb::flatindex::Seed::from_words),
         ..SegmentOptions::default()
     }
-}
-#[cfg(not(supdb_testing))]
-fn seg_opts() -> SegmentOptions {
-    SegmentOptions::default()
 }
 
 fn main() {

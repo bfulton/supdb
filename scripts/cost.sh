@@ -238,25 +238,6 @@ if ! git -C "$ROOT" worktree add -f --detach "$SRC" "$BASE" >"$W/out/worktree.lo
     echo "cost: the worktree of BASE '$BASE' could not be made; see $W/out/worktree.log"
     exit 2
 fi
-# The shape of a tree whose library has the tests' seams behind a feature
-# (`testing` in its Cargo.toml): its probes take the count's pins as options
-# (`Options::hash_seed`, `Options::idle_sleep`, `Options::memory_budget`),
-# where a tree before it pins them from the environment in the library and
-# through its seam. The probes are the head's on both sides and are compiled
-# with one cfg, `supdb_testing`, on a side whose tree has the feature, and
-# without it on one whose tree has not (bench/examples/land_probe.rs). The
-# rule is for a base from before the feature, and it ends itself: a base
-# that has it too is refused, so that the probes' branches for the shape
-# before are taken out. A base that is HEAD is the tree counted against
-# itself (scripts/cost-red.sh), which has no shape before to count.
-marked() { # tree: whether its library has the `testing` feature
-    grep -q '^testing = \[\]' "$1/Cargo.toml"
-}
-if marked "$SRC" && marked "$HEAD_TREE" &&
-    [ "$(git -C "$ROOT" rev-parse "$BASE^{commit}")" != "$(git -C "$ROOT" rev-parse HEAD)" ]; then
-    echo "cost: both sides have the \`testing\` feature: take the probes' branches for the shape before it (\`cfg(not(supdb_testing))\`) and the cfg out of scripts/cost.sh; nothing counted"
-    exit 2
-fi
 # The suite's code a toggle counts through, the same text on both sides: a
 # probe's toggle names the suite's function (`supdb_get`, `supdb_range`), the
 # engine's read is inlined into it, and the suite's sources are each side's
@@ -424,12 +405,9 @@ build() { # side [cargo option ...]: the build directory built into the one targ
     side=$1
     shift
     : >"$W/out/build-$side.log"
-    shape=""
-    if marked "$SRC"; then shape="--cfg supdb_testing"; fi
-    echo "cost: the $side side's probes built with: ${shape:-no cfg}${*:+, $*}"
+    echo "cost: the $side side's probes built${*:+ with: $*}"
     for e in $EX; do
-        # shellcheck disable=SC2086
-        if ! (cd "$SRC/bench" && CARGO_TARGET_DIR="$T" cargo rustc --release --example "$e" "$@" -- -C "link-arg=$PROBE_LINK" $shape) \
+        if ! (cd "$SRC/bench" && CARGO_TARGET_DIR="$T" cargo rustc --release --example "$e" "$@" -- -C "link-arg=$PROBE_LINK") \
             >>"$W/out/build-$side.log" 2>&1; then
             echo "cost: the $side build failed; see $W/out/build-$side.log"
             exit 2

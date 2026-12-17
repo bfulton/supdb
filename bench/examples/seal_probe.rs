@@ -34,21 +34,14 @@ fn seal(
     keys.len() as u64
 }
 
-/// The segment's seed pinned for the count (scripts/cost.sh) where the
-/// engine takes it as an option (`cfg(supdb_testing)`), from
-/// `SUPDB_HASH_SEED`; a tree before it reads that in the library. Read once,
-/// outside the count's toggle: the suite's parse of the variable is no
-/// work of the engine's.
-#[cfg(supdb_testing)]
+/// The segment's seed pinned for the count (scripts/cost.sh), as an
+/// option, from `SUPDB_HASH_SEED`. Read once, outside the count's toggle:
+/// the suite's parse of the variable is no work of the engine's.
 fn seg_opts() -> SegmentOptions {
     SegmentOptions {
         seed: supdb_bench::engines::hash_seed_env().map(supdb::flatindex::Seed::from_words),
         ..SegmentOptions::default()
     }
-}
-#[cfg(not(supdb_testing))]
-fn seg_opts() -> SegmentOptions {
-    SegmentOptions::default()
 }
 
 fn main() {
