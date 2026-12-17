@@ -10679,6 +10679,12 @@ struct Seg {
     /// values alone come to where its keys are one width, as the stride
     /// form asks (`Seg::stride_bytes`).
     key0_len: u32,
+    /// A `pcs-` piece whose first key lies below the low fence its name
+    /// gives: a run of ordered ingest a writer before `Db::run_opens_at`
+    /// opened below the last partition's fence and laid over it. Found
+    /// where the open reads the first key anyway, and answered by the
+    /// store's open (`Db::widen_below_fence`).
+    below_fence: bool,
     /// The key index's slot table, the address of its first slot and the
     /// mask a hash takes a slot by (`Blob::slot_table`), or zeros for an
     /// index without one: taken at the open, so a read's ask for its slot
@@ -16650,7 +16656,8 @@ impl Seg {
         // The common prefix, once, off the first key, so a seek's prefix
         // check reads no record.
         let mut key0_len = 0u32;
-        if let Some(first) = blob.key_at(0) {
+        let first = blob.key_at(0);
+        if let Some(first) = first {
             ord.learn_prefix(first);
             key0_len = first.len() as u32;
         }
@@ -16683,6 +16690,10 @@ impl Seg {
             } else {
                 Some(unhex(f[3]).ok_or_else(|| err("segment fence is malformed"))?)
             };
+            // The first key against the fence the name gives, on the key
+            // the prefix was learned from: no read of its own. An empty
+            // fence is below every key, and no compare is made of it.
+            let below_fence = !lo.is_empty() && first.is_some_and(|k| k < lo.as_slice());
             let (bloom, tombs) = match facts {
                 Some(f) => f,
                 None => {
@@ -16724,6 +16735,7 @@ impl Seg {
                 z_warmed: std::sync::atomic::AtomicBool::new(false),
                 z_ahead_cold: std::sync::atomic::AtomicBool::new(false),
                 heads: std::sync::Mutex::new(None),
+                below_fence,
             });
         }
         if let Some(rest) = name
@@ -16777,6 +16789,7 @@ impl Seg {
                 z_warmed: std::sync::atomic::AtomicBool::new(false),
                 z_ahead_cold: std::sync::atomic::AtomicBool::new(false),
                 heads: std::sync::Mutex::new(None),
+                below_fence: false,
             });
         }
         // L0: the Bloom from the writer where it had the keys' hashes, and
@@ -16823,6 +16836,7 @@ impl Seg {
             z_warmed: std::sync::atomic::AtomicBool::new(false),
             z_ahead_cold: std::sync::atomic::AtomicBool::new(false),
             heads: std::sync::Mutex::new(None),
+            below_fence: false,
         })
     }
 
@@ -32469,6 +32483,10 @@ struct Shared {
     /// its own check after; see `Db::pending_checks`.
     #[cfg(feature = "testing")]
     pending_checks: [u64; 2],
+    /// The pieces the open found below the fence their names give and
+    /// widened (`Db::widen_below_fence`); see `Db::pieces_widened`.
+    #[cfg(feature = "testing")]
+    pieces_widened: usize,
     /// A test's: the store writes as a release from before `Seg::bare`
     /// did (`Db::write_as_older_release`).
     as_older: std::sync::atomic::AtomicBool,
@@ -51560,11 +51578,14 @@ impl Db {
         Db::name_field(name, 0)
     }
 
-    /// Whether a segment's name takes `key` in: a `par-` or `pcs-` name's
-    /// fences, `[lo, hi)` with an empty high fence unbounded, which are the
-    /// segment's (`Seg::open`); a name with none -- a `seg-` name -- or one
+    /// Whether a segment's name takes `key` in: a `par-` name's fences,
+    /// `[lo, hi)` with an empty high fence unbounded, which are the
+    /// segment's (`Seg::open`), and a `pcs-` name's high fence, since a
+    /// piece may hold keys below the low fence its name gives
+    /// (`Seg::below_fence`); a name with none -- a `seg-` name -- or one
     /// that does not read as two fences takes in every key.
     fn name_takes(name: &str, key: &[u8]) -> bool {
+        let piece = name.starts_with("pcs-");
         let Some(rest) = name
             .strip_prefix("par-")
             .or_else(|| name.strip_prefix("pcs-"))
@@ -51579,7 +51600,7 @@ impl Db {
         let Some(lo) = unhex(lo) else {
             return true;
         };
-        if key < lo.as_slice() {
+        if !piece && key < lo.as_slice() {
             return false;
         }
         hi.is_empty() || unhex(hi).is_none_or(|h| key < h.as_slice())
@@ -51911,6 +51932,8 @@ impl Db {
                 bare_walks: [AtomicU64::new(0), AtomicU64::new(0)],
                 #[cfg(feature = "testing")]
                 pending_checks: [0, 0],
+                #[cfg(feature = "testing")]
+                pieces_widened: 0,
                 as_older: std::sync::atomic::AtomicBool::new(false),
                 cond_hold: std::sync::atomic::AtomicU8::new(0),
                 z: zfile::ZEvents::default(),
@@ -53570,6 +53593,16 @@ impl Db {
             let to = slot.write_shape(dir, mseq, sealed, (needs_log, true), &live, false)?;
             synced[to] = mseq;
         }
+        // A piece laid below the fence its name gives, by a writer before
+        // the run's open checked it (`Seg::below_fence`): read and merged
+        // from where its keys lie. Nothing is written for it here.
+        let widened = if segs.iter().any(|s| s.below_fence) {
+            Db::widen_below_fence(&mut segs)
+        } else {
+            0
+        };
+        #[cfg(not(feature = "testing"))]
+        let _ = widened;
         let mut segs: Vec<std::sync::Arc<Seg>> =
             segs.into_iter().map(std::sync::Arc::new).collect();
         // Whether a segment's reader left pieces to its reads: its handles'
@@ -53788,6 +53821,8 @@ impl Db {
             bare_walks: [AtomicU64::new(bare_walked), AtomicU64::new(bare_found)],
             #[cfg(feature = "testing")]
             pending_checks: [pending_read.len() as u64, pending_again],
+            #[cfg(feature = "testing")]
+            pieces_widened: widened,
             as_older: std::sync::atomic::AtomicBool::new(false),
             cond_hold: std::sync::atomic::AtomicU8::new(0),
             z: zev,
@@ -60483,6 +60518,51 @@ impl Db {
             .collect()
     }
 
+    /// Each piece of `segs` whose first key lies below the low fence its
+    /// name gives (`Seg::below_fence`) taken as a piece over the
+    /// partitions from the one that holds that key up to its own: its low
+    /// fence that partition's. Such a piece is a run of ordered ingest a
+    /// writer before `Db::run_opens_at` opened at a key above the store's
+    /// greatest and below the last partition's fence, and laid over that
+    /// partition; by its name's fence a read never asked it for the keys
+    /// below, and a merge over it found them outside every fence it was
+    /// given ("merge slices leave a key unassigned"). Widened, it is
+    /// aligned to no partition, as a piece cut at fences a merge replaced
+    /// is: a read walks every piece, oldest first (`sort_segs`), and the
+    /// merge over its range takes the partitions it spans
+    /// (`resolve_fences`), lays its keys over them and retires it. Taken
+    /// again from the piece's own first key at every open until then: the
+    /// open writes, renames and removes nothing for it. The count widened.
+    #[cold]
+    #[inline(never)]
+    fn widen_below_fence(segs: &mut [Seg]) -> usize {
+        let parts: Vec<(Vec<u8>, Option<Vec<u8>>)> = segs
+            .iter()
+            .filter(|s| s.level > 0)
+            .map(|s| (s.lo.clone(), s.hi.clone()))
+            .collect();
+        let mut widened = 0;
+        for s in segs.iter_mut().filter(|s| s.below_fence) {
+            let Some(first) = s.blob.0.key_at(0) else {
+                continue;
+            };
+            // The partition whose range holds the first key; the empty
+            // fence of the first where none stands, which is below every
+            // key.
+            let lo = parts
+                .iter()
+                .find(|(lo, hi)| {
+                    (lo.is_empty() || lo.as_slice() <= first)
+                        && hi.as_ref().is_none_or(|h| first < h.as_slice())
+                })
+                .map(|p| p.0.clone())
+                .unwrap_or_default();
+            s.lo = lo;
+            widened += 1;
+        }
+        widened
+    }
+
     fn l0_aligned_of(segs: &[std::sync::Arc<Seg>]) -> bool {
         let np = segs.partition_point(|s| s.level > 0);
         let (parts, l0) = segs.split_at(np);
@@ -66333,6 +66413,23 @@ impl Db {
             w[0].load(AtomicOrdering::Relaxed),
             w[1].load(AtomicOrdering::Relaxed),
         )
+    }
+
+    /// A test's: the pieces this store's open found laid below the fence
+    /// their names give, and read and merged from where their keys lie
+    /// (`Db::widen_below_fence`).
+    #[cfg(feature = "testing")]
+    #[doc(hidden)]
+    pub fn pieces_widened(&self) -> usize {
+        self.shared.pieces_widened
+    }
+
+    /// A test's: whether the live table is a run of ordered ingest's.
+    #[cfg(feature = "testing")]
+    #[doc(hidden)]
+    pub fn live_ordered(&self) -> bool {
+        let _op = self.op();
+        self.mem().ordered
     }
 
     /// A test's: the pending segments the open read back whole before it
