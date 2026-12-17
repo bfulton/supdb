@@ -2112,17 +2112,41 @@ size: a bar hides the knee, and the knee is the finding.
   in which every arm ran once, and a round's factor is the engine's
   sample against the comparator's in the direction the quantity is good.
   Won: ahead by more than 5% on average, the geometric mean of the
-  rounds' factors, and behind by more than 5% in no round. Lost is the
-  mirror, the two arms exchanged. Otherwise level. Where the two arms'
+  rounds' factors, and behind by more than 5% in no round. A mixed win:
+  ahead by more than 5% on average, with a round behind by more than 5%.
+  Lost and a mixed loss are the mirrors, the two arms exchanged.
+  Otherwise level: the average within 5% either way. Where the two arms'
   samples are not the same rounds (they hold different counts, or one
   holds fewer than the reps it ran, as after a cold cell refused) the
   cell is unpaired and has no verdict. The titles word a comparator by
-  the verdict (ahead, level, behind, and no word for an unpaired one),
-  the factor beside the word the ratio of the two medians, and `bench
-  cells` lists it at every rung and counts it by comparator, both from
-  one function (`cells::standing`) over the same rows. The disk's bytes,
-  which the gate judges by nothing, are prices there: listed by their
-  factors and counted apart, in no count of won, level or lost.
+  the verdict (ahead, level, behind, a mixed one "on mixed rounds", and
+  no word for an unpaired one), the factor beside the word the rounds'
+  mean, and `bench cells` lists it at every rung and counts it by
+  comparator under the six words, both from
+  one function (`cells::standing`) over the same rows.
+- The cells are the times (rates, and the latencies of operations) and
+  three amplifications. Read amplification is every byte the device
+  reads an operation, on every thread, the background's included: a
+  bounded row's `read_bytes_per_op` and `bg_read_bytes_per_op` summed
+  round by round, derived where the row is read
+  (`device_read_bytes_per_op`). Write amplification is the device's
+  bytes written a byte stored over the load (`device_bytes_per_byte`),
+  and space amplification the store's files a byte stored
+  (`bytes_on_disk_per_byte`, and `held_disk_bytes_per_byte` under a held
+  snapshot). Stored bytes are a cell like any other: the design may
+  spend them for its rates, an acceptable loss, and the cell still reads
+  lost. The list is of the cells (`cells::diagnostic`): a quantity is a
+  cell only as a time, named as a rate or a duration, or as one of the
+  three, and anything else is a diagnostic, so a quantity the suite
+  gains is one until it is named a cell. The diagnostics today: which
+  thread read, the faults, the refaults, the device's latency an I/O,
+  the two parts of the load's device bytes, the memory a held snapshot
+  kept, the batches a kill took, the bytes an open read and the
+  records. A diagnostic is recorded and drawn, has no verdict and is in
+  no count, and its figure's title says what it shows and names no
+  comparator. Read amplification under one byte an
+  operation is read as one byte, so a cell both arms read next to
+  nothing in is level.
 - A figure is a comparison: in the memory guarantee, whose two arms do
   not run the same workloads, a cell one arm has alone is drawn nowhere.
 - One typeface, two sizes. Black on white. A palette that reads in
