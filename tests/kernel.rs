@@ -91,11 +91,18 @@ fn held(d: &Path) -> Vec<usize> {
 }
 
 /// The failing step: a commit of batch 5 (`wal`), or a seal after the five
-/// (`seal`).
+/// (`seal`). A seal's fsyncs are its thread's, after `Db::seal` has
+/// answered; the step holds them by `Db::settle`, which waits for the seal
+/// in flight and answers a failure the store keeps. Its answer is both
+/// calls' being `Ok`.
 fn failing(case: &str, db: &mut Db) -> Vec<bool> {
     match case {
         "wal" => batches(db, 5, 6),
-        _ => vec![db.seal().is_ok()],
+        _ => {
+            let sealed = db.seal().is_ok();
+            let settled = db.settle().is_ok();
+            vec![sealed && settled]
+        }
     }
 }
 
