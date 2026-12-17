@@ -6255,9 +6255,10 @@ struct Wal {
     /// Whether the log builds no frames (`Options::held_frames` off): a
     /// record and a commit take their sequence numbers and write nothing.
     frameless: bool,
-    /// Whether a batch with no frames is being staged: records taken since
-    /// the last commit, under `frameless`.
-    unframed_staged: bool,
+    /// The records of the batch being staged with no frames, under
+    /// `frameless`: the sequence numbers taken since the last commit,
+    /// which a batch that is dropped gives back (`unstage`).
+    unframed_staged: u64,
     /// What this file's held batches came to: the bytes dropped unwritten
     /// as covered, the bytes written out by a spill, and the spills
     /// (`Db::wal_held`).
@@ -7135,7 +7136,7 @@ impl Wal {
             marks: std::collections::VecDeque::new(),
             hold: None,
             frameless: false,
-            unframed_staged: false,
+            unframed_staged: 0,
             held_dropped: 0,
             held_spilled: 0,
             spills: 0,
@@ -7383,7 +7384,7 @@ impl Wal {
                 marks: std::collections::VecDeque::new(),
                 hold: None,
                 frameless: false,
-                unframed_staged: false,
+                unframed_staged: 0,
                 held_dropped: 0,
                 held_spilled: 0,
                 spills: 0,
@@ -7440,7 +7441,7 @@ impl Wal {
             marks: std::collections::VecDeque::new(),
             hold: None,
             frameless: false,
-            unframed_staged: false,
+            unframed_staged: 0,
             held_dropped: 0,
             held_spilled: 0,
             spills: 0,
@@ -7644,7 +7645,7 @@ impl Wal {
             marks: std::collections::VecDeque::new(),
             hold: None,
             frameless: false,
-            unframed_staged: false,
+            unframed_staged: 0,
             held_dropped: 0,
             held_spilled: 0,
             spills: 0,
@@ -7705,7 +7706,7 @@ impl Wal {
     fn record(&mut self, kind: u8, key: &[u8], value: &[u8]) {
         if self.frameless {
             self.seq += 1;
-            self.unframed_staged = true;
+            self.unframed_staged += 1;
             return;
         }
         wal_record(&mut self.pending, self.seq, kind, key, value);
@@ -7725,9 +7726,9 @@ impl Wal {
     fn mark_commit(&mut self) {
         if self.frameless {
             // The commit's number, as its frame would have taken it.
-            if self.unframed_staged {
+            if self.unframed_staged != 0 {
                 self.seq += 1;
-                self.unframed_staged = false;
+                self.unframed_staged = 0;
             }
             return;
         }
@@ -7739,7 +7740,7 @@ impl Wal {
     /// Whether a batch is being staged: frames no commit frame has closed
     /// and given to the log.
     fn staged(&self) -> bool {
-        self.pending.len() > self.batch_at || self.unframed_staged
+        self.pending.len() > self.batch_at || self.unframed_staged != 0
     }
 
     /// The log made to hold its committed batches in the process, `cap`
@@ -7824,13 +7825,16 @@ impl Wal {
     /// is as the last commit left it. What a commit that fails and a
     /// rollback do (`Db::drop_staged`); a failed write has taken its
     /// commit frame back already (`put_back`, `write`). A log with no
-    /// frames forgets that anything was staged and keeps the numbers
-    /// spent: nothing holds its sequence to a count, since no frame of it
-    /// is ever read.
+    /// frames gives back the numbers its records took by their count
+    /// (`unframed_staged`), having no frame to read the first of them
+    /// from: a run of ordered ingest begins at the log's next number and,
+    /// with nothing owed a sync, says everything before it was synced
+    /// (`RUN_NOTE_CHAINED`), so a number no record holds would stand
+    /// before the run as a gap, which the open refuses as a record lost.
     #[cold]
     #[inline(never)]
     fn unstage(&mut self) {
-        self.unframed_staged = false;
+        self.seq -= std::mem::take(&mut self.unframed_staged);
         if self.pending.len() > self.batch_at {
             // A record frame is its length, a zero word and its sequence
             // number (`wal_record`): the first one staged holds the
@@ -35223,7 +35227,9 @@ pub struct Db {
     /// (`Db::wal_dir_barrier`); a barrier that failed is kept
     /// (`Db::lost`) and not retried.
     wal_dir_unsynced: bool,
-    /// Commits written since the last barrier, for `SyncPolicy::EveryN`.
+    /// Commits written since the last barrier, for `SyncPolicy::EveryN`,
+    /// and before the first the commits the open replayed from files of
+    /// the log it did not sync (`Db::open`): read back is not synced.
     unsynced: u32,
     /// The sequence below which every commit was durable when a `flush`
     /// last returned: its segments named by a slot on the device. Beside
@@ -53221,6 +53227,13 @@ impl Db {
         // out of the page cache, after a process kill, as readily as off
         // the device, so none of them is known durable.
         let mut applied: Vec<bool> = Vec::with_capacity(wal_ids.len());
+        // The commits replay applied of each file, for the count
+        // `SyncPolicy::EveryN` keeps (`Db::unsynced`): a commit's frame
+        // takes the number behind its last record's, so a record whose
+        // number is not the one after the record before it begins a
+        // batch.
+        let mut replayed_commits: Vec<u32> = Vec::with_capacity(wal_ids.len());
+        let mut last_seq: Option<u64> = None;
         // The numbers the pieces of runs taken at an open hold, here or
         // above: no frame has them, and none is missing.
         let mut run_held = |mut next: u64, upto: u64| -> Result<u64> {
@@ -53252,6 +53265,7 @@ impl Db {
         let mut links: Vec<Option<vault::Link>> = Vec::with_capacity(wal_ids.len());
         for (i, &id) in wal_ids.iter().enumerate() {
             Wal::link_from_slot(slot_link, id, &mut link);
+            let mut commits = 0u32;
             let (next, valid, ended) = Wal::replay(
                 &Db::wal_path(dir, id),
                 id,
@@ -53261,6 +53275,10 @@ impl Db {
                 Some(&mut named),
                 &mut link,
                 |kind, seq, k, v| {
+                    if last_seq.and_then(|s| s.checked_add(1)) != Some(seq) {
+                        commits = commits.saturating_add(1);
+                    }
+                    last_seq = Some(seq);
                     // A delete older than a run taken at this open, of a key
                     // at or above the run's first: written by a writer from
                     // before deletes raised the greatest key, which opened
@@ -53308,6 +53326,7 @@ impl Db {
             // A file the log ended at answers no frame of its own applied
             // (`replay_frames`), and the sequence the fill reached.
             applied.push(next != from && !ended);
+            replayed_commits.push(commits);
             from = next;
             valid_len = valid;
             replay_log_bytes += valid;
@@ -53382,6 +53401,16 @@ impl Db {
         // rewritten chained over files a power cut can still cut, and the
         // open after that cut would read the gap as a record lost.
         let unsynced = |i: usize| applied[i] && !log_synced.contains(&wal_ids[i]);
+        // The commits replay read back from files no sync of this open
+        // covered, which `SyncPolicy::EveryN` counts as it counts the
+        // commits this life writes: read back is not synced, so the count
+        // runs across a process's death, and the n-th commit since the
+        // last sync syncs them with its own.
+        let replayed_unsynced = wal_ids
+            .iter()
+            .zip(&replayed_commits)
+            .filter(|&(id, _)| !log_synced.contains(id))
+            .fold(0u32, |n, (_, &c)| n.saturating_add(c));
         let loose_wals: Vec<PathBuf> = (0..live_wal.min(applied.len()))
             .filter(|&i| unsynced(i))
             .map(|i| Db::wal_path(dir, wal_ids[i]))
@@ -54081,7 +54110,7 @@ impl Db {
             upkeep_big: 0,
             upkeep_hand: Hand::Lend,
             upkeep_file_first: false,
-            unsynced: 0,
+            unsynced: replayed_unsynced,
             flushed: 0,
             unframed_to: 0,
             phase_ns: [0; 3],
