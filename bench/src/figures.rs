@@ -15,6 +15,7 @@
 //! reports that the palette is not a saturated categorical one, which is
 //! true and intended.
 
+use crate::cells::{at_rung, standing, Reps, Standing, Verdict};
 use crate::gate::higher_is_better;
 use crate::row::{Guarantee, Row};
 use crate::run::{FLOOR_ARM, VALUE_SIZE};
@@ -127,7 +128,7 @@ fn workload_noun(w: &str) -> &'static str {
 /// The floors a run recorded, as medians: records per second for one
 /// durable framed append, bytes per second for one mapped sequential walk.
 #[derive(Default, Clone, Copy)]
-struct Floors {
+pub(crate) struct Floors {
     wal_ops_s: Option<f64>,
     scan_bytes_s: Option<f64>,
 }
@@ -154,16 +155,77 @@ fn floor_for(
     }
 }
 
-struct Point {
-    size: u64,
+pub(crate) struct Point {
+    pub(crate) size: u64,
     median: f64,
     lo: f64,
     hi: f64,
+    /// The reps the three are of, which a standing against a comparator
+    /// is read from (`cells::standing`).
+    pub(crate) samples: Vec<f64>,
+    /// The reps the arm ran at the rung (`reps_run`).
+    whole: usize,
 }
 
-struct Curve {
-    arm: String,
-    points: Vec<Point>,
+impl Point {
+    fn new(size: u64, samples: &[f64], whole: usize) -> Point {
+        let s = Samples::new(samples.to_vec());
+        let (lo, hi) = s.median_ci(CI_CONF);
+        Point {
+            size,
+            median: s.median(),
+            lo,
+            hi,
+            samples: s.values,
+            whole,
+        }
+    }
+
+    pub(crate) fn reps(&self) -> Reps<'_> {
+        Reps {
+            samples: &self.samples,
+            whole: self.whole,
+        }
+    }
+}
+
+/// The reps each arm of a row ran at each rung: the most samples any of
+/// its quantities holds there. A sample is pushed a rep, in the reps'
+/// order, so a quantity that holds as many is whole and its sample i is
+/// rep i; one that holds fewer was left out of some rep (a cold cell
+/// refused, a count with no reading), and which is not the samples' to say.
+fn reps_run(row: &Row) -> BTreeMap<(&str, u64), usize> {
+    let mut run: BTreeMap<(&str, u64), usize> = BTreeMap::new();
+    for m in &row.measurements {
+        if let Some(size) = m.size {
+            let n = run.entry((m.arm.as_str(), size)).or_default();
+            *n = (*n).max(m.samples.len());
+        }
+    }
+    run
+}
+
+pub(crate) struct Curve {
+    pub(crate) arm: String,
+    pub(crate) points: Vec<Point>,
+}
+
+impl Curve {
+    /// The arm's reps at a rung, where it has the rung.
+    pub(crate) fn at(&self, size: u64) -> Option<Reps<'_>> {
+        self.points.iter().find(|p| p.size == size).map(Point::reps)
+    }
+}
+
+/// One comparison of a row: a workload's quantity within a guarantee, a
+/// curve an arm in the order they are drawn. What a figure is of, and
+/// what `bench cells` reads a rung at a time.
+pub(crate) struct Comparison {
+    pub(crate) workload: String,
+    pub(crate) quantity: String,
+    unit: String,
+    pub(crate) guarantee: Guarantee,
+    pub(crate) curves: Vec<Curve>,
 }
 
 /// (workload, quantity, unit, guarantee) -> arm -> points.
@@ -196,61 +258,15 @@ pub struct Rendered {
 /// bytes, which is what lets the gate hold a committed set to them
 /// (`scripts/figures.sh --check`).
 pub fn render_all(runs: &Path, out: &Path, scale: Scale) -> io::Result<Vec<Rendered>> {
-    let dir = runs.join(scale.as_str());
-    // A class's rows by when they were banked, and its newest row, which
-    // the copies are chosen by and the ratio figures drawn from. The other
-    // rows are read again one at a time below: a scale's rows together
-    // are hundreds of megabytes parsed.
-    let mut latest: BTreeMap<String, Row> = BTreeMap::new();
-    let mut classes: BTreeMap<String, Vec<(String, PathBuf)>> = BTreeMap::new();
-    if let Ok(rd) = std::fs::read_dir(&dir) {
-        for e in rd.flatten() {
-            let p = e.path();
-            if p.extension().and_then(|s| s.to_str()) != Some("json") {
-                continue;
-            }
-            let r = Row::read(&p)?;
-            // A row with a phase that did no operation is refused as a
-            // killed one is (`gate::empty_phases`): none of it is drawn.
-            if !crate::gate::empty_phases(&r).is_empty() {
-                continue;
-            }
-            let c = r.class();
-            classes
-                .entry(c.clone())
-                .or_default()
-                .push((r.utc.clone(), p));
-            match latest.get(&c) {
-                Some(have) if have.utc >= r.utc => {}
-                _ => {
-                    latest.insert(c, r);
-                }
-            }
-        }
-    }
     let mut written: Vec<Rendered> = Vec::new();
-    for (class, rows) in &mut classes {
-        rows.sort_by(|a, b| b.cmp(a));
+    let latest = newest_rows(runs, scale, |class, row, drawn| {
         let sub = out.join(class.replace('/', "_"));
         std::fs::create_dir_all(&sub)?;
-        let mut drawn: Vec<Guarantee> = Vec::new();
-        for (i, (_, path)) in rows.iter().enumerate() {
-            if GUARANTEES.iter().all(|g| drawn.contains(g)) {
-                break;
-            }
-            let w = if i == 0 {
-                render_row(&latest[class.as_str()], &sub, &drawn)?
-            } else {
-                render_row(&Row::read(path)?, &sub, &drawn)?
-            };
-            for r in &w {
-                if !drawn.contains(&r.guarantee) {
-                    drawn.push(r.guarantee);
-                }
-            }
-            written.extend(w);
-        }
-    }
+        let w = render_row(row, &sub, drawn)?;
+        let took = w.iter().map(|r| r.guarantee).collect();
+        written.extend(w);
+        Ok(took)
+    })?;
     if !written.is_empty() {
         write_index(out, &written)?;
     }
@@ -324,6 +340,71 @@ pub fn render_all(runs: &Path, out: &Path, scale: Scale) -> io::Result<Vec<Rende
     Ok(written)
 }
 
+/// The rows of `scale` a class is read by, handed to `each` class by
+/// class and newest first with the guarantees a newer row of the class
+/// took: each guarantee's is the class's newest row that `each` answers
+/// with it, and a row with a phase that did no operation is none
+/// (`gate::empty_phases`). Returns each class's newest row. The one walk,
+/// so that the figures and `bench cells` are of the same rows.
+pub(crate) fn newest_rows(
+    runs: &Path,
+    scale: Scale,
+    mut each: impl FnMut(&str, &Row, &[Guarantee]) -> io::Result<Vec<Guarantee>>,
+) -> io::Result<BTreeMap<String, Row>> {
+    let dir = runs.join(scale.as_str());
+    // A class's rows by when they were banked, and its newest row, which
+    // the copies are chosen by and the ratio figures drawn from. The other
+    // rows are read again one at a time below: a scale's rows together
+    // are hundreds of megabytes parsed.
+    let mut latest: BTreeMap<String, Row> = BTreeMap::new();
+    let mut classes: BTreeMap<String, Vec<(String, PathBuf)>> = BTreeMap::new();
+    if let Ok(rd) = std::fs::read_dir(&dir) {
+        for e in rd.flatten() {
+            let p = e.path();
+            if p.extension().and_then(|s| s.to_str()) != Some("json") {
+                continue;
+            }
+            let r = Row::read(&p)?;
+            // A row with a phase that did no operation is refused as a
+            // killed one is (`gate::empty_phases`): none of it is drawn.
+            if !crate::gate::empty_phases(&r).is_empty() {
+                continue;
+            }
+            let c = r.class();
+            classes
+                .entry(c.clone())
+                .or_default()
+                .push((r.utc.clone(), p));
+            match latest.get(&c) {
+                Some(have) if have.utc >= r.utc => {}
+                _ => {
+                    latest.insert(c, r);
+                }
+            }
+        }
+    }
+    for (class, rows) in &mut classes {
+        rows.sort_by(|a, b| b.cmp(a));
+        let mut drawn: Vec<Guarantee> = Vec::new();
+        for (i, (_, path)) in rows.iter().enumerate() {
+            if GUARANTEES.iter().all(|g| drawn.contains(g)) {
+                break;
+            }
+            let took = if i == 0 {
+                each(class, &latest[class.as_str()], &drawn)?
+            } else {
+                each(class, &Row::read(path)?, &drawn)?
+            };
+            for g in took {
+                if !drawn.contains(&g) {
+                    drawn.push(g);
+                }
+            }
+        }
+    }
+    Ok(latest)
+}
+
 /// The name of the figure of a bounded read against the store's ratio to
 /// its bound, and of its copy under `LATEST` (`render_ratios`).
 pub const RATIO_FIGURE: &str = "ooc-read-reads_per_s-by-ratio";
@@ -369,6 +450,7 @@ fn render_ratios(latest: &BTreeMap<String, Row>, out: &Path) -> io::Result<Vec<R
         let mut arms: BTreeMap<String, Vec<(f64, Point)>> = BTreeMap::new();
         let mut kills: Vec<(String, f64, String)> = Vec::new();
         for r in rows {
+            let run = reps_run(r);
             for k in &r.killed {
                 let ratio = store_to_bound(r, k.size);
                 if !kills
@@ -384,17 +466,10 @@ fn render_ratios(latest: &BTreeMap<String, Row>, out: &Path) -> io::Result<Vec<R
                     && m.guarantee == Guarantee::Durable
             }) {
                 let Some(size) = m.size else { continue };
-                let s = Samples::new(m.samples.clone());
-                let (lo, hi) = s.median_ci(CI_CONF);
                 let ratio = store_to_bound(r, size);
                 arms.entry(m.arm.clone()).or_default().push((
                     ratio,
-                    Point {
-                        size,
-                        median: s.median(),
-                        lo,
-                        hi,
-                    },
+                    Point::new(size, &m.samples, run[&(m.arm.as_str(), size)]),
                 ));
             }
         }
@@ -507,21 +582,24 @@ fn ratio_figure(
             .iter()
             .find(|(a, _)| a == arm)
             .and_then(|(_, p)| p.iter().find(|(r, _)| (r - xmax).abs() < 1e-9))
-            .map(|(_, p)| p.median)
+            .map(|(_, p)| p.reps())
     };
     let mut parts = Vec::new();
     if let Some(m) = at("supdb") {
         for comp in ["lmdb-nordahead", "rocksdb-tuned"] {
-            if let Some(c) = at(comp).filter(|c| *c > 0.0) {
-                let adv = m / c;
-                parts.push(if (adv - 1.0).abs() < 0.05 {
-                    format!("level with {}", pretty(comp))
-                } else if adv >= 1.0 {
-                    format!("{adv:.1}× ahead of {}", pretty(comp))
-                } else {
-                    format!("{:.1}× behind {}", 1.0 / adv, pretty(comp))
-                });
-            }
+            // A rate, and the cell's verdict by the one rule.
+            let Some(Standing {
+                verdict, factor, ..
+            }) = at(comp).and_then(|c| standing(true, m, c))
+            else {
+                continue;
+            };
+            parts.push(match verdict {
+                Verdict::Level => format!("level with {}", pretty(comp)),
+                Verdict::Won => format!("{factor:.1}× ahead of {}", pretty(comp)),
+                Verdict::Lost => format!("{:.1}× behind {}", 1.0 / factor, pretty(comp)),
+                Verdict::Unpaired => continue,
+            });
         }
     }
     let killed: Vec<String> = kills
@@ -819,10 +897,11 @@ pub fn tail_holds(row: &Row, m: &crate::row::Measurement) -> bool {
         .is_some_and(|c| !c.samples.is_empty() && c.samples.iter().all(|n| *n >= need as f64))
 }
 
-/// The row's figures into `out`, but for the guarantees in `drawn`, which
-/// a newer row of its class drew.
-fn render_row(row: &Row, out: &Path, drawn: &[Guarantee]) -> io::Result<Vec<Rendered>> {
+/// The row's comparisons, but for the guarantees in `drawn`, which a newer
+/// row of its class gave, and the row's floors.
+pub(crate) fn comparisons(row: &Row, drawn: &[Guarantee]) -> (Vec<Comparison>, Floors) {
     let mut groups: Groups = BTreeMap::new();
+    let run = reps_run(row);
     let mut floors = Floors::default();
     for m in row.measurements.iter().filter(|m| {
         !crate::gate::is_audit(&m.workload)
@@ -846,8 +925,6 @@ fn render_row(row: &Row, out: &Path, drawn: &[Guarantee]) -> io::Result<Vec<Rend
             }
             continue;
         };
-        let s = Samples::new(m.samples.clone());
-        let (lo, hi) = s.median_ci(CI_CONF);
         groups
             .entry((
                 m.workload.clone(),
@@ -858,44 +935,56 @@ fn render_row(row: &Row, out: &Path, drawn: &[Guarantee]) -> io::Result<Vec<Rend
             .or_default()
             .entry(m.arm.clone())
             .or_default()
-            .push(Point {
-                size,
-                median: s.median(),
-                lo,
-                hi,
-            });
+            .push(Point::new(size, &m.samples, run[&(m.arm.as_str(), size)]));
     }
-    let mut written = Vec::new();
-    for ((workload, quantity, unit, guarantee), arms) in groups {
+    let mut out = Vec::new();
+    for ((workload, quantity, unit, guarantee), mut arms) in groups {
         let order = arm_order(arms.keys());
         let mut curves: Vec<Curve> = order
             .iter()
-            .filter_map(|a| arms.get(a).map(|pts| (a.clone(), pts)))
-            .map(|(arm, pts)| {
-                let mut points: Vec<Point> = pts
-                    .iter()
-                    .map(|p| Point {
-                        size: p.size,
-                        median: p.median,
-                        lo: p.lo,
-                        hi: p.hi,
-                    })
-                    .collect();
+            .filter_map(|a| arms.remove(a).map(|pts| (a.clone(), pts)))
+            .map(|(arm, mut points)| {
                 points.sort_by_key(|p| p.size);
                 Curve { arm, points }
             })
             .collect();
         curves.reverse();
+        // A figure is a comparison within a guarantee, and the memory
+        // guarantee's two arms do not run the same workloads: FASTER has
+        // no scan and reopens no store (`engines::ALLOWED_GAPS`), so the
+        // held arm's scans, its E and its recoveries have nothing beside
+        // them, and a row from before the held arm holds FASTER alone.
+        // Those are cells of the row and no figure.
+        if guarantee == Guarantee::Memory && curves.len() < 2 {
+            continue;
+        }
+        out.push(Comparison {
+            workload,
+            quantity,
+            unit,
+            guarantee,
+            curves,
+        });
+    }
+    (out, floors)
+}
+
+/// The row's figures into `out`, but for the guarantees in `drawn`, which
+/// a newer row of its class drew.
+fn render_row(row: &Row, out: &Path, drawn: &[Guarantee]) -> io::Result<Vec<Rendered>> {
+    let (comparisons, floors) = comparisons(row, drawn);
+    let mut written = Vec::new();
+    for Comparison {
+        workload,
+        quantity,
+        unit,
+        guarantee,
+        curves,
+    } in comparisons
+    {
         let g = match guarantee {
             Guarantee::Durable => "durable",
             Guarantee::Buffered => "buffered",
-            // A figure is a comparison within a guarantee, and this one's
-            // two arms do not run the same workloads: FASTER has no scan
-            // and reopens no store (`engines::ALLOWED_GAPS`), so the held
-            // arm's scans, its E and its recoveries have nothing beside
-            // them, and a row from before the held arm holds FASTER
-            // alone. Those are cells of the row and no figure.
-            Guarantee::Memory if curves.len() < 2 => continue,
             Guarantee::Memory => "memory",
         };
         let name = format!("{}-{workload}-{quantity}-{g}.svg", row.scale.as_str());
@@ -1171,8 +1260,12 @@ fn figure(
 /// The title is the message: supdb's default against each comparator at
 /// the top rung, as a factor in whichever direction the quantity is good,
 /// so "ahead" always means better and the factor is never below one. The
-/// second line is the context the message is read in. "Level" is within
-/// five percent, which is inside this suite's noise on every machine so far.
+/// second line is the context the message is read in. Which of ahead,
+/// level and behind a comparator is said with is the cell's verdict
+/// against it, by its rounds (`cells::standing`; DESIGN.md, "Figures"),
+/// which `bench cells` lists at every rung; the factor beside the word is
+/// the ratio of the two medians. A comparator the rung has no rounds in
+/// common with is not named.
 fn message(
     workload: &str,
     guarantee: Guarantee,
@@ -1181,20 +1274,6 @@ fn message(
     top: u64,
     up: bool,
 ) -> (String, String) {
-    let at = |arm: &str| {
-        curves
-            .iter()
-            .find(|c| c.arm == arm)
-            .and_then(|c| c.points.iter().find(|p| p.size == top))
-            .map(|p| p.median)
-    };
-    // The group's own engine arm: the default where it is durable, and
-    // the one arm the engine has in each of the other two.
-    let mine = at("supdb")
-        .or_else(|| at("supdb-ingest"))
-        .or_else(|| at("supdb-heldnoframes"))
-        .or_else(|| at("supdb-held"))
-        .or_else(|| at("supdb-heldpart"));
     let noun = workload_noun(workload);
     let what = match quantity {
         "ops_per_s" | "reads_per_s" | "entries_per_s" => "throughput".to_string(),
@@ -1243,27 +1322,22 @@ fn message(
     let mut ahead = Vec::new();
     let mut behind = Vec::new();
     let mut level = Vec::new();
-    for comp in [
-        "lmdb",
-        "lmdb-nordahead",
-        "lmdb-nosync",
-        "rocksdb-tuned",
-        "rocksdb-tuned-lz4",
-        "rocksdb-tuned-nosync",
-        "rocksdb-nosync",
-        "faster",
-    ] {
-        if let (Some(m), Some(c)) = (mine, at(comp)) {
-            if c > 0.0 && m > 0.0 {
-                let adv = if up { m / c } else { c / m };
-                if (adv - 1.0).abs() < 0.05 {
-                    level.push(pretty(comp).to_string());
-                } else if adv >= 1.0 {
-                    ahead.push(format!("{adv:.1}× ahead of {}", pretty(comp)));
-                } else {
-                    behind.push(format!("{:.1}× behind {}", 1.0 / adv, pretty(comp)));
-                }
-            }
+    // The guarantee's own engine arm against each comparator, by the one
+    // rule (`cells::standing`).
+    let against = at_rung(up, curves, top).map_or(Vec::new(), |(_, against)| against);
+    for (
+        comp,
+        Standing {
+            verdict, factor, ..
+        },
+    ) in against
+    {
+        match verdict {
+            Verdict::Level => level.push(pretty(comp).to_string()),
+            Verdict::Won => ahead.push(format!("{factor:.1}× ahead of {}", pretty(comp))),
+            Verdict::Lost => behind.push(format!("{:.1}× behind {}", 1.0 / factor, pretty(comp))),
+            // No rounds the two arms share, so no word for it.
+            Verdict::Unpaired => {}
         }
     }
     let mut parts = Vec::new();

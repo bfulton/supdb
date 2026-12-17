@@ -1,0 +1,24 @@
+# The developer command: one front over the tree's scripts
+# (`cargo supdev <verb>` from the root, or `cargo install --path supdev`
+# for a bare `supdev`). Its own workspace and package, as `ships/` and
+# `bench/` are, so the engine's manifest and lockfile carry nothing of it;
+# the standard library alone.
+[workspace]
+
+[package]
+name = "supdev"
+version = "0.0.0"
+edition = "2021"
+# The engine's floor (`../Cargo.toml`).
+rust-version = "1.95"
+publish = false
+
+# Every build of it denies warnings, the tests' included.
+[lints.rust]
+warnings = "deny"
+
+# What its tests run under, as the engine's do (`../Cargo.toml`).
+[profile.checked]
+inherits = "release"
+overflow-checks = true
+debug-assertions = true
