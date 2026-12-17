@@ -32843,6 +32843,15 @@ struct Shared {
     /// between its two phases, the segments published and their fsyncs
     /// not yet paid (`Db::hold_seal_landing`, `Db::hold_seal_durable`).
     seal_hold: std::sync::atomic::AtomicU8,
+    /// A test's: the instant a hold of `SEAL_HOLD_LANDING` lifts itself,
+    /// where one was set with a bound (`Db::hold_seal_landing_until`), and
+    /// whether one did (`Db::seal_landing_hold_expired`).
+    #[cfg(feature = "testing")]
+    seal_landing_bound: std::sync::Mutex<(Option<std::time::Instant>, bool)>,
+    /// A test's: the seal threads waiting at a hold of `SEAL_HOLD_LANDING`
+    /// (`Db::seals_at_landing_hold`).
+    #[cfg(feature = "testing")]
+    seals_at_landing: AtomicUsize,
     /// A test's: the slots drains left owed while `SEAL_HOLD_OWED_SLOT`
     /// was held and no synced publish has superseded (`Db::owed_slots_held`).
     owed_slots_held: AtomicU64,
@@ -52005,6 +52014,10 @@ impl Db {
                 in_merge_bytes: AtomicU64::new(0),
                 forms_short: std::sync::atomic::AtomicBool::new(false),
                 seal_hold: std::sync::atomic::AtomicU8::new(0),
+                #[cfg(feature = "testing")]
+                seal_landing_bound: std::sync::Mutex::new((None, false)),
+                #[cfg(feature = "testing")]
+                seals_at_landing: AtomicUsize::new(0),
                 owed_slots_held: AtomicU64::new(0),
                 merge_hold: std::sync::atomic::AtomicU8::new(0),
                 plan_hold: std::sync::atomic::AtomicU8::new(0),
@@ -53882,6 +53895,10 @@ impl Db {
             in_merge_bytes: AtomicU64::new(0),
             forms_short: std::sync::atomic::AtomicBool::new(false),
             seal_hold: std::sync::atomic::AtomicU8::new(0),
+            #[cfg(feature = "testing")]
+            seal_landing_bound: std::sync::Mutex::new((None, false)),
+            #[cfg(feature = "testing")]
+            seals_at_landing: AtomicUsize::new(0),
             owed_slots_held: AtomicU64::new(0),
             merge_hold: std::sync::atomic::AtomicU8::new(0),
             plan_hold: std::sync::atomic::AtomicU8::new(0),
@@ -62097,7 +62114,49 @@ impl Db {
     #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn hold_seal_landing(&self, on: bool) {
+        self.shared
+            .seal_landing_bound
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .0 = None;
         self.set_seal_hold(SEAL_HOLD_LANDING, on);
+    }
+
+    /// A test's: `hold_seal_landing(true)` that lifts itself at
+    /// `deadline`, so that a writer which waits on a seal the hold keeps
+    /// has an end: a seal thread waiting at the hold past the deadline
+    /// lets the hold go and records that it did
+    /// (`seal_landing_hold_expired`). `hold_seal_landing(false)` lets it
+    /// go before then.
+    #[cfg(feature = "testing")]
+    #[doc(hidden)]
+    pub fn hold_seal_landing_until(&self, deadline: std::time::Instant) {
+        *self
+            .shared
+            .seal_landing_bound
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = (Some(deadline), false);
+        self.set_seal_hold(SEAL_HOLD_LANDING, true);
+    }
+
+    /// A test's: whether a hold of `hold_seal_landing_until` lifted itself
+    /// at its deadline since it was set.
+    #[cfg(feature = "testing")]
+    #[doc(hidden)]
+    pub fn seal_landing_hold_expired(&self) -> bool {
+        self.shared
+            .seal_landing_bound
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .1
+    }
+
+    /// A test's: the seal threads waiting now at a hold of
+    /// `hold_seal_landing`, each having written nothing.
+    #[cfg(feature = "testing")]
+    #[doc(hidden)]
+    pub fn seals_at_landing_hold(&self) -> usize {
+        self.shared.seals_at_landing.load(AtomicOrdering::Acquire)
     }
 
     /// A test's: while `on`, the segment work's poll lands nothing while a
@@ -69406,11 +69465,61 @@ fn zbuild_hold_wait(hold: &std::sync::atomic::AtomicU8, bit: u8, life: Option<&L
 /// A seal thread's wait under a test's hold bit, if it is set; under one
 /// in a store that was crashed it stays (`Life::held`).
 fn seal_hold_wait(shared: &Shared, bit: u8) {
+    #[cfg(feature = "testing")]
+    let mut at = None;
     while shared.seal_hold.load(AtomicOrdering::Acquire) & bit != 0 {
+        #[cfg(feature = "testing")]
+        if bit == SEAL_HOLD_LANDING {
+            at.get_or_insert_with(|| AtLandingHold::new(shared));
+            if landing_hold_expired(shared) {
+                break;
+            }
+        }
         shared
             .life
             .held_while(|| shared.seal_hold.load(AtomicOrdering::Acquire) & bit != 0);
         std::thread::park_timeout(MAINT_LAND_POLL);
+    }
+}
+
+/// A test's: a seal thread counted as waiting at a hold of
+/// `SEAL_HOLD_LANDING` for as long as it is (`Db::seals_at_landing_hold`).
+#[cfg(feature = "testing")]
+struct AtLandingHold<'a>(&'a Shared);
+
+#[cfg(feature = "testing")]
+impl<'a> AtLandingHold<'a> {
+    fn new(shared: &'a Shared) -> Self {
+        shared.seals_at_landing.fetch_add(1, AtomicOrdering::AcqRel);
+        AtLandingHold(shared)
+    }
+}
+
+#[cfg(feature = "testing")]
+impl Drop for AtLandingHold<'_> {
+    fn drop(&mut self) {
+        self.0.seals_at_landing.fetch_sub(1, AtomicOrdering::AcqRel);
+    }
+}
+
+/// A test's: whether the bound of a hold of `SEAL_HOLD_LANDING`
+/// (`Db::hold_seal_landing_until`) has passed, the hold let go and its
+/// expiry recorded where it has.
+#[cfg(feature = "testing")]
+fn landing_hold_expired(shared: &Shared) -> bool {
+    let mut b = shared
+        .seal_landing_bound
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    match b.0 {
+        Some(d) if std::time::Instant::now() >= d => {
+            *b = (None, true);
+            shared
+                .seal_hold
+                .fetch_and(!SEAL_HOLD_LANDING, AtomicOrdering::AcqRel);
+            true
+        }
+        _ => false,
     }
 }
 
