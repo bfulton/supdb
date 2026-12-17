@@ -303,7 +303,7 @@ layout, is built from the segment, and can be dropped and built again. Two
 are built:
 
 - The **compact form** holds the partition's records in groups of about two
-  kilobytes, each compressed on its own with LZ4, packed into 4,096-byte
+  kilobytes, each compressed on its own with [LZ4](https://github.com/lz4/lz4), packed into 4,096-byte
   pages, with a fence of each page's first key and a Bloom filter over every
   key held resident at the file's tail. A point read finds its page by the
   fence and decodes one group. A read costs a decompression and saves page
@@ -369,7 +369,7 @@ The pin and the publisher's sweep are each a store and then a load of the
 other side's word, the store-buffering shape, ordered by sequentially
 consistent accesses. The engine's own code for the pins, the publish and a
 shared table's stripes is written against `src/sync.rs`, which under
-`cfg(loom)` is the model checker's atomics, and the models in
+`cfg(loom)` is the atomics of [loom](https://github.com/tokio-rs/loom), a model checker,, and the models in
 `src/db/loom_models.rs` explore every interleaving their bounds admit
 (`sh scripts/check.sh loom`).
 
@@ -571,8 +571,8 @@ Three mechanisms keep the design's claims true as the code changes.
   second reader written from [the file layout](layout.md) alone. Outside the
   default set it runs the lock-free protocols under the model checker, the
   instruction counts by function, and the fuzz past the gate's seeds.
-- **The suite**, under `bench/`, measures the engine against LMDB, RocksDB
-  and FASTER, each comparison matched in what it guarantees. A run writes
+- **The suite**, under `bench/`, measures the engine against [LMDB](https://github.com/LMDB/lmdb), [RocksDB](https://github.com/facebook/rocksdb)
+  and [FASTER](https://www.microsoft.com/en-us/research/project/faster/), each comparison matched in what it guarantees. A run writes
   one row of raw samples, the figures are drawn from the committed rows, and
   a row is judged against the last rows of its machine class
   ([`bench/DESIGN.md`](../bench/DESIGN.md#the-gate)).

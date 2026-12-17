@@ -89,7 +89,7 @@ For seed words `[1, 2]`: `s0 = 0x910A2DEC89025CC1`, `s1 = 0xC6CCE9D9074559BF`, `
 
 ### 1.2 LZ4
 
-Compressed bytes are in the LZ4 **block** format of the LZ4 project: no frame, no size prefix, no checksum. A block is a series of sequences. Each sequence is:
+Compressed bytes are in the [LZ4](https://github.com/lz4/lz4) **block** format of the LZ4 project: no frame, no size prefix, no checksum. A block is a series of sequences. Each sequence is:
 
 1. A token byte. The high nibble is the literal length and the low nibble is the match length minus 4.
 2. If the literal nibble is 15, further bytes follow, each added to the length, until one is not 255.

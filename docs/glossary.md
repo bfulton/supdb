@@ -481,7 +481,7 @@ where the word is defined in the source, by the item's name;
 - **step.** A call the cut layer numbers: a write, a truncation, a sync, a
   rename, an unlink, a link or a `mkdir` (`Session::steps`).
 - **model, litmus.** A *model* runs a lock-free protocol's own code under
-  the model checker across every interleaving its bounds admit
+  the model checker [loom](https://github.com/tokio-rs/loom) across every interleaving its bounds admit
   (`src/db/loom_models.rs`, `sh scripts/check.sh loom`); a *litmus* is a
   test of one ordering that fails without the fence it holds
   (`quiet_litmus`).
@@ -518,7 +518,7 @@ Each is specified in [`bench/DESIGN.md`](../bench/DESIGN.md).
   durable, buffered against buffered.
 - **ordered load, shuffled load.** The same keys loaded in key order and in
   shuffled order. Quoted together.
-- **mix.** A workload of YCSB's proportions, `ycsb` over the key space and
+- **mix.** A workload of [YCSB](https://github.com/brianfrankcooper/YCSB)'s proportions, `ycsb` over the key space and
   `ycsbs` under YCSB's own distributions.
 - **acceptable loss.** A quantity the design is willing to lose, stated
   with what it buys.

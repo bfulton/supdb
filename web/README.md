@@ -211,7 +211,7 @@ WebCrypto. A page that embeds it trusts:
    git: whoever deploys the reader builds and serves it.
 3. **The object's server, for a plaintext object.** Blocks and the key index
    carry CRC32C, which catches corruption and not a forger. A crafted object
-   reaches the module's parsers and `lz4_flex`'s decoder. They run inside the
+   reaches the module's parsers and [`lz4_flex`](https://github.com/PSeitz/lz4_flex)'s decoder. They run inside the
    module's linear memory, so the most a crafted object can do is cause wrong
    answers or a trap.
 4. **The origin's storage, for an encrypted object.** Every chunk is checked
@@ -251,7 +251,7 @@ quantities agreeing (`count_fixed`): a check, not a proof, so the caller
 knows its own schema.
 
 A segment's blocks can be compressed (`SegmentWriter::set_compress`), chunked
-so a point read decompresses one chunk. LZ4 needs repeated bytes, so it pays
+so a point read decompresses one chunk. [LZ4](https://github.com/lz4/lz4) needs repeated bytes, so it pays
 on postings stored as deltas and not on absolute ordinals. Inline runs are
 never compressed, so inlining and compression trade against each other.
 

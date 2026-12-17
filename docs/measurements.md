@@ -83,7 +83,7 @@ and `--size 30000` and `300000`, at `f33f68b`.
 Under `SyncPolicy::Explicit` a commit's frames are held in the process
 until a `sync`, a rotation, the cap (`Options::wal_hold_bytes`) or the
 drop, and frames a seal made durable are dropped unwritten. It is the
-guarantee FASTER gives, so the held arms are the ones paired with it.
+guarantee [FASTER](https://www.microsoft.com/en-us/research/project/faster/) gives, so the held arms are the ones paired with it.
 
 Against the same store syncing nothing at its commits, no cell is further
 from level than 0.84x or 1.13x in either sitting; the read passes on two
@@ -259,7 +259,7 @@ its burst 0.68x. No merge lands in the row's mixes (`merges_landed` 0).
 bench ab --arms supdb,supdb-chainwrites --size 10000000 --bound 1342177280
 --passes load,lag --ops-div 10 --reps 2`, at `05008c0`. Undivided
 (`--ops-div 1`) the full rewrite's pass reads 1.47x (10.1-10.7 s against
-14.8-15.1 and LMDB's 9.1) and the weighted sum 0.995x.
+14.8-15.1 and [LMDB](https://github.com/LMDB/lmdb)'s 9.1) and the weighted sum 0.995x.
 
 ### A third merge in quiet stretches
 
@@ -861,7 +861,7 @@ both reps.
 A form page holds up to sixteen groups, each compressed on its own and cut
 at 2 KiB of records (`zpages::ZGROUP_BYTES`), with a directory of the
 groups, so a point read decodes one group and the memo's entry is a group.
-The groups are LZ4, by the engine's own encoder and decoder (`db::zlz4`):
+The groups are [LZ4](https://github.com/lz4/lz4), by the engine's own encoder and decoder (`db::zlz4`):
 no other codec pays at this group size, and the lazy parse is kept out of
 the builds the install waits for.
 
@@ -878,7 +878,7 @@ CPU; a better LZ4 parse 0.78-0.80 of the time at 0.569 for 2.3-3x.
 `cargo run --release --features codecs --example zcodec -- --size 300000`
 in `bench/` at `cd2ee19`.
 The engine's decoder executes 3,355 instructions a group against liblz4's
-3,438 and `lz4_flex`'s 4,112, cold at 0.84-0.88 of `lz4_flex`'s time, and no
+3,438 and [`lz4_flex`](https://github.com/PSeitz/lz4_flex)'s 4,112, cold at 0.84-0.88 of `lz4_flex`'s time, and no
 cell reads slower in both orders.
 `cargo run --release --features lz4-c --example zdecode -- --size 1000000
 --rounds 11`, and `pair.sh supdb-cache64tofitzpagesdropflexdec
@@ -1341,7 +1341,7 @@ two sittings, at `7310dd0`.
 With copies fitted and the merge chain's gate, the pass takes 14-27 ms in
 11 of 12 against 64-832, the burst reading 1.23-1.25x
 (`pair.sh supdb-copiesfitchain supdb` in the same shape at `e57fc5c`), and
-reads 1.08-1.13x of LMDB's pass, with the burst 1.22-1.24x of RocksDB's
+reads 1.08-1.13x of LMDB's pass, with the burst 1.22-1.24x of [RocksDB](https://github.com/facebook/rocksdb)'s
 (`pair.sh supdb-copiesfitchain lmdb-nordahead` and `rocksdb-tuned-lz4`, at
 `3f46cb4`).
 
