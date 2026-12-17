@@ -56,6 +56,7 @@ fn opts() -> Options {
     Options {
         sync: SyncPolicy::Always,
         publish_in_background: false,
+        direct_ingest: false,
         ..Options::default()
     }
 }
@@ -97,7 +98,11 @@ fn held(d: &Path) -> Vec<usize> {
 fn failing(case: &str, db: &mut Db) -> Vec<bool> {
     match case {
         "wal" => batches(db, 5, 6),
-        _ => vec![db.seal().is_ok()],
+        _ => {
+            let sealed = db.seal().is_ok();
+            let settled = db.settle().is_ok();
+            vec![sealed && settled]
+        }
     }
 }
 
@@ -153,9 +158,10 @@ fn layer(ctl: &Path) {
         answers.extend(failing(case, &mut db));
         // The premise: the rule failed one call of the case's step, the
         // store's own, before anything after it ran.
-        eprintln!(
-            "case {case}: the rule's faults after the step: {}",
-            s.faults()
+        assert_eq!(
+            s.faults(),
+            1,
+            "case {case}: the rule failed nothing of the case's step"
         );
         answers.extend(batches(&mut db, 6, BATCHES));
         let other_failed = other.sync_data().is_err();
