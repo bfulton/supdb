@@ -14,6 +14,39 @@ such citation to its commit.
 
 ## High priority
 
+- [ ] **An open under a cipher that looked past a torn record of its live
+  log appends behind it, and the open after can cut what that life
+  synced.** The look past a failed record (`LogCipher::by_nonce`) matches
+  a record by its nonce's count alone, and a later life's records start
+  the count again under a new prefix; once the file has grown, the look
+  finds that life's record first, refuses it as a batch above the floor,
+  and the open cuts the file back to the torn record with every commit
+  that life synced (seed 1000790 of `cipher-rollback`). Seed 1023652 of
+  `cipher-rollback` takes the same walk over a live file appended behind
+  holes by three lives, both of `by_nonce`'s passes taking a record before
+  the fourth match is refused, red alone 13 of 13 at 7e479bd4b as at
+  51cbf0b17. A first fix, the
+  open beginning the next log file where its walk looked past a hole
+  (a87e743cd in this request's history), held that seed and its own test
+  at every cut, and at depth refused an open after a power cut (seed
+  1006224 of `cipher`) and lost synced commits after one (seed 1048349).
+  Done when a fix holds the four seeds, 1023652 with the three, each at
+  the phase that decides it, and the `cipher` and `cipher-rollback` sets over 1000000..1050000.
+
+- [ ] **A piece of ordered ingest laid below its partition's fence, in a
+  store written before the run's open checked it.** Such a writer opened a
+  run for a key above the store's greatest and below the last partition's
+  low fence, which `Db::run_opens_at` now declines, and laid the run's
+  piece over that partition. A store that holds one opens without a word;
+  its point reads and scans answer the piece's keys absent; and the first
+  merge over the last partition refuses ("merge slices leave a key
+  unassigned"), as does every `settle` after it, in each life, while
+  commits are answered. Nothing finds or repairs it. Done when an open
+  finds a piece whose first key lies below the fence it is named over and
+  lays its keys over the partitions that hold them, or refuses the open
+  with words that name the piece, held by a test whose store a seam makes
+  with the check passed over.
+
 - [ ] **The full rewrite of a store ten times its bound at the writer's
   pace.** Under a bound the writer waits on the merges once the pieces
   standing cost more than a table's share (`Db::pieces_over`;
@@ -463,6 +496,18 @@ such citation to its commit.
   the store made ends that thread and fails nothing. Done when a panic on
   any thread of a store fails the run that saw it, in the fuzz and in the
   tests' binaries, with a red input.
+- [ ] **The fuzz's seal step arms its failure after the batch's commit**,
+  so a background seal of the batch can pass the step on one store before
+  its arm, and the check that both stores or neither come to it fails
+  (seed 1014052 of `rollback`, about one run in five; seed 1023827 of
+  `cipher-rollback` at the landing, the second store's landing run before
+  its arm, ten runs in twelve alone, as often at main); armed on both
+  before the batch's write and commit (e8ad058ab in this request's
+  history) a seal met the arm before `commit r` in seeds 1005831, 1006184,
+  1011089 and 1011576. Done when the batch's seal is held behind the arm
+  on both stores through a seam, held to 1014052's phase and to
+  1023827's, to those four seeds, and to the three rollback sets over
+  1000000..1024000.
 - [ ] **A store under a cipher under a bound.** Its close and a read's
   settle, which killed it at five million keys under 640 MiB, hold nothing
   of the cache: twelve lag sweeps of twelve passed at `471ec44`, at worst
@@ -698,6 +743,35 @@ such citation to its commit.
 
 ## Low priority
 
+- [ ] **The cover group's list is behind main.**
+  `tests/data/unreached.txt` was last made at `9d8b2249`, before the
+  merges that brought `main` the error kinds (`745f3e83`) and the `cipher`
+  feature off by default (`26b7d9a6`), and no cover run read the merged
+  tree. `sh scripts/check.sh cover` at `72d9559b` (main's tree with the
+  count's fix), on a four-core container, is red: 225 functions with
+  unreached lines their rows do not hold, 4039 lines unreached of 49445,
+  in 997 functions. `cover.yml` run 49973565431 at the same commit reads
+  265 functions and 4159 lines, and every one of the 225 is among them; a
+  hosted `cover` run on `main` is red by that much until this is done. Of
+  the 225, by `git blame` at `72d9559b` of each unreached line, against
+  `9d8b2249`: 73 functions whose unreached lines are all newer, 52 mixed,
+  and 100 whose lines are all older and now unreached, among them paths
+  only a store under a cipher takes, which the build without `--features
+  cipher` compiles and cannot open (`src/db/vault.rs`, `StoreCipher`). 182
+  rows can go down, and the four `race` rows are within their counts. The
+  hosted run's other 40 are 32 seams behind `feature = "testing"` and 8
+  functions only tests call, in binaries whose every test passed on the
+  runner; reversing the order of the binaries llvm-cov reads gives none of
+  them, leaving out the counts of `durable`'s parent process, `settle`,
+  `zpages` and `runlog` gives 15 of them beside 249 rows the hosted run
+  does not read, and the job kept no file that says more. Done when the
+  list is made again from a run of `main` with every new row a test owed
+  or a kind with its reason (a raise declared in `scripts/raises.txt`);
+  when the hosted-only rows are resolved by a hosted run that keeps
+  `target/cover`'s run.log, objects.txt, unreached.txt and llvm-cov's
+  warning count as an artifact; and when whether `scripts/cover.sh` reads
+  the `cipher` build beside the plain one, a line reached if either
+  reaches it, is decided by a count of what that build reaches.
 - [ ] **A quick slice past four fifths of its limit.** The `quick-slice`
   jobs' limit of 250 minutes is 1.3 times the longest slice as one run
   measured it (`ci.yml`), and the same slice of the same binaries spans
@@ -1260,6 +1334,23 @@ such citation to its commit.
   bisect by hunk of the branch's diff against 283d193e, hand-built since
   its halves do not compile apart, names the hunk, before the final count
   against main is read.
+- [ ] **A library function's count that moves with its placement.** Under
+  `read_z`'s toggle `__memcmp_avx2_movbe` takes its longer path when either
+  pointer's page offset, OR-ed with the other's, passes `0xfe0`, so the
+  process's environment moves its count. At `51cbf0b17` the probe binary
+  `sh scripts/cost.sh 80ca119 read_z` builds, run by hand under the
+  script's toggle, read 7,307,907 with four environment variables and
+  8,195,270 with a fifth of 2,088 bytes, 564,117 calls in each from the
+  same callers. That is +4.44 an op against the 2.0 an op and 5% that
+  `scripts/cost-diff.py` allows a library function (`LIB_SLACK`, `LIB_REL`).
+  One whole `cost` of `51cbf0b17` against `80ca119` read red by this line
+  alone; `read_z` of the same pair counted on another machine read
+  green. Done when placement cannot move a
+  library function's verdict under a toggle, either because it is read
+  from its calls and the lengths it is handed or because the script counts
+  both sides at a placement it fixes. The guard is a red input: one binary
+  counted against itself under two environments reads green, and a compare
+  the engine really added reads red.
 - [ ] **Main's #30 to #33 held under a cipher.** Handles that write a shared
   live table (`Options::shared_writers`), drains answered at the seal's
   readable landing (`drain_answers_readable`), copies claimed by key

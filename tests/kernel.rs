@@ -48,10 +48,15 @@ fn key(i: usize) -> Vec<u8> {
     format!("k{i:06}").into_bytes()
 }
 
+/// The store's options in every phase. Ordered ingest off: the cases are
+/// the log's fdatasync and a seal's fsync, and an ordered history under
+/// the default (`Options::direct_ingest`) syncs a run's file at each
+/// commit and never the log.
 fn opts() -> Options {
     Options {
         sync: SyncPolicy::Always,
         publish_in_background: false,
+        direct_ingest: false,
         ..Options::default()
     }
 }
@@ -86,11 +91,18 @@ fn held(d: &Path) -> Vec<usize> {
 }
 
 /// The failing step: a commit of batch 5 (`wal`), or a seal after the five
-/// (`seal`).
+/// (`seal`). A seal's fsyncs are its thread's, after `Db::seal` has
+/// answered; the step holds them by `Db::settle`, which waits for the seal
+/// in flight and answers a failure the store keeps. Its answer is both
+/// calls' being `Ok`.
 fn failing(case: &str, db: &mut Db) -> Vec<bool> {
     match case {
         "wal" => batches(db, 5, 6),
-        _ => vec![db.seal().is_ok()],
+        _ => {
+            let sealed = db.seal().is_ok();
+            let settled = db.settle().is_ok();
+            vec![sealed && settled]
+        }
     }
 }
 
@@ -144,6 +156,13 @@ fn layer(ctl: &Path) {
             None
         }));
         answers.extend(failing(case, &mut db));
+        // The premise: the rule failed one call of the case's step, the
+        // store's own, before anything after it ran.
+        assert_eq!(
+            s.faults(),
+            1,
+            "case {case}: the rule failed nothing of the case's step"
+        );
         answers.extend(batches(&mut db, 6, BATCHES));
         let other_failed = other.sync_data().is_err();
         drop(other);

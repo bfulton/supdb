@@ -14848,7 +14848,11 @@ fn dl_reopened_loose(d: &Path) -> (Db, Options, Traced, Vec<Vec<u8>>) {
 }
 
 /// `dl_reopened_loose`, the segments' write piece `piece` bytes and the
-/// second life under `sync`.
+/// second life under `sync`, where `EveryN(k)` names the commit of the
+/// second life that is first due, its k-th: the open counts the commits
+/// it replayed with the ones written after it, so past one the store's
+/// own policy is `EveryN` of k and the commits life one left in the log.
+/// `EveryN(1)` is a sync at every commit under either count.
 fn dl_reopened_loose_with(
     d: &Path,
     piece: usize,
@@ -14880,7 +14884,10 @@ fn dl_reopened_loose_with(
     assert_eq!(db.levels(), (0, 0), "life one: the premise, nothing sealed");
     let one = db.wal_syncs_traced();
     killed(db, d);
-    let opts = shape(sync);
+    let opts = shape(match sync {
+        SyncPolicy::EveryN(k) if k > 1 => SyncPolicy::EveryN(k + i),
+        other => other,
+    });
     let mut db = Db::open(d, opts.clone()).unwrap();
     db.trace_wal_syncs(true);
     let logged = (0..i).map(|i| format!("a{i:07}").into_bytes()).collect();
@@ -18239,16 +18246,36 @@ fn cut_matrix(tag: &str, base: Options, policy: CutPolicy, landing: CutLanding, 
         let ack_before = ack;
         inside.lock().unwrap_or_else(|e| e.into_inner()).armed =
             landing == CutLanding::Inside && park.is_some();
+        let log_syncs = db.wal_syncs_traced().len();
         put_batch(&mut db, b, n);
-        // `EveryN` counts the commits since the store opened.
-        let since_open = if i32_ >= resume_at {
-            i32_ - resume_at
-        } else {
-            i32_
-        };
+        // `EveryN` counts the commits since its last sync, the kill
+        // between them or not: the commits behind no sync, this one with
+        // them. The store's own count is of every commit its open
+        // replayed from a file it did not sync, the synced ones too, so
+        // after the kill its first sync can come sooner than this count
+        // says, and its cadence runs from there. The two agree here
+        // because the kill leaves k - 1 commits unsynced, which makes the
+        // first commit after it due by either count: the premise, held
+        // step by step to the log's syncs the store made.
+        let since_ack = (i + 1 - ack) as u32;
+        if let CutPolicy::EveryN(k) = policy {
+            let synced = db.wal_syncs_traced()[log_syncs..]
+                .iter()
+                .any(|(_, len)| len.is_some());
+            let due = since_ack == k;
+            assert!(
+                synced || !due,
+                "{tag}: step {i}'s commit is the {k}th behind no sync and synced no file of the log"
+            );
+            assert!(
+                due || !synced,
+                "{tag}: step {i}'s commit synced the log with {since_ack} commits behind no sync: \
+                 the engine synced sooner than the count of unsynced commits says"
+            );
+        }
         match policy {
             CutPolicy::Always => ack = i + 1,
-            CutPolicy::EveryN(k) if (since_open + 1).is_multiple_of(k) => ack = i + 1,
+            CutPolicy::EveryN(k) if since_ack == k => ack = i + 1,
             CutPolicy::Explicit(k) if (i32_ + 1).is_multiple_of(k) => {
                 db.sync().unwrap();
                 ack = i + 1;

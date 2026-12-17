@@ -4928,3 +4928,211 @@ fn the_manifest_thread_holds_a_directory_description_of_its_own() {
     drop(db);
     let _ = std::fs::remove_dir_all(&d);
 }
+
+// -- the count `EveryN` keeps, across a process's death ---------------------
+
+/// The key of a life's record `i`: for the log, below every key before
+/// it, which no run of ordered ingest takes; for a run, above them.
+fn lives_key(ordered: bool, i: usize) -> Vec<u8> {
+    if ordered {
+        format!("o{i:04}").into_bytes()
+    } else {
+        format!("w{:04}", 9999 - i).into_bytes()
+    }
+}
+
+/// What a history of lives under `EveryN(n)` left at one cut.
+struct LivesCut {
+    /// The commits lost: those that returned before the cut and are not
+    /// in the store reopened after it.
+    lost: usize,
+    /// The syncs of a file of the log each open after a death made, by
+    /// the layer's trail.
+    open_log_syncs: usize,
+    /// The file steps of the last life's commits, one list a commit.
+    steps: Vec<Vec<String>>,
+}
+
+/// Lives of a store under `EveryN(n)`, `lives[k]` commits in life `k`,
+/// each of `records` records, in the log or (`ordered`) in a run of
+/// ordered ingest; every life but the last ended by a drop, as a process's death
+/// leaves it, and the last by a power cut after its last commit returned,
+/// which keeps what a sync covered and nothing else. The store reopened
+/// holds a prefix of the commits.
+fn lives_cut(name: &str, n: u32, lives: &[usize], ordered: bool, records: usize) -> LivesCut {
+    let d = scratch(name);
+    let s = cutfs::watch(&[&d]);
+    let opts = every(n);
+    let total: usize = lives.iter().sum();
+    let mut i = 0;
+    let mut open_log_syncs = 0;
+    let mut steps = Vec::new();
+    let mut db = Db::create(&d, opts.clone()).unwrap();
+    for (k, &commits) in lives.iter().enumerate() {
+        if k > 0 {
+            drop(db);
+            let at = s.trail().len();
+            db = Db::open(&d, opts.clone()).unwrap();
+            open_log_syncs += s.trail()[at..]
+                .iter()
+                .filter(|l| l.contains("sync ") && l.contains("/wal-"))
+                .count();
+        }
+        steps.clear();
+        for _ in 0..commits {
+            let at = s.trail().len();
+            for j in 0..records {
+                let key = lives_key(ordered, i * records + j);
+                if ordered {
+                    db.append(&key, b"v");
+                } else {
+                    db.put(&key, b"v");
+                }
+            }
+            db.commit().unwrap();
+            steps.push(s.trail()[at..].to_vec());
+            i += 1;
+        }
+    }
+    assert_eq!(i, total);
+    s.cut_now();
+    gone(db, &opts);
+    s.restore(Mode::Drop);
+    let db = Db::open(&d, opts.clone()).unwrap();
+    // A commit is there whole or not at all.
+    let held: Vec<bool> = (0..total)
+        .map(|i| {
+            let there = (0..records)
+                .filter(|j| !read_vec(&db, &lives_key(ordered, i * records + j)).is_empty())
+                .count();
+            assert!(
+                there == 0 || there == records,
+                "{name}: lives {lives:?}: commit {i} is there in part, {there} of {records}"
+            );
+            there == records
+        })
+        .collect();
+    let kept = held.iter().take_while(|&&h| h).count();
+    assert!(
+        held[kept..].iter().all(|&h| !h),
+        "{name}: lives {lives:?}: the store reopened holds no prefix of the commits: {held:?}"
+    );
+    gone(db, &opts);
+    drop(s);
+    let _ = std::fs::remove_dir_all(&d);
+    LivesCut {
+        lost: total - kept,
+        open_log_syncs,
+        steps,
+    }
+}
+
+/// `EveryN(n)` bounds a loss at n batches, and a process's death between
+/// two of the policy's syncs does not move the bound: the commits an open
+/// replays out of the page cache are counted with the ones written after
+/// it (`Db::unsynced`), so the n-th commit since the last sync syncs them
+/// all, whichever life each was written in, and a cut at any commit
+/// loses no more than the bound.
+///
+/// Every history is cut after each of its commits. A run of ordered
+/// ingest is the other file a commit can be in: the open that finds one
+/// makes it durable, and the log before it first, and counts nothing.
+/// The count is of commits and not of their records: a history whose
+/// commits hold three records each syncs where one of single records
+/// does, and no sooner.
+#[test]
+fn every_n_bounds_a_loss_at_n_batches_across_a_processs_death() {
+    const N: u32 = 8;
+    let n = N as usize;
+    let mut replaying_opens = 0;
+    for (name, full, ordered, records) in [
+        ("lives-7-7", vec![7, 7], false, 1),
+        ("lives-1-7", vec![1, 7], false, 1),
+        ("lives-3x5", vec![3; 5], false, 1),
+        ("lives-7x4", vec![7; 4], false, 1),
+        ("lives-7-7-of-3", vec![7, 7], false, 3),
+        ("lives-3x5-of-3", vec![3; 5], false, 3),
+        ("lives-run-7-7", vec![7, 7], true, 1),
+        ("lives-run-3x5", vec![3; 5], true, 1),
+    ] {
+        let total: usize = full.iter().sum();
+        let mut worst = 0;
+        for cut in 1..=total {
+            // The lives up to the commit the cut comes after.
+            let mut lives = Vec::new();
+            let mut left = cut;
+            for &c in &full {
+                if left == 0 {
+                    break;
+                }
+                lives.push(c.min(left));
+                left -= c.min(left);
+            }
+            let got = lives_cut(name, N, &lives, ordered, records);
+            assert!(
+                got.lost <= n,
+                "{name}: lives {lives:?} under EveryN({N}), cut after commit {cut}: \
+                 {} commits lost, more than the {n} the policy bounds a loss at",
+                got.lost
+            );
+            worst = worst.max(got.lost);
+            if !ordered {
+                // The premise: an open after a death syncs no file of
+                // the log, so what it replayed is behind no sync but the
+                // policy's.
+                assert_eq!(
+                    got.open_log_syncs, 0,
+                    "{name}: premise: no open synced a file of the log"
+                );
+                replaying_opens += lives.len() - 1;
+                // The count, kept here as the store keeps it: an open
+                // counts every commit its log holds, since it cannot
+                // tell which of them a sync of another life covered, and
+                // a commit that brings the count to n syncs and starts
+                // it again. The loss is the commits since the last such
+                // sync, and that sync reaches the file they are in.
+                let (mut count, mut done, mut unsynced) = (0, 0, 0);
+                let mut synced_last = false;
+                for (k, &c) in lives.iter().enumerate() {
+                    if k > 0 {
+                        count = done;
+                    }
+                    for _ in 0..c {
+                        (count, done, unsynced) = (count + 1, done + 1, unsynced + 1);
+                        synced_last = count >= n;
+                        if synced_last {
+                            (count, unsynced) = (0, 0);
+                        }
+                    }
+                }
+                assert_eq!(
+                    got.lost, unsynced,
+                    "{name}: lives {lives:?}: the commits lost, and the count's"
+                );
+                let last = got.steps.last().expect("a commit");
+                assert_eq!(
+                    last.iter()
+                        .any(|l| l.contains("fdatasync ") && l.ends_with("/wal-00000000")),
+                    synced_last,
+                    "{name}: lives {lives:?}: commit {cut}'s sync of wal-00000000: {last:?}"
+                );
+            }
+        }
+        // Nothing synced sooner than the policy says: a cut before the
+        // n-th commit loses every commit of the log's.
+        assert!(
+            ordered || worst == n - 1,
+            "{name}: the worst loss over the cuts is {worst}, and the policy's is {}",
+            n - 1
+        );
+        eprintln!(
+            "{name}: EveryN({N}), lives {full:?}: the worst loss over {total} cuts is {worst}"
+        );
+    }
+    assert!(replaying_opens > 0, "premise: an open replayed commits");
+    // The controls, one life: seven commits and a cut lose seven, with no
+    // sync an open's count could have brought forward, and the eighth
+    // syncs them.
+    assert_eq!(lives_cut("lives-7", N, &[7], false, 1).lost, 7);
+    assert_eq!(lives_cut("lives-8", N, &[8], false, 1).lost, 0);
+}

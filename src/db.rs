@@ -536,7 +536,11 @@ pub enum SyncPolicy {
     Always,
     /// One sync per `n` commits, of everything committed so far, and
     /// always at `sync`, flush and close. What an open replayed after a
-    /// process's death is promised by the next of those, as a commit is.
+    /// process's death is promised by the next of those, as a commit is:
+    /// the open counts the commits it replayed from files of the log it
+    /// did not sync, so the loss stays bounded at `n` batches whichever
+    /// life wrote them, and the first sync after such an open can come
+    /// sooner than `n` commits.
     EveryN(u32),
     /// Nothing at a commit: the commit's frames stay in the process, and
     /// nothing is promised of it until a `sync`, a `flush` or the close,
@@ -6255,9 +6259,10 @@ struct Wal {
     /// Whether the log builds no frames (`Options::held_frames` off): a
     /// record and a commit take their sequence numbers and write nothing.
     frameless: bool,
-    /// Whether a batch with no frames is being staged: records taken since
-    /// the last commit, under `frameless`.
-    unframed_staged: bool,
+    /// The records of the batch being staged with no frames, under
+    /// `frameless`: the sequence numbers taken since the last commit,
+    /// which a batch that is dropped gives back (`unstage`).
+    unframed_staged: u64,
     /// What this file's held batches came to: the bytes dropped unwritten
     /// as covered, the bytes written out by a spill, and the spills
     /// (`Db::wal_held`).
@@ -7135,7 +7140,7 @@ impl Wal {
             marks: std::collections::VecDeque::new(),
             hold: None,
             frameless: false,
-            unframed_staged: false,
+            unframed_staged: 0,
             held_dropped: 0,
             held_spilled: 0,
             spills: 0,
@@ -7383,7 +7388,7 @@ impl Wal {
                 marks: std::collections::VecDeque::new(),
                 hold: None,
                 frameless: false,
-                unframed_staged: false,
+                unframed_staged: 0,
                 held_dropped: 0,
                 held_spilled: 0,
                 spills: 0,
@@ -7440,7 +7445,7 @@ impl Wal {
             marks: std::collections::VecDeque::new(),
             hold: None,
             frameless: false,
-            unframed_staged: false,
+            unframed_staged: 0,
             held_dropped: 0,
             held_spilled: 0,
             spills: 0,
@@ -7644,7 +7649,7 @@ impl Wal {
             marks: std::collections::VecDeque::new(),
             hold: None,
             frameless: false,
-            unframed_staged: false,
+            unframed_staged: 0,
             held_dropped: 0,
             held_spilled: 0,
             spills: 0,
@@ -7705,7 +7710,7 @@ impl Wal {
     fn record(&mut self, kind: u8, key: &[u8], value: &[u8]) {
         if self.frameless {
             self.seq += 1;
-            self.unframed_staged = true;
+            self.unframed_staged += 1;
             return;
         }
         wal_record(&mut self.pending, self.seq, kind, key, value);
@@ -7725,9 +7730,9 @@ impl Wal {
     fn mark_commit(&mut self) {
         if self.frameless {
             // The commit's number, as its frame would have taken it.
-            if self.unframed_staged {
+            if self.unframed_staged != 0 {
                 self.seq += 1;
-                self.unframed_staged = false;
+                self.unframed_staged = 0;
             }
             return;
         }
@@ -7739,7 +7744,7 @@ impl Wal {
     /// Whether a batch is being staged: frames no commit frame has closed
     /// and given to the log.
     fn staged(&self) -> bool {
-        self.pending.len() > self.batch_at || self.unframed_staged
+        self.pending.len() > self.batch_at || self.unframed_staged != 0
     }
 
     /// The log made to hold its committed batches in the process, `cap`
@@ -7824,13 +7829,16 @@ impl Wal {
     /// is as the last commit left it. What a commit that fails and a
     /// rollback do (`Db::drop_staged`); a failed write has taken its
     /// commit frame back already (`put_back`, `write`). A log with no
-    /// frames forgets that anything was staged and keeps the numbers
-    /// spent: nothing holds its sequence to a count, since no frame of it
-    /// is ever read.
+    /// frames gives back the numbers its records took by their count
+    /// (`unframed_staged`), having no frame to read the first of them
+    /// from: a run of ordered ingest begins at the log's next number and,
+    /// with nothing owed a sync, says everything before it was synced
+    /// (`RUN_NOTE_CHAINED`), so a number no record holds would stand
+    /// before the run as a gap, which the open refuses as a record lost.
     #[cold]
     #[inline(never)]
     fn unstage(&mut self) {
-        self.unframed_staged = false;
+        self.seq -= std::mem::take(&mut self.unframed_staged);
         if self.pending.len() > self.batch_at {
             // A record frame is its length, a zero word and its sequence
             // number (`wal_record`): the first one staged holds the
@@ -35223,7 +35231,9 @@ pub struct Db {
     /// (`Db::wal_dir_barrier`); a barrier that failed is kept
     /// (`Db::lost`) and not retried.
     wal_dir_unsynced: bool,
-    /// Commits written since the last barrier, for `SyncPolicy::EveryN`.
+    /// Commits written since the last barrier, for `SyncPolicy::EveryN`,
+    /// and before the first the commits the open replayed from files of
+    /// the log it did not sync (`Db::open`): read back is not synced.
     unsynced: u32,
     /// The sequence below which every commit was durable when a `flush`
     /// last returned: its segments named by a slot on the device. Beside
@@ -53221,6 +53231,13 @@ impl Db {
         // out of the page cache, after a process kill, as readily as off
         // the device, so none of them is known durable.
         let mut applied: Vec<bool> = Vec::with_capacity(wal_ids.len());
+        // The commits replay applied of each file, for the count
+        // `SyncPolicy::EveryN` keeps (`Db::unsynced`): a commit's frame
+        // takes the number behind its last record's, so a record whose
+        // number is not the one after the record before it begins a
+        // batch.
+        let mut replayed_commits: Vec<u32> = Vec::with_capacity(wal_ids.len());
+        let mut last_seq: Option<u64> = None;
         // The numbers the pieces of runs taken at an open hold, here or
         // above: no frame has them, and none is missing.
         let mut run_held = |mut next: u64, upto: u64| -> Result<u64> {
@@ -53252,6 +53269,7 @@ impl Db {
         let mut links: Vec<Option<vault::Link>> = Vec::with_capacity(wal_ids.len());
         for (i, &id) in wal_ids.iter().enumerate() {
             Wal::link_from_slot(slot_link, id, &mut link);
+            let mut commits = 0u32;
             let (next, valid, ended) = Wal::replay(
                 &Db::wal_path(dir, id),
                 id,
@@ -53261,6 +53279,10 @@ impl Db {
                 Some(&mut named),
                 &mut link,
                 |kind, seq, k, v| {
+                    if last_seq.and_then(|s| s.checked_add(1)) != Some(seq) {
+                        commits = commits.saturating_add(1);
+                    }
+                    last_seq = Some(seq);
                     // A delete older than a run taken at this open, of a key
                     // at or above the run's first: written by a writer from
                     // before deletes raised the greatest key, which opened
@@ -53308,6 +53330,7 @@ impl Db {
             // A file the log ended at answers no frame of its own applied
             // (`replay_frames`), and the sequence the fill reached.
             applied.push(next != from && !ended);
+            replayed_commits.push(commits);
             from = next;
             valid_len = valid;
             replay_log_bytes += valid;
@@ -53382,6 +53405,16 @@ impl Db {
         // rewritten chained over files a power cut can still cut, and the
         // open after that cut would read the gap as a record lost.
         let unsynced = |i: usize| applied[i] && !log_synced.contains(&wal_ids[i]);
+        // The commits replay read back from files no sync of this open
+        // covered, which `SyncPolicy::EveryN` counts as it counts the
+        // commits this life writes: read back is not synced, so the count
+        // runs across a process's death, and the n-th commit since the
+        // last sync syncs them with its own.
+        let replayed_unsynced = wal_ids
+            .iter()
+            .zip(&replayed_commits)
+            .filter(|&(id, _)| !log_synced.contains(id))
+            .fold(0u32, |n, (_, &c)| n.saturating_add(c));
         let loose_wals: Vec<PathBuf> = (0..live_wal.min(applied.len()))
             .filter(|&i| unsynced(i))
             .map(|i| Db::wal_path(dir, wal_ids[i]))
@@ -54081,7 +54114,7 @@ impl Db {
             upkeep_big: 0,
             upkeep_hand: Hand::Lend,
             upkeep_file_first: false,
-            unsynced: 0,
+            unsynced: replayed_unsynced,
             flushed: 0,
             unframed_to: 0,
             phase_ns: [0; 3],
@@ -54177,6 +54210,27 @@ impl Db {
         }
     }
 
+    /// An append that would begin a run of ordered ingest: the run opened
+    /// at `key`, its first, where one may open there (`run_opens_at`), and
+    /// the append made into it; where none may, the append made the hashed
+    /// way, the table not ordered. Out of line and cold, as the open is:
+    /// asked only where no run is open. The whole append and not an answer
+    /// handed back, so that the append beside it keeps nothing for a
+    /// return from here: an answer to branch on is a register kept in its
+    /// frame, an instruction of every append of the hashed way
+    /// (`scripts/cost-hot.txt`, the `work` probe's bound).
+    #[cold]
+    #[inline(never)]
+    fn append_opening(&mut self, key: &[u8], value: &[u8]) {
+        if !self.run_opens_at(key) {
+            return self.append_hashed(key, value);
+        }
+        self.open_direct_table();
+        debug_assert!(self.mem().ordered, "the run's table is open");
+        // Over the open run now, the key above the greatest as it was.
+        self.append_pinned(key, value)
+    }
+
     /// The empty live table replaced by an ordered one at a direct run's
     /// first key (`append_pinned`). Out of line and cold: the append runs
     /// for every key, and this once a run.
@@ -54214,8 +54268,12 @@ impl Db {
                 self.refresh_max_key();
             }
             if self.goes_direct(key, value) {
+                // A run that is not open opens where it may, and a key it
+                // may not open at goes the hashed way, the table not
+                // ordered: asked and answered behind a call this one does
+                // not come back from (`append_opening`).
                 if !self.mem().ordered {
-                    self.open_direct_table();
+                    return self.append_opening(key, value);
                 }
                 // The run's file is the table's log: its room is made
                 // before anything of the record is laid (`append_ordered`),
@@ -54233,6 +54291,14 @@ impl Db {
                 return;
             }
         }
+        self.append_hashed(key, value);
+    }
+
+    /// An append into the hashed table and the log: `append_pinned`'s own
+    /// end, and what an append that opens no run comes to
+    /// (`append_opening`).
+    #[inline(always)]
+    fn append_hashed(&mut self, key: &[u8], value: &[u8]) {
         let hash = self.mem().prefetch(key);
         // Room before the log's append: a block refused refuses the batch
         // with nothing of this write taken (`MemTable::room`).
@@ -55208,6 +55274,29 @@ impl Db {
         if best > self.max_key {
             self.max_key = best;
         }
+    }
+
+    /// Whether a run of ordered ingest opens at `key`, a key above the
+    /// store's greatest (`goes_direct`): only where `key` lies in the last
+    /// partition, at or above its low fence, since the run's piece is laid
+    /// over that partition (`close_run`). The store's greatest key can
+    /// stand below that fence: a partition keeps its fence when every key
+    /// it held is deleted and merged out, and the greatest key counted
+    /// from what the store holds (the open, `recount_max_key`) or raised
+    /// from a shared table's keys once they are frozen (`refresh_max_key`)
+    /// does not see the keys that made it. A key between the two goes to
+    /// the hashed table as any other write does.
+    ///
+    /// Asked once, where a run opens, and not for each of its writes:
+    /// while a run is open only its keys are written -- a handle's write
+    /// has the writer close the run before a shared table is installed
+    /// (`share`) -- and a fence a merge makes is a key the store holds or a
+    /// fence that stood, each at or below the run's first key, so the last
+    /// partition's fence does not rise above it while the run is open.
+    fn run_opens_at(&self, key: &[u8]) -> bool {
+        let segs = self.segs();
+        let np = segs.partition_point(|s| s.level > 0);
+        np == 0 || key >= segs[np - 1].lo.as_slice()
     }
 
     /// Never asked over a shared live table, whose writes go to it before
@@ -57163,6 +57252,14 @@ impl Db {
         // below is cut against the same state.
         let first_partition = self.seals_first_partition();
         let np = self.segs().partition_point(|s| s.level > 0);
+        // The piece is laid over the last partition, which holds the run's
+        // keys only from its low fence up (`run_opens_at`).
+        debug_assert!(
+            np == 0
+                || table.is_empty()
+                || table.key_of(table.entry(0)) >= self.segs()[np - 1].lo.as_slice(),
+            "a run's piece laid over the last partition holds a key below its fence"
+        );
         let name = if np == 0 {
             Db::seg_name(d.id, end_seq)
         } else {
@@ -57545,7 +57642,11 @@ impl Db {
         if !synced {
             // Synced when the policy is due and not otherwise: the seal no
             // longer rotates the file, so nothing about the seal needs the
-            // log synced.
+            // log synced. Due by a commit, the seal's own of what is
+            // staged, under either policy: the count `EveryN` keeps may
+            // stand at n with nothing staged, after an open that replayed
+            // as many, and it is the next commit's to pay, not a seal's
+            // that commits nothing.
             let staged = self.wal.staged();
             if let Err(e) = self.log_commit() {
                 return Err(self.fail_staged(e));
@@ -57555,7 +57656,7 @@ impl Db {
             }
             let due = match self.opts.sync {
                 SyncPolicy::Always => staged,
-                SyncPolicy::EveryN(n) => self.unsynced >= n.max(1),
+                SyncPolicy::EveryN(n) => staged && self.unsynced >= n.max(1),
                 SyncPolicy::Explicit => false,
             };
             if due {
