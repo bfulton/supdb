@@ -340,8 +340,8 @@ pub const PAGE: u64 = 4096;
 
 /// The cost of a major fault, seconds, until the census or the sampler has
 /// measured it: what the rates and faults a read of the banked out-of-core
-/// rung imply of each arm, `(1 / rate - t_hit) / faults` (`docs/engine.md`,
-/// "Out of core"), taken between the two.
+/// rung imply of each arm, `(1 / rate - t_hit) / faults`
+/// (`docs/measurements.md`, "The controller"), taken between the two.
 pub const PRIOR_T_F: f64 = 41.5e-6;
 /// The cost of a point read that hits, seconds: the arm's read of a store its
 /// cache holds whole, from the in-core rung.
@@ -503,8 +503,9 @@ pub fn form_fill(budget: u64) -> u64 {
 /// flight in one pass of four and 29 in the others, and a line at the
 /// budget flipped with the count -- the pass that bought the raw tails
 /// refaulted through every mix, C and E at 2.6-2.8 and 2.0-2.3 times the
-/// others' (`docs/engine.md`). A size of zero is a form the sampler
-/// declined, and the block coding stands for it.
+/// others' (`docs/measurements.md`, "The coding is the selector's"). A
+/// size of zero is a form the sampler declined, and the block coding
+/// stands for it.
 pub fn choose_coding(budget: u64, raw_tails: FormSize) -> Coding {
     let fill = form_fill(budget);
     if raw_tails.w_z > 0 && model_z(fill, raw_tails.resident, raw_tails.w_z) <= 0.0 {
@@ -2961,7 +2962,7 @@ mod tests {
         let fill = form_fill(mb(1000));
         assert!(
             fill.abs_diff(mb(850)) <= 1,
-            "the fill share the docs name, 85% (`docs/engine.md`): {fill}"
+            "the fill share the docs name, 85% (`docs/measurements.md`): {fill}"
         );
         let budget = Budget::of(mb(640), mb(90), None).budget;
         let raw = FormSize {
@@ -3205,7 +3206,8 @@ mod tests {
     // the selector decides. So a trace is a store, a workload and a builder,
     // stepped once per census interval, the decision of each step setting the
     // world the next one is read from. The store is the cell of the banked
-    // ten-million-key rung under a gibibyte (`docs/engine.md`, "Out of core").
+    // ten-million-key rung under a gibibyte (`docs/measurements.md`, "The
+    // controller").
 
     /// Operations a second and faults an operation of one class through one
     /// form.
@@ -6238,10 +6240,10 @@ mod tests {
         // million keys under a gibibyte the point read pass of the banked rep
         // ran 53,642 a second and took 0.4625 faults a read, every one a
         // refault, and the scan pass 7,634 scans a second at 3.04 faults a
-        // scan (`docs/engine.md`, "Out of core", rounds them to 54 thousand,
-        // 0.46, 0.76 million entries and 3.0). The compact form's rates are
-        // the sampler's. At three million keys the same arm read 1,367,050 a
-        // second and took none.
+        // scan (`docs/measurements.md`, "The controller", rounds them to 54
+        // thousand, 0.46, 0.76 million entries and 3.0). The compact form's
+        // rates are the sampler's. At three million keys the same arm read
+        // 1,367,050 a second and took none.
         let recorded = |class, ops_per_s, phi| Load::Rated {
             class,
             raw: Rate { ops_per_s, phi },

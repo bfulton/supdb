@@ -555,8 +555,8 @@ sh web/build.sh                # the browser module
 | `bench/DESIGN.md` | the benchmark suite: workloads, arms, the ladder, the gate, the figures, and the quantities the design is willing to lose |
 | `docs/design.md` | what the store is and why it is shaped as it is, at a sitting's length |
 | `docs/glossary.md` | the words the code, the tests and the errors share, each defined once |
-| `docs/engine.md` | the measurements each decision of the design cites, in the order they were taken |
-| `docs/index-theory.md` | the index layout, and what theory predicts that measurement does not show |
+| `docs/measurements.md` | the measurements each decision of the design stands on, each as a command at a commit |
+| `docs/layout.md` | the byte layout of a store's files |
 | `web/README.md` | the browser reader |
 | `ROADMAP.md` | what the engine and the suite still need |
 

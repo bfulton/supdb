@@ -120,10 +120,11 @@ window-floor was 0.92 and the default supdb arm's 0.86 on six
 quantities, the fewest of any arm. The class is keyed on the CPU model,
 the core count, the memory and virtualisation, which does not pin the
 host a guest lands on, and the engine's own probes see the same
-host-to-host spread (`docs/engine.md` on memory placement). So a row
-whose comparators moved is a row about the machine: it cannot adjudicate
-the change beside it, whichever way it reads, and the change is priced
-within one sitting instead, and do not read its verdict as the change's.
+host-to-host spread (`CLAUDE.md`, "Measuring", on memory placement). So a
+row whose comparators moved is a row about the machine: it cannot
+adjudicate the change beside it, whichever way it reads, and the change is
+priced within one sitting instead, and do not read its verdict as the
+change's.
 
 Whether to bank it is a different question from whether to believe it. A
 row from a machine that was *disturbed* -- its floors dipping while its

@@ -1,7 +1,7 @@
 #!/bin/sh
 # The suite's comparator cells held to the comparators' own tools, on one
 # machine in one job (`comparators.yml`; the rule is registered in
-# docs/engine.md, the comparators' check): RocksDB's db_bench built from the
+# bench/DESIGN.md, "Arms"): RocksDB's db_bench built from the
 # very tree the suite links -- the source `librocksdb-sys` vendors, at the
 # version Cargo.lock pins -- with the tuned arm's options, and a C program
 # of a hundred lines against the LMDB `lmdb-master-sys` vendors

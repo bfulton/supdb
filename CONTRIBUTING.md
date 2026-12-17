@@ -76,7 +76,7 @@ was disturbed is left out, by a line in `bench/runs/left-out.txt`.
 
 ## What goes where
 
-Code, tests and the design notes (`docs/engine.md`, `docs/index-theory.md`)
+Code, tests and the design notes (`docs/design.md`, `docs/measurements.md`)
 here; the suite, its rows and its figures under `bench/`. Keep `README.md`
 and the crate docs to what is true now and likely to stay so: no standing
 figures, a figure attached to a change goes in the pull request that made

@@ -54,7 +54,7 @@ a group's usage, and a group is bounded on the sum. A page the cache holds
 because it was written carries the filesystem's buffer heads, 104 bytes a
 block, where a page read back from the device carries none, so two stores
 with the same files in the cache can stand megabytes apart under one limit
-(`docs/engine.md`, the group's kernel memory).
+(`docs/measurements.md`, the group's kernel memory).
 """
 import glob
 import os

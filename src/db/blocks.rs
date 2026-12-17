@@ -1094,11 +1094,11 @@ impl From<bool> for Maps {
 /// stay in that thread's arena, whose top glibc keeps up to twice the
 /// largest chunk the process has mapped and freed, resident and
 /// nobody's, tens of megabytes an arena under a memory bound that has
-/// page cache to hold with them (`docs/engine.md`, which form a workload
-/// calls for). With `mapped` off it is the `Vec` it was, the allocator
-/// asked for exactly what a `Vec` asks. A mapping grows by `mremap`, its
-/// pages moved and never copied, and what of it was never written is
-/// resident nowhere.
+/// page cache to hold with them (`docs/measurements.md`, the engine's
+/// blocks and jobs' arrays mapped from the kernel). With `mapped` off it
+/// is the `Vec` it was, the allocator asked for exactly what a `Vec`
+/// asks. A mapping grows by `mremap`, its pages moved and never copied,
+/// and what of it was never written is resident nowhere.
 pub(crate) struct BigVec<T: Copy> {
     /// The buffer while it is the allocator's; empty, with no buffer,
     /// once `map` holds the values.

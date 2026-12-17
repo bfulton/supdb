@@ -3205,17 +3205,18 @@ impl ZFence {
     /// binary search over the same words makes thirteen, and the cost of
     /// the search was the latency of its chain: laid flat and searched
     /// with no branch on the data, the words took the same share of E's,
-    /// C's and D's threads as the search over the keys (`docs/engine.md`).
-    /// The padding past the last entry is `u64::MAX`, at or below nothing
-    /// but a word of `u64::MAX`, whose answer is the length anyway.
-    /// `len()` for none. With it, whether an entry ties `w` on the word:
-    /// the greatest word at or below `w` is the last of the node words
-    /// counted at some level, so a tie is seen in the descent, and where
-    /// there is none the entry before the first above is at or below `key`
-    /// by its word alone -- `entry_of` then reads no key at all, where it
-    /// read the entry's key to find the same thing: a line of the offsets
-    /// and a line of the key blob a search, whatever the search over the
-    /// words had saved.
+    /// C's and D's threads as the search over the keys
+    /// (`docs/measurements.md`, "Groups in a page, and the codec"). The
+    /// padding past the last entry is `u64::MAX`, at or below nothing but
+    /// a word of `u64::MAX`, whose answer is the length anyway. `len()`
+    /// for none. With it, whether an entry ties `w` on the word: the
+    /// greatest word at or below `w` is the last of the node words counted
+    /// at some level, so a tie is seen in the descent, and where there is
+    /// none the entry before the first above is at or below `key` by its
+    /// word alone -- `entry_of` then reads no key at all, where it read
+    /// the entry's key to find the same thing: a line of the offsets and a
+    /// line of the key blob a search, whatever the search over the words
+    /// had saved.
     fn above_by_word_wide(&self, w: u64) -> (usize, bool) {
         let ws = &self.words;
         let h = usize::from(self.words_h);

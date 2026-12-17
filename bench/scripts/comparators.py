@@ -6,11 +6,11 @@ arms `rocksdb-tuned` and `lmdb`) and the tools' outputs (`OUT/tools/
 rocksdb-N.txt` from db_bench, `OUT/tools/lmdb-N.txt` from lmdb_bench), and
 prints one table: at every rung of the quick ladder, the suite's load, point
 read and scan cell beside the tool's, and their ratio. The rule, registered
-in docs/engine.md before the first run: the suite's cell is at least MARGIN
-of the tool's on every quantity the tool measures, or this exits 1 naming
-each quantity under it. A suite cell far below the tool's is a comparator
-the suite has configured or driven badly, which is the finding; one far
-above it is the tool driven badly, and is printed, not failed.
+in bench/DESIGN.md, "Arms", before the first run: the suite's cell is at
+least MARGIN of the tool's on every quantity the tool measures, or this
+exits 1 naming each quantity under it. A suite cell far below the tool's is
+a comparator the suite has configured or driven badly, which is the finding;
+one far above it is the tool driven badly, and is printed, not failed.
 
     python3 scripts/comparators.py OUT
 """

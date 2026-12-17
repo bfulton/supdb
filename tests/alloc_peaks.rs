@@ -12,7 +12,8 @@
 //! engine and are not in the count; what is in it
 //! is every `Vec` a seal, a merge, a run's close or a form file's build
 //! holds, which is what the allocator keeps in the arena of a thread that
-//! has ended (`docs/engine.md`, which form a workload calls for).
+//! has ended (`docs/measurements.md`, the engine's blocks and jobs'
+//! arrays mapped from the kernel).
 //! `PROBE_N` is the store's key count, six hundred thousand unless set;
 //! `PROBE_BIG` the size an allocation is printed from, two megabytes unless
 //! set; and `PROBE_MEMO_SLAB=1` runs the store under
