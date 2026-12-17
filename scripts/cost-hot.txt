@@ -1252,3 +1252,9 @@ scan_at_probe::scans
 # over land's ten from 9d73624, +390 over the run against 13e55e21, where
 # the line above held 280.
 ~land: supdb::blob::Blob::open_with 0.004
+# `Db::seal_table` on land, read by its count over the run (eight seals in
+# 100,000 operations: per operation the move prints as +0.000): 5,159 at
+# 13e55e21, 5,308 at 9d73624, where the line above held 150, and 5,356 at
+# 29dcb79f. The fixes' share is 48 over the run, six a seal, from 9d73624
+# to 29dcb79f, not isolated to a commit.
+~land: supdb::db::Db::seal_table 0.002

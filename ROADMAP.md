@@ -30,6 +30,18 @@ such citation to its commit.
   `tests/handle.rs` holds. Done when a second hold begun under a hold is
   refused or kept beside the first, with the litmus that waits without it,
   and the shared writes' probes counted (`scripts/check.sh cost`).
+- [ ] **The instructions the fixes for calls inside a callback added,
+  taken back.** A handle called from inside its own callback answers
+  right (`tests/handle.rs`), and the functions that hold it so read more
+  by `scripts/check.sh cost`: the entry under its two names
+  (`Reader::enter_in`, and `Reader::enter_writer_in`, a call of its own
+  where `Db::op` held it inline), `Reader::scan`, `Reader::build_snapshot`,
+  `Reader::leave`, `Reader::may_write_shared`, `Blob::open_with` and
+  `Db::seal_table`. Each is let through by a `~` line of
+  `scripts/cost-hot.txt`, under "Calls from inside a callback", with its
+  counts and the commit that moved it: an exception made to move forward,
+  not a price the design pays. Done when those lines are gone and `cost`
+  is green without them.
 - [ ] **The full rewrite of a store ten times its bound at the writer's
   pace.** Under a bound the writer waits on the merges once the pieces
   standing cost more than a table's share (`Db::pieces_over`;
