@@ -2155,10 +2155,21 @@ curve per arm, from the rows of one machine and one shape of keys and
 values at the newest row's commit, a point at every rung of each row's
 bound (`figures::render_ratios`). A row's bound is its class, so the
 rungs of one row reach a ratio or two and the bounds of a set of rows
-reach the rest. The committed one is drawn from the two rows of numbered keys
+reach the rest. The one below is drawn from the two rows of numbered keys
 at `5488cd3`, under 1 GiB and 1.25 GiB, the store at 0.26 to 1.08 times
 its bound; no row of values that do not compress is banked, so no `-c0`
 figure is drawn beside it.
+
+Four of the set, from the newest row of each scale, on the host class
+each names:
+
+![Point reads across the ladder, durable](../docs/figures/full/latest/full-read-reads_per_s-durable.svg)
+
+![Ordered loads across the ladder, durable](../docs/figures/full/latest/full-load-ops_per_s-durable.svg)
+
+![Shuffled loads across the ladder, durable](../docs/figures/full/latest/full-load-shuffled-ops_per_s-durable.svg)
+
+![Point reads against the store's ratio to its bound](../docs/figures/ooc/latest/ooc-read-reads_per_s-by-ratio.svg)
 
 ## Machines
 
